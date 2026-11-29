@@ -3,13 +3,12 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-11-26T20:37:35Z (snapshot; compare against live labels)_
+_Generated: 2026-11-29T19:30:00Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
-Judge-approved PRs carrying `loom:blocked` or `loom:operator`.
+Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#770**: fix: cut CHANGELOG version headings on bump and gate on a matching heading
-- **#874**: chore: repo hygiene fixes (2026-11-23)
+- **#770**: fix: cut CHANGELOG version headings on bump and gate on a matching heading *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -25,9 +24,15 @@ _None._
 
 ## Ready
 
-Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues closed by an open `loom:pr` PR (listed under Approved).
+Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 _None._
+
+## Issues with Open PRs (Not Dispatchable)
+
+`loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
+
+- **#769**: CHANGELOG has no version headings since 0.16.2; tagged bumps never cut one — open PR #770 (held)
 
 ## In Progress
 
@@ -43,10 +48,9 @@ _None._
 
 ## Approved (Awaiting Merge)
 
-PRs that passed review and are queued for Champion auto-merge (`loom:pr`).
+PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#770**: fix: cut CHANGELOG version headings on bump and gate on a matching heading — closes #769
-- **#874**: chore: repo hygiene fixes (2026-11-23)
+- **#770**: fix: cut CHANGELOG version headings on bump and gate on a matching heading — closes #769 *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -69,13 +73,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 1 |
-| Ready (`loom:issue`, net of holds/building/merge-pending) | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 0 |
+| Held, no other bucket | 4 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 2 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 4 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
