@@ -2,6 +2,56 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-09-29
+- **Issue #153** (closed): Consolidate duplicated PVT corner-matrix constants: compare_records.py should reuse render_signoff_table's CORNER_ORDER
+- **Issue #149** (closed): Remove duplicated latest_mc_record_for_claim: reuse signoff.latest_record_for_claim
+- **Issue #524** (closed): test: hooks/repo/tests fixtures are not hermetic against inherited core.hooksPath (git-fixture.sh header claims they are)
+- **PR #525**: test: remove stray `.` line and mojibake left by the #518 adoption commit
+- **Issue #518** (closed): test-changelog-merged-work-check.sh fails under Loom dispatch: provenance-hook trailers leak into fixture commits
+- **PR #523**: test: make git fixtures hermetic against inherited core.hooksPath
+- **Issue #515** (closed): /repo:followups: a PR dedup match can be proposed and executed as a duplicate close (match type is never enforced)
+- **PR #521**: fix(followups): enforce dedup match type so a PR is never closed as a duplicate
+- **Issue #511** (closed): /repo:scrub has no repo-local extension point, and Repo Skills has no resync-ignore — a consumer's wiring was deleted by reinstall four times
+- **PR #519**: feat(installer): add repo-owned pins (C10) and a /repo:scrub local-check hook
+- **Issue #520** (closed): test-changelog-merged-work-check.sh case 5 fails under Loom sweep dispatch (provenance trailers leak into its fixture commits)
+- **Issue #507** (closed): ci: scope cancel-in-progress to PRs so main pushes are never cancelled
+- **PR #517**: ci: scope cancel-in-progress to pull requests in both workflows
+- **Issue #510** (closed): update-tools: frozen-component row suppresses a number step 4 still needs (follow-up to #509)
+- **PR #516**: fix(update-tools): step 3/4 consistency, example table, installer path
+- **PR #514**: chore: resync installed Loom surfaces (0.19.487 → 0.19.498)
+- **PR #513**: chore(hygiene): ignore .squad/; document repo-org-policy.py and policies/
+- **PR #512**: docs(changelog): 0.16.1 release notes
+- **Issue #504** (closed): update-tools: per-component staleness — a tool's top-level version can be a partial claim (anvil skipped_overrides/skill_versions)
+- **PR #509**: update-tools: frozen-component drift as a third staleness dimension (#504)
+- **Issue #505** (closed): feat: /repo:optimize-ci — audit CI for change-relevance filtering, caching, and wasted runs
+- **PR #506**: feat: /repo:optimize-ci — audit CI for path filtering, caching, and wasted runs (#505)
+- **Issue #503** (closed): test-handoff-preflight: pin the rationale block itself, and strengthen four token-shaped pins
+- **PR #508**: test(handoff): pin the rationale block itself, strengthen four token pins
+
+### 2026-09-28
+- **PR #502**: test(handoff): pin the doc/test split's keystone, plus two weak spots
+- **Issue #499** (closed): Compress /repo:handoff step 0 — 45% of an installed command file is preflight rationale
+- **PR #501**: refactor(handoff): compress step 0 to a checklist, move the why to the tests
+- **Issue #498** (closed): handoff step 0: absent settings.json is misrouted to the by-hand repair row
+- **PR #500**: fix(handoff): stop misrouting an absent settings.json to a by-hand repair
+- **Issue #493** (closed): /repo:handoff never verifies the SessionStart hook that reads the note it writes
+- **PR #494**: feat(handoff): verify the note has a reader before writing it
+- **Issue #496** (closed): repo-remote: remote.md config-loading snippet inverts REPO_REMOTE_ENV_FILE precedence; tilde test does not exercise expand_tilde
+- **PR #497**: fix(remote): env REPO_REMOTE_ENV_FILE beats the shared file in the doc snippet; test expand_tilde for real
+- **Issue #492** (closed): repo-remote.sh: per-repo config (and instance-id write-back) is hardwired to <git-root>/.env; allow an out-of-tree location
+- **PR #495**: repo-remote: REPO_REMOTE_ENV_FILE override; never auto-create <git-root>/.env
+- **Issue #490** (closed): install.sh copies the unused guard-destructive.sh even when it defers to an existing guard
+- **PR #491**: install.sh skips copying guard-destructive.sh when a guard already exists
+
+### 2026-09-26
+- **Issue #463** (closed): test-repo-remote.sh: SSH-readiness retry assertion flakes under CI load (1s margin)
+- **PR #489**: test-repo-remote.sh: widen SSH-readiness timeout margin (repo#463)
+- **PR #486**: Add /repo:decide: operator decisions as ranked options, best to worst, each with why
+- **Issue #487** (closed): repo-remote (AWS): fail closed on SSH CIDR — no silent 0.0.0.0/0 fallback, validate REPO_REMOTE_SSH_CIDR, revoke stale /32s
+- **PR #488**: fix(repo-remote): fail closed on SSH ingress — no silent 0.0.0.0/0 fallback, validated override, revoke stale /32s
+- **Issue #481** (closed): /repo:deps has no guidance for sibling supersession or lockfile conflicts between bot PRs
+- **PR #484**: docs(deps): classify sibling supersession and serialize lockfile-bearing merges
+
 ### 2026-09-25
 - **Issue #482** (closed): Guard-hook logs land in a non-ignored path under the tool root, so every consumer must add the same .gitignore rule — ship a self-ignoring logs/ instead
 - **PR #485**: fix(hooks): ship a self-ignoring logs/ so consumers need no .gitignore rule for hook runtime logs
