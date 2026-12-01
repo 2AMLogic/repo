@@ -580,6 +580,14 @@ Not yet tested: OpenCode discovery, and whether a Claude Code session in the
 strictest permission mode prompts for a read that resolves outside the working
 directory (the document read above ran with `defaultMode: auto`).
 
+### Tracking
+
+Implementation is tracked per tool: Repo Skills, the reference implementation,
+[#880](https://github.com/2AMLogic/repo/issues/880); Loom
+[2AMLogic/loom#16387](https://github.com/2AMLogic/loom/issues/16387); squad
+[2AMLogic/squad#357](https://github.com/2AMLogic/squad/issues/357); Anvil
+[2AMLogic/anvil#1559](https://github.com/2AMLogic/anvil/issues/1559).
+
 ## Conformance
 
 `repo` is the only column below this repo can verify mechanically, and it does:
