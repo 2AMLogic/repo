@@ -383,7 +383,7 @@ install, which is what an outside user of a public tool has.
 
 | Term | Meaning |
 |---|---|
-| **link root** | One absolute directory, identical on every machine that will open the consumer repo. Default `/opt/agent-tools`. |
+| **link root** | One absolute directory, identical on every machine that will open the consumer repo. Default `/opt/2amlogic`. |
 | **version tree** | `<link-root>/<tool>/versions/<version>/`: one immutable install of one release. |
 | **channel** | `<link-root>/<tool>/<channel>`: a symlink to one version tree. `stable` and `canary` are the two every tool provides. |
 | **linked surface** | A directory in the consumer repo that is a committed symlink to `<link-root>/<tool>/<channel>/<subdir>`. |
@@ -392,7 +392,7 @@ install, which is what an outside user of a public tool has.
 
 `install.sh --host` **MUST** install the payload into
 `<link-root>/<tool>/versions/<version>/` and take no consumer argument. It
-accepts `--root <dir>` (default `/opt/agent-tools`) and `--channel <name>`
+accepts `--root <dir>` (default `/opt/2amlogic`) and `--channel <name>`
 (default: none, so installing a version does not by itself activate it).
 
 - A version tree **MUST** be immutable once written. Re-running the same
@@ -435,7 +435,7 @@ in any repo.
 `install.sh --link[=<channel>] <consumer>` **MUST** write directory symlinks,
 never per-file symlinks and never copies of the payload. The link targets are
 absolute paths through the channel, for example
-`.claude/commands/repo -> /opt/agent-tools/repo/stable/commands/repo`.
+`.claude/commands/repo -> /opt/2amlogic/repo/stable/commands/repo`.
 
 - The **set of links is part of the layout**. Adding, renaming or removing a
   shipped file **MUST NOT** change it. A release that needs a new link bumps
