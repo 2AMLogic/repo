@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`INSTALLER-CONTRACT.md` gains a draft "Linked installs" section.** An optional second install mode for every tool package: `install.sh --host` installs a release once per machine under a link root with `stable`/`canary` channel pointers, and `install.sh --link <consumer>` commits a small fixed set of directory symlinks through the channel, so a release changes nothing in the consumer. Requirements `L1`-`L8` are draft and not yet normative; copy mode stays the default and no tool implements the new mode yet.
+
 - **The `2amlogic` owner policy names its current policy source (#871).** `policies/organizations/2amlogic.json`'s `dependencies.policySource` now points at `2AMLogic/.loom` (renamed from `2AMLogic/fleet-gitops`, which only resolved through GitHub's redirect) and the renamed `scripts/fleet-dependabot-policy.py`. Redeploy with `/repo:org-policy` to carry the corrected string into `2AMLogic/.github`'s `repo-policy.json`.
 
 - **Shell and awk snippets in command Markdown survive argument substitution (#858).** Claude Code rewrites bare `$0`–`$9` and `$ARGUMENTS` tokens in a command body when the command is invoked with arguments, so `/repo:release minor — …` rendered its release-notes extractor as broken awk. Literal positionals in `release.md`, `gitignore.md`, `tidy.md` and `update-tools.md` are now spelled `"${1}"` / `$(0)` / `$(1)`, and `/repo:release`'s Usage says it takes no arguments (the bump level is chosen at the Phase 4 prompt). New lint `test-no-positional-params.sh` fails on any bare positional in first-party command or skill Markdown; `test-release-notes-extraction.sh` now runs the extractor lifted verbatim from `release.md`.
