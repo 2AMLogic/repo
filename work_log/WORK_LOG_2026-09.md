@@ -2,6 +2,37 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-09-30
+- **Issue #141** (closed): loom:curating claim label stuck on PR #139 for 2+ days — Curator dispatch mismatched a PR number for an issue
+- **PR #549**: fix(guard): make subst_depth() quote-aware inside an open $( ) substitution
+- **PR #547**: fix(guard): port the repo#436/#437 separator-inside-$( ) fixes to Loom's vendored guard
+- **PR #546**: fix(guard): port repo#439 subst_heads() into Loom's vendored guard
+- **PR #544**: feat(guard): classify the ambient effective cargo target dir in tmpfsScratch (#462)
+- **PR #543**: docs(repo): add a branch+PR destination arm and consolidate the ladder into docs.md
+- **PR #542**: fix: stop version.sh bump/set from committing mid merge/rebase/cherry-pick
+- **PR #541**: perf(tidy): batch the reference scans and add a --fast/--deep cost dial
+- **PR #540**: fix(remote): warn when a linked worktree's in-tree .env is read or written (#538)
+- **PR #537**: docs(update-tools): land tool bumps via branch+PR when default branch is protected
+- **PR #534**: fix(gitignore): model anchoring and gate rule removals on git check-ignore
+- **PR #529**: New /repo:browser environment command — browser-automation stack health + confirm-gated installs (#528)
+- **PR #461**: feat(guard): deny a build/scratch dir that resolves onto a tmpfs mount
+- **PR #442**: fix(guard): reach into a quoted single-command $( ) for write-target extraction
+- **PR #433**: fix(guard): a backslash-escaped backtick no longer vetoes span masking
+- **Issue #545** (closed): Port the repo#436/#437 separator-inside-$( ) fixes to Loom's vendored guard
+- **Issue #539** (closed): guard: quote-blind subst_depth() lets a quoted ')' inside $( ) hide a write into the main checkout
+- **Issue #538** (closed): repo-remote writes .env into the caller's working directory (instance pin), working against repo secrets hygiene
+- **Issue #536** (closed): scripts/version.sh set auto-commits, so running it mid-merge creates a commit without the caller's trailers
+- **Issue #535** (closed): gitignore anchoring table mis-classifies `dir/**/name` as unanchored, and the removal gate's `ipaths()` is masked by a global excludesFile
+- **Issue #532** (closed): docs/gitignore/links destination ladder has no branch+PR arm for PR-protected repos without an issue number
+- **Issue #533** (closed): tidy inventory exceeds the command timeout on very large repos (git clean -ndX plus per-directory git grep)
+- **Issue #531** (closed): gitignore redundancy check ignores pattern anchoring; require git check-ignore verification before applying
+- **Issue #530** (closed): update-tools step 5 lands on the local default branch; unpushable when the default branch is PR-protected
+- **Issue #528** (closed): New /repo:browser environment command — check (and confirm-gated install) the fleet-standard browser-automation stack (Browser Use CLI + official skill + auth/credits health)
+- **Issue #462** (closed): guards.tmpfsScratch misses the ambient effective target dir (exported CARGO_TARGET_DIR, pre-existing .cargo/config.toml build.target-dir)
+- **Issue #454** (closed): Guard: refuse a build/scratch dir assignment that resolves onto a tmpfs mount
+- **Issue #441** (closed): Upstream the repo#439 quoted-$( ) write-confinement fix to Loom's vendored guard
+- **Issue #439** (closed): Worktree-write-confinement: a quoted single-command $( ) substitution writes into the main checkout in both guards
+
 ### 2026-09-29
 - **Issue #153** (closed): Consolidate duplicated PVT corner-matrix constants: compare_records.py should reuse render_signoff_table's CORNER_ORDER
 - **Issue #149** (closed): Remove duplicated latest_mc_record_for_claim: reuse signoff.latest_record_for_claim
