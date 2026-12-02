@@ -4751,17 +4751,16 @@ fi
 #     obliteration of a whole system/root directory, not cleanup of a subpath.
 # =============================================================================
 
-# `cd` provenance marks (Loom #15112/#15218), emitted by extract_rm_targets():
-# `$_RM_CD_MARK<dir>$_RM_CD_MARK<target>` carries the directory a preceding `cd`
-# put in effect; `$_RM_CDUNRES_MARK<why><target>` marks an unresolved directory
-# with a one-letter reason. Neither mark is IFS whitespace, so the caller's
-# `for target in $RM_TARGETS` word split is unaffected. Whitespace INSIDE one
-# quoted/escaped operand travels as 0x1C (the caller maps it back to a space).
+# Field separator for `extract_rm_targets()` records (ASCII US, 0x1F).
+# Each record is ONE physical line: `<kind><US><meta><US><encoded_target>`
+# where `<kind>` is `P` (plain, no cd in effect), `D` (resolved cd dir in
+# `<meta>`), or `U` (unresolved cd reason letter in `<meta>`), and
+# `<encoded_target>` percent-encodes `%`, `\t`, `\n`, `\r` so every filename
+# byte (spaces, tabs, newlines, quotes, control chars) survives losslessly.
 _RM_CD_MARK=$'\037'
-_RM_CDUNRES_MARK=$'\035'
 
 extract_rm_targets() {
-    # Emit one rm-target token per line for every local `rm -r/-f` invocation.
+    # Emit one rm-target record per line for every local `rm -r/-f` invocation.
     # Portable awk only (no GNU/BSD-specific escapes).
     #
     # MULTI-LINE QUOTE AWARENESS (#60): slurp the whole (possibly multi-line)
@@ -4778,33 +4777,38 @@ extract_rm_targets() {
     # runs, so a relative operand is judged against the directory the shell is
     # really in rather than the hook's session cwd:
     #   - `cd <literal-dir>` moves the directory for the rm after it when the
-    #     two are linked by `&&` (or a `&` that ends a redirection): any other
-    #     separator, a pipeline side, or a newline breaks the link, and the rm
-    #     falls back to the session-cwd verdict. A `cd` inside `( … )` never
-    #     leaks out of it.
+    #     two are linked by `&&`: any other separator, a pipeline side, or a
+    #     newline breaks the link, and the rm falls back to the session-cwd
+    #     verdict. A `cd` inside `( … )` never leaks out of it.
     #   - a `cd` argument that is not a plain literal path (a variable,
-    #     substitution, glob, `cd -`, bare `cd`, whitespace, unsupported option
-    #     or redirection syntax) leaves the directory UNRESOLVED, and the caller
-    #     fails closed rather than guessing. A later absolute `cd` makes the
-    #     directory known again.
-    #   - an rm that is the body of a function definition (`name() { … }`,
-    #     `function name { … }`, with any spacing of the parens) or sits behind a
-    #     `{` / `(` group opener is still a command word. Its operands are
-    #     emitted once for the definition site AND again at every later call of
-    #     that name in the same command, under the directory in effect at the
-    #     call: the body does not run where it was written.
-    #   - a quoted or backslash-escaped operand stays ONE word (its whitespace
-    #     travels as 0x1C) and a `)` inside it does not close a subshell.
-    #   - `&>` / `&>>` is a combined redirection, not the background operator, so
-    #     it does not break the cd link.
-    # Every emitted token is one of:
-    #   no `cd` seen before the rm       -> `<target>`                  (unchanged)
-    #   `cd` resolved to an absolute dir -> `$_RM_CD_MARK<dir>$_RM_CD_MARK<target>`
-    #   `cd` could not be resolved       -> `$_RM_CDUNRES_MARK<why><target>`
-    # where <why> is ONE non-whitespace letter: a non-literal cd argument (a),
-    # a session cwd that is not a plain absolute path (b), unsupported cd syntax
-    # (x), unparsed separators around a cd (s), or anything else, e.g. a target
-    # carrying a mark byte (c).
+    #     substitution, glob, `cd -`, bare `cd`, whitespace, unsupported option)
+    #     leaves the directory UNRESOLVED, and the caller fails closed rather
+    #     than guessing. A later absolute `cd` makes the directory known again.
+    #   - an rm inside a function definition (`name() { … }`, `name() ( … )`,
+    #     `function name { … }`, single- or multi-line, with any spacing of the
+    #     parens) or behind a `{` / `(` group opener is still a command word.
+    #     Every rm operand in the active body is emitted for the definition site
+    #     AND again at every later call of that name in the same command, under
+    #     the directory in effect at the call; redefining the function replaces
+    #     its stored body.
+    #   - unquoted redirection operators (`>`, `>>`, `>|`, `>&`, `<`, `<<`,
+    #     `<<-`, `<<<`, `<>`, `<&`, `&>`, `&>>`) are separated from operands at
+    #     word boundaries and inside words (with unquoted `[0-9]+`/`{var}` fd
+    #     prefixes recognized before `<`/`>`), while quoted or backslash-escaped
+    #     operator characters stay literal filename data.
+    #   - a quoted or backslash-escaped operand stays ONE word, a `)` inside it
+    #     does not close a subshell, and every byte (space, tab, newline, `%`)
+    #     is preserved losslessly across the record boundary.
+    #
+    # Every emitted record is ONE physical line:
+    #   no `cd` seen before the rm       -> `P<US><US><encoded_target>`
+    #   `cd` resolved to an absolute dir -> `D<US><dir><US><encoded_target>`
+    #   `cd` could not be resolved       -> `U<US><why><US><encoded_target>`
+    # where <US> is 0x1F (`_RM_CD_MARK`), `<encoded_target>` encodes `%` -> `%25`,
+    # `\t` -> `%09`, `\n` -> `%0A`, `\r` -> `%0D`, and <why> is ONE letter: a
+    # non-literal cd argument (a), a session cwd that is not a plain absolute
+    # path (b), unsupported cd syntax (x), unparsed separators around a cd (s),
+    # or anything else (c).
     #
     # Command-word recognition is unchanged: a literal `rm` word, or a
     # command-word substitution `$(...)`/backtick (#72), after any run of
@@ -4814,16 +4818,14 @@ extract_rm_targets() {
     printf '%s' "$1" | awk -v startcwd="$CWD" -v home="$HOME" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK"'
     BEGIN {
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
-        sdepth = 0; fdepth = 0
+        body_cd_abs = 0
+        sdepth = 0; bdepth_grp = 0; bfn_depth = 0; fn_sp = 0; pending_fn = ""
         CDM = sprintf("%c", 31); UNRM = sprintf("%c", 29); RSM = sprintf("%c", 30)
         SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
-        BAD = "$`*?[ \t" SQ DQ BS CDM UNRM RSM
-        # SPM stands in for whitespace INSIDE one rm operand so the caller word
-        # split keeps a quoted/escaped filename whole; the caller maps it back.
-        SPM = sprintf("%c", 28)
+        BAD = "$`*?[ \t\n\r" SQ DQ BS CDM UNRM RSM
     }
     # True if `s` has a byte that makes a cd path non-literal (expansion, glob,
-    # quote, escape, whitespace) or collides with an output mark.
+    # quote, escape, whitespace) or collides with an output field separator.
     function nonliteral(s,   q) {
         for (q = 1; q <= length(BAD); q++)
             if (index(s, substr(BAD, q, 1)) > 0) return 1
@@ -4832,22 +4834,138 @@ extract_rm_targets() {
     function push_cwd() {
         sdepth++
         st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
-        st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
+        st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy; st_bcdabs[sdepth] = body_cd_abs
     }
-    # Save/restore the directory state around the `}` of a brace-bodied
-    # function definition (Loom #15463). The definition runs no body statement,
-    # so the state after its closing brace is exactly what its header saw.
-    function push_fn() {
-        fdepth++
-        fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
-        fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
+    # Save/restore the directory state around a brace-bodied function definition
+    # (Loom #15463). The definition runs no body statement at definition time, so
+    # the state after its closing brace is exactly what its header saw.
+    function push_bfn(lvl) {
+        bfn_depth++
+        bfn_level[bfn_depth] = lvl
+        bfn_cwd[bfn_depth] = curcwd; bfn_seen[bfn_depth] = cdseen; bfn_unres[bfn_depth] = cdunres
+        bfn_link[bfn_depth] = cdlink; bfn_why[bfn_depth] = cdwhy; bfn_bcdabs[bfn_depth] = body_cd_abs
     }
-    function pop_fn() {
-        curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
-        fdepth--
+    function pop_bfn() {
+        curcwd = bfn_cwd[bfn_depth]; cdseen = bfn_seen[bfn_depth]; cdunres = bfn_unres[bfn_depth]
+        cdlink = bfn_link[bfn_depth]; cdwhy = bfn_why[bfn_depth]; body_cd_abs = bfn_bcdabs[bfn_depth]
+        bfn_depth--
     }
-    # Resolve one `cd` segment (toks[1..m]); updates curcwd/cdunres/cdseen.
-    function track_cd(   k, arg, cls, bad, wasbroken) {
+    # Register a function definition (replacing any previous body for `name`),
+    # push it onto the active-function stack, and reset the body-local cwd state
+    # so an outer `cd` before the definition does not taint definition-site checks.
+    function enter_fn(name, kind, lvl) {
+        fn_defined[name] = 1
+        fn_cnt[name] = 0
+        fn_sp++
+        fn_name[fn_sp] = name
+        fn_kind[fn_sp] = kind
+        fn_lvl[fn_sp] = lvl
+        curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; cdwhy = ""; body_cd_abs = 0
+    }
+    function close_brace() {
+        if (fn_sp > 0 && fn_kind[fn_sp] == "{" && fn_lvl[fn_sp] == bdepth_grp)
+            fn_sp--
+        if (bfn_depth > 0 && bfn_level[bfn_depth] == bdepth_grp)
+            pop_bfn()
+        bdepth_grp--
+    }
+    # Tokenize one simple command into non-redirection shell words in out[1..nw],
+    # returning nw. Unquoted redirection operators (>, >>, >|, >&, <, <<, <<-,
+    # <<<, <>, <&, &>, &>>) split words both at boundaries and inside words and
+    # consume their following target word; unquoted standalone `[0-9]+` / `{var}`
+    # before `<` or `>` is treated as an fd prefix rather than an operand. Quoted
+    # and backslash-escaped characters (including `<`, `>`, `&`, whitespace, and
+    # newlines) stay literal data inside the word, and unquoted `$(...)`/backtick
+    # spans stay intact as part of the word.
+    function tokenize_simple_cmd(s, out,   pos, sl, c, nx, nx2, w, inw, wq, q, csub, bt, rexp, nw, oplen, nc) {
+        split("", out)
+        nw = 0; w = ""; inw = 0; wq = 0; q = ""; csub = 0; bt = 0; rexp = 0
+        sl = length(s)
+        for (pos = 1; pos <= sl; pos++) {
+            c = substr(s, pos, 1)
+            if (q == "" && csub == 0 && bt == 0) {
+                if (c == " " || c == "\t") {
+                    if (inw) {
+                        if (rexp) rexp = 0
+                        else out[++nw] = w
+                        w = ""; inw = 0; wq = 0
+                    }
+                    continue
+                }
+                nx = substr(s, pos + 1, 1)
+                nx2 = substr(s, pos + 2, 1)
+                if ((c == ">" || c == "<") && nx != "(") {
+                    if (c == ">") oplen = (nx == ">" || nx == "|" || nx == "&") ? 2 : 1
+                    else if (nx == "<" && (nx2 == "<" || nx2 == "-")) oplen = 3
+                    else if (nx == "<" || nx == ">" || nx == "&") oplen = 2
+                    else oplen = 1
+                    if (inw) {
+                        if (rexp) rexp = 0
+                        else if (!wq && (w ~ /^[0-9]+$/ || w ~ /^\{[a-zA-Z_][a-zA-Z0-9_]*\}$/)) {
+                            # Unquoted fd prefix (`2>log`, `{fd}>log`): part of the redirection.
+                        } else {
+                            out[++nw] = w
+                        }
+                        w = ""; inw = 0; wq = 0
+                    }
+                    rexp = 1
+                    pos += oplen - 1
+                    continue
+                }
+                if (c == "&" && nx == ">") {
+                    oplen = (nx2 == ">") ? 3 : 2
+                    if (inw) {
+                        if (rexp) rexp = 0
+                        else out[++nw] = w
+                        w = ""; inw = 0; wq = 0
+                    }
+                    rexp = 1
+                    pos += oplen - 1
+                    continue
+                }
+            }
+            if (c == BS && q != SQ) {
+                inw = 1; wq = 1
+                if (pos < sl) { nc = substr(s, pos + 1, 1); pos++; w = w c nc }
+                else w = w c
+                continue
+            }
+            if (q != "") {
+                inw = 1; wq = 1
+                if (c == q) q = ""
+                w = w c
+                continue
+            }
+            if (c == SQ || c == DQ) {
+                inw = 1; wq = 1; q = c; w = w c
+                continue
+            }
+            if (bt == 0 && c == "$" && substr(s, pos + 1, 1) == "(") {
+                inw = 1; csub++; w = w "$("; pos++
+                continue
+            }
+            if (csub > 0) {
+                inw = 1
+                if (c == "(") csub++
+                else if (c == ")") csub--
+                w = w c
+                continue
+            }
+            if (c == "`") {
+                inw = 1; bt = !bt; w = w c
+                continue
+            }
+            if (bt) {
+                inw = 1; w = w c
+                continue
+            }
+            inw = 1; w = w c
+        }
+        if (inw && !rexp) out[++nw] = w
+        return nw
+    }
+    # Resolve one `cd` segment (toks[1..wm]); updates curcwd/cdunres/cdseen.
+    function track_cd(toks, wm,   k, arg, cls, wasbroken) {
         # A prior cd whose effect no longer reliably reaches this point (a `;`,
         # newline, `|`, `||` or `&` followed it) makes a relative base unknowable.
         wasbroken = (cdseen && !cdlink)
@@ -4861,26 +4979,23 @@ extract_rm_targets() {
         # Skip option words (`cd -P dir`); a lone `-` is `cd -`. `--` ends the
         # options: whatever follows is the operand even if it looks like an
         # option, and any other `-x` word is not a plain `cd <dir>`.
-        while (k <= m && toks[k] ~ /^-[LPe@]+$/) k++
-        if (k <= m && toks[k] == "--") k++
-        else if (k <= m && toks[k] ~ /^-./) { cdunres = 1; argbad = 1; cdwhy = "x"; return }
-        if (k > m || toks[k] == "-" || toks[k] == "") { cdunres = 1; argbad = 1; cdwhy = "a"; return }
+        while (k <= wm && toks[k] ~ /^-[LPe@]+$/) k++
+        if (k <= wm && toks[k] == "--") k++
+        else if (k <= wm && toks[k] ~ /^-./) { cdunres = 1; argbad = 1; cdwhy = "x"; return }
+        if (k > wm || toks[k] == "-" || toks[k] == "") { cdunres = 1; argbad = 1; cdwhy = "a"; return }
+        # Extra non-redirection words make the cd operand ambiguous.
+        if (k < wm) { cdunres = 1; argbad = 1; cdwhy = "x"; return }
         arg = expand_cd_arg(toks[k], home)
         cls = strip_cd_quoting(arg)
         # Literal paths only: no expansion/quote/escape/glob/tilde-user/space,
         # and no control bytes that collide with the output marks.
         if (cls == "" || nonliteral(cls) || cls ~ /^~/) {
-            cdunres = 1; argbad = 1
-            cdwhy = (toks[k] ~ /^[0-9]*[<>]/ ? "x" : "a")
+            cdunres = 1; argbad = 1; cdwhy = "a"
             return
         }
-        # Extra words (including a separate redirection operand) can make
-        # even a literal directory ambiguous to this scanner.
-        for (bad = k + 1; bad <= m; bad++)
-            if (toks[bad] != "" && toks[bad] !~ /^[0-9]*[<>&]/) { cdunres = 1; argbad = 1; cdwhy = "x"; return }
-        if (cls ~ /^\//) { curcwd = cls; cdunres = 0; return }
+        if (cls ~ /^\//) { curcwd = cls; cdunres = 0; body_cd_abs = 1; return }
         # A relative join needs a literal base: a session cwd with whitespace or
-        # quote/glob bytes would corrupt the word split in the caller.
+        # quote/glob bytes would corrupt path resolution.
         if (wasbroken) { cdunres = 1; brokebase = 1; return }
         # An earlier unresolved cd keeps ITS reason (cdwhy); only a fresh failure
         # here, a literal relative cd whose session cwd is not a plain absolute
@@ -4913,15 +5028,24 @@ extract_rm_targets() {
     # operator BETWEEN consecutive commands: lsegs[k] / lop[k]. ml_segment()
     # splits on every `;` `&` `|` and newline byte, so `&&` and `||` arrive as
     # two adjacent separators around an empty segment. They are folded back into
-    # one operator, and an `&` that belongs to `&>` / `&>>` is not a separator.
-    function build_commands(b,   raw, rc, k, p, ch, nx, acc, op) {
+    # one operator, and redirection operators carrying `&` or `|` (`&>`, `&>>`,
+    # `>&`, `<&`, `>|`) are kept inside the segment rather than splitting it.
+    function build_commands(b,   raw, rc, k, p, ch, nx, pr, pr2, acc, op) {
         rc = ml_segment(b, raw)
         nseg = 0; acc = ""
         for (k = 1; k <= rc; k++) {
             acc = acc raw[k]
             if (k == rc) break
             p = ml_segsep[k]; ch = substr(b, p, 1); nx = substr(b, p + 1, 1)
+            pr = (p > 1) ? substr(b, p - 1, 1) : ""
+            pr2 = (p > 2) ? substr(b, p - 2, 1) : ""
             if (ch == "&" && nx == ">") { acc = acc ch; continue }
+            if (ch == "&" && nx != "&" && (pr == ">" || pr == "<") && pr2 != pr && !bs_escaped(b, p - 1)) {
+                acc = acc ch; continue
+            }
+            if (ch == "|" && nx != "|" && pr == ">" && pr2 != ">" && pr2 != "&" && !bs_escaped(b, p - 1)) {
+                acc = acc ch; continue
+            }
             if (ch == "&" && nx == "&" && ml_segsep[k + 1] == p + 1) { op = "&&"; k++ }
             else if (ch == "|" && nx == "|" && ml_segsep[k + 1] == p + 1) { op = "||"; k++ }
             else if (ch == "\n") op = "\n"
@@ -4937,166 +5061,159 @@ extract_rm_targets() {
     END {
         buf = join_continuations(buf)
         n = build_commands(buf)
-        fdepth = 0
         for (i = 1; i <= n; i++) {
             seg = lsegs[i]
-            # A newline starts a fresh logical line: only definitions opened on
-            # THIS line are closed on it (see pop_fn()).
-            if (i > 1 && lop[i - 1] == "\n") fdepth = 0
             # Only `&&` guarantees the previous command (and so any cd in it)
             # succeeded and ran in this shell; any other separator drops the
             # cd link and the target falls back to the session-cwd verdict.
-            if (i > 1 && (lop[i - 1] != "&&" &&
-                !(lop[i - 1] == "&" && lsegs[i - 1] ~ /[<>][ \t]*$/))) cdlink = 0
+            if (i > 1 && lop[i - 1] != "&&") { cdlink = 0; body_cd_abs = 0 }
             sub(/^[ \t]+/, "", seg)
-            # THE `}` OF A BRACE-BODIED FUNCTION DEFINITION (Loom #15463). Bash
-            # requires `;` (or a newline) before it, so the separator test above
-            # zeroed cdlink for it: a call after the definition replayed the body
-            # relative operands with no directory prefix. A definition runs no
-            # body statement, so restore the directory state its header saw. Only
-            # a brace that closes a definition opened on this line qualifies,
-            # optionally followed by its own redirection.
-            if (fdepth > 0 && (seg ~ /^\}[ \t]*$/ || seg ~ /^\}[ \t]+([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]/))
-                pop_fn()
+            # Closing `}` of a brace-bodied function definition (Loom #15463)
+            # or an enclosing `{ ... }` group. Restores the directory state the
+            # function header saw and pops the active function definition.
+            while (bdepth_grp > 0 && seg ~ /^\}([ \t]*$|[ \t]*[)]|[ \t]*(([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]|&>)|[ \t]+#)/) {
+                close_brace()
+                sub(/^\}[ \t]*/, "", seg)
+            }
             # FUNCTION-DEFINITION HEADERS AND GROUPING OPENERS BEFORE AN rm
-            # (Loom #15221). The separator walk breaks only on ;/&/|, so
-            # `probe() { rm -f "$X/y"; }` keeps the rm mid-segment behind the
-            # definition header and the command-word test never fired: an rm
-            # that is the only statement of a function body (or that sits behind
-            # a leading { group / ( subshell opener) was invisible to every
-            # rm-scope check, while the same rm after any earlier ; statement
-            # denied. Strip a leading `name [()] {` / `name [()] (` or
-            # `function name [()] {` header (the name is whatever precedes the
-            # parens as long as it holds no separator, since bash allows `-`,
-            # `.`, `:`, `/`, `!`, `[`, `#` and more beyond POSIX NAME; the
-            # parens may be spelled `( )`, Loom #15246) and leading `{ `/`( `
-            # openers. `((` (arithmetic) is never a subshell opener; `do`/`then`/
-            # `else`/`if` openers are deliberately NOT stripped. The strip can
-            # only ADD rm targets, never remove one: it deletes shell structure
-            # preceding the command word only.
-            lead = 0   # number of subshells enclosing the command word
-            fname = "" # function whose body this segment starts (its rm runs at CALL time)
+            # (Loom #15221). Record each opener in lexical order so nested
+            # brace/subshell definitions push onto the active-function stack in
+            # exact nesting order and stay active through their closing `}` / `)`.
+            lead = 0
+            op_n = 0
+            if (seg != "" && seg !~ /^[\{(]/) pending_fn = ""
             while (1) {
                 if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(]/) {
-                    fname = seg; sub(/[ \t]*\([ \t]*\).*$/, "", fname)
-                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) lead++
-                    else push_fn()
+                    hdr_fn = seg; sub(/[ \t]*\([ \t]*\).*$/, "", hdr_fn)
+                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) {
+                        lead++
+                        op_type[++op_n] = "("; op_name[op_n] = hdr_fn
+                    } else {
+                        op_type[++op_n] = "{"; op_name[op_n] = hdr_fn
+                    }
+                    pending_fn = ""
                     sub(/^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(]/) {
-                    fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*([ \t]*\([ \t]*\))?[ \t]*[\{(].*$/, "", fname)
+                    hdr_fn = seg; sub(/^function[ \t]+/, "", hdr_fn); sub(/[ \t]*([ \t]*\([ \t]*\))?[ \t]*[\{(].*$/, "", hdr_fn)
                     # Test the brace opener directly: a `... \(` test cannot tell
-                    # `function f() {` from `function f (` — ERE skips the
-                    # optional `()` and matches the `(` of `()` itself, reading
-                    # the brace body as a subshell (Loom #15463).
-                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) push_fn()
-                    else lead++
+                    # `function f() {` from `function f (` (Loom #15463).
+                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) {
+                        op_type[++op_n] = "{"; op_name[op_n] = hdr_fn
+                    } else {
+                        lead++
+                        op_type[++op_n] = "("; op_name[op_n] = hdr_fn
+                    }
+                    pending_fn = ""
                     sub(/^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(][ \t]*/, "", seg)
                 }
-                else if (seg ~ /^\{[ \t]/)
-                    sub(/^\{[ \t]+/, "", seg)
+                else if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*$/) {
+                    # Allman-style header (`name()\n{ ... }`): remember name for next segment.
+                    pending_fn = seg; sub(/[ \t]*\([ \t]*\)[ \t]*$/, "", pending_fn)
+                    seg = ""
+                    break
+                }
+                else if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*$/) {
+                    pending_fn = seg; sub(/^function[ \t]+/, "", pending_fn); sub(/[ \t]*(\([ \t]*\))?[ \t]*$/, "", pending_fn)
+                    seg = ""
+                    break
+                }
+                else if (seg ~ /^\{([ \t]|$)/) {
+                    op_type[++op_n] = "{"; op_name[op_n] = pending_fn
+                    pending_fn = ""
+                    sub(/^\{[ \t]*/, "", seg)
+                }
                 else if (seg ~ /^\(/ && seg !~ /^\(\(/) {
                     lead++
+                    op_type[++op_n] = "("; op_name[op_n] = pending_fn
+                    pending_fn = ""
                     sub(/^\([ \t]*/, "", seg)
                 }
                 else break
             }
             sub(/^[ \t]+/, "", seg)
-            # Grouping: `{ ` runs in the current shell (stripped); `(` and `$(`
-            # open a subshell whose cd never leaks out, so save the state on
-            # each open paren and restore it on each close. Consume quoted spans
-            # and escaped bytes together so literal parens cannot change the
-            # directory stack. A backslash pair is one literal.
+            # Grouping: `{ ` runs in the current shell; `(` and `$(` open a
+            # subshell whose cd never leaks out, so save the state on each open
+            # paren and restore it on each close. Consume quoted spans and
+            # escaped bytes together so literal parens cannot change the stack.
             pq = lsegs[i]
             gsub(/\\.|"([^"\\]|\\.)*"|\047[^\047]*\047/, "", pq)
             popen = gsub(/\(/, "", pq)
             pclose = gsub(/\)/, "", pq)
-            # A leading `(` encloses this segment, so the state is saved before
-            # it; a `$(` later in the segment opens AFTER the segment own
-            # command ran in the outer shell, so that save happens after it.
             npush = (popen - pclose > lead) ? popen - pclose : lead
             if (npush > popen) npush = popen
             npop = pclose - (popen - npush)
             if (lead > npush) lead = npush
-            for (q = 0; q < lead; q++) push_cwd()
-            while (seg ~ /^\([ \t]*/ && seg !~ /^\(\(/) sub(/^\([ \t]*/, "", seg)
-            if (seg ~ /^cd([ \t]|$)/) {
-                m = split(seg, toks, /[ \t]+/)
-                track_cd()
-                # Literal args but an untrusted base: unlink so the emit falls
-                # back to the bare token (the session-cwd verdict), not a false deny.
-                cdlink = brokebase ? 0 : 1
-                # A cd on either side of `|` / `&` runs in a child shell, and one
-                # after `||` (or before it) may not run at all: it does not
-                # reliably move the next command, so fail closed.
-                if ((i > 1 && (lop[i - 1] == "|" || lop[i - 1] == "||")) ||
-                    (i < n && (lop[i] == "|" || lop[i] == "||" ||
-                               (lop[i] == "&" && seg !~ /[<>]$/)))) {
-                    cdunres = 1
-                    # Literal args: separator adjacency alone -> the session-cwd verdict.
-                    if (!argbad) cdlink = 0
-                    # Reason "s": a literal cd whose operators could not be parsed.
-                    if (!argbad && !brokebase) cdwhy = "s"
+            # Apply stripped openers in exact lexical nesting order.
+            sub_pushed = 0
+            for (q = 1; q <= op_n; q++) {
+                if (op_type[q] == "{") {
+                    bdepth_grp++
+                    if (op_name[q] != "") {
+                        push_bfn(bdepth_grp)
+                        enter_fn(op_name[q], "{", bdepth_grp)
+                    }
+                } else if (sub_pushed < lead) {
+                    push_cwd()
+                    sub_pushed++
+                    if (op_name[q] != "") {
+                        enter_fn(op_name[q], "(", sdepth)
+                    }
                 }
             }
-            else {
-                # Strip a leading run of VAR=val assignments and sudo/env wrappers
-                # (in any order/repetition) so the REAL command word — a literal
-                # `rm` OR a command-word substitution — is what we classify. `env`
-                # is stripped alongside `sudo` (#72): `env $(which rm) -rf /` and
-                # `env rm -rf /` must be seen as an rm command word, not shielded
-                # behind the wrapper. The required trailing [ \t]+ in each sub()
-                # guarantees the while loop makes progress and terminates.
-                while (sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/, "", seg) || \
-                       sub(/^sudo[ \t]+/, "", seg) || \
-                       sub(/^env[ \t]+/, "", seg)) { }
-                sub(/^[ \t]+/, "", seg)
-                if (seg ~ /^rm([ \t]|$)/) {
-                    emit_rm(seg, 2, 1)
-                } else if (substr(seg, 1, 2) == "$(") {
-                    # Command-word substitution (#72). The substitution result
-                    # becomes the command word at run time, so `$(which rm) -rf /`
-                    # never presents a literal `rm` token yet is exactly as
-                    # dangerous. We deliberately do NOT resolve what it names; we
-                    # key on the SHAPE (substitution in command-word position + a
-                    # recursive/force flag + a protected-path target). Balanced
-                    # paren skip so `$(command -v rm)` is not mis-split.
-                    depth = 1
-                    p = 3
-                    sl = length(seg)
-                    while (p <= sl && depth > 0) {
-                        ch = substr(seg, p, 1)
-                        if (ch == "(") depth++
-                        else if (ch == ")") depth--
-                        p++
+            while (sub_pushed < lead) { push_cwd(); sub_pushed++ }
+            while (seg ~ /^\([ \t]*/ && seg !~ /^\(\(/) sub(/^\([ \t]*/, "", seg)
+            if (sdepth > 0 && index(seg, ")") > 0) seg = rm_command_text(seg)
+            wm = tokenize_simple_cmd(seg, wtoks)
+            if (wm > 0) {
+                if (wtoks[1] == "cd") {
+                    track_cd(wtoks, wm)
+                    # Literal args but an untrusted base: unlink so the emit falls
+                    # back to the bare token (the session-cwd verdict), not a false deny.
+                    cdlink = brokebase ? 0 : 1
+                    # A cd on either side of `|` / `&` runs in a child shell, and one
+                    # after `||` (or before it) may not run at all: it does not
+                    # reliably move the next command, so fail closed.
+                    if ((i > 1 && (lop[i - 1] == "|" || lop[i - 1] == "||")) ||
+                        (i < n && (lop[i] == "|" || lop[i] == "||" || lop[i] == "&"))) {
+                        cdunres = 1
+                        # Literal args: separator adjacency alone -> the session-cwd verdict.
+                        if (!argbad) cdlink = 0
+                        # Reason "s": a literal cd whose operators could not be parsed.
+                        if (!argbad && !brokebase) cdwhy = "s"
                     }
-                    if (depth == 0) {
-                        tail = substr(seg, p)
-                        sub(/^[ \t]+/, "", tail)
-                        emit_rm(tail, 1, 0)
-                    }   # unterminated: emit nothing (conservative)
-                } else if (substr(seg, 1, 1) == "`") {
-                    # Backtick command word: skip to the closing backtick.
-                    p = 2
-                    sl = length(seg)
-                    while (p <= sl && substr(seg, p, 1) != "`") p++
-                    if (p <= sl) {
-                        p++                 # step past the closing backtick
-                        tail = substr(seg, p)
-                        sub(/^[ \t]+/, "", tail)
-                        emit_rm(tail, 1, 0)
-                    }   # unterminated: emit nothing
                 } else {
-                    # A call to a function defined earlier in this command: its
-                    # relative rm operands resolve in THIS directory, not the one
-                    # in effect where the body was written.
-                    wd = seg; sub(/[ \t].*$/, "", wd)
-                    if (wd != "" && (wd in fn_tok)) replay_fn(wd)
+                    # Strip leading VAR=val assignments and sudo/env wrappers so the
+                    # REAL command word — a literal `rm`, a command-word substitution,
+                    # or a function call — is what we classify (#72).
+                    idx = 1
+                    while (idx <= wm && (wtoks[idx] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || wtoks[idx] == "sudo" || wtoks[idx] == "env")) idx++
+                    if (idx <= wm) {
+                        cmdw = wtoks[idx]
+                        if (cmdw == "rm") {
+                            emit_rm(wtoks, idx + 1, wm)
+                        } else if ((substr(cmdw, 1, 2) == "$(" && substr(cmdw, length(cmdw), 1) == ")") ||
+                                   (substr(cmdw, 1, 1) == "`" && length(cmdw) >= 2 && substr(cmdw, length(cmdw), 1) == "`")) {
+                            # Command-word substitution (#72): terminated `$(...)` or `` `...` ``
+                            # in command-word position + recursive/force flag.
+                            emit_rm(wtoks, idx + 1, wm)
+                        } else if (cmdw != "" && (cmdw in fn_defined)) {
+                            # A call to a function defined earlier in this command: its
+                            # relative rm operands resolve in THIS directory, not where
+                            # the body was written. Skip direct self-recursion while
+                            # defining the same function to avoid duplicate def emits.
+                            if (!(fn_sp > 0 && fn_name[fn_sp] == cmdw))
+                                replay_fn(cmdw)
+                        }
+                    }
                 }
             }
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
-                curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
+                while (fn_sp > 0 && fn_kind[fn_sp] == "(" && fn_lvl[fn_sp] == sdepth)
+                    fn_sp--
+                curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]
+                cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]; body_cd_abs = st_bcdabs[sdepth]
                 sdepth--
             }
         }
@@ -5134,84 +5251,50 @@ extract_rm_targets() {
         }
         return s
     }
-    # Print one operand with the provenance prefix for the directory in effect.
-    function emit_tok(t) {
+    # Losslessly encode bytes that would break single-line record framing or
+    # collide with the escape prefix itself. Space (0x20) travels verbatim;
+    # tab, newline, CR and `%` are percent-encoded so no two distinct operands
+    # can produce the same record.
+    function encode_rm_field(s) {
+        gsub(/%/, "%25", s)
+        gsub(/\t/, "%09", s)
+        gsub(/\n/, "%0A", s)
+        gsub(/\r/, "%0D", s)
+        return s
+    }
+    # Print one operand as a lossless single-line record carrying its provenance.
+    function emit_tok(t,   et) {
+        et = encode_rm_field(t)
         if (cdlink && !cdunres && curcwd ~ /^\//)
-            print CDM curcwd CDM t
-        else if (cdlink || index(t, CDM) > 0 || index(t, UNRM) > 0)
-            print UNRM (cdlink && cdunres && cdwhy != "" ? cdwhy : "c") t
+            print "D" CDM curcwd CDM et
+        else if (cdlink)
+            print "U" CDM (cdunres && cdwhy != "" ? cdwhy : "c") CDM et
         else
-            print t
+            print "P" CDM CDM et
     }
     # Replay the operands of a function-body rm at a call site.
-    function replay_fn(name,   k, cnt, parts) {
-        cnt = split(fn_tok[name], parts, " ")
-        for (k = 1; k <= cnt; k++) emit_tok(parts[k])
+    function replay_fn(name,   k, cnt) {
+        cnt = fn_cnt[name]
+        for (k = 1; k <= cnt; k++) emit_tok(fn_body[name, k])
     }
-    # Split on unquoted whitespace so a quoted or escaped filename stays one
-    # word (spaces inside it become SPM); toks[1..m].
-    function rm_words(s,   pos, c, w, q, inw, nc) {
-        m = 0; w = ""; q = ""; inw = 0
-        for (pos = 1; pos <= length(s); pos++) {
-            c = substr(s, pos, 1)
-            if (q == "" && (c == " " || c == "\t")) {
-                if (inw) { toks[++m] = w; w = ""; inw = 0 }
-                continue
-            }
-            inw = 1
-            if (c == BS && q != SQ) {
-                nc = substr(s, pos + 1, 1); pos++
-                if (nc == " " || nc == "\t") nc = SPM
-                w = w c nc
-                continue
-            }
-            if (q != "") {
-                if (c == q) q = ""
-                w = w ((c == " " || c == "\t") ? SPM : c)
-                continue
-            }
-            if (c == SQ || c == DQ) q = c
-            w = w c
-        }
-        if (inw) toks[++m] = w
-    }
-    # Emit the operands of one rm-flavoured command. `text` holds the words from
-    # toks[start]; `isrm` is set for a literal `rm` word, whose group-closing
-    # parens are trimmed when it ran inside `( … )`.
-    function emit_rm(text, start, isrm,   j, has_rf, collide, t, rest, nt, tg, k, redir) {
-        if (isrm && sdepth && index(text, ")")) text = rm_command_text(text)
-        collide = (index(text, SPM) > 0)
-        rm_words(text)
-        redir = "^([0-9]*|&|\\{[a-zA-Z_][a-zA-Z0-9_]*\\})(>>|>\\||>&|<&|<<<|<<|>|<)"
-        has_rf = 0; nt = 0
-        for (j = start; j <= m; j++) {
-            t = toks[j]
-            if (t ~ /^&?[0-9]*[<>]/ || t ~ redir || t ~ /^&>/) {
-                # A redirection attached to the command is not an operand; a
-                # bare operator takes the following word with it.
-                rest = t; sub(redir, "", rest)
-                if (rest == "" || t ~ /^[0-9]*[<>]+$/) j++
-                continue
-            }
-            if (t ~ /^-/) { if (t ~ /[rRfF]/) has_rf = 1; continue }
+    # Emit the operands of one rm-flavoured command from wtoks[start..wm].
+    function emit_rm(wtoks, start, wm,   j, has_rf, seen_dd, t, nt, tg, k, afn) {
+        has_rf = 0; seen_dd = 0; nt = 0
+        for (j = start; j <= wm; j++) {
+            t = wtoks[j]
+            if (!seen_dd && t == "--") { seen_dd = 1; continue }
+            if (!seen_dd && t ~ /^-/) { if (t ~ /[rRfF]/) has_rf = 1; continue }
             if (t != "") tg[++nt] = t
         }
         if (!has_rf) return
+        afn = (fn_sp > 0) ? fn_name[fn_sp] : ""
         for (k = 1; k <= nt; k++) {
             t = tg[k]
-            if (collide) { print UNRM "c" t; continue }
-            if (fname != "") {
-                # Body of a function definition: judge the operand now against the
-                # session verdict (no directory guess) and again, with the
-                # directory in effect, at every call.
-                if (index(t, CDM) > 0 || index(t, UNRM) > 0) print UNRM "c" t
-                else print t
-                fn_tok[fname] = fn_tok[fname] " " t
-                continue
-            }
             emit_tok(t)
+            if (afn != "" && !(cdlink && !cdunres && body_cd_abs)) {
+                fn_body[afn, ++fn_cnt[afn]] = t
+            }
         }
-        if (fname != "" && !(fname in fn_tok)) fn_tok[fname] = ""
     }'
 }
 
@@ -5284,13 +5367,11 @@ normalize_abs_path() {
     # `..`/`//`/`.` traversal (e.g. `rm -rf /tmp/..` -> `/`) would slip past the
     # protected-path check below and wrongly ALLOW root/system-dir deletion.
     local path="$1"
-    local seg
-    local -a parts=() out=()
-    local oldIFS="$IFS"
-    IFS='/'
-    read -r -a parts <<< "$path"
-    IFS="$oldIFS"
-    for seg in "${parts[@]}"; do
+    local seg rest="${path}/"
+    local -a out=()
+    while [[ -n "$rest" ]]; do
+        seg="${rest%%/*}"
+        rest="${rest#*/}"
         case "$seg" in
             ''|'.')
                 : ;;                                    # skip empties (// or leading /) and "."
@@ -9295,36 +9376,46 @@ expand_leading_tilde() {
 # invoked for that shape too. This gate is only an optimization: a false match
 # here is harmless because extract_rm_targets() emits a target only for a real
 # rm-flavored (substitution/rm command word + recursive-force flag) segment.
-if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-zA-Z]*[rf]'; then
-    RM_TARGETS=$(extract_rm_targets "$COMMAND" | head -20)
-
-    for target in $RM_TARGETS; do
-        # Strip the `cd` provenance prefix extract_rm_targets() may have put on
-        # this operand (Loom #15112/#15218): the directory an earlier `cd` (or
-        # the call site of a function whose body holds the rm) put in effect
-        # (_rm_cd_dir), or a flag that the directory could not be resolved
-        # (_rm_cd_unres) with a one-letter reason (_rm_cd_why). Everything
-        # downstream sees the plain token.
+if echo "$COMMAND" | grep -qE '(^|[^a-zA-Z0-9_])rm([[:space:]]+|[<>]).*-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-zA-Z]*[rf]'; then
+    _RM_NL=$'\n'
+    _RM_TAB=$'\t'
+    _RM_CR=$'\r'
+    # Stream EVERY emitted record losslessly (no `head` cap, no IFS word split,
+    # no glob expansion). Each line is `<kind><US><meta><US><encoded_target>`.
+    while IFS= read -r _rm_rec || [[ -n "$_rm_rec" ]]; do
+        [[ -z "$_rm_rec" ]] && continue
+        # Decode the `cd` provenance fields and percent-encoded target emitted by
+        # extract_rm_targets() (Loom #15112/#15218): `_rm_cd_dir` for a resolved
+        # directory (`D`), `_rm_cd_unres` + `_rm_cd_why` for an unresolved one
+        # (`U`), or plain (`P`). Everything downstream sees the exact operand.
         _rm_cd_dir=""
         _rm_cd_unres=0
         _rm_cd_why=""
-        case "$target" in
-            "$_RM_CD_MARK"*)
-                _rm_cd_dir="${target#"$_RM_CD_MARK"}"
-                _rm_cd_dir="${_rm_cd_dir%%"$_RM_CD_MARK"*}"
-                target="${target#"$_RM_CD_MARK"*"$_RM_CD_MARK"}"
+        _rm_kind="${_rm_rec%%"$_RM_CD_MARK"*}"
+        _rm_rest="${_rm_rec#*"$_RM_CD_MARK"}"
+        _rm_meta="${_rm_rest%%"$_RM_CD_MARK"*}"
+        target="${_rm_rest#*"$_RM_CD_MARK"}"
+        case "$_rm_kind" in
+            D)
+                _rm_cd_dir="$_rm_meta"
                 ;;
-            "$_RM_CDUNRES_MARK"*)
+            U)
                 _rm_cd_unres=1
-                target="${target#"$_RM_CDUNRES_MARK"}"
-                _rm_cd_why="${target:0:1}"
-                target="${target:1}"
+                _rm_cd_why="$_rm_meta"
+                ;;
+            P)
+                ;;
+            *)
+                target="$_rm_rec"
                 ;;
         esac
 
-        # Whitespace inside one quoted/escaped operand travels as 0x1C so the
-        # word split above keeps the filename whole; restore it.
-        target="${target//$'\034'/ }"
+        # Restore percent-encoded newline, CR, tab and `%` losslessly (using
+        # variables rather than inline `$'...'` for bash 3.2 compatibility).
+        target="${target//%0A/$_RM_NL}"
+        target="${target//%0D/$_RM_CR}"
+        target="${target//%09/$_RM_TAB}"
+        target="${target//%25/%}"
 
         # Skip empty targets
         [[ -z "$target" ]] && continue
@@ -9549,7 +9640,8 @@ if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-
         #   /usr/./  -> /usr      /a/../../../etc -> /etc
         # Done in pure shell because `realpath -m` is GNU-only (no-ops on macOS).
         if [[ "$ABS_PATH" = /* ]]; then
-            ABS_PATH=$(normalize_abs_path "$ABS_PATH")
+            ABS_PATH=$(normalize_abs_path "$ABS_PATH"; printf x)
+            ABS_PATH="${ABS_PATH%x}"
         fi
 
         # Block catastrophic targets only: root, the user's home directory, and
@@ -9586,7 +9678,7 @@ if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-
                 fi
             fi
         fi
-    done
+    done < <(extract_rm_targets "$COMMAND")
 fi
 
 # =============================================================================

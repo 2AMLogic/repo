@@ -157,6 +157,29 @@ assert_deny_reason_matches() {
     fi
 }
 
+# A deny whose resolved path (the substring after the final `: ` in the reason)
+# matches the expected string byte-for-byte — used when spaces, tabs, newlines,
+# or literal redirection characters must be distinguished without regex looseness.
+assert_deny_exact_path() {
+    local description="$1" cmd="$2" expected_path="$3" cwd="${4:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+    local output reason got_path
+    output=$(run_guard "$cmd" "$cwd") || true
+    # Preserve trailing newlines via sentinel so byte-for-byte comparison is exact.
+    reason=$(printf '%s' "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null; printf x)
+    reason="${reason%x}"
+    # Strip the single newline jq -r appends after the raw string.
+    reason="${reason%$'\n'}"
+    got_path="${reason##*: }"
+    if printf '%s' "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       [[ "$got_path" == "$expected_path" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        _report_fail "$description" "$cmd" "deny with exact path <$expected_path>" "got path <$got_path> (raw: $output)"
+    fi
+}
+
 assert_allow() {
     local description="$1" cmd="$2" cwd="${3:-$TEST_REPO}"
     TOTAL=$((TOTAL + 1))
@@ -347,6 +370,188 @@ assert_deny_reason_matches "an unresolved cd is not rescued by the allowlist" \
     'cd "$D" && rm -rf x' 'relative to a directory this guard could not resolve' "$ALLOW_REPO"
 assert_deny_reason_matches "the allowlist does not lift the catastrophic floor" \
     'cd / && rm -rf srv' 'protected system path: /srv$' "$ALLOW_REPO"
+
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Multi-statement, multiline, and redefined function bodies ---${NC}"
+# =========================================================================
+assert_deny_exact_path "brace body with two statements: second operand gets call directory" \
+    'cleanup() { rm -f /tmp/scratch-rm-scope/first.tmp; rm -f second.tmp; }; cd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "brace body with two relative statements: call directory applies to second after allowlisted first" \
+    'cleanup() { rm -f node_modules; rm -f second.tmp; }; cd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "multiline brace body: first operand gets call directory" \
+    $'cleanup() {\n  rm -f first.tmp\n  rm -f second.tmp\n}\ncd /usr && cleanup' \
+    '/usr/first.tmp'
+assert_deny_exact_path "multiline brace body: second operand gets call directory" \
+    $'cleanup() {\n  rm -f /tmp/scratch-rm-scope/first.tmp\n  rm -f second.tmp\n}\ncd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "Allman-style multiline brace body: every operand gets call directory" \
+    $'cleanup()\n{\n  rm -f /tmp/scratch-rm-scope/first.tmp\n  rm -f second.tmp\n}\ncd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "subshell body with two statements: second operand gets call directory" \
+    'cleanup() ( rm -f /tmp/scratch-rm-scope/first.tmp; rm -f second.tmp ); cd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "multiline subshell body: second operand gets call directory" \
+    $'cleanup() (\n  rm -f /tmp/scratch-rm-scope/first.tmp\n  rm -f second.tmp\n)\ncd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "inner brace group does not prematurely close enclosing brace function" \
+    'cleanup() { { rm -f /tmp/scratch-rm-scope/first.tmp; }; rm -f second.tmp; }; cd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "inner subshell does not prematurely close enclosing brace function" \
+    'cleanup() { ( rm -f /tmp/scratch-rm-scope/first.tmp ); rm -f second.tmp; }; cd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "inner subshell does not prematurely close enclosing subshell function" \
+    'cleanup() ( ( rm -f /tmp/scratch-rm-scope/first.tmp ); rm -f second.tmp ); cd /usr && cleanup' \
+    '/usr/second.tmp'
+assert_deny_exact_path "multiline brace body in && chain keeps outer cd for call" \
+    $'cd /usr && cleanup() {\n  rm -f /tmp/scratch-rm-scope/first.tmp\n  rm -f second.tmp\n} && cleanup' \
+    '/usr/second.tmp'
+assert_allow "redefining a brace function to a no-op replaces the old body" \
+    'cleanup() { rm -f preview.tmp; }; cleanup() { true; }; cd /usr && cleanup'
+assert_allow "redefining a brace function to a subshell no-op replaces the old body" \
+    'cleanup() { rm -f preview.tmp; }; cleanup() ( true ); cd /usr && cleanup'
+assert_allow "redefining a subshell function to a brace no-op replaces the old body" \
+    'cleanup() ( rm -f preview.tmp ); cleanup() { true; }; cd /usr && cleanup'
+assert_allow "redefining via function keyword to a no-op replaces the old body" \
+    'cleanup() { rm -f preview.tmp; }; function cleanup { true; }; cd /usr && cleanup'
+assert_deny_exact_path "redefining a function to a new body replays only the new operand" \
+    'cleanup() { rm -f old.tmp; }; cleanup() { rm -f new.tmp; }; cd /usr && cleanup' \
+    '/usr/new.tmp'
+
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Attached and word-boundary redirections ---${NC}"
+# =========================================================================
+assert_allow "cd with attached output redirect resolves allowlisted dir" \
+    'cd /srv/clones>log && rm -f preview.tmp' "$ALLOW_REPO"
+assert_allow "cd with attached append redirect resolves allowlisted dir" \
+    'cd /srv/clones>>log && rm -f preview.tmp' "$ALLOW_REPO"
+assert_allow "cd with attached combined redirect resolves allowlisted dir" \
+    'cd /srv/clones&>log && rm -f preview.tmp' "$ALLOW_REPO"
+assert_allow "cd with attached noclobber redirect resolves allowlisted dir" \
+    'cd /srv/clones>|log && rm -f preview.tmp' "$ALLOW_REPO"
+assert_allow "cd with fd-dup redirect resolves allowlisted dir" \
+    'cd /srv/clones 2>&1 && rm -f preview.tmp' "$ALLOW_REPO"
+assert_allow "cd with spaced output redirect resolves allowlisted dir" \
+    'cd /srv/clones > log && rm -f preview.tmp' "$ALLOW_REPO"
+assert_allow "cd with redirect attached to cd command word resolves allowlisted dir" \
+    'cd>log /srv/clones && rm -f preview.tmp' "$ALLOW_REPO"
+assert_allow "cd with leading redirect before cd resolves allowlisted dir" \
+    '>log cd /srv/clones && rm -f preview.tmp' "$ALLOW_REPO"
+assert_deny_exact_path "double-quoted > in cd path is preserved as directory name data" \
+    'cd "/srv/clones>log" && rm -f preview.tmp' \
+    '/srv/clones>log/preview.tmp' "$ALLOW_REPO"
+assert_deny_exact_path "single-quoted > in cd path is preserved as directory name data" \
+    "cd '/srv/clones>log' && rm -f preview.tmp" \
+    '/srv/clones>log/preview.tmp' "$ALLOW_REPO"
+assert_deny_reason_matches "escaped \\> in cd path is not stripped as a redirection" \
+    'cd /srv/clones\>log && rm -f preview.tmp' \
+    'not a plain literal path' "$ALLOW_REPO"
+
+assert_deny_exact_path "attached output redirect on rm operand is separated from filename" \
+    'cd /usr && rm -f a>log' '/usr/a'
+assert_deny_exact_path "attached append redirect on rm operand is separated from filename" \
+    'cd /usr && rm -f a>>log' '/usr/a'
+assert_deny_exact_path "attached input redirect on rm operand is separated from filename" \
+    'cd /usr && rm -f a<in' '/usr/a'
+assert_deny_exact_path "attached read-write redirect on rm operand is separated from filename" \
+    'cd /usr && rm -f a<>rw' '/usr/a'
+assert_deny_exact_path "attached noclobber redirect on rm operand is separated from filename" \
+    'cd /usr && rm -f a>|log' '/usr/a'
+assert_deny_exact_path "attached fd-dup redirect on rm operand is separated from filename" \
+    'cd /usr && rm -f a>&2' '/usr/a'
+assert_deny_exact_path "attached combined &> redirect on rm operand is separated from filename" \
+    'cd /usr && rm -f a&>log' '/usr/a'
+assert_deny_exact_path "attached combined &>> redirect on rm operand is separated from filename" \
+    'cd /usr && rm -f a&>>log' '/usr/a'
+assert_deny_exact_path "word-boundary output redirect before rm operand is skipped" \
+    'cd /usr && rm -f >log a' '/usr/a'
+assert_deny_exact_path "unquoted fd prefix 2> is treated as redirection, not operand" \
+    'cd /usr && rm -f 2>log a' '/usr/a'
+assert_deny_exact_path "unquoted {fd}> prefix is treated as redirection, not operand" \
+    'cd /usr && rm -f {fd}>log a' '/usr/a'
+assert_deny_exact_path "trailing digit in word a2>log stays part of operand, not fd prefix" \
+    'cd /usr && rm -f a2>log' '/usr/a2'
+assert_deny_exact_path "quoted digit \"2\">log is an operand, not an fd prefix" \
+    'cd /usr && rm -f "2">log' '/usr/2'
+assert_deny_exact_path "operand after an attached redirect on an earlier operand is still checked" \
+    'cd /usr && rm -f /tmp/scratch-rm-scope/ok>log a' '/usr/a'
+assert_deny_exact_path "leading redirect before rm command word still checks operand" \
+    'cd /usr && >log rm -f a' '/usr/a'
+assert_deny_exact_path "redirect attached to rm command word still checks operand" \
+    'cd /usr && rm>log -f a' '/usr/a'
+assert_deny_exact_path "redirect attached to rm flag still checks operand" \
+    'cd /usr && rm -f>log a' '/usr/a'
+assert_deny_exact_path "redirect attached to function call still replays body under call dir" \
+    'finish() { rm -f local-note; }; cd /usr && finish>log' '/usr/local-note'
+assert_deny_exact_path "double-quoted > in rm operand is preserved as filename data" \
+    'cd /usr && rm -f "a>log"' '/usr/a>log'
+assert_deny_exact_path "single-quoted > in rm operand is preserved as filename data" \
+    "cd /usr && rm -f 'a>log'" '/usr/a>log'
+assert_deny_exact_path "escaped \\> in rm operand is preserved as filename data" \
+    'cd /usr && rm -f a\>log' '/usr/a>log'
+assert_deny_exact_path "double-quoted < in rm operand is preserved as filename data" \
+    'cd /usr && rm -f "a<in"' '/usr/a<in'
+assert_deny_exact_path "escaped \\< in rm operand is preserved as filename data" \
+    'cd /usr && rm -f a\<in' '/usr/a<in'
+
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Lossless byte preservation (space, tab, newline, percent) ---${NC}"
+# =========================================================================
+assert_deny_exact_path "double-quoted space reaches consumer as exact 0x20 byte" \
+    'cd /usr && rm -f "a b"' '/usr/a b'
+assert_deny_exact_path "single-quoted space reaches consumer as exact 0x20 byte" \
+    "cd /usr && rm -f 'a b'" '/usr/a b'
+assert_deny_exact_path "double-quoted tab reaches consumer as exact 0x09 byte (not space)" \
+    $'cd /usr && rm -f "a\tb"' $'/usr/a\tb'
+assert_deny_exact_path "single-quoted tab reaches consumer as exact 0x09 byte (not space)" \
+    $'cd /usr && rm -f \'a\tb\'' $'/usr/a\tb'
+assert_deny_exact_path "backslash-escaped tab reaches consumer as exact 0x09 byte" \
+    $'cd /usr && rm -f a\\\tb' $'/usr/a\tb'
+assert_deny_exact_path "double-quoted newline stays one operand with exact 0x0A byte" \
+    $'cd /usr && rm -f "a\nb"' $'/usr/a\nb'
+assert_deny_exact_path "single-quoted newline stays one operand with exact 0x0A byte" \
+    $'cd /usr && rm -f \'a\nb\'' $'/usr/a\nb'
+assert_deny_exact_path "space, tab, and newline together in one operand are all preserved" \
+    $'cd /usr && rm -f "a b\tc\nd"' $'/usr/a b\tc\nd'
+assert_deny_exact_path "literal percent sequences (%0A, %09, %25) round-trip losslessly" \
+    'cd /usr && rm -f "a%0Ab%09c%25d"' '/usr/a%0Ab%09c%25d'
+assert_deny_exact_path "quoted tab in function body replays losslessly at call site" \
+    $'f() { rm -f "a\tb"; }; cd /usr && f' $'/usr/a\tb'
+assert_deny_exact_path "quoted newline in function body replays losslessly at call site" \
+    $'f() { rm -f "a\nb"; }; cd /usr && f' $'/usr/a\nb'
+assert_allow "in-repo quoted tab operand allowed" \
+    $'rm -f "a\tb"'
+assert_allow "in-repo quoted newline operand with /opt suffix stays one in-repo path" \
+    $'rm -f "a\n/opt/vendor/not-a-second-arg"'
+
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Full record consumption (no 20-record truncation) ---${NC}"
+# =========================================================================
+_LONG_IN_SCOPE=""
+_LONG_TMP_SCOPE=""
+for _i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+    _LONG_IN_SCOPE="${_LONG_IN_SCOPE} f${_i}"
+    _LONG_TMP_SCOPE="${_LONG_TMP_SCOPE} /tmp/scratch-rm-scope/f${_i}"
+done
+unset _i
+
+assert_allow "all-in-scope 25-operand cleanup allowed" \
+    "rm -f${_LONG_IN_SCOPE}"
+assert_deny_exact_path "consumer visits operand #26 after 25 all-in-scope operands" \
+    "rm -f${_LONG_IN_SCOPE} /opt/vendor/last" '/opt/vendor/last'
+assert_allow "all-in-scope function definition + call exceeding 20 records allowed" \
+    "cleanup() { rm -f${_LONG_IN_SCOPE}; }; cleanup"
+assert_deny_exact_path "consumer visits trailing operand after >20 definition+call records" \
+    "cleanup() { rm -f${_LONG_IN_SCOPE}; }; cleanup; rm -f /opt/vendor/after-fn" \
+    '/opt/vendor/after-fn'
+assert_deny_exact_path "consumer visits final relative operand of long function body at call site (record #52)" \
+    "cleanup() { rm -f${_LONG_TMP_SCOPE} tail.tmp; }; cd /usr && cleanup" \
+    '/usr/tail.tmp'
 
 echo ""
 
