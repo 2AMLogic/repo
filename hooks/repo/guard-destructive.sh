@@ -2991,7 +2991,7 @@ parse_force_ops() {
         # Inside an opaque block, conditional/loop construct, or subshell,
         # execution may be deferred, repeated, or scoped differently, so outer
         # varmap bindings cannot be trusted.
-        if (FL_OPQ > 0 || fo_cond_depth > 0 || fo_subshell_depth > 0) return ""
+        if (FL_OPQ > 0 || fo_scoped[i] || fo_has_nameref) return ""
         v = raw
         if (length(v) < 3 || substr(v, 1, 1) != DQ1 || substr(v, length(v), 1) != DQ1) return ""
         v = substr(v, 2, length(v) - 2)
@@ -3193,17 +3193,20 @@ parse_force_ops() {
         na = shell_words(text, AW)
         fo_record_assign_words(AW, 1, na, forget_only, 0)
     }
+    function fo_forget_mentions(text,   v) {
+        for (v in varmap) {
+            if (text ~ ("(^|[^A-Za-z0-9_])" v "([^A-Za-z0-9_]|$)")) varmap[v] = AMBIG
+        }
+    }
     # fo_forget_vars(T, from, to, cmd, seg) -- AMBIG every variable-name operand
     # for builtins that bind by name (unset, read, mapfile, readarray, getopts,
     # select, for). Strips glued redirections and array subscripts, handles
     # glued `read -aNAME`, and fails closed on undecodable target names.
-    function fo_forget_vars(T, from, to, cmd, seg,   q, nj, tok, nm, opt, v, got_optstr) {
+    function fo_forget_vars(T, from, to, cmd, seg,   q, nj, tok, nm, opt, got_optstr) {
         if (cmd == "for" || cmd == "select") {
             if (from > to) return
             if (cmd == "for" && substr(T[from], 1, 2) == "((") {
-                for (v in varmap) {
-                    if (seg ~ ("(^|[^A-Za-z0-9_])" v "([^A-Za-z0-9_]|$)")) varmap[v] = AMBIG
-                }
+                fo_forget_mentions(seg)
                 return
             }
             nm = fo_strip_name_glue(T[from])
@@ -3380,9 +3383,7 @@ parse_force_ops() {
         if (brp > 0) bw = substr(bw, 1, brp - 1)
         if (bw == "") return
         if (substr(bw, 1, 2) == "((") {
-            for (v in varmap) {
-                if (seg ~ ("(^|[^A-Za-z0-9_])" v "([^A-Za-z0-9_]|$)")) varmap[v] = AMBIG
-            }
+            fo_forget_mentions(seg)
             return
         }
         bw = cmdword_static(bw)
@@ -3407,8 +3408,17 @@ parse_force_ops() {
                 if (ns == -1 || ns != bq || redir_pos(T[bq]) > 0) { decl_fonly = 1; break }
             }
             for (bq = s + 1; bq <= m; bq++) {
+                ns = cd_redir_skip(T, bq, m)
+                if (ns > bq) { bq = ns - 1; continue }
                 if (T[bq] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) break
                 opt = cmdword_static(T[bq])
+                # A nameref can redirect every subsequent assignment or builtin
+                # write to a different name, including a name assigned later.
+                if (bw ~ /^(declare|typeset|local)$/ && (CMDW_UNKNOWN || opt ~ /^-[^-]*n/)) {
+                    fo_clear_vars()
+                    fo_has_nameref = 1
+                    return
+                }
                 if (CMDW_UNKNOWN) { decl_fonly = 1; decl_poison = 1; break }
                 if (opt == "--") { bq++; break }
                 if (opt ~ /^[-+]/) {
@@ -3423,9 +3433,7 @@ parse_force_ops() {
         } else if (bw == "printf") {
             fo_forget_printf(T, s + 1, m)
         } else if (bw == "let") {
-            for (v in varmap) {
-                if (seg ~ ("(^|[^A-Za-z0-9_])" v "([^A-Za-z0-9_]|$)")) varmap[v] = AMBIG
-            }
+            fo_forget_mentions(seg)
         } else if (bw == "coproc") {
             varmap["COPROC"] = AMBIG
             if (s + 1 <= m) {
@@ -3447,66 +3455,70 @@ parse_force_ops() {
             }
         }
     }
-    # fo_list_ends_bg(segs, SK, i, n) -- 1 when the AND/OR list containing
-    # segment i is terminated by a top-level background `&` (`B`). A trailing
-    # `&` runs the entire preceding AND/OR list in a subshell, so assignments,
-    # declarations and `cd` anywhere in that list never take effect in the
-    # parent shell. Tracks compound-command nesting so `;` / `&` / newlines
-    # inside `( ... )`, `{ ...; }` or `if ... fi` do not prematurely end or
-    # background the outer list.
-    function fo_list_ends_bg(segs, SK, i, n,   j, k, carry, pdep, bdep, kdep, s, nw, W, w, tok, rp, in_cmd) {
-        carry = ""
-        pdep = 0; bdep = 0; kdep = 0
-        for (j = i + 1; j <= n; j++) {
-            k = SK[j]
-            if (k == "R") continue
-            if (pdep == 0 && bdep == 0 && kdep == 0) {
-                if (k == "B") return 1
-                if (k == "S" || k == "H") return 0
-                if (k == "N") {
-                    if (carry != "") {
-                        if (segs[j] !~ /^[ \t]*$/) carry = ""
-                    } else {
-                        return 0
-                    }
-                } else if (k == "A" || k == "O" || k == "P") {
-                    if (segs[j] ~ /^[ \t]*$/) carry = k
-                    else carry = ""
-                } else {
-                    return 0
-                }
-            }
-            s = segs[j]
-            if (s ~ /^[ \t]*$/) continue
-            nw = shell_words(s, W)
-            in_cmd = 1
-            for (w = 1; w <= nw; w++) {
-                tok = W[w]
+    # Track shell grammar only to decide whether a path binding can escape
+    # this segment. The force-command scanner still visits every ml_segment,
+    # including the commands inside substitutions.
+    function fo_track_scope(W, nw,   w, tok, rp, cmdpos, scoped) {
+        cmdpos = 1
+        scoped = (fo_level > 0)
+        for (w = 1; w <= nw; w++) {
+            tok = W[w]
+            if (tok == "(") {
+                fo_close[++fo_level] = ")"
+                scoped = 1; cmdpos = 1
+            } else if (tok == ")") {
+                # Array and arithmetic parentheses have their own openers.
+                # A case pattern terminator cannot close an enclosing subshell.
+                if (fo_close[fo_level] == ")") fo_level--
+                cmdpos = 1
+            } else if (cmdpos) {
                 rp = redir_pos(tok)
-                if (rp == 1) continue
                 if (rp > 1) tok = substr(tok, 1, rp - 1)
-                if (in_cmd) {
-                    if (tok == "{") { bdep++; continue }
-                    if (tok == "}") { if (bdep > 0) bdep--; in_cmd = 0; continue }
-                    if (tok == "if" || tok == "while" || tok == "until") { kdep++; continue }
-                    if (tok == "for" || tok == "select" || tok == "case") { kdep++; in_cmd = 0; continue }
-                    if (tok == "then" || tok == "elif" || tok == "else" || tok == "do" || tok == "!") continue
-                    if (tok == "fi" || tok == "done" || tok == "esac") { if (kdep > 0) kdep--; in_cmd = 0; continue }
-                    if (tok !~ /^\(\(/) {
-                        while (substr(tok, 1, 1) == "(") { pdep++; tok = substr(tok, 2) }
-                        if (tok == "") continue
-                    }
-                    in_cmd = 0
+                if (tok == "time") {
+                    if (W[w + 1] == "-p") w++
+                    if (W[w + 1] == "--") w++
+                    continue
                 }
-                if (tok !~ /^\(\(/ && index(tok, "$(") == 0) {
-                    while (length(tok) > 0 && substr(tok, length(tok), 1) == ")") {
-                        if (pdep > 0) pdep--
-                        tok = substr(tok, 1, length(tok) - 1)
-                    }
-                }
+                if (tok ~ /^(then|elif|else|do|!)$/) continue
+                if (tok == "if") fo_close[++fo_level] = "fi"
+                else if (tok ~ /^(while|until|for|select)$/) fo_close[++fo_level] = "done"
+                else if (tok == "case") fo_close[++fo_level] = "esac"
+                else if (tok == "{") fo_close[++fo_level] = "}"
+                else if (fo_level && tok == fo_close[fo_level]) fo_level--
+                else { cmdpos = 0; continue }
+                scoped = 1
+                cmdpos = (tok ~ /^(if|while|until)$/ || tok == "{")
             }
         }
-        return 0
+        return scoped
+    }
+    # Annotate outer list boundaries once. Inner separators remain visible
+    # to operation detection but cannot end a foreground/background list.
+    function fo_mark_lists(buf, SK, n,   first, j, last, W, nw, k, op, continued, marked) {
+        first = 1
+        for (j = 1; j <= n; j = last + 1) {
+            nw = shell_words(buf, W, j)
+            last = SW_LAST
+            # If word boundaries are ambiguous, even the earlier operands of
+            # this list could be backgrounded. Continue detecting operations,
+            # but stop deriving path proofs from here.
+            if (SW_OPEN || SW_UNCERTAIN) {
+                for (k = first; k <= n; k++) fo_scoped[k] = 1
+                return
+            }
+            if (fo_track_scope(W, nw)) fo_scoped[j] = 1
+            for (k = j + 1; k <= last; k++) fo_scoped[k] = 1
+            if (SW_ARITH != "") fo_arithmetic[j] = SW_ARITH
+
+            op = SK[last + 1]
+            if (op == "B") {
+                for (k = (first > marked ? first : marked + 1); k <= last; k++) fo_background[k] = 1
+                marked = last
+            }
+            if (nw) continued = 0
+            if (op == "A" || op == "O" || op == "P") continued = 1
+            if (!fo_level && (op == "S" || op == "B" || (op == "N" && !continued))) first = last + 1
+        }
     }
     BEGIN {
         SEP = sprintf("%c", 31)  # US (unit separator) — non-whitespace so bash
@@ -3528,9 +3540,6 @@ parse_force_ops() {
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
         cd_proven = 0
         fo_env_dirty = 0
-        fo_cond_depth = 0
-        fo_subshell_depth = 0
-        fo_subshell_pending_close = 0
         pending_cdpwd_name = ""
         pending_cdpwd_path = ""
         pending_cdpwd_bt = 0
@@ -3544,16 +3553,12 @@ parse_force_ops() {
     END {
         n = ml_segment(buf, segs)
         flow_ml_kinds(buf, n, SK)
+        fo_mark_lists(buf, SK, n)
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
-            if (fo_subshell_pending_close > 0) {
-                fo_subshell_depth -= fo_subshell_pending_close
-                if (fo_subshell_depth < 0) fo_subshell_depth = 0
-                fo_subshell_pending_close = 0
-            }
             # repo#601: control-flow context shared with the other cwd
             # trackers (see flow_begin / flow_cd in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) { curcwd = UNK; cd_proven = 0 }
@@ -3561,37 +3566,8 @@ parse_force_ops() {
             m = split(seg, toks, /[ \t]+/)
             if (m == 0) continue
             flow_track(seg)
-            if (seg ~ /^(if|while|until|for|select)([ \t]|$)/) fo_cond_depth++
-            else if (seg ~ /^(fi|done)([ \t<>]|$)/) { if (fo_cond_depth > 0) fo_cond_depth-- }
-            fo_s = seg
-            while (substr(fo_s, 1, 1) == "(" && substr(fo_s, 1, 2) != "((") {
-                fo_subshell_depth++
-                fo_s = substr(fo_s, 2)
-                sub(/^[ \t]+/, "", fo_s)
-            }
-            if (fo_subshell_depth > 0 && pending_cdpwd_name == "") {
-                fo_nw = shell_words(seg, fo_SW)
-                fo_last = ""
-                for (fo_wi = 1; fo_wi <= fo_nw; fo_wi++) {
-                    fo_wn = cd_redir_skip(fo_SW, fo_wi, fo_nw)
-                    if (fo_wn == -1) break
-                    if (fo_wn != fo_wi) { fo_wi = fo_wn - 1; continue }
-                    fo_last = fo_SW[fo_wi]
-                }
-                if (fo_last != "") {
-                    fo_rp = redir_pos(fo_last)
-                    if (fo_rp > 1) fo_last = substr(fo_last, 1, fo_rp - 1)
-                    if (fo_last !~ /^\(\(/) {
-                        fo_po = gsub(/\$\(/, "$(", fo_last)
-                        while (length(fo_last) > 0 && substr(fo_last, length(fo_last), 1) == ")") {
-                            if (fo_po > 0) fo_po--
-                            else fo_subshell_pending_close++
-                            fo_last = substr(fo_last, 1, length(fo_last) - 1)
-                        }
-                    }
-                }
-            }
-            fo_in_bg = fo_list_ends_bg(segs, SK, i, n)
+            fo_in_bg = fo_background[i]
+            if (i in fo_arithmetic) fo_forget_mentions(fo_arithmetic[i])
             # loom#9312: the previous non-empty segment left an OPEN
             # NAME=$(cd <path> half. This one must be its pwd) / pwd` close,
             # and only across a && / ; / newline split (loom#9405): a pipe or
@@ -3650,7 +3626,7 @@ parse_force_ops() {
             cdk = cd_seg_class(seg)
             if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK; cd_proven = 0 }
             if (cdk == "cd") {
-                if (fo_cond_depth > 0 || fo_subshell_depth > 0 || skip_assign_words(seg) > 1 || \
+                if (fo_scoped[i] || skip_assign_words(seg) > 1 || \
                     flow_cd(kb, fo_in_bg ? "B" : flow_next_kind(SK, i, n))) {
                     curcwd = UNK; cd_proven = 0; continue
                 }
@@ -3709,7 +3685,7 @@ parse_force_ops() {
             # ones). An assignment PREFIX (`F=1 cmd ...`) is deliberately NOT
             # recorded: the "$F" of cmd itself is expanded from the OUTER value,
             # and the prefix does not outlive cmd.
-            fo_fonly = (FL_OPQ > 0 || fo_cond_depth > 0 || fo_subshell_depth > 0 || kb == "O" || kb == "P" || flow_next_kind(SK, i, n) == "P" || fo_in_bg)
+            fo_fonly = (FL_OPQ > 0 || fo_scoped[i] || (i in fo_arithmetic) || fo_has_nameref || kb == "O" || kb == "P" || flow_next_kind(SK, i, n) == "P" || fo_in_bg)
             if (aoff > 1 && substr(seg, aoff) ~ /^[ \t]*$/) fo_record_assigns(substr(seg, 1, aoff - 1), fo_fonly)
             if (aoff > length(seg)) continue
             envgd_raw = ""; envwt_raw = ""; envgd_set = 0; envwt_set = 0
@@ -7588,7 +7564,10 @@ function cd_seg_class(mseg,   off, cm, j) {
 # double quotes, a backslash escape, $( ), ${ } or backticks do not. An
 # unterminated construct simply runs to the end of the segment. Nothing is
 # expanded or evaluated.
-function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ, DQ, BQ) {
+# With first_seg, read from that ml_segment offset in the original buffer
+# through its first outer separator. SW_LAST includes all the inner fragments.
+# Expose unquoted grouping tokens and collect live arithmetic for path proofs.
+function shell_words(s, W, first_seg,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -7597,15 +7576,42 @@ function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ
     split("", par)
     split("", kind)
     n = length(s)
+    SW_LAST = first_seg
+    SW_ARITH = ""
+    SW_UNCERTAIN = 0
     cnt = 0
     w = ""
     inw = 0
     lvl = 0
     qs[0] = ""
-    for (i = 1; i <= n; i++) {
+    for (i = (first_seg ? ml_segbeg[first_seg] : 1); i <= n; i++) {
         c = substr(s, i, 1)
         nx = (i < n) ? substr(s, i + 1, 1) : ""
         q = qs[lvl]
+        if (first_seg) {
+            # Comments, heredocs and case patterns inside a substitution
+            # need shell grammar to distinguish data from a closing delimiter.
+            if (lvl && q == "" && (c == "#" || (c == "<" && nx == "<") ||
+                (c == "c" && substr(s, i, 4) == "case" && substr(s, i + 4, 1) ~ /[ \t\n<>]/))) SW_UNCERTAIN = 1
+            # A backslash can consume a separator before this iteration.
+            while (ml_segsep[SW_LAST] < i) SW_LAST++
+            if (ml_segsep[SW_LAST] == i) {
+                if (lvl == 0 && q == "") break
+                SW_LAST++
+            }
+            if (q != SQ && c == "\\" && nx == "\n") { i++; continue }
+        }
+        if (first_seg && lvl == 0 && q == "") {
+            if (!inw && c == "#") {
+                while (ml_segsep[SW_LAST] <= n && substr(s, ml_segsep[SW_LAST], 1) != "\n") SW_LAST++
+                break
+            }
+            if (c == "(" || c == ")") {
+                if (inw) { W[++cnt] = w; w = ""; inw = 0 }
+                W[++cnt] = c
+                continue
+            }
+        }
         if (lvl == 0 && q == "" && (c == " " || c == "\t")) {
             if (inw) { W[++cnt] = w; w = ""; inw = 0 }
             continue
@@ -7619,20 +7625,25 @@ function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ
         } else {
             if (c == SQ) { qs[lvl] = SQ; w = w c; continue }
             if (c == DQ) { qs[lvl] = DQ; w = w c; continue }
-            if (lvl > 0 && kind[lvl] == "P") {
-                if (c == "(") { par[lvl]++; w = w c; continue }
-                if (c == ")") { if (par[lvl] > 0) par[lvl]--; else lvl--; w = w c; continue }
-            }
-            if (lvl > 0 && kind[lvl] == "C") {
-                if (c == "{") { par[lvl]++; w = w c; continue }
-                if (c == "}") { if (par[lvl] > 0) par[lvl]--; else lvl--; w = w c; continue }
+            if (lvl > 0 && kind[lvl] != "B") {
+                if (c == kind[lvl]) { par[lvl]++; w = w c; continue }
+                if (c == closer[lvl]) {
+                    if (par[lvl] > 0) par[lvl]--
+                    else {
+                        if (arith[lvl]) SW_ARITH = SW_ARITH " " substr(s, arith[lvl], i - arith[lvl] + 1)
+                        lvl--
+                    }
+                    w = w c; continue
+                }
             }
         }
-        if (c == "$" && (nx == "(" || nx == "{")) {
+        if (c == "$" && (nx == "(" || nx == "{" || (first_seg && nx == "["))) {
             lvl++
             qs[lvl] = ""
             par[lvl] = 0
-            kind[lvl] = (nx == "(") ? "P" : "C"
+            kind[lvl] = nx
+            closer[lvl] = (nx == "(") ? ")" : (nx == "{" ? "}" : "]")
+            arith[lvl] = (first_seg && (nx == "[" || substr(s, i, 3) == "$((")) ? i : 0
             w = w c nx
             i++
             continue

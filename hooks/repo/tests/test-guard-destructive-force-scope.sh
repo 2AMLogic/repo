@@ -1231,6 +1231,68 @@ assert_ask "unquoted cd expansion after IFS=: stays unknown (field splitting)" \
 assert_allow "quoted cd expansion after IFS=: resolves to the feature worktree (control)" \
     "IFS=:; W='$colon_dir'; cd \"\$W\" && git push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
 
+# Exercise shell scope with inert command text passed to the hook.
+binding="W='$FORCE_ATTACHED_WT'"
+for prefix in '!' 'time' 'time -p' 'true && !'; do
+    assert_ask "conditional binding under $prefix stays scoped" \
+        "$prefix if false; then
+$binding
+fi; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+    assert_ask "subshell binding under $prefix stays scoped" \
+        "$prefix (
+$binding
+); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+for compound in 'if false; then if true; then :; fi' \
+                'if true; then :; else if true; then :; fi' \
+                'if false; then :; elif if true; then false; fi; then :'; do
+    assert_ask "inner fi leaves the enclosing conditional open ($compound)" \
+        "$compound
+$binding
+fi; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+assert_ask "inner fi leaves the enclosing loop open" \
+    "while false; do if true; then :; fi
+$binding
+done; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+for inner in 'a=(1)' 'a=(1 2)' 'x=$((1+2))' 'echo hi\)' 'echo ")"' 'case x in x) :;; esac'; do
+    assert_ask "parentheses in subshell contents leave its binding scoped ($inner)" \
+        "(
+$inner
+$binding
+); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+assert_allow "fresh binding after a closed compound and subshell is proven" \
+    "time (if true; then :; fi); $binding; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
+for tail in 'echo "$(echo a; echo b)"' 'echo $(echo a; echo b)' 'X=$(echo a; echo b)' \
+            'echo `echo a; echo b`' 'echo "$(echo "$(echo a; echo b)")"'; do
+    assert_ask "inner separators do not end a background list ($tail)" \
+        "$binding && $tail & wait; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+    assert_allow "a foreground list ends after the substitution ($tail)" \
+        "$binding && $tail; : & wait; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+
+for writer in 'R=""' 'unset R' 'read R</dev/null'; do
+    assert_ask "nameref write invalidates its proven target ($writer)" \
+        "$binding; declare -n R=W; $writer; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+assert_ask "an earlier nameref also blocks new path proofs" \
+    "typeset -xn R=W; $binding; R=''; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+for arith in ': $((W = 0))' 'X=$((W = 0))' ': $[W = 0]' ': "$((W++))"' \
+             'X=$((1 +
+(W = 0)))'; do
+    assert_ask "inline arithmetic can rebind a path ($arith)" \
+        "$binding; $arith; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+assert_ask "a multiline bracket arithmetic expansion can rebind a path" \
+    "$binding; : \$[1 +
+(W = 0)]; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "single-quoted arithmetic text is inert" \
+    "$binding; : '\$((W = 0))'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "arithmetic on a separate counter preserves the path" \
+    "$binding; : \$((COUNT++)); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
 # The command is data: a substitution that WOULD create a file if run must
 # leave no file behind, and its assignment must not count as a proven path.
 FORCE_16496_MARK="$(mktemp -u "${TMPDIR:-/tmp}/repo-16496-executed.XXXXXX")"
