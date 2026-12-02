@@ -357,6 +357,11 @@ codex_target_is_foreign() {
   [[ -f "$CODEX_SKILL_MD" ]] && ! codex_skill_is_managed "$CODEX_SKILL_MD"
 }
 
+CODEX_MANAGED=false
+if [[ "$CODEX" == true ]] && ! codex_target_is_foreign; then
+  CODEX_MANAGED=true
+fi
+
 echo ""
 info "Repo Skills v$VERSION ($COMMIT) → $TARGET"
 [[ "$DEV" == true ]] && info "Dev mode: symlinking source files (edits are live)"
@@ -400,7 +405,16 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  $TARGET/$CODEX_SKILL_REL/SKILL.md (Codex skill: canonical body, Codex-native frontmatter)"
     echo "  $TARGET/$CODEX_SKILL_REL/install-metadata.json"
     echo "  $TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX<verb>/SKILL.md (one Codex skill per command)"
-    [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && echo "  (migration: removes $TARGET/$CODEX_REFERENCES_REL/ — now redundant with the repo-<verb> skills)"
+    if [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
+      if retired_codex_reference_should_keep "$TARGET" "$SOURCE_ROOT"; then
+        while IFS= read -r _legacy_reference; do
+          [[ -n "$_legacy_reference" ]] || continue
+          echo "  (migration: removes $TARGET/$_legacy_reference — now redundant with the repo-<verb> skills)"
+        done < <(codex_migrate_references "$TARGET" "${RETIRED_CODEX_REFERENCE##*/}" true)
+      else
+        echo "  (migration: removes $TARGET/$CODEX_REFERENCES_REL/ — now redundant with the repo-<verb> skills)"
+      fi
+    fi
   fi
   if [[ "$DEV" == true ]]; then
     echo "  $TARGET/.gitignore (.claude/ entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/ entry"); CLAUDE.md skipped in dev mode)"
@@ -418,7 +432,7 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  $TARGET/.gitignore (.claude/skills/repo/.install-local.json entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/.install-local.json entry"))"
     echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block)"
   fi
-  _dry_run_retired="$(retire_installed_files "$TARGET" true)"
+  _dry_run_retired="$(retire_installed_files "$TARGET" true "$CODEX_MANAGED" "$SOURCE_ROOT")"
   if [[ -n "$_dry_run_retired" ]]; then
     echo "Would remove (retired by this tool):"
     while IFS=$'\t' read -r _v _p; do echo "  $TARGET/$_p"; done <<<"$_dry_run_retired"
@@ -445,12 +459,20 @@ fi
 confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
 
 # Clear retired paths before replacing payload files or stamping the new version.
-_retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
-if codex_skill_is_managed "$TARGET/$_retired_skill" && resync_ignore_is_pinned "$_retired_skill"; then
-  info "Pinned (repo-owned, left alone): $_retired_skill"
+for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
+  retired_path_is_codex "$_retired_rel" && continue
+  if [[ -e "$TARGET/$_retired_rel" || -L "$TARGET/$_retired_rel" ]] && resync_ignore_is_pinned "$_retired_rel"; then
+    info "Pinned (repo-owned, left alone): $_retired_rel"
+  fi
+done
+if [[ "$CODEX_MANAGED" == true ]]; then
+  _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
+  if codex_skill_is_managed "$TARGET/$_retired_skill" && resync_ignore_is_pinned "$_retired_skill"; then
+    info "Pinned (repo-owned, left alone): $_retired_skill"
+  fi
 fi
 _retired_status=0
-_retired_output="$(retire_installed_files "$TARGET" false)" || _retired_status=$?
+_retired_output="$(retire_installed_files "$TARGET" false "$CODEX_MANAGED" "$SOURCE_ROOT")" || _retired_status=$?
 while IFS=$'\t' read -r _v _p; do
   case "$_v" in
     removed) success "Removed retired $_p" ;;
@@ -942,13 +964,19 @@ else
 
   # Migration (repo#676): the umbrella no longer carries references/. Only
   # removed once SKILL.md is proven ours (codex_target_is_foreign was false above).
+  # Keep a pinned or locally authored retired reference (repo#890) while
+  # migrating any legacy siblings.
   _keep_reference=""
-  if [[ -e "$TARGET/$RETIRED_CODEX_REFERENCE" || -L "$TARGET/$RETIRED_CODEX_REFERENCE" ]] &&
-     resync_ignore_is_pinned "$RETIRED_CODEX_REFERENCE"; then
-    _keep_reference="${RETIRED_CODEX_REFERENCE##*/}"
-    info "Pinned (repo-owned, left alone): $RETIRED_CODEX_REFERENCE"
+  if [[ -e "$TARGET/$RETIRED_CODEX_REFERENCE" || -L "$TARGET/$RETIRED_CODEX_REFERENCE" ]]; then
+    if resync_ignore_is_pinned "$RETIRED_CODEX_REFERENCE"; then
+      _keep_reference="${RETIRED_CODEX_REFERENCE##*/}"
+      info "Pinned (repo-owned, left alone): $RETIRED_CODEX_REFERENCE"
+    elif ! retired_file_is_owned "$TARGET" "$RETIRED_CODEX_REFERENCE" "$SOURCE_ROOT"; then
+      _keep_reference="${RETIRED_CODEX_REFERENCE##*/}"
+    fi
   fi
   while IFS= read -r _legacy_reference; do
+    [[ -n "$_legacy_reference" ]] || continue
     success "Removed legacy $_legacy_reference (the command procedures are now the repo-<verb> skills)"
   done < <(codex_migrate_references "$TARGET" "$_keep_reference")
   CODEX_INSTALLED=true
