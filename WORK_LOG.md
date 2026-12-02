@@ -11,6 +11,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-02
+
+- **PR #882**: docs: default link root is /opt/2amlogic
+
 ### 2026-12-01
 
 - **PR #879**: docs: draft a linked install mode in the installer contract
