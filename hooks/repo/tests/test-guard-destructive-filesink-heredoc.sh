@@ -353,25 +353,66 @@ mkfifo "$TEST_REPO/awk9870.fifo"
 deny9870 "catastrophic (#9870 review): the FIFO-sink deny holds on this host's awk" \
     "$(hd9870 "cat > $TEST_REPO/awk9870.fifo <<'EOF'" "never run $P9870_REPO" "EOF")"
 rm -f "$TEST_REPO/awk9870.fifo"
-BADAWK9870=$(mktemp -d); printf '#!/bin/sh\nexit 2\n' >"$BADAWK9870/awk"; chmod +x "$BADAWK9870/awk"
+# Symlink to the system `false` binary rather than writing a script under
+# mktemp -d: on hosts where /tmp is mounted noexec, a chmod +x script in /tmp
+# fails access(X_OK) so PATH lookup skips it and falls through to /usr/bin/awk,
+# whereas a symlink resolves to `false`'s own executable filesystem.
+BADAWK9870=$(mktemp -d 2>/dev/null || mktemp -d -t badawk9870)
+FALSE_BIN9870=$(type -P false 2>/dev/null || true)
+for _cand9870 in "$FALSE_BIN9870" /usr/bin/false /bin/false; do
+    if [[ -n "$_cand9870" && -x "$_cand9870" ]]; then
+        FALSE_BIN9870="$_cand9870"
+        break
+    fi
+    FALSE_BIN9870=""
+done
+unset _cand9870
+if [[ -n "$FALSE_BIN9870" ]]; then
+    ln -s "$FALSE_BIN9870" "$BADAWK9870/awk"
+else
+    printf '#!/bin/sh\nexit 2\n' >"$BADAWK9870/awk"
+    chmod +x "$BADAWK9870/awk"
+fi
 run9870_badawk() { # <command-text> -> the guard's decision with a failing awk first on PATH
     make_input "$1" | PATH="$BADAWK9870:$PATH" "$GUARD" 2>&1 || true
 }
-# The filename also triggers the "awk" query and "-m" flag substring gates.
-GOT9870=$(run9870_badawk "$(hd9870 "cat > $TEST_REPO/awk9870-missing <<'EOF'" "never run $P9870_REPO" "EOF")" \
-    | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
+# Verify the guard's subprocess environment actually resolves and runs the
+# failing awk before checking either decision below (prevents vacuous passes).
+BADAWK9870_RESOLVED=$(PATH="$BADAWK9870:$PATH" bash -c 'command -v awk' 2>/dev/null || true)
+BADAWK9870_PROBE_RC=0
+BADAWK9870_PROBE_OUT=$(PATH="$BADAWK9870:$PATH" bash -c 'printf "ok\n" | awk "{ print }"' 2>/dev/null) || BADAWK9870_PROBE_RC=$?
+BADAWK9870_ACTIVE=0
 TOTAL=$((TOTAL + 1))
-if [[ "$GOT9870" == "deny" ]]; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"
+if [[ "$BADAWK9870_RESOLVED" == "$BADAWK9870/awk" && "$BADAWK9870_PROBE_RC" -ne 0 && -z "$BADAWK9870_PROBE_OUT" ]]; then
+    BADAWK9870_ACTIVE=1
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: failing-awk fixture intercepts awk on PATH (#9870 review)"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"; echo "  Got: ${GOT9870:-allow}"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: failing-awk fixture intercepts awk on PATH (#9870 review)"
+    echo "  Resolved: ${BADAWK9870_RESOLVED:-<none>}, rc: $BADAWK9870_PROBE_RC, out: ${BADAWK9870_PROBE_OUT:-<empty>}"
 fi
-GOT9870=$(run9870_badawk "ls" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
+# The filename also triggers the "awk" query and "-m" flag substring gates.
 TOTAL=$((TOTAL + 1))
-if [[ -z "$GOT9870" || "$GOT9870" == "allow" ]]; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a failing awk extractor does not make the guard deny everything (ls still allows)"
+if [[ "$BADAWK9870_ACTIVE" -ne 1 ]]; then
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review) [fixture inactive]"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor does not make the guard deny everything (ls still allows)"; echo "  Got: $GOT9870"
+    GOT9870=$(run9870_badawk "$(hd9870 "cat > $TEST_REPO/awk9870-missing <<'EOF'" "never run $P9870_REPO" "EOF")" \
+        | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
+    if [[ "$GOT9870" == "deny" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"; echo "  Got: ${GOT9870:-allow}"
+    fi
+fi
+TOTAL=$((TOTAL + 1))
+if [[ "$BADAWK9870_ACTIVE" -ne 1 ]]; then
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor does not make the guard deny everything (ls still allows) [fixture inactive]"
+else
+    GOT9870=$(run9870_badawk "ls" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
+    if [[ -z "$GOT9870" || "$GOT9870" == "allow" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a failing awk extractor does not make the guard deny everything (ls still allows)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor does not make the guard deny everything (ls still allows)"; echo "  Got: $GOT9870"
+    fi
 fi
 rm -rf "$BADAWK9870"
 

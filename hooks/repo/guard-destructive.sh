@@ -11345,6 +11345,217 @@ function cw_resolve_raw(toks, m,   j, t, b, nj) {
 }
 '
 
+# Shell-word segmentation and unquoting shared by argument-aware ask checks
+# (gh_release_delete_ask, docker_rm_volumes_ask). Splits via qsplit() with
+# QS_MARK so redirection ampersands (2>&1, &>file) rejoin their owning segment,
+# preserves line continuations, and unquotes POSIX/Bash words (single, double,
+# ANSI-C $'\''...'\'', backslash escapes) while dropping redirect operators and targets.
+_SH_WORDS_AWK='
+function sh_split_segs(s, out,   raw, segs, n, i, seg, mk, k, cnt) {
+    mk = sprintf("%c", 5)
+    split("", out)
+    cnt = 0
+    raw = qsplit(s) subst_heads(s)
+    n = split(raw, segs, "\n")
+    for (i = 1; i <= n; i++) {
+        seg = segs[i]
+        k = "N"
+        if (length(seg) >= 2 && substr(seg, 1, 1) == mk) {
+            k = substr(seg, 2, 1)
+            seg = substr(seg, 3)
+        }
+        if (k == "R" && cnt > 0) {
+            out[cnt] = out[cnt] "&" seg
+        } else if (k == "N" && cnt > 0 && bs_escaped(out[cnt], length(out[cnt]) + 1)) {
+            out[cnt] = substr(out[cnt], 1, length(out[cnt]) - 1) seg
+        } else {
+            out[++cnt] = seg
+        }
+    }
+    return cnt
+}
+function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    split("", words)
+    cnt = 0
+    n = length(seg)
+    i = 1
+    w = ""
+    inw = 0
+    q = ""
+    skip_redir = 0
+    while (i <= n) {
+        c = substr(seg, i, 1)
+        if (q == SQ) {
+            if (c == SQ) { q = "" }
+            else { w = w c }
+            i++
+            continue
+        }
+        if (q == "ASQ") {
+            if (c == SQ) { q = "" }
+            else if (c == "\\" && i < n) {
+                w = w substr(seg, i + 1, 1)
+                i += 2
+                continue
+            } else { w = w c }
+            i++
+            continue
+        }
+        if (q == DQ) {
+            if (c == DQ) { q = "" }
+            else if (c == "\\" && i < n) {
+                nc = substr(seg, i + 1, 1)
+                if (nc == DQ || nc == "\\" || nc == "$" || nc == "`") {
+                    w = w nc
+                    i += 2
+                    continue
+                }
+                w = w c
+            } else {
+                w = w c
+            }
+            i++
+            continue
+        }
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i++
+            continue
+        }
+        if (c == "(" || c == ")") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i++
+            continue
+        }
+        if (c == "&" && i < n && substr(seg, i + 1, 1) == ">") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i += 2
+            if (i <= n && substr(seg, i, 1) == ">") i++
+            skip_redir = 1
+            continue
+        }
+        if (c == "<" || c == ">") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else if (w !~ /^[0-9]+$/) { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            if (i < n) {
+                nc = substr(seg, i + 1, 1)
+                if ((c == ">" && (nc == ">" || nc == "&" || nc == "|")) ||
+                    (c == "<" && (nc == "<" || nc == "&" || nc == ">"))) {
+                    i++
+                    if (c == "<" && nc == "<" && i < n && substr(seg, i + 1, 1) == "-") i++
+                }
+            }
+            skip_redir = 1
+            i++
+            continue
+        }
+        if (c == "$" && i < n) {
+            nc = substr(seg, i + 1, 1)
+            if (nc == SQ) { q = "ASQ"; inw = 1; i += 2; continue }
+            if (nc == DQ) { q = DQ; inw = 1; i += 2; continue }
+        }
+        if (c == SQ || c == DQ) {
+            q = c
+            inw = 1
+            i++
+            continue
+        }
+        if (c == "\\" && i < n) {
+            nc = substr(seg, i + 1, 1)
+            if (nc == "\n") { i += 2; continue }
+            w = w nc
+            inw = 1
+            i += 2
+            continue
+        }
+        w = w c
+        inw = 1
+        i++
+    }
+    if (inw && !skip_redir) words[++cnt] = w
+    return cnt
+}
+'
+
+# Catch shell-quoted spellings of `gh release delete` (e.g. `gh release "delete"`,
+# `gh release delete""`, `gh -R o/r release delete`) that bypass the raw
+# ASK_PATTERNS regex above while keeping `gh release delete-asset` allowed.
+gh_release_delete_ask() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
+    BEGIN { QS_MARK = 1; buf = "" }
+    function gh_rel_del_check(words, m, c,   j, tok) {
+        if (cw_base(words[c]) != "gh") return 0
+        j = c + 1
+        while (j <= m) {
+            tok = words[j]
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok == "-R" || tok == "--repo") { j += 2; continue }
+            j++
+        }
+        if (j > m || words[j] != "release") return 0
+        j++
+        while (j <= m) {
+            tok = words[j]
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok == "-R" || tok == "--repo") { j += 2; continue }
+            j++
+        }
+        return (j <= m && words[j] == "delete")
+    }
+    function gh_rel_del_scan(text, depth,   segs, ns, si, words, m, c, k) {
+        ns = sh_split_segs(text, segs)
+        for (si = 1; si <= ns; si++) {
+            m = sh_words(segs[si], words)
+            if (m < 3) continue
+            c = cw_resolve(words, m)
+            if (c > 0) {
+                if (gh_rel_del_check(words, m, c)) return 1
+            } else if (c < 0) {
+                for (k = 1; k <= m; k++) {
+                    if (gh_rel_del_check(words, m, k)) return 1
+                    if (depth == 0 && index(words[k], "gh") > 0 && words[k] ~ /[ \t]/) {
+                        if (gh_rel_del_scan(words[k], 1)) return 1
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        if (gh_rel_del_scan(buf, 0)) print "gh release delete"
+    }'
+}
+if [[ "$COMMAND_ASK_SCAN" == *"gh"* && "$COMMAND_ASK_SCAN" == *"release"* ]]; then
+    _GH_RELEASE_DEL_ASK=$(gh_release_delete_ask "$COMMAND_ASK_SCAN") || _GH_RELEASE_DEL_ASK=""
+    if [[ -n "$_GH_RELEASE_DEL_ASK" ]]; then
+        ask "Command requires confirmation: $COMMAND" "ask:$_GH_RELEASE_DEL_ASK"
+    fi
+fi
+
 # Ported from rjwalters/loom guard-destructive-generic.sh at 2072f82b
 # (rjwalters/repo#585, part of #579): the three checks below replace the plain
 # substring ASK_PATTERNS entries that false-asked on quoted search text.
@@ -12872,11 +13083,6 @@ fi
 #
 # Docker entries cover volume-removing rm, rmi, stop, kill and restart.
 # =============================================================================
-# Docker's boolean flags accept Go strconv.ParseBool spellings. An explicit
-# value in a short cluster applies only to its last flag.
-DOCKER_RM_FLAG='docker[[:blank:]]+rm[[:blank:]]+([^;&|]*[[:blank:]])?'
-DOCKER_TRUE='(1|t|T|true|True|TRUE)'
-DOCKER_TRUE_VALUE="($DOCKER_TRUE|'$DOCKER_TRUE'|\"$DOCKER_TRUE\")"
 CLOUD_ASK_PATTERNS=(
     # aws mutating subcommands (verb-anchored). The service list covers the
     # common infra-mutating namespaces; the verb list is the mutating vocabulary
@@ -12893,15 +13099,94 @@ CLOUD_ASK_PATTERNS=(
     # (make-bucket) is mutating and was caught by the old bare `aws s3` prefix.
     'aws s3 (rm|rb|cp|mv|sync|mb)'
 
-    # Confirm removal of anonymous volumes (#5823). A bare v within a cluster
-    # is enabled even when the following force/link flag has an explicit value.
-    "${DOCKER_RM_FLAG}(-[a-zA-Z]*v[a-zA-Z]*|--volumes)(=$DOCKER_TRUE_VALUE)?([()<>;&|[:space:]]|$)"
-    "${DOCKER_RM_FLAG}-[a-zA-Z]*v[fl]+="
     'docker rmi'
     'docker stop'
     'docker kill'
     'docker restart'
 )
+
+# Confirm removal of anonymous volumes on `docker rm` (#5823). Segment- and
+# shell-word-parsed so quoted options ("--volumes=true", "-v=1", --volumes="true")
+# match the exact argv Docker's pflag parser receives, while disabled Go
+# strconv.ParseBool spellings ("--volumes=false", "-v=0") and non-volume
+# removals allow. In a short cluster, an explicit `=value` applies only to the
+# last flag; earlier flags in the cluster (e.g. `v` in `-vf=false`) stay enabled.
+docker_rm_volumes_ask() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
+    BEGIN { QS_MARK = 1; buf = "" }
+    function docker_rm_check(words, m, c,   j, tok, rest, eq, flags, val, init, last, vol) {
+        if (cw_base(words[c]) != "docker") return 0
+        j = c + 1
+        while (j <= m) {
+            tok = words[j]
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok ~ /^(--config|--context|--host|--log-level|--tlscacert|--tlscert|--tlskey|-c|-H|-l)$/) {
+                j += 2
+                continue
+            }
+            j++
+        }
+        if (j <= m && words[j] == "container") j++
+        if (j > m || words[j] != "rm") return 0
+        j++
+        vol = 0
+        while (j <= m) {
+            tok = words[j]
+            if (tok == "--") break
+            if (tok == "--volumes") {
+                vol = 1
+            } else if (substr(tok, 1, 10) == "--volumes=") {
+                val = substr(tok, 11)
+                if (val ~ /^(1|t|T|true|True|TRUE)$/) vol = 1
+                else if (val ~ /^(0|f|F|false|False|FALSE)$/) vol = 0
+            } else if (substr(tok, 1, 1) == "-" && substr(tok, 2, 1) != "-" && length(tok) >= 2) {
+                rest = substr(tok, 2)
+                eq = index(rest, "=")
+                if (eq == 0) {
+                    if (rest ~ /^[a-zA-Z]*v[a-zA-Z]*$/) vol = 1
+                } else {
+                    flags = substr(rest, 1, eq - 1)
+                    val = substr(rest, eq + 1)
+                    if (flags ~ /^[a-zA-Z]+$/) {
+                        init = substr(flags, 1, length(flags) - 1)
+                        last = substr(flags, length(flags), 1)
+                        if (index(init, "v") > 0) vol = 1
+                        if (last == "v") {
+                            if (val ~ /^(1|t|T|true|True|TRUE)$/) vol = 1
+                            else if (val ~ /^(0|f|F|false|False|FALSE)$/) vol = 0
+                        }
+                    }
+                }
+            }
+            j++
+        }
+        return vol
+    }
+    function docker_rm_scan(text, depth,   segs, ns, si, words, m, c, k) {
+        ns = sh_split_segs(text, segs)
+        for (si = 1; si <= ns; si++) {
+            m = sh_words(segs[si], words)
+            if (m < 2) continue
+            c = cw_resolve(words, m)
+            if (c > 0) {
+                if (docker_rm_check(words, m, c)) return 1
+            } else if (c < 0) {
+                for (k = 1; k <= m; k++) {
+                    if (docker_rm_check(words, m, k)) return 1
+                    if (depth == 0 && index(words[k], "docker") > 0 && words[k] ~ /[ \t]/) {
+                        if (docker_rm_scan(words[k], 1)) return 1
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        if (docker_rm_scan(buf, 0)) print "docker rm -v"
+    }'
+}
 
 # Scanned against COMMAND_ASK_SCAN, not the raw COMMAND_NO_COMMENT (repo#188
 # parity fix) — same reasoning as the SQL DDL and force-op blocks above, and
@@ -12912,6 +13197,17 @@ for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
         ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$pattern"
     fi
 done
+if [[ "$COMMAND_ASK_SCAN" == *"docker"* ]]; then
+    if ! _DOCKER_RM_ASK=$(docker_rm_volumes_ask "$COMMAND_ASK_SCAN"); then
+        _DOCKER_RM_ASK=""
+        if echo "$COMMAND_ASK_SCAN" | grep -qE 'docker[[:blank:]]+rm([[:space:]]|$)'; then
+            _DOCKER_RM_ASK="docker rm"
+        fi
+    fi
+    if [[ -n "$_DOCKER_RM_ASK" ]] && cloud_guard_enabled; then
+        ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$_DOCKER_RM_ASK"
+    fi
+fi
 
 # =============================================================================
 # NOTE: This file is the CANONICAL generic repository-hygiene guard

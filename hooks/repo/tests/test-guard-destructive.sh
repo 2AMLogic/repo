@@ -542,8 +542,16 @@ assert_ask "#5260: output redirection ends the release subcommand word" \
     "gh release delete>output.log example-tag"
 assert_ask "#5260: input redirection ends the release subcommand word" \
     "gh release delete<input.txt example-tag"
+assert_ask "#5260: double-quoted delete subcommand still asks" \
+    'gh release "delete" example-tag'
+assert_ask "#5260: single-quoted delete subcommand still asks" \
+    "gh release 'delete' example-tag"
+assert_ask "#5260: trailing empty quotes on delete subcommand still asks" \
+    'gh release delete"" example-tag'
 assert_allow "#5260: redirecting asset deletion still allows" \
     "gh release delete-asset>output.log example-tag example.txt"
+assert_allow "#5260: quoted delete-asset subcommand still allows" \
+    'gh release "delete-asset" example-tag example.txt'
 
 assert_allow "#5260: gh release delete-asset no longer false-asks" \
     "gh release delete-asset v0.18.0 repo-daemon-aarch64-unknown-linux-gnu -y"
@@ -647,6 +655,42 @@ assert_ask "#5823: an explicit value on a later flag leaves v enabled" \
     "docker rm -vf=false my-container"
 assert_ask "#5823: a quoted true value enables volume removal" \
     'docker rm --volumes="true" my-container'
+assert_allow "#5823: a quoted false value disables volume removal" \
+    'docker rm --volumes="false" my-container'
+for volume_flag in --volumes -v -fv; do
+    assert_ask "#5823: double-quoted bare $volume_flag still asks" \
+        "docker rm \"$volume_flag\" my-container"
+    assert_ask "#5823: single-quoted bare $volume_flag still asks" \
+        "docker rm '$volume_flag' my-container"
+    assert_ask "#5823: double-quoted whole $volume_flag=true asks" \
+        "docker rm \"$volume_flag=true\" my-container"
+    assert_ask "#5823: single-quoted whole $volume_flag=1 asks" \
+        "docker rm '$volume_flag=1' my-container"
+    assert_allow "#5823: double-quoted whole $volume_flag=false allows" \
+        "docker rm \"$volume_flag=false\" my-container"
+    assert_allow "#5823: single-quoted whole $volume_flag=0 allows" \
+        "docker rm '$volume_flag=0' my-container"
+done
+assert_ask "#5823: double-quoted whole -vf=false leaves v enabled" \
+    'docker rm "-vf=false" my-container'
+assert_ask "#5823: single-quoted whole -vf=false leaves v enabled" \
+    "docker rm '-vf=false' my-container"
+assert_ask "#5823: help-only invocation with value-quoted --volumes=\"true\" asks" \
+    'docker rm --volumes="true" --help'
+assert_ask "#5823: help-only invocation with whole-quoted \"--volumes=true\" asks" \
+    'docker rm "--volumes=true" --help'
+assert_allow "#5823: help-only invocation with whole-quoted \"--volumes=false\" allows" \
+    'docker rm "--volumes=false" --help'
+assert_ask "#5823: mid-word quoted --\"volumes\"=true asks" \
+    'docker rm --"volumes"=true my-container'
+assert_ask "#5823: backslash-escaped --volumes\\=true asks" \
+    'docker rm --volumes\=true my-container'
+assert_allow "#5823: backslash-escaped --volumes\\=false allows" \
+    'docker rm --volumes\=false my-container'
+assert_ask "#5823: piped xargs with quoted \"-v\" asks" \
+    'docker ps -a -q | xargs -r docker rm "-v"'
+assert_allow "#5823: flags after -- terminator are container names, not options" \
+    "docker rm -- -v"
 
 # #5823: a container name that merely CONTAINS "-v" must not false-match the
 # volume-flag heuristic — the flag detection is whitespace-boundary-anchored.
