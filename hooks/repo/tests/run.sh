@@ -18,6 +18,8 @@
 # test-session-start-handoff.sh, test-install-claude-md-markers.sh,
 # test-install-sidecar-untracking.sh, test-install-guard-coexistence.sh,
 # test-install-codex-skill.sh,
+# test-guard-destructive-rm-scope.sh (rm operand and call-site directory
+# accounting in the rm-scope check, loom#15112/#15221/#15463),
 # test-skill-parity.sh, test-shell-wrapper.sh,
 # commands/repo/tests/test-branches-loss-check.sh,
 # commands/repo/tests/test-verify-fix-persistence.sh,
@@ -356,6 +358,41 @@ else
     PASS=$((PASS + SS_PASS))
     FAIL=$((FAIL + SS_FAIL))
     record_suite "test-session-start-handoff.sh" "$SS_PASS" "$SS_FAIL" "handoff hook"
+fi
+
+# rm operand and call-site directory accounting in the guard's rm-scope check
+# (quoted filenames, function bodies judged at the call site, a cd before the
+# rm, an unknown destination handled conservatively). Its own file, same
+# delegation shape as the suites around it.
+echo
+echo "-- test-guard-destructive-rm-scope.sh (delegated suite) --"
+RS_TEST="$TESTS_DIR/test-guard-destructive-rm-scope.sh"
+if [[ ! -f "$RS_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-guard-destructive-rm-scope.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-guard-destructive-rm-scope.sh" "$RS_TEST"
+else
+    RS_OUT="$(bash "$RS_TEST" 2>&1)"
+    RS_STATUS=$?
+    RS_PASS="$(suite_count Passed "$RS_OUT")"
+    RS_FAIL="$(suite_count Failed "$RS_OUT")"
+    if ! [[ "$RS_PASS" =~ ^[0-9]+$ && "$RS_FAIL" =~ ^[0-9]+$ ]]; then
+        RS_PASS=0
+        RS_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-destructive-rm-scope.sh" "$RS_STATUS"
+        strip_ansi "$RS_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$RS_STATUS" -ne 0 || "$RS_FAIL" -ne 0 ]]; then
+        [[ "$RS_FAIL" -eq 0 ]] && RS_FAIL=1  # non-zero exit with no counted failure
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-destructive-rm-scope.sh" "$RS_PASS" "$RS_FAIL" "$RS_STATUS"
+        print_failures "$RS_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-rm-scope.sh" "$RS_PASS"
+    fi
+    PASS=$((PASS + RS_PASS))
+    FAIL=$((FAIL + RS_FAIL))
+    record_suite "test-guard-destructive-rm-scope.sh" "$RS_PASS" "$RS_FAIL" "rm-scope directory accounting"
 fi
 
 # install.sh / uninstall.sh CLAUDE.md marker-block surgery (repo#38). Same
