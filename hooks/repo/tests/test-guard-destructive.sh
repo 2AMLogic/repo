@@ -9279,6 +9279,217 @@ assert_deny "#721: heredoc DDL on a non-masked line outside body is denied" \
     "cat > /tmp/b.md <<'EOF'"$'\n'"ok"$'\n'"EOF"$'\n'"psql -c '$_H_DDL users'"
 
 # =========================================================================
+# Loom convergence slice (#16467): masking, heredoc capture-to-interpreter,
+# --body @path / gh api -f body=@path, #12076 backtick-span quoting,
+# #7795 standalone inert printenv assignments, and #4262 .loom-project tier
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Loom #16467 convergence: masking, heredocs, @path, backtick quoting, .loom-project tier ---${NC}"
+
+_P_S3RB="aws s3 ""rb"
+_P_S3SYNC="aws s3 ""sync"
+_P_DPRUNE="docker system ""prune"
+_P_RESET="git reset ""--hard origin/main"
+
+# --- Dead variable assignment masking (loom#6269, #7498) ---
+assert_allow "loom#6269: standalone single-quoted assignment with catastrophic phrase allows" \
+    "PATTERN='catastrophic:${_P_S3RB}'"
+assert_allow "loom#6269: standalone double-quoted assignment with catastrophic phrase allows" \
+    "PATTERN=\"catastrophic:${_P_S3RB}\""
+assert_allow "loom#6269: export-prefixed dead assignment allows" \
+    "export PATTERN='catastrophic:${_P_S3RB}'"
+assert_allow "loom#6269: standalone cloud-ask assignment allows" \
+    "SYNC_PAT='${_P_S3SYNC} s3://a s3://b'"
+assert_allow "loom#7498: dead assignment with escaped-backtick catastrophic phrase allows" \
+    "PATTERN=\"see \\\`catastrophic:${_P_S3RB}\\\` here\""
+assert_allow "loom#7498: dead assignment with escaped \\\$(...) catastrophic phrase allows" \
+    "PATTERN=\"see \\\$(${_P_S3RB} s3://prod --force) here\""
+assert_deny "loom#7498: assignment with live backtick substitution still denies" \
+    "PATTERN=\"\`${_P_S3RB} s3://prod --force\`\""
+assert_deny "loom#6269: assignment read via eval still denies" \
+    "PATTERN='catastrophic:${_P_S3RB}'; eval \"\$PATTERN\""
+assert_deny "loom#6068: assignment read via printf \${VAR} still denies" \
+    "PATTERN='catastrophic:${_P_S3RB}'; printf '%s' \"\${PATTERN}\""
+
+# --- For-loop word-list masking (loom#6002/#6069/#7288/#7498/#7515) ---
+assert_allow "loom#6002: for-loop feeding --search allows catastrophic word-list literal" \
+    "for q in \"sql-ddl\" \"catastrophic:${_P_S3RB}\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#6002: for-loop feeding --search allows cloud-ask word-list literal" \
+    "for q in \"sql-ddl\" \"${_P_S3SYNC}\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#6069: for-loop with echo heading and --search allows" \
+    "for q in \"sql-ddl\" \"catastrophic:${_P_S3RB}\"; do echo \"=== \$q ===\"; gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#7288: for-loop with escaped-quote exact-phrase --search allows" \
+    "for q in \"catastrophic:${_P_S3RB}\"; do gh issue list --search \"\\\"\$q\\\"\" --limit 5; done"
+assert_allow "loom#7515: for-loop with echo and jq --arg filter script allows" \
+    "for p in \"catastrophic:${_P_S3RB}\"; do echo \"=== \$p ===\"; jq -r --arg p \"XX\" 'select(.pattern == \$p) | .ts' log.jsonl; done"
+assert_allow "loom#7498: for-loop word-list with escaped backticks allows" \
+    "for q in \"sql-ddl\" \"\\\`catastrophic:${_P_S3RB}\\\`\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_deny "loom#6002: for-loop feeding eval still denies" \
+    "for q in \"${_P_S3RB} s3://prod --force\"; do eval \"\$q\"; done"
+assert_deny "loom#7498: for-loop word-list with live \$(...) still denies" \
+    "for q in \"sql-ddl\" \"\$(${_P_S3RB} s3://prod --force)\"; do gh issue list --search \"\$q\" --limit 5; done"
+
+# --- Cloud-ask query-sink isolation (loom#6002/#7498) ---
+assert_allow "loom#6002: jq filter script quoting catastrophic aws phrase allows" \
+    "jq -c 'select(.pattern == \"catastrophic:${_P_S3RB}\")' log.jsonl | tail -5"
+assert_allow "loom#7498: grep pattern quoting aws phrase inside escaped backticks allows" \
+    "grep -n \"run \\\`${_P_S3RB}\\\` here\" notes.md"
+assert_ask "loom#6002: real aws s3 sync still asks" \
+    "${_P_S3SYNC} s3://a s3://b"
+
+# --- Whole-line catastrophic comment masking (loom#6394) ---
+assert_allow "loom#6394: single-line whole-line comment quoting aws s3 rb allows" \
+    "# ${_P_S3RB} mentioned in comment"
+assert_allow "loom#6394: multi-line command with whole-line comment quoting docker system prune allows" \
+    "echo ok"$'\n'"# ${_P_DPRUNE} mentioned in comment"$'\n'"echo done"
+assert_deny "loom#6394: '#'-looking line inside open quote of eval'd var still denies" \
+    "VAR=\"line one"$'\n'"# ${_P_S3RB} inside open quote"$'\n'"line three\"; eval \"\$VAR\""
+assert_deny "loom#6394: '#'-looking line inside heredoc body still denies" \
+    "cat <<'EOF'"$'\n'"# ${_P_S3RB} inside heredoc"$'\n'"EOF"
+
+# --- check-duplicate.sh positional masking & ASK_PATTERNS backtick boundary (loom#5838/#5235/#5783/#7498/#7515) ---
+assert_allow "loom#5838: check-duplicate.sh positional args quoting catastrophic phrase allows" \
+    "./.loom/scripts/check-duplicate.sh \"Fix ${_P_S3RB} check\" \"mentions ${_P_DPRUNE}\""
+assert_allow "loom#7515: check-duplicate.sh DESCRIPTION with escaped inner quotes allows" \
+    "./.loom/scripts/check-duplicate.sh \"Title\" \"for p in \\\"catastrophic:${_P_S3RB}\\\"; do echo \\\"\$p\\\"; done\""
+assert_allow "loom#7498: check-duplicate.sh DESCRIPTION with escaped-backtick git clean allows" \
+    './.loom/scripts/check-duplicate.sh "Title" "see \`git clean -fd\` as prose"'
+assert_ask "loom#7498: check-duplicate.sh DESCRIPTION with live backtick git clean still asks" \
+    './.loom/scripts/check-duplicate.sh "Title" "see `git clean -fd` as prose"'
+assert_ask "loom#7498: check-duplicate.sh DESCRIPTION with live \$(git clean -fd) still asks" \
+    './.loom/scripts/check-duplicate.sh "Title" "see $(git clean -fd) as prose"'
+assert_deny "loom#5838: real catastrophic command chained after check-duplicate.sh still denies" \
+    "./.loom/scripts/check-duplicate.sh \"t\" \"d\" && ${_P_S3RB} s3://prod --force"
+
+# --- Heredoc ask masking & capture-to-interpreter detection (loom#5779/#6056/#7970/#8003/#8156/#7498) ---
+assert_ask "loom#5779: live git reset --hard in bash <<'EOF' still asks" \
+    "bash <<'EOF'"$'\n'"${_P_RESET}"$'\n'"EOF"
+assert_allow "loom#6056: unquoted --body heredoc with escaped markdown fences and \$VAR allows" \
+    'VERDICT_SHA="abc123"
+gh pr comment 1 --body "$(cat <<EOF
+\`\`\`bash
+'"${_P_RESET}"'
+\`\`\`
+sha=$VERDICT_SHA
+EOF
+)"'
+assert_allow "loom#7498: unquoted --body heredoc with escaped \\\$(...) allows" \
+    'gh pr comment 1 --body "$(cat <<EOF
+literal \$(date)
+'"${_P_RESET}"'
+EOF
+)"'
+assert_ask "loom#6056: unquoted --body heredoc with live backtick still asks" \
+    'gh pr comment 1 --body "$(cat <<EOF
+prose `git clean -fd` more
+EOF
+)"'
+assert_ask "loom#6056: unquoted --body heredoc with escaped backslash before backtick still asks" \
+    'gh pr comment 1 --body "$(cat <<EOF
+prose \\`git clean -fd` more
+EOF
+)"'
+assert_ask "loom#6056: unquoted cat-heredoc piped to bash still asks" \
+    "cat <<EOF | bash"$'\n'"${_P_RESET}"$'\n'"EOF"
+assert_ask "loom#6056: unquoted cat-heredoc captured by eval still asks" \
+    'eval "$(cat <<EOF
+'"${_P_RESET}"'
+EOF
+)"'
+assert_allow "loom#7970: NAME= unquoted heredoc capture read only via echo allows" \
+    'R=$(cat <<EOF
+'"${_P_RESET}"'
+literal \$(date)
+EOF
+)
+echo "$R"'
+assert_ask "loom#7970: NAME= unquoted heredoc capture fed to eval still asks" \
+    'R=$(cat <<EOF
+'"${_P_RESET}"'
+EOF
+)
+eval "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to eval still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+eval "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to sh -c still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+sh -c "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture piped to bash still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+echo "$R" | bash'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to source still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+source "$R"'
+
+# --- printenv standalone inert quoted assignment (loom#7795) ---
+assert_allow "loom#7795: standalone quoted assignment mentioning printenv SECRET/TOKEN/KEY allows" \
+    'HELD="- #6290: name-allowlist printenv SECRET/TOKEN/KEY ask pattern"
+printf "%s\n" "$HELD"'
+assert_allow "loom#7795: standalone quoted assignment read via eval allows" \
+    'NOTE="ran printenv SECRET_KEY earlier"
+eval "$NOTE"'
+assert_ask "loom#7795: live substitution inside assignment still asks" \
+    'NOTE="$( printenv SECRET_KEY )"'
+
+# --- gh api -f body=@path inside interpreter heredocs ---
+assert_deny_tag "loom#5198: gh api -f body=@path inside bash heredoc still denies" \
+    "bash <<'EOF'"$'\n'"gh api repos/o/r/issues/1/comments -f body=@/tmp/note.md"$'\n'"EOF" \
+    "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "loom#5205: gh api -f body=@path inside /usr/bin/python3 heredoc still denies" \
+    "/usr/bin/python3 <<'PY'"$'\n'"gh api repos/o/r/issues/1/comments -f body=@/tmp/note.md"$'\n'"PY" \
+    "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+
+# --- Quoted '>' inside backticks (loom#12076) ---
+read -r WTC12076_MAIN WTC12076_WT <<< "$(make_wt_confinement_repo)"
+assert_allow "loom#12076: single-quoted --jq with quoted '>' inside backticks allows" \
+    "X=\`gh api repos/o/r/issues/1/comments --jq '.[] | select(.created_at > \"2026-10-15T05:50:00Z\") | .body'\`" \
+    "$WTC12076_MAIN"
+assert_deny "loom#12076: real redirect after closed quote inside backticks still denies" \
+    "X=\`echo 'a>b' > $WTC12076_MAIN/f.sh\`" "$WTC12076_WT"
+git -C "$WTC12076_MAIN" worktree remove --force "$WTC12076_WT" >/dev/null 2>&1 || true
+[[ -n "$WTC12076_MAIN" && "$WTC12076_MAIN" != "/" && -d "$WTC12076_MAIN" ]] && rm -rf "$WTC12076_MAIN"
+
+# --- .loom-project/project.json intermediate fast-path config tier (loom#4262) ---
+if [[ "$_FP_AMBIENT_ON" == "1" ]]; then
+    LP4262_EXTRA=$(mktemp -d); git -C "$LP4262_EXTRA" init -q
+    mkdir -p "$LP4262_EXTRA/.loom-project"
+    printf '%s' '{"guards":{"readOnlyFastPathExtra":["psql"]}}' > "$LP4262_EXTRA/.loom-project/project.json"
+    assert_allow "loom#4262: readOnlyFastPathExtra from .loom-project/project.json admits psql" \
+        "psql -c '$_FP_DDL'" "$LP4262_EXTRA"
+
+    LP4262_TIER=$(mktemp -d); git -C "$LP4262_TIER" init -q
+    mkdir -p "$LP4262_TIER/.loom-project" "$LP4262_TIER/.loom"
+    printf '%s' '{"guards":{"readOnlyFastPath":false}}' > "$LP4262_TIER/.loom-project/project.json"
+    printf '%s' '{"guards":{"readOnlyFastPath":true}}' > "$LP4262_TIER/.loom/config.json"
+    assert_deny "loom#4262: .loom-project/project.json readOnlyFastPath=false beats legacy .loom true" \
+        "grep '$_FP_DDL' schema.sql" "$LP4262_TIER"
+
+    LP4262_WIN=$(mktemp -d); git -C "$LP4262_WIN" init -q
+    mkdir -p "$LP4262_WIN/.claude/skills/repo" "$LP4262_WIN/.loom-project"
+    printf '%s' '{"guards":{"readOnlyFastPath":true}}' > "$LP4262_WIN/.claude/skills/repo/config.json"
+    printf '%s' '{"guards":{"readOnlyFastPath":false}}' > "$LP4262_WIN/.loom-project/project.json"
+    assert_allow_silent "loom#4262: .claude/skills/repo/config.json still beats .loom-project/project.json" \
+        "grep '$_FP_DDL' schema.sql" "$LP4262_WIN"
+
+    for _d in "$LP4262_EXTRA" "$LP4262_TIER" "$LP4262_WIN"; do
+        [[ -n "$_d" && "$_d" != "/" && -d "$_d/.git" ]] && rm -rf "$_d"
+    done
+fi
+
+# =========================================================================
 # Summary
 # =========================================================================
 
