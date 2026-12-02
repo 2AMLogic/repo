@@ -2746,7 +2746,8 @@ parse_force_ops() {
     [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
     [[ "$1" == *cat* ]] && force_capture_utility_available cat && has_cat=1
     [[ "$1" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
+    # awk -v interprets backslash escapes in pathnames. ENVIRON preserves the bytes.
+    printf '%s' "$1" | FO_START_CWD="$2" FO_HOME="$HOME" awk -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
         -v has_cat="$has_cat" -v has_realpath="$has_realpath" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
@@ -2835,10 +2836,12 @@ parse_force_ops() {
         if (r != 1 || rc != 0 || out == "") return UNK
         return checked_path(out)
     }
-    # True when a cd operand depends on CDPATH lookup (inherited or modified in
-    # this command) because it is relative and does not start with /, ., or ...
-    function fo_cdpath_uncertain(dir) {
-        return (dir != "" && dir != UNK && (cdpath_set || fo_env_dirty || ("CDPATH" in varmap)) && dir !~ /^(\/|\.\.?(\/|$))/)
+    # Quoting or parameter expansion can produce an option, OLDPWD, or a
+    # directory-stack selector. Apply shell cd rules to the decoded operand.
+    function fo_cd_operand_uncertain(dir, endopts) {
+        if (dir == "" || dir == UNK || dir == "-" || dir ~ /^[+-][0-9]+$/ || dir ~ /^~[+-]/) return 1
+        if (!endopts && dir ~ /^-/) return 1
+        return ((cdpath_set || fo_env_dirty || ("CDPATH" in varmap)) && dir !~ /^(\/|\.\.?(\/|$))/)
     }
     # Resolve cd with POSIX/Bash logical (-L) semantics: validate each prefix
     # before collapsing `..` and require the resulting directory to exist and
@@ -3273,21 +3276,22 @@ parse_force_ops() {
             # of the chain the skipped path is possible again.
             if (kb == "A" && !(nm in fo_before_chain))
                 fo_before_chain[nm] = (nm in varmap) ? varmap[nm] : AMBIG
-            if (!("pwd" in FN) && curcwd != "" && curcwd != UNK && (!fo_phys_uncertain || fo_physical_dir(curcwd) == curcwd) && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"")) {
+            if (fo_capture_ok && !("pwd" in FN) && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"") && \
+                curcwd != "" && curcwd != UNK && (!fo_phys_uncertain || fo_physical_dir(curcwd) == curcwd)) {
                 # loom#6724/#9885: a bare pwd prints the cwd this scan tracks
                 varmap[nm] = curcwd
-            } else if (fo_file_capture_ok && has_cat && fo_lookup_stable("cat") && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
+            } else if (fo_capture_ok && fo_file_capture_ok && has_cat && fo_lookup_stable("cat") && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
                 # loom#7532: the file already holds the cd-proven cwd
                 varmap[nm] = curcwd
-            } else if (has_realpath && fo_lookup_stable("realpath") && (rp = fo_extract_realpath_path(val)) != "") {
+            } else if (fo_capture_ok && has_realpath && fo_lookup_stable("realpath") && (rp = fo_extract_realpath_path(val)) != "") {
                 # loom#9312: self-contained, needs no cd trust; require a
                 # reachable directory and store its physical path
                 rd = fo_physical_dir(fo_join_path(curcwd, rp))
                 varmap[nm] = (rd != UNK) ? rd : AMBIG
-            } else if (!("cd" in FN) && !("pwd" in FN) && (op = fo_extract_cdpwd_open(val)) != "") {
+            } else if (fo_capture_ok && !("cd" in FN) && !("pwd" in FN) && (op = fo_extract_cdpwd_open(val)) != "") {
                 # loom#9312: the open half; its pwd) close is checked at the
                 # top of the next non-empty segment
-                if (fo_cdpath_uncertain(op)) {
+                if (fo_cd_operand_uncertain(op, 0)) {
                     varmap[nm] = AMBIG
                 } else {
                     pending_cdpwd_name = nm; pending_cdpwd_path = op; pending_cdpwd_bt = FO_BT
@@ -3301,6 +3305,7 @@ parse_force_ops() {
                     ((nm in varmap) && varmap[nm] != rd)) rd = AMBIG
                 varmap[nm] = rd
             }
+            if (fo_capture_ok && pending_cdpwd_name == "" && varmap[nm] != AMBIG) fo_fs_stable = 1
             if (poison_attr) fo_attr_poison[nm] = 1
         }
     }
@@ -3636,6 +3641,15 @@ parse_force_ops() {
         }
         return scoped
     }
+    # A no-argument no-op, optionally at the start of a function definition,
+    # and its closing brace have no filesystem effects. Check the body a
+    # segment at a time and reject extra arguments, expansions or redirects.
+    function fo_inert_segment(T, m,   first) {
+        first = 1
+        if (T[1] ~ /^[A-Za-z_][A-Za-z0-9_]*\(\)$/ && T[2] == "{") first = 3
+        if (first > m || (m == 1 && T[1] == "}" && fo_scoped[i])) return 1
+        return (first == m && T[first] ~ /^(:|true|false)$/ && !(T[first] in FN))
+    }
     # Annotate outer list boundaries once. Inner separators remain visible
     # to operation detection but cannot end a foreground/background list.
     function fo_mark_lists(buf, SK, n,   first, j, last, W, nw, k, op, continued, marked) {
@@ -3650,6 +3664,12 @@ parse_force_ops() {
                 for (k = first; k <= n; k++) fo_scoped[k] = 1
                 return
             }
+            # Count words in the entire outer command, including a split
+            # cd/pwd capture. A sibling substitution or redirection could
+            # change the filesystem before the captured directory is used.
+            if (W[nw] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
+                (nw == 1 || (W[1] ~ /^(export|readonly|declare|typeset)$/ &&
+                (nw == 2 || (nw == 3 && W[2] ~ /^(--|-x)$/))))) fo_single_binding[j] = 1
             if (fo_track_scope(W, nw)) fo_scoped[j] = 1
             for (k = j + 1; k <= last; k++) fo_scoped[k] = 1
             if (SW_ARITH != "") fo_arithmetic[j] = SW_ARITH
@@ -3668,8 +3688,10 @@ parse_force_ops() {
         SEP = sprintf("%c", 31)  # US (unit separator) — non-whitespace so bash
                                  # read does not trim an empty cpath.
         buf = ""
-        curcwd = startcwd
         UNK = unknown_cwd()
+        curcwd = checked_path(ENVIRON["FO_START_CWD"])
+        home = ENVIRON["FO_HOME"]
+        fo_fs_stable = fo_cd_only
         # cpath sentinel for a force op whose git word, global option or
         # subcommand cannot be decoded statically (repo#612). Must stay
         # byte-equal to the shell-side _LOOM_UNDECODABLE_FORCE_OP.
@@ -3701,7 +3723,7 @@ parse_force_ops() {
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            if (sub(/^sudo[ \t]+/, "", seg)) fo_cd_only = 0
+            if (sub(/^sudo[ \t]+/, "", seg)) { fo_cd_only = 0; fo_fs_stable = 0 }
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context shared with the other cwd
             # trackers (see flow_begin / flow_cd in _CDWORD_AWK).
@@ -3711,6 +3733,12 @@ parse_force_ops() {
             if (m == 0) continue
             flow_track(seg)
             cdk = cd_word_class(toks, m, 1)
+            # Carry preflight filesystem evidence only through plain cd,
+            # proven single assignments and inert syntax. Other commands
+            # can change which directory a subsequent lookup reaches.
+            fo_prefix_stable = fo_fs_stable
+            fo_capture_ok = (fo_prefix_stable && fo_single_binding[i])
+            fo_fs_stable = (fo_prefix_stable && fo_inert_segment(toks, m))
             # Read a preflight file only after a prefix of plain literal cd
             # commands. Another command or a sibling assignment can change it.
             fo_file_capture_ok = (fo_cd_only && cd_proven && !SW_OPEN && \
@@ -3726,7 +3754,8 @@ parse_force_ops() {
             # A refused close poisons the name too: the shell DID reassign it,
             # and an earlier value must not survive into an allow.
             if (pending_cdpwd_name != "") {
-                cseg = seg
+                cseg = segs[i]
+                sub(/^[ \t]+/, "", cseg)
                 sub(/[ \t]+$/, "", cseg)
                 cdpwd_closed = 0
                 if (match(cseg, (pending_cdpwd_bt ? "^pwd[ \t]*`" : "^pwd[ \t]*\\)"))) {
@@ -3738,6 +3767,9 @@ parse_force_ops() {
                     cdpwd_dir = fo_logical_cd(curcwd, pending_cdpwd_path)
                     after_close = flow_next_kind(SK, i, n)
                     varmap[pending_cdpwd_name] = (cdpwd_dir == UNK || after_close == "P" || after_close == "B" || after_close == "O" || fo_in_bg) ? AMBIG : cdpwd_dir
+                    # Only a stable prefix and a lone assignment can open
+                    # this capture. The verified pwd close completes it.
+                    fo_fs_stable = (varmap[pending_cdpwd_name] != AMBIG)
                     pending_cdpwd_name = ""
                     continue
                 }
@@ -3779,15 +3811,9 @@ parse_force_ops() {
                     flow_cd(kb, fo_in_bg ? "B" : flow_next_kind(SK, i, n))) {
                     curcwd = UNK; cd_proven = 0; continue
                 }
-                cdtok = CDW_ARG
-                # Bare `cd` jumps to $HOME and `cd -` jumps to $OLDPWD; mark
-                # cwd unknown so a later `$(pwd)` cannot copy the old directory.
-                if (cdtok == "" || cdtok == "-") {
-                    curcwd = UNK; cd_proven = 0; continue
-                }
                 cdbase = curcwd
-                cddir = fo_path_operand(cdtok)
-                if (fo_cdpath_uncertain(cddir)) {
+                cddir = fo_path_operand(CDW_ARG)
+                if (!fo_prefix_stable || fo_cd_operand_uncertain(cddir, CDW_ENDOPTS)) {
                     curcwd = UNK
                 } else if (CDW_PHYS) {
                     curcwd = fo_physical_dir(fo_join_path(cdbase, cddir))
@@ -3796,7 +3822,8 @@ parse_force_ops() {
                 }
                 # cd_proven (loom#6724/#7532): the tracked cwd was set by a cd
                 # this scan followed, not merely seeded from the invocation cwd.
-                if (cddir != "") cd_proven = (curcwd != "" && curcwd != UNK)
+                cd_proven = (curcwd != "" && curcwd != UNK)
+                fo_fs_stable = cd_proven
                 continue
             }
             # repo#612: the command word, the global options, the subcommand
@@ -7550,6 +7577,7 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci,
     if (nopd > 1) return 0
     if (opts && nopd == 0) return 0
     if (physical && CDW_ARG ~ /\.\./) return 0
+    CDW_ENDOPTS = done
     if (CDW_ARG == "-") return 0
     # repo#626: in zsh (the default Bash-tool shell on macOS) `cd +N` and
     # `cd -N` select entry N of the directory stack, and zsh honors that even

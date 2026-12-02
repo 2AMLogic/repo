@@ -1246,6 +1246,34 @@ assert_allow "realpath capture preserves a quoted literal backslash" \
 assert_allow "cd/pwd capture preserves a quoted literal backslash" \
     "W=\$(cd '$backslash_dir' && pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
 
+# The two initial AWK path inputs must survive escape sequences such as \n.
+escaped_cwd="$FORCE_ATTACHED_WT/"'report\notes'
+mkdir "$escaped_cwd"
+assert_allow "pwd preserves a literal backslash-n in the starting directory" \
+    "W=\$(pwd); $force_path_check" "$escaped_cwd"
+assert_allow_env "tilde preserves a literal backslash-n in home" \
+    "HOME=$escaped_cwd" "cd ~ && $dry_push" "$FORCE_DETACHED_WT_REPO"
+
+# The shell sees special cd operands after quote removal and expansion.
+# Real directories with those names make a mistaken literal lookup observable.
+mkdir "$FORCE_ATTACHED_WT/-" "$FORCE_ATTACHED_WT/+1" "$FORCE_ATTACHED_WT/-P"
+for operand in '-' '+1'; do
+    assert_ask "cd of a variable containing $operand needs shell state" \
+        "W='$operand'; cd \"\$W\"; $dry_push" "$FORCE_ATTACHED_WT"
+    assert_ask "cd/pwd of a quoted $operand needs shell state" \
+        "W=\$(cd '$operand' && pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+    assert_allow "cd/pwd resolves the explicit directory ./$operand" \
+        "W=\$(cd './$operand' && pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+done
+assert_ask "quoted dash still selects OLDPWD after --" \
+    "cd -- '-'; $dry_push" "$FORCE_ATTACHED_WT"
+assert_ask "an expanded cd option is not a directory operand" \
+    "W=-P; cd \"\$W\"; $dry_push" "$FORCE_ATTACHED_WT"
+assert_allow "cd after -- can use an expanded literal option name" \
+    "W=-P; cd -- \"\$W\"; $dry_push" "$FORCE_ATTACHED_WT"
+assert_allow "git -C resolves a literal dash as a directory" \
+    "W=-; $force_path_check" "$FORCE_ATTACHED_WT"
+
 # Bare cd, background AND/OR lists, declaration attributes/scope, and field
 # splitting (review 7345151758).
 assert_ask "bare cd from a managed worktree makes cwd unknown before pwd capture" \
@@ -1444,6 +1472,24 @@ assert_allow_env "empty inherited CDPATH leaves relative cd/pwd capture proven" 
 mkdir -p "$FORCE_ATTACHED_WT/child" "$FORCE_DETACHED_WT_REPO/main-child"
 ln -s "$FORCE_ATTACHED_WT/child" "$FORCE_DETACHED_WT_REPO/wt-link"
 ln -s "$FORCE_DETACHED_WT_REPO/main-child" "$FORCE_ATTACHED_WT/main-link"
+
+# The hook observes the filesystem before any command in the submitted list
+# runs. A link lookup is provable only while that snapshot is still valid.
+fs_change="mkdir '$TEST_REPO/new-dir'"
+for capture in '$(realpath wt-link)' '$(cd wt-link && pwd)'; do
+    assert_allow "a stable prefix allows the directory capture $capture" \
+        "cd .; W=$capture; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+    assert_ask "a filesystem-changing prefix invalidates $capture" \
+        "$fs_change; cd .; W=$capture; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+    assert_ask "a sibling substitution invalidates $capture" \
+        "OTHER=\$($fs_change) W=$capture; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+for cd_form in 'cd wt-link' 'cd -P wt-link'; do
+    assert_allow "a stable prefix allows $cd_form" \
+        "cd .; $cd_form; $dry_push" "$FORCE_DETACHED_WT_REPO"
+    assert_ask "a filesystem-changing prefix invalidates $cd_form" \
+        "$fs_change; $cd_form; $dry_push" "$FORCE_DETACHED_WT_REPO"
+done
 
 assert_ask "logical cd across symlink/.. returns to main root (asks)" \
     "cd wt-link/.. && $dry_push" "$FORCE_DETACHED_WT_REPO"
