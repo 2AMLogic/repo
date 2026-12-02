@@ -2674,6 +2674,48 @@ force_capture_utility_available() {
     ) && [[ "$selected" -ef "$standard" ]]
 }
 
+# A plain fetch can update objects and remote refs without changing the
+# checkout. Only use that narrower fact for a stock Git invocation in the
+# starting directory. A helper, hook or submodule can run other commands.
+force_plain_fetch_at_start() {
+    local dir="$1" url keys key hooks modules var refspec
+    force_capture_utility_available git || return 1
+    [[ ":${SHELLOPTS:-}:" != *:allexport:* ]] || return 1
+    for var in "${!GIT_@}"; do
+        case "$var" in
+            GIT_PAGER|GIT_TERMINAL_PROMPT|GIT_AUTHOR_*|GIT_COMMITTER_*|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM) ;;
+            *) return 1 ;;
+        esac
+    done
+    keys=$(git -C "$dir" config --name-only --list) || return 1
+    url=$(git -C "$dir" ls-remote --get-url origin) || return 1  # local config lookup
+    refspec=$(git -C "$dir" config --get-all remote.origin.fetch) || [[ $? == 1 ]] || return 1
+    [[ -z "$refspec" || "$refspec" == '+refs/heads/*:refs/remotes/origin/*' ]] || return 1
+    case "$url" in
+        https://*) [[ -z "${SSH_ASKPASS:-}" ]] || return 1 ;;
+        origin) [[ ! -e "$dir/origin" && ! -L "$dir/origin" && ! -e "$dir/origin.git" && ! -L "$dir/origin.git" ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    while IFS= read -r key; do
+        case "$key" in
+            core.repositoryformatversion|core.bare|core.filemode|core.logallrefupdates|core.ignorecase|core.precomposeunicode) ;;
+            extensions.worktreeconfig|init.defaultbranch|safe.directory|user.name|user.email) ;;
+            branch.*.remote|branch.*.merge|remote.origin.url|remote.origin.fetch) ;;
+            credential.helper) [[ "$url" == origin ]] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done <<< "$keys"
+    hooks=$(git -C "$dir" rev-parse --git-path hooks) || return 1
+    modules=$(git -C "$dir" rev-parse --git-path modules) || return 1
+    [[ "$hooks" == /* ]] || hooks="$dir/$hooks"
+    [[ "$modules" == /* ]] || modules="$dir/$modules"
+    [[ ! -e "$dir/.gitmodules" && ! -d "$modules" ]] || return 1
+    [[ ! -d "$hooks" || ( -r "$hooks" && -x "$hooks" ) ]] || return 1
+    for key in "$hooks"/*; do
+        [[ "$key" == *.sample || ! -x "$key" ]] || return 1
+    done
+}
+
 # Parse force-op segments out of a command, emitting one TAB-separated
 # "<cpath>\t<target>" line per genuine git force-push / hard-reset. Portable awk
 # only (mirrors extract_rm_targets / lifecycle_or_cloud_reason segment parsing):
@@ -2740,15 +2782,16 @@ force_capture_utility_available() {
 # identical to the pre-#350 empty-cpath fallback (`_fcwd="$CWD"` at the call
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
-    local unredacted=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0
+    local unredacted=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0 plain_fetch=0
     [[ "$1" == "$COMMAND" ]] && unredacted=1
     [[ -n "${CDPATH:-}" ]] && cdpath_set=1
     [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
     [[ "$1" == *cat* ]] && force_capture_utility_available cat && has_cat=1
     [[ "$1" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
+    [[ "$unredacted" == 1 && "$1" == *'fetch origin'* ]] && force_plain_fetch_at_start "$2" && plain_fetch=1
     # awk -v interprets backslash escapes in pathnames. ENVIRON preserves the bytes.
     printf '%s' "$1" | FO_START_CWD="$2" FO_HOME="$HOME" awk -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
-        -v has_cat="$has_cat" -v has_realpath="$has_realpath" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
+        -v has_cat="$has_cat" -v has_realpath="$has_realpath" -v plain_fetch="$plain_fetch" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
     # selected by sc.
@@ -3093,9 +3136,21 @@ parse_force_ops() {
     # Every other shape leaves NAME at AMBIG, which fo_resolve_var() refuses:
     # fail closed, exactly the verdict the operand had before.
     #
-    function fo_path_operand(raw,   path) {
-        path = fo_resolve_var(raw)
-        return (path != "") ? checked_path(path) : static_path_word(raw, fo_home())
+    function fo_path_operand(raw) {
+        fo_saved_operand = fo_resolve_var(raw)
+        return (fo_saved_operand != "") ? checked_path(fo_saved_operand) : static_path_word(raw, fo_home())
+    }
+    # Expansions and file redirections on the consuming command run before
+    # Git. Check its complete words, including any nested shell segments.
+    function fo_plain_use(   W, nw, q) {
+        nw = shell_words(buf, W, i, SK)
+        if (SW_OPEN || SW_UNCERTAIN) return 0
+        for (q = 1; q <= nw; q++) {
+            if (redir_pos(W[q]) && W[q] !~ /^[0-9]*[<>]&([0-9]+|-)$/) return 0
+            cmdword_static(W[q])
+            if (CMDW_UNKNOWN && fo_resolve_var(W[q]) == "") return 0
+        }
+        return 1
     }
     # fo_resolve_var(raw) -- the varmap value a -C / cd operand refers to, or
     # "" when raw is not a single double-quoted "$NAME" / "${NAME}" reference
@@ -3280,6 +3335,10 @@ parse_force_ops() {
                 curcwd != "" && curcwd != UNK && (!fo_phys_uncertain || fo_physical_dir(curcwd) == curcwd)) {
                 # loom#6724/#9885: a bare pwd prints the cwd this scan tracks
                 varmap[nm] = curcwd
+                # A lone, non-exported pwd binding cannot override inputs to
+                # a following Git fetch.
+                if (i == 1 && m == 1 && !(nm in ENVIRON) && nm !~ /^(GIT_|HOME$|PATH$)/)
+                    fo_start_pwd_binding = 1
             } else if (fo_capture_ok && fo_file_capture_ok && has_cat && fo_lookup_stable("cat") && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
                 # loom#7532: the file already holds the cd-proven cwd
                 varmap[nm] = curcwd
@@ -3641,21 +3700,28 @@ parse_force_ops() {
         }
         return scoped
     }
-    # A no-argument no-op, optionally at the start of a function definition,
-    # and its closing brace have no filesystem effects. Check the body a
-    # segment at a time and reject extra arguments, expansions or redirects.
-    function fo_inert_segment(T, m,   first) {
+    # A builtin no-op with literal arguments, or a bare wait after already
+    # checked jobs, cannot change the checkout. Redirections and expansions can.
+    function fo_inert_segment(T, m,   first, q) {
         first = 1
         if (T[1] ~ /^[A-Za-z_][A-Za-z0-9_]*\(\)$/ && T[2] == "{") first = 3
         if (first > m || (m == 1 && T[1] == "}" && fo_scoped[i])) return 1
-        return (first == m && T[first] ~ /^(:|true|false)$/ && !(T[first] in FN))
+        if (T[first] in FN) return 0
+        if (T[first] == "wait") return first == m
+        if (T[first] !~ /^(:|true|false)$/) return 0
+        for (q = first + 1; q <= m; q++) {
+            if (redir_pos(T[q])) return 0
+            cmdword_static(T[q])
+            if (CMDW_UNKNOWN) return 0
+        }
+        return 1
     }
     # Annotate outer list boundaries once. Inner separators remain visible
     # to operation detection but cannot end a foreground/background list.
     function fo_mark_lists(buf, SK, n,   first, j, last, W, nw, k, op, continued, marked) {
         first = 1
         for (j = 1; j <= n; j = last + 1) {
-            nw = shell_words(buf, W, j)
+            nw = shell_words(buf, W, j, SK)
             last = SW_LAST
             # If word boundaries are ambiguous, even the earlier operands of
             # this list could be backgrounded. Continue detecting operations,
@@ -3737,6 +3803,8 @@ parse_force_ops() {
             # proven single assignments and inert syntax. Other commands
             # can change which directory a subsequent lookup reaches.
             fo_prefix_stable = fo_fs_stable
+            fetch_operand = next_fetch_operand
+            next_fetch_operand = ""
             fo_capture_ok = (fo_prefix_stable && fo_single_binding[i])
             fo_fs_stable = (fo_prefix_stable && fo_inert_segment(toks, m))
             # Read a preflight file only after a prefix of plain literal cd
@@ -3813,6 +3881,7 @@ parse_force_ops() {
                 }
                 cdbase = curcwd
                 cddir = fo_path_operand(CDW_ARG)
+                fo_cwd_from_binding = (fo_saved_operand != "" || (fo_cwd_from_binding && cddir !~ /^\//))
                 if (!fo_prefix_stable || fo_cd_operand_uncertain(cddir, CDW_ENDOPTS)) {
                     curcwd = UNK
                 } else if (CDW_PHYS) {
@@ -3953,6 +4022,9 @@ parse_force_ops() {
             # the loop. A command-line flag overrides the environment, and a
             # later flag overrides an earlier one.
             proccwd = FW_CWD
+            # A shell cd through a saved path can feed Git without a -C.
+            uses_binding = fo_cwd_from_binding
+            stale_binding = (uses_binding && !fo_prefix_stable)
             gd_raw = envgd_raw; gd_set = envgd_set
             wt_raw = envwt_raw; wt_set = envwt_set
             undec = 0
@@ -3977,10 +4049,11 @@ parse_force_ops() {
                 if (CMDW_UNKNOWN) { undec = 1; break }
                 if (t == "-C") {
                     if (k + 1 > m) break
-                    # loom#6152: a $NAME the scan holds a proven value for is
-                    # the literal value it holds; anything else stays the raw
-                    # word and fails closed exactly as before.
                     proccwd = fo_join_path(proccwd, fo_path_operand(T[k + 1]))
+                    if (fo_saved_operand != "") {
+                        uses_binding = 1
+                        if (!fo_prefix_stable && T[k + 1] != fetch_operand) stale_binding = 1
+                    }
                     k += 2; continue
                 }
                 if (t == "--git-dir" || t == "--work-tree") {
@@ -4011,6 +4084,14 @@ parse_force_ops() {
                 if (fo_any_force(T, k + 1, m)) print FO_UNDEC SEP "@HEAD@"
                 continue
             }
+            # #9885: a lone pwd binding followed by a plain fetch in that
+            # directory preserves its checkout for the next Git command.
+            # Never renew the general filesystem proof or trust new captures.
+            if (plain_fetch && i == 2 && fo_start_pwd_binding && fo_prefix_stable && !fo_fonly &&
+                toks[1] == "git" && toks[2] == "-C" && toks[4] == "fetch" &&
+                toks[5] == "origin" && m == 5 && fs == 1 && aoff == 1 &&
+                fo_lookup_stable("git") && fo_saved_operand == ENVIRON["FO_START_CWD"])
+                next_fetch_operand = toks[3]
             if (subcmd != "push" && subcmd != "reset") continue
             # Resolve the repository / work-tree selectors against the final
             # process cwd. Anything that cannot be resolved statically makes
@@ -4019,7 +4100,9 @@ parse_force_ops() {
             # given, and the work tree when none is given); gdir / wtree are
             # emitted as extra fields so the caller resolves the branch from
             # the repository git will really use.
-            cpath = proccwd
+            # The binding proves the path text. Looking up its checkout and
+            # branch requires evidence that is still current at the force op.
+            cpath = (stale_binding || (uses_binding && !fo_plain_use())) ? UNK : proccwd
             gdir = ""; wtree = ""
             if (gd_set) gdir = fo_join(proccwd, gd_raw)
             if (wt_set) wtree = fo_join(proccwd, wt_raw)
@@ -7737,10 +7820,10 @@ function cd_seg_class(mseg,   off, cm, j) {
 # double quotes, a backslash escape, $( ), ${ } or backticks do not. An
 # unterminated construct simply runs to the end of the segment. Nothing is
 # expanded or evaluated.
-# With first_seg, read from that ml_segment offset in the original buffer
+# With first_seg and the segment kinds, read from that offset in the original buffer
 # through its first outer separator. SW_LAST includes all the inner fragments.
 # Expose unquoted grouping tokens and collect live arithmetic for path proofs.
-function shell_words(s, W, first_seg,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
+function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -7769,7 +7852,8 @@ function shell_words(s, W, first_seg,   n, i, c, nx, w, cnt, inw, lvl, q, qs, pa
             # A backslash can consume a separator before this iteration.
             while (ml_segsep[SW_LAST] < i) SW_LAST++
             if (ml_segsep[SW_LAST] == i) {
-                if (lvl == 0 && q == "") break
+                # An ampersand in a redirection belongs to the current word.
+                if (lvl == 0 && q == "" && kinds[SW_LAST + 1] != "R") break
                 SW_LAST++
             }
             if (q != SQ && c == "\\" && nx == "\n") { i++; continue }

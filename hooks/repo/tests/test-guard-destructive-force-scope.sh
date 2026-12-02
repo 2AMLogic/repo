@@ -460,7 +460,7 @@ assert_allow "force-op:detached + \$(pwd) capture (#9885): \$(pwd) capture with 
 git -C \"\$WORKTREE_ABS\" reset --hard origin/main" "$FORCE_DETACHED_WT"
 # The issue's own exact reproduction shape: fetch + reset + set-upstream-to,
 # chained on separate lines, no leading cd.
-assert_allow "force-op:detached + \$(pwd) capture (#9885): the issue's exact reproduction -- WORKTREE_ABS=\"\$(pwd)\"; fetch; reset --hard origin/main; branch --set-upstream-to allows" \
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow "force-op:detached + \$(pwd) capture (#9885): the issue's exact reproduction -- WORKTREE_ABS=\"\$(pwd)\"; fetch; reset --hard origin/main; branch --set-upstream-to allows" \
     "WORKTREE_ABS=\"\$(pwd)\"
 git -C \"\$WORKTREE_ABS\" fetch origin
 git -C \"\$WORKTREE_ABS\" reset --hard origin/main
@@ -1094,7 +1094,7 @@ assert_ask "repo#16496: let DOCS_WT=0 forgets proven \$VAR" \
     "DOCS_WT=\"$FORCE_DETACHED_WT\"
 let DOCS_WT=0
 git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
-assert_allow "repo#16496: unrelated read/arithmetic does not poison proven \$VAR (non-regression control)" \
+assert_ask "an unrelated read and unchecked arithmetic leave checkout evidence unknown" \
     "DOCS_WT=\"$FORCE_DETACHED_WT\"
 read -r OTHER</dev/null
 (( COUNT++ ))
@@ -1384,14 +1384,16 @@ $inner
 $binding
 ); $force_path_check" "$FORCE_DETACHED_WT_REPO"
 done
-assert_allow "fresh binding after a closed compound and subshell is proven" \
+assert_ask "a fresh literal binding after an unmodeled compound cannot refresh checkout evidence" \
     "time (if true; then :; fi); $binding; $force_path_check" "$FORCE_DETACHED_WT_REPO"
 
 for tail in 'echo "$(echo a; echo b)"' 'echo $(echo a; echo b)' 'X=$(echo a; echo b)' \
             'echo `echo a; echo b`' 'echo "$(echo "$(echo a; echo b)")"'; do
     assert_ask "inner separators do not end a background list ($tail)" \
         "$binding && $tail & wait; $force_path_check" "$FORCE_DETACHED_WT_REPO"
-    assert_allow "a foreground list ends after the substitution ($tail)" \
+    assert_allow "the foreground use before the substitution is outside the later background list ($tail)" \
+        "$binding && $force_path_check && $tail; : & wait" "$FORCE_DETACHED_WT_REPO"
+    assert_ask "checkout evidence after the unmodeled substitution is unknown ($tail)" \
         "$binding && $tail; : & wait; $force_path_check" "$FORCE_DETACHED_WT_REPO"
 done
 
@@ -1412,7 +1414,7 @@ assert_ask "a multiline bracket arithmetic expansion can rebind a path" \
 (W = 0)]; $force_path_check" "$FORCE_DETACHED_WT_REPO"
 assert_allow "single-quoted arithmetic text is inert" \
     "$binding; : '\$((W = 0))'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
-assert_allow "arithmetic on a separate counter preserves the path" \
+assert_ask "evaluating an unknown counter cannot prove the checkout is unchanged" \
     "$binding; : \$((COUNT++)); $force_path_check" "$FORCE_DETACHED_WT_REPO"
 
 # Failed captures must remain unknown (never establish an unproven/empty path
@@ -1476,6 +1478,40 @@ ln -s "$FORCE_DETACHED_WT_REPO/main-child" "$FORCE_ATTACHED_WT/main-link"
 # The hook observes the filesystem before any command in the submitted list
 # runs. A link lookup is provable only while that snapshot is still valid.
 fs_change="mkdir '$TEST_REPO/new-dir'"
+# A normal fetch updates remote refs. The hook only inspects configuration
+# here; the fetch and the dry-run push are both submitted as text.
+fetch_prefix='W=$(pwd); git -C "$W" fetch origin'
+git -C "$FORCE_PROT_FEATURE" remote add origin https://example.invalid/fixture.git
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
+    "a plain fetch preserves the checkout for an immediate use of the saved cwd" \
+    "$fetch_prefix; $force_path_check" "$FORCE_PROT_FEATURE"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_ask_reason_matches \
+    "another command after fetch expires the saved cwd" \
+    "$fetch_prefix; $fs_change; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
+git -C "$FORCE_PROT_FEATURE" config core.hooksPath custom-hooks
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_ask_reason_matches \
+    "a fetch with custom hooks cannot preserve checkout evidence" \
+    "$fetch_prefix; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
+# The path can stay bound while the evidence for its checkout expires.
+for binding in "W='$FORCE_ATTACHED_WT'" 'W=$(realpath wt-link)' 'W=$(cd wt-link && pwd)'; do
+    assert_allow "git -C can use $binding across a no-op" \
+        "$binding; :; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+    assert_ask_reason_matches "git -C needs fresh checkout evidence after $binding" \
+        "$binding; $fs_change; $force_path_check" 'branch it acts on is unknown' "$FORCE_DETACHED_WT_REPO"
+done
+binding="W='$FORCE_ATTACHED_WT'"
+assert_allow "descriptor duplication preserves the saved checkout" \
+    "$binding; $force_path_check 2>&1" "$FORCE_DETACHED_WT_REPO"
+assert_ask_reason_matches "a file redirection on Git needs fresh checkout evidence" \
+    "$binding; $force_path_check > '$TEST_REPO/transcript'" 'branch it acts on is unknown' "$FORCE_DETACHED_WT_REPO"
+assert_ask_reason_matches "a sibling substitution on Git needs fresh checkout evidence" \
+    "$binding; $force_path_check \"\$(pwd)\"" 'branch it acts on is unknown' "$FORCE_DETACHED_WT_REPO"
+for cd_form in 'cd "$W"' 'cd "$W" && cd .'; do
+    assert_allow "Git inherits a proven cwd after $cd_form and a no-op" \
+        "$binding; $cd_form && : && $dry_push" "$FORCE_DETACHED_WT_REPO"
+    assert_ask_reason_matches "Git needs fresh checkout evidence after $cd_form" \
+        "$binding; $cd_form && $fs_change && $dry_push" 'branch it acts on is unknown' "$FORCE_DETACHED_WT_REPO"
+done
 for capture in '$(realpath wt-link)' '$(cd wt-link && pwd)'; do
     assert_allow "a stable prefix allows the directory capture $capture" \
         "cd .; W=$capture; $force_path_check" "$FORCE_DETACHED_WT_REPO"
