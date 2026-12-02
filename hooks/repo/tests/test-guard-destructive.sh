@@ -6524,6 +6524,10 @@ for _sg_sub in pop drop clear; do
     assert_ask_reason_matches "stash guidance: main-checkout '$_sg_sub' ask still documents the REPO_GUARD_STASH_SCOPE opt-out" \
         "git stash $_sg_sub" "REPO_GUARD_STASH_SCOPE=0" "$SG_MAIN"
 done
+assert_ask_reason_matches "stash guidance: standalone main checkout gets a plain Git baseline" \
+    "git stash drop" "git worktree add --detach" "$SG_MAIN"
+assert_ask_reason_matches "stash guidance: main baseline helpers require Loom in the main checkout" \
+    "git stash drop" "If .*worktree\.sh is installed.*stash-push main" "$SG_MAIN"
 # The same message is produced when the main checkout is reached via -C from a worktree.
 assert_ask_reason_matches "stash guidance: 'git -C <main> stash pop' from a worktree names 'worktree.sh stash-push main'" \
     "git -C $SG_MAIN stash pop" "worktree\.sh stash-push main" "$SG_WT"
@@ -6539,13 +6543,35 @@ assert_allow "stash guidance: the full 'stash-push main && <check>; stash-pop ma
 # --- main checkout: safe-stash-pop.sh wrapper absent vs present ------------
 assert_ask_reason_lacks "stash guidance: pop with NO wrapper installed does not name safe-stash-pop.sh" \
     "git stash pop" "safe-stash-pop\.sh" "$SG_MAIN"
-read -r SG_WRAP_MAIN SG_WRAP_WT <<< "$(make_wt_confinement_repo)"
+IFS=$'\t' read -r SG_WRAP_MAIN SG_WRAP_WT <<< "$(make_wt_confinement_repo_spaced)"
 mkdir -p "$SG_WRAP_MAIN/.loom/scripts"
 : > "$SG_WRAP_MAIN/.loom/scripts/safe-stash-pop.sh"
 assert_ask_reason_matches "stash guidance: pop with the wrapper installed names safe-stash-pop.sh" \
     "git stash pop" "safe-stash-pop\.sh" "$SG_WRAP_MAIN"
 assert_ask_reason_matches "stash guidance: the wrapper hint explains the rollback-on-conflict contract" \
     "git stash pop" "rolls the tree back" "$SG_WRAP_MAIN"
+assert_ask_reason_matches "stash guidance: wrapper distinguishes failed and disabled rollback" \
+    "git stash pop" "exit 4.*--no-restore.*exit 5" "$SG_WRAP_MAIN"
+
+# Check the suggested command itself, including shell quoting for a path with a
+# space. The triggering git command is also echoed in the reason.
+SG_WRAP_ROOT=$(cd "$SG_WRAP_MAIN" && pwd -P)
+printf -v SG_PREVIEW "bash %q --repo %q --dry-run --index 'stash@{1}'" \
+    "$SG_WRAP_ROOT/.loom/scripts/safe-stash-pop.sh" "$SG_WRAP_ROOT"
+SG_OUTPUT=$(run_guard "git -C \"$SG_WRAP_MAIN\" stash pop --index 'stash@{1}'" "$SG_WRAP_WT")
+if jq -e --arg preview "$SG_PREVIEW" '.hookSpecificOutput |
+    .permissionDecision == "ask" and (.permissionDecisionReason | split("\n") | index($preview) != null)' \
+    <<< "$SG_OUTPUT" >/dev/null; then
+    dl_assert "stash guidance: preview selects main, the older entry and index restore from a worktree" 0
+else
+    dl_assert "stash guidance: preview selects main, the older entry and index restore from a worktree" 1 "$SG_OUTPUT"
+fi
+assert_ask_reason_matches "stash guidance: numeric shorthand selects the same reflog entry" \
+    "git stash pop 2" "dry-run 'stash@\{2\}'" "$SG_WRAP_MAIN"
+assert_ask_reason_matches "stash guidance: a computed ref requires the caller to supply the original entry" \
+    'git stash pop "$entry"' "supply the original stash ref" "$SG_WRAP_MAIN"
+assert_ask_reason_lacks "stash guidance: a later pop does not supply a replacement for a main-checkout drop" \
+    "git stash drop && git stash pop" "safe-stash-pop\.sh" "$SG_WRAP_MAIN"
 assert_ask_reason_matches "stash guidance: a chained 'git status && git stash pop' also names the wrapper" \
     "git status && git stash pop" "safe-stash-pop\.sh" "$SG_WRAP_MAIN"
 assert_ask_reason_lacks "stash guidance: drop is NOT redirected to the pop wrapper (wrapper installed)" \
@@ -6583,6 +6609,10 @@ assert_ask_reason_matches "stash guidance: collision ask also fires for clear" \
     "git stash clear" "stash-push <issue-number>" "$SG_WT"
 assert_ask_reason_matches "stash guidance: cd <worktree> hop from the main checkout still gets the collision message" \
     "cd $SG_WT && git stash pop" "ANOTHER builder's WIP" "$SG_MAIN"
+assert_ask_reason_matches "stash guidance: external worktrees get a plain Git baseline" \
+    "git stash drop" "git worktree add --detach" "$SG_EXT_DIR"
+assert_ask_reason_matches "stash guidance: per-issue helpers require a managed issue worktree and Loom" \
+    "git stash drop" "Loom-managed issue worktree.*worktree\.sh is installed.*snapshot <issue-number>" "$SG_EXT_DIR"
 # The collision ask never recommends the pop wrapper (that is a main-checkout concern).
 assert_ask_reason_lacks "stash guidance: collision ask does not name safe-stash-pop.sh" \
     "git stash pop" "safe-stash-pop\.sh" "$SG_WT"
@@ -6600,7 +6630,7 @@ read -r SG_SOLO_MAIN SG_SOLO_WT <<< "$(make_wt_confinement_repo)"
 assert_allow "stash guidance: recovery from a linked worktree with no sibling stays allowed" \
     "git stash pop" "$SG_SOLO_WT"
 
-rm -rf "$SG_MAIN" "$SG_WRAP_MAIN" "$SG_SOLO_MAIN" "$(dirname "$SG_EXT_DIR")"
+rm -rf "$SG_MAIN" "$(dirname "$SG_WRAP_MAIN")" "$SG_SOLO_MAIN" "$(dirname "$SG_EXT_DIR")"
 unset _sg_sub
 
 echo ""

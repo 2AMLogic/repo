@@ -6089,14 +6089,9 @@ mark_expandable_dollars() {
 # GIT_WORK_TREE along the way, and (2) recognising --git-dir/--work-tree (both
 # `=`-joined and space-separated) in the same loop that already threads -C/-c.
 #
-# Output contract changed from one line to three (cwd / git-dir override /
-# work-tree override) so the caller can resolve --git-dir scope via
-# --git-common-dir rather than reusing the -C cd-and-rev-parse path verbatim --
-# --git-dir takes a .git directory, not a worktree path, and cd-ing into it
-# then asking git to "rev-parse --show-toplevel" is not the same operation git
-# itself performs when --git-dir/--work-tree are passed explicitly. The only
-# caller of this function is the stash pre-check block below; no other
-# consumer or test calls it directly, so widening the contract here is safe.
+# The first three output lines carry cwd, git-dir and work-tree for scope
+# resolution. A fourth line is present only for the matched pop. It carries
+# preview arguments for the wrapper, or "manual" for unrecognized operands.
 #
 # repo#204 review: -C and --git-dir/GIT_DIR COMPOSE, and git applies -C first
 # no matter where it sits in the argument order -- a relative --git-dir /
@@ -6110,6 +6105,21 @@ mark_expandable_dollars() {
 # =============================================================================
 resolve_stash_cwd() {
     printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
+    # Only render known literal arguments. The wrapper resolves the ref with
+    # rev-parse, so spell out the reflog selector for Git numeric shorthand.
+    function pop_preview_args(toks, first, last,    j, arg, ref, opts, sq) {
+        for (j = first; j <= last; j++) {
+            if (toks[j] == "") continue  # trailing whitespace in the segment
+            arg = strip_cd_quoting(toks[j])
+            if (arg == "--index") { opts = "--index "; continue }
+            if (ref != "") return "manual"
+            if (arg ~ /^[0-9]+$/) ref = "stash@{" arg "}"
+            else if (arg ~ /^(refs\/)?stash(@\{[0-9]+\})?$/) ref = arg
+            else return "manual"
+        }
+        sq = sprintf("%c", 39)
+        return opts sq (ref == "" ? "stash@{0}" : ref) sq
+    }
     BEGIN { curcwd = startcwd; found = 0; UNK = unknown_cwd(); QS_MARK = 1 }
     {
         $0 = qsplit($0)   # quote-aware segmentation
@@ -6278,6 +6288,7 @@ resolve_stash_cwd() {
                     print gitcwd
                     print gitdirarg
                     print worktreearg
+                    if (toks[gi + 1] == "pop") print pop_preview_args(toks, gi + 2, m)
                     found = 1
                     exit
                 }
@@ -12472,16 +12483,6 @@ _stash_is_create=false
 if echo "$COMMAND_STASH_SCAN" | grep -qE '(^|[;&|(`]|[[:space:]])([A-Za-z_][A-Za-z0-9_]*=[^;&|[:space:]]*[[:space:]]+)*git[[:space:]]+([^;&|]*[[:space:]]+)?stash[[:space:]]+(pop|drop|clear)([[:space:]]|[;&|)`]|$)'; then
     _stash_is_recover=true
 fi
-# POP-only detection (loom#6501). `pop` alone has a scriptable safe equivalent
-# (`.loom/scripts/safe-stash-pop.sh`); `drop`/`clear` destroy an entry outright
-# with nothing to verify afterwards. Tracked separately so the main-checkout ask
-# names the wrapper only when it actually applies. Same scan, same boundaries
-# as the recover pattern above, narrowed to the `pop` subcommand.
-_stash_is_pop=false
-if [[ "$_stash_is_recover" == true ]] \
-   && echo "$COMMAND_STASH_SCAN" | grep -qE '(^|[;&|(`]|[[:space:]])([A-Za-z_][A-Za-z0-9_]*=[^;&|[:space:]]*[[:space:]]+)*git[[:space:]]+([^;&|]*[[:space:]]+)?stash[[:space:]]+pop([[:space:]]|[;&|)`]|$)'; then
-    _stash_is_pop=true
-fi
 # CREATE detection (stash_create_invoked, loom#5754): `git stash`, `push`,
 # `save`, or an option-prefixed create. Used ONLY by the create-side redirect
 # deny inside the linked-worktree branch below; creates elsewhere stay allowed.
@@ -12493,11 +12494,13 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
     _stash_effective_cwd="$CWD"
     _stash_effective_gitdir=""
     _stash_effective_worktree=""
+    _stash_pop_args=""
     if [[ -n "$CWD" ]]; then
         _stash_resolved=$(resolve_stash_cwd "$COMMAND_NO_COMMENT" "$CWD")
         _stash_effective_cwd=$(printf '%s\n' "$_stash_resolved" | sed -n '1p')
         _stash_effective_gitdir=$(printf '%s\n' "$_stash_resolved" | sed -n '2p')
         _stash_effective_worktree=$(printf '%s\n' "$_stash_resolved" | sed -n '3p')
+        _stash_pop_args=$(printf '%s\n' "$_stash_resolved" | sed -n '4p')
         [[ -z "$_stash_effective_cwd" ]] && _stash_effective_cwd="$CWD"
     fi
     # repo#600: resolve_stash_cwd() reports the _LOOM_UNKNOWN_CWD sentinel
@@ -12591,26 +12594,22 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
     if [[ -n "$_stash_toplevel" && -n "$_stash_common_parent" && "$_stash_toplevel" == "$_stash_common_parent" ]]; then
         # MAIN CHECKOUT. Only the RECOVERY half is gated; a stash create here
         # stays allowed (the create-side deny below is linked-worktree only).
-        #
-        # The ask NAMES the sanctioned replacements (loom#6076, loom#6501) so a
-        # headless caller that cannot answer it has a command to rerun with:
-        #   - `worktree.sh stash-push main` / `stash-pop main` anchor WIP to
-        #     refs/loom/stash-baseline/main and never touch refs/stash. Neither
-        #     spelling contains a raw `git stash pop|drop|clear`, so they never
-        #     reach this branch. This is a MESSAGE change only: the tier stays
-        #     ask, and WIP already on refs/stash still has to answer it.
-        #   - for a POP only, `safe-stash-pop.sh` — named only when it provably
-        #     exists under the main checkout (same "never name a replacement
-        #     that is not there" rule as the create-side redirect below), and
-        #     never for drop/clear, which have no safe equivalent. Still an ask,
-        #     not a deny: refs/stash has no sanctioned reader other than a pop,
-        #     so a deny would strand work rather than protect it.
         if [[ "$_stash_is_recover" == true ]]; then
             _stash_pop_hint=""
-            if [[ "$_stash_is_pop" == true && -f "$_stash_common_parent/.loom/scripts/safe-stash-pop.sh" ]]; then
-                _stash_pop_hint=" If you do need this entry back, use the verified wrapper instead of a raw pop: './.loom/scripts/safe-stash-pop.sh' — it snapshots the pre-pop tree, pops, verifies no conflict markers or unmerged index entries were left behind, and rolls the tree back (keeping the stash entry) when the pop conflicts, so it can never leave a tracked file carrying unresolved conflict markers for someone to commit (loom#6501; add --no-restore to keep a conflicted tree for manual resolution)."
+            _stash_wrapper="$_stash_toplevel/.loom/scripts/safe-stash-pop.sh"
+            if [[ -n "$_stash_pop_args" && -f "$_stash_wrapper" ]]; then
+                printf -v _stash_preview 'bash %q --repo %q --dry-run' "$_stash_wrapper" "$_stash_toplevel"
+                if [[ "$_stash_pop_args" == manual ]]; then
+                    _stash_pop_hint=" To use the preview below, supply the original stash ref and keep --index if the pop requested it.
+$_stash_preview [--index] <original-stash-ref>"
+                else
+                    _stash_pop_hint=" Preview the requested pop with
+$_stash_preview $_stash_pop_args"
+                fi
+                _stash_pop_hint+="
+Check the reported checkout, stash entry and index setting before rerunning without --dry-run. On conflict the wrapper rolls the tree back when safe (exit 3). Check the result before using the tree. Rollback can fail (exit 4), and --no-restore leaves conflicts in place (exit 5)."
             fi
-            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear in the MAIN checkout can destroy operator-preserved state — the main checkout's stash stack is operator-owned, not scratch space for an integration check. Run test-merges in an isolated worktree instead. For a clean-baseline-vs-diff comparison in the primary clone use './.loom/scripts/worktree.sh stash-push main' ... './.loom/scripts/worktree.sh stash-pop main', which anchors to refs/loom/stash-baseline/main and never touches refs/stash, so it needs no confirmation. To reconcile a quarantined 'loom-quarantine:' entry, replay it into the owning issue worktree ('git stash show -p <ref> | git -C .loom/worktrees/issue-<N> apply -') rather than popping it back into main. Set guards.stashScope:false, or export REPO_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'REPO_GUARD_STASH_SCOPE=0 git stash pop' prefix does not reach this hook, which runs as a separate process)${_stash_pop_hint}" "stash-scope:main-checkout"
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear in the MAIN checkout can destroy operator-preserved state. Inspect the shared stack with 'git stash list' before confirming recovery. For a clean baseline, run 'git worktree add --detach <new-path> HEAD' from the main checkout. If ./.loom/scripts/worktree.sh is installed there, you can also run './.loom/scripts/worktree.sh stash-push main' before the comparison and './.loom/scripts/worktree.sh stash-pop main' afterward. This pair uses refs/loom/stash-baseline/main. To reconcile a quarantined 'loom-quarantine:' entry, find the owning worktree with 'git worktree list' and replay the patch from main with 'git stash show -p <ref> | git -C <owning-worktree> apply -'. Set guards.stashScope:false or export REPO_GUARD_STASH_SCOPE=0 in the agent's own environment before the session to disable this ask. An inline assignment on the Git command does not reach this hook.)${_stash_pop_hint}" "stash-scope:main-checkout"
         fi
     elif [[ -n "$_stash_toplevel" && -n "$_stash_common_parent" ]]; then
         # cwd is a linked worktree, not the main checkout. Count the repo's
@@ -12644,7 +12643,7 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
             fi
         fi
         if [[ "$_stash_is_recover" == true && "$_stash_worktree_count" -ge 3 ]]; then
-            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear from a linked worktree can destroy ANOTHER builder's WIP — refs/stash is a single stack SHARED across every linked worktree of this repo, not per-worktree, and $((_stash_worktree_count - 1)) linked worktrees are currently active. Use './.loom/scripts/worktree.sh snapshot <issue-number>' instead of git stash for ad-hoc WIP, or './.loom/scripts/worktree.sh stash-push <issue-number>' + 'stash-pop <issue-number>' for a clean-baseline-vs-diff comparison — neither touches the shared refs/stash stack, so neither needs this ask; set guards.stashScope:false, or export REPO_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'REPO_GUARD_STASH_SCOPE=0 git stash pop' prefix does not reach this hook, which runs as a separate process)" "stash-scope:worktree-collision"
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear from a linked worktree can destroy ANOTHER builder's WIP. The $((_stash_worktree_count - 1)) linked worktrees share a single refs/stash stack. Inspect it with 'git stash list' before confirming recovery. For a clean baseline, leave your WIP in place and run 'git worktree add --detach <new-path> HEAD' from the checkout you want to compare. For a Loom-managed issue worktree, if ./.loom/scripts/worktree.sh is installed in the main checkout, run './.loom/scripts/worktree.sh snapshot <issue-number>' there to save a patch, or './.loom/scripts/worktree.sh stash-push <issue-number>' and './.loom/scripts/worktree.sh stash-pop <issue-number>' for a baseline comparison. Set guards.stashScope:false or export REPO_GUARD_STASH_SCOPE=0 in the agent's own environment before the session to disable this ask. An inline assignment on the Git command does not reach this hook.)" "stash-scope:worktree-collision"
         fi
     elif [[ "$_stash_is_recover" == true && ( "$_stash_effective_cwd" != "$CWD" || -n "$_stash_effective_gitdir" ) ]]; then
         # A `cd <dir>` prefix, or a --git-dir/GIT_DIR override, resolved to a
