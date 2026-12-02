@@ -568,6 +568,47 @@ sky' --help"
 assert_allow "#5260: an escaped apostrophe and semicolon stay inside the argument" \
     "gh release view \$'team\\'s; blue' --help"
 
+# These quoting cases exercise both the release and Docker checks through
+# the hook. Feed it command text so Bash does not expand the escapes first.
+for escape in a b e E f n r t v; do
+    assert_allow "#5260: ANSI-C escape $escape stays in the release verb" \
+        "gh release \$'delete\\$escape' --help"
+done
+assert_allow "ANSI-C whitespace in shell assignments" \
+    "NL=\$'\n' TAB=\$'\t' echo ok"
+assert_allow "ANSI-C whitespace in IFS before rm" \
+    "IFS=\$'\n' rm -v foo"
+assert_allow "ANSI-C whitespace in env assignments" \
+    "env A=\$'1\n2' B=\$'3\n4' echo hi"
+assert_allow "ssh tr takes two quoted whitespace arguments" \
+    "ssh host tr \$'\t' \$'\n'"
+assert_allow "find passes quoted whitespace to printf" \
+    "find . -exec printf \$'\t' \$'\n' {} +"
+assert_allow "docker exec passes quoted whitespace to tr" \
+    "docker exec app tr \$'\t' \$'\n'"
+assert_allow "kubectl exec passes quoted whitespace to tr" \
+    "kubectl exec pod -- tr \$'\t' \$'\n'"
+assert_allow "ssh grep takes two quoted patterns containing tabs" \
+    "ssh host grep -F \$'a\tb' \$'c\td'"
+assert_allow "unresolved shell assignment values before echo" \
+    "NL=\$'\x0a' TAB=\$'\x09' echo ok"
+assert_allow "unresolved IFS before rm" \
+    "IFS=\$'\x0a' rm -v foo"
+assert_allow "unresolved env assignment values before echo" \
+    "env A=\$'\x0a' B=\$'\x09' echo hi"
+assert_allow "wrapped env assignments with unresolved values before rm" \
+    "ssh host env NL=\$'\x0a' TAB=\$'\x09' rm -v foo"
+assert_allow "a gh path in an env assignment is data" \
+    "ssh host env TOOL=\$'\x0a'/gh release $ansi_word --help"
+assert_allow "a Docker path in an env assignment is data" \
+    "ssh host env TOOL=\$'\x0a'/docker rm -v foo"
+assert_allow "two unresolved tr operands at the end of an ssh command" \
+    "ssh host tr \$'\x09' \$'\x0a'"
+assert_ask "#5260: release deletion after an unresolved assignment still asks" \
+    "NL=\$'\x0a' gh release 'delete' --help"
+assert_ask "#5823: volume removal after an unresolved env assignment still asks" \
+    "env NL=\$'\x0a' docker rm '-v' --help"
+
 assert_allow "#5260: gh release delete-asset no longer false-asks" \
     "gh release delete-asset v0.18.0 repo-daemon-aarch64-unknown-linux-gnu -y"
 

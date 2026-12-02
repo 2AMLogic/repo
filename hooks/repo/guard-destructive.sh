@@ -11237,6 +11237,7 @@ done
 # =============================================================================
 _CMDWORD_AWK='
 function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
+function cw_assignment(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*=/ }
 function cw_base(w,   k) {
     k = index(w, "/")
     while (k > 0) { w = substr(w, k + 1); k = index(w, "/") }
@@ -11302,7 +11303,7 @@ function cw_resolve_raw(toks, m,   j, t, b, nj) {
     while (j <= m) {
         t = toks[j]
         if (t == "") { j++; continue }
-        if (t ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+        if (cw_assignment(t)) { j++; continue }
         b = cw_base(cw_unq(t))
         if (b == "!" || b == "{" || b == "(" || b == "if" || b == "then" ||
             b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
@@ -11361,7 +11362,17 @@ function cw_resolve_raw(toks, m,   j, t, b, nj) {
 # An ANSI-C escape we cannot decode marks the word unresolved. Both callers
 # consult that marker in positions that can change their decision.
 _SH_WORDS_AWK='
-BEGIN { SH_UNKNOWN = sprintf("%c", 14) }
+BEGIN {
+    SH_UNKNOWN = sprintf("%c", 14)
+    SH_CONTROL["a"] = "\a"
+    SH_CONTROL["b"] = "\b"
+    SH_CONTROL["e"] = SH_CONTROL["E"] = sprintf("%c", 27)
+    SH_CONTROL["f"] = "\f"
+    SH_CONTROL["n"] = "\n"
+    SH_CONTROL["r"] = "\r"
+    SH_CONTROL["t"] = "\t"
+    SH_CONTROL["v"] = "\v"
+}
 function sh_split_segs(s, out,   raw, segs, n, i, seg, mk, k, cnt) {
     mk = sprintf("%c", 5)
     split("", out)
@@ -11409,6 +11420,7 @@ function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ)
             else if (c == "\\" && i < n) {
                 nc = substr(seg, i + 1, 1)
                 if (nc == "\\" || nc == SQ || nc == DQ || nc == "?") w = w nc
+                else if (nc in SH_CONTROL) w = w SH_CONTROL[nc]
                 else w = w SH_UNKNOWN
                 i += 2
                 continue
@@ -11510,6 +11522,9 @@ function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ)
     return cnt
 }
 function sh_unresolved(word) { return index(word, SH_UNKNOWN) != 0 }
+function sh_command_matches(word, name) {
+    return !cw_assignment(word) && (cw_base(word) == name || sh_unresolved(word))
+}
 function sh_nested_command(word, name) {
     return word ~ /[ \t]/ && (index(word, name) || index(word, "$" sprintf("%c", 39)))
 }
@@ -11518,7 +11533,7 @@ function sh_nested_command(word, name) {
 function sh_command_index(words, m,   c, i) {
     c = cw_resolve(words, m)
     for (i = 1; i <= c; i++)
-        if (sh_unresolved(words[i])) return -1
+        if (!cw_assignment(words[i]) && sh_unresolved(words[i])) return -1
     return c
 }
 '
@@ -11530,7 +11545,8 @@ gh_release_delete_ask() {
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
     BEGIN { QS_MARK = 1; buf = "" }
     function gh_rel_del_check(words, m, c,   j, tok) {
-        if (cw_base(words[c]) != "gh" && !sh_unresolved(words[c])) return 0
+        if (m - c + 1 < 3) return 0  # gh release delete
+        if (!sh_command_matches(words[c], "gh")) return 0
         j = c + 1
         while (j <= m) {
             tok = words[j]
@@ -13145,7 +13161,8 @@ docker_rm_volumes_ask() {
     # Keep scanning so each later assignment replaces the previous decision.
     function volume_may_be_enabled(val) { return val !~ /^(0|f|F|false|False|FALSE)$/ }
     function docker_rm_check(words, m, c,   j, tok, name, rest, eq, flags, val, init, last, vol) {
-        if (cw_base(words[c]) != "docker" && !sh_unresolved(words[c])) return 0
+        if (m - c + 1 < 3) return 0  # docker rm -v
+        if (!sh_command_matches(words[c], "docker")) return 0
         j = c + 1
         while (j <= m) {
             tok = words[j]
