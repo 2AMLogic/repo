@@ -1152,6 +1152,85 @@ assert_allow "realpath capture preserves a quoted literal backslash" \
 assert_allow "cd/pwd capture preserves a quoted literal backslash" \
     "W=\$(cd '$backslash_dir' && pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
 
+# Bare cd, background AND/OR lists, declaration attributes/scope, and field
+# splitting (review 7345151758).
+assert_ask "bare cd from a managed worktree makes cwd unknown before pwd capture" \
+    "cd; W=\$(pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+assert_ask "bare cd after cd to a managed worktree invalidates pwd capture" \
+    "cd '$FORCE_ATTACHED_WT'; cd; W=\$(pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "bare cd chained with && invalidates pwd capture" \
+    "cd && W=\$(pwd) && $force_path_check" "$FORCE_ATTACHED_WT"
+assert_ask "cd inside a background AND/OR list does not update parent cwd" \
+    "cd '$FORCE_ATTACHED_WT' && : & wait; W=\$(pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd inside a multiline if-block does not prove cwd after fi" \
+    "if false; then
+  cd '$FORCE_ATTACHED_WT'
+fi
+W=\$(pwd)
+$force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd inside a multiline subshell does not prove cwd after closing paren" \
+    "(
+  cd '$FORCE_ATTACHED_WT'
+)
+W=\$(pwd)
+$force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd ~ after HOME rebind makes cwd unknown" \
+    "HOME=/tmp; cd ~; W=\$(pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+
+for bg_binding in "W='$FORCE_ATTACHED_WT'" "export W='$FORCE_ATTACHED_WT'" "declare W='$FORCE_ATTACHED_WT'"; do
+    assert_ask "background AND/OR list keeps binding out of parent state ($bg_binding)" \
+        "$bg_binding && : & wait; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+assert_ask "background AND/OR list containing a grouped command keeps binding out of parent state" \
+    "W='$FORCE_ATTACHED_WT' && (echo a; echo b) & wait; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "background AND/OR list keeps cd/pwd capture out of parent state" \
+    "W=\$(cd '$FORCE_ATTACHED_WT'; pwd) && : & wait; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "multiline subshell assignment does not leak into parent state" \
+    "(
+  W='$FORCE_ATTACHED_WT'
+)
+$force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "foreground binding separated by semicolon before background job stays proven" \
+    "W='$FORCE_ATTACHED_WT'; : & wait; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
+assert_ask "declare -u transforms assigned value and stays unknown" \
+    "declare -u W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "declare -l transforms assigned value and stays unknown" \
+    "declare -l W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "declare -i evaluates arithmetic and stays unknown" \
+    "declare -i W=2+3; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "declare -i on a worktree path stays unknown" \
+    "declare -i W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "sticky declare -u attribute poisons a subsequent pwd capture" \
+    "declare -u W; cd '$FORCE_ATTACHED_WT' && W=\$(pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "top-level local declaration fails in bash and stays unknown" \
+    "local W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "declare -p does not assign and stays unknown" \
+    "declare -p W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "quoted value-transforming option declare \"-u\" stays unknown" \
+    "declare \"-u\" W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "readonly variable poisons a subsequent realpath capture" \
+    "readonly W=/tmp; W=\$(realpath '$FORCE_ATTACHED_WT'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "export with quoted LHS poisons prior proven binding" \
+    "W='$FORCE_ATTACHED_WT'; export \"W=/tmp\"; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "plain declare assignment stays proven" \
+    "declare W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "declare -x assignment stays proven" \
+    "declare -x W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "plain readonly assignment stays proven" \
+    "readonly W='$FORCE_ATTACHED_WT'; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
+colon_dir="$FORCE_ATTACHED_WT/left:right"
+mkdir "$colon_dir"
+assert_ask "unquoted -C expansion after IFS=: stays unknown (field splitting)" \
+    "IFS=:; W='$colon_dir'; git -C \$W push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
+assert_allow "quoted -C expansion after IFS=: resolves to the feature worktree (control)" \
+    "IFS=:; W='$colon_dir'; git -C \"\$W\" push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
+assert_ask "unquoted cd expansion after IFS=: stays unknown (field splitting)" \
+    "IFS=:; W='$colon_dir'; cd \$W && git push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
+assert_allow "quoted cd expansion after IFS=: resolves to the feature worktree (control)" \
+    "IFS=:; W='$colon_dir'; cd \"\$W\" && git push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
+
 # The command is data: a substitution that WOULD create a file if run must
 # leave no file behind, and its assignment must not count as a proven path.
 FORCE_16496_MARK="$(mktemp -u "${TMPDIR:-/tmp}/repo-16496-executed.XXXXXX")"

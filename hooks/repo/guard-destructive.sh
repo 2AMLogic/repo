@@ -2755,8 +2755,15 @@ parse_force_ops() {
     # needs runtime expansion is UNKNOWN, and so is a relative operand from
     # an unknown or empty base. An empty operand (git -C "") leaves base
     # unchanged.
+    function fo_home() {
+        return (fo_env_dirty || ("HOME" in varmap)) ? "" : home
+    }
+    function fo_clear_vars() {
+        split("", varmap)
+        fo_env_dirty = 1
+    }
     function fo_join(base, raw) {
-        return fo_join_path(base, static_path_word(raw, home))
+        return fo_join_path(base, static_path_word(raw, fo_home()))
     }
     function fo_join_path(base, v) {
         if (v == UNK) return UNK
@@ -2975,20 +2982,19 @@ parse_force_ops() {
     # fail closed, exactly the verdict the operand had before.
     #
     # fo_resolve_var(raw) -- the varmap value a -C / cd operand refers to, or
-    # "" when raw is not a bare $NAME / ${NAME} reference (optionally wrapped
-    # in one pair of double quotes, optionally followed by a literal suffix)
-    # or its value is not statically known. A single-quoted operand is a
-    # literal string of dollars to the shell and never resolves.
-    function fo_resolve_var(raw,   v, vname, rest, vv, quoted) {
-        # Inside an opaque block (function body, case arm, brace group) execution
-        # is deferred or conditional, so outer varmap bindings cannot be trusted.
-        if (FL_OPQ > 0) return ""
+    # "" when raw is not a single double-quoted "$NAME" / "${NAME}" reference
+    # (optionally followed by a literal suffix inside the same double quotes)
+    # or its value is not statically known. Single-quoted operands are literal
+    # dollars, and unquoted expansions can split on IFS or expand globs, so
+    # both return "".
+    function fo_resolve_var(raw,   v, vname, rest, vv) {
+        # Inside an opaque block, conditional/loop construct, or subshell,
+        # execution may be deferred, repeated, or scoped differently, so outer
+        # varmap bindings cannot be trusted.
+        if (FL_OPQ > 0 || fo_cond_depth > 0 || fo_subshell_depth > 0) return ""
         v = raw
-        quoted = (substr(v, 1, 1) == DQ1)
-        if (quoted) {
-            if (length(v) < 3 || substr(v, length(v), 1) != DQ1) return ""
-            v = substr(v, 2, length(v) - 2)
-        }
+        if (length(v) < 3 || substr(v, 1, 1) != DQ1 || substr(v, length(v), 1) != DQ1) return ""
+        v = substr(v, 2, length(v) - 2)
         if (match(v, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
             vname = substr(v, 3, RLENGTH - 3)
             rest = substr(v, RLENGTH + 1)
@@ -2998,12 +3004,11 @@ parse_force_ops() {
         } else {
             return ""
         }
+        if (index(rest, DQ1)) return ""
         if (!(vname in varmap)) return ""
         vv = varmap[vname]
         if (vv == "" || vv == AMBIG || substr(vv, 1, 1) == "$") return ""
-        # Unquoted expansion can split a value or expand a pathname pattern.
-        if (!quoted && vv ~ /[[:space:]*?\[]/) return ""
-        rest = cmdword_static(quoted ? DQ1 rest DQ1 : rest)
+        rest = cmdword_static(DQ1 rest DQ1)
         if (CMDW_UNKNOWN) return ""
         return vv rest
     }
@@ -3049,7 +3054,7 @@ parse_force_ops() {
         else if (v ~ /^`realpath[ \t]+[^`]+`$/) { inner = v; sub(/^`realpath[ \t]+/, "", inner); sub(/`$/, "", inner) }
         else return ""
         sub(/^[ \t]+/, "", inner); sub(/[ \t]+$/, "", inner)
-        return fo_capture_operand(inner, home, substr(v, 1, 1) == BQ1)
+        return fo_capture_operand(inner, fo_home(), substr(v, 1, 1) == BQ1)
     }
     # fo_extract_cdpwd_open(v) -- <path> when v is the OPEN half of a
     # NAME=$(cd <path> && pwd) / `cd <path> && pwd` assignment. ml_segment()
@@ -3065,7 +3070,7 @@ parse_force_ops() {
         else if (v ~ /^`cd[ \t]+[^`]*$/) { inner = v; sub(/^`cd[ \t]+/, "", inner); FO_BT = 1 }
         else return ""
         sub(/[ \t]+$/, "", inner)
-        return fo_capture_operand(inner, home, substr(v, 1, 1) == BQ1)
+        return fo_capture_operand(inner, fo_home(), substr(v, 1, 1) == BQ1)
     }
     # fo_strip_name_glue(raw) -- reduce a variable-name operand to the NAME it
     # binds, stripping any glued unquoted redirection (`NAME<f`, `NAME<<<x`)
@@ -3086,35 +3091,66 @@ parse_force_ops() {
         if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
         return nm
     }
-    # fo_record_assign_words(A, from, to, forget_only) -- record the assignment
-    # words A[from..to] into varmap, each through the carve-outs above. A bare
-    # name with no `=` (e.g. `local NAME`, `declare -a NAME`) or a subscripted/
-    # array-literal/nameref/conditional binding fails closed by marking NAME as
+    # fo_record_assign_words(A, from, to, forget_only, poison_attr) -- record
+    # the assignment words A[from..to] into varmap, each through the carve-outs
+    # above. A bare name with no `=` (e.g. `local NAME`, `declare -a NAME`), a
+    # subscripted/array-literal/quoted-LHS/conditional binding, or a variable
+    # carrying a transforming/readonly attribute fails closed by marking NAME as
     # AMBIG rather than leaving an earlier proven value intact.
-    function fo_record_assign_words(A, from, to, forget_only,   a, eq, nm, val, cf, rp, op, rd) {
+    function fo_record_assign_words(A, from, to, forget_only, poison_attr,   a, nj, eq, nm, val, cf, rp, op, rd) {
         for (a = from; a <= to; a++) {
+            nj = cd_redir_skip(A, a, to)
+            if (nj == -1) { fo_clear_vars(); return }
+            if (nj != a) { a = nj - 1; continue }
             eq = index(A[a], "=")
             if (eq < 2) {
                 nm = fo_strip_name_glue(A[a])
-                if (FO_NAME_UNDEC) { split("", varmap); return }
-                if (nm != "") varmap[nm] = AMBIG
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
                 continue
             }
             nm = substr(A[a], 1, eq - 1)
             if (substr(nm, length(nm), 1) == "+") {
                 nm = substr(nm, 1, length(nm) - 1)
                 sub(/\[.*$/, "", nm)
-                if (nm != "") varmap[nm] = AMBIG
+                if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
                 continue
             }
             if (index(nm, "[") > 0) {
                 sub(/\[.*$/, "", nm)
-                if (nm != "") varmap[nm] = AMBIG
+                if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
                 continue
             }
             val = substr(A[a], eq + 1)
+            if (nm in fo_attr_poison) {
+                varmap[nm] = AMBIG
+                continue
+            }
             if (forget_only || substr(val, 1, 1) == "(") {
                 varmap[nm] = AMBIG
+                if (poison_attr) fo_attr_poison[nm] = 1
                 continue
             }
             # A later && operand can rely on this assignment. At the end
@@ -3134,23 +3170,28 @@ parse_force_ops() {
             } else if ((op = fo_extract_cdpwd_open(val)) != "") {
                 # loom#9312: the open half; its pwd) close is checked at the
                 # top of the next non-empty segment
-                pending_cdpwd_name = nm; pending_cdpwd_path = op; pending_cdpwd_bt = FO_BT
+                if ((fo_env_dirty || ("CDPATH" in varmap)) && op !~ /^(\/|\.\.?(\/|$))/) {
+                    varmap[nm] = AMBIG
+                } else {
+                    pending_cdpwd_name = nm; pending_cdpwd_path = op; pending_cdpwd_bt = FO_BT
+                }
             } else {
                 # An assignment RHS uses shell quote removal. Keep runtime
                 # expansions, assignment-specific :~ expansion, redirections
                 # and conflicting assignments unknown.
-                rd = static_path_word(val, home)
+                rd = static_path_word(val, fo_home())
                 if (rd == UNK || redir_pos(val) || index(val, ":~") || index(rd, "$") || index(rd, BQ1) || \
                     ((nm in varmap) && varmap[nm] != rd)) rd = AMBIG
                 varmap[nm] = rd
             }
+            if (poison_attr) fo_attr_poison[nm] = 1
         }
     }
     # fo_record_assigns(text, forget_only) -- fo_record_assign_words() over the
     # shell words of text.
     function fo_record_assigns(text, forget_only,   na, AW) {
         na = shell_words(text, AW)
-        fo_record_assign_words(AW, 1, na, forget_only)
+        fo_record_assign_words(AW, 1, na, forget_only, 0)
     }
     # fo_forget_vars(T, from, to, cmd, seg) -- AMBIG every variable-name operand
     # for builtins that bind by name (unset, read, mapfile, readarray, getopts,
@@ -3166,7 +3207,7 @@ parse_force_ops() {
                 return
             }
             nm = fo_strip_name_glue(T[from])
-            if (FO_NAME_UNDEC) { split("", varmap); return }
+            if (FO_NAME_UNDEC) { fo_clear_vars(); return }
             if (nm != "") varmap[nm] = AMBIG
             return
         }
@@ -3175,11 +3216,11 @@ parse_force_ops() {
             got_optstr = 0
             for (q = from; q <= to; q++) {
                 nj = cd_redir_skip(T, q, to)
-                if (nj == -1) { split("", varmap); return }
+                if (nj == -1) { fo_clear_vars(); return }
                 if (nj != q) { q = nj - 1; continue }
                 if (!got_optstr) { got_optstr = 1; continue }
                 nm = fo_strip_name_glue(T[q])
-                if (FO_NAME_UNDEC) { split("", varmap); return }
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
                 if (nm != "") varmap[nm] = AMBIG
                 return
             }
@@ -3187,17 +3228,17 @@ parse_force_ops() {
         }
         for (q = from; q <= to; q++) {
             nj = cd_redir_skip(T, q, to)
-            if (nj == -1) { split("", varmap); return }
+            if (nj == -1) { fo_clear_vars(); return }
             if (nj != q) { q = nj - 1; continue }
             tok = T[q]
             if (substr(tok, 1, 1) == "-") {
                 if (tok == "--") {
                     for (q = q + 1; q <= to; q++) {
                         nj = cd_redir_skip(T, q, to)
-                        if (nj == -1) { split("", varmap); return }
+                        if (nj == -1) { fo_clear_vars(); return }
                         if (nj != q) { q = nj - 1; continue }
                         nm = fo_strip_name_glue(T[q])
-                        if (FO_NAME_UNDEC) { split("", varmap); return }
+                        if (FO_NAME_UNDEC) { fo_clear_vars(); return }
                         if (nm != "") varmap[nm] = AMBIG
                     }
                     return
@@ -3206,7 +3247,7 @@ parse_force_ops() {
                     opt = tok
                     if (sub(/^-[rseE]*a/, "", opt) && opt != "") {
                         nm = fo_strip_name_glue(opt)
-                        if (FO_NAME_UNDEC) { split("", varmap); return }
+                        if (FO_NAME_UNDEC) { fo_clear_vars(); return }
                         if (nm != "") varmap[nm] = AMBIG
                         continue
                     }
@@ -3217,7 +3258,7 @@ parse_force_ops() {
                 continue
             }
             nm = fo_strip_name_glue(tok)
-            if (FO_NAME_UNDEC) { split("", varmap); return }
+            if (FO_NAME_UNDEC) { fo_clear_vars(); return }
             if (nm != "") varmap[nm] = AMBIG
         }
     }
@@ -3227,7 +3268,7 @@ parse_force_ops() {
     function fo_forget_printf(T, from, to,   q, nj, tok, rp, opt, target, nm, c1, c2) {
         for (q = from; q <= to; q++) {
             nj = cd_redir_skip(T, q, to)
-            if (nj == -1) { split("", varmap); return }
+            if (nj == -1) { fo_clear_vars(); return }
             if (nj != q) { q = nj - 1; continue }
             tok = T[q]
             rp = redir_pos(tok)
@@ -3238,7 +3279,7 @@ parse_force_ops() {
             if (!CMDW_UNKNOWN && opt == "-v") {
                 if (q < to) {
                     nm = fo_strip_name_glue(T[q + 1])
-                    if (FO_NAME_UNDEC) { split("", varmap); return }
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
                     if (nm != "") varmap[nm] = AMBIG
                     q++
                 }
@@ -3246,7 +3287,7 @@ parse_force_ops() {
             }
             if (!CMDW_UNKNOWN && substr(opt, 1, 2) == "-v" && length(opt) > 2) {
                 nm = fo_strip_name_glue(substr(opt, 3))
-                if (FO_NAME_UNDEC) { split("", varmap); return }
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
                 if (nm != "") varmap[nm] = AMBIG
                 continue
             }
@@ -3258,7 +3299,7 @@ parse_force_ops() {
                 }
                 if (substr(target, 1, 2) == "-v" && length(target) > 2) {
                     nm = fo_strip_name_glue(substr(target, 3))
-                    if (FO_NAME_UNDEC) { split("", varmap); return }
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
                     if (nm != "") varmap[nm] = AMBIG
                     continue
                 }
@@ -3269,7 +3310,7 @@ parse_force_ops() {
     # every non-git segment that can rebind or shadow a shell variable. Strips
     # compound/function/negation prefixes, leading redirections, assignment
     # prefixes and wrapper builtins before inspecting the actual builtin.
-    function fo_check_rebind(T, m, seg, base_fonly,   s, ns, stripped, bw, brp, bq, nameref, v, rk) {
+    function fo_check_rebind(T, m, seg, base_fonly,   s, ns, stripped, bw, brp, bq, decl_fonly, decl_poison, opt, v, rk) {
         # Automatic fd redirection `{VAR}>...` on any command mutates VAR.
         for (s = 1; s <= m; s++) {
             if (match(T[s], /^\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/)) {
@@ -3297,7 +3338,7 @@ parse_force_ops() {
                 stripped = 1; s += 2; continue
             }
             ns = cd_redir_skip(T, s, m)
-            if (ns == -1) { split("", varmap); return }
+            if (ns == -1) { fo_clear_vars(); return }
             if (ns != s) { stripped = 1; s = ns; continue }
             break
         }
@@ -3313,18 +3354,18 @@ parse_force_ops() {
                     rk = ns
                 }
                 if (rk > m) {
-                    fo_record_assign_words(T, s, bq - 1, 1)
+                    fo_record_assign_words(T, s, bq - 1, 1, 0)
                     return
                 }
                 for (ns = s; ns < bq; ns++) {
-                    if (T[ns] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(T, ns, ns, 1)
+                    if (T[ns] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(T, ns, ns, 1, 0)
                 }
                 s = bq
                 if (s > m) return
             }
             while (s <= m) {
                 bw = cmdword_static(T[s])
-                if (CMDW_UNKNOWN) { split("", varmap); return }
+                if (CMDW_UNKNOWN) { fo_clear_vars(); return }
                 if (bw == "command" || bw == "builtin" || bw == "exec" || bw == "noglob" || bw == "time") {
                     s++
                     while (s <= m && T[s] ~ /^-/) s++
@@ -3345,23 +3386,40 @@ parse_force_ops() {
             return
         }
         bw = cmdword_static(bw)
-        if (CMDW_UNKNOWN) { split("", varmap); return }
+        if (CMDW_UNKNOWN) { fo_clear_vars(); return }
         if (bw == "unset" || bw == "read" || bw == "mapfile" || bw == "readarray" || \
             bw == "for" || bw == "getopts" || bw == "select") {
             fo_forget_vars(T, s + 1, m, bw, seg)
         } else if (bw == "eval" || bw == "source" || bw == "." || (bw in FN)) {
-            split("", varmap)
+            fo_clear_vars()
         } else if (bw == "export" || bw == "local" || bw == "declare" || bw == "typeset" || bw == "readonly") {
-            nameref = 0
+            # Allowlist only declaration forms whose scope and value-preserving
+            # semantics are portable across bash 3.2/5 and zsh: plain export,
+            # plain readonly (with sticky poison for later rebinds), and
+            # declare/typeset with no flags or only -x / --. Top-level local
+            # fails, and any other flag (-i/-l/-u/-n/-a/-A/-p/-f/-g/+/invalid)
+            # either transforms the value or can fail, so it fails closed and
+            # poisons sticky attributes on the named variables.
+            decl_fonly = (base_fonly || stripped || bw == "local")
+            decl_poison = (bw == "readonly")
             for (bq = s + 1; bq <= m; bq++) {
-                if (T[bq] == "--") { bq++; break }
-                if (T[bq] ~ /^[-+]/) {
-                    if (T[bq] ~ /^-.*n/) nameref = 1
+                ns = cd_redir_skip(T, bq, m)
+                if (ns == -1 || ns != bq || redir_pos(T[bq]) > 0) { decl_fonly = 1; break }
+            }
+            for (bq = s + 1; bq <= m; bq++) {
+                if (T[bq] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) break
+                opt = cmdword_static(T[bq])
+                if (CMDW_UNKNOWN) { decl_fonly = 1; decl_poison = 1; break }
+                if (opt == "--") { bq++; break }
+                if (opt ~ /^[-+]/) {
+                    if ((bw == "declare" || bw == "typeset") && opt ~ /^-x+$/) continue
+                    decl_fonly = 1
+                    decl_poison = 1
                     continue
                 }
                 break
             }
-            fo_record_assign_words(T, bq, m, (base_fonly || stripped || nameref))
+            fo_record_assign_words(T, bq, m, decl_fonly, decl_poison)
         } else if (bw == "printf") {
             fo_forget_printf(T, s + 1, m)
         } else if (bw == "let") {
@@ -3378,16 +3436,77 @@ parse_force_ops() {
             for (bq = s + 1; bq <= m; bq++) {
                 if (T[bq] == "-p" && bq < m) {
                     v = fo_strip_name_glue(T[bq + 1])
-                    if (FO_NAME_UNDEC) { split("", varmap); return }
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
                     if (v != "") varmap[v] = AMBIG
                     bq++
                 } else if (T[bq] ~ /^-p.+/) {
                     v = fo_strip_name_glue(substr(T[bq], 3))
-                    if (FO_NAME_UNDEC) { split("", varmap); return }
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
                     if (v != "") varmap[v] = AMBIG
                 }
             }
         }
+    }
+    # fo_list_ends_bg(segs, SK, i, n) -- 1 when the AND/OR list containing
+    # segment i is terminated by a top-level background `&` (`B`). A trailing
+    # `&` runs the entire preceding AND/OR list in a subshell, so assignments,
+    # declarations and `cd` anywhere in that list never take effect in the
+    # parent shell. Tracks compound-command nesting so `;` / `&` / newlines
+    # inside `( ... )`, `{ ...; }` or `if ... fi` do not prematurely end or
+    # background the outer list.
+    function fo_list_ends_bg(segs, SK, i, n,   j, k, carry, pdep, bdep, kdep, s, nw, W, w, tok, rp, in_cmd) {
+        carry = ""
+        pdep = 0; bdep = 0; kdep = 0
+        for (j = i + 1; j <= n; j++) {
+            k = SK[j]
+            if (k == "R") continue
+            if (pdep == 0 && bdep == 0 && kdep == 0) {
+                if (k == "B") return 1
+                if (k == "S" || k == "H") return 0
+                if (k == "N") {
+                    if (carry != "") {
+                        if (segs[j] !~ /^[ \t]*$/) carry = ""
+                    } else {
+                        return 0
+                    }
+                } else if (k == "A" || k == "O" || k == "P") {
+                    if (segs[j] ~ /^[ \t]*$/) carry = k
+                    else carry = ""
+                } else {
+                    return 0
+                }
+            }
+            s = segs[j]
+            if (s ~ /^[ \t]*$/) continue
+            nw = shell_words(s, W)
+            in_cmd = 1
+            for (w = 1; w <= nw; w++) {
+                tok = W[w]
+                rp = redir_pos(tok)
+                if (rp == 1) continue
+                if (rp > 1) tok = substr(tok, 1, rp - 1)
+                if (in_cmd) {
+                    if (tok == "{") { bdep++; continue }
+                    if (tok == "}") { if (bdep > 0) bdep--; in_cmd = 0; continue }
+                    if (tok == "if" || tok == "while" || tok == "until") { kdep++; continue }
+                    if (tok == "for" || tok == "select" || tok == "case") { kdep++; in_cmd = 0; continue }
+                    if (tok == "then" || tok == "elif" || tok == "else" || tok == "do" || tok == "!") continue
+                    if (tok == "fi" || tok == "done" || tok == "esac") { if (kdep > 0) kdep--; in_cmd = 0; continue }
+                    if (tok !~ /^\(\(/) {
+                        while (substr(tok, 1, 1) == "(") { pdep++; tok = substr(tok, 2) }
+                        if (tok == "") continue
+                    }
+                    in_cmd = 0
+                }
+                if (tok !~ /^\(\(/ && index(tok, "$(") == 0) {
+                    while (length(tok) > 0 && substr(tok, length(tok), 1) == ")") {
+                        if (pdep > 0) pdep--
+                        tok = substr(tok, 1, length(tok) - 1)
+                    }
+                }
+            }
+        }
+        return 0
     }
     BEGIN {
         SEP = sprintf("%c", 31)  # US (unit separator) — non-whitespace so bash
@@ -3405,9 +3524,13 @@ parse_force_ops() {
         # loom#6152: varmap / cd_proven / the open NAME=$(cd <path>) carry
         # (loom#9312). AMBIG marks a name whose value this scan cannot trust.
         split("", varmap)
+        split("", fo_attr_poison)
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
         cd_proven = 0
+        fo_env_dirty = 0
         fo_cond_depth = 0
+        fo_subshell_depth = 0
+        fo_subshell_pending_close = 0
         pending_cdpwd_name = ""
         pending_cdpwd_path = ""
         pending_cdpwd_bt = 0
@@ -3426,15 +3549,49 @@ parse_force_ops() {
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
+            if (fo_subshell_pending_close > 0) {
+                fo_subshell_depth -= fo_subshell_pending_close
+                if (fo_subshell_depth < 0) fo_subshell_depth = 0
+                fo_subshell_pending_close = 0
+            }
             # repo#601: control-flow context shared with the other cwd
             # trackers (see flow_begin / flow_cd in _CDWORD_AWK).
-            if (flow_begin(SK[i], seg)) curcwd = UNK
+            if (flow_begin(SK[i], seg)) { curcwd = UNK; cd_proven = 0 }
             kb = FL_EFF
             m = split(seg, toks, /[ \t]+/)
             if (m == 0) continue
             flow_track(seg)
             if (seg ~ /^(if|while|until|for|select)([ \t]|$)/) fo_cond_depth++
             else if (seg ~ /^(fi|done)([ \t<>]|$)/) { if (fo_cond_depth > 0) fo_cond_depth-- }
+            fo_s = seg
+            while (substr(fo_s, 1, 1) == "(" && substr(fo_s, 1, 2) != "((") {
+                fo_subshell_depth++
+                fo_s = substr(fo_s, 2)
+                sub(/^[ \t]+/, "", fo_s)
+            }
+            if (fo_subshell_depth > 0 && pending_cdpwd_name == "") {
+                fo_nw = shell_words(seg, fo_SW)
+                fo_last = ""
+                for (fo_wi = 1; fo_wi <= fo_nw; fo_wi++) {
+                    fo_wn = cd_redir_skip(fo_SW, fo_wi, fo_nw)
+                    if (fo_wn == -1) break
+                    if (fo_wn != fo_wi) { fo_wi = fo_wn - 1; continue }
+                    fo_last = fo_SW[fo_wi]
+                }
+                if (fo_last != "") {
+                    fo_rp = redir_pos(fo_last)
+                    if (fo_rp > 1) fo_last = substr(fo_last, 1, fo_rp - 1)
+                    if (fo_last !~ /^\(\(/) {
+                        fo_po = gsub(/\$\(/, "$(", fo_last)
+                        while (length(fo_last) > 0 && substr(fo_last, length(fo_last), 1) == ")") {
+                            if (fo_po > 0) fo_po--
+                            else fo_subshell_pending_close++
+                            fo_last = substr(fo_last, 1, length(fo_last) - 1)
+                        }
+                    }
+                }
+            }
+            fo_in_bg = fo_list_ends_bg(segs, SK, i, n)
             # loom#9312: the previous non-empty segment left an OPEN
             # NAME=$(cd <path> half. This one must be its pwd) / pwd` close,
             # and only across a && / ; / newline split (loom#9405): a pipe or
@@ -3454,7 +3611,7 @@ parse_force_ops() {
                 if (cdpwd_closed) {
                     cdpwd_dir = fo_join_path(curcwd, pending_cdpwd_path)
                     after_close = flow_next_kind(SK, i, n)
-                    varmap[pending_cdpwd_name] = (cdpwd_dir == UNK || after_close == "P" || after_close == "B") ? AMBIG : cdpwd_dir
+                    varmap[pending_cdpwd_name] = (cdpwd_dir == UNK || after_close == "P" || after_close == "B" || after_close == "O" || fo_in_bg) ? AMBIG : cdpwd_dir
                     pending_cdpwd_name = ""
                     continue
                 }
@@ -3491,30 +3648,40 @@ parse_force_ops() {
             # may itself be git (`$G reset --hard`), so it falls through to
             # the classification below, which fails closed on it.
             cdk = cd_seg_class(seg)
-            if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK }
+            if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK; cd_proven = 0 }
             if (cdk == "cd") {
-                if (flow_cd(kb, flow_next_kind(SK, i, n))) { curcwd = UNK; continue }
-                cdtok = CDW_ARG
-                if (cdtok != "" && cdtok != "-") {
-                    # loom#6152: a $NAME the scan holds a proven value for is
-                    # used as that value, spelled as a quoted literal.
-                    cdres = fo_resolve_var(cdtok)
-                    if (cdres != "") cdtok = fo_lit(cdres)
-                    cdbase = curcwd
-                    # loom#5372: thread the operand DECODED (static_path_word:
-                    # quotes and escapes removed, tilde expanded), so a fully
-                    # or partially quoted literal reaches later segments as
-                    # the directory bash is really in. An operand that is not
-                    # a literal leaves the cwd unknown -- never a path with
-                    # the expansion spelled into it.
-                    cddir = static_path_word(cdtok, home)
-                    curcwd = fo_join_path(cdbase, cddir)
-                    # repo#625: a cd to a missing directory fails and stays put
-                    if (cd_unreached(cdtok, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
+                if (fo_cond_depth > 0 || fo_subshell_depth > 0 || skip_assign_words(seg) > 1 || \
+                    flow_cd(kb, fo_in_bg ? "B" : flow_next_kind(SK, i, n))) {
+                    curcwd = UNK; cd_proven = 0; continue
                 }
+                cdtok = CDW_ARG
+                # Bare `cd` jumps to $HOME and `cd -` jumps to $OLDPWD; mark
+                # cwd unknown so a later `$(pwd)` cannot copy the old directory.
+                if (cdtok == "" || cdtok == "-") {
+                    curcwd = UNK; cd_proven = 0; continue
+                }
+                # loom#6152: a $NAME the scan holds a proven value for is
+                # used as that value, spelled as a quoted literal.
+                cdres = fo_resolve_var(cdtok)
+                if (cdres != "") cdtok = fo_lit(cdres)
+                cdbase = curcwd
+                # loom#5372: thread the operand DECODED (static_path_word:
+                # quotes and escapes removed, tilde expanded), so a fully
+                # or partially quoted literal reaches later segments as
+                # the directory bash is really in. An operand that is not
+                # a literal leaves the cwd unknown -- never a path with
+                # the expansion spelled into it.
+                cddir = static_path_word(cdtok, fo_home())
+                if (cddir != UNK && cddir != "" && (fo_env_dirty || ("CDPATH" in varmap)) && cddir !~ /^(\/|\.\.?(\/|$))/) {
+                    curcwd = UNK
+                } else {
+                    curcwd = fo_join_path(cdbase, cddir)
+                }
+                # repo#625: a cd to a missing directory fails and stays put
+                if (cd_unreached(cdtok, cdbase, flow_next_kind(SK, i, n), fo_home())) curcwd = UNK
                 # cd_proven (loom#6724/#7532): the tracked cwd was set by a cd
                 # this scan followed, not merely seeded from the invocation cwd.
-                cd_proven = (curcwd != "" && curcwd != UNK)
+                if (cddir != "") cd_proven = (curcwd != "" && curcwd != UNK)
                 continue
             }
             # repo#612: the command word, the global options, the subcommand
@@ -3537,12 +3704,12 @@ parse_force_ops() {
             # loom#6152: a PURE assignment segment (nothing but NAME=value
             # words) takes effect before the next segment runs, so its
             # statically known values may feed a later $NAME. Inside an opaque
-            # or conditional construct, pipeline or background job, record only
-            # as AMBIG (poison prior values without proving new ones). An
-            # assignment PREFIX (`F=1 cmd ...`) is deliberately NOT recorded:
-            # the "$F" of cmd itself is expanded from the OUTER value, and the
-            # prefix does not outlive cmd.
-            fo_fonly = (FL_OPQ > 0 || fo_cond_depth > 0 || kb == "O" || kb == "P" || flow_next_kind(SK, i, n) == "P" || flow_next_kind(SK, i, n) == "B")
+            # or conditional construct, subshell, pipeline or background list,
+            # record only as AMBIG (poison prior values without proving new
+            # ones). An assignment PREFIX (`F=1 cmd ...`) is deliberately NOT
+            # recorded: the "$F" of cmd itself is expanded from the OUTER value,
+            # and the prefix does not outlive cmd.
+            fo_fonly = (FL_OPQ > 0 || fo_cond_depth > 0 || fo_subshell_depth > 0 || kb == "O" || kb == "P" || flow_next_kind(SK, i, n) == "P" || fo_in_bg)
             if (aoff > 1 && substr(seg, aoff) ~ /^[ \t]*$/) fo_record_assigns(substr(seg, 1, aoff - 1), fo_fonly)
             if (aoff > length(seg)) continue
             envgd_raw = ""; envwt_raw = ""; envgd_set = 0; envwt_set = 0
@@ -3580,7 +3747,7 @@ parse_force_ops() {
                 # redirections (`NAME=/x >/dev/null`): both mutate NAME in THIS
                 # shell even though tokens follow skip_assign_words().
                 for (a = 1; a <= na; a++) {
-                    if (AW[a] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(AW, a, a, 1)
+                    if (AW[a] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(AW, a, a, 1, 0)
                 }
                 rk = 1
                 while (rk <= m) {
@@ -3589,7 +3756,7 @@ parse_force_ops() {
                     rk = rnext
                 }
                 if (rk > m) {
-                    fo_record_assign_words(AW, 1, na, 1)
+                    fo_record_assign_words(AW, 1, na, 1, 0)
                     continue
                 }
             }
@@ -3602,7 +3769,7 @@ parse_force_ops() {
             if (FW_NOTRUN) continue
             if (FW_UNDEC) {
                 if (fo_undec_hit(T, m)) print FO_UNDEC SEP "@HEAD@"
-                split("", varmap)   # what runs here is unknown: it may assign
+                fo_clear_vars()     # what runs here is unknown: it may assign
                 continue
             }
             if (fs > m) continue
@@ -3616,7 +3783,7 @@ parse_force_ops() {
                 # fail closed when a decoded push/reset word AND a force flag
                 # follow it.
                 if (fo_any_sub(T, 2, m) && fo_any_force(T, 2, m)) print FO_UNDEC SEP "@HEAD@"
-                split("", varmap)   # or anything else, a function included
+                fo_clear_vars()     # or anything else, a function included
                 continue
             }
             if (gw != "git") {
