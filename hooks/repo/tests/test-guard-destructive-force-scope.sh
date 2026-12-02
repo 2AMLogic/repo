@@ -1100,6 +1100,58 @@ read -r OTHER</dev/null
 (( COUNT++ ))
 git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
 
+# Path proofs on an attached feature branch. The harness passes this text to
+# the hook as data. The dry-run push names no remote or refspec, so the hook
+# must resolve the branch through the supplied directory.
+force_path_check='git -C "$W" push --dry-run --force-with-lease'
+for binding in "W='$FORCE_ATTACHED_WT'" "export W='$FORCE_ATTACHED_WT'"; do
+    assert_allow "conditional binding is available to the next && operand ($binding)" \
+        "true && $binding && $force_path_check" "$FORCE_DETACHED_WT_REPO"
+    assert_ask "conditional binding expires at a semicolon ($binding)" \
+        "false && $binding; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+assert_ask "continued && assignment expires at the next list" \
+    "false &&
+W='$FORCE_ATTACHED_WT'
+$force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "an || alternative can run after a skipped assignment" \
+    "false && W='$FORCE_ATTACHED_WT' || $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "an independent binding survives the end of a conditional list" \
+    "W='$FORCE_ATTACHED_WT'; false && OTHER=unused; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "the semicolon inside a cd/pwd capture stays inside the && operand" \
+    "true && W=\$(cd '$FORCE_ATTACHED_WT'; pwd) && $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "the outer list boundary expires a conditional cd/pwd capture" \
+    "false && W=\$(cd '$FORCE_ATTACHED_WT' && pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
+capture_file="$FORCE_ATTACHED_WT/path-capture"
+file_check="cd '$FORCE_ATTACHED_WT'; W=\$(cat '$capture_file'); $force_path_check"
+printf '%s\n\n\n' "$FORCE_ATTACHED_WT" > "$capture_file"
+assert_allow "command substitution trims all trailing newlines" \
+    "$file_check" "$FORCE_DETACHED_WT_REPO"
+printf 'another line' >> "$capture_file"
+assert_ask "matching first line followed by more text leaves the path unknown" \
+    "$file_check" "$FORCE_DETACHED_WT_REPO"
+
+printf '%s\000extra' "$FORCE_ATTACHED_WT" > "$capture_file"
+assert_ask "a NUL cannot hide trailing file content from the comparison" \
+    "$file_check" "$FORCE_DETACHED_WT_REPO"
+
+mkdir "$FORCE_ATTACHED_WT/sample directory"
+assert_allow "escaped space in an assigned path reaches the feature worktree" \
+    "W=.loom/worktrees/issue-3/sample\\ directory; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "a partly quoted assignment reaches the same directory through cd" \
+    "W=.loom/worktrees/issue-3/sample\" directory\"; cd \"\$W\" && git push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
+assert_ask "an unquoted reference can split an assigned path containing whitespace" \
+    "W='$FORCE_ATTACHED_WT/sample directory'; git -C \$W push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
+
+# Quote removal also applies once to the path argument inside a capture.
+backslash_dir='.loom/worktrees/issue-3/back\slash'
+mkdir "$FORCE_DETACHED_WT_REPO/$backslash_dir"
+assert_allow "realpath capture preserves a quoted literal backslash" \
+    "W=\$(realpath '$backslash_dir'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "cd/pwd capture preserves a quoted literal backslash" \
+    "W=\$(cd '$backslash_dir' && pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
 # The command is data: a substitution that WOULD create a file if run must
 # leave no file behind, and its assignment must not count as a proven path.
 FORCE_16496_MARK="$(mktemp -u "${TMPDIR:-/tmp}/repo-16496-executed.XXXXXX")"
