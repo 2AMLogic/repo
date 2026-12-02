@@ -257,8 +257,8 @@ log_guard_decision() {
 # "PreToolUse:Bash hook error" which causes infinite retry loops.
 trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"; exit 0' ERR
 
-# Read stdin safely — if cat or jq fails, the ERR trap fires and we allow
-INPUT=$(cat 2>/dev/null) || INPUT=""
+# Read the hook input even when the submitted shell's PATH omits cat.
+INPUT=$(command -p cat 2>/dev/null) || INPUT=""
 
 # Verify jq is available before attempting to parse
 if ! command -v jq &>/dev/null; then
@@ -2655,6 +2655,21 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
 }
 '
 
+# Check that the shell would find the system utility, without invoking it.
+force_capture_utility_available() {
+    local selected standard search_prefix
+    selected=$(command -v "$1") || return 1
+    [[ "$selected" == /* && -f "$selected" && -x "$selected" ]] || return 1
+    # A cd can change lookup through relative or empty PATH entries before
+    # the match. Entries after it cannot affect which executable runs.
+    search_prefix=":${PATH-}:"
+    search_prefix=${search_prefix%%":${selected%/*}:"*}
+    case "$search_prefix:" in
+        *::*|*:[!/:]*) return 1 ;;
+    esac
+    standard=$(hash -r; command -p -v "$1") && [[ "$selected" -ef "$standard" ]]
+}
+
 # Parse force-op segments out of a command, emitting one TAB-separated
 # "<cpath>\t<target>" line per genuine git force-push / hard-reset. Portable awk
 # only (mirrors extract_rm_targets / lifecycle_or_cloud_reason segment parsing):
@@ -2721,11 +2736,14 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
 # identical to the pre-#350 empty-cpath fallback (`_fcwd="$CWD"` at the call
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
-    local unredacted=0 cdpath_set=0 phys_opt=0
+    local unredacted=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0
     [[ "$1" == "$COMMAND" ]] && unredacted=1
     [[ -n "${CDPATH:-}" ]] && cdpath_set=1
     [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
+    [[ "$1" == *cat* ]] && force_capture_utility_available cat && has_cat=1
+    [[ "$1" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
+    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
+        -v has_cat="$has_cat" -v has_realpath="$has_realpath" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
     # selected by sc.
@@ -2765,6 +2783,16 @@ parse_force_ops() {
     function fo_clear_vars() {
         split("", varmap)
         fo_env_dirty = 1
+    }
+    function fo_lookup_stable(cmd) {
+        # PATH (also path in zsh) and the shell command hash tables affect
+        # lookup even when no same-command function shadows the utility.
+        return !fo_env_dirty && !fo_lookup_dirty && !(cmd in FN) && \
+            !("PATH" in varmap) && !("path" in varmap) && !("BASH_CMDS" in varmap) && !("commands" in varmap)
+    }
+    # Assignment prefixes can persist on special builtins in POSIX mode.
+    function fo_note_lookup_prefix(word) {
+        if (word ~ /^(PATH|path|BASH_CMDS|commands)(\[.*\])?\+?=/) fo_lookup_dirty = 1
     }
     function fo_join(base, raw) {
         return fo_join_path(base, static_path_word(raw, fo_home()))
@@ -3224,6 +3252,9 @@ parse_force_ops() {
                 }
                 continue
             }
+            # The shell maintains these names as its directory changes.
+            # Even a literal assignment cannot establish an ordinary binding.
+            if (nm == "PWD" || nm == "OLDPWD" || nm == "DIRSTACK" || nm == "dirstack") continue
             val = substr(A[a], eq + 1)
             if (nm in fo_attr_poison) {
                 varmap[nm] = AMBIG
@@ -3241,10 +3272,10 @@ parse_force_ops() {
             if (!("pwd" in FN) && curcwd != "" && curcwd != UNK && (!fo_phys_uncertain || fo_physical_dir(curcwd) == curcwd) && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"")) {
                 # loom#6724/#9885: a bare pwd prints the cwd this scan tracks
                 varmap[nm] = curcwd
-            } else if (fo_file_capture_ok && !("cat" in FN) && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
+            } else if (fo_file_capture_ok && has_cat && fo_lookup_stable("cat") && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
                 # loom#7532: the file already holds the cd-proven cwd
                 varmap[nm] = curcwd
-            } else if (!("realpath" in FN) && (rp = fo_extract_realpath_path(val)) != "") {
+            } else if (has_realpath && fo_lookup_stable("realpath") && (rp = fo_extract_realpath_path(val)) != "") {
                 # loom#9312: self-contained, needs no cd trust; require a
                 # reachable directory and store its physical path
                 rd = fo_physical_dir(fo_join_path(curcwd, rp))
@@ -3276,6 +3307,7 @@ parse_force_ops() {
         fo_record_assign_words(AW, 1, na, forget_only, 0)
     }
     function fo_forget_mentions(text,   v) {
+        if (text ~ /(^|[^A-Za-z0-9_])(PATH|path|BASH_CMDS|commands)([^A-Za-z0-9_]|$)/) fo_lookup_dirty = 1
         for (v in varmap) {
             if (text ~ ("(^|[^A-Za-z0-9_])" v "([^A-Za-z0-9_]|$)")) varmap[v] = AMBIG
         }
@@ -3448,6 +3480,7 @@ parse_force_ops() {
                     return
                 }
                 for (ns = s; ns < bq; ns++) {
+                    fo_note_lookup_prefix(T[ns])
                     if (T[ns] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(T, ns, ns, 1, 0)
                 }
                 s = bq
@@ -3480,6 +3513,8 @@ parse_force_ops() {
             fo_forget_vars(T, s + 1, m, bw, seg)
         } else if (bw == "eval" || bw == "source" || bw == "." || (bw in FN)) {
             fo_clear_vars()
+        } else if (bw == "hash" || bw == "alias" || bw == "enable") {
+            fo_lookup_dirty = 1
         } else if (bw == "export" || bw == "local" || bw == "declare" || bw == "typeset" || bw == "readonly") {
             # Allowlist only declaration forms whose scope and value-preserving
             # semantics are portable across bash 3.2/5 and zsh: plain export,
@@ -3794,6 +3829,7 @@ parse_force_ops() {
             if (aoff > 1) {
                 na = shell_words(substr(seg, 1, aoff - 1), AW)
                 for (a = 1; a <= na; a++) {
+                    fo_note_lookup_prefix(AW[a])
                     if (AW[a] ~ /^GIT_DIR\+?=/) { envgd_raw = AW[a]; sub(/^GIT_DIR\+?=/, "", envgd_raw); envgd_set = 1; if (AW[a] ~ /^GIT_DIR\+=/) envgd_raw = "$" }
                     else if (AW[a] ~ /^GIT_WORK_TREE\+?=/) { envwt_raw = AW[a]; sub(/^GIT_WORK_TREE\+?=/, "", envwt_raw); envwt_set = 1; if (AW[a] ~ /^GIT_WORK_TREE\+=/) envwt_raw = "$" }
                 }

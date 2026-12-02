@@ -1130,6 +1130,53 @@ assert_allow "command substitution trims all trailing newlines" \
     "$file_check" "$FORCE_DETACHED_WT_REPO"
 assert_allow "export of a single stable file capture keeps its proven value" \
     "cd '$FORCE_ATTACHED_WT'; export W=\$(cat '$capture_file'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
+# Keep the hook's dependencies available while independently controlling
+# command lookup for the two external captures. All submitted text is data.
+capture_bin="$FORCE_DETACHED_WT_REPO/capture-bin"
+mkdir "$capture_bin"
+for tool in awk bash basename cmp dirname git grep jq sed tr; do
+    ln -s "$(type -P "$tool")" "$capture_bin/$tool"
+done
+realpath_check="W=\$(realpath '$FORCE_ATTACHED_WT'); $force_path_check"
+assert_ask_env "an absent cat leaves a matching file capture unknown" \
+    "PATH=$capture_bin" "$file_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask_env "an absent realpath leaves an existing directory capture unknown" \
+    "PATH=$capture_bin" "$realpath_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "changing PATH before a realpath capture invalidates inherited lookup" \
+    "export PATH='$capture_bin'; $realpath_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "a PATH prefix on a POSIX special builtin can persist" \
+    "set -o posix; PATH='$capture_bin' :; $realpath_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "removing PATH before a realpath capture invalidates inherited lookup" \
+    "unset PATH; $realpath_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "changing the shell command table invalidates inherited lookup" \
+    "hash -p /dev/null realpath; $realpath_check" "$FORCE_DETACHED_WT_REPO"
+replacement_bin="$FORCE_DETACHED_WT_REPO/replacement-bin"
+mkdir "$replacement_bin"
+for tool in cat realpath; do
+    printf '%s\n' '#!/bin/sh' ': > "$0.ran"' > "$replacement_bin/$tool"
+    chmod +x "$replacement_bin/$tool"
+done
+assert_ask_env "a replacement cat cannot prove the matching file capture" \
+    "PATH=$replacement_bin:$capture_bin" "$file_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask_env "a replacement realpath cannot prove the directory capture" \
+    "PATH=$replacement_bin:$capture_bin" "$realpath_check" "$FORCE_DETACHED_WT_REPO"
+if [[ -e "$replacement_bin/cat.ran" || -e "$replacement_bin/realpath.ran" ]]; then
+    echo "External capture lookup executed a replacement utility" >&2
+    exit 1
+fi
+for tool in cat realpath; do
+    ln -s "$(command -p -v "$tool")" "$capture_bin/$tool"
+done
+assert_allow_env "a restricted PATH containing system cat proves the file capture" \
+    "PATH=$capture_bin" "$file_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow_env "a restricted PATH containing system realpath proves the directory capture" \
+    "PATH=$capture_bin" "$realpath_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask_env "a cwd-dependent PATH leaves external lookup uncertain" \
+    "PATH=.:$capture_bin" "$realpath_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow_env "a relative PATH entry after the selected utility cannot shadow it" \
+    "PATH=$capture_bin:." "$realpath_check" "$FORCE_DETACHED_WT_REPO"
+
 assert_ask "a write between cd and cat invalidates the preflight contents" \
     "cd '$FORCE_ATTACHED_WT'; : > '$capture_file'; W=\$(cat '$capture_file'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
 assert_ask "a later literal cd cannot erase an earlier write to the capture file" \
@@ -1148,6 +1195,12 @@ assert_ask "a NUL cannot hide trailing file content from the comparison" \
 
 mkdir "$FORCE_ATTACHED_WT/sample directory"
 dry_push='git push --dry-run --force-with-lease'
+for name in PWD OLDPWD DIRSTACK dirstack; do
+    assert_ask "cd cannot preserve an ordinary path binding for $name" \
+        "$name='$FORCE_ATTACHED_WT'; cd '$FORCE_DETACHED_WT_REPO'; git -C \"\$$name\" push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
+done
+assert_ask "an unresolved cd cannot revive a prior OLDPWD assignment" \
+    "OLDPWD='$FORCE_ATTACHED_WT'; cd \"\$unresolved_dir\"; git -C \"\$OLDPWD\" push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
 for operand in "'$FORCE_ATTACHED_WT/sample directory'" "$FORCE_ATTACHED_WT/sample\\ directory"; do
     assert_allow "literal cd treats a space as part of one operand ($operand)" \
         "cd $operand; $dry_push" "$FORCE_DETACHED_WT_REPO"
