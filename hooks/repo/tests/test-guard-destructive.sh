@@ -553,6 +553,21 @@ assert_allow "#5260: redirecting asset deletion still allows" \
 assert_allow "#5260: quoted delete-asset subcommand still allows" \
     'gh release "delete-asset" example-tag example.txt'
 
+# Bash decodes this neutral word to "blue". The static tokenizer leaves its
+# hex escape unresolved, which matters in a verb or option but not in data.
+ansi_word="\$'b\\x6cue'"
+assert_ask "#5260: unresolved ANSI-C release verb asks" \
+    "gh release $ansi_word --help"
+assert_allow "#5260: unresolved release view operand is data" \
+    "gh release view $ansi_word --help"
+assert_allow "#5260: a literal ANSI-C verb still resolves" \
+    "gh release \$'list' --help"
+assert_ask "#5260: a physical newline in an ANSI-C verb stays in one unresolved word" \
+    "gh release \$'blue
+sky' --help"
+assert_allow "#5260: an escaped apostrophe and semicolon stay inside the argument" \
+    "gh release view \$'team\\'s; blue' --help"
+
 assert_allow "#5260: gh release delete-asset no longer false-asks" \
     "gh release delete-asset v0.18.0 repo-daemon-aarch64-unknown-linux-gnu -y"
 
@@ -650,7 +665,17 @@ for volume_flag in --volumes -v -fv; do
         assert_allow "#5823: $volume_flag=$value disables volume removal" \
             "docker rm $volume_flag=$value my-container"
     done
+    assert_ask "#5823: $volume_flag with an unresolved setting asks" \
+        "docker rm $volume_flag=\"\$REMOVE_VOLUMES\" --help"
+    assert_allow "#5823: a later false overrides unresolved $volume_flag" \
+        "docker rm $volume_flag=\$REMOVE_VOLUMES --volumes=false --help"
+    assert_ask "#5823: unresolved $volume_flag overrides an earlier false" \
+        "docker rm --volumes=false $volume_flag=\$REMOVE_VOLUMES --help"
 done
+assert_ask "#5823: unresolved ANSI-C word in Docker option position asks" \
+    "docker rm $ansi_word --help"
+assert_allow "#5823: unresolved Docker operand after the terminator is data" \
+    "docker rm --help -- $ansi_word"
 assert_ask "#5823: an explicit value on a later flag leaves v enabled" \
     "docker rm -vf=false my-container"
 assert_ask "#5823: a quoted true value enables volume removal" \

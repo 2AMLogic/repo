@@ -2003,7 +2003,7 @@ function subst_heads(s, sep,   d, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep) {
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2034,6 +2034,7 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
+            ansi = ansi_marker != "" && qc == SQ && i > 1 && substr(s, i - 1, 1) == "$" && !bs_escaped(s, i - 1)
             # …and a backslash-escaped `"` is not a CLOSE either (#548). Inside
             # `"…"` bash reads `\"` as a literal quote and the span runs on, so
             # ending it there made the following REAL close open a bogus span:
@@ -2050,7 +2051,7 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
             # ACTIVE-span branch is unaffected either way — trusted_close()
             # below already resolved escaped candidates itself.
             for (j = i + 1; j <= n; j++) {
-                if (substr(s, j, 1) == qc && !(qc == DQ && bs_escaped(s, j))) { ci = j; break }
+                if (substr(s, j, 1) == qc && !((qc == DQ || ansi) && bs_escaped(s, j))) { ci = j; break }
             }
             if (ci == 0) {
                 # Unterminated quote: fall back to separator-active processing so
@@ -2060,6 +2061,14 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
+            if (ansi) {
+                # ANSI-C spans have no substitutions. Preserve their boundary
+                # across the newline-delimited segment stream used by sh_words.
+                gsub(/\n/, ansi_marker, inner)
+                out = out qc inner qc
+                i = ci + 1
+                continue
+            }
             # LIVE substitution only: a backslash-ESCAPED backtick / `\$(` is
             # literal text, so the span really is inert and its separators
             # really are literal (has_live_subst(), parity not presence).
@@ -11348,14 +11357,16 @@ function cw_resolve_raw(toks, m,   j, t, b, nj) {
 # Shell-word segmentation and unquoting shared by argument-aware ask checks
 # (gh_release_delete_ask, docker_rm_volumes_ask). Splits via qsplit() with
 # QS_MARK so redirection ampersands (2>&1, &>file) rejoin their owning segment,
-# preserves line continuations, and unquotes POSIX/Bash words (single, double,
-# ANSI-C $'\''...'\'', backslash escapes) while dropping redirect operators and targets.
+# preserves line continuations, and unquotes words while dropping redirections.
+# An ANSI-C escape we cannot decode marks the word unresolved. Both callers
+# consult that marker in positions that can change their decision.
 _SH_WORDS_AWK='
+BEGIN { SH_UNKNOWN = sprintf("%c", 14) }
 function sh_split_segs(s, out,   raw, segs, n, i, seg, mk, k, cnt) {
     mk = sprintf("%c", 5)
     split("", out)
     cnt = 0
-    raw = qsplit(s) subst_heads(s)
+    raw = qsplit(s, SH_UNKNOWN) subst_heads(s)
     n = split(raw, segs, "\n")
     for (i = 1; i <= n; i++) {
         seg = segs[i]
@@ -11396,7 +11407,9 @@ function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ)
         if (q == "ASQ") {
             if (c == SQ) { q = "" }
             else if (c == "\\" && i < n) {
-                w = w substr(seg, i + 1, 1)
+                nc = substr(seg, i + 1, 1)
+                if (nc == "\\" || nc == SQ || nc == DQ || nc == "?") w = w nc
+                else w = w SH_UNKNOWN
                 i += 2
                 continue
             } else { w = w c }
@@ -11496,6 +11509,18 @@ function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ)
     if (inw && !skip_redir) words[++cnt] = w
     return cnt
 }
+function sh_unresolved(word) { return index(word, SH_UNKNOWN) != 0 }
+function sh_nested_command(word, name) {
+    return word ~ /[ \t]/ && (index(word, name) || index(word, "$" sprintf("%c", 39)))
+}
+# Also search for a wrapped command when a command or wrapper option was
+# unresolved. An operand following a known command does not affect its identity.
+function sh_command_index(words, m,   c, i) {
+    c = cw_resolve(words, m)
+    for (i = 1; i <= c; i++)
+        if (sh_unresolved(words[i])) return -1
+    return c
+}
 '
 
 # Catch shell-quoted spellings of `gh release delete` (e.g. `gh release "delete"`,
@@ -11505,38 +11530,40 @@ gh_release_delete_ask() {
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
     BEGIN { QS_MARK = 1; buf = "" }
     function gh_rel_del_check(words, m, c,   j, tok) {
-        if (cw_base(words[c]) != "gh") return 0
+        if (cw_base(words[c]) != "gh" && !sh_unresolved(words[c])) return 0
         j = c + 1
         while (j <= m) {
             tok = words[j]
+            if (sh_unresolved(tok)) return 1
             if (tok == "--") { j++; break }
             if (substr(tok, 1, 1) != "-") break
             if (tok == "-R" || tok == "--repo") { j += 2; continue }
             j++
         }
-        if (j > m || words[j] != "release") return 0
+        if (j > m || (words[j] != "release" && !sh_unresolved(words[j]))) return 0
         j++
         while (j <= m) {
             tok = words[j]
+            if (sh_unresolved(tok)) return 1
             if (tok == "--") { j++; break }
             if (substr(tok, 1, 1) != "-") break
             if (tok == "-R" || tok == "--repo") { j += 2; continue }
             j++
         }
-        return (j <= m && words[j] == "delete")
+        return (j <= m && (words[j] == "delete" || sh_unresolved(words[j])))
     }
     function gh_rel_del_scan(text, depth,   segs, ns, si, words, m, c, k) {
         ns = sh_split_segs(text, segs)
         for (si = 1; si <= ns; si++) {
             m = sh_words(segs[si], words)
             if (m < 3) continue
-            c = cw_resolve(words, m)
+            c = sh_command_index(words, m)
             if (c > 0) {
                 if (gh_rel_del_check(words, m, c)) return 1
             } else if (c < 0) {
                 for (k = 1; k <= m; k++) {
                     if (gh_rel_del_check(words, m, k)) return 1
-                    if (depth == 0 && index(words[k], "gh") > 0 && words[k] ~ /[ \t]/) {
+                    if (depth == 0 && sh_nested_command(words[k], "gh")) {
                         if (gh_rel_del_scan(words[k], 1)) return 1
                     }
                 }
@@ -11549,7 +11576,7 @@ gh_release_delete_ask() {
         if (gh_rel_del_scan(buf, 0)) print "gh release delete"
     }'
 }
-if [[ "$COMMAND_ASK_SCAN" == *"gh"* && "$COMMAND_ASK_SCAN" == *"release"* ]]; then
+if [[ ( "$COMMAND_ASK_SCAN" == *"gh"* && "$COMMAND_ASK_SCAN" == *"release"* ) || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
     _GH_RELEASE_DEL_ASK=$(gh_release_delete_ask "$COMMAND_ASK_SCAN") || _GH_RELEASE_DEL_ASK=""
     if [[ -n "$_GH_RELEASE_DEL_ASK" ]]; then
         ask "Command requires confirmation: $COMMAND" "ask:$_GH_RELEASE_DEL_ASK"
@@ -13114,11 +13141,15 @@ CLOUD_ASK_PATTERNS=(
 docker_rm_volumes_ask() {
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
     BEGIN { QS_MARK = 1; buf = "" }
-    function docker_rm_check(words, m, c,   j, tok, rest, eq, flags, val, init, last, vol) {
-        if (cw_base(words[c]) != "docker") return 0
+    # Only a known Go false spelling proves an assigned volume flag is off.
+    # Keep scanning so each later assignment replaces the previous decision.
+    function volume_may_be_enabled(val) { return val !~ /^(0|f|F|false|False|FALSE)$/ }
+    function docker_rm_check(words, m, c,   j, tok, name, rest, eq, flags, val, init, last, vol) {
+        if (cw_base(words[c]) != "docker" && !sh_unresolved(words[c])) return 0
         j = c + 1
         while (j <= m) {
             tok = words[j]
+            if (sh_unresolved(tok)) return 1
             if (tok == "--") { j++; break }
             if (substr(tok, 1, 1) != "-") break
             if (tok ~ /^(--config|--context|--host|--log-level|--tlscacert|--tlscert|--tlskey|-c|-H|-l)$/) {
@@ -13128,18 +13159,25 @@ docker_rm_volumes_ask() {
             j++
         }
         if (j <= m && words[j] == "container") j++
-        if (j > m || words[j] != "rm") return 0
+        if (j > m) return 0
+        if (sh_unresolved(words[j])) return 1
+        if (words[j] != "rm") return 0
         j++
         vol = 0
         while (j <= m) {
             tok = words[j]
             if (tok == "--") break
+            if (sh_unresolved(tok)) {
+                # If the name itself is unknown, it could be the terminator.
+                # Only a known option name lets us apply last-option precedence.
+                name = tok
+                sub(/=.*/, "", name)
+                if (sh_unresolved(name)) return 1
+            }
             if (tok == "--volumes") {
                 vol = 1
             } else if (substr(tok, 1, 10) == "--volumes=") {
-                val = substr(tok, 11)
-                if (val ~ /^(1|t|T|true|True|TRUE)$/) vol = 1
-                else if (val ~ /^(0|f|F|false|False|FALSE)$/) vol = 0
+                vol = volume_may_be_enabled(substr(tok, 11))
             } else if (substr(tok, 1, 1) == "-" && substr(tok, 2, 1) != "-" && length(tok) >= 2) {
                 rest = substr(tok, 2)
                 eq = index(rest, "=")
@@ -13152,10 +13190,7 @@ docker_rm_volumes_ask() {
                         init = substr(flags, 1, length(flags) - 1)
                         last = substr(flags, length(flags), 1)
                         if (index(init, "v") > 0) vol = 1
-                        if (last == "v") {
-                            if (val ~ /^(1|t|T|true|True|TRUE)$/) vol = 1
-                            else if (val ~ /^(0|f|F|false|False|FALSE)$/) vol = 0
-                        }
+                        if (last == "v") vol = volume_may_be_enabled(val)
                     }
                 }
             }
@@ -13168,13 +13203,13 @@ docker_rm_volumes_ask() {
         for (si = 1; si <= ns; si++) {
             m = sh_words(segs[si], words)
             if (m < 2) continue
-            c = cw_resolve(words, m)
+            c = sh_command_index(words, m)
             if (c > 0) {
                 if (docker_rm_check(words, m, c)) return 1
             } else if (c < 0) {
                 for (k = 1; k <= m; k++) {
                     if (docker_rm_check(words, m, k)) return 1
-                    if (depth == 0 && index(words[k], "docker") > 0 && words[k] ~ /[ \t]/) {
+                    if (depth == 0 && sh_nested_command(words[k], "docker")) {
                         if (docker_rm_scan(words[k], 1)) return 1
                     }
                 }
@@ -13197,7 +13232,7 @@ for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
         ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$pattern"
     fi
 done
-if [[ "$COMMAND_ASK_SCAN" == *"docker"* ]]; then
+if [[ "$COMMAND_ASK_SCAN" == *"docker"* || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
     if ! _DOCKER_RM_ASK=$(docker_rm_volumes_ask "$COMMAND_ASK_SCAN"); then
         _DOCKER_RM_ASK=""
         if echo "$COMMAND_ASK_SCAN" | grep -qE 'docker[[:blank:]]+rm([[:space:]]|$)'; then
