@@ -12472,6 +12472,16 @@ _stash_is_create=false
 if echo "$COMMAND_STASH_SCAN" | grep -qE '(^|[;&|(`]|[[:space:]])([A-Za-z_][A-Za-z0-9_]*=[^;&|[:space:]]*[[:space:]]+)*git[[:space:]]+([^;&|]*[[:space:]]+)?stash[[:space:]]+(pop|drop|clear)([[:space:]]|[;&|)`]|$)'; then
     _stash_is_recover=true
 fi
+# POP-only detection (loom#6501). `pop` alone has a scriptable safe equivalent
+# (`.loom/scripts/safe-stash-pop.sh`); `drop`/`clear` destroy an entry outright
+# with nothing to verify afterwards. Tracked separately so the main-checkout ask
+# names the wrapper only when it actually applies. Same scan, same boundaries
+# as the recover pattern above, narrowed to the `pop` subcommand.
+_stash_is_pop=false
+if [[ "$_stash_is_recover" == true ]] \
+   && echo "$COMMAND_STASH_SCAN" | grep -qE '(^|[;&|(`]|[[:space:]])([A-Za-z_][A-Za-z0-9_]*=[^;&|[:space:]]*[[:space:]]+)*git[[:space:]]+([^;&|]*[[:space:]]+)?stash[[:space:]]+pop([[:space:]]|[;&|)`]|$)'; then
+    _stash_is_pop=true
+fi
 # CREATE detection (stash_create_invoked, loom#5754): `git stash`, `push`,
 # `save`, or an option-prefixed create. Used ONLY by the create-side redirect
 # deny inside the linked-worktree branch below; creates elsewhere stay allowed.
@@ -12581,8 +12591,26 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
     if [[ -n "$_stash_toplevel" && -n "$_stash_common_parent" && "$_stash_toplevel" == "$_stash_common_parent" ]]; then
         # MAIN CHECKOUT. Only the RECOVERY half is gated; a stash create here
         # stays allowed (the create-side deny below is linked-worktree only).
+        #
+        # The ask NAMES the sanctioned replacements (loom#6076, loom#6501) so a
+        # headless caller that cannot answer it has a command to rerun with:
+        #   - `worktree.sh stash-push main` / `stash-pop main` anchor WIP to
+        #     refs/loom/stash-baseline/main and never touch refs/stash. Neither
+        #     spelling contains a raw `git stash pop|drop|clear`, so they never
+        #     reach this branch. This is a MESSAGE change only: the tier stays
+        #     ask, and WIP already on refs/stash still has to answer it.
+        #   - for a POP only, `safe-stash-pop.sh` — named only when it provably
+        #     exists under the main checkout (same "never name a replacement
+        #     that is not there" rule as the create-side redirect below), and
+        #     never for drop/clear, which have no safe equivalent. Still an ask,
+        #     not a deny: refs/stash has no sanctioned reader other than a pop,
+        #     so a deny would strand work rather than protect it.
         if [[ "$_stash_is_recover" == true ]]; then
-        ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear in the MAIN checkout can destroy operator-preserved state — the main checkout's stash stack is operator-owned, not scratch space for an integration check. Run test-merges in an isolated worktree instead; set guards.stashScope:false / REPO_GUARD_STASH_SCOPE=0 to disable this ask)" "stash-scope:main-checkout"
+            _stash_pop_hint=""
+            if [[ "$_stash_is_pop" == true && -f "$_stash_common_parent/.loom/scripts/safe-stash-pop.sh" ]]; then
+                _stash_pop_hint=" If you do need this entry back, use the verified wrapper instead of a raw pop: './.loom/scripts/safe-stash-pop.sh' — it snapshots the pre-pop tree, pops, verifies no conflict markers or unmerged index entries were left behind, and rolls the tree back (keeping the stash entry) when the pop conflicts, so it can never leave a tracked file carrying unresolved conflict markers for someone to commit (loom#6501; add --no-restore to keep a conflicted tree for manual resolution)."
+            fi
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear in the MAIN checkout can destroy operator-preserved state — the main checkout's stash stack is operator-owned, not scratch space for an integration check. Run test-merges in an isolated worktree instead. For a clean-baseline-vs-diff comparison in the primary clone use './.loom/scripts/worktree.sh stash-push main' ... './.loom/scripts/worktree.sh stash-pop main', which anchors to refs/loom/stash-baseline/main and never touches refs/stash, so it needs no confirmation. To reconcile a quarantined 'loom-quarantine:' entry, replay it into the owning issue worktree ('git stash show -p <ref> | git -C .loom/worktrees/issue-<N> apply -') rather than popping it back into main. Set guards.stashScope:false, or export REPO_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'REPO_GUARD_STASH_SCOPE=0 git stash pop' prefix does not reach this hook, which runs as a separate process)${_stash_pop_hint}" "stash-scope:main-checkout"
         fi
     elif [[ -n "$_stash_toplevel" && -n "$_stash_common_parent" ]]; then
         # cwd is a linked worktree, not the main checkout. Count the repo's
@@ -12616,7 +12644,7 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
             fi
         fi
         if [[ "$_stash_is_recover" == true && "$_stash_worktree_count" -ge 3 ]]; then
-            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear from a linked worktree can destroy ANOTHER agent's WIP — refs/stash is a single stack SHARED across every linked worktree of this repo, not per-worktree, and $((_stash_worktree_count - 1)) linked worktrees are currently active. Use a per-worktree WIP ref instead of the shared stash stack; set guards.stashScope:false / REPO_GUARD_STASH_SCOPE=0 to disable this ask)" "stash-scope:worktree-collision"
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear from a linked worktree can destroy ANOTHER builder's WIP — refs/stash is a single stack SHARED across every linked worktree of this repo, not per-worktree, and $((_stash_worktree_count - 1)) linked worktrees are currently active. Use './.loom/scripts/worktree.sh snapshot <issue-number>' instead of git stash for ad-hoc WIP, or './.loom/scripts/worktree.sh stash-push <issue-number>' + 'stash-pop <issue-number>' for a clean-baseline-vs-diff comparison — neither touches the shared refs/stash stack, so neither needs this ask; set guards.stashScope:false, or export REPO_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'REPO_GUARD_STASH_SCOPE=0 git stash pop' prefix does not reach this hook, which runs as a separate process)" "stash-scope:worktree-collision"
         fi
     elif [[ "$_stash_is_recover" == true && ( "$_stash_effective_cwd" != "$CWD" || -n "$_stash_effective_gitdir" ) ]]; then
         # A `cd <dir>` prefix, or a --git-dir/GIT_DIR override, resolved to a
