@@ -2721,9 +2721,11 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
 # identical to the pre-#350 empty-cpath fallback (`_fcwd="$CWD"` at the call
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
-    local unredacted=0
+    local unredacted=0 cdpath_set=0 phys_opt=0
     [[ "$1" == "$COMMAND" ]] && unredacted=1
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v fo_cd_only="$unredacted" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
+    [[ -n "${CDPATH:-}" ]] && cdpath_set=1
+    [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
+    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
     # selected by sc.
@@ -2773,6 +2775,79 @@ parse_force_ops() {
         if (v ~ /^\//) return v
         if (base == UNK || base == "") return UNK
         return base "/" v
+    }
+    function fo_sh_quote(s,   q) {
+        q = s
+        gsub(SQ1, SQ1 "\\" SQ1 SQ1, q)
+        return SQ1 q SQ1
+    }
+    function fo_is_dir(p) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return 0
+        return system("test -d " fo_sh_quote(p)) == 0
+    }
+    function fo_can_enter_dir(p) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return 0
+        return system("test -d " fo_sh_quote(p) " && test -x " fo_sh_quote(p)) == 0
+    }
+    # Resolve an existing, enterable directory to its physical path (matching
+    # realpath / cd -P). Fails closed when the path is missing, unenterable, or
+    # resolves to a path that cannot fit in one output field.
+    function fo_physical_dir(p,   cmd, out, extra, r, rc) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return UNK
+        cmd = "CDPATH= cd -P -- " fo_sh_quote(p) " 2>/dev/null && pwd -P"
+        out = ""
+        r = (cmd | getline out)
+        extra = ""
+        if (r == 1 && (cmd | getline extra) > 0) r = -1
+        rc = close(cmd)
+        if (r != 1 || rc != 0 || out == "") return UNK
+        return checked_path(out)
+    }
+    # True when a cd operand depends on CDPATH lookup (inherited or modified in
+    # this command) because it is relative and does not start with /, ., or ...
+    function fo_cdpath_uncertain(dir) {
+        return (dir != "" && dir != UNK && (cdpath_set || fo_env_dirty || ("CDPATH" in varmap)) && dir !~ /^(\/|\.\.?(\/|$))/)
+    }
+    # Resolve cd with POSIX/Bash logical (-L) semantics: validate each prefix
+    # before collapsing `..` and require the resulting directory to exist and
+    # be enterable. When physical mode may be active (set -P / SHELLOPTS),
+    # keep the result only if logical and physical paths agree identically.
+    function fo_logical_cd(base, dir,   tpath, nc, C, j, sp, st, pref, k, res, phys) {
+        if (dir == UNK) return UNK
+        if (dir == "") {
+            if (base == UNK || base == "") return UNK
+            return base
+        }
+        if (substr(dir, 1, 1) == "/") {
+            tpath = dir
+        } else {
+            if (base == UNK || base == "" || substr(base, 1, 1) != "/") return UNK
+            tpath = (base == "/") ? ("/" dir) : (base "/" dir)
+        }
+        if (substr(tpath, 1, 2) == "//" && substr(tpath, 1, 3) != "///") return UNK
+        nc = split(tpath, C, "/")
+        sp = 0
+        for (j = 1; j <= nc; j++) {
+            if (C[j] == "" || C[j] == ".") continue
+            if (C[j] == "..") {
+                pref = ""
+                for (k = 1; k <= sp; k++) pref = pref "/" st[k]
+                if (pref == "") pref = "/"
+                if (!fo_is_dir(pref)) return UNK
+                if (sp > 0) sp--
+                continue
+            }
+            st[++sp] = C[j]
+        }
+        res = ""
+        for (k = 1; k <= sp; k++) res = res "/" st[k]
+        if (res == "") res = "/"
+        if (!fo_can_enter_dir(res)) return UNK
+        if (fo_phys_uncertain) {
+            phys = fo_physical_dir(tpath)
+            if (phys == UNK || phys != res) return UNK
+        }
+        return checked_path(res)
     }
     # ---- repo#633: transparent command wrappers before the git word ----
     # `command git`, `env git`, `exec git`, `nice git`, `nohup git`,
@@ -3163,20 +3238,21 @@ parse_force_ops() {
             # of the chain the skipped path is possible again.
             if (kb == "A" && !(nm in fo_before_chain))
                 fo_before_chain[nm] = (nm in varmap) ? varmap[nm] : AMBIG
-            if (!("pwd" in FN) && curcwd != "" && curcwd != UNK && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"")) {
+            if (!("pwd" in FN) && curcwd != "" && curcwd != UNK && (!fo_phys_uncertain || fo_physical_dir(curcwd) == curcwd) && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"")) {
                 # loom#6724/#9885: a bare pwd prints the cwd this scan tracks
                 varmap[nm] = curcwd
             } else if (fo_file_capture_ok && !("cat" in FN) && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
                 # loom#7532: the file already holds the cd-proven cwd
                 varmap[nm] = curcwd
             } else if (!("realpath" in FN) && (rp = fo_extract_realpath_path(val)) != "") {
-                # loom#9312: self-contained, needs no cd trust
-                rd = fo_join_path(curcwd, rp)
+                # loom#9312: self-contained, needs no cd trust; require a
+                # reachable directory and store its physical path
+                rd = fo_physical_dir(fo_join_path(curcwd, rp))
                 varmap[nm] = (rd != UNK) ? rd : AMBIG
             } else if (!("cd" in FN) && !("pwd" in FN) && (op = fo_extract_cdpwd_open(val)) != "") {
                 # loom#9312: the open half; its pwd) close is checked at the
                 # top of the next non-empty segment
-                if ((fo_env_dirty || ("CDPATH" in varmap)) && op !~ /^(\/|\.\.?(\/|$))/) {
+                if (fo_cdpath_uncertain(op)) {
                     varmap[nm] = AMBIG
                 } else {
                     pending_cdpwd_name = nm; pending_cdpwd_path = op; pending_cdpwd_bt = FO_BT
@@ -3464,6 +3540,24 @@ parse_force_ops() {
                     if (v != "") varmap[v] = AMBIG
                 }
             }
+        } else if (bw == "set") {
+            for (bq = s + 1; bq <= m; bq++) {
+                ns = cd_redir_skip(T, bq, m)
+                if (ns == -1) { fo_phys_uncertain = 1; break }
+                if (ns > bq) { bq = ns - 1; continue }
+                opt = cmdword_static(T[bq])
+                if (CMDW_UNKNOWN) { fo_phys_uncertain = 1; break }
+                if (opt == "--" || opt == "-") break
+                if (opt !~ /^[-+]/) break
+                if (opt ~ /^-[^-]*P/) fo_phys_uncertain = 1
+                if (opt ~ /^-[^-]*o$/ && bq < m) {
+                    v = cmdword_static(T[bq + 1])
+                    if (CMDW_UNKNOWN || v == "physical") fo_phys_uncertain = 1
+                    bq++
+                }
+            }
+        } else if (bw == "setopt") {
+            fo_phys_uncertain = 1
         }
     }
     # Track shell grammar only to decide whether a path binding can escape
@@ -3602,7 +3696,7 @@ parse_force_ops() {
                 }
                 if (SK[i] != "A" && SK[i] != "S" && SK[i] != "N") cdpwd_closed = 0
                 if (cdpwd_closed) {
-                    cdpwd_dir = fo_join_path(curcwd, pending_cdpwd_path)
+                    cdpwd_dir = fo_logical_cd(curcwd, pending_cdpwd_path)
                     after_close = flow_next_kind(SK, i, n)
                     varmap[pending_cdpwd_name] = (cdpwd_dir == UNK || after_close == "P" || after_close == "B" || after_close == "O" || fo_in_bg) ? AMBIG : cdpwd_dir
                     pending_cdpwd_name = ""
@@ -3654,13 +3748,13 @@ parse_force_ops() {
                 }
                 cdbase = curcwd
                 cddir = fo_path_operand(cdtok)
-                if (cddir != UNK && cddir != "" && (fo_env_dirty || ("CDPATH" in varmap)) && cddir !~ /^(\/|\.\.?(\/|$))/) {
+                if (fo_cdpath_uncertain(cddir)) {
                     curcwd = UNK
+                } else if (CDW_PHYS) {
+                    curcwd = fo_physical_dir(fo_join_path(cdbase, cddir))
                 } else {
-                    curcwd = fo_join_path(cdbase, cddir)
+                    curcwd = fo_logical_cd(cdbase, cddir)
                 }
-                # repo#625: a cd to a missing directory fails and stays put
-                if (flow_next_kind(SK, i, n) != "A" && cd_path_missing(cddir, cdbase)) curcwd = UNK
                 # cd_proven (loom#6724/#7532): the tracked cwd was set by a cd
                 # this scan followed, not merely seeded from the invocation cwd.
                 if (cddir != "") cd_proven = (curcwd != "" && curcwd != UNK)
@@ -7366,8 +7460,9 @@ function cd_skip_prefix(toks, j, m,   nj) {
 # -P operand containing dot-dot whose physical meaning differs from the logical
 # one, or a directory-stack operand +N / -N / ~+ / ~- (repo#626)), 1
 # otherwise. After -- a leading dash is an operand.
-function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done) {
+function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci, ch) {
     CDW_ARG = ""
+    CDW_PHYS = 0
     opts = 0
     nopd = 0
     physical = 0
@@ -7398,7 +7493,11 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done) {
                 # fail in some of them (cwd unchanged), so they are unprovable
                 # (repo#611 review).
                 if (w !~ /^-[LP]+$/) return 0
-                if (w ~ /P/) physical = 1
+                for (ci = 2; ci <= length(w); ci++) {
+                    ch = substr(w, ci, 1)
+                    if (ch == "P") { physical = 1; CDW_PHYS = 1 }
+                    else if (ch == "L") { CDW_PHYS = 0 }
+                }
                 opts = 1
                 p++
                 continue
@@ -7430,6 +7529,7 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_ARG = ""
     CDW_LEAD = 0
     CDW_REDIR = 0
+    CDW_PHYS = 0
     pre = 0
     j = cd_skip_prefix(toks, start, m)
     if (j == -1) return "unknown"

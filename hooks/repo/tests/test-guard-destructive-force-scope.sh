@@ -1333,6 +1333,100 @@ assert_allow "single-quoted arithmetic text is inert" \
 assert_allow "arithmetic on a separate counter preserves the path" \
     "$binding; : \$((COUNT++)); $force_path_check" "$FORCE_DETACHED_WT_REPO"
 
+# Failed captures must remain unknown (never establish an unproven/empty path
+# or let a failed cd fall through to pwd in the starting directory).
+missing_out_of_tree="${TMPDIR:-/tmp}/repo-16496-missing-$$/sub"
+assert_ask "realpath capture with missing intermediate directory stays unknown" \
+    "W=\$(realpath '$FORCE_ATTACHED_WT/missing/sub'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "realpath capture with missing out-of-tree intermediate directory does not bypass main checkout" \
+    "W=\$(realpath '$missing_out_of_tree'); git -C \"\$W\" reset --hard HEAD~1" "$FORCE_DETACHED_WT_REPO"
+assert_ask "realpath capture with missing leaf stays unknown" \
+    "W=\$(realpath '$FORCE_ATTACHED_WT/missing-leaf'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd/pwd capture with failed cd before semicolon stays unknown" \
+    "W=\$(cd '$FORCE_ATTACHED_WT/missing'; pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd/pwd capture with failed out-of-tree cd before semicolon does not bypass main checkout" \
+    "W=\$(cd '$missing_out_of_tree'; pwd); git -C \"\$W\" reset --hard HEAD~1" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd/pwd capture with failed cd before newline stays unknown" \
+    "W=\$(cd '$FORCE_ATTACHED_WT/missing'
+pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd/pwd capture with failed out-of-tree cd before newline does not bypass main checkout" \
+    "W=\$(cd '$missing_out_of_tree'
+pwd); git -C \"\$W\" reset --hard HEAD~1" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd/pwd capture with failed out-of-tree cd before && does not bypass main checkout" \
+    "W=\$(cd '$missing_out_of_tree' && pwd); git -C \"\$W\" reset --hard HEAD~1" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd/pwd capture rejects dot-dot across a missing directory" \
+    "W=\$(cd '$FORCE_ATTACHED_WT/missing/..' && pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "cd/pwd capture rejects a regular file operand" \
+    "W=\$(cd '$capture_file'; pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "cd/pwd capture with an existing directory separated by a newline resolves" \
+    "W=\$(cd '$FORCE_ATTACHED_WT'
+pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
+# Inherited CDPATH alters relative cd lookup for operands not starting with /, ., or ...
+cdpath_search="$FORCE_DETACHED_WT_REPO/cdpath-search"
+mkdir -p "$cdpath_search/topic" "$FORCE_ATTACHED_WT/topic"
+assert_ask_env "inherited CDPATH makes relative ordinary cd unknown" \
+    "CDPATH=$cdpath_search" "cd topic && $dry_push" "$FORCE_ATTACHED_WT"
+assert_ask_env "inherited CDPATH makes relative assigned cd unknown" \
+    "CDPATH=$cdpath_search" "W=topic; cd \"\$W\" && $dry_push" "$FORCE_ATTACHED_WT"
+assert_ask_env "inherited CDPATH makes relative cd/pwd capture unknown" \
+    "CDPATH=$cdpath_search" "W=\$(cd topic && pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+assert_allow_env "inherited CDPATH does not affect ./ relative ordinary cd" \
+    "CDPATH=$cdpath_search" "cd ./topic && $dry_push" "$FORCE_ATTACHED_WT"
+assert_allow_env "inherited CDPATH does not affect ./ relative cd/pwd capture" \
+    "CDPATH=$cdpath_search" "W=\$(cd ./topic && pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+assert_allow_env "empty inherited CDPATH leaves relative ordinary cd proven" \
+    "CDPATH=" "cd topic && $dry_push" "$FORCE_ATTACHED_WT"
+assert_allow_env "empty inherited CDPATH leaves relative cd/pwd capture proven" \
+    "CDPATH=" "W=\$(cd topic && pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+
+# Logical cd semantics vs physical filesystem lookup across symlink + dot-dot.
+# Assert both identities in both directions:
+#   1) From main root, wt-link -> feature/child: logical cd wt-link/.. stays on
+#      main (ask), while physical git -C / realpath reaches feature (allow).
+#   2) From feature root, main-link -> main/main-child: logical cd main-link/..
+#      stays on feature (allow), while physical git -C / realpath / cd -P /
+#      set -P reaches or may reach main (ask).
+mkdir -p "$FORCE_ATTACHED_WT/child" "$FORCE_DETACHED_WT_REPO/main-child"
+ln -s "$FORCE_ATTACHED_WT/child" "$FORCE_DETACHED_WT_REPO/wt-link"
+ln -s "$FORCE_DETACHED_WT_REPO/main-child" "$FORCE_ATTACHED_WT/main-link"
+
+assert_ask "logical cd across symlink/.. returns to main root (asks)" \
+    "cd wt-link/.. && $dry_push" "$FORCE_DETACHED_WT_REPO"
+assert_ask "logical cd into symlink then cd .. returns to main root (asks)" \
+    "cd wt-link && cd .. && $dry_push" "$FORCE_DETACHED_WT_REPO"
+assert_ask "logical cd/pwd capture across symlink/.. returns main root (asks)" \
+    "W=\$(cd wt-link/.. && pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "logical cd/pwd semicolon capture across symlink/.. returns main root (asks)" \
+    "W=\$(cd wt-link/..; pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "logical cd via variable across symlink/.. returns to main root (asks)" \
+    "W='wt-link/..'; cd \"\$W\" && $dry_push" "$FORCE_DETACHED_WT_REPO"
+assert_allow "physical git -C across symlink/.. reaches feature worktree (allows)" \
+    "git -C wt-link/.. push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
+assert_allow "realpath capture across symlink/.. resolves physically to feature worktree (allows)" \
+    "W=\$(realpath wt-link/..); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
+assert_allow "logical cd across symlink/.. from feature root returns to feature root (allows)" \
+    "cd main-link/.. && $dry_push" "$FORCE_ATTACHED_WT"
+assert_allow "logical cd into symlink then cd .. from feature root returns to feature root (allows)" \
+    "cd main-link && cd .. && $dry_push" "$FORCE_ATTACHED_WT"
+assert_allow "logical cd/pwd capture across symlink/.. from feature root returns feature root (allows)" \
+    "W=\$(cd main-link/.. && pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+assert_ask "physical git -C across symlink/.. from feature root reaches main checkout (asks)" \
+    "git -C main-link/.. push --dry-run --force-with-lease" "$FORCE_ATTACHED_WT"
+assert_ask "realpath capture across symlink/.. from feature root reaches main checkout (asks)" \
+    "W=\$(realpath main-link/..); $force_path_check" "$FORCE_ATTACHED_WT"
+assert_ask "cd into realpath of symlink/.. reaches main checkout (asks)" \
+    "W=\$(realpath main-link/..); cd \"\$W\" && $dry_push" "$FORCE_ATTACHED_WT"
+assert_ask "cd into realpath(symlink)/.. reaches main checkout (asks)" \
+    "W=\$(realpath main-link); cd \"\$W/..\" && $dry_push" "$FORCE_ATTACHED_WT"
+assert_ask "logical cd into symlink then git -C .. resolves physically to main checkout (asks)" \
+    "cd main-link && git -C .. push --dry-run --force-with-lease" "$FORCE_ATTACHED_WT"
+assert_ask "cd -P into symlink then cd .. reaches main checkout (asks)" \
+    "cd -P main-link && cd .. && $dry_push" "$FORCE_ATTACHED_WT"
+assert_ask "set -P makes logical vs physical cd across symlink/.. ambiguous (asks)" \
+    "set -P; cd main-link/.. && $dry_push" "$FORCE_ATTACHED_WT"
+
 # The command is data: a substitution that WOULD create a file if run must
 # leave no file behind, and its assignment must not count as a proven path.
 FORCE_16496_MARK="$(mktemp -u "${TMPDIR:-/tmp}/repo-16496-executed.XXXXXX")"
