@@ -420,6 +420,30 @@ assert_deny_exact_path "redefining a function to a new body replays only the new
     'cleanup() { rm -f old.tmp; }; cleanup() { rm -f new.tmp; }; cd /usr && cleanup' \
     '/usr/new.tmp'
 
+# The same relative change of directory applies inline and in either function form.
+assert_allow "inline relative cd reaches the allowlisted directory" \
+    'cd /srv && cd clones && rm -f preview.tmp' "$ALLOW_REPO"
+assert_allow "brace body changes directory relative to its caller" \
+    'cleanup() { cd clones && rm -f preview.tmp; }; cd /srv && cleanup' "$ALLOW_REPO"
+assert_allow "subshell body changes directory relative to its caller" \
+    'cleanup() ( cd clones && rm -f preview.tmp ); cd /srv && cleanup' "$ALLOW_REPO"
+assert_deny_exact_path "each brace-body operand retains its own directory at each call" \
+    'cleanup() { cd clones && rm -f first.tmp && cd ../other && rm -f second.tmp; }; cleanup; cd /srv && cleanup' \
+    '/srv/other/second.tmp' "$ALLOW_REPO"
+assert_deny_exact_path "a relative cd chain in a subshell body starts at the caller" \
+    'cleanup() ( cd clones && cd archive && rm -f preview.tmp ); cd /srv && cleanup' \
+    '/srv/clones/archive/preview.tmp'
+assert_deny_exact_path "leaving a nested subshell restores the body-relative directory" \
+    'cleanup() { cd clones && ( cd other ) && rm -f preview.tmp; }; cd /srv && cleanup' \
+    '/srv/clones/preview.tmp'
+assert_allow "an absolute cd in the function is independent of an unknown caller directory" \
+    'cleanup() { cd /srv/clones && cd archive && rm -f preview.tmp; }; cd "$D" && cleanup' "$ALLOW_REPO"
+assert_deny_reason_matches "a body-relative cd still needs a known caller directory" \
+    'cleanup() { cd clones && rm -f preview.tmp; }; cd "$D" && cleanup' 'not a plain literal path'
+assert_deny_exact_path "redefinition drops the previous relative directory" \
+    'cleanup() { cd old && rm -f first.tmp; }; cleanup() ( rm -f second.tmp ); cd /srv && cleanup' \
+    '/srv/second.tmp'
+
 # =========================================================================
 echo ""
 echo -e "${YELLOW}--- Attached and word-boundary redirections ---${NC}"
@@ -503,6 +527,15 @@ echo -e "${YELLOW}--- Lossless byte preservation (space, tab, newline, percent) 
 # =========================================================================
 assert_deny_exact_path "double-quoted space reaches consumer as exact 0x20 byte" \
     'cd /usr && rm -f "a b"' '/usr/a b'
+assert_deny_exact_path "double quotes preserve a backslash before an ordinary letter" \
+    'cd /srv/example && rm -f "report\draft.txt"' '/srv/example/report\draft.txt'
+assert_deny_exact_path "double quotes remove backslashes before shell-special characters" \
+    'cd /srv/example && rm -f "report\\copy\"\$\`draft.txt"' '/srv/example/report\copy"$`draft.txt'
+assert_deny_exact_path "a double-quoted backslash-newline continues the filename" \
+    'cd /srv/example && rm -f "report\
+draft.txt"' '/srv/example/reportdraft.txt'
+assert_allow "the former record marker is ordinary filename data inside the repo" \
+    $'rm -f missing\035file'
 assert_deny_exact_path "single-quoted space reaches consumer as exact 0x20 byte" \
     "cd /usr && rm -f 'a b'" '/usr/a b'
 assert_deny_exact_path "double-quoted tab reaches consumer as exact 0x09 byte (not space)" \

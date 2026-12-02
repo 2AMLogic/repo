@@ -4789,8 +4789,8 @@ extract_rm_targets() {
     #     parens) or behind a `{` / `(` group opener is still a command word.
     #     Every rm operand in the active body is emitted for the definition site
     #     AND again at every later call of that name in the same command, under
-    #     the directory in effect at the call; redefining the function replaces
-    #     its stored body.
+    #     the directory in effect at the call plus any relative cd in the body.
+    #     Redefining the function replaces its stored body.
     #   - unquoted redirection operators (`>`, `>>`, `>|`, `>&`, `<`, `<<`,
     #     `<<-`, `<<<`, `<>`, `<&`, `&>`, `&>>`) are separated from operands at
     #     word boundaries and inside words (with unquoted `[0-9]+`/`{var}` fd
@@ -5263,22 +5263,25 @@ extract_rm_targets() {
         return s
     }
     # Print one operand as a lossless single-line record carrying its provenance.
-    function emit_tok(t,   et) {
+    function emit_tok(t, body_suffix,   et, base) {
         et = encode_rm_field(t)
-        if (cdlink && !cdunres && curcwd ~ /^\//)
-            print "D" CDM curcwd CDM et
-        else if (cdlink)
+        base = cdlink ? curcwd : startcwd
+        if (cdlink && (cdunres || base !~ /^\//))
             print "U" CDM (cdunres && cdwhy != "" ? cdwhy : "c") CDM et
+        else if (body_suffix != "" && (base !~ /^\// || nonliteral(base)))
+            print "U" CDM "b" CDM et
+        else if (cdlink || body_suffix != "")
+            print "D" CDM base body_suffix CDM et
         else
             print "P" CDM CDM et
     }
     # Replay the operands of a function-body rm at a call site.
     function replay_fn(name,   k, cnt) {
         cnt = fn_cnt[name]
-        for (k = 1; k <= cnt; k++) emit_tok(fn_body[name, k])
+        for (k = 1; k <= cnt; k++) emit_tok(fn_body[name, k], fn_suffix[name, k])
     }
     # Emit the operands of one rm-flavoured command from wtoks[start..wm].
-    function emit_rm(wtoks, start, wm,   j, has_rf, seen_dd, t, nt, tg, k, afn) {
+    function emit_rm(wtoks, start, wm,   j, has_rf, seen_dd, t, nt, tg, k, afn, slot) {
         has_rf = 0; seen_dd = 0; nt = 0
         for (j = start; j <= wm; j++) {
             t = wtoks[j]
@@ -5291,8 +5294,13 @@ extract_rm_targets() {
         for (k = 1; k <= nt; k++) {
             t = tg[k]
             emit_tok(t)
+            # A resolved absolute cd is independent of the caller. For relative
+            # cds, enter_fn started at startcwd and track_cd appended each
+            # literal component. Save that suffix alongside this operand.
             if (afn != "" && !(cdlink && !cdunres && body_cd_abs)) {
-                fn_body[afn, ++fn_cnt[afn]] = t
+                slot = ++fn_cnt[afn]
+                fn_body[afn, slot] = t
+                fn_suffix[afn, slot] = cdlink && !cdunres ? substr(curcwd, length(startcwd) + 1) : ""
             }
         }
     }'
@@ -6748,7 +6756,7 @@ _scan_token_quoting() {
     # out=()` ARRAY in normalize_abs_path() elsewhere in this file — two
     # different `local` variables in two different functions, but shellcheck
     # does not scope-isolate that particular check across sibling functions.
-    local _stq_out="" c
+    local _stq_out="" c next
     local n=${#tok}
     local i=0 in_s=0 in_d=0
     while [[ $i -lt $n ]]; do
@@ -6765,9 +6773,16 @@ _scan_token_quoting() {
             '"')
                 if [[ $in_d -eq 1 ]]; then in_d=0; else in_d=1; fi ;;
             '\')
-                # Escapes the NEXT character (a trailing backslash is dropped).
-                i=$((i + 1))
-                [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
+                next="${tok:i+1:1}"
+                if [[ "$next" == $'\n' ]]; then
+                    i=$((i + 1))
+                elif [[ $in_d -eq 0 || "$next" == '"' || "$next" == '$' || "$next" == '`' || "$next" == '\' ]]; then
+                    _stq_out+="$next"
+                    i=$((i + 1))
+                else
+                    # Before any other character, double quotes keep the backslash.
+                    _stq_out+="$c"
+                fi ;;
             '$')
                 if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
             *)
