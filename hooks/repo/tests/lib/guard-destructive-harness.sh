@@ -1,43 +1,19 @@
 #!/usr/bin/env bash
 # guard-destructive-harness.sh -- shared fixtures and assertions for the
-# test-guard-destructive-{rm,force,stash}-scope.sh suites in this directory.
+# hooks/repo/tests/test-guard-destructive-{rm,force,stash}-scope.sh suites.
+#
+# Sourced, never executed. Provides the hermetic env baseline, the GUARD path
+# (hooks/repo/guard-destructive.sh -- the canonical guard), the pass/fail
+# counters, and the assert_* vocabulary so every scope suite shares one copy.
 #
 # Ported from 2AMLogic/loom tests/hooks/lib/guard-destructive-harness.sh, kept
-# byte-close to that file so the three suites ported beside it run unmodified.
-# Adaptations for this repo: the guard under test is hooks/repo/
-# guard-destructive.sh (the canonical guard), the hermetic baseline also
-# clears this repo's REPO_* toggle names, and assert_not_carried() records a
-# case of the original suite whose behavior group this guard does not carry.
-# guard-destructive-harness.sh — shared fixtures and assertions for the
-# tests/hooks/test-guard-destructive-*.sh suites.
-#
-# Sourced, never executed. Split out of the single 8.9k-line
-# test-guard-destructive.sh (#7741): every suite needs the same hermetic env
-# baseline, the same GUARD path, the same pass/fail counters and the same
-# assert_* vocabulary, so those live here exactly once.
-#
-# check-ci-suite-manifest.sh ignores lib/ by design — only `test-*.sh` files are
-# suites, so this file needs no ci-wired.txt entry.
+# close to that file so the suites ported beside it run unmodified. Adaptations
+# for this repo: the guard under test is the canonical hooks/repo/
+# guard-destructive.sh, the hermetic baseline also clears this repo's REPO_*
+# toggle names, and assert_not_carried() records a case of the original suite
+# whose behavior group this guard does not carry.
 #
 # Portability: bash 3.2 clean (macOS stock). No associative arrays, no ${x,,}.
-
-# Test suite for defaults/hooks/guard-destructive-generic.sh
-#
-# Usage: ./tests/hooks/test-guard-destructive.sh
-#
-# Tests the generic destructive-command pattern guard against various command
-# patterns. Exit code 0 = all tests pass, 1 = failures detected.
-#
-# Since #4041 the generic pattern list lives in guard-destructive-generic.sh —
-# the vendored copy of Repo Skills' canonical guard that Loom ships for
-# standalone repos (no Repo Skills installed). guard-destructive.sh itself is now
-# a thin dispatcher that defers to the canonical guard when present, else to this
-# vendored generic; so the pattern-matching behavior Loom is responsible for
-# shipping is validated here against the generic file directly.
-#
-# The guard under test is the canonical source at defaults/hooks/ (the
-# version-controlled source of truth), NOT the gitignored .loom/hooks/ install
-# artifact — so the suite validates exactly what ships.
 
 set -euo pipefail
 

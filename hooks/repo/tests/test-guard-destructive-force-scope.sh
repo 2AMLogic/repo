@@ -866,8 +866,6 @@ assert_ask "force-op:detached + stale-W after a closed && capture then \$(cd . |
 assert_ask "force-op:attached + stale-W reassign then git -C \"\$W\" push --force origin HEAD (#9405): would force-push the primary checkout" \
     "W=$FORCE_ATTACHED_WT; W=\"\$(cd $FORCE_DETACHED_WT_REPO | pwd)\"; git -C \"\$W\" push --force origin HEAD" "$FORCE_DETACHED_WT_REPO"
 
-rm -rf "$FORCE_DETACHED_WT_REPO"
-
 # ---- #6077: guard-decision telemetry audit — reproduce the EXACT real-world ----
 # ---- command shapes cited as suspected false positives, against CURRENT    ----
 # ---- code.                                                                 ----
@@ -982,8 +980,125 @@ assert_ask "repo#16496: a proven \$VAR is forgotten after eval, so a later -C \"
     "DOCS_WT=\"$FORCE_DETACHED_WT\"
 eval 'DOCS_WT=/somewhere/else'
 git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
-assert_ask "repo#16496: \$VAR captured by \$(pwd) after cd outside any managed worktree still asks" \
-    "cd /tmp && WT=\$(pwd) && git -C \"\$WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: \$VAR captured by \$(pwd) after cd back to the primary checkout (not a managed worktree) still asks" \
+    "cd $FORCE_DETACHED_WT_REPO && WT=\$(pwd) && git -C \"\$WT\" reset --hard origin/main" "$FORCE_DETACHED_WT"
+
+# Rebound / shadowed $VAR must forget its earlier proven value (repo#887 review).
+# Glued redirections, here-strings, array subscripts, glued builtin flags,
+# getopts/select, bare local/declare, compound prefixes, array literals,
+# redirected assignments, arithmetic and deferred function bodies must all
+# fail closed (ask) instead of reusing the stale proven worktree path.
+assert_ask "repo#16496: read DOCS_WT</dev/null (glued redirection) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+read DOCS_WT</dev/null
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: read -r DOCS_WT<<<\"/x\" (glued here-string) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+read -r DOCS_WT<<<\"/x\"
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: read -r DOCS_WT<<<\"\$x\" (glued here-string with expansion) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+read -r DOCS_WT<<<\"\$x\"
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: read -aDOCS_WT<<<\"/x\" (glued -a flag) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+read -aDOCS_WT<<<\"/x\"
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: read</dev/null DOCS_WT (redirection glued to builtin) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+read</dev/null DOCS_WT
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: </dev/null read DOCS_WT (leading redirection) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+</dev/null read DOCS_WT
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: mapfile DOCS_WT</dev/null (glued redirection) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+mapfile DOCS_WT</dev/null
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: unset DOCS_WT[0] (array subscript) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+unset DOCS_WT[0]
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: unset 'DOCS_WT[0]' (quoted array subscript) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+unset 'DOCS_WT[0]'
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: unset \"\$TARGET\" (undecodable unset target) fails closed" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+unset \"\$TARGET\"
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: printf -vDOCS_WT (glued -v) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+printf -vDOCS_WT %s /nowhere
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: printf -v DOCS_WT[0] (subscripted -v target) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+printf -v DOCS_WT[0] %s /nowhere
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: printf -vDOCS_WT[0] (glued -v + subscript) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+printf -vDOCS_WT[0] %s /nowhere
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: getopts a DOCS_WT forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+getopts a DOCS_WT
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: select DOCS_WT in a b forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+select DOCS_WT in a b; do :; done </dev/null
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: f() { local DOCS_WT; git -C \"\$DOCS_WT\" ...; } forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+f() { local DOCS_WT; git -C \"\$DOCS_WT\" reset --hard origin/main; }
+f" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: multiline f() with bare local DOCS_WT forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+f() {
+  local DOCS_WT
+  git -C \"\$DOCS_WT\" reset --hard origin/main
+}
+f" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: deferred function body does not trust outer \$VAR reassigned before call" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+f() {
+  git -C \"\$DOCS_WT\" reset --hard origin/main
+}
+DOCS_WT=/tmp
+f" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: declare -n DOCS_WT=OTHER (nameref) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+declare -n DOCS_WT=OTHER
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: DOCS_WT=/tmp >/dev/null (pure assignment with redirection) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+DOCS_WT=/tmp >/dev/null
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: DOCS_WT=(/tmp /other) (multi-word array literal) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+DOCS_WT=(/tmp /other)
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: if true; then DOCS_WT=/tmp; fi (compound-prefixed reassign) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+if true; then DOCS_WT=/tmp; fi
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: if read DOCS_WT</dev/null; then :; fi (if-prefixed read) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+if read DOCS_WT</dev/null; then :; fi
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: (( DOCS_WT = 0 )) (arithmetic assignment) forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+(( DOCS_WT = 0 ))
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_ask "repo#16496: let DOCS_WT=0 forgets proven \$VAR" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+let DOCS_WT=0
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+assert_allow "repo#16496: unrelated read/arithmetic does not poison proven \$VAR (non-regression control)" \
+    "DOCS_WT=\"$FORCE_DETACHED_WT\"
+read -r OTHER</dev/null
+(( COUNT++ ))
+git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
 
 # The command is data: a substitution that WOULD create a file if run must
 # leave no file behind, and its assignment must not count as a proven path.
@@ -1005,6 +1120,7 @@ else
 fi
 
 # Clean up force-scope temp repos.
+rm -rf "$FORCE_DETACHED_WT_REPO"
 for _force_dir in "$FORCE_ALL_REPO" "$FORCE_PROT_DEFAULT" "$FORCE_PROT_FEATURE" \
     "$FORCE_PROT_DETACHED" "$FORCE_OFF_REPO" "$FORCE_BAD_REPO" "$FORCE_BOGUS_REPO"; do
     [[ -n "$_force_dir" && "$_force_dir" != "/" && -d "$_force_dir/.loom" ]] && rm -rf "$_force_dir"
