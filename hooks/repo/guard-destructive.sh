@@ -4110,67 +4110,6 @@ command_has_shell_segment() {
     }'
 }
 
-# Extract every `>`/`>>` redirect target that could be the sink of a
-# `cat > file <<'EOF'` block, from lines that at least START like one
-# (`cat …` containing `<<`). Deliberately LOOSE: anything this over-collects
-# only makes the proof below stricter -- a path that gets checked without
-# being a real sink skips masking, it never enables it. Output: one target
-# token per line, drawn from the masker's own TGT charset, so a token can
-# contain neither blanks nor newlines.
-heredoc_filesink_candidate_targets() {
-    printf '%s\n' "$1" | awk '
-    BEGIN { PAT = ">[ \t]*[A-Za-z0-9_./+@%,:-]+" }
-    {
-        line = $0
-        if (line !~ /^[ \t]*cat[ \t]/ || line !~ /<</) next
-        # Dynamic STRING regex (not a /.../ literal): an unescaped "/" inside
-        # a bracket expression ends the literal early on BWK awk (macOS).
-        while (match(line, PAT)) {
-            t = substr(line, RSTART, RLENGTH)
-            sub(/^>[ \t]*/, "", t)
-            print t
-            line = substr(line, RSTART + RLENGTH)
-        }
-    }'
-}
-
-# The filesystem half of the sink proof (#9870 review): see condition (5) of
-# mask_catastrophic_filesink_heredocs()'s header above. Returns 0 only when
-# EVERY candidate target's final component -- resolved against the session
-# cwd from the hook input when the target is relative -- is not a symlink
-# and is either absent or a plain regular file.
-heredoc_filesink_targets_are_inert() {
-    local t p targets
-    # Capture the extractor's output AND status first: a failed extraction
-    # (awk dialect parse error, ...) must fail CLOSED, never read as "no
-    # candidates -> inert". (Judge review, macOS BWK awk.)
-    targets=$(heredoc_filesink_candidate_targets "$1" 2>/dev/null) || return 1
-    while IFS= read -r t; do
-        [ -n "$t" ] || continue
-        case "$t" in
-            /*) p=$t ;;
-            *)
-                # A relative target opens against the session cwd (the hook
-                # input's `cwd`), not against this hook process's own cwd.
-                # No CWD in the input -> the open's directory is unknown ->
-                # fail closed.
-                if [[ -z "$CWD" ]]; then return 1; fi
-                p="$CWD/$t" ;;
-        esac
-        # A symlink is denied whatever it points at (regular file included):
-        # resolution adds nothing but doubt, and a dangling link, a
-        # link-to-FIFO and a link to somewhere off-tree all fail the same
-        # way. Anything that exists but is not a regular file -- FIFO,
-        # socket, device, directory -- is likewise no inert sink.
-        if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
-            return 1
-        fi
-    done <<EOF
-$targets
-EOF
-    return 0
-}
-
 # Mask the bodies of direct file-write heredocs (`cat > file <<'EOF' ... EOF`)
 # for the catastrophic scan (#9870) and the primary-checkout guard (#15487).
 # A fixture or note written with a QUOTED-delimiter heredoc used to deny when its body
@@ -4215,7 +4154,7 @@ EOF
 #      reader's input (`bash </tmp/f`, `xargs -a /tmp/f`, a logger), and a
 #      symlink resolves to whichever object really sits at the end -- the
 #      body executes even though the command reads as a plain file write.
-#      heredoc_filesink_targets_are_inert() therefore stats every candidate
+#      mask_catastrophic_filesink_heredocs() therefore checks each opener
 #      target (resolved against the session cwd from the hook input when
 #      relative): the final component must NOT be a symlink, and must be
 #      either ABSENT (a fresh open creates a regular file or fails outright)
@@ -4248,15 +4187,9 @@ EOF
 # no partial masking, so a second heredoc that does not qualify leaves the
 # first one visible too. Line count and every non-body line are preserved, so
 # the two copies derived from COMMAND_NO_LITERAL_TEXT are unaffected.
-mask_catastrophic_filesink_heredocs() {
-    # On-disk sink proof FIRST (#9870 review): the text pass below can only
-    # reason about tokens. If any candidate target is (or may resolve to)
-    # something other than an absent path or a plain regular file, return the
-    # buffer unchanged so the catastrophic floor stays armed.
-    if ! heredoc_filesink_targets_are_inert "$1"; then
-        printf '%s' "$1"
-        return
-    fi
+# Emit one record per closed block: opener line, terminator line, literal
+# destination (empty for a stdin-fed consumer). Discard all records on error.
+heredoc_filesink_blocks() {
     # The PCM caller also knows the sanctioned stdin-fed writers read their
     # text from stdin (#15487 verdict, #15504 issue filing). Keep those
     # additional sinks local to PCM and require each one's whole invocation.
@@ -4264,7 +4197,6 @@ mask_catastrophic_filesink_heredocs() {
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
-        MASKC = sprintf("%c", 23) # ETB, same placeholder as mask_heredoc_bodies()
         WS = "[ \t]*"
         TGT = "[A-Za-z0-9_./+@%,:-]+"
         DLM = "(" SQ "[A-Za-z0-9_]+" SQ "|" DQ "[A-Za-z0-9_]+" DQ ")"
@@ -4295,7 +4227,7 @@ mask_catastrophic_filesink_heredocs() {
         # backtick, `[`, `!`, `#`, `:`, `-`, `\` or a blank -- so `$(...)`,
         # `$((...))`, `${x:-...}`, `${x[...]}`, `${!x}`, an unquoted `$x` and
         # a substitution glued to the name all leave the line unmatched. The
-        # opener must also be the first non-blank line (nblocks == 0 below), so
+        # opener must also be the first non-blank line (no prior opener), so
         # no assignment in the same command can feed it. `[$]`, `[{]` and
         # `[}]` are bracketed so no anchor or interval reads them, and there
         # are no `{n}` intervals (mawk 1.3.3).
@@ -4322,62 +4254,63 @@ mask_catastrophic_filesink_heredocs() {
         ISSUE = "^" WS "(gh" SP "issue" SP "create" \
                 "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
                 "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
-        buf = ""
     }
-    { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END {
-        nl = split(buf, lines, "\n")
-        nblocks = 0
-        i = 1
-        while (i <= nl) {
-            line = lines[i]
-            if (line ~ /^[ \t]*$/) { i++; continue }
-            if (line ~ OPENER) {
-                # Target: the word after the one `>`/`>>` on the line.
-                tgt = substr(line, index(line, ">"))
-                sub(/^>>?[ \t]*/, "", tgt)
-                if (!match(tgt, "^" TGT)) { printf "%s", buf; exit }
-                tgt = tolower(substr(tgt, 1, RLENGTH))
-                if (tgt ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) { printf "%s", buf; exit }
-            } else if (consumer != "primary-checkout" || !(line ~ VERDICT || line ~ ISSUE) || nblocks > 0) {
-                # Require the stdin-fed sink first: an earlier file write could
-                # replace its script or binary.
-                printf "%s", buf; exit
-            }
-            # Delimiter: the quoted word after the one `<<` on the line.
-            rest = substr(line, index(line, "<<") + 2)
-            dash = 0
-            if (substr(rest, 1, 1) == "-") { dash = 1; rest = substr(rest, 2) }
-            sub(/^[ \t]+/, "", rest)
-            q = substr(rest, 1, 1)
-            rest = substr(rest, 2)
-            e = index(rest, q)
-            if ((q != SQ && q != DQ) || e < 2) { printf "%s", buf; exit }
-            delim = substr(rest, 1, e - 1)
-            closeat = 0
-            for (j = i + 1; j <= nl; j++) {
-                t = lines[j]
-                if (dash) sub(/^\t+/, "", t)
-                if (t == delim) { closeat = j; break }
-            }
-            if (closeat == 0) { printf "%s", buf; exit }
-            nblocks++
-            bfrom[nblocks] = i + 1
-            bto[nblocks] = closeat - 1
-            i = closeat + 1
+    delim != "" {
+        line = $0
+        if (dash) sub(/^\t+/, "", line)
+        if (line == delim) {
+            print opener, NR, tgt
+            delim = ""
         }
-        # Every line was accounted for: only now is anything masked.
-        for (b = 1; b <= nblocks; b++) {
-            for (j = bfrom[b]; j <= bto[b]; j++) {
-                body = lines[j]
-                gsub(/./, MASKC, body)
-                lines[j] = body
-            }
+        next
+    }
+    /^[ \t]*$/ { next }
+    {
+        tgt = ""
+        if ($0 ~ OPENER) {
+            tgt = substr($0, index($0, ">"))
+            sub(/^>>?[ \t]*/, "", tgt)
+            if (!match(tgt, "^" TGT)) exit 1
+            tgt = substr(tgt, 1, RLENGTH)
+            if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
+        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
+            # A stdin-fed writer must come first: an earlier block could replace it.
+            exit 1
         }
-        out = lines[1]
-        for (i = 2; i <= nl; i++) out = out "\n" lines[i]
-        printf "%s", out
-    }'
+        opener = NR
+        rest = substr($0, index($0, "<<") + 2)
+        dash = (substr(rest, 1, 1) == "-")
+        if (!match(rest, DLM)) exit 1
+        delim = substr(rest, RSTART + 1, RLENGTH - 2)
+    }
+    END { if (delim != "") exit 1 }'
+}
+
+mask_catastrophic_filesink_heredocs() {
+    local blocks target path
+    blocks=$(heredoc_filesink_blocks "$1" "${2:-}") || return 1
+    # Check every actual destination before masking any body. Relative targets
+    # open against the session cwd, which can differ from the hook process cwd.
+    while IFS=' ' read -r _ _ target; do
+        case "$target" in
+            '') continue ;;  # stdin-fed consumer
+            /*) path=$target ;;
+            *) [[ -n "$CWD" ]] || return 1
+               path="$CWD/$target" ;;
+        esac
+        if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then return 1; fi
+    done <<< "$blocks"
+
+    # Read the validated line ranges first, then the original command.
+    printf '%s' "$1" | awk '
+        BEGIN { mask = sprintf("%c", 23) }
+        FILENAME != "-" { opener[$1] = 1; terminator[$2] = 1; next }
+        {
+            if (FNR in terminator) body = 0
+            if (body) gsub(/./, mask)
+            print
+            if (FNR in opener) body = 1
+        }' <(printf '%s\n' "$blocks") -
 }
 
 # Toggle hint (loom#10434, ported in repo#585): one line naming the REPO_* env
@@ -11230,14 +11163,9 @@ ASK_PATTERNS=(
     # reopen / gh issue reopen / recreate the label) and are only asked for when
     # a repo opts IN via guards.reversibleGh (REVERSIBLE_GH_ASK_PATTERNS below).
     #
-    # Right-hand anchored (loom#5260): the old pattern had no boundary after
-    # `delete`, so it substring-matched `gh release delete-asset` -- a distinct,
-    # far-less-destructive subcommand that only removes one uploaded artifact,
-    # not the whole release/tag. Requiring the match to end at a shell
-    # separator/whitespace or end-of-string (mirroring the left-hand anchor)
-    # lets `delete-asset`'s immediate hyphen break the match, while the
-    # bare/argumented `gh release delete` case is unaffected.
-    '(^|[;&|[:space:]])gh release delete([;&|[:space:]]|$)'
+    # Shell metacharacters (including redirects) end the subcommand word.
+    # The hyphen in delete-asset is part of a distinct subcommand (loom#5260).
+    '(^|[(;&|[:space:]])gh[[:blank:]]+release[[:blank:]]+delete([()<>;&|[:space:]]|$)'
     # NOTE: cloud CLI (aws) + docker ASK patterns are NOT in this ungated array.
     # They live in CLOUD_ASK_PATTERNS below, gated by cloud_guard_enabled() so
     # cloud-dev repos can opt down (LOOM_GUARD_CLOUD=0 / guards.cloudCli:false).
@@ -12942,10 +12870,13 @@ fi
 # `create-*`, `terminate-instances`, `stop-instances`, `lambda invoke`,
 # `lambda publish*`, `sns publish`, etc. still ask.
 #
-# The docker entries already name only mutating verbs (rm/rmi/stop/kill/restart)
-# and never match read-only `docker ps`/`docker logs`, so they are unchanged —
-# they only move under this toggle.
+# Docker entries cover volume-removing rm, rmi, stop, kill and restart.
 # =============================================================================
+# Docker's boolean flags accept Go strconv.ParseBool spellings. An explicit
+# value in a short cluster applies only to its last flag.
+DOCKER_RM_FLAG='docker[[:blank:]]+rm[[:blank:]]+([^;&|]*[[:blank:]])?'
+DOCKER_TRUE='(1|t|T|true|True|TRUE)'
+DOCKER_TRUE_VALUE="($DOCKER_TRUE|'$DOCKER_TRUE'|\"$DOCKER_TRUE\")"
 CLOUD_ASK_PATTERNS=(
     # aws mutating subcommands (verb-anchored). The service list covers the
     # common infra-mutating namespaces; the verb list is the mutating vocabulary
@@ -12962,17 +12893,10 @@ CLOUD_ASK_PATTERNS=(
     # (make-bucket) is mutating and was caught by the old bare `aws s3` prefix.
     'aws s3 (rm|rb|cp|mv|sync|mb)'
 
-    # Docker operations (already mutating-verb only; does not match docker ps/logs).
-    # `docker rm` (loom#5823) is narrowed to its genuinely destructive shape: a
-    # bare/ID/name-only `docker rm [-f] <container>` only removes container
-    # *instances* -- it cannot touch images, volumes, or networks -- so ordinary
-    # self-scoped cleanup (e.g. `docker ps -a --filter ancestor=... -q | xargs -r
-    # docker rm -f`, or `docker rm -f <id> <id>`) no longer asks. Only the
-    # volume-destroying variant (`-v`/`--volumes`, which DOES delete
-    # named/anonymous volumes and can take out state a *different* container
-    # still depends on) keeps asking; the genuinely catastrophic host-wide
-    # `docker system prune` stays covered as an ungated catastrophic deny above.
-    'docker rm[^;&|]*[[:space:]](-[a-zA-Z]*v[a-zA-Z]*|--volumes)([[:space:]]|$)'
+    # Confirm removal of anonymous volumes (#5823). A bare v within a cluster
+    # is enabled even when the following force/link flag has an explicit value.
+    "${DOCKER_RM_FLAG}(-[a-zA-Z]*v[a-zA-Z]*|--volumes)(=$DOCKER_TRUE_VALUE)?([()<>;&|[:space:]]|$)"
+    "${DOCKER_RM_FLAG}-[a-zA-Z]*v[fl]+="
     'docker rmi'
     'docker stop'
     'docker kill'

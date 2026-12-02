@@ -538,6 +538,13 @@ assert_ask "Ask for gh release delete" \
 # loom#5260: right-hand anchor so `gh release delete` doesn't substring-match
 # `gh release delete-asset` (a distinct, far-less-destructive subcommand that only removes
 # one uploaded artifact, not the whole release/tag).
+assert_ask "#5260: output redirection ends the release subcommand word" \
+    "gh release delete>output.log example-tag"
+assert_ask "#5260: input redirection ends the release subcommand word" \
+    "gh release delete<input.txt example-tag"
+assert_allow "#5260: redirecting asset deletion still allows" \
+    "gh release delete-asset>output.log example-tag example.txt"
+
 assert_allow "#5260: gh release delete-asset no longer false-asks" \
     "gh release delete-asset v0.18.0 repo-daemon-aarch64-unknown-linux-gnu -y"
 
@@ -625,6 +632,21 @@ assert_ask "#5823: docker rm --volumes still asks" \
     "docker rm --volumes my-container"
 assert_ask "#5823: docker rm -fv (combined short flags with v) still asks" \
     "docker rm -fv my-container"
+
+for volume_flag in --volumes -v -fv; do
+    for value in 1 t T true True TRUE; do
+        assert_ask "#5823: $volume_flag=$value enables volume removal" \
+            "docker rm $volume_flag=$value my-container"
+    done
+    for value in 0 f F false False FALSE; do
+        assert_allow "#5823: $volume_flag=$value disables volume removal" \
+            "docker rm $volume_flag=$value my-container"
+    done
+done
+assert_ask "#5823: an explicit value on a later flag leaves v enabled" \
+    "docker rm -vf=false my-container"
+assert_ask "#5823: a quoted true value enables volume removal" \
+    'docker rm --volumes="true" my-container'
 
 # #5823: a container name that merely CONTAINS "-v" must not false-match the
 # volume-flag heuristic — the flag detection is whitespace-boundary-anchored.
@@ -923,8 +945,8 @@ assert_allow "Cloud config-off: aws ec2 run-instances allowed" \
     "aws ec2 run-instances --image-id ami-123" "$CLOUD_OFF_REPO"
 assert_allow "Cloud config-off: aws lambda invoke allowed (#3595)" \
     "aws lambda invoke --function-name f out.json" "$CLOUD_OFF_REPO"
-assert_allow "Cloud config-off: docker rm allowed" \
-    "docker rm my-container" "$CLOUD_OFF_REPO"
+assert_allow "Cloud config-off: docker rm -v allowed" \
+    "docker rm -v my-container" "$CLOUD_OFF_REPO"
 
 # --- Default-on (absent/malformed config) still asks on mutating cloud calls ---
 assert_ask "Cloud config-absent: aws ec2 terminate-instances still asks" \
@@ -939,8 +961,8 @@ assert_allow_env "LOOM_GUARD_CLOUD=0 overrides config-on: aws ec2 terminate allo
     "LOOM_GUARD_CLOUD=0" "aws ec2 terminate-instances --instance-ids i-1234" "$CLOUD_ON_REPO"
 assert_allow_env "LOOM_GUARD_CLOUD=0: aws lambda invoke allowed (#3595)" \
     "LOOM_GUARD_CLOUD=0" "aws lambda invoke --function-name f out.json" "$CLOUD_ON_REPO"
-assert_allow_env "LOOM_GUARD_CLOUD=0: docker rm allowed" \
-    "LOOM_GUARD_CLOUD=0" "docker rm my-container" "$CLOUD_ON_REPO"
+assert_allow_env "LOOM_GUARD_CLOUD=0: docker rm -v allowed" \
+    "LOOM_GUARD_CLOUD=0" "docker rm -v my-container" "$CLOUD_ON_REPO"
 
 # --- Env override: LOOM_GUARD_CLOUD=1 forces on even when config says false ---
 assert_ask_env "LOOM_GUARD_CLOUD=1 overrides config-off: aws ec2 terminate asks" \

@@ -168,6 +168,10 @@ assert_allow "catastrophic (#9870): a quoted body is inert even when it spells \
     "$(hd9870 "cat > notes/x.md <<'EOF'" "example: ${DS} $P9870_REPO ) and ${BT}$P9870_RM${BT}" "EOF")"
 assert_allow "catastrophic (#9870): two qualifying blocks separated by a blank line both allow" \
     "$(hd9870 "cat > a.md <<'EOF'" "never run $P9870_REPO" "EOF")${NL}${NL}$(hd9870 "cat >> b.md <<'B2'" "never run $P9870_RM" "B2")"
+# A quoted body can document another heredoc. Only the outer opener writes.
+example9870=$(hd9870 "cat <<'EXAMPLE' > /dev/null" "never run $P9870_REPO" "EXAMPLE")
+assert_allow "catastrophic (#9870): an example redirect in the note is data" \
+    "$(hd9870 "cat > notes.md <<'NOTE'" "$example9870" "NOTE")"
 assert_allow "catastrophic (#9870): leading and trailing blank lines around the block allow" \
     "${NL}  ${NL}$(hd9870 "  cat > notes/x.md <<'EOF'" "never run $P9870_REPO" "EOF")${NL}"
 
@@ -279,6 +283,9 @@ assert_allow "catastrophic (#9870 review): a target that is an EXISTING REGULAR 
     "$(hd9870 "cat > $S9870_DIR/plain.md <<'EOF'" "never run $P9870_REPO" "EOF")"
 assert_allow "catastrophic (#9870 review): a target that does not exist yet still allows (fresh regular file)" \
     "$(hd9870 "cat > $S9870_DIR/new.md <<'EOF'" "never run $P9870_REPO" "EOF")"
+
+deny9870 "catastrophic (#9870): a real FIFO after the note keeps every body visible" \
+    "$(hd9870 "cat > notes.md <<'NOTE'" "$example9870" "NOTE")${NL}$(hd9870 "cat <<-'END' >> $S9870_DIR/pipe" "sample" "${TAB}END")"
 
 # Relative targets resolve against the SESSION cwd from the hook input, not
 # the guard process's own cwd: the same proof must fire through it.
