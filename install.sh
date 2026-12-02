@@ -1224,16 +1224,42 @@ INSTALLED_METADATA="$TARGET/.claude/skills/repo/install-metadata.json"
 # there. Known here, ahead of the policy resolution, so a plain copy install
 # over a linked consumer can carry the saved opt-out over (repo#880).
 LINKED_METADATA="$TARGET/.repo/install-metadata.json"
+_l_root=""
+_l_channel=""
 if linked_metadata_is_linked "$LINKED_METADATA"; then
   TARGET_IS_LINKED=true
   _l_root="$(linked_metadata_field "$LINKED_METADATA" link_root)"
   _l_channel="$(linked_metadata_field "$LINKED_METADATA" channel)"
-  if [[ -n "$_l_root" && -n "$_l_channel" ]]; then
-    LINKED_DISPATCH_PATH="$(linked_channel_dir "$_l_root" "$_l_channel")/hooks/dispatch.sh"
-  fi
 fi
-saved_guard_policy() {  # -> the saved guardHook string, or empty (and names the file it came from)
+# A linked consumer is one whose LINKS are present, metadata or not (the same
+# rule uninstall.sh applies): a consumer that commits the links but not .repo/
+# is in exactly this state on every fresh clone, and a copy install that did not
+# know it was linked would write through the symlinks into the shared,
+# immutable version tree. `-L`, not `-d`: a dangling link is still a link.
+# Recover the root and channel from the link target
+# (<root>/repo/<channel>/<sub>) when the metadata that named them is gone.
+while IFS=$'\t' read -r _rel _sub; do
+  [[ -L "$TARGET/$_rel" ]] || continue
+  TARGET_IS_LINKED=true
+  if [[ -z "$_l_root" || -z "$_l_channel" ]]; then
+    _t="$(readlink "$TARGET/$_rel" 2>/dev/null || true)"
+    # <root>/repo/<channel>/<sub>, with <sub> one or two path components.
+    _chan_dir="${_t%/"$_sub"}"
+    if [[ "$_chan_dir" != "$_t" && "$_chan_dir" == /*/"$LINKED_TOOL"/* ]]; then
+      _l_channel="$(basename "$_chan_dir")"
+      _l_root="$(dirname "$(dirname "$_chan_dir")")"
+    fi
+  fi
+done < <(linked_link_specs)
+if [[ -n "$_l_root" && -n "$_l_channel" ]]; then
+  LINKED_DISPATCH_PATH="$(linked_channel_dir "$_l_root" "$_l_channel")/hooks/dispatch.sh"
+fi
+# saved_guard_policy — sets SAVED_GUARD_POLICY (the saved guardHook string, or
+# empty) and SAVED_GUARD_POLICY_FILE (the file it came from). Called directly,
+# never through $(...): a command substitution would drop both assignments.
+saved_guard_policy() {
   local f
+  SAVED_GUARD_POLICY=""
   SAVED_GUARD_POLICY_FILE=""
   # The linked file first (it is the only one a linked consumer has), then the
   # copy-mode file.
@@ -1245,7 +1271,7 @@ saved_guard_policy() {  # -> the saved guardHook string, or empty (and names the
     else
       _s="$(sed -n 's/.*"guardHook"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n1)"
     fi
-    if [[ -n "$_s" ]]; then SAVED_GUARD_POLICY_FILE="$f"; printf '%s' "$_s"; return 0; fi
+    if [[ -n "$_s" ]]; then SAVED_GUARD_POLICY_FILE="$f"; SAVED_GUARD_POLICY="$_s"; return 0; fi
   done
   return 0
 }
@@ -1296,7 +1322,7 @@ GUARD_POLICY_REASON=""
 if [[ "$NO_GUARD" == true ]]; then
   GUARD_POLICY=disabled
   GUARD_POLICY_REASON="--no-guard"
-elif [[ "$(saved_guard_policy)" == disabled ]]; then
+elif saved_guard_policy; [[ "$SAVED_GUARD_POLICY" == disabled ]]; then
   GUARD_POLICY=disabled
   GUARD_POLICY_REASON="saved in ${SAVED_GUARD_POLICY_FILE:-.claude/skills/repo/install-metadata.json}"
 fi
@@ -1450,8 +1476,17 @@ done <<<"$_retired_output"
 # on which writer ran is the bug this list exists to fix (repo#511).
 INSTALL_FILE_SKIPPED=false
 install_file() {  # <source-abs> <dest-abs> <label>
-  local rel="${2#"$TARGET"/}"
+  local rel="${2#"$TARGET"/}" _d
   INSTALL_FILE_SKIPPED=false
+  # Copy mode must never write THROUGH a link: a symlinked parent between the
+  # target and the destination leads into a shared version tree (L1, L4).
+  _d="$(dirname "$2")"
+  while [[ "$_d" != "$TARGET" && "$_d" == "$TARGET"/* ]]; do
+    if [[ -L "$_d" ]]; then
+      error "refusing to write $rel: ${_d#"$TARGET"/} is a symlink (a linked install?). Writing through it would modify the shared link-root tree. Remove the link or re-run so the linked-to-copy switch can."
+    fi
+    _d="$(dirname "$_d")"
+  done
   if resync_ignore_is_pinned "$rel"; then
     INSTALL_FILE_SKIPPED=true
     if [[ -e "$2" || -L "$2" ]]; then

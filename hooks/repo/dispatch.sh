@@ -54,9 +54,11 @@ if [[ -z "$HERE" ]]; then
     echo "Re-install the host payload: install.sh --host --channel <channel>" >&2
     exit 2
 fi
-TOOL_HOME="$(cd "$HERE/../.." 2>/dev/null && pwd)" || TOOL_HOME=""
+# HERE is <root>/repo/<channel>/hooks: the channel is one level up, the link
+# root two further up (past the tool home <root>/repo).
+TOOL_HOME="$(cd "$HERE/.." 2>/dev/null && pwd)" || TOOL_HOME=""
 CHANNEL="$(basename "$TOOL_HOME")"
-ROOT="$(cd "$TOOL_HOME/.." 2>/dev/null && pwd)" || ROOT=""
+ROOT="$(cd "$TOOL_HOME/../.." 2>/dev/null && pwd)" || ROOT=""
 HOST_CMD="install.sh --host --root $ROOT --channel $CHANNEL"
 
 fail_closed() {  # <what is wrong>
@@ -69,8 +71,9 @@ fail_closed() {  # <what is wrong>
 }
 
 # version_older <have> <min> -> 0 when <have> is strictly older than <min>.
-# Numeric, component by component; anything after the third number (a
-# pre-release suffix) is ignored, and a non-numeric component reads as 0.
+# Numeric, component by component. A version that is not purely dotted numbers
+# (e.g. a pre-release suffix) is unparseable: it is never "older", so the
+# min_version gate fails open rather than blocking on a string it cannot read.
 version_older() {
     local IFS='.' i a b
     local -a have want
@@ -154,6 +157,6 @@ fi
 if [[ "$STDIN_CONSUMED" == true ]]; then
     # The payload was buffered above to locate the consumer: hand it on.
     printf '%s' "$INPUT" | "$HANDOFF"
-    exit "${PIPESTATUS[0]}"
+    exit "${PIPESTATUS[1]}"
 fi
 exec "$HANDOFF"

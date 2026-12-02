@@ -672,15 +672,28 @@ PRE_OUT="$(jq -nc --arg w "$CA" '{tool_input:{command:"ls"}, cwd:$w}' | bash -c 
 assert_eq "with the channel missing, a guarded Bash call is blocked (exit 2)" "2" "$PRE_RC"
 assert_contains "the block message names the link root" "$PRE_OUT" "$ROOT"
 assert_contains "the block message names the --host command" "$PRE_OUT" "--host"
+assert_contains "the block message names the wired channel" "$PRE_OUT" "--channel stable"
 START_OUT="$(jq -nc --arg w "$CA" '{cwd:$w, source:"startup"}' | CLAUDE_PROJECT_DIR="$CA" bash -c "$START_CMD" 2>&1)"; START_RC=$?
 assert_eq "with the channel missing, SessionStart blocks (exit 2)" "2" "$START_RC"
 assert_contains "the SessionStart block names the link root" "$START_OUT" "$ROOT"
+assert_contains "the SessionStart block names the wired channel" "$START_OUT" "--channel stable"
 mv "$ROOT/repo/stable.off" "$ROOT/repo/stable"
 # An unexecutable dispatcher blocks the same way.
 chmod -x "$ROOT/repo/stable/hooks/dispatch.sh"
 PRE_RC="$(jq -nc --arg w "$CA" '{tool_input:{command:"ls"}, cwd:$w}' | bash -c "$PRE_CMD" >/dev/null 2>&1; echo $?)"
 chmod +x "$ROOT/repo/stable/hooks/dispatch.sh"
 assert_eq "an unexecutable dispatcher blocks (exit 2)" "2" "$PRE_RC"
+# dispatch.sh's own fail-closed path (missing guard) names the WIRED channel and
+# its host payload, so the remediation it prints repairs the channel (not a new
+# one named after the tool home).
+GUARD_IN_CHAN="$ROOT/repo/stable/skills/repo/hooks/guard-destructive.sh"
+chmod -x "$GUARD_IN_CHAN"
+DF_OUT="$(echo '{}' | bash "$ROOT/repo/stable/hooks/dispatch.sh" PreToolUse 2>&1)"; DF_RC=$?
+chmod +x "$GUARD_IN_CHAN"
+assert_eq "dispatch.sh with an unexecutable guard exits 2" "2" "$DF_RC"
+assert_contains "dispatch.sh names the wired channel" "$DF_OUT" "channel:     stable"
+assert_contains "dispatch.sh names the channel's host payload" "$DF_OUT" "host payload: $ROOT/repo/stable"
+assert_contains "dispatch.sh prints a remediation for the wired channel" "$DF_OUT" "--channel stable"
 
 # dispatch.sh itself fails closed on a bad invocation.
 D_OUT="$(bash "$ROOT/repo/stable/hooks/dispatch.sh" 2>&1)"; D_RC=$?
@@ -699,6 +712,7 @@ assert_contains "the SessionStart block names the channel's version" "$START_OUT
 assert_contains "the SessionStart block names the consumer's min_version" "$START_OUT" "$VER"
 assert_contains "the SessionStart block names the link root" "$START_OUT" "$ROOT"
 assert_contains "the SessionStart block names the --host command" "$START_OUT" "--host"
+assert_contains "the min_version block names the wired channel" "$START_OUT" "--channel stable"
 # ...while PreToolUse is not version-gated: the guard still runs on an old channel.
 assert_eq "on an old channel the guard itself still denies (only SessionStart is version-gated)" "deny" \
     "$(jq -nc --arg c "$DENY_CMD" --arg w "$CA" '{tool_input:{command:$c}, cwd:$w}' | "${HOOK_ENV[@]}" CLAUDE_PROJECT_DIR="$CA" bash -c "$PRE_CMD" 2>/dev/null | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)"
@@ -736,6 +750,28 @@ assert_eq "no linked PreToolUse dispatcher is added beside another tool's guard"
 assert_eq "the other guard's entry is kept" '${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh' "$(jq -r '.hooks.PreToolUse[] | select(.matcher=="Bash") | .hooks[0].command' "$CO/.claude/settings.json")"
 assert_eq "the SessionStart dispatcher is still wired" "2" "$(wired_count "$CO" "dispatch.sh")"
 [[ "$FAIL" -eq "$L6_FAIL" ]] && L6=yes
+
+# A linked consumer whose .repo/ metadata is absent (links committed, .repo/ not
+# — every fresh clone of such a repo) is still linked: a copy install must not
+# write through the links into the shared tree, and uninstall must unwire the
+# dispatcher it can no longer read from the metadata.
+echo ""
+echo "-- linked consumer with no metadata --"
+NM_FP_BEFORE="$(tree_fingerprint "$ROOT")"
+NM1="$SCRATCH/consumer-nometa-copy"; new_target "$NM1"
+link_install "$NM1" --link --root "$ROOT" -y
+rm -f "$NM1/.repo/install-metadata.json"
+copy_install "$NM1"
+assert_eq "a copy install over a linked consumer without metadata leaves the link root byte-identical" "$NM_FP_BEFORE" "$(tree_fingerprint "$ROOT")"
+assert_eq "...and the consumer is switched to copy mode (no skills link left)" "0" "$([[ ! -L "$NM1/.claude/skills/repo" && -f "$NM1/.claude/skills/repo/SKILL.md" ]] && echo 0 || echo 1)"
+assert_eq "...and no linked dispatcher entry is left wired" "0" "$(wired_count "$NM1" "$ROOT/repo/stable/hooks/dispatch.sh" || true)"
+NM2="$SCRATCH/consumer-nometa-uninstall"; new_target "$NM2"
+link_install "$NM2" --link --root "$ROOT" -y
+rm -f "$NM2/.repo/install-metadata.json"
+(cd "$NM2" && HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$NM2" >/dev/null 2>&1 </dev/null)
+assert_eq "uninstall without metadata removes the links" "0" "$([[ ! -L "$NM2/.claude/skills/repo" ]] && echo 0 || echo 1)"
+assert_eq "uninstall without metadata leaves no dispatcher entry wired" "0" "$(wired_count "$NM2" "dispatch.sh" || true)"
+assert_eq "uninstall without metadata leaves the link root byte-identical" "$NM_FP_BEFORE" "$(tree_fingerprint "$ROOT")"
 
 # ---------------------------------------------------------------------------
 echo ""

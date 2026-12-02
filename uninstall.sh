@@ -185,6 +185,27 @@ linked_links_present() {  # prints the target-relative links that exist (danglin
 if [[ "$LINKED" != true ]] && [[ -n "$(linked_links_present)" ]]; then
   LINKED=true
 fi
+# With the metadata gone, the dispatcher entries in settings.json still name the
+# channel's dispatch.sh, and removing the links alone would strand them (every
+# PreToolUse/SessionStart then fails closed on a dispatcher that no longer
+# exists). Recover the root and channel from a link target
+# (<root>/repo/<channel>/<sub>), read BEFORE the links are removed.
+if [[ "$LINKED" == true && -z "$LINKED_DISPATCH_PATH" ]]; then
+  for _rel in "${LINKED_LINK_RELS[@]}"; do
+    [[ -L "$TARGET/$_rel" ]] || continue
+    _t="$(readlink "$TARGET/$_rel" 2>/dev/null || true)"
+    _chan_dir="${_t%/*}"
+    case "$_rel" in
+      .claude/commands/repo) _chan_dir="${_t%/commands/repo}" ;;
+      .claude/skills/repo)   _chan_dir="${_t%/skills/repo}" ;;
+      *)                     _chan_dir="${_t%/codex-skills}" ;;
+    esac
+    if [[ "$_chan_dir" != "$_t" && "$_chan_dir" == /*/repo/* ]]; then
+      LINKED_DISPATCH_PATH="$_chan_dir/hooks/dispatch.sh"
+      break
+    fi
+  done
+fi
 
 # Ours to remove only when the marker proves this package wrote it. A `repo`
 # skill someone else hand-authored under the shared .agents/skills/ namespace is
