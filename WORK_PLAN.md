@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-11-29T19:30:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-02T10:52:32Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -38,13 +38,17 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#880**: Linked install mode: reference implementation (install.sh --host / --link)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#884**: feat: add linked install mode (install.sh --host / --link) per INSTALLER-CONTRACT L1-L8
+- **#885**: fix(guard): mask file-write heredocs, keep the denial floor when awk fails, stop two false-asks
+- **#886**: fix: name the safe replacement in the stash-scope asks
+- **#887**: fix(guard): resolve proven managed-worktree paths in force-operation checks
+- **#888**: fix(guard): judge each rm operand in the directory the rm runs in
 
 ## Approved (Awaiting Merge)
 
@@ -60,6 +64,7 @@ Issues carrying `loom:curated`.
 - **#565**: repo:remote: support short-lived or brokered GitHub credentials instead of a long-lived PAT on the VM *(curated)* *(held)*
 - **#638**: Repo Skills: make Dependabot (with cooldown) the default provider again; Renovate becomes opt-in (2am#4351) *(curated)* *(held)*
 - **#769**: CHANGELOG has no version headings since 0.16.2; tagged bumps never cut one *(curated)*
+- **#880**: Linked install mode: reference implementation (install.sh --host / --link) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -77,11 +82,11 @@ _None._
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 0 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 4 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 5 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 4 |
+| Curated | 5 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
