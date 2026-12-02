@@ -2689,6 +2689,20 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
 #     rationale. An explicit `git -C <path>` on the force-op's OWN segment
 #     still wins over a threaded `cd` (matches git's own -C-over-cwd
 #     precedence).
+#   - loom#6152/#6724/#9885/#7532/#9312: a `-C` / `cd` operand that is a
+#     `$NAME` / `${NAME}` reference (bare or double-quoted) is resolved from a
+#     PURE assignment segment earlier in the SAME command — `NAME=<literal>`
+#     (loom#6152), `NAME=$(pwd)` (the tracked cwd; with no cd at all, the
+#     invocation cwd of the hook itself, loom#9885), `NAME=$(cat <abs-file>)`
+#     whose first line equals a cd-proven cwd (loom#7532), `NAME=$(realpath
+#     <literal>)` and `NAME=$(cd <literal> && pwd)` (loom#9312). Nothing is
+#     evaluated; every other shape leaves the operand unknown exactly as
+#     before. See fo_record_assign_words() for the trust rules and the
+#     builtins that make a recorded value stale.
+#   - loom#5372: a statically decodable `cd` operand (fully or partially
+#     quoted, backslash-escaped) is threaded DECODED, so a later force-op
+#     segment is judged against the directory bash is really in rather than
+#     against its quoting; one that is not a literal leaves the cwd unknown.
 #   - push: emitted only when a --force/-f/--force-with-lease flag is present.
 #     ONE line is emitted per positional refspec (pos[2], pos[3], …) after the
 #     remote — a multi-refspec push like `git push --force origin a b` emits a
@@ -2939,6 +2953,185 @@ parse_force_ops() {
         }
         return w
     }
+    # ---- same-command variable resolution at the -C / cd operands ----------
+    # loom#6152/#6724/#9885/#7532/#9312. varmap holds the value the shell is
+    # CERTAIN to give a NAME assigned earlier in this same command, so that a
+    # later `-C "$NAME"` / `cd "$NAME"` is judged like the literal it holds
+    # instead of failing closed as an unknowable expansion. Nothing is ever
+    # evaluated. A value is recorded only from a PURE assignment segment (see
+    # fo_record_assigns) and only as one of:
+    #   NAME=<literal>                 the literal itself (loom#6152)
+    #   NAME=$(pwd)                    the tracked cwd (loom#6724; with no cd
+    #                                  before it, the hook invocation cwd,
+    #                                  loom#9885)
+    #   NAME=$(cat <abs-file>)         the tracked cwd, only once a cd proved
+    #                                  it and the file first line equals it
+    #                                  (loom#7532)
+    #   NAME=$(realpath <literal>)     the literal joined to the cwd
+    #   NAME=$(cd <literal> && pwd)    (loom#9312)
+    # Every other shape leaves NAME at AMBIG, which fo_resolve_var() refuses:
+    # fail closed, exactly the verdict the operand had before.
+    #
+    # fo_resolve_var(raw) -- the varmap value a -C / cd operand refers to, or
+    # "" when raw is not a bare $NAME / ${NAME} reference (optionally wrapped
+    # in one pair of double quotes, optionally followed by a literal suffix)
+    # or its value is not statically known. A single-quoted operand is a
+    # literal string of dollars to the shell and never resolves.
+    function fo_resolve_var(raw,   v, vname, rest, vv) {
+        v = raw
+        if (substr(v, 1, 1) == DQ1) {
+            if (length(v) < 3 || substr(v, length(v), 1) != DQ1) return ""
+            v = substr(v, 2, length(v) - 2)
+        }
+        if (match(v, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
+            vname = substr(v, 3, RLENGTH - 3)
+            rest = substr(v, RLENGTH + 1)
+        } else if (match(v, /^\$[A-Za-z_][A-Za-z0-9_]*/)) {
+            vname = substr(v, 2, RLENGTH - 1)
+            rest = substr(v, RLENGTH + 1)
+        } else {
+            return ""
+        }
+        if (!(vname in varmap)) return ""
+        vv = varmap[vname]
+        if (vv == "" || vv == AMBIG || substr(vv, 1, 1) == "$") return ""
+        return vv rest
+    }
+    # fo_record_assign(word) -- record one NAME=value word. The value is the
+    # literal after one surrounding quote pair is removed; a leading unquoted
+    # ~ / $HOME is expanded the way expand_cd_arg() expands a cd operand. Any
+    # other byte that depends on runtime state ($ or a backtick) is never
+    # trusted, nor a second conflicting value (a single pass cannot order
+    # them), nor += (the result depends on the inherited value): the name
+    # becomes AMBIG.
+    function fo_record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
+        eqpos = index(word, "=")
+        if (eqpos < 2) return
+        vname = substr(word, 1, eqpos - 1)
+        vval = substr(word, eqpos + 1)
+        if (substr(vname, length(vname), 1) == "+") { varmap[substr(vname, 1, length(vname) - 1)] = AMBIG; return }
+        if (substr(vval, 1, 1) == "~" || substr(vval, 1, 5) == "$HOME") vval = expand_cd_arg(vval, home)
+        else if (length(vval) >= 2) {
+            c1 = substr(vval, 1, 1); c2 = substr(vval, length(vval), 1)
+            if ((c1 == DQ1 && c2 == DQ1) || (c1 == SQ1 && c2 == SQ1)) vval = substr(vval, 2, length(vval) - 2)
+        }
+        if (index(vval, "$") > 0 || index(vval, BQ1) > 0) { varmap[vname] = AMBIG; return }
+        if ((vname in varmap) && varmap[vname] != vval) { varmap[vname] = AMBIG; return }
+        varmap[vname] = vval
+    }
+    # fo_literal(w) -- w with its quoting removed when it is a true literal,
+    # else "" (any expansion, glob or unbalanced quote: fail closed, through
+    # the same recognizer every other operand goes through).
+    function fo_literal(w,   d) {
+        d = cmdword_static(w)
+        if (CMDW_UNKNOWN) return ""
+        return d
+    }
+    # fo_extract_cat_file(v) -- <file> when v is exactly a $(cat <file>) /
+    # `cat <file>` substitution (bare or double-quoted as a whole), else "".
+    # Purely textual; fo_capture_file() is the only place a file is read.
+    function fo_extract_cat_file(v,   inner) {
+        if (length(v) >= 2 && substr(v, 1, 1) == DQ1 && substr(v, length(v), 1) == DQ1) v = substr(v, 2, length(v) - 2)
+        if (v ~ /^\$\(cat[ \t]+[^)]+\)$/) { inner = v; sub(/^\$\(cat[ \t]+/, "", inner); sub(/\)$/, "", inner) }
+        else if (v ~ /^`cat[ \t]+[^`]+`$/) { inner = v; sub(/^`cat[ \t]+/, "", inner); sub(/`$/, "", inner) }
+        else return ""
+        sub(/^[ \t]+/, "", inner); sub(/[ \t]+$/, "", inner)
+        return fo_literal(inner)
+    }
+    # fo_capture_file(path) -- the first line of a REGULAR file at a literal
+    # absolute path, or "" when it cannot be read (missing, a directory, a
+    # fifo -- never a pipe or device, so the read cannot block). Read-only:
+    # the content is only ever compared for equality with the tracked cwd.
+    function fo_capture_file(path,   line, rc, q, sq) {
+        sq = sprintf("%c", 39)
+        q = path
+        gsub(sq, sq "\\" sq sq, q)
+        if (system("test -f " sq q sq) != 0) return ""
+        rc = (getline line < path)
+        close(path)
+        if (rc <= 0) return ""
+        return line
+    }
+    # fo_extract_realpath_path(v) -- <path> when v is exactly a
+    # $(realpath <path>) / `realpath <path>` substitution (bare or
+    # double-quoted as a whole), else "". Anchored at both ends, so a suffix
+    # after the close (W=$(realpath x)/..) is NOT this shape (loom#9317: the
+    # real value is longer than the measured span).
+    function fo_extract_realpath_path(v,   inner) {
+        if (length(v) >= 2 && substr(v, 1, 1) == DQ1 && substr(v, length(v), 1) == DQ1) v = substr(v, 2, length(v) - 2)
+        if (v ~ /^\$\(realpath[ \t]+[^)]+\)$/) { inner = v; sub(/^\$\(realpath[ \t]+/, "", inner); sub(/\)$/, "", inner) }
+        else if (v ~ /^`realpath[ \t]+[^`]+`$/) { inner = v; sub(/^`realpath[ \t]+/, "", inner); sub(/`$/, "", inner) }
+        else return ""
+        sub(/^[ \t]+/, "", inner); sub(/[ \t]+$/, "", inner)
+        return fo_literal(inner)
+    }
+    # fo_extract_cdpwd_open(v) -- <path> when v is the OPEN half of a
+    # NAME=$(cd <path> && pwd) / `cd <path> && pwd` assignment. ml_segment()
+    # keeps the && inside a substitution live (a smuggled command there must
+    # stay visible), so the assignment arrives cut in two: NAME="$(cd <path>
+    # here, then pwd)" as the very next non-empty segment, where the close is
+    # checked (loom#9312). FO_BT records the backtick spelling. A leading
+    # lone double quote is that same open form.
+    function fo_extract_cdpwd_open(v,   inner) {
+        FO_BT = 0
+        if (substr(v, 1, 1) == DQ1) v = substr(v, 2)
+        if (v ~ /^\$\(cd[ \t]+[^)]*$/) { inner = v; sub(/^\$\(cd[ \t]+/, "", inner) }
+        else if (v ~ /^`cd[ \t]+[^`]*$/) { inner = v; sub(/^`cd[ \t]+/, "", inner); FO_BT = 1 }
+        else return ""
+        sub(/[ \t]+$/, "", inner)
+        return fo_literal(inner)
+    }
+    # fo_capture_join(raw, base) -- the absolute directory a literal operand
+    # names from base, resolved by fo_join() exactly like a -C operand (tilde
+    # expanded, quotes removed, unknown when it is not a literal).
+    function fo_capture_join(raw, base) {
+        if (raw == "") return UNK
+        return fo_join(base, raw)
+    }
+    # fo_record_assign_words(A, from, to) -- record the assignment words
+    # A[from..to] into varmap, each through the carve-outs above.
+    function fo_record_assign_words(A, from, to,   a, eq, nm, val, cf, rp, op, rd) {
+        for (a = from; a <= to; a++) {
+            eq = index(A[a], "=")
+            if (eq < 2) continue
+            nm = substr(A[a], 1, eq - 1)
+            if (substr(nm, length(nm), 1) == "+") { varmap[substr(nm, 1, length(nm) - 1)] = AMBIG; continue }
+            val = substr(A[a], eq + 1)
+            if (curcwd != "" && curcwd != UNK && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"")) {
+                # loom#6724/#9885: a bare pwd prints the cwd this scan tracks
+                varmap[nm] = curcwd
+            } else if (cd_proven && curcwd != "" && curcwd != UNK && (cf = fo_extract_cat_file(val)) != "" && cf ~ /^\// && fo_capture_file(cf) == curcwd) {
+                # loom#7532: the file already holds the cd-proven cwd
+                varmap[nm] = curcwd
+            } else if ((rp = fo_extract_realpath_path(val)) != "") {
+                # loom#9312: self-contained, needs no cd trust
+                rd = fo_capture_join(rp, curcwd)
+                varmap[nm] = (rd != UNK) ? rd : AMBIG
+            } else if ((op = fo_extract_cdpwd_open(val)) != "") {
+                # loom#9312: the open half; its pwd) close is checked at the
+                # top of the next non-empty segment
+                pending_cdpwd_name = nm; pending_cdpwd_path = op; pending_cdpwd_bt = FO_BT
+            } else {
+                fo_record_assign(A[a])
+            }
+        }
+    }
+    # fo_record_assigns(text) -- fo_record_assign_words() over the shell words
+    # of text.
+    function fo_record_assigns(text,   na, AW) {
+        na = shell_words(text, AW)
+        fo_record_assign_words(AW, 1, na)
+    }
+    # fo_forget_vars(T, from, to) -- AMBIG every decodable non-option word, for
+    # the builtins that assign by name (unset, read, mapfile, readarray, for).
+    function fo_forget_vars(T, from, to,   q, nm) {
+        for (q = from; q <= to; q++) {
+            if (substr(T[q], 1, 1) == "-") continue
+            nm = cmdword_static(T[q])
+            if (CMDW_UNKNOWN || nm == "") continue
+            varmap[nm] = AMBIG
+        }
+    }
     BEGIN {
         SEP = sprintf("%c", 31)  # US (unit separator) — non-whitespace so bash
                                  # read does not trim an empty cpath.
@@ -2950,6 +3143,16 @@ parse_force_ops() {
         # byte-equal to the shell-side _LOOM_UNDECODABLE_FORCE_OP.
         FO_UNDEC = sprintf("%c", 14) "LOOM_UNDECODABLE_FORCE_OP"
         SQ1 = sprintf("%c", 39)
+        DQ1 = sprintf("%c", 34)
+        BQ1 = sprintf("%c", 96)
+        # loom#6152: varmap / cd_proven / the open NAME=$(cd <path>) carry
+        # (loom#9312). AMBIG marks a name whose value this scan cannot trust.
+        split("", varmap)
+        AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
+        cd_proven = 0
+        pending_cdpwd_name = ""
+        pending_cdpwd_path = ""
+        pending_cdpwd_bt = 0
     }
     # Slurp the whole (possibly multi-line) command, then segment ONCE with the
     # shared quote-aware lexer (#71) so a multi-line quoted DATA literal whose
@@ -2972,6 +3175,31 @@ parse_force_ops() {
             m = split(seg, toks, /[ \t]+/)
             if (m == 0) continue
             flow_track(seg)
+            # loom#9312: the previous non-empty segment left an OPEN
+            # NAME=$(cd <path> half. This one must be its pwd) / pwd` close,
+            # and only across a && / ; / newline split (loom#9405): a pipe or
+            # background split runs pwd in another shell and || skips it, so
+            # NAME is then the outer cwd or empty -- never the captured path.
+            # A refused close poisons the name too: the shell DID reassign it,
+            # and an earlier value must not survive into an allow.
+            if (pending_cdpwd_name != "") {
+                cseg = seg
+                sub(/[ \t]+$/, "", cseg)
+                cdpwd_closed = 0
+                if (match(cseg, (pending_cdpwd_bt ? "^pwd[ \t]*`" : "^pwd[ \t]*\\)"))) {
+                    crest = substr(cseg, RSTART + RLENGTH)
+                    if (crest == "" || crest == DQ1) cdpwd_closed = 1
+                }
+                if (SK[i] != "A" && SK[i] != "S" && SK[i] != "N") cdpwd_closed = 0
+                if (cdpwd_closed) {
+                    cdpwd_dir = fo_capture_join(pending_cdpwd_path, curcwd)
+                    varmap[pending_cdpwd_name] = (cdpwd_dir != UNK) ? cdpwd_dir : AMBIG
+                    pending_cdpwd_name = ""
+                    continue
+                }
+                varmap[pending_cdpwd_name] = AMBIG
+                pending_cdpwd_name = ""
+            }
             # cd-TRACKING (#350): thread a `cd DIR &&`/`cd DIR;` prefix earlier
             # in the SAME compound command through to later force-op segments —
             # mirrors extract_write_targets()/resolve_stash_cwd()s identical
@@ -2999,17 +3227,33 @@ parse_force_ops() {
                 if (flow_cd(kb, flow_next_kind(SK, i, n))) { curcwd = UNK; continue }
                 cdtok = CDW_ARG
                 if (cdtok != "" && cdtok != "-") {
+                    # loom#6152: a $NAME the scan holds a proven value for is
+                    # used as that value, spelled as a quoted literal.
+                    cdres = fo_resolve_var(cdtok)
+                    if (cdres != "") cdtok = fo_lit(cdres)
                     cdarg = expand_cd_arg(cdtok, home)
                     cdclass = strip_cd_quoting(cdarg)
                     cdbase = curcwd
-                    if (cdclass ~ /^\//) {
-                        curcwd = cdarg
+                    # loom#5372: thread the operand DECODED (static_path_word:
+                    # quotes and escapes removed, tilde expanded), so a fully
+                    # or partially quoted literal reaches later segments as
+                    # the directory bash is really in. An operand that is not
+                    # a literal leaves the cwd unknown -- never a path with
+                    # the expansion spelled into it.
+                    cddir = static_path_word(cdtok, home)
+                    if (cddir == UNK) {
+                        curcwd = UNK
+                    } else if (cdclass ~ /^\//) {
+                        curcwd = cddir
                     } else if (curcwd != "" && curcwd != UNK) {
-                        curcwd = curcwd "/" cdarg
+                        curcwd = curcwd "/" cddir
                     }
                     # repo#625: a cd to a missing directory fails and stays put
                     if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
                 }
+                # cd_proven (loom#6724/#7532): the tracked cwd was set by a cd
+                # this scan followed, not merely seeded from the invocation cwd.
+                cd_proven = (curcwd != "" && curcwd != UNK)
                 continue
             }
             # repo#612: the command word, the global options, the subcommand
@@ -3029,6 +3273,13 @@ parse_force_ops() {
             # select the repository and work tree exactly like --git-dir and
             # --work-tree (repo#202/#204 precedent in resolve_stash_cwd()).
             aoff = skip_assign_words(seg)
+            # loom#6152: a PURE assignment segment (nothing but NAME=value
+            # words) takes effect before the next segment runs, so its
+            # statically known values may feed a later $NAME. An assignment
+            # PREFIX (`F=1 cmd ...`) is deliberately NOT recorded: the "$F" of
+            # cmd itself is expanded from the OUTER value, and the prefix does
+            # not outlive cmd.
+            if (aoff > 1 && substr(seg, aoff) ~ /^[ \t]*$/) fo_record_assigns(substr(seg, 1, aoff - 1))
             if (aoff > length(seg)) continue
             envgd_raw = ""; envwt_raw = ""; envgd_set = 0; envwt_set = 0
             # An appending GIT_DIR+=x depends on the inherited value, so its
@@ -3069,6 +3320,7 @@ parse_force_ops() {
             if (FW_NOTRUN) continue
             if (FW_UNDEC) {
                 if (fo_undec_hit(T, m)) print FO_UNDEC SEP "@HEAD@"
+                split("", varmap)   # what runs here is unknown: it may assign
                 continue
             }
             if (fs > m) continue
@@ -3082,9 +3334,26 @@ parse_force_ops() {
                 # fail closed when a decoded push/reset word AND a force flag
                 # follow it.
                 if (fo_any_sub(T, 2, m) && fo_any_force(T, 2, m)) print FO_UNDEC SEP "@HEAD@"
+                split("", varmap)   # or anything else, a function included
                 continue
             }
-            if (gw != "git") continue
+            if (gw != "git") {
+                # loom#6152: an external command cannot touch the variables of
+                # THIS shell, but these builtins can, so each is modelled
+                # conservatively -- a value the shell may have changed is
+                # never trusted afterwards.
+                if (gw == "unset" || gw == "read" || gw == "mapfile" || gw == "readarray" || gw == "for") {
+                    fo_forget_vars(T, 2, m)
+                } else if (gw == "eval" || gw == "source" || gw == "." || (gw in FN)) {
+                    split("", varmap)
+                } else if (gw == "export" || gw == "local" || gw == "declare" || gw == "typeset" || gw == "readonly") {
+                    for (q = 2; q <= m && T[q] ~ /^-/; q++) ;
+                    fo_record_assign_words(T, q, m)
+                } else if (gw == "printf") {
+                    for (q = 2; q < m; q++) if (T[q] == "-v") { nm = cmdword_static(T[q + 1]); if (!CMDW_UNKNOWN && nm != "") varmap[nm] = AMBIG }
+                }
+                continue
+            }
             # Walk the global options between `git` and the subcommand with
             # their real arity (git.c handle_options): -C, -c, --git-dir,
             # --work-tree, --namespace, --super-prefix, --config-env and
@@ -3125,7 +3394,11 @@ parse_force_ops() {
                 if (CMDW_UNKNOWN) { undec = 1; break }
                 if (t == "-C") {
                     if (k + 1 > m) break
-                    proccwd = fo_join(proccwd, T[k + 1])
+                    # loom#6152: a $NAME the scan holds a proven value for is
+                    # the literal value it holds; anything else stays the raw
+                    # word and fails closed exactly as before.
+                    cres = fo_resolve_var(T[k + 1])
+                    proccwd = fo_join(proccwd, (cres != "") ? fo_lit(cres) : T[k + 1])
                     k += 2; continue
                 }
                 if (t == "--git-dir" || t == "--work-tree") {
