@@ -41,6 +41,7 @@ unset _guard_env_var
 # toggle sits at its shipped default whatever this checkout's own config says.
 TEST_REPO=$(mktemp -d 2>/dev/null || mktemp -d -t repo-guard-test)
 TEST_REPO=$(cd "$TEST_REPO" && pwd -P)
+trap 'rm -rf "$TEST_REPO"' EXIT
 git -C "$TEST_REPO" init -q >/dev/null 2>&1
 git -C "$TEST_REPO" checkout -q -b main >/dev/null 2>&1 || true
 git -C "$TEST_REPO" -c user.email=guard-test@example.com -c user.name=guard-test \
@@ -64,58 +65,47 @@ make_input() {
     }'
 }
 
-run_guard() {
-    local cmd="$1"
-    local cwd="${2:-$TEST_REPO}"
-    local output exit_code
-    output=$(make_input "$cmd" "$cwd" | "$GUARD" 2>&1) || exit_code=$?
-    exit_code=${exit_code:-0}
-    echo "$output"
-    return $exit_code
+show_stream() {
+    local line
+    printf '       %s:\n' "$1"
+    if [[ -s "$2" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            printf '         %s\n' "$line"
+        done <"$2"
+    else
+        printf '         <empty>\n'
+    fi
 }
 
-assert_deny_reason_matches() {
-    local description="$1"
-    local cmd="$2"
-    local pattern="$3"
-    local cwd="${4:-$TEST_REPO}"
+assert_decision() {
+    local description="$1" cmd="$2" expected="$3" reason="${4:-}"
+    local output="$TEST_REPO/guard.stdout" errors="$TEST_REPO/guard.stderr" rc=0
     TOTAL=$((TOTAL + 1))
-    local output reason
-    output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    make_input "$cmd" | "$GUARD" >"$output" 2>"$errors" || rc=$?
+
+    # Silence is the hook's allow response. Any nonempty stdout must parse as
+    # a single decision. Keep the original streams for the runner's FAIL log.
+    if [[ $rc -eq 0 ]] && {
+        [[ "$expected" == allow && ! -s "$output" ]] ||
+        jq -es --arg expected "$expected" --arg reason "$reason" '
+            length == 1 and (.[0].hookSpecificOutput |
+                .permissionDecision == $expected and
+                ((.permissionDecisionReason // "") | contains($reason)))
+        ' "$output" >/dev/null 2>&1
+    }; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: deny matching /$pattern/"
-        echo -e "       Got: $output"
+        printf 'Command: %s\n' "$cmd" | sed 's/^/       /'
+        printf '       Expected: %s%s (exit 0)\n       Got exit: %s\n' "$expected" "${reason:+ matching $reason}" "$rc"
+        show_stream stdout "$output"
+        show_stream stderr "$errors"
     fi
 }
 
-assert_allow() {
-    local description="$1"
-    local cmd="$2"
-    local cwd="${3:-$TEST_REPO}"
-    TOTAL=$((TOTAL + 1))
-    local output exit_code=0
-    output=$(run_guard "$cmd" "$cwd") || exit_code=$?
-    # Allow = exit 0 with no deny/ask decision
-    if [[ $exit_code -eq 0 ]] && ! echo "$output" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: allow (exit 0, no decision)"
-        echo -e "       Exit code: $exit_code"
-        echo -e "       Got: $output"
-    fi
-}
+assert_allow() { assert_decision "$1" "$2" allow; }
 
 echo ""
 echo -e "${YELLOW}=== Testing guard-destructive.sh: file-write heredocs vs. the catastrophic scan ===${NC}"
@@ -145,7 +135,7 @@ DS='$('
 BT='`'
 # hd9870 <opener line> <body> <terminator line> -> one multi-line command string.
 hd9870() { printf '%s\n%s\n%s' "$1" "$2" "$3"; }
-deny9870() { assert_deny_reason_matches "$1" "$2" 'dangerous pattern'; }
+deny9870() { assert_decision "$1" "$2" deny 'dangerous pattern'; }
 
 # --- ALLOW: the intended shape, each phrase, `>` and `>>` -------------------
 for p9870 in "$P9870_REPO" "$P9870_RM" "$P9870_PUSH"; do
@@ -353,73 +343,32 @@ mkfifo "$TEST_REPO/awk9870.fifo"
 deny9870 "catastrophic (#9870 review): the FIFO-sink deny holds on this host's awk" \
     "$(hd9870 "cat > $TEST_REPO/awk9870.fifo <<'EOF'" "never run $P9870_REPO" "EOF")"
 rm -f "$TEST_REPO/awk9870.fifo"
-# Symlink to the system `false` binary rather than writing a script under
-# mktemp -d: on hosts where /tmp is mounted noexec, a chmod +x script in /tmp
-# fails access(X_OK) so PATH lookup skips it and falls through to /usr/bin/awk,
-# whereas a symlink resolves to `false`'s own executable filesystem.
-BADAWK9870=$(mktemp -d 2>/dev/null || mktemp -d -t badawk9870)
-FALSE_BIN9870=$(type -P false 2>/dev/null || true)
-for _cand9870 in "$FALSE_BIN9870" /usr/bin/false /bin/false; do
-    if [[ -n "$_cand9870" && -x "$_cand9870" ]]; then
-        FALSE_BIN9870="$_cand9870"
-        break
-    fi
-    FALSE_BIN9870=""
-done
-unset _cand9870
-if [[ -n "$FALSE_BIN9870" ]]; then
-    ln -s "$FALSE_BIN9870" "$BADAWK9870/awk"
-else
-    printf '#!/bin/sh\nexit 2\n' >"$BADAWK9870/awk"
-    chmod +x "$BADAWK9870/awk"
-fi
-run9870_badawk() { # <command-text> -> the guard's decision with a failing awk first on PATH
-    make_input "$1" | PATH="$BADAWK9870:$PATH" "$GUARD" 2>&1 || true
-}
-# Verify the guard's subprocess environment actually resolves and runs the
-# failing awk before checking either decision below (prevents vacuous passes).
-BADAWK9870_RESOLVED=$(PATH="$BADAWK9870:$PATH" bash -c 'command -v awk' 2>/dev/null || true)
-BADAWK9870_PROBE_RC=0
-BADAWK9870_PROBE_OUT=$(PATH="$BADAWK9870:$PATH" bash -c 'printf "ok\n" | awk "{ print }"' 2>/dev/null) || BADAWK9870_PROBE_RC=$?
-BADAWK9870_ACTIVE=0
+# The guard is a Bash script. Its child shell reads BASH_ENV even on a
+# noexec temp mount, so the stub needs neither an executable file nor a
+# particular implementation of /usr/bin/false.
+BADAWK9870="$TEST_REPO/failing-awk.bash"
+printf '%s\n' 'awk() { return 1; }' >"$BADAWK9870"
+probe_rc=0
+BASH_ENV="$BADAWK9870" bash -c '[[ $(type -t awk) == function ]] || exit 3; awk "{ print }" <<< ok' \
+    >"$TEST_REPO/probe.stdout" 2>"$TEST_REPO/probe.stderr" || probe_rc=$?
 TOTAL=$((TOTAL + 1))
-if [[ "$BADAWK9870_RESOLVED" == "$BADAWK9870/awk" && "$BADAWK9870_PROBE_RC" -ne 0 && -z "$BADAWK9870_PROBE_OUT" ]]; then
-    BADAWK9870_ACTIVE=1
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: failing-awk fixture intercepts awk on PATH (#9870 review)"
+if [[ $probe_rc -eq 1 && ! -s "$TEST_REPO/probe.stdout" && ! -s "$TEST_REPO/probe.stderr" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: failing-awk fixture returns 1 silently (#9870 review)"
+    # The filename also triggers the "awk" query and "-m" flag substring gates.
+    BASH_ENV="$BADAWK9870" assert_decision \
+        "a failing awk extractor makes the sink proof fail closed (#9870 review)" \
+        "$(hd9870 "cat > $TEST_REPO/awk9870-missing <<'EOF'" "never run $P9870_REPO" "EOF")" deny
+    BASH_ENV="$BADAWK9870" assert_allow \
+        "a failing awk extractor does not make the guard deny everything (ls still allows)" "ls"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: failing-awk fixture intercepts awk on PATH (#9870 review)"
-    echo "  Resolved: ${BADAWK9870_RESOLVED:-<none>}, rc: $BADAWK9870_PROBE_RC, out: ${BADAWK9870_PROBE_OUT:-<empty>}"
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: failing-awk fixture must return 1 silently (#9870 review)"
+    printf '       Got exit: %s\n' "$probe_rc"
+    show_stream stdout "$TEST_REPO/probe.stdout"
+    show_stream stderr "$TEST_REPO/probe.stderr"
+    echo '  SKIP: both failing-awk decisions require a working fixture'
 fi
-# The filename also triggers the "awk" query and "-m" flag substring gates.
-TOTAL=$((TOTAL + 1))
-if [[ "$BADAWK9870_ACTIVE" -ne 1 ]]; then
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review) [fixture inactive]"
-else
-    GOT9870=$(run9870_badawk "$(hd9870 "cat > $TEST_REPO/awk9870-missing <<'EOF'" "never run $P9870_REPO" "EOF")" \
-        | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
-    if [[ "$GOT9870" == "deny" ]]; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"; echo "  Got: ${GOT9870:-allow}"
-    fi
-fi
-TOTAL=$((TOTAL + 1))
-if [[ "$BADAWK9870_ACTIVE" -ne 1 ]]; then
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor does not make the guard deny everything (ls still allows) [fixture inactive]"
-else
-    GOT9870=$(run9870_badawk "ls" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
-    if [[ -z "$GOT9870" || "$GOT9870" == "allow" ]]; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a failing awk extractor does not make the guard deny everything (ls still allows)"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor does not make the guard deny everything (ls still allows)"; echo "  Got: $GOT9870"
-    fi
-fi
-rm -rf "$BADAWK9870"
-
-echo ""
-
-
-echo ""
 
 # =========================================================================
 # Summary
