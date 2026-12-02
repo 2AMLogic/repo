@@ -1128,6 +1128,16 @@ file_check="cd '$FORCE_ATTACHED_WT'; W=\$(cat '$capture_file'); $force_path_chec
 printf '%s\n\n\n' "$FORCE_ATTACHED_WT" > "$capture_file"
 assert_allow "command substitution trims all trailing newlines" \
     "$file_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "export of a single stable file capture keeps its proven value" \
+    "cd '$FORCE_ATTACHED_WT'; export W=\$(cat '$capture_file'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "a write between cd and cat invalidates the preflight contents" \
+    "cd '$FORCE_ATTACHED_WT'; : > '$capture_file'; W=\$(cat '$capture_file'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "a later literal cd cannot erase an earlier write to the capture file" \
+    ": > '$capture_file'; $file_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "another substitution in the assignment can change the capture file" \
+    "cd '$FORCE_ATTACHED_WT'; A=\$(: > '$capture_file') W=\$(cat '$capture_file'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "a shell function named cat cannot prove a file capture" \
+    "cat() { :; }; $file_check" "$FORCE_DETACHED_WT_REPO"
 printf 'another line' >> "$capture_file"
 assert_ask "matching first line followed by more text leaves the path unknown" \
     "$file_check" "$FORCE_DETACHED_WT_REPO"
@@ -1137,6 +1147,36 @@ assert_ask "a NUL cannot hide trailing file content from the comparison" \
     "$file_check" "$FORCE_DETACHED_WT_REPO"
 
 mkdir "$FORCE_ATTACHED_WT/sample directory"
+dry_push='git push --dry-run --force-with-lease'
+for operand in "'$FORCE_ATTACHED_WT/sample directory'" "$FORCE_ATTACHED_WT/sample\\ directory"; do
+    assert_allow "literal cd treats a space as part of one operand ($operand)" \
+        "cd $operand; $dry_push" "$FORCE_DETACHED_WT_REPO"
+done
+assert_ask "a separate second cd operand still leaves the directory unknown" \
+    "cd '$FORCE_ATTACHED_WT/sample directory' extra; $dry_push" "$FORCE_DETACHED_WT_REPO"
+
+apostrophe_dir="$FORCE_ATTACHED_WT/O'Brien"
+mkdir "$apostrophe_dir"
+assert_allow "git -C uses the apostrophe in the assigned directory literally" \
+    "W=\"$apostrophe_dir\"; $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_allow "cd checks the directory containing the literal apostrophe" \
+    "W=\"$apostrophe_dir\"; cd \"\$W\"; $dry_push" "$FORCE_DETACHED_WT_REPO"
+assert_ask "a missing directory containing an apostrophe is still unreached" \
+    "W=\"$apostrophe_dir/missing\"; cd \"\$W\"; $dry_push" "$FORCE_DETACHED_WT_REPO"
+
+assert_ask "pwd capture requires the standard pwd command" \
+    "pwd() { :; }; cd '$FORCE_ATTACHED_WT'; W=\$(pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "realpath capture requires the standard realpath command" \
+    "function realpath { :; }; W=\$(realpath '$FORCE_ATTACHED_WT'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+assert_ask "a function declared after then also shadows the capture command" \
+    "if true; then realpath() { :; }; fi; W=\$(realpath '$FORCE_ATTACHED_WT'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+for name in cd pwd; do
+    assert_ask "cd/pwd capture requires the standard $name command" \
+        "$name() { :; }; W=\$(cd '$FORCE_ATTACHED_WT' && pwd); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+done
+assert_allow "an unrelated function leaves a literal realpath capture usable" \
+    "unrelated() { :; }; W=\$(realpath '$FORCE_ATTACHED_WT'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
+
 assert_allow "escaped space in an assigned path reaches the feature worktree" \
     "W=.loom/worktrees/issue-3/sample\\ directory; $force_path_check" "$FORCE_DETACHED_WT_REPO"
 assert_allow "a partly quoted assignment reaches the same directory through cd" \

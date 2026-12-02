@@ -2721,7 +2721,9 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
 # identical to the pre-#350 empty-cpath fallback (`_fcwd="$CWD"` at the call
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
+    local unredacted=0
+    [[ "$1" == "$COMMAND" ]] && unredacted=1
+    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v fo_cd_only="$unredacted" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
     # selected by sc.
@@ -2973,14 +2975,18 @@ parse_force_ops() {
     #   NAME=$(pwd)                    the tracked cwd (loom#6724; with no cd
     #                                  before it, the hook invocation cwd,
     #                                  loom#9885)
-    #   NAME=$(cat <abs-file>)         the tracked cwd, only once a cd proved
-    #                                  it and the full capture equals it
+    #   NAME=$(cat <abs-file>)         the cd-proven cwd, when the prefix cannot
+    #                                  modify the file and its full output matches
     #                                  (loom#7532)
     #   NAME=$(realpath <literal>)     the literal joined to the cwd
     #   NAME=$(cd <literal> && pwd)    (loom#9312)
     # Every other shape leaves NAME at AMBIG, which fo_resolve_var() refuses:
     # fail closed, exactly the verdict the operand had before.
     #
+    function fo_path_operand(raw,   path) {
+        path = fo_resolve_var(raw)
+        return (path != "") ? checked_path(path) : static_path_word(raw, fo_home())
+    }
     # fo_resolve_var(raw) -- the varmap value a -C / cd operand refers to, or
     # "" when raw is not a single double-quoted "$NAME" / "${NAME}" reference
     # (optionally followed by a literal suffix inside the same double quotes)
@@ -3157,17 +3163,17 @@ parse_force_ops() {
             # of the chain the skipped path is possible again.
             if (kb == "A" && !(nm in fo_before_chain))
                 fo_before_chain[nm] = (nm in varmap) ? varmap[nm] : AMBIG
-            if (curcwd != "" && curcwd != UNK && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"")) {
+            if (!("pwd" in FN) && curcwd != "" && curcwd != UNK && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"")) {
                 # loom#6724/#9885: a bare pwd prints the cwd this scan tracks
                 varmap[nm] = curcwd
-            } else if (cd_proven && curcwd != "" && curcwd != UNK && (cf = fo_extract_cat_file(val)) != "" && cf ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
+            } else if (fo_file_capture_ok && !("cat" in FN) && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
                 # loom#7532: the file already holds the cd-proven cwd
                 varmap[nm] = curcwd
-            } else if ((rp = fo_extract_realpath_path(val)) != "") {
+            } else if (!("realpath" in FN) && (rp = fo_extract_realpath_path(val)) != "") {
                 # loom#9312: self-contained, needs no cd trust
                 rd = fo_join_path(curcwd, rp)
                 varmap[nm] = (rd != UNK) ? rd : AMBIG
-            } else if ((op = fo_extract_cdpwd_open(val)) != "") {
+            } else if (!("cd" in FN) && !("pwd" in FN) && (op = fo_extract_cdpwd_open(val)) != "") {
                 # loom#9312: the open half; its pwd) close is checked at the
                 # top of the next non-empty segment
                 if ((fo_env_dirty || ("CDPATH" in varmap)) && op !~ /^(\/|\.\.?(\/|$))/) {
@@ -3330,14 +3336,19 @@ parse_force_ops() {
             }
             if (T[s] == "function") {
                 stripped = 1; s++
-                if (s <= m) s++
+                if (s <= m) {
+                    bw = T[s++]; sub(/\(\)$/, "", bw)
+                    FN[bw] = 1
+                }
                 if (s <= m && T[s] == "()") s++
                 continue
             }
             if (T[s] ~ /^[A-Za-z_][A-Za-z0-9_.:+@%-]*\(\)$/) {
+                FN[substr(T[s], 1, length(T[s]) - 2)] = 1
                 stripped = 1; s++; continue
             }
             if (s < m && T[s] ~ /^[A-Za-z_][A-Za-z0-9_.:+@%-]*$/ && T[s + 1] == "()") {
+                FN[T[s]] = 1
                 stripped = 1; s += 2; continue
             }
             ns = cd_redir_skip(T, s, m)
@@ -3557,15 +3568,21 @@ parse_force_ops() {
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
+            if (sub(/^sudo[ \t]+/, "", seg)) fo_cd_only = 0
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context shared with the other cwd
             # trackers (see flow_begin / flow_cd in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) { curcwd = UNK; cd_proven = 0 }
             kb = FL_EFF
-            m = split(seg, toks, /[ \t]+/)
+            m = shell_words(seg, toks)
             if (m == 0) continue
             flow_track(seg)
+            cdk = cd_word_class(toks, m, 1)
+            # Read a preflight file only after a prefix of plain literal cd
+            # commands. Another command or a sibling assignment can change it.
+            fo_file_capture_ok = (fo_cd_only && cd_proven && !SW_OPEN && \
+                (m == 1 || (m == 2 && toks[1] ~ /^(export|readonly|declare|typeset)$/)))
+            fo_cd_only = (fo_cd_only && cdk == "cd" && CDW_IDX == 1 && static_path_word(CDW_ARG, fo_home()) != UNK)
             fo_in_bg = fo_background[i]
             if (i in fo_arithmetic) fo_forget_mentions(fo_arithmetic[i])
             # loom#9312: the previous non-empty segment left an OPEN
@@ -3623,7 +3640,6 @@ parse_force_ops() {
             # repo#612: an "unknown" segment is NOT skipped. Its command word
             # may itself be git (`$G reset --hard`), so it falls through to
             # the classification below, which fails closed on it.
-            cdk = cd_seg_class(seg)
             if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK; cd_proven = 0 }
             if (cdk == "cd") {
                 if (fo_scoped[i] || skip_assign_words(seg) > 1 || \
@@ -3636,25 +3652,15 @@ parse_force_ops() {
                 if (cdtok == "" || cdtok == "-") {
                     curcwd = UNK; cd_proven = 0; continue
                 }
-                # loom#6152: a $NAME the scan holds a proven value for is
-                # used as that value, spelled as a quoted literal.
-                cdres = fo_resolve_var(cdtok)
-                if (cdres != "") cdtok = fo_lit(cdres)
                 cdbase = curcwd
-                # loom#5372: thread the operand DECODED (static_path_word:
-                # quotes and escapes removed, tilde expanded), so a fully
-                # or partially quoted literal reaches later segments as
-                # the directory bash is really in. An operand that is not
-                # a literal leaves the cwd unknown -- never a path with
-                # the expansion spelled into it.
-                cddir = static_path_word(cdtok, fo_home())
+                cddir = fo_path_operand(cdtok)
                 if (cddir != UNK && cddir != "" && (fo_env_dirty || ("CDPATH" in varmap)) && cddir !~ /^(\/|\.\.?(\/|$))/) {
                     curcwd = UNK
                 } else {
                     curcwd = fo_join_path(cdbase, cddir)
                 }
                 # repo#625: a cd to a missing directory fails and stays put
-                if (cd_unreached(cdtok, cdbase, flow_next_kind(SK, i, n), fo_home())) curcwd = UNK
+                if (flow_next_kind(SK, i, n) != "A" && cd_path_missing(cddir, cdbase)) curcwd = UNK
                 # cd_proven (loom#6724/#7532): the tracked cwd was set by a cd
                 # this scan followed, not merely seeded from the invocation cwd.
                 if (cddir != "") cd_proven = (curcwd != "" && curcwd != UNK)
@@ -3813,8 +3819,7 @@ parse_force_ops() {
                     # loom#6152: a $NAME the scan holds a proven value for is
                     # the literal value it holds; anything else stays the raw
                     # word and fails closed exactly as before.
-                    cres = fo_resolve_var(T[k + 1])
-                    proccwd = fo_join(proccwd, (cres != "") ? fo_lit(cres) : T[k + 1])
+                    proccwd = fo_join_path(proccwd, fo_path_operand(T[k + 1]))
                     k += 2; continue
                 }
                 if (t == "--git-dir" || t == "--work-tree") {
@@ -7688,7 +7693,10 @@ function static_path_word(tok, home,   pre, rest, d) {
     }
     d = (rest == "") ? "" : cmdword_static(rest)
     if (rest != "" && CMDW_UNKNOWN) return unknown_cwd()
-    d = pre d
+    return checked_path(pre d)
+}
+# A decoded path must fit in one output field.
+function checked_path(d) {
     if (index(d, "\n") || index(d, sprintf("%c", 31)) || index(d, sprintf("%c", 14))) return unknown_cwd()
     return d
 }
@@ -7702,9 +7710,10 @@ function static_path_word(tok, home,   pre, rest, d) {
 # An operand that is not statically decodable is left to the existing
 # unknown/fresh-root handling (returns 0). The path goes to test as a single
 # quoted argument, never through eval.
-function cd_unreached(cdarg, base, ka, home,   d, q, sq) {
-    if (ka == "A") return 0
-    d = static_path_word(cdarg, home)
+function cd_unreached(cdarg, base, ka, home) {
+    return ka != "A" && cd_path_missing(static_path_word(cdarg, home), base)
+}
+function cd_path_missing(d, base,   q, sq) {
     if (d == "" || d == unknown_cwd()) return 0
     if (substr(d, 1, 1) != "/") {
         if (substr(base, 1, 1) != "/") return 0
