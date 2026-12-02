@@ -1,0 +1,941 @@
+#!/usr/bin/env bash
+# Linked install mode — INSTALLER-CONTRACT.md L1-L8 (repo#880).
+#
+# Usage: ./commands/repo/tests/test-linked-install.sh
+# Exit code 0 = all tests pass, 1 = failures detected.
+#
+# WHY THIS FILE EXISTS: the contract's "Linked installs" section specifies a
+# second install mode (`install.sh --host` installs a release once per machine
+# under a link root; `install.sh --link` points a consumer at it through three
+# committed directory symlinks). Repo Skills is the reference implementation, so
+# this suite does for the linked conformance table exactly what
+# test-installer-contract.sh does for the C column: it RE-DERIVES every `repo`
+# cell from the working tree on every run — scratch link roots, scratch
+# consumers, the behaviour behind each requirement — and asserts it matches the
+# cell the document prints. Regressing a requirement, or editing the table to
+# claim a ✅ this repo has not earned, turns `pnpm test` red.
+#
+# A cell is derived "yes" only when EVERY assertion in its section passed, so a
+# single failing check flips the cross-check at the end rather than being
+# outvoted by the passing ones.
+#
+# Structured like the sibling suites: pure bash (3.2-compatible — CI runs this
+# under macOS's stock bash and BSD userland), no framework, PASS/FAIL/TOTAL
+# counters and a summary block. `pnpm test` delegates to this file via
+# hooks/repo/tests/run.sh.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+INSTALL_SH="$REPO_ROOT/install.sh"
+UNINSTALL_SH="$REPO_ROOT/uninstall.sh"
+GUARD="$REPO_ROOT/hooks/repo/guard-destructive.sh"
+HANDOFF="$REPO_ROOT/hooks/repo/session-start-handoff.sh"
+RESYNC="$REPO_ROOT/scripts/repo/resync-installed.sh"
+CONTRACT="$REPO_ROOT/INSTALLER-CONTRACT.md"
+
+# Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains)
+# plus the PASS/FAIL/SKIP/TOTAL counters and color vars are shared across the
+# repo test suites — see lib/assert.sh (repo#307).
+source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
+# Fixture hermeticity (repo#518): a Loom-dispatched session overrides
+# core.hooksPath through GIT_CONFIG_* env pairs, which fixture repos inherit
+# unless the override is scrubbed — see lib/git-fixture.sh.
+source "$(dirname "${BASH_SOURCE[0]}")/lib/git-fixture.sh"
+git_fixture_scrub_env
+
+for f in "$INSTALL_SH" "$UNINSTALL_SH" "$GUARD" "$HANDOFF" "$RESYNC" "$CONTRACT"; do
+    if [[ ! -f "$f" ]]; then
+        echo "FATAL: $f not found" >&2
+        exit 1
+    fi
+done
+if ! command -v jq >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    echo "FATAL: jq and python3 are required to run these tests" >&2
+    exit 1
+fi
+
+SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$SCRATCH"' EXIT
+FAKE_HOME="$SCRATCH/home"
+mkdir -p "$FAKE_HOME"
+VER="$(tr -d '[:space:]' <"$REPO_ROOT/VERSION")"
+
+# The dispatched session may carry LOOM_ROLE (the handoff hook stands down for
+# role sessions), LOOM_FORCE_SCOPE and LOOM_GUARD_DECISION_LOG (see
+# lib/git-fixture.sh and builder.md "Your Environment Is Not a Clean Shell");
+# none belongs in a hook under test here, so strip them per call.
+HOOK_ENV=(env -u LOOM_ROLE -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG)
+
+# ---------------------------------------------------------------------------
+# Fixtures and runners
+# ---------------------------------------------------------------------------
+new_target() {  # <dir> — an empty git repo to link into
+    mkdir -p "$1"
+    git_fixture_init "$1"
+    git -C "$1" config user.email "test@example.invalid"
+    git -C "$1" config user.name "Linked Install Test"
+}
+
+new_root() { mkdir -p "$1"; }   # <dir> — an empty, writable link root
+
+new_source_copy() {  # <dir> <version> — this repo's installer payload at another VERSION
+    local dir="$1" ver="$2"
+    mkdir -p "$dir"
+    cp "$INSTALL_SH" "$UNINSTALL_SH" "$dir/"
+    cp -R "$REPO_ROOT/lib" "$REPO_ROOT/commands" "$REPO_ROOT/skills" "$REPO_ROOT/hooks" "$REPO_ROOT/scripts" "$dir/"
+    printf '%s\n' "$ver" >"$dir/VERSION"
+}
+
+HOST_OUT=""; HOST_RC=0
+host_install() {  # <root> [install.sh args...] — output in HOST_OUT, status in HOST_RC
+    local root="$1"; shift
+    HOST_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$root" "$@" 2>&1 </dev/null)"
+    HOST_RC=$?
+}
+
+LINK_OUT=""; LINK_RC=0
+link_install() {  # <target> [install.sh args...] — output in LINK_OUT, status in LINK_RC
+    local tgt="$1"; shift
+    LINK_OUT="$(cd "$tgt" && HOME="$FAKE_HOME" bash "$INSTALL_SH" "$@" "$tgt" 2>&1 </dev/null)"
+    LINK_RC=$?
+}
+
+copy_install() {  # <target> [install.sh args...] — the default, copy mode
+    local tgt="$1"; shift
+    (cd "$tgt" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$@" "$tgt" >/dev/null 2>&1 </dev/null)
+}
+
+guard_decision() {  # <cwd> <command> [hook] -> deny|ask|allow, as the harness would see it
+    local cwd="$1" cmd="$2" hook="${3:-$GUARD}" out
+    out="$(jq -nc --arg c "$cmd" --arg w "$cwd" '{tool_input:{command:$c}, cwd:$w}' \
+        | "${HOOK_ENV[@]}" CLAUDE_PROJECT_DIR="$cwd" bash "$hook" 2>/dev/null)"
+    if [[ -z "$out" ]]; then echo "allow"; return; fi
+    jq -r '.hookSpecificOutput.permissionDecision // "allow"' <<<"$out" 2>/dev/null || echo "allow"
+}
+
+tree_fingerprint() {  # <dir> — path, checksum and link target of everything below
+    [[ -d "$1" ]] || { echo "ABSENT"; return; }
+    ( cd "$1" && find . \( -type f -o -type l \) | LC_ALL=C sort | while IFS= read -r f; do
+        if [[ -L "$f" ]]; then printf '%s SYMLINK %s\n' "$f" "$(readlink "$f")"
+        else printf '%s %s\n' "$f" "$(cksum <"$f")"; fi
+      done )
+}
+
+committed_payload_modes() { (cd "$1" && git add -A >/dev/null 2>&1 && git ls-files -s); }
+
+# wired_cmd <consumer> <hook-key> <matcher> — the dispatcher command --link wired
+wired_cmd() {
+    jq -r --arg k "$2" --arg m "$3" \
+        '.hooks[$k][]? | select(.matcher == $m) | .hooks[]?.command | select(contains("dispatch.sh"))' \
+        "$1/.claude/settings.json" 2>/dev/null
+}
+# wired_count <consumer> <needle> — how many wired hook commands mention <needle>
+wired_count() {
+    jq -r --arg n "$2" '[.hooks.PreToolUse[]?, .hooks.SessionStart[]?] | .[] | (.hooks // [])[] | .command // ""
+        | select(contains($n))' "$1/.claude/settings.json" 2>/dev/null | grep -c .
+}
+
+# The deny probe for the guard: assembled at runtime so this file's own text
+# never has to carry a bare catastrophic command outside a quoted JSON string.
+DENY_CMD='rm -rf /'
+
+echo "linked install mode suite (INSTALLER-CONTRACT.md L1-L8)"
+echo "====================================================="
+
+# Derived results, filled in below and cross-checked against the document last
+# (read there through ${!id}).
+L1=no; L2=no; L3=no; L4=no; L5=no; L6=no; L7=no; L8=no
+
+ROOT="$SCRATCH/linkroot"
+new_root "$ROOT"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- L1: host install — immutable, consumer-independent version tree --"
+L1_FAIL="$FAIL"
+
+host_install "$ROOT"
+assert_eq "install.sh --host --root <tmp> exits 0" "0" "$HOST_RC"
+TREE="$ROOT/repo/versions/$VER"
+assert_eq "the version tree lands at <root>/repo/versions/<VERSION>" "$VER" "$(cat "$TREE/VERSION" 2>/dev/null)"
+assert_eq "the tree carries layout_version at its top" "1" "$(tr -d '[:space:]' <"$TREE/layout_version" 2>/dev/null)"
+assert_contains "install.sh --host enumerates no consumer (no 'Would write' per-file listing)" "$HOST_OUT" "Wrote version tree"
+for f in commands/repo/help.md skills/repo/SKILL.md skills/repo/hooks/guard-destructive.sh \
+         skills/repo/hooks/session-start-handoff.sh skills/repo/scripts/resync-installed.sh \
+         skills/repo/scripts/repo-scrub-forks.sh skills/repo/scripts/repo-org-policy.py \
+         skills/repo/scripts/repo-optimize-ci.py hooks/dispatch.sh codex-skills/repo/SKILL.md \
+         codex-skills/repo-help/SKILL.md; do
+    if [[ -f "$TREE/$f" ]]; then ok "version tree ships $f"; else no "version tree ships $f" "missing"; fi
+done
+for f in commands/repo/tests skills/repo/hooks/dispatch.sh install-metadata.json .install-local.json lib; do
+    if [[ ! -e "$TREE/$f" && ! -L "$TREE/$f" ]]; then ok "version tree does not ship $f"; else no "version tree does not ship $f" "present"; fi
+done
+if grep -qF '<!-- repo-skills:codex-managed -->' "$TREE/codex-skills/repo/SKILL.md" 2>/dev/null; then
+    ok "the pre-rendered Codex umbrella carries the ownership marker"
+else
+    no "the pre-rendered Codex umbrella carries the ownership marker"
+fi
+if grep -qF '../repo/SKILL.md' "$TREE/codex-skills/repo-help/SKILL.md" 2>/dev/null; then
+    ok "per-verb Codex skills keep the sibling ../repo/SKILL.md reference (it resolves under one linked parent)"
+else
+    no "per-verb Codex skills keep the sibling ../repo/SKILL.md reference (it resolves under one linked parent)"
+fi
+for f in skills/repo/hooks/guard-destructive.sh skills/repo/hooks/session-start-handoff.sh \
+         skills/repo/scripts/resync-installed.sh hooks/dispatch.sh; do
+    if [[ -x "$TREE/$f" ]]; then ok "$f is executable in the tree"; else no "$f is executable in the tree"; fi
+done
+if find "$TREE" -name '{{*' | grep -q .; then
+    no "no template placeholder leaks into a version tree"
+else
+    ok "no template placeholder leaks into a version tree"
+fi
+# The tree's files are byte-identical to what copy mode ships from the same source.
+if cmp -s "$TREE/skills/repo/hooks/guard-destructive.sh" "$GUARD" \
+   && cmp -s "$TREE/commands/repo/help.md" "$REPO_ROOT/commands/repo/help.md"; then
+    ok "the tree's payload is the same bytes copy mode installs (same render)"
+else
+    no "the tree's payload is the same bytes copy mode installs (same render)"
+fi
+
+# Second run: byte-identical, reported unchanged, nothing under the root touched.
+MARKER="$SCRATCH/marker-l1"
+touch "$MARKER"; sleep 1
+host_install "$ROOT"
+assert_eq "the second --host run exits 0" "0" "$HOST_RC"
+assert_contains "the second run reports the tree unchanged" "$HOST_OUT" "unchanged"
+assert_eq "nothing under the link root is newer than the marker after a no-op --host" "" \
+    "$(find "$ROOT" -newer "$MARKER" 2>/dev/null)"
+assert_eq "exactly one version tree exists after two runs" "1" "$(ls "$ROOT/repo/versions" | wc -l | tr -d ' ')"
+
+# A tree that no longer matches this source is refused, not rewritten.
+BEFORE_MUTATE="$(tree_fingerprint "$TREE")"
+printf 'mutated\n' >>"$TREE/VERSION"
+AFTER_MUTATE="$(tree_fingerprint "$TREE")"
+host_install "$ROOT"
+assert_eq "a diverged version tree is refused (exit 1)" "1" "$HOST_RC"
+assert_contains "the refusal names the version tree as immutable" "$HOST_OUT" "immutable"
+assert_contains "the refusal says the tree differs from this source" "$HOST_OUT" "differs"
+assert_eq "the refused tree is left exactly as it was (not rewritten, not reverted)" "$AFTER_MUTATE" "$(tree_fingerprint "$TREE")"
+assert_eq "no staging directory is left behind under the root" "versions" "$(ls "$ROOT/repo" | tr '\n' ' ' | sed 's/ $//')"
+printf '%s\n' "$VER" >"$TREE/VERSION"
+assert_eq "fixture restored: the tree is byte-identical to this source again" "$BEFORE_MUTATE" "$(tree_fingerprint "$TREE")"
+
+# --dry-run prints the tree and the pointer it would move, changing nothing.
+DRY_ROOT="$SCRATCH/dryroot"; new_root "$DRY_ROOT"
+DRY_BEFORE="$(tree_fingerprint "$DRY_ROOT")"
+host_install "$DRY_ROOT" --dry-run
+assert_eq "install.sh --host --dry-run exits 0" "0" "$HOST_RC"
+assert_contains "the dry run names the version tree it would install" "$HOST_OUT" "versions/$VER"
+assert_not_contains "a plain --host dry run moves no pointer" "$HOST_OUT" "Would point"
+assert_eq "the dry run writes nothing under the root" "$DRY_BEFORE" "$(tree_fingerprint "$DRY_ROOT")"
+host_install "$DRY_ROOT" --dry-run --channel stable
+assert_contains "a dry run with --channel names the pointer move" "$HOST_OUT" "Would point stable -> versions/$VER"
+assert_eq "the dry run with --channel still writes nothing" "$DRY_BEFORE" "$(tree_fingerprint "$DRY_ROOT")"
+
+# Missing / unwritable root: exit 1 with the exact admin command, never sudo.
+host_install "$SCRATCH/nonexistent-root"
+assert_eq "a missing link root fails (exit 1)" "1" "$HOST_RC"
+assert_contains "the missing-root failure names the admin mkdir command" "$HOST_OUT" "sudo mkdir -p"
+assert_contains "the missing-root failure names the admin chown command" "$HOST_OUT" "sudo chown"
+if [[ "$(id -u)" -eq 0 ]]; then
+    skip "an unwritable link root fails naming the admin chown command" "running as root"
+else
+    RO_ROOT="$SCRATCH/readonly-root"; mkdir -p "$RO_ROOT"; chmod 555 "$RO_ROOT"
+    host_install "$RO_ROOT"
+    chmod 755 "$RO_ROOT"
+    assert_eq "an unwritable link root fails (exit 1)" "1" "$HOST_RC"
+    assert_contains "the unwritable-root failure names the admin chown command" "$HOST_OUT" "sudo chown"
+    assert_eq "the unwritable-root failure writes nothing" "ABSENT" "$(tree_fingerprint "$RO_ROOT/repo")"
+fi
+# A positional target is not a --host thing, and neither are the copy-mode flags.
+HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$ROOT" "$SCRATCH" >/dev/null 2>&1 </dev/null
+assert_eq "a positional target is refused under --host" "1" "$?"
+HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$ROOT" --dev >/dev/null 2>&1 </dev/null
+assert_eq "--host --dev is refused" "1" "$?"
+HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$ROOT" --no-codex >/dev/null 2>&1 </dev/null
+assert_eq "--host --no-codex is refused (the tree carries every surface)" "1" "$?"
+HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$ROOT" --list "$SCRATCH" >/dev/null 2>&1 </dev/null
+assert_eq "--host --list takes no consumer either" "1" "$?"
+[[ "$FAIL" -eq "$L1_FAIL" ]] && L1=yes
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- L2: channels — atomic activate, list, prune --"
+L2_FAIL="$FAIL"
+
+host_install "$ROOT" --activate "$VER" --channel stable
+assert_eq "--activate <version> --channel stable exits 0" "0" "$HOST_RC"
+assert_eq "the channel symlink points at the version tree (relative, so the root can move)" "versions/$VER" "$(readlink "$ROOT/repo/stable" 2>/dev/null)"
+assert_eq "the channel resolves to the tree's VERSION" "$VER" "$(cat "$ROOT/repo/stable/VERSION" 2>/dev/null)"
+assert_eq "moving a pointer leaves no staging link behind" "stable versions" "$(ls "$ROOT/repo" | tr '\n' ' ' | sed 's/ $//')"
+SRC2="$SCRATCH/src-two"; new_source_copy "$SRC2" "9.9.9"
+HOME="$FAKE_HOME" bash "$SRC2/install.sh" --host --root "$ROOT" >/dev/null 2>&1 </dev/null
+assert_eq "a second version hosts from a scratch source copy" "0" "$?"
+if [[ -d "$ROOT/repo/versions/9.9.9" ]]; then ok "the second version tree exists"; else no "the second version tree exists"; fi
+assert_eq "installing a version does not by itself activate it" "stable versions" "$(ls "$ROOT/repo" | tr '\n' ' ' | sed 's/ $//')"
+TREES_BEFORE="$(tree_fingerprint "$ROOT/repo/versions")"
+host_install "$ROOT" --activate 9.9.9 --channel stable
+assert_eq "activating the newer version exits 0" "0" "$HOST_RC"
+assert_eq "stable now points at 9.9.9" "versions/9.9.9" "$(readlink "$ROOT/repo/stable")"
+host_install "$ROOT" --activate "$VER" --channel stable
+assert_eq "rollback: re-activating the previous version exits 0" "0" "$HOST_RC"
+assert_eq "rollback: stable points at the previous version again" "versions/$VER" "$(readlink "$ROOT/repo/stable")"
+assert_eq "no file under either version tree changed across the pointer moves" "$TREES_BEFORE" "$(tree_fingerprint "$ROOT/repo/versions")"
+
+host_install "$ROOT" --activate 0.0.0 --channel stable
+assert_eq "activating a version with no tree fails (exit 1)" "1" "$HOST_RC"
+assert_eq "a failed activation leaves the channel untouched" "versions/$VER" "$(readlink "$ROOT/repo/stable")"
+HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$ROOT" --activate "$VER" >/dev/null 2>&1 </dev/null
+assert_eq "--activate without --channel is refused" "1" "$?"
+host_install "$ROOT" --dry-run --activate 9.9.9 --channel canary
+assert_contains "a dry-run activation names the pointer it would move" "$HOST_OUT" "Would point canary -> versions/9.9.9"
+assert_eq "a dry-run activation moves nothing" "stable versions" "$(ls "$ROOT/repo" | tr '\n' ' ' | sed 's/ $//')"
+
+host_install "$ROOT" --list
+assert_eq "install.sh --host --list exits 0" "0" "$HOST_RC"
+assert_contains "the listing names each installed version (current)" "$HOST_OUT" "$VER"
+assert_contains "the listing names each installed version (second)" "$HOST_OUT" "9.9.9"
+if grep -Eq "^[[:space:]]*$(printf '%s' "$VER" | sed 's/\./\\./g')[[:space:]]+stable[[:space:]]*$" <<<"$HOST_OUT"; then
+    ok "the listing shows stable pointing at $VER"
+else
+    no "the listing shows stable pointing at $VER" "$HOST_OUT"
+fi
+if grep -Eq "^[[:space:]]*9\.9\.9[[:space:]]+\(no channel\)" <<<"$HOST_OUT"; then
+    ok "the listing shows an unactivated version as such"
+else
+    no "the listing shows an unactivated version as such" "$HOST_OUT"
+fi
+
+# Prune: unreferenced trees go, channel-pointed trees stay, --dry-run removes nothing.
+host_install "$ROOT" --prune --dry-run
+assert_eq "--host --prune --dry-run exits 0" "0" "$HOST_RC"
+assert_contains "the dry run names the unreferenced tree it would remove" "$HOST_OUT" "Would remove version tree 9.9.9"
+if [[ -d "$ROOT/repo/versions/9.9.9" ]]; then ok "--prune --dry-run removes nothing"; else no "--prune --dry-run removes nothing"; fi
+host_install "$ROOT" --prune
+assert_eq "--host --prune exits 0" "0" "$HOST_RC"
+if [[ ! -e "$ROOT/repo/versions/9.9.9" ]]; then ok "--prune removes the unreferenced version tree"; else no "--prune removes the unreferenced version tree"; fi
+if [[ -d "$ROOT/repo/versions/$VER" ]]; then ok "--prune keeps the tree a channel points at"; else no "--prune keeps the tree a channel points at"; fi
+if [[ -L "$ROOT/repo/stable" ]]; then ok "--prune leaves the channel symlink alone"; else no "--prune leaves the channel symlink alone"; fi
+HOME="$FAKE_HOME" bash "$SRC2/install.sh" --host --root "$ROOT" >/dev/null 2>&1 </dev/null
+host_install "$ROOT" --activate 9.9.9 --channel canary
+assert_eq "a second channel (canary) can be activated" "0" "$HOST_RC"
+host_install "$ROOT" --prune
+assert_eq "prune with canary active exits 0" "0" "$HOST_RC"
+if [[ -d "$ROOT/repo/versions/9.9.9" ]]; then ok "--prune keeps a tree pointed at by any channel"; else no "--prune keeps a tree pointed at by any channel"; fi
+mkdir -p "$ROOT/repo/versions/not-a-tree"
+host_install "$ROOT" --prune
+if [[ -d "$ROOT/repo/versions/not-a-tree" ]]; then ok "--prune leaves alone a directory under versions/ that is not a tree it wrote"; else no "--prune leaves alone a directory under versions/ that is not a tree it wrote"; fi
+rmdir "$ROOT/repo/versions/not-a-tree"
+[[ "$FAIL" -eq "$L2_FAIL" ]] && L2=yes
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- L3: consumer links — committed directory symlinks; pins and foreign files refused --"
+L3_FAIL="$FAIL"
+
+C_LINK="$SCRATCH/consumer-link"; new_target "$C_LINK"
+link_install "$C_LINK" --link --root "$ROOT" -y
+assert_eq "install.sh --link <consumer> -y exits 0" "0" "$LINK_RC"
+if [[ -L "$C_LINK/.claude/commands/repo" && -L "$C_LINK/.claude/skills/repo" && -L "$C_LINK/.agents/skills/repo" ]]; then
+    ok "the three documented directory symlinks exist"
+else
+    no "the three documented directory symlinks exist" "$(find "$C_LINK/.claude" "$C_LINK/.agents" -maxdepth 3 2>/dev/null | sed 's/^/    /')"
+fi
+assert_eq ".claude/commands/repo targets the channel's commands" "$ROOT/repo/stable/commands/repo" "$(readlink "$C_LINK/.claude/commands/repo")"
+assert_eq ".claude/skills/repo targets the channel's skills" "$ROOT/repo/stable/skills/repo" "$(readlink "$C_LINK/.claude/skills/repo")"
+assert_eq ".agents/skills/repo targets the channel's codex-skills parent" "$ROOT/repo/stable/codex-skills" "$(readlink "$C_LINK/.agents/skills/repo")"
+assert_eq "the Codex umbrella resolves through the link" "0" "$([[ -f "$C_LINK/.agents/skills/repo/repo/SKILL.md" ]] && echo 0 || echo 1)"
+assert_eq "a per-verb Codex skill sits one level below the linked parent" "0" "$([[ -f "$C_LINK/.agents/skills/repo/repo-help/SKILL.md" ]] && echo 0 || echo 1)"
+assert_eq "the commands directory resolves through the link" "0" "$([[ -f "$C_LINK/.claude/commands/repo/help.md" ]] && echo 0 || echo 1)"
+assert_eq "the guard resolves through the link" "0" "$([[ -f "$C_LINK/.claude/skills/repo/hooks/guard-destructive.sh" ]] && echo 0 || echo 1)"
+assert_contains "the linked install reports the channel it linked" "$LINK_OUT" "channel: stable"
+
+MODES="$(committed_payload_modes "$C_LINK")"
+LINK_MODES="$(awk '$1 == "120000"' <<<"$MODES")"
+assert_eq "exactly the three documented links are committed as symlinks" "3" "$(printf '%s\n' "$LINK_MODES" | grep -c .)"
+assert_eq "the committed symlinks are the documented layout, by name" \
+    ".agents/skills/repo
+.claude/commands/repo
+.claude/skills/repo" "$(awk '$1 == "120000" {print $4}' <<<"$MODES" | LC_ALL=C sort)"
+assert_eq "no copied payload file is committed under the linked directories" "" \
+    "$(awk '$1 != "120000" && ($4 ~ /^\.claude\/skills\/repo\// || $4 ~ /^\.claude\/commands\/repo\// || $4 ~ /^\.agents\/skills\/repo\//) {print $4}' <<<"$MODES")"
+assert_eq "no C6 sidecar is written for a linked consumer" "" "$(find "$C_LINK" -name .install-local.json)"
+if (cd "$C_LINK" && git check-ignore -q .claude/skills/repo); then
+    no "the links are not gitignored"
+else
+    ok "the links are not gitignored"
+fi
+assert_not_contains "no .claude/ or .agents/ entry is added to .gitignore" "$(cat "$C_LINK/.gitignore" 2>/dev/null)" ".claude/"
+META="$C_LINK/.repo/install-metadata.json"
+if [[ -f "$META" ]]; then ok ".repo/install-metadata.json is written"; else no ".repo/install-metadata.json is written"; fi
+if jq -e --arg root "$ROOT" --arg v "$VER" '.mode == "linked" and .link_root == $root and .channel == "stable"
+        and .layout_version == 1 and .min_version == $v' "$META" >/dev/null 2>&1; then
+    ok "linked metadata records mode, link_root, channel, layout_version and min_version"
+else
+    no "linked metadata records mode, link_root, channel, layout_version and min_version" "$(cat "$META" 2>&1)"
+fi
+if [[ "$(wired_count "$C_LINK" "dispatch.sh")" == "3" ]] \
+   && [[ -n "$(wired_cmd "$C_LINK" PreToolUse Bash)" ]] \
+   && [[ -n "$(wired_cmd "$C_LINK" SessionStart startup)" ]] \
+   && [[ -n "$(wired_cmd "$C_LINK" SessionStart resume)" ]]; then
+    ok "settings.json wires the channel dispatcher for PreToolUse/Bash and SessionStart/startup+resume"
+else
+    no "settings.json wires the channel dispatcher for PreToolUse/Bash and SessionStart/startup+resume" "$(cat "$C_LINK/.claude/settings.json" 2>&1)"
+fi
+assert_eq "no copy-mode hook entry is wired in a linked consumer" "" "$(wired_count "$C_LINK" ".claude/skills/repo/hooks/" | sed 's/^0$//')"
+if [[ -f "$C_LINK/CLAUDE.md" ]] && grep -qF '<!-- BEGIN REPO-SKILLS -->' "$C_LINK/CLAUDE.md" \
+   && ! grep -Eq 'v[0-9]+\.[0-9]+\.[0-9]+' "$C_LINK/CLAUDE.md"; then
+    ok "the linked CLAUDE.md block is marker-bounded and names no version"
+else
+    no "the linked CLAUDE.md block is marker-bounded and names no version" "$(cat "$C_LINK/CLAUDE.md" 2>&1)"
+fi
+# A re-run is idempotent: same links, same metadata, same settings, same block.
+RELINK_BEFORE="$(tree_fingerprint "$C_LINK/.claude")"$'\n'"$(tree_fingerprint "$C_LINK/.repo")"$'\n'"$(cksum <"$C_LINK/CLAUDE.md")"
+link_install "$C_LINK" --link --root "$ROOT" -y
+assert_eq "re-linking exits 0" "0" "$LINK_RC"
+assert_eq "re-linking changes nothing under .claude, .repo or CLAUDE.md" "$RELINK_BEFORE" \
+    "$(tree_fingerprint "$C_LINK/.claude")"$'\n'"$(tree_fingerprint "$C_LINK/.repo")"$'\n'"$(cksum <"$C_LINK/CLAUDE.md")"
+
+# The default channel is stable and the default consumer is the cwd.
+C_DEFAULT="$SCRATCH/consumer-default"; new_target "$C_DEFAULT"
+LINK_OUT="$(cd "$C_DEFAULT" && HOME="$FAKE_HOME" bash "$INSTALL_SH" --link --root "$ROOT" -y 2>&1 </dev/null)"; LINK_RC=$?
+assert_eq "install.sh --link with no positional links the current directory" "0" "$LINK_RC"
+assert_eq "the default channel is stable" "$ROOT/repo/stable/skills/repo" "$(readlink "$C_DEFAULT/.claude/skills/repo")"
+
+# --no-codex: two links, no Codex surface.
+C_NOCODEX="$SCRATCH/consumer-nocodex"; new_target "$C_NOCODEX"
+link_install "$C_NOCODEX" --link --root "$ROOT" -y --no-codex
+assert_eq "--link --no-codex exits 0" "0" "$LINK_RC"
+assert_eq "two documented links are committed with --no-codex" "2" "$(awk '$1 == "120000"' <<<"$(committed_payload_modes "$C_NOCODEX")" | grep -c .)"
+if [[ ! -e "$C_NOCODEX/.agents/skills/repo" && ! -L "$C_NOCODEX/.agents/skills/repo" ]]; then ok "--no-codex writes no Codex link"; else no "--no-codex writes no Codex link"; fi
+
+# --dry-run (C4): names the links, changes nothing anywhere.
+C_DRY="$SCRATCH/consumer-dry"; new_target "$C_DRY"
+DRY_C_BEFORE="$(tree_fingerprint "$C_DRY")"
+link_install "$C_DRY" --link --root "$ROOT" --dry-run -y
+assert_eq "install.sh --link --dry-run exits 0" "0" "$LINK_RC"
+assert_contains "the dry run names a link it would write" "$LINK_OUT" ".claude/skills/repo -> $ROOT/repo/stable/skills/repo"
+assert_eq "the dry run writes nothing in the consumer" "$DRY_C_BEFORE" "$(tree_fingerprint "$C_DRY")"
+link_install "$C_DRY" --link --root "$ROOT" --dry-run -y --no-codex
+assert_not_contains "the dry run honors --no-codex" "$LINK_OUT" "codex-skills"
+
+# Pins: refused from either pin-list location, every pin named, nothing written.
+C_PIN1="$SCRATCH/consumer-pin1"; new_target "$C_PIN1"
+mkdir -p "$C_PIN1/.claude/skills/repo"
+printf '%s\n' ".claude/commands/repo/scrub.md" ".claude/skills/repo/SKILL.md" >"$C_PIN1/.claude/skills/repo/resync-ignore"
+link_install "$C_PIN1" --link --root "$ROOT" -y
+assert_eq "--link refuses a consumer with pins (exit 1)" "1" "$LINK_RC"
+assert_contains "the refusal names the pin list" "$LINK_OUT" ".claude/skills/repo/resync-ignore"
+assert_contains "the refusal names every pin (1/2)" "$LINK_OUT" ".claude/commands/repo/scrub.md"
+assert_contains "the refusal names every pin (2/2)" "$LINK_OUT" ".claude/skills/repo/SKILL.md"
+if [[ -L "$C_PIN1/.claude/skills/repo" ]]; then no "a refused link leaves the consumer unlinked"; else ok "a refused link leaves the consumer unlinked"; fi
+C_PIN2="$SCRATCH/consumer-pin2"; new_target "$C_PIN2"
+mkdir -p "$C_PIN2/.repo"
+printf '%s\n' ".claude/commands/repo/tidy.md" >"$C_PIN2/.repo/resync-ignore"
+link_install "$C_PIN2" --link --root "$ROOT" -y
+assert_eq "--link refuses a consumer with a .repo/resync-ignore pin (exit 1)" "1" "$LINK_RC"
+assert_contains "the refusal names the .repo pin list" "$LINK_OUT" ".repo/resync-ignore"
+assert_contains "the refusal names the .repo pin" "$LINK_OUT" ".claude/commands/repo/tidy.md"
+if [[ -e "$C_PIN2/.repo/install-metadata.json" ]]; then no "a refused link leaves no .repo/install-metadata.json behind"; else ok "a refused link leaves no .repo/install-metadata.json behind"; fi
+
+# Foreign files: the link must not replace a directory holding anything the
+# tool did not ship, and the refusal names the files.
+for case in "commands-foreign|.claude/commands/repo/foreign.txt" \
+            "skills-foreign|.claude/skills/repo/hooks/my-own-hook.sh" \
+            "skills-foreign-config|.claude/skills/repo/scripts/notes.md" \
+            "codex-foreign|.agents/skills/repo/FOREIGN.md"; do
+    name="${case%%|*}"; foreign="${case#*|}"
+    fx="$SCRATCH/consumer-$name"; new_target "$fx"
+    mkdir -p "$fx/$(dirname "$foreign")"
+    printf 'not ours\n' >"$fx/$foreign"
+    link_install "$fx" --link --root "$ROOT" -y
+    assert_eq "--link refuses a consumer holding a foreign file ($name)" "1" "$LINK_RC"
+    assert_contains "the refusal names the foreign file ($name)" "$LINK_OUT" "${foreign##*/}"
+    if [[ -f "$fx/$foreign" ]]; then ok "a refused link leaves the foreign file in place ($name)"; else no "a refused link leaves the foreign file in place ($name)"; fi
+    if [[ -L "$fx/.claude/commands/repo" || -L "$fx/.claude/skills/repo" || -L "$fx/.agents/skills/repo" ]]; then
+        no "a refused link links nothing ($name)"
+    else
+        ok "a refused link links nothing ($name)"
+    fi
+done
+# A hand-authored 'repo' skill (no marker) under .agents/skills is someone else's.
+fx="$SCRATCH/consumer-codex-unmarked"; new_target "$fx"
+mkdir -p "$fx/.agents/skills/repo"; printf -- '---\nname: repo\n---\nnot ours\n' >"$fx/.agents/skills/repo/SKILL.md"
+link_install "$fx" --link --root "$ROOT" -y
+assert_eq "--link refuses an unmarked .agents/skills/repo (exit 1)" "1" "$LINK_RC"
+if [[ -f "$fx/.agents/skills/repo/SKILL.md" && ! -L "$fx/.agents/skills/repo" ]]; then ok "the unmarked skill is left in place"; else no "the unmarked skill is left in place"; fi
+# A symlink to somewhere that is not a channel is not ours to replace.
+fx="$SCRATCH/consumer-foreign-link"; new_target "$fx"
+mkdir -p "$fx/elsewhere" "$fx/.claude/skills"
+ln -s "$fx/elsewhere" "$fx/.claude/skills/repo"
+link_install "$fx" --link --root "$ROOT" -y
+assert_eq "--link refuses a destination that is a symlink to a non-channel (exit 1)" "1" "$LINK_RC"
+assert_eq "that symlink is left alone" "$fx/elsewhere" "$(readlink "$fx/.claude/skills/repo")"
+
+# --dev and --link are different modes and never share a flag.
+HOME="$FAKE_HOME" bash "$INSTALL_SH" --link --dev -y "$C_DRY" >/dev/null 2>&1 </dev/null
+assert_eq "--link --dev is refused" "1" "$?"
+HOME="$FAKE_HOME" bash "$INSTALL_SH" --link --skills=tidy -y "$C_DRY" >/dev/null 2>&1 </dev/null
+assert_eq "--link --skills=... is refused" "1" "$?"
+HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --link --root "$ROOT" >/dev/null 2>&1 </dev/null
+assert_eq "--host --link is refused (separate invocations)" "1" "$?"
+# A channel the root does not have fails closed at link time, naming the fix.
+link_install "$C_DRY" --link=nonexistent --root "$ROOT" -y
+assert_eq "--link to a channel that is not installed fails (exit 1)" "1" "$LINK_RC"
+assert_contains "that failure names the link root" "$LINK_OUT" "$ROOT"
+assert_contains "that failure names the --host command" "$LINK_OUT" "--host"
+[[ "$FAIL" -eq "$L3_FAIL" ]] && L3=yes
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- L4: one tree serves every consumer; nothing is rendered or written per consumer --"
+L4_FAIL="$FAIL"
+
+CA="$SCRATCH/consumer-a"; new_target "$CA"
+git -C "$CA" remote add origin https://github.com/zzq-consumer-alpha/alpha.git
+CB="$SCRATCH/consumer-b"; new_target "$CB"
+git -C "$CB" remote add origin https://github.com/zzq-consumer-beta/beta.git
+link_install "$CA" --link --root "$ROOT" -y; RC_A=$LINK_RC
+link_install "$CB" --link --root "$ROOT" -y; RC_B=$LINK_RC
+assert_eq "two consumers link against the same channel" "00" "$RC_A$RC_B"
+assert_eq "both consumers resolve to one version tree" "$(cd "$CA/.claude/skills/repo" && pwd -P)" "$(cd "$CB/.claude/skills/repo" && pwd -P)"
+assert_eq "and that tree is the channel's, not a per-consumer copy" "$(cd "$ROOT/repo/stable/skills/repo" && pwd -P)" "$(cd "$CA/.claude/skills/repo" && pwd -P)"
+assert_eq "no consumer identity was rendered into the shared tree" "" "$(grep -rl "zzq-consumer" "$ROOT/repo/versions/$VER" 2>/dev/null)"
+
+MARKER2="$SCRATCH/marker-l4"; touch "$MARKER2"; sleep 1
+# The guard through the link, harness naming the consumer: still denies, and the
+# decision log lands in the CONSUMER's .repo/logs/, never under the link root.
+if [[ "$(guard_decision "$CA" "$DENY_CMD" "$CA/.claude/skills/repo/hooks/guard-destructive.sh")" == "deny" ]]; then
+    ok "the guard runs through the link and still denies"
+else
+    no "the guard runs through the link and still denies"
+fi
+jq -nc --arg c "$DENY_CMD" --arg w "$CA" '{tool_input:{command:$c}, cwd:$w}' \
+    | "${HOOK_ENV[@]}" REPO_GUARD_DECISION_LOG=1 CLAUDE_PROJECT_DIR="$CA" \
+      bash "$CA/.claude/skills/repo/hooks/guard-destructive.sh" >/dev/null 2>&1
+if [[ -f "$CA/.repo/logs/guard-decisions.log" ]]; then
+    ok "the decision log lands in the consumer's .repo/logs/"
+else
+    no "the decision log lands in the consumer's .repo/logs/" "$(ls -a "$CA/.repo" 2>&1)"
+fi
+# ...and without CLAUDE_PROJECT_DIR, from a cwd inside the consumer (walk-up).
+( cd "$CA" && jq -nc --arg c "$DENY_CMD" --arg w "$CA" '{tool_input:{command:$c}, cwd:$w}' \
+    | "${HOOK_ENV[@]}" REPO_GUARD_DECISION_LOG=1 bash "$CA/.claude/skills/repo/hooks/guard-destructive.sh" >/dev/null 2>&1 )
+assert_eq "without CLAUDE_PROJECT_DIR the guard still finds the consumer (walk-up from cwd)" "2" "$(wc -l <"$CA/.repo/logs/guard-decisions.log" | tr -d ' ')"
+# The handoff hook's error path, through the link.
+jq -nc --arg w "$CB" '{cwd:$w, source:"startup"}' \
+    | "${HOOK_ENV[@]}" REPO_HANDOFF_SIBLING_ROOT="$SCRATCH/no-such-sibling-root" \
+      bash "$CB/.claude/skills/repo/hooks/session-start-handoff.sh" >/dev/null 2>&1
+if [[ -f "$CB/.repo/logs/hook-errors.log" ]]; then
+    ok "the session-start hook's error log lands in the consumer's .repo/logs/"
+else
+    no "the session-start hook's error log lands in the consumer's .repo/logs/" "$(ls -a "$CB/.repo" 2>&1)"
+fi
+if [[ -f "$CB/.repo/logs/.gitignore" && "$(grep -v '^#' "$CB/.repo/logs/.gitignore" | grep -v '^[[:space:]]*$')" == "*" ]]; then
+    ok "the consumer-owned logs directory ignores its own contents"
+else
+    no "the consumer-owned logs directory ignores its own contents" "$(cat "$CB/.repo/logs/.gitignore" 2>&1)"
+fi
+assert_eq "nothing under the link root is newer than the marker after both hooks ran" "" \
+    "$(find "$ROOT" -newer "$MARKER2" 2>/dev/null)"
+assert_eq "no logs directory was created anywhere in the version trees" "" "$(find "$ROOT/repo/versions" -name logs)"
+# Linked, but no consumer can be resolved (a cwd outside any repo, no harness
+# variable): logging is skipped outright — never a write under the root, never a
+# stray log in the cwd.
+NOREPO="$SCRATCH/not-a-repo"; mkdir -p "$NOREPO"
+jq -nc --arg c "$DENY_CMD" --arg w "$NOREPO" '{tool_input:{command:$c}, cwd:$w}' \
+    | "${HOOK_ENV[@]}" REPO_GUARD_DECISION_LOG=1 bash "$ROOT/repo/stable/skills/repo/hooks/guard-destructive.sh" >/dev/null 2>&1
+jq -nc --arg w "$NOREPO" '{cwd:$w, source:"startup"}' \
+    | "${HOOK_ENV[@]}" REPO_HANDOFF_SIBLING_ROOT="$SCRATCH/no-such-sibling-root" \
+      bash "$ROOT/repo/stable/skills/repo/hooks/session-start-handoff.sh" >/dev/null 2>&1
+assert_eq "with no resolvable consumer nothing is written under the link root" "" "$(find "$ROOT" -newer "$MARKER2" 2>/dev/null)"
+assert_eq "with no resolvable consumer nothing is written into the cwd either" "" "$(ls -A "$NOREPO")"
+# Copy mode is untouched by any of this: a copied hook still logs under the tool root.
+CP_LOG="$SCRATCH/copy-logs"; new_target "$CP_LOG"
+copy_install "$CP_LOG" -y
+jq -nc --arg w "$CP_LOG" '{cwd:$w, source:"startup"}' \
+    | "${HOOK_ENV[@]}" REPO_HANDOFF_SIBLING_ROOT="$SCRATCH/no-such-sibling-root" bash "$CP_LOG/.claude/skills/repo/hooks/session-start-handoff.sh" >/dev/null 2>&1
+if [[ -f "$CP_LOG/.claude/skills/repo/logs/hook-errors.log" ]]; then
+    ok "copy mode still writes hook logs under .claude/skills/repo/logs/"
+else
+    no "copy mode still writes hook logs under .claude/skills/repo/logs/" "$(ls -a "$CP_LOG/.claude/skills/repo" 2>&1)"
+fi
+if [[ ! -e "$CP_LOG/.repo" ]]; then ok "copy mode creates no .repo/"; else no "copy mode creates no .repo/"; fi
+
+# .repo/config.json is read FIRST at every guard config site. Each row sets
+# .repo/config.json to one value and .claude/skills/repo/config.json to the
+# opposite; the verdict proves which one the site honored. (Plain fixture repos:
+# the lookup code is the same in both modes, and this isolates it.)
+cfg_repo() {  # <name> <repo-json|-> <claude-json|->  -> prints the fixture path
+    local d="$SCRATCH/cfg-$1"; mkdir -p "$d"; git_fixture_init "$d"
+    if [[ "$2" != - ]]; then mkdir -p "$d/.repo"; printf '%s' "$2" >"$d/.repo/config.json"; fi
+    if [[ "$3" != - ]]; then mkdir -p "$d/.claude/skills/repo"; printf '%s' "$3" >"$d/.claude/skills/repo/config.json"; fi
+    echo "$d"
+}
+DDL_GREP="grep 'DROP TABLE users' schema.sql"
+PSQL="psql -c 'DROP TABLE users'"
+MYSQL="mysql -e 'DROP TABLE users;'"
+RM_CLONES='rm -rf /srv/clones/x'; RM_OTHER='rm -rf /srv/other/x'
+assert_eq "positive control: with no .repo/config.json a read-only-looking DDL grep is fast-pathed" "allow" \
+    "$(guard_decision "$(cfg_repo none - -)" "$DDL_GREP")"
+assert_eq "site 1+2 (fastpath_config_root + scalar): .repo/config.json alone turns the fast path off" "deny" \
+    "$(guard_decision "$(cfg_repo fpoff '{"guards":{"readOnlyFastPath":false}}' -)" "$DDL_GREP")"
+assert_eq "site 2 (fast-path scalar): .repo true beats .claude false" "allow" \
+    "$(guard_decision "$(cfg_repo fpt '{"guards":{"readOnlyFastPath":true}}' '{"guards":{"readOnlyFastPath":false}}')" "$DDL_GREP")"
+assert_eq "site 2 (fast-path scalar): .repo false beats .claude true" "deny" \
+    "$(guard_decision "$(cfg_repo fpf '{"guards":{"readOnlyFastPath":false}}' '{"guards":{"readOnlyFastPath":true}}')" "$DDL_GREP")"
+assert_eq "site 3 (fast-path array): an empty .repo list beats a populated .claude list" "deny" \
+    "$(guard_decision "$(cfg_repo fpa '{"guards":{"readOnlyFastPathExtra":[]}}' '{"guards":{"readOnlyFastPathExtra":["psql"]}}')" "$PSQL")"
+assert_eq "site 3 (fast-path array): a populated .repo list admits the command word" "allow" \
+    "$(guard_decision "$(cfg_repo fpap '{"guards":{"readOnlyFastPathExtra":["psql"]}}' -)" "$PSQL")"
+assert_eq "site 4 (guard_cfg): .repo sqlDdl=false beats .claude true" "allow" \
+    "$(guard_decision "$(cfg_repo cfg '{"guards":{"sqlDdl":false}}' '{"guards":{"sqlDdl":true}}')" "$MYSQL")"
+assert_eq "site 4 (guard_cfg): .repo sqlDdl=true beats .claude false" "deny" \
+    "$(guard_decision "$(cfg_repo cfg2 '{"guards":{"sqlDdl":true}}' '{"guards":{"sqlDdl":false}}')" "$MYSQL")"
+assert_eq "site 5 (guard_cfg_array): an empty .repo rmAllowDirs beats a populated .claude list" "deny" \
+    "$(guard_decision "$(cfg_repo arr '{"guards":{"rmAllowDirs":[]}}' '{"guards":{"rmAllowDirs":["/srv/clones/"]}}')" "$RM_CLONES")"
+assert_eq "site 5 (guard_cfg_array): a populated .repo list admits its directory" "allow" \
+    "$(guard_decision "$(cfg_repo arrp '{"guards":{"rmAllowDirs":["/srv/clones/"]}}' -)" "$RM_CLONES")"
+assert_eq "site 5 (guard_cfg_array): ...and only its directory" "deny" \
+    "$(guard_decision "$(cfg_repo arrq '{"guards":{"rmAllowDirs":["/srv/clones/"]}}' -)" "$RM_OTHER")"
+WT_RM="rm -rf /srv/wt/cfg-wt/issue-5/foo"
+assert_eq "site 6 (resolve_worktree_root): .repo worktree.root is the one honored" "allow" \
+    "$(guard_decision "$(cfg_repo wt '{"worktree":{"root":"/srv/wt"}}' '{"worktree":{"root":"/srv/other"}}')" "$WT_RM")"
+assert_eq "site 6 (resolve_worktree_root): swapping the two swaps the verdict" "deny" \
+    "$(guard_decision "$(cfg_repo wt2 '{"worktree":{"root":"/srv/other"}}' '{"worktree":{"root":"/srv/wt"}}')" "$WT_RM")"
+# ...and the same holds through the link, in a real linked consumer.
+printf '%s' '{"guards":{"rmAllowDirs":["/srv/clones/"]}}' >"$CA/.repo/config.json"
+assert_eq "a .repo/config.json override is honored through the link (rmAllowDirs admits)" "allow" \
+    "$(guard_decision "$CA" "$RM_CLONES" "$CA/.claude/skills/repo/hooks/guard-destructive.sh")"
+assert_eq "a .repo/config.json override is honored through the link (and does not over-admit)" "deny" \
+    "$(guard_decision "$CA" "$RM_OTHER" "$CA/.claude/skills/repo/hooks/guard-destructive.sh")"
+rm -f "$CA/.repo/config.json"
+# The tree renders nothing per consumer: a source carrying a template placeholder
+# cannot be hosted at all, rather than baked with one consumer's identity.
+SRC_PH="$SCRATCH/src-placeholder"; new_source_copy "$SRC_PH" "7.7.7"
+printf '%s\n' '{{REPO_NAME}}' >>"$SRC_PH/commands/repo/help.md"
+PH_ROOT="$SCRATCH/ph-root"; new_root "$PH_ROOT"
+HOME="$FAKE_HOME" bash "$SRC_PH/install.sh" --host --root "$PH_ROOT" >/dev/null 2>&1 </dev/null
+assert_eq "a source carrying a template placeholder is refused for --host (L4)" "1" "$?"
+assert_eq "that refusal leaves no version tree behind" "" "$(ls "$PH_ROOT/repo/versions" 2>/dev/null)"
+assert_eq "and no staging directory either" "" "$(find "$PH_ROOT/repo" -mindepth 1 -maxdepth 1 ! -name versions 2>/dev/null)"
+[[ "$FAIL" -eq "$L4_FAIL" ]] && L4=yes
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- L5: tracked metadata in a linked consumer --"
+L5_FAIL="$FAIL"
+META="$CA/.repo/install-metadata.json"
+if jq -e '(.mode == "linked") and (.channel == "stable") and (.layout_version == 1)
+          and (.min_version | type) == "string" and (.link_root | type) == "string"' "$META" >/dev/null 2>&1; then
+    ok "the L5 file carries mode, link_root, channel, layout_version and min_version"
+else
+    no "the L5 file carries mode, link_root, channel, layout_version and min_version" "$(cat "$META" 2>&1)"
+fi
+assert_eq "the L5 file records neither version nor commit" "" "$(jq -r 'to_entries[] | select(.key == "version" or .key == "commit") | .key' "$META")"
+assert_eq "the L5 file records no machine-local field (source, installed_at)" "" "$(jq -r 'to_entries[] | select(.key == "source" or .key == "installed_at" or .key == "last_resync") | .key' "$META")"
+assert_eq "the only keys are the ones the contract lists" "channel layout_version link_root min_version mode" "$(jq -r 'keys[]' "$META" | sort | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "min_version is the channel's VERSION at link time" "$VER" "$(jq -r .min_version "$META")"
+assert_eq "a linked consumer needs no C6 sidecar" "" "$(find "$CA" -name .install-local.json)"
+if (cd "$CA" && git check-ignore -q .repo/install-metadata.json) 2>/dev/null; then
+    no ".repo/install-metadata.json is committable (not gitignored)"
+else
+    ok ".repo/install-metadata.json is committable (not gitignored)"
+fi
+# The C5 file does not exist anywhere in a linked consumer — every copy-mode
+# location is a link — so no tool can read a stale version from one.
+assert_eq "no copy-mode install-metadata.json is reachable in the consumer" "" "$(find "$CA/.claude" "$CA/.agents" -maxdepth 4 -name install-metadata.json 2>/dev/null)"
+[[ "$FAIL" -eq "$L5_FAIL" ]] && L5=yes
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- L6: fail closed on a missing link root and on an old channel --"
+L6_FAIL="$FAIL"
+
+PRE_CMD="$(wired_cmd "$CA" PreToolUse Bash)"
+START_CMD="$(wired_cmd "$CA" SessionStart startup)"
+if [[ -n "$PRE_CMD" && -n "$START_CMD" ]]; then ok "the wired commands are present"; else no "the wired commands are present" "$(cat "$CA/.claude/settings.json")"; fi
+assert_contains "the wired PreToolUse command names the channel's dispatcher" "$PRE_CMD" "$ROOT/repo/stable/hooks/dispatch.sh"
+assert_contains "the wired SessionStart command names the channel's dispatcher" "$START_CMD" "$ROOT/repo/stable/hooks/dispatch.sh"
+assert_not_contains "the wired command names no shipped hook file (PreToolUse)" "$PRE_CMD" "guard-destructive.sh"
+assert_not_contains "the wired command names no shipped hook file (SessionStart)" "$START_CMD" "session-start-handoff.sh"
+assert_not_contains "the wired command embeds no version" "$PRE_CMD$START_CMD" "$VER"
+
+# With the root present the wired command reaches the guard.
+DEC="$(jq -nc --arg c "$DENY_CMD" --arg w "$CA" '{tool_input:{command:$c}, cwd:$w}' | "${HOOK_ENV[@]}" CLAUDE_PROJECT_DIR="$CA" bash -c "$PRE_CMD" 2>/dev/null | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)"
+assert_eq "with the link root present, the wired PreToolUse command reaches the guard and denies" "deny" "$DEC"
+# With the channel gone the same command BLOCKS (exit 2) and names the root and the fix.
+mv "$ROOT/repo/stable" "$ROOT/repo/stable.off"
+PRE_OUT="$(jq -nc --arg w "$CA" '{tool_input:{command:"ls"}, cwd:$w}' | bash -c "$PRE_CMD" 2>&1)"; PRE_RC=$?
+assert_eq "with the channel missing, a guarded Bash call is blocked (exit 2)" "2" "$PRE_RC"
+assert_contains "the block message names the link root" "$PRE_OUT" "$ROOT"
+assert_contains "the block message names the --host command" "$PRE_OUT" "--host"
+START_OUT="$(jq -nc --arg w "$CA" '{cwd:$w, source:"startup"}' | CLAUDE_PROJECT_DIR="$CA" bash -c "$START_CMD" 2>&1)"; START_RC=$?
+assert_eq "with the channel missing, SessionStart blocks (exit 2)" "2" "$START_RC"
+assert_contains "the SessionStart block names the link root" "$START_OUT" "$ROOT"
+mv "$ROOT/repo/stable.off" "$ROOT/repo/stable"
+# An unexecutable dispatcher blocks the same way.
+chmod -x "$ROOT/repo/stable/hooks/dispatch.sh"
+PRE_RC="$(jq -nc --arg w "$CA" '{tool_input:{command:"ls"}, cwd:$w}' | bash -c "$PRE_CMD" >/dev/null 2>&1; echo $?)"
+chmod +x "$ROOT/repo/stable/hooks/dispatch.sh"
+assert_eq "an unexecutable dispatcher blocks (exit 2)" "2" "$PRE_RC"
+
+# dispatch.sh itself fails closed on a bad invocation.
+D_OUT="$(bash "$ROOT/repo/stable/hooks/dispatch.sh" 2>&1)"; D_RC=$?
+assert_eq "dispatch.sh with no event exits 2" "2" "$D_RC"
+assert_eq "dispatch.sh with no event names its usage" "usage: dispatch.sh <PreToolUse|SessionStart>" "$D_OUT"
+assert_eq "dispatch.sh with an unknown event exits 2" "2" "$(echo '{}' | bash "$ROOT/repo/stable/hooks/dispatch.sh" Telepathy >/dev/null 2>&1; echo $?)"
+# SessionStart compares the channel's VERSION with the consumer's min_version.
+SRC_OLD="$SCRATCH/src-old"; new_source_copy "$SRC_OLD" "0.0.1"
+HOME="$FAKE_HOME" bash "$SRC_OLD/install.sh" --host --root "$ROOT" >/dev/null 2>&1 </dev/null
+assert_eq "an older version can be hosted alongside the current one" "0" "$?"
+host_install "$ROOT" --activate 0.0.1 --channel stable
+assert_eq "rollback test: stable is repointed to the older version" "versions/0.0.1" "$(readlink "$ROOT/repo/stable")"
+START_OUT="$(jq -nc --arg w "$CA" '{cwd:$w, source:"startup"}' | CLAUDE_PROJECT_DIR="$CA" bash -c "$START_CMD" 2>&1)"; START_RC=$?
+assert_eq "the wired SessionStart command blocks (exit 2) when the channel is older than min_version" "2" "$START_RC"
+assert_contains "the SessionStart block names the channel's version" "$START_OUT" "0.0.1"
+assert_contains "the SessionStart block names the consumer's min_version" "$START_OUT" "$VER"
+assert_contains "the SessionStart block names the link root" "$START_OUT" "$ROOT"
+assert_contains "the SessionStart block names the --host command" "$START_OUT" "--host"
+# ...while PreToolUse is not version-gated: the guard still runs on an old channel.
+assert_eq "on an old channel the guard itself still denies (only SessionStart is version-gated)" "deny" \
+    "$(jq -nc --arg c "$DENY_CMD" --arg w "$CA" '{tool_input:{command:$c}, cwd:$w}' | "${HOOK_ENV[@]}" CLAUDE_PROJECT_DIR="$CA" bash -c "$PRE_CMD" 2>/dev/null | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)"
+host_install "$ROOT" --activate "$VER" --channel stable
+assert_eq "with the channel back at min_version, SessionStart succeeds (exit 0)" "0" \
+    "$(jq -nc --arg w "$CA" '{cwd:$w, source:"startup"}' | CLAUDE_PROJECT_DIR="$CA" bash -c "$START_CMD" >/dev/null 2>&1; echo $?)"
+# A consumer with no min_version on record is not gated (a bare linked repo).
+NOFLOOR="$SCRATCH/consumer-nofloor"; new_target "$NOFLOOR"
+link_install "$NOFLOOR" --link --root "$ROOT" -y >/dev/null 2>&1
+jq 'del(.min_version)' "$NOFLOOR/.repo/install-metadata.json" >"$NOFLOOR/.repo/install-metadata.json.tmp" && mv "$NOFLOOR/.repo/install-metadata.json.tmp" "$NOFLOOR/.repo/install-metadata.json"
+host_install "$ROOT" --activate 0.0.1 --channel stable
+assert_eq "a consumer without min_version is not gated on an old channel" "0" \
+    "$(jq -nc --arg w "$NOFLOOR" '{cwd:$w, source:"startup"}' | CLAUDE_PROJECT_DIR="$NOFLOOR" bash -c "$(wired_cmd "$NOFLOOR" SessionStart startup)" >/dev/null 2>&1; echo $?)"
+host_install "$ROOT" --activate "$VER" --channel stable
+
+# --no-guard: persisted, honored on a plain re-link, SessionStart still wired.
+CG="$SCRATCH/consumer-noguard"; new_target "$CG"
+link_install "$CG" --link --root "$ROOT" -y --no-guard
+assert_eq "--link --no-guard exits 0" "0" "$LINK_RC"
+assert_eq "--no-guard wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
+assert_eq "--no-guard is persisted in the linked metadata" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
+assert_eq "the SessionStart dispatcher is still wired under --no-guard" "2" "$(wired_count "$CG" "dispatch.sh")"
+link_install "$CG" --link --root "$ROOT" -y
+assert_eq "a plain re-link keeps the saved opt-out" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
+assert_eq "...and still wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
+# Coexistence: another guard already wired under Bash -> the dispatcher is not
+# doubled up for PreToolUse, and SessionStart is still wired.
+CO="$SCRATCH/consumer-coexist"; new_target "$CO"
+mkdir -p "$CO/.claude"
+jq -n '{hooks:{PreToolUse:[{matcher:"Bash",hooks:[{type:"command",command:"${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh"}]}]}}' >"$CO/.claude/settings.json"
+link_install "$CO" --link --root "$ROOT" -y
+assert_eq "--link over a consumer with another guard wired exits 0" "0" "$LINK_RC"
+assert_contains "--link says it defers to the other guard" "$LINK_OUT" "deferring to it"
+assert_eq "no linked PreToolUse dispatcher is added beside another tool's guard" "" "$(wired_cmd "$CO" PreToolUse Bash)"
+assert_eq "the other guard's entry is kept" '${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh' "$(jq -r '.hooks.PreToolUse[] | select(.matcher=="Bash") | .hooks[0].command' "$CO/.claude/settings.json")"
+assert_eq "the SessionStart dispatcher is still wired" "2" "$(wired_count "$CO" "dispatch.sh")"
+[[ "$FAIL" -eq "$L6_FAIL" ]] && L6=yes
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- L7 & L8: resync, uninstall and mode switching leave no mix; what stays in the consumer --"
+L7_FAIL="$FAIL"
+
+# Adding a shipped command upstream needs no consumer change.
+CL7="$SCRATCH/consumer-l7"; new_target "$CL7"
+link_install "$CL7" --link --root "$ROOT" -y
+(cd "$CL7" && git add -A >/dev/null 2>&1 && git commit -qm "linked" >/dev/null 2>&1)
+SRC3="$SCRATCH/src-three"; new_source_copy "$SRC3" "9.9.8"
+printf -- '---\nname: "zzz-new"\ndescription: "A command added after the consumer was linked"\ndomain: repo\ntype: command\n---\n\n# /repo:zzz-new\n' >"$SRC3/commands/repo/zzz-new.md"
+HOME="$FAKE_HOME" bash "$SRC3/install.sh" --host --root "$ROOT" >/dev/null 2>&1 </dev/null
+assert_eq "a new release with an added command hosts cleanly" "0" "$?"
+host_install "$ROOT" --activate 9.9.8 --channel stable
+assert_eq "the new release is activated" "0" "$HOST_RC"
+assert_eq "the linked consumer sees the new command through the link" "0" "$([[ -f "$CL7/.claude/commands/repo/zzz-new.md" ]] && echo 0 || echo 1)"
+assert_eq "the linked consumer sees the new per-verb Codex skill through the link" "0" "$([[ -f "$CL7/.agents/skills/repo/repo-zzz-new/SKILL.md" ]] && echo 0 || echo 1)"
+assert_eq "re-pointing the channel leaves the committed consumer with no diff" "" "$(git -C "$CL7" status --porcelain)"
+assert_eq "...and no unstaged diff" "" "$(git -C "$CL7" diff)"
+host_install "$ROOT" --activate "$VER" --channel stable
+assert_eq "rolling the channel back leaves the committed consumer with no diff either" "" "$(git -C "$CL7" status --porcelain)"
+
+# resync-installed.sh, reached through the link, writes nothing.
+RS="$CL7/.claude/skills/repo/scripts/resync-installed.sh"
+FP_BEFORE="$(tree_fingerprint "$CL7/.repo")"$'\n'"$(tree_fingerprint "$ROOT")"
+RS_OUT="$(cd "$CL7" && bash "$RS" 2>&1)"; RS_RC=$?
+assert_eq "the linked resync exits 0 when layout_version matches" "0" "$RS_RC"
+assert_contains "the linked resync says there is nothing to refresh" "$RS_OUT" "linked: nothing to refresh"
+RS_OUT="$(cd "$CL7" && bash "$RS" --dry-run 2>&1)"; RS_RC=$?
+assert_eq "the linked resync --dry-run exits 0 on a match" "0" "$RS_RC"
+assert_eq "the linked resync writes nothing (consumer .repo and link root byte-identical)" "$FP_BEFORE" \
+    "$(tree_fingerprint "$CL7/.repo")"$'\n'"$(tree_fingerprint "$ROOT")"
+jq '.layout_version = 99' "$CL7/.repo/install-metadata.json" >"$CL7/.repo/install-metadata.json.tmp" \
+    && mv "$CL7/.repo/install-metadata.json.tmp" "$CL7/.repo/install-metadata.json"
+RS_OUT="$(cd "$CL7" && bash "$RS" 2>&1)"; RS_RC=$?
+assert_eq "the linked resync exits 2 on a layout_version mismatch" "2" "$RS_RC"
+assert_contains "the mismatch names the consumer's layout_version" "$RS_OUT" "99"
+assert_contains "the mismatch names install.sh --link as the repair" "$RS_OUT" "--link"
+jq '.layout_version = 1' "$CL7/.repo/install-metadata.json" >"$CL7/.repo/install-metadata.json.tmp" \
+    && mv "$CL7/.repo/install-metadata.json.tmp" "$CL7/.repo/install-metadata.json"
+mv "$ROOT/repo/stable" "$ROOT/repo/stable.off"
+# With the channel gone the copy reached through the link is gone too, so this
+# case runs the script from the source, pointed at the consumer.
+RS_OUT="$(bash "$RESYNC" --target "$CL7" 2>&1)"; RS_RC=$?
+assert_eq "the linked resync exits 1 when the channel is missing" "1" "$RS_RC"
+assert_contains "the missing-channel message names the link root" "$RS_OUT" "$ROOT"
+assert_contains "the missing-channel message names the --host command" "$RS_OUT" "--host"
+mv "$ROOT/repo/stable.off" "$ROOT/repo/stable"
+assert_eq "after all of that the link root is still byte-identical" "$FP_BEFORE" "$(tree_fingerprint "$CL7/.repo")"$'\n'"$(tree_fingerprint "$ROOT")"
+
+# Copy-mode resync never writes through a symlinked parent into a link root.
+SY_TGT="$SCRATCH/sy-target"; new_target "$SY_TGT"
+copy_install "$SY_TGT" -y
+SY_OUTSIDE="$SCRATCH/sy-outside"; mkdir -p "$SY_OUTSIDE"
+rm -rf "$SY_TGT/.claude/commands/repo"
+ln -s "$SY_OUTSIDE" "$SY_TGT/.claude/commands/repo"
+printf 'stale copy\n' >"$SY_OUTSIDE/help.md"
+SY_OUT="$(cd "$SY_TGT" && bash "$SY_TGT/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"
+assert_contains "the copy-mode resync names the symlinked parent it skipped" "$SY_OUT" "symlinked parent"
+assert_eq "the copy-mode resync does not write through a symlinked parent" "stale copy" "$(cat "$SY_OUTSIDE/help.md")"
+SY_DRY="$(cd "$SY_TGT" && bash "$SY_TGT/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" --dry-run 2>&1)"
+assert_contains "the dry run reports the symlinked parent as skipped" "$SY_DRY" "symlinked parent"
+assert_not_contains "the dry run does not report the symlinked parent as drift" "$SY_DRY" "would sync .claude/commands/repo/help.md"
+# A --dev per-file symlink is still reported as before, not as a symlinked parent.
+rm -f "$SY_TGT/.claude/skills/repo/SKILL.md"
+ln -s "$REPO_ROOT/skills/repo/SKILL.md" "$SY_TGT/.claude/skills/repo/SKILL.md"
+SY_DEV="$(cd "$SY_TGT" && bash "$SY_TGT/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"
+assert_contains "a --dev per-file symlink is still skipped as a dev link" "$SY_DEV" ".claude/skills/repo/SKILL.md  (symlinked (dev-mode install))"
+assert_not_contains "...and not as a symlinked parent" "$SY_DEV" "symlinked parent (.claude/skills"
+
+# uninstall.sh removes the links and the tool's entries, never the link root.
+CU="$SCRATCH/consumer-uninstall"; new_target "$CU"
+link_install "$CU" --link --root "$ROOT" -y
+printf '%s' '{"guards":{"rmScope":"repo"}}' >"$CU/.repo/config.json"
+(cd "$CU" && git add -A >/dev/null 2>&1 && git commit -qm "linked" >/dev/null 2>&1)
+ROOT_FP="$(tree_fingerprint "$ROOT")"
+UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$CU" 2>&1)"; UN_RC=$?
+assert_eq "uninstall.sh -y on a linked consumer exits 0" "0" "$UN_RC"
+assert_eq "the three links are gone" "" "$(find "$CU/.claude" "$CU/.agents" -type l 2>/dev/null)"
+if [[ ! -e "$CU/.repo/install-metadata.json" ]]; then ok ".repo/install-metadata.json is removed"; else no ".repo/install-metadata.json is removed"; fi
+if [[ -f "$CU/.repo/config.json" ]]; then ok "other .repo/ files are left alone"; else no "other .repo/ files are left alone" "$(ls -a "$CU/.repo" 2>&1)"; fi
+assert_eq "the linked settings.json entries are removed" "" "$(wired_count "$CU" "dispatch.sh" | sed 's/^0$//')"
+assert_not_contains "the REPO-SKILLS block is removed from CLAUDE.md" "$(cat "$CU/CLAUDE.md" 2>/dev/null)" "REPO-SKILLS"
+assert_eq "uninstall leaves the link root byte-identical" "$ROOT_FP" "$(tree_fingerprint "$ROOT")"
+assert_contains "the uninstall preview says it will not touch the link root" "$UN_OUT" "Will NOT touch the link root $ROOT"
+# ...including when the links dangle (the root is not mounted).
+CD="$SCRATCH/consumer-dangling"; new_target "$CD"
+link_install "$CD" --link --root "$ROOT" -y
+mv "$ROOT/repo/stable" "$ROOT/repo/stable.off"
+UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$CD" 2>&1)"; UN_RC=$?
+mv "$ROOT/repo/stable.off" "$ROOT/repo/stable"
+assert_eq "uninstall.sh -y removes a dangling linked install (exit 0)" "0" "$UN_RC"
+assert_eq "the dangling links are gone" "" "$(find "$CD/.claude" "$CD/.agents" -type l 2>/dev/null)"
+if [[ ! -e "$CD/.repo/install-metadata.json" ]]; then ok "the dangling install's metadata is removed"; else no "the dangling install's metadata is removed"; fi
+
+# Switching copy -> linked leaves no copied payload behind.
+CS="$SCRATCH/consumer-switch"; new_target "$CS"
+copy_install "$CS" -y
+GITIGNORE_BEFORE="$(cksum <"$CS/.gitignore" 2>/dev/null || echo none)"
+printf '%s' '{"guards":{"rmScope":"repo"}}' >"$CS/.claude/skills/repo/config.json"
+jq -nc --arg c "$DENY_CMD" --arg w "$CS" '{tool_input:{command:$c}, cwd:$w}' \
+    | "${HOOK_ENV[@]}" REPO_GUARD_DECISION_LOG=1 bash "$CS/.claude/skills/repo/hooks/guard-destructive.sh" >/dev/null 2>&1
+if [[ -f "$CS/.claude/skills/repo/logs/guard-decisions.log" ]]; then ok "fixture: the copy install wrote a runtime log"; else no "fixture: the copy install wrote a runtime log"; fi
+link_install "$CS" --link --root "$ROOT" -y
+assert_eq "install.sh --link over a copy install exits 0" "0" "$LINK_RC"
+if [[ -L "$CS/.claude/skills/repo" && -L "$CS/.claude/commands/repo" && -L "$CS/.agents/skills/repo" ]]; then
+    ok "the copied directories became links"
+else
+    no "the copied directories became links"
+fi
+assert_eq "no copied payload file remains under the linked directories" "" "$(find "$CS/.claude/skills" "$CS/.claude/commands" "$CS/.agents/skills" -type f 2>/dev/null)"
+assert_eq "the managed per-verb Codex directories are removed" "" "$(ls -d "$CS"/.agents/skills/repo-*/ 2>/dev/null)"
+assert_eq "config.json migrates to .repo/config.json" '{"guards":{"rmScope":"repo"}}' "$(cat "$CS/.repo/config.json" 2>/dev/null)"
+if [[ -f "$CS/.repo/logs/guard-decisions.log" ]]; then ok "the runtime log migrates to .repo/logs/"; else no "the runtime log migrates to .repo/logs/"; fi
+assert_eq "no copy-mode hook entry survives the switch" "" "$(wired_count "$CS" ".claude/skills/repo/hooks/" | sed 's/^0$//')"
+assert_eq "the linked dispatcher is wired after the switch" "3" "$(wired_count "$CS" "dispatch.sh")"
+if [[ -f "$CS/.repo/install-metadata.json" ]] && jq -e '.mode == "linked"' "$CS/.repo/install-metadata.json" >/dev/null 2>&1; then
+    ok "linked metadata is written by the switch"
+else
+    no "linked metadata is written by the switch"
+fi
+assert_eq "the switch leaves the consumer's .gitignore as it was" "$GITIGNORE_BEFORE" "$(cksum <"$CS/.gitignore" 2>/dev/null || echo none)"
+# Refuse when both config homes exist.
+CBOTH="$SCRATCH/consumer-bothcfg"; new_target "$CBOTH"
+copy_install "$CBOTH" -y
+printf '%s' '{"guards":{"sqlDdl":false}}' >"$CBOTH/.claude/skills/repo/config.json"
+mkdir -p "$CBOTH/.repo"; printf '%s' '{"guards":{"sqlDdl":true}}' >"$CBOTH/.repo/config.json"
+link_install "$CBOTH" --link --root "$ROOT" -y
+assert_eq "--link refuses when both config.json homes exist (exit 1)" "1" "$LINK_RC"
+assert_contains "that refusal names .repo/config.json" "$LINK_OUT" ".repo/config.json"
+if [[ -d "$CBOTH/.claude/skills/repo" && ! -L "$CBOTH/.claude/skills/repo" ]]; then ok "that refusal leaves the copy install in place"; else no "that refusal leaves the copy install in place"; fi
+
+# Switching linked -> copy is a plain copy install, and leaves no link behind.
+link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1
+copy_install "$CG" -y
+assert_eq "switching linked -> copy removes the links" "" "$(find "$CG/.claude" "$CG/.agents" -type l 2>/dev/null)"
+if [[ -f "$CG/.claude/skills/repo/SKILL.md" && ! -L "$CG/.claude/skills/repo" ]]; then ok "switching linked -> copy restores a real copied skill directory"; else no "switching linked -> copy restores a real copied skill directory"; fi
+if [[ ! -e "$CG/.repo/install-metadata.json" ]]; then ok "the linked metadata is removed by the switch"; else no "the linked metadata is removed by the switch"; fi
+assert_eq "no linked dispatcher entry survives the switch to copy mode" "" "$(wired_count "$CG" "dispatch.sh" | sed 's/^0$//')"
+assert_eq "the copy-mode guard policy carries into copy-mode metadata" "disabled" "$(jq -r .guardHook "$CG/.claude/skills/repo/install-metadata.json" 2>/dev/null)"
+assert_contains "the copy-mode CLAUDE.md block states the version again" "$(cat "$CG/CLAUDE.md")" "v$VER"
+assert_eq "the switch to copy leaves the link root untouched" "$ROOT_FP" "$(tree_fingerprint "$ROOT")"
+
+# L8: what stays in the consumer states no version and is committed.
+assert_not_contains "settings.json states no version" "$(cat "$CS/.claude/settings.json")" "v$VER"
+assert_not_contains "the CLAUDE.md block states no version" "$(cat "$CS/CLAUDE.md")" "v$VER"
+if [[ -f "$CS/.repo/config.json" && -f "$CS/.repo/install-metadata.json" ]]; then
+    ok "consumer config and metadata live in .repo/, outside every linked directory"
+else
+    no "consumer config and metadata live in .repo/, outside every linked directory"
+fi
+assert_eq "nothing under the consumer's .repo is a link into the root" "" "$(find "$CS/.repo" -type l 2>/dev/null)"
+[[ "$FAIL" -eq "$L7_FAIL" ]] && { L7=yes; L8=yes; }
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- the conformance table matches what was just derived --"
+# Columns are | # | loom | anvil | repo | squad |, so awk field 5 is `repo`.
+documented_repo_cell() {  # <L1..L8> -> "yes" | "no" | "" (row not found)
+    local cell
+    cell="$(awk -F'|' -v id="$1" '
+        $2 ~ ("^ " id " ") { gsub(/^[ \t]+|[ \t]+$/, "", $5); print $5; exit }
+    ' "$CONTRACT")"
+    case "$cell" in
+        "")   echo "" ;;
+        ✅*)  echo "yes" ;;
+        *)    echo "no" ;;
+    esac
+}
+for id in L1 L2 L3 L4 L5 L6 L7 L8; do
+    documented="$(documented_repo_cell "$id")"
+    derived="${!id}"
+    if [[ -z "$documented" ]]; then
+        no "$id has a row in the linked conformance table"
+    else
+        assert_eq "$id: table says '$documented', tree says '$derived'" "$derived" "$documented"
+    fi
+done
+CT="$(cat "$CONTRACT")"
+for id in L1 L2 L3 L4 L5 L6 L7 L8; do
+    assert_contains "the contract has a section for $id" "$CT" "### $id"
+done
+assert_contains "the contract documents the three links (the Codex parent holds repo/ and every repo-<verb>/)" "$CT" "<link-root>/repo/<channel>/codex-skills"
+assert_contains "the contract documents the consumer-owned metadata home" "$CT" ".repo/install-metadata.json"
+assert_contains "the contract documents the consumer-owned config home" "$CT" ".repo/config.json"
+assert_contains "the contract names the suite that re-derives the linked column" "$CT" "test-linked-install.sh"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "========================================="
+echo "  Total:  $TOTAL"
+printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
+printf "  ${RED}Failed${NC}: %s\n" "$FAIL"
+printf "  ${YELLOW}Skipped${NC}: %s\n" "$SKIP"
+echo "========================================="
+
+if [[ $FAIL -gt 0 ]]; then
+    printf "\n${RED}TESTS FAILED${NC}\n"
+    exit 1
+fi
+printf "\n${GREEN}ALL TESTS PASSED${NC}\n"
+exit 0

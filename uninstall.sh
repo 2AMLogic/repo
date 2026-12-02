@@ -80,26 +80,38 @@ SESSIONSTART_HOOK_CMD="\${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-
 
 # jq predicate (repo#798): our entry is the bare command OR the same command
 # wrapped in one pair of double quotes. Exact match, never a substring.
-IS_OURS_JQ='def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\""))); '
+#
+# The two-argument form (repo#880) ALSO recognizes a LINKED consumer's entry:
+# `install.sh --link` wires a fail-closed dispatcher command that names the
+# channel's hooks/dispatch.sh (INSTALLER-CONTRACT.md L6), and that absolute path
+# is what identifies the entry as ours. With an empty second argument the
+# predicate is exactly the historical one, so copy mode is unchanged.
+IS_OURS_JQ='def is_ours($c; $l): ((.command // "") | (. == $c or . == ("\"" + $c + "\"") or ($l != "" and contains($l)))); def is_ours($c): is_ours($c; ""); '
 
+# The linked dispatcher path of THIS target (set once $TARGET is known), or
+# empty for a copy install.
+LINKED_DISPATCH_PATH=""
+
+# remove_settings_hook_entry <settings-path> <hook-key> <command> <label>
 # Remove only the Repo-Skills-owned hook entry for a given hook key (e.g.
 # PreToolUse's guard command, or SessionStart's handoff command) from
 # .claude/settings.json, leaving any other entries (a hand-authored hook, or
 # Loom's own guard) untouched, and pruning containers that become empty so no
 # `"hooks": {}` litter is left behind. Called once per hook key at each call
 # site below (PreToolUse guard entry, SessionStart handoff entry), which
-# differ only in hook key, command, and success-message label.
+# differ only in hook key, command, and success-message label. A linked
+# consumer's dispatcher entry (repo#880) matches through $LINKED_DISPATCH_PATH.
 remove_settings_hook_entry() {  # <settings-path> <hook-key> <command> <label>
   local settings="$1" key="$2" cmd="$3" label="$4" tmp
   [[ -f "$settings" ]] || return 0
   jq -e . "$settings" >/dev/null 2>&1 || return 0
   # Only act if our command is actually present.
-  jq -e --arg key "$key" --arg c "$cmd" "$IS_OURS_JQ"'(.hooks[$key] // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c)))' \
+  jq -e --arg key "$key" --arg c "$cmd" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks[$key] // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
     "$settings" >/dev/null 2>&1 || return 0
   tmp="$(mktemp)"
-  if jq --arg key "$key" --arg c "$cmd" "$IS_OURS_JQ"'
+  if jq --arg key "$key" --arg c "$cmd" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'
         if (.hooks[$key] | type) == "array" then
-          .hooks[$key] |= map(.hooks |= ((. // []) | map(select(is_ours($c) | not))))
+          .hooks[$key] |= map(.hooks |= ((. // []) | map(select(is_ours($c; $l) | not))))
           | .hooks[$key] |= map(select(((.hooks // []) | length) > 0))
           | (if (.hooks[$key] | length) == 0 then .hooks |= del(.[$key]) else . end)
           | (if (.hooks | length) == 0 then del(.hooks) else . end)
@@ -129,6 +141,51 @@ TARGET="$(cd "$TARGET" 2>/dev/null && pwd)" || error "Target directory does not 
 CODEX_SKILL_DIR="$TARGET/$CODEX_SKILL_REL"
 CODEX_SKILL_MD="$CODEX_SKILL_DIR/SKILL.md"
 
+# Linked install (INSTALLER-CONTRACT.md L7, repo#880): the consumer holds three
+# committed directory SYMLINKS into a channel of a machine-wide link root
+# (.claude/commands/repo, .claude/skills/repo, .agents/skills/repo) plus a
+# repo-owned .repo/install-metadata.json — no copied payload at all. The
+# uninstaller removes exactly those links and its own merged-file entries, and
+# NEVER touches the link root: the tree there is shared by every consumer on
+# the machine and is removed by `install.sh --host --prune`, not from a repo.
+#
+# `-L` is the test for the links, not `-d`: a link whose target is absent (the
+# root is not mounted, a CI runner) dangles, and `-d` is false for it — a
+# dangling linked install is still an install to remove.
+LINKED_METADATA="$TARGET/.repo/install-metadata.json"
+LINKED=false
+LINKED_ROOT=""
+LINKED_CHANNEL=""
+_linked_field() {  # <json-field> -> value from $LINKED_METADATA, or empty
+  [[ -f "$LINKED_METADATA" ]] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$1" 'if (.[$k]? | type) == "string" then .[$k] else empty end' "$LINKED_METADATA" 2>/dev/null || true
+  else
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$LINKED_METADATA" | head -n1
+  fi
+}
+if [[ "$(_linked_field mode)" == linked ]]; then
+  LINKED=true
+  LINKED_ROOT="$(_linked_field link_root)"
+  LINKED_CHANNEL="$(_linked_field channel)"
+  if [[ -n "$LINKED_ROOT" && -n "$LINKED_CHANNEL" ]]; then
+    LINKED_DISPATCH_PATH="$LINKED_ROOT/repo/$LINKED_CHANNEL/hooks/dispatch.sh"
+  fi
+fi
+# The three links of the layout (lib/metadata.sh REPO_SKILLS_LINKED_LAYOUT_VERSION).
+LINKED_LINK_RELS=(.claude/commands/repo .claude/skills/repo "$CODEX_SKILL_REL")
+linked_links_present() {  # prints the target-relative links that exist (dangling included)
+  local rel
+  for rel in "${LINKED_LINK_RELS[@]}"; do
+    [[ -L "$TARGET/$rel" ]] && printf '%s\n' "$rel"
+  done
+  return 0
+}
+# A linked install is present when any of its links is, or its metadata says so.
+if [[ "$LINKED" != true ]] && [[ -n "$(linked_links_present)" ]]; then
+  LINKED=true
+fi
+
 # Ours to remove only when the marker proves this package wrote it. A `repo`
 # skill someone else hand-authored under the shared .agents/skills/ namespace is
 # reported and left alone rather than deleted on a name collision.
@@ -155,13 +212,27 @@ CODEX_CMD_OURS="$(codex_command_dirs managed)"
 CODEX_CMD_FOREIGN="$(codex_command_dirs foreign)"
 
 [[ -d "$TARGET/.claude/skills/repo" || -d "$TARGET/.claude/commands/repo" ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] \
+  || [[ "$LINKED" == true ]] \
   || { info "No Repo Skills install found in $TARGET"; exit 0; }
 
 echo "Will remove from $TARGET:"
-[[ -d "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
-[[ -d "$TARGET/.claude/commands/repo" ]] && echo "  .claude/commands/repo/"
+if [[ "$LINKED" == true ]]; then
+  _ll=""
+  while IFS= read -r _ll; do
+    [[ -n "$_ll" ]] || continue
+    echo "  $_ll (symlink -> $(readlink "$TARGET/$_ll" 2>/dev/null || echo '?'))"
+  done < <(linked_links_present)
+  [[ -f "$LINKED_METADATA" ]] && echo "  .repo/install-metadata.json (linked-mode metadata; other .repo/ files stay)"
+  if [[ -n "$LINKED_ROOT" ]]; then
+    echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $LINKED_ROOT --prune)"
+  fi
+fi
+[[ -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
+[[ -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ]] && echo "  .claude/commands/repo/"
 if codex_dir_is_ours; then
   echo "  $CODEX_SKILL_REL/ (the Codex skill: SKILL.md, install-metadata.json)"
+elif [[ -L "$CODEX_SKILL_DIR" ]]; then
+  : # a linked Codex surface — already listed among the symlinks above
 elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   echo "Will NOT remove (present but not marked as installed by Repo Skills):"
   echo "  $CODEX_SKILL_REL/"
@@ -175,12 +246,16 @@ if [[ -n "$CODEX_CMD_FOREIGN" ]]; then
 fi
 grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md" 2>/dev/null && echo "  CLAUDE.md REPO-SKILLS block"
 if [[ -f "$TARGET/.claude/settings.json" ]] && \
-   jq -e --arg c "$HOOK_CMD" "$IS_OURS_JQ"'(.hooks.PreToolUse // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c)))' \
+   jq -e --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.PreToolUse // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
      "$TARGET/.claude/settings.json" >/dev/null 2>&1; then
-  echo "  .claude/settings.json PreToolUse guard entry"
+  if [[ "$LINKED" == true ]]; then
+    echo "  .claude/settings.json PreToolUse dispatcher entry (linked mode)"
+  else
+    echo "  .claude/settings.json PreToolUse guard entry"
+  fi
 fi
 if [[ -f "$TARGET/.claude/settings.json" ]] && \
-   jq -e --arg c "$SESSIONSTART_HOOK_CMD" "$IS_OURS_JQ"'(.hooks.SessionStart // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c)))' \
+   jq -e --arg c "$SESSIONSTART_HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.SessionStart // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
      "$TARGET/.claude/settings.json" >/dev/null 2>&1; then
   echo "  .claude/settings.json SessionStart handoff entry"
 fi
@@ -208,18 +283,33 @@ if [[ "$YES" != true ]]; then
   [[ "$reply" =~ ^[Yy] ]] || { info "Uninstall cancelled"; exit 0; }
 fi
 
-rm -rf "$TARGET/.claude/skills/repo" "$TARGET/.claude/commands/repo"
-success "Removed skill and command directories"
+# A link is removed AS A LINK (`rm -f` — never `rm -rf <dir>/`, which would
+# follow it into the link root and delete the shared version tree), a copied
+# directory as a tree, exactly as before (repo#880, L7).
+remove_installed_path() {  # <target-relative-dir>
+  if [[ -L "$TARGET/$1" ]]; then rm -f -- "${TARGET:?}/${1:?}"; else rm -rf -- "${TARGET:?}/${1:?}"; fi
+}
+remove_installed_path ".claude/skills/repo"
+remove_installed_path ".claude/commands/repo"
+if [[ "$LINKED" == true ]]; then
+  success "Removed skill and command symlinks"
+else
+  success "Removed skill and command directories"
+fi
 
 # The Codex surface. Only ever this package's own directory — never
 # `.agents/skills/` itself, which other tools' skills share — and only when the
 # marker proves it is ours. The parents are pruned with rmdir, not rm -rf, so a
-# sibling skill keeps its home.
+# sibling skill keeps its home. A linked surface is a symlink and goes as one.
 if [[ -n "$CODEX_CMD_OURS" ]]; then
   while IFS= read -r _d; do rm -rf -- "$_d"; done <<<"$CODEX_CMD_OURS"
   success "Removed per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)"
 fi
-if codex_dir_is_ours; then
+if [[ -L "$CODEX_SKILL_DIR" ]]; then
+  rm -f -- "$CODEX_SKILL_DIR"
+  success "Removed $CODEX_SKILL_REL symlink"
+  rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
+elif codex_dir_is_ours; then
   rm -rf "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL/"
   rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
@@ -228,10 +318,20 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
 
+# The linked-mode metadata file, and nothing else under .repo/ — the directory
+# is the consumer's own config home (config.json, logs/, release policy, scrub
+# settings all live there). Removed only when it records a linked install.
+if [[ "$LINKED" == true && -f "$LINKED_METADATA" ]]; then
+  rm -f -- "$LINKED_METADATA"
+  success "Removed .repo/install-metadata.json"
+  rmdir "$TARGET/.repo" 2>/dev/null || true
+fi
+
 # Remove the settings.json hook entry BEFORE pruning empty .claude dirs, so the
 # rmdir below can clean up an empty .claude if settings.json was the only file.
 if command -v jq >/dev/null 2>&1; then
-  remove_settings_hook_entry "$TARGET/.claude/settings.json" "PreToolUse" "$HOOK_CMD" "PreToolUse guard entry"
+  if [[ "$LINKED" == true ]]; then _pt_label="PreToolUse dispatcher entry (linked mode)"; else _pt_label="PreToolUse guard entry"; fi
+  remove_settings_hook_entry "$TARGET/.claude/settings.json" "PreToolUse" "$HOOK_CMD" "$_pt_label"
   remove_settings_hook_entry "$TARGET/.claude/settings.json" "SessionStart" "$SESSIONSTART_HOOK_CMD" "SessionStart handoff entry"
 fi
 
