@@ -2097,6 +2097,12 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
             i++
             continue
         }
+        # Shell line continuation outside an inert quoted span. An escaped
+        # backslash is data and leaves the following newline as a boundary.
+        if (c == "\\" && substr(s, i + 1, 1) == "\n" && !bs_escaped(s, i)) {
+            i += 2
+            continue
+        }
         # A separator INSIDE a `$( … )`/backtick substitution is inert to the
         # OUTER shell (#436): copy it literally so the enclosing token — e.g. a
         # quoted redirect target `"/tmp/out-$(echo $F|tr -d x).json"` — is not
@@ -4423,13 +4429,13 @@ done
 # prose and must not match (Loom #4577). `comment` and `edit` are separate
 # regexes on purpose (Loom #4577/#4685 additive-not-widened precedent).
 # =============================================================================
-GH_COMMENT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+comment[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?@[/.~]"
+GH_COMMENT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+comment[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?@([/.~]|-([\"'[:space:]]|$))"
 if echo "$COMMAND" | grep -qiE "$GH_COMMENT_BODY_AT_PATTERN"; then
-    deny "BLOCKED: 'gh pr comment'/'gh issue comment --body @path' does NOT expand the file — it posts the literal string '@path' as the comment. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-comment-body-literal-at"
+    deny "BLOCKED: 'gh pr comment'/'gh issue comment --body @path' posts @path or @- verbatim. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-comment-body-literal-at"
 fi
-GH_EDIT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+edit[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?@[/.~]"
+GH_EDIT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+edit[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?@([/.~]|-([\"'[:space:]]|$))"
 if echo "$COMMAND" | grep -qiE "$GH_EDIT_BODY_AT_PATTERN"; then
-    deny "BLOCKED: 'gh pr edit'/'gh issue edit --body @path' does NOT expand the file — it writes the literal string '@path' as the issue/PR body. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-edit-body-literal-at"
+    deny "BLOCKED: 'gh pr edit'/'gh issue edit --body @path' writes @path or @- verbatim. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-edit-body-literal-at"
 fi
 
 # Same loss through SHELL-VARIABLE INDIRECTION (Loom #4601): a variable
@@ -4441,7 +4447,7 @@ fi
 # prefix, or a text-file extension) so `@mention` / `@org/team` prose never
 # matches. A variable assigned in an EARLIER Bash call is invisible to a single
 # PreToolUse payload (known limit, by construction).
-GH_AT_PATHISH="@((/|~/|\.\.?/)[^[:space:]\"';&|]*|[^[:space:]\"';&|]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out))"
+GH_AT_PATHISH="@((/|~/|\.\.?/)[^[:space:]\"';&|]*|[^[:space:]\"';&|]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out)|-([\"'[:space:];&|]|$))"
 # Both variable rules need a literal `@`; this bash-builtin prefilter keeps
 # them off the hot path for nearly every command.
 if [[ "$COMMAND" == *"@"* ]]; then
@@ -4464,18 +4470,44 @@ fi
 # COMMENT-STRIPPED WORKING COPY - used ONLY for the ASK-word and SQL DDL/DML
 # matches below, never for the catastrophic ALWAYS_BLOCK scan.
 #
-# Strips a `#…EOL` shell comment when the `#` is at start-of-line or preceded
-# by whitespace (the common comment shape), so a pattern word that appears only
-# in a trailing comment ("# drop database first", "# git push --force") no
-# longer trips the ASK/DDL gates. This is best-effort: a `#` inside a quoted
-# string that happens to be whitespace-preceded is also stripped, but since the
-# stripped copy is used only for the *narrowing* ASK/DDL matches (never the
-# catastrophic scan) the worst case is a missed ask on quoted data, never a
-# missed catastrophic block. The sed only runs when a `#` is actually present,
-# keeping it off the hot path (#3553).
+# Strip comments at unquoted word boundaries. Preserve quoted hash signs and
+# retain the remaining input when nested shell syntax makes the boundary
+# uncertain. The scanner runs only when a hash is present.
 # =============================================================================
 if [[ "$COMMAND" == *"#"* ]]; then
-    COMMAND_NO_COMMENT=$(printf '%s\n' "$COMMAND" | sed -E 's/(^|[[:space:]])#.*$//')
+    # A quoted hash belongs to its argument. Losing the rest of that line
+    # can hide a subsequent write. Keep ambiguous nested shell input intact.
+    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk '
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END {
+            sq = sprintf("%c", 39)
+            for (i = 1; i <= length(buf); i++) {
+                c = substr(buf, i, 1)
+                if (quote != sq && c == "\\") {
+                    out = out substr(buf, i, 2)
+                    i++
+                    boundary = 0
+                    continue
+                }
+                if (quote != sq && (c == "`" || substr(buf, i, 2) ~ /^(\$\(|<<|<\(|>\()$/)) {
+                    printf "%s%s", out, substr(buf, i)
+                    exit
+                }
+                if (quote != "") {
+                    if (c == quote) quote = ""
+                } else if (c == sq || c == "\"") {
+                    quote = c
+                } else if (c == "#" && (i == 1 || boundary)) {
+                    while (i <= length(buf) && substr(buf, i, 1) != "\n") i++
+                    if (i <= length(buf)) out = out "\n"
+                    boundary = 1
+                    continue
+                }
+                boundary = (quote == "" && c ~ /[ \t\n]/)
+                out = out c
+            }
+            printf "%s", out
+        }') || COMMAND_NO_COMMENT="$COMMAND"
 else
     COMMAND_NO_COMMENT="$COMMAND"
 fi
@@ -7201,7 +7233,7 @@ cmd_has_unproven_cwd_change() {
 # mis-indexes.
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK) {
+function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted ">" (never a real char)
@@ -7212,6 +7244,15 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK) {
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
+            if (c == "`" && !bs_escaped(s, i)) {
+                backtick = !backtick; inner_quote = ""; out = out c; i++; continue
+            }
+            if (backtick) {
+                if (c == inner_quote && (c == SQ || !bs_escaped(s, i))) inner_quote = ""
+                else if (inner_quote == "" && (c == SQ || c == DQ) && !bs_escaped(s, i)) inner_quote = c
+                out = out (inner_quote != "" && c == ">" ? MASK : c)
+                i++; continue
+            }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
@@ -7286,7 +7327,7 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK) {
 # parse_force_ops()) is untouched.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK) {
+function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
@@ -7298,6 +7339,13 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK) {
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
+            if (c == "`" && !bs_escaped(s, i)) {
+                backtick = !backtick; out = out c; i++; continue
+            }
+            if (backtick) {
+                out = out c
+                i++; continue
+            }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
@@ -7492,6 +7540,7 @@ function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
     # (`$((1 << 3))`) far more often than a real heredoc delimiter. A quoted
     # one (`<<"3"`) is unambiguous heredoc intent, so it stays recognized.
     if (qc == "" && d ~ /^[0-9]/) return ""
+    HEREDOC_DELIM_QUOTED = (qc != "")
     return d
 }
 function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC) {
@@ -7843,7 +7892,7 @@ function _mask_heredoc_body_lines(lines, from, to, MASKC,   j, body) {
 #     token in the payload can manufacture a second, spurious target. This
 #     mirrors the existing "target unresolvable -> fail closed" contract this
 #     file already applies elsewhere (#4921) rather than inventing a new one.
-function mask_heredoc_bodies_selective(s,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, closeat, p, off, MASKC, kind, hasmarker, first) {
+function mask_heredoc_bodies_selective(s, shell_only,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, closeat, p, off, MASKC, kind, hasmarker, first) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -7865,10 +7914,10 @@ function mask_heredoc_bodies_selective(s,   out, lines, nl, i, j, line, trimmed,
             }
             if (closeat == 0) continue
             kind = interpreter_opener_kind(line)
-            if (kind == "") {
-                # Not interpreter-fed at all -- unchanged (mask, inert body).
+            if (kind == "" && (shell_only || HEREDOC_DELIM_QUOTED)) {
+                # The API check keeps unquoted bodies visible for shell expansion.
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
-            } else if (kind == "structured") {
+            } else if (shell_only && kind == "structured") {
                 bodytext = ""
                 for (j = i + 1; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
@@ -7900,6 +7949,29 @@ function mask_heredoc_bodies_selective(s,   out, lines, nl, i, j, line, trimmed,
     return out
 }
 '
+
+# =============================================================================
+# gh api gives @path and @- their file/standard-input meaning only with
+# --field. For --raw-field, those spellings silently publish literal text.
+# Keep interpreter-fed bodies visible, including structured languages.
+if [[ "$COMMAND" == *"body="* && "$COMMAND" == *"@"* && "$COMMAND" == *"api"* ]]; then
+    GH_API_RAWFIELD_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+api[^;&]*[[:space:]](-f|--raw-field)[[:space:]]*=?[[:space:]]*[\"']?body=[\"']?$GH_AT_PATHISH"
+    if grep -qE "$GH_API_RAWFIELD_BODY_AT_PATTERN" <<< "$COMMAND"; then
+        rawfield_scan="$COMMAND"
+        if [[ "$rawfield_scan" == *"<<"* ]]; then
+            rawfield_scan=$(printf '%s' "$rawfield_scan" | awk "$_MASKHEREDOC_AWK"'
+                { buf = buf (NR > 1 ? "\n" : "") $0 }
+                END { printf "%s", mask_heredoc_bodies_selective(buf) }') || rawfield_scan="$COMMAND"
+        fi
+        if [[ "$rawfield_scan" == *"check-duplicate.sh"* ]]; then
+            rawfield_scan=$(mask_ask_positional_args "$rawfield_scan" '\./\.loom/scripts/check-duplicate\.sh') || rawfield_scan="$COMMAND"
+        fi
+        rawfield_scan=$(strip_literal_text "$rawfield_scan") || rawfield_scan="$COMMAND"
+        if grep -qE "$GH_API_RAWFIELD_BODY_AT_PATTERN" <<< "$rawfield_scan"; then
+            deny "gh api --raw-field posts @path and @- literally. Use -F/--field to read the body from a file or stdin." "gh-api-rawfield-body-literal-at"
+        fi
+    fi
+fi
 
 # =============================================================================
 # extract_write_targets() — Bash-tool write-idiom target extraction (#4178).
@@ -8367,7 +8439,7 @@ extract_write_targets() {
         # `--body "$(cat <<'EOF' ... EOF)"`), preserving the #4914/#5000/#5181
         # false-positive fixes. This gives the confinement tier the SAME
         # interpreter-awareness the catastrophic tier already has (#5198/#5205).
-        buf = mask_heredoc_bodies_selective(buf)
+        buf = mask_heredoc_bodies_selective(buf, 1)
         # Quote-aware segmentation (#3755), plus the FIRST command of every
         # `$( … )`/backtick substitution as its own appended segment (repo#439).
         #
@@ -8766,19 +8838,36 @@ extract_write_targets() {
                     print curcwd SEP resolve_var(toks[j])
                 }
             } else if (toks[1] == "sed") {
-                has_i = 0
-                nf = 0
+                has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir) continue
-                    if (toks[j] ~ /^-i/) has_i = 1
-                    if (toks[j] ~ /^-/) continue
-                    if (toks[j] == "") continue
-                    nf++
-                    nfargs[nf] = toks[j]
+                    if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
+                    arg = toks[j]
+                    if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
+                        after_i = 0
+                        continue  # BSD sed -i with an empty backup suffix
+                    }
+                    after_i = 0
+                    if (!end_options) {
+                        if (arg == "--") { end_options = 1; continue }
+                        # Short options may be clustered. The first e/f consumes
+                        # its script; the first i consumes the attached suffix.
+                        if (arg == "--expression" || arg == "--file" || arg ~ /^-[^-ief]*[ef]$/) {
+                            have_script = 1; j++; continue
+                        }
+                        if (arg ~ /^--(expression|file)=/ || arg ~ /^-[^-ief]*[ef]./) {
+                            have_script = 1; continue
+                        }
+                        if (arg ~ /^--in-place(=|$)/ || arg ~ /^-[^-ief]*i/) {
+                            has_i = 1; after_i = (arg == "-i"); continue
+                        }
+                        if (arg ~ /^-./) continue
+                    }
+                    nfargs[++nf] = arg
                 }
-                if (has_i && nf >= 2) {
-                    for (j = 2; j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
+                if (has_i) {
+                    # Without an explicit script option, the first operand is the script.
+                    for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0

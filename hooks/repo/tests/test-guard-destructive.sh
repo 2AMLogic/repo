@@ -4173,6 +4173,17 @@ assert_deny "write-confinement: tee into main checkout denies" \
     "echo x | tee $WTC_MAIN/evil.sh" "$WTC_WT"
 assert_deny "write-confinement: sed -i into main checkout denies" \
     "sed -i s/a/b/ $WTC_MAIN/evil.sh" "$WTC_WT"
+# Separate sed script operands from files edited in place (loom#11074).
+assert_allow "sed script file in main is an input" \
+    "sed -i -f $WTC_MAIN/change.sed $WTC_WT/note.txt" "$WTC_WT"
+assert_allow "BSD empty backup suffix with explicit expression" \
+    "sed -i '' -e s/a/b/ $WTC_WT/note.txt" "$WTC_WT"
+assert_deny "sed attached expression still checks its first file operand" \
+    "sed -i -nes/a/b/p $WTC_MAIN/note.txt" "$WTC_WT"
+assert_deny "sed long script option still checks files following --" \
+    "sed -i --file=change.sed -- $WTC_MAIN/note.txt" "$WTC_WT"
+assert_allow "continued cp reads main and writes the worktree" \
+    "cp $WTC_MAIN/input.txt "$'\\\n'" $WTC_WT/output.txt" "$WTC_WT"
 assert_deny "write-confinement: cp into main checkout denies" \
     "cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
 assert_deny "write-confinement: mv into main checkout denies" \
@@ -7556,7 +7567,21 @@ assert_allow "#580: ask-tier phrase quoted in a gh --search value does not false
 assert_ask "#580: ask-tier phrase outside the masked --search value still asks" \
     'gh issue list --search "x" --limit 5; git reset --hard'
 
+# gh reads standard input through a file option. A text option posts @- verbatim.
+assert_deny_tag "comment text option rejects literal stdin marker" \
+    "gh pr comment 1 --body @-" "$REPO_ROOT" "gh-comment-body-literal-at"
+assert_deny_tag "edit text option rejects a variable holding the stdin marker" \
+    'msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "a mention with a hyphen is ordinary comment text" \
+    "gh issue comment 1 --body @-example"
 # --- gh pr/issue comment|edit --body @path (literal-@ data loss) ---
+assert_deny_tag "raw API field rejects literal stdin marker" \
+    "gh api repos/o/r/issues/1/comments -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_allow "typed API field reads stdin" "gh api repos/o/r/issues/1/comments -F body=@-"
+assert_allow "raw API field example inside a plain text heredoc" \
+    "cat <<'DOC'
+gh api repos/o/r/issues/1/comments -f body=@notes.md
+DOC"
 assert_deny_tag "#580: gh pr comment --body @path (unquoted)" \
     'gh pr comment 123 --body @/tmp/review.md' "$REPO_ROOT" "gh-comment-body-literal-at"
 assert_deny "#580: gh pr comment --body \"@path\" (double-quoted)" \
