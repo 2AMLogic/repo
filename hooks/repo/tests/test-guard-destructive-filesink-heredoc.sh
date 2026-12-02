@@ -156,6 +156,8 @@ for p9870 in "$P9870_REPO" "$P9870_RM" "$P9870_PUSH"; do
 done
 assert_allow "catastrophic (#9870): a double-quoted <<\"EOF\" delimiter allows" \
     "$(hd9870 'cat > notes/x.md <<"EOF"' "never run $P9870_REPO" "EOF")"
+assert_allow "catastrophic (#9870): mentioning printf in the heredoc body preserves masking" \
+    "$(hd9870 "cat > notes/x.md <<'EOF'" "printf example: never run $P9870_REPO" "EOF")"
 assert_allow "catastrophic (#9870): heredoc-before-redirect order (cat <<'EOF' > file) allows" \
     "$(hd9870 "cat <<'EOF' > notes/x.md" "never run $P9870_RM" "EOF")"
 assert_allow "catastrophic (#9870): <<-'EOF' with a tab-indented terminator allows" \
@@ -254,7 +256,9 @@ done
 # assertions do not depend on the fixture repo's contents. The deny helper
 # pins the catastrophic 'dangerous pattern' reason, i.e. the masking was
 # skipped and the FLOOR denied -- not some other tier.
-S9870_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-9870-sink)
+# The macOS runner's temp path contained "rg", which also triggers the query
+# sink scan. Exercise that overlap on every host for both allow and deny cases.
+S9870_DIR=$(mktemp -d "${TMPDIR:-/tmp}/rg-sink.XXXXXX")
 mkfifo "$S9870_DIR/pipe"
 mkdir "$S9870_DIR/realdir"
 ln -s "$S9870_DIR/pipe" "$S9870_DIR/link-to-pipe"
@@ -346,7 +350,8 @@ BADAWK9870=$(mktemp -d); printf '#!/bin/sh\nexit 2\n' >"$BADAWK9870/awk"; chmod 
 run9870_badawk() { # <command-text> -> the guard's decision with a failing awk first on PATH
     make_input "$1" | PATH="$BADAWK9870:$PATH" "$GUARD" 2>&1 || true
 }
-GOT9870=$(run9870_badawk "$(hd9870 "cat > $TEST_REPO/awk9870-absent <<'EOF'" "never run $P9870_REPO" "EOF")" \
+# The filename also triggers the "awk" query and "-m" flag substring gates.
+GOT9870=$(run9870_badawk "$(hd9870 "cat > $TEST_REPO/awk9870-missing <<'EOF'" "never run $P9870_REPO" "EOF")" \
     | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
 TOTAL=$((TOTAL + 1))
 if [[ "$GOT9870" == "deny" ]]; then

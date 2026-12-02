@@ -4570,9 +4570,8 @@ ALWAYS_BLOCK_PATTERNS=(
     # (#3584).
 )
 
-# Build a redacted working copy ONLY for the catastrophic scan below. TWO
-# passes feed it, and their ORDER is load-bearing (repo#434) — see the block
-# comment on the second one for why the data-sink pass must run FIRST.
+# Build a redacted working copy ONLY for the catastrophic scan below. If a
+# redaction fails, scan the original command so the denial floor still runs.
 COMMAND_NO_LITERAL_TEXT="$COMMAND"
 # PASS 0 — mask the bodies of direct file-write heredocs (#9870), FIRST, while
 # the working copy is still byte-identical to $COMMAND: the masker's structural
@@ -4585,7 +4584,7 @@ COMMAND_NO_LITERAL_TEXT="$COMMAND"
 # keeps the awk call off the hot path. PASS 1 below still reads $COMMAND (the
 # raw command), so the repo#434 ordering contract is untouched.
 if [[ "$COMMAND" == *"<<"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_filesink_heredocs "$COMMAND_NO_LITERAL_TEXT")
+    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_filesink_heredocs "$COMMAND") || COMMAND_NO_LITERAL_TEXT="$COMMAND"
 fi
 # PASS 1 — redact the quoted args of a data-sink command word (echo/printf), so
 # a dangerous string handed to echo/printf as inert DATA no longer trips the raw
@@ -4619,11 +4618,15 @@ fi
 # never fired, the sed was admitted as a query sink, and its program text — the
 # real payload — was redacted out of the catastrophic scan. See
 # strip_datasink_literals()'s "$1 MUST be the raw command" contract.
+# If PASS 0 masked a body, every command is already a proven file-writing cat.
+# A substring such as "rg" in its path or body can trigger this gate, but
+# rescanning the raw command would restore the body we just masked.
 if [[ "$COMMAND" == *"echo"* || "$COMMAND" == *"printf"* || \
       "$COMMAND" == *"jq"* || "$COMMAND" == *"grep"* || "$COMMAND" == *"rg"* || \
       "$COMMAND" == *"sed"* || "$COMMAND" == *"awk"* ]] && \
+   [[ "$COMMAND_NO_LITERAL_TEXT" == "$COMMAND" ]] && \
    [[ "$(command_has_shell_segment "$COMMAND")" == "no" ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_datasink_literals "$COMMAND" query)
+    COMMAND_NO_LITERAL_TEXT=$(strip_datasink_literals "$COMMAND" query) || COMMAND_NO_LITERAL_TEXT="$COMMAND"
 fi
 # PASS 2 — redact literal text, so a force-push-to-main phrase quoted inside a
 # --body/-m/--title/--notes/--comment value no longer false-positives (#3679,
@@ -4646,7 +4649,7 @@ if [[ "$COMMAND" == *"--body"* || "$COMMAND" == *"--message"* || \
       "$COMMAND" == *"--title"* || "$COMMAND" == *"--notes"* || \
       "$COMMAND" == *"--comment"* || "$COMMAND" == *"-m"* || \
       "$COMMAND" == *"--search"* || "$COMMAND" == *"--arg"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_literal_text "$COMMAND_NO_LITERAL_TEXT")
+    COMMAND_NO_LITERAL_TEXT=$(strip_literal_text "$COMMAND_NO_LITERAL_TEXT") || COMMAND_NO_LITERAL_TEXT="$COMMAND"
 fi
 
 # =============================================================================
