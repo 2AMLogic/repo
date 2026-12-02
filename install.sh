@@ -1324,7 +1324,8 @@ if [[ "$NO_GUARD" == true ]]; then
   GUARD_POLICY_REASON="--no-guard"
 elif saved_guard_policy; [[ "$SAVED_GUARD_POLICY" == disabled ]]; then
   GUARD_POLICY=disabled
-  GUARD_POLICY_REASON="saved in ${SAVED_GUARD_POLICY_FILE:-.claude/skills/repo/install-metadata.json}"
+  _spf="${SAVED_GUARD_POLICY_FILE:-$TARGET/.claude/skills/repo/install-metadata.json}"
+  GUARD_POLICY_REASON="saved in ${_spf#"$TARGET"/}"
 fi
 
 # --link: the consumer-side half of linked mode (L3, L5, L7, L8). Dispatched

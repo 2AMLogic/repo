@@ -737,6 +737,7 @@ assert_eq "--no-guard is persisted in the linked metadata" "disabled" "$(jq -r .
 assert_eq "the SessionStart dispatcher is still wired under --no-guard" "2" "$(wired_count "$CG" "dispatch.sh")"
 link_install "$CG" --link --root "$ROOT" -y
 assert_eq "a plain re-link keeps the saved opt-out" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
+assert_contains "a plain re-link reports the saved policy from .repo/install-metadata.json" "$LINK_OUT" "saved in .repo/install-metadata.json"
 assert_eq "...and still wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
 # Coexistence: another guard already wired under Bash -> the dispatcher is not
 # doubled up for PreToolUse, and SessionStart is still wired.
