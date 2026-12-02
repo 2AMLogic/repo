@@ -28,6 +28,7 @@
 # commands/repo/tests/test-resync-installed.sh,
 # commands/repo/tests/test-resync-ignore.sh,
 # commands/repo/tests/test-installer-contract.sh,
+# commands/repo/tests/test-linked-install.sh,
 # commands/repo/tests/test-repo-scrub-forks.sh,
 # commands/repo/tests/test-readme-layout-block.sh,
 # commands/repo/tests/test-skill-commands-table.sh,
@@ -1009,6 +1010,41 @@ else
     PASS=$((PASS + IC_PASS))
     FAIL=$((FAIL + IC_FAIL))
     record_suite "test-installer-contract.sh" "$IC_PASS" "$IC_FAIL" "contract conformance"
+fi
+
+# INSTALLER-CONTRACT.md L1-L8 conformance — the linked install mode (repo#880).
+# Re-derives the contract's linked `repo` column from scratch link roots and
+# consumers and asserts it matches the published table, so that column cannot
+# go stale silently either. Same delegation shape as every suite above.
+echo
+echo "-- linked install L1-L8 conformance (delegated suite) --"
+LI_TEST="$TESTS_DIR/../../../commands/repo/tests/test-linked-install.sh"
+if [[ ! -f "$LI_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-linked-install.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-linked-install.sh" "$LI_TEST"
+else
+    LI_OUT="$(bash "$LI_TEST" 2>&1)"
+    LI_STATUS=$?
+    LI_PASS="$(suite_count Passed "$LI_OUT")"
+    LI_FAIL="$(suite_count Failed "$LI_OUT")"
+    if ! [[ "$LI_PASS" =~ ^[0-9]+$ && "$LI_FAIL" =~ ^[0-9]+$ ]]; then
+        LI_PASS=0
+        LI_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-linked-install.sh" "$LI_STATUS"
+        strip_ansi "$LI_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$LI_STATUS" -ne 0 || "$LI_FAIL" -ne 0 ]]; then
+        [[ "$LI_FAIL" -eq 0 ]] && LI_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-linked-install.sh" "$LI_PASS" "$LI_FAIL" "$LI_STATUS"
+        print_failures "$LI_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-linked-install.sh" "$LI_PASS"
+    fi
+    PASS=$((PASS + LI_PASS))
+    FAIL=$((FAIL + LI_FAIL))
+    record_suite "test-linked-install.sh" "$LI_PASS" "$LI_FAIL" "linked install L1-L8 conformance"
 fi
 
 # Fork-network sweep (repo#185) — separate from any code/search-based sweep

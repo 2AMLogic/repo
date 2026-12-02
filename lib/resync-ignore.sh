@@ -71,12 +71,24 @@
 # so neither writer spells it out for itself.
 RESYNC_IGNORE_REL=".claude/skills/repo/resync-ignore"
 
+# A second location, repo-owned and OUTSIDE every installed directory:
+# `.repo/resync-ignore` (repo#880). It exists for the linked install mode
+# (INSTALLER-CONTRACT.md L3/L8), where `.claude/skills/repo/` is a committed
+# symlink into a read-only link root and cannot hold a pin list — and for a
+# consumer that wants its pins somewhere no installer ever writes, in either
+# mode. Both files are read as ONE list by the one implementation below, so a
+# pin means the same thing whichever file names it; `--link` refuses a consumer
+# with a pin in either. A path pinned in both files is listed once.
+RESYNC_IGNORE_REPO_REL=".repo/resync-ignore"
+
 # Loaded state. Indexed arrays, NOT `declare -A`: bash 3.2 (the stock macOS
 # /bin/bash that `#!/usr/bin/env bash` resolves to) has no associative arrays,
 # and both callers must run there. These are pure sets, so a linear membership
 # scan over the handful of lines in a pin list is exactly equivalent.
-RESYNC_IGNORE_FILE=""
 RESYNC_IGNORE_ENTRIES=()
+# Index-aligned with RESYNC_IGNORE_ENTRIES: the target-relative pin-list file
+# each entry was read from, so a message can name the file, not just the path.
+RESYNC_IGNORE_SOURCES=()
 RESYNC_IGNORE_HIT=()
 
 # `${arr[@]+"${arr[@]}"}` rather than a bare `"${arr[@]}"`: under `set -u`,
@@ -86,22 +98,49 @@ RESYNC_IGNORE_HIT=()
 _resync_ignore_expand() { printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"}; }
 
 # resync_ignore_load <target-abs>
-# Read the pin list, if any. Always returns 0 — an absent list is the normal
-# case, not an error.
+# Read the pin lists, if any: `$RESYNC_IGNORE_REL`, then
+# `$RESYNC_IGNORE_REPO_REL`, in that order. Always returns 0 — an absent list is
+# the normal case, not an error.
 resync_ignore_load() {
-  RESYNC_IGNORE_FILE="$1/$RESYNC_IGNORE_REL"
+  local target="$1" file rel line
   RESYNC_IGNORE_ENTRIES=()
+  RESYNC_IGNORE_SOURCES=()
   RESYNC_IGNORE_HIT=()
-  [[ -f "$RESYNC_IGNORE_FILE" ]] || return 0
-  local line
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%%#*}"                       # strip trailing comment
-    line="${line#"${line%%[![:space:]]*}"}"  # ltrim
-    line="${line%"${line##*[![:space:]]}"}"  # rtrim
-    [[ -z "$line" ]] && continue
-    RESYNC_IGNORE_ENTRIES+=("$line")
-  done <"$RESYNC_IGNORE_FILE"
+  for rel in "$RESYNC_IGNORE_REL" "$RESYNC_IGNORE_REPO_REL"; do
+    file="$target/$rel"
+    [[ -f "$file" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"                       # strip trailing comment
+      line="${line#"${line%%[![:space:]]*}"}"  # ltrim
+      line="${line%"${line##*[![:space:]]}"}"  # rtrim
+      [[ -z "$line" ]] && continue
+      RESYNC_IGNORE_ENTRIES+=("$line")
+      RESYNC_IGNORE_SOURCES+=("$rel")
+    done <"$file"
+  done
   return 0
+}
+
+# resync_ignore_pin_lists <target-abs> — print, one per line, the
+# target-relative path of each pin-list file that exists there, so a refusal or
+# a preview can name the file(s) to edit rather than a generic "resync-ignore".
+resync_ignore_pin_lists() {
+  local target="$1" rel
+  for rel in "$RESYNC_IGNORE_REL" "$RESYNC_IGNORE_REPO_REL"; do
+    [[ -f "$target/$rel" ]] && printf '%s\n' "$rel"
+  done
+  return 0
+}
+
+# resync_ignore_source_of <entry> — the pin-list file <entry> was read from
+# (target-relative); the first location when the entry is unknown.
+resync_ignore_source_of() {
+  local entry="$1" i n
+  n="${#RESYNC_IGNORE_ENTRIES[@]}"
+  for (( i = 0; i < n; i++ )); do
+    [[ "${RESYNC_IGNORE_ENTRIES[$i]}" == "$entry" ]] && { printf '%s' "${RESYNC_IGNORE_SOURCES[$i]}"; return 0; }
+  done
+  printf '%s' "$RESYNC_IGNORE_REL"
 }
 
 # resync_ignore_active — true when at least one pin was loaded. Lets a caller
