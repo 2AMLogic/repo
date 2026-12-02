@@ -2667,7 +2667,11 @@ force_capture_utility_available() {
     case "$search_prefix:" in
         *::*|*:[!/:]*) return 1 ;;
     esac
-    standard=$(hash -r; command -p -v "$1") && [[ "$selected" -ef "$standard" ]]
+    # Bash 3.2 handles -v before -p, so "command -p -v" searches the caller's
+    # PATH. Get the system search path first, then look up the file there.
+    standard=$(
+        PATH=$(command -p getconf PATH) && type -P "$1"
+    ) && [[ "$selected" -ef "$standard" ]]
 }
 
 # Parse force-op segments out of a command, emitting one TAB-separated

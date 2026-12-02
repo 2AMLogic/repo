@@ -1135,7 +1135,7 @@ assert_allow "export of a single stable file capture keeps its proven value" \
 # command lookup for the two external captures. All submitted text is data.
 capture_bin="$FORCE_DETACHED_WT_REPO/capture-bin"
 mkdir "$capture_bin"
-for tool in awk bash basename cmp dirname git grep jq sed tr; do
+for tool in awk bash basename cmp dirname git grep head jq sed tr; do
     ln -s "$(type -P "$tool")" "$capture_bin/$tool"
 done
 realpath_check="W=\$(realpath '$FORCE_ATTACHED_WT'); $force_path_check"
@@ -1165,8 +1165,9 @@ if [[ -e "$replacement_bin/cat.ran" || -e "$replacement_bin/realpath.ran" ]]; th
     echo "External capture lookup executed a replacement utility" >&2
     exit 1
 fi
+system_path=$(command -p getconf PATH)
 for tool in cat realpath; do
-    ln -s "$(command -p -v "$tool")" "$capture_bin/$tool"
+    ln -s "$(PATH=$system_path; type -P "$tool")" "$capture_bin/$tool"
 done
 assert_allow_env "a restricted PATH containing system cat proves the file capture" \
     "PATH=$capture_bin" "$file_check" "$FORCE_DETACHED_WT_REPO"
