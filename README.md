@@ -314,8 +314,8 @@ lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skil
                              install.sh and resync-installed.sh so a pin cannot be honored by one writer and undone
                              by the other; also read by uninstall.sh, which still removes pinned paths but names
                              them in the pre-removal preview first
-lib/retired-files.sh         Paths shipped by earlier versions. Install and resync remove them by name,
-                             honoring repo-owned pins
+lib/retired-files.sh         Install and resync verify ownership before removing retired files,
+                             honor repo-owned pins and limit Codex cleanup to managed installs
 scripts/version.sh           Single source of truth for VERSION (`print|check|bump <level>|set <x.y.z>`, both accepting
                              `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick),
                              used by /repo:release and CI
