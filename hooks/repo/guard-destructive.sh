@@ -2716,6 +2716,52 @@ force_plain_fetch_at_start() {
     done
 }
 
+# For a path proof, rebuild the scan from the original using only verified
+# comment cuts. Each hash must follow a complete shell word and an unescaped
+# blank, or begin a line in neutral quote state. Other redactions and cuts
+# inside unsupported syntax (such as a heredoc) leave the scan unproven.
+force_scan_preserves_code() {
+    [[ "$1" == "$COMMAND" ]] && return 0
+    [[ "$COMMAND" == *'#'* ]] || return 1
+    local verified
+    verified=$(printf '%s\n' "$COMMAND" | LC_ALL=C awk '
+    BEGIN {
+        sq = sprintf("%c", 39)
+        name = "[A-Za-z_][A-Za-z0-9_]*"
+        variable = "\\$(" name "|\\{" name "\\})"
+        # In the C locale non-ASCII pathname bytes are ordinary word bytes.
+        # A hash after a literal word byte cannot begin a comment.
+        bare = "([A-Za-z0-9_./~:@%+=,-]|[^\001-\177])#*"
+        escaped = "\\\\[^\n]"
+        single = sq "[^" sq "]*" sq
+        doubleq = "\"([^\"$`\\\\]|" escaped "|" variable ")*\""
+
+        # Flat path captures have a known close. In old-style backticks
+        # even a quoted backtick can terminate the capture, so keep the
+        # operand free of nested expansions and escapes in that form.
+        atom = "(" bare "|" escaped "|" single "|" doubleq "|" variable ")"
+        backtick_atom = "(" bare "|" sq "[^" sq "`\\\\]*" sq "|\"[^\"$`\\\\]*\")"
+        capture = "(\\$\\(" capture_body(atom) "\\)|`" capture_body(backtick_atom) "`)"
+        complete_prefix = "^(" atom "|" capture "|\"" capture "\"|[<>]&([0-9]+|-)|[ \t\n;&|])*$"
+    }
+    function capture_body(operand,   blank) {
+        blank = "[ \t]+"
+        return "(pwd|(cat|realpath)" blank operand "+|cd" blank operand "+[ \t]*(&&|;|\n)[ \t\n]*pwd)[ \t]*"
+    }
+    {
+        if (match($0, /(^|[[:space:]])#/)) {
+            kept = substr($0, 1, RSTART - 1)
+            if (substr($0, RSTART, 1) !~ /[# \t]/ || (prefix kept) !~ complete_prefix) exit 1
+            print kept
+            prefix = ""
+        } else {
+            print
+            prefix = prefix $0 "\n"
+        }
+    }') || return 1
+    [[ "$verified" == "$1" ]]
+}
+
 # Parse force-op segments out of a command, emitting one TAB-separated
 # "<cpath>\t<target>" line per genuine git force-push / hard-reset. Portable awk
 # only (mirrors extract_rm_targets / lifecycle_or_cloud_reason segment parsing):
@@ -2782,7 +2828,7 @@ force_plain_fetch_at_start() {
 # identical to the pre-#350 empty-cpath fallback (`_fcwd="$CWD"` at the call
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
-    local unredacted=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0 plain_fetch=0
+    local scan_complete=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0 plain_fetch=0
     # Either Bash or zsh can submit the command. Their dynamic, coerced,
     # readonly and tied parameters cannot establish ordinary scalar bindings.
     # Include context-specific names (completion, traps and shell modules)
@@ -2808,14 +2854,14 @@ parse_force_ops() {
         manpath mapfile match mbegin mend module_path modules nameddirs options parameters patchars
         path pipestatus prompt psvar reply reswords saliases signals status sysparams termcap
         terminfo userdirs usergroups watch widgets zsh_eval_context zsh_scheduled_events'
-    [[ "$1" == "$COMMAND" ]] && unredacted=1
+    force_scan_preserves_code "$1" && scan_complete=1
     [[ -n "${CDPATH:-}" ]] && cdpath_set=1
     [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
     [[ "$1" == *cat* ]] && force_capture_utility_available cat && has_cat=1
     [[ "$1" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
-    [[ "$unredacted" == 1 && "$1" == *'fetch origin'* ]] && force_plain_fetch_at_start "$2" && plain_fetch=1
+    [[ "$scan_complete" == 1 && "$1" == *'fetch origin'* ]] && force_plain_fetch_at_start "$2" && plain_fetch=1
     # awk -v interprets backslash escapes in pathnames. ENVIRON preserves the bytes.
-    printf '%s' "$1" | FO_START_CWD="$2" FO_HOME="$HOME" FO_SHELL_PARAMS="$shell_params" awk -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
+    printf '%s' "$1" | FO_START_CWD="$2" FO_HOME="$HOME" FO_SHELL_PARAMS="$shell_params" awk -v fo_cd_only="$scan_complete" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
         -v has_cat="$has_cat" -v has_realpath="$has_realpath" -v plain_fetch="$plain_fetch" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
@@ -3359,7 +3405,7 @@ parse_force_ops() {
                 varmap[nm] = curcwd
                 # A lone, non-exported pwd binding cannot override inputs to
                 # a following Git fetch.
-                if (i == 1 && m == 1 && !(nm in ENVIRON) && nm !~ /^(GIT_|HOME$|PATH$)/)
+                if (fo_command_count == 1 && m == 1 && !(nm in ENVIRON) && nm !~ /^(GIT_|HOME$|PATH$)/)
                     fo_start_pwd_binding = 1
             } else if (fo_capture_ok && fo_file_capture_ok && has_cat && fo_lookup_stable("cat") && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
                 # loom#7532: the file already holds the cd-proven cwd
@@ -3820,6 +3866,8 @@ parse_force_ops() {
             kb = FL_EFF
             m = shell_words(seg, toks)
             if (m == 0) continue
+            # A stripped comment can leave an empty segment between commands.
+            fo_command_count++
             flow_track(seg)
             cdk = cd_word_class(toks, m, 1)
             # Carry preflight filesystem evidence only through plain cd,
@@ -4110,7 +4158,7 @@ parse_force_ops() {
             # #9885: a lone pwd binding followed by a plain fetch in that
             # directory preserves its checkout for the next Git command.
             # Never renew the general filesystem proof or trust new captures.
-            if (plain_fetch && i == 2 && fo_start_pwd_binding && fo_prefix_stable && !fo_fonly &&
+            if (plain_fetch && fo_command_count == 2 && fo_start_pwd_binding && fo_prefix_stable && !fo_fonly &&
                 toks[1] == "git" && toks[2] == "-C" && toks[4] == "fetch" &&
                 toks[5] == "origin" && m == 5 && fs == 1 && aoff == 1 &&
                 fo_lookup_stable("git") && fo_saved_operand == ENVIRON["FO_START_CWD"])

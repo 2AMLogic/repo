@@ -470,6 +470,9 @@ for global_config in /dev/null "$color_config"; do
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" assert_allow \
         "#9885 fetch and recover with global config ${global_config##*/}" "$recovery_command" "$FORCE_DETACHED_WT"
 done
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" assert_allow \
+    "a leading comment preserves the pwd capture used for fetch recovery" \
+    $'# recovery\n'"$recovery_command" "$FORCE_DETACHED_WT"
 assert_allow "force-op:detached + \$(pwd) capture (#9885): braced \${WORKTREE_ABS} form with NO preceding cd also resolves and allows" \
     "WORKTREE_ABS=\"\$(pwd)\"
 git -C \"\${WORKTREE_ABS}\" reset --hard origin/main" "$FORCE_DETACHED_WT"
@@ -1109,6 +1112,7 @@ git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
 # the hook as data. The dry-run push names no remote or refspec, so the hook
 # must resolve the branch through the supplied directory.
 force_path_check='git -C "$W" push --dry-run --force-with-lease'
+dry_push='git push --dry-run --force-with-lease'
 for binding in "W='$FORCE_ATTACHED_WT'" "export W='$FORCE_ATTACHED_WT'"; do
     assert_allow "conditional binding is available to the next && operand ($binding)" \
         "true && $binding && $force_path_check" "$FORCE_DETACHED_WT_REPO"
@@ -1133,6 +1137,38 @@ file_check="cd '$FORCE_ATTACHED_WT'; W=\$(cat '$capture_file'); $force_path_chec
 printf '%s\n\n\n' "$FORCE_ATTACHED_WT" > "$capture_file"
 assert_allow "command substitution trims all trailing newlines" \
     "$file_check" "$FORCE_DETACHED_WT_REPO"
+
+# The hook receives dry-run commands as data. With no refspec it must
+# recover the checked-out branch through each directory proof.
+check_commented_path() {
+    local probe="$1" cwd="$2"
+    assert_allow "unannotated worktree command: $probe" "$probe" "$cwd"
+    assert_allow "trailing comment preserves the worktree: $probe" "$probe # preview" "$cwd"
+    assert_allow "leading comment preserves the worktree: $probe" $'# preview\n'"$probe" "$cwd"
+}
+check_commented_path "cd . && $dry_push" "$FORCE_ATTACHED_WT"
+check_commented_path "W=\$(pwd); $force_path_check" "$FORCE_ATTACHED_WT"
+check_commented_path 'W="`pwd`"; '"$force_path_check" "$FORCE_ATTACHED_WT"
+mkdir "$FORCE_ATTACHED_WT/café#copy"
+check_commented_path "W='$FORCE_ATTACHED_WT'/café#copy; $force_path_check 2>&1" "$FORCE_DETACHED_WT_REPO"
+for probe in "cd '$FORCE_ATTACHED_WT' && $dry_push" "W='$FORCE_ATTACHED_WT'; $force_path_check" \
+    "W=\$(realpath '$FORCE_ATTACHED_WT'); $force_path_check" \
+    "W=\$(cd '$FORCE_ATTACHED_WT' && pwd); $force_path_check" "$file_check"; do
+    check_commented_path "$probe" "$FORCE_DETACHED_WT_REPO"
+done
+assert_allow "an inline comment preserves the following command and its cwd" \
+    "cd '$FORCE_ATTACHED_WT' && # preview"$'\n'"$dry_push" "$FORCE_DETACHED_WT_REPO"
+assert_ask "a comment preserves confirmation on the protected branch" \
+    "cd . && $dry_push # preview" "$FORCE_DETACHED_WT_REPO"
+
+# A quoted hash, escaped blank or masked argument is not proof that the
+# scan retained the executable text. Check the directory-specific reason.
+for annotation in ": 'value # data'" ': "$(printf " # data")"' ': value\ #data' \
+    $': value\\\n#data' $': <<END\n# data\nEND' "echo 'masked argument' # preview"; do
+    assert_ask_reason_matches "ambiguous or redacted text leaves the directory unknown: $annotation" \
+        "cd . && $dry_push; $annotation" 'branch it acts on is unknown' "$FORCE_ATTACHED_WT"
+done
+
 assert_allow "export of a single stable file capture keeps its proven value" \
     "cd '$FORCE_ATTACHED_WT'; export W=\$(cat '$capture_file'); $force_path_check" "$FORCE_DETACHED_WT_REPO"
 
@@ -1200,7 +1236,6 @@ assert_ask "a NUL cannot hide trailing file content from the comparison" \
     "$file_check" "$FORCE_DETACHED_WT_REPO"
 
 mkdir "$FORCE_ATTACHED_WT/sample directory"
-dry_push='git push --dry-run --force-with-lease'
 # Only the parser's unknown-cwd result produces this reason. Exercise both
 # assignment paths with the same RHS and dry-run input as the ordinary control.
 for prefix in '' 'export '; do
@@ -1501,6 +1536,11 @@ git -C "$FORCE_PROT_FEATURE" remote add origin https://example.invalid/fixture.g
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
     "a plain fetch preserves the checkout for an immediate use of the saved cwd" \
     "$fetch_prefix; $force_path_check" "$FORCE_PROT_FEATURE"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
+    "a comment between pwd and fetch preserves the saved checkout" \
+    'W=$(pwd)
+# fetch the remote refs
+git -C "$W" fetch origin; '"$force_path_check" "$FORCE_PROT_FEATURE"
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_ask_reason_matches \
     "another command after fetch expires the saved cwd" \
     "$fetch_prefix; $fs_change; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
