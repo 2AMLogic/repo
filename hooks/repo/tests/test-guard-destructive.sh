@@ -9507,6 +9507,30 @@ assert_allow "gitReadTree project tier leaves rmAllowDirs on its original config
 # Check the command word both directly and when deciding if a pipeline runs shell input.
 assert_allow "gitReadTree: env -i echo prints the git arguments" \
     "env -i echo git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: env split-string printf prints the subcommand name" \
+    "env -S 'printf %s' read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: env split-string can supply git and its options" \
+    "env -S 'git -C .' read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: split-string leaves a quoted git option operand intact" \
+    "env --split-string=git -C 'a path with spaces' read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: a split-string pipeline sink can print its arguments" \
+    "printf 'git -C . read-tree HEAD' | env -S 'printf %s' sh" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: xargs replacement leaves printf arguments inert" \
+    "xargs --replace={} printf '%s' read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: xargs replacement launches git with its options" \
+    "xargs --replace={} git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: printing a subcommand name from a launcher heredoc" \
+    "env -S 'cat' <<'EOF'
+read-tree
+EOF" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a split-string shell executes a heredoc" \
+    "env -S 'sh' <<'EOF'
+git -C . read-tree HEAD
+EOF" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: ambiguous launcher with static printf arguments is inert" \
+    "sudo -h buildhost printf %s read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: ambiguous launcher still guards a git invocation" \
+    "sudo -h buildhost git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
 assert_allow "gitReadTree: sudo flag leaves printf as the command" \
     "sudo --non-interactive printf git -c core.quotepath=false read-tree HEAD" "$RT_DEFAULT_REPO"
 assert_deny "gitReadTree: option value named like a command is still an operand" \
@@ -9538,6 +9562,40 @@ assert_allow "gitReadTree: wrapped shell inherits its index for a quoted heredoc
     "GIT_INDEX_FILE=/tmp/i timeout 5 sh <<'EOF'
 git -c core.quotepath=false read-tree HEAD
 EOF" "$RT_LOOM_DENY_REPO"
+
+# The hook inspects these child commands as text. Both kinds of child use
+# the same branch join and the same exported environment.
+for _rt_form in 'shell payload' 'shell heredoc'; do
+    _rt_child="sh -c 'git -C . read-tree HEAD'"
+    if [[ "$_rt_form" == 'shell heredoc' ]]; then
+        _rt_child="sh <<'EOF'
+git -C . read-tree HEAD
+EOF"
+    fi
+    assert_deny "gitReadTree: a conditional export may be skipped before the $_rt_form" \
+        "if test -f flag; then :; export GIT_INDEX_FILE=/tmp/i; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: export in the same arm reaches the $_rt_form" \
+        "if test -f flag; then export GIT_INDEX_FILE=/tmp/i; $_rt_child
+fi" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: either arm supplies an isolated index to the $_rt_form" \
+        "if test -f flag; then export GIT_INDEX_FILE=/tmp/a; else export GIT_INDEX_FILE=/tmp/b; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: an elif arm can remove the index before the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; if test -f a; then :; elif test -f b; then export -n GIT_INDEX_FILE; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: a whole conditional may be skipped before the $_rt_form" \
+        "test -f flag && if test -f a; then export GIT_INDEX_FILE=/tmp/a; else export GIT_INDEX_FILE=/tmp/b; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: an unconditional export after a list reaches the $_rt_form" \
+        "test -f flag && :; export GIT_INDEX_FILE=/tmp/i; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: removing an unrelated export preserves the index for the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; export -n OTHER; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: removing the index export restores the guard for the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; export -n OTHER GIT_INDEX_FILE; $_rt_child" "$RT_LOOM_DENY_REPO"
+done
+unset _rt_child _rt_form
+
+assert_allow "gitReadTree: removing an unrelated export preserves the index for git" \
+    "export GIT_INDEX_FILE=/tmp/i; export -n OTHER; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: git uses the real index after export -n GIT_INDEX_FILE" \
+    "export GIT_INDEX_FILE=/tmp/i; export -n GIT_INDEX_FILE; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
 
 # Default ask preserved when unconfigured, null, malformed, or given an off/allow value.
 assert_ask "gitReadTree default(ask): bare git read-tree asks" \

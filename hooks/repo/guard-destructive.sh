@@ -11312,6 +11312,7 @@ function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg, opts,   t, k, c, n, 
                 opts[name, toks[j + 1]] = 1
                 j += 2; continue
             }
+            opts["unknown"] = j
             return -1
         }
         n = length(t)
@@ -11325,6 +11326,7 @@ function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg, opts,   t, k, c, n, 
                 opts["-" c, value] = 1
                 break
             }
+            opts["unknown"] = j
             return -1
         }
         j++
@@ -11375,7 +11377,7 @@ function cw_resolve_raw(toks, m,   j, t, b, nj, words) {
 }
 # Step over one launcher. Return j for an ordinary command, -1 for ambiguity.
 # env and exec expose their parsed options so callers can track inheritance.
-function cw_after_launcher(toks, m, j, b, opts,   nj) {
+function cw_after_launcher(toks, m, j, b, opts, index_scan,   nj) {
     if (b == "sudo") {
         nj = cw_skip_opts(toks, m, j + 1, "ABbEeHiKklNnPSsVv", "aCcDgpRrTtUu",
             " --askpass --background --bell --edit --set-home --login --remove-timestamp --reset-timestamp --list --no-update --non-interactive --preserve-groups --stdin --shell --version --validate --preserve-env --help ",
@@ -11409,8 +11411,8 @@ function cw_after_launcher(toks, m, j, b, opts,   nj) {
         nj = cw_skip_opts(toks, m, j + 1, "cfw", "", " --ctty --fork --wait ", "")
     } else if (b == "xargs") {
         nj = cw_skip_opts(toks, m, j + 1, "0prtx", "adEILnPs",
-            " --null --interactive --no-run-if-empty --verbose --exit ",
-            " --arg-file --delimiter --max-lines --max-args --max-procs --max-chars --process-slot-var ")
+            " --null --interactive --no-run-if-empty --verbose --exit " (index_scan ? "--replace " : ""),
+            " --arg-file --delimiter --max-lines --max-args --max-procs --max-chars --process-slot-var ", opts)
     } else {
         return j
     }
@@ -12328,6 +12330,16 @@ function im_git_opt_takes_value(u) {
             u == "--config-env")
 }
 
+function im_git_reads_tree(words, i, hi,   u) {
+    if (im_base(words[i]) != "git") return 0
+    for (i++; i <= hi; i++) {
+        u = words[i]
+        if (length(u) <= 1 || substr(u, 1, 1) != "-") return u == "read-tree"
+        if (im_git_opt_takes_value(u)) i++
+    }
+    return 0
+}
+
 # NAME of a shell assignment token, or "" when the token is not one. Tested on
 # the RAW token on purpose: `"GIT_INDEX_FILE=/tmp/i"` (quote BEFORE the name)
 # is a command word to the shell, not an assignment, and must not isolate.
@@ -12572,7 +12584,7 @@ function im_lex(s, tok, typ,   n, i, c, cur, q, cnt) {
 # skipped), 0 when the segment has none, or -1 for unknown launcher options.
 # scope["index"] is 0 for the real index, 1 for a shell-local assignment,
 # and 2 for an index supplied in the command environment.
-function im_cmdidx(tok, words, lo, hi, scope,   i, b, j, opts, opt, parts) {
+function im_cmdidx(tok, words, lo, hi, scope,   i, b, j, opts, opt, parts, value, k) {
     i = lo
     while (i <= hi) {
         if (im_assign_name(tok[i]) != "") {
@@ -12582,13 +12594,27 @@ function im_cmdidx(tok, words, lo, hi, scope,   i, b, j, opts, opt, parts) {
         b = im_base(words[i])
         if (b ~ /^(\{|!|if|then|else|elif|while|until|do|builtin)$/) { i++; continue }
         split("", opts)
-        j = cw_after_launcher(words, hi, i, b, opts)
+        j = cw_after_launcher(words, hi, i, b, opts, 1)
         if (j == i) return i
-        if (j < 0) return -1
+        if (j < 0) {
+            if (b == "env") scope["env_option"] = opts["unknown"]
+            return -1
+        }
         # sudo/doas policy may reset the environment. env and exec have
         # explicit reset options; an assignment after a reset still counts.
         if (b == "sudo" || b == "doas" || (b == "exec" && "-c" in opts))
             scope["index"] = 0
+        if (b == "xargs") {
+            for (opt in opts) {
+                split(opt, parts, SUBSEP)
+                if (parts[1] != "--replace" && parts[1] != "-I") continue
+                value = (parts[2] == "" ? "{}" : parts[2])
+                # Replacement can rewrite the executable or its arguments.
+                if (index(words[j], value)) return -1
+                if (im_base(words[j]) ~ /^(echo|printf)$/) continue
+                for (k = j + 1; k <= hi; k++) if (index(words[k], value)) return -1
+            }
+        }
         if (b == "env") {
             if ("-i" in opts || "--ignore-environment" in opts || "-" in opts)
                 scope["index"] = 0
@@ -12618,7 +12644,9 @@ function im_seg_is_stdin_shell(tok, words, lo, hi,   ci, j) {
 
 function im_segments(tok, typ, n, depth, inherited,
                      ns, sstart, send, ssep, feeds, k, i, hi, j, b, u,
-                     seg_iso, env_iso, child_iso, assigned, payload, hdk, scope, words, straight_line) {
+                     seg_iso, env_iso, child_iso, assigned, payload, hdk, scope, words, straight_line,
+                     branch_depth, fallthrough_iso, merged_iso, command_start, conditional, opaque,
+                     unexport, functions_only, mentions_tree, possible_git) {
     ns = 1; sstart[1] = 1
     for (i = 1; i <= n; i++) {
         if (typ[i] != "s") { words[i] = im_unquote(tok[i]); continue }
@@ -12639,11 +12667,46 @@ function im_segments(tok, typ, n, depth, inherited,
     }
 
     env_iso = inherited
-    straight_line = 1
     for (k = 1; k <= ns; k++) {
-        if (k > 1 && ssep[k - 1] != ";" && ssep[k - 1] != "\n") straight_line = 0
+        if (k > 1 && ssep[k - 1] ~ /[()]/) opaque = 1
+        if (k > 1 && ssep[k - 1] ~ /[&|]/) conditional = 1
         i = sstart[k]; hi = send[k]
+        if (i > hi) continue  # A newline after && or || continues the same list.
+        straight_line = !opaque && !conditional
+        conditional = 0
+        # A child after fi inherits only what is common to all paths through
+        # the conditional. Within an arm, a preceding export still reaches
+        # the child. Match raw reserved words (quoted words are commands).
+        while (i <= hi && tok[i] ~ /^(if|then|elif|else|fi)$/) {
+            u = tok[i++]
+            if (u == "if") {
+                branch_depth++
+                fallthrough_iso[branch_depth] = env_iso
+                merged_iso[branch_depth] = (straight_line ? 2 : env_iso)
+            } else if (!branch_depth) {
+                opaque = 1
+                straight_line = 0
+            } else if (u == "then") {
+                fallthrough_iso[branch_depth] = env_iso
+            } else {
+                if (env_iso < merged_iso[branch_depth]) merged_iso[branch_depth] = env_iso
+                env_iso = fallthrough_iso[branch_depth]
+                if (u == "else") fallthrough_iso[branch_depth] = 2
+                if (u == "fi") {
+                    if (merged_iso[branch_depth] < env_iso) env_iso = merged_iso[branch_depth]
+                    if (ssep[k] == "|" || ssep[k] == "&") env_iso = 0
+                    branch_depth--
+                }
+            }
+        }
         if (i > hi) continue
+        # Other compound commands can skip or defer their body. Do not
+        # establish a persistent binding when its execution is uncertain.
+        if (tok[i] ~ /^(while|until|do|for|select|case|function|coproc|\{|!)$/) {
+            opaque = 1
+            straight_line = 0
+        }
+        command_start = i
         seg_iso = env_iso
         assigned = 0
         # Assignment PREFIX of this simple command.
@@ -12653,17 +12716,27 @@ function im_segments(tok, typ, n, depth, inherited,
         }
         if (i > hi) {
             # Assignments only: these DO persist into the following segments.
-            if (assigned && !env_iso && im_persist_sep(ssep[k])) env_iso = 1
+            if (assigned && straight_line && !env_iso && im_persist_sep(ssep[k])) env_iso = 1
             continue
         }
+        split("", scope)
         scope["index"] = seg_iso
         i = im_cmdidx(tok, words, i, hi, scope)
         if (i < 0) {
-            # Unknown launcher options leave the command position uncertain.
+            # With static argv the unknown option obscures the command
+            # position. Try each candidate. Keep the conservative decision
+            # when a split string, replacement, or expansion can supply it.
+            mentions_tree = 0
+            possible_git = ("env_option" in scope)
             for (j = sstart[k]; j <= hi; j++) {
-                hdk = im_hd_index(words[j])
-                if (index(tok[j], "read-tree") || (hdk && index(IMHD[hdk], "read-tree"))) IMHIT = 1
+                u = words[j]
+                hdk = im_hd_index(u)
+                if (hdk) u = IMHD[hdk]
+                if (index(u, "read-tree")) mentions_tree = 1
+                if (im_git_reads_tree(words, j, hi) || im_base(u) == "xargs" || cw_ambiguous_launcher(im_base(u)) ||
+                    index(u, "IMSUB") || u !~ /^[[:alnum:]_./%:=,+@-]+$/) possible_git = 1
             }
+            if (mentions_tree && possible_git) IMHIT = 1
             continue
         }
         if (!i) continue
@@ -12692,13 +12765,22 @@ function im_segments(tok, typ, n, depth, inherited,
             continue
         }
         if (b == "export") {
-            for (j = i + 1; j <= hi; j++) {
-                if (words[j] == "-n") { env_iso = 0; break }
-                if (typ[j] != "w") continue
-                if (im_assign_name(tok[j]) == "GIT_INDEX_FILE" && im_persist_sep(ssep[k])) {
-                    # A conditional or wrapped export may never reach the parent
-                    # shell. Keep the direct-command heuristic local in that case.
-                    env_iso = (straight_line && i == sstart[k] ? 2 : 1)
+            unexport = functions_only = 0
+            for (j = i + 1; j <= hi && words[j] ~ /^-[fnp]+$/; j++) {
+                if (index(words[j], "n")) unexport = 1
+                if (index(words[j], "f")) functions_only = 1
+            }
+            if (j <= hi && words[j] == "--") j++
+            else if (j <= hi && words[j] ~ /^-/) { env_iso = 0; continue }
+            if (functions_only) continue
+            for (; j <= hi; j++) {
+                u = words[j]
+                sub(/=.*/, "", u)
+                if (unexport) {
+                    if (u == "GIT_INDEX_FILE" || u ~ /[$`\\]/ || index(u, "IMSUB")) env_iso = 0
+                } else if (im_assign_name(tok[j]) == "GIT_INDEX_FILE" && straight_line &&
+                           i == command_start && im_persist_sep(ssep[k])) {
+                    env_iso = 2
                 }
             }
             continue
@@ -12727,20 +12809,9 @@ function im_segments(tok, typ, n, depth, inherited,
             continue
         }
 
-        if (b == "git") {
-            j = i + 1
-            while (j <= hi && typ[j] == "w") {
-                u = words[j]
-                if (length(u) > 1 && substr(u, 1, 1) == "-") {
-                    if (im_git_opt_takes_value(u)) j += 2; else j++
-                    continue
-                }
-                break
-            }
-            if (j <= hi && typ[j] == "w" && words[j] == "read-tree") {
-                if (!seg_iso) IMHIT = 1
-                continue
-            }
+        if (im_git_reads_tree(words, i, hi)) {
+            if (!seg_iso) IMHIT = 1
+            continue
         }
 
         # LENIENT NET -- the old regex, re-expressed per segment: an ADJACENT
@@ -12767,12 +12838,51 @@ function im_segments(tok, typ, n, depth, inherited,
     }
 }
 
-function im_scan(s, depth, inherited,   tok, typ, n) {
+# env -S inserts the split words at the option position. Only expand plain
+# literals here. Preserve the raw shell quoting of every other argument.
+function im_expand_env_split(tok, typ, n,   words, scope, lo, i, pos, last, value, out, changed) {
+    for (i = 1; i <= n; i++) if (typ[i] == "w") words[i] = im_unquote(tok[i])
+    lo = 1
+    for (i = 1; i <= n + 1; i++) {
+        if (i <= n && typ[i] != "s") continue
+        split("", scope)
+        im_cmdidx(tok, words, lo, i - 1, scope)
+        lo = i + 1
+        pos = scope["env_option"]
+        if (!pos) continue
+        last = pos
+        if (words[pos] == "-S" || words[pos] == "--split-string") {
+            if (++last >= i) continue
+            value = words[last]
+        } else if (words[pos] ~ /^(-S|--split-string=)/) {
+            value = words[pos]
+            sub(/^(-S|--split-string=)/, "", value)
+        } else continue
+        # GNU escapes/expansions and options introduced by the split can
+        # change the command position. Leave such forms to the conservative scan.
+        if (tok[last] ~ /\\/ || index(value, "IMSUB") ||
+            value !~ /^[[:blank:]]*[[:alnum:]_./][[:alnum:]_./%:=,+@[:blank:]-]*$/) continue
+        tok[pos] = value
+        if (last != pos) tok[last] = ""
+        changed = 1
+    }
+    if (!changed) return ""
+    for (i = 1; i <= n; i++) out = out " " tok[i]
+    return out
+}
+
+function im_scan(s, depth, inherited,   tok, typ, n, expanded, pass) {
     if (index(s, "read-tree") == 0 && index(s, "IMHD") == 0) return
     if (depth > 5) { IMHIT = 1; return }
     s = im_mask_heredocs(s)
     s = im_extract_subst(s, depth)
     n = im_lex(s, tok, typ)
+    for (pass = 0; pass < 5 && s ~ /-S|--split-string/; pass++) {
+        expanded = im_expand_env_split(tok, typ, n)
+        if (expanded == "") break
+        s = expanded
+        n = im_lex(s, tok, typ)
+    }
     im_segments(tok, typ, n, depth, inherited)
 }
 
