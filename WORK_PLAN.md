@@ -3,12 +3,16 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-11-29T19:30:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-03T00:24:41Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#770**: fix: cut CHANGELOG version headings on bump and gate on a matching heading *(held: champion critical-file hold)*
+- **#885**: fix(guard): mask file-write heredocs, keep the denial floor when awk fails, stop two false-asks *(held: guard hook)*
+- **#886**: fix: name the safe replacement in the stash-scope asks *(held: guard hook)*
+- **#891**: fix(guard): port Loom write-confinement, SQL exec-gate, cloud retiering, mkdir and cargo-clean fixes *(held: guard hook)*
+- **#892**: fix: verify ownership before retiring files and align resync preview *(held: downstream file removal)*
 
 ## Very Important
 
@@ -21,6 +25,7 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#769**: CHANGELOG has no version headings since 0.16.2; tagged bumps never cut one
+- **#890**: retire_installed_files deletes unowned local files and resync --dry-run disagrees with apply
 
 ## Ready
 
@@ -38,19 +43,25 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#880**: Linked install mode: reference implementation (install.sh --host / --link)
+- **#890**: retire_installed_files deletes unowned local files and resync --dry-run disagrees with apply
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#888**: fix(guard): judge each rm operand in the directory the rm runs in *(blocked by 2AMLogic/loom#16539)*
+- **#894**: fix(guard): port Loom masking, --body @path, heredoc capture, continuation, sed-i and config-tier fixes
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#770**: fix: cut CHANGELOG version headings on bump and gate on a matching heading — closes #769 *(held: champion critical-file hold)*
+- **#885**: fix(guard): mask file-write heredocs, keep the denial floor when awk fails, stop two false-asks *(held: guard hook)*
+- **#886**: fix: name the safe replacement in the stash-scope asks *(held: guard hook)*
+- **#891**: fix(guard): port Loom write-confinement, SQL exec-gate, cloud retiering, mkdir and cargo-clean fixes *(held: guard hook)*
+- **#892**: fix: verify ownership before retiring files and align resync preview — closes #890 *(held: downstream file removal)*
 
 ## Proposed
 
@@ -60,6 +71,8 @@ Issues carrying `loom:curated`.
 - **#565**: repo:remote: support short-lived or brokered GitHub credentials instead of a long-lived PAT on the VM *(curated)* *(held)*
 - **#638**: Repo Skills: make Dependabot (with cooldown) the default provider again; Renovate becomes opt-in (2am#4351) *(curated)* *(held)*
 - **#769**: CHANGELOG has no version headings since 0.16.2; tagged bumps never cut one *(curated)*
+- **#880**: Linked install mode: reference implementation (install.sh --host / --link) *(curated)*
+- **#890**: retire_installed_files deletes unowned local files and resync --dry-run disagrees with apply *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -73,15 +86,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
+| Operator merge-risk holds | 5 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 0 |
-| Held, no other bucket | 4 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
-| Curated | 4 |
+| In Progress (`loom:building`) | 2 |
+| Held, no other bucket | 5 |
+| PRs awaiting review | 2 |
+| Approved PRs awaiting merge | 5 |
+| Curated | 6 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
