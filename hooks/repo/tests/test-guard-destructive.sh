@@ -381,7 +381,7 @@ assert_deny "Block aws s3 rb" \
 assert_ask "Ask (not deny) for aws ec2 terminate-instances (#3593)" \
     "aws ec2 terminate-instances --instance-ids i-1234"
 
-assert_deny "Block gcloud delete" \
+assert_ask "Ask (not deny) for gcloud delete (retiered Loom #4216)" \
     "gcloud compute instances delete my-instance"
 
 assert_deny "Block docker system prune" \
@@ -1111,7 +1111,7 @@ assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rb still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rm --recursive still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
-assert_deny_env "Cloud toggle off does NOT weaken: aws iam delete-user still denied" \
+assert_ask_env "Cloud toggle off does NOT weaken: aws iam delete-user still ASKS (ungated Loom #4216)" \
     "LOOM_GUARD_CLOUD=0" "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-stack still denied" \
     "LOOM_GUARD_CLOUD=0" "aws cloudformation delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
@@ -1914,10 +1914,11 @@ assert_allow "Allow 'hazard...delete' prose in a gh pr comment body (#3584)" \
 assert_ask "Ask (not deny) for 'shutdown' inside an aws ec2 flag name (#3584)" \
     "aws ec2 run-instances --instance-initiated-shutdown-behavior stop"
 
-# Regression: the lifecycle/cloud words as STANDALONE commands still DENY.
-assert_deny "Regression (#3584): 'az group delete' as command word still denied" \
+# Regression: the lifecycle words as STANDALONE commands still DENY;
+# az/gcloud delete retiered to ask (Loom #4216).
+assert_ask "Retier (Loom #4216): 'az group delete' as command word now asks" \
     "az group delete my-rg --yes"
-assert_deny "Regression (#3584): 'gcloud ... delete' as command word still denied" \
+assert_ask "Retier (Loom #4216): 'gcloud ... delete' as command word now asks" \
     "gcloud compute instances delete my-instance"
 assert_deny "Regression (#3584): standalone 'halt' still denied" \
     "halt"
@@ -1983,7 +1984,7 @@ assert_deny "#3755: 'env FOO=bar halt' still denied after quote-aware split" \
     "env FOO=bar halt"
 assert_deny "#3755: standalone 'halt' still denied" \
     "halt"
-assert_deny "#3755: 'az group delete' command word still denied" \
+assert_ask "#3755 (retiered Loom #4216): 'az group delete' command word still classified (now asks)" \
     "az group delete my-rg --yes"
 # Safety floor mirror of strip_literal_text() (#3679): a quoted span carrying a
 # command substitution keeps its separators ACTIVE, so a smuggled lifecycle word
@@ -2882,11 +2883,12 @@ assert_allow_silent "Fast path: find (no action primary) admits silently (#3772)
 _FP_AMBIENT_ON=1
 case "${LOOM_GUARD_READONLY_FASTPATH:-}" in 0|false|no) _FP_AMBIENT_ON=0 ;; esac
 
-# --- Observable admission: fast path bypasses the SQL-DDL substring false-
-#     positive for a read-only grep. The DDL literal is assembled from shell
-#     fragments so this file's own source never carries a raw "DROP TABLE"
-#     (mirrors the force-push fragment convention used for the #3679 tests). ---
-_FP_DDL="DR""OP TA""BLE"
+# --- Observable admission: fast path bypasses the full-path SQL-DML deny
+#     (DELETE FROM without WHERE) for read-only grep/jq/wc/head/tail/test/find.
+#     Assembled from shell fragments so this file's source never carries a raw
+#     SQL statement. (Previously used DROP TABLE before Loom #11007's SQL DDL
+#     exec-gate allowed non-executing grep/find mentions of DROP TABLE.) ---
+_FP_DDL="DEL""ETE FR""OM users"
 if [[ "$_FP_AMBIENT_ON" == "1" ]]; then
     assert_allow_silent "Fast path: read-only 'grep <ddl>' bypasses SQL-DDL false-positive (default on)" \
         "grep '$_FP_DDL' schema.sql"
@@ -3432,7 +3434,7 @@ assert_deny "#71 safety: genuine multi-line command with force-push-to-main on a
 assert_deny "#71 safety: genuine multi-line command with halt on a later line still denies" \
     "$(printf 'echo line-one\n%s\necho line-three' "$_ML71_HALT")"
 
-assert_deny "#71 safety: genuine multi-line command with az ... delete on a later line still denies" \
+assert_ask "#71 safety (retiered Loom #4216): genuine multi-line command with az ... delete on a later line still asks" \
     "$(printf 'echo line-one\n%s\necho line-three' "$_ML71_AZ")"
 
 # Command substitution / backtick smuggled inside the SAME multi-line quoted
@@ -4142,8 +4144,8 @@ assert_ask_env "positionalMaskAllowlist=[rg,...]: rg's own quoted ask-phrase sti
 # regression mask_ask_positional_args()'s header comment describes. This is
 # the live coupling the grep/rg exclusion exists to prevent, not a
 # hypothetical one.
-assert_deny_env "positionalMaskAllowlist=[grep,...]: grep's own quoted DDL pattern still denies (SQL DDL)" \
-    "REPO_GUARD_READONLY_FASTPATH=0" "grep 'DROP TABLE users' schema.sql" "$PMASK_GREPRG_REPO"
+assert_deny_env "positionalMaskAllowlist=[grep,...]: grep's own quoted SQL DML pattern still denies (DELETE without WHERE)" \
+    "REPO_GUARD_READONLY_FASTPATH=0" "grep 'DELETE FROM users' schema.sql" "$PMASK_GREPRG_REPO"
 # The mytool.sh entry in the SAME allowlist as grep/rg still works — proves
 # the exclusion is per-command, not an all-or-nothing kill switch on the
 # whole feature when grep/rg happen to be present in the config array.
@@ -7343,12 +7345,12 @@ assert_deny "#311 safety: jq '.x' f ; <danger> still denies (separate segment)" 
 # confinement, whose SUBJECT is a grep/sed command word. Enabling query sinks
 # there would blind both. With the fast path off (so the full scan runs), a
 # grep/sed carrying a DDL phrase must still deny exactly as it did before.
-assert_deny_env "#311: grep's own quoted DDL pattern still denies (ask copy untouched)" \
+assert_deny_env "#311: grep's own quoted SQL DML pattern still denies (ask copy untouched)" \
     "REPO_GUARD_READONLY_FASTPATH=0" \
-    "grep -n 'DROP TABLE users' schema.sql"
+    "grep -n 'DELETE FROM users' schema.sql"
 
-assert_deny "#311: sed's own quoted DDL pattern still denies (ask copy untouched)" \
-    "sed -n 's|DROP TABLE users|x|p' schema.sql"
+assert_deny "#311: sed's own quoted SQL DML pattern still denies (ask copy untouched)" \
+    "sed -n 's|DELETE FROM users|x|p' schema.sql"
 
 echo ""
 
@@ -8999,12 +9001,9 @@ echo -e "${YELLOW}--- Fast path: grep pipelines, reserved extras, tiered config 
 #
 # Ports Loom's _fastpath_count_real_pipes / fastpath_grep_pipe_admits /
 # _fastpath_extra_reserved / _fastpath_tiered_get[_array] / fastpath_config_root
-# behaviour (loom 2072f82b, #5263 #5673 #4791 #4262) onto this guard's
-# two-tier config (.claude/skills/repo/config.json over legacy .loom/config.json).
+# behaviour (loom 2072f82b, #5263 #5673 #4791 #4262) onto this guard.
 #
 # Intentional differences from the Loom suite (rationale in the guard source):
-#   * Loom's second tier is .loom-project/project.json; here the tiers are
-#     .claude/skills/repo/config.json then .loom/config.json (guard_cfg order).
 #   * less/more sinks are NOT admitted (Loom admits them as stdin-only) because
 #     less -o / --log-file and pager shell escapes are write/exec surfaces.
 #   * REPO_GUARD_READONLY_FASTPATH wins over legacy LOOM_GUARD_READONLY_FASTPATH
@@ -9875,8 +9874,8 @@ assert_deny "#721: cat > f <<EOF | duckdb is denied" \
     "cat > /tmp/f <<'EOF' | duckdb"$'\n'"$_H_DDL users;"$'\n'"EOF"
 assert_allow "#721: cat <<EOF > file 2>&1 (fd dup) with DDL prose is allowed" \
     "cat <<'EOF' > /tmp/b.md 2>&1"$'\n'"$_H_DDL x"$'\n'"EOF"
-assert_deny "#721: unterminated heredoc keeps denying" \
-    "cat > /tmp/b.md <<'EOF'"$'\n'"$_H_DDL users"
+assert_deny "#721: unterminated heredoc on DB client keeps denying" \
+    "psql <<'EOF'"$'\n'"$_H_DDL users"
 assert_deny "#721: unquoted heredoc with command substitution keeps denying" \
     "cat > /tmp/b.md <<EOF"$'\n'"\$(psql -c '$_H_DDL users')"$'\n'"EOF"
 assert_deny "#721: wrangler d1 execute --command DDL is denied" \
@@ -9918,13 +9917,18 @@ mkdir -p "$RT_PRECEDENCE_REPO/.claude/skills/repo" "$RT_PRECEDENCE_REPO/.loom"
 printf '%s' '{"guards":{"gitReadTree":"ask"}}' > "$RT_PRECEDENCE_REPO/.claude/skills/repo/config.json"
 printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_PRECEDENCE_REPO/.loom/config.json"
 
-# A project-tier read-tree preference must leave existing scalar and array guards alone.
+# A project file defining only gitReadTree leaves other keys to the legacy config.
 RT_OTHER_GUARDS=$(make_sql_repo '{"guards":{"reversibleGh":false,"rmAllowDirs":["/srv/clones"]}}')
 mkdir -p "$RT_OTHER_GUARDS/.loom-project"
-printf '%s' '{"guards":{"reversibleGh":true,"rmAllowDirs":[]}}' > "$RT_OTHER_GUARDS/.loom-project/project.json"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_OTHER_GUARDS/.loom-project/project.json"
 assert_allow "gitReadTree project tier leaves reversibleGh on its original config" \
     "gh issue close 42" "$RT_OTHER_GUARDS"
 assert_allow "gitReadTree project tier leaves rmAllowDirs on its original config" \
+    "rm -rf /srv/clones/example" "$RT_OTHER_GUARDS"
+printf '%s' '{"guards":{"gitReadTree":"deny","reversibleGh":true,"rmAllowDirs":[]}}' > "$RT_OTHER_GUARDS/.loom-project/project.json"
+assert_ask "project reversibleGh overrides legacy false" \
+    "gh issue close 42" "$RT_OTHER_GUARDS"
+assert_deny "empty project rmAllowDirs overrides the legacy allowlist" \
     "rm -rf /srv/clones/example" "$RT_OTHER_GUARDS"
 
 # Check the command word both directly and when deciding if a pipeline runs shell input.
@@ -10419,6 +10423,314 @@ if [[ "$_FP_AMBIENT_ON" == "1" ]]; then
         [[ -n "$_d" && "$_d" != "/" && -d "$_d/.git" ]] && rm -rf "$_d"
     done
 fi
+
+# =========================================================================
+# Loom convergence slice (#16468): SQL DDL exec-gate, #4216 cloud-delete
+# retiering, mkdir mid-token $VAR, cargo-clean dual-env message, and
+# write-confinement fixes (#5232, .loom-project/, #5515, #6940/#6949,
+# #6953/#7356, #7247/#7421/#7425, #5674/#6968/#11074, #12285/#13608, #13180)
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Loom convergence (#16468): SQL exec-gate, #4216, mkdir, cargo, write-confinement ---${NC}"
+
+_assert_deny_reason_16468() {
+    local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
+# --- 1. SQL DDL exec-gate (Loom #11007 / #12237) ---
+_DDL16468="DR""OP TA""BLE"
+assert_allow "#16468 SQL exec-gate: sed -i source edit containing DDL phrase" \
+    "sed -i 's/$_DDL16468 t/x/' /tmp/loom-16468-sql.txt"
+assert_allow "#16468 SQL exec-gate: git grep containing DDL phrase" \
+    "git grep '$_DDL16468' src/"
+assert_allow "#16468 SQL exec-gate: time git log -S containing DDL phrase" \
+    "time git log -S '$_DDL16468'"
+assert_allow "#16468 SQL exec-gate: sudo -u pg grep containing DDL phrase" \
+    "sudo -u pg grep '$_DDL16468' notes.txt"
+assert_allow "#16468 SQL exec-gate: python3 heredoc writing source containing DDL phrase" \
+    "python3 - <<'PY'"$'\n'"s = '$_DDL16468 users'"$'\n'"print(s)"$'\n'"PY"
+assert_deny "#16468 SQL exec-gate: sqlite3 positional denies" \
+    "sqlite3 test.db '$_DDL16468 users;'"
+assert_deny "#16468 SQL exec-gate: pipeline feeding sqlite3 denies" \
+    "echo '$_DDL16468 users;' | sqlite3 test.db"
+assert_deny "#16468 SQL exec-gate: pipeline feeding wrapped time sqlite3 denies" \
+    "echo '$_DDL16468 users;' | time sqlite3 test.db"
+assert_deny "#16468 SQL exec-gate: sudo -u pg psql denies" \
+    "sudo -u pg psql -c '$_DDL16468 users;'"
+assert_deny "#16468 SQL exec-gate: timeout 30 mysql denies" \
+    "timeout 30 mysql -e '$_DDL16468 users;'"
+assert_deny "#16468 SQL exec-gate: nice -n 10 sqlite3 denies" \
+    "nice -n 10 sqlite3 test.db '$_DDL16468 users;'"
+assert_deny "#16468 SQL exec-gate: python3 -c inline DDL denies" \
+    "python3 -c \"db.execute('$_DDL16468 users')\""
+
+_SQL_NOTE="sqlite3 is the client used to issue $_DDL16468 statements."
+# SELECT returns the guard's marker as ordinary text. The hook receives these
+# synthetic tool events on stdin. No database client or GitHub CLI is invoked.
+_select_note="SELECT '$_DDL16468' AS wording"
+for _client in '"sqlite3"' "sqli''te3" 'if sqlite3' 'then sqlite3'; do
+    case "$_client" in
+        if*) _cmd="$_client :memory: \"$_select_note\"; then :; fi" ;;
+        then*) _cmd="if true; $_client :memory: \"$_select_note\"; fi" ;;
+        *) _cmd="$_client :memory: \"$_select_note\"" ;;
+    esac
+    _assert_deny_reason_16468 "#891: classify the read-only query with $_client" "$_cmd" "matches dangerous pattern: $_DDL16468"
+done
+_assert_deny_reason_16468 "#891: quoted client owns the SELECT heredoc" \
+    "if 'sqlite3' :memory: <<'SQL'"$'\n'"$_select_note"$'\nSQL\nthen :; fi' "$_DDL16468"
+_assert_deny_reason_16468 "#891: a read-only SELECT stays visible inside a substitution with quoted parentheses" \
+    "printf '%s' \"\$(printf '%s' ')' ; 'sqlite3' :memory: \"$_select_note\")\"" "matches dangerous pattern: $_DDL16468"
+_assert_deny_reason_16468 "#891: a quoted client reads its pipeline across a newline" \
+    "printf '%s' \"$_select_note\" |"$'\n'"'sqlite3' :memory:" "matches dangerous pattern: $_DDL16468"
+assert_allow "#891: quoted cat owns the documentation heredoc" \
+    "if 'cat' <<'DOC'"$'\n'"$_SQL_NOTE"$'\nDOC\nthen :; fi'
+for _doc_cmd in "printf '%s'" echo 'gh pr comment 1 --body'; do
+    for _q in "'" '"'; do
+        assert_allow "#891: $_doc_cmd keeps a multiline $_q argument together" \
+            "$_doc_cmd ${_q}Release notes"$'\n'"$_SQL_NOTE"$'\n'"End.${_q}"
+    done
+done
+for _doc_cmd in cat 'gh issue create --body-file -'; do
+    assert_allow "#891: $_doc_cmd treats a quoted heredoc as documentation" \
+        "$_doc_cmd <<'DOC'"$'\n'"$_SQL_NOTE"$'\nDOC'
+done
+assert_allow "#891: documentation after the DB delimiter is a separate command" \
+    $'sqlite3 :memory: <<-SQL\nSELECT 1;\n\tSQL\n'"echo '$_SQL_NOTE'"
+assert_allow "#891: two heredocs on one line bind in order to separate owners" \
+    $'cat <<DOC ; sqlite3 :memory: <<SQL\n'"$_SQL_NOTE"$'\nDOC\nSELECT 1;\nSQL'
+assert_allow "#891: a shell consuming a second heredoc does not execute the first" \
+    $'cat <<DOC ; sh <<SCRIPT\n'"$_SQL_NOTE"$'\nDOC\nprintf ok\nSCRIPT'
+assert_deny "#891: a wrapped client still receives the second heredoc" \
+    $'cat <<DOC ; time sqlite3 :memory: <<-SQL\nnotes\nDOC\n'"$_DDL16468 example;"$'\n\tSQL'
+assert_allow "#891: literal substitution notation in a quoted document stays data" \
+    $'cat <<\\DOC\n'"Example: \$(sqlite3 :memory: '$_DDL16468 example')"$'\nDOC'
+
+# --- 2. #4216 cloud-delete retiering ---
+assert_ask "#16468 (#4216): aws iam delete-user asks (not hard-deny)" \
+    "aws iam delete-user --user-name bob"
+assert_ask_env "#16468 (#4216): REPO_GUARD_CLOUD=0 keeps aws iam delete ungated ask" \
+    "REPO_GUARD_CLOUD=0" "aws iam delete-user --user-name bob"
+assert_ask "#16468 (#4216): az group delete asks by default" \
+    "az group delete --name rg1 --yes"
+assert_ask "#16468 (#4216): gcloud instances delete asks by default" \
+    "gcloud compute instances delete vm1"
+assert_deny "#16468 (#4216): lifecycle deny outranks cloud-delete ask in compound cmd" \
+    "az group delete --name rg1 --yes && halt"
+assert_deny "#16468 (#4216): aws s3 rm --recursive stays hard-deny" \
+    "aws s3 rm s3://prod-bucket/data --recursive"
+
+# Help invocations are sent only as tool-event data to the guard.
+for _cloud_check in 'az group delete --help' 'gcloud compute instances delete --help'; do
+    REPO_GUARD_GIT_READ_TREE=deny _assert_deny_reason_16468 "#891: read-tree denial follows $_cloud_check" \
+        "$_cloud_check && git read-tree --help" "REAL staging index"
+    REPO_GUARD_GIT_READ_TREE=deny _assert_deny_reason_16468 "#891: read-tree denial precedes $_cloud_check" \
+        "git read-tree --help && $_cloud_check" "REAL staging index"
+done
+
+# --- 3. Cargo clean dual-env deny message (#7795) ---
+_CARGO16468_REPO=$(mktemp -d 2>/dev/null)
+_CARGO16468_TD=$(mktemp -d 2>/dev/null)
+git -C "$_CARGO16468_REPO" init -q >/dev/null 2>&1
+mkdir -p "$_CARGO16468_REPO/.cargo"
+printf '[build]\ntarget-dir = "%s"\n' "$_CARGO16468_TD" > "$_CARGO16468_REPO/.cargo/config.toml"
+_assert_deny_reason_16468 "#16468 (#7795): cargo clean deny names both REPO_ and LOOM_ opt-out envs" \
+    "cargo clean" "guards\.cargoCleanScope:false.*REPO_GUARD_CARGO_CLEAN=0.*LOOM_GUARD_CARGO_CLEAN=0" "$_CARGO16468_REPO"
+rm -rf "$_CARGO16468_REPO" "$_CARGO16468_TD"
+
+# --- 4. Hermetic worktree fixture for write-confinement & mkdir cases ---
+_WT16468_REPO=$(mktemp -d 2>/dev/null)
+_WT16468_REPO=$(cd "$_WT16468_REPO" && pwd -P)
+git -C "$_WT16468_REPO" init -q >/dev/null 2>&1
+git -C "$_WT16468_REPO" config user.email "t@example.com"
+git -C "$_WT16468_REPO" config user.name "Test"
+printf 'init\n' > "$_WT16468_REPO/README.md"
+git -C "$_WT16468_REPO" add README.md
+git -C "$_WT16468_REPO" commit -q -m "init"
+_WT16468_WT="$_WT16468_REPO/.loom/worktrees/issue-1"
+mkdir -p "$_WT16468_WT"
+touch "$_WT16468_WT/.loom-managed"
+
+# --- 4a. mkdir mid-token $VAR resolution (Loom #7978) ---
+assert_allow "#16468 (#7978): mkdir mid-path \$REC after literal prefix inside worktree allows" \
+    "cd $_WT16468_WT && REC=abc123 && mkdir -p \"artifacts/\$REC/sub\"" "$_WT16468_REPO"
+assert_deny "#16468 (#7978): mkdir unresolved mid-path \$VAR inside main checkout denies" \
+    "mkdir -p \"artifacts/\$UNSET_16468/sub\"" "$_WT16468_REPO"
+
+# --- 4b. #5232 trailing heredoc / herestring exclusion ---
+assert_allow "#16468 (#5232): tee to /tmp with trailing <<'EOF' allows" \
+    "tee /tmp/loom-16468-5232.txt <<'EOF'"$'\n'"hello"$'\n'"EOF" "$_WT16468_REPO"
+assert_allow "#16468 (#5232): tee to /tmp with space-separated '<< EOF' allows" \
+    "tee /tmp/loom-16468-5232b.txt << EOF"$'\n'"hello"$'\n'"EOF" "$_WT16468_REPO"
+assert_allow "#16468 (#5232): tee to /tmp with '<<< word' herestring allows" \
+    "tee /tmp/loom-16468-5232c.txt <<< hello" "$_WT16468_REPO"
+assert_allow "#16468 (#5232): tee to /tmp with attached '<<<word' herestring allows" \
+    "tee /tmp/loom-16468-5232d.txt <<<hello" "$_WT16468_REPO"
+assert_allow "#16468 (#5232): cp to /tmp with trailing '<<< word' allows" \
+    "cp /tmp/a /tmp/loom-16468-5232e.txt <<< hello" "$_WT16468_REPO"
+assert_allow "#16468 (#5232): sed -i on /tmp with trailing '<<< word' allows" \
+    "sed -i 's/a/b/' /tmp/loom-16468-5232f.txt <<< hello" "$_WT16468_REPO"
+assert_deny "#16468 (#5232 control): tee operand after '<<< word' still scanned and denies" \
+    "tee /tmp/loom-16468-5232g.txt <<< hello evil.sh" "$_WT16468_REPO"
+
+# --- 4c. .loom-project/project.json config tier fallback (Loom #4315) ---
+_WT16468_PROJ=$(mktemp -d 2>/dev/null)
+git -C "$_WT16468_PROJ" init -q >/dev/null 2>&1
+mkdir -p "$_WT16468_PROJ/.loom/worktrees/issue-1" "$_WT16468_PROJ/.loom-project"
+touch "$_WT16468_PROJ/.loom/worktrees/issue-1/.loom-managed"
+printf '%s' '{"guards":{"worktreeIsolation":false}}' > "$_WT16468_PROJ/.loom-project/project.json"
+assert_allow "#16468 (#4315): guards.worktreeIsolation:false in .loom-project/project.json allows" \
+    "echo x > out.txt" "$_WT16468_PROJ"
+mkdir -p "$_WT16468_PROJ/.claude/skills/repo"
+printf '%s' '{"guards":{"worktreeIsolation":true}}' > "$_WT16468_PROJ/.claude/skills/repo/config.json"
+assert_deny "#16468 (#4315): .claude/skills/repo/config.json still overrides .loom-project/project.json" \
+    "echo x > out.txt" "$_WT16468_PROJ"
+rm -rf "$_WT16468_PROJ"
+
+# --- 4d. #5515 arithmetic/test > and >= comparisons ---
+assert_allow "#16468 (#5515): arithmetic '(( x > 0 ))' allows" \
+    "if (( x > 0 )); then echo ok; fi" "$_WT16468_REPO"
+assert_allow "#16468 (#5515): arithmetic '(( x >= y ))' allows" \
+    "if (( x >= y )); then echo ok; fi" "$_WT16468_REPO"
+assert_allow "#16468 (#5515): conditional '[[ \"\$a\" > \"\$b\" ]]' allows" \
+    'if [[ "$a" > "$b" ]]; then echo ok; fi' "$_WT16468_REPO"
+assert_allow "#16468 (#5515): arithmetic expansion '\$(( x > 0 ))' allows" \
+    'echo $(( x > 0 ))' "$_WT16468_REPO"
+assert_deny "#16468 (#5515 control): real '>' after closed arithmetic span still denies" \
+    'echo $(( x > 0 )) > evil.sh' "$_WT16468_REPO"
+
+# --- 4e. #6940/#6949 nested $(...) redirect with mktemp $VAR ---
+assert_allow "#16468 (#6940/#6949): mktemp -d \$VAR in nested \$(...) 2> redirect allows" \
+    'TMPD=$(mktemp -d)'$'\n''out=$(gh pr checks 1 2>"$TMPD/err.txt")' "$_WT16468_REPO"
+assert_deny "#16468 (#6940 control): dynamic \$(mktemp -d) target inside nested \$(...) still denies" \
+    'out=$(gh pr checks 1 2>"$(mktemp -d)/err.txt")' "$_WT16468_REPO"
+
+# --- 4f. #6953/#7356 double-quoted-RHS $(...) assignment intact deny token ---
+_assert_deny_reason_16468 "#16468 (#6953): double-quoted-RHS non-mktemp \$(...) keeps intact target token" \
+    'tmp="$(echo /tmp/foo)"; echo hi > "$tmp/out.txt"' \
+    "write target '\\\$tmp/out\.txt'" "$_WT16468_REPO"
+_assert_deny_reason_16468 "#16468 (#7356): \$((...))-preceded unresolvable \$VAR keeps intact target token" \
+    'NOW=$(date -u +%s) && F1=$(date -u -d "@$((NOW-120))" +"%Y-%m-%dT%H:%M:%SZ") && echo pwned > "$UNSET_7356/evil.sh"; echo done' \
+    "write target '\\\$UNSET_7356/evil\.sh'" "$_WT16468_REPO"
+
+# --- 4g. #7247/#7421/#7425 unquoted heredoc live-span tracking ---
+assert_allow "#891: quoted opening paren ends on the substitution line" \
+    "cat <<EOF"$'\n'"status=\$(printf '%s' '(')"$'\nrelease >=3\nEOF' "$_WT16468_REPO"
+assert_allow "#891: nested double-quoted substitution restores outer quote state" \
+    "cat <<EOF"$'\n''status=$(printf "%s" "$(printf "%s" "(")")'$'\nrelease >=3\nEOF' "$_WT16468_REPO"
+assert_deny "#891: a quoted closing paren keeps the continuation visible" \
+    "cat <<EOF"$'\n'"status=\$(printf '%s' ')'"$'\nrelease >=3\n)\nEOF' "$_WT16468_REPO"
+assert_deny "#891: an unclosed substitution keeps the remaining lines visible" \
+    "cat <<EOF"$'\n'"status=\$(printf '%s' '('"$'\nrelease >=3\nEOF' "$_WT16468_REPO"
+assert_allow "#16468 (#7247): tee /tmp/... <<EOF with '>=' prose allows" \
+    "tee /tmp/loom-16468-7247.md <<EOF"$'\n'"rotting >=3d, clean"$'\n'"EOF" "$_WT16468_REPO"
+assert_allow "#16468 (#7421): unquoted heredoc with harmless \$(date) + later '>=' prose allows" \
+    "cat > /tmp/loom-16468-7421.md <<EOF"$'\n'"ts: \$(date -u +%s)"$'\n'"rotting >=3d"$'\n'"EOF" "$_WT16468_REPO"
+assert_deny "#16468 (#7247 SAFETY): unquoted heredoc with live \$(...) write into main denies" \
+    "cat > /tmp/loom-16468-7247e.md <<EOF"$'\n'"\$(echo pwned > $_WT16468_REPO/evil.sh)"$'\n'"EOF" "$_WT16468_REPO"
+assert_deny "#16468 (#7247 SAFETY): unquoted heredoc with live backtick write into main denies" \
+    "cat > /tmp/loom-16468-7247e2.md <<EOF"$'\n'"\`echo pwned > $_WT16468_REPO/evil2.sh\`"$'\n'"EOF" "$_WT16468_REPO"
+assert_deny "#16468 (#7421 SAFETY): multi-line \$(...) write in unquoted heredoc denies" \
+    "cat > /tmp/loom-16468-7421e.md <<EOF"$'\n'"\$(echo start"$'\n'"echo pwned > $_WT16468_REPO/evil3.sh)"$'\n'"EOF" "$_WT16468_REPO"
+assert_deny "#16468 (#7425 SAFETY): nested bare (x) inside multi-line \$(...) does not close span early" \
+    "cat > /tmp/loom-16468-7425e.md <<EOF"$'\n'"\$(echo (x)"$'\n'"echo pwned > $_WT16468_REPO/evil4.sh)"$'\n'"EOF" "$_WT16468_REPO"
+
+# --- 4h. #5674/#6968/#11074 BSD sed -i '' + embedded apostrophe + -e/-f/-- ---
+assert_allow "#16468 (#5674): BSD sed -i '' on /tmp scratch file allows" \
+    "sed -i '' 's/a/b/' /tmp/loom-16468-5674.txt" "$_WT16468_REPO"
+assert_deny "#16468 (#5674 control): BSD sed -i '' on main-checkout file denies" \
+    "sed -i '' 's/a/b/' $_WT16468_REPO/README.md" "$_WT16468_REPO"
+assert_allow "#16468 (#6968): BSD sed -i '' with embedded-apostrophe script on /tmp allows" \
+    "sed -i '' 's/don'\\''t/do not/' /tmp/loom-16468-6968.md" "$_WT16468_REPO"
+assert_deny "#16468 (#6968 control): BSD sed -i '' with embedded-apostrophe script on main denies" \
+    "sed -i '' 's/don'\\''t/do not/' $_WT16468_REPO/README.md" "$_WT16468_REPO"
+assert_allow "#16468 (#6968): cp with embedded-apostrophe source to /tmp allows" \
+    "cp '/tmp/dont'\\''forget.txt' /tmp/loom-16468-6968-cp.txt" "$_WT16468_REPO"
+assert_deny "#16468 (#11074): BSD sed -i '' attached -es/a/b/ with main target denies" \
+    "sed -i '' -es/a/b/ $_WT16468_REPO/README.md" "$_WT16468_REPO"
+assert_deny "#16468 (#11074): sed -i -e ... -- -e README.md denies" \
+    "sed -i -e 's/a/b/' -- -e README.md" "$_WT16468_REPO"
+
+# --- 4i. #12285/#13608 literal for-loop var under literal cd /tmp/<dir> ---
+assert_allow "#16468 (#12285): for-loop var write under cd /tmp/probe && allows" \
+    'cd /tmp/probe && for name in a b; do echo x > "$name.gds"; done' "$_WT16468_REPO"
+assert_allow "#16468 (#13608): mkdir -p /tmp/klt_probe && cd /tmp/klt_probe && for ... allows" \
+    'mkdir -p /tmp/klt_probe && cd /tmp/klt_probe && for name in a b; do echo x > "$name.gds"; echo y > "$name.json"; done' "$_WT16468_REPO"
+assert_deny "#16468 (#12285 control): absolute loop value stays denied" \
+    'cd /tmp/probe && for n in /tmp/outside/a; do echo x > "$n.gds"; done' "$_WT16468_REPO"
+assert_deny "#16468 (#12285 control): ln -s in command stays denied" \
+    'cd /tmp/probe && ln -s /repo/x link && for n in a b; do echo x > "$n.gds"; done' "$_WT16468_REPO"
+assert_deny "#16468 (#13608 control): relative write AFTER done; in conditional chain stays denied" \
+    'mkdir -p /tmp/klt_probe && cd /tmp/klt_probe && for name in a b; do echo x > "$name.gds"; done; echo z > evil.sh' "$_WT16468_REPO"
+
+# --- 4j. #13180 Champion state files directly under git-common-dir ---
+_CD16468='$(git rev-parse --git-common-dir)'
+assert_allow "#16468 (#13180): pin write via \$(git rev-parse --git-common-dir) allows" \
+    "printf 'sha 1\\n' > \"$_CD16468/loom-champion-pin-pr-42\"" "$_WT16468_REPO"
+assert_allow "#16468 (#13180): facts write via \$(git rev-parse --git-common-dir) allows" \
+    "jq . x > \"$_CD16468/loom-champion-facts-pr-42.json\"" "$_WT16468_REPO"
+assert_allow "#16468 (#13180): rm of pin via \$(git rev-parse --git-common-dir) allows" \
+    "rm -f \"$_CD16468/loom-champion-pin-pr-42\"" "$_WT16468_REPO"
+assert_allow "#16468 (#13180): literal .git/loom-champion-pin-pr-42 allows" \
+    "echo x > $_WT16468_REPO/.git/loom-champion-pin-pr-42" "$_WT16468_REPO"
+assert_deny "#16468 (#13180 control): .git/config via git-common-dir denies" \
+    "printf a > \"$_CD16468/config\"" "$_WT16468_REPO"
+assert_deny "#16468 (#13180 control): traversal after pin name denies" \
+    "printf a > \"$_CD16468/loom-champion-pin-pr-1/../config\"" "$_WT16468_REPO"
+assert_deny "#16468 (#13180 control): pin name at checkout root (not git common dir) denies" \
+    "echo x > $_WT16468_REPO/loom-champion-pin-pr-42" "$_WT16468_REPO"
+
+_state_dir="$_WT16468_REPO/.git"
+touch "$_state_dir/loom-champion-facts-pr-91.json"
+assert_allow "#891: an existing regular Champion state file is eligible" \
+    "touch $_state_dir/loom-champion-facts-pr-91.json" "$_WT16468_REPO"
+for _parent in . refs/..; do
+    assert_deny "#891: check raw $_parent component before path normalization" \
+        "touch $_state_dir/$_parent/loom-champion-facts-pr-91.json" "$_WT16468_REPO"
+done
+ln -s loom-champion-facts-pr-91.json "$_state_dir/loom-champion-pin-pr-92"
+ln -s absent "$_state_dir/loom-champion-pin-pr-93"
+mkdir "$_state_dir/loom-champion-pin-pr-94"
+mkfifo "$_state_dir/loom-champion-pin-pr-95"
+for _case in '92 symlink' '93 dangling-symlink' '94 directory' '95 FIFO'; do
+    assert_deny "#891: a ${_case#* } is ineligible for a Champion state write" \
+        "touch $_state_dir/loom-champion-pin-pr-${_case%% *}" "$_WT16468_REPO"
+done
+
+# Both repositories have a Git common directory. Only the session repository
+# owns this Champion file. All candidate writes below are hook input only.
+git init -q "$_WT16468_REPO/nested"
+mkdir -p "$_WT16468_REPO/docs area"
+_pin_target="\"$_CD16468/loom-champion-pin-pr-42\""
+assert_allow "#891: cd to a subdirectory in the same repo keeps the Champion destination" \
+    "cd 'docs area' && touch $_pin_target" "$_WT16468_REPO"
+git -C "$_WT16468_REPO" worktree add --quiet --detach "$_WT16468_REPO/linked area" HEAD
+assert_allow "#891: a linked worktree shares the session repository's Champion state" \
+    "cd 'linked area' && touch $_pin_target" "$_WT16468_REPO"
+assert_deny "#891: a nested repository has a different Champion destination" \
+    "cd nested && touch $_pin_target" "$_WT16468_REPO"
+assert_deny "#891: an unproved Git environment cannot establish a Champion destination" \
+    "export GIT_DIR=nested/.git && touch $_pin_target" "$_WT16468_REPO"
+assert_deny "#891: a dynamic state path must resolve to an eligible file" \
+    "touch \"$_CD16468/loom-champion-pin-pr-94\"" "$_WT16468_REPO"
+assert_deny "#891: a single-quoted state path is literal" \
+    "touch '$_CD16468/loom-champion-pin-pr-42'" "$_WT16468_REPO"
+
+rm -rf "$_WT16468_REPO"
 
 # =========================================================================
 # Summary
