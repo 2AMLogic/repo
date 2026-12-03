@@ -2391,7 +2391,7 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
     }
     return 0
 }
-function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
+function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
                     hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
                     arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline) {
     SQ = sprintf("%c", 39)   # single quote
@@ -2693,6 +2693,9 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
                 hddelim[hdc] = hdo["delim"]
                 hdstrip[hdc] = hdo["strip"]
                 hdquoted[hdc] = hdo["quoted"]
+                # Optional output for consumers that classify the body separately.
+                heredocs[i] = hdo["delim"]
+                heredocs[i, "quoted"] = hdo["quoted"]
                 i = hdnext
                 continue
             }
@@ -4757,64 +4760,6 @@ for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
         deny "BLOCKED: Command matches dangerous pattern: $pattern (quoting an argument does not change what the shell runs)" "catastrophic-dequoted:$pattern"
     fi
 done
-
-# =============================================================================
-# `gh pr/issue comment|edit --body @path` — literal-@ silent data loss
-# (Loom #4523 comment, #4685 edit, #4601 shell-variable indirection; ported
-# for repo#580).
-#
-# `gh ... --body @path` does NOT expand `@path` to the file's contents (unlike
-# `gh api -F body=@path` or `--body-file path`): it posts the literal string
-# `@path` as the comment / issue body. Never intentional, so this is an ungated
-# hard deny, like the catastrophic tier above.
-#
-# Scan the raw command because strip_literal_text() blanks quoted body values.
-# Match a path-shaped prefix or the complete stdin marker. Mentions such as
-# `@reviewer` are ordinary prose (Loom #4577). `comment` and `edit` are separate
-# regexes on purpose (Loom #4577/#4685 additive-not-widened precedent).
-# =============================================================================
-# A quoted stdin marker must close with the same quote, then end the shell
-# word. Adjacent empty quotes add no text, but a suffix or a quoted space does.
-GH_WORD_END="(\"\"|'')*([[:blank:];&|()<>]|$)"
-GH_AT_STDIN="(@-|\"@-\"|'@-')$GH_WORD_END"
-GH_BODY_AT_VALUE="([\"']?@[/.~]|$GH_AT_STDIN)"
-GH_COMMENT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+comment[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*$GH_BODY_AT_VALUE"
-if echo "$COMMAND" | grep -qiE "$GH_COMMENT_BODY_AT_PATTERN"; then
-    deny "BLOCKED: 'gh pr comment'/'gh issue comment --body @path' posts @path or @- verbatim. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-comment-body-literal-at"
-fi
-GH_EDIT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+edit[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*$GH_BODY_AT_VALUE"
-if echo "$COMMAND" | grep -qiE "$GH_EDIT_BODY_AT_PATTERN"; then
-    deny "BLOCKED: 'gh pr edit'/'gh issue edit --body @path' writes @path or @- verbatim. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-edit-body-literal-at"
-fi
-
-# Same loss through SHELL-VARIABLE INDIRECTION (Loom #4601): a variable
-# assigned a path-shaped at-sign value, then passed as the body value.
-# An unconditional deny on `--body "$VAR"` would be far too broad, so this
-# CORRELATES: it denies only when the SAME command both assigns a path-shaped
-# `@…` value to a variable and passes that variable as the --body/-b value.
-# GH_AT_PATHISH requires real path shape (explicit `/`, `~/`, `./`, `../`
-# prefix, or a text-file extension) so `@mention` / `@org/team` prose never
-# matches. A variable assigned in an EARLIER Bash call is invisible to a single
-# PreToolUse payload (known limit, by construction).
-GH_AT_PATHISH="@((/|~/|\.\.?/)[^[:space:]\"';&|]*|[^[:space:]\"';&|]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out))"
-GH_ASSIGNED_AT_VALUE="([\"']?$GH_AT_PATHISH|$GH_AT_STDIN)"
-# Skip the assignment scan unless the command contains both @ and a variable reference.
-if [[ "$COMMAND" == *"@"* && "$COMMAND" == *'$'* ]]; then
-    for _gh_at_sub in comment edit; do
-        if echo "$COMMAND" | grep -qiE "(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+${_gh_at_sub}"; then
-            _gh_at_path_vars=$(printf '%s\n' "$COMMAND" \
-                | grep -oE "(^|[;&|(){}[:space:]])[A-Za-z_][A-Za-z0-9_]*=[\"']?@" 2>/dev/null \
-                | grep -oE "[A-Za-z_][A-Za-z0-9_]*=" 2>/dev/null \
-                | tr -d '=' | sort -u)
-            for _gh_at_var in $_gh_at_path_vars; do
-                if grep -qE "(^|[;&|(){}[:space:]])${_gh_at_var}=$GH_ASSIGNED_AT_VALUE" <<< "$COMMAND" && \
-                   grep -qiE "(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?[\$]\{?${_gh_at_var}(\}|[^A-Za-z0-9_]|\$)" <<< "$COMMAND"; then
-                    deny "BLOCKED: '\$${_gh_at_var}' is assigned a path-shaped '@<path>' value and passed as --body — 'gh ${_gh_at_sub}' does NOT expand '@path' from a variable either; it posts the literal string instead. Use --body-file <path>, 'gh api ... -F body=@<path>', or --body \"\$(cat <<'EOF' ... EOF)\"." "gh-${_gh_at_sub}-body-literal-at-var"
-                fi
-            done
-        fi
-    done
-fi
 
 # =============================================================================
 # COMMENT-STRIPPED WORKING COPY - used ONLY for the ASK-word and SQL DDL/DML
@@ -8290,10 +8235,13 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
+    if (gh_body) {
+        for (i = 2; i <= nl; i++) start[i] = start[i-1] + length(lines[i-1]) + 1
+    }
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
@@ -8302,8 +8250,14 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
             if (p == 0) break
             p = off + p - 1
             off = p + 2
-            delim = heredoc_delim_at(line, p)
-            delim_quoted = HEREDOC_DELIM_QUOTED
+            if (gh_body) {
+                # Ignore << inside a quoted argument or a shell comment.
+                delim = heredocs[start[i] + p]
+                delim_quoted = heredocs[start[i] + p, "quoted"]
+            } else {
+                delim = heredoc_delim_at(line, p)
+                delim_quoted = HEREDOC_DELIM_QUOTED
+            }
             if (delim == "") continue
             closeat = 0
             for (j = i + 1; j <= nl; j++) {
@@ -8318,7 +8272,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
             if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
             if (kind == "" && delim_quoted) {
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
-            } else if (shell_only && kind == "" && !delim_quoted) {
+            } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
                 delete _HBEF_LIVE
                 _HBEF_DEPTH = 0
                 _HBEF_BTOPEN = 0
@@ -8453,26 +8407,428 @@ mask_scan_heredocs() {
 }
 
 # =============================================================================
-# gh api gives @path and @- their file/standard-input meaning only with
-# --field. For --raw-field, those spellings silently publish literal text.
-# Keep interpreter-fed bodies visible, including structured languages.
-if [[ "$COMMAND" == *"body="* && "$COMMAND" == *"@"* && "$COMMAND" == *"api"* ]]; then
-    # The shell can quote the key, the value, or the whole key=value argument.
-    GH_RAWFIELD_AT_VALUE="([\"']?body=[\"']?$GH_AT_PATHISH|(body=|\"body=\"|'body=')$GH_AT_STDIN|(\"body=@-\"|'body=@-')$GH_WORD_END)"
-    GH_API_RAWFIELD_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+api[^;&]*[[:space:]](-f|--raw-field)[[:space:]]*=?[[:space:]]*$GH_RAWFIELD_AT_VALUE"
-    if grep -qE "$GH_API_RAWFIELD_BODY_AT_PATTERN" <<< "$COMMAND"; then
-        rawfield_scan="$COMMAND"
-        if [[ "$rawfield_scan" == *"<<"* ]]; then
-            apply_scan_mask rawfield_scan mask_scan_heredocs "$COMMAND" rawfield
-        fi
-        if [[ "$rawfield_scan" == *"check-duplicate.sh"* ]]; then
-            apply_scan_mask rawfield_scan mask_ask_positional_args '(\./)?\.loom/scripts/check-duplicate\.sh'
-        fi
-        apply_scan_mask rawfield_scan strip_literal_text
-        if grep -qE "$GH_API_RAWFIELD_BODY_AT_PATTERN" <<< "$rawfield_scan"; then
-            deny "gh api --raw-field posts @path and @- literally. Use -F/--field to read the body from a file or stdin." "gh-api-rawfield-body-literal-at"
-        fi
+# =============================================================================
+# COMMAND-WORD RESOLUTION through launcher wrappers (repo#585 review fix)
+#
+# Shared by the GitHub body rule and the systemctl, SSH and printenv
+# checks. The latter three parsers originally stripped only a bare
+# leading `sudo ` and a narrow `env` form before treating the next token as
+# the command word, so `sudo -u root systemctl restart x` or `sudo --
+# printenv TOKEN` resolved the command word to `-u` / `--` and silently
+# ALLOWED — a regression versus the substring patterns they replaced, which
+# found the invocation after any wrapper options.
+#
+# cw_resolve(toks, m) walks toks[1..m] (one qsplit() segment, whitespace
+# split) past leading NAME=value assignments, shell grammar openers, and the
+# launcher wrappers sudo / doas / env / command / exec / nohup / nice / time /
+# timeout / stdbuf / ionice / setsid / xargs — each with its OWN option
+# grammar (flag clusters such as `-nu root`, attached `-uroot`, `--user=root`,
+# `--user root`, and the `--` terminator) — and returns:
+#     >0  index of the resolved command word
+#      0  no command word in the segment
+#     -1  AMBIGUOUS: a wrapper option this grammar does not model (`sudo -h`,
+#         `env -S "..."`, `ionice -p`, an unknown flag, ...), an unmodelled
+#         launcher (eval, find -exec, watch, flock, chroot, nsenter, busybox,
+#         ssh, sh/bash -c, ... — cw_ambiguous_launcher), or a token before
+#         the command word carrying a quote/backslash/`$` (a quoted value
+#         with a space, e.g. `sudo -p "x y"`, mis-splits — cw_tok_unsafe)
+# Callers FAIL CLOSED on -1 by checking EVERY token position of the segment
+# as a candidate command word, so an unmodelled wrapper form can only ever
+# add asks, never hide one.
+# =============================================================================
+_CMDWORD_AWK='
+function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
+function cw_base(w,   k) {
+    k = index(w, "/")
+    while (k > 0) { w = substr(w, k + 1); k = index(w, "/") }
+    return w
+}
+# Skip the options of a wrapper starting at toks[j]. sflag/sarg: short flag
+# letters without / with a required argument. lflag/larg: space-delimited
+# (" --a --b ") long options without / with a required argument. Returns the
+# index of the first non-option token, or -1 on an unmodelled option.
+function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg,   t, k, c, n, name, eq) {
+    while (j <= m) {
+        t = cw_unq(toks[j])
+        if (t == "--") return j + 1
+        if (t == "-") { j++; continue }
+        if (substr(t, 1, 1) != "-") return j
+        if (substr(t, 1, 2) == "--") {
+            eq = index(t, "=")
+            name = (eq > 0) ? substr(t, 1, eq - 1) : t
+            if (eq > 0 && (index(larg, " " name " ") || index(lflag, " " name " "))) { j++; continue }
+            if (index(lflag, " " name " ")) { j++; continue }
+            if (index(larg, " " name " ")) { j += 2; continue }
+            return -1
+        }
+        n = length(t)
+        for (k = 2; k <= n; k++) {
+            c = substr(t, k, 1)
+            if (index(sflag, c)) continue
+            if (index(sarg, c)) {
+                # Argument is the rest of this token, or the next token.
+                if (k == n) j++
+                break
+            }
+            return -1
+        }
+        j++
+    }
+    return j
+}
+# Launchers whose own argument grammar this resolver does NOT model — they
+# run a command found somewhere later in their arguments (eval, find -exec,
+# watch, flock, chroot, nsenter, busybox, ssh <host> <cmd>, sh/bash -c, ...).
+# Reaching one of these makes the segment AMBIGUOUS (-1), so callers check
+# every token: the replaced substring checks asked on all of these shapes,
+# and failing closed keeps that (repo#585 review).
+function cw_ambiguous_launcher(b) {
+    return (b ~ /^(eval|find|watch|flock|chroot|nsenter|busybox|ssh|mosh|sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|su|runuser|pkexec|script|strace|ltrace|unshare|taskset|chrt|numactl|prlimit|systemd-run|setpriv|sg|fakeroot|firejail|parallel|unbuffer|caffeinate|gtimeout|gnice|builtin|coproc|docker|podman|kubectl|lxc|vagrant|gdb|valgrind|perf|catchsegv|arch|torsocks|proxychains|proxychains4|dbus-run-session|xvfb-run|nix-shell|direnv|tmux|screen|expect)$/)
+}
+# The resolver splits on whitespace, so a quoted/escaped value with a space
+# (`sudo -p "x y" ...`, `env -u "A B" ...`, `FOO="a b" ...`, `-p x\ y`) is
+# broken across tokens and the walk lands on a fragment. Any token BEFORE the
+# resolved command word that carries a quote, backslash or `$` therefore makes
+# the segment ambiguous (-1) instead of trusting the split.
+function cw_tok_unsafe(t) { return (t ~ /[\047\042\\$]/) }
+function cw_resolve(toks, m,   j, k) {
+    j = cw_resolve_raw(toks, m)
+    if (j <= 0) return j
+    for (k = 1; k < j; k++)
+        if (cw_tok_unsafe(toks[k])) return -1
+    return j
+}
+function cw_resolve_raw(toks, m,   j, t, b, nj) {
+    j = 1
+    while (j <= m) {
+        t = toks[j]
+        if (t == "") { j++; continue }
+        if (t ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+        b = cw_base(cw_unq(t))
+        if (b == "!" || b == "{" || b == "(" || b == "if" || b == "then" ||
+            b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
+            j++; continue
+        }
+        if (cw_ambiguous_launcher(b)) return -1
+        if (b == "sudo") {
+            nj = cw_skip_opts(toks, m, j + 1, "ABbEeHiKklNnPSsVv", "aCcDgpRrTtUu",
+                " --askpass --background --bell --edit --set-home --login --remove-timestamp --reset-timestamp --list --no-update --non-interactive --preserve-groups --stdin --shell --version --validate --preserve-env --help ",
+                " --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ")
+        } else if (b == "doas") {
+            nj = cw_skip_opts(toks, m, j + 1, "nsL", "uC", "", "")
+        } else if (b == "env") {
+            nj = cw_skip_opts(toks, m, j + 1, "0iv", "uCP",
+                " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
+                " --unset --chdir ")
+        } else if (b == "command") {
+            nj = cw_skip_opts(toks, m, j + 1, "pvV", "", "", "")
+        } else if (b == "exec") {
+            nj = cw_skip_opts(toks, m, j + 1, "cl", "a", "", "")
+        } else if (b == "nohup") {
+            nj = cw_skip_opts(toks, m, j + 1, "", "", "", "")
+        } else if (b == "nice") {
+            nj = cw_skip_opts(toks, m, j + 1, "0123456789", "n", "", " --adjustment ")
+        } else if (b == "time") {
+            nj = cw_skip_opts(toks, m, j + 1, "apqvV", "fo",
+                " --append --portability --quiet --verbose ", " --format --output ")
+        } else if (b == "timeout") {
+            nj = cw_skip_opts(toks, m, j + 1, "v", "ks",
+                " --preserve-status --foreground --verbose ", " --kill-after --signal ")
+            if (nj > 0 && nj <= m) nj++    # the DURATION operand
+        } else if (b == "stdbuf") {
+            nj = cw_skip_opts(toks, m, j + 1, "", "eio", "", " --input --output --error ")
+        } else if (b == "ionice") {
+            nj = cw_skip_opts(toks, m, j + 1, "t", "cn", " --ignore ", " --class --classdata ")
+        } else if (b == "setsid") {
+            nj = cw_skip_opts(toks, m, j + 1, "cfw", "", " --ctty --fork --wait ", "")
+        } else if (b == "xargs") {
+            nj = cw_skip_opts(toks, m, j + 1, "0prtx", "adEILnPs",
+                " --null --interactive --no-run-if-empty --verbose --exit ",
+                " --arg-file --delimiter --max-lines --max-args --max-procs --max-chars --process-slot-var ")
+        } else {
+            return j
+        }
+        if (nj < 0) return -1
+        j = nj
+    }
+    return 0
+}
+'
+
+# Shared shell word lexer for the GitHub body and Git index checks.
+_SHELL_WORDS_AWK='
+# Remove ONE quoting layer, shell-accurately: quotes at the outer level are
+# removed, quotes nested inside the other kind are preserved, so recursing into
+# `bash -c <SQ>echo "hi"<SQ>` still sees the inner double quotes.
+function shell_unquote(tok,   out, i, n, c, q) {
+    out = ""; n = length(tok); i = 1; q = ""
+    while (i <= n) {
+        c = substr(tok, i, 1)
+        if (q == SQ) {
+            if (c == SQ) q = ""; else out = out c
+            i++; continue
+        }
+        if (q == DQ) {
+            if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
+            if (c == DQ) { q = ""; i++; continue }
+            out = out c; i++; continue
+        }
+        if (c == SQ) { q = SQ; i++; continue }
+        if (c == DQ) { q = DQ; i++; continue }
+        if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
+        out = out c; i++
+    }
+    return out
+}
+
+# Recurse into every LIVE command substitution -- `$( … )` and backticks,
+# including inside double quotes -- and replace the span with an inert
+# placeholder so the outer lex is not confused by its separators. A span inside
+# SINGLE quotes is skipped: bash performs no expansion there at all, the same
+# floor strip_literal_text() records for its own single-quote carve-out.
+# Unbalanced/unterminated spans are left verbatim (fail-closed).
+function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
+    out = ""; n = length(s); i = 1; q = ""
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (q == SQ) { out = out c; if (c == SQ) q = ""; i++; continue }
+        if (q == DQ) {
+            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
+            if (c == DQ) { out = out c; q = ""; i++; continue }
+        } else {
+            if (c == SQ) { q = SQ; out = out c; i++; continue }
+            if (c == DQ) { q = DQ; out = out c; i++; continue }
+            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
+        }
+        if (c == "$" && substr(s, i + 1, 1) == "(") {
+            dep = 1; j = i + 2
+            while (j <= n) {
+                if (substr(s, j, 1) == "(") dep++
+                else if (substr(s, j, 1) == ")") { dep--; if (dep == 0) break }
+                j++
+            }
+            if (dep != 0) { out = out c; i++; continue }
+            inner = substr(s, i + 2, j - i - 2)
+            out = out shell_substitution(inner, depth)
+            i = j + 1
+            continue
+        }
+        if (c == "`") {
+            j = i + 1
+            while (j <= n && substr(s, j, 1) != "`") j++
+            if (j > n) { out = out c; i++; continue }
+            inner = substr(s, i + 1, j - i - 1)
+            out = out shell_substitution(inner, depth)
+            i = j + 1
+            continue
+        }
+        out = out c; i++
+    }
+    return out
+}
+
+# Keep raw words ("w") and command separators ("s") distinct. Argument
+# consumers can also request redirection operators ("r") to skip their operands.
+function shell_lex(s, tok, typ, redirections,   n, i, c, cur, q, cnt) {
+    n = length(s); i = 1; cur = ""; q = ""; cnt = 0
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (q != "") {
+            cur = cur c
+            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur substr(s, i, 1); i++; continue }
+            if (c == q) q = ""
+            i++; continue
+        }
+        if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
+        if (c == "\\") {
+            # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
+            # the word continues, so `git \<newline>  read-tree` is the same
+            # adjacent word pair as `git read-tree`.
+            if (substr(s, i + 1, 1) == "\n") { i += 2; continue }
+            cur = cur c; i++; if (i <= n) { cur = cur substr(s, i, 1); i++ }
+            continue
+        }
+        if (c == " " || c == "\t") {
+            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
+            i++; continue
+        }
+        if (redirections && (c == "<" || c == ">")) {
+            if (cur != "" && cur !~ /^[0-9]+$/) { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
+            cur = ""
+            match(substr(s, i), /^(<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
+            tok[++cnt] = substr(s, i, RLENGTH)
+            typ[cnt] = "r"
+            i += RLENGTH
+            continue
+        }
+        if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
+            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
+            cnt++
+            if (c == "&" && substr(s, i + 1, 1) == "&") { tok[cnt] = "&&"; i += 2 }
+            else if (c == "|" && substr(s, i + 1, 1) == "|") { tok[cnt] = "||"; i += 2 }
+            else { tok[cnt] = c; i++ }
+            typ[cnt] = "s"
+            continue
+        }
+        cur = cur c; i++
+    }
+    if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
+    return cnt
+}
+'
+
+# GitHub text options publish a literal @path or @-. Match a flag and its
+# operand within one invocation. Quoted documentation is a single shell word.
+mask_gh_body_heredocs() {
+    awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_MASKHEREDOC_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END {
+            ml_segment(buf, segments, heredocs)
+            printf "%s", mask_heredoc_bodies_selective(buf, 0, buf, 1, heredocs)
+        }' <<< "$1"
+}
+
+gh_literal_body_rule() {
+    awk "$_SHELL_WORDS_AWK$_CMDWORD_AWK$_CDWORD_AWK"'
+    function gh_word(raw,   value) {
+        value = cmdword_static(raw)
+        return CMDW_UNKNOWN ? shell_unquote(raw) : value
+    }
+    function path_value(v) {
+        return v == "@-" || v ~ /^@(\/|~\/|\.\.?\/)/ ||
+               v ~ /^@[^[:space:]]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out)$/
+    }
+    function bind_word(raw, bound,   eq, name) {
+        eq = index(raw, "=")
+        name = substr(raw, 1, eq - 1)
+        bound[name] = path_value(gh_word(substr(raw, eq + 1)))
+    }
+    function gh_options(words, n, i, verb, bound,   opt, raw, value, name, separate) {
+        for (; i <= n; i++) {
+            raw = words[i]
+            opt = gh_word(raw)
+            if (opt == "--") break
+            if (verb == "api") {
+                if (opt !~ /^(-f|--raw-field)(=|$)/ && opt !~ /^-f./) {
+                    if (opt ~ /^(-[FHqXpt]|--(field|header|jq|method|preview|template|hostname|input|cache))$/) i++
+                    continue
+                }
+            } else if (opt !~ /^(-b|--body)(=|$)/ && opt !~ /^-b./) {
+                if (opt ~ /^(-[BFRmt]|--(base|body-file|repo|milestone|title|type|parent|attach|(add|remove)-(assignee|label|project|reviewer|blocking|blocked-by|sub-issue)))$/) i++
+                continue
+            }
+            separate = (opt == "-b" || opt == "--body" || opt == "-f" || opt == "--raw-field")
+            if (separate) {
+                if (++i > n) break
+                raw = words[i]
+                value = gh_word(raw)
+            } else {
+                value = opt
+                sub(/^(--raw-field=|--body=|-[bf]=?)/, "", value)
+            }
+            if (verb == "api") {
+                if (sub(/^body=/, "", value) && path_value(value)) return "gh-api-rawfield-body-literal-at"
+                continue
+            }
+            if (value == "@-" || value ~ /^@[\/.~]/) return "gh-" verb "-body-literal-at"
+            # Only an active expansion can supply a variable. Quoting the
+            # dollar in single quotes or escaping it supplies literal text.
+            if (!separate) {
+                sub(/^(-b=?|--body=)/, "", raw)
+                sub(/^"(-b=?|--body=)/, "\"", raw)
+            }
+            if (raw == value || raw == DQ value DQ) {
+                if (value !~ /^[$]([A-Za-z_][A-Za-z0-9_]*|[{][A-Za-z_][A-Za-z0-9_]*[}])$/) continue
+                name = value
+                gsub(/[$}{]/, "", name)
+                if (bound[name]) return "gh-" verb "-body-literal-at-var"
+            }
+        }
+        return ""
+    }
+    function inspect(words, n, depth, bound,   i, j, cmd, subcmd) {
+        i = 1
+        while (i <= n && words[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) i++
+        if (i > n || words[i] ~ /^(export|readonly|local|declare|typeset)$/) {
+            for (j = 1; j <= n; j++)
+                if (words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) bind_word(words[j], bound)
+            return
+        }
+        cmd = cw_resolve_raw(words, n)
+        # The wrapper resolver returns -1 for shells. Their -c operand is
+        # executable source, unlike a title or body passed to gh.
+        if (cmd < 0) {
+            if (cw_base(shell_unquote(words[i])) ~ /^(sh|bash|dash|ksh|zsh)$/) {
+                for (j = i + 1; j < n; j++) {
+                    if (words[j] ~ /^-[a-zA-Z]*c$/) {
+                        scan_shell_text(gh_word(words[j + 1]), depth + 1, bound)
+                        return
+                    }
+                }
+            }
+            # For launchers with unknown options, consider whole command
+            # words only. Quoted sentences still occupy one word.
+            cmd = i
+            while (cmd <= n && shell_unquote(words[cmd]) != "gh") cmd++
+        }
+        if (cmd <= 0 || cmd >= n || cw_base(shell_unquote(words[cmd])) != "gh") return
+        subcmd = shell_unquote(words[++cmd])
+        if (subcmd == "api") hit = gh_options(words, n, cmd + 1, subcmd, bound)
+        else if (subcmd ~ /^(issue|pr)$/ && cmd < n) {
+            subcmd = shell_unquote(words[++cmd])
+            if (subcmd ~ /^(comment|edit)$/) hit = gh_options(words, n, cmd + 1, subcmd, bound)
+        }
+    }
+    # Inspect substitutions when their word is reached. They inherit the
+    # preceding assignments and their own assignments stay in the subshell.
+    function shell_substitution(inner, depth) {
+        nested[++sequence] = inner
+        return marker sequence marker
+    }
+    function scan_word_substitutions(word, depth, bound,   id) {
+        while (hit == "" && match(word, marker "[0-9]+" marker)) {
+            id = substr(word, RSTART + 1, RLENGTH - 2)
+            word = substr(word, RSTART + RLENGTH)
+            if (id in nested) scan_shell_text(nested[id], depth + 1, bound)
+        }
+    }
+    function scan_shell_text(s, depth, inherited,   bound, key, tok, typ, n, words, m, i) {
+        if (depth > 32) { hit = "gh-body-scan-error"; return }
+        for (key in inherited) bound[key] = inherited[key]
+        s = shell_extract_subst(s, depth)
+        n = shell_lex(s, tok, typ, 1)
+        m = 0
+        for (i = 1; i <= n + 1 && hit == ""; i++) {
+            if (i > n || typ[i] == "s") {
+                if (m) inspect(words, m, depth, bound)
+                m = 0
+            } else if (typ[i] == "r") {
+                if (i < n && typ[i + 1] == "w") scan_word_substitutions(tok[++i], depth, bound)
+            } else {
+                scan_word_substitutions(tok[i], depth, bound)
+                words[++m] = tok[i]
+            }
+        }
+    }
+    BEGIN { SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); marker = sprintf("%c", 29) }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END { scan_shell_text(buf, 0); print hit }'
+}
+
+if [[ "$COMMAND" == *gh* && "$COMMAND" == *@* && ( "$COMMAND" == *body* || "$COMMAND" == *-b* ) ]]; then
+    gh_body_scan="$COMMAND_NO_COMMENT"
+    if [[ "$gh_body_scan" == *"<<"* ]]; then
+        apply_scan_mask gh_body_scan mask_gh_body_heredocs
     fi
+    gh_body_rule=$(gh_literal_body_rule <<< "$gh_body_scan") || gh_body_rule=gh-body-scan-error
+    case "$gh_body_rule" in
+        gh-body-scan-error)
+            deny "Could not inspect the GitHub body arguments." "$gh_body_rule" ;;
+        gh-api-rawfield-body-literal-at)
+            deny "gh api --raw-field posts @path and @- literally. Use -F/--field to read the body from a file or stdin." "$gh_body_rule" ;;
+        gh-*-body-literal-at*)
+            deny "The GitHub --body option posts @path and @- literally. Use --body-file <path> to read a file or --body-file - to read stdin." "$gh_body_rule" ;;
+    esac
 fi
 
 # Heredoc-body masking for COMMAND_ASK_SCAN (loom#5779/#6056/#7355/#7970/#8156).
@@ -11553,154 +11909,6 @@ for pattern in "${ASK_PATTERNS[@]}"; do
     fi
 done
 
-# =============================================================================
-# COMMAND-WORD RESOLUTION through launcher wrappers (repo#585 review fix)
-#
-# Shared by systemctl_ask_reason(), ssh_cat_ask_reason() and
-# printenv_ask_reason() below. Those parsers originally stripped only a bare
-# leading `sudo ` and a narrow `env` form before treating the next token as
-# the command word, so `sudo -u root systemctl restart x` or `sudo --
-# printenv TOKEN` resolved the command word to `-u` / `--` and silently
-# ALLOWED — a regression versus the substring patterns they replaced, which
-# found the invocation after any wrapper options.
-#
-# cw_resolve(toks, m) walks toks[1..m] (one qsplit() segment, whitespace
-# split) past leading NAME=value assignments, shell grammar openers, and the
-# launcher wrappers sudo / doas / env / command / exec / nohup / nice / time /
-# timeout / stdbuf / ionice / setsid / xargs — each with its OWN option
-# grammar (flag clusters such as `-nu root`, attached `-uroot`, `--user=root`,
-# `--user root`, and the `--` terminator) — and returns:
-#     >0  index of the resolved command word
-#      0  no command word in the segment
-#     -1  AMBIGUOUS: a wrapper option this grammar does not model (`sudo -h`,
-#         `env -S "..."`, `ionice -p`, an unknown flag, ...), an unmodelled
-#         launcher (eval, find -exec, watch, flock, chroot, nsenter, busybox,
-#         ssh, sh/bash -c, ... — cw_ambiguous_launcher), or a token before
-#         the command word carrying a quote/backslash/`$` (a quoted value
-#         with a space, e.g. `sudo -p "x y"`, mis-splits — cw_tok_unsafe)
-# Callers FAIL CLOSED on -1 by checking EVERY token position of the segment
-# as a candidate command word, so an unmodelled wrapper form can only ever
-# add asks, never hide one.
-# =============================================================================
-_CMDWORD_AWK='
-function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
-function cw_base(w,   k) {
-    k = index(w, "/")
-    while (k > 0) { w = substr(w, k + 1); k = index(w, "/") }
-    return w
-}
-# Skip the options of a wrapper starting at toks[j]. sflag/sarg: short flag
-# letters without / with a required argument. lflag/larg: space-delimited
-# (" --a --b ") long options without / with a required argument. Returns the
-# index of the first non-option token, or -1 on an unmodelled option.
-function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg,   t, k, c, n, name, eq) {
-    while (j <= m) {
-        t = cw_unq(toks[j])
-        if (t == "--") return j + 1
-        if (t == "-") { j++; continue }
-        if (substr(t, 1, 1) != "-") return j
-        if (substr(t, 1, 2) == "--") {
-            eq = index(t, "=")
-            name = (eq > 0) ? substr(t, 1, eq - 1) : t
-            if (eq > 0 && (index(larg, " " name " ") || index(lflag, " " name " "))) { j++; continue }
-            if (index(lflag, " " name " ")) { j++; continue }
-            if (index(larg, " " name " ")) { j += 2; continue }
-            return -1
-        }
-        n = length(t)
-        for (k = 2; k <= n; k++) {
-            c = substr(t, k, 1)
-            if (index(sflag, c)) continue
-            if (index(sarg, c)) {
-                # Argument is the rest of this token, or the next token.
-                if (k == n) j++
-                break
-            }
-            return -1
-        }
-        j++
-    }
-    return j
-}
-# Launchers whose own argument grammar this resolver does NOT model — they
-# run a command found somewhere later in their arguments (eval, find -exec,
-# watch, flock, chroot, nsenter, busybox, ssh <host> <cmd>, sh/bash -c, ...).
-# Reaching one of these makes the segment AMBIGUOUS (-1), so callers check
-# every token: the replaced substring checks asked on all of these shapes,
-# and failing closed keeps that (repo#585 review).
-function cw_ambiguous_launcher(b) {
-    return (b ~ /^(eval|find|watch|flock|chroot|nsenter|busybox|ssh|mosh|sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|su|runuser|pkexec|script|strace|ltrace|unshare|taskset|chrt|numactl|prlimit|systemd-run|setpriv|sg|fakeroot|firejail|parallel|unbuffer|caffeinate|gtimeout|gnice|builtin|coproc|docker|podman|kubectl|lxc|vagrant|gdb|valgrind|perf|catchsegv|arch|torsocks|proxychains|proxychains4|dbus-run-session|xvfb-run|nix-shell|direnv|tmux|screen|expect)$/)
-}
-# The resolver splits on whitespace, so a quoted/escaped value with a space
-# (`sudo -p "x y" ...`, `env -u "A B" ...`, `FOO="a b" ...`, `-p x\ y`) is
-# broken across tokens and the walk lands on a fragment. Any token BEFORE the
-# resolved command word that carries a quote, backslash or `$` therefore makes
-# the segment ambiguous (-1) instead of trusting the split.
-function cw_tok_unsafe(t) { return (t ~ /[\047\042\\$]/) }
-function cw_resolve(toks, m,   j, k) {
-    j = cw_resolve_raw(toks, m)
-    if (j <= 0) return j
-    for (k = 1; k < j; k++)
-        if (cw_tok_unsafe(toks[k])) return -1
-    return j
-}
-function cw_resolve_raw(toks, m,   j, t, b, nj) {
-    j = 1
-    while (j <= m) {
-        t = toks[j]
-        if (t == "") { j++; continue }
-        if (t ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
-        b = cw_base(cw_unq(t))
-        if (b == "!" || b == "{" || b == "(" || b == "if" || b == "then" ||
-            b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
-            j++; continue
-        }
-        if (cw_ambiguous_launcher(b)) return -1
-        if (b == "sudo") {
-            nj = cw_skip_opts(toks, m, j + 1, "ABbEeHiKklNnPSsVv", "aCcDgpRrTtUu",
-                " --askpass --background --bell --edit --set-home --login --remove-timestamp --reset-timestamp --list --no-update --non-interactive --preserve-groups --stdin --shell --version --validate --preserve-env --help ",
-                " --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ")
-        } else if (b == "doas") {
-            nj = cw_skip_opts(toks, m, j + 1, "nsL", "uC", "", "")
-        } else if (b == "env") {
-            nj = cw_skip_opts(toks, m, j + 1, "0iv", "uCP",
-                " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
-                " --unset --chdir ")
-        } else if (b == "command") {
-            nj = cw_skip_opts(toks, m, j + 1, "pvV", "", "", "")
-        } else if (b == "exec") {
-            nj = cw_skip_opts(toks, m, j + 1, "cl", "a", "", "")
-        } else if (b == "nohup") {
-            nj = cw_skip_opts(toks, m, j + 1, "", "", "", "")
-        } else if (b == "nice") {
-            nj = cw_skip_opts(toks, m, j + 1, "0123456789", "n", "", " --adjustment ")
-        } else if (b == "time") {
-            nj = cw_skip_opts(toks, m, j + 1, "apqvV", "fo",
-                " --append --portability --quiet --verbose ", " --format --output ")
-        } else if (b == "timeout") {
-            nj = cw_skip_opts(toks, m, j + 1, "v", "ks",
-                " --preserve-status --foreground --verbose ", " --kill-after --signal ")
-            if (nj > 0 && nj <= m) nj++    # the DURATION operand
-        } else if (b == "stdbuf") {
-            nj = cw_skip_opts(toks, m, j + 1, "", "eio", "", " --input --output --error ")
-        } else if (b == "ionice") {
-            nj = cw_skip_opts(toks, m, j + 1, "t", "cn", " --ignore ", " --class --classdata ")
-        } else if (b == "setsid") {
-            nj = cw_skip_opts(toks, m, j + 1, "cfw", "", " --ctty --fork --wait ", "")
-        } else if (b == "xargs") {
-            nj = cw_skip_opts(toks, m, j + 1, "0prtx", "adEILnPs",
-                " --null --interactive --no-run-if-empty --verbose --exit ",
-                " --arg-file --delimiter --max-lines --max-args --max-procs --max-chars --process-slot-var ")
-        } else {
-            return j
-        }
-        if (nj < 0) return -1
-        j = nj
-    }
-    return 0
-}
-'
-
 # Ported from rjwalters/loom guard-destructive-generic.sh at 2072f82b
 # (rjwalters/repo#585, part of #579): the three checks below replace the plain
 # substring ASK_PATTERNS entries that false-asked on quoted search text.
@@ -12329,7 +12537,7 @@ done
 # Hot path: gated behind a `read-tree` substring test at the call site, so the
 # awk fork only happens for a command that mentions the phrase at all.
 # =============================================================================
-_INDEXMUT_AWK="$_HASLIVESUBST_AWK"'
+_INDEXMUT_AWK="$_HASLIVESUBST_AWK$_SHELL_WORDS_AWK"'
 # Basename of a command word (so /usr/bin/git is still git).
 function im_base(w,   p, k) {
     p = w
@@ -12421,30 +12629,6 @@ function im_hd_index(u) {
     return 0
 }
 
-# Remove ONE quoting layer, shell-accurately: quotes at the outer level are
-# removed, quotes nested inside the other kind are preserved, so recursing into
-# `bash -c <SQ>echo "hi"<SQ>` still sees the inner double quotes.
-function im_unquote(tok,   out, i, n, c, q) {
-    out = ""; n = length(tok); i = 1; q = ""
-    while (i <= n) {
-        c = substr(tok, i, 1)
-        if (q == SQ) {
-            if (c == SQ) q = ""; else out = out c
-            i++; continue
-        }
-        if (q == DQ) {
-            if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
-            if (c == DQ) { q = ""; i++; continue }
-            out = out c; i++; continue
-        }
-        if (c == SQ) { q = SQ; i++; continue }
-        if (c == DQ) { q = DQ; i++; continue }
-        if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
-        out = out c; i++
-    }
-    return out
-}
-
 # Replace each heredoc BODY with a marker word on the opener line, remembering
 # the body in the GLOBAL IMHD[] (global, and keyed by a global counter, so a
 # marker still resolves when the opener line is later re-scanned one recursion
@@ -12508,54 +12692,6 @@ function im_mask_heredocs(s,   lines, nl, i, j, line, delim, closeat, trimmed,
     return out
 }
 
-# Recurse into every LIVE command substitution -- `$( … )` and backticks,
-# including inside double quotes -- and replace the span with an inert
-# placeholder so the outer lex is not confused by its separators. A span inside
-# SINGLE quotes is skipped: bash performs no expansion there at all, the same
-# floor strip_literal_text() records for its own single-quote carve-out.
-# Unbalanced/unterminated spans are left verbatim (fail-closed).
-function im_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
-    out = ""; n = length(s); i = 1; q = ""
-    while (i <= n) {
-        c = substr(s, i, 1)
-        if (q == SQ) { out = out c; if (c == SQ) q = ""; i++; continue }
-        if (q == DQ) {
-            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
-            if (c == DQ) { out = out c; q = ""; i++; continue }
-        } else {
-            if (c == SQ) { q = SQ; out = out c; i++; continue }
-            if (c == DQ) { q = DQ; out = out c; i++; continue }
-            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
-        }
-        if (c == "$" && substr(s, i + 1, 1) == "(") {
-            dep = 1; j = i + 2
-            while (j <= n) {
-                if (substr(s, j, 1) == "(") dep++
-                else if (substr(s, j, 1) == ")") { dep--; if (dep == 0) break }
-                j++
-            }
-            if (dep != 0) { out = out c; i++; continue }
-            inner = substr(s, i + 2, j - i - 2)
-            im_scan(inner, depth + 1)
-            out = out "IMSUB"
-            i = j + 1
-            continue
-        }
-        if (c == "`") {
-            j = i + 1
-            while (j <= n && substr(s, j, 1) != "`") j++
-            if (j > n) { out = out c; i++; continue }
-            inner = substr(s, i + 1, j - i - 1)
-            im_scan(inner, depth + 1)
-            out = out "IMSUB"
-            i = j + 1
-            continue
-        }
-        out = out c; i++
-    }
-    return out
-}
-
 # LIVE expansions inside an UNQUOTED-delimiter heredoc body.
 #
 # `cat > f <<QUOTED` is genuinely literal, but a bare `cat > f <<EOF` is NOT:
@@ -12566,7 +12702,7 @@ function im_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 # is data -- so this scans the spans and nothing else, which is why a plain
 # `cat > f <<EOF` body naming the index command stays allow.
 #
-# DELIBERATELY QUOTE-BLIND, unlike im_extract_subst(): quote characters carry
+# DELIBERATELY QUOTE-BLIND, unlike shell_extract_subst(): quote characters carry
 # no quoting meaning inside a heredoc body, so a span wrapped in single quotes
 # there is expanded exactly like a bare one. A BACKSLASH is the one suppressor
 # the shell honours, so it is honoured here too. An unbalanced/unterminated
@@ -12585,7 +12721,7 @@ function im_hd_expand(s, depth,   n, i, c, j, dep) {
                 j++
             }
             if (dep != 0) { im_legacy(s); return }
-            im_scan(substr(s, i + 2, j - i - 2), depth + 1)
+            scan_shell_text(substr(s, i + 2, j - i - 2), depth + 1)
             i = j + 1
             continue
         }
@@ -12593,53 +12729,12 @@ function im_hd_expand(s, depth,   n, i, c, j, dep) {
             j = i + 1
             while (j <= n && substr(s, j, 1) != "`") j++
             if (j > n) { im_legacy(s); return }
-            im_scan(substr(s, i + 1, j - i - 1), depth + 1)
+            scan_shell_text(substr(s, i + 1, j - i - 1), depth + 1)
             i = j + 1
             continue
         }
         i++
     }
-}
-
-# Quote-aware lexer. tok[]/typ[] hold words ("w", quote characters PRESERVED so
-# im_assign_name() can tell an assignment from a quoted look-alike) and
-# separators ("s": ; && || | & newline ( ) ).
-function im_lex(s, tok, typ,   n, i, c, cur, q, cnt) {
-    n = length(s); i = 1; cur = ""; q = ""; cnt = 0
-    while (i <= n) {
-        c = substr(s, i, 1)
-        if (q != "") {
-            cur = cur c
-            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur substr(s, i, 1); i++; continue }
-            if (c == q) q = ""
-            i++; continue
-        }
-        if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
-        if (c == "\\") {
-            # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
-            # the word continues, so `git \<newline>  read-tree` is the same
-            # adjacent word pair as `git read-tree`.
-            if (substr(s, i + 1, 1) == "\n") { i += 2; continue }
-            cur = cur c; i++; if (i <= n) { cur = cur substr(s, i, 1); i++ }
-            continue
-        }
-        if (c == " " || c == "\t") {
-            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
-            i++; continue
-        }
-        if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
-            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
-            cnt++
-            if (c == "&" && substr(s, i + 1, 1) == "&") { tok[cnt] = "&&"; i += 2 }
-            else if (c == "|" && substr(s, i + 1, 1) == "|") { tok[cnt] = "||"; i += 2 }
-            else { tok[cnt] = c; i++ }
-            typ[cnt] = "s"
-            continue
-        }
-        cur = cur c; i++
-    }
-    if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
-    return cnt
 }
 
 # Index of the command word in tok[lo..hi] (assignments and launcher prefixes
@@ -12649,7 +12744,7 @@ function im_cmdidx(tok, typ, lo, hi,   i, b) {
     while (i <= hi) {
         if (typ[i] != "w") { i++; continue }
         if (im_assign_name(tok[i]) != "") { i++; continue }
-        b = im_base(im_unquote(tok[i]))
+        b = im_base(shell_unquote(tok[i]))
         if (b == "" || im_is_prefix(b)) { i++; continue }
         return i
     }
@@ -12660,9 +12755,9 @@ function im_cmdidx(tok, typ, lo, hi,   i, b) {
 function im_seg_is_stdin_shell(tok, typ, lo, hi,   ci, j) {
     ci = im_cmdidx(tok, typ, lo, hi)
     if (ci == 0) return 0
-    if (!im_is_stdin_shell(im_base(im_unquote(tok[ci])))) return 0
+    if (!im_is_stdin_shell(im_base(shell_unquote(tok[ci])))) return 0
     for (j = ci + 1; j <= hi; j++) {
-        if (typ[j] == "w" && im_unquote(tok[j]) == "-c") return 0
+        if (typ[j] == "w" && shell_unquote(tok[j]) == "-c") return 0
     }
     return 1
 }
@@ -12711,21 +12806,21 @@ function im_segments(tok, typ, n, depth,
                 if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") seg_iso = 1
                 i++; continue
             }
-            b = im_base(im_unquote(tok[i]))
+            b = im_base(shell_unquote(tok[i]))
             if (b == "" || im_is_prefix(b)) { i++; continue }
             break
         }
         if (i > hi) continue
-        b = im_base(im_unquote(tok[i]))
+        b = im_base(shell_unquote(tok[i]))
 
         # Heredoc bodies OWNED by this segment, routed by what the owning
         # command does with its stdin. Done before the branches below so every
         # command word reaches it, including `git` and `export`.
         for (j = sstart[k]; j <= hi; j++) {
             if (typ[j] != "w") continue
-            hdk = im_hd_index(im_unquote(tok[j]))
+            hdk = im_hd_index(shell_unquote(tok[j]))
             if (hdk == 0) continue
-            if (im_is_interp(b) || feeds[k]) im_scan(IMHD[hdk], depth + 1)
+            if (im_is_interp(b) || feeds[k]) scan_shell_text(IMHD[hdk], depth + 1)
             else if (!im_is_inert_sink(b)) im_legacy(IMHD[hdk])
             else if (!IMHDQ[hdk]) im_hd_expand(IMHD[hdk], depth)
         }
@@ -12746,27 +12841,27 @@ function im_segments(tok, typ, n, depth,
             payload = ""
             for (j = i + 1; j <= hi; j++) {
                 if (typ[j] != "w") continue
-                u = im_unquote(tok[j])
+                u = shell_unquote(tok[j])
                 if (im_hd_index(u) > 0) continue
                 if (substr(u, 1, 1) == "-") continue
                 payload = payload (payload == "" ? "" : " ") u
-                im_scan(u, depth + 1)
+                scan_shell_text(u, depth + 1)
             }
-            if (payload != "") im_scan(payload, depth + 1)
+            if (payload != "") scan_shell_text(payload, depth + 1)
             continue
         }
 
         if (b == "git") {
             j = i + 1
             while (j <= hi && typ[j] == "w") {
-                u = im_unquote(tok[j])
+                u = shell_unquote(tok[j])
                 if (length(u) > 1 && substr(u, 1, 1) == "-") {
                     if (im_git_opt_takes_value(u)) j += 2; else j++
                     continue
                 }
                 break
             }
-            if (j <= hi && typ[j] == "w" && im_unquote(tok[j]) == "read-tree") {
+            if (j <= hi && typ[j] == "w" && shell_unquote(tok[j]) == "read-tree") {
                 if (!seg_iso) IMHIT = 1
                 continue
             }
@@ -12778,7 +12873,7 @@ function im_segments(tok, typ, n, depth,
         # pass does not model (`timeout 5 git read-tree`).
         for (j = i; j < hi; j++) {
             if (typ[j] != "w" || typ[j + 1] != "w") continue
-            if (im_base(im_unquote(tok[j])) == "git" && im_unquote(tok[j + 1]) == "read-tree") {
+            if (im_base(shell_unquote(tok[j])) == "git" && shell_unquote(tok[j + 1]) == "read-tree") {
                 if (!seg_iso) IMHIT = 1
             }
         }
@@ -12786,20 +12881,24 @@ function im_segments(tok, typ, n, depth,
         if (feeds[k]) {
             for (j = i + 1; j <= hi; j++) {
                 if (typ[j] != "w") continue
-                u = im_unquote(tok[j])
+                u = shell_unquote(tok[j])
                 if (im_hd_index(u) > 0) continue
-                im_scan(u, depth + 1)
+                scan_shell_text(u, depth + 1)
             }
         }
     }
 }
 
-function im_scan(s, depth,   tok, typ, n) {
+function shell_substitution(inner, depth) {
+    scan_shell_text(inner, depth + 1)
+    return "IMSUB"
+}
+function scan_shell_text(s, depth,   tok, typ, n) {
     if (index(s, "read-tree") == 0 && index(s, "IMHD") == 0) return
     if (depth > 5) { IMHIT = 1; return }
     s = im_mask_heredocs(s)
-    s = im_extract_subst(s, depth)
-    n = im_lex(s, tok, typ)
+    s = shell_extract_subst(s, depth)
+    n = shell_lex(s, tok, typ)
     im_segments(tok, typ, n, depth)
 }
 
@@ -12813,7 +12912,7 @@ BEGIN {
 }
 { buf = buf (NR > 1 ? "\n" : "") $0 }
 END {
-    im_scan(buf, 0)
+    scan_shell_text(buf, 0)
     printf "%d", IMHIT
 }
 '

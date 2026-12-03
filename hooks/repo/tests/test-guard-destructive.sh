@@ -7595,6 +7595,59 @@ assert_deny_tag "empty quotes after the marker leave the body exactly @-" \
 assert_allow "a newline inside a quoted body is part of the sentence" \
     'gh pr comment 1 --body "@-
 is documented here"'
+# GitHub flags and assignments mentioned as documentation are text. Compare
+# the same examples with an interpreter reading the heredoc as shell input.
+for _gh_sub in comment edit; do
+    assert_allow "$_gh_sub accepts a body documenting the flag" \
+        "gh issue $_gh_sub 1 --body 'Explain why --body @- posts literal text.'"
+    assert_allow "$_gh_sub ignores an assignment and option quoted as prose" \
+        "gh pr $_gh_sub 1 -b 'Example: msg=@-; gh pr $_gh_sub 1 --body \$msg'"
+    assert_allow "$_gh_sub ignores a quoted assignment when the real body uses a variable" \
+        "printf '%s' 'example msg=@-'; gh pr $_gh_sub 1 --body \"\$msg\""
+    for _gh_source in literal variable; do
+        _gh_example="gh pr $_gh_sub 1 --body @-"
+        _gh_tag="gh-$_gh_sub-body-literal-at"
+        if [[ "$_gh_source" == variable ]]; then
+            _gh_example="msg=@-; gh pr $_gh_sub 1 --body \"\$msg\""
+            _gh_tag="$_gh_tag-var"
+        fi
+        for _gh_delimiter in "'DOC'" DOC; do
+            assert_allow "$_gh_sub $_gh_source example in cat heredoc ($_gh_delimiter)" \
+                "cat <<$_gh_delimiter
+$_gh_example
+DOC"
+        done
+        assert_deny_tag "$_gh_sub $_gh_source body in an interpreted heredoc" \
+            "sh <<'DOC'
+$_gh_example
+DOC" "$REPO_ROOT" "$_gh_tag"
+    done
+done
+assert_allow "title-only edit documents the body option" \
+    "gh issue edit 123 --title 'Document --body @- behavior'"
+assert_allow "a title can consist of the option name" \
+    "gh issue edit --title '--body' @-"
+assert_allow "an API field value documents a raw-field option" \
+    "gh api example -f 'body=Use -f body=@- as an example.'"
+assert_allow "a single-quoted variable name is literal body text" \
+    "msg=@-; gh issue edit 1 --body '\$msg'"
+assert_deny_tag "a command substitution inherits an earlier body assignment" \
+    'msg=@-; printf "%s" "$(gh pr comment 1 --body "$msg")"' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "a variable set only in a substitution does not supply the outer body" \
+    'printf "%s" "$(msg=@-)"; gh pr comment 1 --body "$msg"'
+assert_deny_tag "an executable body option after quoted documentation still matches" \
+    "gh issue edit 1 --title 'Document --body @-' --body @-" "$REPO_ROOT" "gh-edit-body-literal-at"
+assert_deny_tag "a real raw field after a field documenting the option still matches" \
+    "gh api example -f 'title=Document -f body=@-' -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "a redirect adjacent to the marker ends the body word" \
+    "gh pr comment 1 --body @->/dev/null" "$REPO_ROOT" "gh-comment-body-literal-at"
+assert_allow "a quoted redirect belongs to the body value" \
+    "gh pr comment 1 --body '@->/dev/null'"
+assert_deny_tag "a quoted heredoc example leaves the following real command visible" \
+    "printf '%s' \"<<'DOC'\"
+gh issue edit 1 --body @-
+DOC" "$REPO_ROOT" "gh-edit-body-literal-at"
+
 # --- gh pr/issue comment|edit --body @path (literal-@ data loss) ---
 assert_deny_tag "raw API field rejects literal stdin marker" \
     "gh api repos/o/r/issues/1/comments -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
