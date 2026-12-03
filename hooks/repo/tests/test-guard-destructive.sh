@@ -535,6 +535,101 @@ assert_allow "#3757: gh label delete no longer asks by default (reversible)" \
 assert_ask "Ask for gh release delete" \
     "gh release delete v1.0"
 
+# loom#5260: right-hand anchor so `gh release delete` doesn't substring-match
+# `gh release delete-asset` (a distinct, far-less-destructive subcommand that only removes
+# one uploaded artifact, not the whole release/tag).
+assert_ask "#5260: output redirection ends the release subcommand word" \
+    "gh release delete>output.log example-tag"
+assert_ask "#5260: input redirection ends the release subcommand word" \
+    "gh release delete<input.txt example-tag"
+assert_ask "#5260: double-quoted delete subcommand still asks" \
+    'gh release "delete" example-tag'
+assert_ask "#5260: single-quoted delete subcommand still asks" \
+    "gh release 'delete' example-tag"
+assert_ask "#5260: trailing empty quotes on delete subcommand still asks" \
+    'gh release delete"" example-tag'
+assert_allow "#5260: redirecting asset deletion still allows" \
+    "gh release delete-asset>output.log example-tag example.txt"
+assert_allow "#5260: quoted delete-asset subcommand still allows" \
+    'gh release "delete-asset" example-tag example.txt'
+
+# Bash decodes this neutral word to "blue". The static tokenizer leaves its
+# hex escape unresolved, which matters in a verb or option but not in data.
+ansi_word="\$'b\\x6cue'"
+assert_ask "#5260: unresolved ANSI-C release verb asks" \
+    "gh release $ansi_word --help"
+assert_allow "#5260: unresolved release view operand is data" \
+    "gh release view $ansi_word --help"
+assert_allow "#5260: a literal ANSI-C verb still resolves" \
+    "gh release \$'list' --help"
+assert_ask "#5260: a physical newline in an ANSI-C verb stays in one unresolved word" \
+    "gh release \$'blue
+sky' --help"
+assert_allow "#5260: an escaped apostrophe and semicolon stay inside the argument" \
+    "gh release view \$'team\\'s; blue' --help"
+
+# These quoting cases exercise both the release and Docker checks through
+# the hook. Feed it command text so Bash does not expand the escapes first.
+for escape in a b e E f n r t v; do
+    assert_allow "#5260: ANSI-C escape $escape stays in the release verb" \
+        "gh release \$'delete\\$escape' --help"
+done
+assert_allow "ANSI-C whitespace in shell assignments" \
+    "NL=\$'\n' TAB=\$'\t' echo ok"
+assert_allow "ANSI-C whitespace in IFS before rm" \
+    "IFS=\$'\n' rm -v foo"
+assert_allow "ANSI-C whitespace in env assignments" \
+    "env A=\$'1\n2' B=\$'3\n4' echo hi"
+assert_allow "ssh tr takes two quoted whitespace arguments" \
+    "ssh host tr \$'\t' \$'\n'"
+assert_allow "find passes quoted whitespace to printf" \
+    "find . -exec printf \$'\t' \$'\n' {} +"
+assert_allow "docker exec passes quoted whitespace to tr" \
+    "docker exec app tr \$'\t' \$'\n'"
+assert_allow "kubectl exec passes quoted whitespace to tr" \
+    "kubectl exec pod -- tr \$'\t' \$'\n'"
+assert_allow "ssh grep takes two quoted patterns containing tabs" \
+    "ssh host grep -F \$'a\tb' \$'c\td'"
+assert_allow "unresolved shell assignment values before echo" \
+    "NL=\$'\x0a' TAB=\$'\x09' echo ok"
+assert_allow "unresolved IFS before rm" \
+    "IFS=\$'\x0a' rm -v foo"
+assert_allow "unresolved env assignment values before echo" \
+    "env A=\$'\x0a' B=\$'\x09' echo hi"
+assert_allow "wrapped env assignments with unresolved values before rm" \
+    "ssh host env NL=\$'\x0a' TAB=\$'\x09' rm -v foo"
+assert_allow "a gh path in an env assignment is data" \
+    "ssh host env TOOL=\$'\x0a'/gh release $ansi_word --help"
+assert_allow "a Docker path in an env assignment is data" \
+    "ssh host env TOOL=\$'\x0a'/docker rm -v foo"
+assert_allow "two unresolved tr operands at the end of an ssh command" \
+    "ssh host tr \$'\x09' \$'\x0a'"
+assert_ask "#5260: release deletion after an unresolved assignment still asks" \
+    "NL=\$'\x0a' gh release 'delete' --help"
+assert_ask "#5823: volume removal after an unresolved env assignment still asks" \
+    "env NL=\$'\x0a' docker rm '-v' --help"
+
+assert_allow "#5260: gh release delete-asset no longer false-asks" \
+    "gh release delete-asset v0.18.0 repo-daemon-aarch64-unknown-linux-gnu -y"
+
+assert_allow "#5260: gh release delete-asset after a ; separator no longer false-asks" \
+    "git status; gh release delete-asset v0.18.0 asset.tar.gz -y"
+
+assert_allow "#5260: gh release delete-asset after a && separator no longer false-asks" \
+    "gh release upload v0.18.0 asset.tar.gz && gh release delete-asset v0.18.0 old-asset.tar.gz -y"
+
+assert_allow "#5260: sudo-wrapped gh release delete-asset no longer false-asks" \
+    "sudo gh release delete-asset v0.18.0 asset.tar.gz -y"
+
+assert_allow "#5260: other gh release subcommands remain unaffected (list)" \
+    "gh release list"
+
+assert_allow "#5260: other gh release subcommands remain unaffected (view)" \
+    "gh release view v1.0"
+
+assert_allow "#5260: other gh release subcommands remain unaffected (create)" \
+    "gh release create v1.0"
+
 # --- #3756: ask-tier command-position anchoring + literal-text redaction ---
 # The ASK_PATTERNS loop used to grep bare, unanchored substrings against a copy
 # that was only comment-stripped (never literal-redacted), so an ask-phrase that
@@ -578,8 +673,95 @@ assert_ask_env "#3756/#3757: chained 'git status && gh issue close' asks when op
 assert_allow "Allow aws s3 ls (read-only, #3593)" \
     "aws s3 ls"
 
-assert_ask "Ask for docker rm" \
+# loom#5823: a bare/ID/name-only `docker rm` no longer asks — it cannot destroy
+# images, volumes, or networks, only container instances. See the `-v`/
+# `--volumes` cases below for the variant that still asks.
+assert_allow "#5823: bare docker rm (no -v) no longer asks" \
     "docker rm my-container"
+
+# #5823: self-scoped shapes from the issue's own guard-decision-log evidence.
+assert_allow "#5823: docker ps --filter ancestor piped into xargs docker rm -f" \
+    'docker ps -a --filter ancestor=ubuntu:24.04 -q | xargs -r docker rm -f'
+assert_allow "#5823: bare docker rm -f with multiple container IDs" \
+    "docker rm -f df60ea7c97d4 53e1711f53d2 4429725527f7"
+assert_allow "#5823: docker ps filter piped into xargs docker rm -f, trailing pipe to tail" \
+    'docker ps -a --filter ancestor=ubuntu:24.04 -q | xargs -r docker rm -f 2>&1 | tail -5'
+
+# #5823: the volume-destroying variant (-v / --volumes) is the shape that
+# actually can take out state a different container still depends on, so it
+# stays covered at the ask tier even though it targets a self-named container.
+assert_ask "#5823: docker rm -v (volumes flag) still asks" \
+    "docker rm -v my-container"
+assert_ask "#5823: docker rm --volumes still asks" \
+    "docker rm --volumes my-container"
+assert_ask "#5823: docker rm -fv (combined short flags with v) still asks" \
+    "docker rm -fv my-container"
+
+for volume_flag in --volumes -v -fv; do
+    for value in 1 t T true True TRUE; do
+        assert_ask "#5823: $volume_flag=$value enables volume removal" \
+            "docker rm $volume_flag=$value my-container"
+    done
+    for value in 0 f F false False FALSE; do
+        assert_allow "#5823: $volume_flag=$value disables volume removal" \
+            "docker rm $volume_flag=$value my-container"
+    done
+    assert_ask "#5823: $volume_flag with an unresolved setting asks" \
+        "docker rm $volume_flag=\"\$REMOVE_VOLUMES\" --help"
+    assert_allow "#5823: a later false overrides unresolved $volume_flag" \
+        "docker rm $volume_flag=\$REMOVE_VOLUMES --volumes=false --help"
+    assert_ask "#5823: unresolved $volume_flag overrides an earlier false" \
+        "docker rm --volumes=false $volume_flag=\$REMOVE_VOLUMES --help"
+done
+assert_ask "#5823: unresolved ANSI-C word in Docker option position asks" \
+    "docker rm $ansi_word --help"
+assert_allow "#5823: unresolved Docker operand after the terminator is data" \
+    "docker rm --help -- $ansi_word"
+assert_ask "#5823: an explicit value on a later flag leaves v enabled" \
+    "docker rm -vf=false my-container"
+assert_ask "#5823: a quoted true value enables volume removal" \
+    'docker rm --volumes="true" my-container'
+assert_allow "#5823: a quoted false value disables volume removal" \
+    'docker rm --volumes="false" my-container'
+for volume_flag in --volumes -v -fv; do
+    assert_ask "#5823: double-quoted bare $volume_flag still asks" \
+        "docker rm \"$volume_flag\" my-container"
+    assert_ask "#5823: single-quoted bare $volume_flag still asks" \
+        "docker rm '$volume_flag' my-container"
+    assert_ask "#5823: double-quoted whole $volume_flag=true asks" \
+        "docker rm \"$volume_flag=true\" my-container"
+    assert_ask "#5823: single-quoted whole $volume_flag=1 asks" \
+        "docker rm '$volume_flag=1' my-container"
+    assert_allow "#5823: double-quoted whole $volume_flag=false allows" \
+        "docker rm \"$volume_flag=false\" my-container"
+    assert_allow "#5823: single-quoted whole $volume_flag=0 allows" \
+        "docker rm '$volume_flag=0' my-container"
+done
+assert_ask "#5823: double-quoted whole -vf=false leaves v enabled" \
+    'docker rm "-vf=false" my-container'
+assert_ask "#5823: single-quoted whole -vf=false leaves v enabled" \
+    "docker rm '-vf=false' my-container"
+assert_ask "#5823: help-only invocation with value-quoted --volumes=\"true\" asks" \
+    'docker rm --volumes="true" --help'
+assert_ask "#5823: help-only invocation with whole-quoted \"--volumes=true\" asks" \
+    'docker rm "--volumes=true" --help'
+assert_allow "#5823: help-only invocation with whole-quoted \"--volumes=false\" allows" \
+    'docker rm "--volumes=false" --help'
+assert_ask "#5823: mid-word quoted --\"volumes\"=true asks" \
+    'docker rm --"volumes"=true my-container'
+assert_ask "#5823: backslash-escaped --volumes\\=true asks" \
+    'docker rm --volumes\=true my-container'
+assert_allow "#5823: backslash-escaped --volumes\\=false allows" \
+    'docker rm --volumes\=false my-container'
+assert_ask "#5823: piped xargs with quoted \"-v\" asks" \
+    'docker ps -a -q | xargs -r docker rm "-v"'
+assert_allow "#5823: flags after -- terminator are container names, not options" \
+    "docker rm -- -v"
+
+# #5823: a container name that merely CONTAINS "-v" must not false-match the
+# volume-flag heuristic — the flag detection is whitespace-boundary-anchored.
+assert_allow "#5823: container name containing '-v' substring does not false-ask" \
+    "docker rm my-container-v1"
 
 assert_ask "Ask for docker rmi" \
     "docker rmi my-image"
@@ -850,8 +1032,8 @@ assert_allow "Cloud: aws sns list-topics is read-only (allow, #3595)" \
     "aws sns list-topics"
 
 # --- Docker verbs unchanged: mutating asks, read-only allowed (toggle on) ---
-assert_ask "Cloud: docker rm still asks" \
-    "docker rm my-container"
+assert_ask "Cloud: docker rm -v still asks" \
+    "docker rm -v my-container"
 assert_ask "Cloud: docker stop still asks" \
     "docker stop my-container"
 assert_allow "Cloud: docker ps still allowed (read-only)" \
@@ -873,30 +1055,30 @@ assert_allow "Cloud config-off: aws ec2 run-instances allowed" \
     "aws ec2 run-instances --image-id ami-123" "$CLOUD_OFF_REPO"
 assert_allow "Cloud config-off: aws lambda invoke allowed (#3595)" \
     "aws lambda invoke --function-name f out.json" "$CLOUD_OFF_REPO"
-assert_allow "Cloud config-off: docker rm allowed" \
-    "docker rm my-container" "$CLOUD_OFF_REPO"
+assert_allow "Cloud config-off: docker rm -v allowed" \
+    "docker rm -v my-container" "$CLOUD_OFF_REPO"
 
 # --- Default-on (absent/malformed config) still asks on mutating cloud calls ---
 assert_ask "Cloud config-absent: aws ec2 terminate-instances still asks" \
     "aws ec2 terminate-instances --instance-ids i-1234" "$CLOUD_ABSENT_REPO"
 assert_ask "Cloud malformed-config: aws ec2 run-instances still asks" \
     "aws ec2 run-instances --image-id ami-123" "$CLOUD_BAD_REPO"
-assert_ask "Cloud config-on: docker rm still asks" \
-    "docker rm my-container" "$CLOUD_ON_REPO"
+assert_ask "Cloud config-on: docker rm -v still asks" \
+    "docker rm -v my-container" "$CLOUD_ON_REPO"
 
 # --- Env override: LOOM_GUARD_CLOUD=0 bypasses even when config says true ---
 assert_allow_env "LOOM_GUARD_CLOUD=0 overrides config-on: aws ec2 terminate allowed" \
     "LOOM_GUARD_CLOUD=0" "aws ec2 terminate-instances --instance-ids i-1234" "$CLOUD_ON_REPO"
 assert_allow_env "LOOM_GUARD_CLOUD=0: aws lambda invoke allowed (#3595)" \
     "LOOM_GUARD_CLOUD=0" "aws lambda invoke --function-name f out.json" "$CLOUD_ON_REPO"
-assert_allow_env "LOOM_GUARD_CLOUD=0: docker rm allowed" \
-    "LOOM_GUARD_CLOUD=0" "docker rm my-container" "$CLOUD_ON_REPO"
+assert_allow_env "LOOM_GUARD_CLOUD=0: docker rm -v allowed" \
+    "LOOM_GUARD_CLOUD=0" "docker rm -v my-container" "$CLOUD_ON_REPO"
 
 # --- Env override: LOOM_GUARD_CLOUD=1 forces on even when config says false ---
 assert_ask_env "LOOM_GUARD_CLOUD=1 overrides config-off: aws ec2 terminate asks" \
     "LOOM_GUARD_CLOUD=1" "aws ec2 terminate-instances --instance-ids i-1234" "$CLOUD_OFF_REPO"
-assert_ask_env "LOOM_GUARD_CLOUD=1 overrides config-off: docker rm asks" \
-    "LOOM_GUARD_CLOUD=1" "docker rm my-container" "$CLOUD_OFF_REPO"
+assert_ask_env "LOOM_GUARD_CLOUD=1 overrides config-off: docker rm -v asks" \
+    "LOOM_GUARD_CLOUD=1" "docker rm -v my-container" "$CLOUD_OFF_REPO"
 
 # --- Catastrophic denies are NOT gated by the cloud toggle (stay hard denies) ---
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rb still denied" \
@@ -9546,6 +9728,8 @@ assert_allow "loom#7288: for-loop with escaped-quote exact-phrase --search allow
     "for q in \"catastrophic:${_P_S3RB}\"; do gh issue list --search \"\\\"\$q\\\"\" --limit 5; done"
 assert_allow "loom#7515: for-loop with echo and jq --arg filter script allows" \
     "for p in \"catastrophic:${_P_S3RB}\"; do echo \"=== \$p ===\"; jq -r --arg p \"XX\" 'select(.pattern == \$p) | .ts' log.jsonl; done"
+assert_allow "query and loop masks both apply to the same command" \
+    "grep '${_P_DPRUNE}' notes; for item in '${_P_S3RB}'; do echo \"\$item\"; done"
 assert_allow "loom#7498: for-loop word-list with escaped backticks allows" \
     "for q in \"sql-ddl\" \"\\\`catastrophic:${_P_S3RB}\\\`\"; do gh issue list --search \"\$q\" --limit 5; done"
 assert_allow "inert loop word containing an escaped double quote allows" \

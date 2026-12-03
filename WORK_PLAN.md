@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-03T00:24:41Z (snapshot; compare against live labels)_
+_Generated: 2026-12-03T04:27:09Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -11,6 +11,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#770**: fix: cut CHANGELOG version headings on bump and gate on a matching heading *(held: champion critical-file hold)*
 - **#885**: fix(guard): mask file-write heredocs, keep the denial floor when awk fails, stop two false-asks *(held: guard hook)*
 - **#886**: fix: name the safe replacement in the stash-scope asks *(held: guard hook)*
+- **#887**: fix(guard): resolve proven managed-worktree paths in force-operation checks *(held: guard hook)*
 - **#891**: fix(guard): port Loom write-confinement, SQL exec-gate, cloud retiering, mkdir and cargo-clean fixes *(held: guard hook)*
 - **#892**: fix: verify ownership before retiring files and align resync preview *(held: downstream file removal)*
 
@@ -60,6 +61,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#770**: fix: cut CHANGELOG version headings on bump and gate on a matching heading — closes #769 *(held: champion critical-file hold)*
 - **#885**: fix(guard): mask file-write heredocs, keep the denial floor when awk fails, stop two false-asks *(held: guard hook)*
 - **#886**: fix: name the safe replacement in the stash-scope asks *(held: guard hook)*
+- **#887**: fix(guard): resolve proven managed-worktree paths in force-operation checks *(held: guard hook)*
 - **#891**: fix(guard): port Loom write-confinement, SQL exec-gate, cloud retiering, mkdir and cargo-clean fixes *(held: guard hook)*
 - **#892**: fix: verify ownership before retiring files and align resync preview — closes #890 *(held: downstream file removal)*
 
@@ -86,14 +88,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 5 |
+| Operator merge-risk holds | 6 |
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 5 |
 | PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 5 |
+| Approved PRs awaiting merge | 6 |
 | Curated | 6 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
