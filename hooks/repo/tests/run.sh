@@ -398,6 +398,7 @@ else
         print_failures "$PCM_OUT"
     else
         printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-primary-checkout.sh" "$PCM_PASS"
+        strip_ansi "$PCM_OUT" | sed -n '/100 KB single-line substitution body/p'
     fi
     PASS=$((PASS + PCM_PASS))
     FAIL=$((FAIL + PCM_FAIL))

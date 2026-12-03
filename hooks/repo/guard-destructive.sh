@@ -1613,19 +1613,20 @@ function bs_escaped(s, i,   bs, p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+function subst_depth(s, d, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
-    n = length(s)
+    n = split(s, C, "")
     split("", d)
     split("", kind)
     split("", qs)            # qs[k] — inner-shell open quote char at depth k
     dep = 0
     i = 1
     while (i <= n) {
-        c = substr(s, i, 1)
-        if (!bs_escaped(s, i)) {
+        c = C[i]
+        # Only syntax characters consult the preceding backslash run.
+        if ((c == BQ || c == SQ || c == DQ || c == "$" || c == "(" || c == ")") && !bs_escaped(s, i)) {
             inq = (dep > 0) ? qs[dep] : ""
             # A backtick span ends at the next unescaped backtick whatever the
             # inner text quotes, so its close is resolved BEFORE the quote-state
@@ -1641,7 +1642,7 @@ function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 if (c == inq) { qs[dep] = ""; d[i] = dep; i++; continue }
                 if (inq == SQ) { d[i] = dep; i++; continue }
                 # inq == DQ: only `$(` and a backtick still act.
-                if (c == "$" && i < n && substr(s, i + 1, 1) == "(") {
+                if (c == "$" && i < n && C[i + 1] == "(") {
                     dep++
                     kind[dep] = "P"
                     qs[dep] = ""
@@ -1670,7 +1671,7 @@ function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 i++
                 continue
             }
-            if (c == "$" && i < n && substr(s, i + 1, 1) == "(") {
+            if (c == "$" && i < n && C[i + 1] == "(") {
                 dep++
                 kind[dep] = "P"
                 qs[dep] = ""
@@ -3346,15 +3347,15 @@ dequote_inert_spans() {
     END {
         s = buf
         out = ""
-        n = length(s)
+        n = split(s, C, "")
         i = 1
         while (i <= n) {
-            c = substr(s, i, 1)
+            c = C[i]
             if (c == DQ || c == SQ) {
                 # Find the matching close quote.
                 endpos = 0
                 for (j = i + 1; j <= n; j++) {
-                    if (substr(s, j, 1) == c) { endpos = j; break }
+                    if (C[j] == c) { endpos = j; break }
                 }
                 if (endpos == 0) {
                     # Unterminated: emit the rest verbatim and stop.
@@ -3802,14 +3803,14 @@ strip_datasink_literals() {
     END {
         s = buf
         n = length(s)
-        subst_depth(s, sdep)   # per-byte `$( )`/backtick depth (repo#439, #453)
+        subst_depth(s, sdep, C)   # Populate depth and characters in the same pass.
         out = ""
         i = 1
         atcmd = 1     # at the start of a simple command (command-word position)
         sink = 0      # inside an echo/printf data-sink command
         redir = 0     # the previous token was a redirection operator (repo#197)
         while (i <= n) {
-            c = substr(s, i, 1)
+            c = C[i]
             # A shell separator resets to command-word position.
             if (c == ";" || c == "&" || c == "|" || c == "\n") {
                 out = out c; i++; atcmd = 1; sink = 0; redir = 0; continue
@@ -3833,7 +3834,7 @@ strip_datasink_literals() {
                 tok = ""
                 j = i
                 while (j <= n) {
-                    cc = substr(s, j, 1)
+                    cc = C[j]
                     if (cc == " " || cc == "\t" || cc == ";" || cc == "&" || cc == "|" || cc == "\n") break
                     tok = tok cc
                     j++
@@ -3907,7 +3908,7 @@ strip_datasink_literals() {
                 # trusted_close() uses, so `\\"` (escaped BACKSLASH, live
                 # quote) still closes.
                 for (j = i + 1; j <= n; j++) {
-                    if (substr(s, j, 1) == qc && !(qc == DQ && bs_escaped(s, j)) && \
+                    if (C[j] == qc && !(qc == DQ && bs_escaped(s, j)) && \
                         (qc != DQ || sdep[j] == sdep[i])) { ci = j; break }
                 }
                 # Redact only when the depth-matched close AGREES with the
@@ -3933,7 +3934,7 @@ strip_datasink_literals() {
                 # source), while leaving BOTH escape-blind is the #548 bypass.
                 cn = 0
                 for (j = i + 1; j <= n; j++) {
-                    if (substr(s, j, 1) == qc && !(qc == DQ && bs_escaped(s, j))) { cn = j; break }
+                    if (C[j] == qc && !(qc == DQ && bs_escaped(s, j))) { cn = j; break }
                 }
                 if (cn != ci) ci = 0
                 if (ci == 0) {
@@ -4110,6 +4111,12 @@ mask_ask_positional_args() {
 # deliberately NOT matched, so the guard's own `echo '<json>' | guard-destructive.sh`
 # self-test still redacts and no longer false-blocks (#53). Emits "yes"/"no".
 command_has_shell_segment() {
+    # Every shell basename below ends in sh. Keep continued lines on the
+    # parser path in case a continuation joins pieces of a command word.
+    case "$1" in
+        *sh*|*xargs*|*parallel*|*$'\n'*) ;;
+        *) echo no; return ;;
+    esac
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK"'
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
@@ -4829,6 +4836,7 @@ lifecycle_or_cloud_reason() {
     # each embedded newline, hard-denying inert quoted prose).
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
+        if (!index(buf, "\n") && buf !~ /halt|reboot|poweroff|shutdown|init|az|gcloud/) exit
         n = ml_segment(buf, segs)
         for (i = 1; i <= n; i++) {
             seg = segs[i]
@@ -11687,6 +11695,7 @@ systemctl_ask_reason() {
         return ""
     }
     {
+        if (!index(cw_unq($0), "systemctl")) next
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
@@ -11767,6 +11776,7 @@ ssh_cat_ask_reason() {
         return ""
     }
     {
+        if (!index($0, "/.ssh/")) next
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
@@ -11841,6 +11851,7 @@ printenv_ask_reason() {
         return ""
     }
     {
+        if (!index(cw_unq($0), "printenv")) next
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
@@ -12746,6 +12757,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
     DQ = sprintf("%c", 34)   # double quote
     out = ""
     qsplit_nops = 0
+    if (s !~ /[;&|\\]/) return s
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     i = 1
     while (i <= n) {
@@ -12822,7 +12834,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
-            if (join_lines_only || !has_live_subst(inner)) {
+            if (join_lines_only || inner !~ /[;&|]/ || !has_live_subst(inner)) {
                 # Joining lines preserves the entire span. During segmentation,
                 # only an inert span keeps its separators literal.
                 out = out substr(s, i, ci - i + 1)
@@ -12976,6 +12988,7 @@ function cmd_is_prefix(b) {
     return (cmd_is_keyword(b) || cmd_is_launcher(b))
 }
 function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C) {
+    if (s !~ /[ \t]/) return s
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space

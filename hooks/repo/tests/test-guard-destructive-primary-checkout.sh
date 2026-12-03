@@ -630,31 +630,47 @@ assert_allow_env "40 KB single-line substitution body before worktree commit is 
 # pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
 # under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
 # regression without flaking under CI load.
-_pc_100k=$(printf '%*s' 102400 '' | tr ' ' a)
-_pc_100k_out="$PC_REGISTRY_DIR/pcm-100k.out"
-rm -f "$_pc_100k_out"
-make_input "echo \"\$(${_pc_100k})\"; git commit -m z" "$PC_REPO" > "$PC_REGISTRY_DIR/pcm-100k.in"
-env LOOM_SWEEP_ID=step-builder-1-1 "$GUARD" < "$PC_REGISTRY_DIR/pcm-100k.in" > "$_pc_100k_out" 2>&1 &
-_pc_100k_pid=$!
-_pc_100k_timed_out=1
-for ((_pc_i = 0; _pc_i < 100; _pc_i++)); do
-    if ! kill -0 "$_pc_100k_pid" 2>/dev/null; then
-        _pc_100k_timed_out=0
-        break
-    fi
-    sleep 0.1
-done
+# Use a monotonic deadline and reap the whole hook pipeline on timeout. The
+# elapsed time and decision are included for both outcomes in the CI log.
 TOTAL=$((TOTAL + 1))
-if [[ "$_pc_100k_timed_out" -eq 0 ]] && jq -e '.hookSpecificOutput.permissionDecision == "deny"' < "$_pc_100k_out" >/dev/null 2>&1; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138)"
+if _pc_100k_result=$(LOOM_SWEEP_ID=step-builder-1-1 python3 - "$GUARD" "$PC_REPO" <<'PYTHON'
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+command = 'echo "$(' + 'a' * 102400 + ')"; git commit -m z'
+payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": sys.argv[2]}).encode()
+limit = 10
+timed_out = False
+start = time.monotonic()
+with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      start_new_session=True) as hook:
+    try:
+        output, _ = hook.communicate(payload, timeout=max(0, limit - (time.monotonic() - start)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(hook.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        output, _ = hook.communicate()
+elapsed = time.monotonic() - start
+try:
+    decision = json.loads(output)["hookSpecificOutput"]["permissionDecision"]
+except (ValueError, KeyError, TypeError):
+    decision = "invalid output" if output.strip() else "no decision"
+print(f"elapsed={elapsed:.3f}s, decision={decision}, timed_out={timed_out}")
+sys.exit(0 if decision == "deny" and not timed_out and elapsed <= limit else 1)
+PYTHON
+); then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
 else
-    pkill -P "$_pc_100k_pid" 2>/dev/null || true
-    kill "$_pc_100k_pid" 2>/dev/null || true
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138)"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
 fi
-wait "$_pc_100k_pid" 2>/dev/null || true
-rm -f "$PC_REGISTRY_DIR/pcm-100k.in" "$_pc_100k_out"
-unset _pc_40k _pc_7 _pcm_pad _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
+unset _pc_40k _pc_7 _pcm_pad _pc_100k_result
 
 # Behavioural pin for the one-true-awk quadratic behind that row (#16267,
 # rewritten to drive the guard's verdict without extracting internal function
