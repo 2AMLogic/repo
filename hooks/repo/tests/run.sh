@@ -17,6 +17,8 @@
 # test-guard-destructive.sh (the full guard regression suite),
 # test-guard-destructive-force-scope.sh (the force-op scope family ported from
 # the Loom guard, in its own file),
+# test-guard-destructive-filesink-heredoc.sh (file-write heredocs vs. the
+# catastrophic scan, loom#9870, and the floor's awk independence),
 # test-session-start-handoff.sh, test-install-claude-md-markers.sh,
 # test-install-sidecar-untracking.sh, test-install-guard-coexistence.sh,
 # test-install-codex-skill.sh,
@@ -221,7 +223,13 @@ expect ask   "git push --force (no branch)"    "$WORK_REPO" "git push --force"
 expect ask   "git reset --hard"                "$WORK_REPO" "git reset --hard HEAD~1"
 expect ask   "git clean -fd"                   "$WORK_REPO" "git clean -fd"
 expect ask   "kubectl delete"                  "$WORK_REPO" "kubectl delete pod mypod"
-expect ask   "docker rm"                       "$WORK_REPO" "docker rm mycontainer"
+# docker rm is narrowed to its volume-destroying variant (loom#5823): a bare
+# `docker rm <container>` only removes container instances, so it no longer asks.
+expect allow "docker rm (bare, loom#5823)"       "$WORK_REPO" "docker rm mycontainer"
+expect ask   "docker rm -v (volumes)"            "$WORK_REPO" "docker rm -v mycontainer"
+# gh release delete stays an ungated ask; delete-asset no longer false-asks (loom#5260).
+expect ask   "gh release delete" "$WORK_REPO" "gh release delete v1.0"
+expect allow "gh release delete-asset (loom#5260)" "$WORK_REPO" "gh release delete-asset v1.0 a.tar.gz -y"
 expect ask   "cat ~/.ssh/id_rsa"               "$WORK_REPO" "cat ~/.ssh/id_rsa"
 # gh pr close is reversible -> allowed by default, ask is opt-IN (loom#3757).
 expect allow "gh pr close (reversible, default)" "$WORK_REPO" "gh pr close 42"
@@ -353,6 +361,40 @@ else
     PASS=$((PASS + FO_PASS))
     FAIL=$((FAIL + FO_FAIL))
     record_suite "test-guard-destructive-force-scope.sh" "$FO_PASS" "$FO_FAIL" "force-op scope: same-command \$NAME resolution"
+fi
+
+# Direct file-write heredocs vs. the catastrophic scan (loom#9870) and the
+# denial floor's independence from awk. Its own file, same delegation shape as
+# the full regression suite above.
+echo
+echo "-- test-guard-destructive-filesink-heredoc.sh (delegated suite) --"
+FS_TEST="$TESTS_DIR/test-guard-destructive-filesink-heredoc.sh"
+if [[ ! -f "$FS_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-guard-destructive-filesink-heredoc.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-guard-destructive-filesink-heredoc.sh" "$FS_TEST"
+else
+    FS_OUT="$(bash "$FS_TEST" 2>&1)"
+    FS_STATUS=$?
+    FS_PASS="$(suite_count Passed "$FS_OUT")"
+    FS_FAIL="$(suite_count Failed "$FS_OUT")"
+    if ! [[ "$FS_PASS" =~ ^[0-9]+$ && "$FS_FAIL" =~ ^[0-9]+$ ]]; then
+        FS_PASS=0
+        FS_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-destructive-filesink-heredoc.sh" "$FS_STATUS"
+        strip_ansi "$FS_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$FS_STATUS" -ne 0 || "$FS_FAIL" -ne 0 ]]; then
+        [[ "$FS_FAIL" -eq 0 ]] && FS_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-destructive-filesink-heredoc.sh" "$FS_PASS" "$FS_FAIL" "$FS_STATUS"
+        print_failures "$FS_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-filesink-heredoc.sh" "$FS_PASS"
+    fi
+    PASS=$((PASS + FS_PASS))
+    FAIL=$((FAIL + FS_FAIL))
+    record_suite "test-guard-destructive-filesink-heredoc.sh" "$FS_PASS" "$FS_FAIL" "file-write heredocs"
 fi
 
 # The SessionStart handoff hook ships its own suite rather than inline cases:
