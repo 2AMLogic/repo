@@ -64,6 +64,7 @@ for _guard_env_var in \
     REPO_GUARD_MOUNTS_FILE LOOM_GUARD_MOUNTS_FILE \
     REPO_GUARD_SCRATCH_ROOT LOOM_GUARD_SCRATCH_ROOT \
     REPO_GUARD_WORKTREE_ISOLATION LOOM_GUARD_WORKTREE_ISOLATION \
+    REPO_GUARD_GIT_READ_TREE LOOM_GUARD_GIT_READ_TREE \
     LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_ROLE; do
     unset "$_guard_env_var"
 done
@@ -266,6 +267,31 @@ assert_ask_reason_matches() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd"
         echo -e "       Expected: ask with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
+# Assert the guard denies AND the deny reason matches an extended regex.
+assert_deny_reason_matches() {
+    local description="$1"
+    local cmd="$2"
+    local pattern="$3"
+    local cwd="${4:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+
+    local output reason
+    output=$(run_guard "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny with reason matching /$pattern/"
         echo -e "       Got: $output"
     fi
 }
@@ -9857,6 +9883,259 @@ assert_deny "#721: wrangler d1 execute --command DDL is denied" \
     "wrangler d1 execute DB --command \"$_H_DDL users\""
 assert_deny "#721: heredoc DDL on a non-masked line outside body is denied" \
     "cat > /tmp/b.md <<'EOF'"$'\n'"ok"$'\n'"EOF"$'\n'"psql -c '$_H_DDL users'"
+
+# =========================================================================
+# gitReadTree tier toggle (2AMLogic/loom#16469): default ask, opt-in deny
+# =========================================================================
+echo "--- gitReadTree tier toggle (default ask, opt-in deny) ---"
+
+RT_DEFAULT_REPO=$(make_sql_repo '{}')
+RT_LOOM_DENY_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"deny"}}')
+RT_NULL_REPO=$(make_sql_repo '{"guards":{"gitReadTree":null}}')
+RT_OFF_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"off"}}')
+RT_ALLOW_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"allow"}}')
+RT_BOOL_REPO=$(make_sql_repo '{"guards":{"gitReadTree":false}}')
+
+RT_MALFORMED_REPO=$(mktemp -d 2>/dev/null)
+git -C "$RT_MALFORMED_REPO" init -q >/dev/null 2>&1
+mkdir -p "$RT_MALFORMED_REPO/.loom"
+printf '%s' '{not-json' > "$RT_MALFORMED_REPO/.loom/config.json"
+
+RT_REPO_SKILL_DENY=$(mktemp -d 2>/dev/null)
+git -C "$RT_REPO_SKILL_DENY" init -q >/dev/null 2>&1
+mkdir -p "$RT_REPO_SKILL_DENY/.claude/skills/repo"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_REPO_SKILL_DENY/.claude/skills/repo/config.json"
+
+RT_PROJECT_DENY=$(mktemp -d 2>/dev/null)
+git -C "$RT_PROJECT_DENY" init -q >/dev/null 2>&1
+mkdir -p "$RT_PROJECT_DENY/.loom-project" "$RT_PROJECT_DENY/.loom"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_PROJECT_DENY/.loom-project/project.json"
+printf '%s' '{"guards":{"gitReadTree":"ask"}}' > "$RT_PROJECT_DENY/.loom/config.json"
+
+RT_PRECEDENCE_REPO=$(mktemp -d 2>/dev/null)
+git -C "$RT_PRECEDENCE_REPO" init -q >/dev/null 2>&1
+mkdir -p "$RT_PRECEDENCE_REPO/.claude/skills/repo" "$RT_PRECEDENCE_REPO/.loom"
+printf '%s' '{"guards":{"gitReadTree":"ask"}}' > "$RT_PRECEDENCE_REPO/.claude/skills/repo/config.json"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_PRECEDENCE_REPO/.loom/config.json"
+
+# A project-tier read-tree preference must leave existing scalar and array guards alone.
+RT_OTHER_GUARDS=$(make_sql_repo '{"guards":{"reversibleGh":false,"rmAllowDirs":["/srv/clones"]}}')
+mkdir -p "$RT_OTHER_GUARDS/.loom-project"
+printf '%s' '{"guards":{"reversibleGh":true,"rmAllowDirs":[]}}' > "$RT_OTHER_GUARDS/.loom-project/project.json"
+assert_allow "gitReadTree project tier leaves reversibleGh on its original config" \
+    "gh issue close 42" "$RT_OTHER_GUARDS"
+assert_allow "gitReadTree project tier leaves rmAllowDirs on its original config" \
+    "rm -rf /srv/clones/example" "$RT_OTHER_GUARDS"
+
+# Check the command word both directly and when deciding if a pipeline runs shell input.
+assert_allow "gitReadTree: env -i echo prints the git arguments" \
+    "env -i echo git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: env split-string printf prints the subcommand name" \
+    "env -S 'printf %s' read-tree" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: short split-string prints with a quoted format" \
+    "env -S 'printf \"%s\"' read-tree" "$RT_DEFAULT_REPO"
+assert_allow "gitReadTree: long split-string keeps a quoted format in one argument" \
+    "env --split-string='printf \"command: %s\"' read-tree" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: shell-escaped double quotes reach the split-string parser" \
+    'env -S "printf \"%s\"" read-tree' "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: quoted option operand inside the split string belongs to git" \
+    "env -S \"git -C 'path with spaces'\" read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_ask "gitReadTree: a quoted shell payload inside the split string still runs" \
+    "env --split-string='sh -c \"git -C . read-tree HEAD\"'" "$RT_DEFAULT_REPO"
+assert_deny "gitReadTree: env split-string can supply git and its options" \
+    "env -S 'git -C .' read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: split-string leaves a quoted git option operand intact" \
+    "env --split-string=git -C 'a path with spaces' read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: a split-string pipeline sink can print its arguments" \
+    "printf 'git -C . read-tree HEAD' | env -S 'printf %s' sh" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: xargs replacement leaves printf arguments inert" \
+    "xargs --replace={} printf '%s' read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: xargs replacement launches git with its options" \
+    "xargs --replace={} git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: printing a subcommand name from a launcher heredoc" \
+    "env -S 'cat' <<'EOF'
+read-tree
+EOF" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a split-string shell executes a heredoc" \
+    "env -S 'sh' <<'EOF'
+git -C . read-tree HEAD
+EOF" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: ambiguous launcher with static printf arguments is inert" \
+    "sudo -h buildhost printf %s read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: ambiguous launcher still guards a git invocation" \
+    "sudo -h buildhost git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: sudo flag leaves printf as the command" \
+    "sudo --non-interactive printf git -c core.quotepath=false read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_deny "gitReadTree: option value named like a command is still an operand" \
+    "env -u cat timeout --signal TERM 5 git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: wrapped echo at the end of a pipeline only prints sh" \
+    "printf 'git -c core.quotepath=false read-tree HEAD' | env -i echo sh" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: wrapped sh executes its pipeline input" \
+    "printf 'git -c core.quotepath=false read-tree HEAD' | env -u cat sh" "$RT_LOOM_DENY_REPO"
+
+assert_allow "gitReadTree: timeout passes the isolated index to a child shell" \
+    "GIT_INDEX_FILE=/tmp/review-898-index timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: timeout child shell using the real index is guarded" \
+    "timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: child shell that unsets the index uses the real index" \
+    "GIT_INDEX_FILE=/tmp/i timeout 5 sh -c 'unset GIT_INDEX_FILE; git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a launcher that clears the environment restores the real index" \
+    "GIT_INDEX_FILE=/tmp/i env -i sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: removing the index from the child environment restores the guard" \
+    "GIT_INDEX_FILE=/tmp/i env -u GIT_INDEX_FILE sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: a fresh assignment after env -i reaches the interpreter" \
+    "env -i GIT_INDEX_FILE=/tmp/i timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: an exported index reaches the timeout child" \
+    "export GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a shell-local index is not inherited by the timeout child" \
+    "GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a skipped export does not isolate the timeout child" \
+    "false && export GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: wrapped shell inherits its index for a quoted heredoc" \
+    "GIT_INDEX_FILE=/tmp/i timeout 5 sh <<'EOF'
+git -c core.quotepath=false read-tree HEAD
+EOF" "$RT_LOOM_DENY_REPO"
+
+# The hook inspects these child commands as text. Both kinds of child use
+# the same branch join and the same exported environment.
+for _rt_form in 'shell payload' 'shell heredoc'; do
+    _rt_child="sh -c 'git -C . read-tree HEAD'"
+    if [[ "$_rt_form" == 'shell heredoc' ]]; then
+        _rt_child="sh <<'EOF'
+git -C . read-tree HEAD
+EOF"
+    fi
+    assert_deny "gitReadTree: a conditional export may be skipped before the $_rt_form" \
+        "if test -f flag; then :; export GIT_INDEX_FILE=/tmp/i; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: export in the same arm reaches the $_rt_form" \
+        "if test -f flag; then export GIT_INDEX_FILE=/tmp/i; $_rt_child
+fi" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: either arm supplies an isolated index to the $_rt_form" \
+        "if test -f flag; then export GIT_INDEX_FILE=/tmp/a; else export GIT_INDEX_FILE=/tmp/b; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: an elif arm can remove the index before the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; if test -f a; then :; elif test -f b; then export -n GIT_INDEX_FILE; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: a whole conditional may be skipped before the $_rt_form" \
+        "test -f flag && if test -f a; then export GIT_INDEX_FILE=/tmp/a; else export GIT_INDEX_FILE=/tmp/b; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: an unconditional export after a list reaches the $_rt_form" \
+        "test -f flag && :; export GIT_INDEX_FILE=/tmp/i; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: removing an unrelated export preserves the index for the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; export -n OTHER; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: removing the index export restores the guard for the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; export -n OTHER GIT_INDEX_FILE; $_rt_child" "$RT_LOOM_DENY_REPO"
+done
+unset _rt_child _rt_form
+
+# Once a compound command finishes, a later top-level export reaches git.
+for _rt_prefix in '(pwd)' '{ pwd; }' 'for x in a; do :; done' \
+    'while false; do :; done' 'case x in x) : ;; (for) : ;; esac' \
+    'f() { :; }' '! true' '{ for x in a; do (pwd); done; }'; do
+    assert_allow "gitReadTree: an export after $_rt_prefix reaches git" \
+        "$_rt_prefix; export GIT_INDEX_FILE=/tmp/i; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+done
+unset _rt_prefix
+assert_deny "gitReadTree: a subshell export stays in the subshell" \
+    "(export GIT_INDEX_FILE=/tmp/i); git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: defining a function does not run its export" \
+    "f() { export GIT_INDEX_FILE=/tmp/i; }; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: closing an inner group leaves the loop conditional" \
+    "while false; do { :; }; export GIT_INDEX_FILE=/tmp/i; done; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a case pattern named esac does not end the case" \
+    "case x in other|esac) export GIT_INDEX_FILE=/tmp/i ;; esac; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: closing a group leaves a subsequent conditional export conditional" \
+    "(pwd); false && export GIT_INDEX_FILE=/tmp/i; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+
+assert_allow "gitReadTree: removing an unrelated export preserves the index for git" \
+    "export GIT_INDEX_FILE=/tmp/i; export -n OTHER; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: git uses the real index after export -n GIT_INDEX_FILE" \
+    "export GIT_INDEX_FILE=/tmp/i; export -n GIT_INDEX_FILE; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+
+# Default ask preserved when unconfigured, null, malformed, or given an off/allow value.
+assert_ask "gitReadTree default(ask): bare git read-tree asks" \
+    "git read-tree" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree default(ask): timeout-prefixed git -c read-tree asks" \
+    "timeout 5 git -c core.quotepath=false read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree null config falls through to ask" \
+    "git read-tree HEAD" "$RT_NULL_REPO"
+assert_ask "gitReadTree malformed config falls through to ask" \
+    "git read-tree HEAD" "$RT_MALFORMED_REPO"
+assert_ask "gitReadTree 'off' is not an off-switch (stays ask)" \
+    "git read-tree HEAD" "$RT_OFF_REPO"
+assert_ask "gitReadTree 'allow' is not an off-switch (stays ask)" \
+    "git read-tree HEAD" "$RT_ALLOW_REPO"
+assert_ask "gitReadTree boolean false is ignored (stays ask)" \
+    "git read-tree HEAD" "$RT_BOOL_REPO"
+
+# Deny mode via config tiers (.loom/config.json, .loom-project/project.json, .claude/skills/repo/config.json).
+assert_deny "gitReadTree deny (.loom/config.json): bare git read-tree denies" \
+    "git read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny_reason_matches "gitReadTree deny names merge-tree --write-tree and GIT_INDEX_FILE" \
+    "git read-tree HEAD" "git merge-tree --write-tree.*GIT_INDEX_FILE" "$RT_LOOM_DENY_REPO"
+assert_deny_reason_matches "gitReadTree deny states nothing has been run (lossless refusal)" \
+    "git read-tree HEAD" "Nothing has been run" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny (.claude/skills/repo/config.json): denies" \
+    "git read-tree HEAD" "$RT_REPO_SKILL_DENY"
+assert_deny "gitReadTree deny (.loom-project/project.json beats .loom ask): denies" \
+    "git read-tree HEAD" "$RT_PROJECT_DENY"
+assert_ask "gitReadTree precedence (.claude/skills/repo ask beats .loom deny): asks" \
+    "git read-tree HEAD" "$RT_PRECEDENCE_REPO"
+
+# Structural coverage under deny mode (wrappers, non-adjacent options, heredocs, isolation carve-out).
+assert_deny "gitReadTree deny: bash -c wrapped git read-tree denies" \
+    "bash -c 'git read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: eval wrapped git read-tree denies" \
+    "eval 'git read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: timeout-prefixed git -c read-tree denies" \
+    "timeout 5 git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: sudo -E git -c read-tree denies" \
+    "sudo -E git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: unquoted-delimiter heredoc substitution denies" \
+    "$(printf "cat > /tmp/f <<EOF\n\$(git read-tree HEAD)\nEOF\n")" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree deny: GIT_INDEX_FILE-isolated git read-tree still allows" \
+    "GIT_INDEX_FILE=\$(mktemp) git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree deny: quoted --body mention stays inert" \
+    "gh issue create --title t --body 'the guard blocks git read-tree HEAD in main'" "$RT_LOOM_DENY_REPO"
+
+# Env overrides: REPO_GUARD_GIT_READ_TREE > LOOM_GUARD_GIT_READ_TREE > config > default.
+assert_deny_env "gitReadTree: LOOM_GUARD_GIT_READ_TREE=deny overrides default ask" \
+    "LOOM_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_deny_env "gitReadTree: REPO_GUARD_GIT_READ_TREE=deny overrides default ask" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask_env "gitReadTree: LOOM_GUARD_GIT_READ_TREE=ask overrides config deny" \
+    "LOOM_GUARD_GIT_READ_TREE=ask" "git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_ask_env "gitReadTree: REPO_GUARD_GIT_READ_TREE=ask overrides config deny" \
+    "REPO_GUARD_GIT_READ_TREE=ask" "git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=deny REPO_GUARD_GIT_READ_TREE=ask "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=ask beats LOOM_GUARD_GIT_READ_TREE=deny"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=ask beats LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
+fi
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=ask REPO_GUARD_GUARD_UNUSED=1 REPO_GUARD_GIT_READ_TREE=deny "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=deny beats LOOM_GUARD_GIT_READ_TREE=ask"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=deny beats LOOM_GUARD_GIT_READ_TREE=ask: $_rt_out"
+fi
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=deny REPO_GUARD_GIT_READ_TREE=off "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
+fi
+
+rm -rf "$RT_DEFAULT_REPO" "$RT_LOOM_DENY_REPO" "$RT_NULL_REPO" "$RT_OFF_REPO" \
+       "$RT_ALLOW_REPO" "$RT_BOOL_REPO" "$RT_MALFORMED_REPO" "$RT_REPO_SKILL_DENY" \
+       "$RT_PROJECT_DENY" "$RT_PRECEDENCE_REPO" "$RT_OTHER_GUARDS"
+unset _rt_out
 
 # =========================================================================
 # Loom convergence slice (#16467): masking, heredoc capture-to-interpreter,
