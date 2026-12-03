@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-03T09:08:55Z (snapshot; compare against live labels)_
+_Generated: 2026-12-03T12:08:11Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,7 +52,8 @@ Issues currently being built (`loom:building`).
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#888**: fix(guard): judge each rm operand in the directory the rm runs in *(blocked by 2AMLogic/loom#16539)*
-- **#898**: feat(guard): add guards.gitReadTree tier toggle (default ask, opt-in deny)
+- **#898**: feat(guard): add guards.gitReadTree tier toggle (default ask, opt-in deny) *(review in progress)*
+- **#900**: feat(guard): port primary-checkout mutation guard and behavioural suite
 
 ## Approved (Awaiting Merge)
 
@@ -94,7 +95,7 @@ _None._
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 5 |
-| PRs awaiting review | 2 |
+| PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 6 |
 | Curated | 6 |
 | Architect / Hermit proposals | 0 |
