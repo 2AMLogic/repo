@@ -253,11 +253,11 @@ assert_eq "no rm/unlink targets anything but this script's own temp files" "" "$
 # repo-<verb>/ dir under the Codex skills root that carries our managed marker.
 assert_eq "exactly one rm -rf -- \"\$_d\" (the stale Codex skill removal)" "1" \
     "$(grep -cF 'rm -rf -- "$_d"' "$RESYNC_SRC")"
-STALE_LOOP="$(grep -B12 -F 'rm -rf -- "$_d"' "$RESYNC_SRC")"
+STALE_LOOP="$(sed -n '/^  for _d in /,/rm -rf -- "\$_d"/p' "$RESYNC_SRC")"
 assert_contains "the stale removal only walks repo-<verb> dirs under the Codex skills root" \
     "$STALE_LOOP" '"$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/'
 assert_contains "the stale removal skips any dir without our managed marker" \
-    "$STALE_LOOP" 'codex_skill_is_managed "$_d/SKILL.md" || continue'
+    "$STALE_LOOP" 'codex_skill_is_managed "$_d/SKILL.md" --include-pinned || continue'
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -755,9 +755,11 @@ assert_eq "the next dry-run on the fixture exits 0" "0" "$L_RC"
 # cannot be changed after the fact, so the retirement is offered by the NEXT
 # run. Model that leftover and require the dry-run to offer ONLY the retirement:
 # no link, skill, command or managed-block work (#859 review).
+AUTH_REMOTE_MD="$SCRIPT_DIR/fixtures/retired-remote.cmd"
+AUTH_REMOTE_SH="$SCRIPT_DIR/fixtures/retired-repo-remote.sh.txt"
 mkdir -p "$LTGT2/.claude/commands/repo" "$LTGT2/.claude/skills/repo/scripts"
-echo "legacy" >"$LTGT2/.claude/skills/repo/scripts/repo-remote.sh"
-echo "legacy" >"$LTGT2/.claude/commands/repo/remote.md"
+cp "$AUTH_REMOTE_SH" "$LTGT2/.claude/skills/repo/scripts/repo-remote.sh"
+cp "$AUTH_REMOTE_MD" "$LTGT2/.claude/commands/repo/remote.md"
 L_OUT="$( cd "$LTGT2" && HOME="$FAKE_HOME" bash "$LTGT2/$INSTALLED_RESYNC" --dry-run 2>&1 )"; L_RC=$?
 assert_eq "next dry-run with the retired payload still present exits 2 (pending retirement)" "2" "$L_RC"
 assert_contains "dry-run offers to drop the retired script" "$L_OUT" "repo-remote.sh"
@@ -787,19 +789,39 @@ fi
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- retired files (repo#765: /repo:remote removed) --"
+echo "-- retired files (repo#765, repo#890: /repo:remote removed safely) --"
 RSRC="$SCRATCH/ret-src"; RTGT="$SCRATCH/ret-tgt"
 new_source "$RSRC"; new_target "$RTGT"
 do_install "$RSRC" "$RTGT"
 # shellcheck source=../../../lib/codex-skill.sh
 CODEX_MARK="$(source "$REPO_ROOT/lib/codex-skill.sh" >/dev/null 2>&1; printf '%s' "$CODEX_MANAGED_MARKER")"
-seed_retired() {  # <target> — plant the four paths an old install left behind
+seed_retired() {  # <target> — plant authentic shipped payloads an old install left behind
     local t="$1"
     mkdir -p "$t/.agents/skills/repo/references" "$t/.agents/skills/repo-remote"
-    echo old >"$t/.claude/commands/repo/remote.md"
-    echo old >"$t/.claude/skills/repo/scripts/repo-remote.sh"
-    echo old >"$t/.agents/skills/repo/references/remote.md"
+    cp "$AUTH_REMOTE_MD" "$t/.claude/commands/repo/remote.md"
+    cp "$AUTH_REMOTE_SH" "$t/.claude/skills/repo/scripts/repo-remote.sh"
+    cp "$AUTH_REMOTE_MD" "$t/.agents/skills/repo/references/remote.md"
     printf -- '---\nname: repo-remote\n---\n%s\n' "$CODEX_MARK" >"$t/.agents/skills/repo-remote/SKILL.md"
+}
+# Helpers for preview-vs-apply disposition comparison (#890).
+extract_retired_paths() {  # <resync-output> -> sorted retired paths from would drop / removed lines
+    printf '%s\n' "$1" | awk '/\(retired\)$/ {
+        sub(/^[[:space:]]+(would drop|removed)[[:space:]]+/, "")
+        sub(/[[:space:]]+\(retired\)$/, "")
+        print
+    }' | LC_ALL=C sort
+}
+extract_left_alone_paths() {  # <resync-output> -> sorted paths listed under "left alone"
+    printf '%s\n' "$1" | awk '
+        /left alone \(no source counterpart/ { in_block=1; next }
+        in_block && /^    [^ ]/ { sub(/^    /, ""); print; next }
+        in_block { in_block=0 }
+    ' | LC_ALL=C sort
+}
+extract_retired_count() {  # <resync-output> -> N from "N retired", or "0"
+    local c
+    c="$(printf '%s\n' "$1" | sed -nE 's/.* ([0-9]+) retired.*/\1/p' | tail -n1)"
+    printf '%s' "${c:-0}"
 }
 if [[ -n "$CODEX_MARK" ]]; then ok "found the Codex managed marker"; else no "found the Codex managed marker"; fi
 seed_retired "$RTGT"
@@ -807,13 +829,22 @@ seed_retired "$RTGT"
 BEFORE="$(tree_fingerprint "$RTGT")"
 run_resync "$RTGT" --dry-run
 AFTER="$(tree_fingerprint "$RTGT")"
+DRY_RET_PATHS="$(extract_retired_paths "$RS_OUT")"
+DRY_RET_COUNT="$(extract_retired_count "$RS_OUT")"
+DRY_LEFT_ALONE="$(extract_left_alone_paths "$RS_OUT")"
 assert_eq "dry-run with retired files present exits 2 (drift)" "2" "$RS_RC"
 assert_contains "dry-run reports would drop" "$RS_OUT" "would drop"
 assert_contains "dry-run names the retired command" "$RS_OUT" ".claude/commands/repo/remote.md"
 assert_eq "dry-run deleted nothing" "$BEFORE" "$AFTER"
+assert_eq "dry-run does not double-list retired paths under left alone" "" "$DRY_LEFT_ALONE"
+assert_eq "dry-run reports all 4 authentic retired paths" "4" "$DRY_RET_COUNT"
 
 run_resync "$RTGT"
+APPLY_RET_PATHS="$(extract_retired_paths "$RS_OUT")"
+APPLY_RET_COUNT="$(extract_retired_count "$RS_OUT")"
 assert_eq "apply exits 0" "0" "$RS_RC"
+assert_eq "preview and apply agree on exact retired path set" "$DRY_RET_PATHS" "$APPLY_RET_PATHS"
+assert_eq "preview and apply agree on exact retirement count" "$DRY_RET_COUNT" "$APPLY_RET_COUNT"
 for f in .claude/commands/repo/remote.md .claude/skills/repo/scripts/repo-remote.sh \
          .agents/skills/repo/references/remote.md .agents/skills/repo-remote; do
     if [[ -e "$RTGT/$f" ]]; then no "resync removed $f"; else ok "resync removed $f"; fi
@@ -833,11 +864,12 @@ echo "my own skill" >"$RTGT/.agents/skills/repo-remote/SKILL.md"
 run_resync "$RTGT"
 assert_file "an unmarked repo-remote skill survives resync" "$RTGT/.agents/skills/repo-remote/SKILL.md"
 
-# A pinned retired path is the consumer's and stays.
-echo old >"$RTGT/.claude/commands/repo/remote.md"
+# A pinned retired path (authentic payload) is the consumer's and stays.
+cp "$AUTH_REMOTE_MD" "$RTGT/.claude/commands/repo/remote.md"
 echo ".claude/commands/repo/remote.md" >"$RTGT/.claude/skills/repo/resync-ignore"
 run_resync "$RTGT"
 assert_file "a pinned retired path survives resync" "$RTGT/.claude/commands/repo/remote.md"
+assert_not_contains "a pinned retired path does not trigger a dead-pin warning" "$RS_OUT" "pin had no effect"
 
 # Reinstall (install.sh) retires the same paths; its dry-run only lists them.
 ITGT="$SCRATCH/ret-reinstall"; new_target "$ITGT"
@@ -912,10 +944,10 @@ for writer in resync reinstall; do
     export RETIRE_BLOCKED_FILE RETIRE_BLOCKED_DIR RETIRE_BLOCKED_CHILD
     mkdir -p "$RETIRE_BLOCKED_DIR"
     printf 'old\n' >"$RETIRE_BLOCKED_CHILD"
-    printf 'old\n' >"$RETIRE_BLOCKED_FILE"
+    cp "$AUTH_REMOTE_SH" "$RETIRE_BLOCKED_FILE"
     printf -- '---\nname: repo-remote\n---\n%s\n' "$CODEX_MARK" >"$RETIRE_BLOCKED_DIR/SKILL.md"
     OTHER_RETIRED="$FTGT/.claude/commands/repo/remote.md"
-    printf 'old\n' >"$OTHER_RETIRED"
+    cp "$AUTH_REMOTE_MD" "$OTHER_RETIRED"
 
     # Mark the prior version so an accidental re-stamp is observable.
     META="$FTGT/.claude/skills/repo/install-metadata.json"
@@ -1052,15 +1084,545 @@ for writer in resync reinstall; do
     fi
 done
 
-# --dev install: a retired symlink goes, the file it points at stays.
+# --dev install: a retired symlink pointing to its historical source destination
+# goes (leaving any target file untouched); a foreign or non-historical symlink
+# is preserved (#890).
 DSRC="$SCRATCH/dev-src"; DTGT="$SCRATCH/dev-tgt"
 new_source "$DSRC"; new_target "$DTGT"
-do_install "$DSRC" "$DTGT" --dev
-ln -sf "$DSRC/VERSION" "$DTGT/.claude/commands/repo/remote.md"
+do_install "$DSRC" "$DTGT" --dev --skills=help
+cp "$AUTH_REMOTE_MD" "$DSRC/commands/repo/remote.md"
+ln -sf "$DSRC/commands/repo/remote.md" "$DTGT/.claude/commands/repo/remote.md"
+ln -sf "$DSRC/scripts/repo/repo-remote.sh" "$DTGT/.claude/skills/repo/scripts/repo-remote.sh"
+run_resync "$DTGT" --dry-run
+DEV_DRY_RET="$(extract_retired_paths "$RS_OUT")"
+assert_eq "dev install: dry-run exits 2 for historical dev symlinks" "2" "$RS_RC"
+assert_contains "dev install: dry-run offers to drop live historical symlink" "$DEV_DRY_RET" ".claude/commands/repo/remote.md"
+assert_contains "dev install: dry-run offers to drop dangling historical symlink" "$DEV_DRY_RET" ".claude/skills/repo/scripts/repo-remote.sh"
+assert_eq "dev install: dry-run does not double-list retired symlink under left alone" "" "$(extract_left_alone_paths "$RS_OUT")"
 run_resync "$DTGT"
+assert_eq "dev install: apply matches dry-run retired path set" "$DEV_DRY_RET" "$(extract_retired_paths "$RS_OUT")"
 if [[ -e "$DTGT/.claude/commands/repo/remote.md" || -L "$DTGT/.claude/commands/repo/remote.md" ]]; then
-    no "dev install: retired symlink removed"; else ok "dev install: retired symlink removed"; fi
-assert_file "dev install: the symlink target in the source clone is untouched" "$DSRC/VERSION"
+    no "dev install: historical live symlink removed"; else ok "dev install: historical live symlink removed"; fi
+if [[ -e "$DTGT/.claude/skills/repo/scripts/repo-remote.sh" || -L "$DTGT/.claude/skills/repo/scripts/repo-remote.sh" ]]; then
+    no "dev install: historical dangling symlink removed"; else ok "dev install: historical dangling symlink removed"; fi
+assert_file "dev install: the symlink target in the source clone is untouched" "$DSRC/commands/repo/remote.md"
+rm -f "$DSRC/commands/repo/remote.md"
+
+# Ambiguous/foreign symlinks at retired paths must NOT be removed.
+ln -sf "$DSRC/VERSION" "$DTGT/.claude/commands/repo/remote.md"
+ln -sf "../help.md" "$DTGT/.claude/skills/repo/scripts/repo-remote.sh"
+run_resync "$DTGT" --dry-run
+assert_eq "dev install: foreign symlinks cause no retirement drift" "0" "$RS_RC"
+run_resync "$DTGT"
+if [[ -L "$DTGT/.claude/commands/repo/remote.md" && "$(readlink "$DTGT/.claude/commands/repo/remote.md")" == "$DSRC/VERSION" ]]; then
+    ok "dev install: non-historical absolute symlink preserved"
+else
+    no "dev install: non-historical absolute symlink preserved"
+fi
+if [[ -L "$DTGT/.claude/skills/repo/scripts/repo-remote.sh" && "$(readlink "$DTGT/.claude/skills/repo/scripts/repo-remote.sh")" == "../help.md" ]]; then
+    ok "dev install: relative symlink preserved"
+else
+    no "dev install: relative symlink preserved"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- #890: locally authored files at retired names are preserved --"
+LOCAL_CMD_BODY="# Local /repo:remote command authored by this repository"
+LOCAL_SH_BODY="#!/usr/bin/env bash
+echo local-repo-remote-helper"
+LOCAL_REF_BODY="# Local notes at .agents/skills/repo/references/remote.md"
+LOCAL_SKILL_BODY="---
+name: repo-remote
+description: Locally authored skill
+---
+Local skill body."
+
+# Case A: Fresh --no-codex install with all 4 locally authored files.
+NC_TGT="$SCRATCH/local-nocodex"; new_target "$NC_TGT"
+do_install "$RSRC" "$NC_TGT" --no-codex
+mkdir -p "$NC_TGT/.agents/skills/repo/references" "$NC_TGT/.agents/skills/repo-remote"
+printf '%s\n' "$LOCAL_CMD_BODY" >"$NC_TGT/.claude/commands/repo/remote.md"
+printf '%s\n' "$LOCAL_SH_BODY" >"$NC_TGT/.claude/skills/repo/scripts/repo-remote.sh"
+printf '%s\n' "$LOCAL_REF_BODY" >"$NC_TGT/.agents/skills/repo/references/remote.md"
+printf '%s\n' "$LOCAL_SKILL_BODY" >"$NC_TGT/.agents/skills/repo-remote/SKILL.md"
+
+BEFORE="$(tree_fingerprint "$NC_TGT")"
+run_resync "$NC_TGT" --dry-run
+AFTER="$(tree_fingerprint "$NC_TGT")"
+assert_eq "fresh --no-codex local files: dry-run exits 0 (no retirement drift)" "0" "$RS_RC"
+assert_eq "fresh --no-codex local files: dry-run changes nothing" "$BEFORE" "$AFTER"
+assert_not_contains "fresh --no-codex local files: dry-run emits no would drop" "$RS_OUT" "would drop"
+assert_eq "fresh --no-codex local files: dry-run retired count is 0" "0" "$(extract_retired_count "$RS_OUT")"
+NC_LEFT="$(extract_left_alone_paths "$RS_OUT")"
+assert_contains "fresh --no-codex local files: local command appears under left alone" "$NC_LEFT" ".claude/commands/repo/remote.md"
+assert_contains "fresh --no-codex local files: local helper appears under left alone" "$NC_LEFT" ".claude/skills/repo/scripts/repo-remote.sh"
+
+run_resync "$NC_TGT"
+assert_eq "fresh --no-codex local files: apply exits 0" "0" "$RS_RC"
+assert_eq "fresh --no-codex local files: apply retired count is 0" "0" "$(extract_retired_count "$RS_OUT")"
+assert_eq "fresh --no-codex local files: command content preserved byte-for-byte" "$LOCAL_CMD_BODY" "$(cat "$NC_TGT/.claude/commands/repo/remote.md")"
+assert_eq "fresh --no-codex local files: helper content preserved byte-for-byte" "$LOCAL_SH_BODY" "$(cat "$NC_TGT/.claude/skills/repo/scripts/repo-remote.sh")"
+assert_eq "fresh --no-codex local files: Codex reference preserved byte-for-byte" "$LOCAL_REF_BODY" "$(cat "$NC_TGT/.agents/skills/repo/references/remote.md")"
+assert_eq "fresh --no-codex local files: unmarked Codex skill preserved byte-for-byte" "$LOCAL_SKILL_BODY" "$(cat "$NC_TGT/.agents/skills/repo-remote/SKILL.md")"
+
+NC_IN_DRY="$(cd "$NC_TGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y --no-codex --dry-run "$NC_TGT" 2>&1)"
+assert_not_contains "fresh --no-codex reinstall --dry-run lists no retirement" "$NC_IN_DRY" "Would remove"
+do_install "$RSRC" "$NC_TGT" --no-codex
+assert_eq "fresh --no-codex reinstall: command content preserved byte-for-byte" "$LOCAL_CMD_BODY" "$(cat "$NC_TGT/.claude/commands/repo/remote.md")"
+assert_eq "fresh --no-codex reinstall: helper content preserved byte-for-byte" "$LOCAL_SH_BODY" "$(cat "$NC_TGT/.claude/skills/repo/scripts/repo-remote.sh")"
+assert_eq "fresh --no-codex reinstall: Codex reference preserved byte-for-byte" "$LOCAL_REF_BODY" "$(cat "$NC_TGT/.agents/skills/repo/references/remote.md")"
+assert_eq "fresh --no-codex reinstall: unmarked Codex skill preserved byte-for-byte" "$LOCAL_SKILL_BODY" "$(cat "$NC_TGT/.agents/skills/repo-remote/SKILL.md")"
+
+# Case B: Fresh --no-codex --skills=help install with local Claude files.
+FH_TGT="$SCRATCH/local-skills-help"; new_target "$FH_TGT"
+do_install "$RSRC" "$FH_TGT" --no-codex --skills=help
+printf '%s\n' "$LOCAL_CMD_BODY" >"$FH_TGT/.claude/commands/repo/remote.md"
+printf '%s\n' "$LOCAL_SH_BODY" >"$FH_TGT/.claude/skills/repo/scripts/repo-remote.sh"
+BEFORE="$(tree_fingerprint "$FH_TGT")"
+run_resync "$FH_TGT" --dry-run
+assert_eq "fresh --skills=help local files: dry-run exits 0" "0" "$RS_RC"
+assert_eq "fresh --skills=help local files: dry-run writes nothing" "$BEFORE" "$(tree_fingerprint "$FH_TGT")"
+assert_not_contains "fresh --skills=help local files: dry-run never says would drop" "$RS_OUT" "would drop"
+FH_LEFT="$(extract_left_alone_paths "$RS_OUT")"
+assert_contains "fresh --skills=help local files: command listed under left alone" "$FH_LEFT" ".claude/commands/repo/remote.md"
+assert_contains "fresh --skills=help local files: helper listed under left alone" "$FH_LEFT" ".claude/skills/repo/scripts/repo-remote.sh"
+run_resync "$FH_TGT"
+assert_eq "fresh --skills=help local files: apply exits 0" "0" "$RS_RC"
+assert_eq "fresh --skills=help local files: apply retired count is 0" "0" "$(extract_retired_count "$RS_OUT")"
+assert_eq "fresh --skills=help local files: command preserved byte-for-byte" "$LOCAL_CMD_BODY" "$(cat "$FH_TGT/.claude/commands/repo/remote.md")"
+assert_eq "fresh --skills=help local files: helper preserved byte-for-byte" "$LOCAL_SH_BODY" "$(cat "$FH_TGT/.claude/skills/repo/scripts/repo-remote.sh")"
+do_install "$RSRC" "$FH_TGT" --no-codex --skills=help
+assert_eq "fresh --skills=help reinstall: command preserved byte-for-byte" "$LOCAL_CMD_BODY" "$(cat "$FH_TGT/.claude/commands/repo/remote.md")"
+assert_eq "fresh --skills=help reinstall: helper preserved byte-for-byte" "$LOCAL_SH_BODY" "$(cat "$FH_TGT/.claude/skills/repo/scripts/repo-remote.sh")"
+
+# Case C: Fresh install with a managed Codex umbrella + locally authored
+# .agents/skills/repo/references/remote.md (both alone and with a legacy sibling).
+UM_TGT="$SCRATCH/local-managed-umbrella"; new_target "$UM_TGT"
+do_install "$RSRC" "$UM_TGT"
+mkdir -p "$UM_TGT/.agents/skills/repo/references"
+printf '%s\n' "$LOCAL_REF_BODY" >"$UM_TGT/.agents/skills/repo/references/remote.md"
+
+BEFORE="$(tree_fingerprint "$UM_TGT")"
+run_resync "$UM_TGT" --dry-run
+assert_eq "managed umbrella + local references/remote.md: dry-run exits 0" "0" "$RS_RC"
+assert_eq "managed umbrella + local references/remote.md: dry-run writes nothing" "$BEFORE" "$(tree_fingerprint "$UM_TGT")"
+assert_not_contains "managed umbrella + local references/remote.md: dry-run emits no would drop" "$RS_OUT" "would drop"
+run_resync "$UM_TGT"
+assert_eq "managed umbrella + local references/remote.md: apply exits 0" "0" "$RS_RC"
+assert_eq "managed umbrella + local references/remote.md: content preserved byte-for-byte after resync" "$LOCAL_REF_BODY" "$(cat "$UM_TGT/.agents/skills/repo/references/remote.md")"
+
+UM_IN_DRY="$(cd "$UM_TGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y --dry-run "$UM_TGT" 2>&1)"
+assert_not_contains "managed umbrella + local references/remote.md: install --dry-run emits no Would remove" "$UM_IN_DRY" "Would remove"
+assert_not_contains "managed umbrella + local references/remote.md: install --dry-run does not claim to drop references/" "$UM_IN_DRY" "removes $UM_TGT/.agents/skills/repo/references/"
+do_install "$RSRC" "$UM_TGT"
+assert_eq "managed umbrella + local references/remote.md: content preserved byte-for-byte after reinstall" "$LOCAL_REF_BODY" "$(cat "$UM_TGT/.agents/skills/repo/references/remote.md")"
+
+# With a legacy sibling beside the locally authored references/remote.md,
+# codex_migrate_references removes the sibling while keeping local remote.md.
+echo "legacy sibling" >"$UM_TGT/.agents/skills/repo/references/tidy.md"
+BEFORE="$(tree_fingerprint "$UM_TGT")"
+run_resync "$UM_TGT" --dry-run
+assert_eq "local reference + sibling: dry-run detects migration drift" "2" "$RS_RC"
+assert_eq "local reference + sibling: dry-run writes nothing" "$BEFORE" "$(tree_fingerprint "$UM_TGT")"
+assert_contains "local reference + sibling: dry-run drops legacy sibling" "$RS_OUT" ".agents/skills/repo/references/tidy.md"
+assert_not_contains "local reference + sibling: dry-run does not drop local remote.md" "$RS_OUT" "references/remote.md"
+run_resync "$UM_TGT" --quiet --dry-run
+assert_eq "local reference + sibling: quiet preview exits 2" "2" "$RS_RC"
+assert_contains "local reference + sibling: quiet preview reports drift" "$RS_OUT" "Drift found"
+assert_contains "local reference + sibling: quiet preview counts one removal" "$RS_OUT" "1 removed"
+run_resync "$UM_TGT"
+assert_eq "local reference + sibling: apply succeeds" "0" "$RS_RC"
+assert_contains "local reference + sibling: apply counts one removal" "$RS_OUT" "1 removed"
+if [[ -e "$UM_TGT/.agents/skills/repo/references/tidy.md" ]]; then
+    no "local reference + sibling: resync removes legacy sibling"
+else
+    ok "local reference + sibling: resync removes legacy sibling"
+fi
+assert_eq "local reference + sibling: resync keeps local remote.md byte-for-byte" "$LOCAL_REF_BODY" "$(cat "$UM_TGT/.agents/skills/repo/references/remote.md")"
+run_resync "$UM_TGT" --quiet --dry-run
+assert_eq "local reference + sibling: preview after migration is clean" "0" "$RS_RC"
+
+echo "legacy sibling" >"$UM_TGT/.agents/skills/repo/references/tidy.md"
+do_install "$RSRC" "$UM_TGT"
+if [[ -e "$UM_TGT/.agents/skills/repo/references/tidy.md" ]]; then
+    no "local reference + sibling: reinstall removes legacy sibling"
+else
+    ok "local reference + sibling: reinstall removes legacy sibling"
+fi
+assert_eq "local reference + sibling: reinstall keeps local remote.md byte-for-byte" "$LOCAL_REF_BODY" "$(cat "$UM_TGT/.agents/skills/repo/references/remote.md")"
+
+# Case D: Replacement at an old installed path (one replaced local file beside
+# three authentic retired paths).
+RP_TGT="$SCRATCH/local-replacement"; new_target "$RP_TGT"
+do_install "$RSRC" "$RP_TGT"
+seed_retired "$RP_TGT"
+printf '%s\n' "$LOCAL_CMD_BODY" >"$RP_TGT/.claude/commands/repo/remote.md"
+
+BEFORE="$(tree_fingerprint "$RP_TGT")"
+run_resync "$RP_TGT" --dry-run
+RP_DRY_PATHS="$(extract_retired_paths "$RS_OUT")"
+RP_DRY_COUNT="$(extract_retired_count "$RS_OUT")"
+RP_DRY_LEFT="$(extract_left_alone_paths "$RS_OUT")"
+assert_eq "replacement at old path: dry-run exits 2 for the 3 authentic paths" "2" "$RS_RC"
+assert_eq "replacement at old path: dry-run writes nothing" "$BEFORE" "$(tree_fingerprint "$RP_TGT")"
+assert_eq "replacement at old path: dry-run retired count is 3" "3" "$RP_DRY_COUNT"
+assert_not_contains "replacement at old path: dry-run does not drop replaced remote.md" "$RP_DRY_PATHS" ".claude/commands/repo/remote.md"
+assert_eq "replacement at old path: dry-run lists only replaced remote.md under left alone" ".claude/commands/repo/remote.md" "$RP_DRY_LEFT"
+
+run_resync "$RP_TGT"
+assert_eq "replacement at old path: apply exits 0" "0" "$RS_RC"
+assert_eq "replacement at old path: apply matches dry-run retired path set" "$RP_DRY_PATHS" "$(extract_retired_paths "$RS_OUT")"
+assert_eq "replacement at old path: apply matches dry-run retired count" "$RP_DRY_COUNT" "$(extract_retired_count "$RS_OUT")"
+assert_eq "replacement at old path: replaced remote.md preserved byte-for-byte" "$LOCAL_CMD_BODY" "$(cat "$RP_TGT/.claude/commands/repo/remote.md")"
+for f in .claude/skills/repo/scripts/repo-remote.sh .agents/skills/repo/references/remote.md .agents/skills/repo-remote; do
+    if [[ -e "$RP_TGT/$f" ]]; then no "replacement at old path: removed authentic $f"; else ok "replacement at old path: removed authentic $f"; fi
+done
+run_resync "$RP_TGT" --dry-run
+assert_eq "replacement at old path: next dry-run exits 0" "0" "$RS_RC"
+assert_eq "replacement at old path: next dry-run retired count is 0" "0" "$(extract_retired_count "$RS_OUT")"
+
+# Case E: Installer's explicit Codex opt-out (--no-codex) on a previously
+# managed target must NOT retire or migrate Codex paths (even authentic ones).
+OPTOUT_TGT="$SCRATCH/codex-optout-managed"; new_target "$OPTOUT_TGT"
+do_install "$RSRC" "$OPTOUT_TGT"
+seed_retired "$OPTOUT_TGT"
+REF_CKSUM_BEFORE="$(cksum <"$OPTOUT_TGT/.agents/skills/repo/references/remote.md")"
+SKILL_CKSUM_BEFORE="$(cksum <"$OPTOUT_TGT/.agents/skills/repo-remote/SKILL.md")"
+
+OPTOUT_DRY="$(cd "$OPTOUT_TGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y --no-codex --dry-run "$OPTOUT_TGT" 2>&1)"
+assert_contains "explicit --no-codex on managed target: dry-run lists authentic Claude command" "$OPTOUT_DRY" ".claude/commands/repo/remote.md"
+assert_contains "explicit --no-codex on managed target: dry-run lists authentic Claude helper" "$OPTOUT_DRY" ".claude/skills/repo/scripts/repo-remote.sh"
+assert_not_contains "explicit --no-codex on managed target: dry-run skips Codex reference" "$OPTOUT_DRY" ".agents/skills/repo/references/remote.md"
+assert_not_contains "explicit --no-codex on managed target: dry-run skips Codex skill dir" "$OPTOUT_DRY" ".agents/skills/repo-remote"
+
+do_install "$RSRC" "$OPTOUT_TGT" --no-codex
+if [[ -e "$OPTOUT_TGT/.claude/commands/repo/remote.md" || -e "$OPTOUT_TGT/.claude/skills/repo/scripts/repo-remote.sh" ]]; then
+    no "explicit --no-codex on managed target: retires authentic Claude files"
+else
+    ok "explicit --no-codex on managed target: retires authentic Claude files"
+fi
+assert_file "explicit --no-codex on managed target: preserves Codex reference" "$OPTOUT_TGT/.agents/skills/repo/references/remote.md"
+assert_file "explicit --no-codex on managed target: preserves Codex skill" "$OPTOUT_TGT/.agents/skills/repo-remote/SKILL.md"
+assert_eq "explicit --no-codex on managed target: Codex reference unchanged byte-for-byte" "$REF_CKSUM_BEFORE" "$(cksum <"$OPTOUT_TGT/.agents/skills/repo/references/remote.md")"
+assert_eq "explicit --no-codex on managed target: Codex skill unchanged byte-for-byte" "$SKILL_CKSUM_BEFORE" "$(cksum <"$OPTOUT_TGT/.agents/skills/repo-remote/SKILL.md")"
+
+# Case F: Foreign (unmarked) Codex umbrella — neither install.sh nor resync
+# touches Codex retirement paths.
+FOR_TGT="$SCRATCH/codex-foreign-umbrella"; new_target "$FOR_TGT"
+do_install "$RSRC" "$FOR_TGT"
+seed_retired "$FOR_TGT"
+printf -- '---\nname: repo\ndescription: Foreign umbrella\n---\nHand-authored\n' >"$FOR_TGT/.agents/skills/repo/SKILL.md"
+run_resync "$FOR_TGT"
+assert_file "foreign umbrella: resync leaves Codex reference untouched" "$FOR_TGT/.agents/skills/repo/references/remote.md"
+assert_file "foreign umbrella: resync leaves Codex skill untouched" "$FOR_TGT/.agents/skills/repo-remote/SKILL.md"
+do_install "$RSRC" "$FOR_TGT"
+assert_file "foreign umbrella: reinstall leaves Codex reference untouched" "$FOR_TGT/.agents/skills/repo/references/remote.md"
+assert_file "foreign umbrella: reinstall leaves Codex skill untouched" "$FOR_TGT/.agents/skills/repo-remote/SKILL.md"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- #890: first run of a previously installed updater --"
+printf '%s\n\n' "$LOCAL_REF_BODY" >"$SCRATCH/expected-reference"
+for tag in v0.26.1 v0.27.3 v0.27.4; do
+    if ! git -C "$REPO_ROOT" cat-file -e "$tag^{commit}" 2>/dev/null; then
+        skip "$tag first installed update" "checkout lacks $tag"
+        continue
+    fi
+    old_src="$SCRATCH/first-source-$tag"; mkdir -p "$old_src"
+    git -C "$REPO_ROOT" archive "$tag" install.sh VERSION lib skills commands/repo hooks/repo scripts/repo | tar -x -C "$old_src"
+    tgt="$SCRATCH/first-update-$tag"; new_target "$tgt"
+    do_install "$old_src" "$tgt" --skills=help
+    references="$tgt/.agents/skills/repo/references"
+    mkdir -p "$references"
+    cp "$SCRATCH/expected-reference" "$references/remote.md"
+    cp "$old_src/commands/repo/tidy.md" "$references/tidy.md"
+    ( cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/$INSTALLED_RESYNC" --source "$RSRC" >/dev/null 2>&1 )
+    assert_eq "$tag first installed update exits 0" "0" "$?"
+    if cmp -s "$SCRATCH/expected-reference" "$references/remote.md"; then
+        ok "$tag first installed update preserves the exact local reference"
+    else
+        no "$tag first installed update preserves the exact local reference"
+    fi
+    if [[ -e "$references/tidy.md" ]]; then
+        no "$tag first installed update removes the legacy sibling"
+    else
+        ok "$tag first installed update removes the legacy sibling"
+    fi
+done
+
+echo "-- #890: current installed updater with older cleanup libraries --"
+for tag in v0.27.5 v0.26.1; do
+    if ! git -C "$REPO_ROOT" cat-file -e "$tag^{commit}" 2>/dev/null; then
+        skip "current updater with $tag source" "checkout lacks $tag"
+        continue
+    fi
+    old_src="$SCRATCH/downgrade-source-$tag"; mkdir -p "$old_src"
+    git -C "$REPO_ROOT" archive "$tag" install.sh VERSION lib skills commands/repo hooks/repo scripts/repo | tar -x -C "$old_src"
+    tgt="$SCRATCH/downgrade-target-$tag"; new_target "$tgt"
+    if [[ "$tag" == v0.27.5 ]]; then
+        do_install "$RSRC" "$tgt" --skills=help --no-codex
+        printf '%s\n' "$LOCAL_CMD_BODY" >"$tgt/.claude/commands/repo/remote.md"
+        printf '%s\n' "$LOCAL_SH_BODY" >"$tgt/.claude/skills/repo/scripts/repo-remote.sh"
+    else
+        do_install "$RSRC" "$tgt" --skills=help
+    fi
+    mkdir -p "$tgt/.agents/skills/repo/references"
+    cp "$SCRATCH/expected-reference" "$tgt/.agents/skills/repo/references/remote.md"
+    before="$(tree_fingerprint "$tgt")"
+    for mode in preview apply; do
+        args=(--source "$old_src")
+        [[ "$mode" != preview ]] || args+=(--dry-run)
+        out="$(cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/$INSTALLED_RESYNC" "${args[@]}" 2>&1)"
+        assert_eq "$tag source: $mode refuses unsafe cleanup" "1" "$?"
+        assert_contains "$tag source: $mode explains how to retry" "$out" "Update the source clone"
+        assert_eq "$tag source: $mode preserves all local bytes, metadata and updater" "$before" "$(tree_fingerprint "$tgt")"
+    done
+done
+
+echo "-- #890: real pre-upgrade releases (v0.26.1 and v0.25.11) --"
+if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
+   git -C "$REPO_ROOT" cat-file -e 'v0.25.11^{commit}' 2>/dev/null; then
+    SRC_V261="$SCRATCH/src-v0261"; mkdir -p "$SRC_V261"
+    git -C "$REPO_ROOT" archive v0.26.1 | tar -x -C "$SRC_V261"
+    chmod +x "$SRC_V261/install.sh" "$SRC_V261/uninstall.sh" "$SRC_V261"/scripts/repo/*.sh 2>/dev/null || true
+
+    SRC_V2511="$SCRATCH/src-v02511"; mkdir -p "$SRC_V2511"
+    git -C "$REPO_ROOT" archive v0.25.11 | tar -x -C "$SRC_V2511"
+    chmod +x "$SRC_V2511/install.sh" "$SRC_V2511/uninstall.sh" "$SRC_V2511"/scripts/repo/*.sh 2>/dev/null || true
+
+    # 1. Consumer's installed-updater sequence from v0.26.1:
+    #    Run 1 (v0.26.1's installed resync) advances metadata + drops remote from
+    #    commands while leaving both Claude files; Run 2 (new installed resync)
+    #    still recognizes and retires both authentic Claude files.
+    V26_UPD="$SCRATCH/v261-installed-updater"; new_target "$V26_UPD"
+    do_install "$SRC_V261" "$V26_UPD"
+    assert_file "v0.26.1 full install ships remote.md" "$V26_UPD/.claude/commands/repo/remote.md"
+    assert_file "v0.26.1 full install ships repo-remote.sh" "$V26_UPD/.claude/skills/repo/scripts/repo-remote.sh"
+    assert_file "v0.26.1 full install ships marked repo-remote skill" "$V26_UPD/.agents/skills/repo-remote/SKILL.md"
+
+    ( cd "$V26_UPD" && HOME="$FAKE_HOME" bash "$V26_UPD/$INSTALLED_RESYNC" --source "$RSRC" >/dev/null 2>&1 )
+    assert_eq "v0.26.1 updater run 1 exits 0" "0" "$?"
+    assert_file "v0.26.1 updater run 1 leaves remote.md on disk" "$V26_UPD/.claude/commands/repo/remote.md"
+    assert_file "v0.26.1 updater run 1 leaves repo-remote.sh on disk" "$V26_UPD/.claude/skills/repo/scripts/repo-remote.sh"
+    assert_not_contains "v0.26.1 updater run 1 drops remote from metadata commands" \
+        "$(cat "$V26_UPD/.claude/skills/repo/install-metadata.json")" '"remote"'
+
+    V26_DRY_OUT="$( cd "$V26_UPD" && HOME="$FAKE_HOME" bash "$V26_UPD/$INSTALLED_RESYNC" --dry-run --source "$RSRC" 2>&1 )"; V26_DRY_RC=$?
+    V26_DRY_PATHS="$(extract_retired_paths "$V26_DRY_OUT")"
+    V26_DRY_COUNT="$(extract_retired_count "$V26_DRY_OUT")"
+    assert_eq "v0.26.1 updater run 2 dry-run exits 2" "2" "$V26_DRY_RC"
+    assert_eq "v0.26.1 updater run 2 dry-run retires 2 Claude files" "2" "$V26_DRY_COUNT"
+    assert_eq "v0.26.1 updater run 2 dry-run has no left-alone duplicates" "" "$(extract_left_alone_paths "$V26_DRY_OUT")"
+
+    V26_APP_OUT="$( cd "$V26_UPD" && HOME="$FAKE_HOME" bash "$V26_UPD/$INSTALLED_RESYNC" --source "$RSRC" 2>&1 )"; V26_APP_RC=$?
+    assert_eq "v0.26.1 updater run 2 apply exits 0" "0" "$V26_APP_RC"
+    assert_eq "v0.26.1 updater run 2 apply matches dry-run path set" "$V26_DRY_PATHS" "$(extract_retired_paths "$V26_APP_OUT")"
+    assert_eq "v0.26.1 updater run 2 apply matches dry-run count" "$V26_DRY_COUNT" "$(extract_retired_count "$V26_APP_OUT")"
+    if [[ -e "$V26_UPD/.claude/commands/repo/remote.md" || -e "$V26_UPD/.claude/skills/repo/scripts/repo-remote.sh" ]]; then
+        no "v0.26.1 updater run 2 removed both authentic Claude files"
+    else
+        ok "v0.26.1 updater run 2 removed both authentic Claude files"
+    fi
+    ( cd "$V26_UPD" && HOME="$FAKE_HOME" bash "$V26_UPD/$INSTALLED_RESYNC" --dry-run --source "$RSRC" >/dev/null 2>&1 )
+    assert_eq "v0.26.1 updater run 3 dry-run exits 0 (clean)" "0" "$?"
+
+    # The old updater uses the shared marker predicate to authorize stale
+    # directory removal, before the new updater can report or honor the pin.
+    V26_PIN="$SCRATCH/v261-pinned-skill"; new_target "$V26_PIN"
+    do_install "$SRC_V261" "$V26_PIN"
+    printf '\nconsumer customization\n\n' >>"$V26_PIN/$PIN_SKILL"
+    cp "$V26_PIN/$PIN_SKILL" "$SCRATCH/expected-skill"
+    printf '%s\n' "$PIN_SKILL" >"$V26_PIN/.claude/skills/repo/resync-ignore"
+    for mode in preview apply; do
+        args=(--source "$RSRC")
+        expected_rc=0
+        if [[ "$mode" == preview ]]; then args+=(--dry-run); expected_rc=2; fi
+        out="$(cd "$V26_PIN" && HOME="$FAKE_HOME" bash "$V26_PIN/$INSTALLED_RESYNC" "${args[@]}" 2>&1)"
+        assert_eq "v0.26.1 pinned skill: first $mode exit status" "$expected_rc" "$?"
+        assert_not_contains "v0.26.1 pinned skill: first $mode excludes its stale directory" "$out" ".agents/skills/repo-remote/  (verb not in this install)"
+        if cmp -s "$SCRATCH/expected-skill" "$V26_PIN/$PIN_SKILL"; then
+            ok "v0.26.1 pinned skill: first $mode preserves the customized bytes"
+        else
+            no "v0.26.1 pinned skill: first $mode preserves the customized bytes"
+        fi
+    done
+
+    # 2. Distinct v0.26.1 full targets: direct reinstall and direct current resync.
+    V26_IN="$SCRATCH/v261-reinstall"; new_target "$V26_IN"
+    do_install "$SRC_V261" "$V26_IN"
+    do_install "$RSRC" "$V26_IN"
+    for f in .claude/commands/repo/remote.md .claude/skills/repo/scripts/repo-remote.sh .agents/skills/repo-remote; do
+        if [[ -e "$V26_IN/$f" ]]; then no "v0.26.1 reinstall removed $f"; else ok "v0.26.1 reinstall removed $f"; fi
+    done
+
+    V26_RS="$SCRATCH/v261-resync"; new_target "$V26_RS"
+    do_install "$SRC_V261" "$V26_RS"
+    run_resync "$V26_RS" --dry-run --source "$RSRC"
+    V26_RS_DRY_PATHS="$(extract_retired_paths "$RS_OUT")"
+    V26_RS_DRY_COUNT="$(extract_retired_count "$RS_OUT")"
+    assert_eq "v0.26.1 resync dry-run exits 2" "2" "$RS_RC"
+    assert_eq "v0.26.1 resync dry-run retires 3 paths" "3" "$V26_RS_DRY_COUNT"
+    run_resync "$V26_RS" --source "$RSRC"
+    assert_eq "v0.26.1 resync apply exits 0" "0" "$RS_RC"
+    assert_eq "v0.26.1 resync apply matches dry-run path set" "$V26_RS_DRY_PATHS" "$(extract_retired_paths "$RS_OUT")"
+    assert_eq "v0.26.1 resync apply matches dry-run count" "$V26_RS_DRY_COUNT" "$(extract_retired_count "$RS_OUT")"
+    run_resync "$V26_RS" --dry-run --source "$RSRC"
+    assert_eq "v0.26.1 resync next dry-run exits 0" "0" "$RS_RC"
+
+    # 3. Filtered v0.26.1 --skills=help install (shipped repo-remote.sh even though
+    #    metadata listed only help): both resync and reinstall retire it cleanly.
+    V26_FILT_RS="$SCRATCH/v261-filt-resync"; new_target "$V26_FILT_RS"
+    do_install "$SRC_V261" "$V26_FILT_RS" --skills=help
+    assert_file "v0.26.1 --skills=help shipped repo-remote.sh" "$V26_FILT_RS/.claude/skills/repo/scripts/repo-remote.sh"
+    if [[ -e "$V26_FILT_RS/.claude/commands/repo/remote.md" ]]; then
+        no "v0.26.1 --skills=help did not ship remote.md"
+    else
+        ok "v0.26.1 --skills=help did not ship remote.md"
+    fi
+    run_resync "$V26_FILT_RS" --dry-run --source "$RSRC"
+    assert_eq "v0.26.1 --skills=help resync dry-run retires 1 path" "1" "$(extract_retired_count "$RS_OUT")"
+    run_resync "$V26_FILT_RS" --source "$RSRC"
+    assert_eq "v0.26.1 --skills=help resync apply retires 1 path" "1" "$(extract_retired_count "$RS_OUT")"
+    if [[ -e "$V26_FILT_RS/.claude/skills/repo/scripts/repo-remote.sh" ]]; then
+        no "v0.26.1 --skills=help resync removed repo-remote.sh"
+    else
+        ok "v0.26.1 --skills=help resync removed repo-remote.sh"
+    fi
+
+    V26_FILT_IN="$SCRATCH/v261-filt-reinstall"; new_target "$V26_FILT_IN"
+    do_install "$SRC_V261" "$V26_FILT_IN" --skills=help
+    do_install "$RSRC" "$V26_FILT_IN" --skills=help
+    if [[ -e "$V26_FILT_IN/.claude/skills/repo/scripts/repo-remote.sh" ]]; then
+        no "v0.26.1 --skills=help reinstall removed repo-remote.sh"
+    else
+        ok "v0.26.1 --skills=help reinstall removed repo-remote.sh"
+    fi
+
+    # Upgrade a filter that actually selected the retired verb. Pins keep local
+    # bytes but the selection in both metadata copies and the router must shrink.
+    for disposition in retired pinned; do
+        tgt="$SCRATCH/v261-selected-$disposition"; new_target "$tgt"
+        do_install "$SRC_V261" "$tgt" --skills=help,remote
+        cmd_rel=.claude/commands/repo/remote.md
+        skill_rel=.agents/skills/repo-remote/SKILL.md
+        if [[ "$disposition" == pinned ]]; then
+            printf '%s\n' "$cmd_rel" "$skill_rel" >"$tgt/.claude/skills/repo/resync-ignore"
+            for rel in "$cmd_rel" "$skill_rel"; do
+                printf '\ncustom procedure\n\n' >>"$tgt/$rel"
+                cp "$tgt/$rel" "$SCRATCH/expected-${rel##*/}"
+            done
+        fi
+        updater="$tgt/$INSTALLED_RESYNC"
+        (cd "$tgt" && HOME="$FAKE_HOME" bash "$updater" --source "$RSRC" >/dev/null 2>&1)
+        assert_eq "selected remote ($disposition): first installed update succeeds" 0 "$?"
+        for mode in preview apply; do
+            args=(--source "$RSRC"); expected_rc=0
+            if [[ "$mode" == preview ]]; then args+=(--dry-run); expected_rc=2; fi
+            out="$(cd "$tgt" && HOME="$FAKE_HOME" bash "$updater" "${args[@]}" 2>&1)"
+            assert_eq "selected remote ($disposition): $mode status" "$expected_rc" "$?"
+            expected_action=pinned
+            if [[ "$disposition" == retired ]]; then
+                expected_action=removed
+                [[ "$mode" == preview ]] && expected_action="would drop"
+            fi
+            for rel in "$cmd_rel" ".agents/skills/repo-remote/"; do
+                actions="$(grep -F " $rel" <<<"$out" | sed -E 's/^[[:space:]]*//; s/[[:space:]]+\..*$//')"
+                assert_eq "selected remote ($disposition): $mode gives $rel one disposition" "$expected_action" "$actions"
+            done
+        done
+        for meta in .claude/skills/repo .agents/skills/repo; do
+            assert_eq "selected remote ($disposition): $meta records only help" '["help"]' "$(jq -c .commands "$tgt/$meta/install-metadata.json")"
+        done
+        assert_not_contains "selected remote ($disposition): umbrella drops retired skill" "$(cat "$tgt/.agents/skills/repo/SKILL.md")" '$repo-remote'
+        for rel in "$cmd_rel" "$skill_rel"; do
+            if [[ "$disposition" == pinned ]]; then
+                cmp -s "$SCRATCH/expected-${rel##*/}" "$tgt/$rel"
+            else
+                [[ ! -e "$tgt/$rel" ]]
+            fi
+            assert_eq "selected remote ($disposition): $rel $disposition as expected" 0 "$?"
+        done
+        (cd "$tgt" && HOME="$FAKE_HOME" bash "$updater" --dry-run --source "$RSRC" >/dev/null 2>&1)
+        assert_eq "selected remote ($disposition): next preview is clean" 0 "$?"
+    done
+
+    # Exercise each migration writer with a pinned sibling beside a shipped
+    # remote (formerly whole-directory deletion) and a local one (per-file).
+    refs_rel=.agents/skills/repo/references
+    for writer in updater reinstall; do
+        for remote in shipped local; do
+            tgt="$SCRATCH/v2511-pin-$writer-$remote"; new_target "$tgt"
+            do_install "$SRC_V2511" "$tgt" --skills=help,tidy,remote
+            printf '\ncustom tidy procedure\n\n' >>"$tgt/$refs_rel/tidy.md"
+            cp "$tgt/$refs_rel/tidy.md" "$SCRATCH/expected-tidy"
+            echo "$refs_rel/tidy.md" >"$tgt/.claude/skills/repo/resync-ignore"
+            if [[ "$remote" == local ]]; then echo "$LOCAL_REF_BODY" >"$tgt/$refs_rel/remote.md"; fi
+            if [[ "$writer" == updater ]]; then
+                writer_args=("$tgt/$INSTALLED_RESYNC" --source "$RSRC")
+                (cd "$tgt" && HOME="$FAKE_HOME" bash "${writer_args[@]}" >/dev/null 2>&1)
+                assert_eq "legacy pin ($writer/$remote): first installed update succeeds" 0 "$?"
+            else
+                writer_args=("$RSRC/install.sh" -y '--skills=help,tidy' "$tgt")
+            fi
+            for mode in preview apply; do
+                args=("${writer_args[@]}"); expected_rc=0
+                if [[ "$mode" == preview ]]; then
+                    args+=(--dry-run)
+                    [[ "$writer" == updater ]] && expected_rc=2
+                fi
+                out="$(cd "$tgt" && HOME="$FAKE_HOME" bash "${args[@]}" 2>&1)"
+                assert_eq "legacy pin ($writer/$remote): $mode status" "$expected_rc" "$?"
+                assert_contains "legacy pin ($writer/$remote): $mode names the pin" "$out" "$refs_rel/tidy.md"
+                assert_not_contains "legacy pin ($writer/$remote): $mode records a live pin" "$out" 'pin had no effect'
+                assert_eq "legacy pin ($writer/$remote): $mode excludes the pin and its parent from removals" "" \
+                    "$(grep -Ei '(would drop|removed|removes)[[:space:]]+[^ ]*/references/(tidy\.md)?([[:space:]]|$)' <<<"$out")"
+                cmp -s "$SCRATCH/expected-tidy" "$tgt/$refs_rel/tidy.md"
+                assert_eq "legacy pin ($writer/$remote): $mode preserves customized bytes" 0 "$?"
+            done
+            [[ ! -e "$tgt/$refs_rel/help.md" ]]
+            assert_eq "legacy pin ($writer/$remote): unpinned sibling migrates" 0 "$?"
+            if [[ "$remote" == local ]]; then
+                assert_eq "legacy pin ($writer): local remote survives" "$LOCAL_REF_BODY" "$(cat "$tgt/$refs_rel/remote.md")"
+            else
+                [[ ! -e "$tgt/$refs_rel/remote.md" ]]
+                assert_eq "legacy pin ($writer): shipped remote retires" 0 "$?"
+            fi
+        done
+    done
+
+    # 4. v0.25.11 (a release that actually shipped .agents/skills/repo/references/remote.md):
+    #    both resync (preview matching apply) and reinstall retire all 4 paths cleanly.
+    V25_RS="$SCRATCH/v2511-resync"; new_target "$V25_RS"
+    do_install "$SRC_V2511" "$V25_RS"
+    assert_file "v0.25.11 shipped umbrella references/remote.md" "$V25_RS/.agents/skills/repo/references/remote.md"
+    run_resync "$V25_RS" --dry-run --source "$RSRC"
+    V25_DRY_PATHS="$(extract_retired_paths "$RS_OUT")"
+    V25_DRY_COUNT="$(extract_retired_count "$RS_OUT")"
+    assert_eq "v0.25.11 resync dry-run exits 2" "2" "$RS_RC"
+    assert_eq "v0.25.11 resync dry-run retires 4 paths" "4" "$V25_DRY_COUNT"
+    assert_contains "v0.25.11 resync dry-run includes references/remote.md" "$V25_DRY_PATHS" ".agents/skills/repo/references/remote.md"
+    run_resync "$V25_RS" --source "$RSRC"
+    assert_eq "v0.25.11 resync apply exits 0" "0" "$RS_RC"
+    assert_eq "v0.25.11 resync apply matches dry-run path set" "$V25_DRY_PATHS" "$(extract_retired_paths "$RS_OUT")"
+    assert_eq "v0.25.11 resync apply matches dry-run count" "$V25_DRY_COUNT" "$(extract_retired_count "$RS_OUT")"
+    for f in .claude/commands/repo/remote.md .claude/skills/repo/scripts/repo-remote.sh \
+             .agents/skills/repo/references .agents/skills/repo-remote; do
+        if [[ -e "$V25_RS/$f" ]]; then no "v0.25.11 resync removed $f"; else ok "v0.25.11 resync removed $f"; fi
+    done
+    run_resync "$V25_RS" --dry-run --source "$RSRC"
+    assert_eq "v0.25.11 resync next dry-run exits 0" "0" "$RS_RC"
+
+    V25_IN="$SCRATCH/v2511-reinstall"; new_target "$V25_IN"
+    do_install "$SRC_V2511" "$V25_IN"
+    do_install "$RSRC" "$V25_IN"
+    for f in .claude/commands/repo/remote.md .claude/skills/repo/scripts/repo-remote.sh \
+             .agents/skills/repo/references .agents/skills/repo-remote; do
+        if [[ -e "$V25_IN/$f" ]]; then no "v0.25.11 reinstall removed $f"; else ok "v0.25.11 reinstall removed $f"; fi
+    done
+else
+    skip "real v0.26.1 / v0.25.11 upgrade matrix" "shallow checkout lacks v0.26.1/v0.25.11 tags"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""
