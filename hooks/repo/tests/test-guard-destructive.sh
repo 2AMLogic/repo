@@ -9495,6 +9495,50 @@ mkdir -p "$RT_PRECEDENCE_REPO/.claude/skills/repo" "$RT_PRECEDENCE_REPO/.loom"
 printf '%s' '{"guards":{"gitReadTree":"ask"}}' > "$RT_PRECEDENCE_REPO/.claude/skills/repo/config.json"
 printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_PRECEDENCE_REPO/.loom/config.json"
 
+# A project-tier read-tree preference must leave existing scalar and array guards alone.
+RT_OTHER_GUARDS=$(make_sql_repo '{"guards":{"reversibleGh":false,"rmAllowDirs":["/srv/clones"]}}')
+mkdir -p "$RT_OTHER_GUARDS/.loom-project"
+printf '%s' '{"guards":{"reversibleGh":true,"rmAllowDirs":[]}}' > "$RT_OTHER_GUARDS/.loom-project/project.json"
+assert_allow "gitReadTree project tier leaves reversibleGh on its original config" \
+    "gh issue close 42" "$RT_OTHER_GUARDS"
+assert_allow "gitReadTree project tier leaves rmAllowDirs on its original config" \
+    "rm -rf /srv/clones/example" "$RT_OTHER_GUARDS"
+
+# Check the command word both directly and when deciding if a pipeline runs shell input.
+assert_allow "gitReadTree: env -i echo prints the git arguments" \
+    "env -i echo git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: sudo flag leaves printf as the command" \
+    "sudo --non-interactive printf git -c core.quotepath=false read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_deny "gitReadTree: option value named like a command is still an operand" \
+    "env -u cat timeout --signal TERM 5 git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: wrapped echo at the end of a pipeline only prints sh" \
+    "printf 'git -c core.quotepath=false read-tree HEAD' | env -i echo sh" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: wrapped sh executes its pipeline input" \
+    "printf 'git -c core.quotepath=false read-tree HEAD' | env -u cat sh" "$RT_LOOM_DENY_REPO"
+
+assert_allow "gitReadTree: timeout passes the isolated index to a child shell" \
+    "GIT_INDEX_FILE=/tmp/review-898-index timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: timeout child shell using the real index is guarded" \
+    "timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: child shell that unsets the index uses the real index" \
+    "GIT_INDEX_FILE=/tmp/i timeout 5 sh -c 'unset GIT_INDEX_FILE; git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a launcher that clears the environment restores the real index" \
+    "GIT_INDEX_FILE=/tmp/i env -i sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: removing the index from the child environment restores the guard" \
+    "GIT_INDEX_FILE=/tmp/i env -u GIT_INDEX_FILE sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: a fresh assignment after env -i reaches the interpreter" \
+    "env -i GIT_INDEX_FILE=/tmp/i timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: an exported index reaches the timeout child" \
+    "export GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a shell-local index is not inherited by the timeout child" \
+    "GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a skipped export does not isolate the timeout child" \
+    "false && export GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: wrapped shell inherits its index for a quoted heredoc" \
+    "GIT_INDEX_FILE=/tmp/i timeout 5 sh <<'EOF'
+git -c core.quotepath=false read-tree HEAD
+EOF" "$RT_LOOM_DENY_REPO"
+
 # Default ask preserved when unconfigured, null, malformed, or given an off/allow value.
 assert_ask "gitReadTree default(ask): bare git read-tree asks" \
     "git read-tree" "$RT_DEFAULT_REPO"
@@ -9580,7 +9624,7 @@ fi
 
 rm -rf "$RT_DEFAULT_REPO" "$RT_LOOM_DENY_REPO" "$RT_NULL_REPO" "$RT_OFF_REPO" \
        "$RT_ALLOW_REPO" "$RT_BOOL_REPO" "$RT_MALFORMED_REPO" "$RT_REPO_SKILL_DENY" \
-       "$RT_PROJECT_DENY" "$RT_PRECEDENCE_REPO"
+       "$RT_PROJECT_DENY" "$RT_PRECEDENCE_REPO" "$RT_OTHER_GUARDS"
 unset _rt_out
 
 # =========================================================================

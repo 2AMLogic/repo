@@ -30,10 +30,10 @@
 #         <script-dir>/../logs/hook-errors.log, and resolves to allow (fail
 #         open) to prevent infinite retry loops in Claude Code.
 #
-# Config: guards.* keys are read from all three config locations —
+# Config: guards.* keys are read from two config locations —
 #           .claude/skills/repo/config.json   (Repo Skills' own; WINS)
-#           .loom-project/project.json        (Loom project tier; middle)
 #           .loom/config.json                 (legacy/Loom; fallback)
+#         Only gitReadTree also checks .loom-project/project.json between them.
 #         Env vars override config; the REPO_* name wins over the legacy
 #         LOOM_* name. Both names are a stable part of this interface.
 #
@@ -681,8 +681,8 @@ fi
 # =============================================================================
 # Shared config reader for the guards.* toggles below.
 #
-# guard_cfg <key> — echo the raw value of .guards.<key> (via jq tostring, so
-# booleans arrive as "true"/"false" and strings as their bare text), or "unset"
+# guard_cfg <key> [intermediate config path ...] — echo .guards.<key> via jq
+# tostring (booleans as "true"/"false", strings as their bare text), or "unset"
 # when the key is absent, the file is missing/malformed, or there is no repo
 # root. Repo Skills' own config (.claude/skills/repo/config.json) WINS over the
 # legacy Loom location (.loom/config.json). Best-effort: any jq failure reads
@@ -692,7 +692,8 @@ fi
 # =============================================================================
 guard_cfg() {
     local key="$1" cfg val
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom-project/project.json" "$REPO_ROOT/.loom/config.json"; do
+    shift
+    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$@" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         val=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) then (.[$k] | tostring) else "unset" end)' "$cfg" 2>/dev/null) || val="unset"
         if [[ -n "$val" && "$val" != "unset" ]]; then
@@ -705,7 +706,7 @@ guard_cfg() {
 
 # =============================================================================
 # Array-valued sibling of guard_cfg() above, for a `guards.<key>` that holds a
-# JSON array of strings rather than a scalar. Same multi-location resolution
+# JSON array of strings rather than a scalar. Same dual-location resolution
 # and per-file "key ABSENT falls through, key PRESENT (even as []) wins"
 # contract as guard_cfg() — the first config file that actually DEFINES the
 # key wins outright, matching guard_cfg()'s "unset" sentinel semantics rather
@@ -715,7 +716,7 @@ guard_cfg() {
 # =============================================================================
 guard_cfg_array() {
     local key="$1" cfg has
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom-project/project.json" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k))' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -1450,7 +1451,7 @@ _GIT_READ_TREE_MODE_CACHE=""
 git_read_tree_mode() {
     if [[ -z "$_GIT_READ_TREE_MODE_CACHE" ]]; then
         local mode=ask
-        case "$(guard_cfg gitReadTree)" in
+        case "$(guard_cfg gitReadTree "$REPO_ROOT/.loom-project/project.json")" in
             ask)  mode=ask ;;
             deny) mode=deny ;;
         esac
@@ -11291,28 +11292,37 @@ function cw_base(w,   k) {
 # Skip the options of a wrapper starting at toks[j]. sflag/sarg: short flag
 # letters without / with a required argument. lflag/larg: space-delimited
 # (" --a --b ") long options without / with a required argument. Returns the
-# index of the first non-option token, or -1 on an unmodelled option.
-function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg,   t, k, c, n, name, eq) {
+# index of the first non-option token, or -1 on an unmodelled option. Tokens
+# are already unquoted. opts records flags and (option, operand) pairs.
+function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg, opts,   t, k, c, n, name, eq, value) {
     while (j <= m) {
-        t = cw_unq(toks[j])
+        t = toks[j]
         if (t == "--") return j + 1
-        if (t == "-") { j++; continue }
+        if (t == "-") { opts[t] = 1; j++; continue }
         if (substr(t, 1, 1) != "-") return j
         if (substr(t, 1, 2) == "--") {
             eq = index(t, "=")
             name = (eq > 0) ? substr(t, 1, eq - 1) : t
-            if (eq > 0 && (index(larg, " " name " ") || index(lflag, " " name " "))) { j++; continue }
-            if (index(lflag, " " name " ")) { j++; continue }
-            if (index(larg, " " name " ")) { j += 2; continue }
+            if (eq > 0 && (index(larg, " " name " ") || index(lflag, " " name " "))) {
+                opts[name, substr(t, eq + 1)] = 1
+                j++; continue
+            }
+            if (index(lflag, " " name " ")) { opts[name] = 1; j++; continue }
+            if (index(larg, " " name " ")) {
+                opts[name, toks[j + 1]] = 1
+                j += 2; continue
+            }
             return -1
         }
         n = length(t)
         for (k = 2; k <= n; k++) {
             c = substr(t, k, 1)
-            if (index(sflag, c)) continue
+            if (index(sflag, c)) { opts["-" c] = 1; continue }
             if (index(sarg, c)) {
                 # Argument is the rest of this token, or the next token.
-                if (k == n) j++
+                if (k == n) { j++; value = toks[j] }
+                else value = substr(t, k + 1)
+                opts["-" c, value] = 1
                 break
             }
             return -1
@@ -11343,60 +11353,68 @@ function cw_resolve(toks, m,   j, k) {
         if (cw_tok_unsafe(toks[k])) return -1
     return j
 }
-function cw_resolve_raw(toks, m,   j, t, b, nj) {
+function cw_resolve_raw(toks, m,   j, t, b, nj, words) {
+    for (j = 1; j <= m; j++) words[j] = cw_unq(toks[j])
     j = 1
     while (j <= m) {
         t = toks[j]
         if (t == "") { j++; continue }
         if (cw_assignment(t)) { j++; continue }
-        b = cw_base(cw_unq(t))
+        b = cw_base(words[j])
         if (b == "!" || b == "{" || b == "(" || b == "if" || b == "then" ||
             b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
             j++; continue
         }
         if (cw_ambiguous_launcher(b)) return -1
-        if (b == "sudo") {
-            nj = cw_skip_opts(toks, m, j + 1, "ABbEeHiKklNnPSsVv", "aCcDgpRrTtUu",
-                " --askpass --background --bell --edit --set-home --login --remove-timestamp --reset-timestamp --list --no-update --non-interactive --preserve-groups --stdin --shell --version --validate --preserve-env --help ",
-                " --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ")
-        } else if (b == "doas") {
-            nj = cw_skip_opts(toks, m, j + 1, "nsL", "uC", "", "")
-        } else if (b == "env") {
-            nj = cw_skip_opts(toks, m, j + 1, "0iv", "uCP",
-                " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
-                " --unset --chdir ")
-        } else if (b == "command") {
-            nj = cw_skip_opts(toks, m, j + 1, "pvV", "", "", "")
-        } else if (b == "exec") {
-            nj = cw_skip_opts(toks, m, j + 1, "cl", "a", "", "")
-        } else if (b == "nohup") {
-            nj = cw_skip_opts(toks, m, j + 1, "", "", "", "")
-        } else if (b == "nice") {
-            nj = cw_skip_opts(toks, m, j + 1, "0123456789", "n", "", " --adjustment ")
-        } else if (b == "time") {
-            nj = cw_skip_opts(toks, m, j + 1, "apqvV", "fo",
-                " --append --portability --quiet --verbose ", " --format --output ")
-        } else if (b == "timeout") {
-            nj = cw_skip_opts(toks, m, j + 1, "v", "ks",
-                " --preserve-status --foreground --verbose ", " --kill-after --signal ")
-            if (nj > 0 && nj <= m) nj++    # the DURATION operand
-        } else if (b == "stdbuf") {
-            nj = cw_skip_opts(toks, m, j + 1, "", "eio", "", " --input --output --error ")
-        } else if (b == "ionice") {
-            nj = cw_skip_opts(toks, m, j + 1, "t", "cn", " --ignore ", " --class --classdata ")
-        } else if (b == "setsid") {
-            nj = cw_skip_opts(toks, m, j + 1, "cfw", "", " --ctty --fork --wait ", "")
-        } else if (b == "xargs") {
-            nj = cw_skip_opts(toks, m, j + 1, "0prtx", "adEILnPs",
-                " --null --interactive --no-run-if-empty --verbose --exit ",
-                " --arg-file --delimiter --max-lines --max-args --max-procs --max-chars --process-slot-var ")
-        } else {
-            return j
-        }
+        nj = cw_after_launcher(words, m, j, b)
+        if (nj == j) return j
         if (nj < 0) return -1
         j = nj
     }
     return 0
+}
+# Step over one launcher. Return j for an ordinary command, -1 for ambiguity.
+# env and exec expose their parsed options so callers can track inheritance.
+function cw_after_launcher(toks, m, j, b, opts,   nj) {
+    if (b == "sudo") {
+        nj = cw_skip_opts(toks, m, j + 1, "ABbEeHiKklNnPSsVv", "aCcDgpRrTtUu",
+            " --askpass --background --bell --edit --set-home --login --remove-timestamp --reset-timestamp --list --no-update --non-interactive --preserve-groups --stdin --shell --version --validate --preserve-env --help ",
+            " --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ")
+    } else if (b == "doas") {
+        nj = cw_skip_opts(toks, m, j + 1, "nsL", "uC", "", "")
+    } else if (b == "env") {
+        nj = cw_skip_opts(toks, m, j + 1, "0iv", "uCP",
+            " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
+            " --unset --chdir ", opts)
+    } else if (b == "command") {
+        nj = cw_skip_opts(toks, m, j + 1, "pvV", "", "", "")
+    } else if (b == "exec") {
+        nj = cw_skip_opts(toks, m, j + 1, "cl", "a", "", "", opts)
+    } else if (b == "nohup") {
+        nj = cw_skip_opts(toks, m, j + 1, "", "", "", "")
+    } else if (b == "nice") {
+        nj = cw_skip_opts(toks, m, j + 1, "0123456789", "n", "", " --adjustment ")
+    } else if (b == "time") {
+        nj = cw_skip_opts(toks, m, j + 1, "apqvV", "fo",
+            " --append --portability --quiet --verbose ", " --format --output ")
+    } else if (b == "timeout") {
+        nj = cw_skip_opts(toks, m, j + 1, "v", "ks",
+            " --preserve-status --foreground --verbose ", " --kill-after --signal ")
+        if (nj > 0 && nj <= m) nj++    # the DURATION operand
+    } else if (b == "stdbuf") {
+        nj = cw_skip_opts(toks, m, j + 1, "", "eio", "", " --input --output --error ")
+    } else if (b == "ionice") {
+        nj = cw_skip_opts(toks, m, j + 1, "t", "cn", " --ignore ", " --class --classdata ")
+    } else if (b == "setsid") {
+        nj = cw_skip_opts(toks, m, j + 1, "cfw", "", " --ctty --fork --wait ", "")
+    } else if (b == "xargs") {
+        nj = cw_skip_opts(toks, m, j + 1, "0prtx", "adEILnPs",
+            " --null --interactive --no-run-if-empty --verbose --exit ",
+            " --arg-file --delimiter --max-lines --max-args --max-procs --max-chars --process-slot-var ")
+    } else {
+        return j
+    }
+    return nj
 }
 '
 
@@ -12248,7 +12266,7 @@ done
 # Hot path: gated behind a `read-tree` substring test at the call site, so the
 # awk fork only happens for a command that mentions the phrase at all.
 # =============================================================================
-_INDEXMUT_AWK="$_HASLIVESUBST_AWK"'
+_INDEXMUT_AWK="$_HASLIVESUBST_AWK$_CMDWORD_AWK"'
 # Basename of a command word (so /usr/bin/git is still git).
 function im_base(w,   p, k) {
     p = w
@@ -12299,20 +12317,6 @@ function im_legacy(s) {
     if (index(s, "read-tree") == 0) return
     if (s ~ /GIT_INDEX_FILE=/) return
     if (s ~ /(^|[;&|(`]|[ \t\n])git[ \t]+read-tree/) IMHIT = 1
-}
-
-# Words that may PRECEDE the real command word without being it: shell
-# grammar keywords/openers and env-preserving launcher prefixes.
-function im_is_launcher(b) {
-    return (b == "exec" || b == "nohup" || b == "sudo" || b == "doas" ||
-            b == "env" || b == "stdbuf" || b == "nice" || b == "ionice" ||
-            b == "setsid" || b == "timeout" || b == "xargs")
-}
-
-function im_is_prefix(b) {
-    return (b == "{" || b == "!" || b == "if" || b == "then" || b == "else" ||
-            b == "elif" || b == "while" || b == "until" || b == "do" ||
-            b == "time" || b == "command" || b == "builtin" || im_is_launcher(b))
 }
 
 # git GLOBAL options that consume the NEXT word as their value, so the
@@ -12565,50 +12569,59 @@ function im_lex(s, tok, typ,   n, i, c, cur, q, cnt) {
 }
 
 # Index of the command word in tok[lo..hi] (assignments and launcher prefixes
-# skipped), or 0 when the segment has none.
-function im_cmdidx(tok, typ, lo, hi,   i, b, u, skipopts, prevflag) {
-    i = lo; skipopts = 0; prevflag = 0
+# skipped), 0 when the segment has none, or -1 for unknown launcher options.
+# scope["index"] is 0 for the real index, 1 for a shell-local assignment,
+# and 2 for an index supplied in the command environment.
+function im_cmdidx(tok, words, lo, hi, scope,   i, b, j, opts, opt, parts) {
+    i = lo
     while (i <= hi) {
-        if (typ[i] != "w") { i++; continue }
-        if (im_assign_name(tok[i]) != "") { prevflag = 0; i++; continue }
-        u = im_unquote(tok[i])
-        b = im_base(u)
-        if (b == "") { i++; continue }
-        if (b == "git" || b == "export" || im_is_interp(b) || im_is_inert_sink(b)) return i
-        if (im_is_prefix(b)) {
-            if (im_is_launcher(b)) skipopts = 1
-            prevflag = 0; i++; continue
+        if (im_assign_name(tok[i]) != "") {
+            if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") scope["index"] = 2
+            i++; continue
         }
-        if (skipopts) {
-            if (substr(u, 1, 1) == "-") {
-                prevflag = (u ~ /^-[A-Za-z]$/ || (u ~ /^--/ && index(u, "=") == 0))
-                i++; continue
+        b = im_base(words[i])
+        if (b ~ /^(\{|!|if|then|else|elif|while|until|do|builtin)$/) { i++; continue }
+        split("", opts)
+        j = cw_after_launcher(words, hi, i, b, opts)
+        if (j == i) return i
+        if (j < 0) return -1
+        # sudo/doas policy may reset the environment. env and exec have
+        # explicit reset options; an assignment after a reset still counts.
+        if (b == "sudo" || b == "doas" || (b == "exec" && "-c" in opts))
+            scope["index"] = 0
+        if (b == "env") {
+            if ("-i" in opts || "--ignore-environment" in opts || "-" in opts)
+                scope["index"] = 0
+            for (opt in opts) {
+                split(opt, parts, SUBSEP)
+                if (parts[1] != "-u" && parts[1] != "--unset") continue
+                if (parts[2] == "GIT_INDEX_FILE" || parts[2] !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || parts[2] ~ /IMSUB/)
+                    scope["index"] = 0
             }
-            if (u ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; i++; continue }
-            if (prevflag) { prevflag = 0; i++; continue }
         }
-        return i
+        i = j
     }
     return 0
 }
 
 # Does tok[lo..hi] name a shell that will EXECUTE ITS STDIN (no -c payload)?
-function im_seg_is_stdin_shell(tok, typ, lo, hi,   ci, j) {
-    ci = im_cmdidx(tok, typ, lo, hi)
+function im_seg_is_stdin_shell(tok, words, lo, hi,   ci, j) {
+    ci = im_cmdidx(tok, words, lo, hi)
+    if (ci < 0) return 1  # An unresolved pipeline sink might execute its input.
     if (ci == 0) return 0
-    if (!im_is_stdin_shell(im_base(im_unquote(tok[ci])))) return 0
+    if (!im_is_stdin_shell(im_base(words[ci]))) return 0
     for (j = ci + 1; j <= hi; j++) {
-        if (typ[j] == "w" && im_unquote(tok[j]) == "-c") return 0
+        if (words[j] == "-c") return 0
     }
     return 1
 }
 
-function im_segments(tok, typ, n, depth,
+function im_segments(tok, typ, n, depth, inherited,
                      ns, sstart, send, ssep, feeds, k, i, hi, j, b, u,
-                     seg_iso, env_iso, assigned, payload, hdk, skipopts, prevflag) {
+                     seg_iso, env_iso, child_iso, assigned, payload, hdk, scope, words, straight_line) {
     ns = 1; sstart[1] = 1
     for (i = 1; i <= n; i++) {
-        if (typ[i] != "s") continue
+        if (typ[i] != "s") { words[i] = im_unquote(tok[i]); continue }
         send[ns] = i - 1
         ssep[ns] = tok[i]
         ns++
@@ -12622,73 +12635,78 @@ function im_segments(tok, typ, n, depth,
     for (k = 1; k <= ns; k++) feeds[k] = 0
     for (k = ns - 1; k >= 1; k--) {
         if (ssep[k] != "|") continue
-        if (feeds[k + 1] || im_seg_is_stdin_shell(tok, typ, sstart[k + 1], send[k + 1])) feeds[k] = 1
+        if (feeds[k + 1] || im_seg_is_stdin_shell(tok, words, sstart[k + 1], send[k + 1])) feeds[k] = 1
     }
 
-    env_iso = 0
+    env_iso = inherited
+    straight_line = 1
     for (k = 1; k <= ns; k++) {
+        if (k > 1 && ssep[k - 1] != ";" && ssep[k - 1] != "\n") straight_line = 0
         i = sstart[k]; hi = send[k]
         if (i > hi) continue
         seg_iso = env_iso
         assigned = 0
         # Assignment PREFIX of this simple command.
         while (i <= hi && typ[i] == "w" && im_assign_name(tok[i]) != "") {
-            if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") { seg_iso = 1; assigned = 1 }
+            if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") { seg_iso = 2; assigned = 1 }
             i++
         }
         if (i > hi) {
             # Assignments only: these DO persist into the following segments.
-            if (assigned && im_persist_sep(ssep[k])) env_iso = 1
+            if (assigned && !env_iso && im_persist_sep(ssep[k])) env_iso = 1
             continue
         }
-        # Launcher prefixes (env/sudo/timeout/…) may carry further assignments
-        # and options/operands before the wrapped command word.
-        skipopts = 0; prevflag = 0
-        while (i <= hi && typ[i] == "w") {
-            if (im_assign_name(tok[i]) != "") {
-                if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") seg_iso = 1
-                prevflag = 0; i++; continue
+        scope["index"] = seg_iso
+        i = im_cmdidx(tok, words, i, hi, scope)
+        if (i < 0) {
+            # Unknown launcher options leave the command position uncertain.
+            for (j = sstart[k]; j <= hi; j++) {
+                hdk = im_hd_index(words[j])
+                if (index(tok[j], "read-tree") || (hdk && index(IMHD[hdk], "read-tree"))) IMHIT = 1
             }
-            u = im_unquote(tok[i])
-            b = im_base(u)
-            if (b == "") { i++; continue }
-            if (b == "git" || b == "export" || im_is_interp(b) || im_is_inert_sink(b)) break
-            if (im_is_prefix(b)) {
-                if (im_is_launcher(b)) skipopts = 1
-                prevflag = 0; i++; continue
-            }
-            if (skipopts) {
-                if (substr(u, 1, 1) == "-") {
-                    prevflag = (u ~ /^-[A-Za-z]$/ || (u ~ /^--/ && index(u, "=") == 0))
-                    i++; continue
-                }
-                if (u ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; i++; continue }
-                if (prevflag) { prevflag = 0; i++; continue }
-            }
-            break
+            continue
         }
-        if (i > hi) continue
-        b = im_base(im_unquote(tok[i]))
+        if (!i) continue
+        seg_iso = scope["index"]
+        child_iso = (seg_iso == 2 ? 2 : 0)
+        b = im_base(words[i])
 
         # Heredoc bodies OWNED by this segment, routed by what the owning
         # command does with its stdin. Done before the branches below so every
         # command word reaches it, including `git` and `export`.
         for (j = sstart[k]; j <= hi; j++) {
             if (typ[j] != "w") continue
-            hdk = im_hd_index(im_unquote(tok[j]))
+            hdk = im_hd_index(words[j])
             if (hdk == 0) continue
-            if (im_is_interp(b) || feeds[k]) im_scan(IMHD[hdk], depth + 1)
+            if (im_is_interp(b)) im_scan(IMHD[hdk], depth + 1, child_iso)
+            else if (feeds[k]) im_scan(IMHD[hdk], depth + 1)
             else if (!im_is_inert_sink(b)) im_legacy(IMHD[hdk])
             else if (!IMHDQ[hdk]) im_hd_expand(IMHD[hdk], depth)
         }
 
-        if (b == "export") {
+        if (b == "unset") {
             for (j = i + 1; j <= hi; j++) {
-                if (typ[j] != "w") continue
-                if (im_assign_name(tok[j]) == "GIT_INDEX_FILE" && im_persist_sep(ssep[k])) env_iso = 1
+                u = words[j]
+                if (u == "GIT_INDEX_FILE" || u ~ /[$`\\]/ || index(u, "IMSUB")) env_iso = 0
             }
             continue
         }
+        if (b == "export") {
+            for (j = i + 1; j <= hi; j++) {
+                if (words[j] == "-n") { env_iso = 0; break }
+                if (typ[j] != "w") continue
+                if (im_assign_name(tok[j]) == "GIT_INDEX_FILE" && im_persist_sep(ssep[k])) {
+                    # A conditional or wrapped export may never reach the parent
+                    # shell. Keep the direct-command heuristic local in that case.
+                    env_iso = (straight_line && i == sstart[k] ? 2 : 1)
+                }
+            }
+            continue
+        }
+
+        # An unknown command in a shell body may be a function or builtin
+        # which changes its environment before the next segment runs.
+        if (inherited && b !~ /^(git|cd|pwd|echo|true|false|:)$/) env_iso = 0
 
         if (im_is_interp(b)) {
             # Every argument of an interpreter is shell SOURCE: scan each one
@@ -12698,27 +12716,28 @@ function im_segments(tok, typ, n, depth,
             payload = ""
             for (j = i + 1; j <= hi; j++) {
                 if (typ[j] != "w") continue
-                u = im_unquote(tok[j])
+                u = words[j]
                 if (im_hd_index(u) > 0) continue
                 if (substr(u, 1, 1) == "-") continue
                 payload = payload (payload == "" ? "" : " ") u
-                im_scan(u, depth + 1)
+                im_scan(u, depth + 1, child_iso)
             }
-            if (payload != "") im_scan(payload, depth + 1)
+            if (payload != "") im_scan(payload, depth + 1, child_iso)
+            if (b == "eval" || b == "source" || b == ".") env_iso = 0
             continue
         }
 
         if (b == "git") {
             j = i + 1
             while (j <= hi && typ[j] == "w") {
-                u = im_unquote(tok[j])
+                u = words[j]
                 if (length(u) > 1 && substr(u, 1, 1) == "-") {
                     if (im_git_opt_takes_value(u)) j += 2; else j++
                     continue
                 }
                 break
             }
-            if (j <= hi && typ[j] == "w" && im_unquote(tok[j]) == "read-tree") {
+            if (j <= hi && typ[j] == "w" && words[j] == "read-tree") {
                 if (!seg_iso) IMHIT = 1
                 continue
             }
@@ -12730,15 +12749,17 @@ function im_segments(tok, typ, n, depth,
         # pass does not model (`timeout 5 git read-tree`).
         for (j = i; j < hi; j++) {
             if (typ[j] != "w" || typ[j + 1] != "w") continue
-            if (im_base(im_unquote(tok[j])) == "git" && im_unquote(tok[j + 1]) == "read-tree") {
-                if (!seg_iso) IMHIT = 1
+            if (im_base(words[j]) == "git" && words[j + 1] == "read-tree") {
+                # This fallback does not know how the command was launched.
+                # Only the precise git walk can rely on a newly inherited index.
+                if (!seg_iso || inherited) IMHIT = 1
             }
         }
 
         if (feeds[k]) {
             for (j = i + 1; j <= hi; j++) {
                 if (typ[j] != "w") continue
-                u = im_unquote(tok[j])
+                u = words[j]
                 if (im_hd_index(u) > 0) continue
                 im_scan(u, depth + 1)
             }
@@ -12746,13 +12767,13 @@ function im_segments(tok, typ, n, depth,
     }
 }
 
-function im_scan(s, depth,   tok, typ, n) {
+function im_scan(s, depth, inherited,   tok, typ, n) {
     if (index(s, "read-tree") == 0 && index(s, "IMHD") == 0) return
     if (depth > 5) { IMHIT = 1; return }
     s = im_mask_heredocs(s)
     s = im_extract_subst(s, depth)
     n = im_lex(s, tok, typ)
-    im_segments(tok, typ, n, depth)
+    im_segments(tok, typ, n, depth, inherited)
 }
 
 BEGIN {
