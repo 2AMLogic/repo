@@ -2834,11 +2834,8 @@ force_plain_fetch_at_start() {
 # comment cuts. Each hash must follow a complete shell word and an unescaped
 # blank, or begin a line in neutral quote state. Other redactions and cuts
 # inside unsupported syntax (such as a heredoc) leave the scan unproven.
-force_scan_preserves_code() {
-    [[ "$1" == "$COMMAND" ]] && return 0
-    [[ "$COMMAND" == *'#'* ]] || return 1
-    local verified
-    verified=$(printf '%s\n' "$COMMAND" | LC_ALL=C awk '
+force_strip_verified_comments() {
+    printf '%s\n' "$1" | LC_ALL=C awk '
     BEGIN {
         sq = sprintf("%c", 39)
         name = "[A-Za-z_][A-Za-z0-9_]*"
@@ -2872,8 +2869,7 @@ force_scan_preserves_code() {
             print
             prefix = prefix $0 "\n"
         }
-    }') || return 1
-    [[ "$verified" == "$1" ]]
+    }'
 }
 
 # Parse force-op segments out of a command, emitting one TAB-separated
@@ -2943,11 +2939,11 @@ force_scan_preserves_code() {
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
     local scan_complete=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0 plain_fetch=0
+    local scan="$1" verified
     # Either Bash or zsh can submit the command. Their dynamic, coerced,
     # readonly and tied parameters cannot establish ordinary scalar bindings.
     # Include context-specific names (completion, traps and shell modules)
-    # even when absent from the hook environment. Keep this data separate
-    # from the awk program, which approaches the Linux per-argument limit.
+    # even when absent from the hook environment.
     local shell_params='
         ARGC BASHOPTS BASHPID BASH_ALIASES BASH_ARGC BASH_ARGV BASH_ARGV0 BASH_CMDS BASH_COMMAND
         BASH_COMPAT BASH_LINENO BASH_LOADABLES_PATH BASH_MONOSECONDS BASH_REMATCH BASH_SOURCE
@@ -2968,15 +2964,26 @@ parse_force_ops() {
         manpath mapfile match mbegin mend module_path modules nameddirs options parameters patchars
         path pipestatus prompt psvar reply reswords saliases signals status sysparams termcap
         terminfo userdirs usergroups watch widgets zsh_eval_context zsh_scheduled_events'
-    force_scan_preserves_code "$1" && scan_complete=1
+    # The shared scanner can retain comments after nested shell syntax. Use
+    # the force parser's verified comment cuts only if no other mask changed
+    # the scan. On an ambiguous cut, keep the shared scan and withhold proof.
+    if [[ "$COMMAND" != *'#'* ]]; then
+        [[ "$scan" == "$COMMAND" ]] && scan_complete=1
+    elif [[ "$scan" == "$COMMAND_NO_COMMENT" ]] && verified=$(force_strip_verified_comments "$COMMAND"); then
+        scan="$verified"
+        scan_complete=1
+    fi
     [[ -n "${CDPATH:-}" ]] && cdpath_set=1
     [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
-    [[ "$1" == *cat* ]] && force_capture_utility_available cat && has_cat=1
-    [[ "$1" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
-    [[ "$scan_complete" == 1 && "$1" == *'fetch origin'* ]] && force_plain_fetch_at_start "$2" && plain_fetch=1
+    [[ "$scan" == *cat* ]] && force_capture_utility_available cat && has_cat=1
+    [[ "$scan" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
+    [[ "$scan_complete" == 1 && "$scan" == *'fetch origin'* ]] && force_plain_fetch_at_start "$2" && plain_fetch=1
     # awk -v interprets backslash escapes in pathnames. ENVIRON preserves the bytes.
-    printf '%s' "$1" | FO_START_CWD="$2" FO_HOME="$HOME" FO_SHELL_PARAMS="$shell_params" awk -v fo_cd_only="$scan_complete" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
-        -v has_cat="$has_cat" -v has_realpath="$has_realpath" -v plain_fetch="$plain_fetch" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
+    # The assembled awk program exceeds Linux's per-argument limit. Stream it
+    # through a separate descriptor so stdin still carries only the command text.
+    printf '%s' "$scan" | FO_START_CWD="$2" FO_HOME="$HOME" FO_SHELL_PARAMS="$shell_params" awk -v fo_cd_only="$scan_complete" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
+        -v has_cat="$has_cat" -v has_realpath="$has_realpath" -v plain_fetch="$plain_fetch" \
+        -f <(printf '%s' "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
     # selected by sc.
@@ -4369,7 +4376,7 @@ parse_force_ops() {
                 }
             }
         }
-    }'
+    }')
 }
 
 # Redact the quoted VALUES of known text-carrying flags (--body, -m/--message,
