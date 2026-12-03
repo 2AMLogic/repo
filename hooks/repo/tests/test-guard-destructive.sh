@@ -4355,6 +4355,17 @@ assert_deny "write-confinement: tee into main checkout denies" \
     "echo x | tee $WTC_MAIN/evil.sh" "$WTC_WT"
 assert_deny "write-confinement: sed -i into main checkout denies" \
     "sed -i s/a/b/ $WTC_MAIN/evil.sh" "$WTC_WT"
+# Separate sed script operands from files edited in place (loom#11074).
+assert_allow "sed script file in main is an input" \
+    "sed -i -f $WTC_MAIN/change.sed $WTC_WT/note.txt" "$WTC_WT"
+assert_allow "BSD empty backup suffix with explicit expression" \
+    "sed -i '' -e s/a/b/ $WTC_WT/note.txt" "$WTC_WT"
+assert_deny "sed attached expression still checks its first file operand" \
+    "sed -i -nes/a/b/p $WTC_MAIN/note.txt" "$WTC_WT"
+assert_deny "sed long script option still checks files following --" \
+    "sed -i --file=change.sed -- $WTC_MAIN/note.txt" "$WTC_WT"
+assert_allow "continued cp reads main and writes the worktree" \
+    "cp $WTC_MAIN/input.txt "$'\\\n'" $WTC_WT/output.txt" "$WTC_WT"
 assert_deny "write-confinement: cp into main checkout denies" \
     "cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
 assert_deny "write-confinement: mv into main checkout denies" \
@@ -7922,7 +7933,235 @@ assert_allow "#580: ask-tier phrase quoted in a gh --search value does not false
 assert_ask "#580: ask-tier phrase outside the masked --search value still asks" \
     'gh issue list --search "x" --limit 5; git reset --hard'
 
+# gh reads standard input through a file option. A text option posts @- verbatim.
+assert_deny_tag "comment text option rejects literal stdin marker" \
+    "gh pr comment 1 --body @-" "$REPO_ROOT" "gh-comment-body-literal-at"
+assert_deny_tag "edit text option rejects a variable holding the stdin marker" \
+    'msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "a mention with a hyphen is ordinary comment text" \
+    "gh issue comment 1 --body @-example"
+for _gh_sub in comment edit; do
+    assert_deny_tag "$_gh_sub rejects an exactly quoted stdin marker" \
+        "gh pr $_gh_sub 1 --body '@-' --repo o/r" "$REPO_ROOT" "gh-${_gh_sub}-body-literal-at"
+    assert_allow "$_gh_sub accepts a quoted sentence beginning with @-" \
+        "gh pr $_gh_sub 1 --body '@- is documented here'"
+    assert_allow "$_gh_sub accepts a quoted hyphenated mention" \
+        "gh pr $_gh_sub 1 --body '@-example'"
+    assert_deny_tag "$_gh_sub rejects a variable containing exactly @-" \
+        "first='@-' msg=\"@-\"; gh issue $_gh_sub 1 -b \"\$msg\"" "$REPO_ROOT" "gh-${_gh_sub}-body-literal-at-var"
+    assert_allow "$_gh_sub accepts a variable containing a sentence beginning with @-" \
+        "msg=\"@- is documented here\"; gh issue $_gh_sub 1 -b \"\$msg\""
+    assert_allow "$_gh_sub accepts a variable containing a hyphenated mention" \
+        "msg=\"@-example\"; gh issue $_gh_sub 1 -b \"\$msg\""
+done
+assert_allow "text concatenated after a quoted marker is part of the body" \
+    "gh issue edit 1 --body '@-'example"
+assert_deny_tag "empty quotes after the marker leave the body exactly @-" \
+    "gh issue edit 1 --body '@-'\"\"; echo done" "$REPO_ROOT" "gh-edit-body-literal-at"
+assert_allow "a newline inside a quoted body is part of the sentence" \
+    'gh pr comment 1 --body "@-
+is documented here"'
+# GitHub flags and assignments mentioned as documentation are text. Compare
+# the same examples with an interpreter reading the heredoc as shell input.
+for _gh_sub in comment edit; do
+    assert_allow "$_gh_sub accepts a body documenting the flag" \
+        "gh issue $_gh_sub 1 --body 'Explain why --body @- posts literal text.'"
+    assert_allow "$_gh_sub ignores an assignment and option quoted as prose" \
+        "gh pr $_gh_sub 1 -b 'Example: msg=@-; gh pr $_gh_sub 1 --body \$msg'"
+    assert_allow "$_gh_sub ignores a quoted assignment when the real body uses a variable" \
+        "printf '%s' 'example msg=@-'; gh pr $_gh_sub 1 --body \"\$msg\""
+    for _gh_source in literal variable; do
+        _gh_example="gh pr $_gh_sub 1 --body @-"
+        _gh_tag="gh-$_gh_sub-body-literal-at"
+        if [[ "$_gh_source" == variable ]]; then
+            _gh_example="msg=@-; gh pr $_gh_sub 1 --body \"\$msg\""
+            _gh_tag="$_gh_tag-var"
+        fi
+        for _gh_delimiter in "'DOC'" DOC; do
+            assert_allow "$_gh_sub $_gh_source example in cat heredoc ($_gh_delimiter)" \
+                "cat <<$_gh_delimiter
+$_gh_example
+DOC"
+        done
+        assert_deny_tag "$_gh_sub $_gh_source body in an interpreted heredoc" \
+            "sh <<'DOC'
+$_gh_example
+DOC" "$REPO_ROOT" "$_gh_tag"
+    done
+done
+assert_allow "title-only edit documents the body option" \
+    "gh issue edit 123 --title 'Document --body @- behavior'"
+assert_allow "a title can consist of the option name" \
+    "gh issue edit --title '--body' @-"
+assert_allow "an API field value documents a raw-field option" \
+    "gh api example -f 'body=Use -f body=@- as an example.'"
+assert_allow "a single-quoted variable name is literal body text" \
+    "msg=@-; gh issue edit 1 --body '\$msg'"
+assert_deny_tag "a command substitution inherits an earlier body assignment" \
+    'msg=@-; printf "%s" "$(gh pr comment 1 --body "$msg")"' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "a variable set only in a substitution does not supply the outer body" \
+    'printf "%s" "$(msg=@-)"; gh pr comment 1 --body "$msg"'
+assert_deny_tag "an executable body option after quoted documentation still matches" \
+    "gh issue edit 1 --title 'Document --body @-' --body @-" "$REPO_ROOT" "gh-edit-body-literal-at"
+assert_deny_tag "a real raw field after a field documenting the option still matches" \
+    "gh api example -f 'title=Document -f body=@-' -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "a redirect adjacent to the marker ends the body word" \
+    "gh pr comment 1 --body @->/dev/null" "$REPO_ROOT" "gh-comment-body-literal-at"
+assert_allow "a quoted redirect belongs to the body value" \
+    "gh pr comment 1 --body '@->/dev/null'"
+assert_deny_tag "a quoted heredoc example leaves the following real command visible" \
+    "printf '%s' \"<<'DOC'\"
+gh issue edit 1 --body @-
+DOC" "$REPO_ROOT" "gh-edit-body-literal-at"
+# Child processes (subshells, pipeline stages, background jobs) keep their
+# assignments local; conditional branches preserve incoming bindings when skipped.
+for _gh_sub in comment edit; do
+    _gh_tag="gh-$_gh_sub-body-literal-at-var"
+    assert_allow "$_gh_sub keeps parent body when a subshell assigns @-" \
+        "msg='Release notes'; ( msg=@- ); gh issue $_gh_sub 1 --body \"\$msg\""
+    assert_deny_tag "$_gh_sub keeps parent @- when a subshell assigns draft" \
+        "msg=@-; ( msg=draft ); gh issue $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_allow "$_gh_sub keeps parent body when a pipeline stage assigns @-" \
+        "msg='Release notes'; msg=@- | cat; gh pr $_gh_sub 1 --body \"\$msg\""
+    assert_deny_tag "$_gh_sub keeps parent @- when a pipeline stage assigns draft" \
+        "msg=@-; msg=draft | cat; gh pr $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_deny_tag "$_gh_sub catches an inline then assignment of @-" \
+        "if true; then msg=@-; fi; gh issue $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_deny_tag "$_gh_sub keeps parent @- when false && skips draft" \
+        "msg=@-; false && msg=draft; gh pr $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+done
+assert_deny_tag "subshell inherits parent @- for gh inside parentheses" \
+    'msg=@-; ( gh issue edit 1 --body "$msg" )' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "subshell local reassignment applies only inside the subshell" \
+    'msg=@-; ( msg=draft; gh issue edit 1 --body "$msg" )'
+assert_allow "second pipeline stage does not inherit first stage @-" \
+    'msg="Release notes"; msg=@- | gh pr comment 1 --body "$msg"'
+assert_deny_tag "second pipeline stage inherits parent @- over first stage draft" \
+    'msg=@-; msg=draft | gh pr comment 1 --body "$msg"' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "brace group inside a pipeline stage stays local to the pipeline" \
+    'msg="Release notes"; { msg=@-; } | cat; gh issue edit 1 --body "$msg"'
+assert_deny_tag "brace group inside a pipeline stage applies to its own gh" \
+    'msg="Release notes"; { msg=@-; gh issue edit 1 --body "$msg"; } | cat' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "backgrounded @- assignment stays local" \
+    'msg="Release notes"; msg=@- & gh issue edit 1 --body "$msg"'
+assert_deny_tag "backgrounded draft assignment does not clear parent @-" \
+    'msg=@-; msg=draft & gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "true || skips draft assignment and preserves parent @-" \
+    'msg=@-; true || msg=draft; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "true && branch assigns @- over ordinary parent body" \
+    'msg=draft; true && msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "false || branch assigns @- over ordinary parent body" \
+    'msg=draft; false || msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "gh chained after && runs only when draft assignment succeeded" \
+    'msg=@-; true && msg=draft && gh issue edit 1 --body "$msg"'
+assert_deny_tag "gh chained after || sees parent @- when && assignment was skipped" \
+    'msg=@-; false && msg=draft || gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "both && and || branches overwriting @- allow following gh" \
+    'msg=@-; test -f x && msg=draft || msg=notes; gh issue edit 1 --body "$msg"'
+assert_deny_tag "skipped if branch preserves parent @-" \
+    'msg=@-; if false; then msg=draft; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "if and else both overwriting @- allow following gh" \
+    'msg=@-; if test -f x; then msg=draft; else msg=notes; fi; gh issue edit 1 --body "$msg"'
+assert_deny_tag "inline else assignment sets @-" \
+    'msg=draft; if false; then msg=ok; else msg=@-; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "inline elif then assignment sets @-" \
+    'msg=draft; if false; then msg=a; elif true; then msg=@-; else msg=b; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "brace group in current shell persists @-" \
+    'msg=draft; { msg=@-; }; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "brace group in current shell clears @-" \
+    'msg=@-; { msg=draft; }; gh issue edit 1 --body "$msg"'
+assert_deny_tag "inline for-do assignment sets @-" \
+    'for x in 1; do msg=@-; done; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "case branch without catch-all preserves parent @-" \
+    'msg=@-; case x in y) msg=draft ;; esac; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "case inside a subshell keeps @- local" \
+    'msg="Release notes"; ( case x in x) msg=@- ;; esac ); gh issue edit 1 --body "$msg"'
+assert_deny_tag "case inside a subshell preserves parent @-" \
+    'msg=@-; ( case x in x) msg=draft ;; esac ); gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "unconditional unset clears parent @-" \
+    'msg=@-; unset msg; gh issue edit 1 --body "$msg"'
+assert_deny_tag "conditional unset preserves parent @-" \
+    'msg=@-; false && unset msg; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+
+# Swapping the two values checks an ordinary update and the literal marker
+# through exactly the same control flow.
+for _gh_body in draft @-; do
+    if [[ "$_gh_body" == draft ]]; then _gh_other=@-; else _gh_other=draft; fi
+    for _gh_setup in \
+        "msg=$_gh_body; choose() { msg=$_gh_other; }" \
+        "msg=$_gh_body; choose() { local msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; function choose { local msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; choose() { local msg; msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; choose() { if check; then local msg=$_gh_other; fi; }; choose" \
+        "msg=$_gh_other; choose() { msg=$_gh_body; }; choose" \
+        "msg=$_gh_other; choose() { msg=$_gh_body; return 0; msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; false && msg=$_gh_other" \
+        "msg=$_gh_body; true || msg=$_gh_other" \
+        "msg=$_gh_other; true && msg=$_gh_body" \
+        "msg=$_gh_other; false || msg=$_gh_body" \
+        "msg=$_gh_body; if false; then msg=$_gh_other; fi" \
+        "msg=$_gh_other; if false; then :; elif true; then msg=$_gh_body; else :; fi" \
+        "msg=$_gh_body; while false; do msg=$_gh_other; done" \
+        "msg=$_gh_body; until true; do msg=$_gh_other; done" \
+        "msg=$_gh_other; while true; do msg=$_gh_body; break; done" \
+        "msg=$_gh_other; until false; do msg=$_gh_body; break; done" \
+        "msg=$_gh_other; case x in y) : ;; x) msg=$_gh_body ;; *) msg=$_gh_other ;; esac" \
+        "msg=$_gh_body; case x in y) msg=$_gh_other ;; esac" \
+        "for msg in $_gh_other '$_gh_body'; do :; done" \
+        "for msg in $_gh_body $_gh_other; do break; done" \
+        "for msg in $_gh_other $_gh_body; do continue; msg=$_gh_other; done" \
+        "for item in $_gh_other '$_gh_body'; do msg=\$item; done" \
+        "msg=$_gh_body; for x in; do msg=$_gh_other; done"; do
+        if [[ "$_gh_body" == draft ]]; then
+            assert_allow "ordinary body after $_gh_setup" "$_gh_setup; gh issue edit 1 --body \"\$msg\""
+        else
+            assert_deny_tag "literal marker after $_gh_setup" "$_gh_setup; gh pr comment 1 --body \"\$msg\"" \
+                "$REPO_ROOT" "gh-comment-body-literal-at-var"
+        fi
+    done
+done
+assert_deny_tag "local marker applies inside a called function" \
+    'msg=draft; post() { local msg=@-; gh issue comment 1 --body "$msg"; }; post' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "a skipped command substitution does not post a body" \
+    'false && echo "$(gh pr comment 1 --body @-)"'
+assert_allow "a function definition does not execute its body" \
+    'post() { gh pr edit 1 --body @-; }; :'
+assert_deny_tag "conditional function definitions keep both possible bodies" \
+    'post() { msg=draft; }; if check; then post() { msg=@-; }; fi; post; gh issue edit 1 --body "$msg"' \
+    "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "a nested function assigns to the visible local" \
+    'msg=draft; inner() { msg=@-; }; outer() { local msg; inner; }; outer; gh pr edit 1 --body "$msg"'
+assert_allow "unsetting a function restores the builtin status" \
+    'false() { :; }; unset -f false; msg=draft; false && msg=@-; gh pr edit 1 --body "$msg"'
+assert_deny_tag "a redirection can prevent a known overwrite" \
+    'msg=@-; { msg=draft; } >"$file"; gh pr edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "unknown command status keeps the incoming marker possible" \
+    'msg=@-; check && msg=draft; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "unknown command status keeps the assigned marker possible" \
+    'msg=draft; check && msg=@-; gh pr edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "a loop body sees its first item before the final ordinary item" \
+    'for msg in @- draft; do gh pr comment 1 --body "$msg"; done' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+
 # --- gh pr/issue comment|edit --body @path (literal-@ data loss) ---
+assert_deny_tag "raw API field rejects literal stdin marker" \
+    "gh api repos/o/r/issues/1/comments -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects an exactly quoted stdin marker" \
+    "gh api example -f body='@-'" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects the stdin marker when the whole field is quoted" \
+    'gh api example --raw-field="body=@-"' "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects the stdin marker after a quoted key" \
+    'gh api example -f "body="@-' "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_allow "raw API field accepts a quoted sentence beginning with @-" \
+    "gh api example -f body='@- is documented here'"
+assert_allow "raw API field accepts the sentence when the whole field is quoted" \
+    'gh api example --raw-field="body=@- is documented here"'
+assert_allow "raw API field accepts a hyphenated mention" \
+    'gh api example -f "body=@-example"'
+assert_allow "typed API field reads stdin" "gh api repos/o/r/issues/1/comments -F body=@-"
+assert_allow "raw API field example inside a plain text heredoc" \
+    "cat <<'DOC'
+gh api repos/o/r/issues/1/comments -f body=@notes.md
+DOC"
 assert_deny_tag "#580: gh pr comment --body @path (unquoted)" \
     'gh pr comment 123 --body @/tmp/review.md' "$REPO_ROOT" "gh-comment-body-literal-at"
 assert_deny "#580: gh pr comment --body \"@path\" (double-quoted)" \
@@ -9618,6 +9857,289 @@ assert_deny "#721: wrangler d1 execute --command DDL is denied" \
     "wrangler d1 execute DB --command \"$_H_DDL users\""
 assert_deny "#721: heredoc DDL on a non-masked line outside body is denied" \
     "cat > /tmp/b.md <<'EOF'"$'\n'"ok"$'\n'"EOF"$'\n'"psql -c '$_H_DDL users'"
+
+# =========================================================================
+# Loom convergence slice (#16467): masking, heredoc capture-to-interpreter,
+# --body @path / gh api -f body=@path, #12076 backtick-span quoting,
+# #7795 standalone inert printenv assignments, and #4262 .loom-project tier
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Loom #16467 convergence: masking, heredocs, @path, backtick quoting, .loom-project tier ---${NC}"
+
+_P_S3RB="aws s3 ""rb"
+_P_S3SYNC="aws s3 ""sync"
+_P_DPRUNE="docker system ""prune"
+_P_RESET="git reset ""--hard origin/main"
+
+# --- Dead variable assignment masking (loom#6269, #7498) ---
+assert_allow "loom#6269: standalone single-quoted assignment with catastrophic phrase allows" \
+    "PATTERN='catastrophic:${_P_S3RB}'"
+assert_allow "loom#6269: standalone double-quoted assignment with catastrophic phrase allows" \
+    "PATTERN=\"catastrophic:${_P_S3RB}\""
+assert_allow "loom#6269: export-prefixed dead assignment allows" \
+    "export PATTERN='catastrophic:${_P_S3RB}'"
+assert_allow "loom#6269: standalone cloud-ask assignment allows" \
+    "SYNC_PAT='${_P_S3SYNC} s3://a s3://b'"
+assert_allow "loom#6269: standalone assignment before an unrelated command allows" \
+    "LABEL='${_P_S3RB}'; wc -l notes.txt"
+assert_deny_env "assignment-shaped command argument stays visible on the full scan" \
+    "REPO_GUARD_READONLY_FASTPATH=0" "wc label=\"${_P_S3RB}\""
+assert_ask "command environment prefix stays visible to the cloud scan" \
+    "LABEL='${_P_S3SYNC}' wc -l notes.txt"
+assert_deny "exported assignment before a child process stays visible" \
+    "export LABEL='${_P_S3RB}'; wc -l notes.txt"
+assert_deny_env "reassigning an inherited environment variable keeps it exported" \
+    "MASK_TEST_LABEL=old" "MASK_TEST_LABEL='${_P_S3RB}'; wc -l notes.txt"
+assert_allow "loom#7498: dead assignment with escaped-backtick catastrophic phrase allows" \
+    "PATTERN=\"see \\\`catastrophic:${_P_S3RB}\\\` here\""
+assert_allow "loom#7498: dead assignment with escaped \\\$(...) catastrophic phrase allows" \
+    "PATTERN=\"see \\\$(${_P_S3RB} s3://prod --force) here\""
+assert_deny "loom#7498: assignment with live backtick substitution still denies" \
+    "PATTERN=\"\`${_P_S3RB} s3://prod --force\`\""
+assert_deny "loom#6269: assignment read via eval still denies" \
+    "PATTERN='catastrophic:${_P_S3RB}'; eval \"\$PATTERN\""
+assert_deny "loom#6068: assignment read via printf \${VAR} still denies" \
+    "PATTERN='catastrophic:${_P_S3RB}'; printf '%s' \"\${PATTERN}\""
+
+# --- For-loop word-list masking (loom#6002/#6069/#7288/#7498/#7515) ---
+assert_allow "loom#6002: for-loop feeding --search allows catastrophic word-list literal" \
+    "for q in \"sql-ddl\" \"catastrophic:${_P_S3RB}\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#6002: for-loop feeding --search allows cloud-ask word-list literal" \
+    "for q in \"sql-ddl\" \"${_P_S3SYNC}\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#6069: for-loop with echo heading and --search allows" \
+    "for q in \"sql-ddl\" \"catastrophic:${_P_S3RB}\"; do echo \"=== \$q ===\"; gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#7288: for-loop with escaped-quote exact-phrase --search allows" \
+    "for q in \"catastrophic:${_P_S3RB}\"; do gh issue list --search \"\\\"\$q\\\"\" --limit 5; done"
+assert_allow "loom#7515: for-loop with echo and jq --arg filter script allows" \
+    "for p in \"catastrophic:${_P_S3RB}\"; do echo \"=== \$p ===\"; jq -r --arg p \"XX\" 'select(.pattern == \$p) | .ts' log.jsonl; done"
+assert_allow "query and loop masks both apply to the same command" \
+    "grep '${_P_DPRUNE}' notes; for item in '${_P_S3RB}'; do echo \"\$item\"; done"
+assert_allow "loom#7498: for-loop word-list with escaped backticks allows" \
+    "for q in \"sql-ddl\" \"\\\`catastrophic:${_P_S3RB}\\\`\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "inert loop word containing an escaped double quote allows" \
+    'for item in "example \"'"${_P_S3RB}"'"; do echo "$item"; done'
+assert_deny "loop word stays visible when the last value is printed after done" \
+    "for item in '${_P_S3RB}'; do echo \"\$item\"; done; printf '%s' \"\$item\""
+assert_ask "post-loop braced read keeps the cloud phrase visible" \
+    "for item in '${_P_S3SYNC}'; do echo \"\$item\"; done
+wc \"\${item}\""
+assert_deny "loom#6002: for-loop feeding eval still denies" \
+    "for q in \"${_P_S3RB} s3://prod --force\"; do eval \"\$q\"; done"
+assert_deny "loom#7498: for-loop word-list with live \$(...) still denies" \
+    "for q in \"sql-ddl\" \"\$(${_P_S3RB} s3://prod --force)\"; do gh issue list --search \"\$q\" --limit 5; done"
+
+# --- Cloud-ask query-sink isolation (loom#6002/#7498) ---
+assert_allow "loom#6002: jq filter script quoting catastrophic aws phrase allows" \
+    "jq -c 'select(.pattern == \"catastrophic:${_P_S3RB}\")' log.jsonl | tail -5"
+assert_allow "loom#7498: grep pattern quoting aws phrase inside escaped backticks allows" \
+    "grep -n \"run \\\`${_P_S3RB}\\\` here\" notes.md"
+assert_ask "loom#6002: real aws s3 sync still asks" \
+    "${_P_S3SYNC} s3://a s3://b"
+
+# --- Whole-line catastrophic comment masking (loom#6394) ---
+assert_allow "loom#6394: single-line whole-line comment quoting aws s3 rb allows" \
+    "# ${_P_S3RB} mentioned in comment"
+assert_allow "loom#6394: multi-line command with whole-line comment quoting docker system prune allows" \
+    "echo ok"$'\n'"# ${_P_DPRUNE} mentioned in comment"$'\n'"echo done"
+assert_deny "escaped double quote keeps the following hash line inside the argument" \
+    "wc \"one \\\"two
+# ${_P_S3RB}
+three\""
+assert_allow "an even backslash run closes the quote before a real comment" \
+    'wc "one \\"'$'\n'"# ${_P_S3RB}"
+assert_allow "an escaped opening quote leaves the following comment unquoted" \
+    'wc \"'$'\n'"# ${_P_S3RB}"
+assert_deny "a hash on a continued word stays part of the argument" \
+    'wc one\'$'\n'"# ${_P_S3RB}"
+assert_deny "loom#6394: '#'-looking line inside open quote of eval'd var still denies" \
+    "VAR=\"line one"$'\n'"# ${_P_S3RB} inside open quote"$'\n'"line three\"; eval \"\$VAR\""
+assert_deny "loom#6394: '#'-looking line inside heredoc body still denies" \
+    "cat <<'EOF'"$'\n'"# ${_P_S3RB} inside heredoc"$'\n'"EOF"
+
+# --- check-duplicate.sh positional masking & ASK_PATTERNS backtick boundary (loom#5838/#5235/#5783/#7498/#7515) ---
+assert_allow "loom#5838: check-duplicate.sh positional args quoting catastrophic phrase allows" \
+    "./.loom/scripts/check-duplicate.sh \"Fix ${_P_S3RB} check\" \"mentions ${_P_DPRUNE}\""
+assert_allow "loom#7515: check-duplicate.sh DESCRIPTION with escaped inner quotes allows" \
+    "./.loom/scripts/check-duplicate.sh \"Title\" \"for p in \\\"catastrophic:${_P_S3RB}\\\"; do echo \\\"\$p\\\"; done\""
+assert_allow "loom#7498: check-duplicate.sh DESCRIPTION with escaped-backtick git clean allows" \
+    './.loom/scripts/check-duplicate.sh "Title" "see \`git clean -fd\` as prose"'
+assert_ask "loom#7498: check-duplicate.sh DESCRIPTION with live backtick git clean still asks" \
+    './.loom/scripts/check-duplicate.sh "Title" "see `git clean -fd` as prose"'
+assert_ask "loom#7498: check-duplicate.sh DESCRIPTION with live \$(git clean -fd) still asks" \
+    './.loom/scripts/check-duplicate.sh "Title" "see $(git clean -fd) as prose"'
+assert_deny "loom#5838: real catastrophic command chained after check-duplicate.sh still denies" \
+    "./.loom/scripts/check-duplicate.sh \"t\" \"d\" && ${_P_S3RB} s3://prod --force"
+
+# --- Heredoc ask masking & capture-to-interpreter detection (loom#5779/#6056/#7970/#8003/#8156/#7498) ---
+assert_ask "loom#5779: live git reset --hard in bash <<'EOF' still asks" \
+    "bash <<'EOF'"$'\n'"${_P_RESET}"$'\n'"EOF"
+assert_allow "loom#6056: unquoted --body heredoc with escaped markdown fences and \$VAR allows" \
+    'VERDICT_SHA="abc123"
+gh pr comment 1 --body "$(cat <<EOF
+\`\`\`bash
+'"${_P_RESET}"'
+\`\`\`
+sha=$VERDICT_SHA
+EOF
+)"'
+assert_allow "loom#7498: unquoted --body heredoc with escaped \\\$(...) allows" \
+    'gh pr comment 1 --body "$(cat <<EOF
+literal \$(date)
+'"${_P_RESET}"'
+EOF
+)"'
+assert_ask "loom#6056: unquoted --body heredoc with live backtick still asks" \
+    'gh pr comment 1 --body "$(cat <<EOF
+prose `git clean -fd` more
+EOF
+)"'
+assert_ask "loom#6056: unquoted --body heredoc with escaped backslash before backtick still asks" \
+    'gh pr comment 1 --body "$(cat <<EOF
+prose \\`git clean -fd` more
+EOF
+)"'
+assert_ask "loom#6056: unquoted cat-heredoc piped to bash still asks" \
+    "cat <<EOF | bash"$'\n'"${_P_RESET}"$'\n'"EOF"
+assert_ask "loom#6056: unquoted cat-heredoc captured by eval still asks" \
+    'eval "$(cat <<EOF
+'"${_P_RESET}"'
+EOF
+)"'
+assert_allow "loom#7970: NAME= unquoted heredoc capture read only via echo allows" \
+    'R=$(cat <<EOF
+'"${_P_RESET}"'
+literal \$(date)
+EOF
+)
+echo "$R"'
+assert_ask "loom#7970: NAME= unquoted heredoc capture fed to eval still asks" \
+    'R=$(cat <<EOF
+'"${_P_RESET}"'
+EOF
+)
+eval "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to eval still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+eval "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to sh -c still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+sh -c "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture piped to bash still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+echo "$R" | bash'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to source still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+source "$R"'
+
+# Exercise the same update used by each scan, including partial failure and
+# successful empty output. Source only the adapter (the hook consumes stdin).
+mask_adapter=$(mktemp)
+sed -n '/^apply_scan_mask() {$/,/^}$/p' "$GUARD" > "$mask_adapter"
+TOTAL=$((TOTAL + 1))
+if (
+    source "$mask_adapter"
+    partial_mask() { printf 'partial'; return 1; }
+    original=$'first line\nmarker\n'
+    scan=$original
+    apply_scan_mask scan false && [[ "$scan" == "$original" ]] &&
+        apply_scan_mask scan partial_mask && [[ "$scan" == "$original" ]] &&
+        apply_scan_mask scan true && [[ -z "$scan" ]]
+); then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: failed scan masks preserve the prior input"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: failed scan masks preserve the prior input"
+fi
+rm -f "$mask_adapter"
+
+# --- printenv standalone inert quoted assignment (loom#7795) ---
+assert_allow "loom#7795: standalone quoted assignment mentioning printenv SECRET/TOKEN/KEY allows" \
+    'HELD="- #6290: name-allowlist printenv SECRET/TOKEN/KEY ask pattern"
+printf "%s\n" "$HELD"'
+assert_allow "loom#7795: standalone quoted assignment read via eval allows" \
+    'NOTE="ran printenv SECRET_KEY earlier"
+eval "$NOTE"'
+assert_ask "loom#7795: live substitution inside assignment still asks" \
+    'NOTE="$( printenv SECRET_KEY )"'
+
+# --- gh api -f body=@path inside interpreter heredocs ---
+assert_deny_tag "loom#5198: gh api -f body=@path inside bash heredoc still denies" \
+    "bash <<'EOF'"$'\n'"gh api repos/o/r/issues/1/comments -f body=@/tmp/note.md"$'\n'"EOF" \
+    "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "loom#5205: gh api -f body=@path inside /usr/bin/python3 heredoc still denies" \
+    "/usr/bin/python3 <<'PY'"$'\n'"gh api repos/o/r/issues/1/comments -f body=@/tmp/note.md"$'\n'"PY" \
+    "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+
+# Captures are only passed to the hook as input. The hook inspects the text.
+read -r CAPTURE_MAIN CAPTURE_WT <<< "$(make_wt_confinement_repo)"
+for delimiter in "'EOF'" "EOF"; do
+    capture="NOTE=\$(cat <<$delimiter
+gh api example -f body=@-
+EOF
+)"
+    assert_deny_tag "raw-field scan sees a reinterpreted $delimiter capture" \
+        "$capture"$'\n''sh -c "$NOTE"' "$CAPTURE_WT" "gh-api-rawfield-body-literal-at"
+
+    capture="NOTE=\$(cat <<$delimiter
+printf marker > '$CAPTURE_MAIN/marker'
+EOF
+)"
+    assert_deny_tag "write scan sees a reinterpreted $delimiter capture" \
+        "$capture"$'\n''sh -c "$NOTE"' "$CAPTURE_WT" "worktree-write-confinement"
+    assert_allow "write scan masks a $delimiter capture read only as data" \
+        "$capture"$'\n''printf "%s" "$NOTE"' "$CAPTURE_WT"
+done
+assert_allow "raw-field scan masks an inert quoted capture" \
+    $'NOTE=$(cat <<\'EOF\'\ngh api example -f body=@-\nEOF\n)\nprintf "%s" "$NOTE"' "$CAPTURE_WT"
+
+# --- Quoted '>' inside backticks (loom#12076) ---
+assert_allow "loom#12076: single-quoted --jq with quoted '>' inside backticks allows" \
+    "X=\`gh api repos/o/r/issues/1/comments --jq '.[] | select(.created_at > \"2026-10-15T05:50:00Z\") | .body'\`" \
+    "$CAPTURE_MAIN"
+assert_deny "loom#12076: real redirect after closed quote inside backticks still denies" \
+    "X=\`echo 'a>b' > $CAPTURE_MAIN/f.sh\`" "$CAPTURE_WT"
+git -C "$CAPTURE_MAIN" worktree remove --force "$CAPTURE_WT" >/dev/null 2>&1 || true
+[[ -n "$CAPTURE_MAIN" && "$CAPTURE_MAIN" != "/" && -d "$CAPTURE_MAIN" ]] && rm -rf "$CAPTURE_MAIN"
+
+# --- .loom-project/project.json intermediate fast-path config tier (loom#4262) ---
+if [[ "$_FP_AMBIENT_ON" == "1" ]]; then
+    LP4262_EXTRA=$(mktemp -d); git -C "$LP4262_EXTRA" init -q
+    mkdir -p "$LP4262_EXTRA/.loom-project"
+    printf '%s' '{"guards":{"readOnlyFastPathExtra":["psql"]}}' > "$LP4262_EXTRA/.loom-project/project.json"
+    assert_allow "loom#4262: readOnlyFastPathExtra from .loom-project/project.json admits psql" \
+        "psql -c '$_FP_DDL'" "$LP4262_EXTRA"
+
+    LP4262_TIER=$(mktemp -d); git -C "$LP4262_TIER" init -q
+    mkdir -p "$LP4262_TIER/.loom-project" "$LP4262_TIER/.loom"
+    printf '%s' '{"guards":{"readOnlyFastPath":false}}' > "$LP4262_TIER/.loom-project/project.json"
+    printf '%s' '{"guards":{"readOnlyFastPath":true}}' > "$LP4262_TIER/.loom/config.json"
+    assert_deny "loom#4262: .loom-project/project.json readOnlyFastPath=false beats legacy .loom true" \
+        "grep '$_FP_DDL' schema.sql" "$LP4262_TIER"
+
+    LP4262_WIN=$(mktemp -d); git -C "$LP4262_WIN" init -q
+    mkdir -p "$LP4262_WIN/.claude/skills/repo" "$LP4262_WIN/.loom-project"
+    printf '%s' '{"guards":{"readOnlyFastPath":true}}' > "$LP4262_WIN/.claude/skills/repo/config.json"
+    printf '%s' '{"guards":{"readOnlyFastPath":false}}' > "$LP4262_WIN/.loom-project/project.json"
+    assert_allow_silent "loom#4262: .claude/skills/repo/config.json still beats .loom-project/project.json" \
+        "grep '$_FP_DDL' schema.sql" "$LP4262_WIN"
+
+    for _d in "$LP4262_EXTRA" "$LP4262_TIER" "$LP4262_WIN"; do
+        [[ -n "$_d" && "$_d" != "/" && -d "$_d/.git" ]] && rm -rf "$_d"
+    done
+fi
 
 # =========================================================================
 # Summary
