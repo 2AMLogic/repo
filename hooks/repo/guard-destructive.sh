@@ -284,40 +284,25 @@ if [[ -z "$COMMAND" ]]; then
     exit 0
 fi
 
-# Champion state files (Loom #13180). `/loom:champion --pr N` keeps a pin file
-# and a PR-facts file directly under the git common dir. The shell expands
-# `$(git rev-parse --git-common-dir)/loom-champion-{pin,facts}-pr-<digits>` to
-# that directory, while this guard cannot evaluate a substitution and fails
-# closed on it. Rewrite ONLY that exact, anchored spelling (literal PR digits,
-# fixed basename) to the resolved absolute path so ordinary containment logic
-# judges a literal path; _champion_state_path_ok() below then admits that one
-# shape. Lazy git-common-dir resolution keeps this zero-cost and completely
-# inert for non-Loom repos and commands that never mention `loom-champion-`.
-_CHAMPION_STATE_RE='\$\(git rev-parse --git-common-dir\)/(loom-champion-(pin|facts)-pr-[0-9]+(\.json)?)([^A-Za-z0-9._/-]|$)'
+# Git can report a relative common dir. Resolve it from the same directory
+# in which Git ran, including when the caller is inside a linked worktree.
+_champion_common_dir_at() (
+    local common
+    CDPATH=
+    cd -- "$1" && common=$(git rev-parse --git-common-dir) &&
+        [[ -n "$common" ]] && cd -P -- "$common" && pwd -P
+) 2>/dev/null
 _CHAMPION_COMMON_DIR=""
 _CHAMPION_COMMON_DIR_DONE=""
 _champion_common_dir() {
     if [[ -z "$_CHAMPION_COMMON_DIR_DONE" ]]; then
         _CHAMPION_COMMON_DIR_DONE=1
         if [[ -n "$CWD" && -d "$CWD" ]]; then
-            _CHAMPION_COMMON_DIR=$(cd "$CWD" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P) || _CHAMPION_COMMON_DIR=""
+            _CHAMPION_COMMON_DIR=$(_champion_common_dir_at "$CWD") || _CHAMPION_COMMON_DIR=""
         fi
     fi
     [[ -n "$_CHAMPION_COMMON_DIR" ]]
 }
-if [[ "$COMMAND" == *'$(git rev-parse --git-common-dir)/loom-champion-'* ]] && _champion_common_dir; then
-    _cs_rest="$COMMAND"
-    _cs_out=""
-    while [[ "$_cs_rest" =~ $_CHAMPION_STATE_RE ]]; do
-        _cs_whole="${BASH_REMATCH[0]}"
-        _cs_name="${BASH_REMATCH[1]}"
-        _cs_term="${BASH_REMATCH[4]}"
-        _cs_out+="${_cs_rest%%"$_cs_whole"*}${_CHAMPION_COMMON_DIR}/${_cs_name}${_cs_term}"
-        _cs_rest="${_cs_rest#*"$_cs_whole"}"
-    done
-    COMMAND="${_cs_out}${_cs_rest}"
-fi
-
 # True if $1 (the original absolute spelling) is exactly one of the Champion
 # state files, a DIRECT child of the git common dir. Anchored on the basename
 # pattern and the resolved directory, so `.git/config`, a sibling file, a `..`
@@ -335,6 +320,56 @@ _champion_state_path_ok() {
     phys=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || return 1
     [[ "$phys" == "$_CHAMPION_COMMON_DIR" ]]
 }
+
+# Prove the exact destination before simplifying the path for the rm and write
+# scanners. Accept a simple writer, optionally after a literal "cd DIR &&".
+# Any other shell program can change Git discovery, the filesystem, or PATH.
+# Leave its substitution unresolved for ordinary confinement.
+_champion_prove_target() {
+    local cmd="$COMMAND" cwd="$CWD" dir name word suffix prefix common
+    local path='[[:alnum:]_./+@%-]+' spaced='[[:alnum:]_./+@% -]+'
+    local cd_re="^[[:blank:]]*cd[[:blank:]]+('${spaced}'|\"${spaced}\"|${path})[[:blank:]]*&&[[:blank:]]*"
+    if [[ "$cmd" =~ $cd_re ]]; then
+        prefix=${BASH_REMATCH[0]}
+        dir=${BASH_REMATCH[1]}
+        case "$dir" in \'*\'|\"*\") dir=${dir:1:${#dir}-2} ;; esac
+        case "$dir" in
+            /*) cwd="$dir" ;;
+            -*|'') return 1 ;;
+            *) [[ -z "${CDPATH:-}" ]] || return 1
+               cwd="$cwd/$dir" ;;
+        esac
+        cmd=${cmd#"$prefix"}
+    fi
+
+    local stem='\$\(git rev-parse --git-common-dir\)/loom-champion-(pin|facts)-pr-[0-9]+(\.json)?'
+    local end_re="(\"$stem\"|$stem)[[:blank:]]*$"
+    [[ "$cmd" =~ $end_re ]] || return 1
+    word=${BASH_REMATCH[1]}
+    suffix=${BASH_REMATCH[0]}
+    prefix=${cmd%"$suffix"}
+    # Only literal arguments and simple double-quoted variables precede the
+    # target. In particular, another program or expansion cannot run first.
+    local arg="([[:alnum:]_./:+@%=-]+|'[^']*'|\"[[:alnum:]_./:+@% =\$-]*\")"
+    local writer="^[[:blank:]]*(printf|echo|jq|cat|tee|touch|rm|cp|mv)([[:blank:]]+$arg)*([[:blank:]]+|[[:blank:]]*>>?[[:blank:]]*)$"
+    [[ "$prefix" =~ $writer ]] || return 1
+    [[ -n "$cwd" && -d "$cwd" ]] || return 1
+    common=$(_champion_common_dir_at "$cwd") || return 1
+    name=${word##*/}
+    name=${name%\"}
+    _champion_state_path_ok "$common/$name" || return 1
+    # An unquoted expansion must be a single literal word after splitting
+    # and globbing. Quoted expansions can name directories containing spaces.
+    if [[ "$word" != \"* && "$common" == *[![:alnum:]_./+@%-]* ]]; then return 1; fi
+    _CHAMPION_TARGET_WORD="$suffix"
+    _CHAMPION_TARGET_PATH="$common/$name"
+}
+_CHAMPION_TARGET_WORD=""
+_CHAMPION_SCAN_MARKER=__loom_proven_champion_target__
+if [[ "$COMMAND" == *'$(git rev-parse --git-common-dir)/loom-champion-'* &&
+      "$COMMAND" != *"$_CHAMPION_SCAN_MARKER"* ]]; then
+    _champion_prove_target || :
+fi
 
 # =============================================================================
 # READ-ONLY FAST PATH (issue #3687) — default ON.
@@ -1691,7 +1726,7 @@ function bs_escaped(s, i,   bs, p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d, q,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+function subst_depth(s, d, q, stop_at_close,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1712,6 +1747,7 @@ function subst_depth(s, d, q,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             if (c == BQ && dep > 0 && kind[dep] == "B") {
                 qs[dep] = ""
                 dep--
+                if (stop_at_close && dep == 0) return i
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
                 i++
@@ -1786,6 +1822,7 @@ function subst_depth(s, d, q,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             }
             if (c == ")" && dep > 0 && kind[dep] != "B") {
                 dep--
+                if (stop_at_close && dep == 0) return i
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
                 i++
@@ -5343,6 +5380,127 @@ if [[ -n "$_CLOUD_DELETE_ASK" ]] && cloud_guard_enabled; then
     ask "Command requires confirmation: $COMMAND ($_CLOUD_DELETE_ASK — retiered from hard-deny to ask; an interactive operator confirms, a headless session still blocks)" "cloud-delete-ask"
 fi
 
+# Shared shell word lexer for the SQL, GitHub body and Git index checks.
+_SHELL_WORDS_AWK='
+# Remove ONE quoting layer, shell-accurately: quotes at the outer level are
+# removed, quotes nested inside the other kind are preserved, so recursing into
+# `bash -c <SQ>echo "hi"<SQ>` still sees the inner double quotes.
+function shell_unquote(tok, strict,   out, i, n, c, q, nc) {
+    out = ""; n = length(tok); i = 1; q = ""
+    while (i <= n) {
+        c = substr(tok, i, 1)
+        if (q == SQ) {
+            if (c == SQ) q = ""; else out = out c
+            i++; continue
+        }
+        if (q == DQ) {
+            if (c == "\\") {
+                nc = substr(tok, i + 1, 1)
+                if (strict && nc == "\n") { i += 2; continue }
+                if (!strict || nc == DQ || nc == "\\" || nc == "$" || nc == "`") {
+                    out = out nc; i += 2; continue
+                }
+            }
+            if (c == DQ) { q = ""; i++; continue }
+            out = out c; i++; continue
+        }
+        if (c == SQ) { q = SQ; i++; continue }
+        if (c == DQ) { q = DQ; i++; continue }
+        if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
+        out = out c; i++
+    }
+    return out
+}
+
+# Recurse into every LIVE command substitution -- `$( … )` and backticks,
+# including inside double quotes -- and replace the span with an inert
+# placeholder so the outer lex is not confused by its separators. A span inside
+# SINGLE quotes is skipped: bash performs no expansion there at all, the same
+# floor strip_literal_text() records for its own single-quote carve-out.
+# Unbalanced/unterminated spans are left verbatim (fail-closed).
+function shell_extract_subst(s, depth,   out, n, i, c, q, j, inner, opener, nesting, quoted) {
+    out = ""; n = length(s); i = 1; q = ""
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (q == SQ) { out = out c; if (c == SQ) q = ""; i++; continue }
+        if (q == DQ) {
+            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
+            if (c == DQ) { out = out c; q = ""; i++; continue }
+        } else {
+            if (c == SQ) { q = SQ; out = out c; i++; continue }
+            if (c == DQ) { q = DQ; out = out c; i++; continue }
+            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
+        }
+        if ((c == "$" && substr(s, i + 1, 1) == "(") || c == "`") {
+            # The opener is live in this quoting context. Find its close at
+            # the same shell depth, even with quoted parentheses inside.
+            opener = (c == "$") ? 2 : 1
+            j = subst_depth(substr(s, i), nesting, quoted, 1)
+            if (!j) { out = out c; i++; continue }
+            inner = substr(s, i + opener, j - opener - 1)
+            out = out shell_substitution(inner, depth)
+            i += j
+            continue
+        }
+        out = out c; i++
+    }
+    return out
+}
+
+# Keep raw words ("w") and command separators ("s") distinct. Argument
+# consumers can also request redirection operators ("r") to skip their operands.
+# The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
+function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt) {
+    n = length(s); i = 1; cur = ""; q = ""; cnt = start + 0
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (q != "") {
+            cur = cur c
+            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur substr(s, i, 1); i++; continue }
+            if (c == q) q = ""
+            i++; continue
+        }
+        if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
+        if (c == "\\") {
+            # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
+            # the word continues, so `git \<newline>  read-tree` is the same
+            # adjacent word pair as `git read-tree`.
+            if (substr(s, i + 1, 1) == "\n") { i += 2; continue }
+            cur = cur c; i++; if (i <= n) { cur = cur substr(s, i, 1); i++ }
+            continue
+        }
+        if (c == " " || c == "\t") {
+            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
+            i++; continue
+        }
+        if (redirections && (c == "<" || c == ">")) {
+            if (cur != "" && cur !~ /^[0-9]+$/) { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
+            cur = ""
+            match(substr(s, i), /^(<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
+            tok[++cnt] = substr(s, i, RLENGTH)
+            typ[cnt] = "r"
+            i += RLENGTH
+            continue
+        }
+        if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
+            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
+            cnt++
+            if (c == "&" && substr(s, i + 1, 1) == "&") { tok[cnt] = "&&"; i += 2 }
+            else if (c == "|" && substr(s, i + 1, 1) == "|") { tok[cnt] = "||"; i += 2 }
+            else if (case_terminators && c == ";" && match(substr(s, i), /^(;;&|;;|;&)/)) {
+                tok[cnt] = substr(s, i, RLENGTH); i += RLENGTH
+            }
+            else { tok[cnt] = c; i++ }
+            typ[cnt] = "s"
+            continue
+        }
+        cur = cur c; i++
+    }
+    if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
+    return cnt
+}
+'
+
 # =============================================================================
 # DATABASE DESTRUCTION - Gated by the SQL DDL/DML guard toggle
 #
@@ -5365,7 +5523,7 @@ fi
 # =============================================================================
 SQL_DDL_PATTERN='DROP DATABASE|DROP TABLE|DROP SCHEMA|TRUNCATE TABLE'
 sql_ddl_exec_match() {
-    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_ML_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_SHELL_WORDS_AWK"'
     function phrase(t,   l) {
         l = tolower(t)
         if (match(l, /drop database|drop table|drop schema|truncate table/))
@@ -5377,48 +5535,56 @@ sql_ddl_exec_match() {
     }
     function cmd_base(cmd) {
         sub(/^.*\//, "", cmd)
-        sub(/^\\/, "", cmd)
         return cmd
     }
     function db_client(base) {
         return base ~ /^(sqlite3?|psql|mysql|mariadb|duckdb|clickhouse-client|sqlcmd|wrangler|turso)$/
     }
-    function runs_sql(cmd, toks, m,   j, base) {
-        base = cmd_base(cmd)
+    function runs_sql(toks, start, m,   j, base) {
+        base = cmd_base(toks[start])
         if (db_client(base)) return 1
         if (base ~ /^(python[0-9.]*|node|nodejs|ruby|perl|bash|sh|zsh|dash|ksh)$/) {
-            for (j = 2; j <= m; j++) if (toks[j] ~ /^-[A-Za-z]*[ceE][A-Za-z]*$/) return 1
+            for (j = start + 1; j <= m; j++) if (toks[j] ~ /^-[A-Za-z]*[ceE][A-Za-z]*$/) return 1
             return 0
         }
         if (base == "ssh") return 1
         if (base ~ /^(docker|podman|kubectl)$/) {
-            for (j = 2; j <= m; j++) if (toks[j] == "exec" || toks[j] == "run") return 1
+            for (j = start + 1; j <= m; j++) if (toks[j] == "exec" || toks[j] == "run") return 1
         }
         return 0
     }
-    function command_index(raw, mr,   j, prevflag) {
+    function command_index(tok, kind, first, last, words,   i, j, mr, prevflag) {
+        split("", words)
+        # Reserved words are syntax only in their original, unquoted spelling.
+        # Redirection operands are never command words.
+        for (i = first; i <= last; i++) {
+            if (kind[i] == "r") { i++; continue }
+            if (kind[i] != "w") continue
+            if (!mr && (tok[i] ~ /^(if|then|elif|else|while|until|do|!|[{])$/ ||
+                        tok[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) continue
+            words[++mr] = shell_unquote(tok[i], 1)
+        }
         j = 1
-        while (j <= mr && raw[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
-        while (j <= mr && is_wrapper(raw[j])) {
+        while (j <= mr && is_wrapper(words[j])) {
             j++
             prevflag = 0
             while (j <= mr) {
-                if (raw[j] ~ /^-/) { prevflag = 1; j++; continue }
-                if (raw[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || raw[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j++; continue }
-                if (prevflag && !is_wrapper(raw[j]) && !runs_sql(raw[j], raw, mr)) { prevflag = 0; j++; continue }
+                if (words[j] ~ /^-/) { prevflag = 1; j++; continue }
+                if (words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || words[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j++; continue }
+                if (prevflag && !is_wrapper(words[j]) && !runs_sql(words, j, mr)) { prevflag = 0; j++; continue }
                 break
             }
         }
+        words[0] = mr
         return j
     }
     # Keep uncertain consumers and shell-interpreter pipelines visible. The
     # segment offsets refer to the actual separators on the opener line.
-    function data_pipeline(s, segs, count, owner,   i, seg, words, m, cmd, sep) {
+    function data_pipeline(s, segs, count, owner,   i, words, tok, kind, m, j, cmd, sep) {
         for (i = owner; i <= count; i++) {
-            seg = segs[i]
-            sub(/^[ \t]+/, "", seg)
-            m = split(seg, words, /[ \t<]+/)
-            cmd = cmd_base(words[command_index(words, m)])
+            m = shell_lex(segs[i], tok, kind, 1)
+            j = command_index(tok, kind, 1, m, words)
+            cmd = cmd_base(words[j])
             if (!db_client(cmd) && cmd !~ /^(cat|tee|gh|git)$/) return 0
             sep = ml_segsep[i]
             if (substr(s, sep, 1) != "|" || substr(s, sep, 2) == "||") return 1
@@ -5457,67 +5623,58 @@ sql_ddl_exec_match() {
         }
         return out
     }
-    function scan_buf(s,   out, n, segs, skind, i, j, k, seg, mr, raw, m, toks, ph, MK) {
-        MK = sprintf("%c", 5)
-        QS_MARK = 1
-        out = qsplit(s)
-        n = split(out, segs, "\n")
-        for (i = 1; i <= n; i++) {
-            if (substr(segs[i], 1, 1) == MK) {
-                skind[i] = substr(segs[i], 2, 1)
-                segs[i] = substr(segs[i], 3)
-            } else {
-                skind[i] = "N"
-            }
+    # Recursively inspect shell programs inside substitutions. Their output may
+    # also feed the enclosing executor, so keep the phrase in the outer word.
+    function shell_substitution(inner, depth,   ph) {
+        if (!hit) {
+            if (depth >= 32) hit = phrase(inner)
+            else scan_buf(inner, depth + 1)
         }
-        for (i = 1; i <= n; i++) {
-            seg = segs[i]
-            sub(/^[ \t]+/, "", seg)
-            mr = split(seg, raw, /[ \t]+/)
-            j = command_index(raw, mr)
-            m = 0
-            for (k = j; k <= mr; k++) toks[++m] = raw[k]
-            if (m == 0 || !runs_sql(toks[1], toks, m)) continue
-            ph = phrase(segs[i])
-            if (ph != "") return ph
-            # Phrase fed by the pipeline: walk back over `|`-joined segments.
-            for (j = i - 1; j >= 1 && skind[j + 1] == "P"; j--) {
-                ph = phrase(segs[j])
-                if (ph != "") return ph
+        ph = phrase(inner)
+        return ph == "" ? "SUBST" : SQ ph SQ
+    }
+    function scan_buf(s, depth,   tok, kind, words, n, first, i, k, j, seg, ph, piped, line_hd, unknown_hd, unresolved) {
+        if (has_live_subst(s)) s = shell_extract_subst(s, depth)
+        n = shell_lex(s, tok, kind, 1)
+        first = 1
+        for (i = 1; i <= n + 1 && !hit; i++) {
+            if (i <= n && kind[i] != "s") continue
+            # A pipeline can continue on the next physical line.
+            if (i == first && tok[i] == "\n" && (piped || unknown_hd)) { first++; continue }
+            seg = ""
+            unresolved = 0
+            for (k = first; k < i; k++) {
+                seg = seg (k == first ? "" : " ") tok[k]
+                if (kind[k] == "r" && tok[k] ~ /^<<-?$/) unresolved = 1
             }
-            # repo#721 also treats a client chained on the opener line as a
-            # possible consumer when it has no heredoc of its own.
-            if (!index(seg, HD)) {
-                for (j = i - 1; j >= 1 && skind[j + 1] != "N"; j--) {
-                    if (match(segs[j], HD "[A-Z][A-Z ]+" HD)) {
-                        ph = phrase(substr(segs[j], RSTART, RLENGTH))
-                        if (ph != "") return ph
-                    }
-                }
+            ph = phrase(seg)
+            j = command_index(tok, kind, first, i - 1, words)
+            if (runs_sql(words, j, words[0])) {
+                hit = ph ? ph : piped
+                # repo#721: a client chained on the opener line can consume
+                # the input when it has no heredoc of its own.
+                if (!hit && !index(seg, HD)) hit = line_hd
+                if (!hit && (unresolved || unknown_hd)) hit = phrase(buf)
             }
-            # Unrecognized delimiter syntax on a possible DB input: its end
-            # is unknown, so retain the conservative decision.
-            for (j = i; j >= 1; j--) {
-                if (segs[j] ~ /<</ && segs[j] !~ /<<</) return phrase(buf)
-                if (skind[j] != "P") break
-            }
+            if (match(seg, HD "[A-Z][A-Z ]+" HD))
+                line_hd = phrase(substr(seg, RSTART, RLENGTH))
+            if (tok[i] == "\n") line_hd = ""
+            if (tok[i] == "|") {
+                if (ph) piped = ph
+                if (unresolved) unknown_hd = 1
+            } else { piped = ""; unknown_hd = 0 }
+            first = i + 1
         }
-        return ""
     }
     { buf = (NR > 1 ? buf "\n" : "") $0 }
     END {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
         HD = sprintf("%c", 28)
         while (index(buf, HD)) HD = HD HD
         buf = attach_inputs(buf)
-        ph = scan_buf(buf)
-        if (ph != "") { print ph; exit }
-        # Also scan command-substitution heads (`$(psql -c "DROP TABLE t")`).
-        HSEP = sprintf("%c", 30)
-        nh = split(subst_heads(buf, HSEP), heads, HSEP)
-        for (h = 2; h <= nh; h++) {
-            ph = scan_buf(heads[h])
-            if (ph != "") { print ph; exit }
-        }
+        scan_buf(buf, 0)
+        if (hit) print hit
     }'
 }
 # Cheap grep first so the awk and the config read stay off the hot path.
@@ -9189,132 +9346,6 @@ function cw_after_launcher(toks, m, j, b, opts, index_scan,   nj) {
 }
 '
 
-# Shared shell word lexer for the GitHub body and Git index checks.
-_SHELL_WORDS_AWK='
-# Remove ONE quoting layer, shell-accurately: quotes at the outer level are
-# removed, quotes nested inside the other kind are preserved, so recursing into
-# `bash -c <SQ>echo "hi"<SQ>` still sees the inner double quotes.
-function shell_unquote(tok,   out, i, n, c, q) {
-    out = ""; n = length(tok); i = 1; q = ""
-    while (i <= n) {
-        c = substr(tok, i, 1)
-        if (q == SQ) {
-            if (c == SQ) q = ""; else out = out c
-            i++; continue
-        }
-        if (q == DQ) {
-            if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
-            if (c == DQ) { q = ""; i++; continue }
-            out = out c; i++; continue
-        }
-        if (c == SQ) { q = SQ; i++; continue }
-        if (c == DQ) { q = DQ; i++; continue }
-        if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
-        out = out c; i++
-    }
-    return out
-}
-
-# Recurse into every LIVE command substitution -- `$( … )` and backticks,
-# including inside double quotes -- and replace the span with an inert
-# placeholder so the outer lex is not confused by its separators. A span inside
-# SINGLE quotes is skipped: bash performs no expansion there at all, the same
-# floor strip_literal_text() records for its own single-quote carve-out.
-# Unbalanced/unterminated spans are left verbatim (fail-closed).
-function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
-    out = ""; n = length(s); i = 1; q = ""
-    while (i <= n) {
-        c = substr(s, i, 1)
-        if (q == SQ) { out = out c; if (c == SQ) q = ""; i++; continue }
-        if (q == DQ) {
-            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
-            if (c == DQ) { out = out c; q = ""; i++; continue }
-        } else {
-            if (c == SQ) { q = SQ; out = out c; i++; continue }
-            if (c == DQ) { q = DQ; out = out c; i++; continue }
-            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
-        }
-        if (c == "$" && substr(s, i + 1, 1) == "(") {
-            dep = 1; j = i + 2
-            while (j <= n) {
-                if (substr(s, j, 1) == "(") dep++
-                else if (substr(s, j, 1) == ")") { dep--; if (dep == 0) break }
-                j++
-            }
-            if (dep != 0) { out = out c; i++; continue }
-            inner = substr(s, i + 2, j - i - 2)
-            out = out shell_substitution(inner, depth)
-            i = j + 1
-            continue
-        }
-        if (c == "`") {
-            j = i + 1
-            while (j <= n && substr(s, j, 1) != "`") j++
-            if (j > n) { out = out c; i++; continue }
-            inner = substr(s, i + 1, j - i - 1)
-            out = out shell_substitution(inner, depth)
-            i = j + 1
-            continue
-        }
-        out = out c; i++
-    }
-    return out
-}
-
-# Keep raw words ("w") and command separators ("s") distinct. Argument
-# consumers can also request redirection operators ("r") to skip their operands.
-# The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
-function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt) {
-    n = length(s); i = 1; cur = ""; q = ""; cnt = start + 0
-    while (i <= n) {
-        c = substr(s, i, 1)
-        if (q != "") {
-            cur = cur c
-            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur substr(s, i, 1); i++; continue }
-            if (c == q) q = ""
-            i++; continue
-        }
-        if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
-        if (c == "\\") {
-            # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
-            # the word continues, so `git \<newline>  read-tree` is the same
-            # adjacent word pair as `git read-tree`.
-            if (substr(s, i + 1, 1) == "\n") { i += 2; continue }
-            cur = cur c; i++; if (i <= n) { cur = cur substr(s, i, 1); i++ }
-            continue
-        }
-        if (c == " " || c == "\t") {
-            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
-            i++; continue
-        }
-        if (redirections && (c == "<" || c == ">")) {
-            if (cur != "" && cur !~ /^[0-9]+$/) { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
-            cur = ""
-            match(substr(s, i), /^(<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
-            tok[++cnt] = substr(s, i, RLENGTH)
-            typ[cnt] = "r"
-            i += RLENGTH
-            continue
-        }
-        if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
-            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
-            cnt++
-            if (c == "&" && substr(s, i + 1, 1) == "&") { tok[cnt] = "&&"; i += 2 }
-            else if (c == "|" && substr(s, i + 1, 1) == "|") { tok[cnt] = "||"; i += 2 }
-            else if (case_terminators && c == ";" && match(substr(s, i), /^(;;&|;;|;&)/)) {
-                tok[cnt] = substr(s, i, RLENGTH); i += RLENGTH
-            }
-            else { tok[cnt] = c; i++ }
-            typ[cnt] = "s"
-            continue
-        }
-        cur = cur c; i++
-    }
-    if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
-    return cnt
-}
-'
-
 # GitHub text options publish a literal @path or @-. Match a flag and its
 # operand within one invocation. Quoted documentation is a single shell word.
 mask_gh_body_heredocs() {
@@ -9327,7 +9358,7 @@ mask_gh_body_heredocs() {
 }
 
 gh_literal_body_rule() {
-    awk "$_SHELL_WORDS_AWK$_CMDWORD_AWK$_CDWORD_AWK"'
+    awk "$_ESCAPE_AWK$_SHELL_WORDS_AWK$_CMDWORD_AWK$_CDWORD_AWK"'
     function gh_word(raw,   value) {
         value = cmdword_static(raw)
         return CMDW_UNKNOWN ? shell_unquote(raw) : value
@@ -11224,7 +11255,11 @@ expand_leading_tilde() {
 # here is harmless because extract_rm_targets() emits a target only for a real
 # rm-flavored (substitution/rm command word + recursive-force flag) segment.
 if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-zA-Z]*[rf]'; then
-    RM_TARGETS=$(extract_rm_targets "$COMMAND" | head -20)
+    _rm_scan="$COMMAND"
+    if [[ -n "$_CHAMPION_TARGET_WORD" ]]; then
+        _rm_scan=${_rm_scan%"$_CHAMPION_TARGET_WORD"}$_CHAMPION_SCAN_MARKER
+    fi
+    RM_TARGETS=$(extract_rm_targets "$_rm_scan" | head -20)
 
     for target in $RM_TARGETS; do
         # Skip empty targets
@@ -11397,7 +11432,9 @@ if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-
         _rmclassify="$target"
         strip_target_quoting "$target" && _rmclassify="$_UNQUOTED_TARGET"
         ABS_PATH=""
-        if [[ -n "$_rm_literal_resolved" ]]; then
+        if [[ -n "$_CHAMPION_TARGET_WORD" && "$target" == "$_CHAMPION_SCAN_MARKER" ]]; then
+            ABS_PATH="$_CHAMPION_TARGET_PATH"
+        elif [[ -n "$_rm_literal_resolved" ]]; then
             ABS_PATH="$_rm_literal_resolved"
         elif [[ "$_rmclassify" = /* ]]; then
             ABS_PATH="$_rmclassify"
@@ -12012,7 +12049,11 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    _write_scan="$COMMAND_ASK_SCAN"
+    if [[ -n "$_CHAMPION_TARGET_WORD" && "$_write_scan" == *"$_CHAMPION_TARGET_WORD" ]]; then
+        _write_scan=${_write_scan%"$_CHAMPION_TARGET_WORD"}$_CHAMPION_SCAN_MARKER
+    fi
+    WRITE_TARGETS=$(extract_write_targets "$_write_scan" "$CWD" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
@@ -12247,6 +12288,9 @@ if worktree_isolation_guard_enabled && \
         # the raw token (today's verdict) rather than risk widening a deny.
         _wclassify="$_wtarget"
         strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
+        if [[ -n "$_CHAMPION_TARGET_WORD" && "$_wtarget" == "$_CHAMPION_SCAN_MARKER" ]]; then
+            _wclassify="$_CHAMPION_TARGET_PATH"
+        fi
 
         # Same split for the CWD half of the pair (#4933). A tracked
         # `cd <dir>` argument reaches here with its quote characters intact
@@ -14142,7 +14186,7 @@ done
 # Hot path: gated behind a `read-tree` substring test at the call site, so the
 # awk fork only happens for a command that mentions the phrase at all.
 # =============================================================================
-_INDEXMUT_AWK="$_HASLIVESUBST_AWK$_SHELL_WORDS_AWK$_CMDWORD_AWK"'
+_INDEXMUT_AWK="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_SHELL_WORDS_AWK$_CMDWORD_AWK"'
 # Basename of a command word (so /usr/bin/git is still git).
 function im_base(w,   p, k) {
     p = w

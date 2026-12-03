@@ -10480,6 +10480,31 @@ assert_deny "#16468 SQL exec-gate: python3 -c inline DDL denies" \
     "python3 -c \"db.execute('$_DDL16468 users')\""
 
 _SQL_NOTE="sqlite3 is the client used to issue $_DDL16468 statements."
+# SELECT returns the guard's marker as ordinary text. The hook receives these
+# synthetic tool events on stdin. No database client or GitHub CLI is invoked.
+_select_note="SELECT '$_DDL16468' AS wording"
+for _client in '"sqlite3"' "sqli''te3" 'if sqlite3' 'then sqlite3'; do
+    case "$_client" in
+        if*) _cmd="$_client :memory: \"$_select_note\"; then :; fi" ;;
+        then*) _cmd="if true; $_client :memory: \"$_select_note\"; fi" ;;
+        *) _cmd="$_client :memory: \"$_select_note\"" ;;
+    esac
+    _assert_deny_reason_16468 "#891: classify the read-only query with $_client" "$_cmd" "matches dangerous pattern: $_DDL16468"
+done
+_assert_deny_reason_16468 "#891: quoted client owns the SELECT heredoc" \
+    "if 'sqlite3' :memory: <<'SQL'"$'\n'"$_select_note"$'\nSQL\nthen :; fi' "$_DDL16468"
+_assert_deny_reason_16468 "#891: a read-only SELECT stays visible inside a substitution with quoted parentheses" \
+    "printf '%s' \"\$(printf '%s' ')' ; 'sqlite3' :memory: \"$_select_note\")\"" "matches dangerous pattern: $_DDL16468"
+_assert_deny_reason_16468 "#891: a quoted client reads its pipeline across a newline" \
+    "printf '%s' \"$_select_note\" |"$'\n'"'sqlite3' :memory:" "matches dangerous pattern: $_DDL16468"
+assert_allow "#891: quoted cat owns the documentation heredoc" \
+    "if 'cat' <<'DOC'"$'\n'"$_SQL_NOTE"$'\nDOC\nthen :; fi'
+for _doc_cmd in "printf '%s'" echo 'gh pr comment 1 --body'; do
+    for _q in "'" '"'; do
+        assert_allow "#891: $_doc_cmd keeps a multiline $_q argument together" \
+            "$_doc_cmd ${_q}Release notes"$'\n'"$_SQL_NOTE"$'\n'"End.${_q}"
+    done
+done
 for _doc_cmd in cat 'gh issue create --body-file -'; do
     assert_allow "#891: $_doc_cmd treats a quoted heredoc as documentation" \
         "$_doc_cmd <<'DOC'"$'\n'"$_SQL_NOTE"$'\nDOC'
@@ -10685,6 +10710,25 @@ for _case in '92 symlink' '93 dangling-symlink' '94 directory' '95 FIFO'; do
     assert_deny "#891: a ${_case#* } is ineligible for a Champion state write" \
         "touch $_state_dir/loom-champion-pin-pr-${_case%% *}" "$_WT16468_REPO"
 done
+
+# Both repositories have a Git common directory. Only the session repository
+# owns this Champion file. All candidate writes below are hook input only.
+git init -q "$_WT16468_REPO/nested"
+mkdir -p "$_WT16468_REPO/docs area"
+_pin_target="\"$_CD16468/loom-champion-pin-pr-42\""
+assert_allow "#891: cd to a subdirectory in the same repo keeps the Champion destination" \
+    "cd 'docs area' && touch $_pin_target" "$_WT16468_REPO"
+git -C "$_WT16468_REPO" worktree add --quiet --detach "$_WT16468_REPO/linked area" HEAD
+assert_allow "#891: a linked worktree shares the session repository's Champion state" \
+    "cd 'linked area' && touch $_pin_target" "$_WT16468_REPO"
+assert_deny "#891: a nested repository has a different Champion destination" \
+    "cd nested && touch $_pin_target" "$_WT16468_REPO"
+assert_deny "#891: an unproved Git environment cannot establish a Champion destination" \
+    "export GIT_DIR=nested/.git && touch $_pin_target" "$_WT16468_REPO"
+assert_deny "#891: a dynamic state path must resolve to an eligible file" \
+    "touch \"$_CD16468/loom-champion-pin-pr-94\"" "$_WT16468_REPO"
+assert_deny "#891: a single-quoted state path is literal" \
+    "touch '$_CD16468/loom-champion-pin-pr-42'" "$_WT16468_REPO"
 
 rm -rf "$_WT16468_REPO"
 
