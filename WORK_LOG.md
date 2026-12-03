@@ -11,6 +11,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-03
+
+- **PR #885**: fix(guard): mask file-write heredocs, keep the denial floor when awk fails, stop two false-asks
+
 ### 2026-12-02
 
 - **PR #882**: docs: default link root is /opt/2amlogic
@@ -338,11 +342,3 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **PR #558**: followups: attribute filed issues with a requested-by marker (#556)
 - **Issue #559** (closed): repo-remote (AWS): root volume launches as gp2 (default) — burst credits drain under sustained builds/tests and the box crawls; launch gp3 and expose REPO_REMOTE_VOLUME_TYPE/IOPS/THROUGHPUT
 - **Issue #556** (closed): /repo:followups: write a <!-- loom:requested-by login=… via=… --> marker naming who asked
-### 2026-10-03
-- **Issue #144** (closed): Guard telemetry review 2026-09-28: all four logged patterns confirmed correct denials (keep flagged)
-- **Issue #126** (closed): OPERATOR: bronze (T1) grant decision — 10/10 read since 2026-08-22, all holes closed, item 11 now outstanding
-- **PR #555**: fix(guard): single-quoted spans inert in vendored qsplit() (#447)
-- **Issue #447** (closed): Upstream the repo#443 single-quoted-span inertness fix to Loom's vendored guard
-### 2026-10-02
-- **PR #554**: fix: locale-independent 403 assertion in deps alerts test
-- **Issue #553** (closed): test-deps-dependabot-alerts.sh: 403 assertion fails under C/unset locale
