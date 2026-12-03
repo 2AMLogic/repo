@@ -456,8 +456,20 @@ plan "scripts/repo/repo-optimize-ci.py"     ".claude/skills/repo/scripts/repo-op
 # metadata predates the field: treat it as unfiltered, which is the common case
 # and errs toward delivering rather than withholding.
 COMMANDS=""
+N_RETIRED_COMMANDS=0
 if [[ "$FILTERED" == "true" ]]; then
   COMMANDS="$(json_string_array "$METADATA" commands)"
+  # Only an explicit retirement changes a recorded selection. Other missing
+  # sources still go through sync_one and retain their usual skipped status.
+  for rel in ${RETIRED_INSTALLED_FILES[@]+"${RETIRED_INSTALLED_FILES[@]}"}; do
+    [[ "$rel" == .claude/commands/repo/*.md ]] || continue
+    verb="${rel##*/}"
+    verb="${verb%.md}"
+    if grep -Fxq -- "$verb" <<<"$COMMANDS"; then
+      COMMANDS="$(awk -v retired="$verb" '$0 != retired' <<<"$COMMANDS")"
+      N_RETIRED_COMMANDS=$((N_RETIRED_COMMANDS + 1))
+    fi
+  done
 else
   for f in "$SOURCE_ROOT"/commands/repo/*.md; do
     [[ -f "$f" ]] || continue
@@ -479,7 +491,7 @@ done <<<"$COMMANDS"
 CODEX_ROOT=""
 if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
   CODEX_ROOT="$TARGET/$CODEX_SKILL_REL"
-  if [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && ! declare -F codex_migrate_references_preserving_local >/dev/null; then
+  if [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && ! declare -F codex_migrate_unpinned_references >/dev/null; then
     die "The source cannot safely migrate local Codex references. Update the source clone and retry."
   fi
   plan "skills/repo/SKILL.md" "$CODEX_SKILL_REL/SKILL.md" 0 codex-skill
@@ -728,11 +740,11 @@ done
 # Retired files (repo#765, repo#890): paths this tool installed under fixed
 # names and no longer ships (lib/retired-files.sh). Removed only after proving
 # ownership and only for surfaces this install manages; pins are honored. Run
-# before legacy references/ migration so preview and apply see the same state
-# and any retained retired reference is preserved via keep-filename.
+# before legacy references/ migration. If retirement fails, keep the file in
+# place for a retry instead of removing it through the migration.
 N_RETIRED=0
 RETIRED_PATHS=()
-RETIRED_CODEX_REF_RETAINED=false
+_failed_reference=""
 CODEX_MANAGED=false
 [[ -n "$CODEX_ROOT" ]] && CODEX_MANAGED=true
 if declare -F retire_owned_installed_files >/dev/null; then
@@ -747,16 +759,6 @@ if declare -F retire_owned_installed_files >/dev/null; then
     fi
   done
   if [[ "$CODEX_MANAGED" == true ]]; then
-    if [[ -n "${RETIRED_CODEX_REFERENCE:-}" ]] &&
-       [[ -e "$TARGET/$RETIRED_CODEX_REFERENCE" || -L "$TARGET/$RETIRED_CODEX_REFERENCE" ]]; then
-      if resync_ignore_is_pinned "$RETIRED_CODEX_REFERENCE"; then
-        RETIRED_CODEX_REF_RETAINED=true
-        N_PINNED=$((N_PINNED + 1))
-        report "pinned" "$YELLOW" "$RETIRED_CODEX_REFERENCE" "repo-owned via $RESYNC_IGNORE_REL"
-      elif ! retired_file_is_owned "$TARGET" "$RETIRED_CODEX_REFERENCE" "$SOURCE_ROOT"; then
-        RETIRED_CODEX_REF_RETAINED=true
-      fi
-    fi
     _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
     if codex_skill_is_managed "$TARGET/$_retired_skill" --include-pinned && resync_ignore_is_pinned "$_retired_skill"; then
       N_PINNED=$((N_PINNED + 1))
@@ -772,7 +774,7 @@ if declare -F retire_owned_installed_files >/dev/null; then
         N_FAILED=$((N_FAILED + 1))
         FAILED_PATHS+=("$_p (retirement failed)")
         RETIRED_PATHS+=("$_p")
-        [[ "$_p" == "${RETIRED_CODEX_REFERENCE:-}" ]] && RETIRED_CODEX_REF_RETAINED=true
+        [[ "$_p" == "${RETIRED_CODEX_REFERENCE:-}" ]] && _failed_reference="${_p##*/}"
         report "FAILED" "$RED" "$_p" "cannot remove retired path"
         ;;
       "would drop"|removed)
@@ -795,23 +797,20 @@ report_codex_removal() {
   report "$verb" "$YELLOW" "$1" "$2"
 }
 
-# Legacy umbrella references/ (pre-#676): redundant with the repo-<verb> skills.
-# Removed only while repo/SKILL.md is marker-managed (CODEX_ROOT implies that).
-# A retained retired reference (pinned, locally authored, or failed retirement)
-# is preserved via the keep-filename argument while legacy siblings migrate.
-if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
-  _legacy_keep=""
-  if [[ "$RETIRED_CODEX_REF_RETAINED" == true ]]; then
-    _legacy_keep="${RETIRED_CODEX_REFERENCE##*/}"
+report_legacy_reference() {
+  if [[ "$1" == pinned ]]; then
+    N_PINNED=$((N_PINNED + 1))
+    report "pinned" "$YELLOW" "$2" "repo-owned via $RESYNC_IGNORE_REL"
+  else
+    report_codex_removal "$2" "pre-#676 layout; now the repo-<verb> skills"
   fi
-  if ! _legacy_paths="$(codex_migrate_references_preserving_local "$TARGET" "$_legacy_keep" "$DRY_RUN")"; then
+}
+
+if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
+  if ! codex_migrate_unpinned_references "$TARGET" "$DRY_RUN" report_legacy_reference "$_failed_reference"; then
     N_FAILED=$((N_FAILED + 1))
     FAILED_PATHS+=("$CODEX_REFERENCES_REL/ (migration failed)")
   fi
-  while IFS= read -r _legacy_reference; do
-    [[ -n "$_legacy_reference" ]] || continue
-    report_codex_removal "$_legacy_reference" "pre-#676 layout; now the repo-<verb> skills"
-  done <<<"$_legacy_paths"
 fi
 
 # Stale per-command Codex skills (repo#676): a marker-managed repo-<verb>/ whose
@@ -956,7 +955,7 @@ stamp_sidecar() {
   mv -f "$tmp" "$SIDECAR" 2>/dev/null || { rm -f "$tmp"; warn "Could not update the sidecar — last_resync not recorded"; }
 }
 
-CHANGED=$((N_CREATED + N_UPDATED + N_RETIRED + N_REMOVED))
+CHANGED=$((N_CREATED + N_UPDATED + N_RETIRED + N_REMOVED + N_RETIRED_COMMANDS))
 
 if [[ "$DRY_RUN" != true && "$N_FAILED" -eq 0 ]]; then
   stamp_metadata
@@ -969,6 +968,7 @@ SUMMARY="$(printf '%s synced, %s added, %s unchanged, %s skipped' "$N_UPDATED" "
 # fleet-wide driver reads.
 [[ "$N_PINNED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_PINNED pinned"
 [[ "$N_RETIRED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_RETIRED retired"
+[[ "$N_RETIRED_COMMANDS" -gt 0 ]] && SUMMARY="$SUMMARY, $N_RETIRED_COMMANDS dropped from command selection"
 [[ "$N_REMOVED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_REMOVED removed"
 [[ "$N_FAILED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_FAILED FAILED"
 say ""

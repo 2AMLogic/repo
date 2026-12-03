@@ -171,45 +171,64 @@ codex_skill_render() {
   fi
 }
 
-# codex_migrate_references_preserving_local <consumer-root> [keep-filename] [dry-run]
-# One-time migration (repo#676): older installs put every command procedure under
-# `repo/references/`. Those are now redundant with the `repo-<verb>` skills, so
-# remove the directory -- but only when `repo/SKILL.md` carries the ownership
-# marker. A foreign or unmarked `repo/` is never touched. Idempotent. Echoes the
-# removed relative paths. A writer can retain a repo-owned legacy filename
-# while migrating its siblings.
-codex_migrate_references_preserving_local() {
-  local root="$1" keep="${2:-}" dry_run="${3:-false}" references entry keep_remote="" failed=0
-  references="${root:?}/$CODEX_REFERENCES_REL"
-  [[ -d "$references" ]] || return 0
+# Migrate flat command procedures from the old umbrella. Run the reporter
+# (<pinned|removed> <target-relative-path>) in the caller's shell so pin hits
+# and counts survive. Only remove the parent if all its children can go.
+codex_migrate_unpinned_references() {
+  local root="$1" dry="$2" report_path="$3" keep="${4:-}"
+  local references="${root:?}/$CODEX_REFERENCES_REL" entry rel retained=false failed=0
+  [[ -d "$references" && ! -L "$references" ]] || return 0
   codex_skill_is_managed "$root/$CODEX_SKILL_REL/SKILL.md" || return 0
-  # Older installed updaters call this helper before retirement, without a
-  # keep-filename. Some predate the ownership check altogether. In that case
-  # leave remote.md for the updated retirement pass to verify.
-  if [[ "$keep" != remote.md && ( -e "$references/remote.md" || -L "$references/remote.md" ) ]]; then
-    if ! declare -F retired_codex_reference_should_keep >/dev/null || retired_codex_reference_should_keep "$root"; then
-      keep_remote=remote.md
-    fi
-  fi
-  if [[ -z "$keep" && -z "$keep_remote" ]]; then
-    [[ "$dry_run" == true ]] || rm -rf -- "$references" || return 1
-    printf '%s/\n' "$CODEX_REFERENCES_REL"
-    return
-  fi
-  [[ ! -L "$references" ]] || return 0
+
   for entry in "$references"/* "$references"/.[!.]* "$references"/..?*; do
     [[ -e "$entry" || -L "$entry" ]] || continue
-    [[ "${entry##*/}" != "$keep" && "${entry##*/}" != "$keep_remote" ]] || continue
-    if [[ "$dry_run" != true ]] && ! rm -rf -- "$entry"; then
-      failed=1
+    rel="${entry#"$root"/}"
+    if [[ -n "${RESYNC_IGNORE_FILE:-}" ]] && resync_ignore_is_pinned "$rel"; then
+      "$report_path" pinned "$rel"
+      retained=true
       continue
     fi
-    printf '%s/%s\n' "$CODEX_REFERENCES_REL" "${entry##*/}"
+    if [[ "${entry##*/}" == "$keep" || "$entry" != *.md || ( ! -f "$entry" && ! -L "$entry" ) ]]; then
+      retained=true
+      continue
+    fi
+    if [[ "${entry##*/}" == remote.md ]]; then
+      # Older installed updaters may lack retirement support. Leave the file
+      # for their refreshed updater to check. Preview accounts for a verified
+      # remote.md in the retirement pass, so do not list it twice.
+      if ! declare -F retired_codex_reference_should_keep >/dev/null || retired_codex_reference_should_keep "$root"; then
+        retained=true
+        continue
+      fi
+      [[ "$dry" == true ]] && continue
+    fi
+    if [[ "$dry" == true ]] || rm -f -- "$entry"; then
+      "$report_path" removed "$rel"
+    else
+      retained=true
+      failed=1
+    fi
   done
+  if [[ "$retained" == false ]]; then
+    rel="$CODEX_REFERENCES_REL/"
+    if [[ -n "${RESYNC_IGNORE_FILE:-}" ]] && resync_ignore_is_pinned "$rel"; then
+      "$report_path" pinned "$rel"
+    elif [[ "$dry" == true ]] || rmdir -- "$references"; then
+      "$report_path" removed "$rel"
+    else
+      failed=1
+    fi
+  fi
   return "$failed"
 }
 
-# Older installed updaters call the original entry point.
+# Older installed writers consume only a list of removed paths on stdout.
+_codex_print_removed_reference() {
+  [[ "$1" != removed ]] || printf '%s\n' "$2"
+}
+codex_migrate_references_preserving_local() {
+  codex_migrate_unpinned_references "$1" "${3:-false}" _codex_print_removed_reference "${2:-}"
+}
 codex_migrate_references() { codex_migrate_references_preserving_local "$@"; }
 
 # ---------------------------------------------------------------------------

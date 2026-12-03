@@ -1499,6 +1499,98 @@ if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
         ok "v0.26.1 --skills=help reinstall removed repo-remote.sh"
     fi
 
+    # Upgrade a filter that actually selected the retired verb. Pins keep local
+    # bytes but the selection in both metadata copies and the router must shrink.
+    for disposition in retired pinned; do
+        tgt="$SCRATCH/v261-selected-$disposition"; new_target "$tgt"
+        do_install "$SRC_V261" "$tgt" --skills=help,remote
+        cmd_rel=.claude/commands/repo/remote.md
+        skill_rel=.agents/skills/repo-remote/SKILL.md
+        if [[ "$disposition" == pinned ]]; then
+            printf '%s\n' "$cmd_rel" "$skill_rel" >"$tgt/.claude/skills/repo/resync-ignore"
+            for rel in "$cmd_rel" "$skill_rel"; do
+                printf '\ncustom procedure\n\n' >>"$tgt/$rel"
+                cp "$tgt/$rel" "$SCRATCH/expected-${rel##*/}"
+            done
+        fi
+        updater="$tgt/$INSTALLED_RESYNC"
+        (cd "$tgt" && HOME="$FAKE_HOME" bash "$updater" --source "$RSRC" >/dev/null 2>&1)
+        assert_eq "selected remote ($disposition): first installed update succeeds" 0 "$?"
+        for mode in preview apply; do
+            args=(--source "$RSRC"); expected_rc=0
+            if [[ "$mode" == preview ]]; then args+=(--dry-run); expected_rc=2; fi
+            out="$(cd "$tgt" && HOME="$FAKE_HOME" bash "$updater" "${args[@]}" 2>&1)"
+            assert_eq "selected remote ($disposition): $mode status" "$expected_rc" "$?"
+            expected_action=pinned
+            if [[ "$disposition" == retired ]]; then
+                expected_action=removed
+                [[ "$mode" == preview ]] && expected_action="would drop"
+            fi
+            for rel in "$cmd_rel" ".agents/skills/repo-remote/"; do
+                actions="$(grep -F " $rel" <<<"$out" | sed -E 's/^[[:space:]]*//; s/[[:space:]]+\..*$//')"
+                assert_eq "selected remote ($disposition): $mode gives $rel one disposition" "$expected_action" "$actions"
+            done
+        done
+        for meta in .claude/skills/repo .agents/skills/repo; do
+            assert_eq "selected remote ($disposition): $meta records only help" '["help"]' "$(jq -c .commands "$tgt/$meta/install-metadata.json")"
+        done
+        assert_not_contains "selected remote ($disposition): umbrella drops retired skill" "$(cat "$tgt/.agents/skills/repo/SKILL.md")" '$repo-remote'
+        for rel in "$cmd_rel" "$skill_rel"; do
+            if [[ "$disposition" == pinned ]]; then
+                cmp -s "$SCRATCH/expected-${rel##*/}" "$tgt/$rel"
+            else
+                [[ ! -e "$tgt/$rel" ]]
+            fi
+            assert_eq "selected remote ($disposition): $rel $disposition as expected" 0 "$?"
+        done
+        (cd "$tgt" && HOME="$FAKE_HOME" bash "$updater" --dry-run --source "$RSRC" >/dev/null 2>&1)
+        assert_eq "selected remote ($disposition): next preview is clean" 0 "$?"
+    done
+
+    # Exercise each migration writer with a pinned sibling beside a shipped
+    # remote (formerly whole-directory deletion) and a local one (per-file).
+    refs_rel=.agents/skills/repo/references
+    for writer in updater reinstall; do
+        for remote in shipped local; do
+            tgt="$SCRATCH/v2511-pin-$writer-$remote"; new_target "$tgt"
+            do_install "$SRC_V2511" "$tgt" --skills=help,tidy,remote
+            printf '\ncustom tidy procedure\n\n' >>"$tgt/$refs_rel/tidy.md"
+            cp "$tgt/$refs_rel/tidy.md" "$SCRATCH/expected-tidy"
+            echo "$refs_rel/tidy.md" >"$tgt/.claude/skills/repo/resync-ignore"
+            if [[ "$remote" == local ]]; then echo "$LOCAL_REF_BODY" >"$tgt/$refs_rel/remote.md"; fi
+            if [[ "$writer" == updater ]]; then
+                writer_args=("$tgt/$INSTALLED_RESYNC" --source "$RSRC")
+                (cd "$tgt" && HOME="$FAKE_HOME" bash "${writer_args[@]}" >/dev/null 2>&1)
+                assert_eq "legacy pin ($writer/$remote): first installed update succeeds" 0 "$?"
+            else
+                writer_args=("$RSRC/install.sh" -y '--skills=help,tidy' "$tgt")
+            fi
+            for mode in preview apply; do
+                args=("${writer_args[@]}"); expected_rc=0
+                if [[ "$mode" == preview ]]; then
+                    args+=(--dry-run)
+                    [[ "$writer" == updater ]] && expected_rc=2
+                fi
+                out="$(cd "$tgt" && HOME="$FAKE_HOME" bash "${args[@]}" 2>&1)"
+                assert_eq "legacy pin ($writer/$remote): $mode status" "$expected_rc" "$?"
+                assert_contains "legacy pin ($writer/$remote): $mode names the pin" "$out" "$refs_rel/tidy.md"
+                assert_not_contains "legacy pin ($writer/$remote): $mode records a live pin" "$out" 'pin had no effect'
+                assert_eq "legacy pin ($writer/$remote): $mode excludes the pin and its parent from removals" "" \
+                    "$(grep -Ei '(would drop|removed|removes)[[:space:]]+[^ ]*/references/(tidy\.md)?([[:space:]]|$)' <<<"$out")"
+                cmp -s "$SCRATCH/expected-tidy" "$tgt/$refs_rel/tidy.md"
+                assert_eq "legacy pin ($writer/$remote): $mode preserves customized bytes" 0 "$?"
+            done
+            [[ ! -e "$tgt/$refs_rel/help.md" ]]
+            assert_eq "legacy pin ($writer/$remote): unpinned sibling migrates" 0 "$?"
+            if [[ "$remote" == local ]]; then
+                assert_eq "legacy pin ($writer): local remote survives" "$LOCAL_REF_BODY" "$(cat "$tgt/$refs_rel/remote.md")"
+            else
+                [[ ! -e "$tgt/$refs_rel/remote.md" ]]
+                assert_eq "legacy pin ($writer): shipped remote retires" 0 "$?"
+            fi
+        done
+    done
+
     # 4. v0.25.11 (a release that actually shipped .agents/skills/repo/references/remote.md):
     #    both resync (preview matching apply) and reinstall retire all 4 paths cleanly.
     V25_RS="$SCRATCH/v2511-resync"; new_target "$V25_RS"
