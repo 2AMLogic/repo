@@ -12734,7 +12734,7 @@ function im_segments(tok, typ, n, depth, inherited,
                 if (hdk) u = IMHD[hdk]
                 if (index(u, "read-tree")) mentions_tree = 1
                 if (im_git_reads_tree(words, j, hi) || im_base(u) == "xargs" || cw_ambiguous_launcher(im_base(u)) ||
-                    index(u, "IMSUB") || u !~ /^[[:alnum:]_./%:=,+@-]+$/) possible_git = 1
+                    index(u, "IMSUB") || u !~ /^[[:alnum:]_.\/%:=,+@-]+$/) possible_git = 1
             }
             if (mentions_tree && possible_git) IMHIT = 1
             continue
@@ -12861,7 +12861,7 @@ function im_expand_env_split(tok, typ, n,   words, scope, lo, i, pos, last, valu
         # GNU escapes/expansions and options introduced by the split can
         # change the command position. Leave such forms to the conservative scan.
         if (tok[last] ~ /\\/ || index(value, "IMSUB") ||
-            value !~ /^[[:blank:]]*[[:alnum:]_./][[:alnum:]_./%:=,+@[:blank:]-]*$/) continue
+            value !~ /^[[:blank:]]*[[:alnum:]_.\/][[:alnum:]_.\/%:=,+@[:blank:]-]*$/) continue
         tok[pos] = value
         if (last != pos) tok[last] = ""
         changed = 1
