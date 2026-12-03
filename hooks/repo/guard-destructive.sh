@@ -2003,7 +2003,7 @@ function subst_heads(s, sep,   d, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep) {
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2034,6 +2034,7 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
+            ansi = ansi_marker != "" && qc == SQ && i > 1 && substr(s, i - 1, 1) == "$" && !bs_escaped(s, i - 1)
             # …and a backslash-escaped `"` is not a CLOSE either (#548). Inside
             # `"…"` bash reads `\"` as a literal quote and the span runs on, so
             # ending it there made the following REAL close open a bogus span:
@@ -2050,7 +2051,7 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
             # ACTIVE-span branch is unaffected either way — trusted_close()
             # below already resolved escaped candidates itself.
             for (j = i + 1; j <= n; j++) {
-                if (substr(s, j, 1) == qc && !(qc == DQ && bs_escaped(s, j))) { ci = j; break }
+                if (substr(s, j, 1) == qc && !((qc == DQ || ansi) && bs_escaped(s, j))) { ci = j; break }
             }
             if (ci == 0) {
                 # Unterminated quote: fall back to separator-active processing so
@@ -2060,6 +2061,14 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
+            if (ansi) {
+                # ANSI-C spans have no substitutions. Preserve their boundary
+                # across the newline-delimited segment stream used by sh_words.
+                gsub(/\n/, ansi_marker, inner)
+                out = out qc inner qc
+                i = ci + 1
+                continue
+            }
             # LIVE substitution only: a backslash-ESCAPED backtick / `\$(` is
             # literal text, so the span really is inert and its separators
             # really are literal (has_live_subst(), parity not presence).
@@ -4110,6 +4119,209 @@ command_has_shell_segment() {
     }'
 }
 
+# Mask the bodies of direct file-write heredocs (`cat > file <<'EOF' ... EOF`)
+# for the catastrophic scan (#9870) and the primary-checkout guard (#15487).
+# A fixture or note written with a QUOTED-delimiter heredoc used to deny when its body
+# merely mentions a catastrophic-tier phrase, even though that text is written
+# to a file and never executed. (The SQL-DDL half of #9870 was already fixed:
+# that check reads COMMAND_ASK_SCAN, which has its own heredoc pass.)
+#
+# THIS NARROWS THE UNGATED DENIAL FLOOR, so it is a WHOLE-COMMAND SINK
+# ALLOWLIST and nothing else. It is deliberately NOT a reuse of
+# mask_heredoc_bodies_selective(): that pass is an interpreter DENYLIST (it
+# masks every quoted heredoc except openers it recognises as interpreters), so
+# any sink nobody listed -- `ssh host <<'EOF'`, `psql db <<'EOF'`, `sudo -s`,
+# `xargs` -- would be masked here. Wrong polarity for the floor.
+#
+# Bodies are masked only when the ENTIRE command, line by line, is nothing but
+# blank lines and heredoc blocks that each satisfy ALL of:
+#
+#   1. OPENER LINE, IN FULL, is one bare `cat` with exactly one `>`/`>>`
+#      redirect and exactly one heredoc, in either order:
+#          cat > TARGET <<'DELIM'      cat <<'DELIM' > TARGET
+#      (`>>`, `<<-`, `<<"DELIM"` and optional blanks accepted). Anchored at
+#      both ends, so no other word, flag, argument, second redirect, fd
+#      number, pipe, `;`, `&`, `(`, `{`, `$(`, backtick, assignment prefix,
+#      wrapper (`sudo`, `env`, a path to cat) or line continuation can sit on
+#      the line. `tee` is excluded on purpose: it copies the body to stdout.
+#   2. DELIMITER IS QUOTED (single or double, both quotes present) and is
+#      [A-Za-z0-9_]+ -- so the outer shell performs NO expansion on the body.
+#      An unquoted or backslash-escaped delimiter never qualifies.
+#   3. TARGET IS A LITERAL PATH drawn from [A-Za-z0-9_./+@%,:-] only: no `$`,
+#      backtick, quote, glob, brace, `~`, `=`, `&`, space. It must not have a
+#      `dev`, `proc` or `..` path component (case-insensitively), so it cannot
+#      name /dev/stdout, /dev/fd/N, /dev/tcp/..., /proc/self/fd/N -- and it
+#      must also pass the ON-DISK proof in (5) below.
+#   4. THE BLOCK IS CLOSED by a line that is exactly DELIM, using the real
+#      shell rule (leading TABS stripped only for `<<-`). Terminating earlier
+#      or later than the shell does would misclassify live lines, so there is
+#      no best-effort matching here.
+#   5. THE TARGET PROVES INERT ON DISK (#9870 review). A literal token is a
+#      claim about TEXT, not about the filesystem: `cat > P` does not create
+#      P -- it OPENS whatever P already is. If an earlier command or an
+#      unrelated process left a FIFO at P, the body becomes that FIFO's
+#      reader's input (`bash </tmp/f`, `xargs -a /tmp/f`, a logger), and a
+#      symlink resolves to whichever object really sits at the end -- the
+#      body executes even though the command reads as a plain file write.
+#      mask_catastrophic_filesink_heredocs() therefore checks each opener
+#      target (resolved against the session cwd from the hook input when
+#      relative): the final component must NOT be a symlink, and must be
+#      either ABSENT (a fresh open creates a regular file or fails outright)
+#      or a plain REGULAR FILE (writing truncates bytes; it feeds nobody).
+#      FIFO, socket, device, directory, symlink and dangling link all leave
+#      the buffer unchanged, keeping the whole command visible to the
+#      catastrophic floor. Residual TOCTOU -- an object swapped in between
+#      this stat and the command's own open(2) -- requires a hostile local
+#      process already racing the guard and is accepted; it is unreachable
+#      without one.
+#
+# WHY WHOLE-COMMAND, and not "this one block looks fine" (which is what the
+# curated plan on #9870 proposed, with a "target basename appears nowhere
+# else" read check). Two same-command bypasses of the per-block rule:
+#   * QUOTE CONTEXT. A perfect-looking opener line can sit INSIDE a quoted
+#     string opened on an earlier line; the shell then sees no heredoc at all
+#     and the "body" is live text after the closing quote.
+#   * `cat` REBOUND. An earlier `cat() { bash; }` (or `hash -p`, an alias, a
+#     PATH prefix) makes the opener feed the body to an interpreter.
+# and one of the basename check: a file can be executed without being named
+# (`bash ./*.sh`, `for f in *`, `find -exec`). Requiring that NOTHING else is
+# in the command removes all three at once and needs no heuristics: the first
+# opener is at command position in a fresh shell, nothing can rebind `cat`,
+# and nothing exists that could read or execute what was written. The cost is
+# that `cat > f <<'EOF' ... EOF` followed by any other command keeps today's
+# behaviour (body visible, still denied if it mentions a catastrophic phrase).
+#
+# FAIL CLOSED: any line that is neither blank, a qualifying opener, part of a
+# qualifying closed body, nor its terminator returns the buffer UNCHANGED --
+# no partial masking, so a second heredoc that does not qualify leaves the
+# first one visible too. Line count and every non-body line are preserved, so
+# the two copies derived from COMMAND_NO_LITERAL_TEXT are unaffected.
+# Emit one record per closed block: opener line, terminator line, literal
+# destination (empty for a stdin-fed consumer). Discard all records on error.
+heredoc_filesink_blocks() {
+    # The PCM caller also knows the sanctioned stdin-fed writers read their
+    # text from stdin (#15487 verdict, #15504 issue filing). Keep those
+    # additional sinks local to PCM and require each one's whole invocation.
+    printf '%s' "$1" | awk -v consumer="${2:-}" '
+    BEGIN {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        WS = "[ \t]*"
+        TGT = "[A-Za-z0-9_./+@%,:-]+"
+        DLM = "(" SQ "[A-Za-z0-9_]+" SQ "|" DQ "[A-Za-z0-9_]+" DQ ")"
+        RED = ">>?" WS TGT
+        HD = "<<-?" WS DLM
+        OPENER = "^" WS "cat[ \t]+(" RED WS HD "|" HD WS RED ")" WS "$"
+        SP = "[ \t]+"
+        # A stdin-fed sink opener is a WHOLE line ending in `--body-file -` and
+        # one quoted heredoc, so stdin is the body and nothing else spans
+        # lines. Its option words are LITERAL -- the `--body` arm grammar of
+        # primary_checkout_document_only(): an unquoted word, a whole
+        # single-quoted word or a restricted double-quoted word, never `$`,
+        # backtick, backslash, `;`, `&`, `|`, `(`, `)` or a newline, so nothing
+        # expands, chains or groups. A quoted word may not contain `<` either:
+        # the delimiter is read from the FIRST `<<` below, so a `<` ahead of the
+        # real heredoc operator would point that read into a word and could
+        # close the block on a line the shell still executes.
+        LIT = "([A-Za-z0-9_./:@%+=,-]+|" SQ "[^" SQ "<]*" SQ "|" DQ "[A-Za-z0-9 \t_./:@%+=,-]*" DQ ")"
+        # RFC 3339 as `date -u +%Y-%m-%dT%H:%M:%SZ` and its fractional and
+        # numeric-offset spellings, the shape verdict-gate parses.
+        TS = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt][0-9][0-9]:[0-9][0-9]:[0-9][0-9]([.][0-9]+)?([Zz]|[+-][0-9][0-9]:[0-9][0-9])"
+        # A double-quoted BARE variable reference (#16098): the spelling
+        # judge.md writes for the four value positions of the verdict opener
+        # (`"$VERDICT_SHA"`, `"$REVIEW_STARTED"`, `"<N>=$ISSUE_HASH_N"`), which
+        # #15504 admitted as literals only. Inside double quotes a bare name
+        # performs no substitution, no word splitting and no globbing, and the
+        # name admits none of the characters that could change that -- `(`,
+        # backtick, `[`, `!`, `#`, `:`, `-`, `\` or a blank -- so `$(...)`,
+        # `$((...))`, `${x:-...}`, `${x[...]}`, `${!x}`, an unquoted `$x` and
+        # a substitution glued to the name all leave the line unmatched. The
+        # opener must also be the first non-blank line (no prior opener), so
+        # no assignment in the same command can feed it. `[$]`, `[{]` and
+        # `[}]` are bracketed so no anchor or interval reads them, and there
+        # are no `{n}` intervals (mawk 1.3.3).
+        VNAME = "[A-Za-z_][A-Za-z0-9_]*"
+        VREF = "[$](" VNAME "|[{]" VNAME "[}])"
+        DQVAR = DQ VREF DQ
+        # A closed FLAG SET in any order, repeated as often as post-verdict.sh
+        # repeats it: exactly the two flags every approval carries (judge.md,
+        # #12614). A value is the literal or, in double quotes, a bare variable
+        # reference -- and for --issue-body-sha `<number>=<hash>` with either
+        # half a literal or such a reference. Any other flag leaves the line
+        # unmatched.
+        FLAG = "(--review-started" SP "(" TS "|" DQVAR ")" \
+               "|--issue-body-sha" SP "([0-9]+=[[:xdigit:]]+" \
+               "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
+               "|" DQVAR "))"
+        # DQVAR is admitted in the four value positions of THIS opener only:
+        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
+        # literal words as before. post-verdict.sh validates each value itself
+        # and hands the flags on as quoted data, never through eval.
+        VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
+                  "(approved|changes-requested)" SP "([[:xdigit:]]+|" DQVAR ")" SP \
+                  "(" FLAG SP ")*" "--body-file" SP "-" WS HD WS "$"
+        ISSUE = "^" WS "(gh" SP "issue" SP "create" \
+                "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
+                "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+    }
+    delim != "" {
+        line = $0
+        if (dash) sub(/^\t+/, "", line)
+        if (line == delim) {
+            print opener, NR, tgt
+            delim = ""
+        }
+        next
+    }
+    /^[ \t]*$/ { next }
+    {
+        tgt = ""
+        if ($0 ~ OPENER) {
+            tgt = substr($0, index($0, ">"))
+            sub(/^>>?[ \t]*/, "", tgt)
+            if (!match(tgt, "^" TGT)) exit 1
+            tgt = substr(tgt, 1, RLENGTH)
+            if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
+        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
+            # A stdin-fed writer must come first: an earlier block could replace it.
+            exit 1
+        }
+        opener = NR
+        rest = substr($0, index($0, "<<") + 2)
+        dash = (substr(rest, 1, 1) == "-")
+        if (!match(rest, DLM)) exit 1
+        delim = substr(rest, RSTART + 1, RLENGTH - 2)
+    }
+    END { if (delim != "") exit 1 }'
+}
+
+mask_catastrophic_filesink_heredocs() {
+    local blocks target path
+    blocks=$(heredoc_filesink_blocks "$1" "${2:-}") || return 1
+    # Check every actual destination before masking any body. Relative targets
+    # open against the session cwd, which can differ from the hook process cwd.
+    while IFS=' ' read -r _ _ target; do
+        case "$target" in
+            '') continue ;;  # stdin-fed consumer
+            /*) path=$target ;;
+            *) [[ -n "$CWD" ]] || return 1
+               path="$CWD/$target" ;;
+        esac
+        if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then return 1; fi
+    done <<< "$blocks"
+
+    # Read the validated line ranges first, then the original command.
+    printf '%s' "$1" | awk '
+        BEGIN { mask = sprintf("%c", 23) }
+        FILENAME != "-" { opener[$1] = 1; terminator[$2] = 1; next }
+        {
+            if (FNR in terminator) body = 0
+            if (body) gsub(/./, mask)
+            print
+            if (FNR in opener) body = 1
+        }' <(printf '%s\n' "$blocks") -
+}
+
 # Toggle hint (loom#10434, ported in repo#585): one line naming the REPO_* env
 # var (set in the agent's OWN environment — the hook is a separate process, so an
 # inline `VAR=x cmd` prefix never reaches it and is never suggested) and the
@@ -4300,10 +4512,22 @@ ALWAYS_BLOCK_PATTERNS=(
     # (#3584).
 )
 
-# Build a redacted working copy ONLY for the catastrophic scan below. TWO
-# passes feed it, and their ORDER is load-bearing (repo#434) — see the block
-# comment on the second one for why the data-sink pass must run FIRST.
+# Build a redacted working copy ONLY for the catastrophic scan below. If a
+# redaction fails, scan the original command so the denial floor still runs.
 COMMAND_NO_LITERAL_TEXT="$COMMAND"
+# PASS 0 — mask the bodies of direct file-write heredocs (#9870), FIRST, while
+# the working copy is still byte-identical to $COMMAND: the masker's structural
+# check must see the opener exactly as written (a data-sink pass that rewrote
+# the quoted delimiter -- e.g. a target path containing `sed` -- would turn a
+# qualifying block into a non-qualifying one and hand back a false deny). It
+# only ever masks when the WHOLE command is blank lines plus qualifying
+# `cat > <literal file> <<'DELIM' … DELIM` blocks whose target proves inert on
+# disk, so it never widens the floor for any other shape. Cheap substring gate
+# keeps the awk call off the hot path. PASS 1 below still reads $COMMAND (the
+# raw command), so the repo#434 ordering contract is untouched.
+if [[ "$COMMAND" == *"<<"* ]]; then
+    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_filesink_heredocs "$COMMAND") || COMMAND_NO_LITERAL_TEXT="$COMMAND"
+fi
 # PASS 1 — redact the quoted args of a data-sink command word (echo/printf), so
 # a dangerous string handed to echo/printf as inert DATA no longer trips the raw
 # scan (#53) — the meta false-positive that blocked guard self-tests and filing
@@ -4336,11 +4560,15 @@ COMMAND_NO_LITERAL_TEXT="$COMMAND"
 # never fired, the sed was admitted as a query sink, and its program text — the
 # real payload — was redacted out of the catastrophic scan. See
 # strip_datasink_literals()'s "$1 MUST be the raw command" contract.
+# If PASS 0 masked a body, every command is already a proven file-writing cat.
+# A substring such as "rg" in its path or body can trigger this gate, but
+# rescanning the raw command would restore the body we just masked.
 if [[ "$COMMAND" == *"echo"* || "$COMMAND" == *"printf"* || \
       "$COMMAND" == *"jq"* || "$COMMAND" == *"grep"* || "$COMMAND" == *"rg"* || \
       "$COMMAND" == *"sed"* || "$COMMAND" == *"awk"* ]] && \
+   [[ "$COMMAND_NO_LITERAL_TEXT" == "$COMMAND" ]] && \
    [[ "$(command_has_shell_segment "$COMMAND")" == "no" ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_datasink_literals "$COMMAND" query)
+    COMMAND_NO_LITERAL_TEXT=$(strip_datasink_literals "$COMMAND" query) || COMMAND_NO_LITERAL_TEXT="$COMMAND"
 fi
 # PASS 2 — redact literal text, so a force-push-to-main phrase quoted inside a
 # --body/-m/--title/--notes/--comment value no longer false-positives (#3679,
@@ -4363,7 +4591,7 @@ if [[ "$COMMAND" == *"--body"* || "$COMMAND" == *"--message"* || \
       "$COMMAND" == *"--title"* || "$COMMAND" == *"--notes"* || \
       "$COMMAND" == *"--comment"* || "$COMMAND" == *"-m"* || \
       "$COMMAND" == *"--search"* || "$COMMAND" == *"--arg"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_literal_text "$COMMAND_NO_LITERAL_TEXT")
+    COMMAND_NO_LITERAL_TEXT=$(strip_literal_text "$COMMAND_NO_LITERAL_TEXT") || COMMAND_NO_LITERAL_TEXT="$COMMAND"
 fi
 
 # =============================================================================
@@ -4392,7 +4620,14 @@ fi
 # =============================================================================
 COMMAND_DEQUOTED="$COMMAND_NO_LITERAL_TEXT"
 if [[ "$COMMAND_NO_LITERAL_TEXT" == *'"'* || "$COMMAND_NO_LITERAL_TEXT" == *"'"* ]]; then
-    COMMAND_DEQUOTED=$(dequote_inert_spans "$COMMAND_NO_LITERAL_TEXT")
+    # An awk failure here must not take the ALWAYS_BLOCK scan below down with
+    # it: the top-level ERR trap fails OPEN (exit 0, to avoid hook-error retry
+    # loops), so an unguarded failure would skip the ungated denial floor
+    # entirely -- a broken awk silently allowed a heredoc body carrying
+    # `gh repo delete` (loom#16469). The dequoted copy is scanned IN ADDITION to
+    # the raw copy, so keeping the raw copy here only loses the dequoted pass,
+    # never the raw floor.
+    COMMAND_DEQUOTED=$(dequote_inert_spans "$COMMAND_NO_LITERAL_TEXT") || COMMAND_DEQUOTED="$COMMAND_NO_LITERAL_TEXT"
 fi
 
 for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
@@ -10936,8 +11171,10 @@ ASK_PATTERNS=(
     # were REMOVED from this array (#3757): they are trivially undone (gh pr
     # reopen / gh issue reopen / recreate the label) and are only asked for when
     # a repo opts IN via guards.reversibleGh (REVERSIBLE_GH_ASK_PATTERNS below).
-    '(^|[;&|[:space:]])gh release delete'
-
+    #
+    # Shell metacharacters (including redirects) end the subcommand word.
+    # The hyphen in delete-asset is part of a distinct subcommand (loom#5260).
+    '(^|[(;&|[:space:]])gh[[:blank:]]+release[[:blank:]]+delete([()<>;&|[:space:]]|$)'
     # NOTE: cloud CLI (aws) + docker ASK patterns are NOT in this ungated array.
     # They live in CLOUD_ASK_PATTERNS below, gated by cloud_guard_enabled() so
     # cloud-dev repos can opt down (LOOM_GUARD_CLOUD=0 / guards.cloudCli:false).
@@ -11000,6 +11237,7 @@ done
 # =============================================================================
 _CMDWORD_AWK='
 function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
+function cw_assignment(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*=/ }
 function cw_base(w,   k) {
     k = index(w, "/")
     while (k > 0) { w = substr(w, k + 1); k = index(w, "/") }
@@ -11065,7 +11303,7 @@ function cw_resolve_raw(toks, m,   j, t, b, nj) {
     while (j <= m) {
         t = toks[j]
         if (t == "") { j++; continue }
-        if (t ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+        if (cw_assignment(t)) { j++; continue }
         b = cw_base(cw_unq(t))
         if (b == "!" || b == "{" || b == "(" || b == "if" || b == "then" ||
             b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
@@ -11116,6 +11354,250 @@ function cw_resolve_raw(toks, m,   j, t, b, nj) {
     return 0
 }
 '
+
+# Shell-word segmentation and unquoting shared by argument-aware ask checks
+# (gh_release_delete_ask, docker_rm_volumes_ask). Splits via qsplit() with
+# QS_MARK so redirection ampersands (2>&1, &>file) rejoin their owning segment,
+# preserves line continuations, and unquotes words while dropping redirections.
+# An ANSI-C escape we cannot decode marks the word unresolved. Both callers
+# consult that marker in positions that can change their decision.
+_SH_WORDS_AWK='
+BEGIN {
+    SH_UNKNOWN = sprintf("%c", 14)
+    SH_CONTROL["a"] = "\a"
+    SH_CONTROL["b"] = "\b"
+    SH_CONTROL["e"] = SH_CONTROL["E"] = sprintf("%c", 27)
+    SH_CONTROL["f"] = "\f"
+    SH_CONTROL["n"] = "\n"
+    SH_CONTROL["r"] = "\r"
+    SH_CONTROL["t"] = "\t"
+    SH_CONTROL["v"] = "\v"
+}
+function sh_split_segs(s, out,   raw, segs, n, i, seg, mk, k, cnt) {
+    mk = sprintf("%c", 5)
+    split("", out)
+    cnt = 0
+    raw = qsplit(s, SH_UNKNOWN) subst_heads(s)
+    n = split(raw, segs, "\n")
+    for (i = 1; i <= n; i++) {
+        seg = segs[i]
+        k = "N"
+        if (length(seg) >= 2 && substr(seg, 1, 1) == mk) {
+            k = substr(seg, 2, 1)
+            seg = substr(seg, 3)
+        }
+        if (k == "R" && cnt > 0) {
+            out[cnt] = out[cnt] "&" seg
+        } else if (k == "N" && cnt > 0 && bs_escaped(out[cnt], length(out[cnt]) + 1)) {
+            out[cnt] = substr(out[cnt], 1, length(out[cnt]) - 1) seg
+        } else {
+            out[++cnt] = seg
+        }
+    }
+    return cnt
+}
+function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    split("", words)
+    cnt = 0
+    n = length(seg)
+    i = 1
+    w = ""
+    inw = 0
+    q = ""
+    skip_redir = 0
+    while (i <= n) {
+        c = substr(seg, i, 1)
+        if (q == SQ) {
+            if (c == SQ) { q = "" }
+            else { w = w c }
+            i++
+            continue
+        }
+        if (q == "ASQ") {
+            if (c == SQ) { q = "" }
+            else if (c == "\\" && i < n) {
+                nc = substr(seg, i + 1, 1)
+                if (nc == "\\" || nc == SQ || nc == DQ || nc == "?") w = w nc
+                else if (nc in SH_CONTROL) w = w SH_CONTROL[nc]
+                else w = w SH_UNKNOWN
+                i += 2
+                continue
+            } else { w = w c }
+            i++
+            continue
+        }
+        if (q == DQ) {
+            if (c == DQ) { q = "" }
+            else if (c == "\\" && i < n) {
+                nc = substr(seg, i + 1, 1)
+                if (nc == DQ || nc == "\\" || nc == "$" || nc == "`") {
+                    w = w nc
+                    i += 2
+                    continue
+                }
+                w = w c
+            } else {
+                w = w c
+            }
+            i++
+            continue
+        }
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i++
+            continue
+        }
+        if (c == "(" || c == ")") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i++
+            continue
+        }
+        if (c == "&" && i < n && substr(seg, i + 1, 1) == ">") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i += 2
+            if (i <= n && substr(seg, i, 1) == ">") i++
+            skip_redir = 1
+            continue
+        }
+        if (c == "<" || c == ">") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else if (w !~ /^[0-9]+$/) { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            if (i < n) {
+                nc = substr(seg, i + 1, 1)
+                if ((c == ">" && (nc == ">" || nc == "&" || nc == "|")) ||
+                    (c == "<" && (nc == "<" || nc == "&" || nc == ">"))) {
+                    i++
+                    if (c == "<" && nc == "<" && i < n && substr(seg, i + 1, 1) == "-") i++
+                }
+            }
+            skip_redir = 1
+            i++
+            continue
+        }
+        if (c == "$" && i < n) {
+            nc = substr(seg, i + 1, 1)
+            if (nc == SQ) { q = "ASQ"; inw = 1; i += 2; continue }
+            if (nc == DQ) { q = DQ; inw = 1; i += 2; continue }
+        }
+        if (c == SQ || c == DQ) {
+            q = c
+            inw = 1
+            i++
+            continue
+        }
+        if (c == "\\" && i < n) {
+            nc = substr(seg, i + 1, 1)
+            if (nc == "\n") { i += 2; continue }
+            w = w nc
+            inw = 1
+            i += 2
+            continue
+        }
+        w = w c
+        inw = 1
+        i++
+    }
+    if (inw && !skip_redir) words[++cnt] = w
+    return cnt
+}
+function sh_unresolved(word) { return index(word, SH_UNKNOWN) != 0 }
+function sh_command_matches(word, name) {
+    return !cw_assignment(word) && (cw_base(word) == name || sh_unresolved(word))
+}
+function sh_nested_command(word, name) {
+    return word ~ /[ \t]/ && (index(word, name) || index(word, "$" sprintf("%c", 39)))
+}
+# Also search for a wrapped command when a command or wrapper option was
+# unresolved. An operand following a known command does not affect its identity.
+function sh_command_index(words, m,   c, i) {
+    c = cw_resolve(words, m)
+    for (i = 1; i <= c; i++)
+        if (!cw_assignment(words[i]) && sh_unresolved(words[i])) return -1
+    return c
+}
+'
+
+# Catch shell-quoted spellings of `gh release delete` (e.g. `gh release "delete"`,
+# `gh release delete""`, `gh -R o/r release delete`) that bypass the raw
+# ASK_PATTERNS regex above while keeping `gh release delete-asset` allowed.
+gh_release_delete_ask() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
+    BEGIN { QS_MARK = 1; buf = "" }
+    function gh_rel_del_check(words, m, c,   j, tok) {
+        if (m - c + 1 < 3) return 0  # gh release delete
+        if (!sh_command_matches(words[c], "gh")) return 0
+        j = c + 1
+        while (j <= m) {
+            tok = words[j]
+            if (sh_unresolved(tok)) return 1
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok == "-R" || tok == "--repo") { j += 2; continue }
+            j++
+        }
+        if (j > m || (words[j] != "release" && !sh_unresolved(words[j]))) return 0
+        j++
+        while (j <= m) {
+            tok = words[j]
+            if (sh_unresolved(tok)) return 1
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok == "-R" || tok == "--repo") { j += 2; continue }
+            j++
+        }
+        return (j <= m && (words[j] == "delete" || sh_unresolved(words[j])))
+    }
+    function gh_rel_del_scan(text, depth,   segs, ns, si, words, m, c, k) {
+        ns = sh_split_segs(text, segs)
+        for (si = 1; si <= ns; si++) {
+            m = sh_words(segs[si], words)
+            if (m < 3) continue
+            c = sh_command_index(words, m)
+            if (c > 0) {
+                if (gh_rel_del_check(words, m, c)) return 1
+            } else if (c < 0) {
+                for (k = 1; k <= m; k++) {
+                    if (gh_rel_del_check(words, m, k)) return 1
+                    if (depth == 0 && sh_nested_command(words[k], "gh")) {
+                        if (gh_rel_del_scan(words[k], 1)) return 1
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        if (gh_rel_del_scan(buf, 0)) print "gh release delete"
+    }'
+}
+if [[ ( "$COMMAND_ASK_SCAN" == *"gh"* && "$COMMAND_ASK_SCAN" == *"release"* ) || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
+    _GH_RELEASE_DEL_ASK=$(gh_release_delete_ask "$COMMAND_ASK_SCAN") || _GH_RELEASE_DEL_ASK=""
+    if [[ -n "$_GH_RELEASE_DEL_ASK" ]]; then
+        ask "Command requires confirmation: $COMMAND" "ask:$_GH_RELEASE_DEL_ASK"
+    fi
+fi
 
 # Ported from rjwalters/loom guard-destructive-generic.sh at 2072f82b
 # (rjwalters/repo#585, part of #579): the three checks below replace the plain
@@ -12642,9 +13124,7 @@ fi
 # `create-*`, `terminate-instances`, `stop-instances`, `lambda invoke`,
 # `lambda publish*`, `sns publish`, etc. still ask.
 #
-# The docker entries already name only mutating verbs (rm/rmi/stop/kill/restart)
-# and never match read-only `docker ps`/`docker logs`, so they are unchanged —
-# they only move under this toggle.
+# Docker entries cover volume-removing rm, rmi, stop, kill and restart.
 # =============================================================================
 CLOUD_ASK_PATTERNS=(
     # aws mutating subcommands (verb-anchored). The service list covers the
@@ -12662,13 +13142,103 @@ CLOUD_ASK_PATTERNS=(
     # (make-bucket) is mutating and was caught by the old bare `aws s3` prefix.
     'aws s3 (rm|rb|cp|mv|sync|mb)'
 
-    # Docker operations (already mutating-verb only; does not match docker ps/logs)
-    'docker rm'
     'docker rmi'
     'docker stop'
     'docker kill'
     'docker restart'
 )
+
+# Confirm removal of anonymous volumes on `docker rm` (#5823). Segment- and
+# shell-word-parsed so quoted options ("--volumes=true", "-v=1", --volumes="true")
+# match the exact argv Docker's pflag parser receives, while disabled Go
+# strconv.ParseBool spellings ("--volumes=false", "-v=0") and non-volume
+# removals allow. In a short cluster, an explicit `=value` applies only to the
+# last flag; earlier flags in the cluster (e.g. `v` in `-vf=false`) stay enabled.
+docker_rm_volumes_ask() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
+    BEGIN { QS_MARK = 1; buf = "" }
+    # Only a known Go false spelling proves an assigned volume flag is off.
+    # Keep scanning so each later assignment replaces the previous decision.
+    function volume_may_be_enabled(val) { return val !~ /^(0|f|F|false|False|FALSE)$/ }
+    function docker_rm_check(words, m, c,   j, tok, name, rest, eq, flags, val, init, last, vol) {
+        if (m - c + 1 < 3) return 0  # docker rm -v
+        if (!sh_command_matches(words[c], "docker")) return 0
+        j = c + 1
+        while (j <= m) {
+            tok = words[j]
+            if (sh_unresolved(tok)) return 1
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok ~ /^(--config|--context|--host|--log-level|--tlscacert|--tlscert|--tlskey|-c|-H|-l)$/) {
+                j += 2
+                continue
+            }
+            j++
+        }
+        if (j <= m && words[j] == "container") j++
+        if (j > m) return 0
+        if (sh_unresolved(words[j])) return 1
+        if (words[j] != "rm") return 0
+        j++
+        vol = 0
+        while (j <= m) {
+            tok = words[j]
+            if (tok == "--") break
+            if (sh_unresolved(tok)) {
+                # If the name itself is unknown, it could be the terminator.
+                # Only a known option name lets us apply last-option precedence.
+                name = tok
+                sub(/=.*/, "", name)
+                if (sh_unresolved(name)) return 1
+            }
+            if (tok == "--volumes") {
+                vol = 1
+            } else if (substr(tok, 1, 10) == "--volumes=") {
+                vol = volume_may_be_enabled(substr(tok, 11))
+            } else if (substr(tok, 1, 1) == "-" && substr(tok, 2, 1) != "-" && length(tok) >= 2) {
+                rest = substr(tok, 2)
+                eq = index(rest, "=")
+                if (eq == 0) {
+                    if (rest ~ /^[a-zA-Z]*v[a-zA-Z]*$/) vol = 1
+                } else {
+                    flags = substr(rest, 1, eq - 1)
+                    val = substr(rest, eq + 1)
+                    if (flags ~ /^[a-zA-Z]+$/) {
+                        init = substr(flags, 1, length(flags) - 1)
+                        last = substr(flags, length(flags), 1)
+                        if (index(init, "v") > 0) vol = 1
+                        if (last == "v") vol = volume_may_be_enabled(val)
+                    }
+                }
+            }
+            j++
+        }
+        return vol
+    }
+    function docker_rm_scan(text, depth,   segs, ns, si, words, m, c, k) {
+        ns = sh_split_segs(text, segs)
+        for (si = 1; si <= ns; si++) {
+            m = sh_words(segs[si], words)
+            if (m < 2) continue
+            c = sh_command_index(words, m)
+            if (c > 0) {
+                if (docker_rm_check(words, m, c)) return 1
+            } else if (c < 0) {
+                for (k = 1; k <= m; k++) {
+                    if (docker_rm_check(words, m, k)) return 1
+                    if (depth == 0 && sh_nested_command(words[k], "docker")) {
+                        if (docker_rm_scan(words[k], 1)) return 1
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        if (docker_rm_scan(buf, 0)) print "docker rm -v"
+    }'
+}
 
 # Scanned against COMMAND_ASK_SCAN, not the raw COMMAND_NO_COMMENT (repo#188
 # parity fix) — same reasoning as the SQL DDL and force-op blocks above, and
@@ -12679,6 +13249,17 @@ for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
         ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$pattern"
     fi
 done
+if [[ "$COMMAND_ASK_SCAN" == *"docker"* || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
+    if ! _DOCKER_RM_ASK=$(docker_rm_volumes_ask "$COMMAND_ASK_SCAN"); then
+        _DOCKER_RM_ASK=""
+        if echo "$COMMAND_ASK_SCAN" | grep -qE 'docker[[:blank:]]+rm([[:space:]]|$)'; then
+            _DOCKER_RM_ASK="docker rm"
+        fi
+    fi
+    if [[ -n "$_DOCKER_RM_ASK" ]] && cloud_guard_enabled; then
+        ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$_DOCKER_RM_ASK"
+    fi
+fi
 
 # =============================================================================
 # NOTE: This file is the CANONICAL generic repository-hygiene guard
