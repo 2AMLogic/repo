@@ -171,31 +171,65 @@ codex_skill_render() {
   fi
 }
 
-# codex_migrate_references <consumer-root> [keep-filename] [dry-run]
-# One-time migration (repo#676): older installs put every command procedure under
-# `repo/references/`. Those are now redundant with the `repo-<verb>` skills, so
-# remove the directory -- but only when `repo/SKILL.md` carries the ownership
-# marker. A foreign or unmarked `repo/` is never touched. Idempotent. Echoes the
-# removed relative paths. A writer can retain a repo-owned legacy filename
-# while migrating its siblings.
-codex_migrate_references() {
-  local root="$1" keep="${2:-}" dry_run="${3:-false}" references entry
-  references="${root:?}/$CODEX_REFERENCES_REL"
-  [[ -d "$references" ]] || return 0
+# Migrate flat command procedures from the old umbrella. Run the reporter
+# (<pinned|removed> <target-relative-path>) in the caller's shell so pin hits
+# and counts survive. Only remove the parent if all its children can go.
+codex_migrate_unpinned_references() {
+  local root="$1" dry="$2" report_path="$3" keep="${4:-}"
+  local references="${root:?}/$CODEX_REFERENCES_REL" entry rel retained=false failed=0
+  [[ -d "$references" && ! -L "$references" ]] || return 0
   codex_skill_is_managed "$root/$CODEX_SKILL_REL/SKILL.md" || return 0
-  if [[ -z "$keep" ]]; then
-    [[ "$dry_run" == true ]] || rm -rf -- "$references" || return 1
-    printf '%s/\n' "$CODEX_REFERENCES_REL"
-    return
-  fi
-  [[ ! -L "$references" ]] || return 0
+
   for entry in "$references"/* "$references"/.[!.]* "$references"/..?*; do
     [[ -e "$entry" || -L "$entry" ]] || continue
-    [[ "${entry##*/}" != "$keep" ]] || continue
-    [[ "$dry_run" == true ]] || rm -rf -- "$entry" || continue
-    printf '%s/%s\n' "$CODEX_REFERENCES_REL" "${entry##*/}"
+    rel="${entry#"$root"/}"
+    if [[ -n "${RESYNC_IGNORE_FILE:-}" ]] && resync_ignore_is_pinned "$rel"; then
+      "$report_path" pinned "$rel"
+      retained=true
+      continue
+    fi
+    if [[ "${entry##*/}" == "$keep" || "$entry" != *.md || ( ! -f "$entry" && ! -L "$entry" ) ]]; then
+      retained=true
+      continue
+    fi
+    if [[ "${entry##*/}" == remote.md ]]; then
+      # Older installed updaters may lack retirement support. Leave the file
+      # for their refreshed updater to check. Preview accounts for a verified
+      # remote.md in the retirement pass, so do not list it twice.
+      if ! declare -F retired_codex_reference_should_keep >/dev/null || retired_codex_reference_should_keep "$root"; then
+        retained=true
+        continue
+      fi
+      [[ "$dry" == true ]] && continue
+    fi
+    if [[ "$dry" == true ]] || rm -f -- "$entry"; then
+      "$report_path" removed "$rel"
+    else
+      retained=true
+      failed=1
+    fi
   done
+  if [[ "$retained" == false ]]; then
+    rel="$CODEX_REFERENCES_REL/"
+    if [[ -n "${RESYNC_IGNORE_FILE:-}" ]] && resync_ignore_is_pinned "$rel"; then
+      "$report_path" pinned "$rel"
+    elif [[ "$dry" == true ]] || rmdir -- "$references"; then
+      "$report_path" removed "$rel"
+    else
+      failed=1
+    fi
+  fi
+  return "$failed"
 }
+
+# Older installed writers consume only a list of removed paths on stdout.
+_codex_print_removed_reference() {
+  [[ "$1" != removed ]] || printf '%s\n' "$2"
+}
+codex_migrate_references_preserving_local() {
+  codex_migrate_unpinned_references "$1" "${3:-false}" _codex_print_removed_reference "${2:-}"
+}
+codex_migrate_references() { codex_migrate_references_preserving_local "$@"; }
 
 # ---------------------------------------------------------------------------
 # PER-COMMAND SKILLS (repo#676)
@@ -253,10 +287,18 @@ codex_command_skill_render() {
 
 # codex_command_skill_is_managed <verb-skill-dir>
 # True when <dir>/SKILL.md carries the ownership marker.
-codex_command_skill_is_managed() { codex_skill_is_managed "$1/SKILL.md"; }
+codex_command_skill_is_managed() { codex_skill_is_managed "$1/SKILL.md" --include-pinned; }
 
-# codex_skill_is_managed <skill-md-path>
-# True when the file exists and carries the ownership marker this package writes.
+# codex_skill_is_managed <skill-md-path> [--include-pinned]
+# Older installed updaters use this predicate as their sole permission to
+# delete a stale command skill. A pin takes precedence over its managed marker.
+# Callers that handle pins separately can request the marker check alone.
 codex_skill_is_managed() {
-  [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1"
+  [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1" || return 1
+  [[ "${2:-}" != --include-pinned && -n "${RESYNC_IGNORE_FILE:-}" ]] || return 0
+  local root="${RESYNC_IGNORE_FILE%/"$RESYNC_IGNORE_REL"}"
+  case "$1" in
+    "$root/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/SKILL.md)
+      ! resync_ignore_is_pinned "${1#"$root"/}" ;;
+  esac
 }
