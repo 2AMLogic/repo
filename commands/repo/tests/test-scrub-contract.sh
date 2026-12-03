@@ -347,8 +347,22 @@ assert_sql_guard_decision "a database client reading DDL from a heredoc is denie
     "sqlite3 :memory: <<'SQL'"$'\nDROP TABLE example;\nSQL'
 
 GUARD_TXT="$(cat "$GUARD_SH")"
-assert_contains "cloud-CLI ask scans the redacted working copy" "$GUARD_TXT" \
-    'echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern" && cloud_guard_enabled'
+# Exercise the cloud scan even for grep, which normally takes the read-only fast path.
+# The hook allows silently and emits a JSON decision when it asks or denies.
+assert_cloud_decision() {
+    local label="$1" expected="$2" cmd="$3" decision
+    if decision=$(jq -n --arg cmd "$cmd" --arg cwd "$REPO_ROOT" \
+            '{tool_name:"Bash", tool_input:{command:$cmd}, cwd:$cwd}' \
+        | REPO_GUARD_READONLY_FASTPATH=0 REPO_GUARD_CLOUD=1 REPO_GUARD_DECISION_LOG=0 bash "$GUARD_SH" \
+        | jq -rs 'if length == 0 then "allow" else .[].hookSpecificOutput.permissionDecision end'); then
+        assert_eq "$label" "$expected" "$decision"
+    else
+        no "$label" "could not read the guard decision"
+    fi
+}
+cloud_cmd='aws s3 sync ./fixture s3://example-bucket'
+assert_cloud_decision "cloud CLI text in a quoted grep pattern is allowed" allow "grep -F '$cloud_cmd' notes.txt"
+assert_cloud_decision "an executable cloud CLI command asks for confirmation" ask "$cloud_cmd"
 assert_contains "force-op parse reads the redacted working copy" "$GUARD_TXT" \
     'parse_force_ops "$COMMAND_ASK_SCAN"'
 # The symlinked-ancestor half of the #4495 class.
