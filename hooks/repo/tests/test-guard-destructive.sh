@@ -10479,6 +10479,22 @@ assert_deny "#16468 SQL exec-gate: nice -n 10 sqlite3 denies" \
 assert_deny "#16468 SQL exec-gate: python3 -c inline DDL denies" \
     "python3 -c \"db.execute('$_DDL16468 users')\""
 
+_SQL_NOTE="sqlite3 is the client used to issue $_DDL16468 statements."
+for _doc_cmd in cat 'gh issue create --body-file -'; do
+    assert_allow "#891: $_doc_cmd treats a quoted heredoc as documentation" \
+        "$_doc_cmd <<'DOC'"$'\n'"$_SQL_NOTE"$'\nDOC'
+done
+assert_allow "#891: documentation after the DB delimiter is a separate command" \
+    $'sqlite3 :memory: <<-SQL\nSELECT 1;\n\tSQL\n'"echo '$_SQL_NOTE'"
+assert_allow "#891: two heredocs on one line bind in order to separate owners" \
+    $'cat <<DOC ; sqlite3 :memory: <<SQL\n'"$_SQL_NOTE"$'\nDOC\nSELECT 1;\nSQL'
+assert_allow "#891: a shell consuming a second heredoc does not execute the first" \
+    $'cat <<DOC ; sh <<SCRIPT\n'"$_SQL_NOTE"$'\nDOC\nprintf ok\nSCRIPT'
+assert_deny "#891: a wrapped client still receives the second heredoc" \
+    $'cat <<DOC ; time sqlite3 :memory: <<-SQL\nnotes\nDOC\n'"$_DDL16468 example;"$'\n\tSQL'
+assert_allow "#891: literal substitution notation in a quoted document stays data" \
+    $'cat <<\\DOC\n'"Example: \$(sqlite3 :memory: '$_DDL16468 example')"$'\nDOC'
+
 # --- 2. #4216 cloud-delete retiering ---
 assert_ask "#16468 (#4216): aws iam delete-user asks (not hard-deny)" \
     "aws iam delete-user --user-name bob"
@@ -10492,6 +10508,14 @@ assert_deny "#16468 (#4216): lifecycle deny outranks cloud-delete ask in compoun
     "az group delete --name rg1 --yes && halt"
 assert_deny "#16468 (#4216): aws s3 rm --recursive stays hard-deny" \
     "aws s3 rm s3://prod-bucket/data --recursive"
+
+# Help invocations are sent only as tool-event data to the guard.
+for _cloud_check in 'az group delete --help' 'gcloud compute instances delete --help'; do
+    REPO_GUARD_GIT_READ_TREE=deny _assert_deny_reason_16468 "#891: read-tree denial follows $_cloud_check" \
+        "$_cloud_check && git read-tree --help" "REAL staging index"
+    REPO_GUARD_GIT_READ_TREE=deny _assert_deny_reason_16468 "#891: read-tree denial precedes $_cloud_check" \
+        "git read-tree --help && $_cloud_check" "REAL staging index"
+done
 
 # --- 3. Cargo clean dual-env deny message (#7795) ---
 _CARGO16468_REPO=$(mktemp -d 2>/dev/null)
@@ -10579,6 +10603,14 @@ _assert_deny_reason_16468 "#16468 (#7356): \$((...))-preceded unresolvable \$VAR
     "write target '\\\$UNSET_7356/evil\.sh'" "$_WT16468_REPO"
 
 # --- 4g. #7247/#7421/#7425 unquoted heredoc live-span tracking ---
+assert_allow "#891: quoted opening paren ends on the substitution line" \
+    "cat <<EOF"$'\n'"status=\$(printf '%s' '(')"$'\nrelease >=3\nEOF' "$_WT16468_REPO"
+assert_allow "#891: nested double-quoted substitution restores outer quote state" \
+    "cat <<EOF"$'\n''status=$(printf "%s" "$(printf "%s" "(")")'$'\nrelease >=3\nEOF' "$_WT16468_REPO"
+assert_deny "#891: a quoted closing paren keeps the continuation visible" \
+    "cat <<EOF"$'\n'"status=\$(printf '%s' ')'"$'\nrelease >=3\n)\nEOF' "$_WT16468_REPO"
+assert_deny "#891: an unclosed substitution keeps the remaining lines visible" \
+    "cat <<EOF"$'\n'"status=\$(printf '%s' '('"$'\nrelease >=3\nEOF' "$_WT16468_REPO"
 assert_allow "#16468 (#7247): tee /tmp/... <<EOF with '>=' prose allows" \
     "tee /tmp/loom-16468-7247.md <<EOF"$'\n'"rotting >=3d, clean"$'\n'"EOF" "$_WT16468_REPO"
 assert_allow "#16468 (#7421): unquoted heredoc with harmless \$(date) + later '>=' prose allows" \
@@ -10636,6 +10668,23 @@ assert_deny "#16468 (#13180 control): traversal after pin name denies" \
     "printf a > \"$_CD16468/loom-champion-pin-pr-1/../config\"" "$_WT16468_REPO"
 assert_deny "#16468 (#13180 control): pin name at checkout root (not git common dir) denies" \
     "echo x > $_WT16468_REPO/loom-champion-pin-pr-42" "$_WT16468_REPO"
+
+_state_dir="$_WT16468_REPO/.git"
+touch "$_state_dir/loom-champion-facts-pr-91.json"
+assert_allow "#891: an existing regular Champion state file is eligible" \
+    "touch $_state_dir/loom-champion-facts-pr-91.json" "$_WT16468_REPO"
+for _parent in . refs/..; do
+    assert_deny "#891: check raw $_parent component before path normalization" \
+        "touch $_state_dir/$_parent/loom-champion-facts-pr-91.json" "$_WT16468_REPO"
+done
+ln -s loom-champion-facts-pr-91.json "$_state_dir/loom-champion-pin-pr-92"
+ln -s absent "$_state_dir/loom-champion-pin-pr-93"
+mkdir "$_state_dir/loom-champion-pin-pr-94"
+mkfifo "$_state_dir/loom-champion-pin-pr-95"
+for _case in '92 symlink' '93 dangling-symlink' '94 directory' '95 FIFO'; do
+    assert_deny "#891: a ${_case#* } is ineligible for a Champion state write" \
+        "touch $_state_dir/loom-champion-pin-pr-${_case%% *}" "$_WT16468_REPO"
+done
 
 rm -rf "$_WT16468_REPO"
 

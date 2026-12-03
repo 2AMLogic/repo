@@ -255,10 +255,17 @@ log_guard_decision() {
     return 0
 }
 
-# Top-level error trap: on ANY unexpected error, output valid JSON "allow"
-# and log the failure for debugging. This prevents Claude Code from showing
-# "PreToolUse:Bash hook error" which causes infinite retry loops.
-trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"; exit 0' ERR
+# Unexpected errors usually allow the call to avoid hook-error retry loops.
+# A pending confirmation needs a completed scan before it can be offered.
+pending_ask=()
+guard_check_failed() {
+    log_hook_error "Unexpected error on line $1: $2 (exit=$3)"
+    if (( ${#pending_ask[@]} )); then
+        deny "BLOCKED: could not finish checking a command requiring confirmation" "incomplete-scan"
+    fi
+    exit 0
+}
+trap 'guard_check_failed "$LINENO" "${BASH_COMMAND:-unknown}" "$?"' ERR
 
 # Read stdin safely — if cat or jq fails, the ERR trap fires and we allow
 INPUT=$(cat 2>/dev/null) || INPUT=""
@@ -311,7 +318,7 @@ if [[ "$COMMAND" == *'$(git rev-parse --git-common-dir)/loom-champion-'* ]] && _
     COMMAND="${_cs_out}${_cs_rest}"
 fi
 
-# True if $1 (an absolute, normalized path) is exactly one of the Champion
+# True if $1 (the original absolute spelling) is exactly one of the Champion
 # state files, a DIRECT child of the git common dir. Anchored on the basename
 # pattern and the resolved directory, so `.git/config`, a sibling file, a `..`
 # traversal or a nested path never matches. Inert for non-Loom repos.
@@ -321,10 +328,11 @@ _champion_state_path_ok() {
     _champion_common_dir || return 1
     [[ "$p" =~ ^(.*)/(loom-champion-(pin|facts)-pr-[0-9]+(\.json)?)$ ]] || return 1
     local dir="${BASH_REMATCH[1]}"
-    [[ "$dir" == *"/../"* || "$dir" == */.. || "$dir" == *"/./"* ]] && return 1
+    case "$dir/" in */../*|*/./*) return 1 ;; esac
+    [[ ! -L "$p" && ( ! -e "$p" || -f "$p" ) ]] || return 1
     [[ "$dir" == "$_CHAMPION_COMMON_DIR" ]] && return 0
     local phys
-    phys=$(cd "$dir" 2>/dev/null && pwd -P) || return 1
+    phys=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || return 1
     [[ "$phys" == "$_CHAMPION_COMMON_DIR" ]]
 }
 
@@ -2520,8 +2528,8 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
     }
     return 0
 }
-function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
-                    hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
+function ml_segment(buf, segs, heredocs, collect_ranges,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
+                    hdc, hddelim, hdstrip, hdquoted, hdpos, hdo, hdnext, h, k, unsafe,
                     arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -2822,7 +2830,13 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
                 hddelim[hdc] = hdo["delim"]
                 hdstrip[hdc] = hdo["strip"]
                 hdquoted[hdc] = hdo["quoted"]
-                # Optional output for consumers that classify the body separately.
+                # Range consumers classify bodies themselves. Each span is
+                # keyed by its operator and belongs to the current segment.
+                if (collect_ranges) {
+                    hdpos[hdc] = i
+                    heredocs[i, "after_opener"] = hdnext
+                    heredocs[i, "owner"] = segc + 1
+                }
                 heredocs[i] = hdo["delim"]
                 heredocs[i, "quoted"] = hdo["quoted"]
                 i = hdnext
@@ -2846,8 +2860,12 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
             lstart = i
             while (lstart > 1 && substr(s, lstart - 1, 1) != "\n") lstart--
             opline = substr(s, lstart, i - lstart)
-            if (_ml_heredoc_unsafe_opener(opline, s)) unsafe = 1
+            if (!collect_ranges && _ml_heredoc_unsafe_opener(opline, s)) unsafe = 1
             for (h = 1; h <= hdc; h++) {
+                if (collect_ranges) {
+                    heredocs[hdpos[h], "start"] = k
+                    heredocs[hdpos[h], "limit"] = n + 1
+                }
                 while (k <= n) {
                     eol = index(substr(s, k), "\n")
                     nexti = (eol == 0) ? n + 1 : k + eol
@@ -2855,16 +2873,17 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
                     t = line
                     sub(/\n$/, "", t)
                     if (hdstrip[h]) sub(/^\t+/, "", t)
+                    if (collect_ranges && t == hddelim[h]) heredocs[hdpos[h], "limit"] = k
                     k = nexti
                     if (t == hddelim[h]) break        # terminator line, body done
                     if (!hdquoted[h] && (index(line, "$(") > 0 || index(line, "`") > 0)) unsafe = 1
                 }
+                if (collect_ranges) heredocs[hdpos[h], "after_body"] = k
             }
             hdc = 0
-            if (!unsafe) {
-                # The opener line is a complete simple command; the body (through
-                # its terminator, or through end-of-buffer when unterminated) is
-                # inert DATA and contributes no segment at all.
+            if (collect_ranges || !unsafe) {
+                # Skip through the terminator (or end of input). In range mode
+                # the caller receives the body separately, including live code.
                 segs[++segc] = seg
                 ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = k
                 seg = ""
@@ -4780,7 +4799,7 @@ mask_catastrophic_filesink_heredocs() {
 # var (set in the agent's OWN environment — the hook is a separate process, so an
 # inline `VAR=x cmd` prefix never reaches it and is never suggested) and the
 # config key for a TOGGLEABLE category. Tags that no toggle can disable
-# (catastrophic*, rm-protected-path, lifecycle-or-cloud-delete, git-read-tree,
+# (catastrophic*, rm-protected-path, lifecycle, git-read-tree,
 # printenv/ssh/systemctl asks, ...) match no arm and get no hint. Env names and
 # config path follow THIS guard's model (REPO_* wins over legacy LOOM_*;
 # .claude/skills/repo/config.json), not Loom's LOOM_*/.loom/config.json. Callers
@@ -4790,7 +4809,7 @@ toggle_hint_for_tag() {
     local env="" key=""
     case "$1" in
         sql-ddl|sql-delete-no-where)  env="REPO_GUARD_SQL=0";                key='"guards.sqlDdl": false' ;;
-        cloud-cli:*)                  env="REPO_GUARD_CLOUD=0";              key='"guards.cloudCli": false' ;;
+        cloud-cli:*|cloud-delete-ask) env="REPO_GUARD_CLOUD=0";              key='"guards.cloudCli": false' ;;
         reversible-gh:*)              env="REPO_GUARD_REVERSIBLE_GH=1";      key='"guards.reversibleGh": true' ;;
         cargo-clean-scope-outside-repo) env="REPO_GUARD_CARGO_CLEAN=0";      key='"guards.cargoCleanScope": false' ;;
         rm-scope-outside-repo)        env="REPO_RM_SCOPE=off";               key='"guards.rmScope": "off"'
@@ -4838,13 +4857,21 @@ deny() {
     exit 0
 }
 
-# Helper: output an ask decision and exit
+# Remember the first confirmation reason. Hard-deny rules also inspect later
+# tiers of the same request and may still supersede it.
+ask() {
+    if (( ${#pending_ask[@]} == 0 )); then
+        pending_ask=("$@")
+    fi
+}
+
+# Emit the pending decision after all hard-deny rules have run.
 #
 # Same optional rule-tag convention as deny() (issue #3771); defaults to "ask".
 # Same optional third `context` arg as deny() (issue #312), also additive-only.
 # Ask is always the "ask" tier. Telemetry is best-effort and emitted before the
 # JSON decision.
-ask() {
+emit_ask() {
     local reason="$1"
     local tag="${2:-ask}"
     local context="${3:-}"
@@ -5338,24 +5365,27 @@ fi
 # =============================================================================
 SQL_DDL_PATTERN='DROP DATABASE|DROP TABLE|DROP SCHEMA|TRUNCATE TABLE'
 sql_ddl_exec_match() {
-    printf '%s' "$1" | awk "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_ML_QSPLIT_AWK"'
     function phrase(t,   l) {
         l = tolower(t)
         if (match(l, /drop database|drop table|drop schema|truncate table/))
             return toupper(substr(l, RSTART, RLENGTH))
         return ""
     }
-    function is_wrapper(w,   base) {
-        base = w
-        sub(/^.*\//, "", base)
-        sub(/^\\/, "", base)
-        return base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/
+    function is_wrapper(w) {
+        return cmd_base(w) ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/
+    }
+    function cmd_base(cmd) {
+        sub(/^.*\//, "", cmd)
+        sub(/^\\/, "", cmd)
+        return cmd
+    }
+    function db_client(base) {
+        return base ~ /^(sqlite3?|psql|mysql|mariadb|duckdb|clickhouse-client|sqlcmd|wrangler|turso)$/
     }
     function runs_sql(cmd, toks, m,   j, base) {
-        base = cmd
-        sub(/^.*\//, "", base)
-        sub(/^\\/, "", base)
-        if (base ~ /^(sqlite3?|psql|mysql|mariadb|duckdb|clickhouse-client|sqlcmd|wrangler|turso)$/) return 1
+        base = cmd_base(cmd)
+        if (db_client(base)) return 1
         if (base ~ /^(python[0-9.]*|node|nodejs|ruby|perl|bash|sh|zsh|dash|ksh)$/) {
             for (j = 2; j <= m; j++) if (toks[j] ~ /^-[A-Za-z]*[ceE][A-Za-z]*$/) return 1
             return 0
@@ -5366,7 +5396,68 @@ sql_ddl_exec_match() {
         }
         return 0
     }
-    function scan_buf(s,   out, n, segs, skind, i, j, k, seg, mr, raw, prevflag, m, toks, ph, has_hd, MK) {
+    function command_index(raw, mr,   j, prevflag) {
+        j = 1
+        while (j <= mr && raw[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+        while (j <= mr && is_wrapper(raw[j])) {
+            j++
+            prevflag = 0
+            while (j <= mr) {
+                if (raw[j] ~ /^-/) { prevflag = 1; j++; continue }
+                if (raw[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || raw[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j++; continue }
+                if (prevflag && !is_wrapper(raw[j]) && !runs_sql(raw[j], raw, mr)) { prevflag = 0; j++; continue }
+                break
+            }
+        }
+        return j
+    }
+    # Keep uncertain consumers and shell-interpreter pipelines visible. The
+    # segment offsets refer to the actual separators on the opener line.
+    function data_pipeline(s, segs, count, owner,   i, seg, words, m, cmd, sep) {
+        for (i = owner; i <= count; i++) {
+            seg = segs[i]
+            sub(/^[ \t]+/, "", seg)
+            m = split(seg, words, /[ \t<]+/)
+            cmd = cmd_base(words[command_index(words, m)])
+            if (!db_client(cmd) && cmd !~ /^(cat|tee|gh|git)$/) return 0
+            sep = ml_segsep[i]
+            if (substr(s, sep, 1) != "|" || substr(s, sep, 2) == "||") return 1
+        }
+        return 0
+    }
+    # Attach each input phrase at its redirection. Keep shell programs visible
+    # as commands. For data consumers, only substitutions in an unquoted body
+    # can execute locally, and only those spans belong in the command scan.
+    function attach_inputs(s,   segs, count, hd, starts, i, p, body, out, d, k) {
+        if (!index(s, "<<") || !index(s, "\n")) return s
+        count = ml_segment(s, segs, hd, 1)
+        for (i = 1; i <= length(s); i++) {
+            if ((i, "start") in hd) {
+                p = hd[i, "start"]
+                body = substr(s, p, hd[i, "limit"] - p)
+                out = out " " HD phrase(body) HD " "
+                starts[p] = i
+                i = hd[i, "after_opener"] - 1
+            } else if (i in starts) {
+                p = starts[i]
+                body = substr(s, i, hd[p, "limit"] - i)
+                # A backslash-newline in an expanding body can join a
+                # delimiter across physical lines. Keep uncertain ranges live.
+                if (hd[p, "limit"] > length(s) || (!hd[p, "quoted"] && index(body, "\\\n")) ||
+                    !data_pipeline(s, segs, count, hd[p, "owner"]))
+                    out = out body
+                else if (!hd[p, "quoted"] && has_live_subst(body)) {
+                    subst_depth(body, d)
+                    for (k = 1; k <= length(body); k++)
+                        out = out ((d[k] || d[k - 1]) ? substr(body, k, 1) : " ")
+                }
+                out = out "\n"
+                i = hd[p, "after_body"] - 1
+            } else out = out substr(s, i, 1)
+        }
+        return out
+    }
+    function scan_buf(s,   out, n, segs, skind, i, j, k, seg, mr, raw, m, toks, ph, MK) {
         MK = sprintf("%c", 5)
         QS_MARK = 1
         out = qsplit(s)
@@ -5383,48 +5474,41 @@ sql_ddl_exec_match() {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
             mr = split(seg, raw, /[ \t]+/)
-            j = 1
-            while (j <= mr && raw[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
-            while (j <= mr && is_wrapper(raw[j])) {
-                j++
-                prevflag = 0
-                while (j <= mr) {
-                    if (raw[j] ~ /^-/) { prevflag = 1; j++; continue }
-                    if (raw[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || raw[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j++; continue }
-                    if (prevflag && !is_wrapper(raw[j]) && !runs_sql(raw[j], raw, mr)) { prevflag = 0; j++; continue }
-                    break
-                }
-            }
+            j = command_index(raw, mr)
             m = 0
             for (k = j; k <= mr; k++) toks[++m] = raw[k]
             if (m == 0 || !runs_sql(toks[1], toks, m)) continue
             ph = phrase(segs[i])
             if (ph != "") return ph
             # Phrase fed by the pipeline: walk back over `|`-joined segments.
-            has_hd = (seg ~ /<</ && seg !~ /<<</)
             for (j = i - 1; j >= 1 && skind[j + 1] == "P"; j--) {
                 ph = phrase(segs[j])
                 if (ph != "") return ph
-                if (segs[j] ~ /<</ && segs[j] !~ /<<</) has_hd = 1
             }
-            # Also treat a DB client chained on the same opener line after a
-            # heredoc (`cat <<EOF && clickhouse-client`, `cat <<EOF; sqlcmd`,
-            # repo#721) as heredoc-associated (fail-closed).
-            for (j = i - 1; j >= 1 && skind[j + 1] != "N"; j--) {
-                if (segs[j] ~ /<</ && segs[j] !~ /<<</) has_hd = 1
-            }
-            # Phrase in a later heredoc-body segment of this same command.
-            if (has_hd) {
-                for (j = i + 1; j <= n; j++) {
-                    ph = phrase(segs[j])
-                    if (ph != "") return ph
+            # repo#721 also treats a client chained on the opener line as a
+            # possible consumer when it has no heredoc of its own.
+            if (!index(seg, HD)) {
+                for (j = i - 1; j >= 1 && skind[j + 1] != "N"; j--) {
+                    if (match(segs[j], HD "[A-Z][A-Z ]+" HD)) {
+                        ph = phrase(substr(segs[j], RSTART, RLENGTH))
+                        if (ph != "") return ph
+                    }
                 }
+            }
+            # Unrecognized delimiter syntax on a possible DB input: its end
+            # is unknown, so retain the conservative decision.
+            for (j = i; j >= 1; j--) {
+                if (segs[j] ~ /<</ && segs[j] !~ /<<</) return phrase(buf)
+                if (skind[j] != "P") break
             }
         }
         return ""
     }
     { buf = (NR > 1 ? buf "\n" : "") $0 }
     END {
+        HD = sprintf("%c", 28)
+        while (index(buf, HD)) HD = HD HD
+        buf = attach_inputs(buf)
         ph = scan_buf(buf)
         if (ph != "") { print ph; exit }
         # Also scan command-substitution heads (`$(psql -c "DROP TABLE t")`).
@@ -6250,7 +6334,7 @@ mktemp_scan_text_ensure() {
     _MKTEMP_SCAN_DONE=1
     COMMAND_MKTEMP_SCAN="$COMMAND_NO_LITERAL_TEXT"
     if [[ "$COMMAND_MKTEMP_SCAN" == *"<<"* ]]; then
-        COMMAND_MKTEMP_SCAN=$(printf '%s' "$COMMAND_MKTEMP_SCAN" | awk "$_MASKHEREDOC_AWK"'
+        COMMAND_MKTEMP_SCAN=$(printf '%s' "$COMMAND_MKTEMP_SCAN" | awk "$_ESCAPE_AWK$_MASKHEREDOC_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { printf "%s", mask_heredoc_bodies(buf) }') || COMMAND_MKTEMP_SCAN=""
     fi
@@ -8753,54 +8837,23 @@ function _heredoc_capture_reparsed(line, p, orig,   pre, before_cat, namere, nam
     sub(/=.*/, "", name)
     return _heredoc_var_reparsed(orig, name)
 }
-# Line-granular live-substitution tracker for unquoted heredoc bodies
-# (Loom #7247 / #7421 / #7425). Populates _HBEF_LIVE[j] = 1 for every body
-# line j in [from, to) that opens, continues, or closes a live $(...) or
-# backtick span, counting nested bare parens inside an already-open $(...)
-# so `(x)` never closes the span early (#7425). Only non-live prose lines get
-# masked; live-span lines stay visible to the write-target scan.
-function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
-    BTC = sprintf("%c", 96)   # backtick
-    for (j = from; j < to; j++) {
-        line = lines[j]
-        if (_HBEF_DEPTH > 0 || _HBEF_BTOPEN) _HBEF_LIVE[j] = 1
-        n = length(line)
-        for (k = 1; k <= n; k++) {
-            c = substr(line, k, 1)
-            if (c == "\\") { k++; continue }
-            if (c == BTC) {
-                _HBEF_BTOPEN = !_HBEF_BTOPEN
-                _HBEF_LIVE[j] = 1
-                continue
-            }
-            if (c == "$" && substr(line, k + 1, 1) == "(") {
-                _HBEF_DEPTH++
-                _HBEF_LIVE[j] = 1
-                k++
-                continue
-            }
-            if (c == "(" && _HBEF_DEPTH > 0) {
-                _HBEF_DEPTH++
-                _HBEF_LIVE[j] = 1
-                continue
-            }
-            if (c == ")" && _HBEF_DEPTH > 0) {
-                _HBEF_DEPTH--
-                _HBEF_LIVE[j] = 1
-            }
-        }
+# An unquoted heredoc expands substitutions even inside prose quotation marks.
+# subst_depth already implements that outer grammar and the inner shell quotes.
+function _mask_unquoted_heredoc_nonlive_lines(lines, from, to, MASKC,   body, depth, j, k, pos, live) {
+    for (j = from; j < to; j++) body = body lines[j] "\n"
+    if (!index(body, "$(") && !index(body, sprintf("%c", 96))) {
+        _mask_heredoc_body_lines(lines, from, to, MASKC)
+        return
     }
-}
-function _mask_unquoted_heredoc_nonlive_lines(lines, from, to, MASKC,   j, body) {
-    delete _HBEF_LIVE
-    _HBEF_DEPTH = 0
-    _HBEF_BTOPEN = 0
-    _heredoc_mark_live_lines(lines, from, to)
+    subst_depth(body, depth)
+    pos = 1
     for (j = from; j < to; j++) {
-        if (_HBEF_LIVE[j]) continue
-        body = lines[j]
-        gsub(/./, MASKC, body)
-        lines[j] = body
+        # Include the previous newline so a line that starts by closing the
+        # substitution stays visible. Unclosed spans stay live to the end.
+        live = depth[pos - 1]
+        for (k = 0; !live && k < length(lines[j]); k++) live = depth[pos + k]
+        pos += length(lines[j]) + 1
+        if (!live) gsub(/./, MASKC, lines[j])
     }
 }
 function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
@@ -8957,7 +9010,7 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 # Read the original command separately so prior redactions cannot hide a
 # later interpreter. Streaming both inputs also avoids argv/env size limits.
 mask_scan_heredocs() {
-    printf '%s' "$1" | awk -v mode="$3" "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
+    printf '%s' "$1" | awk -v mode="$3" "$_ESCAPE_AWK$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
         FILENAME != "-" { orig = orig (FNR > 1 ? "\n" : "") $0; next }
         { buf = buf (FNR > 1 ? "\n" : "") $0 }
         END {
@@ -12273,8 +12326,7 @@ if worktree_isolation_guard_enabled && \
 
         # (a0) Champion pin / PR-facts file, a direct child of the git common
         # dir (Loom #13180) -> allow. Exactly those two anchored basenames.
-        _champion_state_path_ok "$_wabs" && continue
-        [[ -n "$_wabsp" ]] && _champion_state_path_ok "$_wabsp" && continue
+        _champion_state_path_ok "$_wraw" && continue
 
         # (a) Already inside some managed worktree -> allow. This is exactly
         # where a builder is supposed to write. Checked against both spellings
@@ -15321,4 +15373,7 @@ fi
 # ALLOW - Everything else passes through
 # =============================================================================
 
+if (( ${#pending_ask[@]} )); then
+    emit_ask "${pending_ask[@]}"
+fi
 exit 0
