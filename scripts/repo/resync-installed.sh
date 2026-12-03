@@ -310,6 +310,15 @@ if [[ -f "$SOURCE_ROOT/lib/codex-skill.sh" ]]; then
   CODEX_EMITTER=true
 fi
 
+# Legacy retirement removes paths by name and silently ignores extra arguments.
+# Check the source API before syncing anything, including this updater itself.
+if [[ -f "$SOURCE_ROOT/lib/retired-files.sh" ]]; then
+  # shellcheck source=../../lib/retired-files.sh
+  source "$SOURCE_ROOT/lib/retired-files.sh"
+  declare -F retire_owned_installed_files >/dev/null ||
+    die "The source cannot verify ownership of retired files. Update the source clone and retry."
+fi
+
 # The post-refresh gitignore sweep — requirement C9 of INSTALLER-CONTRACT.md,
 # which C7 (this script) SHOULD also run since a consumer editing .gitignore
 # after install can introduce the condition without a fresh install.sh run.
@@ -470,13 +479,16 @@ done <<<"$COMMANDS"
 CODEX_ROOT=""
 if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
   CODEX_ROOT="$TARGET/$CODEX_SKILL_REL"
+  if [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && ! declare -F codex_migrate_references_preserving_local >/dev/null; then
+    die "The source cannot safely migrate local Codex references. Update the source clone and retry."
+  fi
   plan "skills/repo/SKILL.md" "$CODEX_SKILL_REL/SKILL.md" 0 codex-skill
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
     # Per-command skills (repo#676). A repo-<verb> dir someone else authored
     # (SKILL.md present, no marker) is never planned, so never overwritten.
     _cmd_dir="$(codex_command_skill_rel "$cmd")"
-    if [[ ! -f "$TARGET/$_cmd_dir/SKILL.md" ]] || codex_skill_is_managed "$TARGET/$_cmd_dir/SKILL.md"; then
+    if [[ ! -f "$TARGET/$_cmd_dir/SKILL.md" ]] || codex_skill_is_managed "$TARGET/$_cmd_dir/SKILL.md" --include-pinned; then
       plan "commands/repo/$cmd.md" "$_cmd_dir/SKILL.md" 0 codex-command
     fi
   done <<<"$COMMANDS"
@@ -723,13 +735,9 @@ RETIRED_PATHS=()
 RETIRED_CODEX_REF_RETAINED=false
 CODEX_MANAGED=false
 [[ -n "$CODEX_ROOT" ]] && CODEX_MANAGED=true
-if [[ -f "$SOURCE_ROOT/lib/retired-files.sh" ]]; then
-  # shellcheck source=../../lib/retired-files.sh
-  source "$SOURCE_ROOT/lib/retired-files.sh"
-fi
-if declare -F retire_installed_files >/dev/null; then
+if declare -F retire_owned_installed_files >/dev/null; then
   for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
-    if declare -F retired_path_is_codex >/dev/null && retired_path_is_codex "$_retired_rel"; then
+    if retired_path_is_codex "$_retired_rel"; then
       continue
     fi
     if [[ -e "$TARGET/$_retired_rel" || -L "$TARGET/$_retired_rel" ]] && resync_ignore_is_pinned "$_retired_rel"; then
@@ -745,20 +753,19 @@ if declare -F retire_installed_files >/dev/null; then
         RETIRED_CODEX_REF_RETAINED=true
         N_PINNED=$((N_PINNED + 1))
         report "pinned" "$YELLOW" "$RETIRED_CODEX_REFERENCE" "repo-owned via $RESYNC_IGNORE_REL"
-      elif declare -F retired_file_is_owned >/dev/null &&
-           ! retired_file_is_owned "$TARGET" "$RETIRED_CODEX_REFERENCE" "$SOURCE_ROOT"; then
+      elif ! retired_file_is_owned "$TARGET" "$RETIRED_CODEX_REFERENCE" "$SOURCE_ROOT"; then
         RETIRED_CODEX_REF_RETAINED=true
       fi
     fi
     _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
-    if codex_skill_is_managed "$TARGET/$_retired_skill" && resync_ignore_is_pinned "$_retired_skill"; then
+    if codex_skill_is_managed "$TARGET/$_retired_skill" --include-pinned && resync_ignore_is_pinned "$_retired_skill"; then
       N_PINNED=$((N_PINNED + 1))
       report "pinned" "$YELLOW" "$_retired_skill" "repo-owned via $RESYNC_IGNORE_REL"
     fi
   fi
   _retired_status=0
   _failures_before_retirement="$N_FAILED"
-  _retired_output="$(retire_installed_files "$TARGET" "$DRY_RUN" "$CODEX_MANAGED" "$SOURCE_ROOT")" || _retired_status=$?
+  _retired_output="$(retire_owned_installed_files "$TARGET" "$DRY_RUN" "$CODEX_MANAGED" "$SOURCE_ROOT")" || _retired_status=$?
   while IFS=$'\t' read -r _v _p; do
     case "$_v" in
       failed)
@@ -797,10 +804,7 @@ if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
   if [[ "$RETIRED_CODEX_REF_RETAINED" == true ]]; then
     _legacy_keep="${RETIRED_CODEX_REFERENCE##*/}"
   fi
-  if [[ "$DRY_RUN" == true && -z "$_legacy_keep" ]]; then
-    # Older source libraries support only a destructive whole-directory call.
-    _legacy_paths="$CODEX_REFERENCES_REL/"
-  elif ! _legacy_paths="$(codex_migrate_references "$TARGET" "$_legacy_keep" "$DRY_RUN")"; then
+  if ! _legacy_paths="$(codex_migrate_references_preserving_local "$TARGET" "$_legacy_keep" "$DRY_RUN")"; then
     N_FAILED=$((N_FAILED + 1))
     FAILED_PATHS+=("$CODEX_REFERENCES_REL/ (migration failed)")
   fi
@@ -818,11 +822,17 @@ if [[ -n "$CODEX_ROOT" ]]; then
     _d="${_d%/}"
     [[ -d "$_d" ]] || continue
     [[ "$_d" == "$CODEX_ROOT" ]] && continue
-    codex_skill_is_managed "$_d/SKILL.md" || continue
+    codex_skill_is_managed "$_d/SKILL.md" --include-pinned || continue
     # The retirement list owns this path, including its repo-owned pin.
     [[ "${_d#"$TARGET"/}" == "${RETIRED_CODEX_SKILL_DIR:-}" ]] && continue
     _verb="${_d##*/}"; _verb="${_verb#"$CODEX_COMMAND_SLUG_PREFIX"}"
     grep -qxF "$_verb" <<<"$COMMANDS" && continue
+    _skill_rel="${_d#"$TARGET"/}/SKILL.md"
+    if resync_ignore_is_pinned "$_skill_rel"; then
+      N_PINNED=$((N_PINNED + 1))
+      report "pinned" "$YELLOW" "$_skill_rel" "repo-owned via $RESYNC_IGNORE_REL"
+      continue
+    fi
     if [[ "$DRY_RUN" != true ]] && ! rm -rf -- "$_d"; then
       N_FAILED=$((N_FAILED + 1))
       FAILED_PATHS+=("${_d#"$TARGET"/}/ (stale skill removal failed)")

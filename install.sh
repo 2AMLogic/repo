@@ -467,7 +467,7 @@ for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
 done
 if [[ "$CODEX_MANAGED" == true ]]; then
   _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
-  if codex_skill_is_managed "$TARGET/$_retired_skill" && resync_ignore_is_pinned "$_retired_skill"; then
+  if codex_skill_is_managed "$TARGET/$_retired_skill" --include-pinned && resync_ignore_is_pinned "$_retired_skill"; then
     info "Pinned (repo-owned, left alone): $_retired_skill"
   fi
 fi
@@ -991,7 +991,7 @@ else
     [[ -n "$cmd" ]] || continue
     cmd_rel="$(codex_command_skill_rel "$cmd")"
     cmd_md="$TARGET/$cmd_rel/SKILL.md"
-    if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md"; then
+    if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md" --include-pinned; then
       warning "$cmd_rel/SKILL.md exists but carries no Repo Skills marker; leaving it untouched"
       CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))
     elif resync_ignore_is_pinned "$cmd_rel/SKILL.md"; then
@@ -1179,7 +1179,7 @@ run_gitignore_sweep() {
   if [[ "$CODEX_INSTALLED" == true ]]; then
     local d
     for d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
-      [[ -f "${d}SKILL.md" ]] && codex_skill_is_managed "${d}SKILL.md" && payload_dirs+=("${d%/}")
+      [[ -f "${d}SKILL.md" ]] && codex_skill_is_managed "${d}SKILL.md" --include-pinned && payload_dirs+=("${d%/}")
     done
   fi
   warn_gitignored_payload "$TARGET" "${payload_dirs[@]}"

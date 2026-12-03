@@ -253,11 +253,11 @@ assert_eq "no rm/unlink targets anything but this script's own temp files" "" "$
 # repo-<verb>/ dir under the Codex skills root that carries our managed marker.
 assert_eq "exactly one rm -rf -- \"\$_d\" (the stale Codex skill removal)" "1" \
     "$(grep -cF 'rm -rf -- "$_d"' "$RESYNC_SRC")"
-STALE_LOOP="$(grep -B12 -F 'rm -rf -- "$_d"' "$RESYNC_SRC")"
+STALE_LOOP="$(sed -n '/^  for _d in /,/rm -rf -- "\$_d"/p' "$RESYNC_SRC")"
 assert_contains "the stale removal only walks repo-<verb> dirs under the Codex skills root" \
     "$STALE_LOOP" '"$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/'
 assert_contains "the stale removal skips any dir without our managed marker" \
-    "$STALE_LOOP" 'codex_skill_is_managed "$_d/SKILL.md" || continue'
+    "$STALE_LOOP" 'codex_skill_is_managed "$_d/SKILL.md" --include-pinned || continue'
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1351,6 +1351,35 @@ for tag in v0.26.1 v0.27.3 v0.27.4; do
     fi
 done
 
+echo "-- #890: current installed updater with older cleanup libraries --"
+for tag in v0.27.5 v0.26.1; do
+    if ! git -C "$REPO_ROOT" cat-file -e "$tag^{commit}" 2>/dev/null; then
+        skip "current updater with $tag source" "checkout lacks $tag"
+        continue
+    fi
+    old_src="$SCRATCH/downgrade-source-$tag"; mkdir -p "$old_src"
+    git -C "$REPO_ROOT" archive "$tag" install.sh VERSION lib skills commands/repo hooks/repo scripts/repo | tar -x -C "$old_src"
+    tgt="$SCRATCH/downgrade-target-$tag"; new_target "$tgt"
+    if [[ "$tag" == v0.27.5 ]]; then
+        do_install "$RSRC" "$tgt" --skills=help --no-codex
+        printf '%s\n' "$LOCAL_CMD_BODY" >"$tgt/.claude/commands/repo/remote.md"
+        printf '%s\n' "$LOCAL_SH_BODY" >"$tgt/.claude/skills/repo/scripts/repo-remote.sh"
+    else
+        do_install "$RSRC" "$tgt" --skills=help
+    fi
+    mkdir -p "$tgt/.agents/skills/repo/references"
+    cp "$SCRATCH/expected-reference" "$tgt/.agents/skills/repo/references/remote.md"
+    before="$(tree_fingerprint "$tgt")"
+    for mode in preview apply; do
+        args=(--source "$old_src")
+        [[ "$mode" != preview ]] || args+=(--dry-run)
+        out="$(cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/$INSTALLED_RESYNC" "${args[@]}" 2>&1)"
+        assert_eq "$tag source: $mode refuses unsafe cleanup" "1" "$?"
+        assert_contains "$tag source: $mode explains how to retry" "$out" "Update the source clone"
+        assert_eq "$tag source: $mode preserves all local bytes, metadata and updater" "$before" "$(tree_fingerprint "$tgt")"
+    done
+done
+
 echo "-- #890: real pre-upgrade releases (v0.26.1 and v0.25.11) --"
 if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
    git -C "$REPO_ROOT" cat-file -e 'v0.25.11^{commit}' 2>/dev/null; then
@@ -1397,6 +1426,27 @@ if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
     fi
     ( cd "$V26_UPD" && HOME="$FAKE_HOME" bash "$V26_UPD/$INSTALLED_RESYNC" --dry-run --source "$RSRC" >/dev/null 2>&1 )
     assert_eq "v0.26.1 updater run 3 dry-run exits 0 (clean)" "0" "$?"
+
+    # The old updater uses the shared marker predicate to authorize stale
+    # directory removal, before the new updater can report or honor the pin.
+    V26_PIN="$SCRATCH/v261-pinned-skill"; new_target "$V26_PIN"
+    do_install "$SRC_V261" "$V26_PIN"
+    printf '\nconsumer customization\n\n' >>"$V26_PIN/$PIN_SKILL"
+    cp "$V26_PIN/$PIN_SKILL" "$SCRATCH/expected-skill"
+    printf '%s\n' "$PIN_SKILL" >"$V26_PIN/.claude/skills/repo/resync-ignore"
+    for mode in preview apply; do
+        args=(--source "$RSRC")
+        expected_rc=0
+        if [[ "$mode" == preview ]]; then args+=(--dry-run); expected_rc=2; fi
+        out="$(cd "$V26_PIN" && HOME="$FAKE_HOME" bash "$V26_PIN/$INSTALLED_RESYNC" "${args[@]}" 2>&1)"
+        assert_eq "v0.26.1 pinned skill: first $mode exit status" "$expected_rc" "$?"
+        assert_not_contains "v0.26.1 pinned skill: first $mode excludes its stale directory" "$out" ".agents/skills/repo-remote/  (verb not in this install)"
+        if cmp -s "$SCRATCH/expected-skill" "$V26_PIN/$PIN_SKILL"; then
+            ok "v0.26.1 pinned skill: first $mode preserves the customized bytes"
+        else
+            no "v0.26.1 pinned skill: first $mode preserves the customized bytes"
+        fi
+    done
 
     # 2. Distinct v0.26.1 full targets: direct reinstall and direct current resync.
     V26_IN="$SCRATCH/v261-reinstall"; new_target "$V26_IN"

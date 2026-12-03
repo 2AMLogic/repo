@@ -361,7 +361,7 @@ retire_managed_skill_dir() (
   return 1
 )
 
-# retire_installed_files <target> <dry-run:true|false> [codex-managed:true|false] [source-root]
+# retire_owned_installed_files <target> <dry-run:true|false> [codex-managed:true|false] [source-root]
 # Prints one "<verb>\t<target-relative-path>" line per entry acted on, where verb
 # is "would drop", "removed", or "failed". Returns 1 if any removal failed.
 # Silent when nothing is present or owned. `rm -f` on a verified dev symlink
@@ -370,7 +370,7 @@ retire_managed_skill_dir() (
 # When <codex-managed> is omitted (e.g. an older installed resync-installed.sh
 # sourcing this file), infer it from whether the umbrella Codex skill carries
 # our managed marker.
-retire_installed_files() {
+retire_owned_installed_files() {
   local target="$1" dry="$2" codex_managed="${3:-}" source_root="${4:-${SOURCE_ROOT:-}}"
   local rel dir backup failed=0
   if [[ -z "$codex_managed" ]]; then
@@ -406,7 +406,7 @@ retire_installed_files() {
         continue
       fi
       [[ -d "$dir" ]] || continue
-      codex_skill_is_managed "$dir/SKILL.md" || continue
+      codex_skill_is_managed "$dir/SKILL.md" --include-pinned || continue
       resync_ignore_is_pinned "$rel/SKILL.md" && continue
       if [[ "$dry" == true ]]; then
         printf 'would drop\t%s/\n' "$rel"
@@ -420,3 +420,6 @@ retire_installed_files() {
   fi
   return "$failed"
 }
+
+# Older installed updaters call the original entry point with two arguments.
+retire_installed_files() { retire_owned_installed_files "$@"; }
