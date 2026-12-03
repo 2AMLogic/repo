@@ -6771,12 +6771,38 @@ printf '%s' '{"guards":{"stashScope":false}}' > "$SG_WRAP_MAIN/.claude/skills/re
 assert_allow "stash guidance: guards.stashScope:false still disables the main-checkout ask" \
     "git stash pop" "$SG_WRAP_MAIN"
 
-# --- linked worktree with siblings: collision message ----------------------
-# Main + issue-1 (managed) + a sibling created by ANOTHER tool: outside
-# .loom/worktrees and without the .loom-managed sentinel. Git-based detection
-# must still count it.
-SG_EXT_DIR="$(mktemp -d 2>/dev/null)/ext-wt"
+# --- replay a main-checkout quarantine into its owning worktree -----------
+git -C "$SG_MAIN" config user.name test
+git -C "$SG_MAIN" config user.email test@example.com
+echo original > "$SG_MAIN/tracked.txt"
+git -C "$SG_MAIN" add tracked.txt
+git -C "$SG_MAIN" commit -qm "Track the file to quarantine"
+SG_EXT_DIR="$(mktemp -d 2>/dev/null)/owning worktree"
 git -C "$SG_MAIN" worktree add -q -b "sg-ext-$$" "$SG_EXT_DIR" >/dev/null 2>&1
+echo edited > "$SG_MAIN/tracked.txt"
+echo new > "$SG_MAIN/new.txt"
+git -C "$SG_MAIN" stash push -q --include-untracked -m 'loom-quarantine: test' -- tracked.txt new.txt
+SG_QUARANTINE=$(git -C "$SG_MAIN" rev-parse refs/stash)
+echo later > "$SG_MAIN/tracked.txt"
+git -C "$SG_MAIN" stash push -qm "Another worktree's entry" -- tracked.txt
+SG_STACK=$(git -C "$SG_MAIN" stash list --format=%H)
+
+# Run the command the caller actually sees, with the quarantine's commit and
+# destination. Applying the latest entry would restore the wrong contents.
+SG_REPLAY=$(run_guard "git stash drop" "$SG_MAIN" | jq -r '.hookSpecificOutput |
+    select(.permissionDecision == "ask") | .permissionDecisionReason |
+    split("\n")[] | select(startswith("git -C "))')
+if [[ -n "$SG_REPLAY" ]] &&
+   (cd "$SG_MAIN" && owning_worktree="$SG_EXT_DIR" stash_commit="$SG_QUARANTINE" bash -eu -c "$SG_REPLAY") &&
+   [[ "$(cat "$SG_EXT_DIR/tracked.txt")" == edited && "$(cat "$SG_EXT_DIR/new.txt")" == new &&
+      "$(git -C "$SG_MAIN" stash list --format=%H)" == "$SG_STACK" ]]; then
+    dl_assert "stash guidance: printed quarantine replay restores tracked and untracked files and keeps the stack" 0
+else
+    dl_assert "stash guidance: printed quarantine replay restores tracked and untracked files and keeps the stack" 1 "Printed command: $SG_REPLAY"
+fi
+
+# --- linked worktree with siblings: collision message ----------------------
+# Main + issue-1 (managed) + the external sibling above (no Loom sentinel).
 assert_ask_reason_matches "stash guidance: collision ask names whose WIP is at risk (sibling from another tool)" \
     "git stash pop" "ANOTHER builder's WIP" "$SG_WT"
 assert_ask_reason_matches "stash guidance: collision ask names the per-issue snapshot alternative" \
