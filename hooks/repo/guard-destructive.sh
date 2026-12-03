@@ -30,8 +30,9 @@
 #         <script-dir>/../logs/hook-errors.log, and resolves to allow (fail
 #         open) to prevent infinite retry loops in Claude Code.
 #
-# Config: guards.* keys are read from BOTH config locations —
+# Config: guards.* keys are read from all three config locations —
 #           .claude/skills/repo/config.json   (Repo Skills' own; WINS)
+#           .loom-project/project.json        (Loom project tier; middle)
 #           .loom/config.json                 (legacy/Loom; fallback)
 #         Env vars override config; the REPO_* name wins over the legacy
 #         LOOM_* name. Both names are a stable part of this interface.
@@ -48,6 +49,7 @@
 #   guards.rmScope               REPO_RM_SCOPE                  LOOM_RM_SCOPE                  repo
 #   guards.rmAllowDirs (config-only extend list)                —                              []
 #   guards.forceScope            REPO_FORCE_SCOPE               LOOM_FORCE_SCOPE               all
+#   guards.gitReadTree           REPO_GUARD_GIT_READ_TREE       LOOM_GUARD_GIT_READ_TREE       ask
 #   (default-branch seam)        REPO_DEFAULT_BRANCH            LOOM_DEFAULT_BRANCH            resolved from git
 #   worktree.root (config key)   —                              LOOM_WORKTREE_ROOT             <repo>/.loom/worktrees
 #
@@ -71,7 +73,8 @@
 # catastrophic floor (/, $HOME, /<one-segment>) always runs first.
 #
 # On/off toggles accept 0/false/no and 1/true/yes. rmScope accepts
-# repo|off|permissive; forceScope accepts all|protected|off. Loom-compat
+# repo|off|permissive; forceScope accepts all|protected|off; gitReadTree accepts
+# ask|deny (tier-only, never an off switch). Loom-compat
 # surfaces (the .loom/config.json fallback, LOOM_* env names, and the
 # .loom/worktrees rm allowlist) are permanent parts of this contract, not
 # transitional shims — Loom installs no generic guard of its own.
@@ -689,7 +692,7 @@ fi
 # =============================================================================
 guard_cfg() {
     local key="$1" cfg val
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom-project/project.json" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         val=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) then (.[$k] | tostring) else "unset" end)' "$cfg" 2>/dev/null) || val="unset"
         if [[ -n "$val" && "$val" != "unset" ]]; then
@@ -702,7 +705,7 @@ guard_cfg() {
 
 # =============================================================================
 # Array-valued sibling of guard_cfg() above, for a `guards.<key>` that holds a
-# JSON array of strings rather than a scalar. Same dual-location resolution
+# JSON array of strings rather than a scalar. Same multi-location resolution
 # and per-file "key ABSENT falls through, key PRESENT (even as []) wins"
 # contract as guard_cfg() — the first config file that actually DEFINES the
 # key wins outright, matching guard_cfg()'s "unset" sentinel semantics rather
@@ -712,7 +715,7 @@ guard_cfg() {
 # =============================================================================
 guard_cfg_array() {
     local key="$1" cfg has
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom-project/project.json" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k))' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -1420,6 +1423,48 @@ force_scope_mode() {
         _FORCE_SCOPE_CACHE="$mode"
     fi
     printf '%s' "$_FORCE_SCOPE_CACHE"
+}
+
+# =============================================================================
+# git read-tree tier toggle (2AMLogic/loom#16469) — default ASK, opt-in DENY.
+#
+# Unisolated `git read-tree` (without GIT_INDEX_FILE= on that invocation)
+# clobbers the repository's real staging index with no reflog trace (#3637).
+# Interactive Repo Skills installs keep `ask` by default (#585); headless
+# autonomous repos (such as Loom) select `deny` so an unanswered confirmation
+# prompt never stalls a worker and instead returns a lossless refusal naming
+# `git merge-tree --write-tree` and `GIT_INDEX_FILE=$(mktemp)`.
+#
+# Tier-only: only "ask" and "deny" are accepted; there is no "off"/"allow"
+# value. Any missing, null, malformed, or out-of-range value falls back to
+# "ask". Resolution order matches force_scope_mode():
+#   1. REPO_GUARD_GIT_READ_TREE env var, then legacy LOOM_GUARD_GIT_READ_TREE
+#      (ask|deny). Overrides config.
+#   2. guards.gitReadTree via guard_cfg() (.claude/skills/repo/config.json >
+#      .loom-project/project.json > .loom/config.json).
+#   3. Default: ask.
+#
+# Evaluated LAZILY — only once index_mutation_unisolated() has already matched.
+# =============================================================================
+_GIT_READ_TREE_MODE_CACHE=""
+git_read_tree_mode() {
+    if [[ -z "$_GIT_READ_TREE_MODE_CACHE" ]]; then
+        local mode=ask
+        case "$(guard_cfg gitReadTree)" in
+            ask)  mode=ask ;;
+            deny) mode=deny ;;
+        esac
+        case "${LOOM_GUARD_GIT_READ_TREE:-}" in
+            ask)  mode=ask ;;
+            deny) mode=deny ;;
+        esac
+        case "${REPO_GUARD_GIT_READ_TREE:-}" in
+            ask)  mode=ask ;;
+            deny) mode=deny ;;
+        esac
+        _GIT_READ_TREE_MODE_CACHE="$mode"
+    fi
+    printf '%s' "$_GIT_READ_TREE_MODE_CACHE"
 }
 
 # Resolve the repository's default branch name for the protected-branch set.
@@ -12258,13 +12303,16 @@ function im_legacy(s) {
 
 # Words that may PRECEDE the real command word without being it: shell
 # grammar keywords/openers and env-preserving launcher prefixes.
+function im_is_launcher(b) {
+    return (b == "exec" || b == "nohup" || b == "sudo" || b == "doas" ||
+            b == "env" || b == "stdbuf" || b == "nice" || b == "ionice" ||
+            b == "setsid" || b == "timeout" || b == "xargs")
+}
+
 function im_is_prefix(b) {
     return (b == "{" || b == "!" || b == "if" || b == "then" || b == "else" ||
             b == "elif" || b == "while" || b == "until" || b == "do" ||
-            b == "time" || b == "command" || b == "builtin" || b == "exec" ||
-            b == "nohup" || b == "sudo" || b == "doas" || b == "env" ||
-            b == "stdbuf" || b == "nice" || b == "ionice" || b == "setsid" ||
-            b == "xargs")
+            b == "time" || b == "command" || b == "builtin" || im_is_launcher(b))
 }
 
 # git GLOBAL options that consume the NEXT word as their value, so the
@@ -12518,13 +12566,27 @@ function im_lex(s, tok, typ,   n, i, c, cur, q, cnt) {
 
 # Index of the command word in tok[lo..hi] (assignments and launcher prefixes
 # skipped), or 0 when the segment has none.
-function im_cmdidx(tok, typ, lo, hi,   i, b) {
-    i = lo
+function im_cmdidx(tok, typ, lo, hi,   i, b, u, skipopts, prevflag) {
+    i = lo; skipopts = 0; prevflag = 0
     while (i <= hi) {
         if (typ[i] != "w") { i++; continue }
-        if (im_assign_name(tok[i]) != "") { i++; continue }
-        b = im_base(im_unquote(tok[i]))
-        if (b == "" || im_is_prefix(b)) { i++; continue }
+        if (im_assign_name(tok[i]) != "") { prevflag = 0; i++; continue }
+        u = im_unquote(tok[i])
+        b = im_base(u)
+        if (b == "") { i++; continue }
+        if (b == "git" || b == "export" || im_is_interp(b) || im_is_inert_sink(b)) return i
+        if (im_is_prefix(b)) {
+            if (im_is_launcher(b)) skipopts = 1
+            prevflag = 0; i++; continue
+        }
+        if (skipopts) {
+            if (substr(u, 1, 1) == "-") {
+                prevflag = (u ~ /^-[A-Za-z]$/ || (u ~ /^--/ && index(u, "=") == 0))
+                i++; continue
+            }
+            if (u ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; i++; continue }
+            if (prevflag) { prevflag = 0; i++; continue }
+        }
         return i
     }
     return 0
@@ -12543,7 +12605,7 @@ function im_seg_is_stdin_shell(tok, typ, lo, hi,   ci, j) {
 
 function im_segments(tok, typ, n, depth,
                      ns, sstart, send, ssep, feeds, k, i, hi, j, b, u,
-                     seg_iso, env_iso, assigned, payload, hdk) {
+                     seg_iso, env_iso, assigned, payload, hdk, skipopts, prevflag) {
     ns = 1; sstart[1] = 1
     for (i = 1; i <= n; i++) {
         if (typ[i] != "s") continue
@@ -12579,14 +12641,30 @@ function im_segments(tok, typ, n, depth,
             if (assigned && im_persist_sep(ssep[k])) env_iso = 1
             continue
         }
-        # Launcher prefixes (env/sudo/…) may carry further assignments.
+        # Launcher prefixes (env/sudo/timeout/…) may carry further assignments
+        # and options/operands before the wrapped command word.
+        skipopts = 0; prevflag = 0
         while (i <= hi && typ[i] == "w") {
             if (im_assign_name(tok[i]) != "") {
                 if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") seg_iso = 1
-                i++; continue
+                prevflag = 0; i++; continue
             }
-            b = im_base(im_unquote(tok[i]))
-            if (b == "" || im_is_prefix(b)) { i++; continue }
+            u = im_unquote(tok[i])
+            b = im_base(u)
+            if (b == "") { i++; continue }
+            if (b == "git" || b == "export" || im_is_interp(b) || im_is_inert_sink(b)) break
+            if (im_is_prefix(b)) {
+                if (im_is_launcher(b)) skipopts = 1
+                prevflag = 0; i++; continue
+            }
+            if (skipopts) {
+                if (substr(u, 1, 1) == "-") {
+                    prevflag = (u ~ /^-[A-Za-z]$/ || (u ~ /^--/ && index(u, "=") == 0))
+                    i++; continue
+                }
+                if (u ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; i++; continue }
+                if (prevflag) { prevflag = 0; i++; continue }
+            }
             break
         }
         if (i > hi) continue
@@ -12742,12 +12820,18 @@ index_mutation_unisolated() {
 # heredocs), and is an isolating GIT_INDEX_FILE= assignment in force FOR THAT
 # invocation (assignment prefix, env/sudo-carried, or a persistent earlier
 # export/standalone assignment). A quoted `--body` value or literal heredoc
-# body that merely MENTIONS the phrase no longer asks. TIER: stays ASK here
-# (Loom escalated this to deny in loom#7795; the canonical guard keeps its
-# documented ask contract — see the PR body for the rationale).
+# body that merely MENTIONS the phrase no longer asks. TIER: governed by
+# git_read_tree_mode() (guards.gitReadTree / REPO_GUARD_GIT_READ_TREE /
+# LOOM_GUARD_GIT_READ_TREE): defaults to ASK here (#585); headless autonomous
+# repos (e.g. Loom, loom#7795 / loom#16469) select "deny" for a lossless
+# refusal naming git merge-tree --write-tree and GIT_INDEX_FILE=$(mktemp).
 # =============================================================================
 if [[ "$COMMAND_NO_COMMENT" == *"read-tree"* ]] && index_mutation_unisolated "$COMMAND_NO_COMMENT"; then
-    ask "Command requires confirmation: $COMMAND (this 'git read-tree' targets the REAL staging index — a bare form empties it outright with no reflog trace; use 'git merge-tree --write-tree <base> <branch>' for a merge preview, or isolate with GIT_INDEX_FILE=\$(mktemp) on THAT invocation)" "git-read-tree"
+    if [[ "$(git_read_tree_mode)" == "deny" ]]; then
+        deny "Blocked: $COMMAND (this 'git read-tree' targets the REAL staging index — a bare form empties it outright, turning every tracked file into a phantom staged deletion, and no reflog entry is written, so the damage is silent and near-unrecoverable. Nothing has been run: your index is intact, so just rerun against an isolated index. Merge preview with no index at all: 'git merge-tree --write-tree <base> <branch>'. Temporary index: 'GIT_INDEX_FILE=\$(mktemp) git read-tree <tree>' — a GIT_INDEX_FILE= assignment on THAT invocation passes through untouched)" "git-read-tree"
+    else
+        ask "Command requires confirmation: $COMMAND (this 'git read-tree' targets the REAL staging index — a bare form empties it outright with no reflog trace; use 'git merge-tree --write-tree <base> <branch>' for a merge preview, or isolate with GIT_INDEX_FILE=\$(mktemp) on THAT invocation)" "git-read-tree"
+    fi
 fi
 
 # True if $1 (the ask-scan form of a command) contains at least one stash

@@ -64,6 +64,7 @@ for _guard_env_var in \
     REPO_GUARD_MOUNTS_FILE LOOM_GUARD_MOUNTS_FILE \
     REPO_GUARD_SCRATCH_ROOT LOOM_GUARD_SCRATCH_ROOT \
     REPO_GUARD_WORKTREE_ISOLATION LOOM_GUARD_WORKTREE_ISOLATION \
+    REPO_GUARD_GIT_READ_TREE LOOM_GUARD_GIT_READ_TREE \
     LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_ROLE; do
     unset "$_guard_env_var"
 done
@@ -266,6 +267,31 @@ assert_ask_reason_matches() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd"
         echo -e "       Expected: ask with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
+# Assert the guard denies AND the deny reason matches an extended regex.
+assert_deny_reason_matches() {
+    local description="$1"
+    local cmd="$2"
+    local pattern="$3"
+    local cwd="${4:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+
+    local output reason
+    output=$(run_guard "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny with reason matching /$pattern/"
         echo -e "       Got: $output"
     fi
 }
@@ -9434,6 +9460,128 @@ assert_deny "#721: wrangler d1 execute --command DDL is denied" \
     "wrangler d1 execute DB --command \"$_H_DDL users\""
 assert_deny "#721: heredoc DDL on a non-masked line outside body is denied" \
     "cat > /tmp/b.md <<'EOF'"$'\n'"ok"$'\n'"EOF"$'\n'"psql -c '$_H_DDL users'"
+
+# =========================================================================
+# gitReadTree tier toggle (2AMLogic/loom#16469): default ask, opt-in deny
+# =========================================================================
+echo "--- gitReadTree tier toggle (default ask, opt-in deny) ---"
+
+RT_DEFAULT_REPO=$(make_sql_repo '{}')
+RT_LOOM_DENY_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"deny"}}')
+RT_NULL_REPO=$(make_sql_repo '{"guards":{"gitReadTree":null}}')
+RT_OFF_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"off"}}')
+RT_ALLOW_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"allow"}}')
+RT_BOOL_REPO=$(make_sql_repo '{"guards":{"gitReadTree":false}}')
+
+RT_MALFORMED_REPO=$(mktemp -d 2>/dev/null)
+git -C "$RT_MALFORMED_REPO" init -q >/dev/null 2>&1
+mkdir -p "$RT_MALFORMED_REPO/.loom"
+printf '%s' '{not-json' > "$RT_MALFORMED_REPO/.loom/config.json"
+
+RT_REPO_SKILL_DENY=$(mktemp -d 2>/dev/null)
+git -C "$RT_REPO_SKILL_DENY" init -q >/dev/null 2>&1
+mkdir -p "$RT_REPO_SKILL_DENY/.claude/skills/repo"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_REPO_SKILL_DENY/.claude/skills/repo/config.json"
+
+RT_PROJECT_DENY=$(mktemp -d 2>/dev/null)
+git -C "$RT_PROJECT_DENY" init -q >/dev/null 2>&1
+mkdir -p "$RT_PROJECT_DENY/.loom-project" "$RT_PROJECT_DENY/.loom"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_PROJECT_DENY/.loom-project/project.json"
+printf '%s' '{"guards":{"gitReadTree":"ask"}}' > "$RT_PROJECT_DENY/.loom/config.json"
+
+RT_PRECEDENCE_REPO=$(mktemp -d 2>/dev/null)
+git -C "$RT_PRECEDENCE_REPO" init -q >/dev/null 2>&1
+mkdir -p "$RT_PRECEDENCE_REPO/.claude/skills/repo" "$RT_PRECEDENCE_REPO/.loom"
+printf '%s' '{"guards":{"gitReadTree":"ask"}}' > "$RT_PRECEDENCE_REPO/.claude/skills/repo/config.json"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_PRECEDENCE_REPO/.loom/config.json"
+
+# Default ask preserved when unconfigured, null, malformed, or given an off/allow value.
+assert_ask "gitReadTree default(ask): bare git read-tree asks" \
+    "git read-tree" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree default(ask): timeout-prefixed git -c read-tree asks" \
+    "timeout 5 git -c core.quotepath=false read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree null config falls through to ask" \
+    "git read-tree HEAD" "$RT_NULL_REPO"
+assert_ask "gitReadTree malformed config falls through to ask" \
+    "git read-tree HEAD" "$RT_MALFORMED_REPO"
+assert_ask "gitReadTree 'off' is not an off-switch (stays ask)" \
+    "git read-tree HEAD" "$RT_OFF_REPO"
+assert_ask "gitReadTree 'allow' is not an off-switch (stays ask)" \
+    "git read-tree HEAD" "$RT_ALLOW_REPO"
+assert_ask "gitReadTree boolean false is ignored (stays ask)" \
+    "git read-tree HEAD" "$RT_BOOL_REPO"
+
+# Deny mode via config tiers (.loom/config.json, .loom-project/project.json, .claude/skills/repo/config.json).
+assert_deny "gitReadTree deny (.loom/config.json): bare git read-tree denies" \
+    "git read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny_reason_matches "gitReadTree deny names merge-tree --write-tree and GIT_INDEX_FILE" \
+    "git read-tree HEAD" "git merge-tree --write-tree.*GIT_INDEX_FILE" "$RT_LOOM_DENY_REPO"
+assert_deny_reason_matches "gitReadTree deny states nothing has been run (lossless refusal)" \
+    "git read-tree HEAD" "Nothing has been run" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny (.claude/skills/repo/config.json): denies" \
+    "git read-tree HEAD" "$RT_REPO_SKILL_DENY"
+assert_deny "gitReadTree deny (.loom-project/project.json beats .loom ask): denies" \
+    "git read-tree HEAD" "$RT_PROJECT_DENY"
+assert_ask "gitReadTree precedence (.claude/skills/repo ask beats .loom deny): asks" \
+    "git read-tree HEAD" "$RT_PRECEDENCE_REPO"
+
+# Structural coverage under deny mode (wrappers, non-adjacent options, heredocs, isolation carve-out).
+assert_deny "gitReadTree deny: bash -c wrapped git read-tree denies" \
+    "bash -c 'git read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: eval wrapped git read-tree denies" \
+    "eval 'git read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: timeout-prefixed git -c read-tree denies" \
+    "timeout 5 git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: sudo -E git -c read-tree denies" \
+    "sudo -E git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: unquoted-delimiter heredoc substitution denies" \
+    "$(printf "cat > /tmp/f <<EOF\n\$(git read-tree HEAD)\nEOF\n")" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree deny: GIT_INDEX_FILE-isolated git read-tree still allows" \
+    "GIT_INDEX_FILE=\$(mktemp) git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree deny: quoted --body mention stays inert" \
+    "gh issue create --title t --body 'the guard blocks git read-tree HEAD in main'" "$RT_LOOM_DENY_REPO"
+
+# Env overrides: REPO_GUARD_GIT_READ_TREE > LOOM_GUARD_GIT_READ_TREE > config > default.
+assert_deny_env "gitReadTree: LOOM_GUARD_GIT_READ_TREE=deny overrides default ask" \
+    "LOOM_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_deny_env "gitReadTree: REPO_GUARD_GIT_READ_TREE=deny overrides default ask" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask_env "gitReadTree: LOOM_GUARD_GIT_READ_TREE=ask overrides config deny" \
+    "LOOM_GUARD_GIT_READ_TREE=ask" "git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_ask_env "gitReadTree: REPO_GUARD_GIT_READ_TREE=ask overrides config deny" \
+    "REPO_GUARD_GIT_READ_TREE=ask" "git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=deny REPO_GUARD_GIT_READ_TREE=ask "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=ask beats LOOM_GUARD_GIT_READ_TREE=deny"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=ask beats LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
+fi
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=ask REPO_GUARD_GUARD_UNUSED=1 REPO_GUARD_GIT_READ_TREE=deny "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=deny beats LOOM_GUARD_GIT_READ_TREE=ask"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=deny beats LOOM_GUARD_GIT_READ_TREE=ask: $_rt_out"
+fi
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=deny REPO_GUARD_GIT_READ_TREE=off "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
+fi
+
+rm -rf "$RT_DEFAULT_REPO" "$RT_LOOM_DENY_REPO" "$RT_NULL_REPO" "$RT_OFF_REPO" \
+       "$RT_ALLOW_REPO" "$RT_BOOL_REPO" "$RT_MALFORMED_REPO" "$RT_REPO_SKILL_DENY" \
+       "$RT_PROJECT_DENY" "$RT_PRECEDENCE_REPO"
+unset _rt_out
 
 # =========================================================================
 # Summary
