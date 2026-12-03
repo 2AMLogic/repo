@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-02T21:47:43Z (snapshot; compare against live labels)_
+_Generated: 2026-12-03T00:24:41Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -51,7 +51,7 @@ Issues currently being built (`loom:building`).
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#888**: fix(guard): judge each rm operand in the directory the rm runs in *(blocked by 2AMLogic/loom#16539)*
-- **#894**: fix(guard): port Loom masking, --body @path, heredoc capture, continuation, sed-i and config-tier fixes *(review in progress)*
+- **#894**: fix(guard): port Loom masking, --body @path, heredoc capture, continuation, sed-i and config-tier fixes
 
 ## Approved (Awaiting Merge)
 
