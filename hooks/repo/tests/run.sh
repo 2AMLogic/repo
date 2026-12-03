@@ -15,6 +15,8 @@
 # to the headline aggregate, so a miswired block can never make the headline
 # diverge from the breakdown (repo#44). Currently delegated:
 # test-guard-destructive.sh (the full guard regression suite),
+# test-guard-destructive-force-scope.sh (the force-op scope family ported from
+# the Loom guard, in its own file),
 # test-guard-destructive-filesink-heredoc.sh (file-write heredocs vs. the
 # catastrophic scan, loom#9870, and the floor's awk independence),
 # test-session-start-handoff.sh, test-install-claude-md-markers.sh,
@@ -326,6 +328,39 @@ else
     PASS=$((PASS + GD_PASS))
     FAIL=$((FAIL + GD_FAIL))
     record_suite "test-guard-destructive.sh" "$GD_PASS" "$GD_FAIL" "full regression"
+fi
+
+# force-scope: a scope family ported from the Loom guard, in its own file so it stays
+# runnable standalone (./hooks/repo/tests/test-guard-destructive-force-scope.sh).
+echo
+echo "-- test-guard-destructive-force-scope.sh (delegated suite) --"
+FO_TEST="$TESTS_DIR/test-guard-destructive-force-scope.sh"
+if [[ ! -f "$FO_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-guard-destructive-force-scope.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-guard-destructive-force-scope.sh" "$FO_TEST"
+else
+    FO_OUT="$(bash "$FO_TEST" 2>&1)"
+    FO_STATUS=$?
+    FO_PASS="$(suite_count Passed "$FO_OUT")"
+    FO_FAIL="$(suite_count Failed "$FO_OUT")"
+    if ! [[ "$FO_PASS" =~ ^[0-9]+$ && "$FO_FAIL" =~ ^[0-9]+$ ]]; then
+        FO_PASS=0
+        FO_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-destructive-force-scope.sh" "$FO_STATUS"
+        strip_ansi "$FO_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$FO_STATUS" -ne 0 || "$FO_FAIL" -ne 0 ]]; then
+        [[ "$FO_FAIL" -eq 0 ]] && FO_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-destructive-force-scope.sh" "$FO_PASS" "$FO_FAIL" "$FO_STATUS"
+        print_failures "$FO_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-force-scope.sh" "$FO_PASS"
+    fi
+    PASS=$((PASS + FO_PASS))
+    FAIL=$((FAIL + FO_FAIL))
+    record_suite "test-guard-destructive-force-scope.sh" "$FO_PASS" "$FO_FAIL" "force-op scope: same-command \$NAME resolution"
 fi
 
 # Direct file-write heredocs vs. the catastrophic scan (loom#9870) and the

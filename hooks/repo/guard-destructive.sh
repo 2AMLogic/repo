@@ -267,8 +267,8 @@ guard_check_failed() {
 }
 trap 'guard_check_failed "$LINENO" "${BASH_COMMAND:-unknown}" "$?"' ERR
 
-# Read stdin safely — if cat or jq fails, the ERR trap fires and we allow
-INPUT=$(cat 2>/dev/null) || INPUT=""
+# Read the hook input even when the submitted shell's PATH omits cat.
+INPUT=$(command -p cat 2>/dev/null) || INPUT=""
 
 # Verify jq is available before attempting to parse
 if ! command -v jq &>/dev/null; then
@@ -2945,6 +2945,109 @@ function ml_segment(buf, segs, heredocs, collect_ranges,   SQ, DQ, s, n, seg, se
 }
 '
 
+# Check that the shell would find the system utility, without invoking it.
+force_capture_utility_available() {
+    local selected standard search_prefix
+    selected=$(command -v "$1") || return 1
+    [[ "$selected" == /* && -f "$selected" && -x "$selected" ]] || return 1
+    # A cd can change lookup through relative or empty PATH entries before
+    # the match. Entries after it cannot affect which executable runs.
+    search_prefix=":${PATH-}:"
+    search_prefix=${search_prefix%%":${selected%/*}:"*}
+    case "$search_prefix:" in
+        *::*|*:[!/:]*) return 1 ;;
+    esac
+    # Bash 3.2 handles -v before -p, so "command -p -v" searches the caller's
+    # PATH. Get the system search path first, then look up the file there.
+    standard=$(
+        PATH=$(command -p getconf PATH) && type -P "$1"
+    ) && [[ "$selected" -ef "$standard" ]]
+}
+
+# A plain fetch can update objects and remote refs without changing the
+# checkout. Only use that narrower fact for a stock Git invocation in the
+# starting directory. A helper, hook or submodule can run other commands.
+force_plain_fetch_at_start() {
+    local dir="$1" url keys key hooks modules var refspec
+    force_capture_utility_available git || return 1
+    [[ ":${SHELLOPTS:-}:" != *:allexport:* ]] || return 1
+    for var in "${!GIT_@}"; do
+        case "$var" in
+            GIT_PAGER|GIT_TERMINAL_PROMPT|GIT_AUTHOR_*|GIT_COMMITTER_*|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM) ;;
+            *) return 1 ;;
+        esac
+    done
+    keys=$(git -C "$dir" config --name-only --list) || return 1
+    url=$(git -C "$dir" ls-remote --get-url origin) || return 1  # local config lookup
+    refspec=$(git -C "$dir" config --get-all remote.origin.fetch) || [[ $? == 1 ]] || return 1
+    [[ -z "$refspec" || "$refspec" == '+refs/heads/*:refs/remotes/origin/*' ]] || return 1
+    case "$url" in
+        https://*) [[ -z "${SSH_ASKPASS:-}" ]] || return 1 ;;
+        origin) [[ ! -e "$dir/origin" && ! -L "$dir/origin" && ! -e "$dir/origin.git" && ! -L "$dir/origin.git" ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    while IFS= read -r key; do
+        case "$key" in
+            core.repositoryformatversion|core.bare|core.filemode|core.logallrefupdates|core.ignorecase|core.precomposeunicode) ;;
+            color.ui|extensions.worktreeconfig|init.defaultbranch|safe.directory|user.name|user.email) ;;
+            branch.*.remote|branch.*.merge|remote.origin.url|remote.origin.fetch) ;;
+            credential.helper) [[ "$url" == origin ]] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done <<< "$keys"
+    hooks=$(git -C "$dir" rev-parse --git-path hooks) || return 1
+    modules=$(git -C "$dir" rev-parse --git-path modules) || return 1
+    [[ "$hooks" == /* ]] || hooks="$dir/$hooks"
+    [[ "$modules" == /* ]] || modules="$dir/$modules"
+    [[ ! -e "$dir/.gitmodules" && ! -d "$modules" ]] || return 1
+    [[ ! -d "$hooks" || ( -r "$hooks" && -x "$hooks" ) ]] || return 1
+    for key in "$hooks"/*; do
+        [[ "$key" == *.sample || ! -x "$key" ]] || return 1
+    done
+}
+
+# For a path proof, rebuild the scan from the original using only verified
+# comment cuts. Each hash must follow a complete shell word and an unescaped
+# blank, or begin a line in neutral quote state. Other redactions and cuts
+# inside unsupported syntax (such as a heredoc) leave the scan unproven.
+force_strip_verified_comments() {
+    printf '%s\n' "$1" | LC_ALL=C awk '
+    BEGIN {
+        sq = sprintf("%c", 39)
+        name = "[A-Za-z_][A-Za-z0-9_]*"
+        variable = "\\$(" name "|\\{" name "\\})"
+        # In the C locale non-ASCII pathname bytes are ordinary word bytes.
+        # A hash after a literal word byte cannot begin a comment.
+        bare = "([A-Za-z0-9_./~:@%+=,-]|[^\001-\177])#*"
+        escaped = "\\\\[^\n]"
+        single = sq "[^" sq "]*" sq
+        doubleq = "\"([^\"$`\\\\]|" escaped "|" variable ")*\""
+
+        # Flat path captures have a known close. In old-style backticks
+        # even a quoted backtick can terminate the capture, so keep the
+        # operand free of nested expansions and escapes in that form.
+        atom = "(" bare "|" escaped "|" single "|" doubleq "|" variable ")"
+        backtick_atom = "(" bare "|" sq "[^" sq "`\\\\]*" sq "|\"[^\"$`\\\\]*\")"
+        capture = "(\\$\\(" capture_body(atom) "\\)|`" capture_body(backtick_atom) "`)"
+        complete_prefix = "^(" atom "|" capture "|\"" capture "\"|[<>]&([0-9]+|-)|[ \t\n;&|])*$"
+    }
+    function capture_body(operand,   blank) {
+        blank = "[ \t]+"
+        return "(pwd|(cat|realpath)" blank operand "+|cd" blank operand "+[ \t]*(&&|;|\n)[ \t\n]*pwd)[ \t]*"
+    }
+    {
+        if (match($0, /(^|[[:space:]])#/)) {
+            kept = substr($0, 1, RSTART - 1)
+            if (substr($0, RSTART, 1) !~ /[# \t]/ || (prefix kept) !~ complete_prefix) exit 1
+            print kept
+            prefix = ""
+        } else {
+            print
+            prefix = prefix $0 "\n"
+        }
+    }'
+}
+
 # Parse force-op segments out of a command, emitting one TAB-separated
 # "<cpath>\t<target>" line per genuine git force-push / hard-reset. Portable awk
 # only (mirrors extract_rm_targets / lifecycle_or_cloud_reason segment parsing):
@@ -2979,6 +3082,20 @@ function ml_segment(buf, segs, heredocs, collect_ranges,   SQ, DQ, s, n, seg, se
 #     rationale. An explicit `git -C <path>` on the force-op's OWN segment
 #     still wins over a threaded `cd` (matches git's own -C-over-cwd
 #     precedence).
+#   - loom#6152/#6724/#9885/#7532/#9312: a `-C` / `cd` operand that is a
+#     `$NAME` / `${NAME}` reference (bare or double-quoted) is resolved from a
+#     PURE assignment segment earlier in the SAME command — `NAME=<literal>`
+#     (loom#6152), `NAME=$(pwd)` (the tracked cwd; with no cd at all, the
+#     invocation cwd of the hook itself, loom#9885), `NAME=$(cat <abs-file>)`
+#     whose complete output equals a cd-proven cwd (loom#7532), `NAME=$(realpath
+#     <literal>)` and `NAME=$(cd <literal> && pwd)` (loom#9312). Nothing is
+#     evaluated; every other shape leaves the operand unknown exactly as
+#     before. See fo_record_assign_words() for the trust rules and the
+#     builtins that make a recorded value stale.
+#   - loom#5372: a statically decodable `cd` operand (fully or partially
+#     quoted, backslash-escaped) is threaded DECODED, so a later force-op
+#     segment is judged against the directory bash is really in rather than
+#     against its quoting; one that is not a literal leaves the cwd unknown.
 #   - push: emitted only when a --force/-f/--force-with-lease flag is present.
 #     ONE line is emitted per positional refspec (pos[2], pos[3], …) after the
 #     remote — a multi-refspec push like `git push --force origin a b` emits a
@@ -2997,7 +3114,52 @@ function ml_segment(buf, segs, heredocs, collect_ranges,   SQ, DQ, s, n, seg, se
 # identical to the pre-#350 empty-cpath fallback (`_fcwd="$CWD"` at the call
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
+    local scan_complete=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0 plain_fetch=0
+    local scan="$1" verified
+    # Either Bash or zsh can submit the command. Their dynamic, coerced,
+    # readonly and tied parameters cannot establish ordinary scalar bindings.
+    # Include context-specific names (completion, traps and shell modules)
+    # even when absent from the hook environment.
+    local shell_params='
+        ARGC BASHOPTS BASHPID BASH_ALIASES BASH_ARGC BASH_ARGV BASH_ARGV0 BASH_CMDS BASH_COMMAND
+        BASH_COMPAT BASH_LINENO BASH_LOADABLES_PATH BASH_MONOSECONDS BASH_REMATCH BASH_SOURCE
+        BASH_SUBSHELL BASH_TRAPSIG BASH_VERSINFO BASH_XTRACEFD BAUD CDPATH CHILD_MAX COLUMNS
+        COMPREPLY COMP_CWORD COMP_KEY COMP_LINE COMP_POINT COMP_TYPE COMP_WORDS COPROC DIRSTACK
+        DIRSTACKSIZE EGID EPOCHREALTIME EPOCHSECONDS ERRNO EUID FIGNORE FPATH FUNCNAME FUNCNEST GID
+        GROUPS HISTCHARS HISTCMD HISTFILESIZE HISTSIZE HOME IGNOREEOF KEYBOARD_HACK KEYTIMEOUT
+        LINENO LINES LISTMAX MAILCHECK MAILPATH MANPATH MAPFILE MATCH MBEGIN MEND MODULE_PATH OLDPWD
+        OPTARG OPTERR OPTIND PATH PIPESTATUS PPID PROMPT PROMPT2 PROMPT3 PROMPT4 PROMPT_COMMAND
+        PROMPT_DIRTRIM PS1 PS2 PS3 PS4 PSVAR PWD RANDOM READLINE_ARGUMENT READLINE_LINE
+        READLINE_MARK READLINE_POINT REPLY REPORTMEMORY REPORTTIME RPROMPT RPROMPT2 RPS1 RPS2
+        SAVEHIST SECONDS SHELLOPTS SHLVL SPROMPT SRANDOM TMOUT TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT
+        TTYIDLE UID USERNAME WATCH ZLE_RPROMPT_INDENT ZSH_EVAL_CONTEXT ZSH_SUBSHELL
+        _ aliases argv builtins cdpath commands dirstack dis_aliases dis_builtins dis_functions
+        dis_functions_source dis_galiases dis_patchars dis_reswords dis_saliases epochtime errnos
+        fignore fpath funcfiletrace funcsourcetrace funcstack functions functions_source functrace
+        galiases histchars history historywords jobdirs jobstates jobtexts keymaps langinfo mailpath
+        manpath mapfile match mbegin mend module_path modules nameddirs options parameters patchars
+        path pipestatus prompt psvar reply reswords saliases signals status sysparams termcap
+        terminfo userdirs usergroups watch widgets zsh_eval_context zsh_scheduled_events'
+    # The shared scanner can retain comments after nested shell syntax. Use
+    # the force parser's verified comment cuts only if no other mask changed
+    # the scan. On an ambiguous cut, keep the shared scan and withhold proof.
+    if [[ "$COMMAND" != *'#'* ]]; then
+        [[ "$scan" == "$COMMAND" ]] && scan_complete=1
+    elif [[ "$scan" == "$COMMAND_NO_COMMENT" ]] && verified=$(force_strip_verified_comments "$COMMAND"); then
+        scan="$verified"
+        scan_complete=1
+    fi
+    [[ -n "${CDPATH:-}" ]] && cdpath_set=1
+    [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
+    [[ "$scan" == *cat* ]] && force_capture_utility_available cat && has_cat=1
+    [[ "$scan" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
+    [[ "$scan_complete" == 1 && "$scan" == *'fetch origin'* ]] && force_plain_fetch_at_start "$2" && plain_fetch=1
+    # awk -v interprets backslash escapes in pathnames. ENVIRON preserves the bytes.
+    # The assembled awk program exceeds Linux's per-argument limit. Stream it
+    # through a separate descriptor so stdin still carries only the command text.
+    printf '%s' "$scan" | FO_START_CWD="$2" FO_HOME="$HOME" FO_SHELL_PARAMS="$shell_params" awk -v fo_cd_only="$scan_complete" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
+        -v has_cat="$has_cat" -v has_realpath="$has_realpath" -v plain_fetch="$plain_fetch" \
+        -f <(printf '%s' "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
     # selected by sc.
@@ -3031,13 +3193,107 @@ parse_force_ops() {
     # needs runtime expansion is UNKNOWN, and so is a relative operand from
     # an unknown or empty base. An empty operand (git -C "") leaves base
     # unchanged.
-    function fo_join(base, raw,   v) {
-        v = static_path_word(raw, home)
+    function fo_home() {
+        return (fo_env_dirty || ("HOME" in varmap)) ? "" : home
+    }
+    function fo_clear_vars() {
+        split("", varmap)
+        fo_env_dirty = 1
+    }
+    function fo_lookup_stable(cmd) {
+        # PATH (also path in zsh) and the shell command hash tables affect
+        # lookup even when no same-command function shadows the utility.
+        return !fo_env_dirty && !fo_lookup_dirty && !(cmd in FN) && \
+            !("PATH" in varmap) && !("path" in varmap) && !("BASH_CMDS" in varmap) && !("commands" in varmap)
+    }
+    # Assignment prefixes can persist on special builtins in POSIX mode.
+    function fo_note_lookup_prefix(word) {
+        if (word ~ /^(PATH|path|BASH_CMDS|commands)(\[.*\])?\+?=/) fo_lookup_dirty = 1
+    }
+    function fo_join(base, raw) {
+        return fo_join_path(base, static_path_word(raw, fo_home()))
+    }
+    function fo_join_path(base, v) {
         if (v == UNK) return UNK
         if (v == "") return base
         if (v ~ /^\//) return v
         if (base == UNK || base == "") return UNK
         return base "/" v
+    }
+    function fo_sh_quote(s,   q) {
+        q = s
+        gsub(SQ1, SQ1 "\\" SQ1 SQ1, q)
+        return SQ1 q SQ1
+    }
+    function fo_is_dir(p) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return 0
+        return system("test -d " fo_sh_quote(p)) == 0
+    }
+    function fo_can_enter_dir(p) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return 0
+        return system("test -d " fo_sh_quote(p) " && test -x " fo_sh_quote(p)) == 0
+    }
+    # Resolve an existing, enterable directory to its physical path (matching
+    # realpath / cd -P). Fails closed when the path is missing, unenterable, or
+    # resolves to a path that cannot fit in one output field.
+    function fo_physical_dir(p,   cmd, out, extra, r, rc) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return UNK
+        cmd = "CDPATH= cd -P -- " fo_sh_quote(p) " 2>/dev/null && pwd -P"
+        out = ""
+        r = (cmd | getline out)
+        extra = ""
+        if (r == 1 && (cmd | getline extra) > 0) r = -1
+        rc = close(cmd)
+        if (r != 1 || rc != 0 || out == "") return UNK
+        return checked_path(out)
+    }
+    # Quoting or parameter expansion can produce an option, OLDPWD, or a
+    # directory-stack selector. Apply shell cd rules to the decoded operand.
+    function fo_cd_operand_uncertain(dir, endopts) {
+        if (dir == "" || dir == UNK || dir == "-" || dir ~ /^[+-][0-9]+$/ || dir ~ /^~[+-]/) return 1
+        if (!endopts && dir ~ /^-/) return 1
+        return ((cdpath_set || fo_env_dirty || ("CDPATH" in varmap)) && dir !~ /^(\/|\.\.?(\/|$))/)
+    }
+    # Resolve cd with POSIX/Bash logical (-L) semantics: validate each prefix
+    # before collapsing `..` and require the resulting directory to exist and
+    # be enterable. When physical mode may be active (set -P / SHELLOPTS),
+    # keep the result only if logical and physical paths agree identically.
+    function fo_logical_cd(base, dir,   tpath, nc, C, j, sp, st, pref, k, res, phys) {
+        if (dir == UNK) return UNK
+        if (dir == "") {
+            if (base == UNK || base == "") return UNK
+            return base
+        }
+        if (substr(dir, 1, 1) == "/") {
+            tpath = dir
+        } else {
+            if (base == UNK || base == "" || substr(base, 1, 1) != "/") return UNK
+            tpath = (base == "/") ? ("/" dir) : (base "/" dir)
+        }
+        if (substr(tpath, 1, 2) == "//" && substr(tpath, 1, 3) != "///") return UNK
+        nc = split(tpath, C, "/")
+        sp = 0
+        for (j = 1; j <= nc; j++) {
+            if (C[j] == "" || C[j] == ".") continue
+            if (C[j] == "..") {
+                pref = ""
+                for (k = 1; k <= sp; k++) pref = pref "/" st[k]
+                if (pref == "") pref = "/"
+                if (!fo_is_dir(pref)) return UNK
+                if (sp > 0) sp--
+                continue
+            }
+            st[++sp] = C[j]
+        }
+        res = ""
+        for (k = 1; k <= sp; k++) res = res "/" st[k]
+        if (res == "") res = "/"
+        if (!fo_can_enter_dir(res)) return UNK
+        if (fo_phys_uncertain) {
+            phys = fo_physical_dir(tpath)
+            if (phys == UNK || phys != res) return UNK
+        }
+        return checked_path(res)
     }
     # ---- repo#633: transparent command wrappers before the git word ----
     # `command git`, `env git`, `exec git`, `nice git`, `nohup git`,
@@ -3229,17 +3485,662 @@ parse_force_ops() {
         }
         return w
     }
+    # ---- same-command variable resolution at the -C / cd operands ----------
+    # loom#6152/#6724/#9885/#7532/#9312. varmap holds the value the shell is
+    # CERTAIN to give a NAME assigned earlier in this same command, so that a
+    # later `-C "$NAME"` / `cd "$NAME"` is judged like the literal it holds
+    # instead of failing closed as an unknowable expansion. Nothing is ever
+    # evaluated. A value is recorded only from a PURE assignment segment (see
+    # fo_record_assigns) and only as one of:
+    #   NAME=<literal>                 the literal itself (loom#6152)
+    #   NAME=$(pwd)                    the tracked cwd (loom#6724; with no cd
+    #                                  before it, the hook invocation cwd,
+    #                                  loom#9885)
+    #   NAME=$(cat <abs-file>)         the cd-proven cwd, when the prefix cannot
+    #                                  modify the file and its full output matches
+    #                                  (loom#7532)
+    #   NAME=$(realpath <literal>)     the literal joined to the cwd
+    #   NAME=$(cd <literal> && pwd)    (loom#9312)
+    # Every other shape leaves NAME at AMBIG, which fo_resolve_var() refuses:
+    # fail closed, exactly the verdict the operand had before.
+    #
+    function fo_path_operand(raw) {
+        fo_saved_operand = fo_resolve_var(raw)
+        return (fo_saved_operand != "") ? checked_path(fo_saved_operand) : static_path_word(raw, fo_home())
+    }
+    # Expansions and file redirections on the consuming command run before
+    # Git. Check its complete words, including any nested shell segments.
+    function fo_plain_use(   W, nw, q) {
+        nw = shell_words(buf, W, i, SK)
+        if (SW_OPEN || SW_UNCERTAIN) return 0
+        for (q = 1; q <= nw; q++) {
+            if (redir_pos(W[q]) && W[q] !~ /^[0-9]*[<>]&([0-9]+|-)$/) return 0
+            cmdword_static(W[q])
+            if (CMDW_UNKNOWN && fo_resolve_var(W[q]) == "") return 0
+        }
+        return 1
+    }
+    # fo_resolve_var(raw) -- the varmap value a -C / cd operand refers to, or
+    # "" when raw is not a single double-quoted "$NAME" / "${NAME}" reference
+    # (optionally followed by a literal suffix inside the same double quotes)
+    # or its value is not statically known. Single-quoted operands are literal
+    # dollars, and unquoted expansions can split on IFS or expand globs, so
+    # both return "".
+    function fo_resolve_var(raw,   v, vname, rest, vv) {
+        # Inside an opaque block, conditional/loop construct, or subshell,
+        # execution may be deferred, repeated, or scoped differently, so outer
+        # varmap bindings cannot be trusted.
+        if (FL_OPQ > 0 || fo_scoped[i] || fo_has_nameref) return ""
+        v = raw
+        if (length(v) < 3 || substr(v, 1, 1) != DQ1 || substr(v, length(v), 1) != DQ1) return ""
+        v = substr(v, 2, length(v) - 2)
+        if (match(v, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
+            vname = substr(v, 3, RLENGTH - 3)
+            rest = substr(v, RLENGTH + 1)
+        } else if (match(v, /^\$[A-Za-z_][A-Za-z0-9_]*/)) {
+            vname = substr(v, 2, RLENGTH - 1)
+            rest = substr(v, RLENGTH + 1)
+        } else {
+            return ""
+        }
+        if (index(rest, DQ1)) return ""
+        if (!(vname in varmap)) return ""
+        vv = varmap[vname]
+        if (vv == "" || vv == AMBIG || substr(vv, 1, 1) == "$") return ""
+        rest = cmdword_static(DQ1 rest DQ1)
+        if (CMDW_UNKNOWN) return ""
+        return vv rest
+    }
+    # Accept one literal path argument. Backticks have an extra layer of
+    # backslash processing, so only their escape-free spelling is modelled.
+    function fo_capture_operand(raw, home_dir, backtick,   words, path) {
+        if (shell_words(raw, words) != 1 || redir_pos(raw) || substr(raw, 1, 1) == "#") return ""
+        if (index(raw, "$") || index(raw, BQ1) || (backtick && index(raw, "\\"))) return ""
+        path = static_path_word(words[1], home_dir)
+        return (path == UNK || path ~ /^-/) ? "" : path
+    }
+    # fo_extract_cat_file(v) -- <file> when v is exactly a $(cat <file>) /
+    # `cat <file>` substitution (bare or double-quoted as a whole), else "".
+    # Purely textual; fo_file_matches_cwd() is the only place a file is read.
+    function fo_extract_cat_file(v,   inner) {
+        if (length(v) >= 2 && substr(v, 1, 1) == DQ1 && substr(v, length(v), 1) == DQ1) v = substr(v, 2, length(v) - 2)
+        if (v ~ /^\$\(cat[ \t]+[^)]+\)$/) { inner = v; sub(/^\$\(cat[ \t]+/, "", inner); sub(/\)$/, "", inner) }
+        else if (v ~ /^`cat[ \t]+[^`]+`$/) { inner = v; sub(/^`cat[ \t]+/, "", inner); sub(/`$/, "", inner) }
+        else return ""
+        sub(/^[ \t]+/, "", inner); sub(/[ \t]+$/, "", inner)
+        return fo_capture_operand(inner, "", substr(v, 1, 1) == BQ1)
+    }
+    # Bash trims trailing newlines. Compare bytes so even an awk that
+    # truncates a record at NUL cannot trust just a prefix. For a single-line
+    # cwd the file must equal the cwd followed by all the newlines in the file.
+    function fo_file_matches_cwd(path, cwd,   file_arg, cwd_arg) {
+        if (index(cwd, "\n")) return 0
+        gsub(SQ1, SQ1 "\\" SQ1 SQ1, path)
+        gsub(SQ1, SQ1 "\\" SQ1 SQ1, cwd)
+        file_arg = SQ1 path SQ1
+        cwd_arg = SQ1 cwd SQ1
+        return system("test -f " file_arg " && { printf %s " cwd_arg "; LC_ALL=C tr -cd " \
+                      SQ1 "\\012" SQ1 " < " file_arg "; } | cmp -s - " file_arg) == 0
+    }
+    # fo_extract_realpath_path(v) -- <path> when v is exactly a
+    # $(realpath <path>) / `realpath <path>` substitution (bare or
+    # double-quoted as a whole), else "". Anchored at both ends, so a suffix
+    # after the close (W=$(realpath x)/..) is NOT this shape (loom#9317: the
+    # real value is longer than the measured span).
+    function fo_extract_realpath_path(v,   inner) {
+        if (length(v) >= 2 && substr(v, 1, 1) == DQ1 && substr(v, length(v), 1) == DQ1) v = substr(v, 2, length(v) - 2)
+        if (v ~ /^\$\(realpath[ \t]+[^)]+\)$/) { inner = v; sub(/^\$\(realpath[ \t]+/, "", inner); sub(/\)$/, "", inner) }
+        else if (v ~ /^`realpath[ \t]+[^`]+`$/) { inner = v; sub(/^`realpath[ \t]+/, "", inner); sub(/`$/, "", inner) }
+        else return ""
+        sub(/^[ \t]+/, "", inner); sub(/[ \t]+$/, "", inner)
+        return fo_capture_operand(inner, fo_home(), substr(v, 1, 1) == BQ1)
+    }
+    # fo_extract_cdpwd_open(v) -- <path> when v is the OPEN half of a
+    # NAME=$(cd <path> && pwd) / `cd <path> && pwd` assignment. ml_segment()
+    # keeps the && inside a substitution live (a smuggled command there must
+    # stay visible), so the assignment arrives cut in two: NAME="$(cd <path>
+    # here, then pwd)" as the very next non-empty segment, where the close is
+    # checked (loom#9312). FO_BT records the backtick spelling. A leading
+    # lone double quote is that same open form.
+    function fo_extract_cdpwd_open(v,   inner) {
+        FO_BT = 0
+        if (substr(v, 1, 1) == DQ1) v = substr(v, 2)
+        if (v ~ /^\$\(cd[ \t]+[^)]*$/) { inner = v; sub(/^\$\(cd[ \t]+/, "", inner) }
+        else if (v ~ /^`cd[ \t]+[^`]*$/) { inner = v; sub(/^`cd[ \t]+/, "", inner); FO_BT = 1 }
+        else return ""
+        sub(/[ \t]+$/, "", inner)
+        return fo_capture_operand(inner, fo_home(), substr(v, 1, 1) == BQ1)
+    }
+    # fo_strip_name_glue(raw) -- reduce a variable-name operand to the NAME it
+    # binds, stripping any glued unquoted redirection (`NAME<f`, `NAME<<<x`)
+    # and any array subscript (`NAME[0]`, quoted `NAME[0]`, `"NAME[$i]"`), then
+    # static-decoding quotes/escapes. Sets FO_NAME_UNDEC = 1 when the name
+    # itself cannot be decoded statically (e.g. `"$VAR"`). Only ever widens
+    # what is forgotten, so every strip fails closed.
+    function fo_strip_name_glue(raw,   tok, rp, nm) {
+        FO_NAME_UNDEC = 0
+        tok = raw
+        rp = redir_pos(tok)
+        if (rp > 0) tok = substr(tok, 1, rp - 1)
+        while (sub(/\[[^]]*\]/, "", tok)) ;
+        if (tok == "") return ""
+        nm = cmdword_static(tok)
+        if (CMDW_UNKNOWN) { FO_NAME_UNDEC = 1; return "" }
+        while (sub(/\[[^]]*\]/, "", nm)) ;
+        if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
+        return nm
+    }
+    # fo_record_assign_words(A, from, to, forget_only, poison_attr) -- record
+    # the assignment words A[from..to] into varmap, each through the carve-outs
+    # above. A bare name with no `=` (e.g. `local NAME`, `declare -a NAME`), a
+    # subscripted/array-literal/quoted-LHS/conditional binding, or a variable
+    # carrying a transforming/readonly attribute fails closed by marking NAME as
+    # AMBIG rather than leaving an earlier proven value intact.
+    function fo_record_assign_words(A, from, to, forget_only, poison_attr,   a, nj, eq, nm, val, cf, rp, op, rd) {
+        for (a = from; a <= to; a++) {
+            nj = cd_redir_skip(A, a, to)
+            if (nj == -1) { fo_clear_vars(); return }
+            if (nj != a) { a = nj - 1; continue }
+            eq = index(A[a], "=")
+            if (eq < 2) {
+                nm = fo_strip_name_glue(A[a])
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            nm = substr(A[a], 1, eq - 1)
+            if (substr(nm, length(nm), 1) == "+") {
+                nm = substr(nm, 1, length(nm) - 1)
+                sub(/\[.*$/, "", nm)
+                if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            if (index(nm, "[") > 0) {
+                sub(/\[.*$/, "", nm)
+                if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            val = substr(A[a], eq + 1)
+            if (nm in fo_attr_poison) {
+                varmap[nm] = AMBIG
+                continue
+            }
+            if (forget_only || substr(val, 1, 1) == "(") {
+                varmap[nm] = AMBIG
+                if (poison_attr) fo_attr_poison[nm] = 1
+                continue
+            }
+            # A later && operand can rely on this assignment. At the end
+            # of the chain the skipped path is possible again.
+            if (kb == "A" && !(nm in fo_before_chain))
+                fo_before_chain[nm] = (nm in varmap) ? varmap[nm] : AMBIG
+            if (fo_capture_ok && !("pwd" in FN) && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"") && \
+                curcwd != "" && curcwd != UNK && (!fo_phys_uncertain || fo_physical_dir(curcwd) == curcwd)) {
+                # loom#6724/#9885: a bare pwd prints the cwd this scan tracks
+                varmap[nm] = curcwd
+                # A lone, non-exported pwd binding cannot override inputs to
+                # a following Git fetch.
+                if (fo_command_count == 1 && m == 1 && !(nm in ENVIRON) && nm !~ /^(GIT_|HOME$|PATH$)/)
+                    fo_start_pwd_binding = 1
+            } else if (fo_capture_ok && fo_file_capture_ok && has_cat && fo_lookup_stable("cat") && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
+                # loom#7532: the file already holds the cd-proven cwd
+                varmap[nm] = curcwd
+            } else if (fo_capture_ok && has_realpath && fo_lookup_stable("realpath") && (rp = fo_extract_realpath_path(val)) != "") {
+                # loom#9312: self-contained, needs no cd trust; require a
+                # reachable directory and store its physical path
+                rd = fo_physical_dir(fo_join_path(curcwd, rp))
+                varmap[nm] = (rd != UNK) ? rd : AMBIG
+            } else if (fo_capture_ok && !("cd" in FN) && !("pwd" in FN) && (op = fo_extract_cdpwd_open(val)) != "") {
+                # loom#9312: the open half; its pwd) close is checked at the
+                # top of the next non-empty segment
+                if (fo_cd_operand_uncertain(op, 0)) {
+                    varmap[nm] = AMBIG
+                } else {
+                    pending_cdpwd_name = nm; pending_cdpwd_path = op; pending_cdpwd_bt = FO_BT
+                }
+            } else {
+                # An assignment RHS uses shell quote removal. Keep runtime
+                # expansions, assignment-specific :~ expansion, redirections
+                # and conflicting assignments unknown.
+                rd = static_path_word(val, fo_home())
+                if (rd == UNK || redir_pos(val) || index(val, ":~") || index(rd, "$") || index(rd, BQ1) || \
+                    ((nm in varmap) && varmap[nm] != rd)) rd = AMBIG
+                varmap[nm] = rd
+            }
+            if (fo_capture_ok && pending_cdpwd_name == "" && varmap[nm] != AMBIG) fo_fs_stable = 1
+            if (poison_attr) fo_attr_poison[nm] = 1
+        }
+    }
+    # fo_record_assigns(text, forget_only) -- fo_record_assign_words() over the
+    # shell words of text.
+    function fo_record_assigns(text, forget_only,   na, AW) {
+        na = shell_words(text, AW)
+        fo_record_assign_words(AW, 1, na, forget_only, 0)
+    }
+    function fo_forget_mentions(text,   v) {
+        if (text ~ /(^|[^A-Za-z0-9_])(PATH|path|BASH_CMDS|commands)([^A-Za-z0-9_]|$)/) fo_lookup_dirty = 1
+        for (v in varmap) {
+            if (text ~ ("(^|[^A-Za-z0-9_])" v "([^A-Za-z0-9_]|$)")) varmap[v] = AMBIG
+        }
+    }
+    # fo_forget_vars(T, from, to, cmd, seg) -- AMBIG every variable-name operand
+    # for builtins that bind by name (unset, read, mapfile, readarray, getopts,
+    # select, for). Strips glued redirections and array subscripts, handles
+    # glued `read -aNAME`, and fails closed on undecodable target names.
+    function fo_forget_vars(T, from, to, cmd, seg,   q, nj, tok, nm, opt, got_optstr) {
+        if (cmd == "for" || cmd == "select") {
+            if (from > to) return
+            if (cmd == "for" && substr(T[from], 1, 2) == "((") {
+                fo_forget_mentions(seg)
+                return
+            }
+            nm = fo_strip_name_glue(T[from])
+            if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+            if (nm != "") varmap[nm] = AMBIG
+            return
+        }
+        if (cmd == "read") varmap["REPLY"] = AMBIG
+        if (cmd == "getopts") {
+            got_optstr = 0
+            for (q = from; q <= to; q++) {
+                nj = cd_redir_skip(T, q, to)
+                if (nj == -1) { fo_clear_vars(); return }
+                if (nj != q) { q = nj - 1; continue }
+                if (!got_optstr) { got_optstr = 1; continue }
+                nm = fo_strip_name_glue(T[q])
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") varmap[nm] = AMBIG
+                return
+            }
+            return
+        }
+        for (q = from; q <= to; q++) {
+            nj = cd_redir_skip(T, q, to)
+            if (nj == -1) { fo_clear_vars(); return }
+            if (nj != q) { q = nj - 1; continue }
+            tok = T[q]
+            if (substr(tok, 1, 1) == "-") {
+                if (tok == "--") {
+                    for (q = q + 1; q <= to; q++) {
+                        nj = cd_redir_skip(T, q, to)
+                        if (nj == -1) { fo_clear_vars(); return }
+                        if (nj != q) { q = nj - 1; continue }
+                        nm = fo_strip_name_glue(T[q])
+                        if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                        if (nm != "") varmap[nm] = AMBIG
+                    }
+                    return
+                }
+                if (cmd == "read") {
+                    opt = tok
+                    if (sub(/^-[rseE]*a/, "", opt) && opt != "") {
+                        nm = fo_strip_name_glue(opt)
+                        if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                        if (nm != "") varmap[nm] = AMBIG
+                        continue
+                    }
+                    if (tok ~ /^-[rseE]*[dinNptu]$/) { q++; continue }
+                } else if (cmd == "mapfile" || cmd == "readarray") {
+                    if (tok ~ /^-[t]*[dnOsuCc]$/) { q++; continue }
+                }
+                continue
+            }
+            nm = fo_strip_name_glue(tok)
+            if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+            if (nm != "") varmap[nm] = AMBIG
+        }
+    }
+    # fo_forget_printf(T, from, to) -- AMBIG any variable bound by `printf -v`,
+    # covering both standalone `-v NAME` and glued `-vNAME`, with or without
+    # subscripts, redirections, quoting or dynamic targets.
+    function fo_forget_printf(T, from, to,   q, nj, tok, rp, opt, target, nm, c1, c2) {
+        for (q = from; q <= to; q++) {
+            nj = cd_redir_skip(T, q, to)
+            if (nj == -1) { fo_clear_vars(); return }
+            if (nj != q) { q = nj - 1; continue }
+            tok = T[q]
+            rp = redir_pos(tok)
+            if (rp > 0) tok = substr(tok, 1, rp - 1)
+            if (tok == "") continue
+            opt = cmdword_static(tok)
+            if (!CMDW_UNKNOWN && opt == "--") break
+            if (!CMDW_UNKNOWN && opt == "-v") {
+                if (q < to) {
+                    nm = fo_strip_name_glue(T[q + 1])
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                    if (nm != "") varmap[nm] = AMBIG
+                    q++
+                }
+                continue
+            }
+            if (!CMDW_UNKNOWN && substr(opt, 1, 2) == "-v" && length(opt) > 2) {
+                nm = fo_strip_name_glue(substr(opt, 3))
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") varmap[nm] = AMBIG
+                continue
+            }
+            if (CMDW_UNKNOWN) {
+                target = tok
+                if (length(target) >= 2) {
+                    c1 = substr(target, 1, 1); c2 = substr(target, length(target), 1)
+                    if ((c1 == DQ1 && c2 == DQ1) || (c1 == SQ1 && c2 == SQ1)) target = substr(target, 2, length(target) - 2)
+                }
+                if (substr(target, 1, 2) == "-v" && length(target) > 2) {
+                    nm = fo_strip_name_glue(substr(target, 3))
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                    if (nm != "") varmap[nm] = AMBIG
+                    continue
+                }
+            }
+        }
+    }
+    # fo_check_rebind(T, m, seg, base_fonly) -- keep varmap fail-closed across
+    # every non-git segment that can rebind or shadow a shell variable. Strips
+    # compound/function/negation prefixes, leading redirections, assignment
+    # prefixes and wrapper builtins before inspecting the actual builtin.
+    function fo_check_rebind(T, m, seg, base_fonly,   s, ns, stripped, bw, brp, bq, decl_fonly, decl_poison, opt, v, rk) {
+        # Automatic fd redirection `{VAR}>...` on any command mutates VAR.
+        for (s = 1; s <= m; s++) {
+            if (match(T[s], /^\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/)) {
+                v = substr(T[s], 2, RLENGTH - 3)
+                varmap[v] = AMBIG
+            }
+        }
+        s = 1
+        stripped = 0
+        while (s <= m) {
+            if (T[s] == "if" || T[s] == "then" || T[s] == "elif" || T[s] == "else" || \
+                T[s] == "do" || T[s] == "while" || T[s] == "until" || T[s] == "!" || T[s] == "{") {
+                stripped = 1; s++; continue
+            }
+            if (T[s] == "function") {
+                stripped = 1; s++
+                if (s <= m) {
+                    bw = T[s++]; sub(/\(\)$/, "", bw)
+                    FN[bw] = 1
+                }
+                if (s <= m && T[s] == "()") s++
+                continue
+            }
+            if (T[s] ~ /^[A-Za-z_][A-Za-z0-9_.:+@%-]*\(\)$/) {
+                FN[substr(T[s], 1, length(T[s]) - 2)] = 1
+                stripped = 1; s++; continue
+            }
+            if (s < m && T[s] ~ /^[A-Za-z_][A-Za-z0-9_.:+@%-]*$/ && T[s + 1] == "()") {
+                FN[T[s]] = 1
+                stripped = 1; s += 2; continue
+            }
+            ns = cd_redir_skip(T, s, m)
+            if (ns == -1) { fo_clear_vars(); return }
+            if (ns != s) { stripped = 1; s = ns; continue }
+            break
+        }
+        if (s > m) return
+        if (stripped) {
+            bq = s
+            while (bq <= m && T[bq] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) bq++
+            if (bq > s) {
+                rk = bq
+                while (rk <= m) {
+                    ns = cd_redir_skip(T, rk, m)
+                    if (ns == -1 || ns == rk) break
+                    rk = ns
+                }
+                if (rk > m) {
+                    fo_record_assign_words(T, s, bq - 1, 1, 0)
+                    return
+                }
+                for (ns = s; ns < bq; ns++) {
+                    fo_note_lookup_prefix(T[ns])
+                    if (T[ns] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(T, ns, ns, 1, 0)
+                }
+                s = bq
+                if (s > m) return
+            }
+            while (s <= m) {
+                bw = cmdword_static(T[s])
+                if (CMDW_UNKNOWN) { fo_clear_vars(); return }
+                if (bw == "command" || bw == "builtin" || bw == "exec" || bw == "noglob" || bw == "time") {
+                    s++
+                    while (s <= m && T[s] ~ /^-/) s++
+                    continue
+                }
+                break
+            }
+            if (s > m) return
+        }
+        bw = T[s]
+        brp = redir_pos(bw)
+        if (brp > 0) bw = substr(bw, 1, brp - 1)
+        if (bw == "") return
+        if (substr(bw, 1, 2) == "((") {
+            fo_forget_mentions(seg)
+            return
+        }
+        bw = cmdword_static(bw)
+        if (CMDW_UNKNOWN) { fo_clear_vars(); return }
+        if (bw == "unset" || bw == "read" || bw == "mapfile" || bw == "readarray" || \
+            bw == "for" || bw == "getopts" || bw == "select") {
+            fo_forget_vars(T, s + 1, m, bw, seg)
+        } else if (bw == "eval" || bw == "source" || bw == "." || (bw in FN)) {
+            fo_clear_vars()
+        } else if (bw == "hash" || bw == "alias" || bw == "enable") {
+            fo_lookup_dirty = 1
+        } else if (bw == "export" || bw == "local" || bw == "declare" || bw == "typeset" || bw == "readonly") {
+            # Allowlist only declaration forms whose scope and value-preserving
+            # semantics are portable across bash 3.2/5 and zsh: plain export,
+            # plain readonly (with sticky poison for later rebinds), and
+            # declare/typeset with no flags or only -x / --. Top-level local
+            # fails, and any other flag (-i/-l/-u/-n/-a/-A/-p/-f/-g/+/invalid)
+            # either transforms the value or can fail, so it fails closed and
+            # poisons sticky attributes on the named variables.
+            decl_fonly = (base_fonly || stripped || bw == "local")
+            decl_poison = (bw == "readonly")
+            for (bq = s + 1; bq <= m; bq++) {
+                ns = cd_redir_skip(T, bq, m)
+                if (ns == -1 || ns != bq || redir_pos(T[bq]) > 0) { decl_fonly = 1; break }
+            }
+            for (bq = s + 1; bq <= m; bq++) {
+                ns = cd_redir_skip(T, bq, m)
+                if (ns > bq) { bq = ns - 1; continue }
+                if (T[bq] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) break
+                opt = cmdword_static(T[bq])
+                # A nameref can redirect every subsequent assignment or builtin
+                # write to a different name, including a name assigned later.
+                if (bw ~ /^(declare|typeset|local)$/ && (CMDW_UNKNOWN || opt ~ /^-[^-]*n/)) {
+                    fo_clear_vars()
+                    fo_has_nameref = 1
+                    return
+                }
+                if (CMDW_UNKNOWN) { decl_fonly = 1; decl_poison = 1; break }
+                if (opt == "--") { bq++; break }
+                if (opt ~ /^[-+]/) {
+                    if ((bw == "declare" || bw == "typeset") && opt ~ /^-x+$/) continue
+                    decl_fonly = 1
+                    decl_poison = 1
+                    continue
+                }
+                break
+            }
+            fo_record_assign_words(T, bq, m, decl_fonly, decl_poison)
+        } else if (bw == "printf") {
+            fo_forget_printf(T, s + 1, m)
+        } else if (bw == "let") {
+            fo_forget_mentions(seg)
+        } else if (bw == "coproc") {
+            varmap["COPROC"] = AMBIG
+            if (s + 1 <= m) {
+                v = fo_strip_name_glue(T[s + 1])
+                if (v != "") varmap[v] = AMBIG
+            }
+        } else if (bw == "wait") {
+            for (bq = s + 1; bq <= m; bq++) {
+                if (T[bq] == "-p" && bq < m) {
+                    v = fo_strip_name_glue(T[bq + 1])
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                    if (v != "") varmap[v] = AMBIG
+                    bq++
+                } else if (T[bq] ~ /^-p.+/) {
+                    v = fo_strip_name_glue(substr(T[bq], 3))
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                    if (v != "") varmap[v] = AMBIG
+                }
+            }
+        } else if (bw == "set") {
+            for (bq = s + 1; bq <= m; bq++) {
+                ns = cd_redir_skip(T, bq, m)
+                if (ns == -1) { fo_phys_uncertain = 1; break }
+                if (ns > bq) { bq = ns - 1; continue }
+                opt = cmdword_static(T[bq])
+                if (CMDW_UNKNOWN) { fo_phys_uncertain = 1; break }
+                if (opt == "--" || opt == "-") break
+                if (opt !~ /^[-+]/) break
+                if (opt ~ /^-[^-]*P/) fo_phys_uncertain = 1
+                if (opt ~ /^-[^-]*o$/ && bq < m) {
+                    v = cmdword_static(T[bq + 1])
+                    if (CMDW_UNKNOWN || v == "physical") fo_phys_uncertain = 1
+                    bq++
+                }
+            }
+        } else if (bw == "setopt") {
+            fo_phys_uncertain = 1
+        }
+    }
+    # Track shell grammar only to decide whether a path binding can escape
+    # this segment. The force-command scanner still visits every ml_segment,
+    # including the commands inside substitutions.
+    function fo_track_scope(W, nw,   w, tok, rp, cmdpos, scoped) {
+        cmdpos = 1
+        scoped = (fo_level > 0)
+        for (w = 1; w <= nw; w++) {
+            tok = W[w]
+            if (tok == "(") {
+                fo_close[++fo_level] = ")"
+                scoped = 1; cmdpos = 1
+            } else if (tok == ")") {
+                # Array and arithmetic parentheses have their own openers.
+                # A case pattern terminator cannot close an enclosing subshell.
+                if (fo_close[fo_level] == ")") fo_level--
+                cmdpos = 1
+            } else if (cmdpos) {
+                rp = redir_pos(tok)
+                if (rp > 1) tok = substr(tok, 1, rp - 1)
+                if (tok == "time") {
+                    if (W[w + 1] == "-p") w++
+                    if (W[w + 1] == "--") w++
+                    continue
+                }
+                if (tok ~ /^(then|elif|else|do|!)$/) continue
+                if (tok == "if") fo_close[++fo_level] = "fi"
+                else if (tok ~ /^(while|until|for|select)$/) fo_close[++fo_level] = "done"
+                else if (tok == "case") fo_close[++fo_level] = "esac"
+                else if (tok == "{") fo_close[++fo_level] = "}"
+                else if (fo_level && tok == fo_close[fo_level]) fo_level--
+                else { cmdpos = 0; continue }
+                scoped = 1
+                cmdpos = (tok ~ /^(if|while|until)$/ || tok == "{")
+            }
+        }
+        return scoped
+    }
+    # A builtin no-op with literal arguments, or a bare wait after already
+    # checked jobs, cannot change the checkout. Redirections and expansions can.
+    function fo_inert_segment(T, m,   first, q) {
+        first = 1
+        if (T[1] ~ /^[A-Za-z_][A-Za-z0-9_]*\(\)$/ && T[2] == "{") first = 3
+        if (first > m || (m == 1 && T[1] == "}" && fo_scoped[i])) return 1
+        if (T[first] in FN) return 0
+        if (T[first] == "wait") return first == m
+        if (T[first] !~ /^(:|true|false)$/) return 0
+        for (q = first + 1; q <= m; q++) {
+            if (redir_pos(T[q])) return 0
+            cmdword_static(T[q])
+            if (CMDW_UNKNOWN) return 0
+        }
+        return 1
+    }
+    # Annotate outer list boundaries once. Inner separators remain visible
+    # to operation detection but cannot end a foreground/background list.
+    function fo_mark_lists(buf, SK, n,   first, j, last, W, nw, k, op, continued, marked) {
+        first = 1
+        for (j = 1; j <= n; j = last + 1) {
+            nw = shell_words(buf, W, j, SK)
+            last = SW_LAST
+            # If word boundaries are ambiguous, even the earlier operands of
+            # this list could be backgrounded. Continue detecting operations,
+            # but stop deriving path proofs from here.
+            if (SW_OPEN || SW_UNCERTAIN) {
+                for (k = first; k <= n; k++) fo_scoped[k] = 1
+                return
+            }
+            # Count words in the entire outer command, including a split
+            # cd/pwd capture. A sibling substitution or redirection could
+            # change the filesystem before the captured directory is used.
+            if (W[nw] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
+                (nw == 1 || (W[1] ~ /^(export|readonly|declare|typeset)$/ &&
+                (nw == 2 || (nw == 3 && W[2] ~ /^(--|-x)$/))))) fo_single_binding[j] = 1
+            if (fo_track_scope(W, nw)) fo_scoped[j] = 1
+            for (k = j + 1; k <= last; k++) fo_scoped[k] = 1
+            if (SW_ARITH != "") fo_arithmetic[j] = SW_ARITH
+
+            op = SK[last + 1]
+            if (op == "B") {
+                for (k = (first > marked ? first : marked + 1); k <= last; k++) fo_background[k] = 1
+                marked = last
+            }
+            if (nw) continued = 0
+            if (op == "A" || op == "O" || op == "P") continued = 1
+            if (!fo_level && (op == "S" || op == "B" || (op == "N" && !continued))) first = last + 1
+        }
+    }
     BEGIN {
         SEP = sprintf("%c", 31)  # US (unit separator) — non-whitespace so bash
                                  # read does not trim an empty cpath.
         buf = ""
-        curcwd = startcwd
         UNK = unknown_cwd()
+        curcwd = checked_path(ENVIRON["FO_START_CWD"])
+        home = ENVIRON["FO_HOME"]
+        fo_fs_stable = fo_cd_only
         # cpath sentinel for a force op whose git word, global option or
         # subcommand cannot be decoded statically (repo#612). Must stay
         # byte-equal to the shell-side _LOOM_UNDECODABLE_FORCE_OP.
         FO_UNDEC = sprintf("%c", 14) "LOOM_UNDECODABLE_FORCE_OP"
         SQ1 = sprintf("%c", 39)
+        DQ1 = sprintf("%c", 34)
+        BQ1 = sprintf("%c", 96)
+        # loom#6152: varmap / cd_proven / the open NAME=$(cd <path>) carry
+        # (loom#9312). AMBIG marks a name whose value this scan cannot trust.
+        split("", varmap)
+        nshell = split(ENVIRON["FO_SHELL_PARAMS"], shell_names)
+        for (j = 1; j <= nshell; j++) fo_attr_poison[shell_names[j]] = 1
+        AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
+        cd_proven = 0
+        fo_env_dirty = 0
+        pending_cdpwd_name = ""
+        pending_cdpwd_path = ""
+        pending_cdpwd_bt = 0
     }
     # Slurp the whole (possibly multi-line) command, then segment ONCE with the
     # shared quote-aware lexer (#71) so a multi-line quoted DATA literal whose
@@ -3250,18 +4151,75 @@ parse_force_ops() {
     END {
         n = ml_segment(buf, segs)
         flow_ml_kinds(buf, n, SK)
+        fo_mark_lists(buf, SK, n)
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
+            if (sub(/^sudo[ \t]+/, "", seg)) { fo_cd_only = 0; fo_fs_stable = 0 }
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context shared with the other cwd
             # trackers (see flow_begin / flow_cd in _CDWORD_AWK).
-            if (flow_begin(SK[i], seg)) curcwd = UNK
+            if (flow_begin(SK[i], seg)) { curcwd = UNK; cd_proven = 0 }
             kb = FL_EFF
-            m = split(seg, toks, /[ \t]+/)
+            m = shell_words(seg, toks)
             if (m == 0) continue
+            # A stripped comment can leave an empty segment between commands.
+            fo_command_count++
             flow_track(seg)
+            cdk = cd_word_class(toks, m, 1)
+            # Carry preflight filesystem evidence only through plain cd,
+            # proven single assignments and inert syntax. Other commands
+            # can change which directory a subsequent lookup reaches.
+            fo_prefix_stable = fo_fs_stable
+            fetch_operand = next_fetch_operand
+            next_fetch_operand = ""
+            fo_capture_ok = (fo_prefix_stable && fo_single_binding[i])
+            fo_fs_stable = (fo_prefix_stable && fo_inert_segment(toks, m))
+            # Read a preflight file only after a prefix of plain literal cd
+            # commands. Another command or a sibling assignment can change it.
+            fo_file_capture_ok = (fo_cd_only && cd_proven && !SW_OPEN && \
+                (m == 1 || (m == 2 && toks[1] ~ /^(export|readonly|declare|typeset)$/)))
+            fo_cd_only = (fo_cd_only && cdk == "cd" && CDW_IDX == 1 && static_path_word(CDW_ARG, fo_home()) != UNK)
+            fo_in_bg = fo_background[i]
+            if (i in fo_arithmetic) fo_forget_mentions(fo_arithmetic[i])
+            # loom#9312: the previous non-empty segment left an OPEN
+            # NAME=$(cd <path> half. This one must be its pwd) / pwd` close,
+            # and only across a && / ; / newline split (loom#9405): a pipe or
+            # background split runs pwd in another shell and || skips it, so
+            # NAME is then the outer cwd or empty -- never the captured path.
+            # A refused close poisons the name too: the shell DID reassign it,
+            # and an earlier value must not survive into an allow.
+            if (pending_cdpwd_name != "") {
+                cseg = segs[i]
+                sub(/^[ \t]+/, "", cseg)
+                sub(/[ \t]+$/, "", cseg)
+                cdpwd_closed = 0
+                if (match(cseg, (pending_cdpwd_bt ? "^pwd[ \t]*`" : "^pwd[ \t]*\\)"))) {
+                    crest = substr(cseg, RSTART + RLENGTH)
+                    if (crest == "" || crest == DQ1) cdpwd_closed = 1
+                }
+                if (SK[i] != "A" && SK[i] != "S" && SK[i] != "N") cdpwd_closed = 0
+                if (cdpwd_closed) {
+                    cdpwd_dir = fo_logical_cd(curcwd, pending_cdpwd_path)
+                    after_close = flow_next_kind(SK, i, n)
+                    varmap[pending_cdpwd_name] = (cdpwd_dir == UNK || after_close == "P" || after_close == "B" || after_close == "O" || fo_in_bg) ? AMBIG : cdpwd_dir
+                    # Only a stable prefix and a lone assignment can open
+                    # this capture. The verified pwd close completes it.
+                    fo_fs_stable = (varmap[pending_cdpwd_name] != AMBIG)
+                    pending_cdpwd_name = ""
+                    continue
+                }
+                varmap[pending_cdpwd_name] = AMBIG
+                pending_cdpwd_name = ""
+            }
+            # The close above is inside a captured command. Only an outer
+            # list boundary joins the taken and skipped assignment paths.
+            if (kb != "A") {
+                for (nm in fo_before_chain) {
+                    if (varmap[nm] != fo_before_chain[nm]) varmap[nm] = AMBIG
+                    delete fo_before_chain[nm]
+                }
+            }
             # cd-TRACKING (#350): thread a `cd DIR &&`/`cd DIR;` prefix earlier
             # in the SAME compound command through to later force-op segments —
             # mirrors extract_write_targets()/resolve_stash_cwd()s identical
@@ -3283,23 +4241,26 @@ parse_force_ops() {
             # repo#612: an "unknown" segment is NOT skipped. Its command word
             # may itself be git (`$G reset --hard`), so it falls through to
             # the classification below, which fails closed on it.
-            cdk = cd_seg_class(seg)
-            if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK }
+            if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK; cd_proven = 0 }
             if (cdk == "cd") {
-                if (flow_cd(kb, flow_next_kind(SK, i, n))) { curcwd = UNK; continue }
-                cdtok = CDW_ARG
-                if (cdtok != "" && cdtok != "-") {
-                    cdarg = expand_cd_arg(cdtok, home)
-                    cdclass = strip_cd_quoting(cdarg)
-                    cdbase = curcwd
-                    if (cdclass ~ /^\//) {
-                        curcwd = cdarg
-                    } else if (curcwd != "" && curcwd != UNK) {
-                        curcwd = curcwd "/" cdarg
-                    }
-                    # repo#625: a cd to a missing directory fails and stays put
-                    if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
+                if (fo_scoped[i] || skip_assign_words(seg) > 1 || \
+                    flow_cd(kb, fo_in_bg ? "B" : flow_next_kind(SK, i, n))) {
+                    curcwd = UNK; cd_proven = 0; continue
                 }
+                cdbase = curcwd
+                cddir = fo_path_operand(CDW_ARG)
+                fo_cwd_from_binding = (fo_saved_operand != "" || (fo_cwd_from_binding && cddir !~ /^\//))
+                if (!fo_prefix_stable || fo_cd_operand_uncertain(cddir, CDW_ENDOPTS)) {
+                    curcwd = UNK
+                } else if (CDW_PHYS) {
+                    curcwd = fo_physical_dir(fo_join_path(cdbase, cddir))
+                } else {
+                    curcwd = fo_logical_cd(cdbase, cddir)
+                }
+                # cd_proven (loom#6724/#7532): the tracked cwd was set by a cd
+                # this scan followed, not merely seeded from the invocation cwd.
+                cd_proven = (curcwd != "" && curcwd != UNK)
+                fo_fs_stable = cd_proven
                 continue
             }
             # repo#612: the command word, the global options, the subcommand
@@ -3319,6 +4280,16 @@ parse_force_ops() {
             # select the repository and work tree exactly like --git-dir and
             # --work-tree (repo#202/#204 precedent in resolve_stash_cwd()).
             aoff = skip_assign_words(seg)
+            # loom#6152: a PURE assignment segment (nothing but NAME=value
+            # words) takes effect before the next segment runs, so its
+            # statically known values may feed a later $NAME. Inside an opaque
+            # or conditional construct, subshell, pipeline or background list,
+            # record only as AMBIG (poison prior values without proving new
+            # ones). An assignment PREFIX (`F=1 cmd ...`) is deliberately NOT
+            # recorded: the "$F" of cmd itself is expanded from the OUTER value,
+            # and the prefix does not outlive cmd.
+            fo_fonly = (FL_OPQ > 0 || fo_scoped[i] || (i in fo_arithmetic) || fo_has_nameref || kb == "O" || kb == "P" || flow_next_kind(SK, i, n) == "P" || fo_in_bg)
+            if (aoff > 1 && substr(seg, aoff) ~ /^[ \t]*$/) fo_record_assigns(substr(seg, 1, aoff - 1), fo_fonly)
             if (aoff > length(seg)) continue
             envgd_raw = ""; envwt_raw = ""; envgd_set = 0; envwt_set = 0
             # An appending GIT_DIR+=x depends on the inherited value, so its
@@ -3326,6 +4297,7 @@ parse_force_ops() {
             if (aoff > 1) {
                 na = shell_words(substr(seg, 1, aoff - 1), AW)
                 for (a = 1; a <= na; a++) {
+                    fo_note_lookup_prefix(AW[a])
                     if (AW[a] ~ /^GIT_DIR\+?=/) { envgd_raw = AW[a]; sub(/^GIT_DIR\+?=/, "", envgd_raw); envgd_set = 1; if (AW[a] ~ /^GIT_DIR\+=/) envgd_raw = "$" }
                     else if (AW[a] ~ /^GIT_WORK_TREE\+?=/) { envwt_raw = AW[a]; sub(/^GIT_WORK_TREE\+?=/, "", envwt_raw); envwt_set = 1; if (AW[a] ~ /^GIT_WORK_TREE\+=/) envwt_raw = "$" }
                 }
@@ -3350,6 +4322,24 @@ parse_force_ops() {
                 m = shell_words(substr(rseg, skip_assign_words(rseg)), T)
             }
             if (m == 0) continue
+            if (aoff > 1) {
+                # Array literal (`NAME=(a b)`) or pure assignment with trailing
+                # redirections (`NAME=/x >/dev/null`): both mutate NAME in THIS
+                # shell even though tokens follow skip_assign_words().
+                for (a = 1; a <= na; a++) {
+                    if (AW[a] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(AW, a, a, 1, 0)
+                }
+                rk = 1
+                while (rk <= m) {
+                    rnext = cd_redir_skip(T, rk, m)
+                    if (rnext == -1 || rnext == rk) break
+                    rk = rnext
+                }
+                if (rk > m) {
+                    fo_record_assign_words(AW, 1, na, 1, 0)
+                    continue
+                }
+            }
             # repo#633: look through command / env / exec / nice / nohup /
             # time / builtin / noglob (and a sudo behind one of them) to the
             # word they run, so `env git reset --hard` is the same force op
@@ -3359,6 +4349,7 @@ parse_force_ops() {
             if (FW_NOTRUN) continue
             if (FW_UNDEC) {
                 if (fo_undec_hit(T, m)) print FO_UNDEC SEP "@HEAD@"
+                fo_clear_vars()     # what runs here is unknown: it may assign
                 continue
             }
             if (fs > m) continue
@@ -3372,9 +4363,17 @@ parse_force_ops() {
                 # fail closed when a decoded push/reset word AND a force flag
                 # follow it.
                 if (fo_any_sub(T, 2, m) && fo_any_force(T, 2, m)) print FO_UNDEC SEP "@HEAD@"
+                fo_clear_vars()     # or anything else, a function included
                 continue
             }
-            if (gw != "git") continue
+            if (gw != "git") {
+                # loom#6152: an external command cannot touch the variables of
+                # THIS shell, but shell builtins and compound constructs can, so
+                # each is modelled conservatively -- a value the shell may have
+                # changed or shadowed is never trusted afterwards.
+                fo_check_rebind(T, m, seg, fo_fonly)
+                continue
+            }
             # Walk the global options between `git` and the subcommand with
             # their real arity (git.c handle_options): -C, -c, --git-dir,
             # --work-tree, --namespace, --super-prefix, --config-env and
@@ -3391,6 +4390,9 @@ parse_force_ops() {
             # the loop. A command-line flag overrides the environment, and a
             # later flag overrides an earlier one.
             proccwd = FW_CWD
+            # A shell cd through a saved path can feed Git without a -C.
+            uses_binding = fo_cwd_from_binding
+            stale_binding = (uses_binding && !fo_prefix_stable)
             gd_raw = envgd_raw; gd_set = envgd_set
             wt_raw = envwt_raw; wt_set = envwt_set
             undec = 0
@@ -3415,7 +4417,11 @@ parse_force_ops() {
                 if (CMDW_UNKNOWN) { undec = 1; break }
                 if (t == "-C") {
                     if (k + 1 > m) break
-                    proccwd = fo_join(proccwd, T[k + 1])
+                    proccwd = fo_join_path(proccwd, fo_path_operand(T[k + 1]))
+                    if (fo_saved_operand != "") {
+                        uses_binding = 1
+                        if (!fo_prefix_stable && T[k + 1] != fetch_operand) stale_binding = 1
+                    }
                     k += 2; continue
                 }
                 if (t == "--git-dir" || t == "--work-tree") {
@@ -3446,6 +4452,14 @@ parse_force_ops() {
                 if (fo_any_force(T, k + 1, m)) print FO_UNDEC SEP "@HEAD@"
                 continue
             }
+            # #9885: a lone pwd binding followed by a plain fetch in that
+            # directory preserves its checkout for the next Git command.
+            # Never renew the general filesystem proof or trust new captures.
+            if (plain_fetch && fo_command_count == 2 && fo_start_pwd_binding && fo_prefix_stable && !fo_fonly &&
+                toks[1] == "git" && toks[2] == "-C" && toks[4] == "fetch" &&
+                toks[5] == "origin" && m == 5 && fs == 1 && aoff == 1 &&
+                fo_lookup_stable("git") && fo_saved_operand == ENVIRON["FO_START_CWD"])
+                next_fetch_operand = toks[3]
             if (subcmd != "push" && subcmd != "reset") continue
             # Resolve the repository / work-tree selectors against the final
             # process cwd. Anything that cannot be resolved statically makes
@@ -3454,7 +4468,9 @@ parse_force_ops() {
             # given, and the work tree when none is given); gdir / wtree are
             # emitted as extra fields so the caller resolves the branch from
             # the repository git will really use.
-            cpath = proccwd
+            # The binding proves the path text. Looking up its checkout and
+            # branch requires evidence that is still current at the force op.
+            cpath = (stale_binding || (uses_binding && !fo_plain_use())) ? UNK : proccwd
             gdir = ""; wtree = ""
             if (gd_set) gdir = fo_join(proccwd, gd_raw)
             if (wt_set) wtree = fo_join(proccwd, wt_raw)
@@ -3536,7 +4552,7 @@ parse_force_ops() {
                 }
             }
         }
-    }'
+    }')
 }
 
 # Redact the quoted VALUES of known text-carrying flags (--body, -m/--message,
@@ -7724,8 +8740,9 @@ function cd_skip_prefix(toks, j, m,   nj) {
 # -P operand containing dot-dot whose physical meaning differs from the logical
 # one, or a directory-stack operand +N / -N / ~+ / ~- (repo#626)), 1
 # otherwise. After -- a leading dash is an operand.
-function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done) {
+function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci, ch) {
     CDW_ARG = ""
+    CDW_PHYS = 0
     opts = 0
     nopd = 0
     physical = 0
@@ -7756,7 +8773,11 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done) {
                 # fail in some of them (cwd unchanged), so they are unprovable
                 # (repo#611 review).
                 if (w !~ /^-[LP]+$/) return 0
-                if (w ~ /P/) physical = 1
+                for (ci = 2; ci <= length(w); ci++) {
+                    ch = substr(w, ci, 1)
+                    if (ch == "P") { physical = 1; CDW_PHYS = 1 }
+                    else if (ch == "L") { CDW_PHYS = 0 }
+                }
                 opts = 1
                 p++
                 continue
@@ -7769,6 +8790,7 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done) {
     if (nopd > 1) return 0
     if (opts && nopd == 0) return 0
     if (physical && CDW_ARG ~ /\.\./) return 0
+    CDW_ENDOPTS = done
     if (CDW_ARG == "-") return 0
     # repo#626: in zsh (the default Bash-tool shell on macOS) `cd +N` and
     # `cd -N` select entry N of the directory stack, and zsh honors that even
@@ -7788,6 +8810,7 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_ARG = ""
     CDW_LEAD = 0
     CDW_REDIR = 0
+    CDW_PHYS = 0
     pre = 0
     j = cd_skip_prefix(toks, start, m)
     if (j == -1) return "unknown"
@@ -7927,7 +8950,10 @@ function cd_seg_class(mseg,   off, cm, j) {
 # double quotes, a backslash escape, $( ), ${ } or backticks do not. An
 # unterminated construct simply runs to the end of the segment. Nothing is
 # expanded or evaluated.
-function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ, DQ, BQ) {
+# With first_seg and the segment kinds, read from that offset in the original buffer
+# through its first outer separator. SW_LAST includes all the inner fragments.
+# Expose unquoted grouping tokens and collect live arithmetic for path proofs.
+function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -7936,15 +8962,43 @@ function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ
     split("", par)
     split("", kind)
     n = length(s)
+    SW_LAST = first_seg
+    SW_ARITH = ""
+    SW_UNCERTAIN = 0
     cnt = 0
     w = ""
     inw = 0
     lvl = 0
     qs[0] = ""
-    for (i = 1; i <= n; i++) {
+    for (i = (first_seg ? ml_segbeg[first_seg] : 1); i <= n; i++) {
         c = substr(s, i, 1)
         nx = (i < n) ? substr(s, i + 1, 1) : ""
         q = qs[lvl]
+        if (first_seg) {
+            # Comments, heredocs and case patterns inside a substitution
+            # need shell grammar to distinguish data from a closing delimiter.
+            if (lvl && q == "" && (c == "#" || (c == "<" && nx == "<") ||
+                (c == "c" && substr(s, i, 4) == "case" && substr(s, i + 4, 1) ~ /[ \t\n<>]/))) SW_UNCERTAIN = 1
+            # A backslash can consume a separator before this iteration.
+            while (ml_segsep[SW_LAST] < i) SW_LAST++
+            if (ml_segsep[SW_LAST] == i) {
+                # An ampersand in a redirection belongs to the current word.
+                if (lvl == 0 && q == "" && kinds[SW_LAST + 1] != "R") break
+                SW_LAST++
+            }
+            if (q != SQ && c == "\\" && nx == "\n") { i++; continue }
+        }
+        if (first_seg && lvl == 0 && q == "") {
+            if (!inw && c == "#") {
+                while (ml_segsep[SW_LAST] <= n && substr(s, ml_segsep[SW_LAST], 1) != "\n") SW_LAST++
+                break
+            }
+            if (c == "(" || c == ")") {
+                if (inw) { W[++cnt] = w; w = ""; inw = 0 }
+                W[++cnt] = c
+                continue
+            }
+        }
         if (lvl == 0 && q == "" && (c == " " || c == "\t")) {
             if (inw) { W[++cnt] = w; w = ""; inw = 0 }
             continue
@@ -7958,20 +9012,25 @@ function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ
         } else {
             if (c == SQ) { qs[lvl] = SQ; w = w c; continue }
             if (c == DQ) { qs[lvl] = DQ; w = w c; continue }
-            if (lvl > 0 && kind[lvl] == "P") {
-                if (c == "(") { par[lvl]++; w = w c; continue }
-                if (c == ")") { if (par[lvl] > 0) par[lvl]--; else lvl--; w = w c; continue }
-            }
-            if (lvl > 0 && kind[lvl] == "C") {
-                if (c == "{") { par[lvl]++; w = w c; continue }
-                if (c == "}") { if (par[lvl] > 0) par[lvl]--; else lvl--; w = w c; continue }
+            if (lvl > 0 && kind[lvl] != "B") {
+                if (c == kind[lvl]) { par[lvl]++; w = w c; continue }
+                if (c == closer[lvl]) {
+                    if (par[lvl] > 0) par[lvl]--
+                    else {
+                        if (arith[lvl]) SW_ARITH = SW_ARITH " " substr(s, arith[lvl], i - arith[lvl] + 1)
+                        lvl--
+                    }
+                    w = w c; continue
+                }
             }
         }
-        if (c == "$" && (nx == "(" || nx == "{")) {
+        if (c == "$" && (nx == "(" || nx == "{" || (first_seg && nx == "["))) {
             lvl++
             qs[lvl] = ""
             par[lvl] = 0
-            kind[lvl] = (nx == "(") ? "P" : "C"
+            kind[lvl] = nx
+            closer[lvl] = (nx == "(") ? ")" : (nx == "{" ? "}" : "]")
+            arith[lvl] = (first_seg && (nx == "[" || substr(s, i, 3) == "$((")) ? i : 0
             w = w c nx
             i++
             continue
@@ -8016,7 +9075,10 @@ function static_path_word(tok, home,   pre, rest, d) {
     }
     d = (rest == "") ? "" : cmdword_static(rest)
     if (rest != "" && CMDW_UNKNOWN) return unknown_cwd()
-    d = pre d
+    return checked_path(pre d)
+}
+# A decoded path must fit in one output field.
+function checked_path(d) {
     if (index(d, "\n") || index(d, sprintf("%c", 31)) || index(d, sprintf("%c", 14))) return unknown_cwd()
     return d
 }
@@ -8030,9 +9092,10 @@ function static_path_word(tok, home,   pre, rest, d) {
 # An operand that is not statically decodable is left to the existing
 # unknown/fresh-root handling (returns 0). The path goes to test as a single
 # quoted argument, never through eval.
-function cd_unreached(cdarg, base, ka, home,   d, q, sq) {
-    if (ka == "A") return 0
-    d = static_path_word(cdarg, home)
+function cd_unreached(cdarg, base, ka, home) {
+    return ka != "A" && cd_path_missing(static_path_word(cdarg, home), base)
+}
+function cd_path_missing(d, base,   q, sq) {
     if (d == "" || d == unknown_cwd()) return 0
     if (substr(d, 1, 1) != "/") {
         if (substr(base, 1, 1) != "/") return 0
