@@ -4157,78 +4157,48 @@ mask_ask_positional_args() {
     }'
 }
 
-# Mask standalone dead variable assignments (`NAME="..."` / `NAME='...'`, with
-# optional `export `) whose value carries no live substitution and whose
-# variable is never read (`$NAME` / `${NAME}`) anywhere in the true original
-# command $2 (loom#6269, #7498). Fails closed on any live subst, unterminated
-# quote, or later variable reference.
+# Mask a leading standalone quoted assignment (loom#6269/#7498). Check its
+# boundaries and any later reads in the original command: earlier redactions
+# may have hidden a consumer. A command argument or environment prefix passes
+# the value to a process even when the shell never expands the variable.
 mask_catastrophic_var_assignment() {
     printf '%s' "$1" | ORIG_COMMAND_FOR_READ_CHECK="$2" awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
-    BEGIN {
-        SQ = sprintf("%c", 39)
-        DQ = sprintf("%c", 34)
-        anchor = "(^|[ \t\n;&|`(])(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*="
-        buf = ""
-        orig = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"]
-    }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END {
-        s = buf
-        out = ""
-        while (match(s, anchor)) {
-            pre     = substr(s, 1, RSTART - 1)
-            matched = substr(s, RSTART, RLENGTH)
-            rest    = substr(s, RSTART + RLENGTH)
-            name = matched
-            sub(/^[ \t\n;&|`(]/, "", name)
-            sub(/^export[ \t]+/, "", name)
-            sub(/=$/, "", name)
-            qc = substr(rest, 1, 1)
-            if (qc != DQ && qc != SQ) {
-                out = out pre matched
-                s = rest
-                continue
-            }
-            endpos = 0
-            for (i = 2; i <= length(rest); i++) {
-                if (substr(rest, i, 1) == qc && !(qc == DQ && bs_escaped(rest, i))) { endpos = i; break }
-            }
-            if (endpos == 0) {
-                out = out pre matched
-                s = rest
-                continue
-            }
-            inner = substr(rest, 2, endpos - 2)
-            after = substr(rest, endpos + 1)
-            if (has_live_subst(inner)) {
-                out = out pre matched qc inner qc
-                s = after
-                continue
-            }
-            ref1 = "\\$" name "([^A-Za-z0-9_]|$)"
-            ref2 = "\\$\\{" name "\\}"
-            if (match(orig, ref1) || match(orig, ref2)) {
-                out = out pre matched qc inner qc
-                s = after
-                continue
-            }
-            gsub(/./, "X", inner)
-            out = out pre matched qc inner qc
-            s = after
+    function masked(s, orig,    prefix, name, start, qc, i, inner, tail) {
+        if (!match(orig, /^[ \t\n]*(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=/)) return s
+        prefix = substr(orig, 1, RLENGTH)
+        start = RLENGTH + 1
+        qc = substr(orig, start, 1)
+        if (qc != "\"" && qc != sprintf("%c", 39)) return s
+        for (i = start + 1; i <= length(orig); i++) {
+            if (substr(orig, i, 1) == qc && !(qc == "\"" && bs_escaped(orig, i))) break
         }
-        out = out s
-        printf "%s", out
-    }'
+        if (i > length(orig) || substr(s, 1, i) != substr(orig, 1, i)) return s
+        tail = substr(orig, i + 1)
+        if (tail !~ /^[ \t]*([;\n]|$)/) return s
+
+        name = prefix
+        sub(/^[ \t\n]*(export[ \t]+)?/, "", name)
+        sub(/=$/, "", name)
+        # Assigning to an inherited environment variable preserves its export.
+        if ((prefix ~ /export[ \t]/ || name in ENVIRON) && tail !~ /^[ \t\n;]*$/) return s
+        inner = substr(orig, start + 1, i - start - 1)
+        if (has_live_subst(inner) || inner ~ ("\\$\\{?" name "([^A-Za-z0-9_]|$)") ||
+            tail ~ ("(^|[^A-Za-z0-9_])" name "([^A-Za-z0-9_]|$)")) return s
+        gsub(/./, "X", inner)
+        return prefix qc inner substr(s, i)
+    }
+    END { printf "%s", masked(buf, ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"]) }'
 }
 
 # Mask quoted word-list literals in a closed `for <var> in "<lit>" ...; do ...
 # done` loop when every reference to <var> inside the flat body feeds only
 # provably inert consumers (--search/--arg/--argjson, grep/rg/jq/
 # check-duplicate.sh, echo/printf quoted arg, or jq filter script after
-# --arg/--argjson) and the body has no nested loops or shell re-parsers
-# (loom#6002/#6069/#7288/#7498/#7515). Fails closed on any ambiguity.
+# --arg/--argjson), the loop ends the command, and the body has no nested
+# loops or shell re-parsers (loom#6002/#6069/#7288/#7498/#7515).
 mask_catastrophic_forloop_wordlist() {
-    printf '%s' "$1" | awk "$_HASLIVESUBST_AWK"'
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -4260,7 +4230,7 @@ mask_catastrophic_forloop_wordlist() {
                 if (qc != DQ && qc != SQ) break
                 endpos = 0
                 for (i = 2; i <= length(cursor); i++) {
-                    if (substr(cursor, i, 1) == qc) { endpos = i; break }
+                    if (substr(cursor, i, 1) == qc && !(qc == DQ && bs_escaped(cursor, i))) { endpos = i; break }
                 }
                 if (endpos == 0) break
                 words_n++
@@ -4295,6 +4265,10 @@ mask_catastrophic_forloop_wordlist() {
                     body = substr(after_do, 1, RSTART - 1)
                     done_matched = substr(after_do, RSTART, RLENGTH)
                     after_done = substr(after_do, RSTART + RLENGTH)
+                    # The final value survives the loop. A later command may
+                    # read it indirectly, even without a literal $var.
+                    tail = substr(done_matched, index(done_matched, "done") + 4) after_done
+                    if (tail !~ /^[ \t\n]*;?[ \t\n]*$/) bail = 1
                 }
             }
 
@@ -4355,7 +4329,7 @@ mask_catastrophic_forloop_wordlist() {
 # copy (loom#6394). Quote-aware across newlines (a `#`-prefixed line inside an
 # open quote is kept verbatim) and heredoc-conservative (any `<<` fails closed).
 mask_catastrophic_comment_lines() {
-    printf '%s' "$1" | awk '
+    printf '%s' "$1" | awk "$_ESCAPE_AWK"'
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -4375,9 +4349,9 @@ mask_catastrophic_comment_lines() {
             while (i <= n) {
                 c = substr(s, i, 1)
                 if (mode == 0) {
-                    if (c == SQ) { mode = 1; out = out c; atline = 0; i++; continue }
-                    if (c == DQ) { mode = 2; out = out c; atline = 0; i++; continue }
-                    if (c == "\n") { out = out c; atline = 1; i++; continue }
+                    if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; atline = 0; i++; continue }
+                    if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; atline = 0; i++; continue }
+                    if (c == "\n") { out = out c; atline = !bs_escaped(s, i); i++; continue }
                     if ((c == " " || c == "\t") && atline) { out = out c; i++; continue }
                     if (c == "#" && atline) {
                         while (i <= n && substr(s, i, 1) != "\n") i++
@@ -4394,7 +4368,7 @@ mask_catastrophic_comment_lines() {
                     i++
                     continue
                 }
-                if (c == DQ) mode = 0
+                if (c == DQ && !bs_escaped(s, i)) mode = 0
                 out = out c
                 i++
             }

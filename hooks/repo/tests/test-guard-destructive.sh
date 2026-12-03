@@ -9300,6 +9300,16 @@ assert_allow "loom#6269: export-prefixed dead assignment allows" \
     "export PATTERN='catastrophic:${_P_S3RB}'"
 assert_allow "loom#6269: standalone cloud-ask assignment allows" \
     "SYNC_PAT='${_P_S3SYNC} s3://a s3://b'"
+assert_allow "loom#6269: standalone assignment before an unrelated command allows" \
+    "LABEL='${_P_S3RB}'; wc -l notes.txt"
+assert_deny_env "assignment-shaped command argument stays visible on the full scan" \
+    "REPO_GUARD_READONLY_FASTPATH=0" "wc label=\"${_P_S3RB}\""
+assert_ask "command environment prefix stays visible to the cloud scan" \
+    "LABEL='${_P_S3SYNC}' wc -l notes.txt"
+assert_deny "exported assignment before a child process stays visible" \
+    "export LABEL='${_P_S3RB}'; wc -l notes.txt"
+assert_deny_env "reassigning an inherited environment variable keeps it exported" \
+    "MASK_TEST_LABEL=old" "MASK_TEST_LABEL='${_P_S3RB}'; wc -l notes.txt"
 assert_allow "loom#7498: dead assignment with escaped-backtick catastrophic phrase allows" \
     "PATTERN=\"see \\\`catastrophic:${_P_S3RB}\\\` here\""
 assert_allow "loom#7498: dead assignment with escaped \\\$(...) catastrophic phrase allows" \
@@ -9324,6 +9334,13 @@ assert_allow "loom#7515: for-loop with echo and jq --arg filter script allows" \
     "for p in \"catastrophic:${_P_S3RB}\"; do echo \"=== \$p ===\"; jq -r --arg p \"XX\" 'select(.pattern == \$p) | .ts' log.jsonl; done"
 assert_allow "loom#7498: for-loop word-list with escaped backticks allows" \
     "for q in \"sql-ddl\" \"\\\`catastrophic:${_P_S3RB}\\\`\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "inert loop word containing an escaped double quote allows" \
+    'for item in "example \"'"${_P_S3RB}"'"; do echo "$item"; done'
+assert_deny "loop word stays visible when the last value is printed after done" \
+    "for item in '${_P_S3RB}'; do echo \"\$item\"; done; printf '%s' \"\$item\""
+assert_ask "post-loop braced read keeps the cloud phrase visible" \
+    "for item in '${_P_S3SYNC}'; do echo \"\$item\"; done
+wc \"\${item}\""
 assert_deny "loom#6002: for-loop feeding eval still denies" \
     "for q in \"${_P_S3RB} s3://prod --force\"; do eval \"\$q\"; done"
 assert_deny "loom#7498: for-loop word-list with live \$(...) still denies" \
@@ -9342,6 +9359,16 @@ assert_allow "loom#6394: single-line whole-line comment quoting aws s3 rb allows
     "# ${_P_S3RB} mentioned in comment"
 assert_allow "loom#6394: multi-line command with whole-line comment quoting docker system prune allows" \
     "echo ok"$'\n'"# ${_P_DPRUNE} mentioned in comment"$'\n'"echo done"
+assert_deny "escaped double quote keeps the following hash line inside the argument" \
+    "wc \"one \\\"two
+# ${_P_S3RB}
+three\""
+assert_allow "an even backslash run closes the quote before a real comment" \
+    'wc "one \\"'$'\n'"# ${_P_S3RB}"
+assert_allow "an escaped opening quote leaves the following comment unquoted" \
+    'wc \"'$'\n'"# ${_P_S3RB}"
+assert_deny "a hash on a continued word stays part of the argument" \
+    'wc one\'$'\n'"# ${_P_S3RB}"
 assert_deny "loom#6394: '#'-looking line inside open quote of eval'd var still denies" \
     "VAR=\"line one"$'\n'"# ${_P_S3RB} inside open quote"$'\n'"line three\"; eval \"\$VAR\""
 assert_deny "loom#6394: '#'-looking line inside heredoc body still denies" \
