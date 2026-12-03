@@ -8698,10 +8698,32 @@ gh_literal_body_rule() {
         return v == "@-" || v ~ /^@(\/|~\/|\.\.?\/)/ ||
                v ~ /^@[^[:space:]]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out)$/
     }
-    function bind_word(raw, bound,   eq, name) {
+    function env_copy(src, dst,   k) {
+        delete dst
+        for (k in src) if (src[k]) dst[k] = 1
+    }
+    function env_merge_into(dst, src,   k) {
+        for (k in src) if (src[k]) dst[k] = 1
+    }
+    function env_changed(prev, cur,   k) {
+        for (k in cur) if (cur[k] && !prev[k]) return 1
+        return 0
+    }
+    function bind_word(raw, bound,   eq, name, rhs, val, ref) {
         eq = index(raw, "=")
         name = substr(raw, 1, eq - 1)
-        bound[name] = path_value(gh_word(substr(raw, eq + 1)))
+        rhs = substr(raw, eq + 1)
+        val = gh_word(rhs)
+        if ((rhs == val || rhs == DQ val DQ) &&
+            val ~ /^[$]([A-Za-z_][A-Za-z0-9_]*|[{][A-Za-z_][A-Za-z0-9_]*[}])$/) {
+            ref = val
+            gsub(/[$}{]/, "", ref)
+            if (bound[ref]) bound[name] = 1
+            else delete bound[name]
+            return
+        }
+        if (path_value(val)) bound[name] = 1
+        else delete bound[name]
     }
     function gh_options(words, n, i, verb, bound,   opt, raw, value, name, separate) {
         for (; i <= n; i++) {
@@ -8746,12 +8768,39 @@ gh_literal_body_rule() {
         }
         return ""
     }
-    function inspect(words, n, depth, bound,   i, j, cmd, subcmd) {
+    function inspect(words, n, depth, bound,   i, j, cmd, subcmd, u, end_opts, child_env) {
         i = 1
         while (i <= n && words[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) i++
-        if (i > n || words[i] ~ /^(export|readonly|local|declare|typeset)$/) {
-            for (j = 1; j <= n; j++)
-                if (words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) bind_word(words[j], bound)
+        if (i > n) {
+            for (j = 1; j <= n; j++) bind_word(words[j], bound)
+            return
+        }
+        if (words[i] ~ /^(export|readonly|local|declare|typeset)$/) {
+            for (j = i + 1; j <= n; j++) {
+                if (words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                    bind_word(words[j], bound)
+                } else {
+                    u = gh_word(words[j])
+                    if (u ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                        subcmd = index(u, "=")
+                        if (path_value(substr(u, subcmd + 1))) bound[substr(u, 1, subcmd - 1)] = 1
+                        else delete bound[substr(u, 1, subcmd - 1)]
+                    }
+                }
+            }
+            return
+        }
+        if (words[i] == "unset") {
+            end_opts = 0
+            for (j = i + 1; j <= n; j++) {
+                u = shell_unquote(words[j])
+                if (!end_opts) {
+                    if (u == "--") { end_opts = 1; continue }
+                    if (u ~ /^-[a-zA-Z]*f/) return
+                    if (u ~ /^-/) continue
+                }
+                if (u ~ /^[A-Za-z_][A-Za-z0-9_]*$/) delete bound[u]
+            }
             return
         }
         cmd = cw_resolve_raw(words, n)
@@ -8761,7 +8810,10 @@ gh_literal_body_rule() {
             if (cw_base(shell_unquote(words[i])) ~ /^(sh|bash|dash|ksh|zsh)$/) {
                 for (j = i + 1; j < n; j++) {
                     if (words[j] ~ /^-[a-zA-Z]*c$/) {
-                        scan_shell_text(gh_word(words[j + 1]), depth + 1, bound)
+                        delete child_env
+                        env_copy(bound, child_env)
+                        for (cmd = 1; cmd < i; cmd++) bind_word(words[cmd], child_env)
+                        scan_shell_text(gh_word(words[j + 1]), depth + 1, child_env)
                         return
                     }
                 }
@@ -8792,27 +8844,381 @@ gh_literal_body_rule() {
             if (id in nested) scan_shell_text(nested[id], depth + 1, bound)
         }
     }
-    function scan_shell_text(s, depth, inherited,   bound, key, tok, typ, n, words, m, i) {
-        if (depth > 32) { hit = "gh-body-scan-error"; return }
-        for (key in inherited) bound[key] = inherited[key]
-        s = shell_extract_subst(s, depth)
-        n = shell_lex(s, tok, typ, 1)
-        m = 0
-        for (i = 1; i <= n + 1 && hit == ""; i++) {
-            if (i > n || typ[i] == "s") {
-                if (m) inspect(words, m, depth, bound)
-                m = 0
-            } else if (typ[i] == "r") {
-                if (i < n && typ[i + 1] == "w") scan_word_substitutions(tok[++i], depth, bound)
-            } else {
-                scan_word_substitutions(tok[i], depth, bound)
-                words[++m] = tok[i]
+    function skip_redirections(tok, typ, st, depth, env,   p) {
+        p = st["pos"]
+        while (hit == "" && p <= st["n"] && typ[p] == "r") {
+            p++
+            if (p <= st["n"] && typ[p] == "w") {
+                scan_word_substitutions(tok[p], depth, env)
+                p++
             }
         }
+        st["pos"] = p
+    }
+    function is_case_delim(tok, typ, p, n) {
+        return (p + 1 <= n && typ[p] == "s" && tok[p] == ";" && typ[p + 1] == "s" &&
+                (tok[p + 1] == ";" || tok[p + 1] == "&"))
+    }
+    function list_stop(tok, typ, p, n, stop_mode) {
+        if (p > n) return 1
+        if (stop_mode == ")") return (typ[p] == "s" && tok[p] == ")")
+        if (stop_mode == "}") return (typ[p] == "w" && tok[p] == "}")
+        if (stop_mode == "if_cond") return (typ[p] == "w" && (tok[p] == "then" || tok[p] == "fi"))
+        if (stop_mode == "if_body") return (typ[p] == "w" && (tok[p] == "elif" || tok[p] == "else" || tok[p] == "fi"))
+        if (stop_mode == "loop_cond") return (typ[p] == "w" && (tok[p] == "do" || tok[p] == "done"))
+        if (stop_mode == "loop_body") return (typ[p] == "w" && tok[p] == "done")
+        if (stop_mode == "case_body") return ((typ[p] == "w" && tok[p] == "esac") || is_case_delim(tok, typ, p, n))
+        return 0
+    }
+    function parse_if(tok, typ, st, depth, env_in, env_t, env_f,
+                      cond_in, acc_out, c_out, c_t, c_f, b_out, b_t, b_f, has_else) {
+        st["pos"]++
+        delete cond_in; delete acc_out; delete c_out; delete c_t; delete c_f
+        delete b_out; delete b_t; delete b_f
+        env_copy(env_in, cond_in)
+        has_else = 0
+        while (hit == "" && st["pos"] <= st["n"]) {
+            parse_list(tok, typ, st, depth + 1, cond_in, c_out, c_t, c_f, "if_cond")
+            if (hit != "") return
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "then") {
+                st["pos"]++
+                parse_list(tok, typ, st, depth + 1, c_t, b_out, b_t, b_f, "if_body")
+                env_merge_into(acc_out, b_out)
+            } else {
+                env_merge_into(acc_out, c_out)
+                break
+            }
+            env_copy(c_f, cond_in)
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "elif") {
+                st["pos"]++
+                continue
+            }
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "else") {
+                has_else = 1
+                st["pos"]++
+                parse_list(tok, typ, st, depth + 1, cond_in, b_out, b_t, b_f, "if_body")
+                env_merge_into(acc_out, b_out)
+            }
+            break
+        }
+        if (!has_else) env_merge_into(acc_out, cond_in)
+        if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "fi") st["pos"]++
+        skip_redirections(tok, typ, st, depth, acc_out)
+        env_copy(acc_out, env_t)
+        env_copy(acc_out, env_f)
+    }
+    function parse_while(tok, typ, st, depth, env_in, env_t, env_f,
+                         is_until, loop_start, pass, iter_env, next_iter,
+                         c_out, c_t, c_f, b_out, b_t, b_f) {
+        is_until = (tok[st["pos"]] == "until")
+        st["pos"]++
+        loop_start = st["pos"]
+        delete iter_env; delete next_iter
+        delete c_out; delete c_t; delete c_f; delete b_out; delete b_t; delete b_f
+        env_copy(env_in, iter_env)
+        for (pass = 1; pass <= 2 && hit == ""; pass++) {
+            st["pos"] = loop_start
+            parse_list(tok, typ, st, depth + 1, iter_env, c_out, c_t, c_f, "loop_cond")
+            if (hit != "") return
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "do") {
+                st["pos"]++
+                if (is_until) parse_list(tok, typ, st, depth + 1, c_f, b_out, b_t, b_f, "loop_body")
+                else parse_list(tok, typ, st, depth + 1, c_t, b_out, b_t, b_f, "loop_body")
+                if (hit != "") return
+                env_copy(iter_env, next_iter)
+                env_merge_into(next_iter, b_out)
+                if (!env_changed(iter_env, next_iter)) break
+                env_copy(next_iter, iter_env)
+            } else {
+                env_copy(c_out, b_out)
+                break
+            }
+        }
+        if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "done") st["pos"]++
+        env_copy(c_out, env_t)
+        env_merge_into(env_t, b_out)
+        skip_redirections(tok, typ, st, depth, env_t)
+        env_copy(env_t, env_f)
+    }
+    function parse_for(tok, typ, st, depth, env_in, env_t, env_f,
+                       var_name, has_in, any_word, any_path, static_words,
+                       w, val, dep, body_start, pass, body_in, next_in, b_out, b_t, b_f) {
+        st["pos"]++
+        delete body_in; delete next_in; delete b_out; delete b_t; delete b_f
+        var_name = ""; has_in = 0; any_word = 0; any_path = 0; static_words = 1
+        if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "(") {
+            dep = 0
+            while (st["pos"] <= st["n"]) {
+                if (typ[st["pos"]] == "s" && tok[st["pos"]] == "(") dep++
+                else if (typ[st["pos"]] == "s" && tok[st["pos"]] == ")") { dep--; if (dep == 0) { st["pos"]++; break } }
+                st["pos"]++
+            }
+            static_words = 0
+        } else {
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" &&
+                tok[st["pos"]] ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                var_name = tok[st["pos"]++]
+            }
+            while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "\n") st["pos"]++
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "in") {
+                has_in = 1
+                st["pos"]++
+                while (hit == "" && st["pos"] <= st["n"] && typ[st["pos"]] == "w") {
+                    w = tok[st["pos"]]
+                    scan_word_substitutions(w, depth, env_in)
+                    any_word = 1
+                    val = gh_word(w)
+                    if (CMDW_UNKNOWN || (w !~ /^[\047\042]/ && w ~ /[*?\[]/)) static_words = 0
+                    if (path_value(val)) any_path = 1
+                    st["pos"]++
+                }
+            }
+        }
+        while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" &&
+               (tok[st["pos"]] == ";" || tok[st["pos"]] == "\n")) st["pos"]++
+        env_copy(env_in, body_in)
+        if (var_name != "") {
+            if (any_path) body_in[var_name] = 1
+            else if (has_in && any_word && static_words) delete body_in[var_name]
+        }
+        if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "do") {
+            st["pos"]++
+            body_start = st["pos"]
+            for (pass = 1; pass <= 2 && hit == ""; pass++) {
+                st["pos"] = body_start
+                parse_list(tok, typ, st, depth + 1, body_in, b_out, b_t, b_f, "loop_body")
+                if (hit != "") return
+                env_copy(body_in, next_in)
+                env_merge_into(next_in, b_out)
+                if (!env_changed(body_in, next_in)) break
+                env_copy(next_in, body_in)
+            }
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "done") st["pos"]++
+        } else {
+            env_copy(body_in, b_out)
+        }
+        env_copy(b_out, env_t)
+        if (!(has_in && any_word && static_words)) env_merge_into(env_t, env_in)
+        skip_redirections(tok, typ, st, depth, env_t)
+        env_copy(env_t, env_f)
+    }
+    function parse_case(tok, typ, st, depth, env_in, env_t, env_f,
+                        acc_out, fall_env, clause_in, b_out, b_t, b_f, has_wildcard) {
+        st["pos"]++
+        delete acc_out; delete fall_env; delete clause_in
+        delete b_out; delete b_t; delete b_f
+        has_wildcard = 0
+        while (hit == "" && st["pos"] <= st["n"]) {
+            if (typ[st["pos"]] == "w" && tok[st["pos"]] == "in") { st["pos"]++; break }
+            if (typ[st["pos"]] == "w" && tok[st["pos"]] == "esac") break
+            if (typ[st["pos"]] == "w") scan_word_substitutions(tok[st["pos"]], depth, env_in)
+            st["pos"]++
+        }
+        while (hit == "" && st["pos"] <= st["n"]) {
+            while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" &&
+                   (tok[st["pos"]] == "\n" || tok[st["pos"]] == ";")) st["pos"]++
+            if (st["pos"] > st["n"]) break
+            if (typ[st["pos"]] == "w" && tok[st["pos"]] == "esac") { st["pos"]++; break }
+            if (typ[st["pos"]] == "s" && tok[st["pos"]] == "(") st["pos"]++
+            while (hit == "" && st["pos"] <= st["n"]) {
+                if (typ[st["pos"]] == "s" && tok[st["pos"]] == ")") { st["pos"]++; break }
+                if (typ[st["pos"]] == "w" && tok[st["pos"]] == "esac") break
+                if (typ[st["pos"]] == "w") {
+                    if (tok[st["pos"]] == "*") has_wildcard = 1
+                    scan_word_substitutions(tok[st["pos"]], depth, env_in)
+                }
+                st["pos"]++
+            }
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "esac") {
+                st["pos"]++
+                break
+            }
+            env_copy(env_in, clause_in)
+            env_merge_into(clause_in, fall_env)
+            delete fall_env
+            parse_list(tok, typ, st, depth + 1, clause_in, b_out, b_t, b_f, "case_body")
+            if (hit != "") return
+            if (is_case_delim(tok, typ, st["pos"], st["n"])) {
+                if (tok[st["pos"] + 1] == "&") {
+                    st["pos"] += 2
+                    env_copy(b_out, fall_env)
+                } else {
+                    st["pos"] += 2
+                    if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "&") st["pos"]++
+                    env_merge_into(acc_out, b_out)
+                }
+            } else {
+                env_merge_into(acc_out, b_out)
+            }
+        }
+        env_merge_into(acc_out, fall_env)
+        if (!has_wildcard) env_merge_into(acc_out, env_in)
+        skip_redirections(tok, typ, st, depth, acc_out)
+        env_copy(acc_out, env_t)
+        env_copy(acc_out, env_f)
+    }
+    function parse_command(tok, typ, st, depth, env_in, env_t, env_f,
+                           p, words, m, cur_env, sub_out, sub_t, sub_f) {
+        if (depth > 32) { hit = "gh-body-scan-error"; return }
+        delete words; delete cur_env; delete sub_out; delete sub_t; delete sub_f
+        p = st["pos"]
+        if (p > st["n"]) {
+            env_copy(env_in, env_t); env_copy(env_in, env_f)
+            return
+        }
+        if (typ[p] == "s" && tok[p] == "(") {
+            st["pos"]++
+            parse_list(tok, typ, st, depth + 1, env_in, sub_out, sub_t, sub_f, ")")
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == ")") st["pos"]++
+            skip_redirections(tok, typ, st, depth, env_in)
+            # Subshell assignments stay local to the child process.
+            env_copy(env_in, env_t); env_copy(env_in, env_f)
+            return
+        }
+        if (typ[p] == "w" && tok[p] == "{") {
+            st["pos"]++
+            parse_list(tok, typ, st, depth + 1, env_in, sub_out, sub_t, sub_f, "}")
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "}") st["pos"]++
+            skip_redirections(tok, typ, st, depth, sub_out)
+            env_copy(sub_t, env_t); env_copy(sub_f, env_f)
+            return
+        }
+        if (typ[p] == "w" && tok[p] == "if") {
+            parse_if(tok, typ, st, depth, env_in, env_t, env_f)
+            return
+        }
+        if (typ[p] == "w" && (tok[p] == "while" || tok[p] == "until")) {
+            parse_while(tok, typ, st, depth, env_in, env_t, env_f)
+            return
+        }
+        if (typ[p] == "w" && (tok[p] == "for" || tok[p] == "select")) {
+            parse_for(tok, typ, st, depth, env_in, env_t, env_f)
+            return
+        }
+        if (typ[p] == "w" && tok[p] == "case") {
+            parse_case(tok, typ, st, depth, env_in, env_t, env_f)
+            return
+        }
+        m = 0
+        while (hit == "" && st["pos"] <= st["n"] && typ[st["pos"]] != "s") {
+            if (typ[st["pos"]] == "r") {
+                st["pos"]++
+                if (st["pos"] <= st["n"] && typ[st["pos"]] == "w") {
+                    scan_word_substitutions(tok[st["pos"]], depth, env_in)
+                    st["pos"]++
+                }
+            } else {
+                scan_word_substitutions(tok[st["pos"]], depth, env_in)
+                words[++m] = tok[st["pos"]]
+                st["pos"]++
+            }
+        }
+        env_copy(env_in, cur_env)
+        if (m && hit == "") inspect(words, m, depth, cur_env)
+        env_copy(cur_env, env_t)
+        env_copy(cur_env, env_f)
+    }
+    function parse_pipeline(tok, typ, st, depth, env_in, env_t, env_f,
+                            negated, piped, c_t, c_f, stage_t, stage_f) {
+        delete c_t; delete c_f; delete stage_t; delete stage_f
+        negated = 0
+        while (st["pos"] <= st["n"] && typ[st["pos"]] == "w") {
+            if (tok[st["pos"]] == "!") { negated = !negated; st["pos"]++; continue }
+            if (tok[st["pos"]] == "time") {
+                st["pos"]++
+                if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "-p") st["pos"]++
+                continue
+            }
+            break
+        }
+        parse_command(tok, typ, st, depth, env_in, c_t, c_f)
+        piped = 0
+        while (hit == "" && st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "|") {
+            piped = 1
+            st["pos"]++
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "&") st["pos"]++
+            while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "\n") st["pos"]++
+            parse_command(tok, typ, st, depth, env_in, stage_t, stage_f)
+        }
+        # Each pipeline stage runs in its own child process; parent bindings survive.
+        if (piped) {
+            env_copy(env_in, env_t); env_copy(env_in, env_f)
+        } else if (negated) {
+            env_copy(c_f, env_t); env_copy(c_t, env_f)
+        } else {
+            env_copy(c_t, env_t); env_copy(c_f, env_f)
+        }
+    }
+    function parse_and_or(tok, typ, st, depth, env_in, env_t, env_f,
+                          cur_t, cur_f, next_t, next_f, op) {
+        delete cur_t; delete cur_f; delete next_t; delete next_f
+        parse_pipeline(tok, typ, st, depth, env_in, cur_t, cur_f)
+        while (hit == "" && st["pos"] <= st["n"] && typ[st["pos"]] == "s" &&
+               (tok[st["pos"]] == "&&" || tok[st["pos"]] == "||")) {
+            op = tok[st["pos"]++]
+            while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "\n") st["pos"]++
+            if (op == "&&") {
+                parse_pipeline(tok, typ, st, depth, cur_t, next_t, next_f)
+                env_merge_into(cur_f, next_f)
+                env_copy(next_t, cur_t)
+            } else {
+                parse_pipeline(tok, typ, st, depth, cur_f, next_t, next_f)
+                env_merge_into(cur_t, next_t)
+                env_copy(next_f, cur_f)
+            }
+        }
+        env_copy(cur_t, env_t)
+        env_copy(cur_f, env_f)
+    }
+    function parse_list(tok, typ, st, depth, env_in, env_out, env_t, env_f, stop_mode,
+                        cur_env, last_t, last_f, ao_t, ao_f, before_pos) {
+        if (depth > 32) { hit = "gh-body-scan-error"; return }
+        delete cur_env; delete last_t; delete last_f; delete ao_t; delete ao_f
+        env_copy(env_in, cur_env)
+        env_copy(env_in, last_t)
+        env_copy(env_in, last_f)
+        while (hit == "" && st["pos"] <= st["n"]) {
+            while (st["pos"] <= st["n"]) {
+                if (list_stop(tok, typ, st["pos"], st["n"], stop_mode)) break
+                if (typ[st["pos"]] == "s" && (tok[st["pos"]] == ";" || tok[st["pos"]] == "\n")) {
+                    st["pos"]++
+                    continue
+                }
+                break
+            }
+            if (list_stop(tok, typ, st["pos"], st["n"], stop_mode)) break
+            before_pos = st["pos"]
+            parse_and_or(tok, typ, st, depth, cur_env, ao_t, ao_f)
+            if (hit != "") break
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "&") {
+                st["pos"]++
+                # Backgrounded lists run in a child process and do not mutate parent bindings.
+                env_copy(cur_env, last_t)
+                env_copy(cur_env, last_f)
+            } else {
+                env_copy(ao_t, last_t)
+                env_copy(ao_f, last_f)
+                env_copy(ao_t, cur_env)
+                env_merge_into(cur_env, ao_f)
+            }
+            if (st["pos"] == before_pos) st["pos"]++
+        }
+        env_copy(cur_env, env_out)
+        env_copy(last_t, env_t)
+        env_copy(last_f, env_f)
+    }
+    function scan_shell_text(s, depth, inherited,   tok, typ, st, out_env, out_t, out_f) {
+        if (depth > 32) { hit = "gh-body-scan-error"; return }
+        delete tok; delete typ; delete st
+        delete out_env; delete out_t; delete out_f
+        s = shell_extract_subst(s, depth)
+        st["n"] = shell_lex(s, tok, typ, 1)
+        st["pos"] = 1
+        parse_list(tok, typ, st, depth, inherited, out_env, out_t, out_f, "")
     }
     BEGIN { SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); marker = sprintf("%c", 29) }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END { scan_shell_text(buf, 0); print hit }'
+    END { delete root_env; scan_shell_text(buf, 0, root_env); print hit }'
 }
 
 if [[ "$COMMAND" == *gh* && "$COMMAND" == *@* && ( "$COMMAND" == *body* || "$COMMAND" == *-b* ) ]]; then

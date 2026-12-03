@@ -7647,6 +7647,75 @@ assert_deny_tag "a quoted heredoc example leaves the following real command visi
     "printf '%s' \"<<'DOC'\"
 gh issue edit 1 --body @-
 DOC" "$REPO_ROOT" "gh-edit-body-literal-at"
+# Child processes (subshells, pipeline stages, background jobs) keep their
+# assignments local; conditional branches preserve incoming bindings when skipped.
+for _gh_sub in comment edit; do
+    _gh_tag="gh-$_gh_sub-body-literal-at-var"
+    assert_allow "$_gh_sub keeps parent body when a subshell assigns @-" \
+        "msg='Release notes'; ( msg=@- ); gh issue $_gh_sub 1 --body \"\$msg\""
+    assert_deny_tag "$_gh_sub keeps parent @- when a subshell assigns draft" \
+        "msg=@-; ( msg=draft ); gh issue $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_allow "$_gh_sub keeps parent body when a pipeline stage assigns @-" \
+        "msg='Release notes'; msg=@- | cat; gh pr $_gh_sub 1 --body \"\$msg\""
+    assert_deny_tag "$_gh_sub keeps parent @- when a pipeline stage assigns draft" \
+        "msg=@-; msg=draft | cat; gh pr $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_deny_tag "$_gh_sub catches an inline then assignment of @-" \
+        "if true; then msg=@-; fi; gh issue $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_deny_tag "$_gh_sub keeps parent @- when false && skips draft" \
+        "msg=@-; false && msg=draft; gh pr $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+done
+assert_deny_tag "subshell inherits parent @- for gh inside parentheses" \
+    'msg=@-; ( gh issue edit 1 --body "$msg" )' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "subshell local reassignment applies only inside the subshell" \
+    'msg=@-; ( msg=draft; gh issue edit 1 --body "$msg" )'
+assert_allow "second pipeline stage does not inherit first stage @-" \
+    'msg="Release notes"; msg=@- | gh pr comment 1 --body "$msg"'
+assert_deny_tag "second pipeline stage inherits parent @- over first stage draft" \
+    'msg=@-; msg=draft | gh pr comment 1 --body "$msg"' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "brace group inside a pipeline stage stays local to the pipeline" \
+    'msg="Release notes"; { msg=@-; } | cat; gh issue edit 1 --body "$msg"'
+assert_deny_tag "brace group inside a pipeline stage applies to its own gh" \
+    'msg="Release notes"; { msg=@-; gh issue edit 1 --body "$msg"; } | cat' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "backgrounded @- assignment stays local" \
+    'msg="Release notes"; msg=@- & gh issue edit 1 --body "$msg"'
+assert_deny_tag "backgrounded draft assignment does not clear parent @-" \
+    'msg=@-; msg=draft & gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "true || skips draft assignment and preserves parent @-" \
+    'msg=@-; true || msg=draft; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "true && branch assigns @- over ordinary parent body" \
+    'msg=draft; true && msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "false || branch assigns @- over ordinary parent body" \
+    'msg=draft; false || msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "gh chained after && runs only when draft assignment succeeded" \
+    'msg=@-; true && msg=draft && gh issue edit 1 --body "$msg"'
+assert_deny_tag "gh chained after || sees parent @- when && assignment was skipped" \
+    'msg=@-; false && msg=draft || gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "both && and || branches overwriting @- allow following gh" \
+    'msg=@-; test -f x && msg=draft || msg=notes; gh issue edit 1 --body "$msg"'
+assert_deny_tag "skipped if branch preserves parent @-" \
+    'msg=@-; if false; then msg=draft; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "if and else both overwriting @- allow following gh" \
+    'msg=@-; if test -f x; then msg=draft; else msg=notes; fi; gh issue edit 1 --body "$msg"'
+assert_deny_tag "inline else assignment sets @-" \
+    'msg=draft; if false; then msg=ok; else msg=@-; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "inline elif then assignment sets @-" \
+    'msg=draft; if false; then msg=a; elif true; then msg=@-; else msg=b; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "brace group in current shell persists @-" \
+    'msg=draft; { msg=@-; }; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "brace group in current shell clears @-" \
+    'msg=@-; { msg=draft; }; gh issue edit 1 --body "$msg"'
+assert_deny_tag "inline for-do assignment sets @-" \
+    'for x in 1; do msg=@-; done; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "case branch without catch-all preserves parent @-" \
+    'msg=@-; case x in y) msg=draft ;; esac; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "case inside a subshell keeps @- local" \
+    'msg="Release notes"; ( case x in x) msg=@- ;; esac ); gh issue edit 1 --body "$msg"'
+assert_deny_tag "case inside a subshell preserves parent @-" \
+    'msg=@-; ( case x in x) msg=draft ;; esac ); gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "unconditional unset clears parent @-" \
+    'msg=@-; unset msg; gh issue edit 1 --body "$msg"'
+assert_deny_tag "conditional unset preserves parent @-" \
+    'msg=@-; false && unset msg; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
 
 # --- gh pr/issue comment|edit --body @path (literal-@ data loss) ---
 assert_deny_tag "raw API field rejects literal stdin marker" \
