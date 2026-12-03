@@ -12570,6 +12570,9 @@ function im_lex(s, tok, typ,   n, i, c, cur, q, cnt) {
             cnt++
             if (c == "&" && substr(s, i + 1, 1) == "&") { tok[cnt] = "&&"; i += 2 }
             else if (c == "|" && substr(s, i + 1, 1) == "|") { tok[cnt] = "||"; i += 2 }
+            else if (c == ";" && match(substr(s, i), /^(;;&|;;|;&)/)) {
+                tok[cnt] = substr(s, i, RLENGTH); i += RLENGTH
+            }
             else { tok[cnt] = c; i++ }
             typ[cnt] = "s"
             continue
@@ -12642,10 +12645,18 @@ function im_seg_is_stdin_shell(tok, words, lo, hi,   ci, j) {
     return 1
 }
 
+function im_compound_end(word) {
+    if (word == "{") return "}"
+    if (word == "case") return "esac"
+    if (word ~ /^(for|select|while|until)$/) return "done"
+    return ""
+}
+
 function im_segments(tok, typ, n, depth, inherited,
                      ns, sstart, send, ssep, feeds, k, i, hi, j, b, u,
                      seg_iso, env_iso, child_iso, assigned, payload, hdk, scope, words, straight_line,
-                     branch_depth, fallthrough_iso, merged_iso, command_start, conditional, opaque,
+                     branch_depth, fallthrough_iso, merged_iso, command_start, conditional,
+                     nesting, closer, end_word, uncertain, prev_sep,
                      unexport, functions_only, mentions_tree, possible_git) {
     ns = 1; sstart[1] = 1
     for (i = 1; i <= n; i++) {
@@ -12668,23 +12679,77 @@ function im_segments(tok, typ, n, depth, inherited,
 
     env_iso = inherited
     for (k = 1; k <= ns; k++) {
-        if (k > 1 && ssep[k - 1] ~ /[()]/) opaque = 1
-        if (k > 1 && ssep[k - 1] ~ /[&|]/) conditional = 1
+        prev_sep = ssep[k - 1]
+        # A case pattern may contain reserved words and an optional opening
+        # parenthesis. Its closing parenthesis starts the arm in the same shell.
+        if (closer[nesting] == "esac" && prev_sep ~ /^(;;&|;;|;&)$/) closer[nesting] = "pattern"
+        if (closer[nesting] == "pattern" && prev_sep == ")") closer[nesting] = "esac"
+        else if (prev_sep == "(" && closer[nesting] != "pattern") closer[++nesting] = ")"
+        else if (prev_sep == ")" && closer[nesting] == ")") {
+            nesting--
+            # An empty () introduces a function body; its bindings are deferred.
+            if (ssep[k - 2] == "(" && sstart[k - 1] > send[k - 1]) conditional = 1
+        }
+        if (prev_sep ~ /[&|]/) conditional = 1
         i = sstart[k]; hi = send[k]
         if (i > hi) continue  # A newline after && or || continues the same list.
-        straight_line = !opaque && !conditional
+        straight_line = !nesting && !uncertain && !conditional
         conditional = 0
-        # A child after fi inherits only what is common to all paths through
-        # the conditional. Within an arm, a preceding export still reaches
-        # the child. Match raw reserved words (quoted words are commands).
-        while (i <= hi && tok[i] ~ /^(if|then|elif|else|fi)$/) {
-            u = tok[i++]
+        # Match raw reserved words at command position. Quoted words are commands.
+        while (i <= hi) {
+            u = tok[i]
+            if (closer[nesting] == "pattern") {
+                if (u == "in" && tok[i + 1] == "esac") u = tok[++i]
+                if (u != "esac" || prev_sep == "(" || prev_sep == "|") break
+                closer[nesting] = "esac"
+            }
+            # Suppress persistent assignments inside groups and loops, then
+            # resume tracking at their matching terminator.
+            end_word = im_compound_end(u)
+            if (end_word != "") {
+                closer[++nesting] = end_word
+                straight_line = 0
+                if (u == "case") {
+                    closer[nesting] = "pattern"
+                    if (tok[i + 2] == "in" && tok[i + 3] == "esac") nesting--  # empty case
+                    break
+                }
+                if (u == "for" || u == "select") break  # loop header
+                i++; continue
+            }
+            if (u == "}" || u == "done" || u == "esac") {
+                if (closer[nesting] == u) nesting--
+                else uncertain = 1
+                break
+            }
+            if (u == "time") {
+                j = i + 1
+                if (tok[j] == "-p") j++
+                if (!im_compound_end(tok[j]) && tok[j] !~ /^(!|if|coproc)$/) break
+                i = j; continue
+            }
+            if (u == "do" || u == "!") {
+                straight_line = 0
+                i++; continue
+            }
+            if (u == "function" || u == "coproc") {
+                straight_line = 0
+                i++
+                if (u == "function" || (tok[i] ~ /^[A-Za-z_][A-Za-z0-9_]*$/ &&
+                    !im_compound_end(tok[i]) && tok[i] != "if" &&
+                    (im_compound_end(tok[i + 1]) || tok[i + 1] == "if"))) i++
+                if (i > hi) conditional = 1
+                continue
+            }
+            if (u !~ /^(if|then|elif|else|fi)$/) break
+            i++
+            # A child after fi inherits only what is common to all paths.
             if (u == "if") {
                 branch_depth++
                 fallthrough_iso[branch_depth] = env_iso
                 merged_iso[branch_depth] = (straight_line ? 2 : env_iso)
             } else if (!branch_depth) {
-                opaque = 1
+                uncertain = 1
                 straight_line = 0
             } else if (u == "then") {
                 fallthrough_iso[branch_depth] = env_iso
@@ -12700,12 +12765,6 @@ function im_segments(tok, typ, n, depth, inherited,
             }
         }
         if (i > hi) continue
-        # Other compound commands can skip or defer their body. Do not
-        # establish a persistent binding when its execution is uncertain.
-        if (tok[i] ~ /^(while|until|do|for|select|case|function|coproc|\{|!)$/) {
-            opaque = 1
-            straight_line = 0
-        }
         command_start = i
         seg_iso = env_iso
         assigned = 0
@@ -12838,9 +12897,25 @@ function im_segments(tok, typ, n, depth, inherited,
     }
 }
 
-# env -S inserts the split words at the option position. Only expand plain
-# literals here. Preserve the raw shell quoting of every other argument.
-function im_expand_env_split(tok, typ, n,   words, scope, lo, i, pos, last, value, out, changed) {
+# For this literal subset, env -S and the shell lexer agree on word boundaries
+# and quote removal. Leave GNU escapes, expansions and option-leading strings
+# to the conservative launcher scan.
+function im_literal_env_split(value,   n, i, t, typ, word, quoted) {
+    if (value ~ /[\\$`\n]/ || index(value, "IMSUB")) return 0
+    n = im_lex(value, t, typ)
+    if (!n || im_unquote(t[1]) !~ /^[[:alnum:]_.\/]/) return 0
+    quoted = SQ "[^" SQ "]*" SQ "|" DQ "[^" DQ "]*" DQ
+    for (i = 1; i <= n; i++) {
+        word = t[i]
+        gsub(quoted, "Q", word)
+        if (typ[i] != "w" || word !~ /^[[:alnum:]_.\/%:=,+@-]+$/) return 0
+    }
+    return 1
+}
+
+# env -S inserts the split words at the option position. Preserve the raw
+# shell quoting of every other argument.
+function im_expand_env_split(tok, typ, n,   words, scope, lo, i, pos, last, raw, value, out, changed) {
     for (i = 1; i <= n; i++) if (typ[i] == "w") words[i] = im_unquote(tok[i])
     lo = 1
     for (i = 1; i <= n + 1; i++) {
@@ -12858,10 +12933,9 @@ function im_expand_env_split(tok, typ, n,   words, scope, lo, i, pos, last, valu
             value = words[pos]
             sub(/^(-S|--split-string=)/, "", value)
         } else continue
-        # GNU escapes/expansions and options introduced by the split can
-        # change the command position. Leave such forms to the conservative scan.
-        if (tok[last] ~ /\\/ || index(value, "IMSUB") ||
-            value !~ /^[[:blank:]]*[[:alnum:]_.\/][[:alnum:]_.\/%:=,+@[:blank:]-]*$/) continue
+        raw = tok[last]
+        gsub(/\\"/, "", raw)  # A shell-escaped double quote can be a literal quote for env.
+        if (raw ~ /\\/ || !im_literal_env_split(value)) continue
         tok[pos] = value
         if (last != pos) tok[last] = ""
         changed = 1

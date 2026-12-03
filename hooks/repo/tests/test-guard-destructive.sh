@@ -9509,6 +9509,16 @@ assert_allow "gitReadTree: env -i echo prints the git arguments" \
     "env -i echo git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
 assert_allow "gitReadTree: env split-string printf prints the subcommand name" \
     "env -S 'printf %s' read-tree" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: short split-string prints with a quoted format" \
+    "env -S 'printf \"%s\"' read-tree" "$RT_DEFAULT_REPO"
+assert_allow "gitReadTree: long split-string keeps a quoted format in one argument" \
+    "env --split-string='printf \"command: %s\"' read-tree" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: shell-escaped double quotes reach the split-string parser" \
+    'env -S "printf \"%s\"" read-tree' "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: quoted option operand inside the split string belongs to git" \
+    "env -S \"git -C 'path with spaces'\" read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_ask "gitReadTree: a quoted shell payload inside the split string still runs" \
+    "env --split-string='sh -c \"git -C . read-tree HEAD\"'" "$RT_DEFAULT_REPO"
 assert_deny "gitReadTree: env split-string can supply git and its options" \
     "env -S 'git -C .' read-tree HEAD" "$RT_LOOM_DENY_REPO"
 assert_deny "gitReadTree: split-string leaves a quoted git option operand intact" \
@@ -9591,6 +9601,25 @@ fi" "$RT_LOOM_DENY_REPO"
         "export GIT_INDEX_FILE=/tmp/i; export -n OTHER GIT_INDEX_FILE; $_rt_child" "$RT_LOOM_DENY_REPO"
 done
 unset _rt_child _rt_form
+
+# Once a compound command finishes, a later top-level export reaches git.
+for _rt_prefix in '(pwd)' '{ pwd; }' 'for x in a; do :; done' \
+    'while false; do :; done' 'case x in x) : ;; (for) : ;; esac' \
+    'f() { :; }' '! true' '{ for x in a; do (pwd); done; }'; do
+    assert_allow "gitReadTree: an export after $_rt_prefix reaches git" \
+        "$_rt_prefix; export GIT_INDEX_FILE=/tmp/i; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+done
+unset _rt_prefix
+assert_deny "gitReadTree: a subshell export stays in the subshell" \
+    "(export GIT_INDEX_FILE=/tmp/i); git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: defining a function does not run its export" \
+    "f() { export GIT_INDEX_FILE=/tmp/i; }; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: closing an inner group leaves the loop conditional" \
+    "while false; do { :; }; export GIT_INDEX_FILE=/tmp/i; done; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a case pattern named esac does not end the case" \
+    "case x in other|esac) export GIT_INDEX_FILE=/tmp/i ;; esac; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: closing a group leaves a subsequent conditional export conditional" \
+    "(pwd); false && export GIT_INDEX_FILE=/tmp/i; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
 
 assert_allow "gitReadTree: removing an unrelated export preserves the index for git" \
     "export GIT_INDEX_FILE=/tmp/i; export -n OTHER; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
