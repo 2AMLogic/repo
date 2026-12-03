@@ -507,6 +507,8 @@ assert_contains "resync names a drifted per-command skill" "$DRIFT2" "would sync
 # simulate "verb no longer in the install" with a stray marked dir.
 mkdir -p "$T13/.agents/skills/repo-retired"
 cp "$T13/.agents/skills/repo-tidy/SKILL.md" "$T13/.agents/skills/repo-retired/SKILL.md"
+bash "$T13/.claude/skills/repo/scripts/resync-installed.sh" --quiet --dry-run --target "$T13" >/dev/null 2>&1
+assert_eq "a stale per-command skill is resync drift" "2" "$?"
 bash "$T13/.claude/skills/repo/scripts/resync-installed.sh" --target "$T13" >/dev/null 2>&1
 assert_absent "resync removes a marked per-command skill whose verb left the install" "$T13/.agents/skills/repo-retired"
 assert_file   "resync keeps the selected per-command skills" "$T13/.agents/skills/repo-tidy/SKILL.md"
@@ -581,6 +583,7 @@ T14="$(new_target migrate-resync)"
 install_into "$T14" >/dev/null
 mk_legacy "$T14"
 bash "$T14/.claude/skills/repo/scripts/resync-installed.sh" --dry-run --target "$T14" >/dev/null 2>&1
+assert_eq "a legacy references directory is resync drift" "2" "$?"
 assert_file   "resync --dry-run keeps legacy references/" "$T14/$CODEX_REFS_REL/tidy.md"
 bash "$T14/.claude/skills/repo/scripts/resync-installed.sh" --target "$T14" >/dev/null 2>&1
 assert_absent "resync removes legacy references/" "$T14/$CODEX_REFS_REL"

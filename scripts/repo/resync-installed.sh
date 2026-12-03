@@ -780,24 +780,34 @@ if declare -F retire_installed_files >/dev/null; then
   fi
 fi
 
+N_REMOVED=0
+report_codex_removal() {
+  local verb=removed
+  [[ "$DRY_RUN" != true ]] || verb="would drop"
+  N_REMOVED=$((N_REMOVED + 1))
+  report "$verb" "$YELLOW" "$1" "$2"
+}
+
 # Legacy umbrella references/ (pre-#676): redundant with the repo-<verb> skills.
 # Removed only while repo/SKILL.md is marker-managed (CODEX_ROOT implies that).
 # A retained retired reference (pinned, locally authored, or failed retirement)
 # is preserved via the keep-filename argument while legacy siblings migrate.
 if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
+  _legacy_keep=""
   if [[ "$RETIRED_CODEX_REF_RETAINED" == true ]]; then
-    _legacy_verb=removed
-    [[ "$DRY_RUN" != true ]] || _legacy_verb="would drop"
-    while IFS= read -r _legacy_reference; do
-      [[ -n "$_legacy_reference" ]] || continue
-      report "$_legacy_verb" "$YELLOW" "$_legacy_reference" "pre-#676 layout; now the repo-<verb> skills"
-    done < <(codex_migrate_references "$TARGET" "${RETIRED_CODEX_REFERENCE##*/}" "$DRY_RUN")
-  elif [[ "$DRY_RUN" == true ]]; then
-    report "would drop" "$YELLOW" "$CODEX_REFERENCES_REL/" "pre-#676 layout; now the repo-<verb> skills"
-  else
-    codex_migrate_references "$TARGET" >/dev/null
-    report "removed" "$YELLOW" "$CODEX_REFERENCES_REL/" "pre-#676 layout; now the repo-<verb> skills"
+    _legacy_keep="${RETIRED_CODEX_REFERENCE##*/}"
   fi
+  if [[ "$DRY_RUN" == true && -z "$_legacy_keep" ]]; then
+    # Older source libraries support only a destructive whole-directory call.
+    _legacy_paths="$CODEX_REFERENCES_REL/"
+  elif ! _legacy_paths="$(codex_migrate_references "$TARGET" "$_legacy_keep" "$DRY_RUN")"; then
+    N_FAILED=$((N_FAILED + 1))
+    FAILED_PATHS+=("$CODEX_REFERENCES_REL/ (migration failed)")
+  fi
+  while IFS= read -r _legacy_reference; do
+    [[ -n "$_legacy_reference" ]] || continue
+    report_codex_removal "$_legacy_reference" "pre-#676 layout; now the repo-<verb> skills"
+  done <<<"$_legacy_paths"
 fi
 
 # Stale per-command Codex skills (repo#676): a marker-managed repo-<verb>/ whose
@@ -813,12 +823,12 @@ if [[ -n "$CODEX_ROOT" ]]; then
     [[ "${_d#"$TARGET"/}" == "${RETIRED_CODEX_SKILL_DIR:-}" ]] && continue
     _verb="${_d##*/}"; _verb="${_verb#"$CODEX_COMMAND_SLUG_PREFIX"}"
     grep -qxF "$_verb" <<<"$COMMANDS" && continue
-    if [[ "$DRY_RUN" == true ]]; then
-      report "would drop" "$YELLOW" "${_d#"$TARGET"/}/" "verb not in this install"
-    else
-      rm -rf -- "$_d"
-      report "removed" "$YELLOW" "${_d#"$TARGET"/}/" "verb not in this install"
+    if [[ "$DRY_RUN" != true ]] && ! rm -rf -- "$_d"; then
+      N_FAILED=$((N_FAILED + 1))
+      FAILED_PATHS+=("${_d#"$TARGET"/}/ (stale skill removal failed)")
+      continue
     fi
+    report_codex_removal "${_d#"$TARGET"/}/" "verb not in this install"
   done
 fi
 
@@ -936,7 +946,7 @@ stamp_sidecar() {
   mv -f "$tmp" "$SIDECAR" 2>/dev/null || { rm -f "$tmp"; warn "Could not update the sidecar — last_resync not recorded"; }
 }
 
-CHANGED=$((N_CREATED + N_UPDATED + N_RETIRED))
+CHANGED=$((N_CREATED + N_UPDATED + N_RETIRED + N_REMOVED))
 
 if [[ "$DRY_RUN" != true && "$N_FAILED" -eq 0 ]]; then
   stamp_metadata
@@ -949,6 +959,7 @@ SUMMARY="$(printf '%s synced, %s added, %s unchanged, %s skipped' "$N_UPDATED" "
 # fleet-wide driver reads.
 [[ "$N_PINNED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_PINNED pinned"
 [[ "$N_RETIRED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_RETIRED retired"
+[[ "$N_REMOVED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_REMOVED removed"
 [[ "$N_FAILED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_FAILED FAILED"
 say ""
 

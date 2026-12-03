@@ -1223,16 +1223,25 @@ assert_eq "managed umbrella + local references/remote.md: content preserved byte
 echo "legacy sibling" >"$UM_TGT/.agents/skills/repo/references/tidy.md"
 BEFORE="$(tree_fingerprint "$UM_TGT")"
 run_resync "$UM_TGT" --dry-run
+assert_eq "local reference + sibling: dry-run detects migration drift" "2" "$RS_RC"
 assert_eq "local reference + sibling: dry-run writes nothing" "$BEFORE" "$(tree_fingerprint "$UM_TGT")"
 assert_contains "local reference + sibling: dry-run drops legacy sibling" "$RS_OUT" ".agents/skills/repo/references/tidy.md"
 assert_not_contains "local reference + sibling: dry-run does not drop local remote.md" "$RS_OUT" "references/remote.md"
+run_resync "$UM_TGT" --quiet --dry-run
+assert_eq "local reference + sibling: quiet preview exits 2" "2" "$RS_RC"
+assert_contains "local reference + sibling: quiet preview reports drift" "$RS_OUT" "Drift found"
+assert_contains "local reference + sibling: quiet preview counts one removal" "$RS_OUT" "1 removed"
 run_resync "$UM_TGT"
+assert_eq "local reference + sibling: apply succeeds" "0" "$RS_RC"
+assert_contains "local reference + sibling: apply counts one removal" "$RS_OUT" "1 removed"
 if [[ -e "$UM_TGT/.agents/skills/repo/references/tidy.md" ]]; then
     no "local reference + sibling: resync removes legacy sibling"
 else
     ok "local reference + sibling: resync removes legacy sibling"
 fi
 assert_eq "local reference + sibling: resync keeps local remote.md byte-for-byte" "$LOCAL_REF_BODY" "$(cat "$UM_TGT/.agents/skills/repo/references/remote.md")"
+run_resync "$UM_TGT" --quiet --dry-run
+assert_eq "local reference + sibling: preview after migration is clean" "0" "$RS_RC"
 
 echo "legacy sibling" >"$UM_TGT/.agents/skills/repo/references/tidy.md"
 do_install "$RSRC" "$UM_TGT"
@@ -1313,6 +1322,35 @@ assert_file "foreign umbrella: reinstall leaves Codex skill untouched" "$FOR_TGT
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- #890: first run of a previously installed updater --"
+printf '%s\n\n' "$LOCAL_REF_BODY" >"$SCRATCH/expected-reference"
+for tag in v0.26.1 v0.27.3 v0.27.4; do
+    if ! git -C "$REPO_ROOT" cat-file -e "$tag^{commit}" 2>/dev/null; then
+        skip "$tag first installed update" "checkout lacks $tag"
+        continue
+    fi
+    old_src="$SCRATCH/first-source-$tag"; mkdir -p "$old_src"
+    git -C "$REPO_ROOT" archive "$tag" install.sh VERSION lib skills commands/repo hooks/repo scripts/repo | tar -x -C "$old_src"
+    tgt="$SCRATCH/first-update-$tag"; new_target "$tgt"
+    do_install "$old_src" "$tgt" --skills=help
+    references="$tgt/.agents/skills/repo/references"
+    mkdir -p "$references"
+    cp "$SCRATCH/expected-reference" "$references/remote.md"
+    cp "$old_src/commands/repo/tidy.md" "$references/tidy.md"
+    ( cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/$INSTALLED_RESYNC" --source "$RSRC" >/dev/null 2>&1 )
+    assert_eq "$tag first installed update exits 0" "0" "$?"
+    if cmp -s "$SCRATCH/expected-reference" "$references/remote.md"; then
+        ok "$tag first installed update preserves the exact local reference"
+    else
+        no "$tag first installed update preserves the exact local reference"
+    fi
+    if [[ -e "$references/tidy.md" ]]; then
+        no "$tag first installed update removes the legacy sibling"
+    else
+        ok "$tag first installed update removes the legacy sibling"
+    fi
+done
+
 echo "-- #890: real pre-upgrade releases (v0.26.1 and v0.25.11) --"
 if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
    git -C "$REPO_ROOT" cat-file -e 'v0.25.11^{commit}' 2>/dev/null; then

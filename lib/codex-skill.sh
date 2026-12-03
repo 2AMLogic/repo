@@ -179,11 +179,19 @@ codex_skill_render() {
 # removed relative paths. A writer can retain a repo-owned legacy filename
 # while migrating its siblings.
 codex_migrate_references() {
-  local root="$1" keep="${2:-}" dry_run="${3:-false}" references entry
+  local root="$1" keep="${2:-}" dry_run="${3:-false}" references entry keep_remote="" failed=0
   references="${root:?}/$CODEX_REFERENCES_REL"
   [[ -d "$references" ]] || return 0
   codex_skill_is_managed "$root/$CODEX_SKILL_REL/SKILL.md" || return 0
-  if [[ -z "$keep" ]]; then
+  # Older installed updaters call this helper before retirement, without a
+  # keep-filename. Some predate the ownership check altogether. In that case
+  # leave remote.md for the updated retirement pass to verify.
+  if [[ "$keep" != remote.md && ( -e "$references/remote.md" || -L "$references/remote.md" ) ]]; then
+    if ! declare -F retired_codex_reference_should_keep >/dev/null || retired_codex_reference_should_keep "$root"; then
+      keep_remote=remote.md
+    fi
+  fi
+  if [[ -z "$keep" && -z "$keep_remote" ]]; then
     [[ "$dry_run" == true ]] || rm -rf -- "$references" || return 1
     printf '%s/\n' "$CODEX_REFERENCES_REL"
     return
@@ -191,10 +199,14 @@ codex_migrate_references() {
   [[ ! -L "$references" ]] || return 0
   for entry in "$references"/* "$references"/.[!.]* "$references"/..?*; do
     [[ -e "$entry" || -L "$entry" ]] || continue
-    [[ "${entry##*/}" != "$keep" ]] || continue
-    [[ "$dry_run" == true ]] || rm -rf -- "$entry" || continue
+    [[ "${entry##*/}" != "$keep" && "${entry##*/}" != "$keep_remote" ]] || continue
+    if [[ "$dry_run" != true ]] && ! rm -rf -- "$entry"; then
+      failed=1
+      continue
+    fi
     printf '%s/%s\n' "$CODEX_REFERENCES_REL" "${entry##*/}"
   done
+  return "$failed"
 }
 
 # ---------------------------------------------------------------------------
