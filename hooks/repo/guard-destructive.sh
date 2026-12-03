@@ -4157,6 +4157,16 @@ mask_ask_positional_args() {
     }'
 }
 
+# Commit a redaction only after the masker succeeds. A failed masker can emit
+# partial output, and a successful masker can legitimately emit nothing.
+apply_scan_mask() {
+    local scan_name="$1" masker="$2" masked
+    shift 2
+    if masked=$("$masker" "${!scan_name}" "$@"); then
+        printf -v "$scan_name" '%s' "$masked"
+    fi
+}
+
 # Mask a leading standalone quoted assignment (loom#6269/#7498). Check its
 # boundaries and any later reads in the original command: earlier redactions
 # may have hidden a consumer. A command argument or environment prefix passes
@@ -4632,7 +4642,7 @@ COMMAND_NO_LITERAL_TEXT="$COMMAND"
 # and strip_literal_text() so those passes do not erase `$var` from the loop
 # body before this check inspects it; never touches query-sink args (repo#434).
 if [[ "$COMMAND" == *"for "* && "$COMMAND" == *" in "* && "$COMMAND" == *"done"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_forloop_wordlist "$COMMAND_NO_LITERAL_TEXT")
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_catastrophic_forloop_wordlist
 fi
 # PASS 1 — redact the quoted args of a data-sink command word (echo/printf), so
 # a dangerous string handed to echo/printf as inert DATA no longer trips the raw
@@ -4670,16 +4680,16 @@ if [[ "$COMMAND" == *"echo"* || "$COMMAND" == *"printf"* || \
       "$COMMAND" == *"jq"* || "$COMMAND" == *"grep"* || "$COMMAND" == *"rg"* || \
       "$COMMAND" == *"sed"* || "$COMMAND" == *"awk"* ]] && \
    [[ "$(command_has_shell_segment "$COMMAND")" == "no" ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_datasink_literals "$COMMAND_NO_LITERAL_TEXT" query)
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_datasink_literals query
 fi
 # Loom check-duplicate.sh positional dedup arguments (loom#5838/#7515).
 if [[ "$COMMAND" == *"check-duplicate.sh"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_ask_positional_args "$COMMAND_NO_LITERAL_TEXT" '(\./)?\.loom/scripts/check-duplicate\.sh')
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_ask_positional_args '(\./)?\.loom/scripts/check-duplicate\.sh'
 fi
 # Standalone dead variable assignments (loom#6269/#7498): checked against raw
 # $COMMAND so an earlier pass cannot hide a later `$NAME`/`${NAME}` read.
 if [[ "$COMMAND" == *"="* && ( "$COMMAND" == *'"'* || "$COMMAND" == *"'"* ) ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_var_assignment "$COMMAND_NO_LITERAL_TEXT" "$COMMAND")
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_catastrophic_var_assignment "$COMMAND"
 fi
 # PASS 2 — redact literal text, so a force-push-to-main phrase quoted inside a
 # --body/-m/--title/--notes/--comment value no longer false-positives (#3679,
@@ -4702,11 +4712,11 @@ if [[ "$COMMAND" == *"--body"* || "$COMMAND" == *"--message"* || \
       "$COMMAND" == *"--title"* || "$COMMAND" == *"--notes"* || \
       "$COMMAND" == *"--comment"* || "$COMMAND" == *"-m"* || \
       "$COMMAND" == *"--search"* || "$COMMAND" == *"--arg"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_literal_text "$COMMAND_NO_LITERAL_TEXT")
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_literal_text
 fi
 # Whole-line `#`-prefixed comments (loom#6394), quote-aware and heredoc-safe.
 if [[ "$COMMAND" == *"#"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_comment_lines "$COMMAND_NO_LITERAL_TEXT")
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_catastrophic_comment_lines
 fi
 
 # =============================================================================
@@ -4868,7 +4878,7 @@ if [[ "$COMMAND_NO_COMMENT" == *"--body"* || "$COMMAND_NO_COMMENT" == *"--messag
       "$COMMAND_NO_COMMENT" == *"--title"* || "$COMMAND_NO_COMMENT" == *"--notes"* || \
       "$COMMAND_NO_COMMENT" == *"--comment"* || "$COMMAND_NO_COMMENT" == *"-m"* || \
       "$COMMAND_NO_COMMENT" == *"--search"* || "$COMMAND_NO_COMMENT" == *"--arg"* ]]; then
-    COMMAND_ASK_SCAN=$(strip_literal_text "$COMMAND_NO_COMMENT")
+    apply_scan_mask COMMAND_ASK_SCAN strip_literal_text
 fi
 # Mirror the catastrophic tier's data-sink redaction (#53): an ask-phrase quoted
 # as inert echo/printf data (e.g. `echo 'run gh issue close 5 to clean up'`)
@@ -4877,7 +4887,7 @@ fi
 # NARROW an ask, never miss a hard deny.
 if [[ "$COMMAND_NO_COMMENT" == *"echo"* || "$COMMAND_NO_COMMENT" == *"printf"* ]] && \
    [[ "$(command_has_shell_segment "$COMMAND_NO_COMMENT")" == "no" ]]; then
-    COMMAND_ASK_SCAN=$(strip_datasink_literals "$COMMAND_ASK_SCAN")
+    apply_scan_mask COMMAND_ASK_SCAN strip_datasink_literals
 fi
 # Third narrowing: mask quoted POSITIONAL arguments of a repo-configured
 # command allowlist (guards.positionalMaskAllowlist, #195) — the ASK-tier
@@ -4906,7 +4916,7 @@ if [[ "$COMMAND_NO_COMMENT" == *'"'* || "$COMMAND_NO_COMMENT" == *"'"* ]]; then
         _POSITIONAL_MASK_CMDRE="${_POSITIONAL_MASK_CMDRE:+${_POSITIONAL_MASK_CMDRE}|}(\./)?\.loom/scripts/check-duplicate\.sh"
     fi
     if [[ -n "$_POSITIONAL_MASK_CMDRE" ]]; then
-        COMMAND_ASK_SCAN=$(mask_ask_positional_args "$COMMAND_ASK_SCAN" "$_POSITIONAL_MASK_CMDRE")
+        apply_scan_mask COMMAND_ASK_SCAN mask_ask_positional_args "$_POSITIONAL_MASK_CMDRE"
     fi
 fi
 
@@ -7818,7 +7828,7 @@ function unmask_ws(s) {
 #      the #4523/#4601/#4685 data-loss shape -- never acceptable).
 #      UPDATED DECISION (#5351): the deferral no longer stands. The catastrophic
 #      tier proved the approach, so extract_write_targets() now ALSO calls
-#      mask_heredoc_bodies_selective() (see its END block below) -- both tiers
+#      mask_heredoc_bodies_selective() before qsplit() -- both tiers
 #      share the same interpreter-aware masking. _selective() recognizes an
 #      interpreter-fed opener and leaves that block's body VISIBLE to the scan
 #      (so a write into the main checkout inside a `bash <<'EOF' ... EOF` body
@@ -8246,7 +8256,7 @@ function _heredoc_var_reparsed(orig, name,   nl2, olines2, k, oln, ref, SQ, DQ, 
     }
     return 0
 }
-function _heredoc_quoted_capture_reparsed(line, p, orig,   pre, before_cat, namere, name, SQ, DQ, BT) {
+function _heredoc_capture_reparsed(line, p, orig,   pre, before_cat, namere, name, SQ, DQ, BT) {
     if (orig == "") return 0
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -8300,7 +8310,10 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
             }
             if (closeat == 0) continue
             kind = interpreter_opener_kind(line)
-            if (kind == "" && delim_quoted && !_heredoc_quoted_capture_reparsed(line, p, orig)) {
+            # A captured script is shell input when it is interpreted later,
+            # regardless of quoting or expansions at capture time.
+            if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
+            if (kind == "" && delim_quoted) {
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
             } else if (shell_only && kind == "" && !delim_quoted) {
                 delete _HBEF_LIVE
@@ -8347,8 +8360,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
 '
 
 # Unquoted-delimiter cat-heredoc masking for ask-tier scans (loom#6056/#7355/
-# #7498/#7970). Kept separate from _MASKHEREDOC_AWK so extract_write_targets()'s
-# combined awk argv stays compact.
+# #7498/#7970). Only the ask scans apply this second pass.
 _MASKHEREDOC_UNQUOTED_AWK='
 function _heredoc_body_expansion_free(lines, from, to,   j, line, k, n, c, BTC) {
     BTC = sprintf("%c", 96)
@@ -8365,14 +8377,13 @@ function _heredoc_body_expansion_free(lines, from, to,   j, line, k, n, c, BTC) 
     }
     return 1
 }
-function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, start, wordend, qc, rest, pre, before_cat, capre, flagre, namere, name, MASKC, SQ, DQ, BT) {
+function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, start, wordend, qc, rest, pre, before_cat, capre, flagre, MASKC, SQ, DQ, BT) {
     MASKC = sprintf("%c", 23)
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
     capre = "(^|[ \t])((-m|--message|--body|--notes|--title|--comment|--search)[ \t]*=?|-f[ \t]+(body|message|comment|title|notes|search)=|[A-Za-z_][A-Za-z0-9_]*=)[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
     flagre = "(^|[ \t])((-m|--message|--body|--notes|--title|--comment|--search)[ \t]*=?|-f[ \t]+(body|message|comment|title|notes|search)=)[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
-    namere = "[A-Za-z_][A-Za-z0-9_]*=[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
@@ -8388,13 +8399,7 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
             before_cat = pre
             sub(/cat[ \t]*$/, "", before_cat)
             if (before_cat !~ capre) continue
-            if (before_cat !~ flagre) {
-                if (match(before_cat, namere)) {
-                    name = substr(before_cat, RSTART, RLENGTH)
-                    sub(/=.*/, "", name)
-                    if (_heredoc_var_reparsed(orig, name)) continue
-                }
-            }
+            if (before_cat !~ flagre && _heredoc_capture_reparsed(line, p, orig)) continue
             start = p + 2
             if (substr(line, start, 1) == "<") continue
             if (substr(line, start, 1) == "-") start++
@@ -8431,6 +8436,19 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 }
 '
 
+# Read the original command separately so prior redactions cannot hide a
+# later interpreter. Streaming both inputs also avoids argv/env size limits.
+mask_scan_heredocs() {
+    printf '%s' "$1" | awk -v mode="$3" "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
+        FILENAME != "-" { orig = orig (FNR > 1 ? "\n" : "") $0; next }
+        { buf = buf (FNR > 1 ? "\n" : "") $0 }
+        END {
+            buf = mask_heredoc_bodies_selective(buf, mode == "write", orig)
+            if (mode == "ask") buf = mask_unquoted_cat_heredoc_bodies(buf, orig)
+            printf "%s", buf
+        }' /dev/fd/3 - 3<<< "$2"
+}
+
 # =============================================================================
 # gh api gives @path and @- their file/standard-input meaning only with
 # --field. For --raw-field, those spellings silently publish literal text.
@@ -8440,14 +8458,12 @@ if [[ "$COMMAND" == *"body="* && "$COMMAND" == *"@"* && "$COMMAND" == *"api"* ]]
     if grep -qE "$GH_API_RAWFIELD_BODY_AT_PATTERN" <<< "$COMMAND"; then
         rawfield_scan="$COMMAND"
         if [[ "$rawfield_scan" == *"<<"* ]]; then
-            rawfield_scan=$(printf '%s' "$rawfield_scan" | awk "$_MASKHEREDOC_AWK"'
-                { buf = buf (NR > 1 ? "\n" : "") $0 }
-                END { printf "%s", mask_heredoc_bodies_selective(buf) }') || rawfield_scan="$COMMAND"
+            apply_scan_mask rawfield_scan mask_scan_heredocs "$COMMAND" rawfield
         fi
         if [[ "$rawfield_scan" == *"check-duplicate.sh"* ]]; then
-            rawfield_scan=$(mask_ask_positional_args "$rawfield_scan" '(\./)?\.loom/scripts/check-duplicate\.sh') || rawfield_scan="$COMMAND"
+            apply_scan_mask rawfield_scan mask_ask_positional_args '(\./)?\.loom/scripts/check-duplicate\.sh'
         fi
-        rawfield_scan=$(strip_literal_text "$rawfield_scan") || rawfield_scan="$COMMAND"
+        apply_scan_mask rawfield_scan strip_literal_text
         if grep -qE "$GH_API_RAWFIELD_BODY_AT_PATTERN" <<< "$rawfield_scan"; then
             deny "gh api --raw-field posts @path and @- literally. Use -F/--field to read the body from a file or stdin." "gh-api-rawfield-body-literal-at"
         fi
@@ -8460,12 +8476,7 @@ fi
 # Interpreter-fed bodies (including structured python/perl/ruby/node when
 # shell_only is unset) and re-parsed NAME=$(cat <<...) captures stay visible.
 if [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; then
-    COMMAND_ASK_SCAN=$(printf '%s' "$COMMAND_ASK_SCAN" | ORIG_COMMAND_FOR_READ_CHECK="$COMMAND" awk "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
-        { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END {
-            origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"]
-            printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd)
-        }') || true
+    apply_scan_mask COMMAND_ASK_SCAN mask_scan_heredocs "$COMMAND" ask
 fi
 
 # =============================================================================
@@ -8614,7 +8625,11 @@ extract_write_targets() {
     # guard's separate, older qsplit() copy — the two must not both define a
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    local write_scan="$1"
+    if [[ "$write_scan" == *"<<"* ]]; then
+        apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
+    fi
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -8915,26 +8930,6 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        # Heredoc-body masking (#5000) runs BEFORE qsplit(): once a heredoc
-        # body write-idiom-looking bytes (`>`, `;`, `tee`, ...) are replaced
-        # with inert placeholders, nothing dangerous-looking is left to
-        # misread on those lines. A real write-idiom byte OUTSIDE any
-        # recognized heredoc body, even later in the SAME multi-line command,
-        # is untouched and still flows through the unchanged pipeline below.
-        #
-        # INTERPRETER-AWARE (#5351): use the _selective() variant, not plain
-        # mask_heredoc_bodies(). A write-idiom line inside a body handed to an
-        # interpreter (`bash <<'EOF' ... EOF`, `sh -s <<EOF`, `cat <<EOF |
-        # bash`, ...) is genuinely LIVE code to that inner interpreter, so
-        # masking it would blank a real out-of-worktree write into an ALLOW --
-        # exactly what KNOWN LIMITATIONS #1 recorded as an interpreter-fed gap
-        # in this ask-tier scan. _selective() leaves an interpreter-fed body
-        # VISIBLE (so the write reaches the confinement check) while still
-        # masking every INERT sink body (`cat <<'EOF' ... EOF`,
-        # `--body "$(cat <<'EOF' ... EOF)"`), preserving the #4914/#5000/#5181
-        # false-positive fixes. This gives the confinement tier the SAME
-        # interpreter-awareness the catastrophic tier already has (#5198/#5205).
-        buf = mask_heredoc_bodies_selective(buf, 1)
         # Quote-aware segmentation (#3755), plus the FIRST command of every
         # `$( … )`/backtick substitution as its own appended segment (repo#439).
         #
@@ -13286,35 +13281,30 @@ CLOUD_ASK_PATTERNS=(
 if [[ "$COMMAND_ASK_SCAN" == *"aws "* || "$COMMAND_ASK_SCAN" == *"docker "* ]]; then
     COMMAND_CLOUD_ASK_SCAN="$COMMAND_NO_COMMENT"
     if [[ "$COMMAND_CLOUD_ASK_SCAN" == *"for "* && "$COMMAND_CLOUD_ASK_SCAN" == *" in "* && "$COMMAND_CLOUD_ASK_SCAN" == *"done"* ]]; then
-        COMMAND_CLOUD_ASK_SCAN=$(mask_catastrophic_forloop_wordlist "$COMMAND_CLOUD_ASK_SCAN")
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN mask_catastrophic_forloop_wordlist
     fi
     if [[ "$COMMAND_NO_COMMENT" == *"echo"* || "$COMMAND_NO_COMMENT" == *"printf"* || \
           "$COMMAND_NO_COMMENT" == *"jq"* || "$COMMAND_NO_COMMENT" == *"grep"* || "$COMMAND_NO_COMMENT" == *"rg"* || \
           "$COMMAND_NO_COMMENT" == *"sed"* || "$COMMAND_NO_COMMENT" == *"awk"* ]] && \
        [[ "$(command_has_shell_segment "$COMMAND_NO_COMMENT")" == "no" ]]; then
-        COMMAND_CLOUD_ASK_SCAN=$(strip_datasink_literals "$COMMAND_CLOUD_ASK_SCAN" query)
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN strip_datasink_literals query
     fi
     if [[ "$COMMAND_CLOUD_ASK_SCAN" == *"--body"* || "$COMMAND_CLOUD_ASK_SCAN" == *"--message"* || \
           "$COMMAND_CLOUD_ASK_SCAN" == *"--title"* || "$COMMAND_CLOUD_ASK_SCAN" == *"--notes"* || \
           "$COMMAND_CLOUD_ASK_SCAN" == *"--comment"* || "$COMMAND_CLOUD_ASK_SCAN" == *"-m"* || \
           "$COMMAND_CLOUD_ASK_SCAN" == *"--search"* || "$COMMAND_CLOUD_ASK_SCAN" == *"--arg"* ]]; then
-        COMMAND_CLOUD_ASK_SCAN=$(strip_literal_text "$COMMAND_CLOUD_ASK_SCAN")
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN strip_literal_text
     fi
     if [[ "$COMMAND_CLOUD_ASK_SCAN" == *'"'* || "$COMMAND_CLOUD_ASK_SCAN" == *"'"* ]]; then
         if [[ -n "${_POSITIONAL_MASK_CMDRE:-}" ]]; then
-            COMMAND_CLOUD_ASK_SCAN=$(mask_ask_positional_args "$COMMAND_CLOUD_ASK_SCAN" "$_POSITIONAL_MASK_CMDRE")
+            apply_scan_mask COMMAND_CLOUD_ASK_SCAN mask_ask_positional_args "$_POSITIONAL_MASK_CMDRE"
         fi
     fi
     if [[ "$COMMAND_CLOUD_ASK_SCAN" == *"="* && ( "$COMMAND_CLOUD_ASK_SCAN" == *'"'* || "$COMMAND_CLOUD_ASK_SCAN" == *"'"* ) ]]; then
-        COMMAND_CLOUD_ASK_SCAN=$(mask_catastrophic_var_assignment "$COMMAND_CLOUD_ASK_SCAN" "$COMMAND")
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN mask_catastrophic_var_assignment "$COMMAND"
     fi
     if [[ "$COMMAND_CLOUD_ASK_SCAN" == *"<<"* ]]; then
-        COMMAND_CLOUD_ASK_SCAN=$(printf '%s' "$COMMAND_CLOUD_ASK_SCAN" | ORIG_COMMAND_FOR_READ_CHECK="$COMMAND" awk "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
-            { buf = buf (NR > 1 ? "\n" : "") $0 }
-            END {
-                origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"]
-                printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd)
-            }') || true
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN mask_scan_heredocs "$COMMAND" ask
     fi
     for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
         if echo "$COMMAND_CLOUD_ASK_SCAN" | grep -qE "$pattern" && cloud_guard_enabled; then

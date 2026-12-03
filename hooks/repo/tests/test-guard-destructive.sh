@@ -9461,6 +9461,28 @@ EOF
 )
 source "$R"'
 
+# Exercise the same update used by each scan, including partial failure and
+# successful empty output. Source only the adapter (the hook consumes stdin).
+mask_adapter=$(mktemp)
+sed -n '/^apply_scan_mask() {$/,/^}$/p' "$GUARD" > "$mask_adapter"
+TOTAL=$((TOTAL + 1))
+if (
+    source "$mask_adapter"
+    partial_mask() { printf 'partial'; return 1; }
+    original=$'first line\nmarker\n'
+    scan=$original
+    apply_scan_mask scan false && [[ "$scan" == "$original" ]] &&
+        apply_scan_mask scan partial_mask && [[ "$scan" == "$original" ]] &&
+        apply_scan_mask scan true && [[ -z "$scan" ]]
+); then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: failed scan masks preserve the prior input"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: failed scan masks preserve the prior input"
+fi
+rm -f "$mask_adapter"
+
 # --- printenv standalone inert quoted assignment (loom#7795) ---
 assert_allow "loom#7795: standalone quoted assignment mentioning printenv SECRET/TOKEN/KEY allows" \
     'HELD="- #6290: name-allowlist printenv SECRET/TOKEN/KEY ask pattern"
@@ -9479,15 +9501,36 @@ assert_deny_tag "loom#5205: gh api -f body=@path inside /usr/bin/python3 heredoc
     "/usr/bin/python3 <<'PY'"$'\n'"gh api repos/o/r/issues/1/comments -f body=@/tmp/note.md"$'\n'"PY" \
     "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
 
+# Captures are only passed to the hook as input. The hook inspects the text.
+read -r CAPTURE_MAIN CAPTURE_WT <<< "$(make_wt_confinement_repo)"
+for delimiter in "'EOF'" "EOF"; do
+    capture="NOTE=\$(cat <<$delimiter
+gh api example -f body=@-
+EOF
+)"
+    assert_deny_tag "raw-field scan sees a reinterpreted $delimiter capture" \
+        "$capture"$'\n''sh -c "$NOTE"' "$CAPTURE_WT" "gh-api-rawfield-body-literal-at"
+
+    capture="NOTE=\$(cat <<$delimiter
+printf marker > '$CAPTURE_MAIN/marker'
+EOF
+)"
+    assert_deny_tag "write scan sees a reinterpreted $delimiter capture" \
+        "$capture"$'\n''sh -c "$NOTE"' "$CAPTURE_WT" "worktree-write-confinement"
+    assert_allow "write scan masks a $delimiter capture read only as data" \
+        "$capture"$'\n''printf "%s" "$NOTE"' "$CAPTURE_WT"
+done
+assert_allow "raw-field scan masks an inert quoted capture" \
+    $'NOTE=$(cat <<\'EOF\'\ngh api example -f body=@-\nEOF\n)\nprintf "%s" "$NOTE"' "$CAPTURE_WT"
+
 # --- Quoted '>' inside backticks (loom#12076) ---
-read -r WTC12076_MAIN WTC12076_WT <<< "$(make_wt_confinement_repo)"
 assert_allow "loom#12076: single-quoted --jq with quoted '>' inside backticks allows" \
     "X=\`gh api repos/o/r/issues/1/comments --jq '.[] | select(.created_at > \"2026-10-15T05:50:00Z\") | .body'\`" \
-    "$WTC12076_MAIN"
+    "$CAPTURE_MAIN"
 assert_deny "loom#12076: real redirect after closed quote inside backticks still denies" \
-    "X=\`echo 'a>b' > $WTC12076_MAIN/f.sh\`" "$WTC12076_WT"
-git -C "$WTC12076_MAIN" worktree remove --force "$WTC12076_WT" >/dev/null 2>&1 || true
-[[ -n "$WTC12076_MAIN" && "$WTC12076_MAIN" != "/" && -d "$WTC12076_MAIN" ]] && rm -rf "$WTC12076_MAIN"
+    "X=\`echo 'a>b' > $CAPTURE_MAIN/f.sh\`" "$CAPTURE_WT"
+git -C "$CAPTURE_MAIN" worktree remove --force "$CAPTURE_WT" >/dev/null 2>&1 || true
+[[ -n "$CAPTURE_MAIN" && "$CAPTURE_MAIN" != "/" && -d "$CAPTURE_MAIN" ]] && rm -rf "$CAPTURE_MAIN"
 
 # --- .loom-project/project.json intermediate fast-path config tier (loom#4262) ---
 if [[ "$_FP_AMBIENT_ON" == "1" ]]; then
