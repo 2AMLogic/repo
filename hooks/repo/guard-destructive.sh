@@ -2699,7 +2699,7 @@ force_plain_fetch_at_start() {
     while IFS= read -r key; do
         case "$key" in
             core.repositoryformatversion|core.bare|core.filemode|core.logallrefupdates|core.ignorecase|core.precomposeunicode) ;;
-            extensions.worktreeconfig|init.defaultbranch|safe.directory|user.name|user.email) ;;
+            color.ui|extensions.worktreeconfig|init.defaultbranch|safe.directory|user.name|user.email) ;;
             branch.*.remote|branch.*.merge|remote.origin.url|remote.origin.fetch) ;;
             credential.helper) [[ "$url" == origin ]] || return 1 ;;
             *) return 1 ;;
@@ -2783,6 +2783,31 @@ force_plain_fetch_at_start() {
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
     local unredacted=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0 plain_fetch=0
+    # Either Bash or zsh can submit the command. Their dynamic, coerced,
+    # readonly and tied parameters cannot establish ordinary scalar bindings.
+    # Include context-specific names (completion, traps and shell modules)
+    # even when absent from the hook environment. Keep this data separate
+    # from the awk program, which approaches the Linux per-argument limit.
+    local shell_params='
+        ARGC BASHOPTS BASHPID BASH_ALIASES BASH_ARGC BASH_ARGV BASH_ARGV0 BASH_CMDS BASH_COMMAND
+        BASH_COMPAT BASH_LINENO BASH_LOADABLES_PATH BASH_MONOSECONDS BASH_REMATCH BASH_SOURCE
+        BASH_SUBSHELL BASH_TRAPSIG BASH_VERSINFO BASH_XTRACEFD BAUD CDPATH CHILD_MAX COLUMNS
+        COMPREPLY COMP_CWORD COMP_KEY COMP_LINE COMP_POINT COMP_TYPE COMP_WORDS COPROC DIRSTACK
+        DIRSTACKSIZE EGID EPOCHREALTIME EPOCHSECONDS ERRNO EUID FIGNORE FPATH FUNCNAME FUNCNEST GID
+        GROUPS HISTCHARS HISTCMD HISTFILESIZE HISTSIZE HOME IGNOREEOF KEYBOARD_HACK KEYTIMEOUT
+        LINENO LINES LISTMAX MAILCHECK MAILPATH MANPATH MAPFILE MATCH MBEGIN MEND MODULE_PATH OLDPWD
+        OPTARG OPTERR OPTIND PATH PIPESTATUS PPID PROMPT PROMPT2 PROMPT3 PROMPT4 PROMPT_COMMAND
+        PROMPT_DIRTRIM PS1 PS2 PS3 PS4 PSVAR PWD RANDOM READLINE_ARGUMENT READLINE_LINE
+        READLINE_MARK READLINE_POINT REPLY REPORTMEMORY REPORTTIME RPROMPT RPROMPT2 RPS1 RPS2
+        SAVEHIST SECONDS SHELLOPTS SHLVL SPROMPT SRANDOM TMOUT TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT
+        TTYIDLE UID USERNAME WATCH ZLE_RPROMPT_INDENT ZSH_EVAL_CONTEXT ZSH_SUBSHELL
+        _ aliases argv builtins cdpath commands dirstack dis_aliases dis_builtins dis_functions
+        dis_functions_source dis_galiases dis_patchars dis_reswords dis_saliases epochtime errnos
+        fignore fpath funcfiletrace funcsourcetrace funcstack functions functions_source functrace
+        galiases histchars history historywords jobdirs jobstates jobtexts keymaps langinfo mailpath
+        manpath mapfile match mbegin mend module_path modules nameddirs options parameters patchars
+        path pipestatus prompt psvar reply reswords saliases signals status sysparams termcap
+        terminfo userdirs usergroups watch widgets zsh_eval_context zsh_scheduled_events'
     [[ "$1" == "$COMMAND" ]] && unredacted=1
     [[ -n "${CDPATH:-}" ]] && cdpath_set=1
     [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
@@ -2790,7 +2815,7 @@ parse_force_ops() {
     [[ "$1" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
     [[ "$unredacted" == 1 && "$1" == *'fetch origin'* ]] && force_plain_fetch_at_start "$2" && plain_fetch=1
     # awk -v interprets backslash escapes in pathnames. ENVIRON preserves the bytes.
-    printf '%s' "$1" | FO_START_CWD="$2" FO_HOME="$HOME" awk -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
+    printf '%s' "$1" | FO_START_CWD="$2" FO_HOME="$HOME" FO_SHELL_PARAMS="$shell_params" awk -v fo_cd_only="$unredacted" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
         -v has_cat="$has_cat" -v has_realpath="$has_realpath" -v plain_fetch="$plain_fetch" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
@@ -3314,9 +3339,6 @@ parse_force_ops() {
                 }
                 continue
             }
-            # The shell maintains these names as its directory changes.
-            # Even a literal assignment cannot establish an ordinary binding.
-            if (nm == "PWD" || nm == "OLDPWD" || nm == "DIRSTACK" || nm == "dirstack") continue
             val = substr(A[a], eq + 1)
             if (nm in fo_attr_poison) {
                 varmap[nm] = AMBIG
@@ -3768,7 +3790,8 @@ parse_force_ops() {
         # loom#6152: varmap / cd_proven / the open NAME=$(cd <path>) carry
         # (loom#9312). AMBIG marks a name whose value this scan cannot trust.
         split("", varmap)
-        split("", fo_attr_poison)
+        nshell = split(ENVIRON["FO_SHELL_PARAMS"], shell_names)
+        for (j = 1; j <= nshell; j++) fo_attr_poison[shell_names[j]] = 1
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
         cd_proven = 0
         fo_env_dirty = 0

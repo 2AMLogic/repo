@@ -460,11 +460,16 @@ assert_allow "force-op:detached + \$(pwd) capture (#9885): \$(pwd) capture with 
 git -C \"\$WORKTREE_ABS\" reset --hard origin/main" "$FORCE_DETACHED_WT"
 # The issue's own exact reproduction shape: fetch + reset + set-upstream-to,
 # chained on separate lines, no leading cd.
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow "force-op:detached + \$(pwd) capture (#9885): the issue's exact reproduction -- WORKTREE_ABS=\"\$(pwd)\"; fetch; reset --hard origin/main; branch --set-upstream-to allows" \
-    "WORKTREE_ABS=\"\$(pwd)\"
-git -C \"\$WORKTREE_ABS\" fetch origin
-git -C \"\$WORKTREE_ABS\" reset --hard origin/main
-git -C \"\$WORKTREE_ABS\" branch --set-upstream-to=origin/main" "$FORCE_DETACHED_WT"
+recovery_command='WORKTREE_ABS="$(pwd)"
+git -C "$WORKTREE_ABS" fetch origin
+git -C "$WORKTREE_ABS" reset --hard origin/main
+git -C "$WORKTREE_ABS" branch --set-upstream-to=origin/main'
+color_config="$TEST_REPO/color.gitconfig"
+git config --file "$color_config" color.ui auto
+for global_config in /dev/null "$color_config"; do
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" assert_allow \
+        "#9885 fetch and recover with global config ${global_config##*/}" "$recovery_command" "$FORCE_DETACHED_WT"
+done
 assert_allow "force-op:detached + \$(pwd) capture (#9885): braced \${WORKTREE_ABS} form with NO preceding cd also resolves and allows" \
     "WORKTREE_ABS=\"\$(pwd)\"
 git -C \"\${WORKTREE_ABS}\" reset --hard origin/main" "$FORCE_DETACHED_WT"
@@ -1196,6 +1201,17 @@ assert_ask "a NUL cannot hide trailing file content from the comparison" \
 
 mkdir "$FORCE_ATTACHED_WT/sample directory"
 dry_push='git push --dry-run --force-with-lease'
+# Only the parser's unknown-cwd result produces this reason. Exercise both
+# assignment paths with the same RHS and dry-run input as the ordinary control.
+for prefix in '' 'export '; do
+    for name in RANDOM LINENO SECONDS _ BASH_COMMAND PIPESTATUS OPTIND status pipestatus ARGC; do
+        assert_ask_reason_matches "${prefix}${name} cannot supply a directory" \
+            "${prefix}$name='.'; git -C \"\$$name\" push --dry-run --force-with-lease" \
+            'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
+    done
+    assert_allow "${prefix}WORKTREE_DIR supplies the assigned directory" \
+        "${prefix}WORKTREE_DIR='.'; git -C \"\$WORKTREE_DIR\" push --dry-run --force-with-lease" "$FORCE_PROT_FEATURE"
+done
 for name in PWD OLDPWD DIRSTACK dirstack; do
     assert_ask "cd cannot preserve an ordinary path binding for $name" \
         "$name='$FORCE_ATTACHED_WT'; cd '$FORCE_DETACHED_WT_REPO'; git -C \"\$$name\" push --dry-run --force-with-lease" "$FORCE_DETACHED_WT_REPO"
@@ -1488,8 +1504,15 @@ GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_ask_reason_matches \
     "another command after fetch expires the saved cwd" \
     "$fetch_prefix; $fs_change; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
+for config_key in credential.helper remote.origin.fetch; do
+    git config --file "$color_config" "$config_key" fixture
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" assert_ask_reason_matches \
+        "color.ui and a custom $config_key cannot preserve checkout evidence" \
+        "$fetch_prefix; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
+    git config --file "$color_config" --unset "$config_key"
+done
 git -C "$FORCE_PROT_FEATURE" config core.hooksPath custom-hooks
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_ask_reason_matches \
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" assert_ask_reason_matches \
     "a fetch with custom hooks cannot preserve checkout evidence" \
     "$fetch_prefix; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
 # The path can stay bound while the evidence for its checkout expires.
