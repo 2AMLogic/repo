@@ -4768,19 +4768,21 @@ done
 # `@path` as the comment / issue body. Never intentional, so this is an ungated
 # hard deny, like the catastrophic tier above.
 #
-# DELIBERATELY scans the RAW $COMMAND, NOT COMMAND_NO_LITERAL_TEXT: the regex
-# only inspects the character right after the --body/-b flag's opening quote,
-# and strip_literal_text() would have blanked a quoted `"@/tmp/x"` to X's —
-# silently disabling the quoted shape. The `@` must be followed by a
-# path-shaped character (`/`, `.`, `~`); a bare `@reviewer ...` mention is
-# prose and must not match (Loom #4577). `comment` and `edit` are separate
+# Scan the raw command because strip_literal_text() blanks quoted body values.
+# Match a path-shaped prefix or the complete stdin marker. Mentions such as
+# `@reviewer` are ordinary prose (Loom #4577). `comment` and `edit` are separate
 # regexes on purpose (Loom #4577/#4685 additive-not-widened precedent).
 # =============================================================================
-GH_COMMENT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+comment[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?@([/.~]|-([\"'[:space:]]|$))"
+# A quoted stdin marker must close with the same quote, then end the shell
+# word. Adjacent empty quotes add no text, but a suffix or a quoted space does.
+GH_WORD_END="(\"\"|'')*([[:blank:];&|()<>]|$)"
+GH_AT_STDIN="(@-|\"@-\"|'@-')$GH_WORD_END"
+GH_BODY_AT_VALUE="([\"']?@[/.~]|$GH_AT_STDIN)"
+GH_COMMENT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+comment[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*$GH_BODY_AT_VALUE"
 if echo "$COMMAND" | grep -qiE "$GH_COMMENT_BODY_AT_PATTERN"; then
     deny "BLOCKED: 'gh pr comment'/'gh issue comment --body @path' posts @path or @- verbatim. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-comment-body-literal-at"
 fi
-GH_EDIT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+edit[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?@([/.~]|-([\"'[:space:]]|$))"
+GH_EDIT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+edit[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*$GH_BODY_AT_VALUE"
 if echo "$COMMAND" | grep -qiE "$GH_EDIT_BODY_AT_PATTERN"; then
     deny "BLOCKED: 'gh pr edit'/'gh issue edit --body @path' writes @path or @- verbatim. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-edit-body-literal-at"
 fi
@@ -4794,18 +4796,19 @@ fi
 # prefix, or a text-file extension) so `@mention` / `@org/team` prose never
 # matches. A variable assigned in an EARLIER Bash call is invisible to a single
 # PreToolUse payload (known limit, by construction).
-GH_AT_PATHISH="@((/|~/|\.\.?/)[^[:space:]\"';&|]*|[^[:space:]\"';&|]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out)|-([\"'[:space:];&|]|$))"
-# Both variable rules need a literal `@`; this bash-builtin prefilter keeps
-# them off the hot path for nearly every command.
-if [[ "$COMMAND" == *"@"* ]]; then
+GH_AT_PATHISH="@((/|~/|\.\.?/)[^[:space:]\"';&|]*|[^[:space:]\"';&|]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out))"
+GH_ASSIGNED_AT_VALUE="([\"']?$GH_AT_PATHISH|$GH_AT_STDIN)"
+# Skip the assignment scan unless the command contains both @ and a variable reference.
+if [[ "$COMMAND" == *"@"* && "$COMMAND" == *'$'* ]]; then
     for _gh_at_sub in comment edit; do
         if echo "$COMMAND" | grep -qiE "(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+${_gh_at_sub}"; then
             _gh_at_path_vars=$(printf '%s\n' "$COMMAND" \
-                | grep -oE "(^|[;&|(){}[:space:]])[A-Za-z_][A-Za-z0-9_]*=[\"']?$GH_AT_PATHISH" 2>/dev/null \
+                | grep -oE "(^|[;&|(){}[:space:]])[A-Za-z_][A-Za-z0-9_]*=[\"']?@" 2>/dev/null \
                 | grep -oE "[A-Za-z_][A-Za-z0-9_]*=" 2>/dev/null \
                 | tr -d '=' | sort -u)
             for _gh_at_var in $_gh_at_path_vars; do
-                if echo "$COMMAND" | grep -qiE "(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?[\$]\{?${_gh_at_var}(\}|[^A-Za-z0-9_]|\$)"; then
+                if grep -qE "(^|[;&|(){}[:space:]])${_gh_at_var}=$GH_ASSIGNED_AT_VALUE" <<< "$COMMAND" && \
+                   grep -qiE "(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?[\$]\{?${_gh_at_var}(\}|[^A-Za-z0-9_]|\$)" <<< "$COMMAND"; then
                     deny "BLOCKED: '\$${_gh_at_var}' is assigned a path-shaped '@<path>' value and passed as --body — 'gh ${_gh_at_sub}' does NOT expand '@path' from a variable either; it posts the literal string instead. Use --body-file <path>, 'gh api ... -F body=@<path>', or --body \"\$(cat <<'EOF' ... EOF)\"." "gh-${_gh_at_sub}-body-literal-at-var"
                 fi
             done
@@ -8454,7 +8457,9 @@ mask_scan_heredocs() {
 # --field. For --raw-field, those spellings silently publish literal text.
 # Keep interpreter-fed bodies visible, including structured languages.
 if [[ "$COMMAND" == *"body="* && "$COMMAND" == *"@"* && "$COMMAND" == *"api"* ]]; then
-    GH_API_RAWFIELD_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+api[^;&]*[[:space:]](-f|--raw-field)[[:space:]]*=?[[:space:]]*[\"']?body=[\"']?$GH_AT_PATHISH"
+    # The shell can quote the key, the value, or the whole key=value argument.
+    GH_RAWFIELD_AT_VALUE="([\"']?body=[\"']?$GH_AT_PATHISH|(body=|\"body=\"|'body=')$GH_AT_STDIN|(\"body=@-\"|'body=@-')$GH_WORD_END)"
+    GH_API_RAWFIELD_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+api[^;&]*[[:space:]](-f|--raw-field)[[:space:]]*=?[[:space:]]*$GH_RAWFIELD_AT_VALUE"
     if grep -qE "$GH_API_RAWFIELD_BODY_AT_PATTERN" <<< "$COMMAND"; then
         rawfield_scan="$COMMAND"
         if [[ "$rawfield_scan" == *"<<"* ]]; then

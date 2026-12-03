@@ -7574,9 +7574,42 @@ assert_deny_tag "edit text option rejects a variable holding the stdin marker" \
     'msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
 assert_allow "a mention with a hyphen is ordinary comment text" \
     "gh issue comment 1 --body @-example"
+for _gh_sub in comment edit; do
+    assert_deny_tag "$_gh_sub rejects an exactly quoted stdin marker" \
+        "gh pr $_gh_sub 1 --body '@-' --repo o/r" "$REPO_ROOT" "gh-${_gh_sub}-body-literal-at"
+    assert_allow "$_gh_sub accepts a quoted sentence beginning with @-" \
+        "gh pr $_gh_sub 1 --body '@- is documented here'"
+    assert_allow "$_gh_sub accepts a quoted hyphenated mention" \
+        "gh pr $_gh_sub 1 --body '@-example'"
+    assert_deny_tag "$_gh_sub rejects a variable containing exactly @-" \
+        "first='@-' msg=\"@-\"; gh issue $_gh_sub 1 -b \"\$msg\"" "$REPO_ROOT" "gh-${_gh_sub}-body-literal-at-var"
+    assert_allow "$_gh_sub accepts a variable containing a sentence beginning with @-" \
+        "msg=\"@- is documented here\"; gh issue $_gh_sub 1 -b \"\$msg\""
+    assert_allow "$_gh_sub accepts a variable containing a hyphenated mention" \
+        "msg=\"@-example\"; gh issue $_gh_sub 1 -b \"\$msg\""
+done
+assert_allow "text concatenated after a quoted marker is part of the body" \
+    "gh issue edit 1 --body '@-'example"
+assert_deny_tag "empty quotes after the marker leave the body exactly @-" \
+    "gh issue edit 1 --body '@-'\"\"; echo done" "$REPO_ROOT" "gh-edit-body-literal-at"
+assert_allow "a newline inside a quoted body is part of the sentence" \
+    'gh pr comment 1 --body "@-
+is documented here"'
 # --- gh pr/issue comment|edit --body @path (literal-@ data loss) ---
 assert_deny_tag "raw API field rejects literal stdin marker" \
     "gh api repos/o/r/issues/1/comments -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects an exactly quoted stdin marker" \
+    "gh api example -f body='@-'" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects the stdin marker when the whole field is quoted" \
+    'gh api example --raw-field="body=@-"' "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects the stdin marker after a quoted key" \
+    'gh api example -f "body="@-' "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_allow "raw API field accepts a quoted sentence beginning with @-" \
+    "gh api example -f body='@- is documented here'"
+assert_allow "raw API field accepts the sentence when the whole field is quoted" \
+    'gh api example --raw-field="body=@- is documented here"'
+assert_allow "raw API field accepts a hyphenated mention" \
+    'gh api example -f "body=@-example"'
 assert_allow "typed API field reads stdin" "gh api repos/o/r/issues/1/comments -F body=@-"
 assert_allow "raw API field example inside a plain text heredoc" \
     "cat <<'DOC'
