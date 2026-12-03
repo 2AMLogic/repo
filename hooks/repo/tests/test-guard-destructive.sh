@@ -7717,6 +7717,65 @@ assert_allow "unconditional unset clears parent @-" \
 assert_deny_tag "conditional unset preserves parent @-" \
     'msg=@-; false && unset msg; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
 
+# Swapping the two values checks an ordinary update and the literal marker
+# through exactly the same control flow.
+for _gh_body in draft @-; do
+    if [[ "$_gh_body" == draft ]]; then _gh_other=@-; else _gh_other=draft; fi
+    for _gh_setup in \
+        "msg=$_gh_body; choose() { msg=$_gh_other; }" \
+        "msg=$_gh_body; choose() { local msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; function choose { local msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; choose() { local msg; msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; choose() { if check; then local msg=$_gh_other; fi; }; choose" \
+        "msg=$_gh_other; choose() { msg=$_gh_body; }; choose" \
+        "msg=$_gh_other; choose() { msg=$_gh_body; return 0; msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; false && msg=$_gh_other" \
+        "msg=$_gh_body; true || msg=$_gh_other" \
+        "msg=$_gh_other; true && msg=$_gh_body" \
+        "msg=$_gh_other; false || msg=$_gh_body" \
+        "msg=$_gh_body; if false; then msg=$_gh_other; fi" \
+        "msg=$_gh_other; if false; then :; elif true; then msg=$_gh_body; else :; fi" \
+        "msg=$_gh_body; while false; do msg=$_gh_other; done" \
+        "msg=$_gh_body; until true; do msg=$_gh_other; done" \
+        "msg=$_gh_other; while true; do msg=$_gh_body; break; done" \
+        "msg=$_gh_other; until false; do msg=$_gh_body; break; done" \
+        "msg=$_gh_other; case x in y) : ;; x) msg=$_gh_body ;; *) msg=$_gh_other ;; esac" \
+        "msg=$_gh_body; case x in y) msg=$_gh_other ;; esac" \
+        "for msg in $_gh_other '$_gh_body'; do :; done" \
+        "for msg in $_gh_body $_gh_other; do break; done" \
+        "for msg in $_gh_other $_gh_body; do continue; msg=$_gh_other; done" \
+        "for item in $_gh_other '$_gh_body'; do msg=\$item; done" \
+        "msg=$_gh_body; for x in; do msg=$_gh_other; done"; do
+        if [[ "$_gh_body" == draft ]]; then
+            assert_allow "ordinary body after $_gh_setup" "$_gh_setup; gh issue edit 1 --body \"\$msg\""
+        else
+            assert_deny_tag "literal marker after $_gh_setup" "$_gh_setup; gh pr comment 1 --body \"\$msg\"" \
+                "$REPO_ROOT" "gh-comment-body-literal-at-var"
+        fi
+    done
+done
+assert_deny_tag "local marker applies inside a called function" \
+    'msg=draft; post() { local msg=@-; gh issue comment 1 --body "$msg"; }; post' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "a skipped command substitution does not post a body" \
+    'false && echo "$(gh pr comment 1 --body @-)"'
+assert_allow "a function definition does not execute its body" \
+    'post() { gh pr edit 1 --body @-; }; :'
+assert_deny_tag "conditional function definitions keep both possible bodies" \
+    'post() { msg=draft; }; if check; then post() { msg=@-; }; fi; post; gh issue edit 1 --body "$msg"' \
+    "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "a nested function assigns to the visible local" \
+    'msg=draft; inner() { msg=@-; }; outer() { local msg; inner; }; outer; gh pr edit 1 --body "$msg"'
+assert_allow "unsetting a function restores the builtin status" \
+    'false() { :; }; unset -f false; msg=draft; false && msg=@-; gh pr edit 1 --body "$msg"'
+assert_deny_tag "a redirection can prevent a known overwrite" \
+    'msg=@-; { msg=draft; } >"$file"; gh pr edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "unknown command status keeps the incoming marker possible" \
+    'msg=@-; check && msg=draft; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "unknown command status keeps the assigned marker possible" \
+    'msg=draft; check && msg=@-; gh pr edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "a loop body sees its first item before the final ordinary item" \
+    'for msg in @- draft; do gh pr comment 1 --body "$msg"; done' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+
 # --- gh pr/issue comment|edit --body @path (literal-@ data loss) ---
 assert_deny_tag "raw API field rejects literal stdin marker" \
     "gh api repos/o/r/issues/1/comments -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
