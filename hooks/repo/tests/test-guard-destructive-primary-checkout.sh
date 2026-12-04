@@ -1667,8 +1667,64 @@ for pc_target in 'independent repo' .loom/worktrees/issue-1; do
             "GIT_DIR='$pc_target/.git' GIT_WORK_TREE='$pc_target' git $pc_command" "$PC_REPO"
         assert_allow_env "env selectors target $pc_target for $pc_command" "$PC_WS" \
             "env GIT_DIR='$pc_target/.git' GIT_WORK_TREE='$pc_target' git $pc_command" "$PC_REPO"
+        assert_allow_env "exported selectors target $pc_target for $pc_command" "$PC_WS" \
+            "export GIT_DIR='$pc_target/.git' GIT_WORK_TREE='$pc_target'; git $pc_command" "$PC_REPO"
+        assert_allow_env "env -C selects $pc_target for $pc_command" "$PC_WS" \
+            "env -C '$pc_target' git $pc_command" "$PC_REPO"
+        assert_allow_env "env --chdir selects $pc_target for $pc_command" "$PC_WS" \
+            "env --chdir='$pc_target' git $pc_command" "$PC_REPO"
     done
 done
+assert_allow_env "separate exports survive an intervening Git command" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git && export GIT_WORK_TREE=throwaway-clone; git status; git switch other" "$PC_REPO"
+assert_allow_env "a later export of a shell variable passes it to Git" "$PC_WS" \
+    "GIT_DIR=throwaway-clone/.git; export GIT_DIR; git commit -m test" "$PC_REPO"
+assert_deny_env "an unexported shell variable does not select a repository" "$PC_WS" \
+    "GIT_DIR=throwaway-clone/.git; git commit -m test" "$PC_REPO"
+assert_deny_env "a command prefix overrides an exported selector" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; GIT_DIR=.git git commit -m test" "$PC_REPO"
+assert_deny_env "an export builtin with a prefix can replace its previous value" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; GIT_DIR=.git export GIT_DIR; git commit -m test" "$PC_REPO"
+assert_deny_env "a Git option overrides an exported selector" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; git --git-dir=.git commit -m test" "$PC_REPO"
+assert_allow_env "a command prefix leaves the export in place for the next command" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; GIT_DIR=.git git status; git commit -m test" "$PC_REPO"
+assert_deny_env "reassignment changes an exported selector" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; GIT_DIR=.git; git commit -m test" "$PC_REPO"
+assert_deny_env "unset clears an exported selector" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; unset GIT_DIR; git commit -m test" "$PC_REPO"
+assert_deny_env "removing the export attribute keeps the selector shell-local" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; export -n GIT_DIR; git commit -m test" "$PC_REPO"
+assert_deny_env "env can unset an inherited export for one command" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; env -u GIT_DIR git commit -m test" "$PC_REPO"
+assert_deny_env "an exported primary Git directory protects its HEAD from an independent cwd" "$PC_WS" \
+    "export GIT_DIR=../.git; git commit -m test" "$PC_NESTED"
+assert_deny_env "a conditional export cannot establish an independent target" "$PC_WS" \
+    "false && export GIT_DIR=throwaway-clone/.git; git commit -m test" "$PC_REPO"
+assert_deny_env "a subshell export does not change the parent" "$PC_WS" \
+    "(export GIT_DIR=throwaway-clone/.git); git commit -m test" "$PC_REPO"
+assert_deny_env "a background export does not change the parent" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git & git commit -m test" "$PC_REPO"
+assert_allow_env "a subshell inherits an exported selector" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; (git commit -m test)" "$PC_REPO"
+assert_allow_env "a subshell assignment leaves the parent export intact" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git; (export GIT_DIR=.git); git commit -m test" "$PC_REPO"
+assert_deny_env "a pipeline export does not change the parent" "$PC_WS" \
+    "export GIT_DIR=throwaway-clone/.git | cat; git commit -m test" "$PC_REPO"
+assert_allow_env "a command substitution inherits an export from an earlier line" "$PC_WS" \
+    $'export GIT_DIR=throwaway-clone/.git\necho "$(git commit -m test)"' "$PC_REPO"
+assert_allow_env "nested env and Git directory options compose" "$PC_WS" \
+    "env --chdir .loom env -Cworktrees git -C issue-1 switch other" "$PC_REPO"
+assert_deny_env "env changes the child working directory only" "$PC_WS" \
+    "env -C throwaway-clone git status; git commit -m test" "$PC_REPO"
+assert_deny_env "env can select the primary checkout from an independent cwd" "$PC_WS" \
+    "env -C .. git switch other" "$PC_NESTED"
+assert_deny_env "gh also runs in the working directory chosen by env" "$PC_WS" \
+    "env --chdir=.. gh pr checkout 7" "$PC_NESTED"
+assert_allow_env "relative exported selectors resolve after env chdir and Git -C" "$PC_WS" \
+    "export GIT_DIR=.git GIT_WORK_TREE=.; env -C .loom git -C worktrees/issue-1 switch other" "$PC_REPO"
+assert_deny_env "an unresolved env working directory may select the primary" "$PC_WS" \
+    'env --chdir="$TARGET" git commit -m test' "$PC_NESTED"
 assert_allow_env "redirection before a selector leaves the switch target intact" "$PC_WS" \
     "git 2>/dev/null --git-dir='independent repo/.git' --work-tree='independent repo' switch other" "$PC_REPO"
 assert_allow_env "a later -C determines where relative selectors resolve" "$PC_WS" \

@@ -16102,7 +16102,7 @@ resolve_primary_mutations() {
         return (a == 1 && b == n) ? s : substr(s, a, b - a + 1)
     }
 
-    # A context is the state of one shell environment: the cwd at each open
+    # A context is the state of one shell environment: cwd and Git selectors at each open
     # `( ... )` depth, depth 0 first, joined by \036.
     function pcm_ctxdepth(ctx,    a) {
         return (ctx == "" ? 0 : split(ctx, a, "\036") - 1)
@@ -16323,9 +16323,11 @@ resolve_primary_mutations() {
         first = (words[1] == "export" ? 2 : 1)
         if (first > n) return 0
         for (j = first; j <= n; j++)
-            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) return 0
+            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
+                !(first == 2 && words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*$/)) return 0
         for (j = first; j <= n; j++) {
             at = index(words[j], "=")
+            if (!at) continue   # export NAME preserves its shell value
             name = substr(words[j], 1, at - 1)
             raw = unmask_ws(substr(words[j], at + 1))
             value = pcm_word(raw, "assignment")
@@ -16349,6 +16351,67 @@ resolve_primary_mutations() {
         return 1
     }
 
+    # Keep the export attribute as well as the value. A bare assignment is
+    # shell-local until exported, but a reassignment retains an existing export.
+    # Each scope holds cwd, GIT_DIR and GIT_WORK_TREE, in that order. Selector
+    # values are prefixed by E (exported) or L (local), or are wholly unknown.
+    function pcm_shell_selectors(seg, state, definite,    w, typ, n, argc, j, first, cmd, word, name, slot, value, attr, unexport) {
+        if (!state[2] && !state[3] && seg !~ /GIT_(DIR|WORK_TREE)/) return
+        n = shell_lex(seg, w, typ, 1)
+        for (j = 1; j <= n; j++) {
+            if (w[j] ~ /^#/) break
+            if (typ[j] == "r") { definite = 0; j++; continue }
+            if (typ[j] != "w") definite = 0
+            w[++argc] = w[j]
+        }
+        n = argc
+        first = 1
+        while (first <= n && w[first] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) first++
+        cmd = (first <= n ? pcm_word(w[first], "literal") : "")
+        if (cmd == "export" || cmd == "unset") {
+            # These builtins can operate on a temporary prefix binding.
+            if (first > 1) definite = 0
+            first++
+            unexport = (cmd == "export" && w[first] == "-n")
+            if (unexport || (cmd == "unset" && w[first] == "-v")) first++
+            if (w[first] == "--") first++
+        } else if (first > n) first = 1
+        else {
+            # A command prefix lasts only for that invocation. An unmodelled
+            # shell builtin can itself change variables in the current shell.
+            if (cmd == UNKNOWN || (index("\n" shell_words "\n", "\n" cmd "\n") &&
+                cmd !~ /^(:|cd|echo|false|pwd|test|true)$/)) {
+                if (state[2] || index(seg, "GIT_DIR")) state[2] = UNKNOWN
+                if (state[3] || index(seg, "GIT_WORK_TREE")) state[3] = UNKNOWN
+            }
+            return
+        }
+        for (j = first; j <= n; j++) {
+            word = pcm_word(w[j], "literal")
+            name = (word == UNKNOWN ? w[j] : word)
+            sub(/=.*/, "", name)
+            if (sub(/(\[.*\]|\+)$/, "", name)) definite = 0
+            slot = (name == "GIT_DIR" ? 2 : (name == "GIT_WORK_TREE" ? 3 : 0))
+            if (!slot) {
+                # Options and indirect names are outside the literal model.
+                if (cmd != "" && (word ~ /^-/ || word == UNKNOWN)) {
+                    state[2] = state[3] = UNKNOWN
+                    return
+                }
+                continue
+            }
+            attr = substr(state[slot], 1, 1)
+            if (!definite) state[slot] = UNKNOWN
+            else if (cmd == "unset") state[slot] = ""
+            else if (index(w[j], "=")) {
+                value = pcm_selector(w[j], 1, "literal")
+                if (cmd == "export") attr = (unexport ? "L" : "E")
+                state[slot] = (attr == UNKNOWN ? UNKNOWN : (attr == "" ? "L" : attr) value)
+            } else if (cmd == "export")
+                state[slot] = (unexport ? "L" : "E") (attr == "E" || attr == "L" ? substr(state[slot], 2) : UNKNOWN)
+        }
+    }
+
     # The index of the command word in toks[1..m]: the first `git`, `gh` or
     # `cd` past what may precede it. Skipped on the way: assignments, the
     # shell keywords and the command launchers cmd_is_prefix() names, and
@@ -16360,17 +16423,35 @@ resolve_primary_mutations() {
     # PCM_EXT is set when a launcher was crossed: what follows runs as a
     # child process, not as a builtin of this shell. Record the two repository
     # selectors here so the Git option loop can override each one independently.
-    function pcm_cmdidx(toks, m, selectors, parsed,    j, b, prevflag, skipopts, envargs, uncertain, name) {
-        j = 1; skipopts = 0; PCM_EXT = 0
+    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
+        j = 1; skipopts = 0; PCM_EXT = 0; PCM_CHILD_CWD = cwd
         while (j <= m) {
             b = toks[j]
             if (b == "git" || b == "gh" || b == "cd") {
                 # A generic launcher may discard assignments or change cwd.
                 if (uncertain || !parsed) for (name in selectors) selectors[name] = UNKNOWN
+                if (uncertain && chdir_seen) PCM_CHILD_CWD = UNKNOWN
                 return j
             }
             # env receives shell words, including a wholly quoted NAME=value.
             if (envargs) b = pcm_word(b, "argument")
+            if (envargs && (b == "-C" || b == "--chdir" || b ~ /^(-C.|--chdir=)/)) {
+                if (b == "-C" || b == "--chdir") dir = pcm_selector(toks[++j], 0, "literal")
+                else {
+                    dir = pcm_selector(toks[j], 0, "literal")
+                    sub(/^(-C|--chdir=)/, "", dir)
+                }
+                chdir_seen = 1
+                if (!parsed || uncertain || dir == UNKNOWN || dir == "")
+                    PCM_CHILD_CWD = UNKNOWN
+                else {
+                    # cwd is still shell-quoted for the final quote-removal pass.
+                    PCM_CHILD_CWD = (dir ~ /^\// ? "" : envcwd "/")
+                    gsub(SQ, SQ DQ SQ DQ SQ, dir)
+                    PCM_CHILD_CWD = PCM_CHILD_CWD SQ dir SQ
+                }
+                j++; continue
+            }
             if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
                 name = substr(b, 1, index(b, "=") - 1)
                 if (name == "GIT_DIR" || name == "GIT_WORK_TREE")
@@ -16391,6 +16472,7 @@ resolve_primary_mutations() {
             if (envargs && b == "--") { j++; continue }
             if (cmd_is_prefix(b)) {
                 envargs = (b == "env")
+                if (envargs) envcwd = PCM_CHILD_CWD
                 if (cmd_is_launcher(b)) {
                     PCM_EXT = 1
                     if (!envargs) uncertain = 1
@@ -16441,11 +16523,10 @@ resolve_primary_mutations() {
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, standalone,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors) {
-        sub(/^[ \t(){]+/, "", seg)
+    function pcm_seg(seg, cwd, standalone, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
-        if (index(seg, "git") && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
+        if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
             parsed = pcm_git_words(seg, toks)
         m = parsed
         if (!m) {
@@ -16454,7 +16535,12 @@ resolve_primary_mutations() {
             if (m == 0) return cwd
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
         }
-        ci = pcm_cmdidx(toks, m, selectors, parsed)
+        for (slot = 2; slot <= 3; slot++) {
+            name = (slot == 2 ? "GIT_DIR" : "GIT_WORK_TREE")
+            if (state[slot] == UNKNOWN) selectors[name] = UNKNOWN
+            else if (substr(state[slot], 1, 1) == "E") selectors[name] = substr(state[slot], 2)
+        }
+        ci = pcm_cmdidx(toks, m, selectors, parsed, cwd)
         if (ci == 0) return cwd
         # Filesystem probes use the original shell cwd and file contents.
         # A preceding command, substitution or launcher could change either.
@@ -16481,10 +16567,10 @@ resolve_primary_mutations() {
         if (toks[1] == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
-                printf "%s\037gh-pr-checkout\037\037\037\037\037\n", cwd
+                printf "%s\037gh-pr-checkout\037\037\037\037\037\n", PCM_CHILD_CWD
             return cwd
         }
-        gcwd = cwd
+        gcwd = PCM_CHILD_CWD
         k = 2
         while (k <= m && (opt = pcm_word(toks[k], "argument")) ~ /^-/) {
             if (opt == "-C" && k < m) {
@@ -16575,7 +16661,7 @@ resolve_primary_mutations() {
     # cut back by the parens it closes. A pipeline element or a backgrounded
     # list is a child environment too: the cwd it leaves is not kept.
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body) {
         ne = 0
         if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         t = s
@@ -16608,13 +16694,16 @@ resolve_primary_mutations() {
             if (before == ";" || before == "&") PCM_LCTX = ctx
             # The command runs one environment deeper per paren it opens.
             d = pcm_ctxdepth(ctx) + PO[i]
-            cwd = pcm_ctxget(ctx, d)
+            scope = pcm_ctxget(ctx, d)
+            split(scope, state, "\037")
+            cwd = state[1]
+            first_body = k
             while (k <= ne && B[k, "o"] < hi) {
                 if (B[k, "k"] == "h") {
                     # The body runs in a shell of its own that starts here.
                     hd0 = PCM_HDN
                     pcm_heredoc(substr(s, B[k, "o"]))
-                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = cwd
+                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = scope
                 } else {
                     # Not closed on this line: the body goes on, in a frame
                     # that keeps the context of the body (pushed first, so a
@@ -16623,13 +16712,17 @@ resolve_primary_mutations() {
                     f = 0
                     if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode) }
                     pcm_enter(depth + 1)
-                    subctx = pcm_text(B[k, "t"], cwd, depth + 1, 1)
+                    subctx = pcm_text(B[k, "t"], scope, depth + 1, 1)
                     pcm_leave(depth + 1)
                     if (opened) PCM_FCTX[f] = subctx
                 }
                 k++
             }
             inherit_bindings = previous_assignment && (before == ";" || before == "&&")
+            definite = simple_list && k == first_body && (before == ";" || before == "&" || inherit_bindings)
+            bodyseg = seg
+            sub(/^([ \t(]|\{[ \t])+/, "", bodyseg)
+            for (closers = PC[i]; closers > 0; closers--) sub(/\)[ \t]*$/, "", bodyseg)
             if (!inherit_bindings) for (name in binding) delete binding[name]
             # An assignment-only segment is no command (it changes no cwd), but
             # its parens still open and close environments like those of any
@@ -16647,11 +16740,13 @@ resolve_primary_mutations() {
             nctx = cwd
             if (!only_assignments) {
                 previous_assignment = 0
-                nctx = pcm_seg(seg, cwd, NR == 1 && !depth && mode == 1 && !nops && !ne && !PO[i] && !PC[i])
+                nctx = pcm_seg(bodyseg, cwd, NR == 1 && !depth && mode == 1 && !nops && !ne && !PO[i] && !PC[i], state)
             }
+            pcm_shell_selectors(bodyseg, state, definite)
+            if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
             ctx = pcm_ctxput(ctx, d, nctx)
             # A pipeline element leaves its cwd where it found it.
-            if (before == "|" || next_op == "|") ctx = pcm_ctxput(ctx, d, cwd)
+            if (before == "|" || next_op == "|") ctx = pcm_ctxput(ctx, d, scope)
             # A backgrounded list is a child environment of its own.
             if (next_op == "&") ctx = pcm_ctxrestore(ctx, PCM_LCTX)
             nd = d - PC[i]
@@ -16919,7 +17014,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         if [[ "$_pcm_cwd" == *"'"* || "$_pcm_cwd" == *'"'* ]]; then
             strip_target_quoting "$_pcm_cwd" && _pcm_cwd="$_UNQUOTED_TARGET"
         fi
-        [[ -n "$_pcm_cwd" && -d "$_pcm_cwd" ]] || continue
+        [[ "$_pcm_cwd" == *$'\001'* || -d "$_pcm_cwd" ]] || continue
         # Relative selectors are interpreted after all -C options. Only pass
         # repository selectors to Git; no other options from the command run.
         _pcm_select=()
@@ -16927,7 +17022,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         [[ -z "$_pcm_worktree" ]] || _pcm_select+=("--work-tree=$_pcm_worktree")
         _pcm_git=(-C "$_pcm_cwd" "${_pcm_select[@]}")
         _pcm_path_cwd="$_pcm_cwd"
-        if [[ "$_pcm_gitdir$_pcm_worktree" == *$'\001'* ]]; then
+        if [[ "$_pcm_cwd$_pcm_gitdir$_pcm_worktree" == *$'\001'* ]]; then
             _pcm_location="with an unresolved repository selector that may target the PRIMARY checkout"
             _pcm_path_cwd=""
         else
