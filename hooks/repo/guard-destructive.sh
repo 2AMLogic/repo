@@ -16351,11 +16351,31 @@ resolve_primary_mutations() {
         return 1
     }
 
+    # Only retain selectors across these builtins when the arguments prove a
+    # lookup or ordinary output. command can also run a variable-writing
+    # builtin, and printf can write through either -v or a %n conversion.
+    function pcm_readonly_builtin(cmd, w, n,    i, arg) {
+        if (cmd != "command" && cmd != "printf") return 0
+        for (i = 2; i <= n; i++)
+            if (pcm_word(w[i], "syntax", 1) == UNKNOWN) return 0
+        i = 2
+        arg = pcm_word(w[i], "literal")
+        if (cmd == "command") {
+            if (arg == "-p") arg = pcm_word(w[++i], "literal")
+            return arg ~ /^-[pvV]*[vV][pvV]*$/
+        }
+        if (arg == "--") arg = pcm_word(w[++i], "literal")
+        else if (arg ~ /^-/) return 0
+        # Accept literal formats with ordinary conversions and escapes.
+        # An unknown format, or any unsupported directive, stays conservative.
+        return i <= n && arg != UNKNOWN && arg ~ /^([^%\\]|\\[abefnrtv\\]|%%|%[-+ #0-9.]*[bcsqdiouxXfFeEgGaA])*$/
+    }
+
     # Keep the export attribute as well as the value. A bare assignment is
     # shell-local until exported, but a reassignment retains an existing export.
     # Each scope holds cwd, GIT_DIR and GIT_WORK_TREE, in that order. Selector
     # values are prefixed by E (exported) or L (local), or are wholly unknown.
-    function pcm_shell_selectors(seg, state, definite,    w, typ, n, argc, j, first, cmd, word, name, slot, value, attr, unexport) {
+    function pcm_shell_selectors(seg, state, definite,    w, typ, n, argc, j, first, cmd, word, name, slot, value, attr, unexport, plain) {
         if (!state[2] && !state[3] && seg !~ /GIT_(DIR|WORK_TREE)/) return
         n = shell_lex(seg, w, typ, 1)
         for (j = 1; j <= n; j++) {
@@ -16364,6 +16384,7 @@ resolve_primary_mutations() {
             if (typ[j] != "w") definite = 0
             w[++argc] = w[j]
         }
+        plain = (n == argc)
         n = argc
         first = 1
         while (first <= n && w[first] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) first++
@@ -16379,6 +16400,7 @@ resolve_primary_mutations() {
         else {
             # A command prefix lasts only for that invocation. An unmodelled
             # shell builtin can itself change variables in the current shell.
+            if (plain && first == 1 && pcm_readonly_builtin(cmd, w, n)) return
             if (cmd == UNKNOWN || (index("\n" shell_words "\n", "\n" cmd "\n") &&
                 cmd !~ /^(:|cd|echo|false|pwd|test|true)$/)) {
                 if (state[2] || index(seg, "GIT_DIR")) state[2] = UNKNOWN

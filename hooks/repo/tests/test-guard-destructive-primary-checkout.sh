@@ -68,56 +68,56 @@ make_input() {
     }'
 }
 
-run_guard_env() {
-    local env_kv="$1"
-    local cmd="$2"
-    local cwd="${3:-$TEST_REPO}"
-    local output
-    local exit_code=0
-    if [[ -n "$env_kv" ]]; then
-        output=$(make_input "$cmd" "$cwd" | env "$env_kv" "$GUARD" 2>&1) || exit_code=$?
+# Keep stdout byte-for-byte: command substitution would hide a stray newline.
+pc_run() {   # command, cwd, then any env options or assignments
+    local cmd="$1" cwd="$2"
+    shift 2
+    pc_status=0
+    make_input "$cmd" "$cwd" | env "$@" "$GUARD" >"$pc_stdout" 2>"$pc_stderr" || pc_status=$?
+}
+
+pc_matches() {   # expected decision, then any required substrings of the deny reason
+    local want="$1"
+    shift
+    [[ $pc_status -eq 0 ]] || return 1
+    if [[ "$want" == allow ]]; then
+        [[ ! -s "$pc_stdout" ]]
     else
-        output=$(make_input "$cmd" "$cwd" | "$GUARD" 2>&1) || exit_code=$?
+        jq -se --args '
+            length == 1 and (.[0].hookSpecificOutput |
+                .permissionDecision == "deny" and
+                ((.permissionDecisionReason // "") as $reason |
+                 all($ARGS.positional[]; . as $part | $reason | contains($part))))
+        ' "$@" <"$pc_stdout" >/dev/null 2>&1
     fi
-    echo "$output"
-    return $exit_code
+}
+
+pc_check() {   # expected decision, description, command context, optional reason substrings
+    local want="$1" desc="$2" ctx="$3"
+    shift 3
+    TOTAL=$((TOTAL + 1))
+    if pc_matches "$want" "$@"; then
+        PASS=$((PASS + 1)); printf '  %bPASS%b: %s\n' "$GREEN" "$NC" "$desc"
+    else
+        FAIL=$((FAIL + 1)); printf '  %bFAIL%b: %s\n' "$RED" "$NC" "$desc"
+        printf '       %s\n       Expected %s, exit=%s, stdout=<%s>, stderr=<%s> (first 400 bytes)\n' \
+            "$ctx" "$want" "$pc_status" "$(head -c 400 "$pc_stdout")" "$(head -c 400 "$pc_stderr")"
+    fi
+}
+
+pc_verdict() {   # expected decision, description, command, cwd, then env options or assignments
+    local want="$1" desc="$2" cmd="$3" cwd="$4"
+    shift 4
+    pc_run "$cmd" "$cwd" "$@"
+    pc_check "$want" "$desc" "Command: $cmd (env: $*, cwd: $cwd)"
 }
 
 assert_deny_env() {
-    local description="$1"; local env_kv="$2"; local cmd="$3"; local cwd="${4:-$TEST_REPO}"
-    TOTAL=$((TOTAL + 1))
-    local output
-    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || true
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
-        echo -e "       Expected: deny"
-        echo -e "       Got: $output"
-    fi
+    pc_verdict deny "$1" "$3" "${4:-$TEST_REPO}" ${2:+"$2"}
 }
 
 assert_allow_env() {
-    local description="$1"; local env_kv="$2"; local cmd="$3"; local cwd="${4:-$TEST_REPO}"
-    TOTAL=$((TOTAL + 1))
-    local output
-    local exit_code=0
-    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || exit_code=$?
-    if [[ $exit_code -eq 0 ]] && \
-       ! echo "$output" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
-        echo -e "       Expected: allow (exit 0, no decision)"
-        echo -e "       Exit code: $exit_code"
-        echo -e "       Got: $output"
-    fi
+    pc_verdict allow "$1" "$3" "${4:-$TEST_REPO}" ${2:+"$2"}
 }
 
 make_wt_repo_linked() {
@@ -168,6 +168,8 @@ AGENT="LOOM_SWEEP_ID=step-builder-1-1"
 # — else the operator's real ~/.loom/workspaces.json. Point it at a scratch
 # file so no case ever consults the real one; the #15499 block writes entries.
 PC_REGISTRY_DIR=$(mktemp -d 2>/dev/null)
+pc_stdout="$PC_REGISTRY_DIR/hook.stdout"
+pc_stderr="$PC_REGISTRY_DIR/hook.stderr"
 export LOOM_WORKSPACES_PATH="$PC_REGISTRY_DIR/workspaces.json"
 
 echo -e "${YELLOW}--- Primary-checkout mutation guard (#13589) ---${NC}"
@@ -210,8 +212,8 @@ try:
     decision = json.loads(output)["hookSpecificOutput"]["permissionDecision"]
 except (ValueError, KeyError, TypeError):
     decision = "invalid output" if output.strip() else "no decision"
-print(f"elapsed={elapsed:.3f}s, decision={decision}, timed_out={timed_out}")
-sys.exit(0 if decision == "deny" and not timed_out and elapsed <= limit else 1)
+print(f"elapsed={elapsed:.3f}s, decision={decision}, timed_out={timed_out}, exit={hook.returncode}")
+sys.exit(0 if hook.returncode == 0 and decision == "deny" and not timed_out and elapsed <= limit else 1)
 PYTHON
 ); then
     PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
@@ -240,7 +242,7 @@ echo gone > "$PC_REPO/gonefile"
 git -C "$PC_REPO" add gonefile
 # #15003: quoted pathspec targets ('*.md'), quoted paths with spaces (present
 # AND deleted-from-worktree tracked), and a tracked file literally named `-`
-# (git still treats a bare `git checkout -` as the @{-1} switch even when that
+# (git still treats a bare `git checkout -` as the ${-1} switch even when that
 # file exists — only `git checkout -- -` restores it).
 echo doc > "$PC_REPO/doc.md"
 git -C "$PC_REPO" add doc.md
@@ -293,14 +295,9 @@ assert_deny_env "cd <primary> && gh pr checkout from a worktree cwd is denied" "
 assert_allow_env "gh pr checkout inside a worktree is allowed" "$AGENT" "gh pr checkout 7" "$PC_WT"
 assert_allow_env "quoted text mentioning gh pr checkout is inert" "$AGENT" "echo 'gh pr checkout 7'" "$PC_REPO"
 assert_allow_env "operator session gh pr checkout (no agent env) is untouched" "" "gh pr checkout 7" "$PC_REPO"
-PC_OUT=$(run_guard_env "$AGENT" "git commit -m x" "$PC_REPO") || true
-TOTAL=$((TOTAL + 1))
-if echo "$PC_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'worktree.sh <issue-number>' \
-   && echo "$PC_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'guards.primaryCheckoutMutation'; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: deny names worktree.sh and the toggle"
-else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: deny names worktree.sh and the toggle: $PC_OUT"
-fi
+pc_run "git commit -m x" "$PC_REPO" "$AGENT"
+pc_check deny "deny names worktree.sh and the toggle" "git commit -m x" \
+    'worktree.sh <issue-number>' 'guards.primaryCheckoutMutation'
 
 # --- #16475: the scanner feeds awk the shell's newline-separated keyword and
 # builtin list. BSD awk (macOS) refuses a newline in a `-v` value, so that list
@@ -325,14 +322,8 @@ awk() {
     command awk "$@"
 }
 EOF
-TOTAL=$((TOTAL + 1))
-PC_OUT=$(make_input "git commit -m x" "$PC_REPO" \
-    | env "$AGENT" "BASH_ENV=$PC_STRICT_AWK" "$GUARD" 2>&1) || true
-if echo "$PC_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS)"
-else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS): $PC_OUT"
-fi
+pc_verdict deny "the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS)" \
+    "git commit -m x" "$PC_REPO" "$AGENT" "BASH_ENV=$PC_STRICT_AWK"
 rm -f "$PC_STRICT_AWK"
 unset PC_STRICT_AWK
 
@@ -1010,11 +1001,9 @@ for _pcm_probe in "gh --repo 2AMLogic/loom pr checkout 7:primary-checkout-mutati
     _pcm_cmd="${_pcm_probe%%:*}"
     _pcm_want="${_pcm_probe#*:}"
     _pcm_dl="$(mktemp)"
-    make_input "$_pcm_cmd" "$PC_REPO" | \
-        env LOOM_SWEEP_ID=step-builder-1-1 LOOM_GUARD_DECISION_LOG=1 \
-            LOOM_GUARD_DECISION_LOG_FILE="$_pcm_dl" "$GUARD" >/dev/null 2>&1 || true
+    pc_run "$_pcm_cmd" "$PC_REPO" "$AGENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_pcm_dl"
     TOTAL=$((TOTAL + 1))
-    if [[ "$(tail -1 "$_pcm_dl" 2>/dev/null | jq -r '.pattern' 2>/dev/null)" == "$_pcm_want" ]]; then
+    if pc_matches deny && [[ "$(tail -1 "$_pcm_dl" | jq -r '.pattern')" == "$_pcm_want" ]]; then
         PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_pcm_cmd denies with tag $_pcm_want"
     else
         FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_pcm_cmd denies with tag $_pcm_want"
@@ -1635,8 +1624,8 @@ assert_allow_env "merge-pr.sh invocation is allowed" "$AGENT" "./.loom/scripts/m
 assert_allow_env "resync-installed.sh invocation is allowed" "$AGENT" "./.loom/scripts/resync-installed.sh" "$PC_REPO"
 
 # --- #15483: LOOM_WORKSPACE narrows the guard to the workspace's own clone ---
-# The dispatcher exports LOOM_SWEEP_ID and LOOM_WORKSPACE together. run_guard_env
-# takes one assignment, so this block exports the sweep id for its duration and
+# The dispatcher exports LOOM_SWEEP_ID and LOOM_WORKSPACE together. This
+# block exports the sweep id for its duration and
 # passes the workspace per invocation. Every case above ran with LOOM_WORKSPACE
 # unset — the fail-closed half of the rule — so the two halves together cover
 # each shape with and without the signal.
@@ -1686,6 +1675,16 @@ for pc_target in 'independent repo' .loom/worktrees/issue-1; do
         assert_allow_env "env --chdir selects $pc_target for $pc_command" "$PC_WS" \
             "env --chdir='$pc_target' git $pc_command" "$PC_REPO"
     done
+done
+for pc_lookup in "printf '%s\n' progress" 'command -v git' 'command -V git'; do
+    for pc_command in 'switch other' 'checkout other' 'commit --allow-empty -m test'; do
+        assert_allow_env "exported selectors survive $pc_lookup before git $pc_command" "$PC_WS" \
+            "export GIT_DIR='independent repo/.git' GIT_WORK_TREE='independent repo'; $pc_lookup; git $pc_command" "$PC_REPO"
+    done
+done
+for pc_writer in 'printf -v GIT_DIR %s .git' 'printf %n GIT_DIR' 'command unset GIT_DIR' 'printf "$fmt" GIT_DIR'; do
+    assert_deny_env "selector tracking stays conservative across $pc_writer" "$PC_WS" \
+        "export GIT_DIR='independent repo/.git'; $pc_writer; git commit -m test" "$PC_REPO"
 done
 assert_allow_env "separate exports survive an intervening Git command" "$PC_WS" \
     "export GIT_DIR=throwaway-clone/.git && export GIT_WORK_TREE=throwaway-clone; git status; git switch other" "$PC_REPO"
@@ -1845,31 +1844,6 @@ pc_registry() {   # list exactly the given roots in the scratch registry
     jq -n --args '{version: 1, workspaces: [$ARGS.positional[] | {root: ., weight: 1}]}' "$@" \
         > "$LOOM_WORKSPACES_PATH"
 }
-# run_guard_env takes one assignment; this takes any number ahead of the hook.
-pc_check() {   # $1 = deny|allow, $2 = description, $3 = hook output, $4 = exit code, $5 = FAIL context
-    local want="$1" desc="$2" out="$3" code="${4:-0}" ctx="${5:-}" got=none
-    if echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
-        got=deny
-    elif [[ $code -eq 0 ]] && ! echo "$out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-        got=allow
-    fi
-    TOTAL=$((TOTAL + 1))
-    if [[ "$got" == "$want" ]]; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
-        [[ -n "$ctx" ]] && echo -e "       $ctx"
-        echo -e "       Expected: $want (exit $code); got: $got"
-        echo -e "       $out"
-    fi
-}
-pc_verdict() {   # $1 = deny|allow, $2 = description, $3 = command, $4 = cwd, $5... = VAR=value
-    local want="$1" desc="$2" cmd="$3" cwd="$4" out code=0
-    shift 4
-    out=$(make_input "$cmd" "$cwd" | env "$@" "$GUARD" 2>&1) || code=$?
-    pc_check "$want" "$desc" "$out" "$code" "Command: $cmd (env: $*, cwd: $cwd)"
-}
-
 # DENY: a registered sibling's primary clone, LOOM_WORKSPACE naming repo A
 pc_registry "$PC_SIBLING"
 assert_deny_env "registered sibling: git commit in its primary is denied" "$PC_WS" \
@@ -1926,25 +1900,34 @@ PC_HOME="$PC_REGISTRY_DIR/home"
 mkdir -p "$PC_HOME/.loom"
 pc_registry "$PC_SIBLING"
 cp "$LOOM_WORKSPACES_PATH" "$PC_HOME/.loom/workspaces.json"
-pc_code=0
-pc_out=$( unset LOOM_WORKSPACES_PATH; make_input "git commit -q -m second" "$PC_SIBLING" \
-    | HOME="$PC_HOME" LOOM_WORKSPACE="$PC_REPO" "$GUARD" 2>&1 ) || pc_code=$?
-pc_check deny "LOOM_WORKSPACES_PATH unset: a root under the default ~/.loom path is denied" "$pc_out" "$pc_code" \
-    "Command: git commit -q -m second (HOME=$PC_HOME, cwd: $PC_SIBLING)"
+pc_verdict deny "LOOM_WORKSPACES_PATH unset: a root under the default ~/.loom path is denied" \
+    "git commit -q -m second" "$PC_SIBLING" -u LOOM_WORKSPACES_PATH "HOME=$PC_HOME" "$PC_WS"
 : > "$PC_HOME/.loom/workspaces.json"
-pc_code=0
-pc_out=$( unset LOOM_WORKSPACES_PATH; make_input "git commit -q -m second" "$PC_SIBLING" \
-    | HOME="$PC_HOME" LOOM_WORKSPACE="$PC_REPO" "$GUARD" 2>&1 ) || pc_code=$?
-pc_check allow "LOOM_WORKSPACES_PATH unset: an empty default registry protects nothing extra" "$pc_out" "$pc_code" \
-    "Command: git commit -q -m second (HOME=$PC_HOME, cwd: $PC_SIBLING)"
-unset pc_out pc_code
+pc_verdict allow "LOOM_WORKSPACES_PATH unset: an empty default registry protects nothing extra" \
+    "git commit -q -m second" "$PC_SIBLING" -u LOOM_WORKSPACES_PATH "HOME=$PC_HOME" "$PC_WS"
 
 # A missing, unreadable or malformed registry means "no extra roots": the
 # stranger stays allowed exactly as on main, the workspace's own protection is
 # untouched, and nothing reaches hook-errors.log (the hook logs errors there,
 # not to stderr). Where a shape could carry the sibling's root it does, so a
 # lenient parser would turn these allows into denies.
-pc_hookerr="$REPO_ROOT/.loom/logs/hook-errors.log"
+# The hook logs relative to its invocation path. Give these cases a private
+# log, including when the caller selected a guard via LOOM_GUARD_OVERRIDE.
+pc_original_guard="$GUARD"
+mkdir "$PC_REGISTRY_DIR/hooks"
+ln -s "$(cd "$(dirname "$GUARD")" && pwd)/$(basename "$GUARD")" "$PC_REGISTRY_DIR/hooks/guard"
+GUARD="$PC_REGISTRY_DIR/hooks/guard"
+pc_hookerr="$(dirname "$GUARD")/../logs/hook-errors.log"
+mkdir -p "$(dirname "$pc_hookerr")"
+: > "$pc_hookerr"
+# Positive control: the count below must observe a real error from the hook.
+pc_run "git commit -m x" "$PC_REGISTRY_DIR/missing-cwd" "$PC_WS"
+TOTAL=$((TOTAL + 1))
+if [[ $pc_status -eq 0 ]] && grep -Fq "cwd does not exist: $PC_REGISTRY_DIR/missing-cwd" "$pc_hookerr"; then
+    PASS=$((PASS + 1)); echo "  PASS: registry checks observe a hook error for a missing cwd"
+else
+    FAIL=$((FAIL + 1)); echo "  FAIL: registry checks missed the missing-cwd diagnostic in $pc_hookerr"
+fi
 pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
     local shape="$1"
     [[ -d "$LOOM_WORKSPACES_PATH" ]] && rmdir "$LOOM_WORKSPACES_PATH"
@@ -1963,12 +1946,12 @@ pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
 }
 for _pc_shape in missing unreadable empty truncated not-json wrong-shape bare-array rootless; do
     pc_bad_registry "$_pc_shape"
-    _pc_err_before="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
+    _pc_err_before=$(wc -l < "$pc_hookerr")
     assert_allow_env "bad registry ($_pc_shape): the sibling is allowed, as on main" "$PC_WS" \
         "git commit -q -m second" "$PC_SIBLING"
     assert_deny_env "bad registry ($_pc_shape): the workspace's own primary is still denied" "$PC_WS" \
         "git commit -m x" "$PC_REPO"
-    _pc_err_after="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
+    _pc_err_after=$(wc -l < "$pc_hookerr")
     TOTAL=$((TOTAL + 1))
     if [[ "$_pc_err_before" -eq "$_pc_err_after" ]]; then
         PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: bad registry ($_pc_shape): no hook error"
@@ -1977,6 +1960,7 @@ for _pc_shape in missing unreadable empty truncated not-json wrong-shape bare-ar
         echo "       hook-errors.log grew by:"; tail -n +"$((_pc_err_before + 1))" "$pc_hookerr"
     fi
 done
+GUARD="$pc_original_guard"
 unset _pc_shape _pc_err_before _pc_err_after
 
 # Edge: an entry that no longer exists on disk is skipped; the rest still count.
@@ -2022,31 +2006,33 @@ assert_allow_env "registered separate Git dir: the repository holding that metad
 pc_registry
 PC_FIFO="$PC_REGISTRY_DIR/registry.fifo"
 mkfifo "$PC_FIFO"
-pc_no_read() {   # $1 = description, $2 = command, $3 = cwd: the hook must finish unaided
-    local desc="$1" cmd="$2" cwd="$3" rc="$PC_REGISTRY_DIR/rc" i
+pc_no_read() {   # the hook must finish unaided and return the expected decision
+    local want="$1" desc="$2" cmd="$3" cwd="$4" rc="$PC_REGISTRY_DIR/rc" i
     rm -f "$rc"
     # This shell is the FIFO's only holder, so the release below can never
     # block, and closing fd 3 is the EOF that ends a reader for good.
     exec 3<>"$PC_FIFO"
-    ( exec 3>&-; make_input "$cmd" "$cwd" | env LOOM_WORKSPACE="$PC_REPO" LOOM_WORKSPACES_PATH="$PC_FIFO" \
-        "$GUARD" >"$PC_REGISTRY_DIR/out" 2>&1 || true; : > "$rc" ) &
-    for ((i = 0; i < 100; i++)); do [[ -f "$rc" ]] && break; sleep 0.1; done
-    TOTAL=$((TOTAL + 1))
-    if [[ -f "$rc" ]]; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    ( exec 3>&-
+      pc_run "$cmd" "$cwd" "$PC_WS" LOOM_WORKSPACES_PATH="$PC_FIFO"
+      printf '%s\n' "$pc_status" > "$rc" ) &
+    for ((i = 0; i < 100; i++)); do [[ -s "$rc" ]] && break; sleep 0.1; done
+    if [[ -s "$rc" ]]; then
+        read -r pc_status < "$rc"
+        pc_check "$want" "$desc" "Command: $cmd (cwd: $cwd)"
     else
         echo '{}' > "$PC_FIFO"   # release a reader that must never have opened the registry
+        TOTAL=$((TOTAL + 1))
         FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
         echo -e "       The hook blocked reading the registry: $cmd (cwd: $cwd)"
     fi
     exec 3>&-
     wait
 }
-pc_no_read "no registry read: the workspace's own primary (denied by LOOM_WORKSPACE alone)" \
+pc_no_read deny "no registry read: the workspace's own primary (denied by LOOM_WORKSPACE alone)" \
     "git commit -m x" "$PC_REPO"
-pc_no_read "no registry read: a commit inside a linked worktree" "git commit -m x" "$PC_WT"
-pc_no_read "no registry read: a non-mutation command in a stranger's primary" "git status" "$PC_SIBLING"
-pc_no_read "no registry read: quoted text mentioning git commit" "echo 'git commit -m x'" "$PC_SIBLING"
+pc_no_read allow "no registry read: a commit inside a linked worktree" "git commit -m x" "$PC_WT"
+pc_no_read allow "no registry read: a non-mutation command in a stranger's primary" "git status" "$PC_SIBLING"
+pc_no_read allow "no registry read: quoted text mentioning git commit" "echo 'git commit -m x'" "$PC_SIBLING"
 
 # FAIL CLOSED: an unusable LOOM_WORKSPACE keeps the wider rule (any primary checkout)
 assert_deny_env "LOOM_WORKSPACE unset: a commit in an independent repository is still denied" "" \
@@ -2075,13 +2061,8 @@ rm -rf "$PC_OUTSIDE" "$PC_FIXTURE" "$PC_NESTED"
 
 # --- not an agent step / toggle off ---
 assert_allow_env "operator session (no agent env) is untouched" "" "git commit -m x" "$PC_REPO"
-TOTAL=$((TOTAL + 1))
-PC_OUT=$(make_input "git commit -m x" "$PC_REPO" | env LOOM_SWEEP_ID=s LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 "$GUARD" 2>&1) || true
-if ! echo "$PC_OUT" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: toggle off via env allows"
-else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: toggle off via env allows: $PC_OUT"
-fi
+pc_verdict allow "toggle off via env allows" "git commit -m x" "$PC_REPO" \
+    LOOM_SWEEP_ID=s LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0
 
 # --- #16371: a role-runner step is an agent step too ---
 # The role runner starts every tick in the workspace's PRIMARY checkout
@@ -2111,14 +2092,9 @@ pc_verdict deny "role-runner step: LOOM_WORKSPACE alone (no role or runtime) mar
 pc_verdict deny "role-runner step: an unusable LOOM_WORKSPACE value still marks the step (fail closed)" \
     "git checkout other" "$PC_REPO" "LOOM_WORKSPACE=." "LOOM_ROLE=judge"
 # The deny a reviewer sees names the sanctioned way to read a PR tree.
-RR_OUT=$(make_input "git checkout pr7" "$PC_REPO" | env "${RR_ENV[@]}" "$GUARD" 2>&1) || true
-TOTAL=$((TOTAL + 1))
-if echo "$RR_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'pr-worktree.sh <PR>' \
-   && echo "$RR_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'git show'; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: role-runner deny names pr-worktree.sh and git show"
-else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: role-runner deny names pr-worktree.sh and git show: $RR_OUT"
-fi
+pc_run "git checkout pr7" "$PC_REPO" "${RR_ENV[@]}"
+pc_check deny "role-runner deny names pr-worktree.sh and git show" "git checkout pr7" \
+    'pr-worktree.sh <PR>' 'git show'
 
 pc_verdict allow "role-runner step: git checkout main in the primary is allowed" "git checkout main" "$PC_REPO" "${RR_ENV[@]}"
 pc_verdict allow "role-runner step: git checkout -B main origin/main (the Auditor's refresh) is allowed" \
