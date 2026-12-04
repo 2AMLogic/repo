@@ -15916,8 +15916,10 @@ primary_checkout_document_only() {
 resolve_primary_mutations() {
     # #16475: the newline-separated keyword/builtin list travels in the
     # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
+    # macOS awk splits UTF-8 characters into bytes even in a UTF-8 locale.
+    # Run the lexer in the byte locale so each byte is valid input to its regexes.
     printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" PCM_START_CWD="$2" \
-        awk -v home="$HOME" \
+        LC_ALL=C awk -v home="$HOME" \
         "$_HASLIVESUBST_AWK""$_PCM_LEX_AWK""$_SHELL_LEX_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #

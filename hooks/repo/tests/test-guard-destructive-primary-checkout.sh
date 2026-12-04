@@ -92,6 +92,12 @@ pc_matches() {   # expected decision, then any required substrings of the deny r
     fi
 }
 
+# A failing tool or the 400-byte cutoff can end mid-character. Escape the
+# bytes for the delegated runner, whose BSD sed expects valid text.
+pc_preview() {
+    python3 -c 'import sys; print(sys.stdin.buffer.read(400))' < "$1"
+}
+
 pc_check() {   # expected decision, description, command context, optional reason substrings
     local want="$1" desc="$2" ctx="$3"
     shift 3
@@ -100,8 +106,8 @@ pc_check() {   # expected decision, description, command context, optional reaso
         PASS=$((PASS + 1)); printf '  %bPASS%b: %s\n' "$GREEN" "$NC" "$desc"
     else
         FAIL=$((FAIL + 1)); printf '  %bFAIL%b: %s\n' "$RED" "$NC" "$desc"
-        printf '       %s\n       Expected %s, exit=%s, stdout=<%s>, stderr=<%s> (first 400 bytes)\n' \
-            "$ctx" "$want" "$pc_status" "$(head -c 400 "$pc_stdout")" "$(head -c 400 "$pc_stderr")"
+        printf '       %s\n       Expected %s, exit=%s, stdout=%s, stderr=%s (first 400 bytes)\n' \
+            "$ctx" "$want" "$pc_status" "$(pc_preview "$pc_stdout")" "$(pc_preview "$pc_stderr")"
     fi
 }
 
@@ -774,8 +780,8 @@ _pc_otawk_measure() {
         PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: primary-checkout substr byte-walk: ${kb}KB commit decision=deny (#16267)"
     else
         FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: primary-checkout substr byte-walk: ${kb}KB commit expected decision=deny (#16267)"
-        printf '       exit=%s stdout=<%s> stderr=<%s> (first 400 bytes each)\n' "$commit_rc" \
-            "$(head -c 400 "$sample.commit.out" | tr '\n' ' ')" "$(head -c 400 "$sample.commit.err" | tr '\n' ' ')"
+        printf '       exit=%s stdout=%s stderr=%s (first 400 bytes each)\n' "$commit_rc" \
+            "$(pc_preview "$sample.commit.out")" "$(pc_preview "$sample.commit.err")"
     fi
     _pc_walk[kb]=0
     if (( control >= 0 && commit_rc == 0 )); then
@@ -1249,6 +1255,8 @@ done
 assert_file_restore 'pwd; git status -s && cd docs && pwd -P && git checkout source --pathspec-from-file=paths' first
 assert_file_restore 'command -v git && printf "%s\n" progress && git status -sb -- docs && git checkout source -- docs/*.md' first
 assert_deny_env "a literal non-ASCII ref alone still switches branches" "$AGENT" 'git checkout révision' "$restore_repo"
+assert_deny_env "a Unicode file restore before a branch switch still denies the switch" "$AGENT" \
+    'git checkout source -- docs/日本語.md && git checkout révision' "$restore_repo"
 assert_deny_env "a leading hash after the separator starts a comment" "$AGENT" 'git checkout révision -- #docs/guide.md' "$restore_repo"
 assert_deny_env "a read-only prefix cannot populate an empty path list" "$AGENT" \
     'pwd && git checkout source --pathspec-from-file=paths' "$restore_repo"
