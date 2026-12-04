@@ -1174,6 +1174,63 @@ ln "$TEST_REPO/paths" "$TEST_REPO/paths-link"
 assert_deny_env "redirecting to a hard link also empties the pathspec file" "$AGENT" \
     "git checkout other --pathspec-from-file=paths 2>paths-link"
 
+# Compare the guard's decision with Bash and Git on a real two-revision file.
+restore_repo="$TEST_REPO/restore-fixture"
+git init -q -b main "$restore_repo"
+mkdir -p "$restore_repo/docs"
+printf 'first\n' > "$restore_repo/docs/guide.md"
+git -C "$restore_repo" add docs/guide.md
+git -C "$restore_repo" -c user.email=guard-test@example.com -c user.name=guard-test commit -qm first
+git -C "$restore_repo" branch source
+printf 'second\n' > "$restore_repo/docs/guide.md"
+git -C "$restore_repo" -c user.email=guard-test@example.com -c user.name=guard-test commit -qam second
+restore_head=$(git -C "$restore_repo" rev-parse HEAD)
+printf 'guide.md\n' > "$restore_repo/docs/paths"
+printf 'docs/guide.md\n' > "$restore_repo/docs/root-paths"
+: > "$restore_repo/paths"
+ln -s docs "$restore_repo/docs link"
+ln -s "$restore_repo" "$TEST_REPO/reader's checkout"
+
+assert_file_restore() {
+    local cmd="$1" expected="$2" cwd="${3:-$restore_repo}"
+    local file="$restore_repo/docs/guide.md"
+    git -C "$restore_repo" restore --source=HEAD --staged --worktree -- docs/guide.md
+    printf 'dirty\n' > "$file"
+    assert_allow_env "$cmd allows a file restore" "$AGENT" "$cmd" "$cwd"
+    TOTAL=$((TOTAL + 1))
+    if (cd -- "$cwd" && bash -c "$cmd") && [[ "$(<"$file")" == "$expected" ]] &&
+        [[ "$(git -C "$restore_repo" symbolic-ref -q HEAD)" == refs/heads/main ]] &&
+        [[ "$(git -C "$restore_repo" rev-parse HEAD)" == "$restore_head" ]]; then
+        PASS=$((PASS + 1))
+        echo "  PASS: $cmd restored $expected and kept main at $restore_head"
+    else
+        FAIL=$((FAIL + 1))
+        echo "  FAIL: $cmd did not restore $expected with main still at $restore_head"
+    fi
+}
+
+assert_file_restore 'git checkout HEAD~1 -- guide.md' first "$restore_repo/docs"
+assert_file_restore 'git checkout HEAD^ -- guide.md' first "$restore_repo/docs"
+assert_file_restore 'git checkout HEAD~1 --pathspec-from-file=paths' first "$restore_repo/docs"
+assert_file_restore 'git checkout HEAD docs/*.md' second
+assert_file_restore 'cd docs && git checkout HEAD -- *.md' second
+assert_file_restore 'cd docs && git checkout source --pathspec-from-file=paths' first
+assert_file_restore 'cd docs && git checkout source *.md' first
+assert_file_restore 'cd -- . && cd docs\ link && git checkout HEAD^ -- *.md' first "$TEST_REPO/reader's checkout"
+assert_file_restore 'cd docs && git -C .. checkout source --pathspec-from-file=docs/root-paths 2>log' first
+assert_deny_env "a lone ancestry revision can detach HEAD" "$AGENT" 'git checkout HEAD^' "$restore_repo"
+assert_deny_env "a quoted byte in the original cwd preserves an empty path-list check" "$AGENT" \
+    'cd . && git checkout source --pathspec-from-file=paths' "$TEST_REPO/reader's checkout"
+assert_deny_env "an unmatched glob cannot establish an implicit restore" "$AGENT" \
+    'git checkout source docs/*.missing' "$restore_repo"
+assert_deny_env "a preceding write invalidates evidence from a populated path list" "$AGENT" \
+    'cd docs && : > paths && git checkout source --pathspec-from-file=paths' "$restore_repo"
+assert_deny_env "a redirection after cd can empty the path list used by git -C" "$AGENT" \
+    'cd docs && git -C .. checkout source --pathspec-from-file=docs/root-paths 2>root-paths' "$restore_repo"
+: > "$restore_repo/docs/-notes.md"
+assert_deny_env "an implicit path glob can also expand to an option" "$AGENT" \
+    'git checkout source *.md' "$restore_repo/docs"
+
 # Documentation passed to the hook as command text, never executed (#15487).
 cat_doc="cat > $PC_WT/examples.md <<'EOF'
 git checkout nosuchref

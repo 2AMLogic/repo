@@ -15797,9 +15797,9 @@ primary_checkout_document_only() {
 
 # List every `git checkout|switch|commit` segment of a command with the cwd it
 # would run in (#13589), plus `gh pr checkout` segments (#14973). One line per
-# segment, with cwd, subcommand, git-dir, work-tree, argument kinds, redirections
-# and arguments separated by \037 (gh segments carry the subcmd marker
-# "gh-pr-checkout"). Threads `cd <dir>` across segments (same as
+# segment, with Git cwd, subcommand, git-dir, work-tree, argument kinds,
+# redirections, shell cwd for file probes, and arguments separated by \037.
+# gh segments carry the subcmd marker "gh-pr-checkout". Threads `cd <dir>` across segments (same as
 # resolve_stash_cwd) and a `git -C <dir>` global option (relative -C joins the
 # running cwd). Only a segment whose COMMAND WORD is `git`, `gh pr checkout` or
 # `cd` counts, so quoted text mentioning `git commit` is inert. The command
@@ -15916,8 +15916,8 @@ primary_checkout_document_only() {
 resolve_primary_mutations() {
     # #16475: the newline-separated keyword/builtin list travels in the
     # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
-    printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
-        awk -v startcwd="$2" -v home="$HOME" \
+    printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" PCM_START_CWD="$2" \
+        awk -v home="$HOME" \
         "$_HASLIVESUBST_AWK""$_PCM_LEX_AWK""$_SHELL_LEX_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
@@ -16544,8 +16544,21 @@ resolve_primary_mutations() {
         return (value == "" || index(value, UNKNOWN) ? UNKNOWN : value)
     }
 
+    # Only literal cd steps connected by && preserve filesystem evidence.
+    # Reject CDPATH searches and parent traversal (logical vs physical cd).
+    function pcm_probe_cd(seg, cwd,    w, type, n, dir) {
+        if (seg !~ /^cd[ \t]/) return ""
+        n = shell_lex(seg, w, type, 1)
+        if ((n != 2 && !(n == 3 && w[2] == "--")) ||
+            type[n] != "w" || pcm_word(w[n], "syntax") == UNKNOWN) return ""
+        dir = pcm_word(w[n], "literal")
+        if (dir == "" || dir == UNKNOWN || dir ~ /^-/ || dir ~ /(^|\/)\.\.(\/|$)/ ||
+            (ENVIRON["CDPATH"] != "" && dir !~ /^(\/|\.(\/|$))/)) return ""
+        return (dir ~ /^\// ? w[n] : cwd "/" w[n])
+    }
+
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, standalone, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
         if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
@@ -16564,10 +16577,8 @@ resolve_primary_mutations() {
         }
         ci = pcm_cmdidx(toks, m, selectors, parsed, cwd)
         if (ci == 0) return cwd
-        # Filesystem probes use the original shell cwd and file contents.
-        # A preceding command, substitution or launcher could change either.
-        standalone = standalone && parsed && ci == 1
-        if (!standalone) PCM_WRITES = UNKNOWN
+        can_probe = can_probe && parsed && ci == 1
+        if (!can_probe) PCM_WRITES = UNKNOWN
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
         if (toks[1] == "cd") {
@@ -16589,7 +16600,7 @@ resolve_primary_mutations() {
         if (toks[1] == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
-                printf "%s\037gh-pr-checkout\037\037\037\037\037\n", PCM_CHILD_CWD
+                printf "%s\037gh-pr-checkout\037\037\037\037\037\037\n", PCM_CHILD_CWD
             return cwd
         }
         gcwd = PCM_CHILD_CWD
@@ -16623,13 +16634,15 @@ resolve_primary_mutations() {
             if (sub_ != "checkout") continue
             kind = "U"   # word splitting or shell syntax we cannot resolve
             if (argv[j] != "" && !index(argv[j], UNKNOWN) && pcm_word(toks[j], "syntax") != UNKNOWN) kind = "L"
+            # A literal ref followed by Git ancestry operators is one shell word.
+            else if (parsed && toks[j] ~ /^[a-zA-Z0-9_.\/@][a-zA-Z0-9_.\/@%+,=-]*([~^][0-9]*)+$/) kind = "L"
             else if (parsed && pcm_word(toks[j], "syntax", 1) != UNKNOWN) kind = "Q"
-            else if (standalone && toks[j] ~ /^[][a-zA-Z0-9_.\/*?-]+$/ && toks[j] ~ /[*?\[]/) kind = "G"
+            else if (can_probe && toks[j] ~ /^[][a-zA-Z0-9_.\/*?-]+$/ && toks[j] ~ /[*?\[]/) kind = "G"
             kinds = kinds kind
         }
         # The fallback split cannot distinguish redirection targets from argv.
         if (!parsed && index(kinds, "U")) kinds = ""
-        printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\n", gcwd, sub_, selectors["GIT_DIR"], selectors["GIT_WORK_TREE"], kinds, PCM_WRITES, args
+        printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n", gcwd, sub_, selectors["GIT_DIR"], selectors["GIT_WORK_TREE"], kinds, PCM_WRITES, (can_probe ? cwd : ""), args
         return cwd
     }
 
@@ -16683,7 +16696,7 @@ resolve_primary_mutations() {
     # cut back by the parens it closes. A pipeline element or a backgrounded
     # list is a child environment too: the cwd it leaves is not kept.
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd) {
         ne = 0
         if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         t = s
@@ -16693,6 +16706,7 @@ resolve_primary_mutations() {
         # qsplit_op is global and a nested scan below calls qsplit again.
         nops = qsplit_nops
         for (i = 1; i <= nops; i++) ops[i] = qsplit_op[i]
+        can_probe = (NR == 1 && !depth && mode == 1 && !ne)
         # Start offset of every segment in s (qsplit keeps every other byte).
         off = 1
         for (i = 1; i <= n; i++) {
@@ -16708,6 +16722,7 @@ resolve_primary_mutations() {
             hi = (i < n) ? so[i + 1] : length(t) + 1
             seg = pcm_trim(segs[i])
             if (seg == "") continue
+            if (PO[i] || PC[i]) can_probe = 0
             # Keep a trailing operator across physical lines, including blanks.
             before = next_op
             next_op = (i <= nops ? ops[i] : ";")
@@ -16760,10 +16775,12 @@ resolve_primary_mutations() {
                 } else simple_list = pcm_plain_command(words, m)
             }
             nctx = cwd
+            cd_cwd = (can_probe && next_op == "&&" ? pcm_probe_cd(seg, cwd) : "")
             if (!only_assignments) {
                 previous_assignment = 0
-                nctx = pcm_seg(bodyseg, cwd, NR == 1 && !depth && mode == 1 && !nops && !ne && !PO[i] && !PC[i], state)
+                nctx = (cd_cwd != "" ? cd_cwd : pcm_seg(bodyseg, cwd, can_probe && i > nops, state))
             }
+            can_probe = (cd_cwd != "")
             pcm_shell_selectors(bodyseg, state, definite)
             if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
             ctx = pcm_ctxput(ctx, d, nctx)
@@ -16808,6 +16825,13 @@ resolve_primary_mutations() {
         DQ = sprintf("%c", 34)
         shell_words = ENVIRON["PCM_SHELL_WORDS"]
         PCM_MAXD = 8
+        # Appended cd and -C operands retain shell quoting until the probe.
+        # Protect literal quote and backslash bytes in the supplied cwd.
+        startcwd = ENVIRON["PCM_START_CWD"]
+        if (startcwd ~ /[\047"\\]/) {
+            gsub(SQ, SQ DQ SQ DQ SQ, startcwd)
+            startcwd = SQ startcwd SQ
+        }
         TCTX = startcwd     # the context of the command text itself
         PCM_LCTX = startcwd # the context at the start of the current list
         PCM_HDN = 0     # heredocs queued by the openers seen so far
@@ -16860,18 +16884,36 @@ primary_checkout_target_is_path() {
     git "$@" ls-files --error-unmatch -- "$pos" >/dev/null 2>&1
 }
 
+# Expand only the simple glob classified by pcm_seg, in the shell cwd (git
+# -C does not affect expansion). Before -- every match must be a non-option.
+primary_checkout_glob_has_paths() (
+    local dir="$1" pattern="$2" after_separator="$3" path IFS=''
+    [[ -n "$dir" ]] && cd -- "$dir" || return 1
+    set +f
+    shopt -s nullglob
+    local -a paths
+    # shellcheck disable=SC2206
+    paths=( $pattern )
+    [[ ${#paths[@]} -gt 0 ]] || return 1
+    if [[ "$after_separator" == false ]]; then
+        for path in "${paths[@]}"; do
+            [[ "$path" != -* ]] || return 1
+        done
+    fi
+)
+
 # Git can switch to the revision if the pathspec file is empty. Only inspect
 # the size of a regular file for a simple command, accounting for any file
 # the shell will truncate before it starts Git.
 primary_checkout_has_pathspec_file() {
-    local cwd="$1" file="$2" output
+    local cwd="$1" file="$2" writes="$3" shell_cwd="$4" output
     local -a outputs
-    [[ -n "$cwd" && -n "$file" && "$file" != - && "$3" != *$'\001'* ]] || return 1
+    [[ -n "$cwd" && -n "$shell_cwd" && -n "$file" && "$file" != - && "$writes" != *$'\001'* ]] || return 1
     [[ "$file" == /* ]] || file="$cwd/$file"
     [[ -f "$file" && -s "$file" ]] || return 1
-    IFS=$'\036' read -r -a outputs <<< "$3"
+    IFS=$'\036' read -r -a outputs <<< "$writes"
     for output in "${outputs[@]}"; do
-        [[ "$output" == /* ]] || output="$CWD/$output"   # shell cwd, before git -C
+        [[ "$output" == /* ]] || output="$shell_cwd/$output"   # shell cwd, before git -C
         [[ ! "$output" -ef "$file" ]] || return 1
     done
     return 0
@@ -17031,10 +17073,13 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
     if [[ "${LOOM_WORKSPACE:-}" == /* && "$(git -C "$LOOM_WORKSPACE" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _pcm_ws_common=$(primary_checkout_common_dir "$LOOM_WORKSPACE") || _pcm_ws_common=""
     fi
-    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_gitdir _pcm_worktree _pcm_kinds _pcm_writes _pcm_args; do
+    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_gitdir _pcm_worktree _pcm_kinds _pcm_writes _pcm_shell_cwd _pcm_args; do
         [[ -z "$_pcm_sub" ]] && continue
-        if [[ "$_pcm_cwd" == *"'"* || "$_pcm_cwd" == *'"'* ]]; then
+        if [[ "$_pcm_cwd" == *[\'\"\\]* ]]; then
             strip_target_quoting "$_pcm_cwd" && _pcm_cwd="$_UNQUOTED_TARGET"
+        fi
+        if [[ "$_pcm_shell_cwd" == *[\'\"\\]* ]]; then
+            strip_target_quoting "$_pcm_shell_cwd" && _pcm_shell_cwd="$_UNQUOTED_TARGET"
         fi
         [[ "$_pcm_cwd" == *$'\001'* || -d "$_pcm_cwd" ]] || continue
         # Relative selectors are interpreted after all -C options. Only pass
@@ -17083,6 +17128,11 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         for _pcm_i in "${!_pcm_t[@]}"; do
             _pcm_a=${_pcm_t[_pcm_i]}
             _pcm_kind=${_pcm_kinds:_pcm_i:1}
+            if [[ "$_pcm_kind" == G && -z "$_pcm_prev" && ( "$_pcm_dashdash" == true || -n "$_pcm_pos" ) ]] &&
+               primary_checkout_glob_has_paths "$_pcm_shell_cwd" "$_pcm_a" "$_pcm_dashdash"; then
+                _pcm_has_paths=true
+                continue
+            fi
             # Before --, an expansion can introduce an option or its operand.
             # After --, an uncertain word cannot take away an established path.
             if [[ "$_pcm_dashdash" == false && "$_pcm_kind" != L ]]; then
@@ -17129,14 +17179,8 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                 pathspec) _pcm_pathspec_file="$_pcm_a" ;;
                 "")
                     if [[ "$_pcm_sub" == checkout && ( "$_pcm_dashdash" == true || -n "$_pcm_pos" ) ]]; then
-                        case "$_pcm_kind" in
-                            L|Q) _pcm_has_paths=true ;;   # quoted scalar is one operand, even if empty
-                            G) # A match supplies a path even when nullglob is enabled.
-                                if [[ "$_pcm_dashdash" == true ]] &&
-                                   (cd -- "$CWD" && compgen -G "$_pcm_a" >/dev/null); then
-                                    _pcm_has_paths=true
-                                fi ;;
-                        esac
+                        # A quoted scalar is one operand, even if empty.
+                        if [[ "$_pcm_kind" == L || "$_pcm_kind" == Q ]]; then _pcm_has_paths=true; fi
                     elif [[ -z "$_pcm_pos" ]]; then
                         _pcm_pos="$_pcm_a"
                     fi ;;
@@ -17163,7 +17207,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                 elif [[ "$_pcm_known_options" == true && ( "$_pcm_patch" == true || "$_pcm_has_paths" == true ) ]]; then
                     :   # Patch mode can restore from a tree-ish without pathspecs.
                 elif [[ "$_pcm_known_options" == true && -n "$_pcm_pathspec_file" ]] &&
-                     { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_path_cwd" "$_pcm_pathspec_file" "$_pcm_writes"; }; then
+                     { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_path_cwd" "$_pcm_pathspec_file" "$_pcm_writes" "$_pcm_shell_cwd"; }; then
                     :   # An empty list at HEAD also preserves the current branch.
                 elif [[ -z "$_pcm_path_cwd" && -n "$_pcm_pos" ]]; then
                     _pcm_deny=true   # cannot resolve this ref or path in an unknown repository
