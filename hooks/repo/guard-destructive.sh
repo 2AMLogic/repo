@@ -15784,7 +15784,7 @@ primary_checkout_document_only() {
 
 # List every `git checkout|switch|commit` segment of a command with the cwd it
 # would run in (#13589), plus `gh pr checkout` segments (#14973). One line per
-# segment: "<cwd>\x1f<subcmd>\x1f<args>" (gh segments carry the subcmd marker
+# segment: "<cwd>\x1f<subcmd>\x1f<literal-argv>\x1f<args>" (gh segments carry the subcmd marker
 # "gh-pr-checkout"). Threads `cd <dir>` across segments (same as
 # resolve_stash_cwd) and a `git -C <dir>` global option (relative -C joins the
 # running cwd). Only a segment whose COMMAND WORD is `git`, `gh pr checkout` or
@@ -16368,7 +16368,7 @@ resolve_primary_mutations() {
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci) {
+    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, literal_argv) {
         sub(/^[ \t(){]+/, "", seg)
         if (seg == "") return cwd
         wseg = mask_ws(seg)
@@ -16398,7 +16398,7 @@ resolve_primary_mutations() {
         if (toks[1] == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
-                printf "%s\037gh-pr-checkout\037\n", cwd
+                printf "%s\037gh-pr-checkout\0370\037\n", cwd
             return cwd
         }
         gcwd = cwd
@@ -16420,9 +16420,17 @@ resolve_primary_mutations() {
         if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
         for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
         if (pcm_only_help(sub_, k+1, m, 0)) return cwd
-        args = ""
-        for (j = k + 1; j <= m; j++) args = args (j > k + 1 ? PCMSEP : "") argv[j]
-        printf "%s\037%s\037%s\n", gcwd, sub_, args
+        args = ""; literal_argv = 1
+        for (j = k + 1; j <= m; j++) {
+            args = args (j > k + 1 ? PCMSEP : "") argv[j]
+            # Only count words as checkout paths when they are Git operands.
+            # Redirections and unresolved shell expansions can add words to
+            # this scan without supplying any path to Git.
+            if (sub_ == "checkout" && literal_argv &&
+                (argv[j] == "" || index(argv[j], UNKNOWN) || pcm_word(toks[j], "syntax") == UNKNOWN))
+                literal_argv = 0
+        }
+        printf "%s\037%s\037%d\037%s\n", gcwd, sub_, literal_argv, args
         return cwd
     }
 
@@ -16643,6 +16651,17 @@ primary_checkout_target_is_path() {
     (cd "$cwd" 2>/dev/null && git ls-files --error-unmatch -- "$pos" >/dev/null 2>&1)
 }
 
+# Git can switch to the revision if the pathspec file is empty. Only inspect
+# the size of a regular file, and only for a simple command: an earlier shell
+# command or redirection could change the file before checkout reads it.
+primary_checkout_has_pathspec_file() {
+    local cwd="$1" file="$2"
+    [[ -n "$file" && "$file" != - && "$COMMAND_NO_COMMENT" != *[';&|<>`$()']* &&
+       "$COMMAND_NO_COMMENT" != *$'\n'* ]] || return 1
+    [[ "$file" == /* ]] || file="$cwd/$file"
+    [[ -f "$file" && -s "$file" ]]
+}
+
 # All worktrees of one repository share this directory, including when the
 # primary checkout stores its Git metadata outside the working tree (#15483).
 primary_checkout_common_dir() (
@@ -16783,7 +16802,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
     if [[ "${LOOM_WORKSPACE:-}" == /* && "$(git -C "$LOOM_WORKSPACE" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _pcm_ws_common=$(primary_checkout_common_dir "$LOOM_WORKSPACE") || _pcm_ws_common=""
     fi
-    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_args; do
+    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_literal_argv _pcm_args; do
         [[ -z "$_pcm_sub" ]] && continue
         if [[ "$_pcm_cwd" == *"'"* || "$_pcm_cwd" == *'"'* ]]; then
             strip_target_quoting "$_pcm_cwd" && _pcm_cwd="$_UNQUOTED_TARGET"
@@ -16806,30 +16825,60 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         IFS=$'\036' read -r -a _pcm_t <<< "$_pcm_args"
         _pcm_deny=false
         _pcm_dashdash=false
-        _pcm_new=""        # branch named by -b/-B/-c/-C
-        _pcm_makes=false   # creates/detaches
-        _pcm_pos=""        # first positional
+        _pcm_detach=false
+        _pcm_creates=false
+        _pcm_new=""
+        _pcm_pos=""        # branch, revision, or lone path
+        _pcm_has_paths=false
+        _pcm_pathspec_file=""
         _pcm_prev=""
         for _pcm_a in "${_pcm_t[@]}"; do
-            if [[ -n "$_pcm_prev" ]]; then
-                if [[ "$_pcm_prev" != operand ]]; then _pcm_new="$_pcm_a"; fi
-                _pcm_prev=""; continue
+            if [[ -z "$_pcm_prev" && "$_pcm_dashdash" == false ]]; then
+                case "$_pcm_a" in
+                    --) _pcm_dashdash=true; continue ;;
+                    --?*)
+                        _pcm_opt="${_pcm_a%%=*}"
+                        # Git accepts unique prefixes and rejects ambiguous
+                        # ones. Match --force itself before --force-create.
+                        for _pcm_long in --force --progress --detach --no-detach --conflict \
+                            --orphan --create --force-create --pathspec-from-file --no-pathspec-from-file; do
+                            if [[ "$_pcm_long" == "$_pcm_opt"* ]]; then _pcm_opt="$_pcm_long"; break; fi
+                        done
+                        case "$_pcm_opt" in
+                            --detach) _pcm_detach=true; continue ;;
+                            --no-detach) _pcm_detach=false; continue ;;
+                            --orphan|--create|--force-create) _pcm_creates=true; _pcm_prev=branch ;;
+                            --conflict) _pcm_prev=operand ;;
+                            --pathspec-from-file) _pcm_prev=pathspec ;;
+                            --no-pathspec-from-file) _pcm_pathspec_file=""; continue ;;
+                            *) continue ;;
+                        esac
+                        [[ "$_pcm_a" == *=* ]] || continue
+                        _pcm_a="${_pcm_a#*=}" ;;
+                    -?*)
+                        [[ "$_pcm_a" =~ ^-[^-bBcC]*d ]] && _pcm_detach=true
+                        if [[ "$_pcm_a" =~ ^-[^-bBcC]*[bBcC](.*)$ ]]; then
+                            _pcm_creates=true
+                            _pcm_new="${BASH_REMATCH[1]}"
+                            [[ -n "$_pcm_new" ]] || _pcm_prev=branch
+                        fi
+                        continue ;;
+                esac
             fi
-            case "$_pcm_a" in
-                --) _pcm_dashdash=true; break ;;
-                --pathspec-from-file|--conflict) _pcm_prev=operand ;;
-                --orphan|--detach|-d|--create|--force-create) _pcm_makes=true ;;
-                -) [[ -z "$_pcm_pos" ]] && _pcm_pos="-" ;;
-                -?*)
-                    if [[ "$_pcm_a" =~ ^-[^-bBcC]*[bBcC](.*)$ ]]; then
-                        _pcm_makes=true
-                        _pcm_new="${BASH_REMATCH[1]}"
-                        [[ -n "$_pcm_new" ]] || _pcm_prev=branch
+            case "$_pcm_prev" in
+                branch) _pcm_new="$_pcm_a" ;;
+                pathspec) _pcm_pathspec_file="$_pcm_a" ;;
+                "")
+                    if [[ "$_pcm_sub" == checkout && ( "$_pcm_dashdash" == true || -n "$_pcm_pos" ) ]]; then
+                        [[ -z "$_pcm_a" ]] || _pcm_has_paths=true
+                    elif [[ -z "$_pcm_pos" ]]; then
+                        _pcm_pos="$_pcm_a"
                     fi ;;
-                *) [[ -z "$_pcm_pos" ]] && _pcm_pos="$_pcm_a" ;;
             esac
+            _pcm_prev=""
         done
-        _pcm_target="${_pcm_new:-$_pcm_pos}"
+        _pcm_target="$_pcm_pos"
+        [[ "$_pcm_creates" == false ]] || _pcm_target="$_pcm_new"
         _pcm_cmd="git $_pcm_sub"
         case "$_pcm_sub" in
             commit) _pcm_deny=true ;;
@@ -16837,17 +16886,27 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                 _pcm_deny=true
                 _pcm_cmd="gh pr checkout" ;;
             switch)
-                if [[ "$_pcm_target" == "main" || "$_pcm_target" == "master" ]]; then
-                    [[ "$_pcm_makes" == true && -z "$_pcm_new" ]] && _pcm_deny=true
-                else
+                if [[ "$_pcm_detach" == true || ( "$_pcm_target" != main && "$_pcm_target" != master ) ]]; then
                     _pcm_deny=true
                 fi ;;
             checkout)
-                [[ "$_pcm_dashdash" == true && -z "$_pcm_new" && "$_pcm_makes" != true ]] && continue
-                if [[ "$_pcm_target" == "main" || "$_pcm_target" == "master" ]]; then
-                    :   # return to / refresh the default branch
-                elif [[ "$_pcm_makes" == true ]]; then
+                if [[ "$_pcm_detach" == true ]]; then
                     _pcm_deny=true
+                elif [[ "$_pcm_creates" == true ]]; then
+                    [[ "$_pcm_new" == main || "$_pcm_new" == master ]] || _pcm_deny=true
+                elif [[ "$_pcm_literal_argv" == 1 && "$_pcm_has_paths" == true ]]; then
+                    :   # checkout [<tree-ish>] [--] <pathspec>...
+                elif [[ "$_pcm_literal_argv" == 1 && -n "$_pcm_pathspec_file" ]] &&
+                     { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_cwd" "$_pcm_pathspec_file"; }; then
+                    :   # An empty list at HEAD also preserves the current branch.
+                elif [[ "$_pcm_pos" == main || "$_pcm_pos" == master ]]; then
+                    # A default-named tag without a local branch detaches HEAD.
+                    if ! git -C "$_pcm_cwd" show-ref --verify --quiet "refs/heads/$_pcm_pos" &&
+                       git -C "$_pcm_cwd" rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null; then
+                        _pcm_deny=true
+                    fi
+                elif [[ "$_pcm_dashdash" == true && -n "$_pcm_pos" ]]; then
+                    _pcm_deny=true   # the word before a trailing -- is a revision
                 elif [[ "$_pcm_pos" == *$'\001'* ]]; then
                     _pcm_deny=true   # unresolved shell word cannot establish a literal path
                 elif [[ "$_pcm_pos" == "-" ]]; then
@@ -16855,7 +16914,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                     # treats a bare `-` as the previous branch even when a
                     # file literally named `-` exists, so this is checked
                     # BEFORE the path probe (restoring such a file takes
-                    # `git checkout -- -`, the dashdash early-continue above).
+                    # `git checkout -- -`, the explicit pathspec form above).
                     _pcm_deny=true
                 elif [[ -n "$_pcm_pos" ]] \
                      && (cd "$_pcm_cwd" 2>/dev/null && git rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null 2>&1); then

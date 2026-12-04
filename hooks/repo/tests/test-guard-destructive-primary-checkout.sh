@@ -1083,6 +1083,32 @@ assert_allow_env "cd <worktree> && git commit from primary cwd is allowed" "$AGE
 assert_allow_env "git checkout main (Auditor) in primary is allowed" "$AGENT" "git checkout main" "$PC_REPO"
 assert_allow_env "git checkout -B main origin/main (Auditor) is allowed" "$AGENT" "git checkout -B main origin/main" "$PC_REPO"
 assert_allow_env "git switch main in primary is allowed" "$AGENT" "git switch main" "$PC_REPO"
+assert_deny_env "an explicit detach at main is denied" "$AGENT" "git checkout --detach main" "$PC_REPO"
+assert_deny_env "bundled detach at master is denied" "$AGENT" "git checkout -qd master" "$PC_REPO"
+assert_deny_env "switch with bundled detach at main is denied" "$AGENT" "git switch -qd main" "$PC_REPO"
+assert_allow_env "switch reads the default branch after the option terminator" "$AGENT" "git switch -- main" "$PC_REPO"
+assert_deny_env "switch reads a topic branch after the option terminator" "$AGENT" "git switch -- other" "$PC_REPO"
+assert_allow_env "checkout of the default branch with a trailing separator is allowed" "$AGENT" "git checkout main --" "$PC_REPO"
+assert_deny_env "checkout of a topic branch with a trailing separator is denied" "$AGENT" "git checkout other --" "$PC_REPO"
+assert_allow_env "checkout restores a quoted path following a revision" "$AGENT" "git checkout HEAD 'space file'" "$PC_REPO"
+assert_allow_env "checkout restores a path from a branch" "$AGENT" "git checkout other somefile" "$PC_REPO"
+assert_allow_env "checkout restores a path after a revision and separator" "$AGENT" "git checkout other -- somefile" "$PC_REPO"
+assert_deny_env "a redirection target is not a checkout path" "$AGENT" "git checkout other > somefile" "$PC_REPO"
+printf '%s\n' somefile > "$PC_REPO/paths"
+: > "$PC_REPO/empty-paths"
+assert_allow_env "checkout restores from HEAD using a separate pathspec file operand" "$AGENT" \
+    "git checkout --pathspec-from-file paths HEAD" "$PC_REPO"
+assert_allow_env "checkout restores from a branch using a populated pathspec file" "$AGENT" \
+    "git checkout other --pathspec-from-file=paths" "$PC_REPO"
+assert_deny_env "an empty pathspec file leaves a topic branch checkout" "$AGENT" \
+    "git checkout other --pathspec-from-file=empty-paths" "$PC_REPO"
+assert_allow_env "checkout can restore from HEAD using pathspecs on stdin" "$AGENT" \
+    "git checkout HEAD --pathspec-from-file=-" "$PC_REPO"
+if [[ "$DEFAULT_BR" == main ]]; then pc_tag=master; else pc_tag=main; fi
+git -C "$PC_REPO" tag "$pc_tag"
+assert_deny_env "a default-named tag alone would detach HEAD" "$AGENT" "git checkout $pc_tag" "$PC_REPO"
+assert_allow_env "a file restore can use a default-named tag" "$AGENT" "git checkout $pc_tag -- doc.md" "$PC_REPO"
+git -C "$PC_REPO" tag -d "$pc_tag" >/dev/null
 assert_allow_env "git checkout -- <file> restore is allowed" "$AGENT" "git checkout -- somefile" "$PC_REPO"
 assert_allow_env "git checkout <path> (not a ref) is allowed" "$AGENT" "git checkout somefile" "$PC_REPO"
 assert_allow_env "git checkout of a tracked file deleted from the worktree is allowed" "$AGENT" \
