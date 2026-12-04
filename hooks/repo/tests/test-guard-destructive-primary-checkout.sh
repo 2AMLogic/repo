@@ -1087,6 +1087,10 @@ assert_deny_env "an explicit detach at main is denied" "$AGENT" "git checkout --
 assert_deny_env "bundled detach at master is denied" "$AGENT" "git checkout -qd master" "$PC_REPO"
 assert_deny_env "switch with bundled detach at main is denied" "$AGENT" "git switch -qd main" "$PC_REPO"
 assert_allow_env "switch reads the default branch after the option terminator" "$AGENT" "git switch -- main" "$PC_REPO"
+# The standalone primary permits the log write under the worktree-isolation rule.
+assert_allow_env "switch returns to main after a redirection" "$AGENT" "git switch 2>restore.log main" "$TEST_REPO"
+assert_allow_env "switch returns to main after a terminator and redirection" "$AGENT" "git switch -- 2>restore.log main" "$TEST_REPO"
+assert_deny_env "switch still reads the topic branch after a redirection" "$AGENT" "git switch -- 2>main other" "$TEST_REPO"
 assert_deny_env "switch reads a topic branch after the option terminator" "$AGENT" "git switch -- other" "$PC_REPO"
 assert_allow_env "checkout of the default branch with a trailing separator is allowed" "$AGENT" "git checkout main --" "$PC_REPO"
 assert_deny_env "checkout of a topic branch with a trailing separator is denied" "$AGENT" "git checkout other --" "$PC_REPO"
@@ -1659,12 +1663,34 @@ for pc_target in 'independent repo' .loom/worktrees/issue-1; do
             "git --git-dir='$pc_target/.git' --work-tree='$pc_target' $pc_command" "$PC_REPO"
         assert_allow_env "separate selectors target $pc_target for $pc_command" "$PC_WS" \
             "git --git-dir '$pc_target/.git' --work-tree '$pc_target' $pc_command" "$PC_REPO"
+        assert_allow_env "inline selectors target $pc_target for $pc_command" "$PC_WS" \
+            "GIT_DIR='$pc_target/.git' GIT_WORK_TREE='$pc_target' git $pc_command" "$PC_REPO"
+        assert_allow_env "env selectors target $pc_target for $pc_command" "$PC_WS" \
+            "env GIT_DIR='$pc_target/.git' GIT_WORK_TREE='$pc_target' git $pc_command" "$PC_REPO"
     done
 done
 assert_allow_env "redirection before a selector leaves the switch target intact" "$PC_WS" \
     "git 2>/dev/null --git-dir='independent repo/.git' --work-tree='independent repo' switch other" "$PC_REPO"
 assert_allow_env "a later -C determines where relative selectors resolve" "$PC_WS" \
     "git --git-dir=.git --work-tree=. -C throwaway-clone switch other" "$PC_REPO"
+assert_allow_env "Git resolves relative environment selectors after -C" "$PC_WS" \
+    "GIT_DIR=.git GIT_WORK_TREE=. git -C throwaway-clone switch other" "$PC_REPO"
+assert_allow_env "a Git option overrides the environment Git directory" "$PC_WS" \
+    "env GIT_DIR=.git GIT_WORK_TREE=throwaway-clone git --git-dir throwaway-clone/.git switch other" "$PC_REPO"
+assert_deny_env "a Git option overrides only the environment work tree" "$PC_WS" \
+    "GIT_DIR=throwaway-clone/.git GIT_WORK_TREE=throwaway-clone git --work-tree=. switch other" "$PC_REPO"
+assert_deny_env "a primary Git directory in the environment selects the primary HEAD" "$PC_WS" \
+    "GIT_DIR=../.git git commit -m test" "$PC_NESTED"
+assert_deny_env "an unresolved environment selector cannot prove an independent target" "$PC_WS" \
+    'env GIT_DIR="$TARGET/.git" git commit -m test' "$PC_NESTED"
+assert_allow_env "env accepts a quoted assignment and replaces the inline value" "$PC_WS" \
+    "GIT_DIR=.git env 'GIT_DIR=independent repo/.git' git commit -m test" "$PC_REPO"
+assert_deny_env "env can clear inline selectors before Git starts" "$PC_WS" \
+    "GIT_DIR=throwaway-clone/.git env -i git commit -m test" "$PC_REPO"
+assert_deny_env "env can unset an inline selector before Git starts" "$PC_WS" \
+    "GIT_DIR=throwaway-clone/.git env -u GIT_DIR git commit -m test" "$PC_REPO"
+assert_deny_env "a command-local selector does not persist into the next commit" "$PC_WS" \
+    "GIT_DIR=throwaway-clone/.git git commit -m one && git commit -m two" "$PC_REPO"
 assert_deny_env "the last explicit selectors can select the primary from an independent cwd" "$PC_WS" \
     "git --git-dir=.git --work-tree=. --git-dir ../.git --work-tree .. checkout other" "$PC_NESTED"
 assert_deny_env "changing only the work tree still commits on the selected primary HEAD" "$PC_WS" \

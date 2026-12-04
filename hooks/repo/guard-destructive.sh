@@ -16213,7 +16213,7 @@ resolve_primary_mutations() {
                     out = out c
                     continue
                 }
-                if (mode == "assignment") return UNKNOWN
+                if (mode == "assignment" || mode == "literal") return UNKNOWN
                 name = substr(tail, 2, RLENGTH - 1)
                 i += RLENGTH - 1
                 # A simple expansion in an earlier argument cannot introduce
@@ -16358,18 +16358,47 @@ resolve_primary_mutations() {
     # an option is the operand of that option unless it is the command itself.
     # 0 when the words run out, or a word that is none of these comes first.
     # PCM_EXT is set when a launcher was crossed: what follows runs as a
-    # child process, not as a builtin of this shell.
-    function pcm_cmdidx(toks, m,    j, b, prevflag, skipopts) {
+    # child process, not as a builtin of this shell. Record the two repository
+    # selectors here so the Git option loop can override each one independently.
+    function pcm_cmdidx(toks, m, selectors, parsed,    j, b, prevflag, skipopts, envargs, uncertain, name) {
         j = 1; skipopts = 0; PCM_EXT = 0
         while (j <= m) {
             b = toks[j]
-            if (b == "git" || b == "gh" || b == "cd") return j
-            if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+            if (b == "git" || b == "gh" || b == "cd") {
+                # A generic launcher may discard assignments or change cwd.
+                if (uncertain || !parsed) for (name in selectors) selectors[name] = UNKNOWN
+                return j
+            }
+            # env receives shell words, including a wholly quoted NAME=value.
+            if (envargs) b = pcm_word(b, "argument")
+            if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                name = substr(b, 1, index(b, "=") - 1)
+                if (name == "GIT_DIR" || name == "GIT_WORK_TREE")
+                    selectors[name] = pcm_selector(toks[j], 1, "literal")
+                j++; continue
+            }
+            if (envargs && (b == "-i" || b == "-" || b == "--ignore-environment")) {
+                delete selectors["GIT_DIR"]; delete selectors["GIT_WORK_TREE"]
+                j++; continue
+            }
+            if (envargs && (b == "-u" || b == "--unset" || b ~ /^(-u.|--unset=)/)) {
+                if (b == "-u" || b == "--unset") name = pcm_word(toks[++j], "literal")
+                else { name = pcm_word(toks[j], "literal"); sub(/^(-u|--unset=)/, "", name) }
+                if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) uncertain = 1
+                else delete selectors[name]
+                j++; continue
+            }
+            if (envargs && b == "--") { j++; continue }
             if (cmd_is_prefix(b)) {
-                if (cmd_is_launcher(b)) PCM_EXT = 1
+                envargs = (b == "env")
+                if (cmd_is_launcher(b)) {
+                    PCM_EXT = 1
+                    if (!envargs) uncertain = 1
+                }
                 j++; skipopts = 1; prevflag = 0; continue
             }
             if (skipopts) {
+                uncertain = 1
                 # Only a lone short flag or a long flag without `=` may take
                 # the next word as its operand; `-I{}` and `--signal=TERM`
                 # carry theirs attached (`xargs -I{} echo git commit`).
@@ -16404,19 +16433,19 @@ resolve_primary_mutations() {
 
     # Fields for absent selectors are empty. An explicit value that needs shell
     # expansion cannot establish that the target is an independent checkout.
-    function pcm_selector(raw, joined,    value) {
+    function pcm_selector(raw, joined, mode,    value) {
         if (pcm_word(raw, "syntax") == UNKNOWN) return UNKNOWN
-        value = pcm_word(raw, "argument")
+        value = pcm_word(raw, mode == "" ? "argument" : mode)
         if (joined) sub(/^[^=]*=/, "", value)
         return (value == "" || index(value, UNKNOWN) ? UNKNOWN : value)
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, standalone,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, gitdir, worktree) {
+    function pcm_seg(seg, cwd, standalone,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors) {
         sub(/^[ \t(){]+/, "", seg)
         if (seg == "") return cwd
         PCM_WRITES = ""
-        if (index(seg, "git") && (index(seg, "checkout") || index(seg, "--git-dir") || index(seg, "--work-tree")) && seg !~ /`|[$<>]\(|\$\047/)
+        if (index(seg, "git") && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
             parsed = pcm_git_words(seg, toks)
         m = parsed
         if (!m) {
@@ -16425,7 +16454,7 @@ resolve_primary_mutations() {
             if (m == 0) return cwd
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
         }
-        ci = pcm_cmdidx(toks, m)
+        ci = pcm_cmdidx(toks, m, selectors, parsed)
         if (ci == 0) return cwd
         # Filesystem probes use the original shell cwd and file contents.
         # A preceding command, substitution or launcher could change either.
@@ -16466,8 +16495,8 @@ resolve_primary_mutations() {
             } else if (opt ~ /^--(git-dir|work-tree)(=|$)/) {
                 if (index(opt, "=")) value = pcm_selector(toks[k], 1)
                 else value = pcm_selector(toks[++k], 0)
-                if (opt ~ /^--git-dir/) gitdir = value
-                else worktree = value
+                if (opt ~ /^--git-dir/) selectors["GIT_DIR"] = value
+                else selectors["GIT_WORK_TREE"] = value
                 k++
             } else if ((opt == "-c" || opt == "--namespace" || opt == "--config-env" || opt == "--super-prefix") && k < m) {
                 k += 2
@@ -16492,7 +16521,7 @@ resolve_primary_mutations() {
         }
         # The fallback split cannot distinguish redirection targets from argv.
         if (!parsed && index(kinds, "U")) kinds = ""
-        printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\n", gcwd, sub_, gitdir, worktree, kinds, PCM_WRITES, args
+        printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\n", gcwd, sub_, selectors["GIT_DIR"], selectors["GIT_WORK_TREE"], kinds, PCM_WRITES, args
         return cwd
     }
 
