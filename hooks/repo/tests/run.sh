@@ -435,6 +435,7 @@ else
         printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-primary-checkout.sh" "$PCM_PASS"
         strip_ansi "$PCM_OUT" | sed -n '/100 KB single-line substitution body/p'
     fi
+    strip_ansi "$PCM_OUT" | sed -n '/^ *PASS: primary-checkout substr byte-walk/p'
     PASS=$((PASS + PCM_PASS))
     FAIL=$((FAIL + PCM_FAIL))
     record_suite "test-guard-destructive-primary-checkout.sh" "$PCM_PASS" "$PCM_FAIL" "primary-checkout mutation guard"

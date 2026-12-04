@@ -703,7 +703,7 @@ awk() {
                 -F*|-v*|--*) _ot_args+=("$_ot_arg"); continue ;;
                 *)
                     _ot_rw=$(printf '%s' "$_ot_arg" | command awk '
-                    function rw(src,   out, n, i, c, q, dep, a1, a2, c1, c2, j, ch, C, DQ, BS) {
+                    function rw(src,   out, n, i, c, q, dep, arg, j, ch, C, DQ, BS) {
                         DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
                         n = split(src, C, ""); out = ""; i = 1; q = ""
                         while (i <= n) {
@@ -720,7 +720,7 @@ awk() {
                             }
                             if (c == DQ) { q = DQ; out = out c; i++; continue }
                             if (c == "s" && substr(src, i, 7) == "substr(" && (i == 1 || C[i - 1] !~ /[A-Za-z0-9_]/)) {
-                                j = i + 7; dep = 1; c1 = 0; c2 = 0; q = ""
+                                j = i + 7; dep = 1; q = ""
                                 while (j <= n && dep > 0) {
                                     ch = C[j]
                                     if (q == DQ) {
@@ -728,23 +728,19 @@ awk() {
                                         else if (ch == DQ) q = ""
                                     } else {
                                         if (ch == DQ) q = DQ
-                                        else if (ch == "(") dep++
-                                        else if (ch == ")") { dep--; if (dep == 0) break }
-                                        else if (ch == "," && dep == 1) {
-                                            if (c1 == 0) c1 = j; else if (c2 == 0) c2 = j
-                                        }
+                                        else if (ch == "(" || ch == "[") dep++
+                                        else if (ch == ")" || ch == "]") { dep--; if (dep == 0) break }
+                                        else if (ch == "," && dep == 1) break
                                     }
                                     j++
                                 }
-                                if (dep == 0 && c1 > 0) {
-                                    a1 = rw(substr(src, i + 7, c1 - (i + 7)))
-                                    if (c2 == 0) {
-                                        a2 = rw(substr(src, c1 + 1, j - c1 - 1))
-                                        out = out "_otawk2(" a1 "," a2 ")"
-                                    } else {
-                                        a2 = rw(substr(src, c1 + 1, c2 - c1 - 1))
-                                        out = out "_otawk3(" a1 "," a2 "," rw(substr(src, c2 + 1, j - c2 - 1)) ")"
-                                    }
+                                if (j <= n && ch == "," && dep == 1) {
+                                    # Keep substr a builtin. Routing it through an awk
+                                    # function crashed gawk on the instrumented PCM scanner.
+                                    # Evaluate its string once. A zero cumulative count
+                                    # means this string is empty too.
+                                    arg = rw(substr(src, i + 7, j - (i + 7)))
+                                    out = out "substr(((_OTAWK_W += length(_otawk_s = (" arg "))) ? _otawk_s : \"\"),"
                                     i = j + 1; q = ""; continue
                                 }
                             }
@@ -755,10 +751,8 @@ awk() {
                     BEGIN { src = "" }
                     { src = src (NR > 1 ? "\n" : "") $0 }
                     END {
-                        hdr = "function _otawk2(s,p){_OTAWK_W+=length(s);return substr(s,p)}\n"
-                        hdr = hdr "function _otawk3(s,p,l){_OTAWK_W+=length(s);return substr(s,p,l)}\n"
                         trl = "\nEND{if(ENVIRON[\"OTAWK_LOG\"]!=\"\")printf \"%d\\n\",_OTAWK_W+0 >> ENVIRON[\"OTAWK_LOG\"]}\n"
-                        printf "%s", hdr rw(src) trl
+                        printf "%s", rw(src) trl
                     }')
                     _ot_args+=("$_ot_rw"); _ot_done=1; continue ;;
             esac
@@ -769,27 +763,45 @@ awk() {
 }
 EOF
 _pc_otawk_work() {
-    local cmd="$1" log="$PC_REGISTRY_DIR/otawk.log" out_f="$PC_REGISTRY_DIR/otawk.out"
-    rm -f "$log" "$out_f"
+    local cmd="$1" sample="$2"
+    : > "$sample.log"
     make_input "$cmd" "$PC_REPO" \
-        | env "$AGENT" "BASH_ENV=$PC_OTAWK_ENV" "OTAWK_LOG=$log" "$GUARD" >"$out_f" 2>&1 || true
-    awk '{s+=$1} END{print s+0}' "$log" 2>/dev/null || echo 0
+        | env "$AGENT" "BASH_ENV=$PC_OTAWK_ENV" "OTAWK_LOG=$sample.log" "$GUARD" \
+            >"$sample.out" 2>"$sample.err" || return $?
+    awk '{s+=$1} END{print s+0}' "$sample.log"
 }
-_pc_p2=$(printf '%*s' 2000 '' | tr ' ' a)
-_pc_p8=$(printf '%*s' 8000 '' | tr ' ' a)
-_pc_d2=$(( -$(_pc_otawk_work "echo \"\$(${_pc_p2})\"; true '${_pc_p2}'") + $(_pc_otawk_work "echo \"\$(${_pc_p2})\"; git commit -m '${_pc_p2}'") ))
-_pc_d8=$(( -$(_pc_otawk_work "echo \"\$(${_pc_p8})\"; true '${_pc_p8}'") + $(_pc_otawk_work "echo \"\$(${_pc_p8})\"; git commit -m '${_pc_p8}'") ))
+_pc_otawk_measure() {
+    local kb="$1" sample="$PC_REGISTRY_DIR/otawk-$1" pad prefix control commit commit_rc=0
+    pad=$(printf '%*s' "$((kb * 1000))" '' | tr ' ' a)
+    prefix="echo \"\$($pad)\";"
+    control=$(_pc_otawk_work "$prefix true '$pad'" "$sample.control") || control=-1
+    commit=$(_pc_otawk_work "$prefix git commit -m '$pad'" "$sample.commit") || commit_rc=$?
+
+    TOTAL=$((TOTAL + 1))
+    if [[ $commit_rc -eq 0 ]] && jq -se 'length == 1 and .[0].hookSpecificOutput.permissionDecision == "deny"' \
+            "$sample.commit.out" >/dev/null 2>&1; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: primary-checkout substr byte-walk: ${kb}KB commit decision=deny (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: primary-checkout substr byte-walk: ${kb}KB commit expected decision=deny (#16267)"
+        printf '       exit=%s stdout=<%s> stderr=<%s> (first 400 bytes each)\n' "$commit_rc" \
+            "$(head -c 400 "$sample.commit.out" | tr '\n' ' ')" "$(head -c 400 "$sample.commit.err" | tr '\n' ' ')"
+    fi
+    _pc_walk[kb]=0
+    if (( control >= 0 && commit_rc == 0 )); then
+        _pc_walk[kb]=$((commit - control))
+    fi
+}
+_pc_walk=()
+_pc_otawk_measure 2
+_pc_otawk_measure 8
 TOTAL=$((TOTAL + 1))
-if jq -e '.hookSpecificOutput.permissionDecision == "deny"' < "$PC_REGISTRY_DIR/otawk.out" >/dev/null 2>&1 \
-   && [[ "$_pc_d2" -gt 0 && "$_pc_d8" -gt 0 ]] \
-   && (( _pc_d8 * 10 <= _pc_d2 * 65 )); then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: primary-checkout substr byte-walk scales linearly (2KB=${_pc_d2}, 8KB=${_pc_d8}; #16267)"
+if (( _pc_walk[2] > 0 && _pc_walk[8] > 0 && _pc_walk[8] * 10 <= _pc_walk[2] * 65 )); then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: primary-checkout substr byte-walk scales linearly (2KB=${_pc_walk[2]}, 8KB=${_pc_walk[8]}; #16267)"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: primary-checkout substr byte-walk must scale linearly (2KB=${_pc_d2}, 8KB=${_pc_d8}; #16267)"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: primary-checkout substr byte-walk must scale linearly (2KB=${_pc_walk[2]}, 8KB=${_pc_walk[8]}; #16267)"
 fi
-rm -f "$PC_OTAWK_ENV" "$PC_REGISTRY_DIR/otawk.log" "$PC_REGISTRY_DIR/otawk.out"
-unset PC_OTAWK_ENV _pc_p2 _pc_p8 _pc_d2 _pc_d8
-unset -f _pc_otawk_work
+unset PC_OTAWK_ENV _pc_walk
+unset -f _pc_otawk_work _pc_otawk_measure
 
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
