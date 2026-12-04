@@ -1650,6 +1650,47 @@ assert_allow_env "git switch -c in an independent repository is allowed" "$PC_WS
 assert_allow_env "a second repository nested inside the workspace directory is allowed" "$PC_WS" \
     "git commit -q -m second" "$PC_NESTED"
 
+# Explicit selectors are relative to Git's final -C directory. A linked
+# worktree's .git is a gitfile; its common directory alone cannot identify it.
+ln -s "$TEST_REPO" "$PC_REPO/independent repo"
+for pc_target in 'independent repo' .loom/worktrees/issue-1; do
+    for pc_command in 'switch other' 'checkout other' 'commit --allow-empty -m test'; do
+        assert_allow_env "joined selectors target $pc_target for $pc_command" "$PC_WS" \
+            "git --git-dir='$pc_target/.git' --work-tree='$pc_target' $pc_command" "$PC_REPO"
+        assert_allow_env "separate selectors target $pc_target for $pc_command" "$PC_WS" \
+            "git --git-dir '$pc_target/.git' --work-tree '$pc_target' $pc_command" "$PC_REPO"
+    done
+done
+assert_allow_env "redirection before a selector leaves the switch target intact" "$PC_WS" \
+    "git 2>/dev/null --git-dir='independent repo/.git' --work-tree='independent repo' switch other" "$PC_REPO"
+assert_allow_env "a later -C determines where relative selectors resolve" "$PC_WS" \
+    "git --git-dir=.git --work-tree=. -C throwaway-clone switch other" "$PC_REPO"
+assert_deny_env "the last explicit selectors can select the primary from an independent cwd" "$PC_WS" \
+    "git --git-dir=.git --work-tree=. --git-dir ../.git --work-tree .. checkout other" "$PC_NESTED"
+assert_deny_env "changing only the work tree still commits on the selected primary HEAD" "$PC_WS" \
+    "git --work-tree=throwaway-clone commit -m test" "$PC_REPO"
+assert_allow_env "an explicit linked gitfile selects its own HEAD for a commit" "$PC_WS" \
+    "git --git-dir=.loom/worktrees/issue-1/.git commit -m test" "$PC_REPO"
+assert_deny_env "switch using independent metadata still writes the primary work tree" "$PC_WS" \
+    "git --git-dir=throwaway-clone/.git --work-tree=. switch other" "$PC_REPO"
+assert_deny_env "an unresolved Git directory cannot establish an independent target" "$PC_WS" \
+    'git --git-dir="$TARGET/.git" switch other' "$PC_NESTED"
+assert_allow_env "known file restore with an unresolved Git directory" "$PC_WS" \
+    'git --git-dir="$TARGET/.git" checkout -- somefile' "$PC_REPO"
+touch "$PC_FIXTURE/other"
+assert_allow_env "checkout resolves a deleted tracked file in the selected index" "$PC_WS" \
+    "git --git-dir='$PC_REPO/.git' --work-tree='$PC_REPO' checkout gonefile" "$PC_FIXTURE"
+assert_deny_env "checkout resolves a branch in the selected repository before a same-named file" "$PC_WS" \
+    "git --git-dir='$PC_REPO/.git' --work-tree='$PC_REPO' checkout other" "$PC_FIXTURE"
+
+printf '%s\n' somefile > "$PC_REPO/restore-list"
+assert_allow_env "pathspec file is relative to the selected work tree when the caller is outside" "$PC_WS" \
+    "git --git-dir='$PC_REPO/.git' --work-tree='$PC_REPO' checkout other --pathspec-from-file=restore-list" "$PC_FIXTURE"
+: > "$PC_REPO/restore-list"
+printf '%s\n' somefile > "$PC_FIXTURE/restore-list"
+assert_deny_env "only the selected work tree's pathspec file supplies restore paths" "$PC_WS" \
+    "git --git-dir='$PC_REPO/.git' --work-tree='$PC_REPO' checkout other --pathspec-from-file=restore-list" "$PC_FIXTURE"
+
 # DENY: the workspace's own primary checkout stays protected
 assert_deny_env "F: git commit in the workspace primary is still denied" "$PC_WS" "git commit -m x" "$PC_REPO"
 assert_deny_env "git checkout -b in the workspace primary is still denied" "$PC_WS" "git checkout -b x" "$PC_REPO"
@@ -1751,6 +1792,8 @@ assert_deny_env "registered sibling: cd <sibling> && git commit from the workspa
     "cd $PC_SIBLING && git commit -q -m second" "$PC_REPO"
 assert_deny_env "registered sibling: git -C <sibling> commit from a worktree cwd is denied" "$PC_WS" \
     "git -C $PC_SIBLING commit -q -m second" "$PC_WT"
+assert_deny_env "registered sibling selected explicitly from an independent repository" "$PC_WS" \
+    "git --git-dir '$PC_SIBLING/.git' --work-tree '$PC_SIBLING' switch other" "$PC_FIXTURE"
 assert_deny_env "registered sibling: LOOM_WORKSPACE naming a linked worktree still denies it" \
     "LOOM_WORKSPACE=$PC_WT" "git commit -q -m second" "$PC_SIBLING"
 

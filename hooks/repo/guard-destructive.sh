@@ -15797,7 +15797,8 @@ primary_checkout_document_only() {
 
 # List every `git checkout|switch|commit` segment of a command with the cwd it
 # would run in (#13589), plus `gh pr checkout` segments (#14973). One line per
-# segment: "<cwd>\x1f<subcmd>\x1f<literal-argv>\x1f<args>" (gh segments carry the subcmd marker
+# segment, with cwd, subcommand, git-dir, work-tree, argument kinds, redirections
+# and arguments separated by \037 (gh segments carry the subcmd marker
 # "gh-pr-checkout"). Threads `cd <dir>` across segments (same as
 # resolve_stash_cwd) and a `git -C <dir>` global option (relative -C joins the
 # running cwd). Only a segment whose COMMAND WORD is `git`, `gh pr checkout` or
@@ -16386,7 +16387,7 @@ resolve_primary_mutations() {
 
     # Shell redirections take their operand out of argv wherever they appear.
     # Keep truncating destinations for the separate pathspec-file size check.
-    function pcm_checkout_words(seg, toks,    raw, type, n, i, m, op, file) {
+    function pcm_git_words(seg, toks,    raw, type, n, i, m, op, file) {
         n = shell_lex(seg, raw, type, 1)
         for (i = 1; i <= n; i++) {
             if (type[i] == "w") { toks[++m] = raw[i]; continue }
@@ -16401,13 +16402,22 @@ resolve_primary_mutations() {
         return m
     }
 
+    # Fields for absent selectors are empty. An explicit value that needs shell
+    # expansion cannot establish that the target is an independent checkout.
+    function pcm_selector(raw, joined,    value) {
+        if (pcm_word(raw, "syntax") == UNKNOWN) return UNKNOWN
+        value = pcm_word(raw, "argument")
+        if (joined) sub(/^[^=]*=/, "", value)
+        return (value == "" || index(value, UNKNOWN) ? UNKNOWN : value)
+    }
+
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, standalone,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed) {
+    function pcm_seg(seg, cwd, standalone,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, gitdir, worktree) {
         sub(/^[ \t(){]+/, "", seg)
         if (seg == "") return cwd
         PCM_WRITES = ""
-        if (index(seg, "git") && index(seg, "checkout") && seg !~ /`|[$<>]\(|\$\047/)
-            parsed = pcm_checkout_words(seg, toks)
+        if (index(seg, "git") && (index(seg, "checkout") || index(seg, "--git-dir") || index(seg, "--work-tree")) && seg !~ /`|[$<>]\(|\$\047/)
+            parsed = pcm_git_words(seg, toks)
         m = parsed
         if (!m) {
             wseg = mask_ws(seg)
@@ -16442,18 +16452,24 @@ resolve_primary_mutations() {
         if (toks[1] == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
-                printf "%s\037gh-pr-checkout\037\037\037\n", cwd
+                printf "%s\037gh-pr-checkout\037\037\037\037\037\n", cwd
             return cwd
         }
         gcwd = cwd
         k = 2
-        while (k <= m && toks[k] ~ /^-/) {
-            if (toks[k] == "-C" && k < m) {
+        while (k <= m && (opt = pcm_word(toks[k], "argument")) ~ /^-/) {
+            if (opt == "-C" && k < m) {
                 carg = expand_cd_arg(toks[k+1], home)
                 if (strip_cd_quoting(carg) ~ /^\//) gcwd = carg
                 else if (gcwd != "") gcwd = gcwd "/" carg
                 k += 2
-            } else if ((toks[k] == "-c" || toks[k] == "--git-dir" || toks[k] == "--work-tree" || toks[k] == "--namespace") && k < m) {
+            } else if (opt ~ /^--(git-dir|work-tree)(=|$)/) {
+                if (index(opt, "=")) value = pcm_selector(toks[k], 1)
+                else value = pcm_selector(toks[++k], 0)
+                if (opt ~ /^--git-dir/) gitdir = value
+                else worktree = value
+                k++
+            } else if ((opt == "-c" || opt == "--namespace" || opt == "--config-env" || opt == "--super-prefix") && k < m) {
                 k += 2
             } else {
                 k++
@@ -16476,7 +16492,7 @@ resolve_primary_mutations() {
         }
         # The fallback split cannot distinguish redirection targets from argv.
         if (!parsed && index(kinds, "U")) kinds = ""
-        printf "%s\037%s\037%s\037%s\037%s\n", gcwd, sub_, kinds, PCM_WRITES, args
+        printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\n", gcwd, sub_, gitdir, worktree, kinds, PCM_WRITES, args
         return cwd
     }
 
@@ -16693,8 +16709,9 @@ resolve_primary_mutations() {
 # (#14973).
 primary_checkout_target_is_path() {
     local cwd="$1" pos="$2"
+    shift 2
     [[ -e "$cwd/$pos" ]] && return 0
-    (cd "$cwd" 2>/dev/null && git ls-files --error-unmatch -- "$pos" >/dev/null 2>&1)
+    git "$@" ls-files --error-unmatch -- "$pos" >/dev/null 2>&1
 }
 
 # Git can switch to the revision if the pathspec file is empty. Only inspect
@@ -16703,7 +16720,7 @@ primary_checkout_target_is_path() {
 primary_checkout_has_pathspec_file() {
     local cwd="$1" file="$2" output
     local -a outputs
-    [[ -n "$file" && "$file" != - && "$3" != *$'\001'* ]] || return 1
+    [[ -n "$cwd" && -n "$file" && "$file" != - && "$3" != *$'\001'* ]] || return 1
     [[ "$file" == /* ]] || file="$cwd/$file"
     [[ -f "$file" && -s "$file" ]] || return 1
     IFS=$'\036' read -r -a outputs <<< "$3"
@@ -16761,6 +16778,20 @@ primary_checkout_registry_protected() {
         [[ "$(primary_checkout_common_dir "$root")" -ef "$common" ]] && return 0
     done <<< "$_pcm_registry_roots"
     return 1
+}
+
+# Use Git's per-worktree HEAD directory for branch identity. A linked
+# worktree's .git file resolves to its private directory, even when the
+# caller explicitly supplies that file as --git-dir.
+primary_checkout_is_protected() {
+    local cwd="$1" dirs gitdir common
+    shift
+    dirs=$(git -C "$cwd" "$@" rev-parse --absolute-git-dir --git-common-dir 2>/dev/null) || return 1
+    { IFS= read -r gitdir && IFS= read -r common; } <<< "$dirs" || return 1
+    [[ "$common" == /* ]] || common="$cwd/$common"
+    [[ "$gitdir" -ef "$common" ]] || return 1
+    [[ -z "$_pcm_ws_common" || "$_pcm_ws_common" -ef "$common" ]] || primary_checkout_registry_protected "$common" || return 1
+    _pcm_location="targeting the PRIMARY checkout with Git directory $gitdir"
 }
 
 # =============================================================================
@@ -16854,20 +16885,37 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
     if [[ "${LOOM_WORKSPACE:-}" == /* && "$(git -C "$LOOM_WORKSPACE" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _pcm_ws_common=$(primary_checkout_common_dir "$LOOM_WORKSPACE") || _pcm_ws_common=""
     fi
-    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_kinds _pcm_writes _pcm_args; do
+    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_gitdir _pcm_worktree _pcm_kinds _pcm_writes _pcm_args; do
         [[ -z "$_pcm_sub" ]] && continue
         if [[ "$_pcm_cwd" == *"'"* || "$_pcm_cwd" == *'"'* ]]; then
             strip_target_quoting "$_pcm_cwd" && _pcm_cwd="$_UNQUOTED_TARGET"
         fi
         [[ -n "$_pcm_cwd" && -d "$_pcm_cwd" ]] || continue
-        _pcm_top=$(cd "$_pcm_cwd" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || continue
-        _pcm_top=$(cd "$_pcm_top" 2>/dev/null && pwd -P) || continue
-        _pcm_common=$(primary_checkout_common_dir "$_pcm_cwd") || continue
-        _pcm_git_dir=$(git -C "$_pcm_cwd" rev-parse --absolute-git-dir 2>/dev/null) || continue
-        [[ "$_pcm_git_dir" -ef "$_pcm_common" ]] || continue   # linked worktree
-        if [[ -n "$_pcm_ws_common" && ! "$_pcm_ws_common" -ef "$_pcm_common" ]] \
-           && ! primary_checkout_registry_protected "$_pcm_common"; then
-            continue   # independent repository: neither the workspace's nor a registered root's
+        # Relative selectors are interpreted after all -C options. Only pass
+        # repository selectors to Git; no other options from the command run.
+        _pcm_select=()
+        [[ -z "$_pcm_gitdir" ]] || _pcm_select+=("--git-dir=$_pcm_gitdir")
+        [[ -z "$_pcm_worktree" ]] || _pcm_select+=("--work-tree=$_pcm_worktree")
+        _pcm_git=(-C "$_pcm_cwd" "${_pcm_select[@]}")
+        _pcm_path_cwd="$_pcm_cwd"
+        if [[ "$_pcm_gitdir$_pcm_worktree" == *$'\001'* ]]; then
+            _pcm_location="with an unresolved repository selector that may target the PRIMARY checkout"
+            _pcm_path_cwd=""
+        else
+            _pcm_top=$(git "${_pcm_git[@]}" rev-parse --show-toplevel 2>/dev/null) || continue
+            if ! primary_checkout_is_protected "$_pcm_cwd" "${_pcm_select[@]}"; then
+                # A switch/checkout using another index can still write files
+                # in the primary checkout when only one selector is supplied,
+                # or the explicit work tree and Git directory point apart.
+                [[ ${#_pcm_select[@]} -gt 0 && "$_pcm_sub" != commit ]] || continue
+                primary_checkout_is_protected "$_pcm_top" || continue
+            fi
+            if [[ ${#_pcm_select[@]} -gt 0 && "$_pcm_sub" == checkout ]]; then
+                # Outside an explicit work tree Git resolves file operands
+                # from its root. Inside it Git retains the caller's prefix.
+                _pcm_prefix=$(git "${_pcm_git[@]}" rev-parse --show-prefix 2>/dev/null) || continue
+                _pcm_path_cwd="$_pcm_top/$_pcm_prefix"
+            fi
         fi
 
         # #15003: args arrive PCMSEP-joined (\036, see
@@ -16969,12 +17017,14 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                 elif [[ "$_pcm_known_options" == true && ( "$_pcm_patch" == true || "$_pcm_has_paths" == true ) ]]; then
                     :   # Patch mode can restore from a tree-ish without pathspecs.
                 elif [[ "$_pcm_known_options" == true && -n "$_pcm_pathspec_file" ]] &&
-                     { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_cwd" "$_pcm_pathspec_file" "$_pcm_writes"; }; then
+                     { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_path_cwd" "$_pcm_pathspec_file" "$_pcm_writes"; }; then
                     :   # An empty list at HEAD also preserves the current branch.
+                elif [[ -z "$_pcm_path_cwd" && -n "$_pcm_pos" ]]; then
+                    _pcm_deny=true   # cannot resolve this ref or path in an unknown repository
                 elif [[ "$_pcm_pos" == main || "$_pcm_pos" == master ]]; then
                     # A default-named tag without a local branch detaches HEAD.
-                    if ! git -C "$_pcm_cwd" show-ref --verify --quiet "refs/heads/$_pcm_pos" &&
-                       git -C "$_pcm_cwd" rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null; then
+                    if ! git "${_pcm_git[@]}" show-ref --verify --quiet "refs/heads/$_pcm_pos" &&
+                       git "${_pcm_git[@]}" rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null; then
                         _pcm_deny=true
                     fi
                 elif [[ "$_pcm_dashdash" == true && -n "$_pcm_pos" ]]; then
@@ -16989,9 +17039,9 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                     # `git checkout -- -`, the explicit pathspec form above).
                     _pcm_deny=true
                 elif [[ -n "$_pcm_pos" ]] \
-                     && (cd "$_pcm_cwd" 2>/dev/null && git rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null 2>&1); then
+                     && git "${_pcm_git[@]}" rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null 2>&1; then
                     _pcm_deny=true   # a branch / sha, not a path
-                elif [[ -n "$_pcm_pos" ]] && primary_checkout_target_is_path "$_pcm_cwd" "$_pcm_pos"; then
+                elif [[ -n "$_pcm_pos" ]] && primary_checkout_target_is_path "$_pcm_path_cwd" "$_pcm_pos" "${_pcm_git[@]}"; then
                     :   # a working-tree or tracked path: a file restore
                 elif [[ -n "$_pcm_pos" ]]; then
                     # Not main/master, not a commit git can name, not a path:
@@ -17004,7 +17054,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                 fi ;;
         esac
         if [[ "$_pcm_deny" == true ]]; then
-            deny "Blocked: $COMMAND ($_pcm_cmd in the PRIMARY checkout $_pcm_top during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .claude/skills/repo/config.json or .loom/config.json, or export REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0 (or LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0) in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
+            deny "Blocked: $COMMAND ($_pcm_cmd $_pcm_location during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .claude/skills/repo/config.json or .loom/config.json, or export REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0 (or LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0) in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
         fi
     done < <(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD")
 fi
