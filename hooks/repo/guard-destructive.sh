@@ -13139,9 +13139,19 @@ _force_detached_reset_recovery_ok() {
 # `--ha''rd`, `"git"`) still reaches the parser, which decodes each word
 # statically. `push`/`reset` also admit the parse without a literal `git`, so
 # an undecodable command word (`$G reset --hard`) fails closed there.
-_FORCE_PRESCAN="${COMMAND_ASK_SCAN//[\"\'\\]/}"
-if [[ "$_FORCE_PRESCAN" == *git* || "$_FORCE_PRESCAN" == *push* || "$_FORCE_PRESCAN" == *reset* ]] && \
-   echo "$_FORCE_PRESCAN" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard|push[^;&|]*[[:space:]]\+[^[:space:]])'; then
+force_op_possible() {
+    local scan="$1"
+    # Bash 3.2 global pattern substitution is quadratic on long input.
+    # Delete the three ASCII quoting bytes in one pass. If tr fails, let
+    # the full parser decide using the original command.
+    if [[ "$scan" == *[\"\'\\]* ]]; then
+        scan=$(printf '%s' "$scan" | LC_ALL=C tr -d '\042\047\134') || return 0
+    fi
+    [[ "$scan" == *git* || "$scan" == *push* || "$scan" == *reset* ]] &&
+        echo "$scan" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard|push[^;&|]*[[:space:]]\+[^[:space:]])'
+}
+
+if force_op_possible "$COMMAND_ASK_SCAN"; then
     _FORCE_MODE=$(force_scope_mode)
     if [[ "$_FORCE_MODE" != "off" ]]; then
         _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD")

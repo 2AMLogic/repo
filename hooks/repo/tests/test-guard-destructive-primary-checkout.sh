@@ -9,6 +9,7 @@
 #
 # Delegated from run.sh; self-contained so it stays runnable standalone:
 #   ./hooks/repo/tests/test-guard-destructive-primary-checkout.sh
+# Pass --timing-only to run the 100 KB deadline case on its own.
 # Exit status: 0 if all cases pass, 1 otherwise.
 # Bare #NNNN refs are 2AMLogic/loom issues.
 
@@ -172,6 +173,56 @@ export LOOM_WORKSPACES_PATH="$PC_REGISTRY_DIR/workspaces.json"
 echo -e "${YELLOW}--- Primary-checkout mutation guard (#13589) ---${NC}"
 
 PC_REPO=$(make_wt_repo_linked)
+
+# Quadratic-cost regression check: 100 KB single-line substitution body took ~26s
+# pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
+# under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
+# regression without flaking under CI load.
+# Use a monotonic deadline and reap the whole hook pipeline on timeout. The
+# elapsed time and decision are included for both outcomes in the CI log.
+TOTAL=$((TOTAL + 1))
+if _pc_100k_result=$(LOOM_SWEEP_ID=step-builder-1-1 python3 - "$GUARD" "$PC_REPO" <<'PYTHON'
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+command = 'echo "$(' + 'a' * 102400 + ')"; git commit -m z'
+payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": sys.argv[2]}).encode()
+limit = 10
+timed_out = False
+start = time.monotonic()
+with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      start_new_session=True) as hook:
+    try:
+        output, _ = hook.communicate(payload, timeout=max(0, limit - (time.monotonic() - start)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(hook.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        output, _ = hook.communicate()
+elapsed = time.monotonic() - start
+try:
+    decision = json.loads(output)["hookSpecificOutput"]["permissionDecision"]
+except (ValueError, KeyError, TypeError):
+    decision = "invalid output" if output.strip() else "no decision"
+print(f"elapsed={elapsed:.3f}s, decision={decision}, timed_out={timed_out}")
+sys.exit(0 if decision == "deny" and not timed_out and elapsed <= limit else 1)
+PYTHON
+); then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
+fi
+if [[ "${1:-}" == --timing-only ]]; then
+    rm -rf "$PC_REPO" "$PC_REGISTRY_DIR"
+    print_summary
+fi
+
 PC_WT="$PC_REPO/.loom/worktrees/issue-1"
 git -C "$PC_REPO" branch other >/dev/null 2>&1
 DEFAULT_BR=$(git -C "$PC_REPO" symbolic-ref --short HEAD)
@@ -626,51 +677,7 @@ assert_deny_env "40 KB single-line substitution body before primary commit is de
 assert_allow_env "40 KB single-line substitution body before worktree commit is allowed (#16138)" "$AGENT" \
     "echo \"\$(${_pc_40k})\"; git commit -m z" "$PC_WT"
 
-# Quadratic-cost regression check: 100 KB single-line substitution body took ~26s
-# pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
-# under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
-# regression without flaking under CI load.
-# Use a monotonic deadline and reap the whole hook pipeline on timeout. The
-# elapsed time and decision are included for both outcomes in the CI log.
-TOTAL=$((TOTAL + 1))
-if _pc_100k_result=$(LOOM_SWEEP_ID=step-builder-1-1 python3 - "$GUARD" "$PC_REPO" <<'PYTHON'
-import json
-import os
-import signal
-import subprocess
-import sys
-import time
-
-command = 'echo "$(' + 'a' * 102400 + ')"; git commit -m z'
-payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": sys.argv[2]}).encode()
-limit = 10
-timed_out = False
-start = time.monotonic()
-with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                      start_new_session=True) as hook:
-    try:
-        output, _ = hook.communicate(payload, timeout=max(0, limit - (time.monotonic() - start)))
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(hook.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        output, _ = hook.communicate()
-elapsed = time.monotonic() - start
-try:
-    decision = json.loads(output)["hookSpecificOutput"]["permissionDecision"]
-except (ValueError, KeyError, TypeError):
-    decision = "invalid output" if output.strip() else "no decision"
-print(f"elapsed={elapsed:.3f}s, decision={decision}, timed_out={timed_out}")
-sys.exit(0 if decision == "deny" and not timed_out and elapsed <= limit else 1)
-PYTHON
-); then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
-else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
-fi
-unset _pc_40k _pc_7 _pcm_pad _pc_100k_result
+unset _pc_40k _pc_7 _pcm_pad
 
 # Behavioural pin for the one-true-awk quadratic behind that row (#16267,
 # rewritten to drive the guard's verdict without extracting internal function
