@@ -16634,8 +16634,10 @@ resolve_primary_mutations() {
             if (sub_ != "checkout") continue
             kind = "U"   # word splitting or shell syntax we cannot resolve
             if (argv[j] != "" && !index(argv[j], UNKNOWN) && pcm_word(toks[j], "syntax") != UNKNOWN) kind = "L"
-            # A literal ref followed by Git ancestry operators is one shell word.
-            else if (parsed && toks[j] ~ /^[a-zA-Z0-9_.\/@][a-zA-Z0-9_.\/@%+,=-]*([~^][0-9]*)+$/) kind = "L"
+            # A literal ref followed by Git ancestry, reflog or peel suffixes
+            # (~1, ^, @{1}, ^{tree}) is one shell word. A brace group without
+            # a comma or dots is not brace-expanded.
+            else if (parsed && toks[j] ~ /^[a-zA-Z0-9_.\/@][a-zA-Z0-9_.\/@%+,=-]*([~^][0-9]*|[{][a-zA-Z0-9_-]*[}])+$/) kind = "L"
             else if (parsed && pcm_word(toks[j], "syntax", 1) != UNKNOWN) kind = "Q"
             else if (can_probe && toks[j] ~ /^[][a-zA-Z0-9_.\/*?-]+$/ && toks[j] ~ /[*?\[]/) kind = "G"
             kinds = kinds kind
@@ -16778,7 +16780,7 @@ resolve_primary_mutations() {
             cd_cwd = (can_probe && next_op == "&&" ? pcm_probe_cd(seg, cwd) : "")
             if (!only_assignments) {
                 previous_assignment = 0
-                nctx = (cd_cwd != "" ? cd_cwd : pcm_seg(bodyseg, cwd, can_probe && i > nops, state))
+                nctx = (cd_cwd != "" ? cd_cwd : pcm_seg(bodyseg, cwd, can_probe && next_op != "&", state))
             }
             can_probe = (cd_cwd != "")
             pcm_shell_selectors(bodyseg, state, definite)

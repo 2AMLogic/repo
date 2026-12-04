@@ -1218,6 +1218,18 @@ assert_file_restore 'cd docs && git checkout source --pathspec-from-file=paths' 
 assert_file_restore 'cd docs && git checkout source *.md' first
 assert_file_restore 'cd -- . && cd docs\ link && git checkout HEAD^ -- *.md' first "$TEST_REPO/reader's checkout"
 assert_file_restore 'cd docs && git -C .. checkout source --pathspec-from-file=docs/root-paths 2>log' first
+# A later command must not change the verdict on an earlier restore, and
+# reflog / peeled revisions are literal words with explicit restore paths.
+assert_file_restore 'git checkout source docs/*.md && git status --short' first
+assert_file_restore 'git checkout source docs/*.md ; git status --short' first
+assert_file_restore 'git checkout source --pathspec-from-file=docs/root-paths && git status --short' first
+assert_file_restore 'cd docs && git checkout source *.md && git status --short' first
+assert_file_restore 'cd docs && git checkout source --pathspec-from-file=paths ; git status --short' first
+assert_file_restore 'git checkout HEAD@{1} -- docs/guide.md' first
+assert_file_restore 'git checkout @{1} -- docs/guide.md' first
+assert_file_restore 'git checkout source^{tree} -- docs/guide.md' first
+assert_file_restore 'git checkout source^{} -- docs/guide.md' first
+assert_file_restore 'git checkout source@{0} --pathspec-from-file=docs/root-paths' first
 assert_deny_env "a lone ancestry revision can detach HEAD" "$AGENT" 'git checkout HEAD^' "$restore_repo"
 assert_deny_env "a quoted byte in the original cwd preserves an empty path-list check" "$AGENT" \
     'cd . && git checkout source --pathspec-from-file=paths' "$TEST_REPO/reader's checkout"
