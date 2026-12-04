@@ -1178,11 +1178,17 @@ assert_deny_env "redirecting to a hard link also empties the pathspec file" "$AG
 restore_repo="$TEST_REPO/restore-fixture"
 git init -q -b main "$restore_repo"
 mkdir -p "$restore_repo/docs"
-printf 'first\n' > "$restore_repo/docs/guide.md"
-git -C "$restore_repo" add docs/guide.md
+restore_names=(guide.md résumé.md 日本語.md 'C#.md')
+for name in "${restore_names[@]}"; do
+    printf 'first\n' > "$restore_repo/docs/$name"
+done
+git -C "$restore_repo" add -- docs
 git -C "$restore_repo" -c user.email=guard-test@example.com -c user.name=guard-test commit -qm first
 git -C "$restore_repo" branch source
-printf 'second\n' > "$restore_repo/docs/guide.md"
+git -C "$restore_repo" branch révision
+for name in "${restore_names[@]}"; do
+    printf 'second\n' > "$restore_repo/docs/$name"
+done
 git -C "$restore_repo" -c user.email=guard-test@example.com -c user.name=guard-test commit -qam second
 restore_head=$(git -C "$restore_repo" rev-parse HEAD)
 printf 'guide.md\n' > "$restore_repo/docs/paths"
@@ -1193,8 +1199,8 @@ ln -s "$restore_repo" "$TEST_REPO/reader's checkout"
 
 assert_file_restore() {
     local cmd="$1" expected="$2" cwd="${3:-$restore_repo}"
-    local file="$restore_repo/docs/guide.md"
-    git -C "$restore_repo" restore --source=HEAD --staged --worktree -- docs/guide.md
+    local file="$restore_repo/${4:-docs/guide.md}"
+    git -C "$restore_repo" restore --source=HEAD --staged --worktree -- "$file"
     printf 'dirty\n' > "$file"
     assert_allow_env "$cmd allows a file restore" "$AGENT" "$cmd" "$cwd"
     TOTAL=$((TOTAL + 1))
@@ -1230,6 +1236,28 @@ assert_file_restore 'git checkout @{1} -- docs/guide.md' first
 assert_file_restore 'git checkout source^{tree} -- docs/guide.md' first
 assert_file_restore 'git checkout source^{} -- docs/guide.md' first
 assert_file_restore 'git checkout source@{0} --pathspec-from-file=docs/root-paths' first
+for name in "${restore_names[@]:1}"; do
+    assert_file_restore "git checkout source -- docs/$name" first "$restore_repo" "docs/$name"
+done
+assert_file_restore 'git checkout révision -- docs/guide.md' first
+assert_file_restore 'git checkout révision^{tree} -- docs/guide.md' first
+assert_file_restore 'git checkout source -- docs/日*.md' first "$restore_repo" docs/日本語.md
+for reader in 'pwd' 'git status --short'; do
+    assert_file_restore "$reader && git checkout source -- docs/*.md" first
+    assert_file_restore "$reader && git checkout source --pathspec-from-file=docs/root-paths" first
+done
+assert_file_restore 'pwd; git status -s && cd docs && pwd -P && git checkout source --pathspec-from-file=paths' first
+assert_file_restore 'command -v git && printf "%s\n" progress && git status -sb -- docs && git checkout source -- docs/*.md' first
+assert_deny_env "a literal non-ASCII ref alone still switches branches" "$AGENT" 'git checkout révision' "$restore_repo"
+assert_deny_env "a leading hash after the separator starts a comment" "$AGENT" 'git checkout révision -- #docs/guide.md' "$restore_repo"
+assert_deny_env "a read-only prefix cannot populate an empty path list" "$AGENT" \
+    'pwd && git checkout source --pathspec-from-file=paths' "$restore_repo"
+assert_deny_env "a redirected status can empty the path list before checkout" "$AGENT" \
+    'git status --short >docs/root-paths && git checkout source --pathspec-from-file=docs/root-paths' "$restore_repo"
+assert_deny_env "a read-only command cannot reestablish evidence after a write" "$AGENT" \
+    ': > docs/root-paths && pwd && git checkout source --pathspec-from-file=docs/root-paths' "$restore_repo"
+assert_deny_env "a semicolon after a read-only command does not prove the preceding cd succeeded" "$AGENT" \
+    'cd docs && pwd; git checkout source --pathspec-from-file=paths' "$restore_repo"
 assert_deny_env "a lone ancestry revision can detach HEAD" "$AGENT" 'git checkout HEAD^' "$restore_repo"
 assert_deny_env "a quoted byte in the original cwd preserves an empty path-list check" "$AGENT" \
     'cd . && git checkout source --pathspec-from-file=paths' "$TEST_REPO/reader's checkout"

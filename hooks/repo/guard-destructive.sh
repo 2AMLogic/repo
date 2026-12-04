@@ -16183,7 +16183,7 @@ resolve_primary_mutations() {
 
     # Expand simple parameters only. Substituted bytes are data and never
     # go back through quote removal or parameter expansion.
-    function pcm_word(raw, mode, quoted_params_only,   out, q, i, c, tail, after, name, value, n, C) {
+    function pcm_word(raw, mode, quoted_params_only,   out, q, i, j, c, tail, after, name, value, n, C) {
         if (raw ~ /[\001\036\037]/) return UNKNOWN   # reserved by the record format
         out = q = ""
         n = split(raw, C, "")   # C[i] is character i of raw (#16267)
@@ -16229,9 +16229,21 @@ resolve_primary_mutations() {
                     !(mode == "argument" && value == "" && out != "")) value = UNKNOWN
                 if (value == UNKNOWN && mode != "argument") return UNKNOWN
                 out = out value
+            } else if (mode == "syntax" && q == "" && c == "{") {
+                # A simple brace group has no comma or range to expand.
+                # This includes Git reflog and peel suffixes (@{1}, ^{tree}).
+                j = i + 1
+                while (j <= n && C[j] ~ /^[a-zA-Z0-9_-]$/) j++
+                if (C[j] != "}") return UNKNOWN
+                out = out substr(raw, i, j - i + 1)
+                i = j
             } else if (c == "`" ||
                        (mode == "assignment" && q == "" && c !~ /[a-zA-Z0-9_.\/-]/) ||
-                       (mode == "syntax" && q == "" && c !~ /[a-zA-Z0-9_.\/:@%+=,-]/)) {
+                       # Match shell syntax so non-ASCII text and embedded # stay literal.
+                       (mode == "syntax" && q == "" &&
+                        (c ~ /[[:cntrl:] ]/ || index("*?[()<>|;&", c) ||
+                         (c == "#" && i == 1) ||
+                         (c == "~" && (i == 1 || C[i-1] ~ /^[=:]$/))))) {
                 return (mode == "argument" ? out UNKNOWN : UNKNOWN)
             } else out = out c
         }
@@ -16544,7 +16556,20 @@ resolve_primary_mutations() {
         return (value == "" || index(value, UNKNOWN) ? UNKNOWN : value)
     }
 
-    # Only literal cd steps connected by && preserve filesystem evidence.
+    # Display commands leave the cwd and worktree paths intact, but the shell
+    # can still redirect their output or evaluate their arguments first.
+    function pcm_probe_readonly(seg,    w, type, n, i) {
+        if (seg !~ /^(pwd|echo|true|false|:|command|printf|git[ \t]+status)([ \t]|$)/) return 0
+        n = shell_lex(seg, w, type, 1)
+        for (i = 1; i <= n; i++)
+            if (type[i] != "w") return 0
+        if (w[1] == "command" || w[1] == "printf") return pcm_readonly_builtin(w[1], w, n)
+        for (i = 2; i <= n; i++)
+            if (pcm_word(w[i], "syntax", 1) == UNKNOWN) return 0
+        return 1
+    }
+
+    # A literal cd step connected by && establishes the next probe directory.
     # Reject CDPATH searches and parent traversal (logical vs physical cd).
     function pcm_probe_cd(seg, cwd,    w, type, n, dir) {
         if (seg !~ /^cd[ \t]/) return ""
@@ -16634,12 +16659,15 @@ resolve_primary_mutations() {
             if (sub_ != "checkout") continue
             kind = "U"   # word splitting or shell syntax we cannot resolve
             if (argv[j] != "" && !index(argv[j], UNKNOWN) && pcm_word(toks[j], "syntax") != UNKNOWN) kind = "L"
-            # A literal ref followed by Git ancestry, reflog or peel suffixes
-            # (~1, ^, @{1}, ^{tree}) is one shell word. A brace group without
-            # a comma or dots is not brace-expanded.
-            else if (parsed && toks[j] ~ /^[a-zA-Z0-9_.\/@][a-zA-Z0-9_.\/@%+,=-]*([~^][0-9]*|[{][a-zA-Z0-9_-]*[}])+$/) kind = "L"
             else if (parsed && pcm_word(toks[j], "syntax", 1) != UNKNOWN) kind = "Q"
-            else if (can_probe && toks[j] ~ /^[][a-zA-Z0-9_.\/*?-]+$/ && toks[j] ~ /[*?\[]/) kind = "G"
+            else if (can_probe && toks[j] ~ /[*?\[]/ && toks[j] !~ /[\047"\\$`]/) {
+                # The probe expands the raw pattern. Only the unquoted glob
+                # characters may need expansion; validate the literal pieces
+                # with the same grammar as a plain filename.
+                value = toks[j]
+                gsub(/[][?*]/, "x", value)
+                if (pcm_word(value, "syntax") != UNKNOWN) kind = "G"
+            }
             kinds = kinds kind
         }
         # The fallback split cannot distinguish redirection targets from argv.
@@ -16698,7 +16726,7 @@ resolve_primary_mutations() {
     # cut back by the parens it closes. A pipeline element or a backgrounded
     # list is a child environment too: the cwd it leaves is not kept.
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd) {
         ne = 0
         if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         t = s
@@ -16782,7 +16810,11 @@ resolve_primary_mutations() {
                 previous_assignment = 0
                 nctx = (cd_cwd != "" ? cd_cwd : pcm_seg(bodyseg, cwd, can_probe && next_op != "&", state))
             }
-            can_probe = (cd_cwd != "")
+            # After a cd, only && proves that every directory change succeeded.
+            # With just read-only commands so far, ; preserves the cwd as well.
+            if (cd_cwd != "") probe_after_cd = 1
+            else can_probe = (can_probe && (next_op == "&&" || (next_op == ";" && !probe_after_cd)) &&
+                              pcm_probe_readonly(seg))
             pcm_shell_selectors(bodyseg, state, definite)
             if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
             ctx = pcm_ctxput(ctx, d, nctx)
