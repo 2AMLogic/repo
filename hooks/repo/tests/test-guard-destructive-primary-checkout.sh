@@ -1092,6 +1092,11 @@ assert_allow_env "checkout of the default branch with a trailing separator is al
 assert_deny_env "checkout of a topic branch with a trailing separator is denied" "$AGENT" "git checkout other --" "$PC_REPO"
 assert_allow_env "checkout restores a quoted path following a revision" "$AGENT" "git checkout HEAD 'space file'" "$PC_REPO"
 assert_allow_env "checkout restores a path from a branch" "$AGENT" "git checkout other somefile" "$PC_REPO"
+assert_allow_env "short patch mode restores hunks from HEAD without a path" "$AGENT" "git checkout -p HEAD" "$PC_REPO"
+assert_allow_env "long patch mode restores hunks from HEAD without a path" "$AGENT" "git checkout --patch HEAD" "$PC_REPO"
+assert_allow_env "bundled patch mode restores hunks from a topic branch" "$AGENT" "git checkout -qp other" "$PC_REPO"
+assert_deny_env "negating patch mode leaves a topic branch checkout" "$AGENT" "git checkout -p --no-patch other" "$PC_REPO"
+assert_deny_env "a branch name containing p is not a patch option" "$AGENT" "git checkout -btopic" "$PC_REPO"
 assert_allow_env "checkout restores a path after a revision and separator" "$AGENT" "git checkout other -- somefile" "$PC_REPO"
 assert_deny_env "a redirection target is not a checkout path" "$AGENT" "git checkout other > somefile" "$PC_REPO"
 printf '%s\n' somefile > "$PC_REPO/paths"
@@ -1138,6 +1143,14 @@ assert_deny_env "a trailing separator and stderr redirection supply no paths" "$
     "git checkout other -- 2> restore.log"
 restore_path=tracked.txt assert_allow_env "a quoted environment variable supplies one restore path" "$AGENT" \
     'git checkout HEAD -- "$restore_path"'
+restore_dir=. assert_allow_env "a quoted directory and literal filename supply a restore path" "$AGENT" \
+    'git checkout HEAD -- "$restore_dir/tracked.txt"'
+restore_dir=. assert_allow_env "a braced directory and stderr redirection preserve a restore path" "$AGENT" \
+    'git checkout HEAD -- "${restore_dir}/tracked.txt" 2>restore.log'
+restore_name=tracked assert_allow_env "a quoted filename between literal path components supplies a restore path" "$AGENT" \
+    'git checkout HEAD -- ./"$restore_name".txt'
+assert_deny_env "quoted positional parameters can supply zero restore paths" "$AGENT" \
+    'git checkout other -- "$@"'
 assert_allow_env "a matching shell glob supplies a restore path" "$AGENT" \
     "git checkout HEAD -- *.txt"
 assert_deny_env "a glob with no match can leave a trailing separator" "$AGENT" \

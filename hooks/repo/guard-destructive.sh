@@ -16182,7 +16182,7 @@ resolve_primary_mutations() {
 
     # Expand simple parameters only. Substituted bytes are data and never
     # go back through quote removal or parameter expansion.
-    function pcm_word(raw, mode,   out, q, i, c, tail, after, name, value, n, C) {
+    function pcm_word(raw, mode, quoted_params_only,   out, q, i, c, tail, after, name, value, n, C) {
         if (raw ~ /[\001\036\037]/) return UNKNOWN   # reserved by the record format
         out = q = ""
         n = split(raw, C, "")   # C[i] is character i of raw (#16267)
@@ -16217,7 +16217,11 @@ resolve_primary_mutations() {
                 i += RLENGTH - 1
                 # A simple expansion in an earlier argument cannot introduce
                 # shell syntax. Its value is immaterial when checking syntax.
-                if (mode == "syntax") continue
+                if (mode == "syntax") {
+                    # A quoted scalar stays in this word even when unset.
+                    if (quoted_params_only && q != DQ) return UNKNOWN
+                    continue
+                }
                 if (substr(name, 1, 1) == "{") name = substr(name, 2, length(name) - 2)
                 value = (name in binding ? binding[name] : UNKNOWN)
                 if (q == "" && value !~ /^[a-zA-Z0-9_.\/-]+$/ &&
@@ -16466,7 +16470,7 @@ resolve_primary_mutations() {
             if (sub_ != "checkout") continue
             kind = "U"   # word splitting or shell syntax we cannot resolve
             if (argv[j] != "" && !index(argv[j], UNKNOWN) && pcm_word(toks[j], "syntax") != UNKNOWN) kind = "L"
-            else if (parsed && toks[j] ~ /^"\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"$/) kind = "Q"
+            else if (parsed && pcm_word(toks[j], "syntax", 1) != UNKNOWN) kind = "Q"
             else if (standalone && toks[j] ~ /^[][a-zA-Z0-9_.\/*?-]+$/ && toks[j] ~ /[*?\[]/) kind = "G"
             kinds = kinds kind
         }
@@ -16874,6 +16878,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         _pcm_deny=false
         _pcm_dashdash=false
         _pcm_detach=false
+        _pcm_patch=false
         _pcm_creates=false
         _pcm_new=""
         _pcm_pos=""        # branch, revision, or lone path
@@ -16897,12 +16902,14 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                         # Git accepts unique prefixes and rejects ambiguous
                         # ones. Match --force itself before --force-create.
                         for _pcm_long in --force --progress --detach --no-detach --conflict \
-                            --orphan --create --force-create --pathspec-from-file --no-pathspec-from-file; do
+                            --orphan --create --force-create --patch --no-patch --pathspec-from-file --no-pathspec-from-file; do
                             if [[ "$_pcm_long" == "$_pcm_opt"* ]]; then _pcm_opt="$_pcm_long"; break; fi
                         done
                         case "$_pcm_opt" in
                             --detach) _pcm_detach=true; continue ;;
                             --no-detach) _pcm_detach=false; continue ;;
+                            --patch) _pcm_patch=true; continue ;;
+                            --no-patch) _pcm_patch=false; continue ;;
                             --orphan|--create|--force-create) _pcm_creates=true; _pcm_prev=branch ;;
                             --conflict) _pcm_prev=operand ;;
                             --pathspec-from-file) _pcm_prev=pathspec ;;
@@ -16912,6 +16919,8 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                         [[ "$_pcm_a" == *=* ]] || continue
                         _pcm_a="${_pcm_a#*=}" ;;
                     -?*)
+                        # Only no-argument flags can precede p in a bundle.
+                        [[ "$_pcm_a" =~ ^-[23dflmq]*p ]] && _pcm_patch=true
                         [[ "$_pcm_a" =~ ^-[^-bBcC]*d ]] && _pcm_detach=true
                         if [[ "$_pcm_a" =~ ^-[^-bBcC]*[bBcC](.*)$ ]]; then
                             _pcm_creates=true
@@ -16957,8 +16966,8 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                     _pcm_deny=true
                 elif [[ "$_pcm_creates" == true ]]; then
                     [[ "$_pcm_new" == main || "$_pcm_new" == master ]] || _pcm_deny=true
-                elif [[ "$_pcm_known_options" == true && "$_pcm_has_paths" == true ]]; then
-                    :   # checkout [<tree-ish>] [--] <pathspec>...
+                elif [[ "$_pcm_known_options" == true && ( "$_pcm_patch" == true || "$_pcm_has_paths" == true ) ]]; then
+                    :   # Patch mode can restore from a tree-ish without pathspecs.
                 elif [[ "$_pcm_known_options" == true && -n "$_pcm_pathspec_file" ]] &&
                      { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_cwd" "$_pcm_pathspec_file" "$_pcm_writes"; }; then
                     :   # An empty list at HEAD also preserves the current branch.
