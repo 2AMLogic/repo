@@ -10023,16 +10023,19 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
     return out
 }
 
+'
+
 # Keep raw words ("w") and command separators ("s") distinct. Argument
 # consumers can also request redirection operators ("r") to skip their operands.
 # The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
-function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt) {
-    n = length(s); i = 1; cur = ""; q = ""; cnt = start + 0
+_SHELL_LEX_AWK='
+function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt, op, C) {
+    n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
     while (i <= n) {
-        c = substr(s, i, 1)
+        c = C[i]
         if (q != "") {
             cur = cur c
-            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur substr(s, i, 1); i++; continue }
+            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
             if (c == q) q = ""
             i++; continue
         }
@@ -10041,19 +10044,22 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c
             # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
             # the word continues, so `git \<newline>  read-tree` is the same
             # adjacent word pair as `git read-tree`.
-            if (substr(s, i + 1, 1) == "\n") { i += 2; continue }
-            cur = cur c; i++; if (i <= n) { cur = cur substr(s, i, 1); i++ }
+            if (C[i+1] == "\n") { i += 2; continue }
+            cur = cur c; i++; if (i <= n) { cur = cur C[i]; i++ }
             continue
         }
         if (c == " " || c == "\t") {
             if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
             i++; continue
         }
-        if (redirections && (c == "<" || c == ">")) {
-            if (cur != "" && cur !~ /^[0-9]+$/) { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
+        if (redirections && (c == "<" || c == ">" || (c == "&" && C[i+1] == ">"))) {
+            if (cur != "" && (c == "&" || (cur !~ /^[0-9]+$/ && cur !~ /^\{[A-Za-z_][A-Za-z0-9_]*\}$/))) {
+                cnt++; tok[cnt] = cur; typ[cnt] = "w"
+            }
             cur = ""
-            match(substr(s, i), /^(<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
-            tok[++cnt] = substr(s, i, RLENGTH)
+            op = c C[i+1] C[i+2]
+            match(op, /^(&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
+            tok[++cnt] = substr(op, 1, RLENGTH)
             typ[cnt] = "r"
             i += RLENGTH
             continue
@@ -10061,8 +10067,8 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c
         if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
             if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
             cnt++
-            if (c == "&" && substr(s, i + 1, 1) == "&") { tok[cnt] = "&&"; i += 2 }
-            else if (c == "|" && substr(s, i + 1, 1) == "|") { tok[cnt] = "||"; i += 2 }
+            if (c == "&" && C[i+1] == "&") { tok[cnt] = "&&"; i += 2 }
+            else if (c == "|" && C[i+1] == "|") { tok[cnt] = "||"; i += 2 }
             else if (case_terminators && c == ";" && match(substr(s, i), /^(;;&|;;|;&)/)) {
                 tok[cnt] = substr(s, i, RLENGTH); i += RLENGTH
             }
@@ -10076,6 +10082,7 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c
     return cnt
 }
 '
+_SHELL_WORDS_AWK+="$_SHELL_LEX_AWK"
 
 # GitHub text options publish a literal @path or @-. Match a flag and its
 # operand within one invocation. Quoted documentation is a single shell word.
@@ -15621,6 +15628,12 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
         # The rm scanner first joins continued physical lines, then uses the
         # operators from a separate qsplit call for each logical line.
         if (join_lines_only) { out = out c; i++; continue }
+        # Keep descriptor duplication and clobber redirections in the segment
+        # whose argv they decorate. An escaped angle bracket is ordinary data.
+        if (c == "\\" && C[i+1] ~ /^[<>]$/) { out = out c C[i+1]; i += 2; continue }
+        if ((c ~ /^[<>]$/ && C[i+1] == "&") || (c == ">" && C[i+1] == "|")) {
+            out = out c C[i+1]; i += 2; continue
+        }
         if (c == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; i++; continue }
         if (c == "&") {
             if (i < n && C[i + 1] == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; continue }
@@ -15904,7 +15917,7 @@ resolve_primary_mutations() {
     # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
     printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
         awk -v startcwd="$2" -v home="$HOME" \
-        "$_HASLIVESUBST_AWK""$_PCM_LEX_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+        "$_HASLIVESUBST_AWK""$_PCM_LEX_AWK""$_SHELL_LEX_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
     # mode of the text being scanned:
@@ -16367,16 +16380,43 @@ resolve_primary_mutations() {
         return 0
     }
 
+    # Shell redirections take their operand out of argv wherever they appear.
+    # Keep truncating destinations for the separate pathspec-file size check.
+    function pcm_checkout_words(seg, toks,    raw, type, n, i, m, op, file) {
+        n = shell_lex(seg, raw, type, 1)
+        for (i = 1; i <= n; i++) {
+            if (type[i] == "w") { toks[++m] = raw[i]; continue }
+            if (type[i] != "r" || type[i+1] != "w") return 0
+            op = raw[i++]
+            if (op ~ /^(>|>\||&>|>&)$/ && !(op == ">&" && raw[i] ~ /^([0-9]+-?|-)$/)) {
+                file = pcm_word(raw[i], "argument")
+                if (pcm_word(raw[i], "syntax") == UNKNOWN || file == "") file = UNKNOWN
+                PCM_WRITES = PCM_WRITES (PCM_WRITES == "" ? "" : PCMSEP) file
+            }
+        }
+        return m
+    }
+
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, literal_argv) {
+    function pcm_seg(seg, cwd, standalone,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed) {
         sub(/^[ \t(){]+/, "", seg)
         if (seg == "") return cwd
-        wseg = mask_ws(seg)
-        m = split(wseg, toks, /[ \t]+/)
-        if (m == 0) return cwd
-        for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+        PCM_WRITES = ""
+        if (index(seg, "git") && index(seg, "checkout") && seg !~ /`|[$<>]\(|\$\047/)
+            parsed = pcm_checkout_words(seg, toks)
+        m = parsed
+        if (!m) {
+            wseg = mask_ws(seg)
+            m = split(wseg, toks, /[ \t]+/)
+            if (m == 0) return cwd
+            for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+        }
         ci = pcm_cmdidx(toks, m)
         if (ci == 0) return cwd
+        # Filesystem probes use the original shell cwd and file contents.
+        # A preceding command, substitution or launcher could change either.
+        standalone = standalone && parsed && ci == 1
+        if (!standalone) PCM_WRITES = UNKNOWN
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
         if (toks[1] == "cd") {
@@ -16398,7 +16438,7 @@ resolve_primary_mutations() {
         if (toks[1] == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
-                printf "%s\037gh-pr-checkout\0370\037\n", cwd
+                printf "%s\037gh-pr-checkout\037\037\037\n", cwd
             return cwd
         }
         gcwd = cwd
@@ -16420,17 +16460,19 @@ resolve_primary_mutations() {
         if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
         for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
         if (pcm_only_help(sub_, k+1, m, 0)) return cwd
-        args = ""; literal_argv = 1
+        args = kinds = ""
         for (j = k + 1; j <= m; j++) {
             args = args (j > k + 1 ? PCMSEP : "") argv[j]
-            # Only count words as checkout paths when they are Git operands.
-            # Redirections and unresolved shell expansions can add words to
-            # this scan without supplying any path to Git.
-            if (sub_ == "checkout" && literal_argv &&
-                (argv[j] == "" || index(argv[j], UNKNOWN) || pcm_word(toks[j], "syntax") == UNKNOWN))
-                literal_argv = 0
+            if (sub_ != "checkout") continue
+            kind = "U"   # word splitting or shell syntax we cannot resolve
+            if (argv[j] != "" && !index(argv[j], UNKNOWN) && pcm_word(toks[j], "syntax") != UNKNOWN) kind = "L"
+            else if (parsed && toks[j] ~ /^"\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"$/) kind = "Q"
+            else if (standalone && toks[j] ~ /^[][a-zA-Z0-9_.\/*?-]+$/ && toks[j] ~ /[*?\[]/) kind = "G"
+            kinds = kinds kind
         }
-        printf "%s\037%s\037%d\037%s\n", gcwd, sub_, literal_argv, args
+        # The fallback split cannot distinguish redirection targets from argv.
+        if (!parsed && index(kinds, "U")) kinds = ""
+        printf "%s\037%s\037%s\037%s\037%s\n", gcwd, sub_, kinds, PCM_WRITES, args
         return cwd
     }
 
@@ -16556,7 +16598,7 @@ resolve_primary_mutations() {
             nctx = cwd
             if (!only_assignments) {
                 previous_assignment = 0
-                nctx = pcm_seg(seg, cwd)
+                nctx = pcm_seg(seg, cwd, NR == 1 && !depth && mode == 1 && !nops && !ne && !PO[i] && !PC[i])
             }
             ctx = pcm_ctxput(ctx, d, nctx)
             # A pipeline element leaves its cwd where it found it.
@@ -16652,14 +16694,20 @@ primary_checkout_target_is_path() {
 }
 
 # Git can switch to the revision if the pathspec file is empty. Only inspect
-# the size of a regular file, and only for a simple command: an earlier shell
-# command or redirection could change the file before checkout reads it.
+# the size of a regular file for a simple command, accounting for any file
+# the shell will truncate before it starts Git.
 primary_checkout_has_pathspec_file() {
-    local cwd="$1" file="$2"
-    [[ -n "$file" && "$file" != - && "$COMMAND_NO_COMMENT" != *[';&|<>`$()']* &&
-       "$COMMAND_NO_COMMENT" != *$'\n'* ]] || return 1
+    local cwd="$1" file="$2" output
+    local -a outputs
+    [[ -n "$file" && "$file" != - && "$3" != *$'\001'* ]] || return 1
     [[ "$file" == /* ]] || file="$cwd/$file"
-    [[ -f "$file" && -s "$file" ]]
+    [[ -f "$file" && -s "$file" ]] || return 1
+    IFS=$'\036' read -r -a outputs <<< "$3"
+    for output in "${outputs[@]}"; do
+        [[ "$output" == /* ]] || output="$CWD/$output"   # shell cwd, before git -C
+        [[ ! "$output" -ef "$file" ]] || return 1
+    done
+    return 0
 }
 
 # All worktrees of one repository share this directory, including when the
@@ -16802,7 +16850,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
     if [[ "${LOOM_WORKSPACE:-}" == /* && "$(git -C "$LOOM_WORKSPACE" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _pcm_ws_common=$(primary_checkout_common_dir "$LOOM_WORKSPACE") || _pcm_ws_common=""
     fi
-    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_literal_argv _pcm_args; do
+    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_kinds _pcm_writes _pcm_args; do
         [[ -z "$_pcm_sub" ]] && continue
         if [[ "$_pcm_cwd" == *"'"* || "$_pcm_cwd" == *'"'* ]]; then
             strip_target_quoting "$_pcm_cwd" && _pcm_cwd="$_UNQUOTED_TARGET"
@@ -16830,9 +16878,17 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         _pcm_new=""
         _pcm_pos=""        # branch, revision, or lone path
         _pcm_has_paths=false
+        _pcm_known_options=true
         _pcm_pathspec_file=""
         _pcm_prev=""
-        for _pcm_a in "${_pcm_t[@]}"; do
+        for _pcm_i in "${!_pcm_t[@]}"; do
+            _pcm_a=${_pcm_t[_pcm_i]}
+            _pcm_kind=${_pcm_kinds:_pcm_i:1}
+            # Before --, an expansion can introduce an option or its operand.
+            # After --, an uncertain word cannot take away an established path.
+            if [[ "$_pcm_dashdash" == false && "$_pcm_kind" != L ]]; then
+                _pcm_known_options=false
+            fi
             if [[ -z "$_pcm_prev" && "$_pcm_dashdash" == false ]]; then
                 case "$_pcm_a" in
                     --) _pcm_dashdash=true; continue ;;
@@ -16870,7 +16926,14 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                 pathspec) _pcm_pathspec_file="$_pcm_a" ;;
                 "")
                     if [[ "$_pcm_sub" == checkout && ( "$_pcm_dashdash" == true || -n "$_pcm_pos" ) ]]; then
-                        [[ -z "$_pcm_a" ]] || _pcm_has_paths=true
+                        case "$_pcm_kind" in
+                            L|Q) _pcm_has_paths=true ;;   # quoted scalar is one operand, even if empty
+                            G) # A match supplies a path even when nullglob is enabled.
+                                if [[ "$_pcm_dashdash" == true ]] &&
+                                   (cd -- "$CWD" && compgen -G "$_pcm_a" >/dev/null); then
+                                    _pcm_has_paths=true
+                                fi ;;
+                        esac
                     elif [[ -z "$_pcm_pos" ]]; then
                         _pcm_pos="$_pcm_a"
                     fi ;;
@@ -16894,10 +16957,10 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                     _pcm_deny=true
                 elif [[ "$_pcm_creates" == true ]]; then
                     [[ "$_pcm_new" == main || "$_pcm_new" == master ]] || _pcm_deny=true
-                elif [[ "$_pcm_literal_argv" == 1 && "$_pcm_has_paths" == true ]]; then
+                elif [[ "$_pcm_known_options" == true && "$_pcm_has_paths" == true ]]; then
                     :   # checkout [<tree-ish>] [--] <pathspec>...
-                elif [[ "$_pcm_literal_argv" == 1 && -n "$_pcm_pathspec_file" ]] &&
-                     { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_cwd" "$_pcm_pathspec_file"; }; then
+                elif [[ "$_pcm_known_options" == true && -n "$_pcm_pathspec_file" ]] &&
+                     { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_cwd" "$_pcm_pathspec_file" "$_pcm_writes"; }; then
                     :   # An empty list at HEAD also preserves the current branch.
                 elif [[ "$_pcm_pos" == main || "$_pcm_pos" == master ]]; then
                     # A default-named tag without a local branch detaches HEAD.

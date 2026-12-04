@@ -1119,6 +1119,43 @@ assert_allow_env "read-only git log is allowed" "$AGENT" "git log --oneline" "$P
 assert_allow_env "git commit-tree is not git commit" "$AGENT" "git commit-tree HEAD^{tree} -m x" "$PC_REPO"
 assert_allow_env "quoted text mentioning git commit is inert" "$AGENT" "echo 'git commit -m x'" "$PC_REPO"
 
+# A primary checkout with no managed worktrees lets the hook decide these
+# restores independently of the rule about writing logs in a managed checkout.
+printf '%s\n' tracked > "$TEST_REPO/tracked.txt"
+git -C "$TEST_REPO" add tracked.txt
+git -C "$TEST_REPO" -c user.email=guard-test@example.com -c user.name=guard-test commit -qm tracked
+git -C "$TEST_REPO" branch other
+printf '%s\n' tracked.txt > "$TEST_REPO/paths"
+assert_allow_env "stderr redirection preserves an explicit restore path" "$AGENT" \
+    "git checkout HEAD -- tracked.txt 2>restore.log"
+assert_allow_env "a separate redirection target before the path is skipped" "$AGENT" \
+    "git checkout HEAD -- 2> restore.log tracked.txt"
+assert_allow_env "a path after descriptor duplication still reaches Git" "$AGENT" \
+    "git checkout HEAD -- 2>&1 tracked.txt"
+assert_allow_env "redirection attached to the path preserves an implicit restore" "$AGENT" \
+    "git checkout HEAD tracked.txt>restore.log"
+assert_deny_env "a trailing separator and stderr redirection supply no paths" "$AGENT" \
+    "git checkout other -- 2> restore.log"
+restore_path=tracked.txt assert_allow_env "a quoted environment variable supplies one restore path" "$AGENT" \
+    'git checkout HEAD -- "$restore_path"'
+assert_allow_env "a matching shell glob supplies a restore path" "$AGENT" \
+    "git checkout HEAD -- *.txt"
+assert_deny_env "a glob with no match can leave a trailing separator" "$AGENT" \
+    "git checkout other -- *.missing"
+assert_allow_env "an unquoted expansion after a literal restore path cannot remove it" "$AGENT" \
+    'git checkout other -- tracked.txt $more_paths'
+assert_deny_env "an unquoted unset variable alone cannot establish a restore path" "$AGENT" \
+    'git checkout other -- $more_paths'
+assert_allow_env "stderr redirection preserves a pathspec file operand at HEAD" "$AGENT" \
+    "git checkout HEAD --pathspec-from-file=paths 2>restore.log"
+assert_allow_env "redirecting to a distinct log preserves a populated pathspec file" "$AGENT" \
+    "git checkout other --pathspec-from-file paths 2> restore.log"
+assert_deny_env "redirecting into the pathspec file empties it before checkout" "$AGENT" \
+    "git checkout other --pathspec-from-file paths 2>./paths"
+ln "$TEST_REPO/paths" "$TEST_REPO/paths-link"
+assert_deny_env "redirecting to a hard link also empties the pathspec file" "$AGENT" \
+    "git checkout other --pathspec-from-file=paths 2>paths-link"
+
 # Documentation passed to the hook as command text, never executed (#15487).
 cat_doc="cat > $PC_WT/examples.md <<'EOF'
 git checkout nosuchref
