@@ -13,6 +13,11 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-03
 
+- **Issue #890** (closed): retire_installed_files deletes unowned local files and resync --dry-run disagrees with apply
+- **PR #892**: fix: verify ownership before retiring files and align resync preview
+- **PR #898**: feat(guard): add guards.gitReadTree tier toggle (default ask, opt-in deny)
+- **PR #894**: fix(guard): port Loom masking, --body @path, heredoc capture, continuation, sed-i and config-tier fixes
+- **PR #886**: fix: name the safe replacement in the stash-scope asks
 - **PR #885**: fix(guard): mask file-write heredocs, keep the denial floor when awk fails, stop two false-asks
 
 ### 2026-12-02
