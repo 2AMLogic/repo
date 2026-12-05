@@ -12202,7 +12202,12 @@ if worktree_isolation_guard_enabled && \
     if [[ -n "$CWD" && -d "$CWD" ]]; then
         _wt_common=$(cd "$CWD" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null) || _wt_common=""
         if [[ -n "$_wt_common" ]]; then
-            _WT_MAIN_ROOT=$(cd "$CWD" 2>/dev/null && cd "$_wt_common/.." 2>/dev/null && pwd -P) || _WT_MAIN_ROOT=""
+            # `$_wt_common` is RELATIVE from the main checkout (`.git`), and
+            # bash consults CDPATH for such an operand, echoing the directory
+            # it entered when an entry locates it. An inherited `CDPATH=.`
+            # made this a two-line root no target ever matched, failing the
+            # confinement open (repo#907); the prefix empties it for the lookup.
+            _WT_MAIN_ROOT=$(cd "$CWD" 2>/dev/null && CDPATH='' cd "$_wt_common/.." 2>/dev/null && pwd -P) || _WT_MAIN_ROOT=""
             # ...and the LOGICAL spelling of the same root (symlinks intact).
             # `pwd -P` alone was NOT sufficient (#4495): the write targets this
             # block compares against are produced by normalize_abs_path(), which
@@ -12212,7 +12217,8 @@ if worktree_isolation_guard_enabled && \
             # never string-matched the physical root, so EVERY Bash write into
             # the main checkout was silently allowed there — the exact #4178
             # escape this block exists to close. Both spellings are checked.
-            _WT_MAIN_ROOT_LOGICAL=$(cd "$CWD" 2>/dev/null && cd "$_wt_common/.." 2>/dev/null && pwd) || _WT_MAIN_ROOT_LOGICAL=""
+            # CDPATH='' for the same reason as above (repo#907).
+            _WT_MAIN_ROOT_LOGICAL=$(cd "$CWD" 2>/dev/null && CDPATH='' cd "$_wt_common/.." 2>/dev/null && pwd) || _WT_MAIN_ROOT_LOGICAL=""
         fi
     fi
     [[ -n "$_WT_MAIN_ROOT" ]] || _WT_MAIN_ROOT="$REPO_ROOT"
@@ -13082,7 +13088,9 @@ _force_detached_reset_recovery_ok() {
     top=$(cd "$top" 2>/dev/null && pwd -P) || return 1
     common=$(git -C "$fcwd" rev-parse --git-common-dir 2>/dev/null) || return 1
     [[ -n "$common" ]] || return 1
-    main=$(cd "$fcwd" 2>/dev/null && cd "$common/.." 2>/dev/null && pwd -P) || return 1
+    # CDPATH='' so a relative common dir cannot echo a second line into $main
+    # and hide that the cwd IS the main checkout (repo#907).
+    main=$(cd "$fcwd" 2>/dev/null && CDPATH='' cd "$common/.." 2>/dev/null && pwd -P) || return 1
     [[ -n "$main" && "$top" != "$main" ]] || return 1
     [[ -f "$top/.loom-managed" && ! -L "$top/.loom-managed" ]] || return 1
     case "$rtarget" in
@@ -15713,7 +15721,9 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
 
         _stash_common=$(cd "$_stash_effective_cwd" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null) || _stash_common=""
         if [[ -n "$_stash_common" ]]; then
-            _stash_common_parent=$(cd "$_stash_effective_cwd" 2>/dev/null && cd "$_stash_common/.." 2>/dev/null && pwd -P) || _stash_common_parent=""
+            # CDPATH='' so a relative common dir cannot echo a second line and
+            # misfile the main checkout as a linked worktree (repo#907).
+            _stash_common_parent=$(cd "$_stash_effective_cwd" 2>/dev/null && CDPATH='' cd "$_stash_common/.." 2>/dev/null && pwd -P) || _stash_common_parent=""
         fi
     fi
 
