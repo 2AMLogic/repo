@@ -16478,12 +16478,14 @@ resolve_primary_mutations() {
         j = 1; skipopts = 0; PCM_EXT = 0; PCM_CHILD_CWD = cwd
         while (j <= m) {
             b = toks[j]
-            # env receives shell words, including a wholly quoted NAME=value.
-            if (envargs) b = pcm_word(b, "argument")
             # The command word is compared after quote removal (#916), so the
             # tokens "git", "gh" and g"i"t are the words git and gh. An
-            # unmatched quote or a parameter leaves the word unknown.
-            cmdword = (envargs ? b : pcm_word(b, "literal"))
+            # unmatched quote or a parameter leaves the word unknown. This is
+            # the same literal decode pcm_seg() applies to toks[1], so the two
+            # always agree (also behind env: env "$X" stays unknown).
+            cmdword = pcm_word(b, "literal")
+            # env receives shell words, including a wholly quoted NAME=value.
+            if (envargs) b = pcm_word(b, "argument")
             if (cmdword == "git" || cmdword == "gh" || cmdword == "cd") {
                 # A generic launcher may discard assignments or change cwd.
                 if (uncertain || !parsed) for (name in selectors) selectors[name] = UNKNOWN

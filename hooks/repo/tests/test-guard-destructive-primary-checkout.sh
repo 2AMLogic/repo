@@ -551,6 +551,16 @@ assert_deny_env "cd <primary> && \"git\" commit from a worktree cwd is denied" "
     "cd $PC_REPO && \"git\" commit -m z" "$PC_WT"
 assert_deny_env "a later substitution does not hide a quoted command word" "$AGENT" \
     '"git" commit -m "$(date)"' "$PC_REPO"
+# A parameterized command word behind env stays unknown: pcm_cmdidx() and
+# pcm_seg() decode it the same way, so it is not misread as git (PR #923).
+assert_allow_env "env \"\$X\" with X=cd is not read as git" "$AGENT" \
+    'X=cd; env "$X" commit; echo "git commit"' "$PC_REPO"
+assert_allow_env "env \"\$X\" with X=gh is not read as git" "$AGENT" \
+    'X=gh; env "$X" commit; echo "git commit"' "$PC_REPO"
+assert_allow_env "env \"\$X\" checkout -b with X=cd is not read as git" "$AGENT" \
+    'X=cd; env "$X" checkout -b feat2; echo "git commit"' "$PC_REPO"
+assert_deny_env "env \"git\" commit in primary is still denied" "$AGENT" \
+    'env "git" commit -m z' "$PC_REPO"
 # Where the command word may stand is unchanged: past a keyword or a launcher,
 # in a process substitution, and inside a LIVE command substitution (#15505).
 assert_deny_env "\"git\" commit after if/then in primary is denied" "$AGENT" \
