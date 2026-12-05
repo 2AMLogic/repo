@@ -4,7 +4,7 @@ Repo Skills is a toolbox of general repository-hygiene and environment commands
 (`/repo:<verb>` in Claude Code, `$repo-<verb>` in Codex CLI) plus the installer,
 guard hook and installer contract that deliver them into consumer repos.
 
-Status as of 2026-11-19, `main` @ `98c89a6`, `VERSION` 0.26.11 (tag `v0.26.11`).
+Status as of 2026-12-05, `main` @ `e4c83b5`, `VERSION` 0.27.11 (tag `v0.27.11`).
 
 The label-by-label queue is [`WORK_PLAN.md`](../WORK_PLAN.md) and the merge
 history is [`WORK_LOG.md`](../WORK_LOG.md); both are generated, not repeated here.
@@ -13,10 +13,17 @@ history is [`WORK_LOG.md`](../WORK_LOG.md); both are generated, not repeated her
 
 Done and evidenced on `main`:
 
-- **24 commands** in `commands/repo/*.md`, each listed in the README Skills
+- **23 commands** in `commands/repo/*.md`, each listed in the README Skills
   table and in `skills/repo/SKILL.md`; the tables are checked against disk by
   `commands/repo/tests/test-skill-commands-table.sh` and
   `test-readme-layout-block.sh`.
+- **`/repo:remote` is removed (#765, PR #766 merged 2026-11-22).** The cloud
+  dev-box command, its headless `repo-remote.sh` entry point, the root
+  `Dockerfile` and `docker-build.yml` and the `test-repo-remote.sh` and
+  `test-json-escape-parity.sh` suites are deleted, with no replacement or
+  shim. `install.sh` and `resync-installed.sh` retire the command's installed
+  files by name, and retired-file cleanup verifies ownership first
+  (#890, PR #892).
 - **Installer contract C1-C10** (`INSTALLER-CONTRACT.md`) is normative and this
   repo's own column of its conformance table is verified on every test run
   (`commands/repo/tests/test-installer-contract.sh`); `install.sh` and
@@ -27,11 +34,22 @@ Done and evidenced on `main`:
   and recorded that loom's C9 had never been observed.
 - **Codex packaging.** Every command is its own native skill and `$repo` is a
   thin router with no `references/` copies (#676; PR #728 merged).
-- **Destructive-command guard** (`hooks/repo/guard-destructive.sh`): worktree
-  write-confinement covers `mkdir`/`touch`/`ln`/`install` (#693),
-  `guards.rmAllowDirs` (#747, PR #751), process substitution no longer misread
-  as a write (#785, PR #786). The owner review of an external evidence set is
-  recorded in [`guard-confinement-review.md`](guard-confinement-review.md).
+- **Destructive-command guard** (`hooks/repo/guard-destructive.sh`). The owner
+  review of an external evidence set is recorded in
+  [`guard-confinement-review.md`](guard-confinement-review.md). Merged since
+  0.26.11:
+  - Primary-checkout mutation protection and its behavioural suite ported
+    from Loom (PR #900).
+  - `guards.gitReadTree` tier toggle, `ask` by default and `deny` for headless
+    autonomous consumers (PR #898).
+  - File-write heredocs masked, the denial floor kept when awk fails and two
+    false-asks stopped (PR #885); Loom masking, `--body @path`, heredoc
+    capture, continuation, `sed -i` and config-tier fixes ported (PR #894).
+  - Proven worktree paths resolved in force-operation checks (PR #887).
+  - Main-checkout lookups no longer depend on an inherited `CDPATH`
+    (#907, PR #912).
+  - Exported `GIT_CONFIG_*` config pairs no longer make a worktree recovery
+    ask (#909, PR #920).
 - **Dependabot-first organization policy.** All five phases of #638
   (#652-#656) are closed; `policies/default.json` is the canonical source that
   `/repo:org-policy` reads, and a 403 on the policy repository is named as
@@ -55,17 +73,20 @@ everything since sits under `Unreleased` (#769, fix in PR #770, held).
 Can start today. Every merge in this repo currently needs a human (see
 "Blocked and waiting"), so "start" means build and review, not land.
 
-1. **Bring PR #766 back to mergeable** (#765, remove `/repo:remote`). The PR
-   conflicts with `main` and carries `loom:changes-requested` +
-   `loom:merge-conflict`. Done when: #766 merges cleanly against `main`,
-   `pnpm test` passes, and install/resync remove a retired command's installed
-   files as #765 requires.
-2. **Check the six loom cells that require a full install.** The last
-   observations for C3 and C5-C7 are from 2026-08-06 (repo#156), and C10 is
-   from 2026-09-29 (repo#511). C9 still needs its first observation. On a
-   host that permits a full loom install, run the `INSTALLER-CONTRACT.md`
-   spot-checks for these six cells and record the results and observation date
-   in the table. Tracked as #816.
+No open issue is free to pick up: each is claimed (`loom:building`), parked
+(`loom:blocked`), operator-held, or already covered by an open PR. In flight:
+
+1. **Claimed issues with a PR open:** #916 (PR #923), #921 (PR #924),
+   #922 (PR #925), #906 (PR #910), #913 (PR #918) and #914 (PR #919). All six
+   PRs are judge-approved; #918 and #919 sit on a Champion merge-risk hold
+   for a guard-hook change. Done when: the PRs merge.
+2. **Claimed issues with no PR yet:** #917 and #926. Done when: a PR is open
+   for each.
+3. **Open PRs filed against Loom issues or with no issue:** #905 (hook
+   commands written quoted; approved, on a merge-risk hold), #888 (each `rm`
+   operand judged where the `rm` runs; review passing, verdict not posted)
+   and #891 (Loom write-confinement port; changes requested, held for the
+   operator). Done when: the PRs merge.
 
 ## Next
 
@@ -91,24 +112,36 @@ Can start today. Every merge in this repo currently needs a human (see
   (commit the role commands, install them on provision, or merge by hand)
   awaiting the operator. Until it is ruled on, every approved PR waits for a
   human merge.
-- **PR #770** (CHANGELOG headings, #769): approved; held because it changes
-  `.github/workflows/ci.yml`.
+- **PR #770** (CHANGELOG headings, #769): approved; held for a human merge
+  because it changes `.github/workflows/ci.yml`, and conflicting with `main`
+  since 2026-11-22.
+- **Linked install mode** (#880, PR #884). `INSTALLER-CONTRACT.md` L1-L8 are
+  draft, not normative. The reference implementation has changes requested at
+  `084f803` (eight blockers, the first being that the copy-to-linked
+  conversion deletes consumer files) and is held for the operator after three
+  review passes at that head changed nothing.
 - **#676**: code complete; the remaining criterion is a live Codex CLI session
   selecting and invoking representative `$repo-<verb>` skills.
 - **#638**: code complete; open until the owner-side Mend Renovate App removal
   is recorded.
 - **#478**: a live-verification checklist that needs admin on a real GitHub
   organization; no code change proposed.
-- **#565**: its remaining step is an attended VM check of `/repo:remote`,
-  the command #765 removes. #424 is an auto-maintained digest, not work.
+- **#816**: re-observing the six loom cells that need a full install (C3 and
+  C5-C7 last observed 2026-08-06, repo#156; C10 on 2026-09-29, repo#511; C9
+  never). Waits on the operator's choice of host: a full loom install builds
+  `loom-daemon` and writes host-wide binaries.
+- **#565**: obsolete pending the owner closing it. Its remaining acceptance
+  criterion is a live VM check of `/repo:remote`, the command PR #766 removed
+  on 2026-11-22. #424 is an auto-maintained digest, not work.
 
-Open issues with buildable work and no PR: none. Item 2 above (#816) is the
-only new work a builder can pick up.
+Open issues with buildable work and no PR: none. #917 and #926 are claimed
+with no PR yet; every other open issue has an open PR, is blocked (#424, #638,
+#893, #915) or is operator-held (#676, #478, #565, #816, #773, #908, #911).
 
 ## Not planned
 
 - **A canonical remote-execution tool in this repo.** #681 and #680 were
-  closed as not planned; `/repo:remote` itself is being removed (#765).
+  closed as not planned; `/repo:remote` itself was removed (#765, PR #766).
   [`remote-exec-provenance.md`](remote-exec-provenance.md) remains as a record.
 - **Org-specific checks in the commands.** The "Adding a skill" rule in the
   README stands: no hardcoded hostnames, project names or infrastructure
