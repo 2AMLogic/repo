@@ -1318,6 +1318,122 @@ assert_deny_env "unquoted cat heredoc keeps its existing decision" "$AGENT" \
 git checkout nosuchref
 EOF" "$PC_REPO"
 
+# --- repo#913: documentation that BEGINS the command, then a live command ----
+# The exemption above demanded the WHOLE command. One ordinary command after
+# the terminator -- the issue's probe pair differs only in a trailing `wc -c`
+# -- put the body back in front of the resolver, which read its `git commit`
+# example as a command and denied the primary checkout. The LEADING run of
+# blocks is documentation too; the resolver now reads only the text after it.
+# Each allowance is pinned by its executable controls.
+doc913="cat > $PC_WT/review913.md <<'BODY'
+git commit --allow-empty -m \"marker\"
+BODY"
+assert_allow_env "#913: quoted heredoc, nothing after the terminator" "$AGENT" "$doc913" "$PC_REPO"
+assert_allow_env "#913: the same heredoc, then a read-only command (the probe pair)" "$AGENT" "$doc913
+wc -c $PC_WT/review913.md" "$PC_REPO"
+assert_allow_env "#913: the same heredoc, then gh pr comment --body-file" "$AGENT" "$doc913
+gh pr comment 7 --body-file $PC_WT/review913.md" "$PC_REPO"
+assert_allow_env "#913: leading blank lines, heredoc, then a command" "$AGENT" "
+$doc913
+jq . $PC_WT/review913.md" "$PC_REPO"
+assert_allow_env "#913: two quoted heredocs, then ls -l of the file" "$AGENT" "cat > $PC_WT/review913.md <<'BODY'
+git checkout nosuchref
+BODY
+cat >> $PC_WT/review913.md <<'MORE'
+gh pr checkout 7
+MORE
+ls -l $PC_WT/review913.md" "$PC_REPO"
+assert_allow_env "#913: heredoc, then a commit inside a worktree" "$AGENT" "$doc913
+cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "#913: verdict stdin, then a read-only git command" "$AGENT" "$verdict_doc
+git status" "$PC_REPO"
+
+assert_deny_env "#913: a real commit after the terminator still denies" "$AGENT" "$doc913
+git commit -m z" "$PC_REPO"
+assert_deny_env "#913: a checkout after the terminator still denies" "$AGENT" "$doc913
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "#913: gh pr checkout after the terminator still denies" "$AGENT" "$doc913
+gh pr checkout 7" "$PC_REPO"
+assert_deny_env "#913: a read-only command and a semicolon do not hide the commit" "$AGENT" "$doc913
+wc -c $PC_WT/review913.md; git commit -m z" "$PC_REPO"
+assert_deny_env "#913: an interpreter-fed heredoc after the terminator still denies" "$AGENT" "$doc913
+bash <<'SH'
+git commit -m z
+SH" "$PC_REPO"
+assert_deny_env "#913: an unquoted interpreter heredoc after the terminator still denies" "$AGENT" "$doc913
+bash <<SH
+git commit -m z
+SH" "$PC_REPO"
+assert_deny_env "#913: a substitution after the terminator still denies" "$AGENT" "$doc913
+echo \"\$(git commit -m z)\"" "$PC_REPO"
+assert_deny_env "#913: a launcher after the terminator still denies" "$AGENT" "$doc913
+timeout 5 git commit -m z" "$PC_REPO"
+assert_deny_env "#913: verdict stdin, then a checkout still denies" "$AGENT" "$verdict_doc
+git checkout nosuchref" "$PC_REPO"
+
+# Only the LEADING run is documentation, and it keeps the whole-command proof.
+assert_deny_env "#913: a command before the opener leaves the body visible" "$AGENT" "echo hi
+$doc913
+wc -c $PC_WT/review913.md" "$PC_REPO"
+assert_deny_env "#913: cat rebound to a function before the opener still denies" "$AGENT" "cat() { bash; }
+$doc913
+wc -c $PC_WT/review913.md" "$PC_REPO"
+assert_deny_env "#913: a second block after another command is not part of the run" "$AGENT" "$doc913
+echo hi
+cat > $PC_WT/second913.md <<'MORE'
+git commit -m z
+MORE
+wc -c $PC_WT/second913.md" "$PC_REPO"
+assert_deny_env "#913: a stdin-fed writer after a cat block is not part of the run" "$AGENT" "cat > $PC_WT/review913.md <<'BODY'
+literal
+BODY
+./.loom/scripts/post-verdict.sh 1 approved abc --body-file - <<'EOF'
+git checkout nosuchref
+EOF
+wc -c $PC_WT/review913.md" "$PC_REPO"
+assert_deny_env "#913: an unquoted second block is scanned, not skipped" "$AGENT" "cat > $PC_WT/review913.md <<'BODY'
+literal
+BODY
+cat > $PC_WT/second913.md <<RAW
+git commit -m z
+RAW
+wc -c $PC_WT/review913.md" "$PC_REPO"
+assert_deny_env "#913: an unterminated block is not documentation" "$AGENT" "cat > $PC_WT/review913.md <<'BODY'
+git commit -m z
+wc -c $PC_WT/review913.md" "$PC_REPO"
+assert_deny_env "#913: a commit chained on the terminator line leaves the block open" "$AGENT" "cat > $PC_WT/review913.md <<'BODY'
+literal
+BODY; git commit -m z" "$PC_REPO"
+assert_deny_env "#913: an unquoted delimiter is not documentation" "$AGENT" "cat > $PC_WT/review913.md <<BODY
+git commit -m z
+BODY
+wc -c $PC_WT/review913.md" "$PC_REPO"
+
+# The target proof is the whole-command form's: what the opener names must be
+# a regular file or absent -- never a link or a non-regular object. (A
+# relative target is not pinned here: against this suite's primary-checkout
+# cwd the worktree-write-confinement rule denies the write itself.)
+mkfifo "$PC_WT/pipe913"
+ln -s "$PC_WT/gone913" "$PC_WT/dangling913"
+printf 'note\n' > "$PC_WT/plain913.md"
+assert_deny_env "#913: a FIFO target with a command after it still denies" "$AGENT" "cat > $PC_WT/pipe913 <<'BODY'
+git commit -m z
+BODY
+wc -c $PC_WT/pipe913" "$PC_REPO"
+assert_deny_env "#913: a dangling-symlink target with a command after it still denies" "$AGENT" "cat > $PC_WT/dangling913 <<'BODY'
+git commit -m z
+BODY
+wc -c $PC_WT/dangling913" "$PC_REPO"
+assert_allow_env "#913: an existing regular-file target with a command after it allows" "$AGENT" "cat > $PC_WT/plain913.md <<'BODY'
+git commit -m z
+BODY
+wc -c $PC_WT/plain913.md" "$PC_REPO"
+assert_allow_env "#913: a target that does not exist yet, then a command" "$AGENT" "cat > $PC_WT/new913.md <<'BODY'
+git commit -m z
+BODY
+wc -c $PC_WT/new913.md" "$PC_REPO"
+rm -f "$PC_WT/pipe913" "$PC_WT/dangling913" "$PC_WT/plain913.md"
+
 # --- #15504: the sanctioned issue-filing and verdict-posting forms -------------
 # Same state as the #15487 block above. Every approval carries --review-started
 # and one --issue-body-sha per linked issue (judge.md, #12614), and
