@@ -8440,6 +8440,8 @@ echo -e "${YELLOW}--- write confinement / managed worktree rules (#582) ---${NC}
 
 # Verdict helper: cwd + space-separated env assignments + command. Prints
 # deny / ask / allow (anything that is neither a deny nor an ask is an allow).
+# The assignments go to `env(1)` as written, so `-u NAME` (unset for that one
+# invocation, repo#907) is accepted in the same slot.
 _wc_verdict() {
     local cwd="$1" envs="$2" cmd="$3" out
     local -a ea=()
@@ -10420,6 +10422,121 @@ if [[ "$_FP_AMBIENT_ON" == "1" ]]; then
         [[ -n "$_d" && "$_d" != "/" && -d "$_d/.git" ]] && rm -rf "$_d"
     done
 fi
+
+# =========================================================================
+# repo#907: an inherited CDPATH must not change a verdict
+# =========================================================================
+# From the main checkout `git rev-parse --git-common-dir` prints a RELATIVE
+# path (`.git`), and the guard turns it into the main-checkout root with
+# `cd "<common>/.."`. Bash consults CDPATH for a relative operand whose first
+# component is not `.` or `..` (`.git/..` qualifies) and, when an entry
+# locates it, echoes the directory it entered. With a CDPATH holding `.`
+# (`export CDPATH=.:~` is a common login-shell setting) each such root came
+# back as TWO newline-joined lines, no containment test matched, and three
+# verdicts failed OPEN:
+#
+#   _WT_MAIN_ROOT / _WT_MAIN_ROOT_LOGICAL   a Bash write into the main checkout was allowed
+#   _stash_common_parent                    the main-checkout stash-recovery ask was skipped
+#   force-op family root (detached reset)   the carve-out no longer saw that the cwd IS the main checkout
+#
+# Every case injects CDPATH per invocation -- the hook reads its own
+# environment -- so nothing here depends on an ambient value. `.` locates
+# the operand on bash 3.2.57 and 5.2; an empty entry (`:`) does not echo
+# there, so that case is a regression guard rather than a reproduction.
+echo -e "${YELLOW}--- inherited CDPATH (repo#907) ---${NC}"
+
+# Main checkout plus ONE managed linked worktree. With exactly two
+# `git worktree list` entries a stash recovery misfiled under "linked
+# worktree" falls through every ask (three entries would still ask, under
+# the wrong reason), which is the fail-open shape.
+CDP907_BASE=$(mktemp -d 2>/dev/null)
+CDP907_MAIN="$CDP907_BASE/main"
+mkdir -p "$CDP907_MAIN"
+git -C "$CDP907_MAIN" init -q >/dev/null 2>&1
+_wc_git -C "$CDP907_MAIN" commit -q --allow-empty -m init >/dev/null 2>&1
+git -C "$CDP907_MAIN" update-ref refs/remotes/origin/main HEAD >/dev/null 2>&1
+CDP907_WT="$CDP907_MAIN/.loom/worktrees/issue-1"
+_wc_git -C "$CDP907_MAIN" worktree add -q -b feature/issue-1 "$CDP907_WT" >/dev/null 2>&1
+printf '# Loom-managed worktree marker\n# Issue: 1\n# Branch: feature/issue-1\n' > "$CDP907_WT/.loom-managed"
+git -C "$CDP907_MAIN" update-ref refs/remotes/origin/feature/issue-1 HEAD >/dev/null 2>&1
+CDP907_PHYS="$(cd "$CDP907_MAIN" && pwd -P)"
+
+# -- write confinement, cwd = the main checkout (the relative-common-dir shape) --
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH=:" \
+    "$CDP907_MAIN" "CDPATH=:" 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH" 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with an absolute CDPATH" \
+    "$CDP907_MAIN" "CDPATH=/tmp" 'echo hi > out.log'
+# Every write idiom the confinement block judges, relative or absolute: a
+# malformed root misses all of them alike.
+for _c907_cmd in 'echo x >> out.log' 'echo x | tee out.log' 'sed -i s/a/b/ out.log' \
+                 'cp /tmp/src.txt out.log' 'mv /tmp/src.txt out.log' 'mkdir -p new-dir' \
+                 'echo x > ./out.log' 'echo x > src/f' 'cp /tmp/a '"$CDP907_MAIN"'/src/f'; do
+    assert_wc deny "#907 ($_c907_cmd): a write into the main checkout denies with CDPATH=." \
+        "$CDP907_MAIN" "CDPATH=." "$_c907_cmd"
+done
+# From the linked worktree's cwd the common dir is already absolute; the
+# verdict must be the same either way.
+assert_wc deny "#907: an absolute write into the main checkout denies from the worktree cwd with CDPATH=." \
+    "$CDP907_WT" "CDPATH=." "echo x > $CDP907_MAIN/evil.sh"
+
+# -- no behaviour change outside the main checkout --
+assert_wc allow "#907: a relative write inside the worktree allows with CDPATH=." \
+    "$CDP907_WT" "CDPATH=." 'echo x > ./scratch.txt'
+assert_wc allow "#907: a write into the worktree from the main checkout allows with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." "echo x > $CDP907_WT/scratch.txt"
+assert_wc allow "#907: a /tmp write from the main checkout allows with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'echo x > /tmp/cdp907-scratch.txt'
+
+# -- the resolved roots are single-line: the deny decision log's context field
+# -- carries both spellings the containment test compares against. `|| true`
+# -- on the read: an allow writes no log, and under `set -euo pipefail` the
+# -- failed tail would abort the suite instead of recording this one FAIL.
+TOTAL=$((TOTAL + 1))
+_c907_log=$(mktemp -d 2>/dev/null)/decisions.log
+make_input 'echo hi > out.log' "$CDP907_MAIN" | \
+    env CDPATH=. REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$_c907_log" "$GUARD" >/dev/null 2>&1 || true
+_c907_ctx="$(tail -1 "$_c907_log" 2>/dev/null | jq -r '.context // empty' 2>/dev/null || true)"
+rm -rf "$(dirname "$_c907_log")"
+if [[ "$_c907_ctx" == "wtMainRoot=$CDP907_PHYS wtMainRootLogical="* && "$_c907_ctx" != *$'\n'* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #907: wtMainRoot/wtMainRootLogical are single-line in the deny context under CDPATH=."
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #907: wtMainRoot/wtMainRootLogical are single-line in the deny context under CDPATH=."
+    echo -e "       Got context: ${_c907_ctx:-<empty>}"
+fi
+
+# -- stash scope: cwd is the main checkout, so the recovery ask is the
+# -- MAIN-checkout one --
+assert_wc ask "#907: 'git stash pop' in the main checkout asks with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'git stash pop'
+assert_wc_reason "#907: the CDPATH=. stash ask names the MAIN checkout" \
+    "$CDP907_MAIN" "CDPATH=." 'git stash pop' "in the MAIN checkout"
+assert_wc ask "#907: 'git stash pop' in the main checkout asks with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH" 'git stash pop'
+
+# -- force-op family: a detached MAIN checkout carrying a sentinel at its own
+# -- toplevel is exactly what the managed-worktree carve-out must refuse --
+_c907_protected="LOOM_FORCE_SCOPE=protected"
+git -C "$CDP907_MAIN" checkout -q --detach >/dev/null 2>&1 || true
+: > "$CDP907_MAIN/.loom-managed"
+assert_wc ask "#907: a detached MAIN checkout's 'git reset --hard origin/main' asks with CDPATH=." \
+    "$CDP907_MAIN" "$_c907_protected CDPATH=." 'git reset --hard origin/main'
+assert_wc ask "#907: a detached MAIN checkout's 'git reset --hard origin/main' asks with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH $_c907_protected" 'git reset --hard origin/main'
+# The genuine carve-out -- a detached managed worktree resetting to its own
+# branch -- must keep allowing.
+git -C "$CDP907_WT" checkout -q --detach >/dev/null 2>&1 || true
+assert_wc allow "#907: a detached managed worktree's recovery reset still allows with CDPATH=." \
+    "$CDP907_WT" "$_c907_protected CDPATH=." 'git reset --hard origin/feature/issue-1'
+
+git -C "$CDP907_MAIN" worktree remove --force "$CDP907_WT" >/dev/null 2>&1 || true
+rm -rf "$CDP907_BASE"
+echo ""
 
 # =========================================================================
 # Summary
