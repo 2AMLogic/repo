@@ -257,10 +257,34 @@ log_guard_decision() {
     return 0
 }
 
+# Deferred cloud-delete confirmation (issue #914, Loom #4216). The two
+# cloud-delete asks — the az/gcloud `… delete` branch of the lifecycle/cloud
+# check and the `aws iam delete` entry of ASK_PATTERNS — are remembered here
+# instead of being offered where they are detected; the block at the very end
+# of the scan offers the first one recorded. An ask offered mid-scan ends the
+# scan, so a compound command carrying both a cloud delete and a hard-denied
+# operation (for example `az group delete … && git read-tree …`) would come
+# back as a confirmation that, once granted, also runs the denied half.
+# Remembering it lets every deny tier answer first.
+_CLOUD_DELETE_ASK=()  # (<what is being deleted>, <decision-log tag>)
+pending_cloud_ask() {  # <what> <tag>
+    if (( ${#_CLOUD_DELETE_ASK[@]} == 0 )); then
+        _CLOUD_DELETE_ASK=("$1" "$2")
+    fi
+}
+
 # Top-level error trap: on ANY unexpected error, output valid JSON "allow"
 # and log the failure for debugging. This prevents Claude Code from showing
 # "PreToolUse:Bash hook error" which causes infinite retry loops.
-trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"; exit 0' ERR
+# One exception, introduced with the deferred cloud-delete confirmation
+# above: while that confirmation is pending it has not been offered yet, so
+# an allow here would silently run the delete. Fail closed for that one
+# case; every other failure still allows, exactly as before.
+trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"
+      if (( ${#_CLOUD_DELETE_ASK[@]} )); then
+          deny "BLOCKED: could not finish checking a command that needs confirmation (${_CLOUD_DELETE_ASK[0]})" "cloud-delete-incomplete-scan"
+      fi
+      exit 0' ERR
 
 # Read the hook input even when the submitted shell's PATH omits cat.
 INPUT=$(command -p cat 2>/dev/null) || INPUT=""
@@ -5764,7 +5788,7 @@ toggle_hint_for_tag() {
     local env="" key=""
     case "$1" in
         sql-ddl|sql-delete-no-where)  env="REPO_GUARD_SQL=0";                key='"guards.sqlDdl": false' ;;
-        cloud-cli:*)                  env="REPO_GUARD_CLOUD=0";              key='"guards.cloudCli": false' ;;
+        cloud-cli:*|cloud-delete-ask) env="REPO_GUARD_CLOUD=0";              key='"guards.cloudCli": false' ;;
         reversible-gh:*)              env="REPO_GUARD_REVERSIBLE_GH=1";      key='"guards.reversibleGh": true' ;;
         cargo-clean-scope-outside-repo) env="REPO_GUARD_CARGO_CLEAN=0";      key='"guards.cargoCleanScope": false' ;;
         rm-scope-outside-repo)        env="REPO_RM_SCOPE=off";               key='"guards.rmScope": "off"'
@@ -5923,9 +5947,17 @@ ALWAYS_BLOCK_PATTERNS=(
     # downgraded to an ask via the toggle-gated CLOUD_ASK_PATTERNS below (and
     # fully bypassed when LOOM_GUARD_CLOUD=0 / guards.cloudCli:false). The other
     # aws forms here stay ungated — they remain a hard safety floor (#3593).
+    # NOTE: `aws iam delete` was likewise taken OUT of this catastrophic scan —
+    # to the UNGATED ask tier (ASK_PATTERNS below, alongside `gh release
+    # delete`), NOT to CLOUD_ASK_PATTERNS (Loom #4216, issue #914). Deleting an
+    # IAM credential is a legitimate, often security-positive step (revoking an
+    # exposed key whose replacement is already active) that a supervised
+    # operator must be able to confirm. It stays ungated so guards.cloudCli:
+    # false never silently allows IAM deletion, and an unattended session still
+    # blocks (an ask nobody can answer is rejected — the fleet evidence is on
+    # issue #914). Mass object/bucket deletion and stack teardown stay here.
     'aws s3 rm.*--recursive'
     'aws s3 rb'
-    'aws iam delete'
     'aws cloudformation delete-stack'
 
     # Docker mass destruction
@@ -6268,16 +6300,21 @@ lifecycle_or_cloud_reason() {
     }'
 }
 
-# Lifecycle denies are unconditional. The az/gcloud delete denies are gated by
-# the cloud-CLI toggle (Repo Skills refinement): for a repo whose job IS
-# managing cloud infra, `az`/`gcloud … delete` is first-class teardown, so
-# guards.cloudCli:false / REPO_GUARD_CLOUD=0 downgrades those denies to allow.
-# Every emitted reason is inspected (not just the first) so a skipped cloud
-# reason can never mask a lifecycle deny later in the same command.
+# Lifecycle denies are unconditional. The az/gcloud delete branch was retiered
+# from a deny to an ask (Loom #4216, issue #914) and keeps the cloud-CLI toggle
+# as its gate (Repo Skills refinement): for a repo whose job IS managing cloud
+# infra, `az`/`gcloud … delete` is first-class teardown, so guards.cloudCli:
+# false / REPO_GUARD_CLOUD=0 skips the ask entirely. Every emitted reason is
+# inspected (not just the first) so a lifecycle deny — earlier or later in the
+# same compound command — always outranks the cloud-delete ask (`az group
+# delete … && halt` denies). The ask itself is remembered for the deferred
+# block at the end of the scan (see pending_cloud_ask), not offered here.
 while IFS= read -r _lifecycle_reason; do
     [[ -z "$_lifecycle_reason" ]] && continue
     if [[ "$_lifecycle_reason" == "cloud resource deletion:"* ]]; then
-        cloud_guard_enabled && deny "BLOCKED: $_lifecycle_reason" "lifecycle-or-cloud-delete"
+        if cloud_guard_enabled; then
+            pending_cloud_ask "$_lifecycle_reason" "cloud-delete-ask"
+        fi
     else
         deny "BLOCKED: $_lifecycle_reason" "lifecycle-or-cloud-delete"
     fi
@@ -13865,6 +13902,11 @@ fi
 # REQUIRE CONFIRMATION - Potentially dangerous but sometimes legitimate
 # =============================================================================
 
+# The one ASK_PATTERNS entry whose confirmation is deferred to the end of the
+# scan rather than offered by the loop below, like the az/gcloud delete branch
+# of the lifecycle/cloud check (issue #914; see pending_cloud_ask).
+_IAM_DELETE_ASK_PATTERN='(^|[;&|[:space:]])aws iam delete'
+
 ASK_PATTERNS=(
     # NOTE: the force-op patterns (git push --force / -f / --force-with-lease and
     # git reset --hard) are NOT in this ungated array. They are handled by the
@@ -13901,9 +13943,21 @@ ASK_PATTERNS=(
     # Shell metacharacters (including redirects) end the subcommand word.
     # The hyphen in delete-asset is part of a distinct subcommand (loom#5260).
     '(^|[(;&|[:space:]])gh[[:blank:]]+release[[:blank:]]+delete([()<>;&|[:space:]]|$)'
-    # NOTE: cloud CLI (aws) + docker ASK patterns are NOT in this ungated array.
-    # They live in CLOUD_ASK_PATTERNS below, gated by cloud_guard_enabled() so
-    # cloud-dev repos can opt down (LOOM_GUARD_CLOUD=0 / guards.cloudCli:false).
+
+    # Cloud IAM credential deletion — retiered from the catastrophic ALWAYS_BLOCK
+    # list to this UNGATED ask tier (Loom #4216, issue #914). Kept OUT of
+    # CLOUD_ASK_PATTERNS on purpose: that array is gated by
+    # cloud_guard_enabled(), so a repo that turned the cloud asks off for
+    # EC2-churn convenience would silently allow IAM deletion too. Ungated here
+    # means an interactive operator is always asked, and an unattended session
+    # still blocks. The az/gcloud `… delete` peer is handled by the segment
+    # parser above; both are deferred the same way (see pending_cloud_ask).
+    "$_IAM_DELETE_ASK_PATTERN"
+
+    # NOTE: the remaining cloud CLI (aws) + docker ASK patterns are NOT in this
+    # ungated array. They live in CLOUD_ASK_PATTERNS below, gated by
+    # cloud_guard_enabled() so cloud-dev repos can opt down (LOOM_GUARD_CLOUD=0
+    # / guards.cloudCli:false).
 
     # NOTE: `systemctl restart|stop|disable` is NOT a plain substring entry here.
     # It is handled by the segment-parsed, command-word-anchored
@@ -13928,7 +13982,11 @@ ASK_PATTERNS=(
 
 for pattern in "${ASK_PATTERNS[@]}"; do
     if echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern"; then
-        ask "Command requires confirmation: $COMMAND" "ask:$pattern"
+        if [[ "$pattern" == "$_IAM_DELETE_ASK_PATTERN" ]]; then
+            pending_cloud_ask "IAM credential deletion: aws iam delete" "ask:$pattern"
+        else
+            ask "Command requires confirmation: $COMMAND" "ask:$pattern"
+        fi
     fi
 done
 
@@ -17880,6 +17938,10 @@ if [[ "$COMMAND_ASK_SCAN" == *"aws "* || "$COMMAND_ASK_SCAN" == *"docker "* ]]; 
     fi
     for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
         if echo "$COMMAND_CLOUD_ASK_SCAN" | grep -qE "$pattern" && cloud_guard_enabled; then
+            # A cloud-delete confirmation already pending (offered at the end of
+            # the scan) covers this command; don't let this generic, toggle-
+            # gated ask preempt it and end the scan early (issue #914).
+            (( ${#_CLOUD_DELETE_ASK[@]} )) && continue
             ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$pattern"
         fi
     done
@@ -17904,6 +17966,21 @@ fi
 # fires independently of this one — orchestration concerns stay with the
 # orchestrator, generic protection lives here.
 # =============================================================================
+
+# =============================================================================
+# CLOUD-DELETE CONFIRMATION - deferred from the lifecycle/cloud check and from
+# ASK_PATTERNS above (issue #914, Loom #4216)
+#
+# Offered here, as the last step of the scan, so that it can never preempt a
+# hard deny: every deny tier has run by now and none of them fired. A lifecycle
+# deny in the same compound command already answered above. An unattended
+# session has nobody to answer the confirmation, so the harness rejects the
+# tool call there; only an interactive operator can grant it.
+# =============================================================================
+
+if (( ${#_CLOUD_DELETE_ASK[@]} )); then
+    ask "Command requires confirmation: $COMMAND (${_CLOUD_DELETE_ASK[0]} — retiered from hard-deny to ask; an interactive operator confirms, a headless session still blocks)" "${_CLOUD_DELETE_ASK[1]}"
+fi
 
 # =============================================================================
 # ALLOW - Everything else passes through

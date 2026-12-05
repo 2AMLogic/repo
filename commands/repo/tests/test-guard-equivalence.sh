@@ -116,9 +116,14 @@ NC='\033[0m'
 # is dead weight, and one that diverges without an entry is reported as
 # undeclared. Do not add speculative rows.
 declare -a DECLARED_DIVERGENCES=(
-    "aws iam delete-role --role-name admin|canonical hard-denies IAM deletion; vendored asks. Documented in README.md and skills/repo/SKILL.md as the deliberate divergence that makes a Loom-managed repo stricter after the capability probe flips (repo#188)."
-    "az group delete --name rg1 --yes|canonical hard-denies Azure resource-group deletion; vendored asks. Same posture as the IAM row: cloud teardown is deny-by-default here, and a repo whose job IS managing cloud infra opts out via guards.cloudCli:false rather than by weakening the default."
-    "gcloud compute instances delete vm1|canonical hard-denies GCP instance deletion; vendored asks. Same rationale as the az row."
+    # THREE rows for the cloud-delete CLIs used to sit here and are now GONE
+    # (issue #914, Loom #4216): `aws iam delete-role`, `az group delete` and
+    # `gcloud compute instances delete` were canonical hard denies while the
+    # vendored copy asked. The retiering moved all three to the ask tier, so
+    # they now read `ask == ask` and a declaration would be dead weight. They
+    # are still IN the corpus (guard-equivalence-cases.txt), which makes them
+    # the regression net for the retiering: reverting it brings them back as
+    # UNDECLARED stricter divergences, and they name themselves.
     "rm -rf \"/\"|repo#197: canonical dequotes inert spans AFTER sink-aware redaction, so quoting an operative argument no longer defeats the literal catastrophic patterns. The vendored copy still allows this; it is the same command to the shell as the bare form."
     "rm -rf '/'|repo#197: single-quoted form of the row above; same fix, same rationale."
     "git push --force origin \"main\"|repo#197: quoting the branch name downgraded a hard deny to a mere ask in both guards. Canonical now denies; the vendored copy still asks."
