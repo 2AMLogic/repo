@@ -382,7 +382,8 @@ assert_deny "Block aws s3 rb" \
 assert_ask "Ask (not deny) for aws ec2 terminate-instances (#3593)" \
     "aws ec2 terminate-instances --instance-ids i-1234"
 
-assert_deny "Block gcloud delete" \
+# az/gcloud `... delete` is an ask, not a deny (retiered, Loom #4216 / #914).
+assert_ask "Ask (not deny) for gcloud delete (retiered, Loom #4216 / #914)" \
     "gcloud compute instances delete my-instance"
 
 assert_deny "Block docker system prune" \
@@ -1112,7 +1113,10 @@ assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rb still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rm --recursive still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
-assert_deny_env "Cloud toggle off does NOT weaken: aws iam delete-user still denied" \
+# aws iam delete is the one exception in this block: retiered from the
+# catastrophic scan to the UNGATED ask tier (Loom #4216 / #914), so the cloud
+# toggle turns the deny into an ask, never into an allow.
+assert_ask_env "Cloud toggle off does NOT weaken: aws iam delete-user still asks (ungated, Loom #4216 / #914)" \
     "LOOM_GUARD_CLOUD=0" "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-stack still denied" \
     "LOOM_GUARD_CLOUD=0" "aws cloudformation delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
@@ -1915,10 +1919,12 @@ assert_allow "Allow 'hazard...delete' prose in a gh pr comment body (#3584)" \
 assert_ask "Ask (not deny) for 'shutdown' inside an aws ec2 flag name (#3584)" \
     "aws ec2 run-instances --instance-initiated-shutdown-behavior stop"
 
-# Regression: the lifecycle/cloud words as STANDALONE commands still DENY.
-assert_deny "Regression (#3584): 'az group delete' as command word still denied" \
+# Regression: the lifecycle words as STANDALONE commands still DENY. The
+# az/gcloud delete words are still CLASSIFIED as command words (#3584); their
+# verdict is now an ask (retiered, Loom #4216 / #914).
+assert_ask "Regression (#3584, retiered #914): 'az group delete' as command word asks" \
     "az group delete my-rg --yes"
-assert_deny "Regression (#3584): 'gcloud ... delete' as command word still denied" \
+assert_ask "Regression (#3584, retiered #914): 'gcloud ... delete' as command word asks" \
     "gcloud compute instances delete my-instance"
 assert_deny "Regression (#3584): standalone 'halt' still denied" \
     "halt"
@@ -1984,7 +1990,7 @@ assert_deny "#3755: 'env FOO=bar halt' still denied after quote-aware split" \
     "env FOO=bar halt"
 assert_deny "#3755: standalone 'halt' still denied" \
     "halt"
-assert_deny "#3755: 'az group delete' command word still denied" \
+assert_ask "#3755 (retiered #914): 'az group delete' command word still classified (now asks)" \
     "az group delete my-rg --yes"
 # Safety floor mirror of strip_literal_text() (#3679): a quoted span carrying a
 # command substitution keeps its separators ACTIVE, so a smuggled lifecycle word
@@ -3433,7 +3439,7 @@ assert_deny "#71 safety: genuine multi-line command with force-push-to-main on a
 assert_deny "#71 safety: genuine multi-line command with halt on a later line still denies" \
     "$(printf 'echo line-one\n%s\necho line-three' "$_ML71_HALT")"
 
-assert_deny "#71 safety: genuine multi-line command with az ... delete on a later line still denies" \
+assert_ask "#71 safety (retiered #914): genuine multi-line command with az ... delete on a later line still asks" \
     "$(printf 'echo line-one\n%s\necho line-three' "$_ML71_AZ")"
 
 # Command substitution / backtick smuggled inside the SAME multi-line quoted
@@ -4232,12 +4238,12 @@ assert_allow_env "REPO_GUARD_SQL=0 allows DROP TABLE" \
     "REPO_GUARD_SQL=0" "mysql -e 'DROP TABLE users;'"
 assert_allow_env "REPO_GUARD_CLOUD=0 allows aws ec2 terminate-instances" \
     "REPO_GUARD_CLOUD=0" "aws ec2 terminate-instances --instance-ids i-1234"
-# Repo Skills refinement: the az/gcloud delete denies are gated by the cloud
-# toggle (first-class teardown for cloud-managing repos), unlike Loom's copy
-# which hard-denied them unconditionally.
-assert_allow_env "REPO_GUARD_CLOUD=0 allows az group delete (gated cloud deny)" \
+# Repo Skills refinement: the az/gcloud delete ask is gated by the cloud
+# toggle (first-class teardown for cloud-managing repos). Loom's copy asks
+# unconditionally; before the retiering (#914) this guard hard-denied instead.
+assert_allow_env "REPO_GUARD_CLOUD=0 allows az group delete (gated cloud ask)" \
     "REPO_GUARD_CLOUD=0" "az group delete my-rg --yes"
-assert_allow_env "REPO_GUARD_CLOUD=0 allows gcloud instances delete (gated cloud deny)" \
+assert_allow_env "REPO_GUARD_CLOUD=0 allows gcloud instances delete (gated cloud ask)" \
     "REPO_GUARD_CLOUD=0" "gcloud compute instances delete my-instance"
 # A skipped cloud reason must never mask a lifecycle deny in the same command.
 assert_deny_env "REPO_GUARD_CLOUD=0: 'az group delete && halt' still denies on halt" \
@@ -10536,6 +10542,194 @@ assert_wc allow "#907: a detached managed worktree's recovery reset still allows
 
 git -C "$CDP907_MAIN" worktree remove --force "$CDP907_WT" >/dev/null 2>&1 || true
 rm -rf "$CDP907_BASE"
+echo ""
+
+# =========================================================================
+# #914 — cloud-delete retiering (Loom #4216)
+#
+# `aws iam delete` and `az`/`gcloud … delete` ask instead of hard-denying. An
+# ask can only stand in for a deny because an unattended session has nobody to
+# answer it and the harness rejects the tool call (the fleet evidence is on
+# issue #914). These cases pin the retiering itself and the two rules that keep
+# it from weakening any hard deny.
+# =========================================================================
+echo -e "${YELLOW}--- #914: cloud-delete retiering (Loom #4216) ---${NC}"
+
+assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
+    "aws iam delete-user --user-name bob"
+assert_ask "#914: aws iam delete-access-key asks" \
+    "aws iam delete-access-key --access-key-id AKIAIOSFODNN7EXAMPLE"
+assert_ask "#914: 'sudo aws iam delete-role' asks" \
+    "sudo aws iam delete-role --role-name admin"
+# Quote-aware / case-insensitive: the catastrophic tier this entry left scanned
+# a dequoted copy case-insensitively, so these spellings were hard denies on
+# main. They run as the same command, so they must ask, never allow (review
+# of #919).
+assert_ask "#914: aws iam \"delete-user\" (double-quoted subcommand) asks" \
+    'aws iam "delete-user" --user-name bob'
+assert_ask "#914: aws iam 'delete-user' (single-quoted subcommand) asks" \
+    "aws iam 'delete-user' --user-name bob"
+assert_ask "#914: aws iam \"delete\"-user (quoted prefix) asks" \
+    'aws iam "delete"-user --user-name bob'
+assert_ask "#914: sudo aws iam \"delete-user\" asks" \
+    'sudo aws iam "delete-user" --user-name bob'
+assert_ask "#914: upper-case AWS IAM DELETE-USER asks" \
+    'AWS IAM DELETE-USER --user-name bob'
+assert_ask "#914: aws iam delete\\-user (backslash-escaped) asks" \
+    'aws iam delete\-user --user-name bob'
+# Command-position coverage: the old unanchored catastrophic entry hard-denied
+# subshells, substitutions, backticks and path-qualified invocations, so they
+# must still ask (under the default config) and never fall to allow (review of
+# #919, second pass).
+assert_ask "#914: subshell (aws iam delete-user) asks" \
+    '(aws iam delete-user --user-name bob)'
+assert_ask "#914: subshell with quoted subcommand asks" \
+    '(aws iam "delete-user" --user-name bob)'
+assert_ask "#914: subshell with upper-case spelling asks" \
+    '(AWS IAM DELETE-USER --user-name bob)'
+assert_ask "#914: command substitution with upper-case spelling asks" \
+    'echo $(AWS IAM DELETE-USER --user-name bob)'
+assert_ask "#914: backtick substitution with upper-case spelling asks" \
+    'echo `AWS IAM DELETE-USER --user-name bob`'
+assert_ask "#914: path-qualified aws with quoted subcommand asks" \
+    '/usr/local/bin/aws iam "delete-user" --user-name bob'
+assert_ask "#914: ./aws iam delete-user asks" \
+    './aws iam delete-user --user-name bob'
+assert_ask "#914: sudo /usr/bin/aws iam delete-user asks" \
+    'sudo /usr/bin/aws iam delete-user --user-name bob'
+# The ungated opt-out promise: guards.cloudCli:false never silences IAM deletion,
+# in any command position.
+for _914_iam_form in '(aws iam delete-user --user-name bob)' \
+                     'echo $(aws iam delete-user --user-name bob)' \
+                     'echo `aws iam delete-user --user-name bob`' \
+                     'cat <(aws iam delete-user --user-name bob)' \
+                     'echo hi >(aws iam delete-user --user-name bob)' \
+                     'if (aws iam delete-user --user-name bob); then echo ok; fi' \
+                     'echo y | (aws iam delete-user --user-name bob)' \
+                     '/usr/local/bin/aws iam delete-user --user-name bob'; do
+    assert_ask_env "#914: REPO_GUARD_CLOUD=0 still asks for '$_914_iam_form'" \
+        "REPO_GUARD_CLOUD=0" "$_914_iam_form"
+done
+# Prose that merely mentions the phrase is not a command position.
+assert_allow "#914: jq prose mentioning aws iam delete-user stays allowed" \
+    "jq -n '{cmd:\"aws iam delete-user\"}'"
+assert_allow "#914: sed pattern mentioning aws iam delete stays allowed" \
+    "sed -n '/aws iam delete/p' file.txt"
+# (The default config still asks via the toggle-gated cloud-cli substring entry;
+# with the cloud toggle off, only the ungated IAM entry could ask, and it must
+# not match a different binary.)
+assert_allow_env "#914: myaws iam delete-user (different binary) is not the ungated IAM ask" \
+    "REPO_GUARD_CLOUD=0" 'myaws iam delete-user --user-name bob'
+assert_allow "#914: aws iam list-users stays allowed" \
+    'aws iam list-users'
+assert_allow "#914: quoted aws iam list-users prose stays allowed" \
+    'echo "aws iam list-users"'
+assert_ask "#914: az group delete asks by default" \
+    "az group delete --name rg1 --yes"
+assert_ask "#914: gcloud instances delete asks by default" \
+    "gcloud compute instances delete vm1"
+
+# Ungated on purpose: a repo that turned the cloud asks off for EC2 churn
+# must still be asked about IAM deletion, while the az/gcloud ask keeps the
+# cloud toggle as its opt-out.
+assert_ask_env "#914: REPO_GUARD_CLOUD=0 keeps aws iam delete an ungated ask" \
+    "REPO_GUARD_CLOUD=0" "aws iam delete-user --user-name bob"
+assert_allow_env "#914: REPO_GUARD_CLOUD=0 still allows az group delete" \
+    "REPO_GUARD_CLOUD=0" "az group delete --name rg1 --yes"
+
+# Mass deletion and stack teardown were never part of the retiering.
+assert_deny "#914: aws s3 rm --recursive stays a hard deny" \
+    "aws s3 rm s3://prod-bucket/data --recursive"
+assert_deny "#914: aws cloudformation delete-stack stays a hard deny" \
+    "aws cloudformation delete-stack --stack-name prod"
+
+# Rule 1 — a lifecycle deny outranks the cloud-delete ask in a compound
+# command, whichever order the two appear in.
+assert_deny_reason_matches "#914: lifecycle deny outranks the cloud-delete ask" \
+    "az group delete --name rg1 --yes && halt" "system lifecycle command: halt"
+assert_deny_reason_matches "#914: lifecycle deny found before the cloud delete too" \
+    "sudo reboot; gcloud compute instances delete vm1" "system lifecycle command: reboot"
+
+# Rule 2 — the cloud-delete confirmation is offered only after every deny tier
+# has run, so granting it can never also wave a hard-denied operation through.
+# The read-tree guard (an opt-in deny tier, and the last one in the scan)
+# stands in for "a later hard deny". Every command here is hook input only.
+# <description> <env VAR=val> <command> <reason regex>
+_914_assert_deny_reason_env() {
+    local description="$1" env_kv="$2" cmd="$3" pattern="$4" output reason
+    TOTAL=$((TOTAL + 1))
+    output=$(run_guard_env "$env_kv" "$cmd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (env: $env_kv)"
+        echo -e "       Expected: deny with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+for _914_cloud in 'az group delete --name rg1 --yes' \
+                  'gcloud compute instances delete vm1' \
+                  'aws iam delete-user --user-name bob'; do
+    _914_assert_deny_reason_env "#914: a read-tree deny outranks the confirmation for '$_914_cloud'" \
+        "REPO_GUARD_GIT_READ_TREE=deny" "$_914_cloud && git read-tree HEAD" "REAL staging index"
+    _914_assert_deny_reason_env "#914: a read-tree deny outranks the confirmation for '$_914_cloud' (reversed)" \
+        "REPO_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD; $_914_cloud" "REAL staging index"
+done
+
+# Rule 3 — with nothing else to object, the deferred confirmation is offered,
+# names what is being deleted, and (az/gcloud only) names the cloud toggle.
+assert_ask_reason_matches "#914: az group delete names the cloud resource deletion" \
+    "az group delete --name rg1 --yes" "cloud resource deletion: az delete"
+assert_ask_reason_matches "#914: the az/gcloud confirmation names the cloud toggle" \
+    "gcloud compute instances delete vm1" "Toggle: set REPO_GUARD_CLOUD=0"
+TOTAL=$((TOTAL + 1))
+_914_iam_out=$(run_guard 'aws iam delete-user --user-name bob')
+_914_iam_reason=$(echo "$_914_iam_out" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+if echo "$_914_iam_out" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
+   [[ "$_914_iam_reason" == *"requires confirmation"* && "$_914_iam_reason" != *"REPO_GUARD_CLOUD=0"* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #914: the IAM confirmation offers no toggle (it is ungated)"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #914: the IAM confirmation offers no toggle (it is ungated)"
+    echo -e "       Got: $_914_iam_out"
+fi
+
+# Rule 4 — log_guard_decision records the retiering: an ask (never a deny) for
+# a lone cloud delete, the ask's own tag, and no ask at all once a deny wins.
+# <command> -> "<decision> <pattern>" from the decision log's last record
+_914_logged_decision() {
+    local log_dir log
+    log_dir=$(mktemp -d 2>/dev/null)
+    log="$log_dir/decisions.log"
+    make_input "$1" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" >/dev/null 2>&1 || true
+    tail -1 "$log" 2>/dev/null | jq -r '"\(.decision) \(.pattern)"' 2>/dev/null || true
+    rm -rf "$log_dir"
+}
+_914_log_expect=(
+    "az group delete --name rg1 --yes|ask cloud-delete-ask"
+    "aws iam delete-user --user-name bob|ask ask:(^|[;&|(\`[:space:]])([^[:space:];&|(\`\"']+/)?aws iam delete"
+    "az group delete --name rg1 --yes && halt|deny lifecycle-or-cloud-delete"
+)
+for _914_row in "${_914_log_expect[@]}"; do
+    TOTAL=$((TOTAL + 1))
+    _914_cmd="${_914_row%%|*}"
+    _914_want="${_914_row#*|}"
+    _914_got="$(_914_logged_decision "$_914_cmd")"
+    if [[ "$_914_got" == "$_914_want" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: #914: decision log records '$_914_want' for '$_914_cmd'"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: #914: decision log records '$_914_want' for '$_914_cmd'"
+        echo -e "       Got: ${_914_got:-<no record>}"
+    fi
+done
 echo ""
 
 # =========================================================================
