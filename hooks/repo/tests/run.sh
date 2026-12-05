@@ -87,6 +87,25 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
+# Hermetic git environment (repo#906): a dispatched agent session carries git
+# config overrides in its ENVIRONMENT — spawn-claude.sh injects
+# GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> — and every
+# `git` call made from here on inherits them: the inline smoke cases' hook
+# invocations, and every delegated suite. With such a pair set, the #9885
+# fetch-recovery cases in test-guard-destructive-force-scope.sh flip from
+# allow to ask (any key does it, even GIT_CONFIG_COUNT=0), so a run started
+# from a dispatched session reports failures a clean shell never shows. Drop
+# the pairs once, here, the same way the commands/repo/tests/ fixtures do
+# (repo#518); a suite that wants an override sets it itself.
+GIT_FIXTURE_LIB="$TESTS_DIR/../../../commands/repo/tests/lib/git-fixture.sh"
+if [[ ! -f "$GIT_FIXTURE_LIB" ]]; then
+    echo "FATAL: git-fixture helper not found at $GIT_FIXTURE_LIB" >&2
+    exit 1
+fi
+# shellcheck source=../../../commands/repo/tests/lib/git-fixture.sh
+. "$GIT_FIXTURE_LIB"
+git_fixture_scrub_env
+
 PASS=0
 FAIL=0
 
