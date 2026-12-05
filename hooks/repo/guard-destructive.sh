@@ -13905,7 +13905,10 @@ fi
 # The one ASK_PATTERNS entry whose confirmation is deferred to the end of the
 # scan rather than offered by the loop below, like the az/gcloud delete branch
 # of the lifecycle/cloud check (issue #914; see pending_cloud_ask).
-_IAM_DELETE_ASK_PATTERN='(^|[;&|[:space:]])aws iam delete'
+# The anchor covers the positions the old unanchored catastrophic entry did:
+# after ( or a backtick (subshell, $(...), <(...), >(...)) and behind an
+# optional path prefix (/usr/local/bin/aws, ./aws).
+_IAM_DELETE_ASK_PATTERN='(^|[;&|(`[:space:]])([^[:space:];&|(`"'"'"']+/)?aws iam delete'
 
 ASK_PATTERNS=(
     # NOTE: the force-op patterns (git push --force / -f / --force-with-lease and

@@ -10577,6 +10577,49 @@ assert_ask "#914: upper-case AWS IAM DELETE-USER asks" \
     'AWS IAM DELETE-USER --user-name bob'
 assert_ask "#914: aws iam delete\\-user (backslash-escaped) asks" \
     'aws iam delete\-user --user-name bob'
+# Command-position coverage: the old unanchored catastrophic entry hard-denied
+# subshells, substitutions, backticks and path-qualified invocations, so they
+# must still ask (under the default config) and never fall to allow (review of
+# #919, second pass).
+assert_ask "#914: subshell (aws iam delete-user) asks" \
+    '(aws iam delete-user --user-name bob)'
+assert_ask "#914: subshell with quoted subcommand asks" \
+    '(aws iam "delete-user" --user-name bob)'
+assert_ask "#914: subshell with upper-case spelling asks" \
+    '(AWS IAM DELETE-USER --user-name bob)'
+assert_ask "#914: command substitution with upper-case spelling asks" \
+    'echo $(AWS IAM DELETE-USER --user-name bob)'
+assert_ask "#914: backtick substitution with upper-case spelling asks" \
+    'echo `AWS IAM DELETE-USER --user-name bob`'
+assert_ask "#914: path-qualified aws with quoted subcommand asks" \
+    '/usr/local/bin/aws iam "delete-user" --user-name bob'
+assert_ask "#914: ./aws iam delete-user asks" \
+    './aws iam delete-user --user-name bob'
+assert_ask "#914: sudo /usr/bin/aws iam delete-user asks" \
+    'sudo /usr/bin/aws iam delete-user --user-name bob'
+# The ungated opt-out promise: guards.cloudCli:false never silences IAM deletion,
+# in any command position.
+for _914_iam_form in '(aws iam delete-user --user-name bob)' \
+                     'echo $(aws iam delete-user --user-name bob)' \
+                     'echo `aws iam delete-user --user-name bob`' \
+                     'cat <(aws iam delete-user --user-name bob)' \
+                     'echo hi >(aws iam delete-user --user-name bob)' \
+                     'if (aws iam delete-user --user-name bob); then echo ok; fi' \
+                     'echo y | (aws iam delete-user --user-name bob)' \
+                     '/usr/local/bin/aws iam delete-user --user-name bob'; do
+    assert_ask_env "#914: REPO_GUARD_CLOUD=0 still asks for '$_914_iam_form'" \
+        "REPO_GUARD_CLOUD=0" "$_914_iam_form"
+done
+# Prose that merely mentions the phrase is not a command position.
+assert_allow "#914: jq prose mentioning aws iam delete-user stays allowed" \
+    "jq -n '{cmd:\"aws iam delete-user\"}'"
+assert_allow "#914: sed pattern mentioning aws iam delete stays allowed" \
+    "sed -n '/aws iam delete/p' file.txt"
+# (The default config still asks via the toggle-gated cloud-cli substring entry;
+# with the cloud toggle off, only the ungated IAM entry could ask, and it must
+# not match a different binary.)
+assert_allow_env "#914: myaws iam delete-user (different binary) is not the ungated IAM ask" \
+    "REPO_GUARD_CLOUD=0" 'myaws iam delete-user --user-name bob'
 assert_allow "#914: aws iam list-users stays allowed" \
     'aws iam list-users'
 assert_allow "#914: quoted aws iam list-users prose stays allowed" \
@@ -10670,7 +10713,7 @@ _914_logged_decision() {
 }
 _914_log_expect=(
     "az group delete --name rg1 --yes|ask cloud-delete-ask"
-    "aws iam delete-user --user-name bob|ask ask:(^|[;&|[:space:]])aws iam delete"
+    "aws iam delete-user --user-name bob|ask ask:(^|[;&|(\`[:space:]])([^[:space:];&|(\`\"']+/)?aws iam delete"
     "az group delete --name rg1 --yes && halt|deny lifecycle-or-cloud-delete"
 )
 for _914_row in "${_914_log_expect[@]}"; do
