@@ -15913,8 +15913,9 @@ primary_checkout_document_only() {
 #   6. Unchanged, out of scope here: (#14973) git/gh inside a child script or
 #      an interpreter argument (`bash -c '...'`); a heredoc body still has its
 #      lines scanned as commands (#15487), so prose in it that begins with
-#      `git commit` denies; a command word that is neither a keyword nor a
-#      known launcher still hides what follows it in the same segment --
+#      `git commit` -- quoted or not (#916) -- denies; a command word that is
+#      neither a keyword nor a known launcher still hides what follows it in
+#      the same segment --
 #      `for f in a; do git commit` is seen because `do` is a keyword, the arm
 #      of a `case` and the body of a shell function are not; and the string
 #      operand of `env -S` is not split into the command it names.
@@ -16469,21 +16470,26 @@ resolve_primary_mutations() {
     # `nice -n 10 git commit`, `env -u K V=1 git commit`); a word right after
     # an option is the operand of that option unless it is the command itself.
     # 0 when the words run out, or a word that is none of these comes first.
+    # The three command words are read after quote removal (#916).
     # PCM_EXT is set when a launcher was crossed: what follows runs as a
     # child process, not as a builtin of this shell. Record the two repository
     # selectors here so the Git option loop can override each one independently.
-    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
+    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, cmdword, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
         j = 1; skipopts = 0; PCM_EXT = 0; PCM_CHILD_CWD = cwd
         while (j <= m) {
             b = toks[j]
-            if (b == "git" || b == "gh" || b == "cd") {
+            # env receives shell words, including a wholly quoted NAME=value.
+            if (envargs) b = pcm_word(b, "argument")
+            # The command word is compared after quote removal (#916), so the
+            # tokens "git", "gh" and g"i"t are the words git and gh. An
+            # unmatched quote or a parameter leaves the word unknown.
+            cmdword = (envargs ? b : pcm_word(b, "literal"))
+            if (cmdword == "git" || cmdword == "gh" || cmdword == "cd") {
                 # A generic launcher may discard assignments or change cwd.
                 if (uncertain || !parsed) for (name in selectors) selectors[name] = UNKNOWN
                 if (uncertain && chdir_seen) PCM_CHILD_CWD = UNKNOWN
                 return j
             }
-            # env receives shell words, including a wholly quoted NAME=value.
-            if (envargs) b = pcm_word(b, "argument")
             if (envargs && (b == "-C" || b == "--chdir" || b ~ /^(-C.|--chdir=)/)) {
                 if (b == "-C" || b == "--chdir") dir = pcm_selector(toks[++j], 0, "literal")
                 else {
@@ -16598,7 +16604,7 @@ resolve_primary_mutations() {
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cmd, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
         if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
@@ -16621,7 +16627,9 @@ resolve_primary_mutations() {
         if (!can_probe) PCM_WRITES = UNKNOWN
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
-        if (toks[1] == "cd") {
+        # toks[1] is the command word pcm_cmdidx() found, quotes included.
+        cmd = pcm_word(toks[1], "literal")
+        if (cmd == "cd") {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
@@ -16637,7 +16645,7 @@ resolve_primary_mutations() {
         # PR head into the checkout and moves it there. Resolved from the
         # segment cwd (a `cd` prefix threads through above; gh has no -C
         # option). Emitted with a marker subcmd the caller denies outright.
-        if (toks[1] == "gh") {
+        if (cmd == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
                 printf "%s\037gh-pr-checkout\037\037\037\037\037\037\n", PCM_CHILD_CWD
@@ -16664,7 +16672,8 @@ resolve_primary_mutations() {
             }
         }
         if (k > m) return cwd
-        sub_ = toks[k]
+        # The subcommand is read after quote removal too (#916): `git "commit"`.
+        sub_ = pcm_word(toks[k], "literal")
         if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
         for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
         if (pcm_only_help(sub_, k+1, m, 0)) return cwd
@@ -17112,10 +17121,23 @@ primary_checkout_is_protected() {
 # "$BR"`) is resolved — before the main/master, ref and path classification,
 # so a legitimate quoted restore or return-to-default is no longer misread as
 # the #14973 catch-all (a false deny).
+# Also denied (#916): the command word and the subcommand with quotes around
+# them — `"git" commit -m z`, `'git' switch other`, `git "commit" -m z`,
+# `"gh" "pr" checkout 7` — and the `cd` that names the checkout is read the
+# same way, so `"cd" <worktree> && git commit -m z` runs in the worktree and
+# is allowed while `"cd" <primary> && git commit -m z` is denied.
+# resolve_primary_mutations() compares those words after quote removal, and
+# the trigger pre-filter admits a quote character on either side of `git`,
+# `gh`, `pr` and `checkout` -- only there, so `g"i"t commit` and `\git
+# commit` still stop at the pre-filter (out of scope, #916). It used to be
+# allowed: the pre-filter wanted a blank behind the `git` word, and the
+# resolver compared the quoted token itself. Quoted text that is not one of
+# those words stays inert (`echo "git commit"`, `x="git commit -m z"`,
+# `echo 'run "git" commit'`).
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
 # =============================================================================
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
-   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
+   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]"'"'"'])((git["'"'"']?[[:space:]].*(checkout|switch|commit))|(gh["'"'"']?[[:space:]].*pr["'"'"']?[[:space:]]+["'"'"']?checkout))' \
    && primary_checkout_mutation_guard_enabled \
    && ! primary_checkout_document_only "$COMMAND"; then
     _pcm_ws_common=""
