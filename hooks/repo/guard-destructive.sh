@@ -10856,6 +10856,10 @@ fi
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
 #     recognized and EXCLUDED — it never writes a file.
+#   - `<>` read-write redirection (#930), in the same three spellings
+#     (`<>file`, `<> file`, `3<>file`): bash opens the target for writing and
+#     creates it when missing, so it is a write target exactly like `>`.
+#     Classified by rw_redir() below.
 #   - `tee <file>...`            — every non-flag argument is a target.
 #   - `sed -i ... <script> <file>...` — only when an -i/-i* flag is present;
 #     the FIRST non-flag argument is assumed to be the sed script, the rest
@@ -11224,15 +11228,57 @@ extract_write_targets() {
     # as well — that costs a resolution this guard was never entitled to make,
     # and re-deriving "which `$` would bash expand" in a third place is exactly
     # the drift the mark_expandable_dollars() header warns is itself a bypass.
+    # rw_redir() -- `<>` read-write redirection (#930). bash opens its target
+    # for reading AND writing and creates it when missing (`cat <> f` leaves
+    # an empty `f`; a descriptor opened this way is written through), so for
+    # this scan it is an OUTPUT redirection, not the stdin redirect the
+    # STDIN-REDIRECTION EXCLUSION used to file it under. Classifies a
+    # quote-MASKED token (mtoks[], so a quoted `>` is never the operator):
+    #   1   bare `<>` / `n<>`             -- the target is the NEXT token
+    #   2   attached `<>file` / `n<>file` -- the target is the rest of the token
+    #   3   `<>` glued to `&`, `(`, `<` or `>` -- bash rejects `<>&x`,
+    #       `<>(x)`, `<><x` and `<>>x` outright: an operator token that names
+    #       no file, and still never a tee/sed/cp/mv/creator operand
+    #   0   not a `<>` operator
+    # Same token-boundary shape as the `>`/`>>` operator tests below.
+    function rw_redir(mt) {
+        if (mt ~ /^[0-9]*<>$/) return 1
+        if (mt ~ /^[0-9]*<>[^ \t&(<>]/) return 2
+        if (mt ~ /^[0-9]*<>/) return 3
+        return 0
+    }
+    # rw_target() -- text of the file the `<>` token at j writes, given its
+    # rw_redir() kind; "" when it names none. The bare form skips an operand
+    # that starts with `&`, `<` or `>`: those bytes begin another operator or
+    # a process substitution (`<> <(cmd)` opens the substitution /dev/fd
+    # path), never a filename -- unquoted they cannot start a word, and a
+    # quoted one reaches mtoks[] behind its quote byte.
+    function rw_target(j, rw,   op) {
+        if (rw == 1) {
+            if (j + 1 > m || mtoks[j+1] ~ /^[&<>]/) return ""
+            return toks[j+1]
+        }
+        if (rw != 2) return ""
+        op = toks[j]
+        sub(/^[0-9]*<>/, "", op)
+        return op
+    }
     # repo#604: the redirections of a cd segment (`>F cd X`, `cd X >F`,
     # `2>F cd X`) open their targets in the PRE-cd cwd, so they are write
     # targets like any other. The cd branch used to `continue` past
     # the redirection scan, which let `>MAIN/evil.sh cd /tmp` through. Same
     # mtoks-based operator test as the general scan; called before curcwd moves.
-    function cd_redir_targets(   j, mt, op) {
+    function cd_redir_targets(   j, mt, op, rw) {
         for (j = 1; j <= m; j++) {
             mt = mtoks[j]
             if (mt == "") continue
+            # `<>` (#930) is the same output redirection here as in the general scan.
+            rw = rw_redir(mt)
+            if (rw) {
+                op = rw_target(j, rw)
+                if (op != "") print curcwd SEP resolve_var(op)
+                continue
+            }
             if (mt ~ /^[0-9]*>>?$/) {
                 if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
                     print curcwd SEP resolve_var(toks[j+1])
@@ -11643,7 +11689,9 @@ extract_write_targets() {
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (toks[j] ~ /^[0-9]*<[^<]/) {
+                } else if (toks[j] ~ /^[0-9]*<[^<>]/) {
+                    # `^<>` is the read-WRITE operator (rw_redir(), #930): an
+                    # output redirection, marked and emitted further down.
                     stdin_redir[j] = 1
                 }
             }
@@ -11688,6 +11736,14 @@ extract_write_targets() {
                 } else if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
                     stdout_redir[j] = 1
                 }
+                # `<>` read-write redirection (#930, rw_redir()) is an output
+                # redirection too: its operator token is never a tee/sed/cp/mv
+                # operand, and the bare form owns the next token as well.
+                # Kind 3 (a form bash rejects) is marked too, so such a token
+                # cannot displace the LAST-operand destination of cp/mv.
+                rw = rw_redir(mt)
+                if (rw > 0) stdout_redir[j] = 1
+                if (rw == 1 && j + 1 <= m && toks[j+1] != "") stdout_redir[j+1] = 1
             }
 
             if (toks[1] == "tee") {
@@ -11754,6 +11810,14 @@ extract_write_targets() {
             for (j = 1; j <= m; j++) {
                 mt = mtoks[j]
                 if (mt == "") continue
+                # `<>` read-write redirection (#930): a write target in every
+                # spelling, except an operand rw_target() refuses.
+                rw = rw_redir(mt)
+                if (rw) {
+                    op = rw_target(j, rw)
+                    if (op != "") print curcwd SEP resolve_var(op)
+                    continue
+                }
                 if (mt ~ /^[0-9]*>>?$/) {
                     # Bare operator token. Dup-to-fd (`> &1`) is recognized by
                     # the NEXT token starting with `&` and excluded.

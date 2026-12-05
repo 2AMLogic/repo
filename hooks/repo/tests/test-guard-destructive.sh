@@ -5263,6 +5263,145 @@ assert_allow "write-confinement: relative write inside the worktree itself allow
 assert_allow "write-confinement: write to unrelated /tmp scratch allows" \
     "echo x > /tmp/wtc-scratch-$$.txt" "$WTC_WT"
 
+# ---- Issue #930: `<>` is a read-WRITE redirection, hence a write target.
+# ---- bash opens its file for reading AND writing and creates it when
+# ---- missing (`cat <> f` leaves an empty `f`; a descriptor opened that way
+# ---- is written through: `exec 3<> f; printf x >&3`). In
+# ---- extract_write_targets() the operator fell between two scans: the
+# ---- stdin-redirect exclusion filed it under `<` (so the tee / sed -i / cp /
+# ---- mv / creator loops skipped its token) and the `>`/`>>` operator scan
+# ---- anchored on `^[0-9]*>>?` never saw it. Both of the issue's repros were
+# ---- therefore ALLOWED from the worktree cwd while the `>` control denied.
+# ---- The deny group pins every spelling (bare / attached / fd-prefixed) at
+# ---- each scan site (operator scan, a cd segment via repo#604's
+# ---- cd_redir_targets(), a command substitution, a same-command $VAR), plus
+# ---- the false-ALLOW operand side: cp/mv and the ln/install creator scan
+# ---- take their destination from the LAST operand, which a trailing bare
+# ---- `<> /tmp/in` displaced (the #5369 `< in` class, through `<>`). The
+# ---- allow group is the no-false-deny floor.
+assert_deny_tag "issue #930: 'cat <> <main checkout target>' (the issue's repro) denies" \
+    "cat <> $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: 'exec 3<> <main checkout target>; printf x >&3' (the issue's repro) denies" \
+    "exec 3<> $WTC_MAIN/evil.sh; printf x >&3" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: control -- 'exec 3> <main checkout target>' denies" \
+    "exec 3> $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: attached '<>target' denies" \
+    "cat <>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: fd-prefixed bare '3<> target' denies" \
+    "cat 3<> $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: fd-prefixed attached '3<>target' denies" \
+    "exec 3<>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: quoted target denies" \
+    "cat <> \"$WTC_MAIN/evil.sh\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: a trailing fd dup after the target changes nothing" \
+    "cat <> $WTC_MAIN/evil.sh 2>&1" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: relative target after cd into the main checkout denies" \
+    "cd $WTC_MAIN && cat <> evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: second segment after '&&' denies" \
+    "true && cat <> $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: target inside a command substitution denies" \
+    "echo \"\$(cat <> $WTC_MAIN/evil.sh)\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: quoted \"\$VAR\" target resolving into the main checkout denies" \
+    "V=\"$WTC_MAIN\"; cat <> \"\$V/evil.sh\"" "$WTC_WT" "worktree-write-confinement"
+# A cd segment's own redirections open in the PRE-cd cwd (repo#604) and are
+# read by cd_redir_targets(), a second site carrying its own operator test.
+assert_deny_tag "issue #930: leading '<> target cd /tmp' denies (repo#604)" \
+    "<> $WTC_MAIN/evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: attached '<>target cd /tmp' denies (repo#604)" \
+    "<>$WTC_MAIN/evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: relative '<> target cd /tmp' from the main checkout denies (repo#604)" \
+    "cd $WTC_MAIN && <> evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+# The false-ALLOW operand side: a trailing bare `<> /tmp/in` displaced the
+# REAL destination, so these were allowed from the worktree cwd.
+assert_deny_tag "issue #930: cp into main checkout with a trailing '<> /tmp/in' denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh <> /tmp/wtc-930-in" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: ln link into main checkout with a trailing '<> /tmp/in' denies" \
+    "ln -s /tmp/src.txt $WTC_MAIN/link <> /tmp/wtc-930-in" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: install into main checkout with a trailing '<> /tmp/in' denies" \
+    "install /tmp/src.txt $WTC_MAIN/prog <> /tmp/wtc-930-in" "$WTC_WT" "worktree-write-confinement"
+# An ATTACHED `<>x` is one token, so it never displaced anything: the real
+# destination was already denied. Safety floor -- same verdict before the fix.
+assert_deny_tag "issue #930 safety: cp into main checkout followed by an attached '<>x' still denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh <>(x)" "$WTC_WT" "worktree-write-confinement"
+# The `<>` target is a write even on a write idiom's own command line.
+assert_deny_tag "issue #930: tee of an out-of-tree file whose command line opens a main-checkout file '<>' denies" \
+    "echo x | tee /tmp/wtc-930-out <> $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #930: touch of an out-of-tree file whose command line opens a main-checkout file '<>' denies" \
+    "touch /tmp/wtc-930-t <> $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+# The deny names the FILE, as the `>` control's does -- never the operator.
+assert_deny_reason_matches "issue #930: the deny names the file opened '<>', not the operator" \
+    "cat <> $WTC_MAIN/evil.sh" \
+    "write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "issue #930: the 'exec 3<>' repro names the file too" \
+    "exec 3<> $WTC_MAIN/evil.sh; printf x >&3" \
+    "write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+
+# ---- Allow: an out-of-tree or in-worktree `<>` target, and every `<>`-like
+# ---- byte sequence that is not an operator or names no file. Most run from
+# ---- the MAIN checkout's own cwd (a sibling managed worktree exists), where
+# ---- a phantom relative target would be cwd-joined into the checkout and
+# ---- denied -- the #340 false-deny condition.
+assert_allow "issue #930: 'cat <> /tmp/rw.txt' (out-of-tree) allows" \
+    "cat <> /tmp/wtc-930-rw.txt" "$WTC_WT"
+assert_allow "issue #930: attached out-of-tree '<>/tmp/rw.txt' allows" \
+    "cat <>/tmp/wtc-930-rw.txt" "$WTC_WT"
+assert_allow "issue #930: fd-prefixed out-of-tree 'exec 3<> /tmp/rw.txt; printf x >&3' allows" \
+    "exec 3<> /tmp/wtc-930-rw.txt; printf x >&3" "$WTC_WT"
+assert_allow "issue #930: relative target inside the acting worktree allows" \
+    "cat <> ./wtc-930-scratch.txt" "$WTC_WT"
+assert_allow "issue #930: absolute target inside the acting worktree allows" \
+    "cat <> $WTC_WT/wtc-930-scratch.txt" "$WTC_WT"
+assert_allow "issue #930: out-of-tree '<> target cd /tmp' allows" \
+    "<> /tmp/wtc-930-rw.txt cd /tmp" "$WTC_WT"
+assert_allow "issue #930: out-of-tree '<>' from the main checkout's own cwd allows" \
+    "cat <> /tmp/wtc-930-rw.txt" "$WTC_MAIN"
+assert_allow "issue #930: cp with out-of-tree operands and a trailing '<> /tmp/in' allows" \
+    "cp /tmp/src.txt /tmp/wtc-930-dst.txt <> /tmp/wtc-930-in" "$WTC_MAIN"
+assert_allow "issue #930: mv with out-of-tree operands and a trailing '<> /tmp/in' allows" \
+    "mv /tmp/wtc-930-dst.txt /tmp/wtc-930-dst2.txt <> /tmp/wtc-930-in" "$WTC_MAIN"
+assert_allow "issue #930: sed -i with a trailing '<> /tmp/in' and an out-of-tree file allows" \
+    "sed -i s/a/b/ /tmp/wtc-930-sed.txt <> /tmp/wtc-930-in" "$WTC_MAIN"
+assert_allow "issue #930: tee of an out-of-tree file with a trailing '<> /tmp/in' allows" \
+    "tee /tmp/wtc-930-out <> /tmp/wtc-930-in" "$WTC_MAIN"
+# A process substitution is not a file (`<> <(cmd)` / `<> >(cmd)` open the
+# substitution's /dev/fd path), and `<>` glued to `&`, `(`, `<` or `>` is a
+# bash syntax error that names nothing. Neither may become a phantom target
+# nor be read as an idiom operand that displaces a real one.
+assert_allow "issue #930: '<> <(cmd)' targets a process substitution, not a file" \
+    "cat <> <(echo hi)" "$WTC_MAIN"
+assert_allow "issue #930: '<> >(cmd)' targets a process substitution, not a file" \
+    "cat <> >(echo hi)" "$WTC_MAIN"
+assert_allow "issue #930: '<>' glued to '(' is neither a target nor a cp operand" \
+    "cp /tmp/src.txt /tmp/wtc-930-dst.txt <>(x)" "$WTC_MAIN"
+assert_allow "issue #930: '<>' glued to '&' is neither a target nor a cp operand" \
+    "cp /tmp/src.txt /tmp/wtc-930-dst.txt <>&x" "$WTC_MAIN"
+assert_allow "issue #930: '<>' glued to '<' is neither a target nor a cp operand" \
+    "cp /tmp/src.txt /tmp/wtc-930-dst.txt <><x" "$WTC_MAIN"
+assert_allow "issue #930: '<>' glued to '(' is not a creator operand either" \
+    "touch /tmp/wtc-930-t <>(x)" "$WTC_MAIN"
+# Quoted `<>` is data.
+assert_allow "issue #930: a quoted '<>' is data, not an operator" \
+    "echo \"cat <> $WTC_MAIN/evil.sh\"" "$WTC_MAIN"
+assert_allow "issue #930: '<>' inside a commit message is data" \
+    "git commit -m \"a <> b\"" "$WTC_MAIN"
+assert_allow "issue #930: perl's diamond operator '<>' in a single-quoted script is data" \
+    "perl -e 'while (<>) { print }'" "$WTC_MAIN"
+
+# ---- Floor: a plain stdin redirect keeps its #5369 behavior -- the file
+# ---- read FROM is never a write target, and never displaces a real one. ----
+assert_allow "#5369 floor: 'cat < <main checkout file>' reads, and allows" \
+    "cat < $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "#5369 floor: attached 'cat <file' reads, and allows" \
+    "cat <$WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "#5369 floor: fd-prefixed 'cat 0< file' reads, and allows" \
+    "cat 0< $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "#5369 floor: 'tee /tmp/f.md < /tmp/in' from the main checkout allows" \
+    "tee /tmp/wtc-930-f.md < /tmp/wtc-930-in" "$WTC_MAIN"
+assert_allow "#5369 floor: reading the main checkout to write out-of-tree allows" \
+    "sort < $WTC_MAIN/input.txt > /tmp/wtc-930-out.txt" "$WTC_WT"
+assert_deny_tag "#5369 floor: a trailing '< /tmp/in' does not displace cp's main-checkout destination" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh < /tmp/wtc-930-in" "$WTC_WT" "worktree-write-confinement"
+
 # ---- Issue #340: `tee <target> >/dev/null` (and the equivalent spaced
 # ---- `> /dev/null`) must allow exactly like `tee <target>` alone, even
 # ---- though a sibling managed worktree exists elsewhere in the repo (the
