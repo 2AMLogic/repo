@@ -518,6 +518,197 @@ assert_allow_env "git commit help behind a launcher is allowed" "$AGENT" "timeou
 assert_allow_env "bash -c carrying git commit stays out of scope (#14973)" "$AGENT" \
     "bash -c 'git commit -m z'" "$PC_REPO"
 
+# --- #916: the command word and the subcommand under quotes ---
+# Quote removal makes `"git" commit -m z` and `'git' commit -m z` the same
+# command as `git commit -m z`, and `git "commit" -m z` the same subcommand.
+# The trigger pre-filter wanted a blank directly behind the `git` word, and
+# resolve_primary_mutations() compared the quoted token itself, so neither was
+# a record and both were allowed in the primary. The pre-filter now admits a
+# quote character on either side of `git`, `gh`, `pr` and `checkout`, and the
+# resolver reads the command word, the subcommand and the `cd` after quote
+# removal. Every primary row has a worktree control.
+assert_deny_env "\"git\" commit in primary is denied" "$AGENT" '"git" commit -m z' "$PC_REPO"
+assert_deny_env "'git' commit in primary is denied" "$AGENT" "'git' commit -m z" "$PC_REPO"
+assert_deny_env "\"git\" \"commit\" in primary is denied" "$AGENT" '"git" "commit" -m z' "$PC_REPO"
+assert_deny_env "git \"commit\" in primary is denied" "$AGENT" 'git "commit" -m z' "$PC_REPO"
+assert_deny_env "git 'commit' in primary is denied" "$AGENT" "git 'commit' -m z" "$PC_REPO"
+assert_deny_env "\"git\" switch <branch> in primary is denied" "$AGENT" '"git" switch other' "$PC_REPO"
+assert_deny_env "'git' switch <branch> in primary is denied" "$AGENT" "'git' switch other" "$PC_REPO"
+assert_deny_env "\"git\" checkout <branch> in primary is denied" "$AGENT" '"git" checkout other' "$PC_REPO"
+assert_deny_env "'git' checkout -b in primary is denied" "$AGENT" "'git' checkout -b x" "$PC_REPO"
+assert_deny_env "git \"checkout\" <branch> in primary is denied" "$AGENT" 'git "checkout" other' "$PC_REPO"
+assert_deny_env "\"git\" checkout --detach in primary is denied" "$AGENT" '"git" checkout --detach' "$PC_REPO"
+assert_deny_env "\"gh\" pr checkout in primary is denied" "$AGENT" '"gh" pr checkout 7' "$PC_REPO"
+assert_deny_env "'gh' pr checkout in primary is denied" "$AGENT" "'gh' pr checkout 7" "$PC_REPO"
+assert_deny_env "\"gh\" \"pr\" checkout in primary is denied" "$AGENT" '"gh" "pr" checkout 7' "$PC_REPO"
+assert_deny_env "gh \"pr\" checkout in primary is denied" "$AGENT" 'gh "pr" checkout 7' "$PC_REPO"
+assert_deny_env "gh pr \"checkout\" in primary is denied" "$AGENT" 'gh pr "checkout" 7' "$PC_REPO"
+assert_deny_env "\"gh\" with a global flag before pr checkout in primary is denied" "$AGENT" \
+    '"gh" -R 2AMLogic/loom pr checkout 7' "$PC_REPO"
+assert_deny_env "\"git\" -C <primary> commit from a worktree cwd is denied" "$AGENT" \
+    "\"git\" -C $PC_REPO commit -m z" "$PC_WT"
+assert_deny_env "cd <primary> && \"git\" commit from a worktree cwd is denied" "$AGENT" \
+    "cd $PC_REPO && \"git\" commit -m z" "$PC_WT"
+assert_deny_env "a later substitution does not hide a quoted command word" "$AGENT" \
+    '"git" commit -m "$(date)"' "$PC_REPO"
+# A parameterized command word behind env stays unknown: pcm_cmdidx() and
+# pcm_seg() decode it the same way, so it is not misread as git (PR #923).
+assert_allow_env "env \"\$X\" with X=cd is not read as git" "$AGENT" \
+    'X=cd; env "$X" commit; echo "git commit"' "$PC_REPO"
+assert_allow_env "env \"\$X\" with X=gh is not read as git" "$AGENT" \
+    'X=gh; env "$X" commit; echo "git commit"' "$PC_REPO"
+assert_allow_env "env \"\$X\" checkout -b with X=cd is not read as git" "$AGENT" \
+    'X=cd; env "$X" checkout -b feat2; echo "git commit"' "$PC_REPO"
+assert_deny_env "env \"git\" commit in primary is still denied" "$AGENT" \
+    'env "git" commit -m z' "$PC_REPO"
+# Where the command word may stand is unchanged: past a keyword or a launcher,
+# in a process substitution, and inside a LIVE command substitution (#15505).
+assert_deny_env "\"git\" commit after if/then in primary is denied" "$AGENT" \
+    "if true; then \"git\" commit -m z; fi" "$PC_REPO"
+assert_deny_env "time 'git' commit in primary is denied" "$AGENT" "time 'git' commit -m z" "$PC_REPO"
+assert_deny_env "command \"git\" commit in primary is denied" "$AGENT" 'command "git" commit -m z' "$PC_REPO"
+assert_deny_env "timeout 5 'git' commit in primary is denied" "$AGENT" "timeout 5 'git' commit -m z" "$PC_REPO"
+assert_deny_env "\"git\" commit inside a process substitution in primary is denied" "$AGENT" \
+    'diff <("git" commit -m z) f' "$PC_REPO"
+assert_deny_env "quoted command word inside a double-quoted substitution is denied" "$AGENT" \
+    'echo "$("git" commit -m z)"' "$PC_REPO"
+assert_deny_env "quoted subcommand inside an unquoted substitution is denied" "$AGENT" \
+    'echo $(git "commit" -m z)' "$PC_REPO"
+assert_deny_env "quoted command word inside a backtick substitution is denied" "$AGENT" \
+    'echo "`"git" commit -m z`"' "$PC_REPO"
+assert_deny_env "quoted command word in a substitution that is an if-condition is denied" "$AGENT" \
+    "if \$('git' commit -m z); then echo y; fi" "$PC_REPO"
+# A quoted `cd` is the builtin too, so it names the checkout the mutation runs
+# in. It used to be skipped: a quoted cd to <primary> left the commit recorded
+# against the worktree cwd and was allowed.
+assert_deny_env "\"cd\" <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "\"cd\" $PC_REPO && git commit -m z" "$PC_WT"
+assert_deny_env "'cd' <primary> && \"git\" commit from a worktree cwd is denied" "$AGENT" \
+    "'cd' $PC_REPO && \"git\" commit -m z" "$PC_WT"
+assert_deny_env "\"cd\" \"<primary>\" && git commit from a worktree cwd is denied" "$AGENT" \
+    "\"cd\" \"$PC_REPO\" && git commit -m z" "$PC_WT"
+assert_deny_env "time \"cd\" <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "time \"cd\" $PC_REPO && git commit -m z" "$PC_WT"
+assert_deny_env "a quoted cd to <primary> inside a substitution from a worktree cwd is denied" "$AGENT" \
+    "echo \"\$(\"cd\" $PC_REPO && git commit -m z)\"" "$PC_WT"
+assert_deny_env "env \"cd\" <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
+    "env \"cd\" $PC_WT && git commit -m z" "$PC_REPO"
+assert_deny_env "timeout 5 \"cd\" <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
+    "timeout 5 \"cd\" $PC_WT && git commit -m z" "$PC_REPO"
+# The same shapes inside a linked worktree, and a quoted cd into one.
+assert_allow_env "\"git\" commit inside a worktree is allowed" "$AGENT" '"git" commit -m x' "$PC_WT"
+assert_allow_env "git 'commit' inside a worktree is allowed" "$AGENT" "git 'commit' -m x" "$PC_WT"
+assert_allow_env "'git' switch <branch> inside a worktree is allowed" "$AGENT" "'git' switch other" "$PC_WT"
+assert_allow_env "\"git\" checkout -b inside a worktree is allowed" "$AGENT" '"git" checkout -b y' "$PC_WT"
+assert_allow_env "\"gh\" pr checkout inside a worktree is allowed" "$AGENT" '"gh" pr checkout 7' "$PC_WT"
+assert_allow_env "cd <worktree> && \"git\" commit from primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT && \"git\" commit -m x" "$PC_REPO"
+assert_allow_env "cd <worktree> && a quoted command word in a substitution is allowed" "$AGENT" \
+    "cd $PC_WT && echo \"\$(\"git\" commit -m z)\"" "$PC_REPO"
+assert_allow_env "\"cd\" <worktree> && git commit from primary cwd is allowed" "$AGENT" \
+    "\"cd\" $PC_WT && git commit -m x" "$PC_REPO"
+assert_allow_env "\"cd\" \"<worktree>\" && \"git\" commit from primary cwd is allowed" "$AGENT" \
+    "\"cd\" \"$PC_WT\" && \"git\" commit -m x" "$PC_REPO"
+assert_allow_env "time 'cd' <worktree> && git commit from primary cwd is allowed" "$AGENT" \
+    "time 'cd' $PC_WT && git commit -m x" "$PC_REPO"
+assert_allow_env "\"cd\" <worktree> in a while condition moves the loop body" "$AGENT" \
+    "while \"cd\" $PC_WT; do git commit -m z; break; done" "$PC_REPO"
+assert_allow_env "a quoted cd to <worktree> inside a substitution from the primary cwd is allowed" "$AGENT" \
+    "echo \"\$(\"cd\" $PC_WT && git commit -m z)\"" "$PC_REPO"
+assert_allow_env "env \"cd\" <worktree> is not the builtin: a worktree commit after it is allowed" "$AGENT" \
+    "env \"cd\" $PC_WT && git commit -m z" "$PC_WT"
+# Legitimate primary-clone shapes, spelled with the command word quoted.
+assert_allow_env "\"git\" checkout main in primary is allowed" "$AGENT" '"git" checkout main' "$PC_REPO"
+assert_allow_env "\"git\" checkout 'main' (quoted default branch) is allowed" "$AGENT" \
+    "\"git\" checkout 'main'" "$PC_REPO"
+assert_allow_env "git \"switch\" main in primary is allowed" "$AGENT" 'git "switch" main' "$PC_REPO"
+assert_allow_env "\"git\" checkout -B main origin/main is allowed" "$AGENT" \
+    '"git" checkout -B main origin/main' "$PC_REPO"
+assert_allow_env "\"git\" checkout -- <file> restore is allowed" "$AGENT" '"git" checkout -- somefile' "$PC_REPO"
+assert_allow_env "git \"checkout\" <path> (not a ref) is allowed" "$AGENT" 'git "checkout" somefile' "$PC_REPO"
+assert_allow_env "\"git\" checkout of a tracked file deleted from the worktree is allowed" "$AGENT" \
+    '"git" checkout gonefile' "$PC_REPO"
+assert_allow_env "\"git\" checkout \"<path with spaces>\" is allowed" "$AGENT" '"git" checkout "space file"' "$PC_REPO"
+assert_allow_env "\"git\" checkout '<quoted pathspec>' is allowed" "$AGENT" "\"git\" checkout '*.md'" "$PC_REPO"
+assert_allow_env "\"git\" commit -h is allowed" "$AGENT" '"git" commit -h' "$PC_REPO"
+assert_allow_env "git \"commit\" --help is allowed" "$AGENT" 'git "commit" --help' "$PC_REPO"
+# Quoted text that is not one of those words stays inert, wherever a quote
+# now lets it past the pre-filter.
+assert_allow_env "single-quoted text mentioning a quoted git commit is inert" "$AGENT" \
+    "echo '\"git\" commit -m x'" "$PC_REPO"
+assert_allow_env "double-quoted text mentioning a quoted git commit is inert" "$AGENT" \
+    'echo "\"git\" commit -m x"' "$PC_REPO"
+assert_allow_env "a quoted command word after prose inside single quotes is inert" "$AGENT" \
+    "echo 'run \"git\" commit -m x'" "$PC_REPO"
+assert_allow_env "a quoted command word after a keyword inside double quotes is inert" "$AGENT" \
+    "echo \"then 'git' commit -m z\"" "$PC_REPO"
+assert_allow_env "quoted text mentioning a quoted gh checkout is inert" "$AGENT" "echo 'gh pr \"checkout\" 7'" "$PC_REPO"
+assert_allow_env "a quoted command word in a grep pattern is inert" "$AGENT" "grep '\"git\" commit' f" "$PC_REPO"
+assert_allow_env "a single-quoted assignment value is inert" "$AGENT" "x='\"git\" commit -m z'" "$PC_REPO"
+assert_allow_env "a double-quoted assignment value the pre-filter's quote admits is inert" "$AGENT" \
+    'X="git commit -m z"' "$PC_REPO"
+assert_allow_env "a single-quoted assignment value naming gh pr checkout is inert" "$AGENT" "X='gh pr checkout 7'" "$PC_REPO"
+assert_allow_env "a quoted echo carrying a quoted git commit is inert" "$AGENT" '"echo" "\"git\" commit -m x"' "$PC_REPO"
+assert_allow_env "single-quoted text inside a live substitution is inert (#15505)" "$AGENT" \
+    "echo \"\$(echo '\"git\" commit -m z')\"" "$PC_REPO"
+assert_allow_env "single-quoted text with a quoted subcommand inside a live substitution is inert" "$AGENT" \
+    "echo \"\$(echo 'git \"commit\" -m z')\"" "$PC_REPO"
+assert_allow_env "operator session \"git\" commit (no agent env) is untouched" "" '"git" commit -m x' "$PC_REPO"
+# Documentation that quotes the command word is exempt before the resolver
+# runs (#15487, #15504), exactly like its bare spelling. Each form's
+# executable control still denies.
+qcat_doc="cat > $PC_WT/examples.md <<'EOF'
+\"git\" commit -m x
+| 'gh' pr checkout 7 |
+EOF"
+qverdict_doc="./.loom/scripts/post-verdict.sh 1 approved abc --body-file - <<'EOF'
+| \"git\" commit -m x |
+EOF"
+qissue_doc="gh issue create --title t --body 'line one
+\"git\" checkout nosuchref
+'"
+qcomment_doc="gh issue comment 1 --body 'line one
+\"git\" commit -m z
+'"
+qpr_doc="gh pr create --title t --body 'line one
+\"git\" commit -m z
+'"
+# A body that itself spells 'git' needs the close-escape-reopen idiom, so the
+# literal apostrophes stay part of one inert word.
+qcomment_lit_doc="gh issue comment 1 --body 'line one
+'\"'\"'git'\"'\"' commit -m z
+'"
+qci_doc="./.loom/scripts/create-issue.sh --title t --body-file - <<'EOF'
+'git' commit -m z
+EOF"
+assert_allow_env "quoted cat heredoc quotes the command word" "$AGENT" "$qcat_doc" "$PC_REPO"
+assert_allow_env "quoted verdict stdin quotes the command word" "$AGENT" "$qverdict_doc" "$PC_REPO"
+assert_allow_env "single-quoted multiline gh issue body quotes the command word" "$AGENT" "$qissue_doc" "$PC_REPO"
+assert_allow_env "gh issue comment --body quotes the command word" "$AGENT" "$qcomment_doc" "$PC_REPO"
+assert_allow_env "gh pr create --body quotes the command word" "$AGENT" "$qpr_doc" "$PC_REPO"
+assert_allow_env "a body whose text carries literal apostrophes around git is inert" "$AGENT" "$qcomment_lit_doc" "$PC_REPO"
+assert_allow_env "create-issue.sh stdin quotes the command word" "$AGENT" "$qci_doc" "$PC_REPO"
+assert_deny_env "quoted heredoc fed to bash executes the quoted command word" "$AGENT" \
+    "bash <<'EOF'
+\"git\" checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "multiline bash -c argument with a quoted command word executes" "$AGENT" \
+    "bash -c '
+\"git\" checkout nosuchref
+'" "$PC_REPO"
+assert_deny_env "quoted command word committed after the closing body quote" "$AGENT" \
+    "gh issue create --body 'line one
+line two' && \"git\" commit -m x" "$PC_REPO"
+assert_deny_env "quoted PR checkout after a semicolon" "$AGENT" \
+    "gh issue comment 1 --body 'line one
+line two'; \"gh\" pr checkout 7" "$PC_REPO"
+assert_deny_env "quoted checkout after the heredoc terminator" "$AGENT" \
+    "cat > $PC_WT/examples.md <<'EOF'
+literal
+EOF
+\"git\" checkout nosuchref" "$PC_REPO"
+unset qcat_doc qverdict_doc qissue_doc qcomment_doc qpr_doc qcomment_lit_doc qci_doc
+
 # --- #15523 gap 2: a `cd` that is not a cd of the line ---
 # The cwd was one scalar threaded through every segment of every line, so a
 # `cd` written inside a heredoc body, a `( ... )` group or a pipeline element
@@ -1003,7 +1194,9 @@ assert_allow_env "git checkout - inside a worktree is allowed" "$AGENT" "git che
 # (the tag is the JSONL record's pattern field, #3772 — same seam the
 # decision-log suite asserts on, see test-guard-destructive-decision-log.sh)
 for _pcm_probe in "gh --repo 2AMLogic/loom pr checkout 7:primary-checkout-mutation:gh-pr-checkout" \
-                  "git checkout -:primary-checkout-mutation:checkout"; do
+                  "git checkout -:primary-checkout-mutation:checkout" \
+                  "\"git\" commit -m z:primary-checkout-mutation:commit" \
+                  "'gh' pr checkout 7:primary-checkout-mutation:gh-pr-checkout"; do
     _pcm_cmd="${_pcm_probe%%:*}"
     _pcm_want="${_pcm_probe#*:}"
     _pcm_dl="$(mktemp)"
