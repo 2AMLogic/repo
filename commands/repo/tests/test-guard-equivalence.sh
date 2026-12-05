@@ -124,6 +124,8 @@ declare -a DECLARED_DIVERGENCES=(
     # are still IN the corpus (guard-equivalence-cases.txt), which makes them
     # the regression net for the retiering: reverting it brings them back as
     # UNDECLARED stricter divergences, and they name themselves.
+    "aws iam \"delete-user\" --user-name bob|#914 review: canonical asks on a quoted IAM delete subcommand (the ask entry scans a dequoted copy); the vendored copy allows it. Same command to the shell as the bare form."
+    "AWS IAM DELETE-USER --user-name bob|#914 review: canonical asks on the upper-case spelling (the IAM ask entry is case-insensitive, as the catastrophic tier it left was); the vendored copy allows it."
     "rm -rf \"/\"|repo#197: canonical dequotes inert spans AFTER sink-aware redaction, so quoting an operative argument no longer defeats the literal catastrophic patterns. The vendored copy still allows this; it is the same command to the shell as the bare form."
     "rm -rf '/'|repo#197: single-quoted form of the row above; same fix, same rationale."
     "git push --force origin \"main\"|repo#197: quoting the branch name downgraded a hard deny to a mere ask in both guards. Canonical now denies; the vendored copy still asks."

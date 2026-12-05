@@ -13980,13 +13980,26 @@ ASK_PATTERNS=(
     '(^|[;&|[:space:]])cat.*/\.aws/credentials'
 )
 
+# The IAM entry used to sit in ALWAYS_BLOCK_PATTERNS, which scans
+# case-insensitively over a dequoted copy as well (repo#197). Moving it here must
+# not hand that coverage back: a quoted subcommand, a quoted prefix of it, or an
+# upper-case spelling all still run. Scan THIS entry only, case-insensitively,
+# over both the raw and a dequoted copy of the ask scan text. Case-insensitivity
+# stays scoped to this entry; the rest of the ask tier is unchanged.
+_ASK_SCAN_DEQUOTED="$COMMAND_ASK_SCAN"
+if [[ "$COMMAND_ASK_SCAN" == *'"'* || "$COMMAND_ASK_SCAN" == *"'"* || "$COMMAND_ASK_SCAN" == *'\'* ]]; then
+    # Fail toward the raw copy: an awk failure only loses the dequoted pass.
+    _ASK_SCAN_DEQUOTED=$(dequote_inert_spans "$COMMAND_ASK_SCAN") || _ASK_SCAN_DEQUOTED="$COMMAND_ASK_SCAN"
+fi
+
 for pattern in "${ASK_PATTERNS[@]}"; do
-    if echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern"; then
-        if [[ "$pattern" == "$_IAM_DELETE_ASK_PATTERN" ]]; then
+    if [[ "$pattern" == "$_IAM_DELETE_ASK_PATTERN" ]]; then
+        if echo "$COMMAND_ASK_SCAN" | grep -qiE "$pattern" || \
+           echo "$_ASK_SCAN_DEQUOTED" | grep -qiE "$pattern"; then
             pending_cloud_ask "IAM credential deletion: aws iam delete" "ask:$pattern"
-        else
-            ask "Command requires confirmation: $COMMAND" "ask:$pattern"
         fi
+    elif echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern"; then
+        ask "Command requires confirmation: $COMMAND" "ask:$pattern"
     fi
 done
 

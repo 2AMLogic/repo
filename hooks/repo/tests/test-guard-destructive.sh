@@ -10561,6 +10561,26 @@ assert_ask "#914: aws iam delete-access-key asks" \
     "aws iam delete-access-key --access-key-id AKIAIOSFODNN7EXAMPLE"
 assert_ask "#914: 'sudo aws iam delete-role' asks" \
     "sudo aws iam delete-role --role-name admin"
+# Quote-aware / case-insensitive: the catastrophic tier this entry left scanned
+# a dequoted copy case-insensitively, so these spellings were hard denies on
+# main. They run as the same command, so they must ask, never allow (review
+# of #919).
+assert_ask "#914: aws iam \"delete-user\" (double-quoted subcommand) asks" \
+    'aws iam "delete-user" --user-name bob'
+assert_ask "#914: aws iam 'delete-user' (single-quoted subcommand) asks" \
+    "aws iam 'delete-user' --user-name bob"
+assert_ask "#914: aws iam \"delete\"-user (quoted prefix) asks" \
+    'aws iam "delete"-user --user-name bob'
+assert_ask "#914: sudo aws iam \"delete-user\" asks" \
+    'sudo aws iam "delete-user" --user-name bob'
+assert_ask "#914: upper-case AWS IAM DELETE-USER asks" \
+    'AWS IAM DELETE-USER --user-name bob'
+assert_ask "#914: aws iam delete\\-user (backslash-escaped) asks" \
+    'aws iam delete\-user --user-name bob'
+assert_allow "#914: aws iam list-users stays allowed" \
+    'aws iam list-users'
+assert_allow "#914: quoted aws iam list-users prose stays allowed" \
+    'echo "aws iam list-users"'
 assert_ask "#914: az group delete asks by default" \
     "az group delete --name rg1 --yes"
 assert_ask "#914: gcloud instances delete asks by default" \
