@@ -2870,10 +2870,15 @@ force_plain_fetch_at_start() {
     for var in "${!GIT_@}"; do
         case "$var" in
             GIT_PAGER|GIT_TERMINAL_PROMPT|GIT_AUTHOR_*|GIT_COMMITTER_*|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM) ;;
+            # Config carriers (repo#909): admitted only because every key they
+            # inject is listed by the `config --name-only --list` below, so it
+            # meets the same key list as a key from a config file. A malformed
+            # pair fails that lookup, and the function, closed.
+            GIT_CONFIG_COUNT|GIT_CONFIG_KEY_*|GIT_CONFIG_VALUE_*|GIT_CONFIG_PARAMETERS) ;;
             *) return 1 ;;
         esac
     done
-    keys=$(git -C "$dir" config --name-only --list) || return 1
+    keys=$(git -C "$dir" config --name-only --list 2>/dev/null) || return 1
     url=$(git -C "$dir" ls-remote --get-url origin) || return 1  # local config lookup
     refspec=$(git -C "$dir" config --get-all remote.origin.fetch) || [[ $? == 1 ]] || return 1
     [[ -z "$refspec" || "$refspec" == '+refs/heads/*:refs/remotes/origin/*' ]] || return 1
@@ -2885,7 +2890,7 @@ force_plain_fetch_at_start() {
     while IFS= read -r key; do
         case "$key" in
             core.repositoryformatversion|core.bare|core.filemode|core.logallrefupdates|core.ignorecase|core.precomposeunicode) ;;
-            color.ui|extensions.worktreeconfig|init.defaultbranch|safe.directory|user.name|user.email) ;;
+            color.ui|extensions.worktreeconfig|init.defaultbranch|safe.directory|user.name|user.email|user.useconfigonly) ;;
             branch.*.remote|branch.*.merge|remote.origin.url|remote.origin.fetch) ;;
             credential.helper) [[ "$url" == origin ]] || return 1 ;;
             *) return 1 ;;
