@@ -72,6 +72,19 @@ GUARD="${LOOM_GUARD_OVERRIDE:-$REPO_ROOT/hooks/repo/guard-destructive.sh}"
 # shellcheck source=../../../commands/repo/tests/lib/git-fixture.sh
 . "$REPO_ROOT/commands/repo/tests/lib/git-fixture.sh"
 git_fixture_scrub_env
+# The override trio is not the only inherited GIT_* name that flips those cases
+# (repo#906 review): the guard's plain-fetch recovery (force_plain_fetch_at_start)
+# refuses any GIT_* variable outside a short allowlist, and a dispatched session
+# also exports GIT_EDITOR=true. Drop every GIT_* name the guard would not admit,
+# keeping exactly its allowlist (so deliberate GIT_CONFIG_GLOBAL/SYSTEM=/dev/null
+# suppression survives). Cases that test a GIT_* variable inject it per call.
+for _gd_var in "${!GIT_@}"; do
+    case "$_gd_var" in
+        GIT_PAGER|GIT_TERMINAL_PROMPT|GIT_AUTHOR_*|GIT_COMMITTER_*|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM) ;;
+        *) unset "$_gd_var" ;;
+    esac
+done
+unset _gd_var
 
 # Hermetic default cwd (#7808). The guard resolves REPO_ROOT from the hook
 # input's cwd (git rev-parse --show-toplevel) and reads THAT repo's
