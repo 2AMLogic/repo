@@ -104,7 +104,16 @@ for form in unquoted quoted; do
     assert_not_contains "reinstall does not treat the $form SessionStart entry as foreign" "$INST_OUT" "A handoff SessionStart hook is already wired"
     SS_AFTER_N="$(jq '[.hooks.SessionStart[]?.hooks[]?] | length' "$T/.claude/settings.json")"
     assert_eq "reinstall does not duplicate the $form SessionStart entry" "$SS_BEFORE_N" "$SS_AFTER_N"
-    assert_eq "reinstall leaves SessionStart $form settings.json untouched" "$SS_BEFORE" "$(cksum <"$T/.claude/settings.json")"
+    if [[ "$form" == quoted ]]; then
+        assert_eq "reinstall leaves SessionStart $form settings.json untouched" "$SS_BEFORE" "$(cksum <"$T/.claude/settings.json")"
+    else
+        # A bare entry is rewritten to the quoted form (see the section below),
+        # once: the next reinstall changes nothing.
+        assert_eq "reinstall quotes every bare SessionStart entry" "" "$(ss_cmds "$T" | grep -v '^"' || true)"
+        SS_HEALED="$(cksum <"$T/.claude/settings.json")"
+        HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
+        assert_eq "a second reinstall leaves the healed settings.json untouched" "$SS_HEALED" "$(cksum <"$T/.claude/settings.json")"
+    fi
 
     T="$SCRATCH/ss-uninst-$form"; mkdir -p "$T"; git_fixture_init "$T"
     HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
@@ -113,6 +122,45 @@ for form in unquoted quoted; do
     assert_contains "uninstall lists the $form SessionStart entry" "$OUT" "  .claude/settings.json SessionStart handoff entry"
     assert_not_contains "uninstall removes the $form SessionStart entry" "$(ss_cmds "$T")" "session-start-handoff.sh"
 done
+
+# -- our hook commands are written quoted --
+# A hook command is run by a shell. Written bare, ${CLAUDE_PROJECT_DIR}/... is
+# split at the first space of a checkout path that has one, the shell tries to
+# run the part before it, and the hook never starts: no handoff note, and for
+# the guard no guard. Fleet Judges reproduced this on the Repo Skills install
+# PRs of 2026-12-04 (e.g. 2AMLogic/gf180-rcosc#589).
+echo ""; echo "-- hook commands are quoted, and run in a path with a space --"
+all_cmds() { jq -r '[.hooks.PreToolUse[]?.hooks[]?.command, .hooks.SessionStart[]?.hooks[]?.command] | join("\n")' "$1/.claude/settings.json"; }
+
+T="$SCRATCH/dir with space/fresh"; mkdir -p "$T"; git_fixture_init "$T"
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
+assert_eq "a fresh install wires three hook commands" "3" "$(all_cmds "$T" | grep -c .)"
+assert_eq "a fresh install writes every hook command quoted" "" "$(all_cmds "$T" | grep -v '^".*"$' || true)"
+
+SS_CMD="$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$T/.claude/settings.json")"
+GUARD_CMD="$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$T/.claude/settings.json")"
+run_hook() { ( cd "$T" && CLAUDE_PROJECT_DIR="$T" HOME="$FAKE_HOME" bash -c "$1" <<<"$2" >/dev/null 2>&1 ); echo $?; }
+assert_eq "the quoted SessionStart command starts in a path with a space" "0" "$(run_hook "$SS_CMD" '{"source":"startup"}')"
+assert_eq "the quoted guard command starts in a path with a space" "0" \
+    "$(run_hook "$GUARD_CMD" '{"tool_name":"Bash","tool_input":{"command":"true"}}')"
+BARE_RC="$(run_hook "${SS_CMD//\"/}" '{"source":"startup"}')"
+if [[ "$BARE_RC" == 126 || "$BARE_RC" == 127 ]]; then ok "the bare form of the same command cannot start there"
+else no "the bare form of the same command cannot start there" "exit $BARE_RC"; fi
+
+# An install made by an earlier installer: bare entries, next to someone else's.
+jq --arg u "$UNRELATED" '
+    (.hooks.PreToolUse[]?.hooks[]?.command, .hooks.SessionStart[]?.hooks[]?.command) |= gsub("^\"|\"$"; "") |
+    .hooks.SessionStart += [{matcher: "startup", hooks: [{type: "command", command: $u}]}]
+  ' "$T/.claude/settings.json" >"$T/.claude/settings.json.new" && mv "$T/.claude/settings.json.new" "$T/.claude/settings.json"
+assert_eq "fixture: no command is quoted before the reinstall" "" "$(all_cmds "$T" | grep '^"' || true)"
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
+assert_eq "reinstall quotes our three bare commands" "3" "$(all_cmds "$T" | grep -c '^".*skills/repo/hooks/.*"$')"
+assert_contains "reinstall leaves someone else's bare command as it was" "$(all_cmds "$T")" "$UNRELATED"
+assert_not_contains "reinstall does not quote someone else's command" "$(all_cmds "$T")" "\"$UNRELATED\""
+assert_eq "reinstall adds no entry while healing" "4" "$(all_cmds "$T" | grep -c .)"
+HEALED="$(cksum <"$T/.claude/settings.json")"
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
+assert_eq "a second reinstall is a no-op on the healed settings.json" "$HEALED" "$(cksum <"$T/.claude/settings.json")"
 
 echo ""
 echo "  Total:  $TOTAL"

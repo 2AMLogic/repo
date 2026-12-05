@@ -547,18 +547,25 @@ if command -v jq >/dev/null 2>&1; then
     }
     S="$T_REPO/.claude/settings.json"
     ABS_CMD="$T_REPO/$REL"
+    quoted() { jq -c 'map(.hooks |= map(.command = "\"" + .command + "\""))' <<<"$1"; }
 
     seed "$ABS_CMD" "$ABS_CMD"; BEFORE="$(jq -c .hooks.SessionStart "$S")"
     OUT="$(cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" 2>&1)"
     assert_contains "absolute-spelling wiring is satisfied: install leaves settings.json unchanged (idempotent path, not foreign deferral)" "$OUT" "already wired in .claude/settings.json (no change)"
-    assert_eq "absolute-spelling wiring is satisfied: install leaves settings.json unchanged" \
+    # Recognised as ours, so nothing is added; the bare command is quoted in
+    # place (this fixture's path has a space, which a bare command cannot survive).
+    assert_eq "absolute-spelling wiring is satisfied: install only quotes the commands" \
+        "$(quoted "$BEFORE")" "$(jq -c .hooks.SessionStart "$S")"
+    BEFORE="$(jq -c .hooks.SessionStart "$S")"
+    (cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" >/dev/null 2>&1)
+    assert_eq "absolute-spelling wiring, once quoted: install leaves settings.json unchanged" \
         "$BEFORE" "$(jq -c .hooks.SessionStart "$S")"
 
     seed "$ABS_CMD" "\${CLAUDE_PROJECT_DIR}/$REL"; BEFORE="$(jq -c .hooks.SessionStart "$S")"
     OUT="$(cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" 2>&1)"
     assert_contains "mixed spellings across the two matchers are both satisfied (idempotent path, not foreign deferral)" "$OUT" "already wired in .claude/settings.json (no change)"
-    assert_eq "mixed spellings across the two matchers are both satisfied" \
-        "$BEFORE" "$(jq -c .hooks.SessionStart "$S")"
+    assert_eq "mixed spellings across the two matchers are both satisfied (only quoted)" \
+        "$(quoted "$BEFORE")" "$(jq -c .hooks.SessionStart "$S")"
 
     seed "$ABS_CMD" "/elsewhere/$REL"
     (cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" >/dev/null 2>&1)

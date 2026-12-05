@@ -629,8 +629,10 @@ assert_contains  "non-git cwd: falls back to cwd as root" "$CTX" "$NOGIT/.claude
 echo ""
 echo "-- install.sh / uninstall.sh settings.json wiring --"
 # ---------------------------------------------------------------------------
-SS_CMD='${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-start-handoff.sh'
-GUARD_CMD='${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/guard-destructive.sh'
+# install.sh writes its hook commands in double quotes, so a checkout path with
+# a space cannot split them.
+SS_CMD='"${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-start-handoff.sh"'
+GUARD_CMD='"${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/guard-destructive.sh"'
 
 count_entries() {  # <settings> <command> -> total number of matching hook entries
     jq --arg c "$2" '[(.hooks.SessionStart // [])[] | (.hooks // [])[] | select(.command == $c)] | length' "$1"
