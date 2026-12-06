@@ -11384,7 +11384,11 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    # The assembled awk program exceeds Linux's per-argument limit once #932
+    # and #957 combine (~132 KB > MAX_ARG_STRLEN). Stream it through a separate
+    # descriptor (same pattern as parse_force_ops) so stdin carries only the command.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" \
+        -f <(printf '%s' "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -12562,7 +12566,7 @@ extract_write_targets() {
             if (pend_unknown) { curcwd = UNK; altcwd = "" }
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
