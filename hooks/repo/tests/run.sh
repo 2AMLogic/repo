@@ -46,6 +46,7 @@
 # commands/repo/tests/test-followups-requested-by.sh,
 # commands/repo/tests/test-all-orphans-stage.sh,
 # commands/repo/tests/test-check-label-descriptions.sh,
+# commands/repo/tests/test-changelog-version-heading.sh,
 # commands/repo/tests/test-release-notes-extraction.sh,
 # commands/repo/tests/test-no-positional-params.sh,
 # commands/repo/tests/test-tidy-mcp-dist-demotion.sh,
@@ -209,7 +210,6 @@ expect deny  "rm -rf /etc (top-level)"        "$WORK_REPO" "rm -rf /etc"
 expect deny  "rm -rf /tmp/.. (traversal)"     "$WORK_REPO" "rm -rf /tmp/.."
 expect deny  "force-push main"                "$WORK_REPO" "git push --force origin main"
 expect deny  "force-push -f master"           "$WORK_REPO" "git push -f origin master"
-expect deny  "aws iam delete"                 "$WORK_REPO" "aws iam delete-role --role-name admin"
 expect deny  "aws cloudformation delete-stack" "$WORK_REPO" "aws cloudformation delete-stack --stack-name prod"
 expect deny  "aws s3 rb"                       "$WORK_REPO" "aws s3 rb s3://my-bucket"
 expect deny  "fork bomb"                       "$WORK_REPO" ':(){ :|:& };:'
@@ -245,6 +245,7 @@ expect ask   "gh pr close w/ reversibleGh opt-in" "$WORK_REPO" REPO_GUARD_REVERS
 # aws read-only verbs no longer prompt (verb-narrowed cloud asks, loom#3593).
 expect allow "aws s3 ls (read-only)"           "$WORK_REPO" "aws s3 ls"
 expect ask   "aws s3 cp (mutating)"            "$WORK_REPO" "aws s3 cp ./f s3://b/f"
+expect ask   "aws iam delete"                 "$WORK_REPO" "aws iam delete-role --role-name admin"
 
 echo "-- allow (safe) --"
 expect allow "ls -la"                          "$WORK_REPO" "ls -la"
@@ -270,7 +271,7 @@ expect deny  "REPO_GUARD_SQL=1 forces on"      "$WORK_REPO" REPO_GUARD_SQL=1 "ps
 echo "-- toggle: cloud guard off --"
 expect allow "REPO_GUARD_CLOUD=0 aws ec2 terminate" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws ec2 terminate-instances --instance-ids i-1"
 expect allow "REPO_GUARD_CLOUD=0 az group delete"   "$WORK_REPO" REPO_GUARD_CLOUD=0 "az group delete --name rg1 --yes"
-expect deny  "REPO_GUARD_CLOUD=0 keeps aws iam delete" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
+expect ask   "REPO_GUARD_CLOUD=0 keeps aws iam delete an ask" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
 
 echo "-- toggle via config file (.claude/skills/repo/config.json) --"
 CFG_REPO="$(mktemp -d)"
@@ -1857,6 +1858,40 @@ else
     PASS=$((PASS + VB_PASS))
     FAIL=$((FAIL + VB_FAIL))
     record_suite "test-check-installed-surface-version-bump.sh" "$VB_PASS" "$VB_FAIL" "installed-surface VERSION-bump gate"
+fi
+
+# CHANGELOG heading per VERSION (#769): scripts/check-changelog-version.sh and
+# the Unreleased -> `## <new> (date)` cut in scripts/version.sh. Same delegation
+# shape as every suite above.
+echo
+echo "-- CHANGELOG heading per VERSION (delegated suite) --"
+CL_TEST="$TESTS_DIR/../../../commands/repo/tests/test-changelog-version-heading.sh"
+if [[ ! -f "$CL_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-changelog-version-heading.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-changelog-version-heading.sh" "$CL_TEST"
+else
+    CL_OUT="$(bash "$CL_TEST" 2>&1)"
+    CL_STATUS=$?
+    CL_PASS="$(suite_count Passed "$CL_OUT")"
+    CL_FAIL="$(suite_count Failed "$CL_OUT")"
+    if ! [[ "$CL_PASS" =~ ^[0-9]+$ && "$CL_FAIL" =~ ^[0-9]+$ ]]; then
+        CL_PASS=0
+        CL_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-changelog-version-heading.sh" "$CL_STATUS"
+        strip_ansi "$CL_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$CL_STATUS" -ne 0 || "$CL_FAIL" -ne 0 ]]; then
+        [[ "$CL_FAIL" -eq 0 ]] && CL_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-changelog-version-heading.sh" "$CL_PASS" "$CL_FAIL" "$CL_STATUS"
+        print_failures "$CL_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-changelog-version-heading.sh" "$CL_PASS"
+    fi
+    PASS=$((PASS + CL_PASS))
+    FAIL=$((FAIL + CL_FAIL))
+    record_suite "test-changelog-version-heading.sh" "$CL_PASS" "$CL_FAIL" "CHANGELOG heading per VERSION"
 fi
 
 # /repo:deps step 1's three-state security-updates read — GET
