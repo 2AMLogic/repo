@@ -7702,16 +7702,25 @@ wt_write_tmp_cwd_loop_var_safe() {
     # already exists on disk. A pre-existing symlink at a candidate filename (or
     # a scratch directory that itself resolves into a protected checkout) would
     # redirect the write, so validate the scratch directory and every candidate
-    # path, final component included, before granting the exception.
-    local rcwd cand val
-    rcwd=$(realpath -m -- "$cwd" 2>/dev/null) || return 1
+    # path, final component included, before granting the exception. Uses
+    # physical_abs_path() (realpath -m is GNU-only and fails on macOS/BSD) after
+    # rejecting any non-directory or broken symlink along the /tmp/* prefix.
+    local rcwd cand val _p="$cwd"
+    while [[ "$_p" == /tmp/* ]]; do
+        if [[ -L "$_p" || -e "$_p" ]] && [[ ! -d "$_p" ]]; then
+            return 1
+        fi
+        _p="${_p%/*}"
+    done
+    rcwd=$(physical_abs_path "$cwd") || return 1
     [[ -n "$rcwd" ]] || return 1
     _wt_in_protected_area "$rcwd" && return 1
     while IFS= read -r val; do
         [[ -n "$val" ]] || continue
         cand="$cwd/$val$suffix"
         [[ -L "$cand" ]] && return 1
-        cand=$(realpath -m -- "$cand" 2>/dev/null) || return 1
+        cand=$(physical_abs_path "$cand") || return 1
+        [[ -n "$cand" ]] || return 1
         _wt_in_protected_area "$cand" && return 1
     done <<< "${verdict#*$'\n'}"
     return 0

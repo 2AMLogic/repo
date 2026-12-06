@@ -11170,7 +11170,35 @@ assert_allow "#891 (control): same loop in a scratch dir with no pre-existing li
     "cd $_L891_OK && for name in a b; do echo x > \"\$name.gds\"; done" "$_WT16468_REPO"
 assert_deny "#891: conditional cd inside a loop body leaves the cwd unknown for a later relative write" \
     "for d in a b; do [ -d $_L891_OK ] && cd $_L891_OK; echo x > evil.sh; done" "$_WT16468_REPO"
-rm -rf "$_L891_DIR" "$_L891_OK"
+_L891_SYM="${_L891_DIR}_sym"
+_L891_DANG="${_L891_DIR}_dang"
+ln -s "$_WT16468_REPO" "$_L891_SYM"
+ln -s "$_WT16468_REPO/nonexistent_dir" "$_L891_DANG"
+assert_deny "#891: scratch dir symlinked to checkout stays denied" \
+    "cd $_L891_SYM && for name in a b; do echo x > \"\$name.gds\"; done" "$_WT16468_REPO"
+assert_deny "#891: dangling symlink at scratch dir into checkout stays denied" \
+    "cd $_L891_DANG && for name in a b; do echo x > \"\$name.gds\"; done" "$_WT16468_REPO"
+_L891_BIN=$(mktemp -d /tmp/loom-891-bin-XXXXXX)
+cat > "$_L891_BIN/realpath" <<'EOF'
+#!/bin/sh
+# Simulate BSD/macOS realpath: reject GNU -m and fail on non-existent paths.
+for arg in "$@"; do
+    case "$arg" in -*) exit 1 ;; esac
+    [ -e "$arg" ] || exit 1
+done
+exit 0
+EOF
+chmod +x "$_L891_BIN/realpath"
+assert_allow_env "#891: non-existent scratch-loop dir allows under BSD realpath (no -m)" \
+    "PATH=$_L891_BIN:$PATH" \
+    'mkdir -p /tmp/klt_probe && cd /tmp/klt_probe && for name in a b; do echo x > "$name.gds"; done' "$_WT16468_REPO"
+assert_allow_env "#891: existing scratch dir with non-existent loop candidates allows under BSD realpath" \
+    "PATH=$_L891_BIN:$PATH" \
+    "cd $_L891_OK && for name in a b; do echo x > \"\$name.gds\"; done" "$_WT16468_REPO"
+assert_deny_env "#891: candidate symlink into checkout still denies under BSD realpath" \
+    "PATH=$_L891_BIN:$PATH" \
+    "cd $_L891_DIR && for name in a b; do echo x > \"\$name.gds\"; done" "$_WT16468_REPO"
+rm -rf "$_L891_DIR" "$_L891_OK" "$_L891_SYM" "$_L891_DANG" "$_L891_BIN"
 
 # --- 3j. #13180 Champion state files directly under git-common-dir ---
 _CD16468='$(git rev-parse --git-common-dir)'
