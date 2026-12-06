@@ -9336,241 +9336,214 @@ _MASKHEREDOC_AWK='
 # a later line equals the word.
 #
 # Also not recognized: `<<<` (a here-string), an empty delimiter, an
-# unterminated quote in the word, and a word that a trailing backslash
-# continues onto the next line.
+# unterminated or continued word, locale or backquote expansion, ANSI-C
+# escapes, and complex expressions inside a delimiter. These return the
+# unresolved result for the entire word.
 #
 # _hd_wordstart(PREV) -- true when PREV, the byte before a word, lets a word
 # begin there: start of line, a blank, a separator, or a grouping character.
 function _hd_wordstart(prev) {
     return prev == "" || prev == " " || prev == "\t" || prev == ";" ||
-           prev == "&" || prev == "|" || prev == "(" || prev == ")" || prev == "{"
+           prev == "&" || prev == "|" || prev == "(" || prev == ")" || prev == "<" || prev == ">"
 }
-# _hd_line_begin() / _hd_line_end(LINE) -- bracket one line of the masking
-# loops: begin it from the state the previous line ended in and publish the
-# state it ends in for the next one. The state lives in HD_*_CARRY; unset (or
-# reset to 0 / ""), it means a fresh line.
+# The stack has one byte per opening delimiter. a/b are arithmetic
+# parentheses/brackets, p/t are command substitutions/backquotes, g is a shell
+# group, and v is a compound array assignment. Capitals resume double quotes
+# on exit. Looking only at the innermost frame suspends the outer arithmetic
+# while a substitution is open, including across physical lines.
 function _hd_line_begin() {
-    HD_AR_BASE = HD_AR_CARRY + 0
-    HD_BR_BASE = HD_BR_CARRY + 0
     HD_Q_BASE = HD_Q_CARRY
     HD_STK_BASE = HD_STK_CARRY
 }
-function _hd_line_end(LINE) {
-    _hd_walk(LINE, length(LINE) + 1)
-    HD_AR_CARRY = HD_AR_DEPTH
-    HD_BR_CARRY = HD_BR_DEPTH
+function _hd_line_end(line) {
+    _hd_walk(line, length(line) + 1)
     HD_Q_CARRY = HD_QUOTE
     HD_STK_CARRY = HD_STK
+    HD_PREFIX_CARRY = HD_NEXT_PREFIX
+    HD_PREV_CARRY = HD_NEXT_PREV
 }
-# _hd_walk(LINE, LIMIT) -- walk LINE as shell through byte LIMIT (exclusive;
-# pass length(LINE) + 1 for the whole line) and publish where that leaves
-# what a `<<` depends on (#1023):
-#   HD_AR_DEPTH  arithmetic contexts left open. `$((`, and a bare `((` in
-#                command position, count 2, so that a nested single `(` steps
-#                by one and `))` closes its own opener; `$[` counts 1 and `]`
-#                closes it. While this is above 0 a `<<` is a left shift.
-#   HD_BR_DEPTH  `$[` contexts left open.
-#   HD_QUOTE     the quote still open at LIMIT ("" = none). A `<<` found
-#                inside one is quoted text, not an operator.
-#   HD_STK       the `$(` and backquote contexts still open at LIMIT, one
-#                byte each, innermost last: p / d for `$(` and t / u for a
-#                backquote; d / u mean a double quote was open outside it and
-#                resumes when it closes.
-# All four start from HD_*_BASE, the state the previous line left, so an
-# arithmetic expression, a quoted string or a substitution spanning lines is
-# still recognized on the line the `<<` is on.
-#
-# Only what can open or close those contexts is tracked. A bare `((` opens
-# an arithmetic command only outside quotes and where a command can start,
-# so a `((` that is merely text (`"(( not arithmetic"`, `${x//((/y}`) never
-# opens anything. A command substitution or a backquote span is a context of
-# its own: quoting, comments and arithmetic inside it start fresh. A `#` at
-# the start of a word ends the walk: the rest of the line is a comment.
-function _hd_walk(LINE, LIMIT,   j, n, c, c2, t, d, b, q, stk, pp, prev, SQ, DQ, BT) {
-    SQ = sprintf("%c", 39)    # single quote
-    DQ = sprintf("%c", 34)    # double quote
-    BT = sprintf("%c", 96)    # backquote
-    d = HD_AR_BASE + 0
-    b = HD_BR_BASE + 0
+# Bash recognizes an indexed assignment word in command position. A bracket
+# in an ordinary argument (echo values[1 ...) does not have that meaning.
+function _hd_assignment_name(prefix) {
+    return prefix ~ /^[ \t]*((if|then|elif|else|while|until|do|!|[{]|[a-zA-Z_][a-zA-Z_0-9]*=[^ \t;&|()]*)[ \t]+)*[a-zA-Z_][a-zA-Z_0-9]*$/
+}
+function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
     q = HD_Q_BASE
     stk = HD_STK_BASE
-    n = length(LINE)
-    if (LIMIT < n) n = LIMIT - 1
-    prev = ""
-    j = 1
-    while (j <= n) {
-        c = substr(LINE, j, 1)
-        c2 = substr(LINE, j + 1, 1)
-        t = substr(stk, length(stk), 1)    # innermost context
+    HD_LITERAL = 0
+    start = 1
+    prefix = HD_PREFIX_CARRY
+    prev = HD_PREV_CARRY
+    HD_NEXT_PREFIX = HD_NEXT_PREV = ""
+    for (j = 1; j < limit; j++) {
+        c = substr(line, j, 1)
+        nc = substr(line, j + 1, 1)
+        top = substr(stk, length(stk), 1)
+        t = tolower(top)
         if (q == SQ) {
             if (c == SQ) q = ""
-            j++; prev = c
-            continue
-        }
-        # `\x` quotes x. prev becomes x, so the `(` of an escaped `$((` does
-        # not look like the start of a word.
-        if (c == "\\") { j += 2; prev = c2; continue }
-        if (q == DQ) {
-            if (c == DQ) { q = ""; j++; prev = c; continue }
-        } else {
-            if (c == SQ || c == DQ) { q = c; j++; prev = c; continue }
-            if (c == "#" && _hd_wordstart(prev)) break
-        }
-        if (c == "$") {
-            if (c2 == "(" && substr(LINE, j + 2, 1) == "(") {
-                d += 2; j += 3; prev = ""
-                continue
+        } else if (c == "\\") {
+            # Backslash-newline joins words and preserves command position.
+            if (nc == "") {
+                HD_NEXT_PREFIX = prefix substr(line, start, j - start)
+                HD_NEXT_PREV = prev
+                break
             }
-            if (c2 == "[") { b++; j += 2; prev = ""; continue }
-            if (c2 == "(") {
-                stk = stk (q == DQ ? "d" : "p")
-                pp[length(stk)] = 1
-                q = ""
-                j += 2; prev = ""
-                continue
+            # In double quotes only shell-special bytes are escaped.
+            if (q == "" || nc == DQ || nc == BT || nc == "$" || nc == "\\") {
+                if (++j == limit) HD_LITERAL = 1
             }
-            j++; prev = c
+            prev = "x"
             continue
-        }
-        if (c == BT) {
-            if (t == "t" || t == "u") {
-                q = (t == "u") ? DQ : ""
-                stk = substr(stk, 1, length(stk) - 1)
+        } else if (c == DQ || (c == SQ && q == "")) {
+            q = (q == "") ? c : ""
+        } else if (c == "$" && nc == "(") {
+            if (substr(line, j + 2, 1) == "(") {
+                stk = stk (q == DQ ? "Aa" : "aa")
+                j += 2
             } else {
-                stk = stk (q == DQ ? "u" : "t")
-                q = ""
+                stk = stk (q == DQ ? "P" : "p")
+                j++
+                prefix = ""; start = j + 1
             }
-            j++; prev = ""
+            q = ""; prev = ""
             continue
-        }
-        if (c == "(") {
-            if (q == "" && c2 == "(" && _hd_wordstart(prev)) {
-                d += 2; j += 2; prev = ""
-                continue
+        } else if (c == "$" && (nc == "[" || (nc == "{" &&
+                   match(substr(line, j), /^[$][{][!#]?[A-Za-z_][A-Za-z_0-9]*\[/)))) {
+            # A legacy arithmetic expansion or a parameter subscript.
+            j += (nc == "[" ? 1 : RLENGTH - 1)
+            stk = stk (q == DQ ? "B" : "b")
+            q = ""; prev = ""
+            continue
+        } else if (c == BT) {
+            if (t == "t") {
+                stk = substr(stk, 1, length(stk) - 1)
+                q = (top == "T" ? DQ : "")
+                prev = "x"
+            } else {
+                stk = stk (q == DQ ? "T" : "t")
+                q = ""; prev = ""
+                prefix = ""; start = j + 1
             }
-            # A paren is arithmetic while arithmetic is open, else a paren of
-            # the enclosing substitution -- unless it is quoted text.
-            if (d > 0) d++
-            else if (q == "" && (t == "p" || t == "d")) pp[length(stk)]++
-            j++; prev = c
             continue
-        }
-        if (c == ")") {
-            if (c2 == ")" && d >= 2) { d -= 2; j += 2; prev = c; continue }
-            if (d > 0) d--
-            else if (q == "" && (t == "p" || t == "d")) {
-                if (pp[length(stk)] <= 1) {
-                    q = (t == "d") ? DQ : ""
-                    stk = substr(stk, 1, length(stk) - 1)
-                } else pp[length(stk)]--
+        } else if (q == "") {
+            if (c == "#" && t != "a" && t != "b" && _hd_wordstart(prev)) {
+                HD_LITERAL = 1
+                break
             }
-            j++; prev = c
-            continue
+            if (c == "(") {
+                if (t == "a" || t == "b") stk = stk "a"
+                else if (nc == "(" && _hd_wordstart(prev)) { stk = stk "aa"; j++ }
+                else if (prev == "=" && _hd_assignment_name(prefix substr(line, start, j - 1 - start))) stk = stk "v"
+                else stk = stk "g"
+                prefix = ""; start = j + 1
+            } else if (c == "[") {
+                if (t == "a" || t == "b" || (t == "v" && _hd_wordstart(prev)) ||
+                    _hd_assignment_name(prefix substr(line, start, j - start))) stk = stk "b"
+            } else if ((c == ")" && (t == "p" || t == "g" || t == "a" || t == "v")) ||
+                       (c == "]" && t == "b")) {
+                stk = substr(stk, 1, length(stk) - 1)
+                q = (top != t ? DQ : "")
+                if (t != "g") { prev = "x"; continue }
+            } else if (c == ";" || (c == "|" && prev != ">") ||
+                       (c == "&" && prev != ">" && prev != "<")) {
+                prefix = ""; start = j + 1
+            }
         }
-        if (c == "[") { if (b > 0) b++; j++; prev = c; continue }
-        if (c == "]") { if (b > 0) b--; j++; prev = c; continue }
-        j++; prev = c
+        prev = c
     }
-    HD_AR_DEPTH = d
-    HD_BR_DEPTH = b
     HD_QUOTE = q
     HD_STK = stk
 }
-function heredoc_delim_at(line, p,   start, j, n, c, w, quoted, subst, dollar, bq, SQ, DQ, BT) {
-    SQ = sprintf("%c", 39)    # single quote
-    DQ = sprintf("%c", 34)    # double quote
-    BT = sprintf("%c", 96)    # backquote
+# These balanced spellings contribute their literal bytes, including blanks.
+# Only accept simple contents. Quoting, command grammar (e.g. case patterns)
+# or nested constructs need a shell parser to locate the matching closer.
+function _hd_literal_group(rest,   op, end, k, inner) {
+    op = substr(rest, 2, 1)
+    end = (op == "(" ? ")" : (op == "{" ? "}" : "]"))
+    k = index(rest, end)
+    if (!k) return 0
+    inner = substr(rest, 3, k - 3)
+    if (inner !~ /^[A-Za-z0-9_.\/:+=%,@ \t-]*$/ ||
+        (op == "(" && inner ~ /(^|[ \t])case([ \t]|$)/)) return 0
+    return k
+}
+function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
     HEREDOC_DELIM_QUOTED = 0
-    start = p + 2
-    # `<<<` is a herestring, never a heredoc opener.
-    if (substr(line, start, 1) == "<") return ""
-    if (substr(line, start, 1) == "-") start++
-    while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
-    # A `<<` inside an open arithmetic context is a left shift (SHIFT OR
-    # OPENER above).
+    j = p + 2
+    if (substr(line, j, 1) == "<") return ""
+    if (substr(line, j, 1) == "-") j++
+    while (substr(line, j, 1) == " " || substr(line, j, 1) == "\t") j++
     _hd_walk(line, p)
-    if (HD_AR_DEPTH > 0 || HD_BR_DEPTH > 0) return ""
-    # Inside a backquote span the backquote that closes it also ends the word.
-    bq = substr(HD_STK, length(HD_STK), 1)
-    bq = (bq == "t" || bq == "u")
+    top = tolower(substr(HD_STK, length(HD_STK), 1))
+    if (HD_LITERAL || top == "a" || top == "b") return ""
     n = length(line)
-    w = ""
-    quoted = 0
-    subst = 0     # a `$(` opened inside the word and not yet closed
-    dollar = 0    # the last byte taken was an unquoted `$`
-    j = start
     while (j <= n) {
         c = substr(line, j, 1)
-        # An unquoted blank or metacharacter ends the word, except that a
-        # `$(` brings its own parens: the delimiter of `<<$(X)` is `$(X)`.
-        if (c == "(" && (subst > 0 || dollar)) subst++
-        else if (c == ")" && subst > 0) subst--
-        else if (c == BT && bq) break
-        else if (c == " " || c == "\t" || c == ";" || c == "&" || c == "|" ||
-                 c == "<" || c == ">" || c == "(" || c == ")") break
-        # A `#` that would START the word is a comment and leaves no delimiter.
-        else if (c == "#" && w == "" && !quoted) break
-        else if (c == "\\") {
-            # `\x` quotes x. A backslash at the end of the line continues the
-            # word on the next line, which this reader does not follow.
-            dollar = 0
-            j++
-            if (j > n) break
-            w = w substr(line, j, 1)
-            quoted = 1
-            j++
+        nc = substr(line, j + 1, 1)
+        if (c == BT && top == "t") break
+        if (((c == "$" || c == "<" || c == ">") && nc == "(") ||
+            (c == "$" && (nc == "{" || nc == "["))) {
+            len = _hd_literal_group(substr(line, j))
+            if (!len) return ""
+            w = w substr(line, j, len)
+            j += len
             continue
         }
-        else if (c == SQ) {
-            dollar = 0
-            j++
-            while (j <= n && substr(line, j, 1) != SQ) { w = w substr(line, j, 1); j++ }
-            if (j > n) return ""
-            j++
+        if (nc == "(" && c ~ /^[@*?!+]$/) return ""  # possible extended glob
+        if (c ~ /^[ \t;&|<>()]$/ || (c == "#" && w == "" && !quoted)) break
+        if (c == BT || (c == "$" && nc == DQ)) return ""
+        if (c == "\\") {
+            if (++j > n) return ""
+            w = w nc
             quoted = 1
-            continue
-        }
-        else if (c == DQ) {
-            dollar = 0
-            j++
-            while (j <= n && substr(line, j, 1) != DQ) {
-                c = substr(line, j, 1)
-                # In a here-document delimiter bash drops a backslash inside
-                # double quotes before `$`, `"` and `\`, and keeps it before
-                # anything else (a backtick included).
-                if (c == "\\" && j < n) {
-                    c = substr(line, j + 1, 1)
-                    if (c == "$" || c == DQ || c == "\\") j++
-                }
-                w = w substr(line, j, 1)
-                j++
+        } else if (c == SQ || (c == "$" && nc == SQ)) {
+            ansi = (c == "$")
+            if (ansi) j++
+            for (j++; j <= n && (c = substr(line, j, 1)) != SQ; j++) {
+                if (ansi && c == "\\") return ""
+                w = w c
             }
             if (j > n) return ""
-            j++
             quoted = 1
-            continue
+        } else if (c == DQ) {
+            for (j++; j <= n && (c = substr(line, j, 1)) != DQ; j++) {
+                nc = substr(line, j + 1, 1)
+                if (c == "\\" && (nc == "$" || nc == DQ || nc == "\\" || nc == BT)) {
+                    c = nc
+                    j++
+                } else if (c == BT || (c == "$" && (nc == "(" || nc == "{" || nc == "["))) {
+                    # Quotes nested inside an expansion belong to that expansion.
+                    if (c == BT || !(len = _hd_literal_group(substr(line, j)))) return ""
+                    c = substr(line, j, len)
+                    j += len - 1
+                }
+                w = w c
+            }
+            if (j > n) return ""
+            quoted = 1
+        } else {
+            w = w c
         }
-        # `$` and a backtick are ordinary bytes here: bash never expands the
-        # delimiter word, so `<<$X` ends at a line reading `$X`.
-        w = w c
-        dollar = (c == "$")
         j++
     }
-    if (w == "") return ""
-    # A bare digit word found inside a quote is not an operator at all (SHIFT
-    # OR OPENER above): keep refusing it.
-    if (!quoted && substr(w, 1, 1) ~ /^[0-9]$/ && HD_QUOTE != "") return ""
-    HEREDOC_DELIM_QUOTED = quoted
+    if (w == "" || (!quoted && w ~ /^[0-9]/ && HD_QUOTE != "")) return ""
+    HEREDOC_DELIM_QUOTED = quoted + 0
     return w
 }
 function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
-    HD_AR_CARRY = 0
-    HD_BR_CARRY = 0
     HD_Q_CARRY = ""
     HD_STK_CARRY = ""
+    HD_PREFIX_CARRY = HD_PREV_CARRY = ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         _hd_line_begin()
@@ -9970,10 +9943,9 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
     if (gh_body) {
         for (i = 2; i <= nl; i++) start[i] = start[i-1] + length(lines[i-1]) + 1
     }
-    HD_AR_CARRY = 0
-    HD_BR_CARRY = 0
     HD_Q_CARRY = ""
     HD_STK_CARRY = ""
+    HD_PREFIX_CARRY = HD_PREV_CARRY = ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         _hd_line_begin()

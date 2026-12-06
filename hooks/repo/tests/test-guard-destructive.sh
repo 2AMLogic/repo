@@ -11260,6 +11260,64 @@ _wtc1023_check "#1023: a backslash-quoted heredoc inside an unquoted command sub
 _wtc1023_check "#1023: a quoted (( inside a substitution on the opener line does not stop the masking" \
     "$(_wtc1023_cmd 'echo "$(x "((" y)" <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
 
+# Probe the production reader directly. Each line before the last establishes
+# shell context. The last << on the final line is the candidate under test.
+_wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1023_read() { # description, input, expected delimiter, expected quote flag
+    local actual expected="$3|$4" status=0
+    actual=$(printf '%s\n' "$2" | awk "$_wtc1023_reader"'
+        NR > 1 { _hd_line_end(line) }
+        { line = $0; _hd_line_begin() }
+        END {
+            p = 0
+            while ((off = index(substr(line, p + 1), "<<"))) p += off
+            delim = heredoc_delim_at(line, p)
+            print delim "|" HEREDOC_DELIM_QUOTED
+        }') || status=$?
+    [[ "$actual" == "$expected" ]] || status=1
+    gi_assert "#1023 reader: $1" "$status" "Expected [$expected], got [$actual]"
+}
+
+_wtc1023_read 'shift in an indexed assignment' 'values[1 << 3 ]=yes' '' 0
+_wtc1023_read 'shift in a parameter subscript' 'echo "${values[1 << 3 ]}"' '' 0
+_wtc1023_read 'shift in a compound assignment' 'values=( [1 << 3 ]=yes )' '' 0
+_wtc1023_read 'bracket in a command argument' 'echo values[1 << 3 ]=yes' 3 0
+_wtc1023_read 'comment at a word boundary' 'echo ok # <<3' '' 0
+_wtc1023_read 'escaped less-than' 'echo \<<3' '' 0
+_wtc1023_read 'heredoc after a comment line' $'echo ok # <<3\ncat <<END' END 0
+_wtc1023_read 'heredoc in a substitution inside arithmetic' 'n=$(( $(cat <<EOF' EOF 0
+_wtc1023_read 'shift after the substitution closes' $'n=$(( $(cat <<EOF\n1\nEOF\n) << 3 ))' '' 0
+_wtc1023_read 'nested grouping across lines stays in the substitution' $'n=$(( $( (:\n); cat <<EOF' EOF 0
+_wtc1023_read 'backquote inside bracket arithmetic' 'n=$[ `cat <<EOF' EOF 0
+_wtc1023_read 'shift after a backquote closes' 'n=$[ `printf 1` << 3 ]' '' 0
+_wtc1023_read 'literal command substitution' 'cat <<$(printf tag)' '$(printf tag)' 0
+_wtc1023_read 'literal substitution in a larger word' 'cat <<pre$(printf tag)post' 'pre$(printf tag)post' 0
+_wtc1023_read 'unclosed command substitution' 'cat <<pre$(printf tag' '' 0
+_wtc1023_read 'ANSI-C quoted word' "cat <<\$'TAG'" TAG 1
+_wtc1023_read 'unsupported ANSI-C escape' "cat <<E\$'N\\x44'" '' 0
+_wtc1023_read 'continued delimiter' 'cat <<E\' '' 0
+_wtc1023_read 'backslash before an ordinary byte in double quotes' 'cat <<"E\q"' 'E\q' 1
+_wtc1023_read 'quoted numeric word' "cat <<'3'" 3 1
+
+_wtc1023_read 'hash glued to a substitution stays in the word' 'echo $(printf hi)#tag <<3' 3 0
+_wtc1023_read 'hash glued to a brace stays in the word' 'echo x{#tag <<3' 3 0
+_wtc1023_read 'command argument after line continuation' $'echo \\\nvalues[1 << 3 ]=yes' 3 0
+_wtc1023_read 'array assignment after continued assignment prefix' $'X= \\\nvalues[1 << 3 ]=yes' '' 0
+_wtc1023_read 'process substitution in a delimiter' 'cat <<pre<(printf tag)' 'pre<(printf tag)' 0
+_wtc1023_read 'complex substitution in a delimiter' "cat <<pre\$(printf 'a b')" '' 0
+_wtc1023_read 'backslash before a backquote in double quotes' 'cat <<"E\`"' 'E`' 1
+
+# On a whole input, mask just the line read by cat. Bash evaluates the
+# surrounding shift to 8. The line containing 3 must not terminate a heredoc.
+_wtc1023_expr=$'n=$(( $(cat <<EOF\n1\nEOF\n) << 3 ))\nprintf "%s\\n" "$n"\nexit 0\n3'
+_wtc1023_masked=$(printf '%s\n' "$_wtc1023_expr" | awk "$_wtc1023_reader"'
+    { input = input (NR > 1 ? "\n" : "") $0 }
+    END { print mask_heredoc_bodies(input) }')
+_wtc1023_expected=$'n=$(( $(cat <<EOF\n\027\nEOF\n) << 3 ))\nprintf "%s\\n" "$n"\nexit 0\n3'
+_wtc1023_ok=0
+[[ "$_wtc1023_masked" == "$_wtc1023_expected" && $(bash -c "$_wtc1023_expr") == 8 ]] || _wtc1023_ok=1
+gi_assert '#1023: mask the nested heredoc and resume outer arithmetic' "$_wtc1023_ok" "Got [$_wtc1023_masked]"
+
 # Clean up this section's temp repo/worktree.
 git -C "$WTC1023_MAIN" worktree remove --force "$WTC1023_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; then
