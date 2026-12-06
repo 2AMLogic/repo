@@ -5305,6 +5305,180 @@ assert_deny_tag "issue #340: tee <main checkout target> >/dev/null still denies"
 assert_deny_tag "issue #340: cat f | sudo tee <main checkout target> >/dev/null still denies" \
     "cat /tmp/wtc-340-in.gpg | sudo tee $WTC_MAIN/evil.sh >/dev/null" "$WTC_WT" "worktree-write-confinement"
 
+# ---- Issue #940: `>|` is the CLOBBER-OVERRIDE output redirection. bash
+# ---- truncates and creates its target exactly like `>` (and additionally
+# ---- overrides `set -o noclobber`), so it carries the full `>` exposure.
+# ---- Every spelling was ALLOWED from the worktree cwd while the `>` control
+# ---- denied. The cause was the segmenter, not the operator test the report
+# ---- put first: qsplit() split the command at the `|` as if it were a pipe,
+# ---- so the write scan saw a bare `>` with no following token in one segment
+# ---- and the destination alone in the next -- neither produces a write
+# ---- target. The same split ran through subst_heads() / subst_inner(), hiding
+# ---- the write inside a command substitution too. With the command kept
+# ---- whole, the `>`/`>>` operator test still has to know the bar, which it
+# ---- otherwise reads as the first byte of the filename. qsplit() now copies
+# ---- the `|` of `>|` instead of splitting on it, and the three scan sites
+# ---- that test the operator (the general scan, cd_redir_targets() for
+# ---- repo#604, and the STDOUT-REDIRECTION EXCLUSION) accept the clobber bar,
+# ---- so they agree on which token is the filename.
+# ---- Nothing below is executed: each command only reaches the hook as JSON
+# ---- against the disposable main/worktree roots of this fixture.
+# ---- Deny group: every spelling, at each scan site, plus the contexts a
+# ---- builder actually writes in.
+assert_deny_tag "issue #940: 'echo x >| <main checkout target>' (the issue's repro) denies" \
+    "echo x >| $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: control -- 'echo x > <main checkout target>' denies" \
+    "echo x > $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: attached '>|target' denies" \
+    "echo x >|$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: fd-prefixed bare '2>| target' denies" \
+    "echo x 2>| $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: fd-prefixed attached '2>|target' denies" \
+    "echo x 2>|$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+# bash rejects `>>|`; zsh (the Bash tool's shell on macOS, repo#626) appends
+# with it, so it is judged as a write too.
+assert_deny_tag "issue #940: '>>|' (zsh's append form) denies" \
+    "echo x >>| $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: quoted target denies" \
+    "echo x >| \"$WTC_MAIN/evil.sh\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: a quoted '>' argument before it changes nothing" \
+    "echo '>' >| $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: relative target from the main checkout's own cwd denies" \
+    "echo x >| evil.sh" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #940: relative target after cd into the main checkout denies" \
+    "cd $WTC_MAIN && echo x >| evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: second segment after '&&' denies" \
+    "true && echo x >| $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: a real pipe after the redirection denies" \
+    "echo x >| $WTC_MAIN/evil.sh | cat" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: quoted \"\$VAR\" target resolving into the main checkout denies" \
+    "V=\"$WTC_MAIN\"; echo x >| \"\$V/evil.sh\"" "$WTC_WT" "worktree-write-confinement"
+# The segmenter split at the `|` inside substitutions as well.
+assert_deny_tag "issue #940: target inside a command substitution denies" \
+    "echo \"\$(cat foo >| $WTC_MAIN/evil.sh)\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: target inside a backtick substitution denies" \
+    "echo \`cat foo >| $WTC_MAIN/evil.sh\`" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: target inside a process substitution denies" \
+    "echo >(cat foo >| $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+# A cd segment's own redirections open in the PRE-cd cwd (repo#604) and are
+# read by cd_redir_targets(), a second site carrying its own operator test.
+assert_deny_tag "issue #940: leading '>| target cd /tmp' denies (repo#604)" \
+    ">| $WTC_MAIN/evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: attached '>|target cd /tmp' denies (repo#604)" \
+    ">|$WTC_MAIN/evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: trailing '>| target' on a cd segment denies (repo#604)" \
+    "cd /tmp >| $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: relative '>| target cd /tmp' from the main checkout denies (repo#604)" \
+    "cd $WTC_MAIN && >| evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+# The `>|` target is a write even on a write idiom's own command line.
+assert_deny_tag "issue #940: tee of an out-of-tree file whose command line writes a main-checkout file '>|' denies" \
+    "echo x | tee /tmp/wtc-940-out >| $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940: touch of an out-of-tree file whose command line writes a main-checkout file '>|' denies" \
+    "touch /tmp/wtc-940-t >| $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+# The deny names the FILE, as the `>` control's does -- never the operator.
+assert_deny_reason_matches "issue #940: the deny names the file written '>|', not the operator" \
+    "echo x >| $WTC_MAIN/evil.sh" \
+    "write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "issue #940: the attached spelling names the file too" \
+    "echo x >|$WTC_MAIN/evil.sh" \
+    "write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+
+# ---- Issue #940 safety floor: verdicts that must SURVIVE the fix. Now that
+# ---- the operator and its target share one segment, a trailing `>| /tmp/in`
+# ---- must never displace the LAST-operand destination of cp/mv or the
+# ---- ln/install creator scan (the #5369 / #917 class), and `>|` glued to a
+# ---- process substitution (`>|>(cmd)`, which bash accepts) names no file and
+# ---- must stay out of the operand list as well. Each of these denied before
+# ---- the fix because the pipe-shaped split already ended the cp segment at
+# ---- the bare `>`. repo#604/#611: any redirection on a cd leaves the
+# ---- post-segment cwd unknown, and cd_redir_skip() already measured `>|`.
+assert_deny_tag "issue #940 safety: cp into main checkout with a trailing '>| /tmp/in' denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh >| /tmp/wtc-940-in" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 safety: cp into main checkout with a trailing attached '>|/tmp/in' denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh >|/tmp/wtc-940-in" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 safety: cp into main checkout followed by '>|>(true)' still denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh >|>(true)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 safety: mv into main checkout with a trailing '>| /tmp/in' denies" \
+    "mv /tmp/src.txt $WTC_MAIN/evil.sh >| /tmp/wtc-940-in" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 safety: ln link into main checkout with a trailing '>| /tmp/in' denies" \
+    "ln -s /tmp/src.txt $WTC_MAIN/link >| /tmp/wtc-940-in" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 safety: install into main checkout with a trailing '>| /tmp/in' denies" \
+    "install /tmp/src.txt $WTC_MAIN/prog >| /tmp/wtc-940-in" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 safety: tee <main checkout target> >|/dev/null still denies" \
+    "tee $WTC_MAIN/evil.sh >|/dev/null" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 safety: sed -i on a main checkout file with a trailing '>| /dev/null' denies" \
+    "sed -i s/a/b/ $WTC_MAIN/note.txt >| /dev/null" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 floor: 'cd /tmp >| /dev/null; relative write' is unknown (#604)" \
+    'cd /tmp >| /dev/null; echo hi > out.log' "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "issue #940 floor: '>| /dev/null cd /tmp; relative write' is unknown (#604)" \
+    '>| /dev/null cd /tmp; echo hi > out.log' "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+
+# ---- Issue #940 allow group: an out-of-tree or in-worktree `>|` target, and
+# ---- every `>|`-like byte sequence that is not an operator. The write-idiom
+# ---- and quoted-data cases run from the MAIN checkout's own cwd (a sibling
+# ---- managed worktree exists), where a phantom relative target would be
+# ---- cwd-joined into the checkout and denied -- the #340 false-deny
+# ---- condition.
+assert_allow "issue #940: 'echo x >| /tmp/out.txt' (out-of-tree) allows" \
+    "echo x >| /tmp/wtc-940-out.txt" "$WTC_WT"
+assert_allow "issue #940: attached out-of-tree '>|/tmp/out.txt' allows" \
+    "echo x >|/tmp/wtc-940-out.txt" "$WTC_WT"
+assert_allow "issue #940: fd-prefixed out-of-tree '2>| /tmp/err.txt' allows" \
+    "echo x 2>| /tmp/wtc-940-err.txt" "$WTC_WT"
+assert_allow "issue #940: out-of-tree '>|' from the main checkout's own cwd allows" \
+    "echo x >| /tmp/wtc-940-out.txt" "$WTC_MAIN"
+assert_allow "issue #940: relative target inside the acting worktree allows" \
+    "echo x >| ./wtc-940-scratch.txt" "$WTC_WT"
+assert_allow "issue #940: absolute target inside the acting worktree allows" \
+    "echo x >| $WTC_WT/wtc-940-scratch.txt" "$WTC_WT"
+assert_allow "issue #940: out-of-tree '>| target cd /tmp' allows" \
+    ">| /tmp/wtc-940-out.txt cd /tmp" "$WTC_WT"
+# The #340 shape: the redirect's destination is an operator's operand, never a
+# tee / sed -i / cp / mv operand.
+assert_allow "issue #940 (#340 shape): tee /tmp/x.gpg >|/dev/null allows" \
+    "tee /tmp/wtc-940-x.gpg >|/dev/null" "$WTC_WT"
+assert_allow "issue #940 (#340 shape): tee /tmp/x.gpg >| /dev/null from the main checkout allows" \
+    "tee /tmp/wtc-940-x.gpg >| /dev/null" "$WTC_MAIN"
+assert_allow "issue #940: tee of an out-of-tree file with a trailing '>| /tmp/in' allows" \
+    "tee /tmp/wtc-940-out >| /tmp/wtc-940-in" "$WTC_MAIN"
+assert_allow "issue #940: cp with out-of-tree operands and a trailing '>| /tmp/in' allows" \
+    "cp /tmp/src.txt /tmp/wtc-940-dst.txt >| /tmp/wtc-940-in" "$WTC_MAIN"
+assert_allow "issue #940: mv with out-of-tree operands and a trailing '>| /tmp/in' allows" \
+    "mv /tmp/wtc-940-dst.txt /tmp/wtc-940-dst2.txt >| /tmp/wtc-940-in" "$WTC_MAIN"
+assert_allow "issue #940: sed -i with a trailing '>| /tmp/in' and an out-of-tree file allows" \
+    "sed -i s/a/b/ /tmp/wtc-940-sed.txt >| /tmp/wtc-940-in" "$WTC_MAIN"
+# `>|>(cmd)` is a process substitution, not a file: neither a target nor an
+# operand that displaces a real one.
+assert_allow "issue #940: cp with out-of-tree operands followed by '>|>(true)' allows" \
+    "cp /tmp/src.txt /tmp/wtc-940-dst.txt >|>(true)" "$WTC_MAIN"
+# Quoted `>|` is data.
+assert_allow "issue #940: a double-quoted '>|' is data, not an operator" \
+    "echo \"echo x >| $WTC_MAIN/evil.sh\"" "$WTC_MAIN"
+assert_allow "issue #940: a single-quoted '>|' is data, not an operator" \
+    "echo 'echo x >| evil.sh'" "$WTC_MAIN"
+assert_allow "issue #940: '>|' inside a commit message is data" \
+    "git commit -m \"a >| b\"" "$WTC_MAIN"
+assert_allow "issue #940: '>|' as a search pattern piped onward is data" \
+    "grep '>|' hooks/repo/guard-destructive.sh | wc -l" "$WTC_MAIN"
+assert_allow "issue #940: '>|' inside a double-quoted span carrying a substitution is data" \
+    "echo \"\$(date) >| $WTC_MAIN/evil.sh\"" "$WTC_MAIN"
+# Ordinary pipelines keep their decisions: a backslash-escaped `\>` is a
+# literal byte, so the `|` after it IS a pipe, as is one right after a
+# closing quote.
+assert_allow "issue #940: 'echo a\\>| cat' is a pipe to cat, not a redirection" \
+    "echo a\\>| cat" "$WTC_MAIN"
+assert_allow "issue #940: a single-quoted '>' right before a pipe is a pipe" \
+    "echo '>'| cat" "$WTC_MAIN"
+assert_allow "issue #940: a double-quoted '>' right before a pipe is a pipe" \
+    "echo \">\"| cat" "$WTC_MAIN"
+assert_allow "issue #940: a real pipeline after an ordinary out-of-tree redirect allows" \
+    "echo a > /tmp/wtc-940-b | cat" "$WTC_MAIN"
+# Control: an ordinary out-of-tree redirect still allows from both cwds.
+assert_allow "issue #940 control: 'echo x > /tmp/out.txt' from the worktree allows" \
+    "echo x > /tmp/wtc-940-ctl.txt" "$WTC_WT"
+assert_allow "issue #940 control: 'echo x > /tmp/out.txt' from the main checkout allows" \
+    "echo x > /tmp/wtc-940-ctl.txt" "$WTC_MAIN"
+
 # ---- Issue #917: a heredoc / here-string OPERATOR on a write idiom's command
 # ---- line (`tee FILE <<'BODY'`) is not a write target. The heredoc machinery
 # ---- (mask_heredoc_bodies_selective) masks the BODY only -- the opener token

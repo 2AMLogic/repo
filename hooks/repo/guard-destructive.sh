@@ -1937,6 +1937,34 @@ _QSPLIT_AWK='
 # prepended ahead of this one at every call site (#453) — it moved there so
 # ml_segment() could use it too; see that block for the full doc comment.
 #
+# clobber_bar(s, i) — repo#940. 1 when the `|` at byte i closes the
+# CLOBBER-OVERRIDE output redirection (`>|`, `2>|`), i.e. is NOT a pipe.
+#
+# bash lexes an unquoted, unescaped `>` as a redirection operator wherever it
+# stands, so a `|` directly after one can only complete that operator: the
+# word following it is the redirection TARGET, never the first command of a
+# pipeline. Splitting there handed every consumer of this lexer a bare `>`
+# with no following token in one segment and the destination alone in the
+# next, and the write scan (`extract_write_targets()`) found a target in
+# neither — from a Loom-managed worktree, `echo x >| <main-checkout>/evil.sh`
+# was allowed while the `>` control denied, through the same three separator
+# tests below (qsplit(), subst_inner(), subst_heads()), inside a `$( )` or
+# backtick substitution included.
+#
+# The `>` is tested for ESCAPE PARITY (bs_escaped()), like every quote and
+# opener this lexer handles: `\>|` carries a literal `>` as an argument, so its
+# `|` IS a pipe (`echo a\>| cat` runs cat). A `>` inside a quoted span is
+# never the byte before the `|` at the top level -- the closing quote of the
+# span is -- and inside a live double-quoted span (walked byte by byte below)
+# both bytes are data bash never parses, so not splitting there is the
+# reading bash itself gives. The legacy ml_segment() lexer keeps its split at
+# that `|`: its consumers are the command-word parsers, for which the split
+# only ends a segment after the command and its operands, and the write scan
+# never reads it.
+function clobber_bar(s, i) {
+    return (substr(s, i - 1, 1) == ">" && !bs_escaped(s, i - 1))
+}
+#
 # subst_inner(s, d) — the inner commands that separators INSIDE a substitution
 # really do start, as "\n"-prefixed segments to append after the outer stream
 # (#436). d[] comes from subst_depth().
@@ -1970,7 +1998,7 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
             # above.
             continue
         }
-        if (d[i] > 0 && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        if (d[i] > 0 && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i) && !(c == "|" && clobber_bar(s, i))) {
             if (cap) { res = res (QS_MARK ? "\n" sprintf("%c", 5) "H" : "\n") seg }
             seg = ""
             cap = 1
@@ -2076,7 +2104,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
         }
         # A separator at the capture-s OWN depth (outside inner quotes) ends the
         # head; whatever it starts is subst_inner()-s segment, not this function-s.
-        if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i) && !(c == "|" && clobber_bar(s, i))) {
             res = res sep cseg[dep]
             con[dep] = 0
             cseg[dep] = ""
@@ -2225,6 +2253,10 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             out = out "\n" (QS_MARK ? sprintf("%c", 5) ((substr(s, i - 1, 1) ~ /[<>]/ || substr(s, i + 1, 1) == ">") ? "R" : "B") : ""); i++; continue
         }
         if (c == "|") {
+            # repo#940: the `|` of `>|` completes a redirection operator. It
+            # is copied, not split on, so the operator and its target stay in
+            # one segment for the scan (see clobber_bar()).
+            if (clobber_bar(s, i)) { out = out c; i++; continue }
             if (i < n && substr(s, i + 1, 1) == "|") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "O" : ""); i += 2; continue }
             out = out "\n" (QS_MARK ? sprintf("%c", 5) "P" : ""); i++; continue
         }
@@ -8727,6 +8759,8 @@ function cmdw_unmask(s) {
 # S semicolon, A and-and, O or-or, P pipe, B background ampersand, R a
 # redirection ampersand (2>&1 or &>f, not a separator), H a command
 # substitution head (runs in a subshell, never alters the cwd flow).
+# The `|` of a `>|` clobber-override redirection introduces no segment at
+# all: qsplit() copies it (clobber_bar(), repo#940).
 # qsplit() hands them over as an ENQ byte plus a letter when QS_MARK is set;
 # ml_segment() hands over separator offsets, see flow_ml_kinds().
 #
@@ -10870,7 +10904,8 @@ fi
 # parse_force_ops' SEP convention) per recognized write idiom found in $1:
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
-#     recognized and EXCLUDED — it never writes a file.
+#     recognized and EXCLUDED — it never writes a file. The clobber override
+#     `>|` (repo#940) is the same output redirection in every spelling.
 #   - `tee <file>...`            — every non-flag argument is a target.
 #   - `sed -i ... <script> <file>...` — only when an -i/-i* flag is present;
 #     the FIRST non-flag argument is assumed to be the sed script, the rest
@@ -11249,19 +11284,21 @@ extract_write_targets() {
     # targets like any other. The cd branch used to `continue` past
     # the redirection scan, which let `>MAIN/evil.sh cd /tmp` through. Same
     # mtoks-based operator test as the general scan; called before curcwd moves.
+    # The optional `|` is the clobber override (`>|`, repo#940): bare, it owns
+    # the next token; attached, the filename starts after the bar.
     function cd_redir_targets(   j, mt, op) {
         for (j = 1; j <= m; j++) {
             mt = mtoks[j]
             if (mt == "") continue
-            if (mt ~ /^[0-9]*>>?$/) {
+            if (mt ~ /^[0-9]*>>?[|]?$/) {
                 if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
                     print curcwd SEP resolve_var(toks[j+1])
                 }
                 continue
             }
-            if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
+            if (mt ~ /^[0-9]*>>?[|]?[^ \t&(>|]/) {
                 op = toks[j]
-                sub(/^[0-9]*>>?/, "", op)
+                sub(/^[0-9]*>>?[|]?/, "", op)
                 if (op != "") print curcwd SEP resolve_var(op)
             }
         }
@@ -11921,16 +11958,28 @@ extract_write_targets() {
             #               targets no file and is left unmarked).
             #   `>file` / `2>>file` (attached, optionally fd-prefixed)
             #               consumes only itself.
+            #   `>|` (the clobber override, repo#940) is the same operator
+            #               bare or attached. Glued to another operator byte
+            #               (`>|>(cmd)`, a process substitution) it names no
+            #               file, but is still marked: an unmarked token would
+            #               become the LAST operand of cp/mv and displace the
+            #               real destination (the #5369 class). The attached
+            #               test leaves `|` out of its first-filename-byte
+            #               class, since an unquoted target can never start
+            #               with one: with it, `>|>(cmd)` matched as `>` plus a
+            #               file named `>(cmd)`, and stripped to a phantom.
             delete stdout_redir
             for (j = 1; j <= m; j++) {
                 mt = mtoks[j]
                 if (mt == "") continue
-                if (mt ~ /^[0-9]*>>?$/) {
+                if (mt ~ /^[0-9]*>>?[|]?$/) {
                     stdout_redir[j] = 1
                     if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
                         stdout_redir[j+1] = 1
                     }
-                } else if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
+                } else if (mt ~ /^[0-9]*>>?[|]?[^ \t&(>|]/) {
+                    stdout_redir[j] = 1
+                } else if (mt ~ /^[0-9]*>>?[|]/) {
                     stdout_redir[j] = 1
                 }
             }
@@ -11996,21 +12045,34 @@ extract_write_targets() {
             # can never match as an operator; the actual target text is still
             # read from the ORIGINAL toks[] (unmasked) once a real operator is
             # confirmed.
+            #
+            # The optional `|` is the clobber override `>|` (repo#940): bash
+            # truncates and creates its target exactly like `>`, so it is the
+            # same output redirection here, at cd_redir_targets() above and at
+            # the STDOUT-REDIRECTION EXCLUSION -- the three tests agree on
+            # which token is the filename. qsplit() keeps the operator and its
+            # target in one segment (clobber_bar()); before it split at the
+            # `|` as at a pipe, a bare `>` ended one segment with no target
+            # and the destination opened the next, so no target was emitted.
+            # `|` is kept out of the attached test: an unquoted target can
+            # never start with one, and with it the optional bar let `>|>(cmd)`
+            # match as `>` plus a file named `>(cmd)`.
             for (j = 1; j <= m; j++) {
                 mt = mtoks[j]
                 if (mt == "") continue
-                if (mt ~ /^[0-9]*>>?$/) {
-                    # Bare operator token. Dup-to-fd (`> &1`) is recognized by
-                    # the NEXT token starting with `&` and excluded.
+                if (mt ~ /^[0-9]*>>?[|]?$/) {
+                    # Bare operator token (`>`, `>>`, `>|`, `2>|`). Dup-to-fd
+                    # (`> &1`) is recognized by the NEXT token starting with
+                    # `&` and excluded.
                     if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
                         print curcwd SEP resolve_var(toks[j+1])
                     }
                     continue
                 }
-                if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
-                    # Attached form (`>file`, `2>file`, `>>file`).
+                if (mt ~ /^[0-9]*>>?[|]?[^ \t&(>|]/) {
+                    # Attached form (`>file`, `2>file`, `>>file`, `>|file`).
                     op = toks[j]
-                    sub(/^[0-9]*>>?/, "", op)
+                    sub(/^[0-9]*>>?[|]?/, "", op)
                     if (op != "") print curcwd SEP resolve_var(op)
                     continue
                 }
@@ -12020,7 +12082,9 @@ extract_write_targets() {
                 # command (tee, cp, mv, sed -i, mkdir, >, ...) is judged as
                 # its own segment stream via extract_proc_subst() above. (A
                 # bare `>` followed by a separate `(x)` token is still judged
-                # as written by the bare-operator branch above.)
+                # as written by the bare-operator branch above.) The same
+                # holds for `>|>(cmd)`; the STDOUT-REDIRECTION EXCLUSION marks
+                # that token so no idiom reads it as an operand.
             }
             # repo#600: an unresolvable command word (or a cd behind a group /
             # conditional prefix) leaves every LATER segment with an unknown
