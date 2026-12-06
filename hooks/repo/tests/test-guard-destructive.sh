@@ -5616,6 +5616,37 @@ assert_wtc_wrap_deny 'write-confinement (#945): wrapped cp with a relative desti
 assert_wtc_wrap_deny 'write-confinement (#945): a /tmp cp behind env still denies for its redirect into main' \
     "env cp /tmp/a /tmp/b > $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
 
+# Assert both raw records so the independent redirection scan cannot mask a
+# missing child operand. The extractor only parses these sample strings.
+TOTAL=$((TOTAL + 1))
+if (
+    source <(sed -nE "/^_(ESCAPE|HASLIVESUBST|QSPLIT|CDEXPAND|CDQUOTE|CDWORD|FOWRAP|MASKGT|MASKWS)_AWK='/,/^'$/p
+        /^_LOOM_UNDECODABLE_WRAPPER_WRITE=/p
+        /^extract_write_targets\\(\\) \\{$/,/^\\}$/p" "$GUARD")
+    sep=$'\037'
+    expected="/sample${sep}output"
+    records=$(extract_write_targets 'env "c"p input output' /sample) &&
+        [[ "$records" == "$expected" ]] &&
+        records=$(extract_write_targets 'env > log nice -n < input 5 cp input output' /sample) &&
+        [[ "$records" == "$expected"$'\n'"/sample${sep}log" ]]
+); then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: wrapped command and shell redirection yield their own targets"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: incorrect extracted targets for a quoted or redirected command"
+fi
+
+# The normal entry point must reach the extractor for all command spellings.
+assert_wtc_wrap_deny 'write-confinement (#945): quoted child command reaches the parser' \
+    "command 'c'p /tmp/input $WTC_MAIN/output" "$WTC_MAIN/output"
+assert_wtc_wrap_deny 'write-confinement (#945): escaped child command reaches the parser' \
+    "time m\\v /tmp/input $WTC_MAIN/output" "$WTC_MAIN/output"
+assert_wtc_wrap_deny 'write-confinement (#945): tab-delimited child command reaches the parser' \
+    $'command ln\t/tmp/input '"$WTC_MAIN/output" "$WTC_MAIN/output"
+assert_wtc_wrap_deny 'write-confinement (#945): fd duplication is absent from the child argv' \
+    "env 2>&1 touch $WTC_MAIN/output" "$WTC_MAIN/output"
+
 # ---- (e) Out-of-tree operands keep allowing. ----
 for _w945 in 'env' 'time' 'command -p' 'nice -n 10' 'nohup' 'builtin' 'exec' 'noglob' \
              'env -i' 'env -u X' 'env X=1' 'env X=1 nice -n 5 time'; do
@@ -5664,10 +5695,40 @@ assert_deny_tag 'write-confinement (#945): a wrapper option built from a variabl
     "nice \"\$_NICE\" cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "$_U945"
 assert_deny_tag 'write-confinement (#945): an unknown long wrapper option fails closed' \
     "nice --frobnicate cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "$_U945"
-# env -C changes the directory the command runs in; the write scan does not
-# follow it, so even an out-of-tree-looking pair fails closed.
-assert_deny_tag 'write-confinement (#945): env -C is not followed, so the cp behind it fails closed' \
-    "env -C /tmp cp /tmp/src.txt /tmp/dst" "$WTC_WT" "$_U945"
+# A split-string argument can carry the whole invocation in one word.
+for _w945 in '-S "$CHILD"' '-S"$CHILD"' '--split-string "$CHILD"' \
+             '--split-string="$CHILD"' '-iS"$CHILD"' '-S"touch output"' \
+             '--split-string="touch output"'; do
+    assert_deny_tag "write-confinement (#945): env $_w945 retains the unresolved target" \
+        "env $_w945" "$WTC_WT" "$_U945"
+done
+assert_allow 'write-confinement (#945): literal attached read-only split string' \
+    'env --split-string="echo hello"' "$WTC_WT"
+
+# env changes only the child's directory. Its operands and shell redirections
+# may therefore have different destinations even in the same segment.
+assert_allow 'write-confinement (#945): git grep reads a pattern named install' \
+    'env -C . git grep -F install' "$WTC_WT"
+assert_allow 'write-confinement (#945): sed without an in-place option reads' \
+    'env -C . sed -n 1p README.md' "$WTC_WT"
+assert_allow 'write-confinement (#945): absolute child destination is outside the repository' \
+    'env -C /tmp cp /tmp/src.txt /tmp/dst' "$WTC_WT"
+assert_wtc_wrap_deny 'write-confinement (#945): relative destination uses the child cwd' \
+    "env --chdir=$WTC_MAIN touch output" "$WTC_MAIN/output"
+assert_allow 'write-confinement (#945): redirect and next command retain the shell cwd' \
+    "env -C $WTC_MAIN echo hello >log; touch output" "$WTC_WT"
+assert_wtc_wrap_deny 'write-confinement (#945): nested env directories compose' \
+    "env -C $WTC_MAIN env -C . cp /tmp/input output" "$WTC_MAIN/output"
+assert_wtc_wrap_deny 'write-confinement (#945): last chdir in one env uses its entry cwd' \
+    "cd $WTC_MAIN && env -C /tmp -C . touch output" "$WTC_MAIN/output"
+assert_deny_tag 'write-confinement (#945): relative write with unknown child cwd' \
+    'env -C "$UNKNOWN_DIR" touch output' "$WTC_WT" 'worktree-write-confinement-unknown-cwd'
+assert_allow 'write-confinement (#945): read-only child with unknown cwd' \
+    'env -C "$UNKNOWN_DIR" sed -n 1p README.md' "$WTC_WT"
+assert_allow 'write-confinement (#945): attached chdir with a quoted scalar and read-only child' \
+    'env --chdir="$UNKNOWN_DIR" git grep -F install' "$WTC_WT"
+assert_wtc_wrap_deny 'write-confinement (#945): quoted in-place option writes in the child cwd' \
+    "env -C $WTC_MAIN sed '-i' -e 1p output" "$WTC_MAIN/output"
 # ...but only when a write idiom actually follows, and only while isolation
 # is in play: the category keeps its fail-open contract.
 assert_allow 'write-confinement (#945): an undecodable wrapper with no write idiom allows' \

@@ -787,7 +787,7 @@ guard_cfg_array() {
 # extract_write_targets() could no longer see the masked destination path.
 # cp/mv/tee/sed are exactly the command words extract_write_targets()
 # recognizes as write idioms (its `"tee"` / `"sed"` / `"cp"` / `"mv"`
-# command-word scans, taken at the word the segment runs -- toks[CW], so a
+# command-word scans, taken at the word the segment runs after quote removal, so a
 # wrapper chain cannot hide them, repo#945; `>`/`>>`
 # redirection has no command word and is never maskable by construction), so
 # excluding them restores the pre-#195 deny in every configuration.
@@ -1927,6 +1927,12 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # Shared as a single awk source string so the three parsers cannot drift.
 # =============================================================================
 _QSPLIT_AWK='
+# A numeric fd duplication is one redirection word. The write-target scan
+# needs that word intact when constructing argv, including inside substitutions.
+function qs_fd_amp(s, i) {
+    return QS_KEEP_FD && i > 1 && substr(s, i-1, 1) ~ /[<>]/ && !bs_escaped(s, i-1) &&
+        substr(s, i+1) ~ /^[ \t]*([0-9]+-?|-)([ \t\n;&|()<>]|$)/
+}
 # subst_depth() (the `$( )`/backtick nesting-depth precompute used below and by
 # trusted_close()) now lives in the shared _ESCAPE_AWK source string above,
 # prepended ahead of this one at every call site (#453) — it moved there so
@@ -1965,7 +1971,7 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
             # above.
             continue
         }
-        if (d[i] > 0 && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        if (d[i] > 0 && !q[i] && (c == ";" || c == "|" || (c == "&" && !qs_fd_amp(s, i))) && !bs_escaped(s, i)) {
             if (cap) { res = res (QS_MARK ? "\n" sprintf("%c", 5) "H" : "\n") seg }
             seg = ""
             cap = 1
@@ -2071,7 +2077,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
         }
         # A separator at the capture-s OWN depth (outside inner quotes) ends the
         # head; whatever it starts is subst_inner()-s segment, not this function-s.
-        if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "|" || (c == "&" && !qs_fd_amp(s, i))) && !bs_escaped(s, i)) {
             res = res sep cseg[dep]
             con[dep] = 0
             cseg[dep] = ""
@@ -2216,6 +2222,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         # Every other caller leaves QS_MARK unset and sees the old output.
         if (c == ";") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "S" : ""); i++; continue }
         if (c == "&") {
+            if (qs_fd_amp(s, i)) { out = out c; i++; continue }
             if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "A" : ""); i += 2; continue }
             out = out "\n" (QS_MARK ? sprintf("%c", 5) ((substr(s, i - 1, 1) ~ /[<>]/ || substr(s, i + 1, 1) == ">") ? "R" : "B") : ""); i++; continue
         }
@@ -3268,6 +3275,7 @@ parse_force_ops() {
                 else if (nm == "GIT_DIR") { envgd_raw = ""; envgd_set = 0 }
                 else if (nm == "GIT_WORK_TREE") { envwt_raw = ""; envwt_set = 0 }
             } else if (c == "C") FW_CWD = fo_join(FW_CWD, v)
+            else if (c == "S") FW_UNDEC = 1
         } else if (wr == "exec") {
             if (c == "c") fo_env_clear()
         }
@@ -8822,7 +8830,7 @@ function fo_short(T, m, w, wr, noarg, witharg,   o, j, c, n) {
             return w + 2
         }
         FW_UNDEC = 1
-        return w + 1
+        return w
     }
     return w + 1
 }
@@ -8830,14 +8838,22 @@ function fo_short(T, m, w, wr, noarg, witharg,   o, j, c, n) {
 # T[w]; returns the index of the first word after them. Sets FW_UNDEC on
 # an option it does not know, FW_NOTRUN when the wrapper only reports on
 # the command instead of running it (command -v / -V).
-function fo_wopts(T, m, w, wr,   o, v) {
+function fo_wopts(T, m, w, wr,   o, v, c) {
     while (w <= m && !FW_UNDEC) {
         o = cmdword_static(T[w])
         # A NAME=value word ends the options even when its value needs
         # expansion; fo_unwrap() then steps over it and the consumer hook
         # records it (unknown).
         if (CMDW_UNKNOWN && T[w] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return w
-        if (CMDW_UNKNOWN) { FW_UNDEC = 1; return w }
+        if (CMDW_UNKNOWN) {
+            # A quoted scalar attached to a literal chdir option supplies
+            # exactly one value. Its contents affect the cwd, not argv.
+            if (wr == "env" && T[w] ~ /^(--chdir=|-C)"\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"$/) {
+                fo_optfx("env", "C", "$")
+                w++; continue
+            }
+            FW_UNDEC = 1; return w
+        }
         if (o == "--") return w + 1
         if (wr == "env" && o == "-") { fo_env_clear(); w++; continue }
         if (o !~ /^-./) return w
@@ -8850,18 +8866,20 @@ function fo_wopts(T, m, w, wr,   o, v) {
             if (o == "--ignore-environment") { fo_env_clear(); w++; continue }
             if (o == "--null" || o == "--debug" || o == "--list-signal-handling" || \
                 o ~ /^--(block|default|ignore)-signal(=.*)?$/) { w++; continue }
-            if (o == "--unset" || o == "--chdir") {
-                if (w + 1 > m) { FW_UNDEC = 1; return w }
-                fo_optfx("env", (o == "--unset") ? "u" : "C", T[w + 1])
-                w += 2; continue
-            }
-            if (o ~ /^--(unset|chdir)=/) {
-                v = o; sub(/^--[a-z]+=/, "", v)
-                fo_optfx("env", (o ~ /^--unset=/) ? "u" : "C", fo_lit(v))
+            if (o ~ /^--(unset|chdir|split-string)(=|$)/) {
+                if (o ~ /^--unset/) c = "u"
+                else if (o ~ /^--chdir/) c = "C"
+                else c = "S"
+                if (index(o, "=")) v = fo_lit(substr(o, index(o, "=") + 1))
+                else {
+                    if (++w > m) { FW_UNDEC = 1; return w }
+                    v = T[w]
+                }
+                fo_optfx("env", c, v)
                 w++; continue
             }
             if (o ~ /^--/) { FW_UNDEC = 1; return w }
-            w = fo_short(T, m, w, "env", "i0v", "uC"); continue
+            w = fo_short(T, m, w, "env", "i0v", "uCS"); continue
         }
         if (wr == "exec") {
             if (o ~ /^--/) { FW_UNDEC = 1; return w }
@@ -8903,6 +8921,7 @@ function fo_unwrap(T, m,   w, ww, wrapped) {
         if (ww == "sudo") fo_env_uncertain()
         wrapped = 1
         FW_WRAP = ww
+        FW_WRAP_POS = w
         w = fo_wopts(T, m, w + 1, ww)
         if (FW_UNDEC || FW_NOTRUN) return w
     }
@@ -10975,8 +10994,8 @@ fi
 #     the segment is emitted as the undecodable-wrapper target
 #     (_LOOM_UNDECODABLE_WRAPPER_WRITE, plus the wrapper's name) and the shell
 #     layer denies under worktree-write-confinement-undecodable-wrapper —
-#     "no idiom seen" would be the pre-#945 allow again. env -C is in that
-#     class here: it moves the command's cwd, which this scan does not follow.
+#     an opaque env split string also yields this record. An env -C option
+#     changes only the cwd used for the child command's operands.
 #
 # In the three idiom scans above (NOT the `>`/`>>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
@@ -11200,9 +11219,8 @@ extract_write_targets() {
     }
     # creator_targets() -- destination extraction for the directory/file
     # CREATORS mkdir, touch, ln and install (#693, owner ruling option 1 on
-    # the #692 case-E5 review). It reads the segment tokens (toks[]/m and the
-    # stdin_redir/stdout_redir marks) as globals, like the tee/sed/cp/mv
-    # branches, and prints one "cwd SEP target" line per CREATED path so the
+    # the #692 case-E5 review). Like the tee/sed/cp/mv branches, it reads
+    # the child argv and cwd and prints one "cwd SEP target" line per path so the
     # downstream containment loop is reused unchanged. Only the path being
     # created is a write: ln referents, touch -r/-d/-t values, install
     # sources and every option value (-m MODE, -o OWNER, -S SUFFIX, ...) are
@@ -11216,27 +11234,23 @@ extract_write_targets() {
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution, brace expansion and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
-    # Operands start AFTER the command word toks[CW] (repo#945: a leading
+    # Operands start AFTER the command word words[CW] (repo#945: a leading
     # wrapper chain has already been walked, so CW is 1 only when the segment
     # carried no wrapper).
-    function creator_targets(cmd,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
+    function creator_targets(cmd,   j, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
                 " mode owner group suffix target-directory strip-program "
         nf = 0; tdir = ""; hasd = 0; dd = 0
-        for (j = CW + 1; j <= m; j++) {
-            if (j in stdin_redir || j in stdout_redir) continue
-            t = toks[j]
-            if (t == "") continue
+        for (j = CW + 1; j <= argc; j++) {
+            t = words[j]
             if (!dd && t == "--") { dd = 1; continue }
             if (!dd && t ~ /^--[^=]+$/) {
                 name = substr(t, 3)
                 if (index(longv, " " name " ") > 0) {
-                    k = j + 1
-                    while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
-                    if (k <= m && name == "target-directory") tdir = toks[k]
-                    j = k
+                    j++
+                    if (j <= argc && name == "target-directory") tdir = words[j]
                 }
                 continue
             }
@@ -11252,10 +11266,8 @@ extract_write_targets() {
                         if (rest != "") {
                             val = rest
                         } else {
-                            k = j + 1
-                            while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
-                            val = (k <= m) ? toks[k] : ""
-                            j = k
+                            j++
+                            val = (j <= argc) ? words[j] : ""
                         }
                         if (c == "t" && (cmd == "ln" || cmd == "install")) tdir = val
                         break
@@ -11268,20 +11280,21 @@ extract_write_targets() {
             ops[nf] = t
         }
         if (cmd == "mkdir" || cmd == "touch" || (cmd == "install" && hasd)) {
-            for (j = 1; j <= nf; j++) print curcwd SEP resolve_var(ops[j])
+            for (j = 1; j <= nf; j++) print childcwd SEP resolve_var(ops[j])
         } else if (tdir != "") {
-            print curcwd SEP resolve_var(tdir)
+            print childcwd SEP resolve_var(tdir)
         } else if (nf >= 2) {
-            print curcwd SEP resolve_var(ops[nf])
+            print childcwd SEP resolve_var(ops[nf])
         } else if (nf == 1 && cmd == "ln") {
-            print curcwd SEP "."
+            print childcwd SEP "."
         }
     }
     # ---- repo#945: THIS scan-s four hooks into the shared wrapper walk
     # (_FOWRAP_AWK), which names the idiom by the word the wrapper chain
     # really runs instead of by toks[1]. A decoded wrapper option changes
     # only the environment the command sees or the directory it runs in;
-    # neither changes WHICH word is the command, so three of the four
+    # neither changes WHICH word is the command. Split strings are handled
+    # separately because the option supplies the invocation itself. Three
     # hooks record nothing:
     #   - an `env X=1` / `time X=1` argument is NOT recorded in varmap. The
     #     shell expands a write idiom-s own operands BEFORE the wrapper
@@ -11292,28 +11305,54 @@ extract_write_targets() {
     function fo_wassign(raw) { return 0 }
     function fo_env_clear() { return 0 }
     function fo_env_uncertain() { return 0 }
-    # env -C DIR / --chdir=DIR runs the command IN DIR, so a relative
-    # operand lands there and not in the tracked cwd. This scan does not
-    # follow DIR (the force-op scan resolves it against the git selectors;
-    # here it would need a cwd thread of its own), so it refuses to guess:
-    # the walk stops undecodable and the segment fails closed below.
-    function fo_optfx(wr, c, v) {
-        if (wr == "env" && c == "C") FW_UNDEC = 1
+    # Only the child changes cwd. Redirections and the next shell segment
+    # still use curcwd. Keep path expansion in the shell-side reader unambiguous.
+    function fo_optfx(wr, c, v,   dir) {
+        if (wr != "env") return
+        if (c == "C") {
+            # The last -C in one env is relative to its entry cwd. A nested
+            # env starts a new invocation in the preceding child cwd.
+            if (chdir_wrapper != FW_WRAP_POS) {
+                chdir_base = childcwd
+                chdir_wrapper = FW_WRAP_POS
+            }
+            dir = cmdword_static(v)
+            if (CMDW_UNKNOWN || checked_path(dir) == UNK || v ~ /^~/ || dir == "" ||
+                dir ~ /(^|\/)\.\.(\/|$)/ || index(dir, SQ)) { childcwd = UNK; return }
+            # Quote literal metacharacters for the shell-side path reader.
+            if (dir ~ /[^a-zA-Z0-9_.\/:+-]/) v = fo_lit(dir)
+            else v = dir
+            if (dir ~ /^\//) childcwd = v
+            else if (chdir_base != UNK && chdir_base != "") childcwd = chdir_base "/" v
+            else childcwd = UNK
+        } else if (c == "S") {
+            # env splits this argument a second time. Only plain words have
+            # the same boundaries and values under both decoders.
+            split_arg = v
+            FW_UNDEC = 1
+        }
+    }
+    function wt_names_write(w,   np, P, q) {
+        np = split(w, P, /[ \t\n]+/)
+        for (q = 1; q <= np; q++)
+            if (P[q] ~ /(^|\/)(tee|sed|cp|mv|mkdir|touch|ln|install)$/) return 1
         return 0
     }
-    # wt_undec_hit(T, from, m) -- fail-closed test for an undecodable wrapper:
-    # some statically decodable word of T[from..m], read whitespace-split
-    # (env -S takes the whole command as ONE word), names a write idiom. The
-    # mirror of the force-op scan-s fo_undec_hit().
-    function wt_undec_hit(T, from, m,   j, w, np, P, q) {
+    function wt_undec_hit(T, from, m,   j, w) {
+        if (split_arg != "") {
+            w = cmdword_static(split_arg)
+            if (CMDW_UNKNOWN || w ~ /[^a-zA-Z0-9_./:+=@% \t-]/) return 1
+            sub(/^[ \t]+/, "", w)
+            # env can reinterpret a leading option or assignment before
+            # choosing a command, including another split-string option.
+            if (w ~ /^-/ || w ~ /^[^ \t]+=/ || wt_names_write(w)) return 1
+            if (w ~ /(^|[ \t])(-[i0v]*S|--split-string(=|[ \t]|$))/) return 1
+        }
         for (j = from; j <= m; j++) {
-            if (j in stdin_redir || j in stdout_redir) continue
             w = cmdword_static(T[j])
-            if (CMDW_UNKNOWN) continue
-            np = split(w, P, /[ \t\n]+/)
-            for (q = 1; q <= np; q++)
-                if (P[q] == "tee" || P[q] == "sed" || P[q] == "cp" || P[q] == "mv" || \
-                    P[q] == "mkdir" || P[q] == "touch" || P[q] == "ln" || P[q] == "install") return 1
+            # An opaque env option can itself contain the split string.
+            if (CMDW_UNKNOWN && FW_WRAP == "env" && split_arg == "") return 1
+            if (!CMDW_UNKNOWN && wt_names_write(w)) return 1
         }
         return 0
     }
@@ -11601,6 +11640,7 @@ extract_write_targets() {
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
         curcwd = startcwd
         UNK = unknown_cwd()
+        QS_KEEP_FD = 1
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -11960,211 +12000,79 @@ extract_write_targets() {
                 continue
             }
 
-            # STDIN-REDIRECTION EXCLUSION (#5369) -- `<` is a redirection
-            # operator, never a write-target operand, so neither it nor the
-            # file it reads FROM may be scanned as a write target by the
-            # tee / sed -i / cp-mv loops below. Two symptoms motivated this,
-            # one in each direction:
-            #
-            #   * false DENY (tee/sed -i): the bare `<` token and its operand
-            #     were both scanned, resolving against curcwd into phantom
-            #     `<repo>/<` and `<repo>/in` targets -- so a wholly
-            #     out-of-tree `tee /tmp/f.md < /tmp/in` was denied as a
-            #     confinement bypass.
-            #   * false ALLOW (cp/mv) -- the serious one: that branch takes
-            #     the LAST non-flag token as the destination, so a trailing
-            #     `< /tmp/in` displaced the REAL destination and a
-            #     `cp /tmp/a <main-checkout>/p.sh < /tmp/in` was waved
-            #     through -- a #4178 worktree-confinement escape.
-            #
-            # Token-boundary test, exactly like the `>`/`>>` operator loop
-            # below (never a mid-token character scan):
-            #   `<` / `0<`  (bare, optionally fd-prefixed) consumes the NEXT
-            #               non-empty token, which is the file read FROM.
-            #   `</tmp/in`  (attached, optionally fd-prefixed) consumes only
-            #               itself.
-            #
-            # HEREDOC / HERE-STRING OPERATORS ARE EXCLUDED THE SAME WAY
-            # (repo#917). `<<` / `<<-` / `<<<` feed stdin too, so neither the
-            # operator nor its delimiter / word is ever a write-target
-            # operand. mask_heredoc_bodies_selective() masks only the BODY:
-            # the opener token survives into toks[], the `[^<]` guard below
-            # used to refuse it, and the loops read it as one of their own
-            # operands -- a false DENY (phantom `<checkout>/<<BODY` on
-            # `tee /tmp/f.md <<BODY`), and for the last-operand idioms
-            # (cp/mv, ln/install) a false ALLOW: a trailing opener displaced
-            # the REAL destination (`cp /tmp/a <main>/p.sh <<EOF`).
-            #   `<<` / `<<-` / `<<<` (bare, optionally fd-prefixed) consume the
-            #               NEXT non-empty token (the delimiter / word).
-            #   `<<WORD` / `<<-WORD` / `<<<word`, delimiter bare or quoted
-            #               (attached, optionally fd-prefixed), consume only
-            #               themselves.
-            # Bare forms are tested FIRST: a lone `<<<` would otherwise
-            # satisfy the attached pattern and leave its word to be scanned.
-            #
-            # QUOTE AWARENESS COMES FREE, no mask_gt()-style parallel
-            # tokenization needed: qsplit() preserves quote characters
-            # VERBATIM in toks[] and mask_ws() guarantees a quoted span never
-            # spans two tokens, so a quoted/escaped literal filename that
-            # merely BEGINS with `<` or `<<` (single-quoted, double-quoted, or
-            # backslash-escaped) starts its token with the quote/backslash
-            # byte and can never match the anchored patterns here -- it stays
-            # a scanned write target, opening no new escape vector, which is
-            # the fail-closed direction this file requires.
-            # (mask_gt() exists because a `>` can appear
-            # MID-token inside a quoted span; these patterns only ever look at
-            # the first bytes of a token, so that case cannot arise.)
-            #
-            # Deliberately NOT matched (repo#917): an opener glued to the END
-            # of a real operand (`tee x<<EOF`). The whole word stays a
-            # scanned target -- the operand plus the opener bytes, judged on
-            # the leading bytes of that operand -- so that spelling costs at
-            # most a false deny and never hides the operand; splitting it
-            # would need a quote-aware `<` mask, since a `<<` inside a quoted
-            # filename is literal data.
-            delete stdin_redir
+            # Build the argv the child receives. The shared redirection
+            # parser consumes operators and their file, delimiter or fd
+            # (#5369, #340, #917). A process substitution used as a filename
+            # remains an argument (#944). mtoks masks quoted operators.
+            # Keep the original tokens for the shell redirection scan below.
+            delete words
+            argc = 0
             for (j = 1; j <= m; j++) {
-                if (toks[j] == "") continue
-                if (toks[j] ~ /^[0-9]*(<|<<-?|<<<)$/) {
-                    stdin_redir[j] = 1
-                    for (k = j + 1; k <= m; k++) {
-                        if (toks[k] == "") continue
-                        stdin_redir[k] = 1
-                        break
-                    }
-                } else if (toks[j] ~ /^[0-9]*<[^<(]/ || toks[j] ~ /^[0-9]*<<[^ \t]/) {
-                    # repo#944: exclude `<(...)` (process substitution is a
-                    # filename operand like `/dev/fd/63`, not an attached stdin
-                    # redirection; `< <(...)` is still consumed by the bare `<`
-                    # branch above).
-                    stdin_redir[j] = 1
-                }
+                after_redir = cd_redir_skip(mtoks, j, m)
+                if (after_redir > j) { j = after_redir - 1; continue }
+                if (after_redir < 0 && mtoks[j] !~ /\(/) continue
+                if (!argc && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) continue
+                if (toks[j] != "") words[++argc] = toks[j]
             }
 
-            # STDOUT-REDIRECTION EXCLUSION (#340) -- exactly the same
-            # rationale and shape as the STDIN-REDIRECTION EXCLUSION directly
-            # above, mirrored for `>`/`>>` instead of `<`. A trailing
-            # redirect on a `tee`/`sed -i`/`cp`/`mv` segment (the
-            # `curl ... | sudo tee /usr/share/keyrings/foo.gpg >/dev/null`
-            # apt-keyring idiom repo#29 fixed to allow) is an OPERATOR, not a
-            # tee/sed/cp/mv operand -- but the loops below previously had no
-            # exclusion for it, so the bare `>`/`>>` token (or its consumed
-            # next token, for the bare-operator form) was scanned as a
-            # literal tee/sed/cp/mv argument and cwd-joined into a phantom
-            # target (`<repo>/>/dev/null`), triggering a false
-            # worktree-confinement DENY even though `/dev/null` (or any
-            # other absolute, out-of-repo redirect target) is not a write
-            # into the repo at all. The REAL `>`/`>>` scan below (the
-            # existing "`>`/`>>`  redirection" block) still runs over every
-            # token unfiltered and correctly resolves the redirect target on
-            # its own -- this exclusion only stops the tee/sed/cp/mv loops
-            # from ALSO misreading the same bytes as one of their own idiom
-            # operands.
-            #
-            # Token-boundary test, matching the REAL `>`/`>>` scan below
-            # exactly (mtoks[], not toks[], so a `>` that is only quoted DATA
-            # can never match as an operator here either):
-            #   `>` / `>>` / `2>` (bare, optionally fd-prefixed) consumes the
-            #               NEXT non-empty, non-`&...` token (dup-to-fd `>&1`
-            #               targets no file and is left unmarked).
-            #   `>file` / `2>>file` (attached, optionally fd-prefixed)
-            #               consumes only itself.
-            delete stdout_redir
-            for (j = 1; j <= m; j++) {
-                mt = mtoks[j]
-                if (mt == "") continue
-                if (mt ~ /^[0-9]*>>?$/) {
-                    stdout_redir[j] = 1
-                    if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                        stdout_redir[j+1] = 1
-                    }
-                } else if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
-                    stdout_redir[j] = 1
-                }
-            }
-
-            # repo#945: name the idiom by the word the segment really RUNS.
-            # A leading chain of transparent command wrappers (command, env,
-            # exec, nice, nohup, time, builtin, noglob, and a sudo behind one
-            # of them -- the same one wrapper table the force-op scan walks,
-            # _FOWRAP_AWK) all run the same cp/tee/sed with the same
-            # operands, but every idiom branch below compared toks[1], so
-            # `env cp /tmp/src.txt <main>/evil.sh` was named `env`, matched
-            # no branch, and was allowed from a builder worktree. CW is the
-            # index of that word in toks[] (1 when there is no wrapper); the
-            # branches read their operands from CW + 1 exactly as they read
-            # them from 2 before. A wrapper is stepped over only here, where
-            # the chain makes it the command word -- never in an argument
-            # position, so `echo time cp a b` stays an echo.
-            #
-            # Fail closed on a wrapper the walk cannot decode (FW_UNDEC): an
-            # option it does not model, an option word that needs runtime
-            # expansion, any option of nohup/builtin/noglob/sudo, or env -C
-            # (see fo_optfx above). Where the command word starts is then
-            # unknown, so the operands cannot be read; falling through to
-            # "no idiom seen" would be the pre-#945 allow again. When a write
-            # idiom name follows at all, the segment is emitted as the
-            # undecodable-wrapper target instead and the shell layer fails
-            # closed on it. The redirection scan below still runs over the
-            # whole segment: the shell opens those in the tracked cwd,
-            # whatever the wrapper does.
-            CW = fo_unwrap(toks, m)
+            childcwd = curcwd
+            chdir_wrapper = 0
+            split_arg = ""
+            CW = fo_unwrap(words, argc)
+            cmdname = ""
             if (FW_UNDEC) {
-                if (wt_undec_hit(toks, CW, m)) print curcwd SEP undec_target " " FW_WRAP
-                CW = 0
-            }
+                if (wt_undec_hit(words, CW, argc)) print curcwd SEP undec_target " " FW_WRAP
+            } else if (!FW_NOTRUN && CW <= argc) cmdname = cmdword_static(words[CW])
 
-            if (toks[CW] == "tee") {
-                for (j = CW + 1; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir) continue
-                    if (toks[j] == "" || toks[j] ~ /^-/) continue
-                    print curcwd SEP resolve_var(toks[j])
+            if (cmdname == "tee") {
+                for (j = CW + 1; j <= argc; j++) {
+                    if (words[j] ~ /^-/) continue
+                    print childcwd SEP resolve_var(words[j])
                 }
-            } else if (toks[CW] == "sed") {
+            } else if (cmdname == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
-                for (j = CW + 1; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
-                    arg = toks[j]
+                for (j = CW + 1; j <= argc; j++) {
+                    arg = words[j]
                     if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
                         after_i = 0
                         continue  # BSD sed -i with an empty backup suffix
                     }
                     after_i = 0
                     if (!end_options) {
-                        if (arg == "--") { end_options = 1; continue }
+                        opt = cmdword_static(arg)
+                        if (CMDW_UNKNOWN) opt = arg
+                        if (opt == "--") { end_options = 1; continue }
                         # Short options may be clustered. The first e/f consumes
                         # its script; the first i consumes the attached suffix.
-                        if (arg == "--expression" || arg == "--file" || arg ~ /^-[^-ief]*[ef]$/) {
+                        if (opt == "--expression" || opt == "--file" || opt ~ /^-[^-ief]*[ef]$/) {
                             have_script = 1; j++; continue
                         }
-                        if (arg ~ /^--(expression|file)=/ || arg ~ /^-[^-ief]*[ef]./) {
+                        if (opt ~ /^--(expression|file)=/ || opt ~ /^-[^-ief]*[ef]./) {
                             have_script = 1; continue
                         }
-                        if (arg ~ /^--in-place(=|$)/ || arg ~ /^-[^-ief]*i/) {
-                            has_i = 1; after_i = (arg == "-i"); continue
+                        if (opt ~ /^--in-place(=|$)/ || opt ~ /^-[^-ief]*i/) {
+                            has_i = 1; after_i = (opt == "-i"); continue
                         }
-                        if (arg ~ /^-./) continue
+                        if (opt ~ /^-./) continue
                     }
                     nfargs[++nf] = arg
                 }
                 if (has_i) {
                     # Without an explicit script option, the first operand is the script.
-                    for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
+                    for (j = (have_script ? 1 : 2); j <= nf; j++) print childcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[CW] == "cp" || toks[CW] == "mv") {
+            } else if (cmdname == "cp" || cmdname == "mv") {
                 nf = 0
                 delete nfargs
-                for (j = CW + 1; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir) continue
-                    if (toks[j] ~ /^-/) continue
-                    if (toks[j] == "") continue
+                for (j = CW + 1; j <= argc; j++) {
+                    if (words[j] ~ /^-/) continue
                     nf++
-                    nfargs[nf] = toks[j]
+                    nfargs[nf] = words[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[CW] == "mkdir" || toks[CW] == "touch" || toks[CW] == "ln" || toks[CW] == "install") {
-                creator_targets(toks[CW])
+                if (nf >= 2) print childcwd SEP resolve_var(nfargs[nf])
+            } else if (cmdname == "mkdir" || cmdname == "touch" || cmdname == "ln" || cmdname == "install") {
+                creator_targets(cmdname)
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -12637,12 +12545,15 @@ _wt_dist_scratch_path() {
     return 1
 }
 
-if worktree_isolation_guard_enabled && \
-   { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
+# Quote removal can expose any command name, and env can carry the
+# invocation in an option. Only skip the parser for unambiguous misses.
+_wt_may_have_write() {
+    case "$1" in
+        *">"*|*"<<"*|*tee*|*sed*|*cp*|*mv*|*mkdir*|*touch*|*ln*|*install*|*env*|*\'*|*\"*|*\\*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+if worktree_isolation_guard_enabled && _wt_may_have_write "$COMMAND_ASK_SCAN"; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
@@ -13119,8 +13030,7 @@ if worktree_isolation_guard_enabled && \
         # repo#945: a write idiom (cp/mv/tee/sed -i/mkdir/touch/ln/install)
         # follows a command wrapper whose options extract_write_targets()
         # cannot decode statically -- an option it does not model, one built
-        # from a variable or substitution, any option of sudo / nohup /
-        # builtin / noglob, or env -C -- so it cannot read the idiom's
+        # from a variable, or an opaque env split string, so it cannot read the idiom's
         # operands at all. The scan names the wrapper after a space.
         # Falling back to "no target seen" would be the pre-#945 allow (the
         # whole defect), so an unresolvable segment fails closed exactly like
@@ -13131,7 +13041,7 @@ if worktree_isolation_guard_enabled && \
         if [[ "$_wtarget" == "$_LOOM_UNDECODABLE_WRAPPER_WRITE "* ]]; then
             if _wt_isolation_in_play; then
                 _wundecwrap="${_wtarget#* }"
-                deny "BLOCKED: a cp/mv/tee/sed -i/mkdir/touch/ln/install follows the command wrapper '${_wundecwrap}' with an option this guard cannot decode statically (one it does not model, one built from a variable or substitution, any option of sudo/nohup/builtin/noglob, or env -C, which changes the directory the command runs in), so it cannot read the write target — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#945). Run the command without the wrapper or without the wrapper's options. Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-undecodable-wrapper" "$(_wt_confinement_context)"
+                deny "BLOCKED: the command wrapper '${_wundecwrap}' carries a possible write that this guard cannot resolve statically — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#945). Run the command without the wrapper or without the wrapper's options. Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-undecodable-wrapper" "$(_wt_confinement_context)"
             fi
             continue
         fi
