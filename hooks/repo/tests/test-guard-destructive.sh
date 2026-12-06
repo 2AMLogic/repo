@@ -5300,6 +5300,97 @@ assert_deny_tag "issue #340: tee <main checkout target> >/dev/null still denies"
 assert_deny_tag "issue #340: cat f | sudo tee <main checkout target> >/dev/null still denies" \
     "cat /tmp/wtc-340-in.gpg | sudo tee $WTC_MAIN/evil.sh >/dev/null" "$WTC_WT" "worktree-write-confinement"
 
+# ---- Issue #917: a heredoc / here-string OPERATOR on a write idiom's command
+# ---- line (`tee FILE <<'BODY'`) is not a write target. The heredoc machinery
+# ---- (mask_heredoc_bodies_selective) masks the BODY only -- the opener token
+# ---- survives into the token stream, and the stdin-redirect exclusion in
+# ---- extract_write_targets() deliberately did not match `<<` (its `[^<]`
+# ---- guard). The tee/sed/cp/mv/mkdir/touch/ln/install loops therefore
+# ---- scanned the opener as one of their own operands:
+# ----   * false DENY from the main checkout's own cwd -- `<<BODY` was
+# ----     cwd-joined into a phantom `<checkout>/<<BODY` write target;
+# ----   * false ALLOW (the serious direction, same class as the `< in`
+# ----     destination displacement) from the worktree cwd -- cp/mv/ln/install
+# ----     take their destination from the LAST operand, which a trailing
+# ----     opener displaced, so `cp /tmp/src <main>/evil.sh <<'EOF'` was waved
+# ----     through on the strength of a phantom in-worktree target.
+# ---- Both directions are pinned here.
+_NL917=$'\n'
+_HD917="${_NL917}body text${_NL917}"
+assert_allow "issue #917: tee /tmp/x.md <<'BODY' (the issue's exact repro) allows" \
+    "tee /tmp/wtc-917-x.md <<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<BODY (bare delimiter) allows" \
+    "tee /tmp/wtc-917-x.md <<BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<\"BODY\" (double-quoted delimiter) allows" \
+    "tee /tmp/wtc-917-x.md <<\"BODY\"${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<-BODY (dash form) allows" \
+    "tee /tmp/wtc-917-x.md <<-BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md << BODY (spaced delimiter) allows" \
+    "tee /tmp/wtc-917-x.md << BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md 0<<'BODY' (fd-prefixed) allows" \
+    "tee /tmp/wtc-917-x.md 0<<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: a command after the terminator (wc -c) still allows" \
+    "tee /tmp/wtc-917-x.md <<'BODY'${_HD917}BODY${_NL917}wc -c /tmp/wtc-917-x.md" "$WTC_MAIN"
+assert_allow "issue #917: piped tee with a heredoc and a trailing stderr redirect allows" \
+    "cat /etc/hosts | tee /tmp/wtc-917-x.md 2>/dev/null <<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<< \"here string\" (bare here-string) allows" \
+    "tee /tmp/wtc-917-x.md <<< \"here string\"" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<<\"attached\" (attached here-string) allows" \
+    "tee /tmp/wtc-917-x.md <<<\"attached\"" "$WTC_MAIN"
+assert_allow "issue #917: cp with a trailing heredoc operator and out-of-tree operands allows" \
+    "cp /tmp/src.txt /tmp/wtc-917-dst.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: mv with a trailing heredoc operator and out-of-tree operands allows" \
+    "mv /tmp/wtc-917-dst.txt /tmp/wtc-917-dst2.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: sed -i with a trailing heredoc operator and an out-of-tree file allows" \
+    "sed -i s/a/b/ /tmp/wtc-917-sed.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: mkdir with a trailing heredoc operator and an out-of-tree operand allows" \
+    "mkdir -p /tmp/wtc-917-dir <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: ln with a trailing heredoc operator and out-of-tree operands allows" \
+    "ln -s /tmp/src.txt /tmp/wtc-917-link <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: install with a trailing heredoc operator and out-of-tree operands allows" \
+    "install /tmp/src.txt /tmp/wtc-917-bin <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: cp reading main and writing the worktree with a trailing heredoc allows" \
+    "cp $WTC_MAIN/input.txt $WTC_WT/output.txt <<'EOF'${_HD917}EOF" "$WTC_WT"
+
+# ---- Safety floor: a REAL in-repo target is still denied, and the deny names
+# ---- that target -- never the opener. ----
+assert_deny_tag "issue #917 safety: tee <main checkout target> <<'BODY' still denies" \
+    "echo x | tee $WTC_MAIN/evil.sh <<'BODY'${_HD917}BODY" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: a heredoc operator never hides an earlier real tee operand" \
+    "echo x | tee /tmp/wtc-917-x.md $WTC_MAIN/evil.sh <<'BODY'${_HD917}BODY" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: sed -i on a main checkout file with a trailing <<'EOF' denies" \
+    "sed -i s/a/b/ $WTC_MAIN/note.txt <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: mkdir in the main checkout with a trailing <<'EOF' denies" \
+    "mkdir $WTC_MAIN/d917 <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: touch in the main checkout with a trailing <<'EOF' denies" \
+    "touch $WTC_MAIN/t917 <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+# cp/mv/ln/install take their destination from the LAST operand: before #917 a
+# trailing opener displaced it, so each of these was ALLOWED from the worktree
+# cwd (the phantom `<worktree>/<<'EOF'` target sat inside the acting worktree).
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing <<'EOF' denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing bare << EOF denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh << EOF${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing here-string denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh <<< data" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: mv into main checkout with a trailing <<'EOF' denies" \
+    "mv /tmp/src.txt $WTC_MAIN/evil.sh <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: ln link into main checkout with a trailing <<'EOF' denies" \
+    "ln -s /tmp/src.txt $WTC_MAIN/link <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: install into main checkout with a trailing <<'EOF' denies" \
+    "install /tmp/src.txt $WTC_MAIN/prog <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+# The exclusion is anchored at the START of an UNQUOTED token: a quoted
+# literal operand that merely BEGINS with `<<` is a real path and stays a
+# scanned write target (the `<` exclusion's own quote contract -- a leading
+# quote byte can never match).
+assert_deny_tag "issue #917 safety: a double-quoted main-checkout operand named '<<BODY' still denies" \
+    "cp /tmp/src.txt \"$WTC_MAIN/<<BODY\"" "$WTC_WT" "worktree-write-confinement"
+# From the main checkout's own cwd the relative target is cwd-joined into the
+# checkout: the deny must name THAT file, not the heredoc opener.
+assert_deny_reason_matches "issue #917 safety: the deny names the file, not the heredoc opener" \
+    "tee ./f917.md <<'BODY'${_HD917}BODY" \
+    "write to '[^']*/f917\\.md' resolves to the main repository checkout" "$WTC_MAIN"
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)
@@ -10564,6 +10655,172 @@ assert_wc allow "#907: a detached managed worktree's recovery reset still allows
 
 git -C "$CDP907_MAIN" worktree remove --force "$CDP907_WT" >/dev/null 2>&1 || true
 rm -rf "$CDP907_BASE"
+echo ""
+
+# =========================================================================
+echo -e "${YELLOW}--- repo#944: process substitution inner commands are judged as segments ---${NC}"
+# =========================================================================
+#
+# Process substitutions (`<(cmd)` and `>(cmd)`) are executed by the shell
+# regardless of the outer command that consumes them. Previously only the
+# special-case `>(tee ...)` form (whitespace-separated) was scanned; any
+# other inner write idiom (`cp`, `mv`, `sed -i`, `mkdir`, `touch`, `>`,
+# `<(tee ...)`, or glued `x>(...)`) escaped worktree confinement.
+read -r WTC944_MAIN WTC944_WT <<< "$(make_wt_confinement_repo)"
+
+assert_deny_tag_target() {
+    local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_target="$5"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision got_tag got_ctx
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || got_tag=""
+    got_ctx=$(tail -1 "$log" 2>/dev/null | jq -r '.context // ""' 2>/dev/null) || got_ctx=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]] \
+       && { [[ "$got_ctx" == *" target=${want_target}" ]] || [[ "$got_ctx" == *" target=${want_target} "* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected: deny / tag '$want_tag' / target '$want_target'"
+        echo -e "       Got: '$decision' / tag '$got_tag' / ctx '$got_ctx'"
+    fi
+}
+
+# ---- (a) The reported reproduction rows (issue #944): every inner write
+# ---- idiom denies with worktree-write-confinement naming the exact path.
+assert_deny_tag_target "#944: 'cat <(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cat <(tee <main>/evil.sh)' denies naming real path" \
+    "cat <(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x>(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "ls x>(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x >(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "ls x >(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x>(sed -i s/a/b/ <main>/note.txt)' denies naming real path" \
+    "ls x>(sed -i s/a/b/ $WTC944_MAIN/note.txt)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/note.txt"
+assert_deny_tag_target "#944: 'ls x>(mkdir <main>/d935)' denies naming real path" \
+    "ls x>(mkdir $WTC944_MAIN/d935)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/d935"
+assert_deny_tag_target "#944: 'ls x>(tee <main>/evil.sh)' denies naming real path" \
+    "ls x>(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944 control: 'cp /tmp/src.txt <main>/evil.sh' denies naming real path" \
+    "cp /tmp/src.txt $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+
+# ---- (b) Additional inner idioms, multi-command bodies, nesting, quotes, cwd.
+assert_deny_tag_target "#944: 'echo x >(tee <main>/evil.sh)' denies naming real path" \
+    "echo x >(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: redirect inside '<(...)' denies naming real path (no trailing ')')" \
+    "cat <(echo x > $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: semicolon list inside '<(...)' denies naming real path" \
+    "cat <(echo x; cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: pipeline inside '<(...)' denies naming real path" \
+    "cat <(echo x | tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: touch inside '<(...)' denies naming real path" \
+    "cat <(touch $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: mv inside '<(...)' denies naming real path" \
+    "cat <(mv /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: nested process substitution denies naming real path" \
+    "cat <(cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh))" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution inside '\$(...)' denies naming real path" \
+    "echo \"\$(cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh))\"" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: '\$(...)' write inside '<(...)' denies naming real path" \
+    "cat <(echo \"\$(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\")" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution inside backticks denies naming real path" \
+    "echo \"\`cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\`\"" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: unclosed '<(' fails closed naming real path" \
+    "cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: inner '(...)' before ';' inside '<(...)' does not end body early" \
+    "cat <( (echo hi); cp /tmp/src.txt $WTC944_MAIN/evil.sh )" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: double-quoted ')' inside '<(...)' does not end body early" \
+    "cat <(echo \"a)b\" && cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: single-quoted ')' inside '<(...)' does not end body early" \
+    "cat <(echo 'a)b' && cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: ANSI-C quoted escaped quote does not swallow following '<(...)'" \
+    "cat \$'a\\'b' <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: '<(echo hi)' as first arg to cp still denies destination in main" \
+    "cp <(echo hi) $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: single-word '<(cat)' as first arg to cp still denies destination in main" \
+    "cp <(cat) $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution before 'cd /tmp' is judged in pre-cd cwd" \
+    "cat <(echo hi > evil.sh); cd /tmp" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cd /tmp' inside first '<(...)' does not leak to second '<(...)'" \
+    "diff <(cd /tmp; echo hi > ok.txt) <(echo hi > evil.sh)" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cd <main>' inside '<(...)' denies inner relative write" \
+    "cat <(cd $WTC944_MAIN; echo hi > evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: outer variable assignment resolves inside '<(...)'" \
+    "V=\"$WTC944_MAIN\"; cat <(cp /tmp/src.txt \"\$V/evil.sh\")" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: literal backslash inside single quotes does not hide following '<(...)'" \
+    "echo 'a\\' <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+
+# ---- (c) repo#785 allow regressions + safe in-worktree / /tmp / quoted cases.
+assert_allow "#944 (#785 regression): 'ls >(true)' allows" \
+    "ls >(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls 2>(true)' allows" \
+    "ls 2>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'diff <(a) <(b)' allows" \
+    "diff <(a) <(b)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls >>(true)' allows" \
+    "ls >>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls &>(true)' allows" \
+    "ls &>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls >(true) >/dev/null' allows" \
+    "ls >(true) >/dev/null" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): '>(true) cd /tmp' allows" \
+    ">(true) cd /tmp" "$WTC944_MAIN"
+assert_allow "#944: process substitution writing inside acting worktree allows" \
+    "cat <(cp /tmp/src.txt $WTC944_WT/ok.sh)" "$WTC944_WT"
+assert_allow "#944: process substitution writing to /tmp allows" \
+    "cat <(echo hi > /tmp/loom-944-scratch.txt)" "$WTC944_MAIN"
+assert_allow "#944: process substitution after 'cd /tmp' inherits /tmp cwd and allows" \
+    "cd /tmp; cat <(echo hi > ok.txt)" "$WTC944_MAIN"
+assert_allow "#944: double-quoted '<(...)' is literal text and allows" \
+    "echo \"cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\"" "$WTC944_WT"
+assert_allow "#944: single-quoted '<(...)' is literal text and allows" \
+    "echo 'cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)'" "$WTC944_WT"
+assert_allow "#944: ANSI-C quoted '<(...)' is literal text and allows" \
+    "cat \$'<(cp /tmp/src.txt $WTC944_MAIN/evil.sh)'" "$WTC944_WT"
+assert_allow "#944: double-quoted '>(...)' is literal text and allows" \
+    "echo \"ls x>(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\"" "$WTC944_WT"
+assert_allow "#944: '< <(cmd)' stdin redirection from process substitution allows" \
+    "tee /tmp/loom-944-ok.txt < <(echo hi)" "$WTC944_MAIN"
+
+rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
