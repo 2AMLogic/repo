@@ -5397,16 +5397,15 @@ assert_deny_reason_matches "issue #917 safety: the deny names the file, not the 
     "write to '[^']*/f917\\.md' resolves to the main repository checkout" "$WTC_MAIN"
 
 # ---- Issue #932: an opener GLUED to the end of a real operand
-# ---- (`cp /tmp/src.txt <main><<'EOF'`) hid that operand. An unquoted `<` is
-# ---- a control operator wherever it appears, so bash runs that as
+# ---- (`cp /tmp/src.txt <main><<'EOF'`) hid that operand. Bash runs that as
 # ---- `cp /tmp/src.txt <main>` with a heredoc on stdin -- a write into the
 # ---- main checkout -- but extract_write_targets() splits on whitespace only,
 # ---- so the single word `<main><<'EOF'` was the scanned target. Judged as
 # ---- `<main><<EOF` it sat neither at nor under the checkout root (the byte
 # ---- after the root is `<`, not `/`), and a glued delimiter carrying `/..`
 # ---- collapsed lexically to a path outside the checkout. The word is now cut
-# ---- at its first UNQUOTED `<` (a quote-aware mask, the twin of the `>`
-# ---- mask): the leading bytes stay a scanned operand and the rest takes the
+# ---- at its first input redirection. The prefix stays a scanned operand,
+# ---- including any process substitutions attached to it, and the rest takes the
 # ---- stdin-redirect exclusion like any other opener. A `<` inside a quoted or
 # ---- backslash-escaped span is filename data and never a cut point.
 _NL932=$'\n'
@@ -5491,6 +5490,13 @@ assert_allow "issue #932: cp reading the checkout and writing the worktree with 
     "cp $WTC_MAIN/input.txt $WTC_WT/output.txt<<'EOF'${_HD932}EOF" "$WTC_WT"
 assert_allow "issue #932: a quoted same-command variable naming the worktree resolves under a glued opener" \
     "V=\"$WTC_WT\"; cp /tmp/src.txt \"\$V\"<<'EOF'${_HD932}EOF" "$WTC_WT"
+assert_allow "issue #932: a process substitution stays attached to an absolute filename outside the checkout" \
+    "touch /var/tmp/wtc-932<(:)" "$WTC_MAIN"
+assert_allow "issue #932: a real input redirect after attached process substitutions consumes its input" \
+    "touch /var/tmp/wtc-932<(:)<(:)< input.txt" "$WTC_MAIN"
+assert_deny_reason_matches "issue #932: the guard still checks a write inside an attached process substitution" \
+    "touch /var/tmp/wtc-932<(touch $WTC_MAIN/inner-932)" \
+    "write to '[^']*/inner-932' resolves to the main repository checkout" "$WTC_MAIN"
 
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----

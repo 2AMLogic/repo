@@ -8976,16 +8976,14 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # =============================================================================
 # QUOTE-AWARE STDIN-OPERATOR MASKING (repo#932) -- the `<` twin of mask_gt().
 #
-# Bash reads an UNQUOTED `<` as a redirection operator wherever it appears in
-# a word, not only at a token boundary: `cp /tmp/src.txt <main><<'EOF'` is
+# Bash recognizes input redirections even when glued to a preceding word.
+# For example, `cp /tmp/src.txt <main><<'EOF'` is
 # `cp /tmp/src.txt <main>` with a heredoc on stdin. extract_write_targets()
 # splits on whitespace only, so that command reached it as ONE token and the
 # operand in front of the opener was judged with the opener bytes appended
-# (repo#932). mask_lt() marks every `<` that is NOT an operator so the
-# consumer can cut a token at the first one that is: a `<` inside a
-# single-quoted or double-quoted span, a backslash-escaped `\<` outside them,
-# and, inside a backtick substitution, a `<` in its inner quotes or escaped
-# there -- exactly mask_gt()'s quote, escape (#548) and backtick rules.
+# (repo#932). mask_lt() masks quoted and backslash-escaped `<` bytes.
+# The consumer can then distinguish a process substitution from a redirection
+# by inspecting the byte after each remaining `<`.
 #
 # ONE DELIBERATE DIFFERENCE from mask_gt(). A `\<` is literal filename data
 # (`cp /tmp/src.txt <main>/a\<\<b` names a file called `a<<b`), and the `>`
@@ -11766,9 +11764,8 @@ extract_write_targets() {
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
             # A fourth parallel view for the glued-opener split (repo#932,
-            # further down): ltoks[] is mtoks[] with every LITERAL `<`
-            # replaced by a placeholder, so a `<` still present in ltoks[j]
-            # is a real operator and its index is also its index in toks[j].
+            # further down): ltoks[] masks quoted and escaped `<` bytes.
+            # Every remaining `<` has the same index in toks[j].
             lseg = substr(lsegs[i], stripped + 1)
             nltoks = split(lseg, ltoks, /[ \t]+/)
 
@@ -11897,8 +11894,7 @@ extract_write_targets() {
             # stands apart from its operand (cp /tmp/src.txt MAIN <<EOF) and
             # for one attached to its own delimiter (<<EOF, quoted or not).
             # bash also accepts the opener glued to the END of a real
-            # operand -- an unquoted `<` is a control operator wherever it
-            # appears -- and that word reaches this scan whole (MAIN is the
+            # operand, and that word reaches this scan whole (MAIN is the
             # main checkout; the third line runs with cwd = MAIN):
             #
             #     cp /tmp/src.txt MAIN<<EOF      -> cp /tmp/src.txt MAIN
@@ -11916,8 +11912,10 @@ extract_write_targets() {
             # most a false deny and never hides the operand"; that claim was
             # wrong, and this split replaces it.
             #
-            # The token is cut at its first UNQUOTED `<` (ltoks[], from
-            # mask_lt()): the leading bytes stay where they are as a scanned
+            # The token is cut at its first input redirection. Process
+            # substitutions already have their bodies queued for scanning.
+            # Their `<()` placeholders stay in the word. The leading bytes
+            # up to the redirection stay where they are as a scanned
             # operand, and the rest is inserted AFTER them as its own token,
             # where the exclusion below reads it exactly like an attached
             # opener -- or, when it is only the bare operator (MAIN<< EOF),
@@ -11941,7 +11939,7 @@ extract_write_targets() {
             # the rewrite overwrites every old index and `m` grows.
             gl_n = 0
             for (j = 1; j <= m; j++) {
-                gl_p = index(ltoks[j], "<")
+                gl_p = match(ltoks[j], /<([^(]|$)/)
                 if (gl_p > 1 && substr(toks[j], 1, gl_p - 1) ~ /[^0-9]/) {
                     gl_t[++gl_n] = substr(toks[j], 1, gl_p - 1)
                     gl_m[gl_n] = substr(mtoks[j], 1, gl_p - 1)
