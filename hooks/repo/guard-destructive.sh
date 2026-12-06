@@ -793,7 +793,8 @@ guard_cfg_array() {
 # went from `deny` (worktree-write-confinement) to ALLOW, because
 # extract_write_targets() could no longer see the masked destination path.
 # cp/mv/tee/sed are exactly the command words extract_write_targets() recognizes
-# as write idioms (its `toks[1] == "tee" / "sed" / "cp" / "mv"` scans; `>`/`>>`
+# as write idioms (its idiom_cmdword() naming of the command word, which since
+# repo#991 also sees a quoted, escaped or path-spelled spelling; `>`/`>>`
 # redirection has no command word and is never maskable by construction), so
 # excluding them restores the pre-#195 deny in every configuration.
 #
@@ -11169,6 +11170,72 @@ extract_write_targets() {
             print curcwd SEP "."
         }
     }
+    # idiom_cmdword(tok) -- the write idiom a raw command word names (repo#991).
+    #
+    # The tee/sed/cp/mv/mkdir/touch/ln/install branches used to name the idiom
+    # by the RAW first token (`toks[1] == "cp"`), although the cwd tracker in
+    # this same program has resolved the command word with cmdword_static()
+    # since repo#600. bash runs the same cp for <APOS>cp<APOS>, "cp",
+    # c<APOS><APOS>p, \cp, $<APOS>cp<APOS> and /bin/cp, so none of those
+    # spellings named the idiom and their operands were never scanned: from a
+    # worktree `cp /tmp/src.txt <main>/e.sh` denied while the single-quoted
+    # spelling of the same command was allowed and wrote into the main
+    # checkout.
+    #
+    # The word is resolved by the shared recognizer plus the two things that
+    # set a COMMAND word apart from the cd word that recognizer was written
+    # for:
+    #
+    #   ANSI-C quoting. cmdword_static() refuses every `$`, because a
+    #   parameter expansion depends on runtime state; a dollar-quoted span
+    #   (`$` + SQ ... SQ) does not. So an UNQUOTED dollar-quoted span holding
+    #   plain letters only is replaced by its letters before the recognizer
+    #   runs. The span is found the way the shell reads it: everything before
+    #   the `$` must itself resolve to a static word (cmdword_static() on the
+    #   prefix), which is false inside an open quote or right after a
+    #   backslash, so a dollar quote sitting inside double quotes, or one
+    #   preceded by a backslash, keeps its literal dollar. A backslash escape
+    #   inside the span (a hex or octal escape naming the letters), an empty
+    #   or unterminated span, and every other `$` (parameter, command or
+    #   arithmetic expansion) stay unknown: a word that needs runtime
+    #   expansion is not trusted (repo#991, decision 2).
+    #
+    #   Path spelling. An ABSOLUTE path whose last component is an idiom name
+    #   (`/bin/cp`, `/usr/bin/tee`) IS that idiom, because bash executes that
+    #   file. A RELATIVE spelling (`./cp`, `bin/cp`) may be a script the user
+    #   wrote themselves and is returned as spelled, so it names no idiom and
+    #   keeps the verdict it always had (repo#991, decision 1).
+    #
+    # Returns "" for any word it cannot prove. The caller then finds no
+    # idiom, which is exactly the verdict that word had before repo#991.
+    function idiom_cmdword(tok,   rest, at, pre, n, i, c, span, w, base) {
+        rest = tok
+        at = index(rest, "$" SQ)
+        while (at > 0) {
+            pre = substr(rest, 1, at - 1)
+            cmdword_static(pre)
+            if (CMDW_UNKNOWN) return ""
+            span = ""
+            n = length(rest)
+            for (i = at + 2; i <= n; i++) {
+                c = substr(rest, i, 1)
+                if (c == SQ) break
+                if (c !~ /[A-Za-z]/) return ""
+                span = span c
+            }
+            if (i > n || span == "") return ""
+            rest = pre span substr(rest, i + 1)
+            at = index(rest, "$" SQ)
+        }
+        w = cmdword_static(rest)
+        if (CMDW_UNKNOWN) return ""
+        if (substr(w, 1, 1) == "/") {
+            base = w
+            sub(/.*\//, "", base)
+            return base
+        }
+        return w
+    }
     function resolve_var_core(tok,   vname, rest, vv) {
         if (substr(tok, 1, 1) != "$") return tok
         if (match(tok, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
@@ -11935,13 +12002,19 @@ extract_write_targets() {
                 }
             }
 
-            if (toks[1] == "tee") {
+            # repo#991: the idiom is named by the word bash would EXECUTE
+            # (idiom_cmdword, see its header), not by the raw first token.
+            # <APOS>cp<APOS>, `"cp"`, c<APOS><APOS>p, \cp, $<APOS>cp<APOS> and
+            # /bin/cp run the same cp as the literal word, and their operands
+            # are write targets too.
+            idiom = idiom_cmdword(toks[1])
+            if (idiom == "tee") {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
                     print curcwd SEP resolve_var(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (idiom == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
@@ -11973,7 +12046,7 @@ extract_write_targets() {
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (idiom == "cp" || idiom == "mv") {
                 nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
@@ -11984,8 +12057,8 @@ extract_write_targets() {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
-                creator_targets(toks[1])
+            } else if (idiom == "mkdir" || idiom == "touch" || idiom == "ln" || idiom == "install") {
+                creator_targets(idiom)
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -12458,12 +12531,41 @@ _wt_dist_scratch_path() {
     return 1
 }
 
-if worktree_isolation_guard_enabled && \
-   { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
+# _wt_write_idiom_possible(cmd) -- the cheap pre-check that decides whether a
+# command may hold a write idiom at all, so the segmenter stays off the hot
+# path for the many Bash calls that hold none. A match only ADMITS the command
+# to extract_write_targets(); it decides nothing by itself.
+#
+# repo#991: the test runs in two passes. The first reads the command as written
+# and is exactly the pre-#991 pre-check. The second runs only when that found
+# nothing, and reads a copy with every quote, backslash and `$` byte deleted.
+# The command word of an idiom is often quoted, backslash-escaped, ANSI-C
+# quoted or path-spelled ('cp', "cp", c''p, \cp, $'cp', /bin/cp), and the
+# bare-name patterns (`cp `, `mv `, `ln `) saw none of those, so such a command
+# never reached the scan that judges its operands. Deleting those bytes leaves
+# the letters of the word adjacent (`'cp' /tmp/a` -> `cp /tmp/a`) and can only
+# ever ADD a match: every byte these patterns look for is a letter or a space,
+# which the deletion keeps, so whatever the first pass admitted is still
+# admitted. A spurious match (quoted prose whose letters happen to line up
+# once those bytes are gone) costs one run of the segmenter and nothing else.
+_wt_write_idiom_possible() {
+    local _s="$1"
+    case "$_s" in
+        *'>'*|*'<<'*|*tee*|*sed*|*'cp '*|*'mv '*|*mkdir*|*touch*|*'ln '*|*install*)
+            return 0 ;;
+    esac
+    _s="${_s//\'/}"
+    _s="${_s//\"/}"
+    _s="${_s//\\/}"
+    _s="${_s//\$/}"
+    case "$_s" in
+        *tee*|*sed*|*'cp '*|*'mv '*|*mkdir*|*touch*|*'ln '*|*install*)
+            return 0 ;;
+    esac
+    return 1
+}
+
+if worktree_isolation_guard_enabled && _wt_write_idiom_possible "$COMMAND_ASK_SCAN"; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
