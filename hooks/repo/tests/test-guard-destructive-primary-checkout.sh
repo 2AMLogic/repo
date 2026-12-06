@@ -515,6 +515,7 @@ assert_allow_env "#990 ANSI-C: an operator session (no agent env) is untouched" 
     "$PC_ANSI ; git commit -m x; echo 'y'" "$PC_REPO"
 
 # Controls: these verdicts predate #990 and must not move.
+PC_LITERAL_DOLLAR='\$'
 assert_deny_env "#990 control: a benign ANSI-C string before a commit" "$AGENT" \
     "\$'ab' ; git commit -m x" "$PC_REPO"
 assert_deny_env "#990 control: an ANSI-C string with an escaped newline before a commit" "$AGENT" \
@@ -524,12 +525,15 @@ assert_deny_env "#990 control: an ANSI-C string ending in an escaped backslash b
 assert_deny_env "#990 control: a plain quoted argument before a commit" "$AGENT" \
     "echo 'ab' ; git commit -m x" "$PC_REPO"
 assert_deny_env "#990 control: an escaped dollar is an ordinary quoted word before a commit" "$AGENT" \
-    "echo \$'ab' ; git commit -m x" "$PC_REPO"
+    "echo $PC_LITERAL_DOLLAR'ab' ; git commit -m x" "$PC_REPO"
 assert_allow_env "#990 control: a benign ANSI-C string" "$AGENT" "echo \$'ab'" "$PC_REPO"
 assert_allow_env "#990 control: an ANSI-C string with an escaped newline" "$AGENT" "echo \$'a\\nb'" "$PC_REPO"
 assert_allow_env "#990 control: an ANSI-C string ending in an escaped backslash" "$AGENT" "echo \$'a\\\\'" "$PC_REPO"
 assert_allow_env "#990 control: a plain quoted argument" "$AGENT" "echo 'ab'" "$PC_REPO"
-assert_allow_env "#990 control: an escaped dollar is an ordinary quoted word" "$AGENT" "echo \$'ab'" "$PC_REPO"
+# The first ordinary-quoted word ends in a literal backslash. The second
+# quoted argument contains only an example command.
+assert_allow_env "#990 control: an escaped dollar leaves the next quoted example inert" "$AGENT" \
+    "printf %s $PC_LITERAL_DOLLAR'ab\\' '; git commit -m x; '" "$PC_REPO"
 assert_allow_env "#990 control: an ANSI-C string with an escaped quote" "$AGENT" "echo $PC_ANSI" "$PC_REPO"
 assert_allow_env "#990 control: inside double quotes the bytes are literal" "$AGENT" "echo \"$PC_ANSI\"" "$PC_REPO"
 assert_allow_env "#990 control: a quoted mention after an escaped quote stays inside the string" "$AGENT" \

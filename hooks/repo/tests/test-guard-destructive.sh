@@ -10154,6 +10154,32 @@ assert_deny "gitReadTree: git uses the real index after export -n GIT_INDEX_FILE
 # the real close opened a new one, and the rest of the line -- the git
 # invocation included -- became part of that word. shell_extract_subst() read
 # the same span the same way, so a substitution behind it was not looked at.
+# These printf inputs have four words in Bash. In the ordinary-quote cases
+# the backslash is data and the next quote closes the word before "tail".
+# Pass the exact bytes through ENVIRON (awk -v would interpret the escapes).
+RT_LITERAL_DOLLAR='\$'
+RT_CONT=$'\\\n'
+rt_lexer=$(sed -n "/^_SHELL_LEX_AWK='$/,/^'$/p" "$GUARD" | sed '1d;$d')
+for rt_args in \
+    "\$\$'ab\\' tail" \
+    "\$$RT_CONT\$'ab\\' tail" \
+    "\$$RT_CONT$RT_CONT\$'ab\\' tail" \
+    "\$\\\\$RT_CONT\$'a\\'b' tail" \
+    "$RT_LITERAL_DOLLAR'ab\\' tail" \
+    "$RT_LITERAL_DOLLAR$RT_CONT\$'a\\'b' tail" \
+    "\$$RT_CONT'a\\'b' tail"; do
+    TOTAL=$((TOTAL + 1))
+    rt_count=$(LEX_INPUT="printf %s $rt_args" awk "$rt_lexer"'
+        BEGIN {
+            SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+            print shell_lex(ENVIRON["LEX_INPUT"], words, types)
+        }')
+    if [[ $rt_count == 4 ]]; then
+        PASS=$((PASS + 1)); printf '  %bPASS%b: lexer counts four words in printf %%s %q\n' "$GREEN" "$NC" "$rt_args"
+    else
+        FAIL=$((FAIL + 1)); printf '  %bFAIL%b: lexer counted %s words, expected four in printf %%s %q\n' "$RED" "$NC" "$rt_count" "$rt_args"
+    fi
+done
 RT_ANSI="\$'a\\''"   # the six bytes $ ' a \ ' '
 assert_ask "gitReadTree: an ANSI-C string with an escaped quote does not hide git (default ask)" \
     "$RT_ANSI ; git read-tree HEAD" "$RT_DEFAULT_REPO"
@@ -10198,7 +10224,9 @@ assert_ask "gitReadTree control: an ordinary quoted word before git" \
 assert_ask "gitReadTree control: a benign ANSI-C string before git" \
     "\$'a\\\\' ; git read-tree HEAD" "$RT_DEFAULT_REPO"
 assert_ask "gitReadTree control: an escaped dollar is an ordinary quoted word before git" \
-    "\$'ab' ; git read-tree HEAD" "$RT_DEFAULT_REPO"
+    "$RT_LITERAL_DOLLAR'ab' ; git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_allow "gitReadTree control: an escaped dollar leaves the next quoted example inert" \
+    "printf %s $RT_LITERAL_DOLLAR'ab\\' '; git read-tree HEAD; '" "$RT_DEFAULT_REPO"
 
 # Default ask preserved when unconfigured, null, malformed, or given an off/allow value.
 assert_ask "gitReadTree default(ask): bare git read-tree asks" \
