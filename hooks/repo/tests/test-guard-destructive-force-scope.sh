@@ -466,11 +466,31 @@ git -C "$WORKTREE_ABS" reset --hard origin/main
 git -C "$WORKTREE_ABS" branch --set-upstream-to=origin/main'
 color_config="$TEST_REPO/color.gitconfig"
 git config --file "$color_config" color.ui auto
+# The plain-fetch proof trusts the system Git only: the guard requires the
+# selected `git` to be the file found on the system search path (repo#978).
+# The positive cases below select it explicitly instead of inheriting the
+# suite's PATH, where another Git can come first and every case answered ask.
+fetch_system_path=$(command -p getconf PATH)
+system_git=$(PATH="$fetch_system_path" type -P git)
+system_git_bin="$TEST_REPO/system-git"
+mkdir "$system_git_bin"
+ln -s "$system_git" "$system_git_bin/git"
+system_git_path="$system_git_bin:$PATH"
+# A different executable ahead of the system Git stays outside that trust rule,
+# even one that only forwards to the system Git.
+alternate_git_bin="$TEST_REPO/alternate-git"
+mkdir "$alternate_git_bin"
+cat > "$alternate_git_bin/git" <<EOF
+#!/bin/sh
+exec "$system_git" "\$@"
+EOF
+chmod +x "$alternate_git_bin/git"
+alternate_git_path="$alternate_git_bin:$PATH"
 for global_config in /dev/null "$color_config"; do
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" assert_allow \
+    PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" assert_allow \
         "#9885 fetch and recover with global config ${global_config##*/}" "$recovery_command" "$FORCE_DETACHED_WT"
 done
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" assert_allow \
     "a leading comment preserves the pwd capture used for fetch recovery" \
     $'# recovery\n'"$recovery_command" "$FORCE_DETACHED_WT"
 # repo#909: a dispatched session exports its git config overrides as
@@ -484,17 +504,17 @@ with_config_override() {
     GIT_CONFIG_COUNT="$count" GIT_CONFIG_KEY_0="$key" GIT_CONFIG_VALUE_0="$value" "$@"
 }
 for global_config in /dev/null "$color_config"; do
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" with_config_override 1 user.useConfigOnly true assert_allow \
+    PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" with_config_override 1 user.useConfigOnly true assert_allow \
         "#9885 fetch and recover with global config ${global_config##*/} and the dispatched GIT_CONFIG pair" \
         "$recovery_command" "$FORCE_DETACHED_WT"
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" with_config_override 0 '' '' assert_allow \
+    PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" with_config_override 0 '' '' assert_allow \
         "#9885 fetch and recover with global config ${global_config##*/} and GIT_CONFIG_COUNT=0" \
         "$recovery_command" "$FORCE_DETACHED_WT"
 done
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" with_config_override 1 user.useConfigOnly true assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" with_config_override 1 user.useConfigOnly true assert_allow \
     "a leading comment preserves the pwd capture used for fetch recovery with the dispatched GIT_CONFIG pair" \
     $'# recovery\n'"$recovery_command" "$FORCE_DETACHED_WT"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" with_config_override 0 '' '' assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" with_config_override 0 '' '' assert_allow \
     "a leading comment preserves the pwd capture used for fetch recovery with GIT_CONFIG_COUNT=0" \
     $'# recovery\n'"$recovery_command" "$FORCE_DETACHED_WT"
 # Control: an injected key meets the same key list as a key from a config
@@ -515,10 +535,10 @@ GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override abc '' ''
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 '' '' assert_ask \
     "a GIT_CONFIG pair with an empty key cannot preserve checkout evidence" \
     "$recovery_command" "$FORCE_DETACHED_WT"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 credential.helper fixture assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 credential.helper fixture assert_allow \
     "a GIT_CONFIG pair injecting credential.helper preserves the checkout while the origin URL is the local path origin" \
     "$recovery_command" "$FORCE_DETACHED_WT"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" assert_allow \
     "a GIT_CONFIG_PARAMETERS entry with user.useConfigOnly preserves the saved checkout" \
     "$recovery_command" "$FORCE_DETACHED_WT"
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'core.hooksPath'='/nonexistent'" assert_ask_reason_matches \
@@ -1584,30 +1604,34 @@ fs_change="mkdir '$TEST_REPO/new-dir'"
 # here; the fetch and the dry-run push are both submitted as text.
 fetch_prefix='W=$(pwd); git -C "$W" fetch origin'
 git -C "$FORCE_PROT_FEATURE" remote add origin https://example.invalid/fixture.git
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
     "a plain fetch preserves the checkout for an immediate use of the saved cwd" \
     "$fetch_prefix; $force_path_check" "$FORCE_PROT_FEATURE"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
     "a comment between pwd and fetch preserves the saved checkout" \
     'W=$(pwd)
 # fetch the remote refs
 git -C "$W" fetch origin; '"$force_path_check" "$FORCE_PROT_FEATURE"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 user.useConfigOnly true assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 user.useConfigOnly true assert_allow \
     "a plain fetch preserves the checkout for an immediate use of the saved cwd with the dispatched GIT_CONFIG pair" \
     "$fetch_prefix; $force_path_check" "$FORCE_PROT_FEATURE"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 0 '' '' assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 0 '' '' assert_allow \
     "a plain fetch preserves the checkout for an immediate use of the saved cwd with GIT_CONFIG_COUNT=0" \
     "$fetch_prefix; $force_path_check" "$FORCE_PROT_FEATURE"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 user.useConfigOnly true assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 user.useConfigOnly true assert_allow \
     "a comment between pwd and fetch preserves the saved checkout with the dispatched GIT_CONFIG pair" \
     'W=$(pwd)
 # fetch the remote refs
 git -C "$W" fetch origin; '"$force_path_check" "$FORCE_PROT_FEATURE"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 0 '' '' assert_allow \
+PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 0 '' '' assert_allow \
     "a comment between pwd and fetch preserves the saved checkout with GIT_CONFIG_COUNT=0" \
     'W=$(pwd)
 # fetch the remote refs
 git -C "$W" fetch origin; '"$force_path_check" "$FORCE_PROT_FEATURE"
+# Control (repo#978): the alternate executable leaves the saved checkout unknown.
+PATH="$alternate_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_ask_reason_matches \
+    "a Git executable ahead of the system Git cannot preserve the saved checkout" \
+    "$fetch_prefix; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_ask_reason_matches \
     "another command after fetch expires the saved cwd" \
     "$fetch_prefix; $fs_change; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
