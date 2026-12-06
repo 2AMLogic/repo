@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The primary-checkout guard no longer trusts a `cd` that carries a redirection (#1061).** bash opens a simple command's redirections before the builtin runs, and a failed open skips the builtin, so `cd <worktree> </missing; git commit -m x` issued from the primary checkout committed on `main` while the guard, having adopted the worktree directory, allowed it. The guard now treats the directory after any redirected `cd` — before or after the operand, glued to it, an fd duplication, a heredoc, even one to `/dev/null` — as unknown and fails closed, as the worktree write-confinement scan already does. Only the `&&` list joined to the cd still relies on that directory, because a failed open fails the list; a commit after that list is denied again. The `&&` form and an unredirected `cd` into a worktree keep their allow.
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.14 (2026-12-06)

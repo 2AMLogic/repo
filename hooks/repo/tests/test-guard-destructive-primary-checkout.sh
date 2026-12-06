@@ -640,6 +640,114 @@ assert_deny_env "env cd <worktree> is not the builtin: the commit stays in the p
 assert_deny_env "timeout 5 cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
     "timeout 5 cd $PC_WT && git commit -m z" "$PC_REPO"
 
+# --- #1061: a redirection on the cd. bash opens a simple command's
+# redirections BEFORE the builtin runs, and a failed open skips the builtin, so
+# `cd <worktree> </missing; git commit` commits in the directory the line
+# started in while the tracker had adopted the worktree. No open is statically
+# provable (not even one to /dev/null: fd 1 may be closed), so ANY redirection
+# on the cd -- before or after the operand, glued to it, an fd duplication, a
+# heredoc -- leaves the directory after it unknown, and an unknown directory
+# fails closed. Only && proves the cd ran: a failed open then fails the list, so
+# the next command never runs in the wrong place. Each deny names this rule: a
+# redirection target that trips another category must not pass for it.
+pcm_redir_deny() {   # description, command, cwd (default: the primary checkout)
+    pc_run "$2" "${3:-$PC_REPO}" "$AGENT"
+    pc_check deny "$1" "Command: $2 (cwd: ${3:-$PC_REPO})" 'during an agent step'
+}
+for _pcm_op in ';' '||'; do
+    for _pcm_redir in '</nonexistent-input' '>/nonexistent-dir/f' '>/dev/null' '2>/dev/null' '2>&1' '&>/dev/null'; do
+        pcm_redir_deny "cd <worktree> $_pcm_redir $_pcm_op commit from the primary cwd is denied" \
+            "cd $PC_WT $_pcm_redir $_pcm_op git commit -m z"
+    done
+done
+unset _pcm_op _pcm_redir
+pcm_redir_deny "glued to the operand: cd <worktree>>/missing; commit from the primary cwd is denied" \
+    "cd $PC_WT>/nonexistent-dir/f; git commit -m z"
+pcm_redir_deny "separated operator: cd <worktree> > /missing; commit from the primary cwd is denied" \
+    "cd $PC_WT > /nonexistent-dir/f; git commit -m z"
+pcm_redir_deny "newline-separated: cd <worktree> </missing, then a commit on the next line, is denied" \
+    "cd $PC_WT </nonexistent-input${PC_NL}git commit -m z"
+pcm_redir_deny "heredoc on the cd: the commit after the delimiter is denied" \
+    "cd $PC_WT <<EOF${PC_NL}body${PC_NL}EOF${PC_NL}git commit -m z"
+pcm_redir_deny "here-string on the cd: the commit after it is denied" \
+    "cd $PC_WT <<<'x'; git commit -m z"
+pcm_redir_deny "command cd <worktree> </missing; commit from the primary cwd is denied" \
+    "command cd $PC_WT </nonexistent-input; git commit -m z"
+pcm_redir_deny "time cd <worktree> </missing; commit from the primary cwd is denied" \
+    "time cd $PC_WT </nonexistent-input; git commit -m z"
+pcm_redir_deny "{ } group: a redirected cd inside it does not cover a commit after ||" \
+    "{ cd $PC_WT </nonexistent-input; } || git commit -m z"
+pcm_redir_deny "background: a redirected cd does not move the next command" \
+    "cd $PC_WT </nonexistent-input & git commit -m z"
+pcm_redir_deny "before the operand: the redirected cd is not adopted" \
+    "</nonexistent-input cd $PC_WT; git commit -m z"
+pcm_redir_deny "switch after a redirected cd is denied" \
+    "cd $PC_WT </nonexistent-input; git switch other"
+pcm_redir_deny "checkout -b after a redirected cd is denied" \
+    "cd $PC_WT </nonexistent-input; git checkout -b x"
+pcm_redir_deny "gh pr checkout after a redirected cd is denied" \
+    "cd $PC_WT </nonexistent-input; gh pr checkout 7"
+pcm_redir_deny "an unknown directory stays unknown through a relative cd" \
+    "cd $PC_WT </nonexistent-input; cd .loom && git commit -m z"
+pcm_redir_deny "an unknown directory stays unknown through a relative git -C" \
+    "cd $PC_WT </nonexistent-input; git -C . commit -m z"
+# The proof lasts for the && list joined to the cd and no further: once that
+# list has ended the cd may have been skipped, and the next command runs where
+# the line started, whatever the list did with the directory meanwhile.
+pcm_redir_deny "a commit after the && list of a redirected cd is denied" \
+    "cd $PC_WT </nonexistent-input && echo hi; git commit -m z"
+pcm_redir_deny "a commit after || inside the && list of a redirected cd is denied" \
+    "cd $PC_WT </nonexistent-input && echo hi || git commit -m z"
+pcm_redir_deny "a commit on the next line after the && list of a redirected cd is denied" \
+    "cd $PC_WT </nonexistent-input && echo hi${PC_NL}git commit -m z"
+pcm_redir_deny "an absolute cd inside the && list does not prove the directory after it" \
+    "cd $PC_WT </nonexistent-input && cd $PC_WT; git commit -m z"
+pcm_redir_deny "a commit after a pipeline the && list of a redirected cd joined is denied" \
+    "cd $PC_WT </nonexistent-input && echo hi | cat; git commit -m z"
+pcm_redir_deny "a commit after a subshell opened under the proof is denied" \
+    "cd $PC_WT </nonexistent-input && (echo hi); git commit -m z"
+pcm_redir_deny "a backgrounded list does not carry the proof to the next command" \
+    "cd $PC_WT </nonexistent-input && echo hi & git commit -m z"
+# The mirror image: started in the worktree, a skipped cd leaves the commit
+# there and a taken one puts it in the named primary checkout.
+pcm_redir_deny "cd <primary> </missing; commit from a worktree cwd is denied" \
+    "cd $PC_REPO </nonexistent-input; git commit -m z" "$PC_WT"
+# A failed open fails an && list, so a command it reaches runs in the operand.
+assert_allow_env "cd <worktree> </missing && commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT </nonexistent-input && git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> >/dev/null && commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT >/dev/null && git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> 2>&1 && commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT 2>&1 && git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> &>/dev/null && commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT &>/dev/null && git commit -m z" "$PC_REPO"
+assert_allow_env "a commit later in the && list of a redirected cd is allowed" "$AGENT" \
+    "cd $PC_WT </nonexistent-input && echo hi && git commit -m z" "$PC_REPO"
+assert_allow_env "a relative cd inside the && list of a redirected cd keeps the proof" "$AGENT" \
+    "cd $PC_WT </nonexistent-input && cd src && git commit -m z" "$PC_REPO"
+assert_allow_env "a pipeline joined to a redirected cd runs in the proven directory" "$AGENT" \
+    "cd $PC_WT </nonexistent-input && echo hi | git commit -m z" "$PC_REPO"
+assert_allow_env "a subshell opened under the proof runs in the proven directory" "$AGENT" \
+    "cd $PC_WT </nonexistent-input && (echo hi; git commit -m z)" "$PC_REPO"
+assert_allow_env "a substitution inside the && list of a redirected cd is allowed" "$AGENT" \
+    "cd $PC_WT </nonexistent-input && echo \"\$(git commit -m z)\"" "$PC_REPO"
+assert_allow_env "control: cd <worktree>; commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT; git commit -m z" "$PC_REPO"
+assert_allow_env "a later plain cd replaces the unknown directory" "$AGENT" \
+    "cd $PC_WT </nonexistent-input; cd $PC_WT; git commit -m z" "$PC_REPO"
+assert_allow_env "an absolute cd on the || branch proves the directory again" "$AGENT" \
+    "cd $PC_WT </nonexistent-input || cd $PC_WT; git commit -m z" "$PC_REPO"
+# A quoted or escaped angle bracket inside the operand is data, not a
+# redirection: its directory stays proven.
+mkdir -p "$PC_WT/redirect>dir"
+assert_allow_env "a quoted > in the cd operand is data, not a redirection" "$AGENT" \
+    "cd \"$PC_WT/redirect>dir\"; git commit -m z" "$PC_REPO"
+assert_allow_env "a quoted > in the cd operand is data (&& form)" "$AGENT" \
+    "cd \"$PC_WT/redirect>dir\" && git commit -m z" "$PC_REPO"
+assert_allow_env "an escaped > in the cd operand is data, not a redirection" "$AGENT" \
+    "cd $PC_WT/redirect\\>dir; git commit -m z" "$PC_REPO"
+rmdir "$PC_WT/redirect>dir"
+
 # --- #16138: the cwd tracker blanks a substitution body exactly, and stays
 # linear on single-line bodies. Pinned through the guard's VERDICT rather than
 # by extracting the awk helper by name (#16469), so the suite also runs against

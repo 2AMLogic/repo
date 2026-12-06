@@ -16390,7 +16390,9 @@ resolve_primary_mutations() {
     }
 
     # A context is the state of one shell environment: cwd and Git selectors at each open
-    # `( ... )` depth, depth 0 first, joined by \036.
+    # `( ... )` depth, depth 0 first, joined by \036. A cwd that starts with
+    # PCM_COND is one a redirected cd established (repo#1061): pcm_text lets
+    # only the && list or pipeline joined to that cd rely on it.
     function pcm_ctxdepth(ctx,    a) {
         return (ctx == "" ? 0 : split(ctx, a, "\036") - 1)
     }
@@ -16869,6 +16871,16 @@ resolve_primary_mutations() {
         return (dir ~ /^\// ? w[n] : cwd "/" w[n])
     }
 
+    # Whether a segment carries a redirection: shell_lex gives every
+    # redirection operator, wherever it sits and however it is glued to a word,
+    # the type "r". An angle bracket inside quotes or behind a backslash is
+    # data, not one.
+    function pcm_cd_redir(seg,    w, type, n, i) {
+        n = shell_lex(seg, w, type, 1)
+        for (i = 1; i <= n; i++) if (type[i] == "r") return 1
+        return 0
+    }
+
     # One command segment, starting in cwd: returns the cwd after it.
     function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
@@ -16903,6 +16915,12 @@ resolve_primary_mutations() {
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
             }
+            # bash opens the redirections of a simple command before the builtin
+            # runs, and a failed open skips the cd (repo#1061): the next command
+            # then runs in the directory the cd started in. No open is provable,
+            # so this directory is only conditional. pcm_text lets the && list
+            # joined to the cd rely on it and turns it unknown everywhere else.
+            if (pcm_cd_redir(seg)) return PCM_COND cwd
             return cwd
         }
         # `gh [global flags] pr checkout <N>` (#14973, #15003): gh fetches the
@@ -17013,7 +17031,7 @@ resolve_primary_mutations() {
     # cut back by the parens it closes. A pipeline element or a backgrounded
     # list is a child environment too: the cwd it leaves is not kept.
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, cond, run, held) {
         ne = 0
         if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         t = s
@@ -17051,13 +17069,32 @@ resolve_primary_mutations() {
             scope = pcm_ctxget(ctx, d)
             split(scope, state, "\037")
             cwd = state[1]
+            # The directory a redirected cd established is marked conditional
+            # (repo#1061). Only the && list, or the pipeline, joined to that cd
+            # may rely on it: a failed open skips the cd, fails that list, and
+            # leaves the next command in the directory the cd started in, so
+            # everywhere else the directory is unknown. A subshell opened while
+            # the cd is relied on runs in that directory throughout.
+            run = scope; held = 0
+            cond = (substr(cwd, 1, 1) == PCM_COND)
+            if (cond) {
+                cwd = substr(cwd, 2)
+                run = cwd "\037" state[2] "\037" state[3]
+                if (before == "&&" || before == "|") {
+                    if (PO[i]) scope = run
+                    else held = 1
+                } else {
+                    cwd = UNKNOWN
+                    scope = run = UNKNOWN "\037" state[2] "\037" state[3]
+                }
+            }
             first_body = k
             while (k <= ne && B[k, "o"] < hi) {
                 if (B[k, "k"] == "h") {
                     # The body runs in a shell of its own that starts here.
                     hd0 = PCM_HDN
                     pcm_heredoc(substr(s, B[k, "o"]))
-                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = scope
+                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = run
                 } else {
                     # Not closed on this line: the body goes on, in a frame
                     # that keeps the context of the body (pushed first, so a
@@ -17066,7 +17103,7 @@ resolve_primary_mutations() {
                     f = 0
                     if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode) }
                     pcm_enter(depth + 1)
-                    subctx = pcm_text(B[k, "t"], scope, depth + 1, 1)
+                    subctx = pcm_text(B[k, "t"], run, depth + 1, 1)
                     pcm_leave(depth + 1)
                     if (opened) PCM_FCTX[f] = subctx
                 }
@@ -17104,6 +17141,8 @@ resolve_primary_mutations() {
                               pcm_probe_readonly(seg))
             pcm_shell_selectors(bodyseg, state, definite)
             if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
+            # What a segment left behind stays as conditional as the cd it ran on.
+            if (held && substr(nctx, 1, 1) != PCM_COND) nctx = PCM_COND nctx
             ctx = pcm_ctxput(ctx, d, nctx)
             # A pipeline element leaves its cwd where it found it.
             if (before == "|" || next_op == "|") ctx = pcm_ctxput(ctx, d, scope)
@@ -17141,6 +17180,7 @@ resolve_primary_mutations() {
 
     BEGIN {
         PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
+        PCM_COND = sprintf("%c", 28)   # a cwd a redirected cd established (repo#1061)
         simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -17374,6 +17414,14 @@ primary_checkout_is_protected() {
 # `git commit -m z` is denied again and the worktree-side forms stay allowed.
 # It used to be allowed: resolve_primary_mutations() judged a segment by its
 # first word and threaded one cwd through every line.
+# Also denied (#1061): the same mutation after `cd <dir> <redirection>;` (or a
+# newline, or `||`). bash opens a simple command's redirections BEFORE the
+# builtin runs and a failed open skips the cd, so the next command runs in the
+# directory the line started in while the scan had adopted the cd operand. No
+# open is statically provable (not even one to /dev/null), so ANY redirection
+# on the cd leaves the directory behind it unknown -- the fail-closed path an
+# unresolvable `-C` takes -- except inside the && list joined to the cd: a
+# failed open fails that list, so nothing in it runs in the wrong directory.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
