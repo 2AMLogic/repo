@@ -4885,9 +4885,11 @@ strip_literal_text() {
 #
 # The rest of the safety floor is shared verbatim with echo/printf above: spans
 # carrying `$(`/backtick are never redacted, redirection targets are never
-# redacted, the command_has_shell_segment() gate at the call site skips this
-# whole function whenever any segment could feed a shell, and `bash -c`/`sh -c`/
-# `eval`/`xargs` are not sinks and never will be.
+# redacted, a quoted span inside a substitution is judged by the inner command
+# at its own level and never by the enclosing command-s sink flag (#956), the
+# command_has_shell_segment() gate at the call site skips this whole function
+# whenever any segment could feed a shell, and `bash -c`/`sh -c`/`eval`/`xargs`
+# are not sinks and never will be.
 #
 # $1 = command string. $2 = non-empty to enable the query sinks (absent/empty
 # keeps the historical echo/printf-only behaviour).
@@ -4976,6 +4978,98 @@ strip_datasink_literals() {
         }
         return 1   # jq / grep / egrep / fgrep: no execution surface
     }
+    # sub_level(s, L, C) - fill L[i] with the number of substitutions enclosing
+    # byte i of s (#956): `$( ... )`, backticks AND the `<(` / `>(` process
+    # substitutions subst_depth() does not count. Opener bytes carry the inner
+    # level and a closer the outer one, so "inside a substitution" is exactly
+    # L[i] > 0 - the convention subst_depth() documents.
+    #
+    # Quoting follows bash, tracked at EVERY level (subst_depth() is quote-blind
+    # at the top level): an opener is live only when unquoted at its own shell
+    # level. `$(` and a backtick still expand inside double quotes; `<(` / `>(`
+    # do not. Inside single quotes and ANSI-C `$'...'` nothing expands at all.
+    # A plain `(` nests only inside an open substitution - a TOP-LEVEL
+    # `( a ; b )` subshell runs live commands in the calling shell-s pipeline,
+    # so it opens no level here, exactly as in subst_depth().
+    function sub_level(s, L, C,   n, i, c, dep, kind, qs, inq, BQ, SQ, DQ) {
+        BQ = sprintf("%c", 96)   # backtick
+        SQ = sprintf("%c", 39)   # single quote
+        DQ = sprintf("%c", 34)   # double quote
+        n = split(s, C, "")
+        split("", L)
+        split("", kind)
+        split("", qs)            # qs[k] - open quote character at level k
+        qs[0] = ""
+        dep = 0
+        i = 1
+        while (i <= n) {
+            c = C[i]
+            inq = qs[dep]
+            # SINGLE-quoted span: a backslash is an ordinary byte, so the next
+            # single quote always closes.
+            if (inq == SQ) {
+                if (c == SQ) qs[dep] = ""
+                L[i] = dep; i++
+                continue
+            }
+            # ANSI-C `$'...'` span: a backslash escapes the quote.
+            if (inq == "A") {
+                if (c == SQ && !bs_escaped(s, i)) qs[dep] = ""
+                L[i] = dep; i++
+                continue
+            }
+            # A backtick span ends at the next unescaped backtick whatever the
+            # inner text quotes (the subst_depth() rule).
+            if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
+                qs[dep] = ""
+                dep--
+                L[i] = dep; i++
+                continue
+            }
+            if (inq == DQ) {
+                if (!bs_escaped(s, i)) {
+                    if (c == DQ) { qs[dep] = ""; L[i] = dep; i++; continue }
+                    if (c == "$" && i < n && C[i + 1] == "(") {
+                        dep++; kind[dep] = "P"; qs[dep] = ""
+                        L[i] = dep; L[i + 1] = dep; i += 2; continue
+                    }
+                    if (c == BQ) {
+                        dep++; kind[dep] = "B"; qs[dep] = ""
+                        L[i] = dep; i++; continue
+                    }
+                }
+                L[i] = dep; i++
+                continue
+            }
+            # Unquoted at this level.
+            if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
+                if (c == "$" && i < n && C[i + 1] == SQ) { qs[dep] = "A"; L[i] = dep; L[i + 1] = dep; i += 2; continue }
+                if (c == SQ || c == DQ) { qs[dep] = c; L[i] = dep; i++; continue }
+                if (c == "$" && i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "P"; qs[dep] = ""
+                    L[i] = dep; L[i + 1] = dep; i += 2; continue
+                }
+                if (c == BQ) {
+                    dep++; kind[dep] = "B"; qs[dep] = ""
+                    L[i] = dep; i++; continue
+                }
+                if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "S"; qs[dep] = ""
+                    L[i] = dep; L[i + 1] = dep; i += 2; continue
+                }
+                if (c == "(" && dep > 0) {
+                    dep++; kind[dep] = "p"; qs[dep] = ""
+                    L[i] = dep; i++; continue
+                }
+                if (c == ")" && dep > 0 && kind[dep] != "B") {
+                    dep--
+                    L[i] = dep; i++
+                    continue
+                }
+            }
+            L[i] = dep; i++
+        }
+    }
     BEGIN {
         SQ = sprintf("%c", 39)   # single quote
         DQ = sprintf("%c", 34)   # double quote
@@ -4986,13 +5080,54 @@ strip_datasink_literals() {
         s = buf
         n = length(s)
         subst_depth(s, sdep, sdq, C)   # Populate depth, quote flags and characters in the same pass.
+        sub_level(s, slv, C)           # Substitution nesting per byte, `<(` / `>(` included (#956).
         out = ""
         i = 1
         atcmd = 1     # at the start of a simple command (command-word position)
         sink = 0      # inside an echo/printf data-sink command
         redir = 0     # the previous token was a redirection operator (repo#197)
+        lvl = 0       # substitution nesting level of the byte being walked
+        sp = 0        # stack entries, one per substitution level entered
         while (i <= n) {
+            # SUBSTITUTION BOUNDARIES (#956). Entering a `$(...)`, backtick,
+            # `<(...)` or `>(...)` starts a fresh command context - the inner
+            # shell parses its own command words - and leaving it restores the
+            # enclosing one. Before this, the `sink` flag set by an outer
+            # `echo` stayed set THROUGH its unquoted substitutions, so
+            # `echo <(cp /tmp/src.txt "<main>/evil.sh")` blanked the quoted
+            # target as echo data and extract_write_targets() saw a relative
+            # path inside the acting worktree: allow, where the identical
+            # unquoted target denies. The flag leaked the other way too:
+            # `cp $(x; echo y) "<main>/evil.sh"` carried the INNER echo-s sink
+            # back out and blanked the outer cp-s target.
+            #
+            # An inner sink is NOT enough to redact, though. Inside a
+            # substitution the sink-s output is captured and RE-PARSED as
+            # words by the enclosing command, so text an inner echo hands to a
+            # non-sink is an argument, not data. sv_allsink[sp] therefore
+            # records whether every level OUTSIDE the one being entered is a
+            # sink (or has no command word yet, like the `( ` of a nested
+            # subshell), and the redaction below requires it: text is data
+            # only when nothing but echo/printf ever receives it.
+            if (lvl != slv[i]) redir = 0
+            while (lvl < slv[i]) {
+                allsink = (sp == 0 || sv_allsink[sp]) && (atcmd || sink)
+                sp++; sv_sink[sp] = sink; sv_atcmd[sp] = atcmd; sv_allsink[sp] = allsink
+                lvl++
+                sink = 0; atcmd = 1
+            }
+            while (lvl > slv[i]) {
+                sink = sv_sink[sp]; atcmd = sv_atcmd[sp]; sp--
+                lvl--
+            }
             c = C[i]
+            # The byte that raises the level is an opener (or a nested `(`):
+            # syntax, not a command word. Emit it and leave command-word
+            # position to the command inside.
+            if (slv[i] > ((i > 1) ? slv[i - 1] : 0)) {
+                k = ((c == "$" || c == "<" || c == ">") && C[i + 1] == "(") ? 2 : 1
+                out = out substr(s, i, k); i += k; continue
+            }
             # A shell separator resets to command-word position.
             if (c == ";" || c == "&" || c == "|" || c == "\n") {
                 out = out c; i++; atcmd = 1; sink = 0; redir = 0; continue
@@ -5018,6 +5153,9 @@ strip_datasink_literals() {
                 while (j <= n) {
                     cc = C[j]
                     if (cc == " " || cc == "\t" || cc == ";" || cc == "&" || cc == "|" || cc == "\n") break
+                    # A substitution opener ends the word: whatever follows is
+                    # the INNER command-s word to classify (#956).
+                    if (slv[j] > lvl) break
                     tok = tok cc
                     j++
                 }
@@ -5126,7 +5264,9 @@ strip_datasink_literals() {
                 inner = substr(s, i + 1, ci - i - 1)
                 # LIVE substitution only (has_live_subst()): an escaped
                 # backtick in echo/printf data is literal text, not a command.
-                if (sink && !redir && !has_live_subst(inner)) {
+                # ...and only when every enclosing substitution is a sink too
+                # (#956, see the boundary block above).
+                if (sink && !redir && !has_live_subst(inner) && (sp == 0 || sv_allsink[sp])) {
                     gsub(/./, "X", inner)   # . never matches \n: multi-line stays same-length
                 }
                 out = out qc inner qc; i = ci + 1; redir = 0; continue

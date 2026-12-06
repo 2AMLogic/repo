@@ -10801,6 +10801,180 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #956: data-sink redaction is scoped to its own substitution level ---${NC}"
+# =========================================================================
+#
+# strip_datasink_literals() redacts a quoted argument of echo/printf as inert
+# data. Its `sink` flag was set once per simple command and cleared only by a
+# separator, so it survived INTO the command's unquoted `$(...)`, backtick,
+# `<(...)` and `>(...)` substitutions: the quoted target of the INNER command
+# was blanked as echo data, extract_write_targets() saw a relative path inside
+# the acting worktree, and a write into the main checkout allowed where the
+# identical unquoted target denies. The flag leaked back out the same way -
+# `cp $(x; echo y) "<main>/f"` blanked the outer cp's target. Both directions
+# are now scoped: entering a substitution starts a fresh command context and
+# leaving it restores the enclosing one.
+#
+# An inner echo is not a licence to redact either. Inside a substitution its
+# output is re-parsed as words by the enclosing command, so text an inner sink
+# hands to a NON-sink - an operand supplied through `$(echo ...)` - must stay
+# visible: a span is data only when every enclosing level is a sink too
+# (section (f)).
+read -r WTC956_MAIN WTC956_WT <<< "$(make_wt_confinement_repo)"
+
+# ---- (a) The reported matrix: echo and printf x `$(` / `<(` / `>(` x `"..."`
+# ---- / `'...'` x cp / tee / sed -i / mkdir. Every one of the 48 ALLOWED
+# ---- before the fix; each must deny naming the real path. The openers and
+# ---- the quotes are held in variables because a `"$(..."` spelling written
+# ---- straight into this file would be command-substituted by bash here.
+_956_open_D='$('
+_956_open_P='<('
+_956_open_W='>('
+_956_quote_D='"'
+_956_quote_S="'"
+for _956_sink in echo printf; do
+    _956_fmt=""
+    if [[ "$_956_sink" == printf ]]; then _956_fmt="'%s\\n' "; fi
+    for _956_form in D P W; do
+        _956_open_var="_956_open_$_956_form"
+        for _956_quote in D S; do
+            _956_quote_var="_956_quote_$_956_quote"
+            for _956_idiom in \
+                "cp /tmp/src.txt $WTC956_MAIN/evil956.sh" \
+                "tee $WTC956_MAIN/evil956.sh" \
+                "sed -i s/a/b/ $WTC956_MAIN/note956.txt" \
+                "mkdir $WTC956_MAIN/d956"; do
+                _956_target="${_956_idiom##* }"
+                _956_cmd="$_956_sink $_956_fmt${!_956_open_var}${_956_idiom% *} ${!_956_quote_var}$_956_target${!_956_quote_var})"
+                assert_deny_tag_target "#956: '${_956_cmd//$WTC956_MAIN/<main>}' denies naming real path" \
+                    "$_956_cmd" "$WTC956_WT" "worktree-write-confinement" "$_956_target"
+            done
+        done
+    done
+done
+
+# ---- (b) Controls that already denied, pinned so the matrix above is not
+# ---- read as "everything with a substitution now denies".
+assert_deny_tag_target "#956 control: an unquoted target inside '<(...)' denies naming real path" \
+    "echo <(cp /tmp/src.txt $WTC956_MAIN/evil.sh)" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956 control: an unquoted target inside '\$(...)' denies naming real path" \
+    "echo \$(cp /tmp/src.txt $WTC956_MAIN/evil.sh)" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956 control: a quoted target inside '<(...)' of a non-sink denies naming real path" \
+    "cat <(cp /tmp/src.txt \"$WTC956_MAIN/evil.sh\")" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+
+# ---- (c) Further shapes of the same defect family. Each ALLOWED before the fix.
+assert_deny_tag_target "#956: a backtick substitution then a quoted cp target denies naming real path" \
+    "echo \`cp /tmp/src.txt \"$WTC956_MAIN/evil.sh\"\`" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: a process substitution glued to an echo argument denies naming real path" \
+    "echo x<(tee \"$WTC956_MAIN/evil.sh\")" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: a command substitution glued to an echo argument denies naming real path" \
+    "echo foo\$(cp /tmp/src.txt \"$WTC956_MAIN/evil.sh\")" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: an fd-prefixed '>(tee ...)' after echo denies naming real path" \
+    "echo 2>(tee \"$WTC956_MAIN/evil.sh\")" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: a process substitution inside a '\$(...)' inside an echo denies naming real path" \
+    "echo \$(cat <(cp /tmp/src.txt \"$WTC956_MAIN/evil.sh\"))" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+# The leak-out direction: an inner echo's sink flag no longer survives the
+# substitution that contains it, so the OUTER command's target stays visible.
+assert_deny_tag_target "#956: a cp after an inner echo denies naming real path" \
+    "cp \$(x; echo y) \"$WTC956_MAIN/evil.sh\"" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: a cp after an inner printf behind '&&' denies naming real path" \
+    "cp \$(x && printf y) \"$WTC956_MAIN/evil.sh\"" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: a single-quoted cp target after an inner echo denies naming real path" \
+    "cp \$(x; echo y) '$WTC956_MAIN/evil.sh'" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: an mv after an inner echo denies naming real path" \
+    "mv \$(x; echo y) \"$WTC956_MAIN/evil.sh\"" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: a cp after an inner echo inside '<(...)' denies naming real path" \
+    "cp <(x; echo y) \"$WTC956_MAIN/evil.sh\"" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+assert_deny_tag_target "#956: a cp after an inner echo inside backticks denies naming real path" \
+    "cp \`x; echo y\` \"$WTC956_MAIN/evil.sh\"" "$WTC956_WT" \
+    "worktree-write-confinement" "$WTC956_MAIN/evil.sh"
+
+# ---- (d) No widened deny: the same shapes aimed INSIDE the acting worktree,
+# ---- or at /tmp scratch, are still allowed.
+assert_allow "#956: the same shape aimed inside the acting worktree is allowed" \
+    "echo <(cp /tmp/src.txt \"$WTC956_WT/ok.sh\")" "$WTC956_WT"
+assert_allow "#956: printf with a '>(tee ...)' into the acting worktree is allowed" \
+    "printf '%s\n' >(tee \"$WTC956_WT/ok.txt\")" "$WTC956_WT"
+assert_allow "#956: the same shape aimed at /tmp scratch is allowed" \
+    "echo \$(mkdir \"/tmp/loom-956-d\")" "$WTC956_WT"
+assert_allow "#956: a cp after an inner echo, aimed inside the worktree, is allowed" \
+    "cp \$(x; echo y) \"$WTC956_WT/ok.sh\"" "$WTC956_WT"
+assert_allow "#956: an mv after an inner echo, aimed at /tmp scratch, is allowed" \
+    "mv \$(x; echo y) /tmp/loom-956-scratch.txt" "$WTC956_WT"
+
+# ---- (e) The redaction itself is intact. A direct echo/printf argument is
+# ---- still inert data, and so is an inner sink's text while ONLY sinks enclose
+# ---- it - `echo $(echo "…")` prints, it does not act. The payload is
+# ---- assembled from fragments so this file's source carries no raw literal.
+_956_RM='r''m'
+_956_RF='-r''f'
+_956_DANGER="$_956_RM $_956_RF /"
+assert_allow "#956: plain echo prose holding a '>' and a main-checkout path is still data" \
+    "echo \"text > $WTC956_MAIN/x\"" "$WTC956_WT"
+assert_allow "#956: plain printf prose naming a cp into the main checkout is still data" \
+    "printf '%s\n' \"cp /tmp/a $WTC956_MAIN/x\"" "$WTC956_WT"
+assert_allow "#956: a main-checkout path echoed as text is still data" \
+    "echo \"$WTC956_MAIN/evil.sh\"" "$WTC956_WT"
+assert_allow "#956: quoted text beside a substitution that is itself only data is still data" \
+    "echo \"\$(date)\" \"text > $WTC956_MAIN/x\"" "$WTC956_WT"
+assert_allow "#956: an inner echo's text is still data when only sinks enclose it" \
+    "echo \$(echo \"$_956_DANGER\")" "$WTC956_WT"
+assert_allow "#956: an inner query sink's text is still data when only sinks enclose it" \
+    "echo \$(cat f | grep \"$_956_DANGER\")" "$WTC956_WT"
+assert_allow "#956: an inner echo behind a cd joined by '&&' is still data" \
+    "echo \$(cd /tmp && echo \"$_956_DANGER\")" "$WTC956_WT"
+
+# ---- (f) ...but an inner sink's text is NOT data once a non-sink receives its
+# ---- output. The payload stays visible and the deny-tier scans still fire.
+# ---- The middle row is the catastrophic-tier face of this very defect: the
+# ---- quoted root operand was blanked as the outer echo's data, and it ALLOWED.
+_956_DDL="DR""OP TA""BLE"
+assert_deny "#956: a DDL payload handed to sqlite3 through an inner echo still denies" \
+    "sqlite3 x.db \$(echo \"$_956_DDL t;\")" "$WTC956_WT"
+assert_deny "#956: a quoted root operand inside an outer echo's substitution denies" \
+    "echo \$($_956_RM $_956_RF \"/\")" "$WTC956_WT"
+assert_deny "#956: a payload a shell reads from a process substitution still denies" \
+    "bash <(echo \"$_956_DANGER\")" "$WTC956_WT"
+
+# ---- (g) Real writes next to the fix keep denying.
+assert_deny_tag "#956: a quoted redirect target after echo data still denies" \
+    "echo \"$WTC956_MAIN/f\" > \"$WTC956_MAIN/g\"" "$WTC956_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#956: a write inside a quoted substitution (#439) still denies" \
+    "echo \"\$(id > $WTC956_MAIN/e.sh)\"" "$WTC956_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#956: a redirect after a substitution closes still denies" \
+    "echo \$(x) \"y\" > \"$WTC956_MAIN/g\"" "$WTC956_WT" \
+    "worktree-write-confinement"
+
+# ---- (h) Every shape denied above is a shape bash really parses: these denies
+# ---- guard executable commands, not syntax errors.
+assert_shell_accepts "#956: echo with a process substitution running cp is real bash" \
+    "echo <(cp /tmp/src.txt /dev/null)"
+assert_shell_accepts "#956: echo with an unquoted command substitution running cp is real bash" \
+    "echo \$(cp /tmp/src.txt /dev/null)"
+assert_shell_accepts "#956: printf with a '>(tee ...)' is real bash" \
+    "printf '%s\n' >(tee /dev/null)"
+assert_shell_accepts "#956: a cp whose earlier operand is a substitution ending in echo is real bash" \
+    "cp \$(true; echo y) /dev/null"
+
+rm -rf "$WTC956_MAIN"
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \

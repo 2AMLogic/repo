@@ -378,3 +378,13 @@ wt:cd /tmp; cd -- -1 && echo hi > out.log
 wt:cd /tmp; cd ~+1 && echo hi > out.log
 # Control: a literal directory named +1 is spelled ./+1.
 wt:cd /tmp; cd ./+1 && echo hi > out.log
+
+# ── data-sink redaction across a substitution boundary (repo#956) ─────────
+# A quoted write target inside an UNQUOTED substitution of echo/printf. The
+# sink flag is scoped to its own substitution level in the canonical guard, so
+# the target stays visible to write confinement and it denies; the vendored
+# copy still blanks it as echo data and allows.
+wt:echo <(cp /tmp/src.txt "{{MAIN}}/evil.sh")
+wt:printf '%s\n' >(tee "{{MAIN}}/evil.sh")
+# Control: the same shape aimed inside the acting worktree is allowed by both.
+wt:echo <(cp /tmp/src.txt "{{WT}}/ok.sh")
