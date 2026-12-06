@@ -10893,10 +10893,9 @@ assert_deny_tag "#967: ANSI-C \$'a\\'' then a > into main denies" \
 assert_deny_tag "#967: ANSI-C \$'a\\'' inside a nested double-quoted span denies" \
     "echo \"\$(echo \"\$'a\\''\" ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
     "worktree-write-confinement"
-# bash 3.2's `$( )` parser rejects this shape (its command-substitution scanner
-# differs from bash 4+), so the "is real bash" sanity check only runs where the
-# running bash parses it. The deny/allow cases around it still cover the guard.
-if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+# Bash 3.2 and 4.x reject this PID/quote fixture inside command substitution.
+# Check its syntax on Bash 5+, and exercise the guard below on every version.
+if [ "${BASH_VERSINFO[0]}" -ge 5 ]; then
     assert_shell_accepts "#967: PID parameter \$\$ followed by plain single quote is real bash" \
         '$(printf %s $$'\''x\'\'')'
 fi
