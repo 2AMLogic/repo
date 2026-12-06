@@ -11036,7 +11036,7 @@ extract_write_targets() {
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
     # The program is held in a variable so that it can run twice (repo#1002):
-    # once as it is, and once more with bang_pass set when the command text
+    # once as it is, and once more with bang_pass=1 when the command text
     # may carry the zsh clobber override. The second pass prints AFTER the
     # first, so every target the first pass reports keeps its place.
     local prog="$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
@@ -11523,9 +11523,7 @@ extract_write_targets() {
     #       bash edits the note (/tmp/log is the script); under the zsh
     #       reading the lone operand is an ambiguous script and is skipped.
     #
-    # The first pass keeps its place at the head of the output: the shell
-    # layer judges a bounded number of targets, first ones first, so a write
-    # the first pass reports is never displaced by the second.
+    # The caller checks the first records from each reading independently.
     function bang_seg(g,   p, from) {
         from = 1
         while ((p = index(substr(g, from), ">")) > 0) {
@@ -11691,7 +11689,7 @@ extract_write_targets() {
         # control-flow effect and its directory change from the rewritten
         # text exactly as it does for any other segment, so it needs to know
         # nothing about the operator. The first pass runs this program on the
-        # unmodified text with bang_pass unset.
+        # unmodified text with bang_pass=0.
         if (bang_pass) {
             for (i = 1; i <= n; i++) {
                 if (!bang_seg(gsegs[i])) continue
@@ -12138,43 +12136,21 @@ extract_write_targets() {
         }
         }
     }'
-    # Optional 3rd arg: cap emitted target lines here instead of piping to
-    # `| head -20`. Under SIGPIPE=SIG_IGN (GitHub Actions runners, Node.js,
-    # Claude Code), a downstream `head -20` closes the pipe once pass 1 emits
-    # 20 targets and leaves pass 2 writing to a closed pipe; BSD awk (macOS)
-    # and mawk then print an I/O error to stderr, corrupting the hook's JSON
-    # output stream when callers capture stderr alongside stdout. Capping in
-    # the function prevents early pipe closure and skips the second awk fork
-    # once the cap is already filled.
-    local limit="${3:-0}"
-    if [[ "$limit" -gt 0 ]]; then
-        local out line count=0
-        out=$(printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$prog") || out=""
-        if [[ -n "$out" ]]; then
-            while IFS= read -r line; do
-                [[ -z "$line" ]] && continue
-                printf '%s\n' "$line"
-                count=$((count + 1))
-                if [[ "$count" -ge "$limit" ]]; then return 0; fi
-            done <<< "$out"
-        fi
-        if [[ "$write_scan" == *'>!'* ]]; then
-            out=$(printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v bang_pass=1 "$prog") || out=""
-            if [[ -n "$out" ]]; then
-                while IFS= read -r line; do
-                    [[ -z "$line" ]] && continue
-                    printf '%s\n' "$line"
-                    count=$((count + 1))
-                    if [[ "$count" -ge "$limit" ]]; then return 0; fi
-                done <<< "$out"
-            fi
-        fi
-        return 0
-    fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$prog"
-    if [[ "$write_scan" == *'>!'* ]]; then
-        printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v bang_pass=1 "$prog"
-    fi
+    # Each shell gets its own record limit. Capture the completed pass before
+    # limiting its output so a closed pipe cannot mask an awk failure.
+    local limit="${3:-0}" pass out line count
+    local passes=(0)
+    if [[ "$write_scan" == *'>!'* ]]; then passes+=(1); fi
+    for pass in "${passes[@]}"; do
+        out=$(printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v bang_pass="$pass" "$prog") || return $?
+        count=0
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            printf '%s\n' "$line"
+            count=$((count + 1))
+            if (( limit > 0 && count >= limit )); then break; fi
+        done <<< "$out" || return $?
+    done
 }
 
 # =============================================================================
@@ -13069,7 +13045,16 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" 20)
+    # Use the same scan-failure decision as repo#988 (PR #1011). A failure
+    # in either shell reading invalidates the records from both.
+    _wt_scan_status=0
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" 20) || _wt_scan_status=$?
+    if [[ "$_wt_scan_status" -ne 0 ]]; then
+        WRITE_TARGETS=""
+        if _wt_isolation_in_play; then
+            deny "BLOCKED: the guard's write-target scan failed (exit status ${_wt_scan_status}), so this guard cannot tell where this command's Bash write lands — it may target the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. A scan that did not finish is not a scan that found nothing to confine: it fails closed like every case this check cannot resolve (#4921, repo#988). The command itself was not judged. If this repeats, awk is missing or broken for the hook on this host — report it with the exit status above instead of retrying the write through another spelling. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-scan-failed" "$(_wt_confinement_context)"
+        fi
+    fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 

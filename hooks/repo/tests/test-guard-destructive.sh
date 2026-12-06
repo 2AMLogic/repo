@@ -5582,6 +5582,45 @@ else
 fi
 unset _sigpipe_logdir _sigpipe_out _sigpipe_dec _sigpipe_tag
 unset _c1002 _i
+
+# Give each shell ten shared records and one shell-specific destination.
+# The shim models scanner output; the guard and its callers run normally.
+WTC1002_SHIM=$(mktemp -d)
+WTC1002_AWK=$(command -v awk)
+cat > "$WTC1002_SHIM/awk" <<'WTC1002_AWK_EOF'
+#!/bin/sh
+pass=bash
+for arg do
+    case "$arg" in
+        bang_pass=1) pass=zsh ;;
+        *'function bang_seg('*)
+            i=1
+            while [ "$i" -le 10 ]; do
+                printf '%s\037shared-%s\n' "$WTC1002_CWD" "$i"
+                i=$((i + 1))
+            done
+            target="$pass-only"
+            if [ "$pass" = "${WTC1002_PROTECTED:-}" ]; then target="$WTC1002_MAIN/$target"; fi
+            printf '%s\037%s\n' "$WTC1002_CWD" "$target"
+            if [ "$pass" = "${WTC1002_FAIL:-}" ]; then exit 2; fi
+            exit 0 ;;
+    esac
+done
+exec "$WTC1002_AWK" "$@"
+WTC1002_AWK_EOF
+chmod +x "$WTC1002_SHIM/awk"
+for _pass in bash zsh; do
+    PATH="$WTC1002_SHIM:$PATH" WTC1002_AWK="$WTC1002_AWK" WTC1002_CWD="$WTC_WT" \
+        WTC1002_MAIN="$WTC_MAIN" WTC1002_PROTECTED="$_pass" \
+        assert_deny_reason_matches "#1002: the $_pass-only destination reaches confinement after ten shared records" \
+        'echo sample >! local.txt' "$_pass-only" "$WTC_WT"
+    PATH="$WTC1002_SHIM:$PATH" WTC1002_AWK="$WTC1002_AWK" WTC1002_CWD="$WTC_WT" \
+        WTC1002_MAIN="$WTC_MAIN" WTC1002_PROTECTED=bash WTC1002_FAIL="$_pass" \
+        assert_deny_reason_matches "#1002: $_pass scanner failure takes precedence over partial records" \
+        'echo sample >! local.txt' 'write-target scan failed \(exit status 2\)' "$WTC_WT"
+done
+rm -rf "$WTC1002_SHIM"
+
 assert_allow "issue #1002: relative target inside the acting worktree allows" \
     "echo x >! ./wtc-1002-scratch.txt" "$WTC_WT"
 assert_allow "issue #1002: attached relative target inside the acting worktree allows" \
