@@ -257,10 +257,17 @@ log_guard_decision() {
     return 0
 }
 
-# Top-level error trap: on ANY unexpected error, output valid JSON "allow"
-# and log the failure for debugging. This prevents Claude Code from showing
-# "PreToolUse:Bash hook error" which causes infinite retry loops.
-trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"; exit 0' ERR
+# An IAM deletion can share a command with an operation that a later guard denies.
+# Save its ask tag until the scan finishes (#914).
+_PENDING_IAM_DELETE_TAG=""
+
+# An unexpected error normally allows the command to avoid hook-error retry loops.
+# Fail closed if the scan stops before offering a pending IAM confirmation.
+trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"
+      if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
+          deny "BLOCKED: could not finish checking a command that needs confirmation (IAM credential deletion: aws iam delete)" "cloud-delete-incomplete-scan"
+      fi
+      exit 0' ERR
 
 # Read the hook input even when the submitted shell's PATH omits cat.
 INPUT=$(command -p cat 2>/dev/null) || INPUT=""
@@ -5928,9 +5935,17 @@ ALWAYS_BLOCK_PATTERNS=(
     # downgraded to an ask via the toggle-gated CLOUD_ASK_PATTERNS below (and
     # fully bypassed when LOOM_GUARD_CLOUD=0 / guards.cloudCli:false). The other
     # aws forms here stay ungated — they remain a hard safety floor (#3593).
+    # NOTE: `aws iam delete` was likewise taken OUT of this catastrophic scan —
+    # to the UNGATED ask tier (ASK_PATTERNS below, alongside `gh release
+    # delete`), NOT to CLOUD_ASK_PATTERNS (Loom #4216, issue #914). Deleting an
+    # IAM credential is a legitimate, often security-positive step (revoking an
+    # exposed key whose replacement is already active) that a supervised
+    # operator must be able to confirm. It stays ungated so guards.cloudCli:
+    # false never silently allows IAM deletion, and an unattended session still
+    # blocks (an ask nobody can answer is rejected — the fleet evidence is on
+    # issue #914). Mass object/bucket deletion and stack teardown stay here.
     'aws s3 rm.*--recursive'
     'aws s3 rb'
-    'aws iam delete'
     'aws cloudformation delete-stack'
 
     # Docker mass destruction
@@ -14162,6 +14177,12 @@ fi
 # REQUIRE CONFIRMATION - Potentially dangerous but sometimes legitimate
 # =============================================================================
 
+# Defer IAM deletion confirmation until later guards have checked the command.
+# The anchor covers the positions the old unanchored catastrophic entry did:
+# after ( or a backtick (subshell, $(...), <(...), >(...)) and behind an
+# optional path prefix (/usr/local/bin/aws, ./aws).
+_IAM_DELETE_ASK_PATTERN='(^|[;&|(`[:space:]])([^[:space:];&|(`"'"'"']+/)?aws iam delete'
+
 ASK_PATTERNS=(
     # NOTE: the force-op patterns (git push --force / -f / --force-with-lease and
     # git reset --hard) are NOT in this ungated array. They are handled by the
@@ -14198,9 +14219,20 @@ ASK_PATTERNS=(
     # Shell metacharacters (including redirects) end the subcommand word.
     # The hyphen in delete-asset is part of a distinct subcommand (loom#5260).
     '(^|[(;&|[:space:]])gh[[:blank:]]+release[[:blank:]]+delete([()<>;&|[:space:]]|$)'
-    # NOTE: cloud CLI (aws) + docker ASK patterns are NOT in this ungated array.
-    # They live in CLOUD_ASK_PATTERNS below, gated by cloud_guard_enabled() so
-    # cloud-dev repos can opt down (LOOM_GUARD_CLOUD=0 / guards.cloudCli:false).
+
+    # Cloud IAM credential deletion — retiered from the catastrophic ALWAYS_BLOCK
+    # list to this UNGATED ask tier (Loom #4216, issue #914). Kept OUT of
+    # CLOUD_ASK_PATTERNS on purpose: that array is gated by
+    # cloud_guard_enabled(), so a repo that turned the cloud asks off for
+    # EC2-churn convenience would silently allow IAM deletion too. Ungated here
+    # means an interactive operator is always asked, and an unattended session
+    # still blocks.
+    "$_IAM_DELETE_ASK_PATTERN"
+
+    # NOTE: the remaining cloud CLI (aws) + docker ASK patterns are NOT in this
+    # ungated array. They live in CLOUD_ASK_PATTERNS below, gated by
+    # cloud_guard_enabled() so cloud-dev repos can opt down (LOOM_GUARD_CLOUD=0
+    # / guards.cloudCli:false).
 
     # NOTE: `systemctl restart|stop|disable` is NOT a plain substring entry here.
     # It is handled by the segment-parsed, command-word-anchored
@@ -14223,8 +14255,25 @@ ASK_PATTERNS=(
     '(^|[;&|[:space:]])cat.*/\.aws/credentials'
 )
 
+# The IAM entry used to sit in ALWAYS_BLOCK_PATTERNS, which scans
+# case-insensitively over a dequoted copy as well (repo#197). Moving it here must
+# not hand that coverage back: a quoted subcommand, a quoted prefix of it, or an
+# upper-case spelling all still run. Scan THIS entry only, case-insensitively,
+# over both the raw and a dequoted copy of the ask scan text. Case-insensitivity
+# stays scoped to this entry; the rest of the ask tier is unchanged.
+_ASK_SCAN_DEQUOTED="$COMMAND_ASK_SCAN"
+if [[ "$COMMAND_ASK_SCAN" == *'"'* || "$COMMAND_ASK_SCAN" == *"'"* || "$COMMAND_ASK_SCAN" == *'\'* ]]; then
+    # Fail toward the raw copy: an awk failure only loses the dequoted pass.
+    _ASK_SCAN_DEQUOTED=$(dequote_inert_spans "$COMMAND_ASK_SCAN") || _ASK_SCAN_DEQUOTED="$COMMAND_ASK_SCAN"
+fi
+
 for pattern in "${ASK_PATTERNS[@]}"; do
-    if echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern"; then
+    if [[ "$pattern" == "$_IAM_DELETE_ASK_PATTERN" ]]; then
+        if echo "$COMMAND_ASK_SCAN" | grep -qiE "$pattern" || \
+           echo "$_ASK_SCAN_DEQUOTED" | grep -qiE "$pattern"; then
+            _PENDING_IAM_DELETE_TAG="ask:$pattern"
+        fi
+    elif echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern"; then
         ask "Command requires confirmation: $COMMAND" "ask:$pattern"
     fi
 done
@@ -18177,6 +18226,8 @@ if [[ "$COMMAND_ASK_SCAN" == *"aws "* || "$COMMAND_ASK_SCAN" == *"docker "* ]]; 
     fi
     for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
         if echo "$COMMAND_CLOUD_ASK_SCAN" | grep -qE "$pattern" && cloud_guard_enabled; then
+            # The pending IAM confirmation covers this cloud ask. Keep scanning for denies.
+            [[ -n "$_PENDING_IAM_DELETE_TAG" ]] && continue
             ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$pattern"
         fi
     done
@@ -18201,6 +18252,14 @@ fi
 # fires independently of this one — orchestration concerns stay with the
 # orchestrator, generic protection lives here.
 # =============================================================================
+
+# =============================================================================
+# IAM deletion confirmation follows the deny checks (#914).
+# =============================================================================
+
+if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
+    ask "Command requires confirmation: $COMMAND (IAM credential deletion: aws iam delete — retiered from hard-deny to ask; an interactive operator confirms, a headless session still blocks)" "$_PENDING_IAM_DELETE_TAG"
+fi
 
 # =============================================================================
 # ALLOW - Everything else passes through

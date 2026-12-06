@@ -209,7 +209,6 @@ expect deny  "rm -rf /etc (top-level)"        "$WORK_REPO" "rm -rf /etc"
 expect deny  "rm -rf /tmp/.. (traversal)"     "$WORK_REPO" "rm -rf /tmp/.."
 expect deny  "force-push main"                "$WORK_REPO" "git push --force origin main"
 expect deny  "force-push -f master"           "$WORK_REPO" "git push -f origin master"
-expect deny  "aws iam delete"                 "$WORK_REPO" "aws iam delete-role --role-name admin"
 expect deny  "aws cloudformation delete-stack" "$WORK_REPO" "aws cloudformation delete-stack --stack-name prod"
 expect deny  "aws s3 rb"                       "$WORK_REPO" "aws s3 rb s3://my-bucket"
 expect deny  "fork bomb"                       "$WORK_REPO" ':(){ :|:& };:'
@@ -245,6 +244,7 @@ expect ask   "gh pr close w/ reversibleGh opt-in" "$WORK_REPO" REPO_GUARD_REVERS
 # aws read-only verbs no longer prompt (verb-narrowed cloud asks, loom#3593).
 expect allow "aws s3 ls (read-only)"           "$WORK_REPO" "aws s3 ls"
 expect ask   "aws s3 cp (mutating)"            "$WORK_REPO" "aws s3 cp ./f s3://b/f"
+expect ask   "aws iam delete"                 "$WORK_REPO" "aws iam delete-role --role-name admin"
 
 echo "-- allow (safe) --"
 expect allow "ls -la"                          "$WORK_REPO" "ls -la"
@@ -270,7 +270,7 @@ expect deny  "REPO_GUARD_SQL=1 forces on"      "$WORK_REPO" REPO_GUARD_SQL=1 "ps
 echo "-- toggle: cloud guard off --"
 expect allow "REPO_GUARD_CLOUD=0 aws ec2 terminate" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws ec2 terminate-instances --instance-ids i-1"
 expect allow "REPO_GUARD_CLOUD=0 az group delete"   "$WORK_REPO" REPO_GUARD_CLOUD=0 "az group delete --name rg1 --yes"
-expect deny  "REPO_GUARD_CLOUD=0 keeps aws iam delete" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
+expect ask   "REPO_GUARD_CLOUD=0 keeps aws iam delete an ask" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
 
 echo "-- toggle via config file (.claude/skills/repo/config.json) --"
 CFG_REPO="$(mktemp -d)"
