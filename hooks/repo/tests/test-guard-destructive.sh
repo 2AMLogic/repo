@@ -5429,6 +5429,22 @@ assert_allow 'issue #941: adjacent group openers preserve the enclosing binding'
 assert_allow 'issue #941: arithmetic does not invalidate a subsequent outer binding' \
     '(( 1 )); LOG941=/dev/null; : > "$LOG941"' "$WTC_WT"
 
+# Uncertainty about a group cannot change a redirect outside its scope.
+for _group941 in '( echo case )' '(( n = 1 << 2 ))' '( case ok in ok) : ;; esac )'; do
+    assert_allow "issue #941: parent redirect before $_group941" \
+        'LOG941=/dev/null; : > "$LOG941"; '"$_group941" "$WTC_WT"
+    assert_allow "issue #941: parent assignment after $_group941" \
+        "$_group941"'; LOG941=/dev/null; : > "$LOG941"' "$WTC_WT"
+done
+unset _group941
+assert_allow 'issue #941: a case arm preserves a known parent path across the group' \
+    'LOG941=/dev/null; ( case ok in ok) : ;; esac ); : > "$LOG941"' "$WTC_WT"
+assert_deny_tag 'issue #941: an assignment in a case group cannot supply a parent path' \
+    '( case ok in ok) : ;; esac; LOG941=/dev/null ); : > "$LOG941"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+
+assert_allow 'issue #941: a command substitution leaves a sibling assignment in the parent' \
+    'LOG941=/dev/null OTHER941=$( :; ( INNER941=x ); : ); : > "$LOG941"' "$WTC_WT"
+
 # ---- Out-of-tree groups keep allowing. Nothing here writes near the
 # ---- checkout, so a false deny on any of them would be a new regression. ----
 assert_allow "issue #941: ( cp /tmp/src.txt /tmp/dst ) allows" \

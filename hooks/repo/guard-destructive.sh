@@ -11387,7 +11387,7 @@ extract_write_targets() {
         vname = substr(word, 1, eqpos - 1)
         vval = substr(word, eqpos + 1)
         # An uncertain scope or a non-static RHS cannot prove a binding.
-        if (uncertain_group || unisolated || index(vval, BQ) > 0 || index(vval, "$") > 0) {
+        if (unisolated || index(vval, BQ) > 0 || index(vval, "$") > 0) {
             varmap[vname] = AMBIG
             return
         }
@@ -11412,6 +11412,17 @@ extract_write_targets() {
         c = substr(s, j, 1)
         return (c ~ /[;&|\n]/ || (c == "{" && j < i - 1)) && !bs_escaped(s, j)
     }
+    # Carry assignment uncertainty through qsplit(), including the command
+    # substitution segments it copies out of source order. The marked prefix
+    # can still belong to an unisolated child. The remaining bytes cannot.
+    function outer_chunk(s, start, size, through_pos,   count, prefix) {
+        if (start > through_pos || size <= 0) return substr(s, start, size)
+        count = through_pos - start + 1
+        if (count > size) count = size
+        prefix = substr(s, start, count)
+        gsub(/=/, "=" SCOPEMARK, prefix)
+        return prefix substr(s, start + count, size - count)
+    }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
     # (and recording `ps_owned[id] = 1`) while replacing its span in the
@@ -11432,9 +11443,13 @@ extract_write_targets() {
     # A parenthesized command in list position also runs in a child
     # environment. Queue it through the same inheritance path as <(...).
     # Keep its redirections in the parent, where their words expand.
-    function extract_child_shells(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, endpos, words, kinds, comment_end) {
+    function extract_child_shells(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, endpos, words, kinds, comment_end, opaque_end, last_close, has_assign, queue_group, inner_end) {
         if (!index(s, "(")) return s
         n = split(s, C, "")
+        has_assign = index(s, "=")
+        # Even when case patterns or heredoc contents make individual closes
+        # ambiguous, a group cannot extend beyond the last possible close.
+        last_close = match(s, /\)[^)]*$/)
         split("", kind)
         split("", qs)
         qs[0] = ""
@@ -11508,38 +11523,44 @@ extract_write_targets() {
                 if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
                     dep++; kind[dep] = "S"; qs[dep] = ""
                     if (ps_dep == 0) {
-                        out = out substr(s, out_start, i - out_start)
+                        out = out outer_chunk(s, out_start, i - out_start, opaque_end)
                         ps_dep = dep
                         ps_op = c
                         ps_start = i + 2
                     }
                     i += 2; continue
                 }
-                if (c == "(" && !dep && i > comment_end && group_position(s, i)) {
+                if (c == "(" && !ps_dep && i > comment_end) {
+                    queue_group = (!dep && group_position(s, i))
                     # Two adjacent openers can introduce arithmetic or nested
                     # commands. A list separator or blank after the inner
                     # close rules out the arithmetic closing token.
-                    if (C[i + 1] == "(") {
-                        endpos = shell_words(s, words, 0, kinds, i + 1)
-                        if (!endpos) uncertain_group = 1
-                        if (!endpos || C[endpos + 1] !~ /[ \t\n;&|]/) { i++; continue }
+                    if (queue_group && C[i + 1] == "(") {
+                        inner_end = shell_words(s, words, 0, kinds, i + 1)
+                        queue_group = (inner_end && C[inner_end + 1] ~ /[ \t\n;&|]/)
                     }
-                    endpos = shell_words(s, words, 0, kinds, i)
-                    if (endpos) {
+                    endpos = 0
+                    if (queue_group || (has_assign && i > opaque_end))
+                        endpos = shell_words(s, words, 0, kinds, i)
+                    if (queue_group && endpos) {
                         id = ++q_tail
                         q_text[id] = substr(s, i + 1, endpos - i - 1)
                         q_cwd[id] = curcwd
                         q_group[id] = 1
                         ps_owned[id] = 1
                         # The removed close was a token boundary for any following redirect.
-                        out = out substr(s, out_start, i - out_start) ":" PSMARK id PSMARK " "
+                        out = out outer_chunk(s, out_start, i - out_start, opaque_end) ":" PSMARK id PSMARK " "
                         out_start = endpos + 1
                         i = out_start
                         continue
                     }
-                    # Keep scanning the original words if the boundary needs
-                    # more grammar. Bindings assigned here cannot prove paths.
-                    uncertain_group = 1
+                    if (has_assign && i > opaque_end) {
+                        # Keep scanning the words and write targets in an
+                        # unisolated group. Mark its possible bindings only.
+                        out = out outer_chunk(s, out_start, i - out_start, opaque_end)
+                        out_start = i
+                        opaque_end = endpos ? endpos : (last_close >= i ? last_close : n)
+                    }
                 }
                 if (c == "(" && dep > 0) {
                     dep++; kind[dep] = "p"; qs[dep] = ""
@@ -11583,7 +11604,7 @@ extract_write_targets() {
                 out = out ps_op "()"
             }
         } else {
-            out = out substr(s, out_start)
+            out = out outer_chunk(s, out_start, n - out_start + 1, opaque_end)
         }
         return out
     }
@@ -11625,6 +11646,8 @@ extract_write_targets() {
         # control-flow state so changes inside one subshell never leak).
         q_head = 1
         q_tail = 1
+        SCOPEMARK = sprintf("%c", 6)
+        while (index(buf, SCOPEMARK)) SCOPEMARK = SCOPEMARK SCOPEMARK
         q_text[1] = buf
         q_cwd[1] = startcwd
         q_vm_n[1] = 0
@@ -11641,7 +11664,6 @@ extract_write_targets() {
 
         delete ps_owned
         ps_before = q_tail
-        uncertain_group = 0
         out_buf = extract_child_shells(cur_buf, ps_owned)
         # Keep the group opener for the conservative grouped-cd classifier.
         # The matching closer already delimited this queued body.
@@ -11749,6 +11771,16 @@ extract_write_targets() {
             segs[i] = flow_unmark(segs[i]); SK[i] = FL_KIND
             wsegs[i] = flow_unmark(wsegs[i])
             gsegs[i] = flow_unmark(gsegs[i])
+            delete scope_segs[i]
+            if (index(segs[i], SCOPEMARK)) {
+                # Keep a byte-aligned view of which assignment operators the
+                # scope scan marked. Restore the original words for all scans.
+                scope_segs[i] = segs[i]
+                gsub("=" SCOPEMARK, "?", scope_segs[i])
+                gsub("=" SCOPEMARK, "=", segs[i])
+                gsub("=" SCOPEMARK, "=", wsegs[i])
+                gsub("=" SCOPEMARK, "=", gsegs[i])
+            }
         }
         for (i = 1; i <= n; i++) {
             seg = segs[i]
@@ -11817,13 +11849,7 @@ extract_write_targets() {
             while (substr(seg, 1, 1) == "(" || seg == "{" || \
                    (substr(seg, 1, 1) == "{" && (substr(seg, 2, 1) == " " || substr(seg, 2, 1) == "\t")) || \
                    match(seg, /^[ \t]+/) || match(seg, /^sudo[ \t]+/)) {
-                if (!unisolated && substr(seg, 1, 1) == "(") {
-                    unisolated = 1
-                    # If the group extends past this segment, later assignments
-                    # may be inside it too. A complete arithmetic command, for
-                    # example, leaves the following segment in the outer scope.
-                    if (!uncertain_group && !shell_words(seg, group_words, 0, group_kinds, 1)) uncertain_group = 1
-                }
+                if (substr(seg, 1, 1) == "(") unisolated = 1
                 if (substr(seg, 1, 1) == "(" || substr(seg, 1, 1) == "{") seg = substr(seg, 2)
                 else seg = substr(seg, RLENGTH + 1)
             }
@@ -11847,9 +11873,10 @@ extract_write_targets() {
             segprefix = 0
             while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/)) {
                 assignword = substr(seg, 1, RLENGTH)
+                eqpos = origlen - length(seg) + index(assignword, "=")
                 seg = substr(seg, RLENGTH + 1)
                 sub(/[ \t]+$/, "", assignword)
-                record_assign(assignword, unisolated)
+                record_assign(assignword, unisolated || ((i in scope_segs) && substr(scope_segs[i], eqpos, 1) == "?"))
                 segprefix = 1
             }
             # A segment that was NOTHING but assignments writes nothing.
