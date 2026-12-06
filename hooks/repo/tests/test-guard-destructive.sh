@@ -114,6 +114,20 @@ run_guard() {
     return $exit_code
 }
 
+# Allocate a scratch directory for this suite's own files. Echoes only the
+# new path; callers append their file name (`$(scratch_dir)/decisions.log`).
+# When mktemp fails, its stderr is kept, a diagnostic naming the fixture
+# allocation follows it, and the nonzero status lets `set -e` stop the caller
+# before it uses the path (repo#1027).
+scratch_dir() {
+    local dir
+    if ! dir=$(mktemp -d); then
+        echo "test-guard-destructive: fixture scratch-directory allocation failed (mktemp -d)" >&2
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
+
 # --- SQL opt-out helpers (guards.sqlDdl / LOOM_GUARD_SQL) ---
 
 # Create a throwaway git repo whose .loom/config.json holds the given JSON.
@@ -4418,6 +4432,31 @@ assert_allow "write-confinement (#785): '&>(cmd)' allows" \
 assert_allow "write-confinement (#785): '>>(cmd)' allows" \
     "ls >>(true)" "$WTC_MAIN"
 
+# The suffixed scratch allocations in this suite (the four decision logs
+# below, wtc722_check, the "owning worktree" fixture, the #907 log) go through
+# scratch_dir(). Prove its failure contract (repo#1027) on the real
+# definition: in a child with this file's shell options, mktemp is stubbed to
+# fail, and the standalone suffixed assignment must stop before the sentinel
+# with the allocator's message and the fixture's diagnostic both on stderr.
+_scratch_err=$(mktemp)
+_scratch_rc=0
+_scratch_out=$(bash -euo pipefail -c '
+    mktemp() { echo "stub mktemp: distinctive allocator message" >&2; return 23; }
+    eval "$1"
+    _probe_log=$(scratch_dir)/decisions.log
+    echo SENTINEL
+' _ "$(declare -f scratch_dir)" 2>"$_scratch_err") || _scratch_rc=$?
+_scratch_err_text=$(<"$_scratch_err")
+rm -f "$_scratch_err"
+if [[ "$_scratch_rc" -ne 0 && "$_scratch_out" != *SENTINEL* \
+      && "$_scratch_err_text" == *"distinctive allocator message"* \
+      && "$_scratch_err_text" == *"scratch-directory allocation failed"* ]]; then
+    dl_assert "scratch_dir: a failed allocation stops the caller and keeps mktemp's stderr plus a fixture diagnostic" 0
+else
+    dl_assert "scratch_dir: a failed allocation stops the caller and keeps mktemp's stderr plus a fixture diagnostic" 1 \
+        "exit: $_scratch_rc; stdout: ${_scratch_out:-<empty>}; stderr: ${_scratch_err_text:-<empty>}"
+fi
+
 # The decision tag itself — dedicated check since assert_deny only inspects
 # permissionDecision, and this is the exact probe Loom's dispatcher greps for
 # (grep -q 'worktree-write-confinement' hooks/repo/guard-destructive.sh). The
@@ -4426,7 +4465,7 @@ assert_allow "write-confinement (#785): '>>(cmd)' allows" \
 # telemetry) — so verify it via the JSONL decision log, the same mechanism the
 # "Decision telemetry log (#3771)" section above already exercises.
 TOTAL=$((TOTAL + 1))
-WTC_TAG_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+WTC_TAG_LOG=$(scratch_dir)/decisions.log
 make_input "echo x > $WTC_MAIN/evil.sh" "$WTC_WT" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_TAG_LOG" "$GUARD" >/dev/null 2>&1 || true
 if [[ -f "$WTC_TAG_LOG" ]] && [[ "$(tail -1 "$WTC_TAG_LOG" | jq -r '.pattern' 2>/dev/null)" == "worktree-write-confinement" ]]; then
@@ -4449,7 +4488,7 @@ rm -rf "$(dirname "$WTC_TAG_LOG")"
 # ---- specific write target the containment test judged, for every
 # ---- worktree-write-confinement[-unresolved-var] deny.
 TOTAL=$((TOTAL + 1))
-WTC_CTX_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+WTC_CTX_LOG=$(scratch_dir)/decisions.log
 make_input "echo x > $WTC_MAIN/evil.sh" "$WTC_WT" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_CTX_LOG" "$GUARD" >/dev/null 2>&1 || true
 WTC_CTX_VAL="$(tail -1 "$WTC_CTX_LOG" 2>/dev/null | jq -r '.context // empty' 2>/dev/null)"
@@ -4470,7 +4509,7 @@ rm -rf "$(dirname "$WTC_CTX_LOG")"
 # site — case (1) of the #4921 block above) — its context is the raw
 # (unresolvable) target token, not an _wabs-resolved path.
 TOTAL=$((TOTAL + 1))
-WTC_CTX_VAR_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+WTC_CTX_VAR_LOG=$(scratch_dir)/decisions.log
 make_input 'echo x > $DEST' "$WTC_WT" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_CTX_VAR_LOG" "$GUARD" >/dev/null 2>&1 || true
 WTC_CTX_VAR_VAL="$(tail -1 "$WTC_CTX_VAR_LOG" 2>/dev/null | jq -r '.context // empty' 2>/dev/null)"
@@ -4491,7 +4530,7 @@ rm -rf "$(dirname "$WTC_CTX_VAR_LOG")"
 # log_guard_decision(). rm -rf / is the same fixture the "(a)" telemetry test
 # above uses.
 TOTAL=$((TOTAL + 1))
-WTC_CTX_ABSENT_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+WTC_CTX_ABSENT_LOG=$(scratch_dir)/decisions.log
 make_input "rm -rf /" "$REPO_ROOT" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_CTX_ABSENT_LOG" "$GUARD" >/dev/null 2>&1 || true
 if [[ -f "$WTC_CTX_ABSENT_LOG" ]] \
@@ -5396,6 +5435,114 @@ assert_deny_reason_matches "issue #917 safety: the deny names the file, not the 
     "tee ./f917.md <<'BODY'${_HD917}BODY" \
     "write to '[^']*/f917\\.md' resolves to the main repository checkout" "$WTC_MAIN"
 
+# ---- Issue #932: an opener GLUED to the end of a real operand
+# ---- (`cp /tmp/src.txt <main><<'EOF'`) hid that operand. Bash runs that as
+# ---- `cp /tmp/src.txt <main>` with a heredoc on stdin -- a write into the
+# ---- main checkout -- but extract_write_targets() splits on whitespace only,
+# ---- so the single word `<main><<'EOF'` was the scanned target. Judged as
+# ---- `<main><<EOF` it sat neither at nor under the checkout root (the byte
+# ---- after the root is `<`, not `/`), and a glued delimiter carrying `/..`
+# ---- collapsed lexically to a path outside the checkout. The word is now cut
+# ---- at its first input redirection. The prefix stays a scanned operand,
+# ---- including any process substitutions attached to it, and the rest takes the
+# ---- stdin-redirect exclusion like any other opener. A `<` inside a quoted or
+# ---- backslash-escaped span is filename data and never a cut point.
+_NL932=$'\n'
+_HD932="${_NL932}body text${_NL932}"
+# The report's five escaping forms (each measured `allow` against the
+# unmodified guard).
+assert_deny_tag "issue #932: cp into <main checkout><<'EOF' from the worktree denies" \
+    "cp /tmp/src.txt $WTC_MAIN<<'EOF'${_HD932}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932: cp into <main checkout><<'EOF' from the main checkout cwd denies" \
+    "cp /tmp/src.txt $WTC_MAIN<<'EOF'${_HD932}EOF" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #932: cp into <main checkout><in from the worktree denies" \
+    "cp /tmp/src.txt $WTC_MAIN<in" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932: cp into <main checkout><in from the main checkout cwd denies" \
+    "cp /tmp/src.txt $WTC_MAIN<in" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #932: tee ./evil.sh<<'/../../../../../tmp/x' (dot-dot in the glued delimiter) denies" \
+    "tee ./evil.sh<<'/../../../../../tmp/x'" "$WTC_MAIN" "worktree-write-confinement"
+# The report's two controls. Both denied before #932 and must keep denying:
+# the cut may only ever expose an operand, never retire one.
+assert_deny_tag "issue #932 control: cp into the main checkout with a spaced <<'EOF' still denies" \
+    "cp /tmp/src.txt $WTC_MAIN <<'EOF'${_HD932}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932 control: tee x<<'EOF' from the main checkout cwd still denies" \
+    "tee x<<'EOF'${_HD932}EOF" "$WTC_MAIN" "worktree-write-confinement"
+# The same cut for the other opener spellings and the other last-operand idioms.
+assert_deny_tag "issue #932: cp into the main checkout with a glued here-string denies" \
+    "cp /tmp/src.txt $WTC_MAIN<<<data" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932: cp into the main checkout with a glued <<- opener denies" \
+    "cp /tmp/src.txt $WTC_MAIN<<-EOF${_HD932}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932: cp into the main checkout with a glued quoted delimiter holding a space denies" \
+    "cp /tmp/src.txt $WTC_MAIN<<'two words'${_NL932}x${_NL932}two words" "$WTC_WT" "worktree-write-confinement"
+# A bare `<<` takes the NEXT token as its delimiter: left unmodelled, `EOF`
+# was the last operand and displaced the real destination (#917's false-allow
+# shape, reached through a glued opener).
+assert_deny_tag "issue #932: a glued bare opener with a spaced delimiter still exposes the destination" \
+    "cp /tmp/src.txt $WTC_MAIN<< EOF${_NL932}x${_NL932}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932: cp into a main-checkout subdirectory with a dot-dot glued delimiter denies" \
+    "cp /tmp/src.txt $WTC_MAIN/sub<</../../../../../tmp/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932: mv into the main checkout with a glued <<'EOF' denies" \
+    "mv /tmp/src.txt $WTC_MAIN<<'EOF'${_HD932}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932: a same-command variable holding the checkout resolves under a glued opener" \
+    "V=$WTC_MAIN; cp /tmp/src.txt \$V<<'EOF'${_HD932}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "issue #932: a redirect target followed by a glued heredoc opener names the real file" \
+    "echo x >./f932<<'/../../../../../tmp/x'" \
+    "write to '[^']*/f932' resolves to the main repository checkout" "$WTC_MAIN"
+assert_deny_tag "issue #932: an opener glued to the command word still exposes the operands" \
+    "tee<in $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+# The deny names the file the shell really writes -- never the opener bytes.
+assert_deny_reason_matches "issue #932: the deny names the real destination, not the opener bytes" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh<<'EOF'${_HD932}EOF" \
+    "write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "issue #932: mkdir with a glued opener names the real directory" \
+    "mkdir $WTC_MAIN/d932<<'EOF'${_HD932}EOF" \
+    "write to '[^']*/d932' resolves to the main repository checkout" "$WTC_WT"
+# SAFETY FLOOR: a `<` that is QUOTED or backslash-escaped is filename data, so
+# the cut must not fire on it.
+assert_deny_tag "issue #932 safety: a double-quoted operand named '.../a<<b' stays a write target" \
+    "cp /tmp/src.txt \"$WTC_MAIN/a<<b\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932 safety: a backslash-escaped '<<' in an operand stays a write target" \
+    "cp /tmp/src.txt $WTC_MAIN/a\\<\\<b" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #932 safety: a single-quoted '<<' in an operand stays a write target" \
+    "cp /tmp/src.txt $WTC_MAIN/a'<<'b" "$WTC_WT" "worktree-write-confinement"
+# Cutting at a QUOTED `<` would read this as a write to the checkout root; the
+# operand is a sibling of the checkout, a file literally named `<checkout><<EOF`.
+assert_allow "issue #932 safety: a single-quoted operand named '<checkout><<EOF' is not a write into the checkout" \
+    "cp /tmp/src.txt '$WTC_MAIN<<EOF'" "$WTC_WT"
+# SAFETY FLOOR: an all-digit run before `<` is an IO_NUMBER (`2<in`), not an
+# operand. Splitting it off would hand the last-operand idioms a phantom
+# destination that displaces the real one.
+assert_allow "issue #932 safety: an fd-prefixed attached redirect (2<in) is not read as an operand" \
+    "tee /tmp/wtc-932-x.md 2<in" "$WTC_MAIN"
+assert_allow "issue #932 safety: a bare digit run before < is an IO_NUMBER, not a second cp operand" \
+    "cp /tmp/src.txt 123<in" "$WTC_MAIN"
+assert_deny_tag "issue #932 safety: a trailing 2<in does not displace the real cp destination" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh 2<in" "$WTC_WT" "worktree-write-confinement"
+# The false-DENY side of the same defect: with the opener glued, a quoted
+# variable operand could not be resolved at all (dequote_expandable refuses a
+# token holding a single quote, and `<<'EOF'` carries two).
+assert_allow "issue #932: cp with a glued opener and out-of-tree operands allows" \
+    "cp /tmp/src.txt /tmp/wtc-932-dst.txt<<'EOF'${_HD932}EOF" "$WTC_MAIN"
+assert_allow "issue #932: tee with a glued opener on an out-of-tree file allows" \
+    "tee /tmp/wtc-932-x.md<<'BODY'${_HD932}BODY" "$WTC_MAIN"
+assert_allow "issue #932: cp reading the checkout and writing the worktree with a glued opener allows" \
+    "cp $WTC_MAIN/input.txt $WTC_WT/output.txt<<'EOF'${_HD932}EOF" "$WTC_WT"
+assert_allow "issue #932: a quoted same-command variable naming the worktree resolves under a glued opener" \
+    "V=\"$WTC_WT\"; cp /tmp/src.txt \"\$V\"<<'EOF'${_HD932}EOF" "$WTC_WT"
+assert_allow "issue #932: a process substitution stays attached to an absolute filename outside the checkout" \
+    "touch /var/tmp/wtc-932<(:)" "$WTC_MAIN"
+assert_allow "issue #932: a real input redirect after attached process substitutions consumes its input" \
+    "touch /var/tmp/wtc-932<(:)<(:)< input.txt" "$WTC_MAIN"
+assert_deny_reason_matches "issue #932: the guard still checks a write inside an attached process substitution" \
+    "touch /var/tmp/wtc-932<(touch $WTC_MAIN/inner-932)" \
+    "write to '[^']*/inner-932' resolves to the main repository checkout" "$WTC_MAIN"
+# tee reads from the second input and writes only to stdout. In the main
+# checkout, the guard would deny this if it mistook second.txt for an output.
+assert_allow "issue #932: tee with adjacent input redirections writes only stdout" \
+    "tee<first.txt< second.txt" "$WTC_MAIN"
+assert_allow "issue #932: tee with an attached second input redirection allows" \
+    "tee<first.txt<$WTC_WT/second.txt" "$WTC_WT"
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)
@@ -5837,7 +5984,7 @@ WTC722_REDIR_CMD="$(printf '%s\n' "python3 - <<'EOF'" 'print(1)' 'EOF') > src/fi
 wtc722_check() { # desc cmd cwd expect-pattern expect-reason-substr reject-reason-substr
     TOTAL=$((TOTAL + 1))
     local log out ctx
-    log=$(mktemp -d 2>/dev/null)/decisions.log
+    log=$(scratch_dir)/decisions.log
     out=$(make_input "$2" "$3" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>/dev/null) || true
     if [[ "$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null)" == "$4" ]] && \
        [[ "$out" == *"$5"* ]] && [[ "$out" != *"$6"* ]] && \
@@ -6911,7 +7058,7 @@ git -C "$SG_MAIN" config user.email test@example.com
 echo original > "$SG_MAIN/tracked.txt"
 git -C "$SG_MAIN" add tracked.txt
 git -C "$SG_MAIN" commit -qm "Track the file to quarantine"
-SG_EXT_DIR="$(mktemp -d 2>/dev/null)/owning worktree"
+SG_EXT_DIR="$(scratch_dir)/owning worktree"
 git -C "$SG_MAIN" worktree add -q -b "sg-ext-$$" "$SG_EXT_DIR" >/dev/null 2>&1
 echo edited > "$SG_MAIN/tracked.txt"
 echo new > "$SG_MAIN/new.txt"
@@ -10592,7 +10739,7 @@ assert_wc allow "#907: a /tmp write from the main checkout allows with CDPATH=."
 # -- on the read: an allow writes no log, and under `set -euo pipefail` the
 # -- failed tail would abort the suite instead of recording this one FAIL.
 TOTAL=$((TOTAL + 1))
-_c907_log=$(mktemp -d 2>/dev/null)/decisions.log
+_c907_log=$(scratch_dir)/decisions.log
 make_input 'echo hi > out.log' "$CDP907_MAIN" | \
     env CDPATH=. REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$_c907_log" "$GUARD" >/dev/null 2>&1 || true
 _c907_ctx="$(tail -1 "$_c907_log" 2>/dev/null | jq -r '.context // empty' 2>/dev/null || true)"
