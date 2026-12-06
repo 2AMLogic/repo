@@ -5335,7 +5335,7 @@ assert_allow 'write-confinement (#993): variable only in the final component und
 # the hidden rest of the word can carry the write out of the worktree.
 assert_deny_tag 'write-confinement (#993): fragment relative to the worktree cwd fails closed' \
     "echo x > out-\$(echo a b)/f" "$WTC_WT" "$_U993"
-# A slash INSIDE a substitution belongs to its text, not to the path: with the
+# A slash inside a command argument belongs to the command: with the
 # cwd an ancestor of the checkout, a quoted final component that holds one is
 # still a final component (no unresolved directory), as at the merge base.
 assert_allow 'write-confinement (#993): quoted final component with $(basename fixed) allows' \
@@ -5347,6 +5347,33 @@ assert_allow 'write-confinement (#993): quoted final component with a backtick s
 # ...but a separator of the OUTER word after the expansion is a directory.
 assert_deny_tag 'write-confinement (#993): quoted "report-$(basename /s/f)/x.log" (directory component) fails closed' \
     "cd ${WTC_MAIN%/*} ; echo x > \"report-\$(basename /scratch/fixed)/x.log\"" "$WTC_WT" "$_U993"
+# With MONTH unset, both spellings name month-daily/report.log.
+assert_deny_tag 'write-confinement (#993): the parameter default supplies the report directory separator' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH:-daily/report.log}"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): the outer word supplies the same report directory separator' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH:-daily}/report.log"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): nested parameter words can contribute a separator' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH:-${DAY:+daily/report.log}}"' "$WTC_WT" "$_U993"
+assert_allow 'write-confinement (#993): a command argument inside a default belongs to the command' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH:-$(basename /scratch/fixed)}.log"' "$WTC_WT"
+assert_allow 'write-confinement (#993): a default inside a command argument belongs to the command' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-$(basename ${MONTH:-/scratch/fixed}).log"' "$WTC_WT"
+assert_allow 'write-confinement (#993): substitution delimiters and pattern text stay out of the filename' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH//a\/b/c}.log"' "$WTC_WT"
+assert_allow 'write-confinement (#993): a separator in a removal pattern stays out of the filename' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH##*/}.log"' "$WTC_WT"
+assert_deny_tag 'write-confinement (#993): a separator in the replacement word reaches the path' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH//a/daily/report.log}"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): a complete backtick directory uses the prefix before its opener' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "report-`basename /scratch/fixed`/daily.log"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): a later dollar leaves the first backtick prefix intact' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "report-`basename /scratch/fixed`/$DAY.log"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): a relative filename uses the expansion boundary in the tracked cwd' \
+    "cd ${WTC_MAIN%/*}/"'"report-`basename /scratch/fixed`" && echo x > daily.log' "$WTC_WT" "$_U993"
+assert_allow 'write-confinement (#993): a complete backtick directory under an unrelated prefix allows' \
+    "cd $_OUT993 ; "'echo x > "report-`basename /scratch/fixed`/daily.log"' "$WTC_WT"
+assert_allow 'write-confinement (#993): single-quoted backticks in a directory name are literal' \
+    "cd ${WTC_MAIN%/*} ; echo x > 'report-\`fixed\`/daily.log'" "$WTC_WT"
 # The literal prefix of a cut token comes from the lexer for EVERY opener: each
 # fragment below holds a `/` inside the opener, and its known prefix is the
 # cwd (an ancestor of the checkout), so each fails closed — a backtick too.

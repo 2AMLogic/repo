@@ -12659,8 +12659,8 @@ if worktree_isolation_guard_enabled && \
         _wt_ancestor_of_protected_area_spelling "$_pp"
     }
 
-    # _WT_EXPLEX_AWK — does a RAW write-target token end inside an expansion that
-    # never closes in it? Such a token is a FRAGMENT (#993).
+    # Classify the path in a raw write-target token and locate its first
+    # expansion. An open expansion at the end marks a fragment (#993).
     #
     # qsplit() keeps a word intact across the SEPARATORS of a `$( … )` (#436),
     # but the write-target tokenizer still splits a word at its first unquoted
@@ -12690,26 +12690,51 @@ if worktree_isolation_guard_enabled && \
     # span must stay literal, or a write to a file genuinely named `$(`-or-
     # backtick text would be denied.
     #
-    # Reads the token on stdin (a `-v` assignment would process its backslash
-    # escapes). Exit 0 = cut, 1 = every expansion closed.
+    # Read raw input on stdin so awk does not reinterpret backslash escapes.
     _WT_EXPLEX_AWK='
-    function open_exp(k) {
-        # The first opener at the top level fixes the literal-prefix boundary:
-        # everything before it is real path text (#993).
-        if (dep == 0 && !pre_set && k != "p") { first_pre = acc substr(line, 1, i - 1); pre_set = 1 }
-        dep++; kind[dep] = k; iq_s[dep] = 0; iq_d[dep] = 0; seen = 1
+    function expansion() {
+        if (!seen) first_pre = acc substr(line, 1, i - 1)
+        seen = 1
     }
-    # Every `/` is a path separator at the top level and part of the
-    # expansion text inside one — whatever quoting or escaping surrounds it.
-    function slash() { if (!seen) return; any = 1; if (dep == 0) outer = 1 }
-    function esc() { i++; if (ch[i] == "/") slash() }
+    # A parameter default, alternative or assignment can supply path text.
+    # Pattern removal and substring offsets cannot. In a substitution only
+    # the replacement word can supply slashes. Treat unfamiliar forms (e.g.
+    # array subscripts) conservatively.
+    function parameter_word(rest,    param_len) {
+        if (!match(rest, /^(!?[[:alpha:]_][[:alnum:]_]*|[0-9]+|[-*@#?$!])/)) return
+        param_len = RLENGTH
+        rest = substr(rest, param_len + 1)
+        if (match(rest, /^\/[/#%]?/)) {
+            pattern_start[dep] = length(acc) + i + 2 + param_len + RLENGTH
+            path_text[dep] = 0
+        } else if (rest ~ /^[?#%^,@]/ || rest ~ /^:([^+=-]|$)/) {
+            path_text[dep] = 0
+        }
+    }
+    function open_exp(k) {
+        expansion()
+        dep++; kind[dep] = k; iq_s[dep] = 0; iq_d[dep] = 0
+        pattern_start[dep] = 0
+        path_text[dep] = (k == "B" && path_text[dep - 1])
+        if (path_text[dep]) parameter_word(substr(line, i + 2))
+    }
+    function slash(escaped) {
+        if (!seen) return
+        any = 1
+        if (path_text[dep]) path_slash = 1
+        else if (pattern_start[dep] && length(acc) + i >= pattern_start[dep] && !escaped && !iq_s[dep] && !iq_d[dep]) {
+            pattern_start[dep] = 0
+            path_text[dep] = 1
+        }
+    }
+    function esc() { i++; if (ch[i] == "/") slash(1) }
+    BEGIN { path_text[0] = 1; dep = 0; acc = "" }
     {
         BQ = sprintf("%c", 96)
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
         line = $0
         n = split(line, ch, "")
-        if (NR == 1) { dep = 0; tsq = 0; tdq = 0; seen = 0; any = 0; outer = 0; pre_set = 0; first_pre = ""; acc = "" }
         for (i = 1; i <= n; i++) {
             c = ch[i]
             if (c == "/") slash()
@@ -12743,34 +12768,37 @@ if worktree_isolation_guard_enabled && \
                 i++
                 continue
             }
-            if (c == "$") { seen = 1; continue }
+            if (c == "$") { expansion(); continue }
             if (c == BQ) { open_exp("T"); continue }
         }
         acc = acc line "\n"
     }
-    '
-    # Cut test: prints the literal prefix before the first opener on stdout.
-    _WT_CUT_END='END { if (dep > 0) { printf "%s", first_pre; exit 0 } exit 1 }'
-    # Directory test: a `/` the OUTER word has after an expansion (or, in a cut
-    # token, any `/` after one) puts an unresolved component in a DIRECTORY.
-    _WT_DIRUNK_END='END { exit (outer || (dep > 0 && any)) ? 0 : 1 }'
+    END {
+        if (dep) shape = (any ? "cut-directory" : "cut")
+        else if (path_slash) shape = "directory"
+        else shape = (seen ? "filename" : "literal")
+        printf "%s:%s", shape, first_pre
+    }'
 
-    # True (exit 0) when the RAW write-target token $1 ends inside an
-    # expansion that never closes in it — see _WT_EXPLEX_AWK above. Sets
-    # _WT_CUT_PREFIX to the RAW literal text before the token's first
-    # command-substitution / `${` / backtick opener, so the prefix boundary
-    # comes from the same lexer as the verdict for every opener it knows.
-    _WT_CUT_PREFIX=""
-    _wt_token_cut_in_expansion() {
-        _WT_CUT_PREFIX=$(printf '%s\n' "$1" | awk "$_WT_EXPLEX_AWK$_WT_CUT_END")
-    }
-
-    # True (exit 0) when an expansion in RAW token $1 precedes a separator of
-    # the OUTER word — i.e. a DIRECTORY component is unresolved. A `/` inside
-    # the substitution (`report-$(basename /x/y).log`) belongs to its text, not
-    # to the path, so the final component stays final (#993).
-    _wt_dir_unknown_in_token() {
-        printf '%s\n' "$1" | awk "$_WT_EXPLEX_AWK$_WT_DIRUNK_END"
+    # Get the directory decision and the prefix from the same scan. Keep the
+    # first pass on its original dollar-based path for a cut token so a deny
+    # it already emits keeps its tag. The fragment pass uses the lexer prefix.
+    _wt_classify_path_token() {
+        local token="$1" result
+        _WT_EXPANSION_KIND=literal
+        _WT_LITERAL_PREFIX="$token"
+        if [[ "$token" == *'$'* || "$token" == *'`'* ]]; then
+            result=$(printf '%s\n' "$token" | awk "$_WT_EXPLEX_AWK")
+            _WT_EXPANSION_KIND="${result%%:*}"
+            _WT_LITERAL_PREFIX="${result#*:}"
+        fi
+        case "$_WT_EXPANSION_KIND" in
+            literal|cut*) mark_expandable_dollars "$token" ;;
+            *)
+                mark_expandable_dollars "$_WT_LITERAL_PREFIX"
+                _MARKED_TOKEN+=$'\001'
+                ;;
+        esac
     }
 
     # Judge a KNOWN prefix — the literal part of an unresolved write target,
@@ -13173,7 +13201,7 @@ if worktree_isolation_guard_enabled && \
         # keep their existing treatment.
         # -------------------------------------------------------------
         if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
-            mark_expandable_dollars "$_wtarget"
+            _wt_classify_path_token "$_wtarget"
             if [[ "$_MARKED_TOKEN" != $'\001'* ]]; then
                 _wclassify="$_wtarget"
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
@@ -13258,17 +13286,17 @@ if worktree_isolation_guard_enabled && \
         # message, and is judged by its KNOWN prefix in the second pass
         # below, which runs only for a command this pass allowed (#993).
         # -------------------------------------------------------------
-        if [[ "$_wtarget" == *'$'* || "$_wcwd" == *'$'* ]]; then
-            mark_expandable_dollars "$_wtarget"
+        if [[ "$_wtarget$_wcwd" == *'$'* || "$_wtarget$_wcwd" == *'`'* ]]; then
+            _wt_classify_path_token "$_wtarget"
+            _wtarget_kind="$_WT_EXPANSION_KIND"
             _wmarked="$_MARKED_TOKEN"
-            # The cwd itself can carry the unexpanded `$` instead of the
+            # The cwd itself can carry an expansion independently of the
             # target (`cd $A && echo x > f.sh` — extract_write_targets threads
             # the unresolved `cd` argument into curcwd), so mark it too and
-            # judge the JOINED path. A cwd that is absolute and `$`-free
-            # marks to itself, leaving every existing case byte-identical.
+            # judge the joined path using the same prefix boundary.
             _wmarkedcwd=""
             if [[ -n "$_wcwd" ]]; then
-                mark_expandable_dollars "$_wcwd"
+                _wt_classify_path_token "$_wcwd"
                 _wmarkedcwd="$_MARKED_TOKEN"
             fi
             if [[ "$_wmarked" == *$'\001'* || ( "$_wmarked" != /* && "$_wmarkedcwd" == *$'\001'* ) ]]; then
@@ -13303,14 +13331,13 @@ if worktree_isolation_guard_enabled && \
                     _weff="$_wmarkedcwd/$_wmarked"
                 fi
                 # Is a DIRECTORY component unresolved? An unknown cwd always
-                # is; in the target, only a `/` of the outer word after an
-                # expansion makes it so (#993) — not the slash of a
-                # `$(basename /x)` argument.
+                # is. In the target, the lexer checks for a separator in
+                # the resulting path, including one in a parameter word.
                 _wdirunk=0
                 if [[ -n "$_weff" ]]; then
                     if [[ "$_wmarked" != /* && "$_wmarkedcwd" == *$'\001'* ]]; then
                         _wdirunk=1
-                    elif _wt_dir_unknown_in_token "$_wtarget"; then
+                    elif [[ "$_wtarget_kind" == directory || "$_wtarget_kind" == cut-directory ]]; then
                         _wdirunk=1
                     fi
                 fi
@@ -13549,12 +13576,10 @@ if worktree_isolation_guard_enabled && \
         [[ -z "$_wtarget" ]] && continue
         # Cheap pre-filter: only these three can open an expansion.
         [[ "$_wtarget" == *'$('* || "$_wtarget" == *'${'* || "$_wtarget" == *'`'* ]] || continue
-        _wt_token_cut_in_expansion "$_wtarget" || continue
-        # Judge the literal text BEFORE the first opener — the boundary the
-        # lexer itself found, for a command substitution, `${` and a backtick
-        # alike. (Marking the whole token only finds `$` openers: a backtick
-        # left the prefix to be cut at the last `/` of the whole fragment.)
-        _wfrag="$_WT_CUT_PREFIX"
+        _wt_classify_path_token "$_wtarget"
+        [[ "$_WT_EXPANSION_KIND" == cut* ]] || continue
+        # Take the literal prefix from the same scan used for complete tokens.
+        _wfrag="$_WT_LITERAL_PREFIX"
         _wtilde=""
         _wfragx=$(expand_leading_tilde "$_wfrag")
         [[ "$_wfragx" != "$_wfrag" ]] && _wtilde=1
@@ -13562,7 +13587,7 @@ if worktree_isolation_guard_enabled && \
         _wmarked="$_MARKED_TOKEN"
         _wmarkedcwd=""
         if [[ -n "$_wcwd" ]]; then
-            mark_expandable_dollars "$_wcwd"
+            _wt_classify_path_token "$_wcwd"
             _wmarkedcwd="$_MARKED_TOKEN"
         fi
         # Same join as (2): the effective path, then everything before the
