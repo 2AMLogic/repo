@@ -1082,6 +1082,12 @@ assert_allow "Cloud config-off: aws ec2 run-instances allowed" \
     "aws ec2 run-instances --image-id ami-123" "$CLOUD_OFF_REPO"
 assert_allow "Cloud config-off: aws lambda invoke allowed (#3595)" \
     "aws lambda invoke --function-name f out.json" "$CLOUD_OFF_REPO"
+assert_allow "Cloud config-off: az group delete allowed" \
+    "az group delete my-rg --yes" "$CLOUD_OFF_REPO"
+assert_allow "Cloud config-off: gcloud instance delete allowed" \
+    "gcloud compute instances delete vm1" "$CLOUD_OFF_REPO"
+assert_ask "Cloud config-off: aws iam delete-user still asks" \
+    "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
 assert_allow "Cloud config-off: docker rm -v allowed" \
     "docker rm -v my-container" "$CLOUD_OFF_REPO"
 
@@ -1112,7 +1118,7 @@ assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rb still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rm --recursive still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
-assert_deny_env "Cloud toggle off does NOT weaken: aws iam delete-user still denied" \
+assert_ask_env "Cloud toggle off: aws iam delete-user still asks" \
     "LOOM_GUARD_CLOUD=0" "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-stack still denied" \
     "LOOM_GUARD_CLOUD=0" "aws cloudformation delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
@@ -4234,8 +4240,7 @@ assert_allow_env "REPO_GUARD_SQL=0 allows DROP TABLE" \
 assert_allow_env "REPO_GUARD_CLOUD=0 allows aws ec2 terminate-instances" \
     "REPO_GUARD_CLOUD=0" "aws ec2 terminate-instances --instance-ids i-1234"
 # Repo Skills refinement: the az/gcloud delete denies are gated by the cloud
-# toggle (first-class teardown for cloud-managing repos), unlike Loom's copy
-# which hard-denied them unconditionally.
+# toggle (first-class teardown for cloud-managing repos).
 assert_allow_env "REPO_GUARD_CLOUD=0 allows az group delete (gated cloud deny)" \
     "REPO_GUARD_CLOUD=0" "az group delete my-rg --yes"
 assert_allow_env "REPO_GUARD_CLOUD=0 allows gcloud instances delete (gated cloud deny)" \
@@ -10796,6 +10801,133 @@ assert_allow "#944: '< <(cmd)' stdin redirection from process substitution allow
     "tee /tmp/loom-944-ok.txt < <(echo hi)" "$WTC944_MAIN"
 
 rm -rf "$WTC944_MAIN"
+echo ""
+
+# =========================================================================
+# #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
+# =========================================================================
+assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
+    "aws iam delete-user --user-name bob"
+assert_ask "#914: aws iam delete-access-key asks" \
+    "aws iam delete-access-key --access-key-id example-key-id"
+assert_ask "#914: 'sudo aws iam delete-role' asks" \
+    "sudo aws iam delete-role --role-name admin"
+# Quote-aware / case-insensitive: the catastrophic tier this entry left scanned
+# a dequoted copy case-insensitively, so these spellings were hard denies on
+# main. They run as the same command, so they must ask, never allow (review
+# of #919).
+assert_ask "#914: aws iam \"delete-user\" (double-quoted subcommand) asks" \
+    'aws iam "delete-user" --user-name bob'
+assert_ask "#914: aws iam 'delete-user' (single-quoted subcommand) asks" \
+    "aws iam 'delete-user' --user-name bob"
+assert_ask "#914: aws iam \"delete\"-user (quoted prefix) asks" \
+    'aws iam "delete"-user --user-name bob'
+assert_ask "#914: sudo aws iam \"delete-user\" asks" \
+    'sudo aws iam "delete-user" --user-name bob'
+assert_ask "#914: upper-case AWS IAM DELETE-USER asks" \
+    'AWS IAM DELETE-USER --user-name bob'
+assert_ask "#914: aws iam delete\\-user (backslash-escaped) asks" \
+    'aws iam delete\-user --user-name bob'
+# Command-position coverage: the old unanchored catastrophic entry hard-denied
+# subshells, substitutions, backticks and path-qualified invocations, so they
+# must still ask (under the default config) and never fall to allow (review of
+# #919, second pass).
+assert_ask "#914: subshell (aws iam delete-user) asks" \
+    '(aws iam delete-user --user-name bob)'
+assert_ask "#914: subshell with quoted subcommand asks" \
+    '(aws iam "delete-user" --user-name bob)'
+assert_ask "#914: subshell with upper-case spelling asks" \
+    '(AWS IAM DELETE-USER --user-name bob)'
+assert_ask "#914: command substitution with upper-case spelling asks" \
+    'echo $(AWS IAM DELETE-USER --user-name bob)'
+assert_ask "#914: backtick substitution with upper-case spelling asks" \
+    'echo `AWS IAM DELETE-USER --user-name bob`'
+assert_ask "#914: path-qualified aws with quoted subcommand asks" \
+    '/usr/local/bin/aws iam "delete-user" --user-name bob'
+assert_ask "#914: ./aws iam delete-user asks" \
+    './aws iam delete-user --user-name bob'
+assert_ask "#914: sudo /usr/bin/aws iam delete-user asks" \
+    'sudo /usr/bin/aws iam delete-user --user-name bob'
+# The ungated opt-out promise: guards.cloudCli:false never silences IAM deletion,
+# in any command position.
+for _914_iam_form in '(aws iam delete-user --user-name bob)' \
+                     'echo $(aws iam delete-user --user-name bob)' \
+                     'echo `aws iam delete-user --user-name bob`' \
+                     'cat <(aws iam delete-user --user-name bob)' \
+                     'echo hi >(aws iam delete-user --user-name bob)' \
+                     'if (aws iam delete-user --user-name bob); then echo ok; fi' \
+                     'echo y | (aws iam delete-user --user-name bob)' \
+                     '/usr/local/bin/aws iam delete-user --user-name bob'; do
+    assert_ask_env "#914: REPO_GUARD_CLOUD=0 still asks for '$_914_iam_form'" \
+        "REPO_GUARD_CLOUD=0" "$_914_iam_form"
+done
+# Prose that merely mentions the phrase is not a command position.
+assert_allow "#914: jq prose mentioning aws iam delete-user stays allowed" \
+    "jq -n '{cmd:\"aws iam delete-user\"}'"
+assert_allow "#914: sed pattern mentioning aws iam delete stays allowed" \
+    "sed -n '/aws iam delete/p' file.txt"
+# (The default config still asks via the toggle-gated cloud-cli substring entry;
+# with the cloud toggle off, only the ungated IAM entry could ask, and it must
+# not match a different binary.)
+assert_allow_env "#914: myaws iam delete-user (different binary) is not the ungated IAM ask" \
+    "REPO_GUARD_CLOUD=0" 'myaws iam delete-user --user-name bob'
+assert_allow "#914: aws iam list-users stays allowed" \
+    'aws iam list-users'
+assert_allow "#914: quoted aws iam list-users prose stays allowed" \
+    'echo "aws iam list-users"'
+
+assert_deny_reason_matches "#914: an Azure delete after IAM denies" \
+    "aws iam delete-user --user-name bob && az group delete --name rg1 --yes" "cloud resource deletion: az delete"
+assert_deny_reason_matches "#914: a Google Cloud delete before IAM denies" \
+    "gcloud compute instances delete vm1 && aws iam delete-user --user-name bob" "cloud resource deletion: gcloud delete"
+assert_deny_reason_matches "#914: a lifecycle command after IAM denies" \
+    "aws iam delete-user --user-name bob && halt" "system lifecycle command: halt"
+assert_deny_env "#914: a later read-tree deny outranks IAM confirmation" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "aws iam delete-user --user-name bob && git read-tree HEAD"
+assert_deny_env "#914: read-tree before IAM also denies" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD; aws iam delete-user --user-name bob"
+
+TOTAL=$((TOTAL + 1))
+_914_iam_out=$(run_guard 'aws iam delete-user --user-name bob')
+_914_iam_reason=$(echo "$_914_iam_out" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+if echo "$_914_iam_out" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
+   [[ "$_914_iam_reason" == *"requires confirmation"* && "$_914_iam_reason" != *"REPO_GUARD_CLOUD=0"* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #914: the IAM confirmation offers no toggle (it is ungated)"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #914: the IAM confirmation offers no toggle (it is ungated)"
+    echo -e "       Got: $_914_iam_out"
+fi
+
+# <command> -> "<decision> <pattern>" from the decision log's last record
+_914_logged_decision() {
+    local log_dir log
+    log_dir=$(mktemp -d 2>/dev/null)
+    log="$log_dir/decisions.log"
+    make_input "$1" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" >/dev/null 2>&1 || true
+    tail -1 "$log" 2>/dev/null | jq -r '"\(.decision) \(.pattern)"' 2>/dev/null || true
+    rm -rf "$log_dir"
+}
+_914_log_expect=(
+    "az group delete --name rg1 --yes|deny lifecycle-or-cloud-delete"
+    "aws iam delete-user --user-name bob|ask ask:(^|[;&|(\`[:space:]])([^[:space:];&|(\`\"']+/)?aws iam delete"
+    "aws iam delete-user --user-name bob && halt|deny lifecycle-or-cloud-delete"
+)
+for _914_row in "${_914_log_expect[@]}"; do
+    TOTAL=$((TOTAL + 1))
+    _914_cmd="${_914_row%%|*}"
+    _914_want="${_914_row#*|}"
+    _914_got="$(_914_logged_decision "$_914_cmd")"
+    if [[ "$_914_got" == "$_914_want" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: #914: decision log records '$_914_want' for '$_914_cmd'"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: #914: decision log records '$_914_want' for '$_914_cmd'"
+        echo -e "       Got: ${_914_got:-<no record>}"
+    fi
+done
 echo ""
 
 # =========================================================================
