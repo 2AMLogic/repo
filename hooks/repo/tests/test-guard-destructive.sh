@@ -10928,6 +10928,164 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- repo#991: a quoted, escaped or path-spelled write-idiom command word is judged ---${NC}"
+# =========================================================================
+#
+# extract_write_targets() named a write idiom by its RAW first token
+# (`toks[1] == "cp"`), and the substring pre-check that admits a command to
+# that scan required `cp `/`mv `/`ln ` with the space glued to the bare name.
+# Every other spelling bash runs as the same command -- 'cp', "cp", c''p, \cp,
+# $'cp', /bin/cp -- therefore named no idiom and its operands were never write
+# targets: from a worktree cwd `cp /tmp/src.txt <main>/e.sh` denied while
+# `'cp' /tmp/src.txt <main>/e.sh` was allowed and wrote into the main checkout.
+# Nothing here is executed; every command reaches the hook only as JSON.
+read -r WTC991_MAIN WTC991_WT <<< "$(make_wt_confinement_repo)"
+_C991="worktree-write-confinement"
+
+# ---- (a) The issue's ten allow rows plus its two controls, from the worktree
+# ---- AND the main checkout: each denies naming the real path.
+_991_CMD=(
+    "'cp' /tmp/src.txt $WTC991_MAIN/e.sh"
+    "\"cp\" /tmp/src.txt $WTC991_MAIN/e.sh"
+    "c''p /tmp/src.txt $WTC991_MAIN/e.sh"
+    "\$'cp' /tmp/src.txt $WTC991_MAIN/e.sh"
+    "\\cp /tmp/src.txt $WTC991_MAIN/e.sh"
+    "/bin/cp /tmp/src.txt $WTC991_MAIN/e.sh"
+    "'tee' $WTC991_MAIN/e.sh"
+    "'mv' /tmp/src.txt $WTC991_MAIN/e.sh"
+    "'mkdir' $WTC991_MAIN/d1"
+    "'touch' $WTC991_MAIN/t1"
+    "cp /tmp/src.txt $WTC991_MAIN/e.sh"
+    "'echo' x > $WTC991_MAIN/e.sh"
+)
+_991_TGT=(e.sh e.sh e.sh e.sh e.sh e.sh e.sh e.sh d1 t1 e.sh e.sh)
+# Labels are spelled out rather than derived from the command: the assertion
+# helpers print with `echo -e`, which would read a backslash spelling in the
+# command (`\cp`, `$'\x63p'`) as one of its own escapes.
+_991_LBL=(
+    "single-quoted cp"
+    "double-quoted cp"
+    "split c''p"
+    "ANSI-C-quoted cp"
+    "backslash-escaped cp"
+    "absolute path /bin/cp"
+    "single-quoted tee"
+    "single-quoted mv"
+    "single-quoted mkdir"
+    "single-quoted touch"
+    "literal cp (control)"
+    "single-quoted echo with a '>' redirect (control)"
+)
+for _c991 in "$WTC991_WT" "$WTC991_MAIN"; do
+    _w991="worktree"; [[ "$_c991" == "$WTC991_MAIN" ]] && _w991="main"
+    for _i991 in "${!_991_CMD[@]}"; do
+        assert_deny_tag_target "write-confinement (#991, cwd=$_w991): ${_991_LBL[$_i991]} into <main> denies naming real path" \
+            "${_991_CMD[$_i991]}" "$_c991" "$_C991" "$WTC991_MAIN/${_991_TGT[$_i991]}"
+    done
+done
+
+# ---- (b) The same static spellings on the other idioms, and in the positions
+# ---- the segmenter already handles (sudo, an assignment prefix, a pipeline,
+# ---- a process substitution, a tracked cd).
+assert_deny_tag_target "#991: '\"c\"p /tmp/src.txt <main>/e.sh' denies naming real path" \
+    "\"c\"p /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: 'c\"p\" /tmp/src.txt <main>/e.sh' denies naming real path" \
+    "c\"p\" /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: each letter backslash-escaped (c, then p) /tmp/src.txt <main>/e.sh denies naming real path" \
+    "\\c\\p /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: \"c\$'p' /tmp/src.txt <main>/e.sh\" (ANSI-C span after a letter) denies naming real path" \
+    "c\$'p' /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: \"\$'c'p /tmp/src.txt <main>/e.sh\" (ANSI-C span before a letter) denies naming real path" \
+    "\$'c'p /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: 'sudo 'cp' /tmp/src.txt <main>/e.sh' denies naming real path" \
+    "sudo 'cp' /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: 'X=1 'cp' /tmp/src.txt <main>/e.sh' (assignment prefix) denies naming real path" \
+    "X=1 'cp' /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: 'echo hi | /usr/bin/tee <main>/e.sh' denies naming real path" \
+    "echo hi | /usr/bin/tee $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: '/bin/mv /tmp/src.txt <main>/e.sh' denies naming real path" \
+    "/bin/mv /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: \"'sed' -i s/a/b/ <main>/note.txt\" denies naming real path" \
+    "'sed' -i s/a/b/ $WTC991_MAIN/note.txt" "$WTC991_WT" "$_C991" "$WTC991_MAIN/note.txt"
+assert_deny_tag_target "#991: '\"install\" /tmp/src.txt <main>/e.sh' denies naming real path" \
+    "\"install\" /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: \"'ln' -s /tmp/src.txt <main>/link\" denies naming real path" \
+    "'ln' -s /tmp/src.txt $WTC991_MAIN/link" "$WTC991_WT" "$_C991" "$WTC991_MAIN/link"
+assert_deny_tag_target "#991: '/usr/bin/ln -s /tmp/src.txt <main>/link' denies naming real path" \
+    "/usr/bin/ln -s /tmp/src.txt $WTC991_MAIN/link" "$WTC991_WT" "$_C991" "$WTC991_MAIN/link"
+assert_deny_tag_target "#991: '\"mkdir\" <main>/d2' denies naming real path" \
+    "\"mkdir\" $WTC991_MAIN/d2" "$WTC991_WT" "$_C991" "$WTC991_MAIN/d2"
+assert_deny_tag_target "#991: '/usr/bin/touch <main>/t2' denies naming real path" \
+    "/usr/bin/touch $WTC991_MAIN/t2" "$WTC991_WT" "$_C991" "$WTC991_MAIN/t2"
+assert_deny_tag_target "#991: 'cat <('cp' /tmp/src.txt <main>/e.sh)' (process substitution) denies naming real path" \
+    "cat <('cp' /tmp/src.txt $WTC991_MAIN/e.sh)" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: 'cd /tmp && 'cp' /tmp/src.txt <main>/e.sh' denies naming real path" \
+    "cd /tmp && 'cp' /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/e.sh"
+assert_deny_tag_target "#991: 'cd <main>; 'cp' /tmp/src.txt evil.sh' (tracked cwd) denies naming real path" \
+    "cd $WTC991_MAIN; 'cp' /tmp/src.txt evil.sh" "$WTC991_WT" "$_C991" "$WTC991_MAIN/evil.sh"
+
+# ---- (c) Out-of-tree and in-worktree operands keep allowing.
+assert_allow "#991: 'cp' a /tmp/b allows" \
+    "'cp' a /tmp/b" "$WTC991_WT"
+assert_allow "#991: '\"mkdir\" /tmp/d' allows" \
+    '"mkdir" /tmp/d' "$WTC991_WT"
+assert_allow "#991: /bin/cp a /tmp/b allows" \
+    "/bin/cp a /tmp/b" "$WTC991_WT"
+assert_allow "#991: \$'cp' a /tmp/b allows" \
+    "\$'cp' a /tmp/b" "$WTC991_WT"
+assert_allow "#991: 'tee' /tmp/f allows" \
+    "'tee' /tmp/f" "$WTC991_WT"
+assert_allow "#991: /usr/bin/install /tmp/src.txt /tmp/f allows" \
+    "/usr/bin/install /tmp/src.txt /tmp/f" "$WTC991_WT"
+assert_allow "#991: 'cp' /tmp/src.txt <worktree>/ok.sh allows (acting worktree)" \
+    "'cp' /tmp/src.txt $WTC991_WT/ok.sh" "$WTC991_WT"
+assert_allow "#991: 'cp' /tmp/src.txt out.txt allows (relative, worktree cwd)" \
+    "'cp' /tmp/src.txt out.txt" "$WTC991_WT"
+assert_allow "#991: cd /tmp; 'cp' /tmp/src.txt out.txt allows" \
+    "cd /tmp; 'cp' /tmp/src.txt out.txt" "$WTC991_WT"
+assert_allow "#991: /bin/mkdir -p out/d allows (relative, worktree cwd)" \
+    "/bin/mkdir -p out/d" "$WTC991_WT"
+
+# ---- (d) Data stays inert, and the widened pre-check (which reads a copy with
+# ---- quote, backslash and `$` bytes deleted) only ADMITS commands to the scan:
+# ---- prose whose letters line up once those bytes are gone still allows.
+assert_allow "#991: the quoted idiom as double-quoted echo DATA is inert" \
+    "echo \"'cp' /tmp/src.txt $WTC991_MAIN/e.sh\"" "$WTC991_WT"
+assert_allow "#991: the split idiom as double-quoted echo DATA is inert" \
+    "echo \"c''p /tmp/src.txt $WTC991_MAIN/e.sh\"" "$WTC991_WT"
+assert_allow "#991: the quoted idiom in a comment is inert" \
+    "echo hi # 'cp' /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+assert_allow "#991: prose 'c'p' x' reaches the scan after quote deletion and still allows" \
+    "echo \"c'p' x\"" "$WTC991_WT"
+assert_allow "#991: prose 'm'v' x' reaches the scan after quote deletion and still allows" \
+    "echo \"m'v' x\"" "$WTC991_WT"
+assert_allow "#991: prose 'l'n' x' reaches the scan after quote deletion and still allows" \
+    "echo \"l'n' x\"" "$WTC991_WT"
+
+# ---- (e) Scoping decisions (repo#991 Curator note): a word that needs runtime
+# ---- expansion is not trusted, and a RELATIVE path spelling may be a script
+# ---- of the user's own; each keeps the verdict it had before this change.
+assert_allow "#991 (not newly trusted): \$C /tmp/src.txt <main>/e.sh allows as before" \
+    "\$C /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+assert_allow "#991 (not newly trusted): C=cp; \$C /tmp/src.txt <main>/e.sh allows as before" \
+    "C=cp; \$C /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+assert_allow "#991 (not newly trusted): an escape-sequence ANSI-C spelling of cp allows as before" \
+    "\$'\\x63p' /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+assert_allow "#991 (not newly trusted): \$(echo cp) allows as before" \
+    "\$(echo cp) /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+assert_allow "#991 (a literal dollar is not the idiom): \"\$'cp'\" allows" \
+    "\"\$'cp'\" /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+assert_allow "#991 (a literal dollar is not the idiom): \\\$'cp' allows" \
+    "\\\$'cp' /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+assert_allow "#991 (relative path stays out of scope): ./cp /tmp/src.txt <main>/e.sh allows as before" \
+    "./cp /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+assert_allow "#991 (relative path stays out of scope): bin/cp /tmp/src.txt <main>/e.sh allows as before" \
+    "bin/cp /tmp/src.txt $WTC991_MAIN/e.sh" "$WTC991_WT"
+
+rm -rf "$WTC991_MAIN"
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
