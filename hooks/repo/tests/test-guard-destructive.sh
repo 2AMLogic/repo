@@ -6399,7 +6399,9 @@ assert_deny_tag "#959: the command after a read-only case substitution remains v
 
 # A read-only command can be allowed even when the scanner misses its close.
 # Exercise the production depth map directly. Each fixture has just one level.
-source <(sed -n "/^_ESCAPE_AWK='$/,/^'$/p" "$GUARD")
+# Extract the body directly rather than `source <(...)`, which is a silent
+# no-op in macOS bash 3.2 (#805 AC3).
+_ESCAPE_AWK=$(sed -n "/^_ESCAPE_AWK='$/,/^'$/p" "$GUARD" | sed -e '1d' -e '$d')
 for case_text in \
     $'$(case x in\n # choose a default\n (x) printf ok;;\n esac)' \
     $'$(case x in # ignore esac ) " $(\n (x) printf ok;; esac)' \
