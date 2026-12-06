@@ -2479,12 +2479,51 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
     }
     return 0
 }
-function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
+# SUBSTITUTION SPANS (issue #1005, row 2). The fourth argument is optional,
+# exactly like `heredocs`: a caller that passes an array gets every
+# `$( )`/backtick substitution this walk reaches OUTSIDE an inert span
+# recorded in it as subs[<opener index>] = <closer index> (n + 1 for one left
+# open at end of buffer). A caller that passes nothing is unaffected: the
+# parameter is then a private local array nobody reads, so segmentation is
+# byte-for-byte what it was.
+#
+# WHY. The segments above keep a substitution-s separators live, but the
+# segment a separator INSIDE the substitution starts runs on through the
+# closing byte, so its last token carries that close glued to it: for
+#     echo "$(echo S a S ; halt)"
+# the second segment is [space]halt)[double quote], and that first token
+# matches none of the lifecycle words. The lifecycle check therefore never
+# saw a lifecycle word inside a substitution. The body is parsed by its own
+# shell from scratch, so the caller re-segments each recorded body with this
+# same function and judges the result; nesting needs no extra rule, the
+# recursive call records its own inner spans.
+#
+# WHAT IS RECORDED. Only openers the ACTIVE walk reaches, and only the
+# outermost one at a time: a `$( )`/backtick inside an inert span was
+# already skipped whole (so S $(halt) S at the top level of a walk records
+# nothing, #443), one inside a skipped heredoc body is never walked, and one
+# nested inside a recorded span is recorded when the caller segments that
+# span-s body. Open and close are read off the subst_depth() map the walk
+# already holds: a byte one level deeper than its predecessor opens a span
+# while none is open, and a byte one level shallower closes a recorded span
+# only when that span was opened at exactly that deeper level, which is why
+# a plain S ( S nested in a substitution never takes the closer for itself.
+# A hash that opens a shell comment in UNQUOTED context suppresses
+# recording to the end of that physical line, so text in a comment cannot
+# become a body; the flag is cleared at every newline the walk crosses,
+# including one inside an inert span, because a stale flag would hide a real
+# substitution on a later line.
+# SAFETY DIRECTION. Recording adds bodies for the caller to judge; it never
+# removes or alters a segment, so no existing verdict can be widened.
+function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
                     hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
-                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline) {
+                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, acd, sdep, segbeg, lstart, opline,
+                    cmt, ostart, odep, pd) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
+    BQ = sprintf("%c", 96)   # backtick
     split("", segs)          # clear the caller-supplied out-array
+    split("", subs)          # clear the optional substitution-span out-array
     # Side channel (repo#588 review): ml_segbeg[k] is the buffer index where
     # segment k starts and ml_segsep[k] the index of the separator byte that
     # ENDED it (n + 1 for the final segment). Globals, so existing callers are
@@ -2502,9 +2541,24 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
     segc = 0
     hdc = 0                  # heredoc openers pending a body on the next line
     incmt = 0                # a shell COMMENT is open on the current line
+    cmt = 0                  # ...in UNQUOTED context, for substitution recording
+    ostart = 0; odep = 0     # the open OUTERMOST substitution: opener index, depth
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
+        # Substitution spans for the optional fourth argument (see the note
+        # above this function): a byte one level deeper than its predecessor
+        # opens a `$( )`/backtick span, one shallower closes a recorded span
+        # that was opened at exactly that deeper level.
+        pd = (i > 1) ? sdep[i - 1] + 0 : 0
+        if (sdep[i] + 0 > pd && odep == 0 && !cmt &&
+            ((c == "$" && substr(s, i + 1, 1) == "(") || c == BQ)) {
+            ostart = i
+            odep = sdep[i] + 0
+        } else if (sdep[i] + 0 < pd && odep == pd) {
+            subs[ostart] = i
+            odep = 0
+        }
         # ACTIVE-SPAN CLOSE (#113). When the span below carries a command
         # substitution its separators stay ACTIVE, so the walk continues
         # character-by-character INTO the span — and eventually reaches the REAL
@@ -2688,6 +2742,12 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
                 # narrowing (it just restores the legacy pre-#84 treatment).
                 # Clearing it here would re-enable the probe on text the shell may
                 # still regard as commented, which is the widening direction.
+                # (That reasoning is about the heredoc PROBE only. The comment
+                # flag substitution recording reads is cleared here instead: a
+                # comment does end at a newline, and leaving the flag set past
+                # one would stop a real substitution on a later line from
+                # being recorded at all.)
+                if (index(substr(s, i, ci - i + 1), "\n")) cmt = 0
                 i = ci + 1
                 continue
             }
@@ -2721,7 +2781,7 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
             # comment in _ESCAPE_AWK) since a single quote-s close is always the
             # very next single-quote byte, nesting depth notwithstanding.
             tc = trusted_close(s, n, ci, qc, DQ, sdep, sdep[i])
-            if (tc > 0) acs[++acn] = tc
+            if (tc > 0) { acs[++acn] = tc; acd[acn] = sdep[i] + 0 }
             i++
             continue
         }
@@ -2742,11 +2802,21 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
         # NARROWING: it can only restore the legacy pre-#84 treatment, never
         # widen a deny into an allow — which is why the metacharacter set is
         # chosen as a SUPERSET of the shapes bash actually treats as comments.
-        if (c == "#" && !incmt) {
+        # (Dropping the old `!incmt` test changes nothing for incmt, which is
+        # only ever set here. cmt must be evaluated for EVERY word-initial
+        # hash: the first one on a line may have been inside quotes.)
+        if (c == "#") {
             pc = (i == 1) ? "" : substr(s, i - 1, 1)
             if (i == 1 || pc == " " || pc == "\t" || pc == "\n" || pc == ";" ||
                 pc == "&" || pc == "|" || pc == "(" || pc == ")" ||
-                pc == "<" || pc == ">") incmt = 1
+                pc == "<" || pc == ">") {
+                incmt = 1
+                # Unquoted context for substitution recording: no active span
+                # at all, or every open one belonging to a shallower shell
+                # than this byte (a comment INSIDE a substitution that sits in
+                # a quoted span is a comment for that inner shell).
+                if (acn == 0 || sdep[i] + 0 > acd[acn]) cmt = 1
+            }
         }
         # A BACKSLASH-ESCAPED leading `<` (`\<<WORD`) is a literal `<` inside a
         # word, not a redirection operator, so the shell opens no heredoc there
@@ -2828,13 +2898,14 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
                 ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = k
                 seg = ""
                 incmt = 0
+                cmt = 0
                 i = k
                 continue
             }
             # else: fall through to the ordinary separator handling below.
         }
         if (c == ";" || c == "&" || c == "|" || c == "\n") {
-            if (c == "\n") incmt = 0   # a comment ends at the physical newline
+            if (c == "\n") { incmt = 0; cmt = 0 }   # a comment ends at the physical newline
             segs[++segc] = seg
             ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = i + 1
             seg = ""; i++; continue
@@ -2844,6 +2915,8 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
     }
     segs[++segc] = seg
     ml_segbeg[segc] = segbeg; ml_segsep[segc] = n + 1
+    # A substitution left open runs to the end of the buffer for the caller.
+    if (odep > 0) subs[ostart] = n + 1
     return segc
 }
 '
@@ -5089,8 +5162,20 @@ strip_datasink_literals() {
                 # denying). bs_escaped() is the same parity helper
                 # trusted_close() uses, so `\\"` (escaped BACKSLASH, live
                 # quote) still closes.
+                #
+                # ANSI-C (issue #1005, row 5). A single quote preceded by an
+                # unescaped dollar opens a $S...S string, where a backslash
+                # DOES escape for bash. Pairing it as a plain S...S span made
+                # the quote after a backslash the close, so the REAL close
+                # re-opened a span and inverted the parity of every later
+                # quote: `echo `echo $Sa\S S ; cp /tmp/s <main>/x`` redacted
+                # the first half to $SXX S, leaving a stray opener that the
+                # write scan then read as one quoted word, and the cp stayed
+                # invisible. Such a span closes at its last quote; an escaped
+                # dollar (\$S) is a plain S...S span to bash and stays one here.
+                ansi = (qc == SQ && i > 1 && C[i - 1] == "$" && !bs_escaped(s, i - 1))
                 for (j = i + 1; j <= n; j++) {
-                    if (C[j] == qc && !(qc == DQ && bs_escaped(s, j)) && \
+                    if (C[j] == qc && !((qc == DQ || ansi) && bs_escaped(s, j)) && \
                         (qc != DQ || sdep[j] == sdep[i])) { ci = j; break }
                 }
                 # Redact only when the depth-matched close AGREES with the
@@ -5114,9 +5199,11 @@ strip_datasink_literals() {
                 # manufacture a permanent disagreement on every span holding a
                 # `\"` and silently disable the redaction (a false-positive
                 # source), while leaving BOTH escape-blind is the #548 bypass.
+                # The ANSI-C escape rule is applied here too, for the same
+                # reason: the two scans must agree on where a $S...S span ends.
                 cn = 0
                 for (j = i + 1; j <= n; j++) {
-                    if (C[j] == qc && !(qc == DQ && bs_escaped(s, j))) { cn = j; break }
+                    if (C[j] == qc && !((qc == DQ || ansi) && bs_escaped(s, j))) { cn = j; break }
                 }
                 if (cn != ci) ci = 0
                 if (ci == 0) {
@@ -6109,10 +6196,32 @@ done
 if [[ "$COMMAND" == *"#"* ]]; then
     # A quoted hash belongs to its argument. Losing the rest of that line
     # can hide a subsequent write. Keep ambiguous nested shell input intact.
-    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk '
+    #
+    # A CLOSED `$( )`/backtick substitution is not ambiguous (issue #1005,
+    # row 1). The stripper used to stop at the first opener, so a comment
+    # AFTER a closed substitution survived into every reader of this copy and
+    # its words were judged as command text: `cp /tmp/src.txt <main>/e.sh #
+    # "c"` behind an `echo "$(id)x" &&` prefix took `"c"` for the cp
+    # destination and allowed a write into the main checkout. subst_depth()
+    # now carries the walk across the substitution: bytes at a depth greater
+    # than zero are copied untouched (the inner shell owns its own quoting
+    # and comments, issue #980), and depth-zero comment stripping resumes at
+    # the closing byte with the quote state and word boundary this walk had
+    # before the opener. Only a depth-zero hash outside quotes is ever cut.
+    #
+    # A `$(` or backtick between single quotes is literal text, but the depth
+    # map cannot tell it apart and raises the depth there too. Inside a
+    # single-quoted span this walk therefore follows the quotes themselves,
+    # and when the span closes it remembers how high the map was left (bias):
+    # a later byte is inside a REAL substitution only when it is deeper than
+    # that, so text after `echo S a $( S ; ...` is still read at the top
+    # level, with the comment cutting it always had. The three uncertain
+    # openers below still retain the remaining input wherever they appear.
+    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk "$_ESCAPE_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
+            subst_depth(buf, sdep, sdq)
             for (i = 1; i <= length(buf); i++) {
                 c = substr(buf, i, 1)
                 if (quote != sq && c == "\\") {
@@ -6121,9 +6230,20 @@ if [[ "$COMMAND" == *"#"* ]]; then
                     boundary = 0
                     continue
                 }
-                if (quote != sq && (c == "`" || substr(buf, i, 2) ~ /^(\$\(|<<|<\(|>\()$/)) {
+                if (quote != sq && substr(buf, i, 2) ~ /^(<<|<\(|>\()$/) {
                     printf "%s%s", out, substr(buf, i)
                     exit
+                }
+                dep = sdep[i] + 0
+                if (dep < bias) bias = dep
+                if (quote == sq) {
+                    out = out c
+                    if (c == sq) { quote = ""; bias = dep; boundary = 0 }
+                    continue
+                }
+                if (dep > bias) {
+                    out = out c
+                    continue
                 }
                 if (quote != "") {
                     if (c == quote) quote = ""
@@ -6226,12 +6346,17 @@ fi
 # word sitting in a trailing comment is already gone. The catastrophic
 # ALWAYS_BLOCK scan above still reads the raw string for the symbolic patterns
 # (rm -rf /, the fork bomb, curl|sh) that are not prose-prone (#3584).
+#
+# A lifecycle command INSIDE a command substitution is judged the same way
+# (issue #1005, row 2): the body of each `$( )`/backtick span is segmented as
+# a command line of its own, because the shell runs it whatever quotes it.
 # =============================================================================
 lifecycle_or_cloud_reason() {
     # Emit a deny reason (one per line) for every segment whose command word is a
-    # system-lifecycle command or an az/gcloud delete. Portable awk only.
+    # system-lifecycle command or an az/gcloud delete — in the command itself
+    # and in every command substitution it contains. Portable awk only.
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK"'
-    BEGIN { buf = "" }
+    BEGIN { buf = ""; LC_MAX_DEPTH = 32 }
     # Slurp the whole (possibly multi-line) command, then segment ONCE with the
     # shared quote-aware lexer (#71) so a multi-line quoted DATA literal whose
     # interior line is a lifecycle/cloud word (e.g. `halt`) is no longer mis-read
@@ -6240,7 +6365,49 @@ lifecycle_or_cloud_reason() {
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         if (!index(buf, "\n") && buf !~ /halt|reboot|poweroff|shutdown|init|az|gcloud/) exit
-        n = ml_segment(buf, segs)
+        split("", segs); split("", hds); split("", subs)
+        n = ml_segment(buf, segs, hds, subs)
+        lc_judge(segs, n)
+        lc_bodies(buf, subs, 1)
+    }
+    # lc_bodies(text, subs, depth) — judge the body of every `$( )`/backtick
+    # substitution the segmentation of `text` recorded (issue #1005, row 2).
+    #
+    # A command substitution is EXECUTED whatever quoting surrounds it, but the
+    # inline segments ml_segment() splits inside one carry the closing byte on
+    # their last token (` halt)"` for `echo "$(echo a ; halt)"`), so no command
+    # word ever matched. The body is parsed by its own shell from scratch, so
+    # it is segmented here exactly like a command line of its own: the same
+    # lexer, the same heredoc and single-quote rules, the same wrapper
+    # stripping in lc_judge(). A sentence quoted inside the substitution
+    # stays allowed for the same reason it is allowed at the top level
+    # (#443), and a `$( )` inside a single-quoted span is never recorded.
+    #
+    # Nesting needs no extra rule: segmenting a body records its own inner
+    # substitutions. A depth cap keeps a pathologically nested buffer inside
+    # the hook-s time budget; past it the command is refused rather than
+    # waved through, since what remains cannot be judged.
+    function lc_bodies(text, subs, depth,    k, olen, body, m, s2, h2, u2) {
+        for (k in subs) {
+            # A span this deep is not judged; refuse rather than skip it.
+            if (depth > LC_MAX_DEPTH) {
+                print "system lifecycle command: unresolved (command substitution nested more than " LC_MAX_DEPTH " deep)"
+                return
+            }
+            olen = (substr(text, k, 1) == "$") ? 2 : 1
+            body = substr(text, k + olen, subs[k] - (k + olen))
+            # A body without any of the words the pre-check looks for cannot
+            # hold one, at any depth: the word itself would have to be in it.
+            if (body !~ /halt|reboot|poweroff|shutdown|init|az|gcloud/) continue
+            split("", s2); split("", h2); split("", u2)
+            m = ml_segment(body, s2, h2, u2)
+            lc_judge(s2, m)
+            lc_bodies(body, u2, depth + 1)
+        }
+    }
+    # lc_judge(segs, n) — one line per segment whose command word is a
+    # system-lifecycle command or an az/gcloud delete.
+    function lc_judge(segs, n,    i, seg, stripped, m, toks, cmd) {
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
