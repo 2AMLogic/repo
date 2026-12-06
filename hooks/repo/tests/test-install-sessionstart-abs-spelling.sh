@@ -61,7 +61,6 @@ SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$SCRATCH"' EXIT
 FAKE_HOME="$SCRATCH/home"; mkdir -p "$FAKE_HOME"
 
-INSTALL_RC=0
 new_target() {  # <name> -> prints the target path
     local t="$SCRATCH/$1"
     mkdir -p "$t/.claude"
@@ -79,10 +78,9 @@ seed() {  # <target> <startup-command> <resume-command>
           {matcher:"resume",hooks:[{type:"command",command:$b}]}]}}' >"$1/$SETTINGS"
 }
 
-run_install() {  # <target> -> installer output; exit status in INSTALL_RC
-    INSTALL_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --no-codex "$1" 2>&1 </dev/null)"
-    INSTALL_RC=$?
-    printf '%s' "$INSTALL_OUT"
+run_install() {  # <target> — capture output and check status in the calling shell
+    OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --no-codex "$1" 2>&1 </dev/null)"
+    assert_eq "install exits 0 in ${1#"$SCRATCH"/}" "0" "$?"
 }
 
 # Our command under the two matchers install.sh manages, in file order.
@@ -159,8 +157,7 @@ for checkout in 'Budget $5' 'Budget report' 'plain'; do
         if [[ "$form" == quoted ]]; then SEEDED="\"$ABS\""; else SEEDED="$ABS"; fi
         seed "$T" "$SEEDED" "$SEEDED"
         note "$T"
-        OUT="$(run_install "$T")"
-        assert_eq "[$checkout/$form] install exits 0" "0" "$INSTALL_RC"
+        run_install "$T"
         assert_not_contains "[$checkout/$form] the absolute entry is not deferred to as foreign" \
             "$OUT" "A handoff SessionStart hook is already wired"
         assert_not_contains "[$checkout/$form] the rewrite is not reported as 'no change'" \
@@ -179,8 +176,7 @@ for checkout in 'Budget $5' 'Budget report' 'plain'; do
                 "$(jq -r --arg m "$matcher" '.hooks.SessionStart[] | select(.matcher == $m) | .hooks[0].command' "$T/$SETTINGS")"
         done
         cp "$T/$SETTINGS" "$SCRATCH/before-reinstall.json"
-        OUT="$(run_install "$T")"
-        assert_eq "[$checkout/$form] reinstall exits 0" "0" "$INSTALL_RC"
+        run_install "$T"
         assert_contains "[$checkout/$form] reinstall reports the hook as already wired" \
             "$OUT" "SessionStart handoff hook already wired in .claude/settings.json (no change)"
         assert_same_file "[$checkout/$form] reinstall leaves settings.json byte-identical" \
@@ -208,8 +204,7 @@ jq -n --arg a "$ABS" --arg q "\"$ABS\"" --arg mine "/usr/local/bin/mine.sh" --ar
                                       {type: "command", command: $also}]},
       ],
     }}' >"$T/$SETTINGS"
-OUT="$(run_install "$T")"
-assert_eq "preserve: install exits 0" "0" "$INSTALL_RC"
+run_install "$T"
 # The whole file, as one compact document: only the two owned commands differ
 # from the seeded one.
 EXPECTED="$(jq -nc --arg canon "$CANON" --arg mine "/usr/local/bin/mine.sh" --arg also "/usr/local/bin/also-mine.sh" '{
@@ -234,15 +229,51 @@ assert_eq "preserve: entry order, sibling hooks, other events and other keys are
 T="$(new_target "mixed")"
 ABS="$T/$REL"
 seed "$T" "$OURS" "\"$ABS\""
-OUT="$(run_install "$T")"
+run_install "$T"
 assert_eq "mixed: the variable entry is left as written, the absolute one rewritten" \
     "$OURS"$'\n'"$CANON" "$(managed_cmds "$T")"
 cp "$T/$SETTINGS" "$SCRATCH/before-reinstall.json"
-OUT="$(run_install "$T")"
+run_install "$T"
 assert_contains "mixed: reinstall reports the hook as already wired" \
     "$OUT" "SessionStart handoff hook already wired in .claude/settings.json (no change)"
 assert_same_file "mixed: reinstall leaves settings.json byte-identical" \
     "$SCRATCH/before-reinstall.json" "$T/$SETTINGS"
+
+# Every managed matcher already has a variable command. An absolute sibling
+# in the same group still needs migration in this checkout.
+T="$(new_target 'sibling/Budget $5')"
+seed "$T" "$CANON" "$CANON"
+jq --arg abs "\"$T/$REL\"" '.hooks.SessionStart[0].hooks += [{type:"command", command:$abs, timeout:12}]' \
+    "$T/$SETTINGS" >"$T/$SETTINGS.new" && mv "$T/$SETTINGS.new" "$T/$SETTINGS"
+EXPECTED="$(jq -c --arg c "$CANON" '.hooks.SessionStart | .[0].hooks[1].command = $c' "$T/$SETTINGS")"
+note "$T"
+run_install "$T"
+assert_contains "absolute sibling: install reports a replacement" "$OUT" "Replaced the absolute SessionStart handoff hook command"
+assert_eq "absolute sibling: only the absolute command changes" "$EXPECTED" "$(jq -c .hooks.SessionStart "$T/$SETTINGS")"
+assert_runs "absolute sibling: the migrated command runs" "$T" "$(jq -r '.hooks.SessionStart[0].hooks[1].command' "$T/$SETTINGS")"
+
+# Preserve other groups for the same matcher, and fill a wholly missing
+# command only once even when that matcher has multiple existing groups.
+for layout in owned missing; do
+    T="$(new_target "repeated-$layout")"
+    if [[ "$layout" == owned ]]; then START="$T/$REL"; else START="echo first"; fi
+    jq -n --arg start "$START" --arg c "$CANON" '{hooks:{SessionStart:[
+        {matcher:"startup",hooks:[{type:"command",command:$start}]},
+        {matcher:"startup",hooks:[{type:"command",command:"echo hello"}]},
+        {matcher:"resume",hooks:[{type:"command",command:$c}]}
+    ]}}' >"$T/$SETTINGS"
+    if [[ "$layout" == owned ]]; then
+        EXPECTED="$(jq -c --arg c "$CANON" '.hooks.SessionStart | .[0].hooks[0].command = $c' "$T/$SETTINGS")"
+    else
+        EXPECTED="$(jq -c --arg c "$OURS" '.hooks.SessionStart | .[0].hooks += [{type:"command",command:$c}]' "$T/$SETTINGS")"
+    fi
+    run_install "$T"
+    assert_eq "repeated groups ($layout): only the first startup group changes" "$EXPECTED" "$(jq -c .hooks.SessionStart "$T/$SETTINGS")"
+    cp "$T/$SETTINGS" "$SCRATCH/before-reinstall.json"
+    run_install "$T"
+    assert_contains "repeated groups ($layout): reinstall reports already wired" "$OUT" "SessionStart handoff hook already wired"
+    assert_same_file "repeated groups ($layout): reinstall leaves settings.json byte-identical" "$SCRATCH/before-reinstall.json" "$T/$SETTINGS"
+done
 
 # A matcher entry whose `hooks` is an object instead of an array is not a
 # shape Claude Code reads, but the installer must still converge on it: our
@@ -254,8 +285,7 @@ jq -n --arg a "$ABS" '{hooks:{SessionStart:[
     {matcher:"startup", hooks:{a:{type:"command", command:$a}}},
     {matcher:"resume",  hooks:{b:{type:"command", command:$a}, c:{type:"command", command:"/usr/local/bin/mine.sh"}}}]}}' \
     >"$T/$SETTINGS"
-OUT="$(run_install "$T")"
-assert_eq "object-shaped hooks: install exits 0" "0" "$INSTALL_RC"
+run_install "$T"
 assert_contains "object-shaped hooks: install reports replacing the absolute command" \
     "$OUT" "Replaced the absolute SessionStart handoff hook command"
 assert_eq "object-shaped hooks: our command is rewritten in place and the sibling kept" \
@@ -264,7 +294,7 @@ assert_eq "object-shaped hooks: our command is rewritten in place and the siblin
         {matcher:"resume",  hooks:{b:{type:"command", command:$canon}, c:{type:"command", command:"/usr/local/bin/mine.sh"}}}]')" \
     "$(jq -c '.hooks.SessionStart' "$T/$SETTINGS")"
 cp "$T/$SETTINGS" "$SCRATCH/before-reinstall.json"
-OUT="$(run_install "$T")"
+run_install "$T"
 assert_contains "object-shaped hooks: reinstall reports the hook as already wired" \
     "$OUT" "SessionStart handoff hook already wired in .claude/settings.json (no change)"
 assert_same_file "object-shaped hooks: reinstall leaves settings.json byte-identical" \
@@ -277,8 +307,7 @@ T="$(new_target "partial")"
 ABS="$T/$REL"
 seed "$T" "$ABS" "/usr/local/bin/unrelated.sh"
 jq '.hooks.SessionStart |= [.[0]]' "$T/$SETTINGS" >"$T/$SETTINGS.new" && mv "$T/$SETTINGS.new" "$T/$SETTINGS"
-OUT="$(run_install "$T")"
-assert_eq "partial: install exits 0" "0" "$INSTALL_RC"
+run_install "$T"
 assert_contains "partial: install reports wiring the missing matcher" "$OUT" "Wired SessionStart handoff hook"
 assert_contains "partial: install reports replacing the absolute command" "$OUT" "Replaced the absolute SessionStart handoff hook command"
 assert_eq "partial: both matchers are present afterwards, the missing one appended" \
@@ -289,7 +318,7 @@ assert_eq "partial: both matchers carry our command, in either spelling" "2" \
 assert_eq "partial: the matcher that carried the absolute command carries the quoted variable spelling" "$CANON" \
     "$(jq -r '.hooks.SessionStart[] | select(.matcher == "startup") | .hooks[0].command' "$T/$SETTINGS")"
 cp "$T/$SETTINGS" "$SCRATCH/before-reinstall.json"
-OUT="$(run_install "$T")"
+run_install "$T"
 assert_contains "partial: reinstall reports the hook as already wired" \
     "$OUT" "SessionStart handoff hook already wired in .claude/settings.json (no change)"
 assert_same_file "partial: reinstall leaves settings.json byte-identical" \
@@ -302,14 +331,13 @@ echo "-- a different path is still deferred to --"
 T="$(new_target "foreign")"
 seed "$T" "$FOREIGN" "$FOREIGN"
 SEEDED="$(jq -c .hooks.SessionStart "$T/$SETTINGS")"
-OUT="$(run_install "$T")"
-assert_eq "foreign: install exits 0" "0" "$INSTALL_RC"
+run_install "$T"
 assert_contains "foreign: install defers to it" "$OUT" "A handoff SessionStart hook is already wired"
 assert_not_contains "foreign: install does not report our hook as wired" "$OUT" "SessionStart handoff hook already wired"
 assert_eq "foreign: the SessionStart wiring is left as seeded (not rewritten, not duplicated)" \
     "$SEEDED" "$(jq -c .hooks.SessionStart "$T/$SETTINGS")"
 cp "$T/$SETTINGS" "$SCRATCH/before.json"
-OUT="$(run_install "$T")"
+run_install "$T"
 assert_contains "foreign: a reinstall still defers" "$OUT" "A handoff SessionStart hook is already wired"
 assert_same_file "foreign: the deferral writes nothing (settings.json byte-identical across a reinstall)" \
     "$SCRATCH/before.json" "$T/$SETTINGS"
@@ -320,12 +348,12 @@ T="$(new_target "foreign-and-ours")"
 ABS="$T/$REL"
 seed "$T" "$ABS" "$FOREIGN"
 SEEDED="$(jq -c .hooks.SessionStart "$T/$SETTINGS")"
-OUT="$(run_install "$T")"
+run_install "$T"
 assert_contains "foreign and ours: install defers to the foreign hook" "$OUT" "A handoff SessionStart hook is already wired"
 assert_eq "foreign and ours: the SessionStart wiring is left as seeded" \
     "$SEEDED" "$(jq -c .hooks.SessionStart "$T/$SETTINGS")"
 cp "$T/$SETTINGS" "$SCRATCH/before.json"
-OUT="$(run_install "$T")"
+run_install "$T"
 assert_same_file "foreign and ours: the deferral writes nothing (settings.json byte-identical across a reinstall)" \
     "$SCRATCH/before.json" "$T/$SETTINGS"
 
@@ -336,7 +364,7 @@ echo "-- uninstall.sh still owns the rewritten entry --"
 T="$(new_target "uninstall")"
 ABS="$T/$REL"
 seed "$T" "$ABS" "\"$ABS\""
-run_install "$T" >/dev/null
+run_install "$T"
 UNINSTALL_OUT="$( cd "$T" && HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T" 2>&1 </dev/null )"
 assert_contains "uninstall lists the rewritten SessionStart entry" "$UNINSTALL_OUT" "  .claude/settings.json SessionStart handoff entry"
 assert_eq "uninstall removes the rewritten entry" "0" \

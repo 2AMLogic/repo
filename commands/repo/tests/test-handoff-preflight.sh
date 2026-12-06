@@ -286,10 +286,9 @@ norm_jq() {  # reads stdin
 
 # The idempotency predicate: the `(.hooks.SessionStart // []) as $ss |` form.
 extract_idem() {  # <file>
-    awk '/\(\.hooks\.SessionStart \/\/ \[\]\) as \$ss \|/{f=1}
-         f{print}
-         f && /\x27/ && !/as \$ss/{exit}' "$1" 2>/dev/null \
-      | sed -n '1,6p'
+    awk -v quote="'" '/\(\.hooks\.SessionStart \/\/ \[\]\) as \$ss \|/{f=1}
+         f && index($0, quote){exit}
+         f{print}' "$1"
 }
 
 # The coexistence predicate: the one carrying the test("...") regex.
@@ -545,7 +544,7 @@ echo "-- 9b. variable vs absolute spelling --"
 # stay identical to that predicate, fails on it so the operator is sent there.
 if command -v jq >/dev/null 2>&1; then
     T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-    T_REPO="$T/my repo"; mkdir -p "$T_REPO/.claude"; git_fixture_init "$T_REPO" -b main >/dev/null 2>&1
+    T_REPO="$T/Budget \$5"; mkdir -p "$T_REPO/.claude"; git_fixture_init "$T_REPO" -b main >/dev/null 2>&1
     T_REPO="$(cd "$T_REPO" && pwd)"
     REL=".claude/skills/repo/hooks/session-start-handoff.sh"
     VAR_CMD="\${CLAUDE_PROJECT_DIR}/$REL"
@@ -560,14 +559,15 @@ if command -v jq >/dev/null 2>&1; then
 
     # The doc's own 2a program, as written in its fence. It inlines the matcher
     # list, so it runs as is once the closing `' .claude/settings.json` is dropped.
-    DOC_2A="$(awk '/^jq -e --arg c "\$HOOK" '"'"'$/{f=1; next}
+    DOC_2A="$(awk '/^# 2b\./{exit}
+                   /^jq -e --arg c "\$HOOK" --arg abs "\$ABS" '"'"'$/{f=1; next}
                    f && /^    '"'"' \.claude\/settings\.json/{exit} f' "$HANDOFF")"
     if [[ -n "$DOC_2A" ]]; then
         ok "the doc's 2a program is extractable"
     else
-        no "the doc's 2a program is extractable" "no fence block opens with jq -e --arg c \"\$HOOK\" '"
+        no "the doc's 2a program is extractable" "missing 2a jq invocation with HOOK and ABS arguments"
     fi
-    wired_per_doc() { jq -e --arg c "$VAR_CMD" "$DOC_2A" "$S" >/dev/null 2>&1; }
+    wired_per_doc() { jq -e --arg c "$VAR_CMD" --arg abs "$ABS_CMD" "$DOC_2A" "$S" >/dev/null 2>&1; }
 
     seed "$ABS_CMD" "$ABS_CMD"
     if wired_per_doc; then
@@ -605,6 +605,15 @@ if command -v jq >/dev/null 2>&1; then
         "$(jq -nc --arg q "$CANON" --arg v "$VAR_CMD" '[$q, $v]')" \
         "$(jq -c '[.hooks.SessionStart[] | select(.matcher == "startup" or .matcher == "resume") | .hooks[0].command]' "$S")"
 
+    seed "$CANON" "$CANON"
+    jq --arg abs "\"$ABS_CMD\"" '.hooks.SessionStart[0].hooks += [{type:"command",command:$abs}]' \
+        "$S" >"$S.new" && mv "$S.new" "$S"
+    wired_per_doc
+    assert_eq "2a requests repair when a variable command has an absolute sibling" "1" "$?"
+    (cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" >/dev/null 2>&1)
+    wired_per_doc
+    assert_eq "2a passes after the installer rewrites the absolute sibling" "0" "$?"
+
     seed "$ABS_CMD" "/elsewhere/$REL"
     (cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" >/dev/null 2>&1)
     assert_eq "a genuinely foreign path is still treated as foreign (nothing appended)" \
@@ -613,18 +622,18 @@ if command -v jq >/dev/null 2>&1; then
         "/elsewhere/$REL" "$(jq -r '.hooks.SessionStart[1].hooks[0].command' "$S")"
 fi
 assert_contains "doc defines the absolute spelling" "$PRE_SECTION" 'ABS="$(git rev-parse --show-toplevel)'
-assert_contains "2a accepts only the variable spelling" "$PRE_SECTION" 'any(.[]?; is_ours($c))))))'
+assert_contains "2a accepts only the variable spelling" "$PRE_SECTION" 'any(.[]; is_ours($c))'
 assert_contains "2b excludes both spellings" "$PRE_SECTION" '((is_ours($c) or is_ours($abs)) | not)'
 assert_matches "check 3 expands CLAUDE_PROJECT_DIR before test -x" "$PRE_FLAT" \
     'Expand `\$\{CLAUDE_PROJECT_DIR\}`[[:space:]]*to the repo root'
 assert_contains "install.sh's idempotency test accepts only the variable spelling" \
-    "$(cat "$INSTALL")" 'any(.[]?; is_ours($c))))))'
+    "$(cat "$INSTALL")" 'any(.[]; is_ours($c))'
 assert_contains "install.sh coexistence excludes both spellings" \
     "$(cat "$INSTALL")" '((is_ours($c) or is_ours($abs)) | not)'
 # The predicate both files share (asserted identical in case 5) must not count
 # the absolute spelling as wired; 2b still must, so it is never "foreign".
-assert_not_contains "the shared idempotency predicate no longer mentions the absolute spelling" \
-    "$IDEM_INS" 'abs'
+assert_contains "the shared idempotency predicate requires every owned absolute command to be migrated" \
+    "$IDEM_INS" 'all(.[]; is_ours($abs) | not)'
 assert_contains "the shared coexistence predicate still excludes the absolute spelling" \
     "$COEX_DOC" 'is_ours($c) or is_ours($abs)) | not'
 assert_matches "an absolute wiring is a failure, as the installer treats it as not wired" "$PRE_FLAT" \

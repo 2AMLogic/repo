@@ -56,8 +56,7 @@ regex, and a rewrite that drops a pin silently reopens the branch it guards.
 ```bash
 HOOK='${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-start-handoff.sh'
 # The same script spelled with the repo root already expanded (single-quoted
-# $HOOK above is a literal; a harness or agent may have expanded it). Only 2b
-# needs it: that entry is ours, not a foreign hook.
+# $HOOK above is a literal; a harness or agent may have expanded it).
 ABS="$(git rev-parse --show-toplevel)/.claude/skills/repo/hooks/session-start-handoff.sh"
 
 # 1. Which of three states is settings.json in? They do NOT share a repair.
@@ -65,12 +64,13 @@ test -f .claude/settings.json              # absent, or present?
 jq -e . .claude/settings.json >/dev/null   # malformed, or genuinely unwired?
 
 # 2a. Our command in its variable spelling (bare or double-quoted), under every
-#     matcher we manage. The absolute spelling does not count — see below.
-jq -e --arg c "$HOOK" '
+#     matcher we manage, with no owned absolute commands left under those matchers.
+jq -e --arg c "$HOOK" --arg abs "$ABS" '
       def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\"")));
       (.hooks.SessionStart // []) as $ss |
-      (["startup","resume"] | all(. as $m | $ss | any(.[]?;
-        (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c))))))
+      (["startup","resume"] | all(. as $m |
+        [$ss[]? | select(.matcher == $m) | .hooks[]?] |
+        any(.[]; is_ours($c)) and all(.[]; is_ours($abs) | not)))
     ' .claude/settings.json
 
 # 2b. Only if 2a fails: is a DIFFERENT session-start-handoff.sh already wired?

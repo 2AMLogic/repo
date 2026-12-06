@@ -646,15 +646,13 @@ merge_settings_sessionstart_hook() {
     return
   fi
 
-  # Idempotent re-install: our command in its VARIABLE spelling is already
-  # present under EVERY source matcher we manage. Anything else falls through
-  # and is completed below — a partial wiring, or an entry that spells our
-  # command with the repo root already expanded. is_ours accepts the bare and
-  # the double-quoted form of $cmd.
-  if jq -e --arg c "$cmd" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+  # Each managed matcher needs a variable command across its groups, and
+  # every owned absolute command still needs migration, even beside a variable one.
+  if jq -e --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
         (.hooks.SessionStart // []) as $ss |
-        ($sources | all(. as $m | $ss | any(.[]?;
-          (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c))))))
+        ($sources | all(. as $m |
+          [$ss[]? | select(.matcher == $m) | .hooks[]?] |
+          any(.[]; is_ours($c)) and all(.[]; is_ours($abs) | not)))
       ' "$settings" >/dev/null 2>&1; then
     info "SessionStart handoff hook already wired in .claude/settings.json (no change)"
     return
@@ -688,21 +686,16 @@ merge_settings_sessionstart_hook() {
 
   tmp="$(mktemp)"
   if jq --arg c "$cmd" --arg abs "$abs" --arg canon "$canon" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
-        def rewrite_abs:
-          if type == "array" then map(if is_ours($abs) then .command = $canon else . end)
-          elif type == "object" then map_values(if is_ours($abs) then .command = $canon else . end)
-          else . end;
+        def groups($m): .[] | select(.matcher == $m);
+        {type: "command", command: $c} as $hook |
         .hooks //= {} |
         .hooks.SessionStart //= [] |
-        reduce ($sources[]) as $m (.;
-          if (.hooks.SessionStart | any(.[]?; .matcher == $m))
-          then .hooks.SessionStart |= map(
-            if (.matcher == $m) | not then .
-            elif ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
-            then .hooks |= rewrite_abs
-            else .hooks = ((.hooks // []) + [{type: "command", command: $c}])
-            end)
-          else .hooks.SessionStart += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
+        .hooks.SessionStart |= reduce $sources[] as $m (.;
+          (groups($m) | .hooks[]? | select(is_ours($abs)) | .command) = $canon |
+          if any(groups($m) | .hooks[]?; is_ours($c)) then .
+          elif any(groups($m); true) then
+            (first(groups($m)) | .hooks) |= ((. // []) + [$hook])
+          else . + [{matcher: $m, hooks: [$hook]}]
           end)
       ' "$settings" >"$tmp"; then
     mv "$tmp" "$settings"
