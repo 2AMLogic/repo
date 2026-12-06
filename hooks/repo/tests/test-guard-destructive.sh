@@ -272,6 +272,30 @@ assert_ask_reason_matches() {
     fi
 }
 
+# Assert the guard asks with an env assignment AND the ask reason matches an
+# extended regex (repo#963: a force or stash ask that a managed-worktree cwd
+# now hands to the checkout-write confinement is pinned with isolation off).
+assert_ask_reason_matches_env() {
+    local description="$1" env_kv="$2" cmd="$3" pattern="$4" cwd="${5:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+
+    local output reason
+    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
+        echo -e "       Expected: ask with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
 # Assert the guard denies AND the deny reason matches an extended regex.
 assert_deny_reason_matches() {
     local description="$1"
@@ -1681,14 +1705,21 @@ F602_WT2="$F602_MAIN/.loom/worktrees/issue-2"
 git -C "$F602_MAIN" worktree add -q -b feature/i1 "$F602_WT1" >/dev/null 2>&1
 git -C "$F602_MAIN" worktree add -q -b feature/i2 "$F602_WT2" >/dev/null 2>&1
 touch "$F602_WT1/.loom-managed" "$F602_WT2/.loom-managed"
-assert_ask "602: cd <main>; reset --hard from worktree cwd asks" \
-    "cd $F602_MAIN; git reset --hard" "$F602_WT1"
-assert_ask "602: cd <main> && reset --hard origin/master from worktree cwd asks" \
-    "cd $F602_MAIN && git reset --hard origin/master" "$F602_WT1"
-assert_ask "602: git -C <main> reset --hard from worktree cwd asks" \
-    "git -C $F602_MAIN reset --hard" "$F602_WT1"
-assert_ask_reason_matches "602: worktree-cwd main reset asks as a protected-branch force op" \
-    "git -C $F602_MAIN reset --hard" "targets protected branch" "$F602_WT1"
+# repo#963: from a managed worktree a hard reset aimed at the main checkout
+# is a checkout-write confinement DENY before the force-op scan is reached. The
+# force-scope verdicts this block exists for (an in-family main checkout is not
+# a scratch clone: it asks rather than allows) are therefore read with
+# isolation disabled.
+assert_deny_reason_matches "963: cd <main>; reset --hard from worktree cwd denies as confinement" \
+    "cd $F602_MAIN; git reset --hard" "would rewrite the main repository checkout" "$F602_WT1"
+assert_ask_env "602: cd <main>; reset --hard from worktree cwd asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "cd $F602_MAIN; git reset --hard" "$F602_WT1"
+assert_ask_env "602: cd <main> && reset --hard origin/master from worktree cwd asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "cd $F602_MAIN && git reset --hard origin/master" "$F602_WT1"
+assert_ask_env "602: git -C <main> reset --hard from worktree cwd asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $F602_MAIN reset --hard" "$F602_WT1"
+assert_ask_reason_matches_env "602: worktree-cwd main reset asks as a protected-branch force op (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $F602_MAIN reset --hard" "targets protected branch" "$F602_WT1"
 assert_ask "602: git -C <main> reset --hard from main cwd still asks" \
     "git -C $F602_MAIN reset --hard" "$F602_MAIN"
 # Sibling registered worktree on a protected-looking detached HEAD is in-family.
@@ -1698,8 +1729,10 @@ assert_ask "602: sibling registered worktree detached is not a scratch clone" \
 # Symlinked spelling of the main checkout.
 F602_LINK_PARENT=$(mktemp -d)
 ln -s "$F602_MAIN" "$F602_LINK_PARENT/linkmain"
-assert_ask "602: symlinked spelling of main checkout asks" \
+assert_deny "963: symlinked spelling of main checkout denies as confinement from a worktree" \
     "git -C $F602_LINK_PARENT/linkmain reset --hard" "$F602_WT1"
+assert_ask_env "602: symlinked spelling of main checkout asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $F602_LINK_PARENT/linkmain reset --hard" "$F602_WT1"
 # Relative --git-common-dir output: acting cwd is the main checkout itself.
 assert_ask "602: relative common-dir (main cwd, subdir target) asks" \
     "git -C $F602_MAIN/.loom reset --hard" "$F602_MAIN"
@@ -1708,8 +1741,8 @@ F602_STALE="$F602_MAIN/.loom/worktrees/issue-3"
 git -C "$F602_MAIN" worktree add -q -b feature/i3 "$F602_STALE" >/dev/null 2>&1
 touch "$F602_STALE/.loom-managed"
 rm -rf "$F602_MAIN/.loom/worktrees/issue-3/.git"
-assert_ask "602: stale/broken sibling worktree does not widen main reset to allow" \
-    "git -C $F602_MAIN reset --hard" "$F602_WT1"
+assert_ask_env "602: stale/broken sibling worktree does not widen main reset to allow (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $F602_MAIN reset --hard" "$F602_WT1"
 # Genuinely separate scratch clone keeps the #320/#330 allow from a worktree cwd.
 F602_SCRATCH=$(mktemp -d)
 git -C "$F602_SCRATCH" init -q -b main
@@ -1725,18 +1758,23 @@ assert_allow "602: cd to separate scratch clone still allowed from worktree cwd 
 # main checkout's. checkout/clean are not force ops in this guard (only
 # push/reset are parsed by parse_force_ops), so those shapes are out of scope.
 F602_WT1_GD=$(git -C "$F602_WT1" rev-parse --absolute-git-dir)
-assert_ask "632: --work-tree <main> reset --hard from worktree asks" \
-    "git --work-tree $F602_MAIN reset --hard" "$F602_WT1"
-assert_ask "632: --work-tree=<main> reset --hard from worktree asks" \
-    "git --work-tree=$F602_MAIN reset --hard" "$F602_WT1"
-assert_ask "632: GIT_WORK_TREE=<main> reset --hard from worktree asks" \
-    "GIT_WORK_TREE=$F602_MAIN git reset --hard" "$F602_WT1"
-assert_ask "632: --git-dir <wt-gitdir> --work-tree <main> reset --hard asks" \
-    "git --git-dir $F602_WT1_GD --work-tree $F602_MAIN reset --hard" "$F602_WT1"
-assert_ask_reason_matches "632: --work-tree <main> asks as protected force op" \
-    "git --work-tree $F602_MAIN reset --hard" "protected branch" "$F602_WT1"
-assert_ask "632: relative --work-tree to main asks" \
-    "git --work-tree ../../.. reset --hard" "$F602_WT1"
+# repo#963: each of these now denies under checkout-write confinement from the
+# managed worktree (the work tree written is the main checkout); the force-op
+# verdicts are read with isolation disabled.
+assert_deny_reason_matches "963: --work-tree <main> reset --hard from worktree denies as confinement" \
+    "git --work-tree $F602_MAIN reset --hard" "would rewrite the main repository checkout" "$F602_WT1"
+assert_ask_env "632: --work-tree <main> reset --hard from worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --work-tree $F602_MAIN reset --hard" "$F602_WT1"
+assert_ask_env "632: --work-tree=<main> reset --hard from worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --work-tree=$F602_MAIN reset --hard" "$F602_WT1"
+assert_ask_env "632: GIT_WORK_TREE=<main> reset --hard from worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "GIT_WORK_TREE=$F602_MAIN git reset --hard" "$F602_WT1"
+assert_ask_env "632: --git-dir <wt-gitdir> --work-tree <main> reset --hard asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --git-dir $F602_WT1_GD --work-tree $F602_MAIN reset --hard" "$F602_WT1"
+assert_ask_reason_matches_env "632: --work-tree <main> asks as protected force op (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --work-tree $F602_MAIN reset --hard" "protected branch" "$F602_WT1"
+assert_ask_env "632: relative --work-tree to main asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --work-tree ../../.. reset --hard" "$F602_WT1"
 assert_allow "632: --work-tree <acting worktree> still allowed" \
     "git --work-tree $F602_WT1 reset --hard" "$F602_WT1"
 assert_allow "632: --work-tree . in acting worktree still allowed" \
@@ -4993,12 +5031,19 @@ assert_deny_tag 'write-confinement (#600): (cd <main> && redirect)' \
 
 # The other two cwd consumers fail closed on the same spellings: force ops
 # and stash recovery ask instead of judging the stale cwd.
-assert_ask_env 'force-op (#600): cd <wt>; c$()d <main>; reset --hard asks (protected mode)' \
-    "LOOM_FORCE_SCOPE=protected" "cd $WTC_WT; c\$()d $WTC_MAIN; git reset --hard" "$WTC_WT"
+# repo#963: from the managed worktree an UNRESOLVED destination fails closed
+# as a checkout-write deny, so the force / stash asks are read with isolation
+# disabled (they are unchanged there) and the default verdict is pinned beside.
+assert_deny_tag 'checkout-write (#963): cd <wt>; c$()d <main>; reset --hard fails closed' \
+    "cd $WTC_WT; c\$()d $WTC_MAIN; git reset --hard" "$WTC_WT" "$_U600"
+assert_decision_env_multi "ask" 'force-op (#600): cd <wt>; c$()d <main>; reset --hard asks (protected mode, isolation off)' \
+    "LOOM_FORCE_SCOPE=protected REPO_GUARD_WORKTREE_ISOLATION=0" "cd $WTC_WT; c\$()d $WTC_MAIN; git reset --hard" "$WTC_WT"
 assert_ask_env 'force-op (#600): ${C:-c}d <main>; push --force asks (protected mode)' \
     "LOOM_FORCE_SCOPE=protected" "\${C:-c}d $WTC_MAIN; git push --force origin HEAD" "$WTC_WT"
-assert_ask 'stash-scope (#600): cd <wt>; ${C:-c}d <main>; git stash pop asks' \
-    "cd $WTC_WT; \${C:-c}d $WTC_MAIN; git stash pop" "$WTC_WT"
+assert_deny_tag 'checkout-write (#963): cd <wt>; ${C:-c}d <main>; git stash pop fails closed' \
+    "cd $WTC_WT; \${C:-c}d $WTC_MAIN; git stash pop" "$WTC_WT" "$_U600"
+assert_ask_env 'stash-scope (#600): cd <wt>; ${C:-c}d <main>; git stash pop asks (isolation off)' \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "cd $WTC_WT; \${C:-c}d $WTC_MAIN; git stash pop" "$WTC_WT"
 assert_ask "stash-scope (#600): cd <wt>; c''d <main>; git stash pop resolves to the main checkout" \
     "cd $WTC_WT; c''d $WTC_MAIN; git stash pop" "$WTC_MAIN"
 unset _U600 _C600 _S600 _T600 _SEPN600 _c600 _w600 _i600 _sp _tg _sep _sn
@@ -5032,6 +5077,11 @@ _P601=(
 )
 for _c601 in "$WTC_MAIN" "$WTC_WT"; do
     _w601="main"; [[ "$_c601" == "$WTC_WT" ]] && _w601="worktree"
+    # repo#963: from the managed worktree the unresolved cwd is a checkout-write
+    # deny for reset --hard / stash pop, so those two asks are read with
+    # isolation disabled there; push is not one of the six and keeps its ask.
+    _iso601=""
+    [[ "$_w601" == worktree ]] && _iso601="REPO_GUARD_WORKTREE_ISOLATION=0"
     for _p601 in "${_P601[@]}"; do
         # Every shape x separator that does not make the next segment part of
         # the shape's own && chain (`false && cd /tmp && w` is success-gated).
@@ -5040,12 +5090,23 @@ for _c601 in "$WTC_MAIN" "$WTC_WT"; do
             assert_deny_tag "write-confinement (#601, cwd=$_w601): ${_p601}${_sn}relative redirect" \
                 "${_p601}${_sep}echo hi > out.log" "$_c601" "$_U601"
         done
-        assert_ask_env "force-op (#601, cwd=$_w601): ${_p601}; reset --hard asks (protected mode)" \
-            "LOOM_FORCE_SCOPE=protected" "cd $WTC_WT; ${_p601}; git reset --hard" "$_c601"
+        if [[ -n "$_iso601" ]]; then
+            assert_decision_env_multi "ask" "force-op (#601, cwd=$_w601): ${_p601}; reset --hard asks (protected mode, isolation off)" \
+                "LOOM_FORCE_SCOPE=protected $_iso601" "cd $WTC_WT; ${_p601}; git reset --hard" "$_c601"
+        else
+            assert_ask_env "force-op (#601, cwd=$_w601): ${_p601}; reset --hard asks (protected mode)" \
+                "LOOM_FORCE_SCOPE=protected" "cd $WTC_WT; ${_p601}; git reset --hard" "$_c601"
+        fi
         assert_ask_env "force-op (#601, cwd=$_w601): ${_p601}; push --force asks (protected mode)" \
             "LOOM_FORCE_SCOPE=protected" "cd $WTC_WT; ${_p601}; git push --force origin HEAD" "$_c601"
-        assert_ask "stash-scope (#601, cwd=$_w601): ${_p601}; stash recovery asks" \
-            "cd $WTC_WT; ${_p601}; git stash pop" "$_c601"
+        assert_ask_env "stash-scope (#601, cwd=$_w601): ${_p601}; stash recovery asks" \
+            "$_iso601" "cd $WTC_WT; ${_p601}; git stash pop" "$_c601"
+        if [[ -n "$_iso601" ]]; then
+            assert_deny_tag "checkout-write (#963, cwd=$_w601): ${_p601}; reset --hard fails closed" \
+                "cd $WTC_WT; ${_p601}; git reset --hard" "$_c601" "$_U601"
+            assert_deny_tag "checkout-write (#963, cwd=$_w601): ${_p601}; stash pop fails closed" \
+                "cd $WTC_WT; ${_p601}; git stash pop" "$_c601" "$_U601"
+        fi
     done
     # && after the directory change: the follow-up runs only when it ran.
     assert_deny_tag "write-confinement (#601, cwd=$_w601): true || cd /tmp && redirect (runs in the original cwd)" \
@@ -5113,7 +5174,7 @@ for _c601 in "$WTC_MAIN" "$WTC_WT"; do
     assert_allow "write-confinement (#601, cwd=$_w601): ordinary child processes keep the cwd" \
         'cd /tmp; git log --oneline | head -1; sort -u /dev/null; echo hi > out.log' "$_c601"
 done
-unset _U601 _C601 _NL601 _P601 _c601 _w601 _p601 _sep _sn
+unset _U601 _C601 _NL601 _P601 _c601 _w601 _p601 _sep _sn _iso601
 
 # repo#626: in zsh (the Bash tool's default shell on macOS) `cd +N` / `cd -N`
 # jump to entry N of the directory stack, which the guard cannot see. The
@@ -5149,6 +5210,10 @@ _P626=(
 )
 for _c626 in "$WTC_MAIN" "$WTC_WT"; do
     _w626="main"; [[ "$_c626" == "$WTC_WT" ]] && _w626="worktree"
+    # repo#963: from the managed worktree the unresolved cwd is a checkout-write
+    # deny for stash pop; the stash ask is read with isolation disabled there.
+    _iso626=""
+    [[ "$_w626" == worktree ]] && _iso626="REPO_GUARD_WORKTREE_ISOLATION=0"
     for _p626 in "${_P626[@]}"; do
         for _sep in '; ' "$_NL626" ' && '; do
             _sn="${_sep//$'\n'/<newline>}"
@@ -5159,10 +5224,16 @@ for _c626 in "$WTC_MAIN" "$WTC_WT"; do
             assert_deny_tag "write-confinement (#626, cwd=$_w626): cd <wt>; ${_p626}${_sn}relative redirect" \
                 "cd $WTC_WT; ${_p626}${_sep}echo hi > out.log" "$_c626" "$_U626"
         done
-        assert_ask "stash-scope (#626, cwd=$_w626): cd <wt>; ${_p626}; stash recovery asks" \
-            "cd $WTC_WT; ${_p626}; git stash pop" "$_c626"
-        assert_ask "stash-scope (#626, cwd=$_w626): cd <wt>; ${_p626} && stash recovery asks" \
-            "cd $WTC_WT; ${_p626} && git stash pop" "$_c626"
+        assert_ask_env "stash-scope (#626, cwd=$_w626): cd <wt>; ${_p626}; stash recovery asks" \
+            "$_iso626" "cd $WTC_WT; ${_p626}; git stash pop" "$_c626"
+        assert_ask_env "stash-scope (#626, cwd=$_w626): cd <wt>; ${_p626} && stash recovery asks" \
+            "$_iso626" "cd $WTC_WT; ${_p626} && git stash pop" "$_c626"
+        if [[ -n "$_iso626" ]]; then
+            assert_deny_tag "checkout-write (#963, cwd=$_w626): cd <wt>; ${_p626}; stash pop fails closed" \
+                "cd $WTC_WT; ${_p626}; git stash pop" "$_c626" "$_U626"
+            assert_deny_tag "checkout-write (#963, cwd=$_w626): cd <wt>; ${_p626} && stash pop fails closed" \
+                "cd $WTC_WT; ${_p626} && git stash pop" "$_c626" "$_U626"
+        fi
     done
     # Unknown stays sticky across a relative cd, and is cleared by an absolute one.
     assert_deny_tag "write-confinement (#626, cwd=$_w626): cd <wt>; cd +1; cd sub stays unknown" \
@@ -5186,7 +5257,7 @@ for _c626 in "$WTC_MAIN" "$WTC_WT"; do
         "cd $WTC_WT; cd ./+1; git stash pop" "$_c626"
 done
 rmdir "$WTC_WT/+1"
-unset _U626 _NL626 _P626 _c626 _w626 _p626 _sep _sn
+unset _U626 _NL626 _P626 _c626 _w626 _p626 _sep _sn _iso626
 
 # ---- (d) Quoting subtleties: dequote_expandable() must refuse any token
 # ---- where bash would NOT expand the `$`, or where a backtick hides a
@@ -5532,6 +5603,453 @@ assert_deny "write-confinement (#4495): write via the PHYSICAL spelling denies" 
     "echo x > $WTC_SYM_MAIN_PHYSICAL/evil.sh" "$WTC_SYM_MAIN_LOGICAL"
 assert_allow "write-confinement (#4495): write inside the worktree (reached via symlinked cwd) allows" \
     "echo x > $WTC_SYM_WT/scratch.txt" "$WTC_SYM_WT"
+
+# =========================================================================
+echo -e "${YELLOW}--- CHECKOUT-WRITE CONFINEMENT: git -C <main> work-tree writes (repo#963) ---${NC}"
+# =========================================================================
+# `git -C <primary> pull` rewrites the main checkout's working tree exactly as
+# `cp x <primary>/x` does, and until repo#963 nothing judged it: the write
+# idioms above carry a destination operand, a git subcommand does not. A Git
+# subcommand that rewrites the work tree it resolves -- pull, merge, checkout,
+# reset --hard, apply, stash pop -- now takes the same worktree-write-
+# confinement deny when BOTH hold: the request starts in a Loom-managed
+# worktree, and Git's effective work tree (its -C / cd / --git-dir /
+# --work-tree / GIT_DIR / GIT_WORK_TREE selectors resolved) is the primary
+# checkout. It is decided ahead of the force-op and stash asks, under the
+# worktreeIsolation toggle. The fixture only submits command text to the
+# hook; nothing is executed.
+#
+# Layout built below, all under one mktemp root:
+#   <main>                          the primary checkout, with a subdirectory
+#   <main>/.loom/worktrees/issue-1  managed linked worktree (the acting one)
+#   <main>/.loom/worktrees/issue-2  a sibling managed linked worktree
+#   <main>/.claude/worktrees/plain  a plain `git worktree add`: registered,
+#                                   no .loom-managed sentinel
+#   <main>/nested                   a clone of ANOTHER repository nested in
+#                                   the main checkout's directory
+#   <other>                         an unrelated clone elsewhere
+#   <root>/linkmain -> <main>       a symlinked spelling of the primary
+
+# Echoes "<main> <wt1> <wt2> <plain> <other>" (space-separated; mktemp paths
+# never contain a space).
+make_checkout_write_repo() {
+    local base main other tag
+    base=$(mktemp -d 2>/dev/null)
+    tag="cw-$(basename "$base")"
+    main="$base/main"
+    git init -q -b main "$main" >/dev/null 2>&1
+    git -C "$main" -c user.email=test@example.com -c user.name=test commit -q --allow-empty -m init >/dev/null 2>&1
+    mkdir -p "$main/.loom/worktrees" "$main/.claude/worktrees" "$main/sub"
+    git -C "$main" worktree add -q -b "$tag-1" "$main/.loom/worktrees/issue-1" >/dev/null 2>&1
+    git -C "$main" worktree add -q -b "$tag-2" "$main/.loom/worktrees/issue-2" >/dev/null 2>&1
+    touch "$main/.loom/worktrees/issue-1/.loom-managed" "$main/.loom/worktrees/issue-2/.loom-managed"
+    git -C "$main" worktree add -q -b "$tag-3" "$main/.claude/worktrees/plain" >/dev/null 2>&1
+    git init -q -b main "$main/nested" >/dev/null 2>&1
+    other="$base/other"
+    git init -q -b main "$other" >/dev/null 2>&1
+    ln -s "$main" "$base/linkmain"
+    printf '%s %s %s %s %s' "$main" "$main/.loom/worktrees/issue-1" \
+        "$main/.loom/worktrees/issue-2" "$main/.claude/worktrees/plain" "$other"
+}
+
+# shellcheck disable=SC2046 # all paths are mktemp paths, never contain IFS chars
+read -r CW_MAIN CW_WT1 CW_WT2 CW_PLAIN CW_OTHER <<< "$(make_checkout_write_repo)"
+CW_MAIN_PHYS="$(cd "$CW_MAIN" && pwd -P)"
+CW_LINK="$(dirname "$CW_MAIN")/linkmain"
+CW_SUB="$CW_MAIN/sub"
+CW_PATCH=$(mktemp -d 2>/dev/null)/p.diff
+printf -- '-- a/x.txt\n+++ b/x.txt\n' > "$CW_PATCH"
+CW_NOREPO=$(mktemp -d 2>/dev/null)
+_CWT963="worktree-write-confinement"
+_CWU963="worktree-write-confinement-unknown-cwd"
+
+# Git operands remain visible even when a repository configures positional masking.
+mkdir -p "$CW_WT1/.claude/skills/repo"
+printf '%s' '{"guards":{"positionalMaskAllowlist":["git"]}}' > "$CW_WT1/.claude/skills/repo/config.json"
+assert_deny_tag "checkout-write (#963): positional masking preserves the quoted checkout selector" \
+    "git -C '$CW_MAIN' pull" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): positional masking preserves the quoted Git operation" \
+    "cd '$CW_MAIN' && git 'checkout' topic" "$CW_WT1" "$_CWT963"
+rm "$CW_WT1/.claude/skills/repo/config.json"
+
+# ---- The six operations, each aimed at the primary checkout from the acting
+# ---- worktree, deny under the confinement tag. ----
+assert_deny_tag "checkout-write (#963): git -C <main> pull denies" \
+    "git -C $CW_MAIN pull" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): git -C <main> merge denies" \
+    "git -C $CW_MAIN merge develop" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): git -C <main> checkout denies" \
+    "git -C $CW_MAIN checkout develop" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): git -C <main> apply denies" \
+    "git -C $CW_MAIN apply $CW_PATCH" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): git -C <main> reset --hard denies (not a force-op ask)" \
+    "git -C $CW_MAIN reset --hard" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): git -C <main> stash pop denies (not a stash ask)" \
+    "git -C $CW_MAIN stash pop" "$CW_WT1" "$_CWT963"
+assert_deny_reason_matches "checkout-write (#963): the deny names the managed-worktree origin and the main checkout" \
+    "git -C $CW_MAIN pull" "Loom-managed worktree would rewrite the main repository checkout" "$CW_WT1"
+assert_deny_reason_matches "checkout-write (#963): reset --hard is decided as confinement, never as a force ask" \
+    "git -C $CW_MAIN reset --hard" "would rewrite the main repository checkout .*worktree-isolation bypass" "$CW_WT1"
+
+# The decision log's `context` field (issue #312) records the resolved roots,
+# the work tree git reported and the classified operation, for the same
+# after-the-fact review the write-confinement denies above support.
+TOTAL=$((TOTAL + 1))
+CW_CTX_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+make_input "git -C $CW_MAIN stash pop" "$CW_WT1" | \
+    env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$CW_CTX_LOG" "$GUARD" >/dev/null 2>&1 || true
+CW_CTX_VAL="$(tail -1 "$CW_CTX_LOG" 2>/dev/null | jq -r '.context // empty' 2>/dev/null)"
+if [[ -n "$CW_CTX_VAL" && "$CW_CTX_VAL" == *"wtMainRoot=$CW_MAIN_PHYS"* ]] \
+   && [[ "$CW_CTX_VAL" == *"target=$CW_MAIN_PHYS"* && "$CW_CTX_VAL" == *"gitOp=stash pop"* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: checkout-write (#963): deny decision log's context records wtMainRoot/target/gitOp"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: checkout-write (#963): deny decision log's context records wtMainRoot/target/gitOp"
+    echo -e "       Got context: ${CW_CTX_VAL:-<empty>}"
+fi
+rm -rf "$(dirname "$CW_CTX_LOG")"
+
+# ---- The destination is Git's effective directory and work tree, however
+# ---- the command selects it: a subdirectory of the checkout, a relative or
+# ---- repeated -C, a threaded cd, and every --work-tree / GIT_WORK_TREE form. ----
+assert_deny "checkout-write (#963): -C at a subdirectory of the primary checkout denies" \
+    "git -C $CW_SUB pull" "$CW_WT1"
+assert_deny "checkout-write (#963): relative -C resolving to the primary checkout denies" \
+    "git -C ../../.. pull" "$CW_WT1"
+assert_deny "checkout-write (#963): repeated relative -C composes onto the primary checkout" \
+    "git -C .. -C .. pull" "$CW_WT1"
+assert_deny "checkout-write (#963): 'cd <main> && git pull' from the worktree denies" \
+    "cd $CW_MAIN && git pull" "$CW_WT1"
+assert_deny "checkout-write (#963): 'cd <main>/sub; git merge' from the worktree denies" \
+    "cd $CW_SUB; git merge develop" "$CW_WT1"
+assert_deny "checkout-write (#963): --work-tree <main> (space form) denies" \
+    "git --work-tree $CW_MAIN pull" "$CW_WT1"
+assert_deny "checkout-write (#963): --work-tree=<main> (joined form) denies" \
+    "git --work-tree=$CW_MAIN merge develop" "$CW_WT1"
+assert_deny "checkout-write (#963): relative --work-tree resolving to the primary checkout denies" \
+    "git --work-tree ../../.. reset --hard" "$CW_WT1"
+assert_deny "checkout-write (#963): leading GIT_WORK_TREE=<main> assignment denies" \
+    "GIT_WORK_TREE=$CW_MAIN git checkout -- somefile" "$CW_WT1"
+assert_deny "checkout-write (#963): --git-dir <main>/.git --work-tree <main> stash pop denies" \
+    "git --git-dir $CW_MAIN/.git --work-tree $CW_MAIN stash pop" "$CW_WT1"
+assert_deny "checkout-write (#963): GIT_DIR=<main>/.git with -C <main> (no work tree) denies" \
+    "GIT_DIR=$CW_MAIN/.git git -C $CW_MAIN stash pop" "$CW_WT1"
+assert_deny "checkout-write (#963): a later segment aimed at the primary checkout denies" \
+    "git -C $CW_MAIN status && git -C $CW_MAIN pull" "$CW_WT1"
+assert_deny "checkout-write (#963): quoted git / -C / subcommand words deny" \
+    "\"git\" -C \"$CW_MAIN\" \"pull\"" "$CW_WT1"
+assert_deny "checkout-write (#963): the subcommand behind a transparent wrapper denies" \
+    "env git -C $CW_MAIN pull" "$CW_WT1"
+
+# ---- The same command inside a compound: the classification starts at the
+# ---- command word, past the reserved word or group opener bash puts in front
+# ---- of it. In the worktree itself those same wrappers stay allowed. ----
+assert_deny "checkout-write (#963): 'if ! git -C <main> pull; then …' denies" \
+    "if ! git -C $CW_MAIN pull; then echo failed; fi" "$CW_WT1"
+assert_deny "checkout-write (#963): 'if true; then git -C <main> pull; fi' denies" \
+    "if true; then git -C $CW_MAIN pull; fi" "$CW_WT1"
+assert_deny "checkout-write (#963): 'if false; then x; else git -C <main> pull; fi' denies" \
+    "if false; then x; else git -C $CW_MAIN pull; fi" "$CW_WT1"
+assert_deny "checkout-write (#963): 'while true; do git -C <main> merge x; done' denies" \
+    "while true; do git -C $CW_MAIN merge x; done" "$CW_WT1"
+assert_deny "checkout-write (#963): '! git -C <main> checkout -- x' denies" \
+    "! git -C $CW_MAIN checkout -- x" "$CW_WT1"
+assert_deny "checkout-write (#963): '(git -C <main> pull)' denies" \
+    "(git -C $CW_MAIN pull)" "$CW_WT1"
+assert_deny "checkout-write (#963): '{ git -C <main> stash pop; }' denies" \
+    "{ git -C $CW_MAIN stash pop; }" "$CW_WT1"
+assert_allow "checkout-write (#963): 'if true; then git pull; fi' in the acting worktree allows" \
+    "if true; then git pull; fi" "$CW_WT1"
+assert_allow "checkout-write (#963): '(git checkout -b x)' in the acting worktree allows" \
+    "(git checkout -b x)" "$CW_WT1"
+assert_allow "checkout-write (#963): '{ git merge x; }' in the acting worktree allows" \
+    "{ git merge x; }" "$CW_WT1"
+assert_deny "checkout-write (#963): '(cd <main> && git pull)' fails closed on the untracked cd" \
+    "(cd $CW_MAIN && git pull)" "$CW_WT1"
+
+# ---- Equivalent physical paths: a symlinked spelling of the primary checkout
+# ---- classifies exactly like the literal one. ----
+assert_deny "checkout-write (#963): -C through a symlink to the primary checkout denies" \
+    "git -C $CW_LINK pull" "$CW_WT1"
+assert_deny "checkout-write (#963, #4495 fixture): the LOGICAL spelling of a symlinked primary checkout denies" \
+    "git -C $WTC_SYM_MAIN_LOGICAL pull" "$WTC_SYM_WT"
+assert_deny "checkout-write (#963, #4495 fixture): the PHYSICAL spelling of a symlinked primary checkout denies" \
+    "git -C $WTC_SYM_MAIN_PHYSICAL pull" "$WTC_SYM_WT"
+
+# ---- Writing forms of checkout and apply. ----
+assert_deny "checkout-write (#963): 'checkout -- <path>' restores files in the primary checkout, denies" \
+    "git -C $CW_MAIN checkout -- somefile" "$CW_WT1"
+assert_deny "checkout-write (#963): 'checkout -b' in the primary checkout denies" \
+    "git -C $CW_MAIN checkout -b topic" "$CW_WT1"
+assert_deny "checkout-write (#963): 'checkout --orphan' in the primary checkout denies" \
+    "git -C $CW_MAIN checkout --orphan new" "$CW_WT1"
+assert_deny "checkout-write (#963): 'checkout --detach' in the primary checkout denies" \
+    "git -C $CW_MAIN checkout --detach" "$CW_WT1"
+assert_deny "checkout-write (#963): '--track origin/x' keeps origin/x as the operand, denies" \
+    "git -C $CW_MAIN checkout --track origin/x" "$CW_WT1"
+assert_deny "checkout-write (#963): '--no-conflict <branch>' keeps the branch as the operand, denies" \
+    "git -C $CW_MAIN checkout --no-conflict develop" "$CW_WT1"
+assert_deny "checkout-write (#963): an abbreviated long option is not recognized, so it fails closed" \
+    "git -C $CW_MAIN checkout --deta" "$CW_WT1"
+assert_deny "checkout-write (#963): 'apply --check --apply' still applies, denies" \
+    "git -C $CW_MAIN apply --check --apply $CW_PATCH" "$CW_WT1"
+assert_deny "checkout-write (#963): 'apply --check --no-check' applies again, denies" \
+    "git -C $CW_MAIN apply --check --no-check $CW_PATCH" "$CW_WT1"
+assert_deny "checkout-write (#963): apply reading the patch from stdin denies" \
+    "git -C $CW_MAIN apply < $CW_PATCH" "$CW_WT1"
+
+# A forced checkout can restore files even without a branch or pathspec.
+for _cw_args in '-f' '--force' '-qf' '--no-force -f' '--progress --force'; do
+    assert_deny_tag "checkout-write (#963): checkout $_cw_args can restore the current branch" \
+        "git -C $CW_MAIN checkout $_cw_args" "$CW_WT1" "$_CWT963"
+done
+assert_allow "checkout-write (#963): cancelling force on a bare checkout leaves it read-only" \
+    "git -C $CW_MAIN checkout -f --no-force" "$CW_WT1"
+
+# --build-fake-ancestor produces an index even with inspection flags. Its
+# filename (including a flag-shaped one) is data; its negation clears it.
+for _cw_args in '--check --build-fake-ancestor temp.index' '--build-fake-ancestor=temp.index --stat' \
+                '--summary --build-fake-ancestor --help' '--numstat --build-fake-ancestor -h'; do
+    assert_deny_tag "checkout-write (#963): apply $_cw_args can write an index" \
+        "git -C $CW_MAIN apply $_cw_args $CW_PATCH" "$CW_WT1" "$_CWT963"
+done
+assert_allow "checkout-write (#963): cancelling fake-ancestor generation leaves ordinary patch inspection" \
+    "git -C $CW_MAIN apply --build-fake-ancestor=temp.index --no-build-fake-ancestor --check $CW_PATCH" "$CW_WT1"
+# The index is relative to Git's process directory, independently of the
+# selected work tree. --build-fake-ancestor alone also suppresses application.
+CW_INDEX="$CW_NOREPO/scratch index"
+for _cw_args in "--check --build-fake-ancestor '$CW_INDEX'" "--build-fake-ancestor='$CW_INDEX'" \
+                "--build-fake-ancestor index --build-fake-ancestor='$CW_INDEX' --stat"; do
+    assert_allow "checkout-write (#963): apply writes only the external index with $_cw_args" \
+        "git -C '$CW_MAIN' apply $_cw_args '$CW_PATCH'" "$CW_WT1"
+done
+assert_deny_tag "checkout-write (#963): applying the patch still confines the primary checkout" \
+    "git -C '$CW_MAIN' apply --stat --build-fake-ancestor='$CW_INDEX' --apply '$CW_PATCH'" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): inspection from a linked checkout confines a primary-owned index" \
+    "git apply --check --build-fake-ancestor '$CW_SUB/scratch index' '$CW_PATCH'" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): the index follows the process cwd with an explicit work tree" \
+    "git -C '$CW_SUB' --work-tree='$CW_WT1' apply --stat --build-fake-ancestor=index '$CW_PATCH'" "$CW_WT1" "$_CWT963"
+assert_allow "checkout-write (#963): a relative index can land in scratch with the primary selected" \
+    "git -C '$CW_NOREPO' --git-dir='$CW_MAIN/.git' --work-tree='$CW_MAIN' apply --stat --build-fake-ancestor=index '$CW_PATCH'" "$CW_WT1"
+ln -s "$CW_SUB/new-index" "$CW_NOREPO/index-link"
+assert_deny_tag "checkout-write (#963): an index symlink is owned by its physical destination" \
+    "git apply --stat --build-fake-ancestor '$CW_NOREPO/index-link' '$CW_PATCH'" "$CW_WT1" "$_CWT963"
+# shellcheck disable=SC2016 # The hook receives the literal, unresolved variable.
+for _cw_args in '--build-fake-ancestor "$INDEX_PATH"' '--build-fake-ancestor="$INDEX_PATH"'; do
+    assert_deny_tag "checkout-write (#963): inspection with an unresolved index destination fails closed" \
+        "git apply --stat $_cw_args '$CW_PATCH'" "$CW_WT1" "$_CWU963"
+done
+assert_deny_tag "checkout-write (#963): an empty attached include value leaves the following apply flag active" \
+    "git -C $CW_MAIN apply --stat --include= --apply $CW_PATCH" "$CW_WT1" "$_CWT963"
+
+# Pull -n means no diffstat. Only an effective --dry-run prevents integration.
+for _cw_args in '--dry-run' '--no-dry-run --dry-run origin main' 'origin --dry-run -- main' \
+                '--depth 1 --dry-run' '-q --rebase --dry-run' '-s ort --dry-run' \
+                '--dry-run --server-option --no-dry-run' '--dry-run -- --no-dry-run'; do
+    assert_allow "checkout-write (#963): pull $_cw_args previews the fetch" \
+        "git -C $CW_MAIN pull $_cw_args" "$CW_WT1"
+done
+for _cw_args in '-n' '--dry-run --no-dry-run' '-- --dry-run' '--server-option --dry-run' \
+                '-qo --dry-run' '--strategy --help' '--server-option </dev/null --dry-run'; do
+    assert_deny_tag "checkout-write (#963): pull $_cw_args has no active preview or help option" \
+        "git -C $CW_MAIN pull $_cw_args" "$CW_WT1" "$_CWT963"
+done
+for _cw_args in '-m --help topic' '--message -h topic' '-m </dev/null -h topic' '"--" --help'; do
+    assert_deny_tag "checkout-write (#963): merge $_cw_args treats the help word as data" \
+        "git -C $CW_MAIN merge $_cw_args" "$CW_WT1" "$_CWT963"
+done
+
+# ---- Left to their existing guards: writes inside a linked worktree, the
+# ---- acting one included, and clones of other repositories wherever they sit. ----
+assert_allow "checkout-write (#963): pull in the acting worktree allows" \
+    "git -C $CW_WT1 pull" "$CW_WT1"
+assert_allow "checkout-write (#963): bare 'git pull' from the worktree cwd allows" \
+    "git pull" "$CW_WT1"
+assert_allow "checkout-write (#963): relative -C to the acting worktree allows" \
+    "git -C . pull" "$CW_WT1"
+assert_allow "checkout-write (#963): a sibling managed worktree is not the primary checkout" \
+    "git -C $CW_WT2 checkout develop" "$CW_WT1"
+assert_allow "checkout-write (#963): relative -C to the sibling worktree allows" \
+    "git -C ../issue-2 pull" "$CW_WT1"
+assert_allow "checkout-write (#963): an unmanaged linked worktree is not the primary checkout" \
+    "git -C $CW_PLAIN pull" "$CW_WT1"
+assert_allow "checkout-write (#963): an unrelated clone allows" \
+    "git -C $CW_OTHER pull" "$CW_WT1"
+assert_allow "checkout-write (#963): a clone of another repository nested in the main checkout's directory allows" \
+    "git -C $CW_MAIN/nested pull" "$CW_WT1"
+for _cw_selector in "--git-dir=$CW_MAIN/nested/.git" "--work-tree=$CW_MAIN/nested" \
+                    "--git-dir=$CW_MAIN/nested/.git --work-tree=$CW_MAIN/nested"; do
+    assert_allow "checkout-write (#963): the nested checkout selected by $_cw_selector allows" \
+        "git -C $CW_MAIN/nested $_cw_selector pull" "$CW_WT1"
+done
+mkdir -p "$CW_MAIN/nested/sub"
+assert_allow "checkout-write (#963): an explicit work tree inside the nested checkout belongs to it" \
+    "git --work-tree=$CW_LINK/nested/sub pull" "$CW_WT1"
+assert_deny_tag "checkout-write (#963): a nested Git directory cannot exempt a work tree owned by the primary" \
+    "git --git-dir=$CW_MAIN/nested/.git --work-tree=$CW_SUB pull" "$CW_WT1" "$_CWT963"
+assert_allow "checkout-write (#963): --work-tree override aimed at the acting worktree allows" \
+    "git -C $CW_MAIN --work-tree $CW_WT1 checkout -- x" "$CW_WT1"
+assert_ask "checkout-write (#963): --work-tree override aimed at a sibling worktree keeps its force-op ask" \
+    "git -C $CW_MAIN --work-tree $CW_WT2 reset --hard" "$CW_WT1"
+assert_allow "checkout-write (#963): apply restoring a patch inside the acting worktree allows" \
+    "git apply $CW_PATCH" "$CW_WT1"
+
+# The primary checkout and the shared metadata can live in unrelated directories.
+CW_SEPARATE=$(mktemp -d)
+CW_PRIMARY="$CW_SEPARATE/primary"
+CW_LINKED="$CW_SEPARATE/linked"
+git init -q -b main --separate-git-dir="$CW_SEPARATE/metadata" "$CW_PRIMARY"
+git -C "$CW_PRIMARY" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m init
+git -C "$CW_PRIMARY" worktree add -q --detach "$CW_LINKED"
+touch "$CW_LINKED/.loom-managed"
+mkdir "$CW_PRIMARY/sub"
+assert_deny_tag "checkout-write (#963): separate metadata identifies the discovered primary" \
+    "git -C '$CW_PRIMARY/sub' pull" "$CW_LINKED" "$_CWT963"
+assert_deny_tag "checkout-write (#963): an explicit work tree in the separate primary is confined" \
+    "git --work-tree='$CW_PRIMARY/sub' checkout -- file" "$CW_LINKED" "$_CWT963"
+assert_allow "checkout-write (#963): separate metadata preserves writes in the linked checkout" \
+    "git pull" "$CW_LINKED"
+assert_allow "checkout-write (#963): separate metadata preserves an independent checkout" \
+    "git -C '$CW_OTHER' pull" "$CW_LINKED"
+assert_allow "checkout-write (#963): separate metadata preserves primary-origin maintenance" \
+    "git pull" "$CW_PRIMARY"
+rm -rf "$CW_SEPARATE"
+
+# ---- Left to their existing guards: operator maintenance originating in the
+# ---- primary checkout itself, or in an unmanaged linked worktree. ----
+assert_allow "checkout-write (#963): 'git pull' typed in the primary checkout allows" \
+    "git pull" "$CW_MAIN"
+assert_allow "checkout-write (#963): -C <main> typed in the primary checkout allows" \
+    "git -C $CW_MAIN checkout develop" "$CW_MAIN"
+assert_allow "checkout-write (#963): -C <main> typed in a subdirectory of the primary checkout allows" \
+    "git -C $CW_MAIN merge develop" "$CW_SUB"
+assert_allow "checkout-write (#963): apply typed in a subdirectory of the primary checkout allows" \
+    "git apply $CW_PATCH" "$CW_SUB"
+assert_allow "checkout-write (#963): -C <main> typed in an unmanaged linked worktree allows" \
+    "git -C $CW_MAIN pull" "$CW_PLAIN"
+assert_ask "checkout-write (#963): reset --hard in the primary checkout keeps its force-op ask" \
+    "git -C $CW_MAIN reset --hard" "$CW_MAIN"
+assert_ask "checkout-write (#963): stash pop in the primary checkout keeps its stash-scope ask" \
+    "git -C $CW_MAIN stash pop" "$CW_MAIN"
+
+# ---- Read-only queries and inspection-only forms keep their previous
+# ---- decisions. ----
+assert_allow "checkout-write (#963): git -C <main> status allows" \
+    "git -C $CW_MAIN status" "$CW_WT1"
+assert_allow "checkout-write (#963): git -C <main> log --oneline allows" \
+    "git -C $CW_MAIN log --oneline" "$CW_WT1"
+assert_allow "checkout-write (#963): git -C <main> diff allows" \
+    "git -C $CW_MAIN diff" "$CW_WT1"
+assert_allow "checkout-write (#963): git -C <main> fetch allows" \
+    "git -C $CW_MAIN fetch" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> log --grep=merge' is not a merge" \
+    "git -C $CW_MAIN log --grep=merge" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> apply --check' is inspection only" \
+    "git -C $CW_MAIN apply --check $CW_PATCH" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> apply --stat' is inspection only" \
+    "git -C $CW_MAIN apply --stat $CW_PATCH" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> apply --numstat' is inspection only" \
+    "git -C $CW_MAIN apply --numstat $CW_PATCH" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> apply --summary' is inspection only" \
+    "git -C $CW_MAIN apply --summary $CW_PATCH" "$CW_WT1"
+assert_allow "checkout-write (#963): a bare 'git -C <main> checkout' only reports state" \
+    "git -C $CW_MAIN checkout" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> checkout -h' prints help" \
+    "git -C $CW_MAIN checkout -h" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> pull --help' prints help" \
+    "git -C $CW_MAIN pull --help" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> merge -h' prints help" \
+    "git -C $CW_MAIN merge -h" "$CW_WT1"
+for _cw_args in 'checkout --help-all' 'apply --help-all' 'stash --help-all'; do
+    assert_allow "checkout-write (#963): $_cw_args prints usage" "git -C '$CW_MAIN' $_cw_args" "$CW_WT1"
+done
+for _cw_args in 'reset --hard -h' 'reset --hard --help-all' 'stash pop -h' 'stash pop --index --help-all'; do
+    assert_ask "checkout-write (#963): $_cw_args retains the force or stash decision" \
+        "git -C '$CW_MAIN' $_cw_args" "$CW_WT1"
+done
+for _cw_args in 'checkout -- --help-all' 'apply -- --help-all' 'reset --hard -- --help-all' \
+                'stash pop -- --help-all' 'checkout --orphan --help-all' 'apply --include --help-all' \
+                'reset --hard --pathspec-from-file --help-all' 'stash pop < --help-all'; do
+    assert_deny_tag "checkout-write (#963): $_cw_args uses the help spelling as data" \
+        "git -C '$CW_MAIN' $_cw_args" "$CW_WT1" "$_CWT963"
+done
+assert_allow "checkout-write (#963): 'git -C <main> stash list' is read-only" \
+    "git -C $CW_MAIN stash list" "$CW_WT1"
+assert_allow "checkout-write (#963): 'git -C <main> push' without a force flag allows" \
+    "git -C $CW_MAIN push origin HEAD" "$CW_WT1"
+assert_ask "checkout-write (#963): 'git -C <main> stash drop' is out of the six and keeps its stash ask" \
+    "git -C $CW_MAIN stash drop" "$CW_WT1"
+assert_ask "checkout-write (#963): 'git -C <main> push --force' keeps its force-op ask" \
+    "git -C $CW_MAIN push --force origin HEAD" "$CW_WT1"
+assert_allow "checkout-write (#963): a quoted git command handed to grep is data" \
+    "grep 'git -C $CW_MAIN pull' file.txt" "$CW_WT1"
+assert_allow "checkout-write (#963): a quoted git command handed to echo is data" \
+    "echo \"git -C $CW_MAIN pull\"" "$CW_WT1"
+assert_allow "checkout-write (#963): a quoted git command in a commit message is data" \
+    "git commit -m \"ran git -C $CW_MAIN pull\"" "$CW_WT1"
+
+# ---- With isolation disabled, the force, stash and primary-checkout guards
+# ---- keep their configured decisions and nothing new denies. ----
+assert_allow_env "checkout-write (#963): REPO_GUARD_WORKTREE_ISOLATION=0 -> pull allows" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $CW_MAIN pull" "$CW_WT1"
+assert_allow_env "checkout-write (#963): REPO_GUARD_WORKTREE_ISOLATION=0 -> checkout allows" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $CW_MAIN checkout develop" "$CW_WT1"
+assert_allow_env "checkout-write (#963): REPO_GUARD_WORKTREE_ISOLATION=0 -> merge allows" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $CW_MAIN merge develop" "$CW_WT1"
+assert_allow_env "checkout-write (#963): REPO_GUARD_WORKTREE_ISOLATION=0 -> apply allows" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $CW_MAIN apply $CW_PATCH" "$CW_WT1"
+assert_allow_env "checkout-write (#963): REPO_GUARD_WORKTREE_ISOLATION=0 -> 'cd <main> && git checkout -- f' allows" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "cd $CW_MAIN && git checkout -- somefile" "$CW_WT1"
+assert_ask_env "checkout-write (#963): REPO_GUARD_WORKTREE_ISOLATION=0 -> reset --hard keeps its force-op ask" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $CW_MAIN reset --hard" "$CW_WT1"
+assert_ask_env "checkout-write (#963): REPO_GUARD_WORKTREE_ISOLATION=0 -> stash pop keeps its stash ask" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $CW_MAIN stash pop" "$CW_WT1"
+assert_allow_env "checkout-write (#963): legacy LOOM_GUARD_WORKTREE_ISOLATION=0 -> pull allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "git -C $CW_MAIN pull" "$CW_WT1"
+assert_deny_env "checkout-write (#963): REPO_GUARD_WORKTREE_ISOLATION=1 forces the deny on" \
+    "REPO_GUARD_WORKTREE_ISOLATION=1" "git -C $CW_MAIN pull" "$CW_WT1"
+
+# ---- A force or stash guard that is disabled still cannot let the write
+# ---- through: confinement is decided first, under its own toggle. ----
+assert_deny_env "checkout-write (#963): forceScope=off -> reset --hard on the primary checkout still denies" \
+    "REPO_FORCE_SCOPE=off" "git -C $CW_MAIN reset --hard" "$CW_WT1"
+assert_deny_env "checkout-write (#963): stashScope off -> stash pop on the primary checkout still denies" \
+    "REPO_GUARD_STASH_SCOPE=0" "git -C $CW_MAIN stash pop" "$CW_WT1"
+assert_deny_env "checkout-write (#963): forceScope=off and stashScope off -> pull still denies" \
+    "REPO_FORCE_SCOPE=off REPO_GUARD_STASH_SCOPE=0" "git -C $CW_MAIN pull" "$CW_WT1"
+# Controls: with both guards disabled and isolation on, the same two commands
+# typed in the primary checkout are allowed -- no accidental new deny.
+assert_allow_env "checkout-write (#963): forceScope=off -> reset --hard typed in the primary checkout allows" \
+    "REPO_FORCE_SCOPE=off" "git -C $CW_MAIN reset --hard" "$CW_MAIN"
+assert_allow_env "checkout-write (#963): stashScope off -> stash pop typed in the primary checkout allows" \
+    "REPO_GUARD_STASH_SCOPE=0" "git -C $CW_MAIN stash pop" "$CW_MAIN"
+
+# ---- An unresolved destination follows the conservative confinement policy:
+# ---- an operand this guard cannot resolve statically fails closed. ----
+assert_deny_tag "checkout-write (#963): -C built from an unassigned variable fails closed" \
+    "git -C \"\$CW_UNSET_VAR\" pull" "$CW_WT1" "$_CWU963"
+assert_deny_tag "checkout-write (#963): an untracked cd before a merge fails closed" \
+    "cd \"\$CW_UNSET_VAR\" && git merge develop" "$CW_WT1" "$_CWU963"
+assert_deny_tag "checkout-write (#963): --work-tree built from an unassigned variable fails closed" \
+    "git --work-tree \"\$CW_UNSET_VAR\" reset --hard" "$CW_WT1" "$_CWU963"
+assert_deny_tag "checkout-write (#963): -C from a command substitution fails closed" \
+    "git -C \$(dirname \$CW_MAIN) pull" "$CW_WT1" "$_CWU963"
+assert_allow_env "checkout-write (#963): the unresolved -C allows with isolation disabled" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C \"\$CW_UNSET_VAR\" pull" "$CW_WT1"
+# A same-command literal declaration resolves, exactly as it does for the
+# write idioms (#293), and the resolved path is what gets judged.
+assert_deny_tag "checkout-write (#963): a same-command literal resolving into the primary checkout denies" \
+    "CW_TARGET=\"$CW_MAIN\"; git -C \"\$CW_TARGET\" pull" "$CW_WT1" "$_CWT963"
+assert_allow "checkout-write (#963): a same-command literal resolving into the acting worktree allows" \
+    "CW_TARGET=\"$CW_WT1\"; git -C \"\$CW_TARGET\" pull" "$CW_WT1"
+# A directory git itself cannot resolve is one the command cannot write.
+assert_allow "checkout-write (#963): -C at a missing directory allows (git itself refuses it)" \
+    "git -C /nonexistent/loom-963 pull" "$CW_WT1"
+assert_allow "checkout-write (#963): -C at a directory outside any repository allows" \
+    "git -C $CW_NOREPO pull" "$CW_WT1"
+assert_ask "checkout-write (#963): -C at a missing directory with --git-dir set keeps its stash ask" \
+    "git -C /nonexistent/loom-963 --git-dir=$CW_MAIN/.git stash pop" "$CW_WT1"
 
 # ---- Equivalence test (acceptance criterion): the canonical implementation
 # ---- and Loom's vendored .loom/hooks/guard-destructive-generic.sh must reach
@@ -6696,18 +7214,27 @@ assert_allow "stash: bare 'git stash' is a push, never asks" \
     "git stash" "$STASH_MAIN"
 
 # cd-prefix threading: scope resolves against the cd TARGET, not the hook cwd.
-assert_ask "stash: 'cd <main> && git stash pop' from a worktree asks" \
-    "cd $STASH_MAIN && git stash pop" "$STASH_WT"
+# repo#963: `stash pop` is one of the six work-tree-writing forms, so from the
+# managed worktree every shape below that reaches the MAIN checkout now denies
+# under checkout-write confinement before the stash ask. The -C / cd /
+# --git-dir threading this block exists for is therefore read with isolation
+# disabled, and `stash drop` / `stash clear` (not among the six) keep their ask.
+assert_deny_tag "963: 'cd <main> && git stash pop' from a worktree denies as confinement" \
+    "cd $STASH_MAIN && git stash pop" "$STASH_WT" "worktree-write-confinement"
+assert_ask_env "stash: 'cd <main> && git stash pop' from a worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "cd $STASH_MAIN && git stash pop" "$STASH_WT"
 
 # repo#194 -- `git -C <path>` threading, the shape that escaped entirely.
-assert_ask "stash (#194): 'git -C <main> stash pop' from a worktree asks" \
-    "git -C $STASH_MAIN stash pop" "$STASH_WT"
+assert_deny_tag "963: 'git -C <main> stash pop' from a worktree denies as confinement" \
+    "git -C $STASH_MAIN stash pop" "$STASH_WT" "worktree-write-confinement"
+assert_ask_env "stash (#194): 'git -C <main> stash pop' from a worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $STASH_MAIN stash pop" "$STASH_WT"
 assert_ask "stash (#194): 'git -C <main> stash drop' from a worktree asks" \
     "git -C $STASH_MAIN stash drop" "$STASH_WT"
 assert_ask "stash (#194): 'git -C <main> stash clear' from a worktree asks" \
     "git -C $STASH_MAIN stash clear" "$STASH_WT"
-assert_ask "stash (#194): -c k=v before -C still resolves the -C target" \
-    "git -c user.name=x -C $STASH_MAIN stash pop" "$STASH_WT"
+assert_ask_env "stash (#194): -c k=v before -C still resolves the -C target (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -c user.name=x -C $STASH_MAIN stash pop" "$STASH_WT"
 
 # Must NOT over-block: operating on a worktree stack from the main checkout is
 # not the hazard this guard exists for.
@@ -6719,14 +7246,14 @@ assert_allow "stash (#194): 'git -C <main> stash list' stays read-only" \
 # repo#202 -- --git-dir/--work-tree flags and a leading GIT_DIR=/GIT_WORK_TREE=
 # assignment run, the two shapes that still reached the main checkout's stash
 # stack after #194's -C/cd threading landed.
-assert_ask "stash (#202): '--git-dir=/--work-tree=' (= form) from a worktree asks" \
-    "git --git-dir=$STASH_MAIN/.git --work-tree=$STASH_MAIN stash pop" "$STASH_WT"
+assert_ask_env "stash (#202): '--git-dir=/--work-tree=' (= form) from a worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --git-dir=$STASH_MAIN/.git --work-tree=$STASH_MAIN stash pop" "$STASH_WT"
 assert_ask "stash (#202): '--git-dir/--work-tree' (space-separated form) from a worktree asks" \
     "git --git-dir $STASH_MAIN/.git --work-tree $STASH_MAIN stash drop" "$STASH_WT"
 assert_ask "stash (#202): '--git-dir=/--work-tree=' with stash clear asks" \
     "git --git-dir=$STASH_MAIN/.git --work-tree=$STASH_MAIN stash clear" "$STASH_WT"
-assert_ask "stash (#202): leading GIT_DIR=/GIT_WORK_TREE= env-prefix from a worktree asks" \
-    "GIT_DIR=$STASH_MAIN/.git GIT_WORK_TREE=$STASH_MAIN git stash pop" "$STASH_WT"
+assert_ask_env "stash (#202): leading GIT_DIR=/GIT_WORK_TREE= env-prefix from a worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "GIT_DIR=$STASH_MAIN/.git GIT_WORK_TREE=$STASH_MAIN git stash pop" "$STASH_WT"
 assert_ask "stash (#202): leading GIT_DIR=/GIT_WORK_TREE= env-prefix with stash drop asks" \
     "GIT_DIR=$STASH_MAIN/.git GIT_WORK_TREE=$STASH_MAIN git stash drop" "$STASH_WT"
 assert_ask "stash (#202): leading GIT_DIR=/GIT_WORK_TREE= env-prefix with stash clear asks" \
@@ -6750,30 +7277,32 @@ assert_allow "stash (#202): GIT_DIR=... stash list stays read-only" \
 # every one of these reached the MAIN checkout's stash stack while the guard
 # saw a mismatch and fell through to a silent allow. The probes now run under
 # `-C <effective cwd>`, asking git the same question the command asks.
-assert_ask "stash (#204): GIT_DIR= env-prefix + '-C <main>' (no work-tree) from a worktree asks" \
-    "GIT_DIR=$STASH_MAIN/.git git -C $STASH_MAIN stash pop" "$STASH_WT"
-assert_ask "stash (#204): '--git-dir=' BEFORE '-C <main>' (no work-tree) from a worktree asks" \
-    "git --git-dir=$STASH_MAIN/.git -C $STASH_MAIN stash pop" "$STASH_WT"
-assert_ask "stash (#204): '-C <main>' BEFORE '--git-dir=' (no work-tree) from a worktree asks" \
-    "git -C $STASH_MAIN --git-dir=$STASH_MAIN/.git stash pop" "$STASH_WT"
+assert_deny_tag "963: GIT_DIR= env-prefix + '-C <main>' stash pop denies as confinement" \
+    "GIT_DIR=$STASH_MAIN/.git git -C $STASH_MAIN stash pop" "$STASH_WT" "worktree-write-confinement"
+assert_ask_env "stash (#204): GIT_DIR= env-prefix + '-C <main>' (no work-tree) from a worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "GIT_DIR=$STASH_MAIN/.git git -C $STASH_MAIN stash pop" "$STASH_WT"
+assert_ask_env "stash (#204): '--git-dir=' BEFORE '-C <main>' (no work-tree) from a worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --git-dir=$STASH_MAIN/.git -C $STASH_MAIN stash pop" "$STASH_WT"
+assert_ask_env "stash (#204): '-C <main>' BEFORE '--git-dir=' (no work-tree) from a worktree asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $STASH_MAIN --git-dir=$STASH_MAIN/.git stash pop" "$STASH_WT"
 assert_ask "stash (#204): '-C <main>' + space-separated '--git-dir' (no work-tree) with stash drop asks" \
     "git -C $STASH_MAIN --git-dir $STASH_MAIN/.git stash drop" "$STASH_WT"
 assert_ask "stash (#204): GIT_DIR= env-prefix + '-C <main>' (no work-tree) with stash clear asks" \
     "GIT_DIR=$STASH_MAIN/.git git -C $STASH_MAIN stash clear" "$STASH_WT"
-assert_ask "stash (#204): 'cd <main> && GIT_DIR=<main>/.git git stash pop' (no work-tree) asks" \
-    "cd $STASH_MAIN && GIT_DIR=$STASH_MAIN/.git git stash pop" "$STASH_WT"
+assert_ask_env "stash (#204): 'cd <main> && GIT_DIR=<main>/.git git stash pop' (no work-tree) asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "cd $STASH_MAIN && GIT_DIR=$STASH_MAIN/.git git stash pop" "$STASH_WT"
 
 # A RELATIVE --git-dir/GIT_DIR value must resolve against the POST--C cwd, the
 # way git itself does (verified against git 2.43 for all three orders below).
 # The parser used to resolve the env-prefix pair before the -C loop ran, which
 # pinned a relative GIT_DIR to the pre--C directory and lost the main-checkout
 # match entirely.
-assert_ask "stash (#204): RELATIVE GIT_DIR= env-prefix + '-C <main>' asks" \
-    "GIT_DIR=.git git -C $STASH_MAIN stash pop" "$STASH_WT"
-assert_ask "stash (#204): RELATIVE '--git-dir=' BEFORE '-C <main>' asks" \
-    "git --git-dir=.git -C $STASH_MAIN stash pop" "$STASH_WT"
-assert_ask "stash (#204): RELATIVE '--git-dir=' AFTER '-C <main>' asks" \
-    "git -C $STASH_MAIN --git-dir=.git stash pop" "$STASH_WT"
+assert_ask_env "stash (#204): RELATIVE GIT_DIR= env-prefix + '-C <main>' asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "GIT_DIR=.git git -C $STASH_MAIN stash pop" "$STASH_WT"
+assert_ask_env "stash (#204): RELATIVE '--git-dir=' BEFORE '-C <main>' asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --git-dir=.git -C $STASH_MAIN stash pop" "$STASH_WT"
+assert_ask_env "stash (#204): RELATIVE '--git-dir=' AFTER '-C <main>' asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $STASH_MAIN --git-dir=.git stash pop" "$STASH_WT"
 assert_ask "stash (#204): RELATIVE GIT_DIR=/GIT_WORK_TREE= pair + '-C <main>' asks" \
     "GIT_DIR=.git GIT_WORK_TREE=. git -C $STASH_MAIN stash drop" "$STASH_WT"
 
@@ -6844,9 +7373,11 @@ assert_ask_reason_matches "stash guidance: standalone main checkout gets a plain
     "git stash drop" "git worktree add --detach" "$SG_MAIN"
 assert_ask_reason_matches "stash guidance: main baseline helpers require Loom in the main checkout" \
     "git stash drop" "If .*worktree\.sh is installed.*stash-push main" "$SG_MAIN"
-# The same message is produced when the main checkout is reached via -C from a worktree.
-assert_ask_reason_matches "stash guidance: 'git -C <main> stash pop' from a worktree names 'worktree.sh stash-push main'" \
-    "git -C $SG_MAIN stash pop" "worktree\.sh stash-push main" "$SG_WT"
+# The same message is produced when the main checkout is reached via -C from a
+# worktree -- with isolation disabled: on (the default) that request is a
+# checkout-write confinement deny first (repo#963).
+assert_ask_reason_matches_env "stash guidance: 'git -C <main> stash pop' from a worktree names 'worktree.sh stash-push main' (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C $SG_MAIN stash pop" "worktree\.sh stash-push main" "$SG_WT"
 
 # The replacement pair is guard-transparent (no raw `git stash pop|drop|clear`).
 assert_allow "stash guidance: 'worktree.sh stash-push main' is ungated in the main checkout" \
@@ -6874,7 +7405,9 @@ assert_ask_reason_matches "stash guidance: wrapper distinguishes failed and disa
 SG_WRAP_ROOT=$(cd "$SG_WRAP_MAIN" && pwd -P)
 printf -v SG_PREVIEW "bash %q --repo %q --dry-run --index 'stash@{1}'" \
     "$SG_WRAP_ROOT/.loom/scripts/safe-stash-pop.sh" "$SG_WRAP_ROOT"
-SG_OUTPUT=$(run_guard "git -C \"$SG_WRAP_MAIN\" stash pop --index 'stash@{1}'" "$SG_WRAP_WT")
+# repo#963: read with isolation disabled -- on, the worktree-originated pop
+# aimed at the main checkout is a checkout-write confinement deny.
+SG_OUTPUT=$(run_guard_env "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C \"$SG_WRAP_MAIN\" stash pop --index 'stash@{1}'" "$SG_WRAP_WT")
 if jq -e --arg preview "$SG_PREVIEW" '.hookSpecificOutput |
     .permissionDecision == "ask" and (.permissionDecisionReason | split("\n") | index($preview) != null)' \
     <<< "$SG_OUTPUT" >/dev/null; then
@@ -7039,10 +7572,18 @@ echo -e "${YELLOW}--- whitespace in a -C/-c value (#194 review) ---${NC}"
 
 IFS=$'\t' read -r STASHWS_MAIN STASHWS_WT <<< "$(make_wt_confinement_repo_spaced)"
 
-assert_ask "stash (#194): -C with a DOUBLE-QUOTED path containing a space asks" \
-    "git -C \"$STASHWS_MAIN\" stash pop" "$STASHWS_WT"
-assert_ask "stash (#194): -C with a SINGLE-QUOTED path containing a space asks" \
-    "git -C '$STASHWS_MAIN' stash pop" "$STASHWS_WT"
+# repo#963: a pop from the managed worktree that reaches the spaced main
+# checkout is a checkout-write confinement deny before the stash ask, so the
+# whitespace-in-a-quoted-value threading these cases pin is read with
+# isolation disabled; the deny itself is pinned for both quote styles.
+assert_deny_tag "stash (#194, #963): -C with a DOUBLE-QUOTED spaced <main> stash pop denies as confinement" \
+    "git -C \"$STASHWS_MAIN\" stash pop" "$STASHWS_WT" "worktree-write-confinement"
+assert_deny_tag "stash (#194, #963): -C with a SINGLE-QUOTED spaced <main> stash pop denies as confinement" \
+    "git -C '$STASHWS_MAIN' stash pop" "$STASHWS_WT" "worktree-write-confinement"
+assert_ask_env "stash (#194): -C with a DOUBLE-QUOTED path containing a space asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C \"$STASHWS_MAIN\" stash pop" "$STASHWS_WT"
+assert_ask_env "stash (#194): -C with a SINGLE-QUOTED path containing a space asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C '$STASHWS_MAIN' stash pop" "$STASHWS_WT"
 assert_ask "stash (#194): a -c value containing a space does not break the gate" \
     'git -c user.name="John Doe" stash pop' "$STASHWS_MAIN"
 assert_allow "stash (#194): -C at a worktree from a spaced main still does not ask" \
@@ -7054,12 +7595,12 @@ assert_allow "stash (#194): stash list in a spaced main stays read-only" \
 # --work-tree= and a GIT_DIR=/GIT_WORK_TREE= env-prefix, mirroring the -C cases
 # directly above (make_wt_confinement_repo_spaced(), same fixture #194 review
 # added).
-assert_ask "stash (#202): --git-dir=/--work-tree= with a DOUBLE-QUOTED path containing a space asks" \
-    "git --git-dir=\"$STASHWS_MAIN/.git\" --work-tree=\"$STASHWS_MAIN\" stash pop" "$STASHWS_WT"
-assert_ask "stash (#202): --git-dir=/--work-tree= with a SINGLE-QUOTED path containing a space asks" \
-    "git --git-dir='$STASHWS_MAIN/.git' --work-tree='$STASHWS_MAIN' stash pop" "$STASHWS_WT"
-assert_ask "stash (#202): GIT_DIR=/GIT_WORK_TREE= env-prefix with a DOUBLE-QUOTED path containing a space asks" \
-    "GIT_DIR=\"$STASHWS_MAIN/.git\" GIT_WORK_TREE=\"$STASHWS_MAIN\" git stash pop" "$STASHWS_WT"
+assert_ask_env "stash (#202): --git-dir=/--work-tree= with a DOUBLE-QUOTED path containing a space asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --git-dir=\"$STASHWS_MAIN/.git\" --work-tree=\"$STASHWS_MAIN\" stash pop" "$STASHWS_WT"
+assert_ask_env "stash (#202): --git-dir=/--work-tree= with a SINGLE-QUOTED path containing a space asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git --git-dir='$STASHWS_MAIN/.git' --work-tree='$STASHWS_MAIN' stash pop" "$STASHWS_WT"
+assert_ask_env "stash (#202): GIT_DIR=/GIT_WORK_TREE= env-prefix with a DOUBLE-QUOTED path containing a space asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "GIT_DIR=\"$STASHWS_MAIN/.git\" GIT_WORK_TREE=\"$STASHWS_MAIN\" git stash pop" "$STASHWS_WT"
 assert_allow "stash (#202): --git-dir=/--work-tree= at a worktree from a spaced main still does not ask" \
     "git --git-dir=\"$STASHWS_WT/.git\" --work-tree=\"$STASHWS_WT\" stash pop" "$STASHWS_MAIN"
 assert_allow "stash (#202): --git-dir=... stash list in a spaced main stays read-only" \
@@ -7068,10 +7609,10 @@ assert_allow "stash (#202): --git-dir=... stash list in a spaced main stays read
 # repo#204 review -- the -C + --git-dir (no --work-tree) shape, with the same
 # quoted spaced paths, so the new `-C <effective cwd>` threading in the probe
 # is pinned against quote-aware resolution too.
-assert_ask "stash (#204): '-C' + '--git-dir=' (no work-tree) with QUOTED spaced paths asks" \
-    "git -C \"$STASHWS_MAIN\" --git-dir=\"$STASHWS_MAIN/.git\" stash pop" "$STASHWS_WT"
-assert_ask "stash (#204): GIT_DIR= env-prefix + '-C' with QUOTED spaced paths asks" \
-    "GIT_DIR=\"$STASHWS_MAIN/.git\" git -C \"$STASHWS_MAIN\" stash pop" "$STASHWS_WT"
+assert_ask_env "stash (#204): '-C' + '--git-dir=' (no work-tree) with QUOTED spaced paths asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "git -C \"$STASHWS_MAIN\" --git-dir=\"$STASHWS_MAIN/.git\" stash pop" "$STASHWS_WT"
+assert_ask_env "stash (#204): GIT_DIR= env-prefix + '-C' with QUOTED spaced paths asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "GIT_DIR=\"$STASHWS_MAIN/.git\" git -C \"$STASHWS_MAIN\" stash pop" "$STASHWS_WT"
 assert_allow "stash (#204): '-C' + '--git-dir=' at a worktree from a spaced main still does not ask" \
     "git -C \"$STASHWS_WT\" --git-dir=\"$STASHWS_WT/.git\" stash pop" "$STASHWS_MAIN"
 
@@ -9684,10 +10225,14 @@ done
 mkdir -p "$F612_FEAT/+1"
 for _cwd626 in "$F612_MAIN" "$F612_WT"; do
     _w626=main; [[ "$_cwd626" == "$F612_WT" ]] && _w626=worktree
+    # repo#963: from the managed worktree the unresolved cwd is a checkout-write
+    # deny for reset --hard, so that ask is read with isolation disabled there.
+    _iso626=""
+    [[ "$_w626" == worktree ]] && _iso626="REPO_GUARD_WORKTREE_ISOLATION=0"
     for _p626 in 'cd +1' 'cd +0' 'cd -1' "cd '+1'" 'cd -- -1' 'cd -- +1' 'cd -P +1' 'cd ~+1' 'cd ~-1' 'pushd' 'popd'; do
         for _sep in '; ' ' && '; do
             assert_fo612 ask force-op:unknown-cwd "repo#626 (cwd=$_w626): cd <feat>; ${_p626}${_sep}reset --hard asks" \
-                "$P612" "$_cwd626" "cd $F612_FEAT; ${_p626}${_sep}git reset --hard"
+                "$P612 $_iso626" "$_cwd626" "cd $F612_FEAT; ${_p626}${_sep}git reset --hard"
         done
         assert_fo612 ask force-op:unknown-cwd "repo#626 (cwd=$_w626): cd <feat>; ${_p626} && push --force HEAD asks" \
             "$P612" "$_cwd626" "cd $F612_FEAT; ${_p626} && git push --force origin HEAD"
@@ -9697,8 +10242,14 @@ for _cwd626 in "$F612_MAIN" "$F612_WT"; do
         "$P612" "$_cwd626" "cd $F612_FEAT; cd ./+1 && git reset --hard"
     assert_fo612 allow - "repo#626 control (cwd=$_w626): cd <feat>/+1 && reset --hard allowed" \
         "$P612" "$_cwd626" "cd $F612_FEAT/+1 && git reset --hard"
+    if [[ -n "$_iso626" ]]; then
+        assert_fo612 deny worktree-write-confinement-unknown-cwd "repo#963 (cwd=$_w626): cd <feat>; cd +1; reset --hard fails closed" \
+            "$P612" "$_cwd626" "cd $F612_FEAT; cd +1; git reset --hard"
+        assert_fo612 deny worktree-write-confinement-unknown-cwd "repo#963 (cwd=$_w626): cd <feat>; popd && reset --hard fails closed" \
+            "$P612" "$_cwd626" "cd $F612_FEAT; popd && git reset --hard"
+    fi
 done
-unset _cwd626 _w626 _p626 _sep
+unset _cwd626 _w626 _p626 _sep _iso626
 
 # -- repo#633: git behind a transparent command wrapper --
 # parse_force_ops() only stripped a leading sudo, so `command git reset
@@ -9753,12 +10304,21 @@ for _c633 in 'env -C "$D" git reset --hard' 'env GIT_DIR=$X git reset --hard' 'e
 done
 # Worktree --work-tree parity with #632: a wrapper never turns the reset of
 # the main checkout from a managed worktree into an allow.
-assert_fo612 ask - "repo#633 (cwd=worktree): env git --work-tree <main> reset --hard asks" \
+# repo#963: these are checkout-write confinement denies on the default
+# settings (the wrapped git still writes the main checkout); the force-op
+# verdicts are read with isolation disabled.
+assert_fo612 deny worktree-write-confinement "repo#963 (cwd=worktree): env git --work-tree <main> reset --hard denies" \
     "$P612" "$F612_WT" "env git --work-tree $F612_MAIN reset --hard origin/main"
-assert_fo612 ask - "repo#633 (cwd=worktree): env GIT_WORK_TREE=<main> git reset --hard asks" \
+assert_fo612 deny worktree-write-confinement "repo#963 (cwd=worktree): env GIT_WORK_TREE=<main> git reset --hard denies" \
     "$P612" "$F612_WT" "env GIT_WORK_TREE=$F612_MAIN git reset --hard origin/main"
-assert_fo612 ask force-op:protected "repo#633 (cwd=worktree): env -C <main> git reset --hard asks" \
+assert_fo612 deny worktree-write-confinement "repo#963 (cwd=worktree): env -C <main> git reset --hard denies" \
     "$P612" "$F612_WT" "env -C $F612_MAIN git reset --hard"
+assert_fo612 ask - "repo#633 (cwd=worktree): env git --work-tree <main> reset --hard asks (isolation off)" \
+    "$P612 REPO_GUARD_WORKTREE_ISOLATION=0" "$F612_WT" "env git --work-tree $F612_MAIN reset --hard origin/main"
+assert_fo612 ask - "repo#633 (cwd=worktree): env GIT_WORK_TREE=<main> git reset --hard asks (isolation off)" \
+    "$P612 REPO_GUARD_WORKTREE_ISOLATION=0" "$F612_WT" "env GIT_WORK_TREE=$F612_MAIN git reset --hard origin/main"
+assert_fo612 ask force-op:protected "repo#633 (cwd=worktree): env -C <main> git reset --hard asks (isolation off)" \
+    "$P612 REPO_GUARD_WORKTREE_ISOLATION=0" "$F612_WT" "env -C $F612_MAIN git reset --hard"
 # Controls: non-destructive wrapped commands, scratch clones and the feature
 # branch keep their verdicts; a command -v lookup runs nothing.
 for _c633 in 'env git status' 'command git log' 'nohup git fetch' 'env FOO=1 git status' 'command -v git' \
@@ -9822,10 +10382,18 @@ _F608_UNK="cannot resolve statically"
 _F608_DET="force operation on a detached or unresolved branch"
 
 # <allow|ask> <reason-needle or ""> <description> <mode> <cwd> <command>
+#
+# repo#963: a case whose cwd is the managed worktree is run with isolation
+# disabled. On the default settings a reset aimed at the main checkout from
+# there is a checkout-write confinement deny before the force-op scan, and
+# the verdicts this block pins are the force-scope ones; the deny itself is
+# asserted separately at the end of the block.
 assert_f608() {
     local want="$1" needle="$2" desc="$3" mode="$4" cwd="$5" cmd="$6" out got reason
+    local -a _iso608=()
+    [[ "$cwd" == "$F608_WT" ]] && _iso608=(REPO_GUARD_WORKTREE_ISOLATION=0)
     TOTAL=$((TOTAL + 1))
-    out=$(make_input "$cmd" "$cwd" | env LOOM_FORCE_SCOPE="$mode" "$GUARD" 2>&1) || true
+    out=$(make_input "$cmd" "$cwd" | env LOOM_FORCE_SCOPE="$mode" ${_iso608[@]+"${_iso608[@]}"} "$GUARD" 2>&1) || true
     got=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
     [[ -z "$got" ]] && got=allow
     reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
@@ -9910,6 +10478,24 @@ for _c608 in "$F608_MAIN" "$F608_WT"; do
     assert_f608 allow "" "#608 (cwd=$_w608): heredoc body mentioning a spaced -C reset is inert" \
         protected "$_c608" "cat <<'EOF'"$'\n'"git -C '$F608_MAIN' reset --hard"$'\n'"EOF"
 done
+# repo#963: the same spellings from the managed worktree, isolation on (the
+# default). A -C that resolves to the main checkout denies as confinement
+# whatever its quoting; one that cannot be resolved fails closed.
+for _c963 in "git -C '$F608_MAIN' reset --hard" "git -C \"$F608_MAIN\" reset --hard" \
+            "git -C $_F608_ESC_MAIN reset --hard" "git -C $F608_BASE/'main dir' reset --hard" \
+            "git -c 'user.name=a b' -C '$F608_MAIN' --no-pager reset --hard" \
+            "git -C $F608_BASE -C 'main dir' reset --hard" "git -C '' -C '$F608_MAIN' reset --hard" \
+            "git -C '$F608_WT' -C '$F608_MAIN' reset --hard" "git -C '../../..' reset --hard" \
+            "cd $F608_BASE && git -C 'main dir' reset --hard"; do
+    assert_deny_tag "#963 (cwd=worktree): $_c963 denies as confinement" \
+        "$_c963" "$F608_WT" "worktree-write-confinement"
+done
+for _c963 in 'git -C "$X" reset --hard' "git -C '$F608_WT'* reset --hard" 'git -C ~nobody/x reset --hard' \
+            "git -C \"\$(cd '$F608_MAIN' && pwd)\" reset --hard" "git -C \$(cd '$F608_MAIN' && pwd) reset --hard"; do
+    assert_deny_tag "#963 (cwd=worktree): $_c963 fails closed on the unresolved -C" \
+        "$_c963" "$F608_WT" "worktree-write-confinement-unknown-cwd"
+done
+unset _c963
 # Relative -C resolves against the process cwd (from the worktree: ../../..
 # is the main checkout; after a literal cd into the base: 'main dir').
 assert_f608 ask "$_F608_PROT" "#608: relative -C '../../..' from the worktree asks (protected)" \
@@ -10378,7 +10964,12 @@ EOF
 )"'
 assert_ask "loom#6056: unquoted cat-heredoc piped to bash still asks" \
     "cat <<EOF | bash"$'\n'"${_P_RESET}"$'\n'"EOF"
-assert_ask "loom#6056: unquoted cat-heredoc captured by eval still asks" \
+# repo#963: read with isolation disabled. When the suite itself runs inside a
+# Loom-managed worktree (a Builder's worktree), the default cwd is managed and
+# the eval-hidden reset has an unresolved cwd, which is a checkout-write
+# confinement deny there. The ask this case pins is the force-op one.
+assert_ask_env "loom#6056: unquoted cat-heredoc captured by eval still asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" \
     'eval "$(cat <<EOF
 '"${_P_RESET}"'
 EOF
