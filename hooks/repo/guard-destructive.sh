@@ -10068,30 +10068,20 @@ function shell_unquote(tok,   out, i, n, c, q) {
     return out
 }
 
-# Index in s of the ")" that closes the "$( ... )" whose body starts at i, or
-# 0 when the body is not closed in s (repo#1064). QUOTE-BLIND, like both walks
-# that call it; #1007 is where such a walk gets a quote state of its own. A
-# parenthesis counts unless it sits inside a braced parameter expansion,
-# which bash pairs before it reads anything else in the word: that expansion
-# is stepped over whole (shell_brace_end). "\$" is a literal dollar sign, so
-# "\${" opens no expansion and the ")" after it still closes the body. An
-# expansion that never closes leaves the body without a reliable end: 0.
-function shell_body_end(s, i,   n, j, c, dep, k, b) {
-    n = length(s); dep = 1; j = i
-    while (j <= n) {
+# Keep the existing paren count for ordinary bodies (#1007). On the first
+# possible braced expansion, re-read this body with its own quoting context:
+# a literal ${ takes no matching brace. Reuse the character array across
+# substitutions in this input.
+function shell_body_end(s, i, C,   n, j, c, dep) {
+    n = length(s); dep = 1
+    for (j = i; j <= n; j++) {
         c = substr(s, j, 1)
         if (c == "(") dep++
-        else if (c == ")") { dep--; if (dep == 0) return j }
+        else if (c == ")") { if (--dep == 0) return j }
         else if (c == "$" && substr(s, j + 1, 1) == "{") {
-            b = j - 1
-            while (b >= 1 && substr(s, b, 1) == "\\") b--
-            if ((j - 1 - b) % 2 == 0) {
-                k = shell_brace_end(s, j + 1)
-                if (k == 0) return 0
-                j = k + 1; continue
-            }
+            if (!(1 in C)) split(s, C, "")
+            return shell_span_end(C, n, i, ")")
         }
-        j++
     }
     return 0
 }
@@ -10105,7 +10095,7 @@ function shell_body_end(s, i,   n, j, c, dep, k, b) {
 #
 # The end of a body is found by shell_body_end(), so a parenthesis inside a
 # braced parameter expansion does not end it (repo#1064).
-function shell_extract_subst(s, depth,   out, n, i, c, q, j, inner) {
+function shell_extract_subst(s, depth,   out, n, i, c, q, j, inner, C) {
     out = ""; n = length(s); i = 1; q = ""
     while (i <= n) {
         c = substr(s, i, 1)
@@ -10119,7 +10109,7 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, j, inner) {
             if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
         }
         if (c == "$" && substr(s, i + 1, 1) == "(") {
-            j = shell_body_end(s, i + 2)
+            j = shell_body_end(s, i + 2, C)
             if (j == 0) { out = out c; i++; continue }
             inner = substr(s, i + 2, j - i - 2)
             out = out shell_substitution(inner, depth)
@@ -10199,102 +10189,46 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c
     return cnt
 }
 
-# Index in s of the "}" that closes the braced parameter expansion whose "{"
-# is s[i] (the byte after its "$"), or 0 when it never closes in s (repo#1064).
-#
-# To a walk that is finding the end of something else -- a "$( ... )" body,
-# the structural parentheses of a line -- the whole expansion is ONE WORD.
-# bash pairs its braces first, so a parenthesis, a quote or an operator inside
-# it is DATA. In
-#     echo "$(echo ${y//)/} ; git read-tree HEAD)"
-# the ")" in ${y//)/} does not close the substitution, and the body runs the
-# command after ";". A paren count that does not read the brace cut that body
-# at the ")" and left the rest of it inside the double quote, as inert text.
-#
-# The rules are the ones bash ends an expansion by (measured on bash 5.2.21,
-# in and outside double quotes, over every word of up to four quotes and
-# letters in front of the brace):
-#   - the expansion ends at the first "}" that is neither escaped nor quoted.
-#     Only "${" nests (${x:-${y}}); a bare "{" does not, so ${x:-{a}} ends at
-#     the first "}";
-#   - a backslash escapes the next byte, and a "}" it escapes is data. Between
-#     single quotes it is an ordinary byte;
-#   - each quote kind quotes, and a "}" inside quotes is data (${x:-"a}"}),
-#     a double quote inside a double-quoted string included. Between quotes of
-#     the other kind a quote is data;
-#   - a quote, a backquote or a "$( ... )" that never closes leaves the
-#     expansion without an end. bash refuses such a word as well;
-#   - a "$( ... )" or backquote span inside the expansion is stepped over by
-#     shell_brace_subst_end(), quotes followed, so a "}" or a quote in it is
-#     not read as one of the expansion (${x:-$(echo "}")}).
-#
-# SAFETY DIRECTION. Where this ends EARLIER than bash does, the caller walks
-# the rest of the expansion as code: that can ask about inert text. Where it
-# ends LATER, the caller skips bytes bash reads as code, so every rule above
-# is the bash one and none is looser. A nested substitution is read with the
-# quote rules of #1007 and without the case patterns of #1040; those are the
-# shapes that can end late, and the callers scan such text again as a body of
-# its own once they have that body.
-#
-# FAIL-CLOSED. 0 hands the caller an expansion with no reliable end, and each
-# caller then treats the span it was closing as unterminated -- the fallback
-# it already has for an unclosed "$( ... )". bash stops at such an expansion
-# and runs nothing.
-#
-# Indexing is substr()/length() throughout: the convention of shell_body_end()
-# and shell_extract_subst(), which the index scan runs without the byte
-# locale. The primary-checkout scan runs in the byte locale, where both agree
-# with its split(s, C, "") arrays.
-#
-# Index in s of the ")" that closes the "$( ... )" whose body starts at i
-# (kind ")"), or of the backquote that closes the span starting at i
-# (kind backquote), or 0 when it never closes. The model of pcm_close():
-# quotes followed, a backslash escaping the next byte, substitutions nested,
-# and a braced expansion one word.
-function shell_brace_subst_end(s, i, kind,   n, c, q, dep, j) {
-    n = length(s); dep = 0; q = ""
+# Find the closing delimiter of a command substitution, backquote or braced
+# parameter expansion (repo#1064). i is the first character of its body.
+# Each nested span gets a fresh quote context; a backquote only honors escapes.
+# A bare opening brace is ordinary data. Only a live dollar can open a nested
+# expansion. Return 0 if the span never closes. C is shared with nested walks
+# so every index is in the original input and character lookup is constant time.
+function shell_span_end(C, n, i, end_char,   c, q, depth, nested, j) {
+    q = ""; depth = 1
     while (i <= n) {
-        c = substr(s, i, 1)
-        if (q == SQ) { if (c == SQ) q = ""; i++; continue }
+        c = C[i]
+        if (end_char == "`") {
+            if (c == "`") return i
+            i += (c == "\\" ? 2 : 1); continue
+        }
+        if (q == SQ || q == "A") {
+            if (q == "A" && c == "\\") { i += 2; continue }
+            if (c == SQ) q = ""
+            i++; continue
+        }
         if (c == "\\") { i += 2; continue }
-        if (kind == "`") { if (c == "`") return i; i++; continue }
-        if (c == DQ) { q = (q == DQ) ? "" : DQ; i++; continue }
-        if (c == SQ && q == "") { q = SQ; i++; continue }
-        if (c == "`") { j = shell_brace_subst_end(s, i + 1, "`"); if (j == 0) return 0; i = j + 1; continue }
-        if (c == "$" && substr(s, i + 1, 1) == "(") { j = shell_brace_subst_end(s, i + 2, ")"); if (j == 0) return 0; i = j + 1; continue }
-        if (c == "$" && substr(s, i + 1, 1) == "{") { j = shell_brace_end(s, i + 1); if (j == 0) return 0; i = j + 1; continue }
-        if (q == DQ) { i++; continue }
-        if (c == "(") { dep++; i++; continue }
-        if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
-        i++
-    }
-    return 0
-}
-function shell_brace_end(s, i,   n, j, c, q, dep, k) {
-    n = length(s); dep = 1; j = i + 1; q = ""
-    while (j <= n) {
-        c = substr(s, j, 1)
-        if (q == SQ) { if (c == SQ) q = ""; j++; continue }
-        if (c == "\\") { j += 2; continue }
-        if (c == DQ) { q = (q == DQ) ? "" : DQ; j++; continue }
-        if (c == SQ && q == "") { q = SQ; j++; continue }
-        if (c == "`") {
-            for (j++; j <= n; j++) {
-                if (substr(s, j, 1) == "\\") { j++; continue }
-                if (substr(s, j, 1) == "`") break
-            }
-            if (j > n) return 0
-            j++; continue
+        if (c == DQ) { q = (q == DQ ? "" : DQ); i++; continue }
+        if (q == "" && c == SQ) { q = SQ; i++; continue }
+        if (q == "" && c == "$" && C[i + 1] == SQ) { q = "A"; i += 2; continue }
+
+        # Consume the PID parameter as one token. A third dollar can still
+        # introduce an expansion.
+        if (c == "$" && C[i + 1] == "$") { i += 2; continue }
+        if (c == "`") { nested = "`"; i++ }
+        else if (c == "$" && C[i + 1] == "{") { nested = "}"; i += 2 }
+        else if (c == "$" && C[i + 1] == "(") { nested = ")"; i += 2 }
+        else {
+            if (q == "" && end_char == ")" && c == "(") depth++
+            if (q == "" && c == end_char && --depth == 0) return i
+            i++; continue
         }
-        if (c == "$" && substr(s, j + 1, 1) == "(") {
-            k = shell_brace_subst_end(s, j + 2, ")")
-            if (k == 0) return 0
-            j = k + 1; continue
-        }
-        if (q == DQ) { j++; continue }
-        if (c == "$" && substr(s, j + 1, 1) == "{") { dep++; j += 2; continue }
-        if (c == "}") { dep--; if (dep == 0) return j }
-        j++
+
+        if (q == "" && nested == end_char) { depth++; continue }
+        j = shell_span_end(C, n, i, nested)
+        if (j == 0) return 0
+        i = j + 1
     }
     return 0
 }
@@ -15542,13 +15476,13 @@ function im_mask_heredocs(s,   lines, nl, i, j, line, delim, closeat, trimmed,
 # pre-#7923 regex rather than ignoring it. The end of a span is found by
 # shell_body_end(), the walk shell_extract_subst() uses, so a parenthesis
 # inside a braced parameter expansion does not end it (repo#1064).
-function im_hd_expand(s, depth,   n, i, c, j) {
+function im_hd_expand(s, depth,   n, i, c, j, C) {
     n = length(s); i = 1
     while (i <= n) {
         c = substr(s, i, 1)
         if (c == "\\") { i += 2; continue }
         if (c == "$" && substr(s, i + 1, 1) == "(") {
-            j = shell_body_end(s, i + 2)
+            j = shell_body_end(s, i + 2, C)
             if (j == 0) { im_legacy(s); return }
             scan_shell_text(substr(s, i + 2, j - i - 2), depth + 1)
             i = j + 1
@@ -16502,51 +16436,6 @@ resolve_primary_mutations() {
     #      a heredoc with an unquoted delimiter, or an arithmetic expansion
     # depth counts substitution nesting and is bounded by PCM_MAXD.
 
-    # Position of the character that ENDS a substitution whose body starts at
-    # i: the ")" closing a "$(" (quotes tracked, parens nested), or the
-    # backquote closing an old-style span -- there the first unescaped
-    # backquote ends it and quote characters inside carry no meaning.
-    # 0 = unterminated in s.
-    # s is walked by index into C, the per-character array of s that the
-    # caller built with split(s, C, ""), passed by reference and never
-    # rebuilt here: the recursive calls below run on the same s. Not
-    # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
-    #
-    # A braced parameter expansion is one word (repo#1064): from its "{" to
-    # the "}" that closes it is stepped over by shell_brace_end(), so a
-    # parenthesis inside ${y//)/} does not close the body. One that never
-    # closes leaves it unterminated.
-    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
-        n = length(s); st = ""; dep = 0
-        while (i <= n) {
-            c = C[i]
-            if (st == SQ) { if (c == SQ) st = ""; i++; continue }
-            if (c == "\\") { i += 2; continue }
-            if (kind == "`") {
-                if (c == "`") return i
-                i++
-                continue
-            }
-            if (st == DQ) {
-                if (c == DQ) st = ""
-                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
-                else if (c == "$" && i + 1 <= n && C[i + 1] == "{") { j = shell_brace_end(s, i + 1); if (j == 0) return 0; i = j + 1; continue }
-                i++
-                continue
-            }
-            if (c == SQ) { st = SQ; i++; continue }
-            if (c == DQ) { st = DQ; i++; continue }
-            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "{") { j = shell_brace_end(s, i + 1); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "(") { dep++; i++; continue }
-            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
-            i++
-        }
-        return 0
-    }
-
     # Queue, for the lines that follow, the heredoc whose opener starts at the
     # head of t (`<<` or `<<-`). The delimiter is the whole shell word: any
     # run of bare characters and single-quoted, double-quoted and backslash parts up to an unquoted
@@ -16599,7 +16488,7 @@ resolve_primary_mutations() {
     #   B[k, "t"]  the body (all that is left of s when it is unterminated)
     # A process substitution (`<( ... )`, `>( ... )`) runs its body exactly as
     # a command substitution does, so it is collected with them (#15523).
-    # pcm_close finds each end. Entries are appended from index base (a
+    # shell_span_end finds each end. Entries are appended from index base (a
     # recursive call for an arithmetic expansion must not overwrite the
     # entries already found). Returns the number of entries.
     function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
@@ -16631,7 +16520,7 @@ resolve_primary_mutations() {
                 }
             }
             if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((" \
-               && (ac = pcm_close(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
+               && (ac = shell_span_end(C, n, i + 3, ")")) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
                 # An arithmetic expansion is not a command; a substitution
                 # nested in one is, and runs in the same cwd.
                 k0 = ne + 1
@@ -16645,7 +16534,7 @@ resolve_primary_mutations() {
             else if (c == "`") { kind = "`"; pfrom = i + 1 }
             else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
             if (kind == "") { i++; continue }
-            j = pcm_close(s, pfrom, kind, C)
+            j = shell_span_end(C, n, pfrom, kind)
             ne++
             B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
             B[ne, "e"] = (j == 0) ? n + 1 : j
@@ -16742,23 +16631,23 @@ resolve_primary_mutations() {
             c = C[i]
             if (mode != 2 && st == SQ) { if (c == SQ) st = ""; continue }
             if (mode != 2 && st == "A") {
-                if (c == "\\") { i += 2; continue }
+                if (c == "\\") { i++; continue }
                 if (c == SQ) st = ""
-                i++
                 continue
             }
-            if (c == "\\") { i += 2; continue }
-            if (c == "`") { j = pcm_close(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
-            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = pcm_close(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "{") { j = shell_brace_end(t, i + 1); if (j == 0) return; i = j; continue }
+            if (c == "\\") { i++; continue }
+            if (c == "$" && C[i + 1] == "$") { i++; continue }
+            if (c == "`") { j = shell_span_end(C, n, i + 1, "`"); if (j == 0) return; i = j; continue }
+            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = shell_span_end(C, n, i + 3, ")"); if (j == 0) return; i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = shell_span_end(C, n, i + 2, ")"); if (j == 0) return; i = j; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "{") { j = shell_span_end(C, n, i + 2, "}"); if (j == 0) return; i = j; continue }
             if (mode != 2) {
                 if (st == DQ) { if (c == DQ) st = ""; continue }
                 if (c == SQ) { st = SQ; continue }
                 if (c == DQ) { st = DQ; continue }
-                if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
+                if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i++; continue }
             }
-            if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
+            if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = shell_span_end(C, n, i + 2, ")"); if (j == 0) return; i = j; continue }
             if (c == "(") PCM_PO++
             else if (c == ")") PCM_PC++
         }
@@ -17414,11 +17303,11 @@ resolve_primary_mutations() {
     # The line continues a substitution that is still open: its text up to
     # the closing delimiter of the innermost open frame is the body of that
     # frame. Returns what follows the delimiter, for the enclosing context.
-    function pcm_frame(line,    f, j, fmode, C) {
+    function pcm_frame(line,    f, j, fmode, n, C) {
         while (PCM_CUR > 0 && line != "") {
             f = PCM_CUR
-            split(line, C, "")   # pcm_close indexes C (#16267)
-            j = pcm_close(line, 1, PCM_FK[f], C)
+            n = split(line, C, "")
+            j = shell_span_end(C, n, 1, PCM_FK[f])
             # A frame inside an unquoted heredoc body holds shell code: live
             # text, quotes and all. Any other frame may hold a heredoc of its
             # own, whose body lines keep the mode of their delimiter.

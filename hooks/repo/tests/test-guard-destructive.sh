@@ -10413,6 +10413,53 @@ for _rt_cmd in "${_rt1064_rows[@]}"; do
 done
 unset _rt_cmd _rt1064_rows
 
+# Observe the body passed to the scanner. All fixtures use printf, so a hook
+# policy verdict alone cannot tell whether the extractor visited the body.
+# The same text in a subshell must also leave exactly one structural pair
+# for the primary-checkout scanner.
+_rt_words=$(awk '
+    /^_SHELL_(WORDS|LEX)_AWK=/ { copying = 1; next }
+    $0 == sprintf("%c", 39) { copying = 0 }
+    copying { print }
+    /^    function pcm_parens\(/,/^    }$/ { print }
+' "$GUARD")
+_rt_visit() {
+    awk "$_rt_words"'
+        function shell_substitution(inner, depth) { visits++; body = inner; return "VISITED" }
+        BEGIN { SQ = sprintf("%c", 39); DQ = sprintf("%c", 34) }
+        {
+            result = shell_extract_subst("printf %s " DQ "$(" $0 ")" DQ, 0)
+            if (visits != 1 || body != $0 || result != "printf %s " DQ "VISITED" DQ) exit 1
+            pcm_parens("(" $0 ")", 1)
+            if (PCM_PO != 1 || PCM_PC != 1) {
+                print "       structural parentheses counted:", PCM_PO + 0, PCM_PC + 0
+                exit 1
+            }
+        }' <<< "$1"
+}
+while IFS= read -r _rt_body; do
+    TOTAL=$((TOTAL + 1))
+    if _rt_visit "$_rt_body"; then
+        PASS=$((PASS + 1)); printf '  PASS: scanned the complete body of %s\n' "$_rt_body"
+    else
+        FAIL=$((FAIL + 1)); printf '  FAIL: substitution or subshell boundary in %s\n' "$_rt_body"
+    fi
+done <<'BRACE_BODIES'
+printf %s '${'
+printf %s $${
+printf %s $$$${
+printf %s $'literal\' ${'
+printf %s ${x:-fine}
+printf %s $$${x:-a)b}
+printf %s \$${x:-a)b}
+printf %s "${x:-$(printf %s $${)}"
+printf %s "${x:-$(printf %s '${')}"
+if false; then printf %s "$${"; fi; printf %s ok
+if false; then printf %s ${x:-$${}; fi; printf %s ok
+BRACE_BODIES
+unset -f _rt_visit
+unset _rt_body _rt_words
+
 # Controls: each verdict is the one the walk gave before the fix, and the one
 # bash's own parse gives. A double quote inside the expansion asked before the
 # fix too: the cut left the rest of the body unquoted, where the word walk saw
