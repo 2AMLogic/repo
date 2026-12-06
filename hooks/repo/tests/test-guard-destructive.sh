@@ -10801,6 +10801,283 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1015: a cd inside \$( )/backticks is tracked in the substitution's own scope ---${NC}"
+# =========================================================================
+#
+# extract_write_targets() appended the commands inside a `$( … )`/backtick
+# body AFTER the outer segments (the subst_inner() segments first, then the
+# subst_heads() heads) and threaded ONE `curcwd` through the whole flat
+# stream. A write after an inner `cd` was therefore visited BEFORE the cd that
+# precedes it in the body, and judged from the enclosing cwd, where the same
+# relative name is a permitted write. Instrumenting the unmodified scan for
+# `echo "$(cd <main> && echo x > evil.sh)"` from a worktree cwd:
+#
+#   SEG[1] kind=N  cwd=[worktree] :: echo "$(cd <main> && echo x > evil.sh)"
+#   SEG[2] kind=H  cwd=[worktree] ::  echo x > evil.sh     <- the write, first
+#   SEG[3] kind=H  cwd=[worktree] :: cd <main>             <- the cd, too late
+#
+# bash ran the substitution in a subshell whose cd succeeded, so it wrote
+# <main>/evil.sh and the guard allowed it (issue #1015). The reverse order
+# cost false denies too: the head of one substitution moved the shared cwd
+# under the write of another (`echo "$(cd <main> && …)" "$(echo y > ok.sh)"`).
+#
+# Each substitution body is now scanned as its own command list: it starts in
+# the cwd of the enclosing segment, tracks its own cd's in shell order, and the
+# caller resumes with its own cwd, exactly as bash runs it (`cd /tmp; echo
+# "$(cd /)"; echo x > f` writes /tmp/f).
+#
+# Nothing here is executed: every payload goes to the hook on stdin as data.
+# In (a)-(h), (k) and (l) every deny row names a write that lands in the main
+# checkout under bash from its cwd, and every allow row one that lands
+# elsewhere. Rows (i)-(j), and the single-quoted row in (m), pin fail-closed
+# verdicts for shapes bash would not write or would write only conditionally.
+read -r WTC1015_MAIN WTC1015_WT <<< "$(make_wt_confinement_repo)"
+_1015_EVIL="$WTC1015_MAIN/evil.sh"
+
+# ---- (a) The reported rows, plus the two controls the issue paired them with.
+assert_deny_tag_target "#1015: 'echo \"\$(cd <main> && echo x > evil.sh)\"' denies naming the main-checkout path" \
+    "echo \"\$(cd $WTC1015_MAIN && echo x > evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: a ';' between the inner cd and the write denies the same way" \
+    "echo \"\$(cd $WTC1015_MAIN; echo x > evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: cp after an inner cd denies naming its destination" \
+    "echo \"\$(cd $WTC1015_MAIN && cp /tmp/a evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: a substitution on an assignment RHS denies the same way" \
+    "X=\$(cd $WTC1015_MAIN && echo x > evil.sh)" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+# The fifth row writes through `>&word`. Classifying that operand is #943's
+# change, not this one's, so until it lands the row cannot deny from this
+# change alone: it is asserted only when the hook already classifies the
+# operand at the top level. From then on the body's own scope supplies the
+# directory, which is what this issue owes that classification.
+_1015_amp_out=$(run_guard "echo hi >&$WTC1015_MAIN/ctl-1015.sh" "$WTC1015_WT" 2>/dev/null) || true
+if echo "$_1015_amp_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    assert_deny_tag_target "#1015: 'echo hi>&evil.sh' after an inner cd denies naming the path (#943 classification)" \
+        "echo \"\$(cd $WTC1015_MAIN && echo hi>&evil.sh)\"" "$WTC1015_WT" \
+        "worktree-write-confinement" "$_1015_EVIL"
+else
+    echo -e "  ${YELLOW}SKIP${NC}: #1015 '>&word' row — the operand classification from #943 is not on this branch"
+fi
+assert_deny_tag_target "#1015 control: 'cd <main> && echo x > evil.sh' denies naming the same path" \
+    "cd $WTC1015_MAIN && echo x > evil.sh" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015 control: an absolute target inside \$( ) already denied, and still does" \
+    "echo \"\$(echo x > $WTC1015_MAIN/evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+
+# ---- (b) Paired destinations: the same body aimed at a permitted place allows.
+assert_allow "#1015: the same body cd'ing into the acting worktree allows" \
+    "echo \"\$(cd $WTC1015_WT && echo x > ok.sh)\"" "$WTC1015_WT"
+assert_allow "#1015: cp after an inner cd into the worktree allows" \
+    "echo \"\$(cd $WTC1015_WT && cp /tmp/a ok.sh)\"" "$WTC1015_WT"
+assert_allow "#1015: an inner cd to /tmp scratch then a relative write allows" \
+    'echo "$(cd /tmp && echo x > loom-1015-scratch.txt)"' "$WTC1015_WT"
+
+# ---- (c) The caller keeps its own cwd: an inner cd must not leak outward in
+# ---- either direction.
+assert_allow "#1015: the caller keeps its cwd after an inner cd (relative write stays in the worktree)" \
+    "echo \"\$(cd $WTC1015_MAIN)\"; echo x > after.sh" "$WTC1015_WT"
+assert_allow "#1015: the caller keeps the worktree cwd after an inner cd to /tmp" \
+    'echo "$(cd /tmp)"; echo x > after.sh' "$WTC1015_WT"
+assert_deny_tag_target "#1015: an inner cd into the worktree does not hand the caller that cwd" \
+    "echo \"\$(cd $WTC1015_WT && echo y > in-wt.sh)\"; echo x > after.sh" "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$WTC1015_MAIN/after.sh"
+assert_deny_tag_target "#1015: an inner cd to /tmp does not hand the caller /tmp either" \
+    'echo "$(cd /tmp)"; echo x > after.sh' "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$WTC1015_MAIN/after.sh"
+assert_deny_tag_target "#1015: a second substitution keeps the caller's cwd, not the first one's cd" \
+    "echo \"\$(cd $WTC1015_MAIN && echo a)\" \"\$(echo x > ok2.sh)\"" "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$WTC1015_MAIN/ok2.sh"
+assert_allow "#1015: …and from the worktree cwd that same second write allows" \
+    "echo \"\$(cd $WTC1015_MAIN && echo a)\" \"\$(echo x > ok2.sh)\"" "$WTC1015_WT"
+
+# ---- (d) The body starts in the cwd of its caller at the point of substitution.
+assert_deny_tag_target "#1015: a caller's cd is inherited by a later substitution" \
+    "cd $WTC1015_MAIN && echo \"\$(echo x > evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_allow "#1015: the same inheritance into the worktree allows" \
+    "cd $WTC1015_WT && echo \"\$(echo x > ok.sh)\"" "$WTC1015_MAIN"
+assert_deny_tag_target "#1015: a substitution BEFORE the caller's cd is judged from the pre-cd cwd" \
+    "echo \"\$(echo x > evil.sh)\"; cd /tmp" "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_allow "#1015: …and that same shape from the worktree cwd allows" \
+    "echo \"\$(echo x > ok.sh)\"; cd /tmp" "$WTC1015_WT"
+assert_allow "#1015: a caller's 'cd /tmp' hands /tmp to a later substitution" \
+    "cd /tmp && echo \"\$(echo x > loom-1015-scratch.txt)\"" "$WTC1015_MAIN"
+assert_allow "#1015: a write BEFORE the inner cd is judged from the caller's cwd (worktree)" \
+    "echo \"\$(echo x > ok.sh && cd $WTC1015_MAIN)\"" "$WTC1015_WT"
+assert_deny_tag_target "#1015: …and that same early write from the main cwd denies" \
+    "echo \"\$(echo x > evil.sh && cd $WTC1015_WT)\"" "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$_1015_EVIL"
+
+# ---- (e) Backticks and the unquoted spelling take the same path as "$( )".
+assert_deny_tag_target "#1015: BACKTICK body 'cd <main> && echo x > evil.sh' denies naming the path" \
+    "echo \`cd $WTC1015_MAIN && echo x > evil.sh\`" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_allow "#1015: backtick body cd'ing into the worktree allows" \
+    "echo \`cd $WTC1015_WT && echo x > ok.sh\`" "$WTC1015_WT"
+assert_deny_tag_target "#1015: the UNQUOTED spelling \$(cd <main> && …) denies too" \
+    "echo \$(cd $WTC1015_MAIN && echo x > evil.sh)" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: an unquoted backtick body denies too" \
+    "echo \`cd $WTC1015_MAIN && echo x > evil.sh\`" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+
+# ---- (f) Every write idiom inside the body is judged from the inner directory.
+assert_deny_tag_target "#1015: tee after an inner cd denies naming the path" \
+    "echo \"\$(cd $WTC1015_MAIN && tee evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: sed -i after an inner cd denies naming the path" \
+    "echo \"\$(cd $WTC1015_MAIN && sed -i s/a/b/ evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: mv after an inner cd denies naming the path" \
+    "echo \"\$(cd $WTC1015_MAIN && mv /tmp/a evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: a quoted relative target after an inner cd denies naming the path" \
+    "echo \"\$(cd $WTC1015_MAIN && echo x > \"evil.sh\")\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: a partly quoted cd operand after which a write denies naming the path" \
+    "echo \"\$(cd \"$WTC1015_MAIN\" && echo x > evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: a second inner cd is tracked (worktree, then main)" \
+    "echo \"\$(cd $WTC1015_WT && cd $WTC1015_MAIN && echo x > evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_allow "#1015: the reverse (main, then worktree) allows" \
+    "echo \"\$(cd $WTC1015_MAIN && cd $WTC1015_WT && echo x > ok.sh)\"" "$WTC1015_WT"
+
+# ---- (g) The existing literal cd resolution is reused inside the body.
+assert_deny_tag_target "#1015: an outer literal assignment resolves the inner cd operand" \
+    "V=\"$WTC1015_MAIN\"; echo \"\$(cd \"\$V\" && echo x > evil.sh)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_allow "#1015: the same resolution into the worktree allows" \
+    "V=\"$WTC1015_WT\"; echo \"\$(cd \"\$V\" && echo x > ok.sh)\"" "$WTC1015_WT"
+
+# ---- (h) Nesting: a substitution inside a body gets that body's cwd, and a
+# ---- body inside a process substitution gets the same treatment.
+assert_deny_tag_target "#1015: the inner cd is tracked one level down" \
+    "echo \"\$(echo \"\$(cd $WTC1015_MAIN && echo x > evil.sh)\")\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_allow "#1015: a nested body cd'ing into the worktree allows" \
+    "echo \"\$(echo \"\$(cd $WTC1015_WT && echo x > ok.sh)\")\"" "$WTC1015_WT"
+assert_deny_tag_target "#1015: a nested substitution inherits the body's cd" \
+    "echo \"\$(cd $WTC1015_MAIN && echo \"\$(echo x > evil.sh)\")\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: a backtick body nested one level down denies too" \
+    "echo \"\$(echo \`cd $WTC1015_MAIN && echo x > evil.sh\`)\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: a cd inside \$( ) inside '<(...)' denies naming the path" \
+    "cat <(echo \"\$(cd $WTC1015_MAIN && echo x > evil.sh)\")" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: a cd inside '<(...)' inside \$( ) denies naming the path" \
+    "echo \"\$(cat <(cd $WTC1015_MAIN && echo x > evil.sh))\"" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_allow "#1015: a nested body aimed at the worktree from the main cwd allows" \
+    "echo \"\$(echo \"\$(cd $WTC1015_WT && echo x > ok.sh)\")\"" "$WTC1015_MAIN"
+
+# ---- (i) An unresolvable or conditional cd operand keeps failing closed: the
+# ---- body gets the same verdict the identical list gets at the top level.
+assert_deny_tag "#1015 top level: cd behind || leaves a later relative write's cwd unknown" \
+    "cd $WTC1015_MAIN || echo x > f.txt" "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015: an inner cd behind || keeps that verdict" \
+    "echo \"\$(cd $WTC1015_MAIN || echo x > f.txt)\"" "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015 top level: a cd to a missing directory followed by ';' fails closed" \
+    "cd $WTC1015_MAIN/missing-1015; echo x > f.txt" "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015: an inner cd to a missing directory keeps that verdict" \
+    "echo \"\$(cd $WTC1015_MAIN/missing-1015; echo x > f.txt)\"" "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015 top level: a cd with its own redirection is unproven, so the write fails closed" \
+    "cd $WTC1015_MAIN 2>/dev/null && echo x > f.txt" "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015: an inner cd with its own redirection keeps that verdict" \
+    "echo \"\$(cd $WTC1015_MAIN 2>/dev/null && echo x > f.txt)\"" "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015 top level: a cd inside a brace group is not trusted" \
+    "{ cd $WTC1015_MAIN; }; echo x > f.txt" "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015: an inner cd inside a brace group keeps that verdict" \
+    "echo \"\$( { cd $WTC1015_MAIN; }; echo x > f.txt)\"" "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015 top level: an unexpanded cd operand fails closed" \
+    'cd "$X" && echo x > f.txt' "$WTC1015_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "#1015: an inner unexpanded cd operand keeps that verdict" \
+    'echo "$(cd "$X" && echo x > f.txt)"' "$WTC1015_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "#1015 top level: a cd whose command word is not provable fails closed" \
+    'c$()d /tmp && echo x > f.txt' "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1015: an inner cd whose command word is not provable keeps that verdict" \
+    'echo "$(c$()d /tmp && echo x > f.txt)"' "$WTC1015_WT" "worktree-write-confinement-unknown-cwd"
+
+# ---- (j) The fail-closed boundary of the new scope. An UNCLOSED `$(` cannot
+# ---- be parsed by bash, so nothing runs; its text is still scanned as a body
+# ---- AND still reaches the outer scan (#436 (e)), and a write into the main
+# ---- checkout after it is denied whatever idiom carries it (before this
+# ---- change only `>` was). Shapes with no such write are left alone.
+assert_deny_tag_target "#1015: an unterminated \$( with an inner cd then a write fails closed" \
+    "echo \"\$(cd $WTC1015_MAIN && echo x > evil.sh" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag "#1015: the #436 unterminated-\$( row still denies" \
+    "echo \"\$(a\" ; echo x > $WTC1015_MAIN/evil.sh" "$WTC1015_WT" "worktree-write-confinement"
+assert_deny_tag_target "#1015: an unterminated \$( followed by a cp into main fails closed" \
+    "echo \"\$(a\" ; cp /tmp/a $WTC1015_MAIN/evil.sh" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: an unterminated \$( joined by && to a cp into main fails closed" \
+    "echo \"\$(pwd\" && cp /tmp/a $WTC1015_MAIN/evil.sh" "$WTC1015_WT" \
+    "worktree-write-confinement" "$_1015_EVIL"
+assert_deny_tag_target "#1015: an unterminated \$(, a cd and a relative write fail closed naming the write" \
+    "echo \"\$(a\" ; cd $WTC1015_MAIN ; echo x > f.txt" "$WTC1015_WT" \
+    "worktree-write-confinement" "$WTC1015_MAIN/f.txt"
+assert_allow "#1015: an unterminated \$( before a harmless command is left alone" \
+    "echo \"\$(echo hi\" ; git status --short" "$WTC1015_WT"
+assert_allow "#1015: an unterminated \$( before a /tmp write is left alone" \
+    "echo \"\$(a\" ; echo x > /tmp/loom-1015-scratch.txt" "$WTC1015_WT"
+
+# ---- (k) The enclosing token is still judged whole: a quoted target that
+# ---- carries a substitution keeps its own text and its own verdict.
+assert_allow "#1015: a quoted /tmp target carrying an inner-cd substitution allows" \
+    "echo hi > \"/tmp/out-\$(cd $WTC1015_MAIN && echo z).json\"" "$WTC1015_WT"
+# The restored token is byte-identical to the typed one, so it keeps that
+# token's own verdict: a body with a `/` in it puts the `$` in what the shell
+# layer reads as a directory component, and the write fails closed as
+# unresolved — exactly as the same target was judged before this change.
+assert_deny_tag "#1015: …and the same target under the main checkout still denies" \
+    "echo hi > \"$WTC1015_MAIN/out-\$(cd $WTC1015_WT && echo z).json\"" "$WTC1015_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag "#1015: a write inside the substitution of a quoted target is still seen" \
+    "echo hi > \"/tmp/out-\$(cd $WTC1015_MAIN && echo x > evil.sh).json\"" "$WTC1015_WT" \
+    "worktree-write-confinement"
+assert_allow "#1015: a quoted main-checkout path that a body merely cd's into is not a write" \
+    "echo \"\$(cd $WTC1015_MAIN && pwd)\" > \"$WTC1015_WT/note.txt\"" "$WTC1015_WT"
+assert_deny_tag "#1015: …while the caller's own relative write after it is still judged from the caller" \
+    "echo \"\$(cd $WTC1015_WT && pwd)\" > after.sh" "$WTC1015_MAIN" \
+    "worktree-write-confinement"
+
+# ---- (l) The body's quotes no longer reach the outer scan. The body is
+# ---- scanned on its own, so an apostrophe inside it cannot unbalance the
+# ---- quote tracking of the command that FOLLOWS the substitution.
+assert_allow "#1015: an apostrophe inside a nested quote in \$( ) is inert on its own" \
+    "echo \"\$(echo \"it's\")\"" "$WTC1015_WT"
+assert_deny_tag_target "#1015: an apostrophe inside \$( ) no longer hides a later cp into main" \
+    "echo \"\$(echo \"it's\")\" && cp /tmp/a $WTC1015_MAIN/f" "$WTC1015_WT" \
+    "worktree-write-confinement" "$WTC1015_MAIN/f"
+assert_deny_tag_target "#1015: a quoted '>' inside \$( ) is data, but a later real write is still seen" \
+    "echo \"\$(echo \"a > b\")\" && cp /tmp/a $WTC1015_MAIN/f" "$WTC1015_WT" \
+    "worktree-write-confinement" "$WTC1015_MAIN/f"
+assert_allow "#1015: a quoted '>' inside \$( ) alone is data and allows" \
+    "echo \"\$(echo \"a > $WTC1015_MAIN/x\")\"" "$WTC1015_WT"
+
+# ---- (m) Text the shell never runs is still not a write: escaped and
+# ---- single-quoted substitutions keep their existing verdicts.
+assert_allow "#1015: an escaped \$( inside a quoted string is not a body (#433)" \
+    "echo \"\\\$(cd $WTC1015_MAIN && echo x > evil.sh)\"" "$WTC1015_WT"
+assert_allow "#1015: an escaped backtick is not a body (#433)" \
+    "echo \"see \\\`cd $WTC1015_MAIN && echo x > evil.sh\\\` here\"" "$WTC1015_WT"
+assert_allow "#1015: a comment line is not scanned" \
+    "# echo \"\$(cd $WTC1015_MAIN && echo x > evil.sh)\"" "$WTC1015_WT"
+assert_deny_tag "#1015: a single-quoted \$( stays fail-closed (#439's quote-blind opener)" \
+    "echo '\$(cd $WTC1015_MAIN && echo x > evil.sh)'" "$WTC1015_WT" "worktree-write-confinement"
+assert_allow "#1015: a body with no write idiom at all allows, wherever it cd's" \
+    "echo \"\$(cd $WTC1015_MAIN && git status --short)\"" "$WTC1015_WT"
+
+rm -rf "$WTC1015_MAIN"
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \

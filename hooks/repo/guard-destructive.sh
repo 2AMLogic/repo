@@ -2032,9 +2032,10 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # early.
 #
 # `sep` (optional, default "\n") is the byte each head is PREFIXED with. The
-# one caller passes a byte that cannot be a real segment boundary so it can
-# tell one head from the next even when a head carries an embedded newline,
-# and quote-mask every head in isolation (see extract_write_targets()).
+# one caller that needs it passes a byte that cannot be a real segment boundary
+# so it can tell one head from the next even when a head carries an embedded
+# newline, and quote-mask every head in isolation
+# (cmd_has_unproven_cwd_change()).
 function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     if (sep == "") sep = "\n"
@@ -10899,6 +10900,10 @@ fi
 # variable `curcwd`, threaded across the per-line pattern-action block exactly
 # like parse_force_ops threads `cpath` via `git -C`.
 #
+# A `$( … )`/backtick body tracks its OWN cwd: it starts in the cwd of the
+# segment it sits in, its `cd`s apply only inside it, and the caller resumes
+# with the cwd it had (repo#1015, extract_cmd_subst() below).
+#
 # NOT a full shell parser: like parse_force_ops / extract_rm_targets, splitting
 # a segment into tokens starts from plain whitespace splitting. Unlike those
 # two, a QUOTED argument containing a literal space is NOT mis-split here: the
@@ -11432,15 +11437,101 @@ extract_write_targets() {
         }
         return out
     }
+    # extract_cmd_subst(s, cs_owned) — repo#1015. Queue every OUTERMOST
+    # `$( … )`/backtick command substitution in `s` as its own segment stream
+    # (q_text[id]) and replace its span in the returned outer string with
+    # `$(CSMARK id CSMARK)`.
+    #
+    # A substitution runs in a subshell of its caller, so its body is judged
+    # later as a buffer of its own: it starts in the cwd of the outer segment
+    # its marker sits in, tracks its own `cd`s in shell order, and nothing it
+    # does flows back to the caller (see the END block).
+    #
+    # The span is exactly what subst_depth() delimits, so a body never holds an
+    # outer separator and qsplit() appends nothing for it. The placeholder
+    # keeps the `$(` … `)`: has_live_subst() still reads a live substitution,
+    # so a quoted span carrying one stays separator-ACTIVE for qsplit() and the
+    # enclosing token stays whole (#436). cs_restore() puts the original text
+    # back into each token after the split, so an outer redirect target or cd
+    # operand that carries a substitution is emitted verbatim, as before.
+    #
+    # An UNCLOSED opener has no close to replace: its body runs to the end of
+    # the buffer, so the text is also LEFT in the outer stream (only the opener
+    # becomes the marker) and both views are scanned — the fail-closed #436 (e)
+    # rows keep the verdicts they had.
+    #
+    # Blind to a TOP-LEVEL quoted opener, exactly like subst_depth(): a `$( )`
+    # inside single quotes is not expanded by the real shell, but scanning it
+    # is the conservative direction this lexer already takes.
+    function extract_cmd_subst(s, cs_owned,   d, q, n, i, j, oplen, id, out, out_start) {
+        if (index(s, "$(") == 0 && index(s, BQ) == 0) return s
+        subst_depth(s, d, q)
+        n = length(s)
+        out = ""
+        out_start = 1
+        i = 1
+        while (i <= n) {
+            # Opener of an outermost substitution: depth 1 behind depth 0.
+            # Both bytes of `$(` carry the inner depth.
+            if (d[i] == 1 && (i == 1 || d[i - 1] == 0)) {
+                oplen = (substr(s, i, 1) == "$") ? 2 : 1
+                j = i + oplen
+                while (j <= n && d[j] > 0) j++
+                # j is the closing byte, or n + 1 when the opener is unclosed.
+                id = ++q_tail
+                q_text[id] = substr(s, i + oplen, j - i - oplen)
+                # Unknown until the segment holding the marker hands over the
+                # cwd (snapshot_scope()); a body that never gets one fails closed.
+                q_cwd[id] = UNK
+                q_vm_n[id] = 0
+                cs_owned[id] = 1
+                # What the marker-s inner bytes stand for. An unclosed body
+                # stays in the outer stream behind the marker, so it adds none.
+                cs_orig[id] = (j <= n) ? q_text[id] : ""
+                out = out substr(s, out_start, i - out_start) "$(" CSMARK id CSMARK ")"
+                i = (j <= n) ? j + 1 : i + oplen
+                out_start = i
+                continue
+            }
+            i++
+        }
+        return out substr(s, out_start)
+    }
+    # cs_restore(tok) — repo#1015. Replace every `$(CSMARK id CSMARK)` in tok
+    # with the substitution it stands for. Original text holding a newline or a
+    # record separator byte is not restored (the placeholder shortens to
+    # `$(...)`, still an unresolvable `$`): it must never split an output
+    # record, the rule checked_path() applies to a decoded path.
+    function cs_restore(tok,   id, orig) {
+        while (match(tok, CSMARK "[0-9]+" CSMARK)) {
+            id = substr(tok, RSTART + 1, RLENGTH - 2) + 0
+            orig = (id in cs_orig) ? cs_orig[id] : "..."
+            if (index(orig, "\n") || index(orig, SEP) || index(orig, sprintf("%c", 14))) orig = "..."
+            tok = substr(tok, 1, RSTART - 1) orig substr(tok, RSTART + RLENGTH)
+        }
+        return tok
+    }
+    # snapshot_scope(id) — a queued subshell (a process substitution, repo#944,
+    # or a command substitution, repo#1015) starts in the cwd of the segment
+    # its marker sits in and sees the variables assigned so far.
+    function snapshot_scope(id,   vk, vm_n) {
+        q_cwd[id] = curcwd
+        vm_n = 0
+        for (vk in varmap) {
+            vm_n++
+            q_vm_k[id, vm_n] = vk
+            q_vm_v[id, vm_n] = varmap[vk]
+        }
+        q_vm_n[id] = vm_n
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
-        # subst_heads() head delimiter (repo#439): RS, a byte no shell command
-        # carries as a separator, so one head is told from the next even when
-        # a head holds an embedded newline.
-        HSEP = sprintf("%c", 30)
         # Process-substitution placeholder tag (repo#944): EOT, stripped before
         # masking so it never reaches tokens or emitted write targets.
         PSMARK = sprintf("%c", 4)
+        # Command-substitution placeholder tag (repo#1015): FS, swapped back
+        # for the original text inside each token by cs_restore().
+        CSMARK = sprintf("%c", 28)
         DQ = sprintf("%c", 34)
         SQ = sprintf("%c", 39)
         # Backtick — legacy command substitution. dequote_expandable()
@@ -11468,6 +11559,9 @@ extract_write_targets() {
         # `<(...)` / `>(...)` process-substitution body in its own subshell
         # (inheriting the enclosing segment-s cwd and varmap, with fresh
         # control-flow state so changes inside one subshell never leak).
+        # repo#1015: a `$( … )`/backtick body (extract_cmd_subst()) is queued
+        # and judged the same way, so its `cd`s are tracked in shell order
+        # inside it and none of them reaches the caller.
         q_head = 1
         q_tail = 1
         q_text[1] = buf
@@ -11488,32 +11582,33 @@ extract_write_targets() {
         ps_before = q_tail
         out_buf = extract_proc_subst(cur_buf, ps_owned)
         has_ps = (q_tail > ps_before)
+        # repo#1015: every outermost `$( … )`/backtick body becomes its own
+        # queued stream; only a `$(CSMARK id CSMARK)` marker stays behind.
+        delete cs_owned
+        out_buf = extract_cmd_subst(out_buf, cs_owned)
+        has_cs = (index(out_buf, CSMARK) > 0)
 
-        # Quote-aware segmentation (#3755), plus the FIRST command of every
-        # `$( … )`/backtick substitution as its own appended segment (repo#439).
+        # Quote-aware segmentation (#3755) of the OUTER stream.
         #
-        # qsplit() alone surfaces only what a separator INSIDE a substitution
-        # starts (subst_inner(), #436) — so a substitution holding a SINGLE
-        # simple command stayed one quoted token of the outer segment, and
-        # mask_gt()/mask_ws() below then masked its `>` and its spaces as
-        # quoted data. The shell EXECUTES a substitution whatever quoting wraps
-        # it, so `echo "$(id > <main>/e.sh)"` really did write into the main
-        # checkout from a worktree cwd and this scan saw nothing (repo#439).
-        # subst_heads() re-emits that head with its tokens intact; the outer
-        # stream is untouched, so the #436 token-integrity fix still holds.
+        # Before repo#1015 the commands inside a `$( … )`/backtick body were
+        # appended after this stream (the subst_inner() segments, then the
+        # subst_heads() heads) and ONE `curcwd` was threaded through the whole
+        # flat list. A write after an inner `cd` was therefore visited BEFORE
+        # that cd and judged from the enclosing cwd, where the same relative
+        # name is a permitted write, and one substitution-s head moved the
+        # shared cwd under the write of another. The body is now extracted
+        # above and judged as a stream of its own (extract_cmd_subst()); the
+        # markers qsplit() still sees hold no separator, so it appends nothing.
         #
         # Scoped HERE rather than inside qsplit() on purpose: qsplit()-s other
         # consumers (command_has_shell_segment(), resolve_stash_cwd()) answer
-        # different questions, and handing them new segments would widen denies
-        # this issue did not measure.
-        #
-        # The heads are kept in their OWN buffer (hbuf) until masking is done;
-        # see the note at wbuf/gbuf below for why.
+        # different questions, and changing what they segment would widen
+        # denies this issue did not measure.
         qbuf = qsplit(out_buf)
-        hbuf = subst_heads(out_buf, HSEP)
 
         delete seg_ps
-        if (has_ps) {
+        delete seg_cs
+        if (has_ps || has_cs) {
             n_raw = split(qbuf, raw_segs, "\n")
             for (ri = 1; ri <= n_raw; ri++) {
                 tmp = raw_segs[ri]
@@ -11524,9 +11619,18 @@ extract_write_targets() {
                     }
                     tmp = substr(tmp, RSTART + RLENGTH)
                 }
+                # repo#1015: same mapping for the command-substitution markers,
+                # which stay in the stream until the token split (cs_restore()).
+                tmp = raw_segs[ri]
+                while (match(tmp, CSMARK "[0-9]+" CSMARK)) {
+                    cid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
+                    if (cid in cs_owned) {
+                        seg_cs[ri] = (seg_cs[ri] == "" ? cid : seg_cs[ri] " " cid)
+                    }
+                    tmp = substr(tmp, RSTART + RLENGTH)
+                }
             }
-            gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
-            gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
+            if (has_ps) gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
         }
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
@@ -11555,32 +11659,16 @@ extract_write_targets() {
         # keeps quote state correctly threaded across every embedded newline,
         # heredoc or not.
         #
-        # The subst_heads() segments are the ONE exception, and each is masked
-        # IN ISOLATION rather than threaded (repo#439). A head is a copy of
-        # text that ALSO appears inside the outer stream, so the outer stream-s
-        # quote state at its end says nothing about the head. Threading it
-        # through was an escape. For
-        #     echo "x $(echo "y<APOS>z" > <main>/e.sh) q"
-        # (<APOS> is an apostrophe, spelled out because this awk program is
-        # itself single-quoted) the outer segment reads, byte by byte, as `"x $(echo "` (closed) then
-        # an apostrophe that OPENS a single-quoted run the outer text never
-        # closes — so the mode carried into the appended head was "inside
-        # quotes", and the head-s own `>` was masked as data. The same applies
-        # head to head. Masking each head from an unquoted start is exactly
-        # the view the shell has of it (the substitution-s body is parsed by
-        # its own shell, from scratch). A head is never threaded INTO the outer
-        # stream either, because the outer stream is masked before any head.
+        # A substitution body never reaches this masking: it was replaced by
+        # its marker (repo#1015) and is masked as a buffer of its own, from an
+        # unquoted start. That keeps the isolation repo#439 gave each head
+        # (the body is parsed by its own shell, from scratch, so the outer
+        # stream-s quote state says nothing about it) and extends it to the
+        # outer stream: a quote inside a body can no longer unbalance the
+        # quote tracking of the command that FOLLOWS the substitution.
         wbuf = mask_ws(qbuf)
         gbuf = mask_gt(wbuf)
         $0 = qbuf
-        nh = split(hbuf, heads, HSEP)
-        for (k = 2; k <= nh; k++) {
-            hw = mask_ws(heads[k])
-            HM = sprintf("%c", 5) "H"   # substitution head: own subshell
-            $0 = $0 "\n" HM heads[k]
-            wbuf = wbuf "\n" HM hw
-            gbuf = gbuf "\n" HM mask_gt(hw)
-        }
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
@@ -11603,14 +11691,18 @@ extract_write_targets() {
                 n_sp = split(seg_ps[i], sp_ids, " ")
                 for (sj = 1; sj <= n_sp; sj++) {
                     pid = sp_ids[sj] + 0
-                    q_cwd[pid] = curcwd
-                    vm_n = 0
-                    for (vk in varmap) {
-                        vm_n++
-                        q_vm_k[pid, vm_n] = vk
-                        q_vm_v[pid, vm_n] = varmap[vk]
-                    }
-                    q_vm_n[pid] = vm_n
+                    snapshot_scope(pid)
+                }
+            }
+            # repo#1015: a command substitution is a subshell of the caller,
+            # started before this segment-s own command runs, so it gets the
+            # cwd as it stands now (a cd in this segment has not happened yet)
+            # and the variables assigned so far. Its body is judged when its
+            # queue slot comes up and never flows back into this stream.
+            if ((i in seg_cs) && seg_cs[i] != "") {
+                n_cs = split(seg_cs[i], cs_ids, " ")
+                for (sj = 1; sj <= n_cs; sj++) {
+                    snapshot_scope(cs_ids[sj] + 0)
                 }
             }
             kb = FL_EFF
@@ -11624,7 +11716,7 @@ extract_write_targets() {
             # the substitution; skip_assign_words() does not.
             cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
-            cdtok = (cdk == "cd") ? CDW_ARG : ""
+            cdtok = (cdk == "cd") ? cs_restore(CDW_ARG) : ""
 
             # `NAME=value` assignments in any ordinary shell assignment
             # position (#4881; keyword/multi-assignment shapes added by the
@@ -11679,7 +11771,10 @@ extract_write_targets() {
             wseg = substr(wsegs[i], stripped + 1)
             m = split(wseg, toks, /[ \t]+/)
             if (m < 1) continue
-            for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+            # repo#1015: a token carrying a substitution marker gets the
+            # substitution-s original text back, so every target and operand
+            # below is read exactly as it was typed.
+            for (j = 1; j <= m; j++) toks[j] = cs_restore(unmask_ws(toks[j]))
 
             # Quote-aware parallel tokenization (#4245, threaded whole-buffer
             # per #5157 above): mseg is byte-for-byte identical to wseg except
@@ -11691,6 +11786,7 @@ extract_write_targets() {
             # ORIGINAL toks[] (unmasked) once a real operator is confirmed.
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
+            for (j = 1; j <= mm; j++) mtoks[j] = cs_restore(mtoks[j])
 
             # COMMAND-WORD RECOGNITION (repo#600): the shared static
             # recognizer (_CDWORD_AWK) replaces the old literal
