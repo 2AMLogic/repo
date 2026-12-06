@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A `<!-- loom:no-surface-change -->` marker in a commit message now exempts only the paths that commit changes (#1091).** `scripts/check-installed-surface-version-bump.sh` treated the marker as a whole-PR exemption, so one marked test-only commit let an unmarked installed change through without a bump; once `main` reached the same `VERSION`, that change landed inside an already-released version number. The gate now walks every commit in the range and holds each one to the watched changes it made; a clean merge carries already-marked changes without a marker, a conflict resolution that changes a watched path needs one, and a watched change no commit on the branch made is reported for a bump. The marker in the PR body still declares the whole PR on `pull_request` runs. The marker lookup is also `git log --grep` now instead of `git log | grep -q`: under `pipefail` the old pipeline dropped a present marker whenever `grep -q` closed the pipe first, failing a covered PR at random (about one run in five on the host where it was measured).
+
 ## 0.27.16 (2026-12-06)
 
 - The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).

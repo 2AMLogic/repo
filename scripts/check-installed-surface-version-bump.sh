@@ -34,21 +34,36 @@
 #     --head <ref>   Git ref/sha to diff TO. Defaults to HEAD.
 #   check-installed-surface-version-bump.sh --help
 #
-# No-surface-change marker: a PR whose body OR whose HEAD-reachable commit
-# messages (between --base and --head) contain the literal string
+# No-surface-change marker: a change to the watched surface that did not bump
+# VERSION is exempt only where the literal string
 #     <!-- loom:no-surface-change -->
-# is exempt even when the watched surface changed and VERSION did not. Pass
-# the PR body via the PR_BODY environment variable (GitHub Actions:
-# `env: PR_BODY: ${{ github.event.pull_request.body }}`); the commit-message
-# path needs no extra plumbing beyond --base/--head.
+# appears, and its reach depends on where that is (#1091):
+#   - In the PR body: a declaration for the whole PR. Pass the body via the
+#     PR_BODY environment variable (GitHub Actions:
+#     `env: PR_BODY: ${{ github.event.pull_request.body }}`). A merge_group
+#     event carries no PR body, so this form is pull_request-only (#843).
+#   - In a commit message: exempts only the watched paths changed by the
+#     commit that carries it. Every commit between --base and --head that
+#     changes a watched path still changed in the final diff needs its own
+#     marker -- one marked commit does not exempt a neighbour's unmarked
+#     installed change, and a later marked edit does not excuse an earlier
+#     unmarked edit to the same file. A merge commit needs one only when its
+#     resolution itself introduces a watched change; a clean merge carries
+#     already-marked changes without one.
+#   - A watched change in the diff that no commit in that range made (the
+#     base branch moved ahead of the head, or the checkout is shallow) has no
+#     commit to cover it: coverage cannot be attributed, and the gate reports
+#     the need for a bump.
 #
 # Exit codes:
 #   0 - nothing under the watched surface changed in the diff, OR VERSION was
-#       changed to a strictly greater value, OR the no-surface-change marker
-#       is present.
+#       changed to a strictly greater value, OR the PR body carries the
+#       marker, OR every watched change in the diff is covered by a marker on
+#       a commit that made it.
 #   1 - the watched surface changed without a value-increasing VERSION bump
-#       (VERSION untouched, rewritten to an equal value, or moved DOWN) and
-#       no marker is present.
+#       (VERSION untouched, rewritten to an equal value, or moved DOWN) and at
+#       least one watched change is not covered: an unmarked commit made it,
+#       or no commit in the range could be identified as its author.
 #   2 - bad usage (missing/invalid --base or --head).
 
 set -euo pipefail
@@ -79,7 +94,9 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --help|-h)
-      sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'
+      # Everything from the title line down to the code: the header above is
+      # the only help text, so it cannot drift from a hard-coded line range.
+      sed -n '2,/^set -euo pipefail$/{/^set -euo pipefail$/d;p;}' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -151,13 +168,146 @@ fi
 
 # --- no-surface-change marker check -----------------------------------------
 
+# list_has <newline-separated-list> <item>. No subprocess, and no associative
+# array, so the gate still runs under bash 3.2.
+list_has() {
+  local nl=$'\n'
+  [[ "$nl$1$nl" == *"$nl$2$nl"* ]]
+}
+
+# merge_own_paths <merge-sha> <parent> <parent>
+#
+# Prints the watched paths a two-parent merge changed itself: its version of
+# the path differs from both parents AND from what mechanically re-merging the
+# parents gives. A clean merge -- even one that interleaves both sides' edits
+# in the same file, which is what a merge queue does to neighbouring PRs --
+# reproduces itself and prints nothing; so does a resolution that takes one
+# parent's whole file. Anything else (new lines, a dropped region, an edit on
+# a path the parents agreed on) is a change the merge commit authored, and it
+# is held to the marker like any other commit. Comparing the trees is what
+# makes this exact: the combined diff (`--cc`) reports a hunk for a clean
+# merge of two nearby edits too, so it cannot tell the two apart.
+merge_own_paths() {
+  local sha="$1" p1="$2" p2="$3"
+  local candidates base f
+  candidates="$(git diff-tree --cc -r --no-commit-id --name-only "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+  if [[ -z "$candidates" ]]; then
+    return 0
+  fi
+  base="$(git merge-base "$p1" "$p2" 2>/dev/null)" || base=""
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    if [[ -z "$base" ]] || ! merge_reproduces "$sha" "$f" "$base" "$p1" "$p2"; then
+      printf '%s\n' "$f"
+    fi
+  done <<<"$candidates"
+}
+
+# merge_reproduces <merge> <path> <merge-base> <parent> <parent>: succeeds when
+# `git merge-file` over the three versions yields exactly the merge's own.
+# A file missing at a revision is taken as empty; a merge git cannot do at all
+# (binary data) fails, and the path is reported as the merge's own change.
+#
+# This merges text, not trees. A clean merge git only performs through rename
+# detection -- the file renamed on one side and edited on the other -- is not
+# reproduced, so the renamed path is reported as the merge's own change: it
+# asks for a marker or a bump rather than waving the change through.
+merge_reproduces() {
+  local sha="$1" f="$2" base="$3" p1="$4" p2="$5" d same=1
+  d="$(mktemp -d "${TMPDIR:-/tmp}/installed-surface-merge.XXXXXX")" || return 1
+  git show "$p1:$f" >"$d/ours" 2>/dev/null || : >"$d/ours"
+  git show "$base:$f" >"$d/base" 2>/dev/null || : >"$d/base"
+  git show "$p2:$f" >"$d/theirs" 2>/dev/null || : >"$d/theirs"
+  git show "$sha:$f" >"$d/actual" 2>/dev/null || : >"$d/actual"
+  # The exit status only counts conflicts; what matters is the merged text.
+  git merge-file -p -q "$d/ours" "$d/base" "$d/theirs" >"$d/merged" 2>/dev/null || true
+  cmp -s "$d/merged" "$d/actual" && same=0
+  rm -rf "$d"
+  return "$same"
+}
+
 if [[ -n "${PR_BODY:-}" ]] && grep -qF "$MARKER" <<<"$PR_BODY"; then
   echo "check-installed-surface-version-bump: OK — no-surface-change marker found in the PR body."
   exit 0
 fi
 
-if git log --format=%B "${BASE}..${HEAD}" 2>/dev/null | grep -qF "$MARKER"; then
-  echo "check-installed-surface-version-bump: OK — no-surface-change marker found in a commit message."
+# A commit-message marker exempts only the watched paths changed by the
+# commit that carries it (#1091): scanning the range for any marker at all
+# let one marked test-only commit exempt an unmarked installed change in the
+# same PR. Walk every commit in base..head instead and hold each one to the
+# watched changes it made that survive in the final diff. A watched change
+# that no commit there made has no marker to cover it, so it is reported
+# rather than waved through.
+#
+# The lookup is `git log --grep`, not `git log | grep -q`: under pipefail that
+# pipeline lost a present marker whenever grep -q closed the pipe first and
+# git log took SIGPIPE (about one run in five on the host where it was
+# measured), failing a covered PR at random.
+MARKED_COMMITS="$(git log --format=%H -F --grep="$MARKER" "${BASE}..${HEAD}" 2>/dev/null || true)"
+
+UNCOVERED=""        # one "<short sha>  <path>" line per unmarked watched change
+ATTRIBUTED=$'\n'    # changed watched files that some commit in base..head made
+COVERED_COMMITS=0
+
+if ! RANGE="$(git rev-list --parents --reverse "${BASE}..${HEAD}" 2>/dev/null)"; then
+  # Nothing can be attributed: every changed file is reported below.
+  RANGE=""
+fi
+
+while read -r sha parents; do
+  [[ -z "$sha" ]] && continue
+
+  if [[ "$parents" == *' '* ]]; then
+    p1="${parents%% *}"
+    p2="${parents#* }"
+    if [[ "$p2" != *" "* ]]; then
+      touched="$(merge_own_paths "$sha" "$p1" "$p2")"
+    else
+      # An octopus merge has no single mechanical merge to compare against:
+      # hold it to every watched path it changed relative to all parents.
+      touched="$(git diff-tree --cc -r --no-commit-id --name-only "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+    fi
+  else
+    # Ordinary commit: what it changed relative to its parent. A parentless
+    # commit (a shallow boundary, or a root) can vouch for nothing -- diff-tree
+    # lists no changes for it without --root -- so its files stay unattributed.
+    touched="$(git diff-tree --no-commit-id --name-only -r "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+  fi
+
+  # Only what is still changed between base and head counts: a watched edit
+  # that a later commit reverted is not part of the diff this gate is about.
+  touched_final=""
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    if list_has "$CHANGED_FILES" "$f"; then
+      touched_final+="$f"$'\n'
+      ATTRIBUTED+="$f"$'\n'
+    fi
+  done <<<"$touched"
+  [[ -z "$touched_final" ]] && continue
+
+  if list_has "$MARKED_COMMITS" "$sha"; then
+    COVERED_COMMITS=$((COVERED_COMMITS + 1))
+  else
+    short="$(git rev-parse --short "$sha")"
+    while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      UNCOVERED+="$short  $f"$'\n'
+    done <<<"$touched_final"
+  fi
+done <<<"$RANGE"
+
+UNATTRIBUTED=""
+while IFS= read -r f; do
+  [[ -z "$f" ]] && continue
+  if ! list_has "$ATTRIBUTED" "$f"; then
+    UNATTRIBUTED+="$f"$'\n'
+  fi
+done <<<"$CHANGED_FILES"
+
+if [[ -z "$UNCOVERED" && -z "$UNATTRIBUTED" ]]; then
+  if [[ "$COVERED_COMMITS" -eq 1 ]]; then noun="commit"; else noun="commits"; fi
+  echo "check-installed-surface-version-bump: OK — installed surface changed and every watched change is covered by the no-surface-change marker on the commit that made it ($COVERED_COMMITS $noun)."
   exit 0
 fi
 
@@ -167,8 +317,21 @@ else
   echo "check-installed-surface-version-bump: FAIL — installed surface changed without a VERSION bump:" >&2
 fi
 echo "" >&2
-echo "$CHANGED_FILES" | sed 's/^/  /' >&2
-echo "" >&2
+if [[ -n "$UNCOVERED" ]]; then
+  echo "Watched changes made by commits that carry no marker (a marker exempts" >&2
+  echo "only the paths changed by the commit that carries it):" >&2
+  printf '%s' "$UNCOVERED" | sed 's/^/  /' >&2
+  echo "" >&2
+fi
+if [[ -n "$UNATTRIBUTED" ]]; then
+  echo "Watched changes that no commit in" >&2
+  echo "  ${BASE}..${HEAD}" >&2
+  echo "made. Coverage could not be attributed to a marker: the base branch moved" >&2
+  echo "ahead of this head (merge it into this head), or the checkout is shallow" >&2
+  echo "(fetch full history):" >&2
+  printf '%s' "$UNATTRIBUTED" | sed 's/^/  /' >&2
+  echo "" >&2
+fi
 echo "commands/, skills/, hooks/, lib/, install.sh, uninstall.sh, and" >&2
 echo "scripts/repo/ are copied into every consumer repo at install time --" >&2
 echo "NOT refreshed by a git pull." >&2
@@ -181,7 +344,11 @@ echo "    ./scripts/version.sh bump patch" >&2
 echo "" >&2
 echo "If this change genuinely does not alter installed behavior (e.g. a" >&2
 echo "comment, a test-only edit, a typo fix), declare that explicitly instead" >&2
-echo "of bumping VERSION -- add this exact marker to the PR body or to a commit" >&2
-echo "message in this PR:" >&2
+echo "of bumping VERSION. A marker in a commit message covers only the watched" >&2
+echo "paths that commit changes, so every commit with a watched change needs" >&2
+echo "its own (a merge commit only when its resolution itself changes a" >&2
+echo "watched path):" >&2
 echo "    $MARKER" >&2
+echo "On a pull request, the same marker in the PR body declares it for the" >&2
+echo "whole PR." >&2
 exit 1
