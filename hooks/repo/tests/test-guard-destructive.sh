@@ -5455,6 +5455,26 @@ assert_allow "issue #948: { [[ a > b ]]; } brace group allows from main cwd" \
 assert_allow "issue #948: echo \"\$([[ \"\$a\" > \"\$b\" ]] && echo yes)\" allows from main cwd" \
     'echo "$([[ "$a" > "$b" ]] && echo yes)"' "$WTC_MAIN"
 
+# Both pattern spellings keep the arm in command context. The bare checkout
+# directory is a harmless redirection target which the normal rule identifies
+# by name. The harness only sends these strings to the hook.
+for case_pattern in 'x)' '(x)'; do
+    for comparison in '(( VALUE > 0 ))' 'echo $(( VALUE > 0 ))' '[[ "VALUE" > 0 ]]'; do
+        substitution="\$(case x in $case_pattern printf 1 ;; esac)"
+        assert_allow "issue #948: read-only $case_pattern arm in $comparison" \
+            "${comparison/VALUE/"$substitution"}" "$WTC_MAIN"
+        substitution="\$(case x in $case_pattern printf 1 > $WTC_MAIN_PHYS ;; esac)"
+        assert_deny_reason_matches "issue #948: arm redirect in $case_pattern in $comparison" \
+            "${comparison/VALUE/"$substitution"}" "write to '$WTC_MAIN_PHYS' resolves to the main repository checkout" "$WTC_WT"
+    done
+done
+
+assert_allow "issue #948: nested case with alternative patterns and a quoted esac" \
+    'echo $(( $(case x in a|b) : ;; x) case y in ("esac"|y) printf 1 ;; esac ;; esac) > 0 ))' "$WTC_MAIN"
+assert_deny_reason_matches "issue #948: a redirect in the second arm of a nested case names its target" \
+    "[[ \"\$(case x in (x) case y in x) : ;; y) printf 1 > $WTC_MAIN_PHYS ;; esac ;; esac)\" > 0 ]]" \
+    "write to '$WTC_MAIN_PHYS' resolves to the main repository checkout" "$WTC_WT"
+
 # ---- Issue #948 safety floor: real redirections adjacent to, nested inside, or
 # ---- outside closed [[ ]] / (( )) / $(( )) must keep denying, and single `[`
 # ---- is NOT a conditional keyword in bash (`[ a > b ]` really writes `b`).

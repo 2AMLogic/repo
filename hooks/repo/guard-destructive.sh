@@ -1663,7 +1663,7 @@ function bs_escaped(s, i,   bs, p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+function subst_depth(s, d, q, C, bare_arm,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1757,7 +1757,9 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 i++
                 continue
             }
-            if (c == ")" && dep > 0 && kind[dep] != "B") {
+            # The comparison masker can supply verified bare case-arm ends
+            # when its write scan is segmented. These belong to the inner shell.
+            if (c == ")" && dep > 0 && kind[dep] != "B" && !(i in bare_arm)) {
                 dep--
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
@@ -2028,10 +2030,10 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # one caller passes a byte that cannot be a real segment boundary so it can
 # tell one head from the next even when a head carries an embedded newline,
 # and quote-mask every head in isolation (see extract_write_targets()).
-function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
+function subst_heads(s, sep, bare_arm,   C, d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     if (sep == "") sep = "\n"
-    subst_depth(s, d, q)
+    subst_depth(s, d, q, C, bare_arm)
     n = length(s)
     split("", cseg)          # cseg[k] — text captured for the head at depth k
     split("", con)           # con[k]  — that capture is still open
@@ -2088,14 +2090,14 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker, bare_arm,   C, out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
     n = length(s)
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
-    subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
+    subst_depth(s, sdep, sq, C, bare_arm) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -8991,7 +8993,7 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 #   5. `#` shell comments outside arithmetic are skipped to `\n` so a commented
 #      `# $((` cannot pair with a later `# ))` across a live redirection.
 # =============================================================================
-function mask_expr_gt(s,   C, n, i, c, SQ, DQ, BQ, MASK, KW, sp, ftype, fend, fpar, fcmd, fq, fword, fwmeta, fdollar, mpos, mfrm, nm, masked, any_masked, t, q, out, start) {
+function mask_expr_gt(s, bare_arm,   C, n, i, c, SQ, DQ, BQ, MASK, KW, sp, ftype, fend, fpar, fcmd, fq, fword, fwmeta, fdollar, case_phase, mpos, mfrm, nm, masked, any_masked, t, q, out, start) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -9262,7 +9264,31 @@ function mask_expr_gt(s,   C, n, i, c, SQ, DQ, BQ, MASK, KW, sp, ftype, fend, fp
         }
         if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")" || c == "<" || c == ">") {
             if (fword[sp] != "" || fwmeta[sp]) {
-                if (!fwmeta[sp] && fcmd[sp] == 1) {
+                # A case compound owns its pattern terminators. Only an unquoted
+                # esac in reserved-word position returns to the enclosing CMD.
+                if (fend[sp] == "esac" && !fwmeta[sp] && fword[sp] == "esac" &&
+                    (case_phase[sp] == "first" || (case_phase[sp] == "body" && fcmd[sp] == 1))) {
+                    sp--
+                    continue
+                }
+                if (fend[sp] == "esac" && case_phase[sp] != "body") {
+                    if (case_phase[sp] == "subject") case_phase[sp] = "in"
+                    else if (case_phase[sp] == "in") {
+                        if (fwmeta[sp] || fword[sp] != "in") return s
+                        case_phase[sp] = "first"
+                    } else case_phase[sp] = "pattern"
+                } else if (!fwmeta[sp] && fword[sp] == "case" && c ~ /^[ \t\n]$/ &&
+                           (fend[sp] == ")" || fend[sp] == "esac")) {
+                    # A command prefix outside our grammar leaves the boundary
+                    # uncertain. Keep every operator visible in that buffer.
+                    if (fcmd[sp] != 1) return s
+                    fword[sp] = ""; fwmeta[sp] = 0; fcmd[sp] = 0
+                    sp++
+                    ftype[sp] = "CMD"; fend[sp] = "esac"; fpar[sp] = 0; fcmd[sp] = 0
+                    fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0
+                    case_phase[sp] = "subject"
+                    continue
+                } else if (!fwmeta[sp] && fcmd[sp] == 1) {
                     if (fword[sp] == "[[") {
                         fword[sp] = ""; fwmeta[sp] = 0; fcmd[sp] = 0
                         sp++
@@ -9280,6 +9306,25 @@ function mask_expr_gt(s,   C, n, i, c, SQ, DQ, BQ, MASK, KW, sp, ftype, fend, fp
                     fcmd[sp] = 0
                 }
                 fword[sp] = ""; fwmeta[sp] = 0
+            }
+            if (fend[sp] == "esac") {
+                if (case_phase[sp] != "body") {
+                    if (case_phase[sp] == "first" && c == "(") {
+                        case_phase[sp] = "pattern"; fpar[sp] = 1
+                    } else if (case_phase[sp] == "pattern" && c == ")") {
+                        if (!fpar[sp]) bare_arm[i] = 1
+                        fpar[sp] = 0; case_phase[sp] = "body"; fcmd[sp] = 1
+                    } else if (c !~ /^[ \t\n]$/ && !(case_phase[sp] == "pattern" && c == "|")) {
+                        # Complex pattern syntax (e.g. extglob): do not guess.
+                        return s
+                    }
+                    i++; continue
+                }
+                if (c == ";" && (C[i + 1] == ";" || C[i + 1] == "&")) {
+                    case_phase[sp] = "first"; fcmd[sp] = 0
+                    i += (C[i + 1] == ";" && C[i + 2] == "&") ? 3 : 2
+                    continue
+                }
             }
             if (c == " " || c == "\t") { i++; continue }
             if (c == "\n" || c == ";" || c == "|") { fcmd[sp] = 1; i++; continue }
@@ -11431,7 +11476,9 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    # Stream the program separately from the command data. The combined awk
+    # source can exceed the OS limit for a single exec argument.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s\n' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11922,20 +11969,19 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(out_buf)
-        hbuf = subst_heads(out_buf, HSEP)
-
-        # repo#948: mask `>` inside verified closed `[[ ... ]]`, `(( ... ))`
-        # and `$(( ... ))` expressions BEFORE qsplit()/subst_heads(), feeding
-        # only the parallel `gbuf` view (exact same lengths and boundaries).
-        expr_masked = 0
-        if (index(out_buf, ">") > 0 && (index(out_buf, "[[") > 0 || index(out_buf, "((") > 0)) {
-            abuf = mask_expr_gt(out_buf)
-            if (abuf != out_buf) {
-                expr_masked = 1
-                aqbuf = qsplit(abuf)
-                ahbuf = subst_heads(abuf, HSEP)
-            }
+        # All four views use the same bare case-arm boundaries. Each operator
+        # mask is one byte, so the offsets apply equally to both buffers.
+        delete bare_arm
+        abuf = out_buf
+        if (index(out_buf, ">") && (index(out_buf, "[[") || index(out_buf, "(("))) {
+            abuf = mask_expr_gt(out_buf, bare_arm)
+        }
+        qbuf = qsplit(out_buf, "", bare_arm)
+        hbuf = subst_heads(out_buf, HSEP, bare_arm)
+        expr_masked = (abuf != out_buf)
+        if (expr_masked) {
+            aqbuf = qsplit(abuf, "", bare_arm)
+            ahbuf = subst_heads(abuf, HSEP, bare_arm)
         }
 
         delete seg_ps
@@ -12461,7 +12507,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
