@@ -800,6 +800,65 @@ fi
 unset PC_OTAWK_ENV _pc_walk
 unset -f _pc_otawk_work _pc_otawk_measure
 
+# --- #1009: an ANSI-C `cd` / `git -C` operand is decoded before the cwd probe ---
+# A record's cwd travels RAW (quotes intact) through the awk scan and is
+# unquoted in bash just before the `-d` probe. Neither quote-removal pass knew
+# `$'…'`: the dollar survived as data, the probe missed a directory that
+# exists, and the record was dropped -- the fail-open direction. `ab` and `a'`
+# are subdirectories of the primary checkout, `ab` of the worktree.
+mkdir -p "$PC_REPO/ab" "$PC_REPO/a'" "$PC_WT/ab"
+assert_deny_env "cd \$'ab' && git commit in the primary is denied" "$AGENT" \
+    "cd \$'ab' && git commit -m x" "$PC_REPO"
+assert_deny_env "git -C \$'ab' commit in the primary is denied" "$AGENT" \
+    "git -C \$'ab' commit -m x" "$PC_REPO"
+assert_deny_env "an escaped quote in an ANSI-C cd operand is decoded" "$AGENT" \
+    "cd \$'a\\'' && git commit -m x" "$PC_REPO"
+assert_deny_env "an escaped quote in an ANSI-C -C operand is decoded" "$AGENT" \
+    "git -C \$'a\\'' commit -m x" "$PC_REPO"
+# The fallback word split ends an ANSI-C string at its escaped quote
+# (repo#990 tracks that in the lexers): it read `$'a\'' commit` as one word
+# and the segment produced no record at all.
+assert_deny_env "text after an escaped quote in an ANSI-C cd operand is another word" "$AGENT" \
+    "cd \$'a\\'' 2>/dev/null && git commit -m x" "$PC_REPO"
+assert_deny_env "a doubled blank after an escaped quote still separates the subcommand" "$AGENT" \
+    "git -C \$'a\\''  commit -m x" "$PC_REPO"
+assert_deny_env "an absolute ANSI-C cd operand replaces the cwd of a worktree" "$AGENT" \
+    "cd \$'$PC_REPO' && git commit -m x" "$PC_WT"
+assert_deny_env "a hex-escaped leading slash makes the operand absolute" "$AGENT" \
+    "cd \$'\\x2f${PC_REPO#/}' && git commit -m x" "$PC_WT"
+for _pcm_cmd in "cd \$'ab' && git commit -m x" "git -C \$'ab' commit -m x" \
+                "cd \$'a\\'' && git commit -m x" "git -C \$'a\\'' commit -m x"; do
+    TOTAL=$((TOTAL + 1))
+    rm -f "$PC_REGISTRY_DIR/ansi.log"
+    pc_run "$_pcm_cmd" "$PC_REPO" "$AGENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$PC_REGISTRY_DIR/ansi.log"
+    if pc_matches deny && [[ "$(tail -1 "$PC_REGISTRY_DIR/ansi.log" | jq -r '.pattern')" == "primary-checkout-mutation:commit" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_pcm_cmd denies with tag primary-checkout-mutation:commit"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_pcm_cmd denies with tag primary-checkout-mutation:commit"
+        echo "       Record: $(cat "$PC_REGISTRY_DIR/ansi.log" 2>/dev/null)"
+    fi
+done
+unset _pcm_cmd
+# Controls keep their verdicts.
+assert_deny_env "a double-quoted apostrophe directory still denies (cd)" "$AGENT" \
+    "cd \"a'\" && git commit -m x" "$PC_REPO"
+assert_deny_env "a double-quoted apostrophe directory still denies (-C)" "$AGENT" \
+    "git -C \"a'\" commit -m x" "$PC_REPO"
+assert_allow_env "cd into an ANSI-C directory that does not exist runs nothing" "$AGENT" \
+    "cd \$'no-such-dir' && git commit -m x" "$PC_REPO"
+assert_allow_env "a dollar-quote inside double quotes is literal, not ANSI-C" "$AGENT" \
+    "cd \"\$'ab'\" && git commit -m x" "$PC_REPO"
+# The same operands inside a linked worktree resolve to the worktree.
+assert_allow_env "cd \$'ab' && git commit inside a worktree is allowed" "$AGENT" \
+    "cd \$'ab' && git commit -m x" "$PC_WT"
+assert_allow_env "git -C \$'ab' commit inside a worktree is allowed" "$AGENT" \
+    "git -C \$'ab' commit -m x" "$PC_WT"
+# An escape whose byte depends on the bash version or locale is not guessed:
+# the operand stays unresolved and the record is KEPT (denied), never dropped.
+assert_deny_env "an ANSI-C escape this guard cannot decode is kept as unresolved" "$AGENT" \
+    "cd \$'ab\\q' && git commit -m x" "$PC_REPO"
+rmdir "$PC_REPO/ab" "$PC_REPO/a'" "$PC_WT/ab"
+
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
 assert_allow_env "git checkout \"<quoted pathspec>\" is allowed" "$AGENT" 'git checkout "*.md"' "$PC_REPO"
