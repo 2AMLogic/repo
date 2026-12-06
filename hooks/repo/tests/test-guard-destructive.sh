@@ -10928,6 +10928,163 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- issue #1005: a trailing comment, a quoted substitution, an ANSI-C string ---${NC}"
+# =========================================================================
+# Three guard readers lost the operation they judge to shell syntax around it
+# (issue #1005). The harness only parses; nothing below is executed.
+#
+# 1. COMMAND_NO_COMMENT stopped at the first `$( )`/backtick, so a comment
+#    AFTER a closed substitution stayed in the copy every reader shares and
+#    its words were judged as command text: the quoted "c" became the last
+#    operand of a cp and displaced the destination in the main checkout.
+#    The stripper now walks across a closed substitution (subst_depth()).
+# 2. A segment that a separator INSIDE a command substitution starts runs on
+#    through the closing byte, so its first token was `halt)"` and matched no
+#    lifecycle word. The lifecycle check now re-segments each substitution
+#    body as a command line of its own (lc_bodies()).
+# 3. strip_datasink_literals() paired `$'...'` like a plain single-quoted
+#    span, so a quote escaped INSIDE the ANSI-C string re-opened a span: the
+#    redaction removed the backslash, left a stray opener, and the write scan
+#    read the rest of the backtick body as one quoted word.
+read -r WTC1005_MAIN WTC1005_WT <<< "$(make_wt_confinement_repo)"
+NL1005=$'\n'
+WTC1005_E="$WTC1005_MAIN/e.sh"
+WTC1005_X="$WTC1005_MAIN/x"
+# The ANSI-C string $'a\'' -- its value is the letter a followed by a quote,
+# the quote written escaped INSIDE the string. The pair of single quotes at
+# the end is that escaped quote plus the string's real close.
+ACS1005="\$'a\\''"
+
+# ---- Row 1: a comment that follows a closed command substitution ----
+# Verdict, rule and destination reuse assert_deny_tag_target (repo#944).
+assert_deny_tag_target "#1005 row 1: a comment after a closed substitution no longer hides a cp into the main checkout" \
+    "echo \"\$(id)x\" && cp /tmp/src.txt $WTC1005_E # \"c\"" "$WTC1005_WT" \
+    "worktree-write-confinement" "$WTC1005_E"
+assert_deny_tag_target "#1005 row 1: the plain-comment spelling after an escaped backslash" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC1005_E # c" "$WTC1005_WT" \
+    "worktree-write-confinement" "$WTC1005_E"
+assert_deny_tag_target "#1005 row 1: the backtick spelling" \
+    "echo \`id\` && cp /tmp/src.txt $WTC1005_E # \"c\"" "$WTC1005_WT" \
+    "worktree-write-confinement" "$WTC1005_E"
+assert_deny_tag_target "#1005 row 1: an mv into the main checkout behind the same comment" \
+    "echo \"\$(id)x\" && mv /tmp/src.txt $WTC1005_E # \"c\"" "$WTC1005_WT" \
+    "worktree-write-confinement" "$WTC1005_E"
+# The guard identifies the same destination with and without the comment.
+assert_deny_tag_target "#1005 row 1 control: the same cp without the comment names the same file" \
+    "echo \"\$(id)x\" && cp /tmp/src.txt $WTC1005_E" "$WTC1005_WT" \
+    "worktree-write-confinement" "$WTC1005_E"
+assert_deny_tag_target "#1005 row 1 control: the same cp without any substitution names the same file" \
+    "cp /tmp/src.txt $WTC1005_E # \"c\"" "$WTC1005_WT" \
+    "worktree-write-confinement" "$WTC1005_E"
+# An ordinary write to the assigned worktree remains allowed.
+assert_allow "#1005 row 1 control: a cp into the assigned worktree behind the comment allows" \
+    "echo \"\$(id)x\" && cp /tmp/src.txt $WTC1005_WT/e.sh # \"c\"" "$WTC1005_WT"
+assert_allow "#1005 row 1 control: a comment alone after a closed substitution allows" \
+    "echo \"\$(id)x\" && echo ok # \"c\"" "$WTC1005_WT"
+# A hash that is not a comment keeps its line, so the write after it is seen.
+assert_deny "#1005 row 1: a hash inside double quotes starts no comment; the cp after it is live" \
+    "echo \"\$(id)\" \"a # b\" ; cp /tmp/src.txt $WTC1005_E" "$WTC1005_WT"
+assert_deny "#1005 row 1: a hash inside single quotes starts no comment either" \
+    "echo \"\$(id)\" '# x' ; cp /tmp/src.txt $WTC1005_E" "$WTC1005_WT"
+assert_allow "#1005 row 1: an escaped hash is a word, not a comment" \
+    "echo \"\$(id)\" \\# ; echo ok" "$WTC1005_WT"
+# Every reader of the comment-stripped copy sees the same comment removed.
+assert_allow "#1005 row 1: a DDL phrase in a comment after a closed substitution is a comment" \
+    "echo \"\$(id)\" # DROP TABLE users" "$REPO_ROOT"
+
+# ---- Row 2: a lifecycle command inside a quoted substitution ----
+# Decision and rule reuse assert_deny_tag (the #582 block).
+assert_deny_tag "#1005 row 2: halt after a separator inside a quoted substitution denies" \
+    "echo \"\$(echo 'a' ; halt)\"" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_reason_matches "#1005 row 2: the deny names the lifecycle word" \
+    "echo \"\$(echo 'a' ; halt)\"" "system lifecycle command: halt"
+assert_deny_tag "#1005 row 2: the unquoted spelling denies" \
+    "echo \$(echo a ; halt)" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1005 row 2: the backtick spelling denies" \
+    "echo \`echo a ; halt\`" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1005 row 2: a substitution that is itself the lifecycle command denies" \
+    "X=\$(halt)" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1005 row 2: behind sudo and env inside the substitution" \
+    "echo \"\$(sudo env FOO=1 shutdown -r now)\"" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1005 row 2: after each separator kind, in its own substitution" \
+    "echo \"\$(x && reboot)\" ; echo \"\$(x | poweroff)\" ; echo \"\$(x || init 0)\"" \
+    "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1005 row 2: one substitution nested inside another" \
+    "echo \"\$(echo \"\$(sudo halt)\")\"" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1005 row 2: an az delete inside the substitution denies" \
+    "echo \"\$(az group delete --g x)\"" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_reason_matches "#1005 row 2: the az deny names the cloud deletion" \
+    "echo \"\$(az group delete --g x)\"" "cloud resource deletion: az delete"
+# A lifecycle word that is only quoted prose remains allowed.
+assert_allow "#1005 row 2 control: a lifecycle word quoted at the top level allows" \
+    "echo \"the box will halt\"" "$REPO_ROOT"
+assert_allow "#1005 row 2 control: a single-quoted sentence inside the substitution allows" \
+    "echo \"\$(echo 'a ; halt')\"" "$REPO_ROOT"
+assert_allow "#1005 row 2 control: a double-quoted sentence inside the substitution allows" \
+    "echo \"\$(x ; echo \"a ; shutdown\")\"" "$REPO_ROOT"
+assert_allow "#1005 row 2 control: an alternation in a grep pattern allows" \
+    "echo \"\$(grep -E 'up|shutdown' units.txt)\"" "$REPO_ROOT"
+assert_allow "#1005 row 2 control: a substitution that only mentions the word allows" \
+    "echo \"\$(echo shutdown)\"" "$REPO_ROOT"
+assert_allow "#1005 row 2 control: a case pattern keeps its glued parenthesis" \
+    "echo \"\$(case \$x in (shutdown) y;; esac)\"" "$REPO_ROOT"
+assert_allow "#1005 row 2 control: an init level that is not 0 or 6 allows" \
+    "echo \"\$(init 3)\"" "$REPO_ROOT"
+assert_allow "#1005 row 2 control: a substitution inside single quotes is literal text" \
+    "echo '\$(halt)'" "$REPO_ROOT"
+assert_allow "#1005 row 2 control: a command inside single quotes is literal text" \
+    "echo 'run halt'" "$REPO_ROOT"
+# A heredoc body inside the substitution is data, as it is at the top level.
+assert_allow "#1005 row 2 control: prose on a heredoc body line inside the substitution allows" \
+    "echo \"\$(cat <<'EOF'${NL1005}Run this to reboot; shutdown takes a while${NL1005}EOF${NL1005})\"" \
+    "$REPO_ROOT"
+# A substitution that opens in a comment records nothing: the comment text
+# is gone before the lifecycle check reads the command.
+assert_allow "#1005 row 2 control: a substitution mentioned in a comment allows" \
+    "echo \"\$(id)\" # \$(halt)" "$REPO_ROOT"
+# The cloud toggle still gates the cloud reason only.
+assert_allow_env "#1005 row 2: the cloud toggle admits the cloud delete inside the substitution" \
+    "REPO_GUARD_CLOUD=0" "echo \"\$(az group delete --g x)\""
+assert_deny_env "#1005 row 2: the cloud toggle does not admit the lifecycle command" \
+    "REPO_GUARD_CLOUD=0" "echo \"\$(x ; halt)\""
+# Nesting past the analysis budget is refused rather than waved through.
+# (The lifecycle words are what the pre-check looks for before segmenting at
+# all, so the innermost command mentions one without being one.)
+_1005_PAD33="$(printf '%*s' 33 '')"
+assert_deny_reason_matches "#1005 row 2: 33 nested substitutions exceed the budget and are refused" \
+    "X=${_1005_PAD33// /\$(}echo init${_1005_PAD33// /)}" \
+    "command substitution nested more than 32 deep"
+_1005_PAD32="$(printf '%*s' 32 '')"
+assert_allow "#1005 row 2 control: 32 nested substitutions are still analyzed and allow" \
+    "X=${_1005_PAD32// /\$(}echo init${_1005_PAD32// /)}"
+
+# ---- Row 5: an ANSI-C string inside a backtick substitution ----
+assert_deny_tag_target "#1005 row 5: the escaped quote ends nothing; the cp after the ANSI-C string denies" \
+    "echo \`echo $ACS1005 ; cp /tmp/src.txt $WTC1005_X\`" "$WTC1005_WT" \
+    "worktree-write-confinement" "$WTC1005_X"
+assert_deny_tag_target "#1005 row 5 control: the same backtick body without an escaped quote denies" \
+    "echo \`echo \$'ab' ; cp /tmp/src.txt $WTC1005_X\`" "$WTC1005_WT" \
+    "worktree-write-confinement" "$WTC1005_X"
+assert_allow "#1005 row 5 control: the same body writing to the assigned worktree allows" \
+    "echo \`echo $ACS1005 ; cp /tmp/src.txt $WTC1005_WT/x\`" "$WTC1005_WT"
+# The data-sink scanner now ends the ANSI-C string where bash does, so inert
+# text after it is redacted as echo data instead of reaching the raw scan.
+assert_allow "#1005 row 5: quoted echo data after an ANSI-C string with an escaped quote allows" \
+    "echo $ACS1005 \"rm -rf /\"" "$REPO_ROOT"
+assert_allow "#1005 row 5: a second quoted argument after a separator on the same line allows" \
+    "echo $ACS1005 ; echo \"rm -rf /\"" "$REPO_ROOT"
+assert_allow "#1005 row 5: printf data after an ANSI-C string with an escaped quote allows" \
+    "printf '%s\\n' $ACS1005 \"rm -rf /\"" "$REPO_ROOT"
+assert_allow "#1005 row 5 control: an ANSI-C string without an escaped quote keeps its verdict" \
+    "echo \$'ab' \"rm -rf /\"" "$REPO_ROOT"
+assert_allow "#1005 row 5 control: a plain single-quoted backslash keeps its verdict" \
+    "echo 'a\\' \"rm -rf /\"" "$REPO_ROOT"
+# The same words are not data once they are outside any quotes.
+assert_deny "#1005 row 5 control: an unquoted rm after an ANSI-C string still denies" \
+    "echo $ACS1005 rm -rf /" "$REPO_ROOT"
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
