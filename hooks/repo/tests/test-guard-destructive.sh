@@ -10949,6 +10949,23 @@ assert_deny "#956: a quoted root operand inside an outer echo's substitution den
 assert_deny "#956: a payload a shell reads from a process substitution still denies" \
     "bash <(echo \"$_956_DANGER\")" "$WTC956_WT"
 
+# A substitution can supply the command word, even inside another sink.
+# The marker would run only the `true` builtin. Its arguments contain a
+# phrase recognized by the guard, so the verdict tells us if it was masked.
+_956_marker='true gh repo archive'
+assert_deny "#956: a command name supplied by echo stays visible" \
+    "\$(echo \"$_956_marker\")" "$WTC956_WT"
+assert_deny "#956: a command name supplied by printf in backticks stays visible" \
+    "\`printf '%s' '$_956_marker'\`" "$WTC956_WT"
+assert_deny "#956: a grouped command name after a separator and wrapper stays visible" \
+    "true && env \$( (echo \"$_956_marker\") )" "$WTC956_WT"
+assert_deny "#956: command position inside an outer sink still needs inspection" \
+    "echo \$( \$(echo \"$_956_marker\") )" "$WTC956_WT"
+assert_deny "#956: a literal prefix of a dynamic command name cannot identify a sink" \
+    "echo\$(printf probe) \"$_956_marker\"" "$WTC956_WT"
+assert_allow "#956: a plain group that only feeds echo still produces data" \
+    "echo \$( (echo \"$_956_marker\") )" "$WTC956_WT"
+
 # ---- (g) Real writes next to the fix keep denying.
 assert_deny_tag "#956: a quoted redirect target after echo data still denies" \
     "echo \"$WTC956_MAIN/f\" > \"$WTC956_MAIN/g\"" "$WTC956_WT" \

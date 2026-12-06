@@ -5105,13 +5105,13 @@ strip_datasink_literals() {
             # substitution the sink-s output is captured and RE-PARSED as
             # words by the enclosing command, so text an inner echo hands to a
             # non-sink is an argument, not data. sv_allsink[sp] therefore
-            # records whether every level OUTSIDE the one being entered is a
-            # sink (or has no command word yet, like the `( ` of a nested
-            # subshell), and the redaction below requires it: text is data
-            # only when nothing but echo/printf ever receives it.
+            # records whether the enclosing commands consume the output as
+            # data. A plain parenthesized group passes its output to the
+            # enclosing consumer. A substitution in command-word position
+            # supplies the name of the command the shell will run.
             if (lvl != slv[i]) redir = 0
             while (lvl < slv[i]) {
-                allsink = (sp == 0 || sv_allsink[sp]) && (atcmd || sink)
+                allsink = (sp == 0 || sv_allsink[sp]) && (sink || (atcmd && C[i] == "("))
                 sp++; sv_sink[sp] = sink; sv_atcmd[sp] = atcmd; sv_allsink[sp] = allsink
                 lvl++
                 sink = 0; atcmd = 1
@@ -5159,10 +5159,15 @@ strip_datasink_literals() {
                     tok = tok cc
                     j++
                 }
-                # A bare sudo/env wrapper: emit it and stay in command-word
+                out = out tok; i = j
+                # A substitution joined to the command word makes its name
+                # dynamic. Only a complete literal word can identify a sink
+                # or wrapper.
+                if (j <= n && slv[j] > lvl) continue
+                # A bare sudo/env wrapper: stay in command-word
                 # position so the NEXT token is classified as the command word.
                 if (tok == "sudo" || tok == "env") {
-                    out = out tok; i = j; atcmd = 1; continue
+                    atcmd = 1; continue
                 }
                 if (tok == "echo" || tok == "printf") { sink = 1 }
                 # repo#311 query sinks (opt-in): admitted only when the RAW
@@ -5174,7 +5179,7 @@ strip_datasink_literals() {
                     sub(/.*\//, "", base)
                     if (is_query_sink(base) && query_sink_ok(base, qseg(s, j, n))) { sink = 1 }
                 }
-                out = out tok; i = j; continue
+                continue
             }
             # Mid-command: a quoted span is redacted only inside a data sink.
             #
