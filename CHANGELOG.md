@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The worktree write-confinement guard follows a literal `cd` that opens a subshell or brace group (#957).** `( cd "$D" && make > build.log )`, the usual way to run a step in a scratch directory without touching the session cwd, was denied with `worktree-write-confinement-unknown-cwd` whenever a Loom-managed worktree existed: the group opener alone made the `cd` unprovable, so every relative write of the command failed closed, while the ungrouped spelling of the same command allowed. A relative write inside a plain group that opens with `cd` is now judged from the directory the group reached, and containment is unchanged: a group that reaches the primary checkout still denies. A subshell never changes the directory of the shell that started it, so the parent directory is back in effect after `)`; a brace group keeps what its body reached, and when the next command needs the group to have succeeded only the directory of the successful `cd` counts. After a `;`-joined `cd` the next command runs whether the `cd` succeeded or not, so the write is judged from both the destination and the directory the group was entered from, and denied when either is protected or cannot be classified. Shapes the guard cannot scope keep their unknown-cwd deny: an or-list on either side of the group, `!` or a reserved word before the `cd`, a disguised spelling of `cd`, a redirection on the `cd`, an unprovable operand, `case` in the body. The `mktemp -d` scratch proof admits `D=$(mktemp -d); ( cd $D && … )` as well. Force-op and stash-scope verdicts for a grouped `cd` are unchanged (they still ask). 180 new cases in `test-guard-destructive.sh`; 112 fail against the previous guard.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
