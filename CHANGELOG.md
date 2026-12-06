@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.27.17 (2026-12-06)
+
+- **The primary-checkout guard no longer trusts a `cd` to a directory that is not there (#1072).** bash fails a cd to a directory that is not there and leaves the shell where it was, so `cd .loom/worktrees/issue-999; git commit -m x` issued from the primary checkout -- a mistyped worktree path -- committed on `main`, and so did its newline and `||` forms, while the guard, having adopted the cd operand as the cwd of the commit, dropped the record because that directory did not exist. The guard now resolves a plain literal operand where the cd stands, the way bash walks the operand of a logical cd (`X/..` steps back only when `X` is a directory), and looks it up: a cd to a directory that is not there is read as the no-op it is, and the mutation is judged from the directory the cd started in -- denied from the primary checkout, allowed inside a worktree. The `&&` list joined to the cd never runs and keeps its verdict; once that list has ended the shell is still where the cd started. A cd option is still read as it was (#1043). Of the 66 new cases in `test-guard-destructive-primary-checkout.sh`, 38 failed against the unmodified guard, each a false allow, and 28 are controls and safety-floor cases that give the same verdict against both.
+
 ## 0.27.16 (2026-12-06)
 
 - The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
