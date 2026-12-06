@@ -629,7 +629,10 @@ repo#816. The `repo` column is verified on every test run.
 | C10 repo-owned pins | ❌ reinstall rewrites a pinned file; resync and uninstall honor it | ❌ | ✅ | ❌ |
 
 Conformance work is tracked per tool: Loom
-[rjwalters/loom#5517](https://github.com/rjwalters/loom/issues/5517), Anvil
+[2AMLogic/loom#16917](https://github.com/2AMLogic/loom/issues/16917) for C3,
+C5, C9 and C10 and
+[rjwalters/loom#5517](https://github.com/rjwalters/loom/issues/5517) for C4 and
+C8, Anvil
 [rjwalters/anvil#894](https://github.com/rjwalters/anvil/issues/894), squad
 [rjwalters/squad#4](https://github.com/rjwalters/squad/issues/4).
 
