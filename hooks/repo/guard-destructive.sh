@@ -5654,7 +5654,7 @@ heredoc_filesink_blocks() {
         SP = "[ \t]+"
         # A stdin-fed writer matches a whole line ending in `--body-file -`
         # and one quoted heredoc. Its option words are LITERAL -- the `--body` arm grammar of
-        # primary_checkout_document_only(): an unquoted word, a whole
+        # primary_checkout_scan_required(): an unquoted word, a whole
         # single-quoted word or a restricted double-quoted word, never `$`,
         # backtick, backslash, `;`, `&`, `|`, `(`, `)` or a newline, so nothing
         # expands, chains or groups. A quoted word may not contain `<` either:
@@ -16055,24 +16055,85 @@ function unmask_ws(s) {
 }
 '
 
-# PCM scans one physical line at a time. Exclude complete documentation
-# commands using the original text: comment stripping can change the apparent
-# end of a heredoc. Mixed commands and shell inputs keep the normal scan.
-primary_checkout_document_only() {
-    local cmd="$1" masked word body_word body_command format print_command newline=$'\n'
-    [[ "$cmd" == *"$newline"* ]] || return 1
-    # A single-quoted word can contain physical newlines and the '"'"' idiom
-    # for a literal apostrophe. Neither ends the argument.
+# Consume a leading pipeline only when every stage takes literal data. Work on
+# the original buffer so a newline inside a quoted word cannot start a command.
+# Leave the remaining list and its separators intact for the cwd-aware scan.
+primary_checkout_mask_data() {
+    printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN {
+        sq = sprintf("%c", 39); dq = sprintf("%c", 34)
+        blank = "[ \t]*"; space = "[ \t]+"
+        literal = sq "[^" sq "]*(" sq dq sq dq sq "[^" sq "]*)*" sq
+        word = "(" literal "|[[:alnum:]_./:@%+=,-]+|" dq "[[:alnum:][:space:]_./:@%+=," sq "-]*" dq ")"
+        # printf must write ordinary strings to stdout (no -v or %n).
+        fmt = "(" sq "([^" sq "%-]|%[%s])([^" sq "%]|%[%s])*" sq "|" dq "%s(\\\\n)?" dq "|%s)"
+        stage = "^" blank "(cat|wc|grep|fgrep|egrep|head|cut|tr|echo|printf" space "(--" space ")?" fmt ")" \
+                "(" space word ")*" blank
+        hd = "^<<-?" blank "(" sq "[A-Za-z0-9_]+" sq "|" dq "[A-Za-z0-9_]+" dq ")" blank
+    }
+    # Return the length up to, but excluding, the next list separator.
+    function pipeline_length(input,    rest, delim, opener, dash) {
+        rest = input
+        do {
+            if (!match(rest, stage)) return 0
+            rest = substr(rest, RLENGTH + 1)
+            if (match(rest, hd)) {
+                if (delim != "") return 0
+                opener = substr(rest, 1, RLENGTH)
+                rest = substr(rest, RLENGTH + 1)
+                dash = (substr(opener, 3, 1) == "-")
+                sub(/^<<-?[ \t]*/, "", opener); sub(/[ \t]+$/, "", opener)
+                delim = substr(opener, 2, length(opener) - 2)
+            }
+            if (substr(rest, 1, 1) != "|" || substr(rest, 1, 2) == "||") break
+            rest = substr(rest, 2)
+            if (delim == "") sub(/^[ \t\n]+/, "", rest)
+        } while (1)
+        if (delim != "") {
+            if (substr(rest, 1, 1) != "\n") return 0
+            # Only an exact terminator ends the literal body. <<- also strips
+            # leading tabs. The quote and delimiter grammar above excludes ERE
+            # metacharacters from delim.
+            if (!match(rest, "\n" (dash ? "\t*" : "") delim "(\n|$)")) return 0
+            rest = substr(rest, RSTART + RLENGTH - 1)
+            if (substr(rest, 1, 1) != "\n") rest = ""
+        }
+        if (rest != "" && rest !~ /^(;|&&|\|\||\n)/) return 0
+        return length(input) - length(rest)
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        rest = buf
+        while ((n = pipeline_length(rest)) > 0) {
+            pipeline = substr(rest, 1, n)
+            if (index(pipeline, "\n")) { pipeline = ":"; changed = 1 }
+            out = out pipeline
+            rest = substr(rest, n + 1)
+            if (!match(rest, /^(;|&&|\|\||\n)[ \t\n]*/)) break
+            out = out substr(rest, 1, RLENGTH)
+            rest = substr(rest, RLENGTH + 1)
+        }
+        # A final literal assignment cannot affect the target of a later command.
+        if (rest ~ ("^" blank "[A-Za-z_][A-Za-z0-9_]*=" word blank "$")) rest = ""
+        if (rest == "") exit
+        if (!changed) exit 1
+        printf "%s%s", out, rest
+    }'
+}
+
+# PCM scans one physical line at a time. Check literal inputs before that
+# scan. Keep the original command available for document and delimiter checks.
+primary_checkout_scan_required() {
+    local cmd="$1" masked word body_word body_command newline=$'\n'
+    _pcm_scan="$COMMAND_NO_COMMENT"
+    [[ "$cmd" == *"$newline"* ]] || return 0
+    if masked=$(primary_checkout_mask_data "$cmd"); then
+        [[ -n "$masked" ]] || return 1
+        # Keep the existing comment stripping when it changed the input.
+        if [[ "$cmd" == "$_pcm_scan" ]]; then _pcm_scan=$masked; fi
+    fi
     body_word="'[^']*('\"'\"'[^']*)*'"
     word="[[:alnum:]_./:@%+=,-]+|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
-    if [[ "$cmd" == *printf* || "$cmd" == *echo* ]]; then
-        # Only ordinary string output. The format cannot be an option and
-        # accepts literal text, %% and %s. Every operand is a literal word.
-        format="'([^'%-]|%[%s])([^'%]|%[%s])*'|\"%s(\\\\n)?\"|%s"
-        print_command="^[[:blank:]]*(echo|printf[[:blank:]]+(--[[:blank:]]+)?($format))"
-        print_command+="([[:blank:]]+($body_word|$word))*[[:blank:]]*$"
-        [[ "$cmd" =~ $print_command ]] && return 0
-    fi
     if [[ "$cmd" == *"--body"* ]]; then
         # One invocation with literal option words and a single-quoted body.
         # Only the body can span lines. Match the entire input so an executable
@@ -16086,13 +16147,13 @@ primary_checkout_document_only() {
         body_command+="|([.]/)?[.]loom/scripts/post-comment[.]sh[[:blank:]]+[0-9]+)"
         body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+$body_word"
         body_command+="([[:blank:]]+($word))*[[:blank:]]*$"
-        [[ "$cmd" =~ $body_command ]] && return 0
+        [[ "$cmd" =~ $body_command ]] && return 1
     fi
-    [[ "$cmd" == *"<<"* ]] || return 1
+    [[ "$cmd" == *"<<"* ]] || return 0
     # A changed buffer proves that the whole command consisted of recognized,
     # terminated blocks. Leave all other consumers and unquoted bodies visible.
-    masked=$(mask_catastrophic_filesink_heredocs "$cmd" primary-checkout) || return 1
-    [[ -n "$masked" && "$masked" != "$cmd" ]]
+    masked=$(mask_catastrophic_filesink_heredocs "$cmd" primary-checkout) || return 0
+    [[ -z "$masked" || "$masked" == "$cmd" ]]
 }
 
 # List every `git checkout|switch|commit` segment of a command with the cwd it
@@ -17428,7 +17489,7 @@ primary_checkout_is_protected() {
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
    && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]"'"'"'])((git["'"'"']?[[:space:]].*(checkout|switch|commit))|(gh["'"'"']?[[:space:]].*pr["'"'"']?[[:space:]]+["'"'"']?checkout))' \
    && primary_checkout_mutation_guard_enabled \
-   && ! primary_checkout_document_only "$COMMAND"; then
+   && primary_checkout_scan_required "$COMMAND"; then
     _pcm_ws_common=""
     if [[ "${LOOM_WORKSPACE:-}" == /* && "$(git -C "$LOOM_WORKSPACE" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _pcm_ws_common=$(primary_checkout_common_dir "$LOOM_WORKSPACE") || _pcm_ws_common=""
@@ -17606,7 +17667,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         if [[ "$_pcm_deny" == true ]]; then
             deny "Blocked: $COMMAND ($_pcm_cmd $_pcm_location during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .claude/skills/repo/config.json or .loom/config.json, or export REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0 (or LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0) in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
         fi
-    done < <(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD")
+    done < <(resolve_primary_mutations "$_pcm_scan" "$CWD")
 fi
 
 # =============================================================================

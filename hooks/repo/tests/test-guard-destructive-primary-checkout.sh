@@ -706,6 +706,33 @@ EOF" "$PC_REPO"
 $example
 EOF" "$PC_REPO"
 done
+# The same example can be a pattern, a variable value, or pipeline input.
+literal_example="Example:
+\"git\" commit -m z
+"
+assert_allow_env "grep searches for a multiline literal pattern" "$AGENT" \
+    "grep -F '$literal_example' README.md" "$PC_REPO"
+assert_allow_env "a multiline literal assignment is inert" "$AGENT" \
+    "example='$literal_example'" "$PC_REPO"
+assert_allow_env "wc counts a quoted heredoc" "$AGENT" \
+    "wc -l <<'EOF'${PC_NL}${literal_example}EOF" "$PC_REPO"
+assert_allow_env "wc counts multiline printf output" "$AGENT" \
+    "printf '%s\n' '$literal_example' | wc -l" "$PC_REPO"
+assert_allow_env "wc counts a quoted cat heredoc" "$AGENT" \
+    "cat <<'EOF' | wc -l${PC_NL}${literal_example}EOF" "$PC_REPO"
+assert_allow_env "two literal data pipelines in a command list are inert" "$AGENT" \
+    "echo start && grep -F '$literal_example' README.md; printf '%s\n' '$literal_example' | wc -l" "$PC_REPO"
+assert_allow_env "commands after a multiline search pattern still run in the worktree" "$AGENT" \
+    "grep -F '$literal_example' README.md; cd '$PC_WT' && git commit -m x" "$PC_REPO"
+assert_deny_env "checkout after a multiline search pattern is live" "$AGENT" \
+    "grep -F '$literal_example' README.md; git checkout other" "$PC_REPO"
+assert_allow_env "a quoted heredoc flows through multiple read-only filters" "$AGENT" \
+    "cat <<-'EOF' | grep -F git | wc -l${PC_NL}${literal_example}${PC_TAB}EOF" "$PC_REPO"
+assert_deny_env "commit after a data pipeline heredoc is live" "$AGENT" \
+    "cat <<'EOF' | wc -l${PC_NL}${literal_example}EOF${PC_NL}git commit -m x" "$PC_REPO"
+assert_deny_env "an interpreter at the end of a multiline printf pipeline still sees its input" "$AGENT" \
+    "printf '%s\n' '$literal_example' | cat | sh" "$PC_REPO"
+unset literal_example
 for print_text in "echo" "printf" 'printf "%s\n"' 'printf -- %s'; do
     assert_allow_env "$print_text writes a literal multiline example" "$AGENT" \
         "$print_text 'Example:
