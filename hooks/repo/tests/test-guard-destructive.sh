@@ -9387,6 +9387,34 @@ assert_allow "#585 read-tree: quoted --body mention is inert text" "gh issue cre
 assert_allow "#585 read-tree: literal heredoc body mention is inert text" "cat > notes.md <<'EOF'
 run git read-tree HEAD to reset
 EOF"
+
+# --- repo#913: the primary-checkout rule reads a quoted file-write heredoc as
+# inert text even when a read-only command follows its terminator. The case
+# above pins the read-tree rule only. Hermetic primary checkout: an agent step
+# is LOOM_SWEEP_ID alone, so with no LOOM_WORKSPACE every primary checkout is
+# protected whatever checkout runs this suite. The two deny cases differ from
+# the allow cases only in the command after the terminator.
+PCM913_REPO=$(mktemp -d 2>/dev/null)
+git -C "$PCM913_REPO" init -q >/dev/null 2>&1
+git -C "$PCM913_REPO" -c user.email=guard-test@example.com -c user.name=guard-test \
+    commit -q --allow-empty -m "hermetic guard test repo" >/dev/null 2>&1
+PCM913_DOC="cat > $PCM913_REPO/notes.md <<'EOF'
+git commit --allow-empty -m \"marker\"
+EOF"
+assert_allow_env "#913 primary-checkout: quoted heredoc body is inert text, heredoc last" "LOOM_SWEEP_ID=step-builder-1" \
+    "$PCM913_DOC" "$PCM913_REPO"
+assert_allow_env "#913 primary-checkout: the same body stays inert with a read-only command after the terminator" \
+    "LOOM_SWEEP_ID=step-builder-1" "$PCM913_DOC
+wc -c $PCM913_REPO/notes.md" "$PCM913_REPO"
+assert_deny_env "#913 primary-checkout: a real git commit after the terminator still denies" "LOOM_SWEEP_ID=step-builder-1" \
+    "$PCM913_DOC
+git commit -m z" "$PCM913_REPO"
+assert_deny_env "#913 primary-checkout: an interpreter-fed heredoc after the terminator still denies" \
+    "LOOM_SWEEP_ID=step-builder-1" "$PCM913_DOC
+bash <<'SH'
+git commit -m z
+SH" "$PCM913_REPO"
+rm -rf "$PCM913_REPO"
 assert_allow "#585 read-tree: merge-tree preview (no index) allowed" "git merge-tree --write-tree main feature"
 
 # --- stash: create vs destructive operations

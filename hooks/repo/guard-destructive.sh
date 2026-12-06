@@ -5622,7 +5622,10 @@ command_has_shell_segment() {
 # opener is at command position in a fresh shell, nothing can rebind `cat`,
 # and nothing exists that could read or execute what was written. The cost is
 # that `cat > f <<'EOF' ... EOF` followed by any other command keeps today's
-# behaviour (body visible, still denied if it mentions a catastrophic phrase).
+# behaviour for THIS scan (body visible, still denied if it mentions a
+# catastrophic phrase). The primary-checkout guard alone reads a LEADING run
+# of such blocks through the `prefix` argument of heredoc_filesink_blocks()
+# and judges only what follows it (repo#913, primary_checkout_document_suffix).
 #
 # FAIL CLOSED: any line that is neither blank, a qualifying opener, part of a
 # qualifying closed body, nor its terminator returns the buffer UNCHANGED --
@@ -5635,7 +5638,16 @@ heredoc_filesink_blocks() {
     # The PCM caller also knows the sanctioned stdin-fed writers read their
     # text from stdin (#15487 verdict, #15504 issue filing). Keep those
     # additional sinks local to PCM and require each one's whole invocation.
-    printf '%s' "$1" | awk -v consumer="${2:-}" '
+    #
+    # A third argument, `prefix` (repo#913), reports the LEADING run of blocks
+    # instead of failing the whole command: the scan stops at the first line
+    # after a closed block that is neither blank nor an opener, and the records
+    # printed so far stand. Every block of that run still has the whole-command
+    # proof -- nothing precedes the first opener but blank lines, and nothing
+    # sits between two openers but closed bodies and blank lines -- so what
+    # the run wrote is inert however the command continues. The caller judges
+    # the text after the run on its own; this pass never reads it.
+    printf '%s' "$1" | awk -v consumer="${2:-}" -v prefix="${3:-}" '
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -5717,6 +5729,8 @@ heredoc_filesink_blocks() {
             if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
         } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
             # A stdin-fed writer must come first: an earlier block could replace it.
+            # In prefix mode the run simply ends here once a block has closed.
+            if (prefix && opener) exit 0
             exit 1
         }
         opener = NR
@@ -5728,11 +5742,12 @@ heredoc_filesink_blocks() {
     END { if (delim != "") exit 1 }'
 }
 
-mask_catastrophic_filesink_heredocs() {
-    local blocks target path
-    blocks=$(heredoc_filesink_blocks "$1" "${2:-}") || return 1
-    # Check every actual destination before masking any body. Relative targets
-    # open against the session cwd, which can differ from the hook process cwd.
+# True when every destination named by the block records ($1, one
+# `opener terminator target` line per block) proves inert on disk (#9870
+# review). Checked before any body is masked or exempted. Relative targets
+# open against the session cwd, which can differ from the hook process cwd.
+heredoc_filesink_targets_inert() {
+    local _ target path
     while IFS=' ' read -r _ _ target; do
         case "$target" in
             '') continue ;;  # stdin-fed consumer
@@ -5741,7 +5756,14 @@ mask_catastrophic_filesink_heredocs() {
                path="$CWD/$target" ;;
         esac
         if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then return 1; fi
-    done <<< "$blocks"
+    done <<< "$1"
+    return 0
+}
+
+mask_catastrophic_filesink_heredocs() {
+    local blocks
+    blocks=$(heredoc_filesink_blocks "$1" "${2:-}") || return 1
+    heredoc_filesink_targets_inert "$blocks" || return 1
 
     # Read the validated line ranges first, then the original command.
     printf '%s' "$1" | awk '
@@ -16003,11 +16025,46 @@ function unmask_ws(s) {
 }
 '
 
+# The live text of a command that is not documentation as a whole but BEGINS
+# with documentation (repo#913): everything after its leading run of
+# file-write heredoc blocks. `cat > review.md <<'EOF'` ... `EOF` and then any
+# other command (`wc -c review.md`, `gh pr comment --body-file`, `ls -l`) used
+# to lose the #15487 exemption entirely, because the masker accepts nothing
+# but whole commands: the body went back in front of the resolver, which read
+# a `git commit` example in it as a command and denied the primary checkout.
+#
+# The run is the whole-command shape read as a PREFIX, so each of its blocks
+# keeps that shape's proof: blank lines and closed blocks only, the first
+# opener on the first non-blank line (no earlier quote, function definition or
+# PATH assignment can reach `cat`), a quoted delimiter, and a target that
+# proves inert on disk. Everything after the last terminator is live shell
+# text, so the caller hands the resolver just that text: a trailing `git
+# commit`, an interpreter-fed heredoc or a `$( )` there is judged as if it had
+# been issued alone. It is also a tail of COMMAND_NO_COMMENT -- the comment
+# stripper changes nothing before the first `<<`, and stops there.
+#
+# Returns 1 and prints nothing when the command has no such run, or a target
+# is not inert: the caller then scans the whole command, as before. A later
+# command that EXECUTES the written file (`bash f.sh` after `cat > f.sh`) is
+# not modelled, same as `printf ... > f.sh; bash f.sh`.
+primary_checkout_document_suffix() {
+    local blocks last
+    blocks=$(heredoc_filesink_blocks "$1" primary-checkout prefix) || return 1
+    [[ -n "$blocks" ]] || return 1
+    heredoc_filesink_targets_inert "$blocks" || return 1
+    read -r _ last _ <<< "${blocks##*$'\n'}"
+    [[ "$last" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$1" | awk -v last="$last" 'NR > last { printf "%s%s", (out++ ? "\n" : ""), $0 }'
+}
+
 # PCM scans one physical line at a time. Exclude complete documentation
 # commands using the original text: comment stripping can change the apparent
-# end of a heredoc. Mixed commands and shell inputs keep the normal scan.
+# end of a heredoc. A command that merely BEGINS with documentation is not
+# skipped: the resolver reads the text after it instead (_pcm_scan, repo#913).
+# Every other mixed command and shell input keeps the normal scan.
 primary_checkout_document_only() {
     local cmd="$1" masked word body_command newline=$'\n'
+    _pcm_scan=""
     [[ "$cmd" == *"$newline"* ]] || return 1
     if [[ "$cmd" == *"--body"* ]]; then
         # One invocation with literal option words and a single-quoted body.
@@ -16027,8 +16084,13 @@ primary_checkout_document_only() {
     [[ "$cmd" == *"<<"* ]] || return 1
     # A changed buffer proves that the whole command consisted of recognized,
     # terminated blocks. Leave all other consumers and unquoted bodies visible.
-    masked=$(mask_catastrophic_filesink_heredocs "$cmd" primary-checkout) || return 1
-    [[ -n "$masked" && "$masked" != "$cmd" ]]
+    if masked=$(mask_catastrophic_filesink_heredocs "$cmd" primary-checkout); then
+        [[ -n "$masked" && "$masked" != "$cmd" ]] && return 0
+    fi
+    # Not documentation as a whole. Resolve only the text after a leading run
+    # of the same blocks, when there is one (repo#913).
+    _pcm_scan=$(primary_checkout_document_suffix "$cmd") || _pcm_scan=""
+    return 1
 }
 
 # List every `git checkout|switch|commit` segment of a command with the cwd it
@@ -17516,9 +17578,9 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                 fi ;;
         esac
         if [[ "$_pcm_deny" == true ]]; then
-            deny "Blocked: $COMMAND ($_pcm_cmd $_pcm_location during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .claude/skills/repo/config.json or .loom/config.json, or export REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0 (or LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0) in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
+            deny "Blocked: $COMMAND ($_pcm_cmd $_pcm_location during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .claude/skills/repo/config.json or .loom/config.json, or export REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0 (or LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0) in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT (or its #913 suffix, _pcm_scan)
         fi
-    done < <(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD")
+    done < <(resolve_primary_mutations "${_pcm_scan:-$COMMAND_NO_COMMENT}" "$CWD")
 fi
 
 # =============================================================================
