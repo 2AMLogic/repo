@@ -5523,7 +5523,7 @@ assert_deny_tag "cp/mv -t (#936): mv --target-directory=main SRC denies" \
     "mv --target-directory=$WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
 assert_deny_tag "cp/mv -t (#936): mv --target-directory main SRC denies" \
     "mv --target-directory $WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
-# The deny names the -t directory itself -- never a source.
+# These sources are outside the checkout, so the deny names the -t directory.
 assert_deny_reason_matches "cp/mv -t (#936): the deny names the -t directory" \
     "cp -t $WTC_MAIN /tmp/src.txt" \
     "write to '$WTC_MAIN' resolves to the main repository checkout" "$WTC_WT"
@@ -5570,17 +5570,22 @@ assert_deny_tag "cp/mv -t (#936): a trailing -S SUFFIX does not hide the destina
 assert_deny_tag "cp/mv -t (#936): a trailing --suffix SUFFIX does not hide the destination" \
     "mv /tmp/src.txt $WTC_MAIN/evil.sh --suffix .bak" "$WTC_WT" "worktree-write-confinement"
 
-# With -t every remaining operand is a SOURCE. Reading the checkout is not the
-# write this guard polices, so each copy below gets the verdict its plain
-# `cp SRC DEST/` spelling gets. Before #936 each was denied on its last source.
+# With -t every operand is a source. A copy reads it and a move removes it.
 assert_allow "cp/mv -t (#936): cp -t /tmp SRC allows" \
     "cp -t /tmp/wtc-936-dst /tmp/src.txt" "$WTC_WT"
 assert_allow "cp/mv -t (#936): mv -t /tmp SRC allows" \
     "mv -t /tmp/wtc-936-dst /tmp/src.txt" "$WTC_WT"
 assert_allow "cp/mv -t (#936): cp reading main into /tmp allows" \
     "cp -t /tmp/wtc-936-dst $WTC_MAIN/src.txt" "$WTC_WT"
-assert_allow "cp/mv -t (#936): mv reading main into /tmp allows" \
-    "mv -t /tmp/wtc-936-dst $WTC_MAIN/src.txt" "$WTC_WT"
+assert_deny_tag "cp/mv -t (#936): moving a file out of main denies" \
+    "mv -t /tmp/wtc-936-dst $WTC_MAIN/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "cp/mv -t (#936): mv names the protected source among several" \
+    "mv --target-directory=/tmp/wtc-936-dst /tmp/a $WTC_MAIN/src.txt /tmp/b" \
+    "write to '$WTC_MAIN/src.txt' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "cp/mv -t (#936): a positional destination also checks every mv source" \
+    "mv -- /tmp/a $WTC_MAIN/src.txt /tmp/b /tmp/wtc-936-dst" "$WTC_WT" "worktree-write-confinement"
+assert_allow "cp/mv -t (#936): moving worktree files with a separate suffix value allows" \
+    "mv -S $WTC_MAIN/suffix -t /tmp/wtc-936-dst ./a ./b" "$WTC_WT"
 assert_allow "cp/mv -t (#936): -S value, -t /tmp and a main source allow together" \
     "cp -rS .bak -t /tmp/wtc-936-dst $WTC_MAIN/src.txt" "$WTC_WT"
 assert_allow "cp/mv -t (#936): source after -- with -t /tmp allows" \
