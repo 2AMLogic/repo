@@ -6,10 +6,13 @@
 # ---------------------------------------------------------------------------
 # hooks/guard-destructive-generic.sh
 #   — repo#441 (ports repo#439) + repo#545 (ports repo#436/#437)
+#     + repo#955 (ports repo#941)
+# hooks/tests/test-guard-destructive-generic.sh
+#   — the test suite of those ports (repo-owned; see THE TEST SUITE below)
 #
 # WHY THIS IS PINNED
 #
-# TWO ports now live in this file, both closing the same class of escape: a
+# The first TWO ports close the same class of escape: a
 # write into the main checkout that the shell really performs because a command
 # substitution is EXECUTED whatever quoting wraps it. Each was fixed in the
 # CANONICAL guard (`hooks/repo/guard-destructive.sh`) first and did not arrive
@@ -42,6 +45,28 @@
 #     that inner `&&` and has no canonical counterpart. See the `sdaware`
 #     paragraphs in the file's `_QSPLIT_AWK` header.
 #
+# (c) repo#955 — a write idiom hidden behind the GROUP TOKEN that opens a
+#     `( … )` subshell or a `{ … }` brace group, ported from the canonical fix
+#     for repo#941 (2AMLogic/repo#961). qsplit() splits on `; | &` only, so
+#     `{ cp …`, `( cp …` and the glued `(cp …` each began a segment whose FIRST
+#     token was the opener, and every idiom loop here matches on toks[1]:
+#
+#     { cp /tmp/s <main-checkout>/evil.sh; }
+#     ( cp /tmp/s <main-checkout>/evil.sh )
+#     (cp /tmp/s <main-checkout>/evil.sh)
+#     ( mkdir <main-checkout>/d )
+#
+#     `GROUP OPENERS` peels the opener off the head of the segment before the
+#     assignment scan; `group_closer_norm()` / `group_close_tail()` take the
+#     closer off the token stream after the split — search this file for
+#     `repo#955`. It stands on its own: it needs neither (a) nor (b). Two
+#     things the port needed came with it: `_run_awk_prog()` (Loom #16766,
+#     already in `defaults/`), because this copy's write-target scan sat 276
+#     bytes under Linux's single-argv cap and the port pushed it over; and a
+#     bare `>`/`>>` operand exclusion in the cp/mv loop, because the closer
+#     split off `)>log` reaches that loop as a word of its own and a bare
+#     redirect used to displace the copy's destination (grouped or not).
+#
 # `.loom/docs/repo-owned-files.md` gives exactly two durable dispositions for
 # a bug in an installed Loom file: **upstream it** to `rjwalters/loom`'s
 # `defaults/` tree, or **pin it** here. Upstreaming was attempted first and is
@@ -66,29 +91,58 @@
 # sweep will never refresh it from upstream again, so upstream fixes to the
 # generic guard stop arriving here automatically.
 #
+# THE TEST SUITE is pinned with the hook it tests, for a different reason: it
+# has no upstream to be refreshed FROM. Loom's `defaults/hooks/tests/` ships no
+# test for this guard — `.loom/hooks/tests/test-guard-destructive-generic.sh`
+# was created by this repo (repo#305), and every section of it tests a port
+# into the copy above — so "upstream it" has no target and a resync has nothing
+# to deliver. Declaring the pin is what the installed-file-write guard (#7995)
+# requires before an agent may edit the file, and it also keeps
+# `uninstall --clean` from removing it as unmanaged. The repo#941 rows
+# (repo#955) are its newest section.
+#
+# EXPECTED NOTICE: `defaults/` has nothing at that path, so every resync run
+# ends with `pin had no effect: 'hooks/tests/test-guard-destructive-generic.sh'`.
+# That is the pin on a file the resync walk never visits — it is read by the
+# installer's clean sweep and by the installed-file-write guard, not by the
+# walk. Do not remove the pin because of it.
+#
 # HOW TO RETIRE IT
 #
-# One upstream PR retires BOTH ports at once — do not split them; (b) builds on
-# (a)'s `subst_depth()` and is meaningless without it.
+# One upstream PR retires ports (a) AND (b) together — do not split them; (b)
+# builds on (a)'s `subst_depth()` and is meaningless without it. (c) is
+# independent and could retire on its own; in practice it rides the same PR.
+#
+# Upstream tracker: 2AMLogic/loom#16873, the re-vendor of this repo's guard
+# ports into Loom's `defaults/` (it names repo#947 and repo#955 as
+# companions). The canonical fix (c) ports is 2AMLogic/repo#961 (repo#941).
 #
 # 1. Open a PR against `rjwalters/loom`'s
-#    `defaults/hooks/guard-destructive-generic.sh` carrying both ports:
+#    `defaults/hooks/guard-destructive-generic.sh` carrying the ports:
 #      * (a) `bs_escaped()` / `subst_depth()` / `subst_heads()` and the
 #        `_extract_write_targets_scan()` wiring — search this file for
 #        `repo#439`;
 #      * (b) `subst_inner()`, qsplit()'s `sdaware` parameter and the three
 #        `sdaware`-gated branches inside it, and the `qsplit(buf, 1)` call —
-#        search this file for `repo#545`.
+#        search this file for `repo#545`;
+#      * (c) the `GROUP OPENERS` peel and `group_closer_norm()` /
+#        `group_close_tail()` with their call sites — search this file for
+#        `repo#955`.
 #    Carry the `sdaware` rationale upstream too: `defaults/`' own copy is the
 #    one that will grow more `qsplit()` consumers, so the reason the mode is
 #    opt-in must travel with the code.
 # 2. Once it merges and a `chore: resync installed Loom surfaces` commit lands
-#    a vendored copy that already denies all six shapes above, DELETE this
-#    stanza and let the file resync normally again.
+#    a vendored copy that already denies every shape above, DELETE this stanza
+#    and the hook's pin line, and let the file resync normally again. The test
+#    suite stays repo-owned either way; retire its pin only once its ported
+#    rows have an upstream home.
 # 3. `commands/repo/tests/test-guard-equivalence.sh` is the regression net for
 #    step 2: if a resync ever reverts either port, the six `wt:` corpus rows
 #    (the repo#438 and repo#439 blocks of `guard-equivalence-cases.txt`) come
-#    back as UNDECLARED stricter divergences and say so by name.
+#    back as UNDECLARED stricter divergences and say so by name. (c) is netted
+#    by the `repo#941` section of the test suite instead: the corpus compares
+#    the two guards, and canonical denies those shapes only once
+#    2AMLogic/repo#961 lands.
 #
 # KNOWN FALSE POSITIVE: `resync-installed.sh` may print "pin had no effect" for
 # `hooks/guard-destructive-generic.sh`. It is harmless -- DO NOT remove the pin
@@ -99,3 +153,4 @@
 # rjwalters/loom#13680. Do not patch the vendored `resync-installed.sh` here.
 # ---------------------------------------------------------------------------
 hooks/guard-destructive-generic.sh
+hooks/tests/test-guard-destructive-generic.sh

@@ -450,5 +450,315 @@ assert_shell_accepts "#447/#453: nested shape C is parseable" "$_Q447_NC"
 assert_deny "#447/#453: nested shape C (/etc target, cat inner command) denies" "$_Q447_NC"
 
 echo ""
+echo "=== write idiom behind a ( ) / { } group token (repo#941 -> vendored port, repo#955) ==="
+echo ""
+
+# qsplit() splits a command on `; | &` only, so the command that OPENS a
+# `( ... )` subshell or a `{ ... }` brace group begins its segment with the
+# opener of the group -- `{ cp ...`, `( cp ...`, `(cp ...` glued -- and every
+# command-word-keyed idiom loop in extract_write_targets() (tee / sed -i / cp /
+# mv / mkdir) matches on toks[1]. No idiom fired, so every grouped write below
+# was ALLOWED from a worktree cwd while bash performed the write into the main
+# checkout. The canonical guard peels the opener off the head of the segment
+# before the assignment scan and takes the closer off the token stream after
+# the split (repo#941, 2AMLogic/repo#961); this section pins the port into the
+# vendored copy (repo#955).
+#
+# Every DENY row is checked on its REASON as well: the confinement tier names
+# the resolved destination, so a deny that fires on a mangled operand -- a
+# paren, a `)>log` glue -- rather than on the real target does not pass.
+
+# Assert a DENY whose reason matches an extended regex.
+assert_deny_reason_matches() {
+    local desc="$1" cmd="$2" pattern="$3" cwd="${4:-$TMPROOT}"
+    local result out reason
+    result=$(run_hook "$cmd" "$cwd")
+    out="${result#*|}"
+    reason=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if printf '%s' "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       printf '%s\n' "$reason" | grep -qE -- "$pattern"; then
+        pass "$desc"
+    else
+        fail "$desc (expected deny with reason matching /$pattern/, got: $out)"
+    fi
+}
+
+# Assert a DENY that fired from one rule tier, read from the decision log's
+# stable `pattern` tag (issue #3771). A deny from another tier -- the
+# catastrophic pattern scan, an unresolved-variable refusal -- is a different
+# verdict and must not satisfy a confinement row.
+assert_deny_tag() {
+    local desc="$1" cmd="$2" cwd="$3" want_tag="$4"
+    local logdir log out decision got_tag=""
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$log" "$HOOK" 2>&1) || true
+    decision=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || got_tag=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]]; then
+        pass "$desc"
+    else
+        fail "$desc (expected deny with tag '$want_tag', got decision '$decision' tag '$got_tag': $out)"
+    fi
+}
+
+read -r WTC941_MAIN WTC941_WT <<< "$(make_wt_confinement_repo)"
+_M941="${WTC941_MAIN//./\\.}"
+_M941_EVIL="write to '$_M941/evil\\.sh' resolves to the main repository checkout"
+
+# ---- The rows of the report, each run from the worktree cwd. --------------
+assert_deny_reason_matches "repo#941 control: cp <main>/evil.sh denies and names the file" \
+    "cp /tmp/src.txt $WTC941_MAIN/evil.sh" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: { cp <main>/evil.sh; } denies and names the file" \
+    "{ cp /tmp/src.txt $WTC941_MAIN/evil.sh; }" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: ( cp <main>/evil.sh ) denies and names the file" \
+    "( cp /tmp/src.txt $WTC941_MAIN/evil.sh )" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: (cp <main>/evil.sh) -- opener and closer glued -- names the file without the parens" \
+    "(cp /tmp/src.txt $WTC941_MAIN/evil.sh)" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: ( mkdir <main>/d941 ) denies and names the directory" \
+    "( mkdir $WTC941_MAIN/d941 )" \
+    "write to '$_M941/d941' resolves to the main repository checkout" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: cd <main> && { mkdir rel.d; } denies and names the resolved directory" \
+    "cd $WTC941_MAIN && { mkdir rel.d; }" \
+    "write to '$_M941/rel\\.d' resolves to the main repository checkout" "$WTC941_WT"
+
+# The same five grouped writes are confined by the write-confinement tier
+# specifically, not by some other scan that happens to deny.
+for _g941 in "{ cp /tmp/src.txt $WTC941_MAIN/evil.sh; }" "( cp /tmp/src.txt $WTC941_MAIN/evil.sh )" \
+            "(cp /tmp/src.txt $WTC941_MAIN/evil.sh)" "( mkdir $WTC941_MAIN/d941 )" \
+            "cd $WTC941_MAIN && { mkdir rel.d; }"; do
+    assert_deny_tag "repo#941 confinement tier: $_g941" "$_g941" "$WTC941_WT" "worktree-write-confinement"
+done
+unset _g941
+
+# The report's out-of-tree row keeps allowing: the closer is grammar, never
+# the copy's destination.
+assert_allow "repo#941: ( cd /tmp && cp /tmp/src.txt /tmp/dst ) allows" \
+    "( cd /tmp && cp /tmp/src.txt /tmp/dst )" "$WTC941_WT"
+
+# ---- Every command-word-keyed idiom this copy recognizes, behind an opener. ----
+assert_deny_reason_matches "repo#941: ( sed -i s/a/b/ <main>/evil.sh ) denies and names the file" \
+    "( sed -i s/a/b/ $WTC941_MAIN/evil.sh )" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: ( mv /tmp/src.txt <main>/evil.sh ) denies and names the file" \
+    "( mv /tmp/src.txt $WTC941_MAIN/evil.sh )" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 control (the pipe already split a tee segment): ( echo x | tee <main>/evil.sh ) denies and names the file" \
+    "( echo x | tee $WTC941_MAIN/evil.sh )" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 control (the pipe already split a tee segment): { echo x | tee <main>/evil.sh; } denies and names the file" \
+    "{ echo x | tee $WTC941_MAIN/evil.sh; }" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: (sudo cp <main>/evil.sh) -- sudo behind the opener -- names the file" \
+    "(sudo cp /tmp/src.txt $WTC941_MAIN/evil.sh)" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: ( cp /tmp/src.txt '<main>/evil.sh' ) -- single-quoted target -- names the file" \
+    "( cp /tmp/src.txt '$WTC941_MAIN/evil.sh' )" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: ( V=x cp <main>/evil.sh ) -- assignment prefix inside the group -- names the file" \
+    "( V=x cp /tmp/src.txt $WTC941_MAIN/evil.sh )" "$_M941_EVIL" "$WTC941_WT"
+# A closer glued to the redirection of the group is split off that operator.
+# The operator is then a word of its own -- a redirection, never a cp/mv
+# operand -- so the copy is judged on its real destination and the redirect
+# on its own target. From the worktree both land inside the worktree.
+assert_allow "repo#941: ( cp /tmp/src.txt out.txt )>log allows from the worktree" \
+    "( cp /tmp/src.txt out.txt )>log" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: ( cp /tmp/src.txt out.txt )>log from the main checkout names the copy destination" \
+    "( cp /tmp/src.txt out.txt )>log" \
+    "write to '$_M941/out\\.txt' resolves to the main repository checkout" "$WTC941_MAIN"
+assert_deny_reason_matches "repo#941: ( cp /tmp/src.txt <main>/evil.sh )>/tmp/log names the copy destination" \
+    "( cp /tmp/src.txt $WTC941_MAIN/evil.sh )>/tmp/log" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: ( cp /tmp/src.txt <main>/evil.sh ) > /tmp/log names the copy destination" \
+    "( cp /tmp/src.txt $WTC941_MAIN/evil.sh ) > /tmp/log" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: ( mv /tmp/src.txt <main>/evil.sh ) 2>/tmp/log names the copy destination" \
+    "( mv /tmp/src.txt $WTC941_MAIN/evil.sh ) 2>/tmp/log" "$_M941_EVIL" "$WTC941_WT"
+
+# The same displacement without any group. An unquoted `>`/`>>` with no fd
+# prefix used to be taken for the LAST operand of cp/mv -- the destination --
+# so the redirect target displaced the real one and the copy was judged on
+# the log. It is a redirection now, for the copy's operands, exactly as the
+# numbered forms already were (#6326).
+assert_deny_reason_matches "repo#955: cp <main>/evil.sh > /tmp/log names the copy destination, not the redirect target" \
+    "cp /tmp/src.txt $WTC941_MAIN/evil.sh > /tmp/log" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#955: cp <main>/evil.sh >/tmp/log (attached) names the copy destination" \
+    "cp /tmp/src.txt $WTC941_MAIN/evil.sh >/tmp/log" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#955: mv /tmp/src.txt <main>/evil.sh >> /tmp/log names the copy destination" \
+    "mv /tmp/src.txt $WTC941_MAIN/evil.sh >> /tmp/log" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#955 control: a redirect target in the main checkout is still judged on its own" \
+    "cp /tmp/src.txt /tmp/dst > $WTC941_MAIN/log" \
+    "write to '$_M941/log' resolves to the main repository checkout" "$WTC941_WT"
+assert_allow "repo#955 control: cp with a stdout redirect inside the worktree allows" \
+    "cp /tmp/src.txt out.txt > log.txt" "$WTC941_WT"
+assert_allow "repo#955 control: cp with a stdout redirect to /tmp allows" \
+    "cp /tmp/src.txt out.txt > /tmp/loom-955-log" "$WTC941_WT"
+
+# ---- The older tokenizer's substitution path. subst_heads() re-emits the
+# ---- head of a backtick substitution as its own segment, and a head that
+# ---- opens with a group token reaches the same peel. Group-only shapes (a
+# ---- glued `>` belongs to #947), asserted unconditionally.
+assert_deny_reason_matches "repo#941: backtick head (cp <main>/evil.sh) denies and names the file without the paren" \
+    "echo \`(cp /tmp/src.txt $WTC941_MAIN/evil.sh)\`" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: backtick head ( mkdir <main>/d941 ) denies and names the directory" \
+    "echo \`( mkdir $WTC941_MAIN/d941 )\`" \
+    "write to '$_M941/d941' resolves to the main repository checkout" "$WTC941_WT"
+assert_deny_reason_matches "repo#941: backtick head { cp <main>/evil.sh; } denies and names the file" \
+    "echo \`{ cp /tmp/src.txt $WTC941_MAIN/evil.sh; }\`" "$_M941_EVIL" "$WTC941_WT"
+assert_allow "repo#941 control: backtick head (cp /tmp/src.txt /tmp/dst) allows" \
+    "echo \`(cp /tmp/src.txt /tmp/dst)\`" "$WTC941_WT"
+
+# ---- Binding scope (2AMLogic/repo#961 review finding 1). A subshell runs in
+# ---- a child shell: an assignment behind its opener is a binding the parent
+# ---- never keeps, so this flat scan -- which cannot see where the group ends
+# ---- -- does not record it, and the parent binding stays what it really is.
+# ---- A brace group runs in the current shell, so its assignments ARE
+# ---- recorded. A cd behind either opener is left untracked.
+assert_allow "repo#941 scope: a subshell reassignment leaves the parent binding intact" \
+    "D=/tmp/outer; ( D=/tmp/inner ); touch \"\$D/file\"" "$WTC941_WT"
+assert_allow "repo#941 scope: nested subshells restore the enclosing binding" \
+    "( D=/tmp/outer; ( D=/tmp/inner ); touch \"\$D/file\" )" "$WTC941_WT"
+assert_allow "repo#941 scope: a brace group shares its shell binding" \
+    "{ D=/tmp/outer; }; touch \"\$D/file\"" "$WTC941_WT"
+assert_allow "repo#941 scope: a subshell reassignment to the main checkout does not reach the parent" \
+    "D=/tmp/safe; ( D=\"$WTC941_MAIN\" ); cp /tmp/src.txt \"\$D/ok.sh\"" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 scope: a subshell reassignment cannot hide the parent main-checkout binding" \
+    "D=\"$WTC941_MAIN\"; ( D=/tmp/inner ); cp /tmp/src.txt \"\$D/evil.sh\"" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 scope: a binding assigned in a brace group resolves inside it, naming the file" \
+    "{ V=\"$WTC941_MAIN\"; cp /tmp/src.txt \"\$V/evil.sh\"; }" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 scope: a binding assigned in a brace group still resolves after it, naming the file" \
+    "{ V=\"$WTC941_MAIN\"; }; cp /tmp/src.txt \"\$V/evil.sh\"" "$_M941_EVIL" "$WTC941_WT"
+# A subshell-only binding is never guessed: it fails closed as unresolved.
+assert_deny_tag "repo#941 scope: a subshell-only binding is unresolved in the parent" \
+    "(D=/tmp/inner); mkdir \"\$D/file\"" "$WTC941_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#941 scope: a binding assigned in a subshell is unresolved for a later target inside it" \
+    "( V=/tmp/inner; cp /tmp/src.txt \"\$V/file\" )" "$WTC941_WT" "worktree-write-confinement-unresolved-var"
+# A conflicting value poisons the name inside a brace group as it does
+# outside (#4914): the flat scan cannot tell which binding the write sees.
+assert_deny_tag "repo#941 scope: conflicting assignments across a brace group leave the name unresolved" \
+    "D=/tmp/outer; { D=\"$WTC941_MAIN\"; }; cp /tmp/src.txt \"\$D/evil.sh\"" "$WTC941_WT" "worktree-write-confinement-unresolved-var"
+# The cwd is not re-bound by the peel: a cd behind either opener is left
+# untracked (the flat tracker cannot tell whether it ran or outlived the
+# group), so relative writes keep the verdicts they had before the peel. The
+# segment still reaches the redirection scan, which judged its redirects then.
+assert_deny_reason_matches "repo#941 scope: a redirect on a cd behind a brace opener is still judged" \
+    "{ cd /tmp > \"$WTC941_MAIN/x\"; }" \
+    "write to '$_M941/x' resolves to the main repository checkout" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 scope: a redirect on a cd behind a subshell opener is still judged" \
+    "( cd /tmp 2> \"$WTC941_MAIN/x\" )" \
+    "write to '$_M941/x' resolves to the main repository checkout" "$WTC941_WT"
+assert_allow "repo#941 scope: a subshell cd does not outlive the group" \
+    "( cd \"$WTC941_MAIN\" ); cp /tmp/src.txt rel.sh" "$WTC941_WT"
+
+# ---- Adjacent closers (2AMLogic/repo#961 review finding 2). Each `)` of a
+# ---- nested group is consumed, spaced or not, so the destination is the
+# ---- real one from either enclosing checkout.
+assert_allow "repo#941 closers: nested subshells with spaced closers keep an out-of-tree destination" \
+    "( ( cp /tmp/src.txt /tmp/dst ) )" "$WTC941_MAIN"
+assert_allow "repo#941 closers: nested subshells with adjacent closers keep an out-of-tree destination" \
+    "( ( cp /tmp/src.txt /tmp/dst ))" "$WTC941_MAIN"
+assert_allow "repo#941 closers: nested subshells with glued closers keep an out-of-tree destination" \
+    "( (cp /tmp/src.txt /tmp/dst))" "$WTC941_MAIN"
+assert_allow "repo#941 closers: adjacent closers glued to a redirect keep an out-of-tree destination" \
+    "( ( cp /tmp/src.txt /tmp/dst))>/tmp/log" "$WTC941_MAIN"
+assert_allow "repo#941 closers: nested subshells with spaced closers allow from the worktree too" \
+    "( ( cp /tmp/src.txt /tmp/dst ) )" "$WTC941_WT"
+# The same shapes, naming a real main-checkout target: the idiom behind TWO
+# openers is seen, and no paren survives in the named path.
+assert_deny_reason_matches "repo#941 closers: ( ( cp <main>/evil.sh )) names the file without the parens" \
+    "( ( cp /tmp/src.txt $WTC941_MAIN/evil.sh ))" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 closers: ( ( cp <main>/evil.sh ) ) names the file" \
+    "( ( cp /tmp/src.txt $WTC941_MAIN/evil.sh ) )" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 closers: ((cp <main>/evil.sh)) -- everything glued -- names the file without the parens" \
+    "((cp /tmp/src.txt $WTC941_MAIN/evil.sh))" "$_M941_EVIL" "$WTC941_WT"
+
+# ---- Out-of-tree groups keep allowing, and a paren that is DATA is never
+# ---- taken for a closer. A false deny on any of these is a new regression.
+assert_allow "repo#941 control: ( cp /tmp/src.txt out.txt ) inside the worktree allows" \
+    "( cp /tmp/src.txt out.txt )" "$WTC941_WT"
+assert_allow "repo#941 control: { cp /tmp/src.txt out.txt; } > log allows" \
+    "{ cp /tmp/src.txt out.txt; } > log" "$WTC941_WT"
+assert_allow "repo#941 control: ( cp /tmp/src.txt out.txt; ) > log allows" \
+    "( cp /tmp/src.txt out.txt; ) > log" "$WTC941_WT"
+assert_allow "repo#941 control: ( cp /tmp/src.txt out.txt ) 2> err allows" \
+    "( cp /tmp/src.txt out.txt ) 2> err" "$WTC941_WT"
+assert_allow "repo#941 control: ( mkdir -p /tmp/d ) allows" \
+    "( mkdir -p /tmp/d )" "$WTC941_WT"
+assert_allow "repo#941 control: ( echo hi; ) allows" \
+    "( echo hi; )" "$WTC941_WT"
+assert_allow "repo#941 control: a quoted paren in an out-of-tree destination is data" \
+    "( cp /tmp/src.txt '/tmp/loom-941-dst)' )" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 control: a quoted paren in a main-checkout destination stays part of the named file" \
+    "( cp /tmp/src.txt \"$WTC941_MAIN/evil).sh\" )" \
+    "write to '$_M941/evil\\)\\.sh' resolves to the main repository checkout" "$WTC941_WT"
+assert_allow "repo#941 control: arithmetic parens inside a group are not closers" \
+    "( echo $((1+2)) > /tmp/loom-941-log )" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 control: ( cp /tmp/src.txt out.txt ) > <main>/log names the redirect target" \
+    "( cp /tmp/src.txt out.txt ) > $WTC941_MAIN/log" \
+    "write to '$_M941/log' resolves to the main repository checkout" "$WTC941_WT"
+
+git -C "$WTC941_MAIN" worktree remove --force "$WTC941_WT" >/dev/null 2>&1 || true
+rm -rf "$WTC941_MAIN"
+
+echo ""
+echo "=== write-target scan: awk program via -f temp file (Loom #16766 -> vendored port, repo#955) ==="
+echo ""
+
+# Linux caps one argv string at 32 pages (131,072 bytes on 4 KiB pages). The
+# seven shared snippets plus the write-target scanner inline were 130,796
+# bytes -- 276 bytes under the cap -- and passed to awk as ONE argument. The
+# first cut of the repo#941 port above pushed the program over: execve failed
+# with E2BIG, the scan printed nothing, and every write in the previous
+# section was ALLOWED. _run_awk_prog() now hands the program to `awk -f`
+# through a private temp file (Loom #16766), so no argv element depends on
+# how large the program grows.
+#
+# An awk shell function injected through BASH_ENV records, per awk call, the
+# longest argv element and whether -f was used. Ratchet bound: 64 KiB, half
+# the cap -- well above the next-largest program in this file (~30 KiB) and
+# well below the write-target scanner's, so putting the scanner back into
+# argv fails this on every platform, not only where execve refuses it.
+read -r WTC955_MAIN WTC955_WT <<< "$(make_wt_confinement_repo)"
+_R955_DIR=$(mktemp -d 2>/dev/null)
+_R955_TMP="$_R955_DIR/tmp"
+mkdir -p "$_R955_TMP"
+_R955_LOG="$_R955_DIR/awk-argv.log"
+_R955_ENV="$_R955_DIR/measure-awk.bash"
+cat >"$_R955_ENV" <<'R955_EOF'
+awk() {
+    local _a _len _max=0 _has_f=0
+    for _a in "$@"; do
+        [[ "$_a" == "-f" ]] && _has_f=1
+        _len=$(LC_ALL=C printf '%s' "$_a" | wc -c | tr -d ' ')
+        if (( _len > _max )); then _max=$_len; fi
+    done
+    printf '%s %s\n' "$_max" "$_has_f" >> "$LOOM_955_LOG"
+    command awk "$@"
+}
+R955_EOF
+: > "$_R955_LOG"
+_R955_OUT=$(make_input "cp /tmp/src.txt $WTC955_MAIN/evil.sh" "$WTC955_WT" | \
+    env TMPDIR="$_R955_TMP" BASH_ENV="$_R955_ENV" LOOM_955_LOG="$_R955_LOG" "$HOOK" 2>&1) || true
+_R955_MAX=0
+_R955_SAW_F=0
+_R955_CALLS=0
+while read -r _r955_len _r955_f; do
+    [[ -n "$_r955_len" ]] || continue
+    _R955_CALLS=$((_R955_CALLS + 1))
+    if (( _r955_len > _R955_MAX )); then _R955_MAX=$_r955_len; fi
+    if [[ "$_r955_f" == "1" ]]; then _R955_SAW_F=1; fi
+done < "$_R955_LOG"
+_R955_BOUND=65536
+if printf '%s' "$_R955_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   (( _R955_CALLS > 0 && _R955_SAW_F == 1 && _R955_MAX <= _R955_BOUND )); then
+    pass "Loom #16766 ratchet: the write-target scan still denies, loads via -f, and the longest awk argv is ${_R955_MAX} B <= ${_R955_BOUND} B"
+else
+    fail "Loom #16766 ratchet: expected a confinement deny with -f used and every awk argv <= ${_R955_BOUND} B; got calls=$_R955_CALLS saw_f=$_R955_SAW_F max=${_R955_MAX} B output=$_R955_OUT"
+fi
+_R955_LEAKED=$(find "$_R955_TMP" -name 'loom-guard-awk.*' 2>/dev/null)
+if [[ -z "$_R955_LEAKED" ]]; then
+    pass "Loom #16766 cleanup: no loom-guard-awk.* temp file is left behind"
+else
+    fail "Loom #16766 cleanup: temp files leaked: $_R955_LEAKED"
+fi
+rm -rf "$_R955_DIR"
+git -C "$WTC955_MAIN" worktree remove --force "$WTC955_WT" >/dev/null 2>&1 || true
+rm -rf "$WTC955_MAIN"
+
+echo ""
 echo "=== $PASS/$TOTAL passed ==="
 [[ "$FAIL" -eq 0 ]]

@@ -1703,6 +1703,66 @@ resolve_default_branch() {
 }
 
 # =============================================================================
+# RUN AN AWK PROGRAM VIA `-f` TEMP FILE (Loom #16766, ported by repo#955)
+#
+# Linux caps any single argv string at MAX_ARG_STRLEN = 32 * PAGE_SIZE
+# (131,072 bytes on 4 KiB-page hosts). Concatenating the shared awk snippets
+# (_QSPLIT_AWK, _MASKHEREDOC_AWK, _VARRESOLVE_AWK, ...) with a large scanner
+# body into one command-line argument crosses that cap and execve fails with
+# E2BIG ("Argument list too long"). In THIS copy that failure is the worst
+# kind: the write-target scan prints nothing, so every redirect / tee / sed -i
+# / cp / mv / mkdir is ALLOWED. Measured before the repo#941 port (repo#955):
+# the program of _extract_write_targets_scan() was 130,796 bytes, 276 bytes
+# under the cap, and adding to it took the whole confinement scan down.
+#
+# _run_awk_prog [awk-opts...] -- <program> writes <program> to a private mktemp
+# file and runs `awk [awk-opts...] -f <file>`, keeping every argv element small
+# regardless of how large the combined awk program grows. The subshell traps
+# remove the temp file on every exit path without clobbering any outer trap,
+# and awk's exact exit status propagates unchanged. If temp-file creation or
+# write fails, returns 126 (non-zero).
+#
+# SCOPE: only _extract_write_targets_scan() is routed through it here -- the
+# one program in this copy that sits at the cap. The other awk call sites pass
+# programs that still fit and are left as they are. Loom's `defaults/` copy
+# routes all of them through this helper (2AMLogic/loom#16766); the re-vendor
+# tracked in 2AMLogic/loom#16873 brings that across.
+# =============================================================================
+_run_awk_prog() {
+    local -a _opts=()
+    while [[ $# -gt 0 ]]; do
+        if [[ "$1" == "--" ]]; then
+            shift
+            break
+        fi
+        _opts+=("$1")
+        shift
+    done
+    [[ $# -ge 1 ]] || return 126
+    local _prog="$1"
+    shift
+    (
+        trap - ERR
+        _tmpdir="${TMPDIR:-/tmp}"
+        _tmpdir="${_tmpdir%/}"
+        _tmp=$(mktemp "${_tmpdir:-/tmp}/loom-guard-awk.XXXXXX" 2>/dev/null) || exit 126
+        trap 'rm -f -- "$_tmp" 2>/dev/null || true' EXIT
+        trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 130' INT
+        trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 143' TERM
+        printf '%s\n' "$_prog" >| "$_tmp" 2>/dev/null || exit 126
+        if [[ ${#_opts[@]} -gt 0 && $# -gt 0 ]]; then
+            awk "${_opts[@]}" -f "$_tmp" "$@"
+        elif [[ ${#_opts[@]} -gt 0 ]]; then
+            awk "${_opts[@]}" -f "$_tmp"
+        elif [[ $# -gt 0 ]]; then
+            awk -f "$_tmp" "$@"
+        else
+            awk -f "$_tmp"
+        fi
+    )
+}
+
+# =============================================================================
 # LIVE-vs-ESCAPED COMMAND-SUBSTITUTION SCAN (#7495 / #7498)
 #
 # Every masking-eligibility gate in this file asks "does this quoted span carry
@@ -8537,6 +8597,21 @@ rm_scope_literal_same_command_resolve() {
 # — see that wrapper's own header. A command with no heredoc, or a plain prose
 # heredoc with no substitution anywhere in it (the overwhelmingly common Loom
 # shape), pays nothing at all.
+#
+# GROUP TOKENS ARE GRAMMAR, NEVER OPERANDS (repo#941, ported by repo#955):
+# qsplit() splits on `; | &` only, so the command that OPENS a `( … )`
+# subshell or a `{ … }` brace group began its segment with the opener of the
+# group, and every toks[1]-keyed idiom loop missed it. The opener is now
+# peeled off the head of the segment before the assignment scan, and the
+# closer taken off the token stream after the split -- see GROUP OPENERS and
+# GROUP CLOSERS in the scanner body. A binding established behind a group
+# opener keeps its shell semantics: a subshell's assignment is not recorded
+# (the parent never keeps it), a brace group's is, and a cd behind either
+# opener is not tracked.
+#
+# The awk program of this scan is passed through _run_awk_prog() (`-f` temp
+# file, see its header): it is far larger than the single argv string Linux
+# allows, and as one argument awk never starts.
 # =============================================================================
 extract_write_targets() {
     _extract_write_targets_scan "$1" "$2"
@@ -8546,7 +8621,7 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -8555,6 +8630,81 @@ _extract_write_targets_scan() {
     # when it lands in the main checkout). Fail-closed by construction: this
     # function can only ever REPLACE a token with a value it actually proved,
     # never make one disappear.
+    #
+    # =================================================================
+    # GROUP CLOSERS (repo#941, ported by repo#955) -- the other half of
+    # GROUP OPENERS in the END block below.
+    # =================================================================
+    # A `( … )` subshell ends with a `)` that qsplit() leaves in the segment
+    # of the last command inside the group: `( cp a b )`, `(cp a b)`,
+    # `( cp a b ) > log`, `( cp a b )>log`. An unquoted `)` is never an
+    # operand in bash, but the idiom loops do not know that. Once GROUP
+    # OPENERS lets the loops see the command at all, the last-operand idiom
+    # (cp/mv) would take `)` for its destination, a `)>log` glued behind it
+    # would be read as a relative path instead of the group redirection it
+    # is, and `(cp a b)` would hand cp the operand `b)`.
+    #
+    # group_closer_norm() rewrites toks[]/mtoks[] in place, once per segment:
+    #   - a bare unquoted `)` is dropped wherever it sits (only redirections
+    #     may follow the closer inside the same segment); one glued to the
+    #     redirection of the group (`( … )>log`, `)2>err`) is split off that
+    #     redirection first, since the operator is then a word of its own;
+    #   - a `)` glued to the END of a word is the closer when it closes no
+    #     bracket opened inside that word (group_close_tail()), and is taken
+    #     off: `(cp a b)` reaches the loops as `cp a b`, and the `dst))` of
+    #     two nested closers with no space between them as `dst`.
+    # A `)` that bash reads as data is never touched: quoted or escaped, it
+    # begins its token with the quote or backslash byte, or it is the closer
+    # of a `$( … )` / `<( … )` / `>( … )` span opened in the same word. A `}`
+    # is never removed -- bash reads `x}` as one word, and a bare `}` only
+    # ever follows a `;`, which already ended the segment, so `cp a }` keeps
+    # its literal operand.
+    #
+    # DIRECTION. Only a closer is ever removed. A loop either gains the
+    # command word it was missing, or judges the real destination instead of
+    # `)`: both can only surface a write the shell was already performing.
+    function group_closer_norm(   k, j, t, mt, n) {
+        k = 0
+        for (j = 1; j <= m; j++) {
+            t = toks[j]
+            mt = mtoks[j]
+            if (match(t, /^\)+/) && (RLENGTH == length(t) || substr(t, RLENGTH + 1, 1) ~ /[<>{}&0-9]/)) {
+                n = RLENGTH
+                t = substr(t, n + 1); mt = substr(mt, n + 1)
+            }
+            n = group_close_tail(t)
+            if (n) { t = substr(t, 1, length(t) - n); mt = substr(mt, 1, length(mt) - n) }
+            if (t == "") continue
+            toks[++k] = t
+            mtoks[k] = mt
+        }
+        for (j = m; j > k; j--) { delete toks[j]; delete mtoks[j] }
+        return k
+    }
+    # Count the consecutive unmatched closing parentheses at the end of a
+    # word in one pass. Escaped, quoted and balanced parentheses are data.
+    function group_close_tail(tok,   n, i, c, q, dep, tail) {
+        n = length(tok)
+        if (substr(tok, n, 1) != ")") return 0
+        for (i = 1; i <= n; i++) {
+            c = substr(tok, i, 1)
+            if (q == "" && c == ")" && !dep) { tail++; continue }
+            tail = 0
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (q == DQ) {
+                if (c == "\\") { i++; continue }
+                if (c == DQ) { q = ""; continue }
+                if (c == "(" && i > 1 && substr(tok, i - 1, 1) == "$" && !bs_escaped(tok, i - 1)) dep++
+                else if (c == ")" && dep > 0) dep--
+                continue
+            }
+            if (c == "\\") { i++; continue }
+            if (c == SQ || c == DQ) { q = c; continue }
+            if (c == "(") dep++
+            else if (c == ")" && dep > 0) dep--
+        }
+        return tail
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
@@ -8706,6 +8856,58 @@ _extract_write_targets_scan() {
             sub(/^[ \t]+/, "", seg)
             if (seg == "") continue
 
+            # GROUP OPENERS (repo#941, ported by repo#955). qsplit() splits on
+            # `; | &` only, so the command that opens a `( … )` subshell or a
+            # `{ … }` brace group begins its segment with the opener of the
+            # group instead of its own command word, and the idiom loops
+            # further down, which all match on toks[1], saw no idiom at all:
+            # `{ cp /tmp/src.txt <main>/evil.sh; }` was allowed from a
+            # worktree cwd while bash performed the copy. The opener is
+            # neither an operand nor a command, so it is taken off the head of
+            # the segment here, BEFORE the assignment scan and the tokenizer:
+            # the rest of the segment is then processed exactly as the same
+            # command without the group (an assignment prefix inside the group
+            # is stepped over, and a sudo behind the opener like the leading
+            # one). A `(` opens a subshell bare or glued to the command word
+            # (`(cp`); `{` is a reserved word, so only a bare `{` opens a
+            # group (`{cp` is a command named `{cp`). Only LEADING bytes leave
+            # seg, which keeps `stripped` below -- hence wseg/mseg -- aligned
+            # with it.
+            #
+            # BINDING SCOPE. A subshell runs in a child shell: an assignment
+            # behind its opener is a binding the parent never keeps. This is a
+            # flat scan -- it has no notion of where the group ends -- so it
+            # does not record it (group_sub below), exactly as it did before
+            # the opener was peeled, and the parent binding stays what it
+            # really is:
+            #
+            #     D=/tmp/outer; ( D=/tmp/inner ); touch "$D/file"
+            #
+            # still resolves to /tmp/outer/file, and reassigning a name to a
+            # safe path inside a subshell cannot hide a parent binding that
+            # points at the main checkout. A write target spelled through a
+            # subshell-only name simply stays unresolved and fails closed. A
+            # brace group runs in the current shell, so an assignment behind
+            # ITS opener is recorded like one in any ungrouped segment. A cd
+            # behind either opener is not tracked at all -- see the cd branch
+            # further down.
+            #
+            # The closer of the group is grammar too and is removed after the
+            # split: group_closer_norm().
+            group_open = 0
+            group_sub = 0
+            while (substr(seg, 1, 1) == "(" || seg == "{" || \
+                   (substr(seg, 1, 1) == "{" && (substr(seg, 2, 1) == " " || substr(seg, 2, 1) == "\t")) || \
+                   match(seg, /^[ \t]+/) || match(seg, /^sudo[ \t]+/)) {
+                if (substr(seg, 1, 1) == "(") group_sub = 1
+                if (substr(seg, 1, 1) == "(" || substr(seg, 1, 1) == "{") {
+                    group_open = 1
+                    seg = substr(seg, 2)
+                } else {
+                    seg = substr(seg, RLENGTH + 1)
+                }
+            }
+
             # `NAME=value` assignments in any ordinary shell assignment
             # position (#4881; keyword/multi-assignment shapes added by the
             # #4914 review). Recorded into varmap for LATER write targets in
@@ -8726,7 +8928,9 @@ _extract_write_targets_scan() {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
-                record_assign(assignword)
+                # repo#955: an assignment behind a subshell opener binds the
+                # CHILD shell only, so it is not recorded into the parent map.
+                if (!group_sub) record_assign(assignword)
             }
             # A segment that was NOTHING but assignments writes nothing.
             # Anything left over keeps flowing into the command scan below
@@ -8770,7 +8974,28 @@ _extract_write_targets_scan() {
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
 
-            if (toks[1] == "cd") {
+            # GROUP CLOSERS (repo#941, ported by repo#955): the `)` that ends
+            # a subshell is grammar, never an operand, but it sits in the
+            # segment of the last command inside the group -- displacing the
+            # destination of the last-operand idiom (`cp a b )` took `)` for
+            # its target) and hiding a redirect glued behind it (`)>log`).
+            # Removed before any scan below reads the tokens.
+            m = group_closer_norm()
+            mm = m
+            if (m < 1) continue
+
+            # repo#955: a cd that surfaced from behind a group opener is NOT
+            # tracked, for either kind of group. The cd of a subshell may not
+            # outlive the group; and whatever the group, this flat tracker
+            # follows a literal cd without knowing whether it ran or
+            # succeeded, so adopting it would let `{ cd /missing; …; }` move
+            # the scan to a directory the shell never reached. The cwd stays
+            # what the shell really has -- the verdicts the segment had before
+            # the peel, when it was not a cd segment at all -- and it still
+            # falls through to the redirection scan, which judged the
+            # redirects of the segment before the peel (`{ cd /tmp >
+            # <main>/x; }` denied, and still must).
+            if (toks[1] == "cd" && !group_open) {
                 if (m >= 2 && toks[2] != "" && toks[2] != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
@@ -9092,11 +9317,36 @@ _extract_write_targets_scan() {
                     for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
+                # OUTPUT-REDIRECT EXCLUSION (repo#955). The closer of a group
+                # glued to its redirection reaches this loop as a word of its
+                # own (`( cp a b )>log` -> `>log`), and an unquoted `>`/`>>`
+                # with no fd prefix -- bare or attached, grouped or not -- was
+                # taken for the LAST operand, i.e. the destination:
+                #     cp /tmp/src.txt <main>/evil.sh > /tmp/log
+                #     ( cp /tmp/src.txt <main>/evil.sh )>/tmp/log
+                # were both judged on /tmp/log and allowed while bash copied
+                # into the main checkout. #6326 excluded the NUMBERED forms
+                # for every loop and left the bare one alone; here the bare
+                # operator and the ONE word it consumes are kept out of the
+                # cp/mv operand list, exactly like the numbered forms above.
+                # Nothing is lost by it: the redirection scan below judges that
+                # word itself. A spaced fd dup (`> &1`) is not a file and is
+                # left alone, as there.
+                delete out_redir
+                for (j = 1; j <= m; j++) {
+                    if (mtoks[j] ~ /^[0-9]*>>?$/) {
+                        out_redir[j] = 1
+                        if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) out_redir[j+1] = 1
+                    } else if (mtoks[j] ~ /^[0-9]*>>?[^ \t&]/) {
+                        out_redir[j] = 1
+                    }
+                }
                 nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    if (j in out_redir) continue
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # Same heredoc/herestring exclusion as the `tee` branch
