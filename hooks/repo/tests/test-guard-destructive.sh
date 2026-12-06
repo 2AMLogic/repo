@@ -11052,6 +11052,31 @@ assert_deny_tag_target "#968 floor: \$( ) after a hash and an apostrophe in an u
     "cat <<EOF${NL968}hello # world's \$(cp /tmp/src.txt $WTC968_E)${NL968}EOF" "$WTC968_WT" \
     "worktree-write-confinement" "$WTC968_E"
 
+# ---- (f2) Review findings on 699812c: a substitution opened after a hash that
+# ---- CLOSES on a later line is live in an unquoted-delimiter heredoc.
+assert_deny_tag_target "#968 floor: multi-line \$( ) after a hash in \"cat <<EOF\" still denies" \
+    "cat <<EOF${NL968}hello # \$(cp /tmp/src.txt $WTC968_E${NL968})${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968 floor: multi-line \$( ) after a hash in \"bash <<EOF\" still denies" \
+    "bash <<EOF${NL968}echo hi # \$(cp /tmp/src.txt $WTC968_E${NL968})${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968 floor: multi-line backtick after a hash in \"cat <<EOF\" still denies" \
+    "cat <<EOF${NL968}hello # \`cp /tmp/src.txt $WTC968_E${NL968}\`${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968 floor: multi-line backtick after a hash in \"bash <<EOF\" still denies" \
+    "bash <<EOF${NL968}echo hi # \`cp /tmp/src.txt $WTC968_E${NL968}\`${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+
+# ---- (f3) Floor: a `#` after a bare `|` inside [[ ]] is pattern text, not a
+# ---- comment, so the `&& cp` after it on the same line stays visible.
+wtc968_deny "#968 floor: a hash after '|' in a [[ =~ ]] regex is not a comment" \
+    '[[ "#b" =~ a|#b ]] && cp /tmp/src.txt '"$WTC968_E"
+wtc968_deny "#968 floor: a hash after '|' in an extglob @( ) pattern is not a comment" \
+    '[[ "#b" == @(a|#b) ]] && cp /tmp/src.txt '"$WTC968_E"
+assert_deny_tag_target "#968 floor: a top-level [[ =~ a|#b ]] before a cp denies" \
+    "cat <<'EOF'${NL968}x${NL968}EOF${NL968}[[ \"#b\" =~ a|#b ]] && cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+
 # ---- (g) Floor: a hash inside a substitution belongs to the inner shell.
 assert_deny_tag_target "#968 floor: a hash inside inner double quotes inside \"\$( )\" is not a comment" \
     "echo \"\$(echo \"a # b\")\" && cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \

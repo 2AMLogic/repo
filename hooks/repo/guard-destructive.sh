@@ -11480,7 +11480,10 @@ extract_write_targets() {
     # the walk GIVES UP (returns the still-untouched remainder verbatim, i.e.
     # exactly the pre-repo#968 input) wherever it cannot prove the quote state:
     #   - word start: start of buffer, or an UNESCAPED blank, newline, `;`,
-    #     `&`, `|`, `<` or `>` directly before the `#`. `(` and `)` are
+    #     `&`, `<` or `>` directly before the `#`. `|` is deliberately absent
+    #     too: inside `[[ x =~ a|#b ]]` and the extglob `@(a|#b)` the `#` after
+    #     a bare `|` is pattern text, and `a|#b` as a pipeline comment is rare.
+    #     `(` and `)` are
     #     deliberately absent -- `echo $(echo x)#foo` prints `x#foo` (measured,
     #     bash 5.2.21) -- and so is any escaped byte: `X=#v`, `a#b`, `a\;#b`,
     #     `a\ #b` and `\SQ#b` are each one word to bash.
@@ -11500,7 +11503,8 @@ extract_write_targets() {
     #     its word is data, e.g. `${v:-a # b}`); a body holding a quote, `$`,
     #     backtick, backslash, `{` or `(` ends the walk.
     #   - a substitution opened INSIDE a comment and still open at its newline
-    #     is comment text to the shell: the comment line is blanked whole and
+    #     that NEVER closes in the buffer is comment text to the shell: the
+    #     comment line is blanked whole and
     #     the depth of the rest is recomputed.
     #   - substitution depth 0 only (subst_depth(), #436). A `#` inside a
     #     `$( ... )`/backtick body belongs to the inner shell, whose own quote
@@ -11524,9 +11528,9 @@ extract_write_targets() {
         if (bs_escaped(s, i - 1)) return 0
         p = substr(s, i - 1, 1)
         return (p == " " || p == "\t" || p == "\n" || p == ";" || p == "&" ||
-                p == "|" || p == "<" || p == ">")
+                p == "<" || p == ">")
     }
-    function blank_shell_comments(s,   out, n, i, c, j, tc, dep, incm, d, q, SQ, DQ, BQ, cstart, olen, rest, d2, q2, k, body, sp) {
+    function blank_shell_comments(s,   out, n, i, c, j, tc, dep, incm, d, q, SQ, DQ, BQ, cstart, olen, rest, d2, q2, k, body, sp, closes) {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
         if (index(s, "#") == 0) return s
@@ -11544,9 +11548,17 @@ extract_write_targets() {
             if (incm) {
                 if (c == "\n") {
                     incm = 0
+                    # A substitution that CLOSES later may be live: in an
+                    # unquoted-delimiter heredoc the outer shell expands it
+                    # across newlines, `#` meaning nothing. Leave it verbatim.
+                    # Only one that never closes in the buffer is comment text.
+                    closes = 0
                     if (dep > 0) {
-                        # A `$(`/backtick opened inside the comment is still open at the
-                        # newline: to the shell that opener is comment text.
+                        for (k = i + 1; k <= n; k++) if (d[k] + 0 == 0) { closes = 1; break }
+                    }
+                    if (dep > 0 && !closes) {
+                        # A `$(`/backtick opened inside the comment is never closed:
+                        # to the shell that opener is comment text.
                         # Blank the whole comment line and recompute the depth
                         # of the rest, so punctuation in a comment cannot move
                         # the substitution depth of later lines.
