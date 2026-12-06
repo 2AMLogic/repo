@@ -10231,6 +10231,35 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
 fi
 
+# --- #1007: a paren inside a quoted word of the body does not end a $( ) span.
+# What follows the quoted word still runs in the body, so it must be judged.
+for _rt_cmd in "x=\$(y='a)' ; git read-tree HEAD)" \
+               'x=$(y="a)" ; git read-tree HEAD)' \
+               "echo \"\$(y='a)' ; git read-tree HEAD)\"" \
+               "x=\$(echo 'a)b' ; git read-tree HEAD)" \
+               "x=\$(echo \"\$(y='a)' ; git read-tree HEAD)\")" \
+               "x=\$(echo \`y='a)'\` ; git read-tree HEAD)" \
+               "x=\$(y=\"'a)'\" ; git read-tree HEAD)" \
+               "x=\$(y=\$'a)b' ; git read-tree HEAD)"; do
+    assert_ask "gitReadTree #1007: quoted paren in the body: $_rt_cmd" \
+        "$_rt_cmd" "$RT_DEFAULT_REPO"
+    assert_deny_env "gitReadTree #1007: quoted paren in the body denies under REPO_GUARD_GIT_READ_TREE=deny: $_rt_cmd" \
+        "REPO_GUARD_GIT_READ_TREE=deny" "$_rt_cmd" "$RT_DEFAULT_REPO"
+done
+unset _rt_cmd
+assert_ask "gitReadTree #1007: quoted paren does not end a multi-line body" \
+    "x=\$(y='a)' ;"$'\n'"git read-tree HEAD)" "$RT_DEFAULT_REPO"
+assert_deny_env "gitReadTree #1007: multi-line body denies under REPO_GUARD_GIT_READ_TREE=deny" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "x=\$(y='a)' ;"$'\n'"git read-tree HEAD)" "$RT_DEFAULT_REPO"
+
+# Controls keep today's verdicts.
+assert_ask "gitReadTree #1007: an unquoted body still asks" \
+    "x=\$(y=z ; git read-tree HEAD)" "$RT_DEFAULT_REPO"
+assert_allow "gitReadTree #1007: a single-quoted \$( ) mention is inert text under deny" \
+    "echo '\$(git read-tree HEAD)'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree #1007: the subcommand quoted in the body is inert text under deny" \
+    "x=\$(y='git read-tree HEAD' ; echo \"git read-tree HEAD\")" "$RT_LOOM_DENY_REPO"
+
 rm -rf "$RT_DEFAULT_REPO" "$RT_LOOM_DENY_REPO" "$RT_NULL_REPO" "$RT_OFF_REPO" \
        "$RT_ALLOW_REPO" "$RT_BOOL_REPO" "$RT_MALFORMED_REPO" "$RT_REPO_SKILL_DENY" \
        "$RT_PROJECT_DENY" "$RT_PRECEDENCE_REPO" "$RT_OTHER_GUARDS"
