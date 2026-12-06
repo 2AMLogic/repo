@@ -1,6 +1,6 @@
 # Tool-Package Installer Contract
 
-**Status:** normative, v1 · **Owner:** [Repo Skills](https://github.com/rjwalters/repo) · **Applies to:** Loom, Anvil, Repo Skills, squad, kicad-tools, and any future tool package
+**Status:** normative, v1 · **Owner:** [Repo Skills](https://github.com/2AMLogic/repo) · **Applies to:** Loom, Anvil, Repo Skills, squad, kicad-tools, and any future tool package
 
 A **tool package** is a repo that *copies* agent-facing surfaces — skills,
 commands, agents, hooks, scripts — into a **consumer repo**. This document
@@ -149,6 +149,10 @@ as "source unknown" rather than an error:
 2. **Legacy inline fallback** — pre-split installs embedded `source` /
    `installed_at` directly in `install-metadata.json`. Read them from there so
    existing installs keep their fast path.
+   A consumer MAY also consult the primary checkout's sidecar when running
+   from a linked worktree (the primary is found via
+   `git rev-parse --git-common-dir`), after the legacy fallback and before
+   giving up; a linked worktree never has its own gitignored sidecar.
 3. **Unknown** — neither yields a usable path. Normal on a fresh clone; not a
    failure.
 
@@ -348,6 +352,242 @@ a pinned file stops receiving upstream fixes.
 > dead-pin warning without failing either run. Separately, run the uninstaller
 > and confirm the pinned path is named before the confirmation prompt.
 
+## Linked installs (optional mode, draft)
+
+**Status:** draft, not yet normative. No tool implements it; the per-tool
+tracking issues are listed at the end of this section. Requirements here are
+numbered `L1`–`L8` so the `C` table above keeps meaning "what every copy
+installer provides". A tool that offers a linked mode **MUST** meet all of
+`L1`–`L8`; a tool **MAY** offer none.
+
+### Why a second mode
+
+Everything above assumes a **copy** installer, and C7 exists to push each
+release into every consumer. That cost scales with *releases × consumers*, and
+the diff size does not matter, because the cost is a reviewed PR per repo. One
+fleet measured it over seven days (2026-11-24 to 2026-12-01): about one pull
+request in twenty was a Loom resync carrying content already reviewed in Loom's
+own repo, across at least 30 Loom releases, with roughly 870 vendored files per
+consumer. A wrapper per shipped file does not fix it: a
+release that adds, renames or removes one file still needs a PR per repo.
+
+A linked install removes the per-release change from the consumer entirely.
+The tool is installed **once per machine** under a fixed root, and the consumer
+commits a **small, fixed set of directory symlinks** into it. A release then
+changes one pointer on each machine and nothing in any repo.
+
+Copy mode stays the default. It is the only mode that works with no host
+install, which is what an outside user of a public tool has.
+
+### Definitions
+
+| Term | Meaning |
+|---|---|
+| **link root** | One absolute directory, identical on every machine that will open the consumer repo. Default `/opt/2amlogic`. |
+| **version tree** | `<link-root>/<tool>/versions/<version>/`: one immutable install of one release. |
+| **channel** | `<link-root>/<tool>/<channel>`: a symlink to one version tree. `stable` and `canary` are the two every tool provides. |
+| **linked surface** | A directory in the consumer repo that is a committed symlink to `<link-root>/<tool>/<channel>/<subdir>`. |
+
+### L1 — Host install
+
+`install.sh --host` **MUST** install the payload into
+`<link-root>/<tool>/versions/<version>/` and take no consumer argument. It
+accepts `--root <dir>` (default `/opt/2amlogic`) and `--channel <name>`
+(default: none, so installing a version does not by itself activate it).
+
+- A version tree **MUST** be immutable once written. Re-running the same
+  version over an existing tree **MUST** either verify it is byte-identical and
+  report so, or refuse. It **MUST NOT** rewrite files in place: a session may
+  be executing them.
+- The tree **MUST** carry `VERSION` and `layout_version` at its top level, and
+  **MUST NOT** contain anything rendered for one consumer (L4).
+- `--host` writes outside any consumer, so by C3 it is its own explicit flag
+  and `-y` alone never implies it. It **MUST NOT** call `sudo`: creating the
+  link root with the right owner is a one-time step for whoever administers
+  the machine, and the installer reports the exact command when the root is
+  missing or unwritable.
+- `--dry-run` (C4) applies: print the tree and the pointer it would move,
+  change nothing.
+
+> Spot-check: `install.sh --host --root /tmp/lr` twice; the second run reports
+> the tree unchanged, and `find /tmp/lr -newer <marker>` is empty.
+
+### L2 — Channels
+
+`install.sh --host --activate <version> --channel <name>` **MUST** repoint the
+channel **atomically** (create the new symlink beside the old one and
+`rename(2)` it into place; `ln -sfn` is not atomic). The same command is the
+rollback: activating the previous version is one pointer move, with no change
+in any repo.
+
+- Activating a version with no tree **MUST** fail and change nothing.
+- `install.sh --host --list` **MUST** print each installed version and which
+  channels point at it.
+- Removing old version trees is a separate explicit action
+  (`--host --prune`), which **MUST** refuse to remove a tree any channel points
+  at.
+
+> Spot-check: activate A, then B, then A; `readlink <root>/<tool>/stable` names
+> A's tree and no file under either tree changed.
+
+### L3 — Consumer links
+
+`install.sh --link[=<channel>] <consumer>` **MUST** write directory symlinks,
+never per-file symlinks and never copies of the payload. The link targets are
+absolute paths through the channel, for example
+`.claude/commands/repo -> /opt/2amlogic/repo/stable/commands/repo`.
+
+- The **set of links is part of the layout**. Adding, renaming or removing a
+  shipped file **MUST NOT** change it. A release that needs a new link bumps
+  `layout_version`, and that is the only kind of release a linked consumer has
+  to take a PR for.
+- A tool **SHOULD** need at most a handful of links. Where a harness finds a
+  surface only at a fixed depth, that decides the shape (see "Verified so far"):
+  Codex finds skills one level below a linked parent, so one link carries any
+  number of them; Claude Code finds a skill only directly under
+  `.claude/skills/`, so a tool gets one linked skill directory there and puts
+  its per-command fan-out under `.claude/commands/<tool>/`, which is one link.
+  A fan-out that cannot be put behind one link is declared in the layout and
+  bumps `layout_version` when it changes.
+- A link **MUST NOT** replace a directory that holds anything the tool did not
+  ship. The installer refuses and names the files.
+- `--link` **MUST** refuse when the consumer has pins (C10) and name them: a
+  pin is a fork of a shipped file, and a linked directory has no place to hold
+  one. The answer for a linked consumer is the tool's runtime extension points,
+  which C10 already asks tools to provide.
+- `--dev` and `--link` are different things and **MUST NOT** share a flag:
+  `--dev` links one machine's source clone for live editing and is never
+  committed; `--link` targets are the same on every machine and are committed.
+
+> Spot-check: `install.sh --link <scratch>`; `git -C <scratch> ls-files -s`
+> shows only mode `120000` entries for the payload, and the count equals the
+> number the tool documents for its `layout_version`.
+
+### L4 — Consumer-independent payload
+
+Nothing under a version tree may depend on which consumer reads it.
+
+- Install-time rendering (owner and repo names, paths) **MUST** move to
+  runtime: the payload resolves the consumer from the working directory, from
+  `git rev-parse --show-toplevel`, or from the harness (`CLAUDE_PROJECT_DIR`).
+- Shipped scripts and hooks **MUST NOT** find the consumer from their own
+  location. Under a link, `dirname "$0"`, `BASH_SOURCE`, `realpath`,
+  `readlink -f`, `pwd -P`, `__file__` and `import.meta.url` all resolve into
+  the link root. Their own location is the right way to find *sibling payload
+  files*, and the wrong way to find the repo.
+- The payload **MUST NOT** write beneath itself at runtime. Logs, caches and
+  state go to a consumer-owned path or a per-user state directory. The link
+  root is read-only to agent sessions, which is a feature: a guard that no
+  session and no pull request can edit.
+
+> Spot-check: install the same version into two scratch consumers with
+> different remotes; one version tree serves both, and after a session in each
+> `find <link-root> -newer <marker>` is empty.
+
+### L5 — Tracked metadata in a linked consumer
+
+The C5 file moves out of any linked directory to a repo-owned path, and
+changes what it records:
+
+| Field | Meaning |
+|---|---|
+| `mode` | `"linked"`. |
+| `link_root` | The link root the links were written for. |
+| `channel` | The channel the links name. |
+| `layout_version` | As C5. |
+| `min_version` | The oldest tool version this repo is known to work with. |
+
+It **MUST NOT** record `version` or `commit`: the version in force is whatever
+the channel points at on this machine, read from
+`<link-root>/<tool>/<channel>/VERSION`. A linked consumer needs no C6 sidecar.
+
+### L6 — Fail closed
+
+A dangling link must never read as "the tool has nothing to say here".
+
+- Every safety hook the tool wires into a merged file (`settings.json`, a
+  Codex or OpenCode config, a git hook) **MUST** be wired so that a missing or
+  unexecutable target **blocks** the action with a message naming the link
+  root and the host-install command. A bare path is not enough: most harnesses
+  treat "command not found" as a non-blocking hook error, which fails open.
+- The wiring **MUST** be version-independent: it names the channel path and an
+  event, not a shipped file that a release might rename.
+- At session start the tool **MUST** compare the channel's `VERSION` with the
+  consumer's `min_version` and stop with a clear message when the install is
+  older.
+- Surfaces with no safety role (a command, a skill, a document) may simply be
+  absent when the link dangles.
+
+> Spot-check: in a linked scratch consumer, point `--root` at an empty
+> directory and attempt a guarded action; it is blocked, and the message names
+> the root.
+
+### L7 — Resync and uninstall in linked mode
+
+- The C7 script, reached through the link, **MUST** exit `0` with "linked:
+  nothing to refresh" when the consumer's `layout_version` matches the
+  channel's, and exit `2` naming the difference when it does not. It writes
+  nothing either way; re-linking is `install.sh --link`.
+- The uninstaller removes the links and the tool's entries in merged files. It
+  **MUST NOT** touch the link root.
+- Switching a consumer between copy and linked mode is an installer run in the
+  other mode, and **MUST** leave no mix of copied and linked payload behind.
+
+### L8 — What stays in the consumer
+
+Linked mode does not move everything, and a tool **MUST** document what is
+left:
+
+- **Merged files** (`settings.json`, `.gitignore`, marker blocks in
+  `CLAUDE.md` / `AGENTS.md`) stay consumer-owned and are written at link time.
+  Their content **MUST NOT** state the tool version, so they do not change per
+  release.
+- **CI workflows** cannot be symlinks. A tool that ships workflows offers them
+  to linked consumers as short callers of a reusable workflow at a moving
+  channel ref, so the caller does not change per release.
+- **Consumer config and runtime output** stay in the consumer, outside every
+  linked directory. A tool whose config, logs or state sit inside its tool
+  root today moves them to a repo-owned path before that root can be a link.
+
+### What a machine must provide
+
+Linked mode moves a requirement from every repo to every machine, and it is
+only worth having where that is cheaper:
+
+- The link root exists at the same absolute path everywhere the repo is
+  opened: developer machines, fleet hosts, and inside any container a session
+  runs in (a read-only mount is enough).
+- A hosted CI runner has no link root. The links dangle there, which is
+  harmless unless a job walks them (`find -L`, an archive step, a linter that
+  follows links). A job that needs the tool installs it first.
+- A release that is bad reaches every linked repo on a machine at once. The
+  `canary` channel and the one-pointer rollback are the mitigation, which is
+  why L2 is a requirement and not a convenience.
+
+### Verified so far
+
+Checked 2026-12-01 in a scratch repo whose `.claude/commands/<tool>`,
+`.claude/skills/<skill>`, `.agents/skills/<skill>` and a scripts directory were
+committed symlinks through a channel pointer to a tree outside the repo:
+
+| Harness | Result |
+|---|---|
+| Claude Code 2.1.333 | Slash command found and run through a linked `.claude/commands/<tool>`; a skill linked directly under `.claude/skills/` found; a script run and a document read through links. Skills one level below a linked parent were **not** found. |
+| Codex CLI 0.172.0 | A skill linked directly under `.agents/skills/` and two skills one level below a single linked parent were all announced at session start; files read through the links under the read-only sandbox. |
+| OpenCode | Not yet tested. |
+
+Not yet tested: OpenCode discovery, and whether a Claude Code session in the
+strictest permission mode prompts for a read that resolves outside the working
+directory (the document read above ran with `defaultMode: auto`).
+
+### Tracking
+
+Implementation is tracked per tool: Repo Skills, the reference implementation,
+[#880](https://github.com/2AMLogic/repo/issues/880); Loom
+[2AMLogic/loom#16387](https://github.com/2AMLogic/loom/issues/16387); squad
+[2AMLogic/squad#357](https://github.com/2AMLogic/squad/issues/357); Anvil
+[2AMLogic/anvil#1559](https://github.com/2AMLogic/anvil/issues/1559).
+
 ## Conformance
 
 `repo` is the only column below this repo can verify mechanically, and it does:
@@ -358,20 +598,29 @@ The other three columns are point-in-time observations — each carries the
 tool's tracking issue, and each requirement above carries a spot-check command
 you can run against that tool's clone to re-derive its row in seconds.
 
-Other tools' columns observed 2026-08-06 (repo#156), C10 observed 2026-09-29
-(repo#511); `repo` column verified on every test run.
+Other tools' columns were re-observed 2026-11-14 (repo#804) from fresh clones
+at loom `96f5053`, anvil `1403d9c` and squad `7031ae6`; squad's C4 cell was
+re-confirmed 2026-11-19 (repo#804) at squad `4636e41`, which is where its
+`after pnpm install + build` prerequisite was observed. The anvil and squad
+columns re-derive every cell C1-C10. The loom column re-derives only C1, C2, C4
+and C8: loom's installer builds `loom-daemon` and provisions host-wide binaries,
+so a scratch install is not possible on a shared worker. Its C3 and C5-C7 cells
+stay as observed 2026-08-06 (repo#156) and C10 as observed 2026-09-29 (repo#511);
+its C9 cell was never observed — the requirement landed 2026-08-17 (repo#385,
+closed), after that pass, and re-observing it needs the same loom install — so
+it reads unobserved below. The `repo` column is verified on every test run.
 
 | # | loom | anvil | repo | squad |
 |---|---|---|---|---|
-| C1 entry point | ✅ | ❌ `scripts/install-anvil.sh` only | ✅ | ✅ |
-| C2 target arg | ✅ | ✅ | ✅ | ✅ |
+| C1 entry point | ✅ | ✅ `install.sh` → `scripts/install-anvil.sh` | ✅ | ✅ |
+| C2 target arg | ❌ prompts when no target given | ❌ target required, no `.` default | ✅ | ✅ |
 | C3 `-y` | ✅ | ✅ | ✅ | ✅ |
-| C4 `--dry-run` | ❌ | ✅ | ✅ | ❌ |
-| C5 tracked metadata | ✅ | ✅ | ✅ | ❌ none |
-| C6 gitignored sidecar | ✅ | ❌ inline (legacy) | ✅ | ❌ |
-| C7 consumer resync | ✅ | ❌ | ✅ | ❌ |
-| C8 honest `VERSION` | ❌ empty | ❌ scraped from prose | ✅ | ❌ empty |
-| C9 gitignore sweep | ❌ not yet checked (repo#385) | ❌ not yet checked (repo#385) | ✅ | ❌ not yet checked (repo#385) |
+| C4 `--dry-run` | ✅ | ✅ | ✅ | ✅ after pnpm install + build |
+| C5 tracked metadata | ✅ | ❌ `anvil_version`, not `version` | ✅ | ✅ |
+| C6 gitignored sidecar | ✅ | ✅ | ✅ | ✅ |
+| C7 consumer resync | ✅ | ✅ | ✅ | ❌ none shipped |
+| C8 honest `VERSION` | ✅ | ✅ | ✅ | ✅ |
+| C9 gitignore sweep | ❓ never observed; needs loom install | ❌ no warning | ✅ | ❌ no warning |
 | C10 repo-owned pins | ✅ `.loom/resync-ignore` | ❌ | ✅ | ❌ |
 
 Conformance work is tracked per tool: Loom

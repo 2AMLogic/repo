@@ -507,7 +507,14 @@ assert_contains "resync names a drifted per-command skill" "$DRIFT2" "would sync
 # simulate "verb no longer in the install" with a stray marked dir.
 mkdir -p "$T13/.agents/skills/repo-retired"
 cp "$T13/.agents/skills/repo-tidy/SKILL.md" "$T13/.agents/skills/repo-retired/SKILL.md"
+pinned_stale=".agents/skills/repo-pinned/SKILL.md"
+mkdir -p "$T13/${pinned_stale%/*}"
+cp "$T13/.agents/skills/repo-tidy/SKILL.md" "$T13/$pinned_stale"
+printf '%s\n' "$pinned_stale" >"$T13/.claude/skills/repo/resync-ignore"
+bash "$T13/.claude/skills/repo/scripts/resync-installed.sh" --quiet --dry-run --target "$T13" >/dev/null 2>&1
+assert_eq "a stale per-command skill is resync drift" "2" "$?"
 bash "$T13/.claude/skills/repo/scripts/resync-installed.sh" --target "$T13" >/dev/null 2>&1
+assert_file   "resync keeps a pinned per-command skill whose verb left the install" "$T13/$pinned_stale"
 assert_absent "resync removes a marked per-command skill whose verb left the install" "$T13/.agents/skills/repo-retired"
 assert_file   "resync keeps the selected per-command skills" "$T13/.agents/skills/repo-tidy/SKILL.md"
 
@@ -581,6 +588,7 @@ T14="$(new_target migrate-resync)"
 install_into "$T14" >/dev/null
 mk_legacy "$T14"
 bash "$T14/.claude/skills/repo/scripts/resync-installed.sh" --dry-run --target "$T14" >/dev/null 2>&1
+assert_eq "a legacy references directory is resync drift" "2" "$?"
 assert_file   "resync --dry-run keeps legacy references/" "$T14/$CODEX_REFS_REL/tidy.md"
 bash "$T14/.claude/skills/repo/scripts/resync-installed.sh" --target "$T14" >/dev/null 2>&1
 assert_absent "resync removes legacy references/" "$T14/$CODEX_REFS_REL"
@@ -592,7 +600,11 @@ assert_eq "post-migration resync reports no drift" "0" "$?"
 T15="$(new_target migrate-foreign)"
 install_into "$T15" >/dev/null
 mk_legacy "$T15"
-sed -i "/$MARKER/d" "$T15/$CODEX_REL/SKILL.md"
+# Portable in-place edit (test-side, #805 AC3): GNU sed rejects `sed -i ''` and
+# BSD sed requires a suffix argument for -i, so neither form works on both
+# platforms — go through a temp file instead.
+sed "/$MARKER/d" "$T15/$CODEX_REL/SKILL.md" > "$T15/$CODEX_REL/SKILL.md.tmp" \
+  && mv "$T15/$CODEX_REL/SKILL.md.tmp" "$T15/$CODEX_REL/SKILL.md"
 bash "$T15/.claude/skills/repo/scripts/resync-installed.sh" --target "$T15" >/dev/null 2>&1
 install_into "$T15" >/dev/null
 assert_file "unmarked repo/ keeps its references/ through resync and install" "$T15/$CODEX_REFS_REL/tidy.md"

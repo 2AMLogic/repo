@@ -4,9 +4,155 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Archives
 
+- [2026-10](work_log/WORK_LOG_2026-10.md)
 - [2026-09](work_log/WORK_LOG_2026-09.md)
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
+
+## Entries
+
+### 2026-12-06
+
+- **Issue #944** (closed): Check commands inside process substitutions for worktree confinement
+- **PR #951**: fix(guard): judge process substitution inner commands as segments
+
+### 2026-12-05
+
+- **PR #931**: fix(guard): exclude heredoc/here-string operators from write targets
+- **Issue #927** (closed): Refresh docs/ROADMAP.md: /repo:remote removal shipped (PR #766), 23 commands, guard port, linked install in flight
+- **PR #928**: docs: refresh ROADMAP to main @ e4c83b5 (VERSION 0.27.11)
+- **Issue #922** (closed): .loom/account-ranking.codex (loom-daemon state) is not gitignored, so check-main-clean.sh reports the main checkout as dirty (exit 3)
+- **PR #925**: chore: ignore .loom/account-ranking.* daemon state
+- **Issue #909** (closed): guard: #9885 worktree recovery asks when GIT_CONFIG_COUNT is exported, as every dispatched session does
+- **PR #920**: fix(guard): key-screen GIT_CONFIG env pairs in the plain-fetch proof
+- **Issue #907** (closed): Resolve the primary checkout consistently when CDPATH is inherited
+- **PR #912**: fix(guard): empty CDPATH when resolving the main-checkout root
+- **PR #900**: feat(guard): port primary-checkout mutation guard and behavioural suite
+
+### 2026-12-03
+
+- **PR #887**: fix(guard): resolve proven managed-worktree paths in force-operation checks
+- **Issue #890** (closed): retire_installed_files deletes unowned local files and resync --dry-run disagrees with apply
+- **PR #892**: fix: verify ownership before retiring files and align resync preview
+- **PR #898**: feat(guard): add guards.gitReadTree tier toggle (default ask, opt-in deny)
+- **PR #894**: fix(guard): port Loom masking, --body @path, heredoc capture, continuation, sed-i and config-tier fixes
+- **PR #886**: fix: name the safe replacement in the stash-scope asks
+- **PR #885**: fix(guard): mask file-write heredocs, keep the denial floor when awk fails, stop two false-asks
+
+### 2026-12-02
+
+- **PR #882**: docs: default link root is /opt/2amlogic
+
+### 2026-12-01
+
+- **PR #879**: docs: draft a linked install mode in the installer contract
+
+### 2026-11-29
+
+- **PR #874**: chore: repo hygiene fixes (2026-11-23)
+
+### 2026-11-23
+
+- **Issue #870** (closed): Cover the #859 legacy-link rewrite on bash 3.2 (macOS)
+- **PR #873**: test: cover the legacy Repo Skills link rewrite under bash 3.2
+- **Issue #871** (closed): Organization policy names a renamed policy source (fleet-gitops → .loom) and a renamed renderer script
+- **PR #872**: fix(policies): point 2amlogic policySource at 2AMLogic/.loom
+- **Issue #859** (closed): Refresh the managed CLAUDE.md link on the first Repo Skills update after the owner move
+- **PR #860**: fix: refresh managed CLAUDE.md link on first update from a pre-move install
+
+### 2026-11-22
+
+- **Issue #765** (closed): Remove /repo:remote (cloud dev-VM command) from Repo Skills
+- **Issue #565** (closed): repo:remote: support short-lived or brokered GitHub credentials instead of a long-lived PAT on the VM
+- **PR #766**: feat: remove /repo:remote and retire its installed files on reinstall/resync
+
+### 2026-11-19
+
+- **Issue #858** (closed): /repo:release: $0/$1 in shell and awk snippets are replaced by skill-argument substitution
+- **PR #861**: fix: spell shell/awk positionals substitution-proof in command Markdown
+- **PR #855**: docs: stop citing shipped work (#803/#805/#798) as live roadmap trackers
+- **PR #852**: docs: restate ROADMAP Now item 3 against the re-observed conformance table
+- **Issue #856** (closed): CI flake: hooks/repo/tests/run.sh (macOS, bash 3.2) — hosted runner lost communication after 62m on PR #853
+- **Issue #854** (closed): docs/ROADMAP.md cites four closed issues as live trackers (Now items 2 and 4, Blocked and waiting)
+- **Issue #851** (closed): docs/ROADMAP.md Now item 3 is stale: the conformance table it describes has already been re-observed
+- **Issue #804** (closed): INSTALLER-CONTRACT: re-observe the loom/anvil/squad conformance columns and fill the C9 row
+- **PR #850**: docs: disclose squad C4 build prerequisite and loom C9 unobserved state in conformance table
+- **PR #809**: docs: re-observe anvil and squad installer-contract conformance cells
+
+### 2026-11-18
+
+- **Issue #849** (closed): resync-installed.sh can't find its source clone when run from a linked worktree (sidecar is gitignored)
+- **Issue #837** (closed): SessionStart handoff hook entry: quoted form matched on removal but not on listing or wiring (asymmetry after #798)
+- **PR #848**: fix: recognise quoted SessionStart handoff entry on install and uninstall listing
+- **Issue #798** (closed): 0.26.1 installer leaves the quoted guard-destructive.sh entry in .claude/settings.json after deleting the script
+- **PR #800**: fix: match quoted guard-destructive.sh hook entry in installer and uninstaller
+- **Issue #846** (closed): Non-shipped self-references still name rjwalters/repo (README.md, INSTALLER-CONTRACT.md)
+- **PR #847**: docs: repoint non-shipped self-references to 2AMLogic/repo and widen slug detector
+- **Issue #844** (closed): Re-point Repo Skills' own and sibling-tool slugs after the move to 2AMLogic; detect a stale source-clone remote
+- **PR #845**: fix: name 2AMLogic/repo in shipped self-references; detect stale source remotes
+- **Issue #843** (closed): Merge queue: no-surface-change marker is PR-body-only, unavailable on merge_group runs
+- **Issue #841** (closed): ci: qualify PR checks for GitHub merge queues
+- **PR #842**: ci: run CI jobs on merge-group commits with per-group concurrency
+
+### 2026-11-17
+
+- **Issue #839** (closed): skills/README.md says command files carry "the same four keys" where all five are present
+- **PR #840**: docs: correct "four keys" to "five keys" in command frontmatter description
+- **Issue #834** (closed): skills/README.md still claims every command file has the "same five-key" frontmatter, contradicting its own repo#832 paragraph
+- **PR #838**: docs: scope skills/README.md frontmatter lead to allow the repo#832 sixth key
+- **Issue #835** (closed): check-installed-surface-version-bump.sh accepts a VERSION downgrade as a satisfied bump
+- **PR #836**: fix: require VERSION to increase in the installed-surface bump gate
+- **Issue #832** (closed): Half of the installed repo: commands are rarely or never dispatched but are listed in every session's context
+- **PR #833**: feat: unlist nine rarely-dispatched repo commands from the model-visible listing
+
+### 2026-11-16
+
+- **Issue #830** (closed): repo-remote: ssh_alias_written reports true on the empty/None-IP skip, where no stanza is written either
+- **PR #831**: fix: report ssh_alias_written:false when repo-remote up skips the alias write
+- **Issue #823** (closed): test portability: date +%s%N silently loses sub-second resolution on the BSD/macOS CI leg (repo#815 overlap assertion is Linux-only)
+- **PR #829**: test: portable nanosecond clock for BSD date +%s%N in both suites
+- **Issue #827** (closed): repo-remote: a rejected SSH alias write is log-only — emit_up_result does not carry the degraded state
+- **PR #828**: feat: up reports whether the SSH alias was actually written (ssh_alias_written)
+- **Issue #824** (closed): repo-remote: gcp_up ignores write_ssh_alias's exit status, reporting a successful up for an alias that was never written
+- **PR #826**: fix: gcp_up reports a rejected SSH alias write instead of swallowing it
+
+### 2026-11-15
+
+- **Issue #820** (closed): No test coverage for run.sh's print_failures: the diagnostic path green CI never exercises
+- **PR #825**: test: pin run.sh failure-output helpers (print_failures/strip_ansi/suite_count)
+- **Issue #811** (closed): org-policy: the new 403 message would claim "No change was made" after apply created OWNER/.github
+- **PR #822**: fix: org-policy apply reports a post-creation 403 as repository created, not 'No change was made'
+- **Issue #815** (closed): test flake: test-repo-remote.sh 'concurrent write_ssh_alias: first/second writer's block survives' fails on pnpm test (guard/handoff/loss-check suite) — now red on main's tip
+- **PR #818**: fix: pid-symlink SSH-alias lock with owned release and identity-verified stale-break (repo#815)
+- **Issue #814** (closed): macOS (bash 3.2): repo-scrub-forks.sh aborts on the first fingerprint hit — empty-array expansion under set -u
+- **PR #821**: fix(repo): guard empty-array expansion in fork-sweep fingerprint search (bash 3.2 set -u)
+- **Issue #817** (closed): hooks/repo/tests/run.sh drops failing cases' diagnostics: delegated-suite output is filtered to '^ +FAIL'
+- **PR #819**: fix: keep delegated-suite failure diagnostics in run.sh output (repo#817)
+- **Issue #805** (closed): CI: run the full hooks/repo/tests/run.sh suite on macOS (bash 3.2, BSD userland)
+- **PR #807**: ci: run full hooks/repo/tests/run.sh on macOS (bash 3.2, BSD userland)
+- **Issue #806** (closed): test flake: test-repo-remote.sh 'concurrent write_ssh_alias: first writer block survives' fails intermittently in the guard/handoff/loss-check suite
+- **PR #813**: test: report concurrent write_ssh_alias writers' exit status and stderr on failure
+
+### 2026-11-14
+
+- **Issue #803** (closed): org-policy: name a 403 on the target policy repository instead of surfacing a raw API error
+- **PR #808**: fix: name a 403 on the org-policy target repository
+- **PR #802**: docs: roadmap as of 2026-11-13
+
+### 2026-11-11
+
+- **PR #791**: fix: accept expanded and variable hook spellings in handoff preflight
+- **Issue #789** (closed): handoff preflight 2a misses hooks written with a ${CLAUDE_PROJECT_DIR} prefix
+- **PR #794**: resync-installed: fall back to primary checkout's sidecar in linked worktrees
+- **Issue #793** (closed): resync-installed.sh from a linked worktree fails 'Source clone unknown' — sidecar only exists in the primary checkout
+- **PR #795**: docs: recommend resync --output staging over --allow-worktree in update-tools
+- **Issue #792** (closed): update-tools: recommend Loom's resync --output staging mode over --allow-worktree
+
+### 2026-11-10
+
+- **PR #728**: feat(codex): make $repo a thin router and migrate away umbrella references/
+- **PR #786**: fix: treat >(cmd) process substitution as non-redirect in write-confinement guard
+- **Issue #785** (closed): guard-destructive: process substitution >(cmd) misread as a worktree write
 
 ### 2026-11-07
 
@@ -212,171 +358,3 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #566** (closed): optimize-ci: cover push-only default-branch workflows, and measure default-branch overlap and scheduled batching of heavy main suites
 - **PR #567**: feat(remote): optional SSM Session Manager transport for AWS
 - **Issue #564** (closed): repo-remote: optional SSM Session Manager transport (instance profile at launch, no inbound :22)
-### 2026-10-06
-- **PR #563**: fix(repo-remote): pin IMDSv2 hop-limit-1 metadata options on AWS launch
-- **Issue #562** (closed): repo-remote: pass --metadata-options HttpTokens=required,HttpPutResponseHopLimit=1 on run-instances (launches IMDSv1 / hop 2 today)
-### 2026-10-05
-- **PR #561**: feat: launch AWS root volume as gp3 and warn on gp2 roots at reuse
-- **PR #558**: followups: attribute filed issues with a requested-by marker (#556)
-- **Issue #559** (closed): repo-remote (AWS): root volume launches as gp2 (default) — burst credits drain under sustained builds/tests and the box crawls; launch gp3 and expose REPO_REMOTE_VOLUME_TYPE/IOPS/THROUGHPUT
-- **Issue #556** (closed): /repo:followups: write a <!-- loom:requested-by login=… via=… --> marker naming who asked
-### 2026-10-03
-- **Issue #144** (closed): Guard telemetry review 2026-09-28: all four logged patterns confirmed correct denials (keep flagged)
-- **Issue #126** (closed): OPERATOR: bronze (T1) grant decision — 10/10 read since 2026-08-22, all holes closed, item 11 now outstanding
-- **PR #555**: fix(guard): single-quoted spans inert in vendored qsplit() (#447)
-- **Issue #447** (closed): Upstream the repo#443 single-quoted-span inertness fix to Loom's vendored guard
-### 2026-10-02
-- **PR #554**: fix: locale-independent 403 assertion in deps alerts test
-- **Issue #553** (closed): test-deps-dependabot-alerts.sh: 403 assertion fails under C/unset locale
-### 2026-10-01
-- **PR #552**: feat: report open Dependabot alerts in deps --check and /repo:all
-- **PR #550**: fix(guard): never pair an escaped quote as a span close or opener
-- **Issue #551** (closed): deps --check (and /repo:all) does not report open Dependabot security alerts
-- **Issue #548** (closed): guard: an escaped \" in a double-quoted span hides a write into the main checkout
-### 2026-09-30
-- **Issue #141** (closed): loom:curating claim label stuck on PR #139 for 2+ days — Curator dispatch mismatched a PR number for an issue
-- **PR #549**: fix(guard): make subst_depth() quote-aware inside an open $( ) substitution
-- **PR #547**: fix(guard): port the repo#436/#437 separator-inside-$( ) fixes to Loom's vendored guard
-- **PR #546**: fix(guard): port repo#439 subst_heads() into Loom's vendored guard
-- **PR #544**: feat(guard): classify the ambient effective cargo target dir in tmpfsScratch (#462)
-- **PR #543**: docs(repo): add a branch+PR destination arm and consolidate the ladder into docs.md
-- **PR #542**: fix: stop version.sh bump/set from committing mid merge/rebase/cherry-pick
-- **PR #541**: perf(tidy): batch the reference scans and add a --fast/--deep cost dial
-- **PR #540**: fix(remote): warn when a linked worktree's in-tree .env is read or written (#538)
-- **PR #537**: docs(update-tools): land tool bumps via branch+PR when default branch is protected
-- **PR #534**: fix(gitignore): model anchoring and gate rule removals on git check-ignore
-- **PR #529**: New /repo:browser environment command — browser-automation stack health + confirm-gated installs (#528)
-- **PR #461**: feat(guard): deny a build/scratch dir that resolves onto a tmpfs mount
-- **PR #442**: fix(guard): reach into a quoted single-command $( ) for write-target extraction
-- **PR #433**: fix(guard): a backslash-escaped backtick no longer vetoes span masking
-- **Issue #545** (closed): Port the repo#436/#437 separator-inside-$( ) fixes to Loom's vendored guard
-- **Issue #539** (closed): guard: quote-blind subst_depth() lets a quoted ')' inside $( ) hide a write into the main checkout
-- **Issue #538** (closed): repo-remote writes .env into the caller's working directory (instance pin), working against repo secrets hygiene
-- **Issue #536** (closed): scripts/version.sh set auto-commits, so running it mid-merge creates a commit without the caller's trailers
-- **Issue #535** (closed): gitignore anchoring table mis-classifies `dir/**/name` as unanchored, and the removal gate's `ipaths()` is masked by a global excludesFile
-- **Issue #532** (closed): docs/gitignore/links destination ladder has no branch+PR arm for PR-protected repos without an issue number
-- **Issue #533** (closed): tidy inventory exceeds the command timeout on very large repos (git clean -ndX plus per-directory git grep)
-- **Issue #531** (closed): gitignore redundancy check ignores pattern anchoring; require git check-ignore verification before applying
-- **Issue #530** (closed): update-tools step 5 lands on the local default branch; unpushable when the default branch is PR-protected
-- **Issue #528** (closed): New /repo:browser environment command — check (and confirm-gated install) the fleet-standard browser-automation stack (Browser Use CLI + official skill + auth/credits health)
-- **Issue #462** (closed): guards.tmpfsScratch misses the ambient effective target dir (exported CARGO_TARGET_DIR, pre-existing .cargo/config.toml build.target-dir)
-- **Issue #454** (closed): Guard: refuse a build/scratch dir assignment that resolves onto a tmpfs mount
-- **Issue #441** (closed): Upstream the repo#439 quoted-$( ) write-confinement fix to Loom's vendored guard
-- **Issue #439** (closed): Worktree-write-confinement: a quoted single-command $( ) substitution writes into the main checkout in both guards
-
-### 2026-09-29
-- **Issue #153** (closed): Consolidate duplicated PVT corner-matrix constants: compare_records.py should reuse render_signoff_table's CORNER_ORDER
-- **Issue #149** (closed): Remove duplicated latest_mc_record_for_claim: reuse signoff.latest_record_for_claim
-- **Issue #524** (closed): test: hooks/repo/tests fixtures are not hermetic against inherited core.hooksPath (git-fixture.sh header claims they are)
-- **PR #525**: test: remove stray `.` line and mojibake left by the #518 adoption commit
-- **Issue #518** (closed): test-changelog-merged-work-check.sh fails under Loom dispatch: provenance-hook trailers leak into fixture commits
-- **PR #523**: test: make git fixtures hermetic against inherited core.hooksPath
-- **Issue #515** (closed): /repo:followups: a PR dedup match can be proposed and executed as a duplicate close (match type is never enforced)
-- **PR #521**: fix(followups): enforce dedup match type so a PR is never closed as a duplicate
-- **Issue #511** (closed): /repo:scrub has no repo-local extension point, and Repo Skills has no resync-ignore — a consumer's wiring was deleted by reinstall four times
-- **PR #519**: feat(installer): add repo-owned pins (C10) and a /repo:scrub local-check hook
-- **Issue #520** (closed): test-changelog-merged-work-check.sh case 5 fails under Loom sweep dispatch (provenance trailers leak into its fixture commits)
-- **Issue #507** (closed): ci: scope cancel-in-progress to PRs so main pushes are never cancelled
-- **PR #517**: ci: scope cancel-in-progress to pull requests in both workflows
-- **Issue #510** (closed): update-tools: frozen-component row suppresses a number step 4 still needs (follow-up to #509)
-- **PR #516**: fix(update-tools): step 3/4 consistency, example table, installer path
-- **PR #514**: chore: resync installed Loom surfaces (0.19.487 → 0.19.498)
-- **PR #513**: chore(hygiene): ignore .squad/; document repo-org-policy.py and policies/
-- **PR #512**: docs(changelog): 0.16.1 release notes
-- **Issue #504** (closed): update-tools: per-component staleness — a tool's top-level version can be a partial claim (anvil skipped_overrides/skill_versions)
-- **PR #509**: update-tools: frozen-component drift as a third staleness dimension (#504)
-- **Issue #505** (closed): feat: /repo:optimize-ci — audit CI for change-relevance filtering, caching, and wasted runs
-- **PR #506**: feat: /repo:optimize-ci — audit CI for path filtering, caching, and wasted runs (#505)
-- **Issue #503** (closed): test-handoff-preflight: pin the rationale block itself, and strengthen four token-shaped pins
-- **PR #508**: test(handoff): pin the rationale block itself, strengthen four token pins
-
-### 2026-09-28
-- **PR #502**: test(handoff): pin the doc/test split's keystone, plus two weak spots
-- **Issue #499** (closed): Compress /repo:handoff step 0 — 45% of an installed command file is preflight rationale
-- **PR #501**: refactor(handoff): compress step 0 to a checklist, move the why to the tests
-- **Issue #498** (closed): handoff step 0: absent settings.json is misrouted to the by-hand repair row
-- **PR #500**: fix(handoff): stop misrouting an absent settings.json to a by-hand repair
-- **Issue #493** (closed): /repo:handoff never verifies the SessionStart hook that reads the note it writes
-- **PR #494**: feat(handoff): verify the note has a reader before writing it
-- **Issue #496** (closed): repo-remote: remote.md config-loading snippet inverts REPO_REMOTE_ENV_FILE precedence; tilde test does not exercise expand_tilde
-- **PR #497**: fix(remote): env REPO_REMOTE_ENV_FILE beats the shared file in the doc snippet; test expand_tilde for real
-- **Issue #492** (closed): repo-remote.sh: per-repo config (and instance-id write-back) is hardwired to <git-root>/.env; allow an out-of-tree location
-- **PR #495**: repo-remote: REPO_REMOTE_ENV_FILE override; never auto-create <git-root>/.env
-- **Issue #490** (closed): install.sh copies the unused guard-destructive.sh even when it defers to an existing guard
-- **PR #491**: install.sh skips copying guard-destructive.sh when a guard already exists
-
-### 2026-09-26
-- **Issue #463** (closed): test-repo-remote.sh: SSH-readiness retry assertion flakes under CI load (1s margin)
-- **PR #489**: test-repo-remote.sh: widen SSH-readiness timeout margin (repo#463)
-- **PR #486**: Add /repo:decide: operator decisions as ranked options, best to worst, each with why
-- **Issue #487** (closed): repo-remote (AWS): fail closed on SSH CIDR — no silent 0.0.0.0/0 fallback, validate REPO_REMOTE_SSH_CIDR, revoke stale /32s
-- **PR #488**: fix(repo-remote): fail closed on SSH ingress — no silent 0.0.0.0/0 fallback, validated override, revoke stale /32s
-- **Issue #481** (closed): /repo:deps has no guidance for sibling supersession or lockfile conflicts between bot PRs
-- **PR #484**: docs(deps): classify sibling supersession and serialize lockfile-bearing merges
-
-### 2026-09-25
-- **Issue #482** (closed): Guard-hook logs land in a non-ignored path under the tool root, so every consumer must add the same .gitignore rule — ship a self-ignoring logs/ instead
-- **PR #485**: fix(hooks): ship a self-ignoring logs/ so consumers need no .gitignore rule for hook runtime logs
-- **Issue #479** (closed): /repo:deps blames missing admin for an absent security_and_analysis — but it is absent on private org repos with full admin
-- **PR #483**: feat(deps): report security updates as enabled/paused/disabled
-- **Issue #480** (closed): /repo:deps stale-check compares npm PRs against the manifest range, so a caret range marks every real upgrade stale
-- **Issue #469** (closed): repo-org-policy.py: ambiguous absent/inaccessible error, unconstrained preset visibility, no handoff to deps
-- **PR #477**: feat(org-policy): disambiguate an absent target, constrain preset visibility, hand off to deps
-- **Issue #470** (closed): deps: label refusal silently disables Loom bot-PR review routing on Loom-managed repos
-- **PR #476**: docs(deps): report when label refusal leaves bot PRs unrouted on Loom-managed repos
-- **Issue #471** (closed): deps: file a follow-up issue for the deferred Dependabot shutdown instead of only reporting it
-- **PR #475**: feat: offer a durable follow-up issue for the deferred Dependabot shutdown
-- **Issue #467** (closed): org-policy/deps can report success while Renovate is not installed, leaving the org inert
-- **PR #474**: feat: verify Renovate App installation in org-policy and deps reports
-- **Issue #466** (closed): assert_matches() in commands/repo/tests/lib/assert.sh: intermittent false FAIL from SIGPIPE under set -o pipefail
-- **PR #473**: fix: replace printf|grep pipe with here-string in assert_matches() to avoid SIGPIPE races
-- **Issue #468** (closed): deps: no org-wide mode for migrating repos from Dependabot to Renovate
-- **PR #472**: feat(deps): add --all-repos org-wide migration survey mode
-- **Issue #464** (closed): /repo:followups: step 3c only warns even when the source repo's CLAUDE.md forbids outward writes
-- **PR #465**: feat(followups): support source_confidential = "block" firewall mode
-
-### 2026-09-22
-- **PR #445**: feat: install canonical organization dependency policy from clients
-- **Issue #458** (closed): repo-remote: stale SSH alias + auto-assigned public IPs silently re-point a project at a stranger's instance
-- **PR #460**: feat(repo-remote): verify the host identity behind the SSH alias
-- **Issue #451** (closed): repo-remote: idle guard stops instances mid-build with no held SSH session; stop/start churns public IP, alias + SG ingress go stale
-- **PR #457**: fix(repo-remote): refresh SSH ingress on every reuse path and poll for the public IP
-- **Issue #453** (closed): Guard: acn==0 is not a sound 'top level' proxy — a nested $( ) with a quote phantom-closes the active span, re-opening the #450 apostrophe hole
-- **PR #459**: fix(guard): a nested $( ) quote must not phantom-close the active span (#453)
-- **Issue #448** (closed): /repo:all doc fixes applied in a Loom primary checkout are quarantined by the next sweep; land them on a branch or warn
-- **PR #456**: fix(repo): land /repo:* doc fixes where a sweep cannot quarantine them
-- **Issue #449** (closed): repo-remote: wait for fresh-instance SSH readiness before declaring provisioning failure
-- **PR #455**: fix(repo-remote): wait for fresh-instance SSH readiness before declaring provisioning failure
-- **Issue #450** (closed): Guard regression from #446: an apostrophe inside a LIVE double-quoted span makes a real executing $( ) inert, allowing a destructive command
-- **PR #452**: fix: scope single-quoted-span inertness to the top level of ml_segment()
-- **Issue #443** (closed): rmScope guard denies rm inside a remote command string (ssh host '…') — classify remote deletions separately and default them to ask
-- **PR #446**: fix(guard): treat single-quoted spans as inert in ml_segment() (#443)
-
-### 2026-09-21
-- **Issue #133** (closed): layout/reports/README.md's array-level LVS section is stale: documents mismatch, lvs-array.json now reads match
-- **Issue #128** (closed): Machine-gradeable T1 rows: re-mint LVS input provenance, a klt sim envelope, and repo-relative MC yield records so signoff items 4-6 can verify
-- **Issue #127** (closed): Guard-decision review: scratch-var exemption misses the klt/KLayout layout cold-start idiom (inline ./layout/verify.sh reproduction denied), propose extending the #65 exemption
-- **Issue #125** (closed): Commit a klt signoff block manifest so this block's T1 state is graded, not hand-read
-- **Issue #124** (closed): T1 item 11 (power delivery, structural): no klt erc supply spec or report in this repo
-
-### 2026-09-19
-- **Issue #438** (closed): test-guard-equivalence.sh cannot see worktree-write-confinement divergences: every case runs from a cwd with no sibling worktree
-- **PR #440**: test: run guard-equivalence cases from a real Loom worktree cwd
-
-### 2026-09-18
-- **Issue #436** (closed): guard-destructive.sh: qsplit() mis-splits a quoted redirect target's $(...) at an embedded pipe, causing false worktree-write-confinement DENY
-- **PR #437**: fix(guard): stop qsplit() splitting the outer stream at a separator inside $( )
-- **Issue #434** (closed): guard: query-sink vetoes read the masked command copy, so an earlier masking pass can hide a veto token (residual from #428)
-- **PR #435**: fix(guard): run the data-sink pass before literal-text redaction so a masked span cannot hide a query-sink veto
-- **Issue #311** (closed): Auditor: guard-destructive fires on dangerous substrings inside test/data strings, not just executed commands
-- **PR #428**: fix(guard): treat jq/grep/sed/awk query text as data, not a command (#311)
-
-### 2026-09-15
-- **Issue #432** (closed): merge-pr.sh: _check_champion_hold_state_staleness aborts the whole script on a PR with no champion:hold-state marker
-- **Issue #429** (closed): guard: command_has_shell_segment() misses a shell reached through xargs/parallel
-- **PR #431**: fix(guard): recognize xargs/parallel as a shell-spawning segment
-- **Issue #430** (closed): merge-pr.sh: _check_champion_hold_state_staleness crashes under set -euo pipefail when no champion:hold-state marker exists
-- **Issue #257** (closed): Handoff note in another repo is invisible from the repo you start in
-- **PR #427**: feat(hooks): opt-in sibling-repo handoff-note visibility (#257)
-- **Issue #282** (closed): Add dual-runtime Claude and Codex packaging for Repo Skills
-

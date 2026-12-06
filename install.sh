@@ -35,7 +35,7 @@
 #
 # Examples:
 #   ./install.sh ~/projects/my-app
-#   ./install.sh --skills=clean,remote .
+#   ./install.sh --skills=reset,tidy .
 #   ./install.sh --dry-run ~/projects/my-app
 #   ./install.sh --dev .            # dogfood: live /repo:* here via symlinks
 #   ./install.sh -y --no-guard ~/projects/my-app   # install without the destructive guard (persisted)
@@ -161,6 +161,8 @@ source "$SOURCE_ROOT/lib/gitignore-check.sh"
 # undoes it on its next run. See lib/resync-ignore.sh (repo#511).
 # shellcheck source=lib/resync-ignore.sh
 source "$SOURCE_ROOT/lib/resync-ignore.sh"
+# shellcheck source=lib/retired-files.sh
+source "$SOURCE_ROOT/lib/retired-files.sh"
 
 INSTALL_DATE="$(date -u +%Y-%m-%d)"
 REPO_OWNER="OWNER"
@@ -295,6 +297,14 @@ saved_guard_policy() {  # -> the saved guardHook string, or empty
   fi
 }
 
+# jq predicate (repo#798): true when a hook command IS our guard entry — the
+# bare command, or the same command wrapped in ONE pair of double quotes (the
+# quoted form some consumers' settings.json carries). Exact match only, never a
+# substring, so a foreign guard that merely mentions our path is not ours.
+# Prepended to every jq program that needs it; used by existing_guard_wired,
+# merge_settings_hook and unwire_own_guard so they cannot drift apart.
+GUARD_IS_OURS_JQ='def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\""))); '
+
 # existing_guard_wired <settings-file> <our-cmd>
 # True (0) when a destructive-command guard matching guard-destructive.sh is
 # ALREADY wired under a PreToolUse/Bash hook in <settings-file>, under some
@@ -308,17 +318,17 @@ saved_guard_policy() {  # -> the saved guardHook string, or empty
 # A single implementation is what makes that guarantee possible. (Defined here,
 # ahead of the --dry-run enumeration, so the preview can use it too.)
 #
-# The `.command != $c` filter matters on a REPEAT install: by the second run
+# The `is_ours($c) | not` filter matters on a REPEAT install: by the second run
 # our own hook IS already wired, and without excluding it here every reinstall
 # would misdetect its own prior wiring as "another" guard and quietly stop
 # copying/maintaining its own file.
 existing_guard_wired() {
   local settings="$1" cmd="$2"
   [[ -f "$settings" ]] || return 1
-  jq -e --arg c "$cmd" '
+  jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
         (.hooks.PreToolUse // []) | any(.[]?;
           (.matcher == "Bash") and ((.hooks // []) | any(.[]?;
-            ((.command // "") | test("guard-destructive\\.sh")) and (.command != $c))))
+            ((.command // "") | test("guard-destructive\\.sh")) and (is_ours($c) | not))))
       ' "$settings" >/dev/null 2>&1
 }
 
@@ -347,6 +357,22 @@ codex_target_is_foreign() {
   [[ -f "$CODEX_SKILL_MD" ]] && ! codex_skill_is_managed "$CODEX_SKILL_MD"
 }
 
+report_legacy_reference() {
+  if [[ "$1" == pinned ]]; then
+    # Dry run lists the pin declarations together below.
+    [[ "$DRY_RUN" == true ]] || info "Pinned (repo-owned, left alone): $2"
+  elif [[ "$DRY_RUN" == true ]]; then
+    echo "  (migration: removes $TARGET/$2 — now redundant with the repo-<verb> skills)"
+  else
+    success "Removed legacy $2 (the command procedures are now the repo-<verb> skills)"
+  fi
+}
+
+CODEX_MANAGED=false
+if [[ "$CODEX" == true ]] && ! codex_target_is_foreign; then
+  CODEX_MANAGED=true
+fi
+
 echo ""
 info "Repo Skills v$VERSION ($COMMIT) → $TARGET"
 [[ "$DEV" == true ]] && info "Dev mode: symlinking source files (edits are live)"
@@ -372,7 +398,6 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  $TARGET/.claude/skills/repo/hooks/guard-destructive.sh"
   fi
   echo "  $TARGET/.claude/skills/repo/hooks/session-start-handoff.sh"
-  echo "  $TARGET/.claude/skills/repo/scripts/repo-remote.sh"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-org-policy.py"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py"
@@ -391,7 +416,7 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  $TARGET/$CODEX_SKILL_REL/SKILL.md (Codex skill: canonical body, Codex-native frontmatter)"
     echo "  $TARGET/$CODEX_SKILL_REL/install-metadata.json"
     echo "  $TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX<verb>/SKILL.md (one Codex skill per command)"
-    [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && echo "  (migration: removes $TARGET/$CODEX_REFERENCES_REL/ — now redundant with the repo-<verb> skills)"
+    codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
   fi
   if [[ "$DEV" == true ]]; then
     echo "  $TARGET/.gitignore (.claude/ entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/ entry"); CLAUDE.md skipped in dev mode)"
@@ -408,6 +433,11 @@ if [[ "$DRY_RUN" == true ]]; then
   else
     echo "  $TARGET/.gitignore (.claude/skills/repo/.install-local.json entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/.install-local.json entry"))"
     echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block)"
+  fi
+  _dry_run_retired="$(retire_installed_files "$TARGET" true "$CODEX_MANAGED" "$SOURCE_ROOT")"
+  if [[ -n "$_dry_run_retired" ]]; then
+    echo "Would remove (retired by this tool):"
+    while IFS=$'\t' read -r _v _p; do echo "  $TARGET/$_p"; done <<<"$_dry_run_retired"
   fi
   if resync_ignore_active; then
     echo "Pinned as repo-owned in $RESYNC_IGNORE_REL — NOT written (C10):"
@@ -429,6 +459,29 @@ if [[ "$DRY_RUN" == true ]]; then
 fi
 
 confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+
+# Clear retired paths before replacing payload files or stamping the new version.
+for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
+  retired_path_is_codex "$_retired_rel" && continue
+  if [[ -e "$TARGET/$_retired_rel" || -L "$TARGET/$_retired_rel" ]] && resync_ignore_is_pinned "$_retired_rel"; then
+    info "Pinned (repo-owned, left alone): $_retired_rel"
+  fi
+done
+if [[ "$CODEX_MANAGED" == true ]]; then
+  _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
+  if codex_skill_is_managed "$TARGET/$_retired_skill" --include-pinned && resync_ignore_is_pinned "$_retired_skill"; then
+    info "Pinned (repo-owned, left alone): $_retired_skill"
+  fi
+fi
+_retired_status=0
+_retired_output="$(retire_installed_files "$TARGET" false "$CODEX_MANAGED" "$SOURCE_ROOT")" || _retired_status=$?
+while IFS=$'\t' read -r _v _p; do
+  case "$_v" in
+    removed) success "Removed retired $_p" ;;
+    failed) warning "Could not remove retired $_p" ;;
+  esac
+done <<<"$_retired_output"
+[[ "$_retired_status" -eq 0 ]] || error "Retirement incomplete. Fix the reported paths and re-run the installer."
 
 # In dev mode we symlink source files (edits are live, no re-install needed);
 # otherwise we render template variables and copy. We symlink per-file rather
@@ -488,9 +541,9 @@ merge_settings_hook() {
   fi
 
   # Idempotent re-install: our exact command is already present.
-  if jq -e --arg c "$cmd" '
+  if jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
         (.hooks.PreToolUse // []) | any(.[]?;
-          (.matcher == "Bash") and ((.hooks // []) | any(.[]?; .command == $c)))
+          (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c))))
       ' "$settings" >/dev/null 2>&1; then
     info "PreToolUse guard already wired in .claude/settings.json (no change)"
     return
@@ -530,7 +583,7 @@ merge_settings_hook() {
 # Deferral heal (repo#733). When another guard-destructive.sh is wired and we
 # defer to it (GUARD_HOOK_INSTALLED=false), our OWN entry from an earlier
 # install must not stay behind: it would keep running a copy this run no longer
-# refreshes, and doubles the guard. Remove only our exact $HOOK_CMD entry (other
+# refreshes, and doubles the guard. Remove only our $HOOK_CMD entry, bare or double-quoted (repo#798) (other
 # hooks sharing the Bash matcher are kept; a matcher block is dropped only if
 # our removal emptied it) and delete the script/symlink, so the recorded
 # guardHookInstalled:false matches the tree. No-op when neither is present, so
@@ -541,15 +594,15 @@ unwire_own_guard() {
   if [[ -f "$settings" ]]; then
     if ! jq -e . "$settings" >/dev/null 2>&1; then
       warning "Skipping guard unwiring: $settings is not valid JSON (remove the Repo Skills guard entry by hand)"
-    elif jq -e --arg c "$cmd" '
+    elif jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
           (.hooks.PreToolUse // []) | any(.[]?;
-            (.matcher == "Bash") and ((.hooks // []) | any(.[]?; .command == $c)))
+            (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c))))
         ' "$settings" >/dev/null 2>&1; then
       tmp="$(mktemp)"
-      if jq --arg c "$cmd" '
+      if jq --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
             .hooks.PreToolUse |= [.[]
-              | if (.matcher == "Bash") and ((.hooks // []) | any(.[]?; .command == $c))
-                then (.hooks |= map(select(.command != $c)))
+              | if (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c)))
+                then (.hooks |= map(select(is_ours($c) | not)))
                      | if (.hooks | length) == 0 then empty else . end
                 else . end]
           ' "$settings" >"$tmp"; then
@@ -576,6 +629,9 @@ unwire_own_guard() {
 # or another tool's — are appended to, never replaced.
 merge_settings_sessionstart_hook() {
   local settings="$SETTINGS_JSON" cmd="$SESSIONSTART_HOOK_CMD" tmp sources_json
+  # Absolute spelling of the same script (a harness or agent may have expanded
+  # ${CLAUDE_PROJECT_DIR}); equivalent to $cmd, so never wired twice or "foreign".
+  local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL"
   sources_json="$(jq -nc '$ARGS.positional' --args "${SESSIONSTART_SOURCES[@]}")"
   [[ -f "$settings" ]] || echo '{}' >"$settings"
 
@@ -586,10 +642,11 @@ merge_settings_sessionstart_hook() {
 
   # Idempotent re-install: our exact command is already present under EVERY
   # source matcher we manage (a partial wiring falls through and is completed).
-  if jq -e --arg c "$cmd" --argjson sources "$sources_json" '
+  # is_ours accepts the bare and the double-quoted form of BOTH spellings.
+  if jq -e --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
         (.hooks.SessionStart // []) as $ss |
         ($sources | all(. as $m | $ss | any(.[]?;
-          (.matcher == $m) and ((.hooks // []) | any(.[]?; .command == $c)))))
+          (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))))))
       ' "$settings" >/dev/null 2>&1; then
     info "SessionStart handoff hook already wired in .claude/settings.json (no change)"
     return
@@ -597,23 +654,23 @@ merge_settings_sessionstart_hook() {
 
   # Coexistence: a DIFFERENT session-start-handoff.sh is already wired (e.g. a
   # copy living at another path). Defer rather than surfacing the note twice.
-  if jq -e --arg c "$cmd" '
+  if jq -e --arg c "$cmd" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
         (.hooks.SessionStart // []) | any(.[]?;
           (.hooks // []) | any(.[]?;
-            ((.command // "") | test("session-start-handoff\\.sh")) and (.command != $c)))
+            ((.command // "") | test("session-start-handoff\\.sh")) and ((is_ours($c) or is_ours($abs)) | not)))
       ' "$settings" >/dev/null 2>&1; then
     info "A handoff SessionStart hook is already wired in .claude/settings.json — deferring to it (not adding a duplicate)"
     return
   fi
 
   tmp="$(mktemp)"
-  if jq --arg c "$cmd" --argjson sources "$sources_json" '
+  if jq --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
         .hooks //= {} |
         .hooks.SessionStart //= [] |
         reduce ($sources[]) as $m (.;
           if (.hooks.SessionStart | any(.[]?; .matcher == $m))
           then .hooks.SessionStart |= map(
-            if (.matcher == $m) and (((.hooks // []) | any(.[]?; .command == $c)) | not)
+            if (.matcher == $m) and (((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))) | not)
             then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
             else . end)
           else .hooks.SessionStart += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
@@ -816,21 +873,10 @@ chmod +x "$TARGET/.claude/skills/repo/hooks/session-start-handoff.sh" 2>/dev/nul
 success_installed ".claude/skills/repo/hooks/session-start-handoff.sh"
 merge_settings_sessionstart_hook
 
-# 3d. Headless provisioning script for /repo:remote. Same colocation + chmod
-# rationale as the hooks above: it lives inside .claude/skills/repo/ so
-# uninstall's `rm -rf` removes it for free, and render+copy drops the exec bit
-# so we re-set it. This is the non-interactive entry point the interactive
-# skill delegates to and that a caller (e.g. loom's `fleet add-worker`) invokes
-# directly — without this copy step the script would ship in the source repo
-# but never reach a consumer repo (repo#52).
 mkdir -p "$TARGET/.claude/skills/repo/scripts"
-install_file "$SOURCE_ROOT/scripts/repo/repo-remote.sh" \
-  "$TARGET/.claude/skills/repo/scripts/repo-remote.sh" "scripts/repo/repo-remote.sh"
-chmod +x "$TARGET/.claude/skills/repo/scripts/repo-remote.sh" 2>/dev/null || true
-success_installed ".claude/skills/repo/scripts/repo-remote.sh"
 
 # 3d-2. Fork-network sweep script for /repo:scrub --forks. Same colocation +
-# chmod rationale as repo-remote.sh above: SKILL.md, README.md, and
+# chmod rationale as the hooks above: SKILL.md, README.md, and
 # commands/repo/scrub.md all document it as installed to
 # .claude/skills/repo/scripts/, so it must actually ship there (repo#298).
 install_file "$SOURCE_ROOT/scripts/repo/repo-scrub-forks.sh" \
@@ -900,6 +946,9 @@ elif codex_target_is_foreign; then
   warning "it untouched — the Claude Code surface installed normally. Move or rename that"
   warning "skill and re-run to install the Codex surface too, or pass --no-codex to silence this."
 else
+  # Check the existing umbrella's marker before installation can create one.
+  codex_migrate_unpinned_references "$TARGET" false report_legacy_reference ||
+    error "Could not finish migrating $CODEX_REFERENCES_REL. Fix the reported paths and re-run the installer."
   mkdir -p "$TARGET/$CODEX_SKILL_REL"
   # Not an install_file() call (it is generated, never symlinked), so the C10 pin
   # has to be consulted explicitly here — a pin honored on the Claude surface but
@@ -918,11 +967,6 @@ else
     fi
   fi
 
-  # Migration (repo#676): the umbrella no longer carries references/. Only
-  # removed once SKILL.md is proven ours (codex_target_is_foreign was false above).
-  if [[ -n "$(codex_migrate_references "$TARGET")" ]]; then
-    success "Removed legacy $CODEX_REFERENCES_REL/ (the command procedures are now the repo-<verb> skills)"
-  fi
   CODEX_INSTALLED=true
 
   # Per-command skills (repo#676): each selected command is also its own
@@ -935,7 +979,7 @@ else
     [[ -n "$cmd" ]] || continue
     cmd_rel="$(codex_command_skill_rel "$cmd")"
     cmd_md="$TARGET/$cmd_rel/SKILL.md"
-    if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md"; then
+    if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md" --include-pinned; then
       warning "$cmd_rel/SKILL.md exists but carries no Repo Skills marker; leaving it untouched"
       CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))
     elif resync_ignore_is_pinned "$cmd_rel/SKILL.md"; then
@@ -1123,7 +1167,7 @@ run_gitignore_sweep() {
   if [[ "$CODEX_INSTALLED" == true ]]; then
     local d
     for d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
-      [[ -f "${d}SKILL.md" ]] && codex_skill_is_managed "${d}SKILL.md" && payload_dirs+=("${d%/}")
+      [[ -f "${d}SKILL.md" ]] && codex_skill_is_managed "${d}SKILL.md" --include-pinned && payload_dirs+=("${d%/}")
     done
   fi
   warn_gitignored_payload "$TARGET" "${payload_dirs[@]}"
@@ -1146,7 +1190,7 @@ fi
 BLOCK_FILE="$(mktemp)"
 {
   echo "$MARKER_BEGIN"
-  echo "This repository has [Repo Skills](https://github.com/rjwalters/repo) v$VERSION installed —"
+  echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
   echo "general repository hygiene and environment commands invoked as \`/repo:<command>\`. Run"
   echo "\`/repo:help\` for the command list, or see \`.claude/skills/repo/SKILL.md\` for the full"
   echo "guide. Hygiene commands apply safe, reversible fixes by default and report each"

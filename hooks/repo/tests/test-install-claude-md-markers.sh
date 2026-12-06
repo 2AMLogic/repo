@@ -142,7 +142,7 @@ tail_from "$T1/CLAUDE.md" '<!-- BEGIN LOOM ORCHESTRATION -->' > "$SCRATCH/actual
 assert_bytes     "adjacent-after: Loom block + tail byte-identical" \
                  "$SCRATCH/actual-loom-tail" "$SCRATCH/expected-loom-tail"
 assert_contains  "adjacent-after: content before the block survives" "$BODY1" "Some intro content."
-assert_contains  "adjacent-after: block was refreshed"            "$BODY1" "Repo Skills](https://github.com/rjwalters/repo) v$VERSION"
+assert_contains  "adjacent-after: block was refreshed"            "$BODY1" "Repo Skills](https://github.com/2AMLogic/repo) v$VERSION"
 assert_not_contains "adjacent-after: stale block body is gone"    "$BODY1" "OLD repo skills content line 1"
 assert_contains  "adjacent-after: adjacency preserved verbatim"   "$BODY1" '<!-- END REPO-SKILLS --><!-- BEGIN LOOM ORCHESTRATION -->'
 assert_contains  "adjacent-after: reports the update"             "$OUT1" "Updated REPO-SKILLS block in CLAUDE.md"
@@ -183,7 +183,7 @@ assert_eq    "adjacent-before: install exits 0" "0" "$RC2"
 head_through "$T2/CLAUDE.md" '<!-- END LOOM ORCHESTRATION -->' > "$SCRATCH/actual-loom-head"
 assert_bytes "adjacent-before: preceding Loom block byte-identical" \
              "$SCRATCH/actual-loom-head" "$SCRATCH/expected-loom-head"
-assert_contains     "adjacent-before: block was refreshed"     "$BODY2" "Repo Skills](https://github.com/rjwalters/repo) v$VERSION"
+assert_contains     "adjacent-before: block was refreshed"     "$BODY2" "Repo Skills](https://github.com/2AMLogic/repo) v$VERSION"
 assert_not_contains "adjacent-before: stale block body is gone" "$BODY2" "OLD repo skills content line 1"
 assert_contains     "adjacent-before: trailing prose survives"  "$BODY2" "Trailing prose that must survive."
 assert_contains     "adjacent-before: reports the update"       "$OUT2"  "Updated REPO-SKILLS block in CLAUDE.md"
@@ -247,7 +247,7 @@ assert_bytes "non-adjacent: neighbour block byte-identical" \
              "$SCRATCH/actual-nonadjacent-tail" "$SCRATCH/expected-nonadjacent-tail"
 assert_contains     "non-adjacent: reports the update"      "$OUT4"  "Updated REPO-SKILLS block in CLAUDE.md"
 assert_contains     "non-adjacent: preamble survives"       "$BODY4" "Project notes."
-assert_contains     "non-adjacent: block was refreshed"     "$BODY4" "Repo Skills](https://github.com/rjwalters/repo) v$VERSION"
+assert_contains     "non-adjacent: block was refreshed"     "$BODY4" "Repo Skills](https://github.com/2AMLogic/repo) v$VERSION"
 assert_not_contains "non-adjacent: stale block body is gone" "$BODY4" "OLD repo skills content line 1"
 assert_contains     "non-adjacent: markers keep their own lines" "$BODY4" "$(printf '\n<!-- END REPO-SKILLS -->\n')"
 
@@ -494,7 +494,7 @@ else
     no "symlinked: CLAUDE.md is still a symlink to AGENTS.md" "$(ls -l "$TS/CLAUDE.md")"
 fi
 BODYS="$(slurp "$TS/AGENTS.md")"
-assert_contains "symlinked: the block was refreshed in the link target" "$BODYS" "Repo Skills](https://github.com/rjwalters/repo) v$VERSION"
+assert_contains "symlinked: the block was refreshed in the link target" "$BODYS" "Repo Skills](https://github.com/2AMLogic/repo) v$VERSION"
 assert_not_contains "symlinked: stale block body is gone from the target" "$BODYS" "OLD repo skills content"
 assert_contains "symlinked: content outside the block survives" "$BODYS" "Trailing prose."
 
@@ -572,6 +572,58 @@ assert_eq "mode: removal from a plain file succeeds" "0|" "$RM2"
 assert_eq "mode: plain file keeps 0664" "-rw-rw-r--" "$(mode_of "$TM/PLAIN.md")"
 LEFT="$(find "$TM" -name '.*.md.*' -print)"
 assert_eq "mode: no temporary file is left next to the target" "" "$LEFT"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- claude_md_block_rewrite: legacy Repo Skills link in the block body (#870) --"
+
+# A pre-move consumer script renders the replacement block with the old owner
+# in its Repo Skills link; the library rewrites that link to the current owner
+# inside the markers only. The substitution's pattern opens with `[`, so its
+# quoting is load-bearing: unquoted, bash reads it as a bracket expression and
+# silently matches nothing. This fixture lives here (not only in the Linux-only
+# resync suite) because this suite runs on the macOS bash-3.2 CI job, which is
+# the measurement that the quoting holds on 3.2.
+#
+# The legacy owner is assembled from parts, as the library does, so the
+# stale-owner-slug guard does not flag this test.
+LEGACY_OWNER="rj""walters"
+LEGACY_LINK="[Repo Skills](https://github.com/${LEGACY_OWNER}/repo)"
+CURRENT_LINK="[Repo Skills](https://github.com/2AMLogic/repo)"
+
+TLG="$(new_target legacy-link)"
+LEGACY_BLOCK="$SCRATCH/legacy-block.md"
+printf '<!-- BEGIN REPO-SKILLS -->\nInstalled by %s v0.0.0.\n<!-- END REPO-SKILLS -->\n' \
+    "$LEGACY_LINK" > "$LEGACY_BLOCK"
+printf 'Intro naming %s historically.\n\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\n\nOutro.\n' \
+    "$LEGACY_LINK" > "$TLG/CLAUDE.md"
+RLG="$(lib_rewrite "$TLG/CLAUDE.md" "$LEGACY_BLOCK")"
+assert_eq "legacy link: rewrite succeeds" "0|" "$RLG"
+BODYLG="$(slurp "$TLG/CLAUDE.md")"
+BLOCKLG="$(tail_from "$TLG/CLAUDE.md" "<!-- BEGIN REPO-SKILLS -->")"
+BLOCKLG="${BLOCKLG%%"<!-- END REPO-SKILLS -->"*}"
+OUTSIDELG="${BODYLG%%"<!-- BEGIN REPO-SKILLS -->"*}"
+assert_contains     "legacy link: block carries the current link" "$BLOCKLG" "Installed by $CURRENT_LINK v0.0.0."
+assert_not_contains "legacy link: no legacy link left inside the markers" "$BLOCKLG" "$LEGACY_LINK"
+assert_not_contains "legacy link: stale block body is gone" "$BODYLG" "OLD body"
+assert_contains     "legacy link: legacy link outside the markers is verbatim" \
+    "$OUTSIDELG" "Intro naming $LEGACY_LINK historically."
+assert_contains     "legacy link: content after the block survives" "$BODYLG" "Outro."
+
+# Idempotent: a block already carrying the current link is written unchanged,
+# and a second pass leaves the file byte-identical.
+CURRENT_BLOCK="$SCRATCH/current-block.md"
+printf '<!-- BEGIN REPO-SKILLS -->\nInstalled by %s v0.0.0.\n<!-- END REPO-SKILLS -->\n' \
+    "$CURRENT_LINK" > "$CURRENT_BLOCK"
+RLG2="$(lib_rewrite "$TLG/CLAUDE.md" "$CURRENT_BLOCK")"
+assert_eq "legacy link: rewrite with the current link succeeds" "0|" "$RLG2"
+assert_eq "legacy link: current-link block matches the corrected legacy one" \
+    "$BODYLG" "$(slurp "$TLG/CLAUDE.md")"
+cp "$TLG/CLAUDE.md" "$SCRATCH/legacy-link-before.md"
+RLG3="$(lib_rewrite "$TLG/CLAUDE.md" "$CURRENT_BLOCK")"
+assert_eq    "legacy link: second current-link pass succeeds" "0|" "$RLG3"
+assert_bytes "legacy link: second pass is byte-identical" \
+    "$TLG/CLAUDE.md" "$SCRATCH/legacy-link-before.md"
 
 # ---------------------------------------------------------------------------
 echo ""

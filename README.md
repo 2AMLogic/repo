@@ -2,7 +2,7 @@
 
 **General-purpose repository skills for Claude Code and OpenAI Codex CLI.**
 
-Repo is a collection of skills for keeping any git repository healthy and productive — auditing hygiene, tidying clutter, and launching cloud dev sessions with the repo ready to go. Skills install into a target repository (the consumer repo) and are invoked from Claude Code as `/repo:<command>`, or from Codex CLI as the `repo` skill (see [Codex packaging](#codex-packaging-agentsskillsrepo)).
+Repo is a collection of skills for keeping any git repository healthy and productive — auditing hygiene, tidying clutter, and preparing releases. Skills install into a target repository (the consumer repo) and are invoked from Claude Code as `/repo:<command>`, or from Codex CLI as the `repo` skill (see [Codex packaging](#codex-packaging-agentsskillsrepo)).
 
 **Sibling projects:** [Loom](https://github.com/rjwalters/loom) orchestrates AI development workers around a forge. [Anvil](https://github.com/rjwalters/anvil) orchestrates long-form artifact creation. Repo is the toolbox both of them assume: generic repository hygiene and environment skills that work in any repo. All three can be installed side by side.
 
@@ -18,14 +18,13 @@ Repo is a collection of skills for keeping any git repository healthy and produc
 | `/repo:handoff` | Roll the session safely — file follow-ups, reset, check for a CLI update, write a handoff note the next session reads first |
 | `/repo:tidy` | Tidy up — build artifacts, caches, temp files, empty dirs |
 | `/repo:release` | Cut a release — pre-flight checks, semver decision, CHANGELOG, version bump, tag, GitHub Release. Supports per-project release policy via named phase-boundary seams in `.repo/release-policy.md` |
-| `/repo:remote` | Launch a cloud dev session (GCP or AWS) with the repo ready to go, then open an SSH session (provenance design: [`docs/remote-exec-provenance.md`](docs/remote-exec-provenance.md)) |
 | `/repo:browser` | Check the environment's browser-automation stack (Browser Use CLI, official agent skill, auth, cloud credits) and offer confirm-gated installs; report-first, provisions only |
 | `/repo:sudo` | Opt-in passwordless-sudo setup for a dev machine — install a `visudo`-validated `/etc/sudoers.d` drop-in (blanket `ALL` or a scoped command list) so an agent over SSH isn't blocked on password prompts; always confirmed, validated with rollback on failure |
 | `/repo:host-optimize` | Prepare a Mac (or Linux box) for heavy Loom/agent build use — audit Gatekeeper churn, backup-agent interference, build-tree bloat; apply safe fixes, gate consequential ones |
 | `/repo:update-tools` | Check installed tool packages (Loom, Anvil, …) against their sources and offer updates |
 | `/repo:deps` | Third-party dependency currency — reconcile organization policy, Dependabot-first setup with cooldown (Renovate opt-in), and bot PRs; report-only under `--check` |
 | `/repo:optimize-ci` | Audit GitHub Actions for wasted CI minutes — change-relevance path filtering (required-check safe), cache keys, superseded runs; ranked by measured savings, report-only unless `--apply` |
-| `/repo:org-policy` | Preview or deploy canonical rjwalters/repo preferences to the client's GitHub owner/.github repository through a policy PR |
+| `/repo:org-policy` | Preview or deploy canonical 2AMLogic/repo preferences to the client's GitHub owner/.github repository through a policy PR |
 | `/repo:decide` | Put operator decisions to the operator as ranked options — best to worst, each with why — so they can answer with a number |
 | `/repo:followups` | Capture follow-on work from this session and file it as issues — here or in upstream tool repos, always confirmed first |
 | `/repo:branches` | Branch & worktree hygiene — merged PRs, orphaned worktree branches, stale worktrees |
@@ -36,16 +35,18 @@ Repo is a collection of skills for keeping any git repository healthy and produc
 | `/repo:readme` | Check README accuracy against actual directory contents |
 
 Organization preferences are maintained in [`policies/`](policies/README.md) in
-rjwalters/repo. From any client, `/repo:org-policy --install` previews and opens
+2AMLogic/repo. From any client, `/repo:org-policy --install` previews and opens
 a PR installing the resolved preferences into that owner's `.github` repository.
 `/repo:deps` then handles client adoption. The default is 14-day routine updates,
 one-day advisory-backed security updates, and a separate opt-in for automerge.
 
-Hygiene skills **apply their safe, reversible fixes by default** and report each change; add `--ask` to review findings and confirm first. Irreversible actions (deleting branches, worktrees, stashes, untracked files) are never automatic — they require an explicit opt-in and pass a permanent-loss check. Commands whose only action is consequential (`orphans`, `update-tools`, `deps`, `followups`, `release`, `remote`, `browser`, `sudo`) always confirm first.
+Hygiene skills **apply their safe, reversible fixes by default** and report each change; add `--ask` to review findings and confirm first. Irreversible actions (deleting branches, worktrees, stashes, untracked files) are never automatic — they require an explicit opt-in and pass a permanent-loss check. Commands whose only action is consequential (`orphans`, `update-tools`, `deps`, `followups`, `release`, `browser`, `sudo`) always confirm first.
 
 ## Destructive-command protection
 
 Installing Repo Skills also wires a **PreToolUse safety hook** (`guard-destructive.sh`) into the target repo's `.claude/settings.json`. This is the **canonical generic destructive-command guard**. It runs before every agent `Bash` command and **blocks** catastrophic operations (`rm -rf /` or `$HOME` or outside-repo targets, force-push to `main`, fork bombs, piping a download into a shell, `gh repo delete`, cloud/stack/IAM destruction, `DROP TABLE`, `DELETE` without `WHERE`, …) and **asks** for confirmation on risky-but-legitimate ones (force ops, mutating cloud verbs, `kubectl delete`, credential reads). Read-only commands take a zero-fork fast path; scoped deletes like `rm -rf node_modules` are allowed; quote-aware parsing and literal-text redaction keep prose, commit messages, and issue bodies from tripping it.
+
+During a Loom agent step, the guard also protects the primary checkout from commits and switches away from the default branch. Use the issue worktree for implementation.
 
 Every category is configurable per repo (`REPO_GUARD_*`/`REPO_*` env vars or `guards.*` config keys, with legacy `LOOM_*` names honored). See [`skills/repo/SKILL.md`](skills/repo/SKILL.md#destructive-command-guard-pretooluse-hook) for the toggle table and resolution order. The owner review that classified the guard's confinement behavior against an external evidence set is recorded in [`docs/guard-confinement-review.md`](docs/guard-confinement-review.md). If the target already has a compatible guard wired (e.g. a pre-consolidation Loom install), the installer defers to it rather than adding a duplicate.
 
@@ -134,7 +135,7 @@ The installer copies the skill files into a target repository's `.claude/` (Clau
 ./install.sh ~/projects/my-app
 
 # Install only specific skills
-./install.sh --skills=reset,remote ~/projects/my-app
+./install.sh --skills=reset,tidy ~/projects/my-app
 
 # Claude Code only — skip the Codex skill surface (see "Codex packaging" above)
 ./install.sh --no-codex ~/projects/my-app
@@ -238,9 +239,8 @@ before there was any way to say "this file is ours".
 The installer is designed to coexist with whatever already lives in the consumer repo (including Anvil and Loom installs):
 
 - `.claude/skills/repo/` — the domain skill file plus install metadata
-- `.claude/skills/repo/hooks/guard-destructive.sh` — the PreToolUse guard hook (colocated under the skill dir; removed with it on uninstall). **Conditional**: skipped entirely when another destructive-command guard is already wired in `.claude/settings.json` (e.g. an existing Loom install) — the same coexistence check the `.claude/settings.json` bullet below describes decides both whether to wire the hook *and* whether to even copy the script, so a deferred install never ships a copy of the ~12,600-line script nothing would run. The decision is recorded in `install-metadata.json`'s `guardHookInstalled` field so `resync-installed.sh` keeps respecting it on every later refresh. Also skipped (along with its `settings.json` entry) under an explicit `--no-guard` opt-out, persisted as `guardHook: "disabled"` — see "Opting out of the guard" above
+- `.claude/skills/repo/hooks/guard-destructive.sh` — the PreToolUse guard hook (colocated under the skill dir; removed with it on uninstall). **Conditional**: skipped entirely when another destructive-command guard is already wired in `.claude/settings.json` (e.g. an existing Loom install) — the same coexistence check the `.claude/settings.json` bullet below describes decides both whether to wire the hook *and* whether to even copy the script, so a deferred install never ships a copy of the script nothing would run. The decision is recorded in `install-metadata.json`'s `guardHookInstalled` field so `resync-installed.sh` keeps respecting it on every later refresh. Also skipped (along with its `settings.json` entry) under an explicit `--no-guard` opt-out, persisted as `guardHook: "disabled"` — see "Opting out of the guard" above
 - `.claude/skills/repo/hooks/session-start-handoff.sh` — the SessionStart handoff-note hook (same colocation, same uninstall behavior)
-- `.claude/skills/repo/scripts/repo-remote.sh` — the headless provisioning entry point for `/repo:remote` (the interactive skill delegates to it; a caller such as loom's `fleet add-worker` invokes it directly). Same colocation, removed with the skill dir on uninstall
 - `.claude/skills/repo/scripts/resync-installed.sh` — the consumer-side resync (see "Updating an existing install" above). Same colocation, removed with the skill dir on uninstall
 - `.claude/skills/repo/scripts/repo-scrub-forks.sh` — the `/repo:scrub --forks` fork-network sweep. Same colocation, removed with the skill dir on uninstall
 - `.claude/skills/repo/scripts/repo-optimize-ci.py` — the `/repo:optimize-ci` workflow audit (read-only GitHub calls). Same colocation, removed with the skill dir on uninstall
@@ -266,7 +266,6 @@ skills/repo/SKILL.md         Domain overview installed to .claude/skills/repo/ (
                              with Codex-native frontmatter, to .agents/skills/repo/ (Codex CLI)
 commands/repo/*.md           Command files installed to .claude/commands/repo/ and, unchanged,
                              to .agents/skills/repo-<verb>/
-scripts/repo/repo-remote.sh  Headless /repo:remote provisioning entry point, installed to .claude/skills/repo/scripts/
 scripts/repo/resync-installed.sh  Consumer-side resync (contract C7), installed to .claude/skills/repo/scripts/
 scripts/repo/repo-scrub-forks.sh  /repo:scrub fork-network sweep, installed to the same place
 scripts/repo/repo-optimize-ci.py  /repo:optimize-ci workflow audit, installed to the same place
@@ -281,8 +280,8 @@ hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLA
                              markers, sidecar untracking, Codex skill surface,
                              claude + codex shell wrappers, Claude/Codex skill parity,
                              install guard coexistence
-commands/repo/tests/test-*.sh  Command-contract suites — branches loss check, repo-remote
-                             provisioning, verify-after-write, early sync-and-switch, tidy
+commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
+                             verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence
@@ -292,7 +291,7 @@ commands/repo/tests/test-*.sh  Command-contract suites — branches loss check, 
                              WORK_LOG.md docs-PR self-loop contract,
                              followups pre-filing scrub step, /repo:all orphan-stage
                              ownership, CHANGELOG merged-work and version-citation
-                             checks, label-description lint, json_escape parity,
+                             checks, label-description lint,
                              version.sh, the installed-surface VERSION-bump gate, and
                              per-command contracts (deps, followups, handoff, tidy,
                              update-tools, release notes, gitignore, fixtures). The
@@ -317,6 +316,8 @@ lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skil
                              install.sh and resync-installed.sh so a pin cannot be honored by one writer and undone
                              by the other; also read by uninstall.sh, which still removes pinned paths but names
                              them in the pre-removal preview first
+lib/retired-files.sh         Install and resync verify ownership before removing retired files,
+                             honor repo-owned pins and limit Codex cleanup to managed installs
 scripts/version.sh           Single source of truth for VERSION (`print|check|bump <level>|set <x.y.z>`, both accepting
                              `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick),
                              used by /repo:release and CI

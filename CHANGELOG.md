@@ -2,7 +2,125 @@
 
 ## Unreleased
 
-- **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up ~25 releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.26.0` by the first tag containing each entry. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
+- **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.13` by the first tag containing each entry. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
+
+## 0.27.13 (2026-12-06)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
+
+## 0.27.12 (2026-12-05)
+
+- **The worktree write-confinement guard no longer reads a heredoc or here-string operator as a write target (#917).** `tee /tmp/x.md <<'BODY'` issued from the main checkout's own cwd while a Loom-managed worktree existed elsewhere was denied as a worktree-isolation bypass. The heredoc machinery masks only the body, so the opener token `<<'BODY'` survived into the token stream, and the stdin-redirect exclusion in `extract_write_targets()` deliberately refused `<<` (its `[^<]` guard); the `tee`/`sed -i`/`cp`/`mv`/`mkdir`/`touch`/`ln`/`install` loops then scanned the opener as one of their own operands and cwd-joined it into a phantom `<checkout>/<<BODY` target. The same defect had a false-allow side the report did not mention: `cp`/`mv` (and `ln`/`install` through the creator scan) take their destination from the last operand, so a trailing opener displaced the real one, and `cp /tmp/a <main-checkout>/p.sh <<'EOF'` from a worktree cwd was allowed on the strength of a phantom in-worktree target. The exclusion now treats `<<`, `<<-` and `<<<` (bare or attached to their delimiter or word, optionally fd-prefixed) as it treats `<`: a bare operator consumes the next token, an attached one consumes itself. A quoted literal operand that merely begins with `<<` (`cp /tmp/a "<main-checkout>/<<BODY"`) is still a write target, and an opener glued to the end of a real operand (`tee x<<'EOF'`) keeps the whole word as the target, so neither spelling can hide a write. 30 new cases in `test-guard-destructive.sh`; 22 failed against the unmodified guard (16 with a false deny, 6 with a false allow) and 8 are safety-floor cases that give the same verdict against both.
+
+## 0.27.11 (2026-12-05)
+
+- **The guard no longer asks on the #9885 worktree recovery when a session exports `GIT_CONFIG_*` config pairs (#909).** Every Claude-Code-dispatched session carries git config in its environment as `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` (`spawn-claude.sh` injects `user.useConfigOnly=true`), and `force_plain_fetch_at_start()` refused any inherited `GIT_*` name outside a short allowlist. So the `git -C "$WORKTREE_ABS" fetch origin` of a detached-HEAD worktree recovery could not be proven checkout-preserving, the saved `$(pwd)` expired, and the following `git reset --hard origin/main` asked (`force-op:unknown-cwd`) instead of allowing — for any pair, an unrelated key, or even `GIT_CONFIG_COUNT=0`. The config carriers (`GIT_CONFIG_PARAMETERS` too) now pass that gate and every key they inject goes through the key list a config-file key already meets, since `git config --name-only --list` reports them; `user.useConfigOnly` joins that list. A key the list does not name still asks exactly as it does from a config file: `core.hooksPath` (so loom-daemon's provenance-hook override keeps asking), `core.fsmonitor`, `core.sshCommand`, `credential.helper` when the origin URL is not the local path `origin`, `url.*.insteadOf`, `include.path`, or any unrelated key. A malformed pair (`GIT_CONFIG_COUNT=abc`, an empty key) fails the lookup and asks; git's complaint for that expected failure is no longer echoed on the hook's stderr. 23 new cases in `test-guard-destructive-force-scope.sh` set the pair on the guard invocation: 12 failed with `ask` against the unmodified guard and 11 are negative controls that ask against both.
+
+## 0.27.10 (2026-12-05)
+
+- **The guard's main-checkout lookups no longer depend on an inherited `CDPATH` (#907).** From the main checkout `git rev-parse --git-common-dir` prints a relative `.git`, which the guard turned into the main-checkout root with `cd "<common>/.."`. Bash consults `CDPATH` for such an operand and echoes the directory it entered when an entry locates it, so under a session `CDPATH` holding `.` (`export CDPATH=.:~` is a common login-shell setting) each root came back as two newline-joined lines and every comparison against it missed: a Bash write into the main checkout was allowed although a Loom-managed worktree existed, `git stash pop`/`drop`/`clear` in the main checkout skipped their confirmation in a repo with one linked worktree (with more, the prompt named a worktree collision instead), and in a detached main checkout carrying a `.loom-managed` file at its top level `git reset --hard HEAD` was allowed instead of asking. The four lookups (`_WT_MAIN_ROOT`, `_WT_MAIN_ROOT_LOGICAL`, the force-op family root and `_stash_common_parent`) now run with `CDPATH=''`; nothing changes when `CDPATH` is unset or absolute. New cases in `test-guard-destructive.sh` inject `CDPATH` per invocation; 14 of the 24 failed with `allow` against the unmodified guard.
+
+## 0.27.9 (2026-12-05)
+
+- **The guard ports Loom's primary-checkout mutation protection and its 576-case behavioural suite (`guards.primaryCheckoutMutation`, 2AMLogic/loom#16469).** Completely inert outside Loom agent steps (no `LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH`, or `LOOM_WORKSPACE` exported), so ordinary Repo Skills installs and interactive operator sessions pay zero overhead and see no behaviour change. During a Loom-dispatched agent step, `git commit`, `git switch <non-default>`, `git checkout -b/-B/--detach/<branch|sha|->`, and `gh [flags] pr checkout` targeting a workspace's primary checkout (or a root in `$LOOM_WORKSPACES_PATH` / `~/.loom/workspaces.json`, loom#15499) are denied with guidance naming `worktree.sh`, `pr-worktree.sh`, `git show`, and the opt-out (`guards.primaryCheckoutMutation:false` in `.claude/skills/repo/config.json`, `.loom-project/project.json`, or `.loom/config.json`, or `REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0` / `LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0`). Linked worktrees, returns to `main`/`master`, tracked/present file restores, help invocations, and unregistered independent repositories remain allowed. Includes live substitution scanning (loom#15505), subshell/pipeline/background/heredoc/launcher environment tracking (loom#15523), quoted pathspec and `gh` global-flag parsing (loom#15003), BSD awk newline-free environment passing (loom#16475), and `split()` array indexing for linear scaling under `one-true-awk` (loom#16138, loom#16267). New delegated suite `hooks/repo/tests/test-guard-destructive-primary-checkout.sh`.
+
+## 0.27.8 (2026-12-03)
+
+- **The guard resolves proven worktree paths in force-operation checks (2AMLogic/loom#16496).** `parse_force_ops` could not follow several ordinary ways of naming a managed worktree, so a detached-HEAD recovery such as `git -C "$WT" reset --hard origin/main` asked for confirmation even though the path was provably a managed worktree. It now resolves, from the same command only, a quoted or partly quoted literal `cd` operand, a `NAME=<literal>` assignment, and the captures `NAME=$(pwd)`, `NAME=$(cat <file>)` (only when the file holds the `cd`-proven directory), `NAME=$(realpath <literal>)` and `NAME=$(cd <literal> && pwd)`. Nothing in the command text is evaluated, any other value (an unset or reassigned name, `+=`, a name touched by `eval`/`source`/`read`/`unset` or a function) stays unknown and still asks, and the target branch of a force-push or reset is still checked. The force-scope suite is ported from Loom beside a shared test harness (`hooks/repo/tests/test-guard-destructive-force-scope.sh`, 157 cases) and wired into `run.sh`; it passed 111 of 146 against the unmodified guard.
+
+## 0.27.7 (2026-12-03)
+
+- **Retired-file cleanup now verifies ownership and managed surfaces, and `resync-installed.sh --dry-run` matches apply (#890).** `lib/retired-files.sh` (`retire_installed_files`) no longer deletes arbitrary files that happen to share a retired `/repo:remote` path: unmarked regular files are retired only when their SHA-256 matches a historically shipped payload, `--dev` symlinks only when they point at the historical source path inside the current or recorded source clone, and Codex paths (`.agents/skills/repo/references/remote.md`, `.agents/skills/repo-remote/`) only when the Codex surface is managed (`install.sh` honors `--no-codex` and foreign-umbrella detection; `resync-installed.sh` honors its managed-umbrella check). Locally authored or modified files at retired paths — including `.agents/skills/repo/references/remote.md` under a managed Codex umbrella, now preserved through `codex_migrate_references`'s `keep-filename` argument — survive both preview and apply byte-for-byte. `resync-installed.sh` now runs retirement ahead of legacy `references/` migration and excludes reported retirement paths from its orphan scan so `--dry-run` and apply agree on exact paths and counts without listing any path as both `would drop` and `left alone`. The first upgrade from v0.26.1 preserves pinned Codex command skills. The installed updater stops before writing if the selected source lacks the ownership checks needed for cleanup.
+
+## 0.27.6 (2026-12-03)
+
+- **The guard gains a `guards.gitReadTree` tier toggle (`ask` by default, `deny` for headless autonomous consumers, 2AMLogic/loom#16469).** Unisolated `git read-tree` (without `GIT_INDEX_FILE=` on that invocation) continues to prompt (`ask`) by default (#585). Autonomous repositories (such as Loom, loom#7795) can set `"guards.gitReadTree": "deny"` in `.claude/skills/repo/config.json`, `.loom-project/project.json`, or `.loom/config.json` (or export `REPO_GUARD_GIT_READ_TREE=deny` / `LOOM_GUARD_GIT_READ_TREE=deny`) for a lossless refusal naming `git merge-tree --write-tree` and `GIT_INDEX_FILE=$(mktemp)`. Tier-only (`ask|deny`); out-of-range values such as `"off"`/`"allow"` fall back to `ask`. Also unwraps launcher options and duration operands (e.g. `timeout 5 git -c ... read-tree`, `sudo -E git -c ... read-tree`) in `index_mutation_unisolated()` and respects the isolated index inherited by a wrapped shell.
+
+## 0.27.5 (2026-12-03)
+
+- **Stash recovery prompts now offer checkout-specific guidance (2AMLogic/loom#16497, part of 2AMLogic/loom#16466).** The main-checkout prompt can preview a pop with the installed `safe-stash-pop.sh`, preserving the checkout, stash selection and `--index` option. It explains how to check whether rollback succeeded. Both prompts describe a clean baseline using plain Git and identify when Loom's per-checkout baseline and snapshot commands are available. Git counts linked worktrees created by any tool when checking for stash collisions.
+
+## 0.27.4 (2026-12-03)
+
+- **The guard masks direct file-write heredocs, keeps its denial floor when awk fails, and stops two false-asks (ported from 2AMLogic/loom as part of the guard convergence, loom#16469).** (1) A command that is nothing but blank lines and `cat > <literal file> <<'DELIM' … DELIM` blocks whose targets prove inert on disk (absent or a plain regular file, never a FIFO, symlink or directory) no longer hard-denies when the body merely mentions a catastrophic phrase: the body is written to the file and never executed (loom#9870). The mask is a whole-command sink allowlist, run on the byte-identical command before every other pass, and fails closed when its extractor errors. (2) The dequoted catastrophic copy was built by an unguarded awk call ahead of the ungated `ALWAYS_BLOCK` scan; the top-level error trap exits 0, so a failing awk skipped that scan entirely and silently allowed a heredoc body carrying `gh repo delete`. The call now falls back to the raw copy, which that scan reads regardless. (3) `gh release delete` is right-hand anchored so `gh release delete-asset` — one uploaded artifact, not the release or tag — no longer prompts (loom#5260). (4) `docker rm` asks only for the volume-destroying variant (`-v`/`--volumes`); a bare or `-f` container removal cannot touch images, volumes or networks and no longer prompts (loom#5823). New delegated suite `test-guard-destructive-filesink-heredoc.sh`; the `docker rm` toggle cases now use `-v`.
+
+- **`INSTALLER-CONTRACT.md` gains a draft "Linked installs" section.** An optional second install mode for every tool package: `install.sh --host` installs a release once per machine under a link root with `stable`/`canary` channel pointers, and `install.sh --link <consumer>` commits a small fixed set of directory symlinks through the channel, so a release changes nothing in the consumer. Requirements `L1`-`L8` are draft and not yet normative; copy mode stays the default and no tool implements the new mode yet.
+
+## 0.27.3 (2026-11-29)
+
+- **The `2amlogic` owner policy names its current policy source (#871).** `policies/organizations/2amlogic.json`'s `dependencies.policySource` now points at `2AMLogic/.loom` (renamed from `2AMLogic/fleet-gitops`, which only resolved through GitHub's redirect) and the renamed `scripts/fleet-dependabot-policy.py`. Redeploy with `/repo:org-policy` to carry the corrected string into `2AMLogic/.github`'s `repo-policy.json`.
+
+- **Shell and awk snippets in command Markdown survive argument substitution (#858).** Claude Code rewrites bare `$0`–`$9` and `$ARGUMENTS` tokens in a command body when the command is invoked with arguments, so `/repo:release minor — …` rendered its release-notes extractor as broken awk. Literal positionals in `release.md`, `gitignore.md`, `tidy.md` and `update-tools.md` are now spelled `"${1}"` / `$(0)` / `$(1)`, and `/repo:release`'s Usage says it takes no arguments (the bump level is chosen at the Phase 4 prompt). New lint `test-no-positional-params.sh` fails on any bare positional in first-party command or skill Markdown; `test-release-notes-extraction.sh` now runs the extractor lifted verbatim from `release.md`.
+
+- **Quoted SessionStart handoff paths are recognized (#837).** `install.sh` and the `/repo:handoff` preflight recognize the hook's absolute path and its literal `${CLAUDE_PROJECT_DIR}` path, each bare or enclosed in double quotes. `uninstall.sh` lists and removes only the bare and double-quoted `${CLAUDE_PROJECT_DIR}` forms.
+
+- **The installer and uninstaller match a quoted `guard-destructive.sh` hook entry (#798).** The settings.json entry was matched by exact string, so a quoted command path was never matched: after the script was deleted the entry stayed behind and denied every `Bash` call. A shared `is_ours` jq predicate (exact match, bare or wrapped in one pair of double quotes, never a substring) now backs the deferral heal, the idempotency check, the existing-guard check, and the uninstaller's removal and listing.
+
+- **The installed-surface version gate requires `VERSION` to increase (#835).** `scripts/check-installed-surface-version-bump.sh` accepted any diff that touched `VERSION`, so a branch trailing below its base passed. It now compares the parsed values: a downgrade fails with a message naming both versions, an equal-value rewrite fails with the existing text, a newly added `VERSION` passes, and the `<!-- loom:no-surface-change -->` marker still short-circuits every failure.
+
+- **Nine rarely-dispatched commands are hidden from the model-visible listing (#832).** `sudo`, `browser`, `host-optimize`, `org-policy`, `readme`, `orphans`, `links`, `gitignore` and `branches` now carry `disable-model-invocation: true`, so they no longer take space in every session's skill listing; each stays runnable when typed as `/repo:<verb>` (`user-invocable: true` is unchanged). The Codex surface is unaffected. New suite `test-model-invocation-flags.sh`.
+
+- **Shipped command docs no longer cite the retired `/repo:remote`.** `all.md`, `browser.md`, `deps.md`, `followups.md` and the `repo` skill still named it (including two `[[remote]]` cross-references with no target) after #765 removed it, and `install.sh --help` no longer gives `--skills=clean,remote` as an example (neither command exists); it now shows `--skills=reset,tidy`.
+
+## 0.27.2 (2026-11-23)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
+
+## 0.27.1 (2026-11-23)
+
+- **Effect on existing installs (#859):** an install from before the move keeps naming the old owner in its managed `CLAUDE.md` block until it is refreshed, and until then the link works only through GitHub's redirect. One normal `/repo:update-tools` (or installed `resync-installed.sh`) now refreshes it: the pre-move script renders the block with its own old link, and the shared `lib/claude-md-block.sh` rewrite path corrects the Repo Skills link in the replacement before writing, so the installed skill, command fallback and block all name `2AMLogic/repo` after one run and the next `--dry-run` reports no link, skill, command or block change. An install that predates #765 can still list its retired `/repo:remote` files for removal on that next run (its old updater skips them and cannot be changed after the fact); that is independent retirement work, and once it has run the dry-run exits 0. Only the replacement block is corrected; text outside the markers, including any historical link a consumer wrote there, is preserved byte-for-byte, and a consumer without the block still has none. Before this fix the block took a second update.
+
+## 0.27.0 (2026-11-22)
+
+- **`/repo:remote` is removed (#765).** Owner ruling 2026-11-04: the cloud dev-box command, its headless `repo-remote.sh` entry point, the root `Dockerfile` and `docker-build.yml` (which only built the `/repo:remote` dev-container image) and the `test-repo-remote.sh` and `test-json-escape-parity.sh` suites (only one `json_escape()` copy remains) are deleted, with no replacement or shim. `install.sh` and `resync-installed.sh` now remove the installed leftovers by name from a shared list (`lib/retired-files.sh`): `.claude/commands/repo/remote.md`, `.claude/skills/repo/scripts/repo-remote.sh`, `.agents/skills/repo/references/remote.md` and a marker-managed `.agents/skills/repo-remote/`. Pinned paths and unmarked (user-authored) Codex skill directories are left alone; `--dry-run` reports `would drop` without deleting. The cross-repository provenance record remains in `docs/`. Supersedes #565, #754 and PR #762.
+
+## 0.26.12 (2026-11-19)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
+
+## 0.26.11 (2026-11-18)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
+
+## 0.26.10 (2026-11-18)
+
+- **Shipped self-references name `2AMLogic/repo` after the owner move (#844).** Repo Skills moved from `rjwalters/repo` to `2AMLogic/repo` on 2026-11-17; the old path only redirects, and the installed surface still wrote the old slug into every consumer. Re-pointed: the `CLAUDE.md` install block (`install.sh` and `scripts/repo/resync-installed.sh`), the shell-wrapper banners, the guard and SessionStart hook headers, the installer-contract links in SKILL.md and the command docs, `org-policy`'s functional `SOURCE_REPO` constant and its messages, `/repo:followups`' self-target short-circuit fallback (and its stale `install.sh:786` line citations, now dropped), `/repo:sudo`/`/repo:scrub` headers, and the `policies/` README. Sibling-tool slugs in `/repo:update-tools` and `/repo:followups` (`loom`, `squad`, `anvil`, `kicad-tools`, example tables included) name the current owners; the npm scope `@rjwalters/squad` is untouched, and the release-path slug inference no longer assumes the npm scope equals the GitHub owner — it resolves from a recorded repository URL, else a known-package map (`@rjwalters/squad` → `2AMLogic/squad`), still labelled inferred. `/repo:update-tools` step 2 now asks the API for `full_name` after reading a slug off a source clone's `origin` and, when the answer differs, uses the returned slug and reports `source clone remote is stale — git remote set-url` (report only). History prose, `CHANGELOG.md`, `docs/`, `.loom/`, and `rjwalters/*#NN` issue references are deliberately unchanged. New suite `test-no-stale-owner-slug.sh` fails on any shipped non-history `rjwalters/repo` occurrence; updated the install/resync/contract/org-policy/sudo suites that pinned the old string.
+
+## 0.26.9 (2026-11-17)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
+
+## 0.26.8 (2026-11-16)
+
+- **`repo-remote up --json` no longer reports `ssh_alias_written:true` on the empty/`None`-host skip (#830).** `write_ssh_alias()` deliberately writes no stanza when the host value is empty, whitespace-only, or the literal `None` (#216's guard) but returns 0 on that path, so both non-fatal call sites (AWS direct-IP, GCP) reported `true` while the SSH config was left untouched — the same ambiguity #827 removed for refused writes, reached through the skip. The field now means "a stanza was written in this run": both call sites report `false` on the skip via one shared `host_value_missing()` predicate that `write_ssh_alias()` itself skips on, so the definitions cannot drift. `ssh_alias` stays populated, the human alias line reads `<alias> (NOT written to the SSH config)` on the skip too, the "was rejected" log stays refusal-only, `write_ssh_alias()`'s exit contract is unchanged, and exit codes are unchanged.
+
+## 0.26.7 (2026-11-16)
+
+- **`repo-remote up` says whether the SSH alias actually reached the SSH config (#827).** A non-fatally refused alias write (a failed `write_ssh_alias()` on the AWS direct-IP and GCP paths) was already logged, but `up --json` still read as a plain success with no machine-readable distinction from a written alias. `up --json` now appends `"ssh_alias_written":true|false"` as the last field (existing field order unchanged; the ssm path, which dies on a refused write, always reports `true`), and `ssh_alias` stays populated either way — it is the alias the run intended. The human output's alias line reads `<alias> (NOT written to the SSH config)` on a refused write. Exit codes are unchanged: ssm still exits 4 on refusal, the direct-IP/GCP paths still exit 0.
+
+## 0.26.6 (2026-11-16)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
+
+## 0.26.5 (2026-11-15)
+
+- **`/repo:org-policy` no longer claims "No change was made" for a 403 right after repository creation (#811).** When `apply` creates `OWNER/.github` and the follow-up metadata read then answers `HTTP 403` (the token's access changed mid-run), the error now says the repository was just created and the policy PR was not published, instead of repeating the plan-phase "No change was made" message. The `plan`-phase 403 message is unchanged.
+
+## 0.26.4 (2026-11-15)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
+
+## 0.26.3 (2026-11-15)
+
+- **`/repo:scrub`'s fork sweep no longer aborts under stock macOS bash 3.2 (#814).** On the first fingerprint-search hit, `repo-scrub-forks.sh` expanded the still-empty `FP_FULLNAME` array — bash < 4.4 treats `"${FP_FULLNAME[@]}"` on an empty array as an unbound variable under `set -u`, so the whole sweep exited 1 mid-run. The expansion now uses the `+` default guard (`${FP_FULLNAME[@]+"${FP_FULLNAME[@]}"}`, the idiom `repo-remote.sh` already uses). The suite's whole-suite macOS skip (#805 AC3) is dropped, so `test-repo-scrub-forks.sh` runs on the macOS CI job again.
+
+## 0.26.2 (2026-11-14)
+
+- **`/repo:org-policy` names a 403 on the target policy repository (#803).** When GitHub answers `HTTP 403` for `OWNER/.github`, `plan` and `apply` now exit nonzero with a message saying access was refused, the repository is not known to be absent, and no change was made, instead of the raw `GitHub GET … failed` text. A 403 still never takes the missing-repository path; 404 handling is unchanged. New tests in `test_org_policy.py`.
+
+## 0.26.1 (2026-11-11)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
 
 ## 0.26.0 (2026-11-10)
 

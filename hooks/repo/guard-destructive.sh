@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # guard-destructive.sh - PreToolUse hook to block destructive agent commands
 #
-# Part of Repo Skills (https://github.com/rjwalters/repo), and the CANONICAL
+# Part of Repo Skills (https://github.com/2AMLogic/repo), and the CANONICAL
 # generic destructive-command guard (rjwalters/repo#30): Loom and other tooling
 # defer to this copy rather than shipping their own. It is installed by
 # install.sh into .claude/skills/repo/hooks/ and wired into the consumer repo's
@@ -11,7 +11,7 @@
 # splitting, literal-text redaction, the read-only fast path, toggles, decision
 # telemetry) was developed in rjwalters/loom and consolidated here. Bare issue
 # refs like (#3553)/(#3771) refer to rjwalters/loom issues; refs written
-# repo#NN refer to rjwalters/repo.
+# repo#NN refer to 2AMLogic/repo.
 #
 # =============================================================================
 # STABLE INTERFACE (the contract downstream tools — e.g. Loom — rely on)
@@ -30,9 +30,11 @@
 #         <script-dir>/../logs/hook-errors.log, and resolves to allow (fail
 #         open) to prevent infinite retry loops in Claude Code.
 #
-# Config: guards.* keys are read from BOTH config locations —
+# Config: guards.* keys are read from two config locations —
 #           .claude/skills/repo/config.json   (Repo Skills' own; WINS)
 #           .loom/config.json                 (legacy/Loom; fallback)
+#         primaryCheckoutMutation, gitReadTree and the read-only fast path also check
+#         .loom-project/project.json between those locations.
 #         Env vars override config; the REPO_* name wins over the legacy
 #         LOOM_* name. Both names are a stable part of this interface.
 #
@@ -48,6 +50,8 @@
 #   guards.rmScope               REPO_RM_SCOPE                  LOOM_RM_SCOPE                  repo
 #   guards.rmAllowDirs (config-only extend list)                —                              []
 #   guards.forceScope            REPO_FORCE_SCOPE               LOOM_FORCE_SCOPE               all
+#   guards.primaryCheckoutMutation REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION on (Loom step only; inert outside Loom)
+#   guards.gitReadTree           REPO_GUARD_GIT_READ_TREE       LOOM_GUARD_GIT_READ_TREE       ask
 #   (default-branch seam)        REPO_DEFAULT_BRANCH            LOOM_DEFAULT_BRANCH            resolved from git
 #   worktree.root (config key)   —                              LOOM_WORKTREE_ROOT             <repo>/.loom/worktrees
 #
@@ -71,7 +75,8 @@
 # catastrophic floor (/, $HOME, /<one-segment>) always runs first.
 #
 # On/off toggles accept 0/false/no and 1/true/yes. rmScope accepts
-# repo|off|permissive; forceScope accepts all|protected|off. Loom-compat
+# repo|off|permissive; forceScope accepts all|protected|off; gitReadTree accepts
+# ask|deny (tier-only, never an off switch). Loom-compat
 # surfaces (the .loom/config.json fallback, LOOM_* env names, and the
 # .loom/worktrees rm allowlist) are permanent parts of this contract, not
 # transitional shims — Loom installs no generic guard of its own.
@@ -257,8 +262,8 @@ log_guard_decision() {
 # "PreToolUse:Bash hook error" which causes infinite retry loops.
 trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"; exit 0' ERR
 
-# Read stdin safely — if cat or jq fails, the ERR trap fires and we allow
-INPUT=$(cat 2>/dev/null) || INPUT=""
+# Read the hook input even when the submitted shell's PATH omits cat.
+INPUT=$(command -p cat 2>/dev/null) || INPUT=""
 
 # Verify jq is available before attempting to parse
 if ! command -v jq &>/dev/null; then
@@ -358,7 +363,7 @@ fastpath_config_root() {
         local d="$CWD"
         if [[ -n "$d" && "$d" == /* ]]; then
             while :; do
-                if [[ -f "$d/.claude/skills/repo/config.json" || -f "$d/.loom/config.json" ]]; then
+                if [[ -f "$d/.claude/skills/repo/config.json" || -f "$d/.loom-project/project.json" || -f "$d/.loom/config.json" ]]; then
                     _FASTPATH_CFG_ROOT="$d"
                     break
                 fi
@@ -381,7 +386,7 @@ _fastpath_tiered_get() {
     local key="$1" root cfg value
     root=$(fastpath_config_root)
     [[ -n "$root" ]] || return 0
-    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom/config.json"; do
+    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
         [[ -f "$cfg" ]] || continue
         value=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) and .[$k] != null then (.[$k] | tostring) else empty end)' "$cfg" 2>/dev/null) || value=""
         if [[ -n "$value" ]]; then
@@ -393,15 +398,15 @@ _fastpath_tiered_get() {
 }
 
 # Array-valued sibling: echoes the elements of guards.<key> one per line from
-# whichever tier DEFINES the key first (Repo Skills, else legacy). A defined
-# array is a whole-value override, never merged element-wise with the lower
-# tier (matches guard_cfg_array()). A non-array / malformed value yields
-# nothing. Nothing when the key is absent from both tiers.
+# whichever tier DEFINES the key first (Repo Skills, else .loom-project, else
+# legacy .loom). A defined array is a whole-value override, never merged
+# element-wise with the lower tier (matches guard_cfg_array()). A non-array /
+# malformed value yields nothing. Nothing when the key is absent from all tiers.
 _fastpath_tiered_get_array() {
     local key="$1" root cfg has
     root=$(fastpath_config_root)
     [[ -n "$root" ]] || return 0
-    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom/config.json"; do
+    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
         [[ -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k) and .[$k] != null)' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -678,18 +683,23 @@ fi
 # =============================================================================
 # Shared config reader for the guards.* toggles below.
 #
-# guard_cfg <key> — echo the raw value of .guards.<key> (via jq tostring, so
-# booleans arrive as "true"/"false" and strings as their bare text), or "unset"
+# guard_cfg <key> — echo .guards.<key> via jq
+# tostring (booleans as "true"/"false", strings as their bare text), or "unset"
 # when the key is absent, the file is missing/malformed, or there is no repo
 # root. Repo Skills' own config (.claude/skills/repo/config.json) WINS over the
-# legacy Loom location (.loom/config.json). Best-effort: any jq failure reads
+# legacy Loom location (.loom/config.json). Only primaryCheckoutMutation and
+# gitReadTree also consult the Loom project config between them. Any jq failure reads
 # as unset and never trips the ERR trap; each caller applies its own default
 # and polarity, so a malformed config always falls through to that caller's
 # safe default.
 # =============================================================================
 guard_cfg() {
     local key="$1" cfg val
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
+    local project_cfg=""
+    case "$key" in
+        primaryCheckoutMutation|gitReadTree) project_cfg="$REPO_ROOT/.loom-project/project.json" ;;
+    esac
+    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$project_cfg" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         val=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) then (.[$k] | tostring) else "unset" end)' "$cfg" 2>/dev/null) || val="unset"
         if [[ -n "$val" && "$val" != "unset" ]]; then
@@ -702,9 +712,9 @@ guard_cfg() {
 
 # =============================================================================
 # Array-valued sibling of guard_cfg() above, for a `guards.<key>` that holds a
-# JSON array of strings rather than a scalar. Same dual-location resolution
-# and per-file "key ABSENT falls through, key PRESENT (even as []) wins"
-# contract as guard_cfg() — the first config file that actually DEFINES the
+# JSON array of strings rather than a scalar. Reads Repo Skills and legacy
+# Loom config, using the same per-file "key ABSENT falls through, key PRESENT
+# (even as []) wins" contract as guard_cfg() — the first file that DEFINES the
 # key wins outright, matching guard_cfg()'s "unset" sentinel semantics rather
 # than a naive "first non-empty array" scan. Each array element is echoed on
 # its own line. Best-effort: any jq failure (malformed JSON, non-array value)
@@ -1005,6 +1015,24 @@ sql_guard_enabled() {
 _STASH_SCOPE_CACHE=""
 stash_scope_guard_enabled() {
     guard_toggle_enabled _STASH_SCOPE_CACHE stashScope true LOOM_GUARD_STASH_SCOPE REPO_GUARD_STASH_SCOPE
+}
+
+# =============================================================================
+# Primary-checkout mutation guard toggle (loom#13589, ported in loom#16469)
+#
+# Outside Loom agent steps (no LOOM_SWEEP_ID / LOOM_WORKTREE_PATH /
+# LOOM_WORKSPACE exported), the category never runs at all (inert / default-off
+# for ordinary Repo Skills sessions and interactive operators). During a Loom
+# agent step, this toggle governs whether primary-checkout mutations are denied:
+#   1. REPO_GUARD_PRIMARY_CHECKOUT_MUTATION env var, then legacy
+#      LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION (0/false/no disables, 1/true/yes forces on)
+#   2. guards.primaryCheckoutMutation via guard_cfg() (default true when absent)
+# Invoked lazily, only after an agent-step marker and a git checkout/switch/commit
+# or gh pr checkout segment matched.
+# =============================================================================
+_PCM_CACHE=""
+primary_checkout_mutation_guard_enabled() {
+    guard_toggle_enabled _PCM_CACHE primaryCheckoutMutation true LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION REPO_GUARD_PRIMARY_CHECKOUT_MUTATION
 }
 
 # =============================================================================
@@ -1422,6 +1450,48 @@ force_scope_mode() {
     printf '%s' "$_FORCE_SCOPE_CACHE"
 }
 
+# =============================================================================
+# git read-tree tier toggle (2AMLogic/loom#16469) — default ASK, opt-in DENY.
+#
+# Unisolated `git read-tree` (without GIT_INDEX_FILE= on that invocation)
+# clobbers the repository's real staging index with no reflog trace (#3637).
+# Interactive Repo Skills installs keep `ask` by default (#585); headless
+# autonomous repos (such as Loom) select `deny` so an unanswered confirmation
+# prompt never stalls a worker and instead returns a lossless refusal naming
+# `git merge-tree --write-tree` and `GIT_INDEX_FILE=$(mktemp)`.
+#
+# Tier-only: only "ask" and "deny" are accepted; there is no "off"/"allow"
+# value. Any missing, null, malformed, or out-of-range value falls back to
+# "ask". Resolution order matches force_scope_mode():
+#   1. REPO_GUARD_GIT_READ_TREE env var, then legacy LOOM_GUARD_GIT_READ_TREE
+#      (ask|deny). Overrides config.
+#   2. guards.gitReadTree via guard_cfg() (.claude/skills/repo/config.json >
+#      .loom-project/project.json > .loom/config.json).
+#   3. Default: ask.
+#
+# Evaluated LAZILY — only once index_mutation_unisolated() has already matched.
+# =============================================================================
+_GIT_READ_TREE_MODE_CACHE=""
+git_read_tree_mode() {
+    if [[ -z "$_GIT_READ_TREE_MODE_CACHE" ]]; then
+        local mode=ask
+        case "$(guard_cfg gitReadTree)" in
+            ask)  mode=ask ;;
+            deny) mode=deny ;;
+        esac
+        case "${LOOM_GUARD_GIT_READ_TREE:-}" in
+            ask)  mode=ask ;;
+            deny) mode=deny ;;
+        esac
+        case "${REPO_GUARD_GIT_READ_TREE:-}" in
+            ask)  mode=ask ;;
+            deny) mode=deny ;;
+        esac
+        _GIT_READ_TREE_MODE_CACHE="$mode"
+    fi
+    printf '%s' "$_GIT_READ_TREE_MODE_CACHE"
+}
+
 # Resolve the repository's default branch name for the protected-branch set.
 # Inlined, offline-first detection mirroring loom_default_branch() in
 # defaults/scripts/lib/default-branch.sh, replicated here so the hook stays
@@ -1593,19 +1663,21 @@ function bs_escaped(s, i,   bs, p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
-    n = length(s)
+    n = split(s, C, "")
     split("", d)
+    split("", q)
     split("", kind)
     split("", qs)            # qs[k] — inner-shell open quote char at depth k
     dep = 0
     i = 1
     while (i <= n) {
-        c = substr(s, i, 1)
-        if (!bs_escaped(s, i)) {
+        c = C[i]
+        # Only syntax characters consult the preceding backslash run.
+        if ((c == BQ || c == SQ || c == DQ || c == "$" || c == "(" || c == ")") && !bs_escaped(s, i)) {
             inq = (dep > 0) ? qs[dep] : ""
             # A backtick span ends at the next unescaped backtick whatever the
             # inner text quotes, so its close is resolved BEFORE the quote-state
@@ -1614,19 +1686,22 @@ function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 qs[dep] = ""
                 dep--
                 d[i] = dep
+                q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
                 i++
                 continue
             }
             if (inq != "") {
-                if (c == inq) { qs[dep] = ""; d[i] = dep; i++; continue }
-                if (inq == SQ) { d[i] = dep; i++; continue }
+                if (c == inq) { qs[dep] = ""; d[i] = dep; q[i] = 0; i++; continue }
+                if (inq == SQ) { d[i] = dep; q[i] = 1; i++; continue }
                 # inq == DQ: only `$(` and a backtick still act.
-                if (c == "$" && i < n && substr(s, i + 1, 1) == "(") {
+                if (c == "$" && i < n && C[i + 1] == "(") {
                     dep++
                     kind[dep] = "P"
                     qs[dep] = ""
                     d[i] = dep
                     d[i + 1] = dep
+                    q[i] = 0
+                    q[i + 1] = 0
                     i += 2
                     continue
                 }
@@ -1635,10 +1710,12 @@ function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                     kind[dep] = "B"
                     qs[dep] = ""
                     d[i] = dep
+                    q[i] = 0
                     i++
                     continue
                 }
                 d[i] = dep
+                q[i] = 1
                 i++
                 continue
             }
@@ -1647,15 +1724,18 @@ function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             if (dep > 0 && (c == SQ || c == DQ)) {
                 qs[dep] = c
                 d[i] = dep
+                q[i] = 0
                 i++
                 continue
             }
-            if (c == "$" && i < n && substr(s, i + 1, 1) == "(") {
+            if (c == "$" && i < n && C[i + 1] == "(") {
                 dep++
                 kind[dep] = "P"
                 qs[dep] = ""
                 d[i] = dep
                 d[i + 1] = dep
+                q[i] = 0
+                q[i + 1] = 0
                 i += 2
                 continue
             }
@@ -1664,6 +1744,7 @@ function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 kind[dep] = "B"
                 qs[dep] = ""
                 d[i] = dep
+                q[i] = 0
                 i++
                 continue
             }
@@ -1672,17 +1753,20 @@ function subst_depth(s, d,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 kind[dep] = "p"
                 qs[dep] = ""
                 d[i] = dep
+                q[i] = 0
                 i++
                 continue
             }
             if (c == ")" && dep > 0 && kind[dep] != "B") {
                 dep--
                 d[i] = dep
+                q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
                 i++
                 continue
             }
         }
         d[i] = dep
+        q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
         i++
     }
 }
@@ -1740,17 +1824,18 @@ function trusted_close(s, n, ci, qc, dqc, d, dep0,   j) {
 # for why that one is a deliberately conservative check, not this defect.
 # =============================================================================
 _HASLIVESUBST_AWK='
-function has_live_subst(str,    i, c, bs) {
+function has_live_subst(str,    i, c, bs, n, C) {
     bs = 0
-    for (i = 1; i <= length(str); i++) {
-        c = substr(str, i, 1)
+    n = split(str, C, "")
+    for (i = 1; i <= n; i++) {
+        c = C[i]
         if (c == "\\") {
             bs++
             continue
         }
         if (bs % 2 == 0) {
             if (c == "`") return 1
-            if (c == "$" && substr(str, i + 1, 1) == "(") return 1
+            if (c == "$" && i < n && C[i + 1] == "(") return 1
         }
         bs = 0
     }
@@ -1855,7 +1940,7 @@ _QSPLIT_AWK='
 # inner separator is NOT emitted — it stayed part of the enclosing segment under
 # the legacy inline split too, so this function only ever reproduces boundaries
 # the old lexer already produced.
-function subst_inner(s, d,   n, i, c, res, seg, cap, capd, act) {
+function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
     n = length(s)
     res = ""
     seg = ""
@@ -1878,7 +1963,7 @@ function subst_inner(s, d,   n, i, c, res, seg, cap, capd, act) {
             # above.
             continue
         }
-        if (d[i] > 0 && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        if (d[i] > 0 && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
             if (cap) { res = res (QS_MARK ? "\n" sprintf("%c", 5) "H" : "\n") seg }
             seg = ""
             cap = 1
@@ -1943,10 +2028,10 @@ function subst_inner(s, d,   n, i, c, res, seg, cap, capd, act) {
 # one caller passes a byte that cannot be a real segment boundary so it can
 # tell one head from the next even when a head carries an embedded newline,
 # and quote-mask every head in isolation (see extract_write_targets()).
-function subst_heads(s, sep,   d, n, i, c, dep, k, res, cseg, con, top, BQ) {
+function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     if (sep == "") sep = "\n"
-    subst_depth(s, d)
+    subst_depth(s, d, q)
     n = length(s)
     split("", cseg)          # cseg[k] — text captured for the head at depth k
     split("", con)           # con[k]  — that capture is still open
@@ -1982,9 +2067,9 @@ function subst_heads(s, sep,   d, n, i, c, dep, k, res, cseg, con, top, BQ) {
             i++
             continue
         }
-        # A separator at the capture-s OWN depth ends the head; whatever it
-        # starts is subst_inner()-s segment, not this function-s.
-        if (dep > 0 && con[dep] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        # A separator at the capture-s OWN depth (outside inner quotes) ends the
+        # head; whatever it starts is subst_inner()-s segment, not this function-s.
+        if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
             res = res sep cseg[dep]
             con[dep] = 0
             cseg[dep] = ""
@@ -2003,14 +2088,14 @@ function subst_heads(s, sep,   d, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep) {
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
     n = length(s)
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
-    subst_depth(s, sdep)     # byte -> enclosing `$( … )`/backtick depth (#436)
+    subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -2034,6 +2119,7 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
+            ansi = ansi_marker != "" && qc == SQ && i > 1 && substr(s, i - 1, 1) == "$" && !bs_escaped(s, i - 1)
             # …and a backslash-escaped `"` is not a CLOSE either (#548). Inside
             # `"…"` bash reads `\"` as a literal quote and the span runs on, so
             # ending it there made the following REAL close open a bogus span:
@@ -2050,7 +2136,7 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
             # ACTIVE-span branch is unaffected either way — trusted_close()
             # below already resolved escaped candidates itself.
             for (j = i + 1; j <= n; j++) {
-                if (substr(s, j, 1) == qc && !(qc == DQ && bs_escaped(s, j))) { ci = j; break }
+                if (substr(s, j, 1) == qc && !((qc == DQ || ansi) && bs_escaped(s, j))) { ci = j; break }
             }
             if (ci == 0) {
                 # Unterminated quote: fall back to separator-active processing so
@@ -2060,6 +2146,14 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
+            if (ansi) {
+                # ANSI-C spans have no substitutions. Preserve their boundary
+                # across the newline-delimited segment stream used by sh_words.
+                gsub(/\n/, ansi_marker, inner)
+                out = out qc inner qc
+                i = ci + 1
+                continue
+            }
             # LIVE substitution only: a backslash-ESCAPED backtick / `\$(` is
             # literal text, so the span really is inert and its separators
             # really are literal (has_live_subst(), parity not presence).
@@ -2097,6 +2191,12 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
             i++
             continue
         }
+        # Shell line continuation outside an inert quoted span. An escaped
+        # backslash is data and leaves the following newline as a boundary.
+        if (c == "\\" && substr(s, i + 1, 1) == "\n" && !bs_escaped(s, i)) {
+            i += 2
+            continue
+        }
         # A separator INSIDE a `$( … )`/backtick substitution is inert to the
         # OUTER shell (#436): copy it literally so the enclosing token — e.g. a
         # quoted redirect target `"/tmp/out-$(echo $F|tr -d x).json"` — is not
@@ -2124,7 +2224,7 @@ function qsplit(s,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep)
         out = out c
         i++
     }
-    return out subst_inner(s, sdep)
+    return out subst_inner(s, sdep, sq)
 }
 '
 
@@ -2297,9 +2397,84 @@ function hd_opener(s, n, i, out,   j, c, q, w, SQ, DQ) {
 # bs_escaped() (the backslash-parity helper every escape-sensitive branch below
 # calls) lives in the shared _ESCAPE_AWK source string, which is prepended to
 # BOTH this lexer and qsplit() so the two cannot drift (#113).
-function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
+function _ml_heredoc_var_reparsed(orig, name,   nl2, olines2, k, oln, ref, SQ, DQ, execarg, execpipe) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    ref = "[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
+    execarg = "(^|[ \t;&|`(])(eval|source|\\.|sh|bash|zsh|dash|ksh)([ \t]+-c)?[ \t]+(" DQ "|" SQ ")?[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
+    execpipe = "[$][{]?" name "[}]?.*[|][ \t]*(bash|sh|zsh|dash|ksh)([ \t]|$)"
+    nl2 = split(orig, olines2, "\n")
+    for (k = 1; k <= nl2; k++) {
+        oln = olines2[k]
+        if (oln !~ ref) continue
+        if (oln ~ execarg || oln ~ execpipe) return 1
+    }
+    return 0
+}
+function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m, toks, j, base, off, p, pre, before_cat, namere, name, subcmd) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    # (1) Any segment on the opener line invokes a shell interpreter or eval/source.
+    n = split(opline, segs, /[;&|]+/)
+    for (i = 1; i <= n; i++) {
+        seg = segs[i]
+        sub(/^[ \t]+/, "", seg)
+        m = split(seg, toks, /[ \t]+/)
+        if (m == 0) continue
+        j = 1
+        while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+        while (j <= m) {
+            base = toks[j]; gsub(SQ, "", base); gsub(DQ, "", base); gsub(/\\/, "", base); sub(/^.*\//, "", base)
+            if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
+                j++
+                while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
+                continue
+            }
+            break
+        }
+        if (j <= m) {
+            base = toks[j]; gsub(SQ, "", base); gsub(DQ, "", base); gsub(/\\/, "", base); sub(/^.*\//, "", base)
+            if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) return 1
+        }
+    }
+    # (2) Check each `<<` opener on the line for either `$(bash <<...` or a
+    #     `NAME=$(cat <<...)` capture whose variable is later re-parsed.
+    namere = "[A-Za-z_][A-Za-z0-9_]*=[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
+    off = 1
+    while (1) {
+        p = index(substr(opline, off), "<<")
+        if (p == 0) break
+        p = off + p - 1
+        off = p + 2
+        if (substr(opline, p + 2, 1) == "<") continue
+        pre = substr(opline, 1, p - 1)
+        # Interpreter inside `$(...)` / backticks directly feeding `<<`.
+        subcmd = pre
+        if (sub(/.*([$][(]|`)[ \t]*/, "", subcmd)) {
+            m = split(subcmd, toks, /[ \t]+/)
+            j = 1
+            while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+            if (j <= m) {
+                base = toks[j]; gsub(SQ, "", base); gsub(DQ, "", base); gsub(/\\/, "", base); sub(/^.*\//, "", base)
+                if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) return 1
+            }
+        }
+        if (pre ~ /(^|[^A-Za-z0-9_])cat[ \t]*$/) {
+            before_cat = pre
+            sub(/cat[ \t]*$/, "", before_cat)
+            if (match(before_cat, namere)) {
+                name = substr(before_cat, RSTART, RLENGTH)
+                sub(/=.*/, "", name)
+                if (_ml_heredoc_var_reparsed(buf, name)) return 1
+            }
+        }
+    }
+    return 0
+}
+function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
                     hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
-                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg) {
+                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     split("", segs)          # clear the caller-supplied out-array
@@ -2599,6 +2774,9 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
                 hddelim[hdc] = hdo["delim"]
                 hdstrip[hdc] = hdo["strip"]
                 hdquoted[hdc] = hdo["quoted"]
+                # Optional output for consumers that classify the body separately.
+                heredocs[i] = hdo["delim"]
+                heredocs[i, "quoted"] = hdo["quoted"]
                 i = hdnext
                 continue
             }
@@ -2613,6 +2791,14 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
             # smuggled payload is never hidden behind a heredoc opener.
             k = i + 1
             unsafe = 0
+            # Locate the physical opener line ending at i so shell-interpreter
+            # heredocs (`bash <<'EOF'`, `cat <<EOF | bash`, `eval "$(cat <<EOF)"`)
+            # and variable captures later re-parsed (`R=$(cat <<...); eval "$R"`)
+            # stay visible to segment parsers (loom#5779/#6056/#7970/#8156).
+            lstart = i
+            while (lstart > 1 && substr(s, lstart - 1, 1) != "\n") lstart--
+            opline = substr(s, lstart, i - lstart)
+            if (_ml_heredoc_unsafe_opener(opline, s)) unsafe = 1
             for (h = 1; h <= hdc; h++) {
                 while (k <= n) {
                     eol = index(substr(s, k), "\n")
@@ -2655,6 +2841,114 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
 }
 '
 
+# Check that the shell would find the system utility, without invoking it.
+force_capture_utility_available() {
+    local selected standard search_prefix
+    selected=$(command -v "$1") || return 1
+    [[ "$selected" == /* && -f "$selected" && -x "$selected" ]] || return 1
+    # A cd can change lookup through relative or empty PATH entries before
+    # the match. Entries after it cannot affect which executable runs.
+    search_prefix=":${PATH-}:"
+    search_prefix=${search_prefix%%":${selected%/*}:"*}
+    case "$search_prefix:" in
+        *::*|*:[!/:]*) return 1 ;;
+    esac
+    # Bash 3.2 handles -v before -p, so "command -p -v" searches the caller's
+    # PATH. Get the system search path first, then look up the file there.
+    standard=$(
+        PATH=$(command -p getconf PATH) && type -P "$1"
+    ) && [[ "$selected" -ef "$standard" ]]
+}
+
+# A plain fetch can update objects and remote refs without changing the
+# checkout. Only use that narrower fact for a stock Git invocation in the
+# starting directory. A helper, hook or submodule can run other commands.
+force_plain_fetch_at_start() {
+    local dir="$1" url keys key hooks modules var refspec
+    force_capture_utility_available git || return 1
+    [[ ":${SHELLOPTS:-}:" != *:allexport:* ]] || return 1
+    for var in "${!GIT_@}"; do
+        case "$var" in
+            GIT_PAGER|GIT_TERMINAL_PROMPT|GIT_AUTHOR_*|GIT_COMMITTER_*|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM) ;;
+            # Config carriers (repo#909): admitted only because every key they
+            # inject is listed by the `config --name-only --list` below, so it
+            # meets the same key list as a key from a config file. A malformed
+            # pair fails that lookup, and the function, closed.
+            GIT_CONFIG_COUNT|GIT_CONFIG_KEY_*|GIT_CONFIG_VALUE_*|GIT_CONFIG_PARAMETERS) ;;
+            *) return 1 ;;
+        esac
+    done
+    keys=$(git -C "$dir" config --name-only --list 2>/dev/null) || return 1
+    url=$(git -C "$dir" ls-remote --get-url origin) || return 1  # local config lookup
+    refspec=$(git -C "$dir" config --get-all remote.origin.fetch) || [[ $? == 1 ]] || return 1
+    [[ -z "$refspec" || "$refspec" == '+refs/heads/*:refs/remotes/origin/*' ]] || return 1
+    case "$url" in
+        https://*) [[ -z "${SSH_ASKPASS:-}" ]] || return 1 ;;
+        origin) [[ ! -e "$dir/origin" && ! -L "$dir/origin" && ! -e "$dir/origin.git" && ! -L "$dir/origin.git" ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    while IFS= read -r key; do
+        case "$key" in
+            core.repositoryformatversion|core.bare|core.filemode|core.logallrefupdates|core.ignorecase|core.precomposeunicode) ;;
+            color.ui|extensions.worktreeconfig|init.defaultbranch|safe.directory|user.name|user.email|user.useconfigonly) ;;
+            branch.*.remote|branch.*.merge|remote.origin.url|remote.origin.fetch) ;;
+            credential.helper) [[ "$url" == origin ]] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done <<< "$keys"
+    hooks=$(git -C "$dir" rev-parse --git-path hooks) || return 1
+    modules=$(git -C "$dir" rev-parse --git-path modules) || return 1
+    [[ "$hooks" == /* ]] || hooks="$dir/$hooks"
+    [[ "$modules" == /* ]] || modules="$dir/$modules"
+    [[ ! -e "$dir/.gitmodules" && ! -d "$modules" ]] || return 1
+    [[ ! -d "$hooks" || ( -r "$hooks" && -x "$hooks" ) ]] || return 1
+    for key in "$hooks"/*; do
+        [[ "$key" == *.sample || ! -x "$key" ]] || return 1
+    done
+}
+
+# For a path proof, rebuild the scan from the original using only verified
+# comment cuts. Each hash must follow a complete shell word and an unescaped
+# blank, or begin a line in neutral quote state. Other redactions and cuts
+# inside unsupported syntax (such as a heredoc) leave the scan unproven.
+force_strip_verified_comments() {
+    printf '%s\n' "$1" | LC_ALL=C awk '
+    BEGIN {
+        sq = sprintf("%c", 39)
+        name = "[A-Za-z_][A-Za-z0-9_]*"
+        variable = "\\$(" name "|\\{" name "\\})"
+        # In the C locale non-ASCII pathname bytes are ordinary word bytes.
+        # A hash after a literal word byte cannot begin a comment.
+        bare = "([A-Za-z0-9_./~:@%+=,-]|[^\001-\177])#*"
+        escaped = "\\\\[^\n]"
+        single = sq "[^" sq "]*" sq
+        doubleq = "\"([^\"$`\\\\]|" escaped "|" variable ")*\""
+
+        # Flat path captures have a known close. In old-style backticks
+        # even a quoted backtick can terminate the capture, so keep the
+        # operand free of nested expansions and escapes in that form.
+        atom = "(" bare "|" escaped "|" single "|" doubleq "|" variable ")"
+        backtick_atom = "(" bare "|" sq "[^" sq "`\\\\]*" sq "|\"[^\"$`\\\\]*\")"
+        capture = "(\\$\\(" capture_body(atom) "\\)|`" capture_body(backtick_atom) "`)"
+        complete_prefix = "^(" atom "|" capture "|\"" capture "\"|[<>]&([0-9]+|-)|[ \t\n;&|])*$"
+    }
+    function capture_body(operand,   blank) {
+        blank = "[ \t]+"
+        return "(pwd|(cat|realpath)" blank operand "+|cd" blank operand "+[ \t]*(&&|;|\n)[ \t\n]*pwd)[ \t]*"
+    }
+    {
+        if (match($0, /(^|[[:space:]])#/)) {
+            kept = substr($0, 1, RSTART - 1)
+            if (substr($0, RSTART, 1) !~ /[# \t]/ || (prefix kept) !~ complete_prefix) exit 1
+            print kept
+            prefix = ""
+        } else {
+            print
+            prefix = prefix $0 "\n"
+        }
+    }'
+}
+
 # Parse force-op segments out of a command, emitting one TAB-separated
 # "<cpath>\t<target>" line per genuine git force-push / hard-reset. Portable awk
 # only (mirrors extract_rm_targets / lifecycle_or_cloud_reason segment parsing):
@@ -2689,6 +2983,20 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
 #     rationale. An explicit `git -C <path>` on the force-op's OWN segment
 #     still wins over a threaded `cd` (matches git's own -C-over-cwd
 #     precedence).
+#   - loom#6152/#6724/#9885/#7532/#9312: a `-C` / `cd` operand that is a
+#     `$NAME` / `${NAME}` reference (bare or double-quoted) is resolved from a
+#     PURE assignment segment earlier in the SAME command — `NAME=<literal>`
+#     (loom#6152), `NAME=$(pwd)` (the tracked cwd; with no cd at all, the
+#     invocation cwd of the hook itself, loom#9885), `NAME=$(cat <abs-file>)`
+#     whose complete output equals a cd-proven cwd (loom#7532), `NAME=$(realpath
+#     <literal>)` and `NAME=$(cd <literal> && pwd)` (loom#9312). Nothing is
+#     evaluated; every other shape leaves the operand unknown exactly as
+#     before. See fo_record_assign_words() for the trust rules and the
+#     builtins that make a recorded value stale.
+#   - loom#5372: a statically decodable `cd` operand (fully or partially
+#     quoted, backslash-escaped) is threaded DECODED, so a later force-op
+#     segment is judged against the directory bash is really in rather than
+#     against its quoting; one that is not a literal leaves the cwd unknown.
 #   - push: emitted only when a --force/-f/--force-with-lease flag is present.
 #     ONE line is emitted per positional refspec (pos[2], pos[3], …) after the
 #     remote — a multi-refspec push like `git push --force origin a b` emits a
@@ -2707,7 +3015,52 @@ function ml_segment(buf, segs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, i
 # identical to the pre-#350 empty-cpath fallback (`_fcwd="$CWD"` at the call
 # site), just made explicit so a LATER `cd` in the same command can override it.
 parse_force_ops() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
+    local scan_complete=0 cdpath_set=0 phys_opt=0 has_cat=0 has_realpath=0 plain_fetch=0
+    local scan="$1" verified
+    # Either Bash or zsh can submit the command. Their dynamic, coerced,
+    # readonly and tied parameters cannot establish ordinary scalar bindings.
+    # Include context-specific names (completion, traps and shell modules)
+    # even when absent from the hook environment.
+    local shell_params='
+        ARGC BASHOPTS BASHPID BASH_ALIASES BASH_ARGC BASH_ARGV BASH_ARGV0 BASH_CMDS BASH_COMMAND
+        BASH_COMPAT BASH_LINENO BASH_LOADABLES_PATH BASH_MONOSECONDS BASH_REMATCH BASH_SOURCE
+        BASH_SUBSHELL BASH_TRAPSIG BASH_VERSINFO BASH_XTRACEFD BAUD CDPATH CHILD_MAX COLUMNS
+        COMPREPLY COMP_CWORD COMP_KEY COMP_LINE COMP_POINT COMP_TYPE COMP_WORDS COPROC DIRSTACK
+        DIRSTACKSIZE EGID EPOCHREALTIME EPOCHSECONDS ERRNO EUID FIGNORE FPATH FUNCNAME FUNCNEST GID
+        GROUPS HISTCHARS HISTCMD HISTFILESIZE HISTSIZE HOME IGNOREEOF KEYBOARD_HACK KEYTIMEOUT
+        LINENO LINES LISTMAX MAILCHECK MAILPATH MANPATH MAPFILE MATCH MBEGIN MEND MODULE_PATH OLDPWD
+        OPTARG OPTERR OPTIND PATH PIPESTATUS PPID PROMPT PROMPT2 PROMPT3 PROMPT4 PROMPT_COMMAND
+        PROMPT_DIRTRIM PS1 PS2 PS3 PS4 PSVAR PWD RANDOM READLINE_ARGUMENT READLINE_LINE
+        READLINE_MARK READLINE_POINT REPLY REPORTMEMORY REPORTTIME RPROMPT RPROMPT2 RPS1 RPS2
+        SAVEHIST SECONDS SHELLOPTS SHLVL SPROMPT SRANDOM TMOUT TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT
+        TTYIDLE UID USERNAME WATCH ZLE_RPROMPT_INDENT ZSH_EVAL_CONTEXT ZSH_SUBSHELL
+        _ aliases argv builtins cdpath commands dirstack dis_aliases dis_builtins dis_functions
+        dis_functions_source dis_galiases dis_patchars dis_reswords dis_saliases epochtime errnos
+        fignore fpath funcfiletrace funcsourcetrace funcstack functions functions_source functrace
+        galiases histchars history historywords jobdirs jobstates jobtexts keymaps langinfo mailpath
+        manpath mapfile match mbegin mend module_path modules nameddirs options parameters patchars
+        path pipestatus prompt psvar reply reswords saliases signals status sysparams termcap
+        terminfo userdirs usergroups watch widgets zsh_eval_context zsh_scheduled_events'
+    # The shared scanner can retain comments after nested shell syntax. Use
+    # the force parser's verified comment cuts only if no other mask changed
+    # the scan. On an ambiguous cut, keep the shared scan and withhold proof.
+    if [[ "$COMMAND" != *'#'* ]]; then
+        [[ "$scan" == "$COMMAND" ]] && scan_complete=1
+    elif [[ "$scan" == "$COMMAND_NO_COMMENT" ]] && verified=$(force_strip_verified_comments "$COMMAND"); then
+        scan="$verified"
+        scan_complete=1
+    fi
+    [[ -n "${CDPATH:-}" ]] && cdpath_set=1
+    [[ ":${SHELLOPTS:-}:" == *":physical:"* ]] && phys_opt=1
+    [[ "$scan" == *cat* ]] && force_capture_utility_available cat && has_cat=1
+    [[ "$scan" == *realpath* ]] && force_capture_utility_available realpath && has_realpath=1
+    [[ "$scan_complete" == 1 && "$scan" == *'fetch origin'* ]] && force_plain_fetch_at_start "$2" && plain_fetch=1
+    # awk -v interprets backslash escapes in pathnames. ENVIRON preserves the bytes.
+    # The assembled awk program exceeds Linux's per-argument limit. Stream it
+    # through a separate descriptor so stdin still carries only the command text.
+    printf '%s' "$scan" | FO_START_CWD="$2" FO_HOME="$HOME" FO_SHELL_PARAMS="$shell_params" awk -v fo_cd_only="$scan_complete" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
+        -v has_cat="$has_cat" -v has_realpath="$has_realpath" -v plain_fetch="$plain_fetch" \
+        -f <(printf '%s' "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
     # selected by sc.
@@ -2741,13 +3094,107 @@ parse_force_ops() {
     # needs runtime expansion is UNKNOWN, and so is a relative operand from
     # an unknown or empty base. An empty operand (git -C "") leaves base
     # unchanged.
-    function fo_join(base, raw,   v) {
-        v = static_path_word(raw, home)
+    function fo_home() {
+        return (fo_env_dirty || ("HOME" in varmap)) ? "" : home
+    }
+    function fo_clear_vars() {
+        split("", varmap)
+        fo_env_dirty = 1
+    }
+    function fo_lookup_stable(cmd) {
+        # PATH (also path in zsh) and the shell command hash tables affect
+        # lookup even when no same-command function shadows the utility.
+        return !fo_env_dirty && !fo_lookup_dirty && !(cmd in FN) && \
+            !("PATH" in varmap) && !("path" in varmap) && !("BASH_CMDS" in varmap) && !("commands" in varmap)
+    }
+    # Assignment prefixes can persist on special builtins in POSIX mode.
+    function fo_note_lookup_prefix(word) {
+        if (word ~ /^(PATH|path|BASH_CMDS|commands)(\[.*\])?\+?=/) fo_lookup_dirty = 1
+    }
+    function fo_join(base, raw) {
+        return fo_join_path(base, static_path_word(raw, fo_home()))
+    }
+    function fo_join_path(base, v) {
         if (v == UNK) return UNK
         if (v == "") return base
         if (v ~ /^\//) return v
         if (base == UNK || base == "") return UNK
         return base "/" v
+    }
+    function fo_sh_quote(s,   q) {
+        q = s
+        gsub(SQ1, SQ1 "\\" SQ1 SQ1, q)
+        return SQ1 q SQ1
+    }
+    function fo_is_dir(p) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return 0
+        return system("test -d " fo_sh_quote(p)) == 0
+    }
+    function fo_can_enter_dir(p) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return 0
+        return system("test -d " fo_sh_quote(p) " && test -x " fo_sh_quote(p)) == 0
+    }
+    # Resolve an existing, enterable directory to its physical path (matching
+    # realpath / cd -P). Fails closed when the path is missing, unenterable, or
+    # resolves to a path that cannot fit in one output field.
+    function fo_physical_dir(p,   cmd, out, extra, r, rc) {
+        if (p == "" || p == UNK || substr(p, 1, 1) != "/") return UNK
+        cmd = "CDPATH= cd -P -- " fo_sh_quote(p) " 2>/dev/null && pwd -P"
+        out = ""
+        r = (cmd | getline out)
+        extra = ""
+        if (r == 1 && (cmd | getline extra) > 0) r = -1
+        rc = close(cmd)
+        if (r != 1 || rc != 0 || out == "") return UNK
+        return checked_path(out)
+    }
+    # Quoting or parameter expansion can produce an option, OLDPWD, or a
+    # directory-stack selector. Apply shell cd rules to the decoded operand.
+    function fo_cd_operand_uncertain(dir, endopts) {
+        if (dir == "" || dir == UNK || dir == "-" || dir ~ /^[+-][0-9]+$/ || dir ~ /^~[+-]/) return 1
+        if (!endopts && dir ~ /^-/) return 1
+        return ((cdpath_set || fo_env_dirty || ("CDPATH" in varmap)) && dir !~ /^(\/|\.\.?(\/|$))/)
+    }
+    # Resolve cd with POSIX/Bash logical (-L) semantics: validate each prefix
+    # before collapsing `..` and require the resulting directory to exist and
+    # be enterable. When physical mode may be active (set -P / SHELLOPTS),
+    # keep the result only if logical and physical paths agree identically.
+    function fo_logical_cd(base, dir,   tpath, nc, C, j, sp, st, pref, k, res, phys) {
+        if (dir == UNK) return UNK
+        if (dir == "") {
+            if (base == UNK || base == "") return UNK
+            return base
+        }
+        if (substr(dir, 1, 1) == "/") {
+            tpath = dir
+        } else {
+            if (base == UNK || base == "" || substr(base, 1, 1) != "/") return UNK
+            tpath = (base == "/") ? ("/" dir) : (base "/" dir)
+        }
+        if (substr(tpath, 1, 2) == "//" && substr(tpath, 1, 3) != "///") return UNK
+        nc = split(tpath, C, "/")
+        sp = 0
+        for (j = 1; j <= nc; j++) {
+            if (C[j] == "" || C[j] == ".") continue
+            if (C[j] == "..") {
+                pref = ""
+                for (k = 1; k <= sp; k++) pref = pref "/" st[k]
+                if (pref == "") pref = "/"
+                if (!fo_is_dir(pref)) return UNK
+                if (sp > 0) sp--
+                continue
+            }
+            st[++sp] = C[j]
+        }
+        res = ""
+        for (k = 1; k <= sp; k++) res = res "/" st[k]
+        if (res == "") res = "/"
+        if (!fo_can_enter_dir(res)) return UNK
+        if (fo_phys_uncertain) {
+            phys = fo_physical_dir(tpath)
+            if (phys == UNK || phys != res) return UNK
+        }
+        return checked_path(res)
     }
     # ---- repo#633: transparent command wrappers before the git word ----
     # `command git`, `env git`, `exec git`, `nice git`, `nohup git`,
@@ -2939,17 +3386,662 @@ parse_force_ops() {
         }
         return w
     }
+    # ---- same-command variable resolution at the -C / cd operands ----------
+    # loom#6152/#6724/#9885/#7532/#9312. varmap holds the value the shell is
+    # CERTAIN to give a NAME assigned earlier in this same command, so that a
+    # later `-C "$NAME"` / `cd "$NAME"` is judged like the literal it holds
+    # instead of failing closed as an unknowable expansion. Nothing is ever
+    # evaluated. A value is recorded only from a PURE assignment segment (see
+    # fo_record_assigns) and only as one of:
+    #   NAME=<literal>                 the literal itself (loom#6152)
+    #   NAME=$(pwd)                    the tracked cwd (loom#6724; with no cd
+    #                                  before it, the hook invocation cwd,
+    #                                  loom#9885)
+    #   NAME=$(cat <abs-file>)         the cd-proven cwd, when the prefix cannot
+    #                                  modify the file and its full output matches
+    #                                  (loom#7532)
+    #   NAME=$(realpath <literal>)     the literal joined to the cwd
+    #   NAME=$(cd <literal> && pwd)    (loom#9312)
+    # Every other shape leaves NAME at AMBIG, which fo_resolve_var() refuses:
+    # fail closed, exactly the verdict the operand had before.
+    #
+    function fo_path_operand(raw) {
+        fo_saved_operand = fo_resolve_var(raw)
+        return (fo_saved_operand != "") ? checked_path(fo_saved_operand) : static_path_word(raw, fo_home())
+    }
+    # Expansions and file redirections on the consuming command run before
+    # Git. Check its complete words, including any nested shell segments.
+    function fo_plain_use(   W, nw, q) {
+        nw = shell_words(buf, W, i, SK)
+        if (SW_OPEN || SW_UNCERTAIN) return 0
+        for (q = 1; q <= nw; q++) {
+            if (redir_pos(W[q]) && W[q] !~ /^[0-9]*[<>]&([0-9]+|-)$/) return 0
+            cmdword_static(W[q])
+            if (CMDW_UNKNOWN && fo_resolve_var(W[q]) == "") return 0
+        }
+        return 1
+    }
+    # fo_resolve_var(raw) -- the varmap value a -C / cd operand refers to, or
+    # "" when raw is not a single double-quoted "$NAME" / "${NAME}" reference
+    # (optionally followed by a literal suffix inside the same double quotes)
+    # or its value is not statically known. Single-quoted operands are literal
+    # dollars, and unquoted expansions can split on IFS or expand globs, so
+    # both return "".
+    function fo_resolve_var(raw,   v, vname, rest, vv) {
+        # Inside an opaque block, conditional/loop construct, or subshell,
+        # execution may be deferred, repeated, or scoped differently, so outer
+        # varmap bindings cannot be trusted.
+        if (FL_OPQ > 0 || fo_scoped[i] || fo_has_nameref) return ""
+        v = raw
+        if (length(v) < 3 || substr(v, 1, 1) != DQ1 || substr(v, length(v), 1) != DQ1) return ""
+        v = substr(v, 2, length(v) - 2)
+        if (match(v, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
+            vname = substr(v, 3, RLENGTH - 3)
+            rest = substr(v, RLENGTH + 1)
+        } else if (match(v, /^\$[A-Za-z_][A-Za-z0-9_]*/)) {
+            vname = substr(v, 2, RLENGTH - 1)
+            rest = substr(v, RLENGTH + 1)
+        } else {
+            return ""
+        }
+        if (index(rest, DQ1)) return ""
+        if (!(vname in varmap)) return ""
+        vv = varmap[vname]
+        if (vv == "" || vv == AMBIG || substr(vv, 1, 1) == "$") return ""
+        rest = cmdword_static(DQ1 rest DQ1)
+        if (CMDW_UNKNOWN) return ""
+        return vv rest
+    }
+    # Accept one literal path argument. Backticks have an extra layer of
+    # backslash processing, so only their escape-free spelling is modelled.
+    function fo_capture_operand(raw, home_dir, backtick,   words, path) {
+        if (shell_words(raw, words) != 1 || redir_pos(raw) || substr(raw, 1, 1) == "#") return ""
+        if (index(raw, "$") || index(raw, BQ1) || (backtick && index(raw, "\\"))) return ""
+        path = static_path_word(words[1], home_dir)
+        return (path == UNK || path ~ /^-/) ? "" : path
+    }
+    # fo_extract_cat_file(v) -- <file> when v is exactly a $(cat <file>) /
+    # `cat <file>` substitution (bare or double-quoted as a whole), else "".
+    # Purely textual; fo_file_matches_cwd() is the only place a file is read.
+    function fo_extract_cat_file(v,   inner) {
+        if (length(v) >= 2 && substr(v, 1, 1) == DQ1 && substr(v, length(v), 1) == DQ1) v = substr(v, 2, length(v) - 2)
+        if (v ~ /^\$\(cat[ \t]+[^)]+\)$/) { inner = v; sub(/^\$\(cat[ \t]+/, "", inner); sub(/\)$/, "", inner) }
+        else if (v ~ /^`cat[ \t]+[^`]+`$/) { inner = v; sub(/^`cat[ \t]+/, "", inner); sub(/`$/, "", inner) }
+        else return ""
+        sub(/^[ \t]+/, "", inner); sub(/[ \t]+$/, "", inner)
+        return fo_capture_operand(inner, "", substr(v, 1, 1) == BQ1)
+    }
+    # Bash trims trailing newlines. Compare bytes so even an awk that
+    # truncates a record at NUL cannot trust just a prefix. For a single-line
+    # cwd the file must equal the cwd followed by all the newlines in the file.
+    function fo_file_matches_cwd(path, cwd,   file_arg, cwd_arg) {
+        if (index(cwd, "\n")) return 0
+        gsub(SQ1, SQ1 "\\" SQ1 SQ1, path)
+        gsub(SQ1, SQ1 "\\" SQ1 SQ1, cwd)
+        file_arg = SQ1 path SQ1
+        cwd_arg = SQ1 cwd SQ1
+        return system("test -f " file_arg " && { printf %s " cwd_arg "; LC_ALL=C tr -cd " \
+                      SQ1 "\\012" SQ1 " < " file_arg "; } | cmp -s - " file_arg) == 0
+    }
+    # fo_extract_realpath_path(v) -- <path> when v is exactly a
+    # $(realpath <path>) / `realpath <path>` substitution (bare or
+    # double-quoted as a whole), else "". Anchored at both ends, so a suffix
+    # after the close (W=$(realpath x)/..) is NOT this shape (loom#9317: the
+    # real value is longer than the measured span).
+    function fo_extract_realpath_path(v,   inner) {
+        if (length(v) >= 2 && substr(v, 1, 1) == DQ1 && substr(v, length(v), 1) == DQ1) v = substr(v, 2, length(v) - 2)
+        if (v ~ /^\$\(realpath[ \t]+[^)]+\)$/) { inner = v; sub(/^\$\(realpath[ \t]+/, "", inner); sub(/\)$/, "", inner) }
+        else if (v ~ /^`realpath[ \t]+[^`]+`$/) { inner = v; sub(/^`realpath[ \t]+/, "", inner); sub(/`$/, "", inner) }
+        else return ""
+        sub(/^[ \t]+/, "", inner); sub(/[ \t]+$/, "", inner)
+        return fo_capture_operand(inner, fo_home(), substr(v, 1, 1) == BQ1)
+    }
+    # fo_extract_cdpwd_open(v) -- <path> when v is the OPEN half of a
+    # NAME=$(cd <path> && pwd) / `cd <path> && pwd` assignment. ml_segment()
+    # keeps the && inside a substitution live (a smuggled command there must
+    # stay visible), so the assignment arrives cut in two: NAME="$(cd <path>
+    # here, then pwd)" as the very next non-empty segment, where the close is
+    # checked (loom#9312). FO_BT records the backtick spelling. A leading
+    # lone double quote is that same open form.
+    function fo_extract_cdpwd_open(v,   inner) {
+        FO_BT = 0
+        if (substr(v, 1, 1) == DQ1) v = substr(v, 2)
+        if (v ~ /^\$\(cd[ \t]+[^)]*$/) { inner = v; sub(/^\$\(cd[ \t]+/, "", inner) }
+        else if (v ~ /^`cd[ \t]+[^`]*$/) { inner = v; sub(/^`cd[ \t]+/, "", inner); FO_BT = 1 }
+        else return ""
+        sub(/[ \t]+$/, "", inner)
+        return fo_capture_operand(inner, fo_home(), substr(v, 1, 1) == BQ1)
+    }
+    # fo_strip_name_glue(raw) -- reduce a variable-name operand to the NAME it
+    # binds, stripping any glued unquoted redirection (`NAME<f`, `NAME<<<x`)
+    # and any array subscript (`NAME[0]`, quoted `NAME[0]`, `"NAME[$i]"`), then
+    # static-decoding quotes/escapes. Sets FO_NAME_UNDEC = 1 when the name
+    # itself cannot be decoded statically (e.g. `"$VAR"`). Only ever widens
+    # what is forgotten, so every strip fails closed.
+    function fo_strip_name_glue(raw,   tok, rp, nm) {
+        FO_NAME_UNDEC = 0
+        tok = raw
+        rp = redir_pos(tok)
+        if (rp > 0) tok = substr(tok, 1, rp - 1)
+        while (sub(/\[[^]]*\]/, "", tok)) ;
+        if (tok == "") return ""
+        nm = cmdword_static(tok)
+        if (CMDW_UNKNOWN) { FO_NAME_UNDEC = 1; return "" }
+        while (sub(/\[[^]]*\]/, "", nm)) ;
+        if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
+        return nm
+    }
+    # fo_record_assign_words(A, from, to, forget_only, poison_attr) -- record
+    # the assignment words A[from..to] into varmap, each through the carve-outs
+    # above. A bare name with no `=` (e.g. `local NAME`, `declare -a NAME`), a
+    # subscripted/array-literal/quoted-LHS/conditional binding, or a variable
+    # carrying a transforming/readonly attribute fails closed by marking NAME as
+    # AMBIG rather than leaving an earlier proven value intact.
+    function fo_record_assign_words(A, from, to, forget_only, poison_attr,   a, nj, eq, nm, val, cf, rp, op, rd) {
+        for (a = from; a <= to; a++) {
+            nj = cd_redir_skip(A, a, to)
+            if (nj == -1) { fo_clear_vars(); return }
+            if (nj != a) { a = nj - 1; continue }
+            eq = index(A[a], "=")
+            if (eq < 2) {
+                nm = fo_strip_name_glue(A[a])
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            nm = substr(A[a], 1, eq - 1)
+            if (substr(nm, length(nm), 1) == "+") {
+                nm = substr(nm, 1, length(nm) - 1)
+                sub(/\[.*$/, "", nm)
+                if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            if (index(nm, "[") > 0) {
+                sub(/\[.*$/, "", nm)
+                if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                nm = fo_strip_name_glue(nm)
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") {
+                    varmap[nm] = AMBIG
+                    if (poison_attr) fo_attr_poison[nm] = 1
+                }
+                continue
+            }
+            val = substr(A[a], eq + 1)
+            if (nm in fo_attr_poison) {
+                varmap[nm] = AMBIG
+                continue
+            }
+            if (forget_only || substr(val, 1, 1) == "(") {
+                varmap[nm] = AMBIG
+                if (poison_attr) fo_attr_poison[nm] = 1
+                continue
+            }
+            # A later && operand can rely on this assignment. At the end
+            # of the chain the skipped path is possible again.
+            if (kb == "A" && !(nm in fo_before_chain))
+                fo_before_chain[nm] = (nm in varmap) ? varmap[nm] : AMBIG
+            if (fo_capture_ok && !("pwd" in FN) && (val == "$(pwd)" || val == "\"$(pwd)\"" || val == "`pwd`" || val == "\"`pwd`\"") && \
+                curcwd != "" && curcwd != UNK && (!fo_phys_uncertain || fo_physical_dir(curcwd) == curcwd)) {
+                # loom#6724/#9885: a bare pwd prints the cwd this scan tracks
+                varmap[nm] = curcwd
+                # A lone, non-exported pwd binding cannot override inputs to
+                # a following Git fetch.
+                if (fo_command_count == 1 && m == 1 && !(nm in ENVIRON) && nm !~ /^(GIT_|HOME$|PATH$)/)
+                    fo_start_pwd_binding = 1
+            } else if (fo_capture_ok && fo_file_capture_ok && has_cat && fo_lookup_stable("cat") && (cf = fo_extract_cat_file(val)) ~ /^\// && fo_file_matches_cwd(cf, curcwd)) {
+                # loom#7532: the file already holds the cd-proven cwd
+                varmap[nm] = curcwd
+            } else if (fo_capture_ok && has_realpath && fo_lookup_stable("realpath") && (rp = fo_extract_realpath_path(val)) != "") {
+                # loom#9312: self-contained, needs no cd trust; require a
+                # reachable directory and store its physical path
+                rd = fo_physical_dir(fo_join_path(curcwd, rp))
+                varmap[nm] = (rd != UNK) ? rd : AMBIG
+            } else if (fo_capture_ok && !("cd" in FN) && !("pwd" in FN) && (op = fo_extract_cdpwd_open(val)) != "") {
+                # loom#9312: the open half; its pwd) close is checked at the
+                # top of the next non-empty segment
+                if (fo_cd_operand_uncertain(op, 0)) {
+                    varmap[nm] = AMBIG
+                } else {
+                    pending_cdpwd_name = nm; pending_cdpwd_path = op; pending_cdpwd_bt = FO_BT
+                }
+            } else {
+                # An assignment RHS uses shell quote removal. Keep runtime
+                # expansions, assignment-specific :~ expansion, redirections
+                # and conflicting assignments unknown.
+                rd = static_path_word(val, fo_home())
+                if (rd == UNK || redir_pos(val) || index(val, ":~") || index(rd, "$") || index(rd, BQ1) || \
+                    ((nm in varmap) && varmap[nm] != rd)) rd = AMBIG
+                varmap[nm] = rd
+            }
+            if (fo_capture_ok && pending_cdpwd_name == "" && varmap[nm] != AMBIG) fo_fs_stable = 1
+            if (poison_attr) fo_attr_poison[nm] = 1
+        }
+    }
+    # fo_record_assigns(text, forget_only) -- fo_record_assign_words() over the
+    # shell words of text.
+    function fo_record_assigns(text, forget_only,   na, AW) {
+        na = shell_words(text, AW)
+        fo_record_assign_words(AW, 1, na, forget_only, 0)
+    }
+    function fo_forget_mentions(text,   v) {
+        if (text ~ /(^|[^A-Za-z0-9_])(PATH|path|BASH_CMDS|commands)([^A-Za-z0-9_]|$)/) fo_lookup_dirty = 1
+        for (v in varmap) {
+            if (text ~ ("(^|[^A-Za-z0-9_])" v "([^A-Za-z0-9_]|$)")) varmap[v] = AMBIG
+        }
+    }
+    # fo_forget_vars(T, from, to, cmd, seg) -- AMBIG every variable-name operand
+    # for builtins that bind by name (unset, read, mapfile, readarray, getopts,
+    # select, for). Strips glued redirections and array subscripts, handles
+    # glued `read -aNAME`, and fails closed on undecodable target names.
+    function fo_forget_vars(T, from, to, cmd, seg,   q, nj, tok, nm, opt, got_optstr) {
+        if (cmd == "for" || cmd == "select") {
+            if (from > to) return
+            if (cmd == "for" && substr(T[from], 1, 2) == "((") {
+                fo_forget_mentions(seg)
+                return
+            }
+            nm = fo_strip_name_glue(T[from])
+            if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+            if (nm != "") varmap[nm] = AMBIG
+            return
+        }
+        if (cmd == "read") varmap["REPLY"] = AMBIG
+        if (cmd == "getopts") {
+            got_optstr = 0
+            for (q = from; q <= to; q++) {
+                nj = cd_redir_skip(T, q, to)
+                if (nj == -1) { fo_clear_vars(); return }
+                if (nj != q) { q = nj - 1; continue }
+                if (!got_optstr) { got_optstr = 1; continue }
+                nm = fo_strip_name_glue(T[q])
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") varmap[nm] = AMBIG
+                return
+            }
+            return
+        }
+        for (q = from; q <= to; q++) {
+            nj = cd_redir_skip(T, q, to)
+            if (nj == -1) { fo_clear_vars(); return }
+            if (nj != q) { q = nj - 1; continue }
+            tok = T[q]
+            if (substr(tok, 1, 1) == "-") {
+                if (tok == "--") {
+                    for (q = q + 1; q <= to; q++) {
+                        nj = cd_redir_skip(T, q, to)
+                        if (nj == -1) { fo_clear_vars(); return }
+                        if (nj != q) { q = nj - 1; continue }
+                        nm = fo_strip_name_glue(T[q])
+                        if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                        if (nm != "") varmap[nm] = AMBIG
+                    }
+                    return
+                }
+                if (cmd == "read") {
+                    opt = tok
+                    if (sub(/^-[rseE]*a/, "", opt) && opt != "") {
+                        nm = fo_strip_name_glue(opt)
+                        if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                        if (nm != "") varmap[nm] = AMBIG
+                        continue
+                    }
+                    if (tok ~ /^-[rseE]*[dinNptu]$/) { q++; continue }
+                } else if (cmd == "mapfile" || cmd == "readarray") {
+                    if (tok ~ /^-[t]*[dnOsuCc]$/) { q++; continue }
+                }
+                continue
+            }
+            nm = fo_strip_name_glue(tok)
+            if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+            if (nm != "") varmap[nm] = AMBIG
+        }
+    }
+    # fo_forget_printf(T, from, to) -- AMBIG any variable bound by `printf -v`,
+    # covering both standalone `-v NAME` and glued `-vNAME`, with or without
+    # subscripts, redirections, quoting or dynamic targets.
+    function fo_forget_printf(T, from, to,   q, nj, tok, rp, opt, target, nm, c1, c2) {
+        for (q = from; q <= to; q++) {
+            nj = cd_redir_skip(T, q, to)
+            if (nj == -1) { fo_clear_vars(); return }
+            if (nj != q) { q = nj - 1; continue }
+            tok = T[q]
+            rp = redir_pos(tok)
+            if (rp > 0) tok = substr(tok, 1, rp - 1)
+            if (tok == "") continue
+            opt = cmdword_static(tok)
+            if (!CMDW_UNKNOWN && opt == "--") break
+            if (!CMDW_UNKNOWN && opt == "-v") {
+                if (q < to) {
+                    nm = fo_strip_name_glue(T[q + 1])
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                    if (nm != "") varmap[nm] = AMBIG
+                    q++
+                }
+                continue
+            }
+            if (!CMDW_UNKNOWN && substr(opt, 1, 2) == "-v" && length(opt) > 2) {
+                nm = fo_strip_name_glue(substr(opt, 3))
+                if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                if (nm != "") varmap[nm] = AMBIG
+                continue
+            }
+            if (CMDW_UNKNOWN) {
+                target = tok
+                if (length(target) >= 2) {
+                    c1 = substr(target, 1, 1); c2 = substr(target, length(target), 1)
+                    if ((c1 == DQ1 && c2 == DQ1) || (c1 == SQ1 && c2 == SQ1)) target = substr(target, 2, length(target) - 2)
+                }
+                if (substr(target, 1, 2) == "-v" && length(target) > 2) {
+                    nm = fo_strip_name_glue(substr(target, 3))
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                    if (nm != "") varmap[nm] = AMBIG
+                    continue
+                }
+            }
+        }
+    }
+    # fo_check_rebind(T, m, seg, base_fonly) -- keep varmap fail-closed across
+    # every non-git segment that can rebind or shadow a shell variable. Strips
+    # compound/function/negation prefixes, leading redirections, assignment
+    # prefixes and wrapper builtins before inspecting the actual builtin.
+    function fo_check_rebind(T, m, seg, base_fonly,   s, ns, stripped, bw, brp, bq, decl_fonly, decl_poison, opt, v, rk) {
+        # Automatic fd redirection `{VAR}>...` on any command mutates VAR.
+        for (s = 1; s <= m; s++) {
+            if (match(T[s], /^\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/)) {
+                v = substr(T[s], 2, RLENGTH - 3)
+                varmap[v] = AMBIG
+            }
+        }
+        s = 1
+        stripped = 0
+        while (s <= m) {
+            if (T[s] == "if" || T[s] == "then" || T[s] == "elif" || T[s] == "else" || \
+                T[s] == "do" || T[s] == "while" || T[s] == "until" || T[s] == "!" || T[s] == "{") {
+                stripped = 1; s++; continue
+            }
+            if (T[s] == "function") {
+                stripped = 1; s++
+                if (s <= m) {
+                    bw = T[s++]; sub(/\(\)$/, "", bw)
+                    FN[bw] = 1
+                }
+                if (s <= m && T[s] == "()") s++
+                continue
+            }
+            if (T[s] ~ /^[A-Za-z_][A-Za-z0-9_.:+@%-]*\(\)$/) {
+                FN[substr(T[s], 1, length(T[s]) - 2)] = 1
+                stripped = 1; s++; continue
+            }
+            if (s < m && T[s] ~ /^[A-Za-z_][A-Za-z0-9_.:+@%-]*$/ && T[s + 1] == "()") {
+                FN[T[s]] = 1
+                stripped = 1; s += 2; continue
+            }
+            ns = cd_redir_skip(T, s, m)
+            if (ns == -1) { fo_clear_vars(); return }
+            if (ns != s) { stripped = 1; s = ns; continue }
+            break
+        }
+        if (s > m) return
+        if (stripped) {
+            bq = s
+            while (bq <= m && T[bq] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) bq++
+            if (bq > s) {
+                rk = bq
+                while (rk <= m) {
+                    ns = cd_redir_skip(T, rk, m)
+                    if (ns == -1 || ns == rk) break
+                    rk = ns
+                }
+                if (rk > m) {
+                    fo_record_assign_words(T, s, bq - 1, 1, 0)
+                    return
+                }
+                for (ns = s; ns < bq; ns++) {
+                    fo_note_lookup_prefix(T[ns])
+                    if (T[ns] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(T, ns, ns, 1, 0)
+                }
+                s = bq
+                if (s > m) return
+            }
+            while (s <= m) {
+                bw = cmdword_static(T[s])
+                if (CMDW_UNKNOWN) { fo_clear_vars(); return }
+                if (bw == "command" || bw == "builtin" || bw == "exec" || bw == "noglob" || bw == "time") {
+                    s++
+                    while (s <= m && T[s] ~ /^-/) s++
+                    continue
+                }
+                break
+            }
+            if (s > m) return
+        }
+        bw = T[s]
+        brp = redir_pos(bw)
+        if (brp > 0) bw = substr(bw, 1, brp - 1)
+        if (bw == "") return
+        if (substr(bw, 1, 2) == "((") {
+            fo_forget_mentions(seg)
+            return
+        }
+        bw = cmdword_static(bw)
+        if (CMDW_UNKNOWN) { fo_clear_vars(); return }
+        if (bw == "unset" || bw == "read" || bw == "mapfile" || bw == "readarray" || \
+            bw == "for" || bw == "getopts" || bw == "select") {
+            fo_forget_vars(T, s + 1, m, bw, seg)
+        } else if (bw == "eval" || bw == "source" || bw == "." || (bw in FN)) {
+            fo_clear_vars()
+        } else if (bw == "hash" || bw == "alias" || bw == "enable") {
+            fo_lookup_dirty = 1
+        } else if (bw == "export" || bw == "local" || bw == "declare" || bw == "typeset" || bw == "readonly") {
+            # Allowlist only declaration forms whose scope and value-preserving
+            # semantics are portable across bash 3.2/5 and zsh: plain export,
+            # plain readonly (with sticky poison for later rebinds), and
+            # declare/typeset with no flags or only -x / --. Top-level local
+            # fails, and any other flag (-i/-l/-u/-n/-a/-A/-p/-f/-g/+/invalid)
+            # either transforms the value or can fail, so it fails closed and
+            # poisons sticky attributes on the named variables.
+            decl_fonly = (base_fonly || stripped || bw == "local")
+            decl_poison = (bw == "readonly")
+            for (bq = s + 1; bq <= m; bq++) {
+                ns = cd_redir_skip(T, bq, m)
+                if (ns == -1 || ns != bq || redir_pos(T[bq]) > 0) { decl_fonly = 1; break }
+            }
+            for (bq = s + 1; bq <= m; bq++) {
+                ns = cd_redir_skip(T, bq, m)
+                if (ns > bq) { bq = ns - 1; continue }
+                if (T[bq] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) break
+                opt = cmdword_static(T[bq])
+                # A nameref can redirect every subsequent assignment or builtin
+                # write to a different name, including a name assigned later.
+                if (bw ~ /^(declare|typeset|local)$/ && (CMDW_UNKNOWN || opt ~ /^-[^-]*n/)) {
+                    fo_clear_vars()
+                    fo_has_nameref = 1
+                    return
+                }
+                if (CMDW_UNKNOWN) { decl_fonly = 1; decl_poison = 1; break }
+                if (opt == "--") { bq++; break }
+                if (opt ~ /^[-+]/) {
+                    if ((bw == "declare" || bw == "typeset") && opt ~ /^-x+$/) continue
+                    decl_fonly = 1
+                    decl_poison = 1
+                    continue
+                }
+                break
+            }
+            fo_record_assign_words(T, bq, m, decl_fonly, decl_poison)
+        } else if (bw == "printf") {
+            fo_forget_printf(T, s + 1, m)
+        } else if (bw == "let") {
+            fo_forget_mentions(seg)
+        } else if (bw == "coproc") {
+            varmap["COPROC"] = AMBIG
+            if (s + 1 <= m) {
+                v = fo_strip_name_glue(T[s + 1])
+                if (v != "") varmap[v] = AMBIG
+            }
+        } else if (bw == "wait") {
+            for (bq = s + 1; bq <= m; bq++) {
+                if (T[bq] == "-p" && bq < m) {
+                    v = fo_strip_name_glue(T[bq + 1])
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                    if (v != "") varmap[v] = AMBIG
+                    bq++
+                } else if (T[bq] ~ /^-p.+/) {
+                    v = fo_strip_name_glue(substr(T[bq], 3))
+                    if (FO_NAME_UNDEC) { fo_clear_vars(); return }
+                    if (v != "") varmap[v] = AMBIG
+                }
+            }
+        } else if (bw == "set") {
+            for (bq = s + 1; bq <= m; bq++) {
+                ns = cd_redir_skip(T, bq, m)
+                if (ns == -1) { fo_phys_uncertain = 1; break }
+                if (ns > bq) { bq = ns - 1; continue }
+                opt = cmdword_static(T[bq])
+                if (CMDW_UNKNOWN) { fo_phys_uncertain = 1; break }
+                if (opt == "--" || opt == "-") break
+                if (opt !~ /^[-+]/) break
+                if (opt ~ /^-[^-]*P/) fo_phys_uncertain = 1
+                if (opt ~ /^-[^-]*o$/ && bq < m) {
+                    v = cmdword_static(T[bq + 1])
+                    if (CMDW_UNKNOWN || v == "physical") fo_phys_uncertain = 1
+                    bq++
+                }
+            }
+        } else if (bw == "setopt") {
+            fo_phys_uncertain = 1
+        }
+    }
+    # Track shell grammar only to decide whether a path binding can escape
+    # this segment. The force-command scanner still visits every ml_segment,
+    # including the commands inside substitutions.
+    function fo_track_scope(W, nw,   w, tok, rp, cmdpos, scoped) {
+        cmdpos = 1
+        scoped = (fo_level > 0)
+        for (w = 1; w <= nw; w++) {
+            tok = W[w]
+            if (tok == "(") {
+                fo_close[++fo_level] = ")"
+                scoped = 1; cmdpos = 1
+            } else if (tok == ")") {
+                # Array and arithmetic parentheses have their own openers.
+                # A case pattern terminator cannot close an enclosing subshell.
+                if (fo_close[fo_level] == ")") fo_level--
+                cmdpos = 1
+            } else if (cmdpos) {
+                rp = redir_pos(tok)
+                if (rp > 1) tok = substr(tok, 1, rp - 1)
+                if (tok == "time") {
+                    if (W[w + 1] == "-p") w++
+                    if (W[w + 1] == "--") w++
+                    continue
+                }
+                if (tok ~ /^(then|elif|else|do|!)$/) continue
+                if (tok == "if") fo_close[++fo_level] = "fi"
+                else if (tok ~ /^(while|until|for|select)$/) fo_close[++fo_level] = "done"
+                else if (tok == "case") fo_close[++fo_level] = "esac"
+                else if (tok == "{") fo_close[++fo_level] = "}"
+                else if (fo_level && tok == fo_close[fo_level]) fo_level--
+                else { cmdpos = 0; continue }
+                scoped = 1
+                cmdpos = (tok ~ /^(if|while|until)$/ || tok == "{")
+            }
+        }
+        return scoped
+    }
+    # A builtin no-op with literal arguments, or a bare wait after already
+    # checked jobs, cannot change the checkout. Redirections and expansions can.
+    function fo_inert_segment(T, m,   first, q) {
+        first = 1
+        if (T[1] ~ /^[A-Za-z_][A-Za-z0-9_]*\(\)$/ && T[2] == "{") first = 3
+        if (first > m || (m == 1 && T[1] == "}" && fo_scoped[i])) return 1
+        if (T[first] in FN) return 0
+        if (T[first] == "wait") return first == m
+        if (T[first] !~ /^(:|true|false)$/) return 0
+        for (q = first + 1; q <= m; q++) {
+            if (redir_pos(T[q])) return 0
+            cmdword_static(T[q])
+            if (CMDW_UNKNOWN) return 0
+        }
+        return 1
+    }
+    # Annotate outer list boundaries once. Inner separators remain visible
+    # to operation detection but cannot end a foreground/background list.
+    function fo_mark_lists(buf, SK, n,   first, j, last, W, nw, k, op, continued, marked) {
+        first = 1
+        for (j = 1; j <= n; j = last + 1) {
+            nw = shell_words(buf, W, j, SK)
+            last = SW_LAST
+            # If word boundaries are ambiguous, even the earlier operands of
+            # this list could be backgrounded. Continue detecting operations,
+            # but stop deriving path proofs from here.
+            if (SW_OPEN || SW_UNCERTAIN) {
+                for (k = first; k <= n; k++) fo_scoped[k] = 1
+                return
+            }
+            # Count words in the entire outer command, including a split
+            # cd/pwd capture. A sibling substitution or redirection could
+            # change the filesystem before the captured directory is used.
+            if (W[nw] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
+                (nw == 1 || (W[1] ~ /^(export|readonly|declare|typeset)$/ &&
+                (nw == 2 || (nw == 3 && W[2] ~ /^(--|-x)$/))))) fo_single_binding[j] = 1
+            if (fo_track_scope(W, nw)) fo_scoped[j] = 1
+            for (k = j + 1; k <= last; k++) fo_scoped[k] = 1
+            if (SW_ARITH != "") fo_arithmetic[j] = SW_ARITH
+
+            op = SK[last + 1]
+            if (op == "B") {
+                for (k = (first > marked ? first : marked + 1); k <= last; k++) fo_background[k] = 1
+                marked = last
+            }
+            if (nw) continued = 0
+            if (op == "A" || op == "O" || op == "P") continued = 1
+            if (!fo_level && (op == "S" || op == "B" || (op == "N" && !continued))) first = last + 1
+        }
+    }
     BEGIN {
         SEP = sprintf("%c", 31)  # US (unit separator) — non-whitespace so bash
                                  # read does not trim an empty cpath.
         buf = ""
-        curcwd = startcwd
         UNK = unknown_cwd()
+        curcwd = checked_path(ENVIRON["FO_START_CWD"])
+        home = ENVIRON["FO_HOME"]
+        fo_fs_stable = fo_cd_only
         # cpath sentinel for a force op whose git word, global option or
         # subcommand cannot be decoded statically (repo#612). Must stay
         # byte-equal to the shell-side _LOOM_UNDECODABLE_FORCE_OP.
         FO_UNDEC = sprintf("%c", 14) "LOOM_UNDECODABLE_FORCE_OP"
         SQ1 = sprintf("%c", 39)
+        DQ1 = sprintf("%c", 34)
+        BQ1 = sprintf("%c", 96)
+        # loom#6152: varmap / cd_proven / the open NAME=$(cd <path>) carry
+        # (loom#9312). AMBIG marks a name whose value this scan cannot trust.
+        split("", varmap)
+        nshell = split(ENVIRON["FO_SHELL_PARAMS"], shell_names)
+        for (j = 1; j <= nshell; j++) fo_attr_poison[shell_names[j]] = 1
+        AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
+        cd_proven = 0
+        fo_env_dirty = 0
+        pending_cdpwd_name = ""
+        pending_cdpwd_path = ""
+        pending_cdpwd_bt = 0
     }
     # Slurp the whole (possibly multi-line) command, then segment ONCE with the
     # shared quote-aware lexer (#71) so a multi-line quoted DATA literal whose
@@ -2960,18 +4052,75 @@ parse_force_ops() {
     END {
         n = ml_segment(buf, segs)
         flow_ml_kinds(buf, n, SK)
+        fo_mark_lists(buf, SK, n)
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
+            if (sub(/^sudo[ \t]+/, "", seg)) { fo_cd_only = 0; fo_fs_stable = 0 }
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context shared with the other cwd
             # trackers (see flow_begin / flow_cd in _CDWORD_AWK).
-            if (flow_begin(SK[i], seg)) curcwd = UNK
+            if (flow_begin(SK[i], seg)) { curcwd = UNK; cd_proven = 0 }
             kb = FL_EFF
-            m = split(seg, toks, /[ \t]+/)
+            m = shell_words(seg, toks)
             if (m == 0) continue
+            # A stripped comment can leave an empty segment between commands.
+            fo_command_count++
             flow_track(seg)
+            cdk = cd_word_class(toks, m, 1)
+            # Carry preflight filesystem evidence only through plain cd,
+            # proven single assignments and inert syntax. Other commands
+            # can change which directory a subsequent lookup reaches.
+            fo_prefix_stable = fo_fs_stable
+            fetch_operand = next_fetch_operand
+            next_fetch_operand = ""
+            fo_capture_ok = (fo_prefix_stable && fo_single_binding[i])
+            fo_fs_stable = (fo_prefix_stable && fo_inert_segment(toks, m))
+            # Read a preflight file only after a prefix of plain literal cd
+            # commands. Another command or a sibling assignment can change it.
+            fo_file_capture_ok = (fo_cd_only && cd_proven && !SW_OPEN && \
+                (m == 1 || (m == 2 && toks[1] ~ /^(export|readonly|declare|typeset)$/)))
+            fo_cd_only = (fo_cd_only && cdk == "cd" && CDW_IDX == 1 && static_path_word(CDW_ARG, fo_home()) != UNK)
+            fo_in_bg = fo_background[i]
+            if (i in fo_arithmetic) fo_forget_mentions(fo_arithmetic[i])
+            # loom#9312: the previous non-empty segment left an OPEN
+            # NAME=$(cd <path> half. This one must be its pwd) / pwd` close,
+            # and only across a && / ; / newline split (loom#9405): a pipe or
+            # background split runs pwd in another shell and || skips it, so
+            # NAME is then the outer cwd or empty -- never the captured path.
+            # A refused close poisons the name too: the shell DID reassign it,
+            # and an earlier value must not survive into an allow.
+            if (pending_cdpwd_name != "") {
+                cseg = segs[i]
+                sub(/^[ \t]+/, "", cseg)
+                sub(/[ \t]+$/, "", cseg)
+                cdpwd_closed = 0
+                if (match(cseg, (pending_cdpwd_bt ? "^pwd[ \t]*`" : "^pwd[ \t]*\\)"))) {
+                    crest = substr(cseg, RSTART + RLENGTH)
+                    if (crest == "" || crest == DQ1) cdpwd_closed = 1
+                }
+                if (SK[i] != "A" && SK[i] != "S" && SK[i] != "N") cdpwd_closed = 0
+                if (cdpwd_closed) {
+                    cdpwd_dir = fo_logical_cd(curcwd, pending_cdpwd_path)
+                    after_close = flow_next_kind(SK, i, n)
+                    varmap[pending_cdpwd_name] = (cdpwd_dir == UNK || after_close == "P" || after_close == "B" || after_close == "O" || fo_in_bg) ? AMBIG : cdpwd_dir
+                    # Only a stable prefix and a lone assignment can open
+                    # this capture. The verified pwd close completes it.
+                    fo_fs_stable = (varmap[pending_cdpwd_name] != AMBIG)
+                    pending_cdpwd_name = ""
+                    continue
+                }
+                varmap[pending_cdpwd_name] = AMBIG
+                pending_cdpwd_name = ""
+            }
+            # The close above is inside a captured command. Only an outer
+            # list boundary joins the taken and skipped assignment paths.
+            if (kb != "A") {
+                for (nm in fo_before_chain) {
+                    if (varmap[nm] != fo_before_chain[nm]) varmap[nm] = AMBIG
+                    delete fo_before_chain[nm]
+                }
+            }
             # cd-TRACKING (#350): thread a `cd DIR &&`/`cd DIR;` prefix earlier
             # in the SAME compound command through to later force-op segments —
             # mirrors extract_write_targets()/resolve_stash_cwd()s identical
@@ -2993,23 +4142,26 @@ parse_force_ops() {
             # repo#612: an "unknown" segment is NOT skipped. Its command word
             # may itself be git (`$G reset --hard`), so it falls through to
             # the classification below, which fails closed on it.
-            cdk = cd_seg_class(seg)
-            if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK }
+            if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK; cd_proven = 0 }
             if (cdk == "cd") {
-                if (flow_cd(kb, flow_next_kind(SK, i, n))) { curcwd = UNK; continue }
-                cdtok = CDW_ARG
-                if (cdtok != "" && cdtok != "-") {
-                    cdarg = expand_cd_arg(cdtok, home)
-                    cdclass = strip_cd_quoting(cdarg)
-                    cdbase = curcwd
-                    if (cdclass ~ /^\//) {
-                        curcwd = cdarg
-                    } else if (curcwd != "" && curcwd != UNK) {
-                        curcwd = curcwd "/" cdarg
-                    }
-                    # repo#625: a cd to a missing directory fails and stays put
-                    if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
+                if (fo_scoped[i] || skip_assign_words(seg) > 1 || \
+                    flow_cd(kb, fo_in_bg ? "B" : flow_next_kind(SK, i, n))) {
+                    curcwd = UNK; cd_proven = 0; continue
                 }
+                cdbase = curcwd
+                cddir = fo_path_operand(CDW_ARG)
+                fo_cwd_from_binding = (fo_saved_operand != "" || (fo_cwd_from_binding && cddir !~ /^\//))
+                if (!fo_prefix_stable || fo_cd_operand_uncertain(cddir, CDW_ENDOPTS)) {
+                    curcwd = UNK
+                } else if (CDW_PHYS) {
+                    curcwd = fo_physical_dir(fo_join_path(cdbase, cddir))
+                } else {
+                    curcwd = fo_logical_cd(cdbase, cddir)
+                }
+                # cd_proven (loom#6724/#7532): the tracked cwd was set by a cd
+                # this scan followed, not merely seeded from the invocation cwd.
+                cd_proven = (curcwd != "" && curcwd != UNK)
+                fo_fs_stable = cd_proven
                 continue
             }
             # repo#612: the command word, the global options, the subcommand
@@ -3029,6 +4181,16 @@ parse_force_ops() {
             # select the repository and work tree exactly like --git-dir and
             # --work-tree (repo#202/#204 precedent in resolve_stash_cwd()).
             aoff = skip_assign_words(seg)
+            # loom#6152: a PURE assignment segment (nothing but NAME=value
+            # words) takes effect before the next segment runs, so its
+            # statically known values may feed a later $NAME. Inside an opaque
+            # or conditional construct, subshell, pipeline or background list,
+            # record only as AMBIG (poison prior values without proving new
+            # ones). An assignment PREFIX (`F=1 cmd ...`) is deliberately NOT
+            # recorded: the "$F" of cmd itself is expanded from the OUTER value,
+            # and the prefix does not outlive cmd.
+            fo_fonly = (FL_OPQ > 0 || fo_scoped[i] || (i in fo_arithmetic) || fo_has_nameref || kb == "O" || kb == "P" || flow_next_kind(SK, i, n) == "P" || fo_in_bg)
+            if (aoff > 1 && substr(seg, aoff) ~ /^[ \t]*$/) fo_record_assigns(substr(seg, 1, aoff - 1), fo_fonly)
             if (aoff > length(seg)) continue
             envgd_raw = ""; envwt_raw = ""; envgd_set = 0; envwt_set = 0
             # An appending GIT_DIR+=x depends on the inherited value, so its
@@ -3036,6 +4198,7 @@ parse_force_ops() {
             if (aoff > 1) {
                 na = shell_words(substr(seg, 1, aoff - 1), AW)
                 for (a = 1; a <= na; a++) {
+                    fo_note_lookup_prefix(AW[a])
                     if (AW[a] ~ /^GIT_DIR\+?=/) { envgd_raw = AW[a]; sub(/^GIT_DIR\+?=/, "", envgd_raw); envgd_set = 1; if (AW[a] ~ /^GIT_DIR\+=/) envgd_raw = "$" }
                     else if (AW[a] ~ /^GIT_WORK_TREE\+?=/) { envwt_raw = AW[a]; sub(/^GIT_WORK_TREE\+?=/, "", envwt_raw); envwt_set = 1; if (AW[a] ~ /^GIT_WORK_TREE\+=/) envwt_raw = "$" }
                 }
@@ -3060,6 +4223,24 @@ parse_force_ops() {
                 m = shell_words(substr(rseg, skip_assign_words(rseg)), T)
             }
             if (m == 0) continue
+            if (aoff > 1) {
+                # Array literal (`NAME=(a b)`) or pure assignment with trailing
+                # redirections (`NAME=/x >/dev/null`): both mutate NAME in THIS
+                # shell even though tokens follow skip_assign_words().
+                for (a = 1; a <= na; a++) {
+                    if (AW[a] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) fo_record_assign_words(AW, a, a, 1, 0)
+                }
+                rk = 1
+                while (rk <= m) {
+                    rnext = cd_redir_skip(T, rk, m)
+                    if (rnext == -1 || rnext == rk) break
+                    rk = rnext
+                }
+                if (rk > m) {
+                    fo_record_assign_words(AW, 1, na, 1, 0)
+                    continue
+                }
+            }
             # repo#633: look through command / env / exec / nice / nohup /
             # time / builtin / noglob (and a sudo behind one of them) to the
             # word they run, so `env git reset --hard` is the same force op
@@ -3069,6 +4250,7 @@ parse_force_ops() {
             if (FW_NOTRUN) continue
             if (FW_UNDEC) {
                 if (fo_undec_hit(T, m)) print FO_UNDEC SEP "@HEAD@"
+                fo_clear_vars()     # what runs here is unknown: it may assign
                 continue
             }
             if (fs > m) continue
@@ -3082,9 +4264,17 @@ parse_force_ops() {
                 # fail closed when a decoded push/reset word AND a force flag
                 # follow it.
                 if (fo_any_sub(T, 2, m) && fo_any_force(T, 2, m)) print FO_UNDEC SEP "@HEAD@"
+                fo_clear_vars()     # or anything else, a function included
                 continue
             }
-            if (gw != "git") continue
+            if (gw != "git") {
+                # loom#6152: an external command cannot touch the variables of
+                # THIS shell, but shell builtins and compound constructs can, so
+                # each is modelled conservatively -- a value the shell may have
+                # changed or shadowed is never trusted afterwards.
+                fo_check_rebind(T, m, seg, fo_fonly)
+                continue
+            }
             # Walk the global options between `git` and the subcommand with
             # their real arity (git.c handle_options): -C, -c, --git-dir,
             # --work-tree, --namespace, --super-prefix, --config-env and
@@ -3101,6 +4291,9 @@ parse_force_ops() {
             # the loop. A command-line flag overrides the environment, and a
             # later flag overrides an earlier one.
             proccwd = FW_CWD
+            # A shell cd through a saved path can feed Git without a -C.
+            uses_binding = fo_cwd_from_binding
+            stale_binding = (uses_binding && !fo_prefix_stable)
             gd_raw = envgd_raw; gd_set = envgd_set
             wt_raw = envwt_raw; wt_set = envwt_set
             undec = 0
@@ -3125,7 +4318,11 @@ parse_force_ops() {
                 if (CMDW_UNKNOWN) { undec = 1; break }
                 if (t == "-C") {
                     if (k + 1 > m) break
-                    proccwd = fo_join(proccwd, T[k + 1])
+                    proccwd = fo_join_path(proccwd, fo_path_operand(T[k + 1]))
+                    if (fo_saved_operand != "") {
+                        uses_binding = 1
+                        if (!fo_prefix_stable && T[k + 1] != fetch_operand) stale_binding = 1
+                    }
                     k += 2; continue
                 }
                 if (t == "--git-dir" || t == "--work-tree") {
@@ -3156,6 +4353,14 @@ parse_force_ops() {
                 if (fo_any_force(T, k + 1, m)) print FO_UNDEC SEP "@HEAD@"
                 continue
             }
+            # #9885: a lone pwd binding followed by a plain fetch in that
+            # directory preserves its checkout for the next Git command.
+            # Never renew the general filesystem proof or trust new captures.
+            if (plain_fetch && fo_command_count == 2 && fo_start_pwd_binding && fo_prefix_stable && !fo_fonly &&
+                toks[1] == "git" && toks[2] == "-C" && toks[4] == "fetch" &&
+                toks[5] == "origin" && m == 5 && fs == 1 && aoff == 1 &&
+                fo_lookup_stable("git") && fo_saved_operand == ENVIRON["FO_START_CWD"])
+                next_fetch_operand = toks[3]
             if (subcmd != "push" && subcmd != "reset") continue
             # Resolve the repository / work-tree selectors against the final
             # process cwd. Anything that cannot be resolved statically makes
@@ -3164,7 +4369,9 @@ parse_force_ops() {
             # given, and the work tree when none is given); gdir / wtree are
             # emitted as extra fields so the caller resolves the branch from
             # the repository git will really use.
-            cpath = proccwd
+            # The binding proves the path text. Looking up its checkout and
+            # branch requires evidence that is still current at the force op.
+            cpath = (stale_binding || (uses_binding && !fo_plain_use())) ? UNK : proccwd
             gdir = ""; wtree = ""
             if (gd_set) gdir = fo_join(proccwd, gd_raw)
             if (wt_set) wtree = fo_join(proccwd, wt_raw)
@@ -3246,7 +4453,7 @@ parse_force_ops() {
                 }
             }
         }
-    }'
+    }')
 }
 
 # Redact the quoted VALUES of known text-carrying flags (--body, -m/--message,
@@ -3316,15 +4523,15 @@ dequote_inert_spans() {
     END {
         s = buf
         out = ""
-        n = length(s)
+        n = split(s, C, "")
         i = 1
         while (i <= n) {
-            c = substr(s, i, 1)
+            c = C[i]
             if (c == DQ || c == SQ) {
                 # Find the matching close quote.
                 endpos = 0
                 for (j = i + 1; j <= n; j++) {
-                    if (substr(s, j, 1) == c) { endpos = j; break }
+                    if (C[j] == c) { endpos = j; break }
                 }
                 if (endpos == 0) {
                     # Unterminated: emit the rest verbatim and stop.
@@ -3423,7 +4630,7 @@ dequote_inert_spans() {
 # the shape above is the one this repo's own role prompts prescribe.
 #
 # This is closely related to `.loom/hooks/guard-destructive-generic.sh`'s own
-# mask_flag_cat_heredocs() (vendored from upstream Repo Skills rjwalters/repo
+# mask_flag_cat_heredocs() (vendored from upstream Repo Skills 2AMLogic/repo
 # #5216, which independently closed conditions 1-4 of this same gap) — this
 # port additionally carries condition 5 (#317's AC #3 nested-smuggling floor);
 # keep the two files' behavior in sync.
@@ -3678,9 +4885,8 @@ strip_literal_text() {
 # $1 = command string. $2 = non-empty to enable the query sinks (absent/empty
 # keeps the historical echo/printf-only behaviour).
 #
-# CONTRACT (repo#434): when $2 enables the query sinks, $1 MUST be the RAW
-# command, not a copy another masking pass has already redacted. The vetoes
-# below are text checks — they can only refuse what they can still SEE — so a
+# When $2 enables query sinks, each candidate command must still have its
+# original arguments for the veto checks below (repo#434). For example, a
 # copy in which strip_literal_text() has already blanked a `--title "… -i …"`
 # value hides the very `-i` the sed veto exists to catch, and admits as an inert
 # query sink a command the veto was meant to refuse. strip_literal_text()'s
@@ -3772,14 +4978,14 @@ strip_datasink_literals() {
     END {
         s = buf
         n = length(s)
-        subst_depth(s, sdep)   # per-byte `$( )`/backtick depth (repo#439, #453)
+        subst_depth(s, sdep, sdq, C)   # Populate depth, quote flags and characters in the same pass.
         out = ""
         i = 1
         atcmd = 1     # at the start of a simple command (command-word position)
         sink = 0      # inside an echo/printf data-sink command
         redir = 0     # the previous token was a redirection operator (repo#197)
         while (i <= n) {
-            c = substr(s, i, 1)
+            c = C[i]
             # A shell separator resets to command-word position.
             if (c == ";" || c == "&" || c == "|" || c == "\n") {
                 out = out c; i++; atcmd = 1; sink = 0; redir = 0; continue
@@ -3803,7 +5009,7 @@ strip_datasink_literals() {
                 tok = ""
                 j = i
                 while (j <= n) {
-                    cc = substr(s, j, 1)
+                    cc = C[j]
                     if (cc == " " || cc == "\t" || cc == ";" || cc == "&" || cc == "|" || cc == "\n") break
                     tok = tok cc
                     j++
@@ -3877,7 +5083,7 @@ strip_datasink_literals() {
                 # trusted_close() uses, so `\\"` (escaped BACKSLASH, live
                 # quote) still closes.
                 for (j = i + 1; j <= n; j++) {
-                    if (substr(s, j, 1) == qc && !(qc == DQ && bs_escaped(s, j)) && \
+                    if (C[j] == qc && !(qc == DQ && bs_escaped(s, j)) && \
                         (qc != DQ || sdep[j] == sdep[i])) { ci = j; break }
                 }
                 # Redact only when the depth-matched close AGREES with the
@@ -3903,7 +5109,7 @@ strip_datasink_literals() {
                 # source), while leaving BOTH escape-blind is the #548 bypass.
                 cn = 0
                 for (j = i + 1; j <= n; j++) {
-                    if (substr(s, j, 1) == qc && !(qc == DQ && bs_escaped(s, j))) { cn = j; break }
+                    if (C[j] == qc && !(qc == DQ && bs_escaped(s, j))) { cn = j; break }
                 }
                 if (cn != ci) ci = 0
                 if (ci == 0) {
@@ -4055,6 +5261,236 @@ mask_ask_positional_args() {
     }'
 }
 
+# Commit a redaction only after the masker succeeds. A failed masker can emit
+# partial output, and a successful masker can legitimately emit nothing.
+apply_scan_mask() {
+    local scan_name="$1" masker="$2" masked
+    shift 2
+    if masked=$("$masker" "${!scan_name}" "$@"); then
+        printf -v "$scan_name" '%s' "$masked"
+    fi
+}
+
+# Mask a leading standalone quoted assignment (loom#6269/#7498). Check its
+# boundaries and any later reads in the original command: earlier redactions
+# may have hidden a consumer. A command argument or environment prefix passes
+# the value to a process even when the shell never expands the variable.
+mask_catastrophic_var_assignment() {
+    printf '%s' "$1" | ORIG_COMMAND_FOR_READ_CHECK="$2" awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    function masked(s, orig,    prefix, name, start, qc, i, inner, tail) {
+        if (!match(orig, /^[ \t\n]*(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=/)) return s
+        prefix = substr(orig, 1, RLENGTH)
+        start = RLENGTH + 1
+        qc = substr(orig, start, 1)
+        if (qc != "\"" && qc != sprintf("%c", 39)) return s
+        for (i = start + 1; i <= length(orig); i++) {
+            if (substr(orig, i, 1) == qc && !(qc == "\"" && bs_escaped(orig, i))) break
+        }
+        if (i > length(orig) || substr(s, 1, i) != substr(orig, 1, i)) return s
+        tail = substr(orig, i + 1)
+        if (tail !~ /^[ \t]*([;\n]|$)/) return s
+
+        name = prefix
+        sub(/^[ \t\n]*(export[ \t]+)?/, "", name)
+        sub(/=$/, "", name)
+        # Assigning to an inherited environment variable preserves its export.
+        if ((prefix ~ /export[ \t]/ || name in ENVIRON) && tail !~ /^[ \t\n;]*$/) return s
+        inner = substr(orig, start + 1, i - start - 1)
+        if (has_live_subst(inner) || inner ~ ("\\$\\{?" name "([^A-Za-z0-9_]|$)") ||
+            tail ~ ("(^|[^A-Za-z0-9_])" name "([^A-Za-z0-9_]|$)")) return s
+        gsub(/./, "X", inner)
+        return prefix qc inner substr(s, i)
+    }
+    END { printf "%s", masked(buf, ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"]) }'
+}
+
+# Mask quoted word-list literals in a closed `for <var> in "<lit>" ...; do ...
+# done` loop when every reference to <var> inside the flat body feeds only
+# provably inert consumers (--search/--arg/--argjson, grep/rg/jq/
+# check-duplicate.sh, echo/printf quoted arg, or jq filter script after
+# --arg/--argjson), the loop ends the command, and the body has no nested
+# loops or shell re-parsers (loom#6002/#6069/#7288/#7498/#7515).
+mask_catastrophic_forloop_wordlist() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
+    BEGIN {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        buf = ""
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    function extract_varname(m,    tmp) {
+        tmp = m
+        sub(/^.*for[ \t]+/, "", tmp)
+        sub(/[ \t]+in[ \t]+$/, "", tmp)
+        return tmp
+    }
+    END {
+        s = buf
+        openre = "(^|[ \t\n;&|`(])for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]+"
+        out = ""
+        while (match(s, openre)) {
+            pre     = substr(s, 1, RSTART - 1)
+            matched = substr(s, RSTART, RLENGTH)
+            varname = extract_varname(matched)
+            cursor  = substr(s, RSTART + RLENGTH)
+
+            words_n = 0
+            delete word_q
+            delete word_inner
+            delete word_trail
+            while (1) {
+                qc = substr(cursor, 1, 1)
+                if (qc != DQ && qc != SQ) break
+                endpos = 0
+                for (i = 2; i <= length(cursor); i++) {
+                    if (substr(cursor, i, 1) == qc && !(qc == DQ && bs_escaped(cursor, i))) { endpos = i; break }
+                }
+                if (endpos == 0) break
+                words_n++
+                word_q[words_n] = qc
+                word_inner[words_n] = substr(cursor, 2, endpos - 2)
+                cursor = substr(cursor, endpos + 1)
+                trail = ""
+                while (substr(cursor, 1, 1) == " " || substr(cursor, 1, 1) == "\t") {
+                    trail = trail substr(cursor, 1, 1)
+                    cursor = substr(cursor, 2)
+                }
+                word_trail[words_n] = trail
+            }
+
+            verbatim = ""
+            for (wi = 1; wi <= words_n; wi++) {
+                verbatim = verbatim word_q[wi] word_inner[wi] word_q[wi] word_trail[wi]
+            }
+
+            bail = 0
+            if (words_n == 0) bail = 1
+            if (!bail && match(cursor, /^;?[ \t\n]*do([ \t\n]|$)/) == 0) bail = 1
+
+            body = ""
+            after_done = ""
+            if (!bail) {
+                do_head  = substr(cursor, RSTART, RLENGTH)
+                after_do = substr(cursor, RSTART + RLENGTH)
+                if (match(after_do, /(^|[ \t\n;&|`(])done([ \t\n;&|`)]|$)/) == 0) {
+                    bail = 1
+                } else {
+                    body = substr(after_do, 1, RSTART - 1)
+                    done_matched = substr(after_do, RSTART, RLENGTH)
+                    after_done = substr(after_do, RSTART + RLENGTH)
+                    # The final value survives the loop. A later command may
+                    # read it indirectly, even without a literal $var.
+                    tail = substr(done_matched, index(done_matched, "done") + 4) after_done
+                    if (tail !~ /^[ \t\n]*;?[ \t\n]*$/) bail = 1
+                }
+            }
+
+            if (!bail && (body ~ /(^|[ \t\n;&|`(])(for|while|until|eval|source)([ \t]|$)/ \
+                          || body ~ /(^|[ \t\n;&|`(])\.[ \t]+\$/ \
+                          || body ~ /(^|[ \t])(sh|bash|zsh|dash)[ \t]+-c([ \t]|$)/)) {
+                bail = 1
+            }
+
+            if (!bail) {
+                varref = "\\$\\{?" varname "\\}?"
+                btmp = body
+                found_any = 0
+                safe = 1
+                while (match(btmp, varref)) {
+                    matchtext = substr(btmp, RSTART, RLENGTH)
+                    nextchar  = substr(btmp, RSTART + RLENGTH, 1)
+                    if (matchtext !~ /\}$/ && nextchar ~ /[A-Za-z0-9_]/) {
+                        btmp = substr(btmp, RSTART + RLENGTH)
+                        continue
+                    }
+                    found_any = 1
+                    vpre = substr(btmp, 1, RSTART - 1)
+                    if (vpre !~ /(--search|--arg[ \t]+[A-Za-z_][A-Za-z0-9_]*|--argjson[ \t]+[A-Za-z_][A-Za-z0-9_]*)[ \t]*=?[ \t]*("(\\")?)?$/ \
+                        && vpre !~ /(grep|egrep|fgrep|rg|jq|\.\/\.loom\/scripts\/check-duplicate\.sh)([ \t]+-[A-Za-z0-9_-]+)*[ \t]+"?$/ \
+                        && vpre !~ /(^|[ \t\n;&|`(])(echo|printf)([ \t]+-[A-Za-z0-9_-]+)*[ \t]+["'"'"'][^"'"'"']*$/ \
+                        && vpre !~ /(^|[ \t\n;&|`(])jq([ \t]+-[A-Za-z0-9_-]+)*([ \t]+--arg(json)?[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+"[^"]*")*[ \t]+["'"'"'][^"'"'"']*$/) {
+                        safe = 0
+                    }
+                    btmp = substr(btmp, RSTART + RLENGTH)
+                }
+                if (!found_any || !safe) bail = 1
+            }
+
+            if (bail) {
+                out = out pre matched verbatim
+                s = cursor
+                continue
+            }
+
+            masked = ""
+            for (wi = 1; wi <= words_n; wi++) {
+                inner = word_inner[wi]
+                if (!has_live_subst(inner)) {
+                    gsub(/./, "X", inner)
+                }
+                masked = masked word_q[wi] inner word_q[wi] word_trail[wi]
+            }
+            out = out pre matched masked do_head body done_matched
+            s = after_done
+        }
+        out = out s
+        printf "%s", out
+    }'
+}
+
+# Strip whole-line `#`-prefixed shell comments from the catastrophic working
+# copy (loom#6394). Quote-aware across newlines (a `#`-prefixed line inside an
+# open quote is kept verbatim) and heredoc-conservative (any `<<` fails closed).
+mask_catastrophic_comment_lines() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK"'
+    BEGIN {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        buf = ""
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        s = buf
+        if (index(s, "<<") != 0) {
+            printf "%s", s
+        } else {
+            out = ""
+            n = length(s)
+            i = 1
+            mode = 0
+            atline = 1
+            while (i <= n) {
+                c = substr(s, i, 1)
+                if (mode == 0) {
+                    if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; atline = 0; i++; continue }
+                    if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; atline = 0; i++; continue }
+                    if (c == "\n") { out = out c; atline = !bs_escaped(s, i); i++; continue }
+                    if ((c == " " || c == "\t") && atline) { out = out c; i++; continue }
+                    if (c == "#" && atline) {
+                        while (i <= n && substr(s, i, 1) != "\n") i++
+                        continue
+                    }
+                    out = out c
+                    atline = 0
+                    i++
+                    continue
+                }
+                if (mode == 1) {
+                    if (c == SQ) mode = 0
+                    out = out c
+                    i++
+                    continue
+                }
+                if (c == DQ && !bs_escaped(s, i)) mode = 0
+                out = out c
+                i++
+            }
+            printf "%s", out
+        }
+    }'
+}
+
 # Return 0 (success) if ANY quote-aware segment's command word is a shell binary
 # (sh/bash/dash/zsh/ksh/csh/tcsh/fish/pwsh, with or without a leading path) OR a
 # pipeline consumer that can itself spawn a shell over its input (`xargs`,
@@ -4080,6 +5516,12 @@ mask_ask_positional_args() {
 # deliberately NOT matched, so the guard's own `echo '<json>' | guard-destructive.sh`
 # self-test still redacts and no longer false-blocks (#53). Emits "yes"/"no".
 command_has_shell_segment() {
+    # Every shell basename below ends in sh. Keep continued lines on the
+    # parser path in case a continuation joins pieces of a command word.
+    case "$1" in
+        *sh*|*xargs*|*parallel*|*$'\n'*) ;;
+        *) echo no; return ;;
+    esac
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK"'
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
@@ -4110,6 +5552,209 @@ command_has_shell_segment() {
     }'
 }
 
+# Mask the bodies of direct file-write heredocs (`cat > file <<'EOF' ... EOF`)
+# for the catastrophic scan (#9870) and the primary-checkout guard (#15487).
+# A fixture or note written with a QUOTED-delimiter heredoc used to deny when its body
+# merely mentions a catastrophic-tier phrase, even though that text is written
+# to a file and never executed. (The SQL-DDL half of #9870 was already fixed:
+# that check reads COMMAND_ASK_SCAN, which has its own heredoc pass.)
+#
+# THIS NARROWS THE UNGATED DENIAL FLOOR, so it is a WHOLE-COMMAND SINK
+# ALLOWLIST and nothing else. It is deliberately NOT a reuse of
+# mask_heredoc_bodies_selective(): that pass is an interpreter DENYLIST (it
+# masks every quoted heredoc except openers it recognises as interpreters), so
+# any sink nobody listed -- `ssh host <<'EOF'`, `psql db <<'EOF'`, `sudo -s`,
+# `xargs` -- would be masked here. Wrong polarity for the floor.
+#
+# Bodies are masked only when the ENTIRE command, line by line, is nothing but
+# blank lines and heredoc blocks that each satisfy ALL of:
+#
+#   1. OPENER LINE, IN FULL, is one bare `cat` with exactly one `>`/`>>`
+#      redirect and exactly one heredoc, in either order:
+#          cat > TARGET <<'DELIM'      cat <<'DELIM' > TARGET
+#      (`>>`, `<<-`, `<<"DELIM"` and optional blanks accepted). Anchored at
+#      both ends, so no other word, flag, argument, second redirect, fd
+#      number, pipe, `;`, `&`, `(`, `{`, `$(`, backtick, assignment prefix,
+#      wrapper (`sudo`, `env`, a path to cat) or line continuation can sit on
+#      the line. `tee` is excluded on purpose: it copies the body to stdout.
+#   2. DELIMITER IS QUOTED (single or double, both quotes present) and is
+#      [A-Za-z0-9_]+ -- so the outer shell performs NO expansion on the body.
+#      An unquoted or backslash-escaped delimiter never qualifies.
+#   3. TARGET IS A LITERAL PATH drawn from [A-Za-z0-9_./+@%,:-] only: no `$`,
+#      backtick, quote, glob, brace, `~`, `=`, `&`, space. It must not have a
+#      `dev`, `proc` or `..` path component (case-insensitively), so it cannot
+#      name /dev/stdout, /dev/fd/N, /dev/tcp/..., /proc/self/fd/N -- and it
+#      must also pass the ON-DISK proof in (5) below.
+#   4. THE BLOCK IS CLOSED by a line that is exactly DELIM, using the real
+#      shell rule (leading TABS stripped only for `<<-`). Terminating earlier
+#      or later than the shell does would misclassify live lines, so there is
+#      no best-effort matching here.
+#   5. THE TARGET PROVES INERT ON DISK (#9870 review). A literal token is a
+#      claim about TEXT, not about the filesystem: `cat > P` does not create
+#      P -- it OPENS whatever P already is. If an earlier command or an
+#      unrelated process left a FIFO at P, the body becomes that FIFO's
+#      reader's input (`bash </tmp/f`, `xargs -a /tmp/f`, a logger), and a
+#      symlink resolves to whichever object really sits at the end -- the
+#      body executes even though the command reads as a plain file write.
+#      mask_catastrophic_filesink_heredocs() therefore checks each opener
+#      target (resolved against the session cwd from the hook input when
+#      relative): the final component must NOT be a symlink, and must be
+#      either ABSENT (a fresh open creates a regular file or fails outright)
+#      or a plain REGULAR FILE (writing truncates bytes; it feeds nobody).
+#      FIFO, socket, device, directory, symlink and dangling link all leave
+#      the buffer unchanged, keeping the whole command visible to the
+#      catastrophic floor. Residual TOCTOU -- an object swapped in between
+#      this stat and the command's own open(2) -- requires a hostile local
+#      process already racing the guard and is accepted; it is unreachable
+#      without one.
+#
+# WHY WHOLE-COMMAND, and not "this one block looks fine" (which is what the
+# curated plan on #9870 proposed, with a "target basename appears nowhere
+# else" read check). Two same-command bypasses of the per-block rule:
+#   * QUOTE CONTEXT. A perfect-looking opener line can sit INSIDE a quoted
+#     string opened on an earlier line; the shell then sees no heredoc at all
+#     and the "body" is live text after the closing quote.
+#   * `cat` REBOUND. An earlier `cat() { bash; }` (or `hash -p`, an alias, a
+#     PATH prefix) makes the opener feed the body to an interpreter.
+# and one of the basename check: a file can be executed without being named
+# (`bash ./*.sh`, `for f in *`, `find -exec`). Requiring that NOTHING else is
+# in the command removes all three at once and needs no heuristics: the first
+# opener is at command position in a fresh shell, nothing can rebind `cat`,
+# and nothing exists that could read or execute what was written. The cost is
+# that `cat > f <<'EOF' ... EOF` followed by any other command keeps today's
+# behaviour (body visible, still denied if it mentions a catastrophic phrase).
+#
+# FAIL CLOSED: any line that is neither blank, a qualifying opener, part of a
+# qualifying closed body, nor its terminator returns the buffer UNCHANGED --
+# no partial masking, so a second heredoc that does not qualify leaves the
+# first one visible too. Line count and every non-body line are preserved, so
+# the two copies derived from COMMAND_NO_LITERAL_TEXT are unaffected.
+# Emit one record per closed block: opener line, terminator line, literal
+# destination (empty for a stdin-fed consumer). Discard all records on error.
+heredoc_filesink_blocks() {
+    # The PCM caller also knows the sanctioned stdin-fed writers read their
+    # text from stdin (#15487 verdict, #15504 issue filing). Keep those
+    # additional sinks local to PCM and require each one's whole invocation.
+    printf '%s' "$1" | awk -v consumer="${2:-}" '
+    BEGIN {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        WS = "[ \t]*"
+        TGT = "[A-Za-z0-9_./+@%,:-]+"
+        DLM = "(" SQ "[A-Za-z0-9_]+" SQ "|" DQ "[A-Za-z0-9_]+" DQ ")"
+        RED = ">>?" WS TGT
+        HD = "<<-?" WS DLM
+        OPENER = "^" WS "cat[ \t]+(" RED WS HD "|" HD WS RED ")" WS "$"
+        SP = "[ \t]+"
+        # A stdin-fed sink opener is a WHOLE line ending in `--body-file -` and
+        # one quoted heredoc, so stdin is the body and nothing else spans
+        # lines. Its option words are LITERAL -- the `--body` arm grammar of
+        # primary_checkout_document_only(): an unquoted word, a whole
+        # single-quoted word or a restricted double-quoted word, never `$`,
+        # backtick, backslash, `;`, `&`, `|`, `(`, `)` or a newline, so nothing
+        # expands, chains or groups. A quoted word may not contain `<` either:
+        # the delimiter is read from the FIRST `<<` below, so a `<` ahead of the
+        # real heredoc operator would point that read into a word and could
+        # close the block on a line the shell still executes.
+        LIT = "([A-Za-z0-9_./:@%+=,-]+|" SQ "[^" SQ "<]*" SQ "|" DQ "[A-Za-z0-9 \t_./:@%+=,-]*" DQ ")"
+        # RFC 3339 as `date -u +%Y-%m-%dT%H:%M:%SZ` and its fractional and
+        # numeric-offset spellings, the shape verdict-gate parses.
+        TS = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt][0-9][0-9]:[0-9][0-9]:[0-9][0-9]([.][0-9]+)?([Zz]|[+-][0-9][0-9]:[0-9][0-9])"
+        # A double-quoted BARE variable reference (#16098): the spelling
+        # judge.md writes for the four value positions of the verdict opener
+        # (`"$VERDICT_SHA"`, `"$REVIEW_STARTED"`, `"<N>=$ISSUE_HASH_N"`), which
+        # #15504 admitted as literals only. Inside double quotes a bare name
+        # performs no substitution, no word splitting and no globbing, and the
+        # name admits none of the characters that could change that -- `(`,
+        # backtick, `[`, `!`, `#`, `:`, `-`, `\` or a blank -- so `$(...)`,
+        # `$((...))`, `${x:-...}`, `${x[...]}`, `${!x}`, an unquoted `$x` and
+        # a substitution glued to the name all leave the line unmatched. The
+        # opener must also be the first non-blank line (no prior opener), so
+        # no assignment in the same command can feed it. `[$]`, `[{]` and
+        # `[}]` are bracketed so no anchor or interval reads them, and there
+        # are no `{n}` intervals (mawk 1.3.3).
+        VNAME = "[A-Za-z_][A-Za-z0-9_]*"
+        VREF = "[$](" VNAME "|[{]" VNAME "[}])"
+        DQVAR = DQ VREF DQ
+        # A closed FLAG SET in any order, repeated as often as post-verdict.sh
+        # repeats it: exactly the two flags every approval carries (judge.md,
+        # #12614). A value is the literal or, in double quotes, a bare variable
+        # reference -- and for --issue-body-sha `<number>=<hash>` with either
+        # half a literal or such a reference. Any other flag leaves the line
+        # unmatched.
+        FLAG = "(--review-started" SP "(" TS "|" DQVAR ")" \
+               "|--issue-body-sha" SP "([0-9]+=[[:xdigit:]]+" \
+               "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
+               "|" DQVAR "))"
+        # DQVAR is admitted in the four value positions of THIS opener only:
+        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
+        # literal words as before. post-verdict.sh validates each value itself
+        # and hands the flags on as quoted data, never through eval.
+        VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
+                  "(approved|changes-requested)" SP "([[:xdigit:]]+|" DQVAR ")" SP \
+                  "(" FLAG SP ")*" "--body-file" SP "-" WS HD WS "$"
+        ISSUE = "^" WS "(gh" SP "issue" SP "create" \
+                "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
+                "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+    }
+    delim != "" {
+        line = $0
+        if (dash) sub(/^\t+/, "", line)
+        if (line == delim) {
+            print opener, NR, tgt
+            delim = ""
+        }
+        next
+    }
+    /^[ \t]*$/ { next }
+    {
+        tgt = ""
+        if ($0 ~ OPENER) {
+            tgt = substr($0, index($0, ">"))
+            sub(/^>>?[ \t]*/, "", tgt)
+            if (!match(tgt, "^" TGT)) exit 1
+            tgt = substr(tgt, 1, RLENGTH)
+            if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
+        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
+            # A stdin-fed writer must come first: an earlier block could replace it.
+            exit 1
+        }
+        opener = NR
+        rest = substr($0, index($0, "<<") + 2)
+        dash = (substr(rest, 1, 1) == "-")
+        if (!match(rest, DLM)) exit 1
+        delim = substr(rest, RSTART + 1, RLENGTH - 2)
+    }
+    END { if (delim != "") exit 1 }'
+}
+
+mask_catastrophic_filesink_heredocs() {
+    local blocks target path
+    blocks=$(heredoc_filesink_blocks "$1" "${2:-}") || return 1
+    # Check every actual destination before masking any body. Relative targets
+    # open against the session cwd, which can differ from the hook process cwd.
+    while IFS=' ' read -r _ _ target; do
+        case "$target" in
+            '') continue ;;  # stdin-fed consumer
+            /*) path=$target ;;
+            *) [[ -n "$CWD" ]] || return 1
+               path="$CWD/$target" ;;
+        esac
+        if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then return 1; fi
+    done <<< "$blocks"
+
+    # Read the validated line ranges first, then the original command.
+    printf '%s' "$1" | awk '
+        BEGIN { mask = sprintf("%c", 23) }
+        FILENAME != "-" { opener[$1] = 1; terminator[$2] = 1; next }
+        {
+            if (FNR in terminator) body = 0
+            if (body) gsub(/./, mask)
+            print
+            if (FNR in opener) body = 1
+        }' <(printf '%s\n' "$blocks") -
+}
+
 # Toggle hint (loom#10434, ported in repo#585): one line naming the REPO_* env
 # var (set in the agent's OWN environment — the hook is a separate process, so an
 # inline `VAR=x cmd` prefix never reaches it and is never suggested) and the
@@ -4133,6 +5778,7 @@ toggle_hint_for_tag() {
         force-op:*)                   env="REPO_FORCE_SCOPE=off";            key='"guards.forceScope": "off"' ;;
         stash-scope:*)                env="REPO_GUARD_STASH_SCOPE=0";        key='"guards.stashScope": false' ;;
         worktree-write-confinement*)  env="REPO_GUARD_WORKTREE_ISOLATION=0"; key='"guards.worktreeIsolation": false' ;;
+        primary-checkout-mutation:*)  env="REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0"; key='"guards.primaryCheckoutMutation": false' ;;
         tmpfs-scratch-dir:*)          env="REPO_GUARD_TMPFS_SCRATCH=0";      key='"guards.tmpfsScratch": false' ;;
         *) return 0 ;;
     esac
@@ -4300,10 +5946,22 @@ ALWAYS_BLOCK_PATTERNS=(
     # (#3584).
 )
 
-# Build a redacted working copy ONLY for the catastrophic scan below. TWO
-# passes feed it, and their ORDER is load-bearing (repo#434) — see the block
-# comment on the second one for why the data-sink pass must run FIRST.
+# The catastrophic scan starts with the original command. A failed redaction
+# leaves the input to that pass intact, including any previously masked bodies.
 COMMAND_NO_LITERAL_TEXT="$COMMAND"
+# Validate file-write heredocs while their opener and destination still match
+# the original command (#9870). Later passes operate on the resulting copy.
+if [[ "$COMMAND" == *"<<"* ]]; then
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_catastrophic_filesink_heredocs
+fi
+# Pre-pass (loom#6002/#6069/#7288/#7498/#7515): mask quoted word-list literals
+# of a closed `for <var> in ...; do ... done` loop whose body only consumes
+# <var> via inert text-data consumers. Runs before strip_datasink_literals()
+# and strip_literal_text() so those passes do not erase `$var` from the loop
+# body before this check inspects it; never touches query-sink args (repo#434).
+if [[ "$COMMAND" == *"for "* && "$COMMAND" == *" in "* && "$COMMAND" == *"done"* ]]; then
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_catastrophic_forloop_wordlist
+fi
 # PASS 1 — redact the quoted args of a data-sink command word (echo/printf), so
 # a dangerous string handed to echo/printf as inert DATA no longer trips the raw
 # scan (#53) — the meta false-positive that blocked guard self-tests and filing
@@ -4327,20 +5985,29 @@ COMMAND_NO_LITERAL_TEXT="$COMMAND"
 # Same gate, same floor: a shell segment anywhere, or `$(`/backtick inside the
 # span, and nothing is redacted.
 #
-# ORDER (repo#434): this pass reads $COMMAND — the RAW command — and must keep
-# doing so. Its query-sink vetoes (`sed -i`, `awk system(…)`, `rg --pre`, …) are
-# text checks over the simple command they are classifying, so running
-# strip_literal_text() first handed them a copy in which the veto token itself
-# could already have been blanked: `sed -n --title "pass -i to edit" 's|<danger>|X|p'`
-# had its `-i` masked to `X`s by the --title redaction, the `-i` veto therefore
-# never fired, the sed was admitted as a query sink, and its program text — the
-# real payload — was redacted out of the catastrophic scan. See
-# strip_datasink_literals()'s "$1 MUST be the raw command" contract.
+# ORDER (repo#434): this pass reads $COMMAND_NO_LITERAL_TEXT BEFORE
+# strip_literal_text() and must keep doing so. Its query-sink vetoes (`sed -i`,
+# `awk system(…)`, `rg --pre`, …) are text checks over the simple command they
+# are classifying, so running strip_literal_text() first handed them a copy in
+# which the veto token itself could already have been blanked: `sed -n --title
+# "pass -i to edit" 's|<danger>|X|p'` had its `-i` masked to `X`s by the --title
+# redaction, the `-i` veto therefore never fired, the sed was admitted as a
+# query sink, and its program text — the real payload — was redacted out of the
+# catastrophic scan. See strip_datasink_literals()'s contract.
 if [[ "$COMMAND" == *"echo"* || "$COMMAND" == *"printf"* || \
       "$COMMAND" == *"jq"* || "$COMMAND" == *"grep"* || "$COMMAND" == *"rg"* || \
       "$COMMAND" == *"sed"* || "$COMMAND" == *"awk"* ]] && \
    [[ "$(command_has_shell_segment "$COMMAND")" == "no" ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_datasink_literals "$COMMAND" query)
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_datasink_literals query
+fi
+# Loom check-duplicate.sh positional dedup arguments (loom#5838/#7515).
+if [[ "$COMMAND" == *"check-duplicate.sh"* ]]; then
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_ask_positional_args '(\./)?\.loom/scripts/check-duplicate\.sh'
+fi
+# Standalone dead variable assignments (loom#6269/#7498): checked against raw
+# $COMMAND so an earlier pass cannot hide a later `$NAME`/`${NAME}` read.
+if [[ "$COMMAND" == *"="* && ( "$COMMAND" == *'"'* || "$COMMAND" == *"'"* ) ]]; then
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_catastrophic_var_assignment "$COMMAND"
 fi
 # PASS 2 — redact literal text, so a force-push-to-main phrase quoted inside a
 # --body/-m/--title/--notes/--comment value no longer false-positives (#3679,
@@ -4363,7 +6030,11 @@ if [[ "$COMMAND" == *"--body"* || "$COMMAND" == *"--message"* || \
       "$COMMAND" == *"--title"* || "$COMMAND" == *"--notes"* || \
       "$COMMAND" == *"--comment"* || "$COMMAND" == *"-m"* || \
       "$COMMAND" == *"--search"* || "$COMMAND" == *"--arg"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_literal_text "$COMMAND_NO_LITERAL_TEXT")
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_literal_text
+fi
+# Whole-line `#`-prefixed comments (loom#6394), quote-aware and heredoc-safe.
+if [[ "$COMMAND" == *"#"* ]]; then
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_catastrophic_comment_lines
 fi
 
 # =============================================================================
@@ -4392,7 +6063,14 @@ fi
 # =============================================================================
 COMMAND_DEQUOTED="$COMMAND_NO_LITERAL_TEXT"
 if [[ "$COMMAND_NO_LITERAL_TEXT" == *'"'* || "$COMMAND_NO_LITERAL_TEXT" == *"'"* ]]; then
-    COMMAND_DEQUOTED=$(dequote_inert_spans "$COMMAND_NO_LITERAL_TEXT")
+    # An awk failure here must not take the ALWAYS_BLOCK scan below down with
+    # it: the top-level ERR trap fails OPEN (exit 0, to avoid hook-error retry
+    # loops), so an unguarded failure would skip the ungated denial floor
+    # entirely -- a broken awk silently allowed a heredoc body carrying
+    # `gh repo delete` (loom#16469). The dequoted copy is scanned IN ADDITION to
+    # the raw copy, so keeping the raw copy here only loses the dequoted pass,
+    # never the raw floor.
+    COMMAND_DEQUOTED=$(dequote_inert_spans "$COMMAND_NO_LITERAL_TEXT") || COMMAND_DEQUOTED="$COMMAND_NO_LITERAL_TEXT"
 fi
 
 for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
@@ -4406,76 +6084,47 @@ for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
 done
 
 # =============================================================================
-# `gh pr/issue comment|edit --body @path` — literal-@ silent data loss
-# (Loom #4523 comment, #4685 edit, #4601 shell-variable indirection; ported
-# for repo#580).
-#
-# `gh ... --body @path` does NOT expand `@path` to the file's contents (unlike
-# `gh api -F body=@path` or `--body-file path`): it posts the literal string
-# `@path` as the comment / issue body. Never intentional, so this is an ungated
-# hard deny, like the catastrophic tier above.
-#
-# DELIBERATELY scans the RAW $COMMAND, NOT COMMAND_NO_LITERAL_TEXT: the regex
-# only inspects the character right after the --body/-b flag's opening quote,
-# and strip_literal_text() would have blanked a quoted `"@/tmp/x"` to X's —
-# silently disabling the quoted shape. The `@` must be followed by a
-# path-shaped character (`/`, `.`, `~`); a bare `@reviewer ...` mention is
-# prose and must not match (Loom #4577). `comment` and `edit` are separate
-# regexes on purpose (Loom #4577/#4685 additive-not-widened precedent).
-# =============================================================================
-GH_COMMENT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+comment[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?@[/.~]"
-if echo "$COMMAND" | grep -qiE "$GH_COMMENT_BODY_AT_PATTERN"; then
-    deny "BLOCKED: 'gh pr comment'/'gh issue comment --body @path' does NOT expand the file — it posts the literal string '@path' as the comment. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-comment-body-literal-at"
-fi
-GH_EDIT_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+edit[^;&]*(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?@[/.~]"
-if echo "$COMMAND" | grep -qiE "$GH_EDIT_BODY_AT_PATTERN"; then
-    deny "BLOCKED: 'gh pr edit'/'gh issue edit --body @path' does NOT expand the file — it writes the literal string '@path' as the issue/PR body. Use --body \"\$(cat <<'EOF' ... EOF)\", -F/--body-file <path>, or 'gh api ... -F body=@<path>' instead." "gh-edit-body-literal-at"
-fi
-
-# Same loss through SHELL-VARIABLE INDIRECTION (Loom #4601): a variable
-# assigned a path-shaped at-sign value, then passed as the body value.
-# An unconditional deny on `--body "$VAR"` would be far too broad, so this
-# CORRELATES: it denies only when the SAME command both assigns a path-shaped
-# `@…` value to a variable and passes that variable as the --body/-b value.
-# GH_AT_PATHISH requires real path shape (explicit `/`, `~/`, `./`, `../`
-# prefix, or a text-file extension) so `@mention` / `@org/team` prose never
-# matches. A variable assigned in an EARLIER Bash call is invisible to a single
-# PreToolUse payload (known limit, by construction).
-GH_AT_PATHISH="@((/|~/|\.\.?/)[^[:space:]\"';&|]*|[^[:space:]\"';&|]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out))"
-# Both variable rules need a literal `@`; this bash-builtin prefilter keeps
-# them off the hot path for nearly every command.
-if [[ "$COMMAND" == *"@"* ]]; then
-    for _gh_at_sub in comment edit; do
-        if echo "$COMMAND" | grep -qiE "(^|[;&|[:space:]])gh[[:space:]]+(pr|issue)[[:space:]]+${_gh_at_sub}"; then
-            _gh_at_path_vars=$(printf '%s\n' "$COMMAND" \
-                | grep -oE "(^|[;&|(){}[:space:]])[A-Za-z_][A-Za-z0-9_]*=[\"']?$GH_AT_PATHISH" 2>/dev/null \
-                | grep -oE "[A-Za-z_][A-Za-z0-9_]*=" 2>/dev/null \
-                | tr -d '=' | sort -u)
-            for _gh_at_var in $_gh_at_path_vars; do
-                if echo "$COMMAND" | grep -qiE "(-b|--body)[[:space:]]*=?[[:space:]]*[\"']?[\$]\{?${_gh_at_var}(\}|[^A-Za-z0-9_]|\$)"; then
-                    deny "BLOCKED: '\$${_gh_at_var}' is assigned a path-shaped '@<path>' value and passed as --body — 'gh ${_gh_at_sub}' does NOT expand '@path' from a variable either; it posts the literal string instead. Use --body-file <path>, 'gh api ... -F body=@<path>', or --body \"\$(cat <<'EOF' ... EOF)\"." "gh-${_gh_at_sub}-body-literal-at-var"
-                fi
-            done
-        fi
-    done
-fi
-
-# =============================================================================
 # COMMENT-STRIPPED WORKING COPY - used ONLY for the ASK-word and SQL DDL/DML
 # matches below, never for the catastrophic ALWAYS_BLOCK scan.
 #
-# Strips a `#…EOL` shell comment when the `#` is at start-of-line or preceded
-# by whitespace (the common comment shape), so a pattern word that appears only
-# in a trailing comment ("# drop database first", "# git push --force") no
-# longer trips the ASK/DDL gates. This is best-effort: a `#` inside a quoted
-# string that happens to be whitespace-preceded is also stripped, but since the
-# stripped copy is used only for the *narrowing* ASK/DDL matches (never the
-# catastrophic scan) the worst case is a missed ask on quoted data, never a
-# missed catastrophic block. The sed only runs when a `#` is actually present,
-# keeping it off the hot path (#3553).
+# Strip comments at unquoted word boundaries. Preserve quoted hash signs and
+# retain the remaining input when nested shell syntax makes the boundary
+# uncertain. The scanner runs only when a hash is present.
 # =============================================================================
 if [[ "$COMMAND" == *"#"* ]]; then
-    COMMAND_NO_COMMENT=$(printf '%s\n' "$COMMAND" | sed -E 's/(^|[[:space:]])#.*$//')
+    # A quoted hash belongs to its argument. Losing the rest of that line
+    # can hide a subsequent write. Keep ambiguous nested shell input intact.
+    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk '
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END {
+            sq = sprintf("%c", 39)
+            for (i = 1; i <= length(buf); i++) {
+                c = substr(buf, i, 1)
+                if (quote != sq && c == "\\") {
+                    out = out substr(buf, i, 2)
+                    i++
+                    boundary = 0
+                    continue
+                }
+                if (quote != sq && (c == "`" || substr(buf, i, 2) ~ /^(\$\(|<<|<\(|>\()$/)) {
+                    printf "%s%s", out, substr(buf, i)
+                    exit
+                }
+                if (quote != "") {
+                    if (c == quote) quote = ""
+                } else if (c == sq || c == "\"") {
+                    quote = c
+                } else if (c == "#" && (i == 1 || boundary)) {
+                    while (i <= length(buf) && substr(buf, i, 1) != "\n") i++
+                    if (i <= length(buf)) out = out "\n"
+                    boundary = 1
+                    continue
+                }
+                boundary = (quote == "" && c ~ /[ \t\n]/)
+                out = out c
+            }
+            printf "%s", out
+        }') || COMMAND_NO_COMMENT="$COMMAND"
 else
     COMMAND_NO_COMMENT="$COMMAND"
 fi
@@ -4499,7 +6148,7 @@ if [[ "$COMMAND_NO_COMMENT" == *"--body"* || "$COMMAND_NO_COMMENT" == *"--messag
       "$COMMAND_NO_COMMENT" == *"--title"* || "$COMMAND_NO_COMMENT" == *"--notes"* || \
       "$COMMAND_NO_COMMENT" == *"--comment"* || "$COMMAND_NO_COMMENT" == *"-m"* || \
       "$COMMAND_NO_COMMENT" == *"--search"* || "$COMMAND_NO_COMMENT" == *"--arg"* ]]; then
-    COMMAND_ASK_SCAN=$(strip_literal_text "$COMMAND_NO_COMMENT")
+    apply_scan_mask COMMAND_ASK_SCAN strip_literal_text
 fi
 # Mirror the catastrophic tier's data-sink redaction (#53): an ask-phrase quoted
 # as inert echo/printf data (e.g. `echo 'run gh issue close 5 to clean up'`)
@@ -4508,7 +6157,7 @@ fi
 # NARROW an ask, never miss a hard deny.
 if [[ "$COMMAND_NO_COMMENT" == *"echo"* || "$COMMAND_NO_COMMENT" == *"printf"* ]] && \
    [[ "$(command_has_shell_segment "$COMMAND_NO_COMMENT")" == "no" ]]; then
-    COMMAND_ASK_SCAN=$(strip_datasink_literals "$COMMAND_ASK_SCAN")
+    apply_scan_mask COMMAND_ASK_SCAN strip_datasink_literals
 fi
 # Third narrowing: mask quoted POSITIONAL arguments of a repo-configured
 # command allowlist (guards.positionalMaskAllowlist, #195) — the ASK-tier
@@ -4533,8 +6182,11 @@ fi
 # config can override — see its consumer audit table.
 if [[ "$COMMAND_NO_COMMENT" == *'"'* || "$COMMAND_NO_COMMENT" == *"'"* ]]; then
     _POSITIONAL_MASK_CMDRE="$(positional_mask_cmdre)"
+    if [[ "$COMMAND_NO_COMMENT" == *"check-duplicate.sh"* ]]; then
+        _POSITIONAL_MASK_CMDRE="${_POSITIONAL_MASK_CMDRE:+${_POSITIONAL_MASK_CMDRE}|}(\./)?\.loom/scripts/check-duplicate\.sh"
+    fi
     if [[ -n "$_POSITIONAL_MASK_CMDRE" ]]; then
-        COMMAND_ASK_SCAN=$(mask_ask_positional_args "$COMMAND_ASK_SCAN" "$_POSITIONAL_MASK_CMDRE")
+        apply_scan_mask COMMAND_ASK_SCAN mask_ask_positional_args "$_POSITIONAL_MASK_CMDRE"
     fi
 fi
 
@@ -4572,6 +6224,7 @@ lifecycle_or_cloud_reason() {
     # each embedded newline, hard-denying inert quoted prose).
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
+        if (!index(buf, "\n") && buf !~ /halt|reboot|poweroff|shutdown|init|az|gcloud/) exit
         n = ml_segment(buf, segs)
         for (i = 1; i <= n; i++) {
             seg = segs[i]
@@ -6089,14 +7742,9 @@ mark_expandable_dollars() {
 # GIT_WORK_TREE along the way, and (2) recognising --git-dir/--work-tree (both
 # `=`-joined and space-separated) in the same loop that already threads -C/-c.
 #
-# Output contract changed from one line to three (cwd / git-dir override /
-# work-tree override) so the caller can resolve --git-dir scope via
-# --git-common-dir rather than reusing the -C cd-and-rev-parse path verbatim --
-# --git-dir takes a .git directory, not a worktree path, and cd-ing into it
-# then asking git to "rev-parse --show-toplevel" is not the same operation git
-# itself performs when --git-dir/--work-tree are passed explicitly. The only
-# caller of this function is the stash pre-check block below; no other
-# consumer or test calls it directly, so widening the contract here is safe.
+# The first three output lines carry cwd, git-dir and work-tree for scope
+# resolution. A fourth line is present only for the matched pop. It carries
+# preview arguments for the wrapper, or "manual" for unrecognized operands.
 #
 # repo#204 review: -C and --git-dir/GIT_DIR COMPOSE, and git applies -C first
 # no matter where it sits in the argument order -- a relative --git-dir /
@@ -6110,6 +7758,21 @@ mark_expandable_dollars() {
 # =============================================================================
 resolve_stash_cwd() {
     printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
+    # Only render known literal arguments. The wrapper resolves the ref with
+    # rev-parse, so spell out the reflog selector for Git numeric shorthand.
+    function pop_preview_args(toks, first, last,    j, arg, ref, opts, sq) {
+        for (j = first; j <= last; j++) {
+            if (toks[j] == "") continue  # trailing whitespace in the segment
+            arg = strip_cd_quoting(toks[j])
+            if (arg == "--index") { opts = "--index "; continue }
+            if (ref != "") return "manual"
+            if (arg ~ /^[0-9]+$/) ref = "stash@{" arg "}"
+            else if (arg ~ /^(refs\/)?stash(@\{[0-9]+\})?$/) ref = arg
+            else return "manual"
+        }
+        sq = sprintf("%c", 39)
+        return opts sq (ref == "" ? "stash@{0}" : ref) sq
+    }
     BEGIN { curcwd = startcwd; found = 0; UNK = unknown_cwd(); QS_MARK = 1 }
     {
         $0 = qsplit($0)   # quote-aware segmentation
@@ -6278,6 +7941,7 @@ resolve_stash_cwd() {
                     print gitcwd
                     print gitdirarg
                     print worktreearg
+                    if (toks[gi + 1] == "pop") print pop_preview_args(toks, gi + 2, m)
                     found = 1
                     exit
                 }
@@ -6672,8 +8336,9 @@ function cd_skip_prefix(toks, j, m,   nj) {
 # -P operand containing dot-dot whose physical meaning differs from the logical
 # one, or a directory-stack operand +N / -N / ~+ / ~- (repo#626)), 1
 # otherwise. After -- a leading dash is an operand.
-function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done) {
+function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci, ch) {
     CDW_ARG = ""
+    CDW_PHYS = 0
     opts = 0
     nopd = 0
     physical = 0
@@ -6704,7 +8369,11 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done) {
                 # fail in some of them (cwd unchanged), so they are unprovable
                 # (repo#611 review).
                 if (w !~ /^-[LP]+$/) return 0
-                if (w ~ /P/) physical = 1
+                for (ci = 2; ci <= length(w); ci++) {
+                    ch = substr(w, ci, 1)
+                    if (ch == "P") { physical = 1; CDW_PHYS = 1 }
+                    else if (ch == "L") { CDW_PHYS = 0 }
+                }
                 opts = 1
                 p++
                 continue
@@ -6717,6 +8386,7 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done) {
     if (nopd > 1) return 0
     if (opts && nopd == 0) return 0
     if (physical && CDW_ARG ~ /\.\./) return 0
+    CDW_ENDOPTS = done
     if (CDW_ARG == "-") return 0
     # repo#626: in zsh (the default Bash-tool shell on macOS) `cd +N` and
     # `cd -N` select entry N of the directory stack, and zsh honors that even
@@ -6736,6 +8406,7 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_ARG = ""
     CDW_LEAD = 0
     CDW_REDIR = 0
+    CDW_PHYS = 0
     pre = 0
     j = cd_skip_prefix(toks, start, m)
     if (j == -1) return "unknown"
@@ -6875,7 +8546,10 @@ function cd_seg_class(mseg,   off, cm, j) {
 # double quotes, a backslash escape, $( ), ${ } or backticks do not. An
 # unterminated construct simply runs to the end of the segment. Nothing is
 # expanded or evaluated.
-function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ, DQ, BQ) {
+# With first_seg and the segment kinds, read from that offset in the original buffer
+# through its first outer separator. SW_LAST includes all the inner fragments.
+# Expose unquoted grouping tokens and collect live arithmetic for path proofs.
+function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -6884,15 +8558,43 @@ function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ
     split("", par)
     split("", kind)
     n = length(s)
+    SW_LAST = first_seg
+    SW_ARITH = ""
+    SW_UNCERTAIN = 0
     cnt = 0
     w = ""
     inw = 0
     lvl = 0
     qs[0] = ""
-    for (i = 1; i <= n; i++) {
+    for (i = (first_seg ? ml_segbeg[first_seg] : 1); i <= n; i++) {
         c = substr(s, i, 1)
         nx = (i < n) ? substr(s, i + 1, 1) : ""
         q = qs[lvl]
+        if (first_seg) {
+            # Comments, heredocs and case patterns inside a substitution
+            # need shell grammar to distinguish data from a closing delimiter.
+            if (lvl && q == "" && (c == "#" || (c == "<" && nx == "<") ||
+                (c == "c" && substr(s, i, 4) == "case" && substr(s, i + 4, 1) ~ /[ \t\n<>]/))) SW_UNCERTAIN = 1
+            # A backslash can consume a separator before this iteration.
+            while (ml_segsep[SW_LAST] < i) SW_LAST++
+            if (ml_segsep[SW_LAST] == i) {
+                # An ampersand in a redirection belongs to the current word.
+                if (lvl == 0 && q == "" && kinds[SW_LAST + 1] != "R") break
+                SW_LAST++
+            }
+            if (q != SQ && c == "\\" && nx == "\n") { i++; continue }
+        }
+        if (first_seg && lvl == 0 && q == "") {
+            if (!inw && c == "#") {
+                while (ml_segsep[SW_LAST] <= n && substr(s, ml_segsep[SW_LAST], 1) != "\n") SW_LAST++
+                break
+            }
+            if (c == "(" || c == ")") {
+                if (inw) { W[++cnt] = w; w = ""; inw = 0 }
+                W[++cnt] = c
+                continue
+            }
+        }
         if (lvl == 0 && q == "" && (c == " " || c == "\t")) {
             if (inw) { W[++cnt] = w; w = ""; inw = 0 }
             continue
@@ -6906,20 +8608,25 @@ function shell_words(s, W,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, SQ
         } else {
             if (c == SQ) { qs[lvl] = SQ; w = w c; continue }
             if (c == DQ) { qs[lvl] = DQ; w = w c; continue }
-            if (lvl > 0 && kind[lvl] == "P") {
-                if (c == "(") { par[lvl]++; w = w c; continue }
-                if (c == ")") { if (par[lvl] > 0) par[lvl]--; else lvl--; w = w c; continue }
-            }
-            if (lvl > 0 && kind[lvl] == "C") {
-                if (c == "{") { par[lvl]++; w = w c; continue }
-                if (c == "}") { if (par[lvl] > 0) par[lvl]--; else lvl--; w = w c; continue }
+            if (lvl > 0 && kind[lvl] != "B") {
+                if (c == kind[lvl]) { par[lvl]++; w = w c; continue }
+                if (c == closer[lvl]) {
+                    if (par[lvl] > 0) par[lvl]--
+                    else {
+                        if (arith[lvl]) SW_ARITH = SW_ARITH " " substr(s, arith[lvl], i - arith[lvl] + 1)
+                        lvl--
+                    }
+                    w = w c; continue
+                }
             }
         }
-        if (c == "$" && (nx == "(" || nx == "{")) {
+        if (c == "$" && (nx == "(" || nx == "{" || (first_seg && nx == "["))) {
             lvl++
             qs[lvl] = ""
             par[lvl] = 0
-            kind[lvl] = (nx == "(") ? "P" : "C"
+            kind[lvl] = nx
+            closer[lvl] = (nx == "(") ? ")" : (nx == "{" ? "}" : "]")
+            arith[lvl] = (first_seg && (nx == "[" || substr(s, i, 3) == "$((")) ? i : 0
             w = w c nx
             i++
             continue
@@ -6964,7 +8671,10 @@ function static_path_word(tok, home,   pre, rest, d) {
     }
     d = (rest == "") ? "" : cmdword_static(rest)
     if (rest != "" && CMDW_UNKNOWN) return unknown_cwd()
-    d = pre d
+    return checked_path(pre d)
+}
+# A decoded path must fit in one output field.
+function checked_path(d) {
     if (index(d, "\n") || index(d, sprintf("%c", 31)) || index(d, sprintf("%c", 14))) return unknown_cwd()
     return d
 }
@@ -6978,9 +8688,10 @@ function static_path_word(tok, home,   pre, rest, d) {
 # An operand that is not statically decodable is left to the existing
 # unknown/fresh-root handling (returns 0). The path goes to test as a single
 # quoted argument, never through eval.
-function cd_unreached(cdarg, base, ka, home,   d, q, sq) {
-    if (ka == "A") return 0
-    d = static_path_word(cdarg, home)
+function cd_unreached(cdarg, base, ka, home) {
+    return ka != "A" && cd_path_missing(static_path_word(cdarg, home), base)
+}
+function cd_path_missing(d, base,   q, sq) {
     if (d == "" || d == unknown_cwd()) return 0
     if (substr(d, 1, 1) != "/") {
         if (substr(base, 1, 1) != "/") return 0
@@ -7201,7 +8912,7 @@ cmd_has_unproven_cwd_change() {
 # mis-indexes.
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK) {
+function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted ">" (never a real char)
@@ -7212,6 +8923,15 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK) {
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
+            if (c == "`" && !bs_escaped(s, i)) {
+                backtick = !backtick; inner_quote = ""; out = out c; i++; continue
+            }
+            if (backtick) {
+                if (c == inner_quote && (c == SQ || !bs_escaped(s, i))) inner_quote = ""
+                else if (inner_quote == "" && (c == SQ || c == DQ) && !bs_escaped(s, i)) inner_quote = c
+                out = out (inner_quote != "" && c == ">" ? MASK : c)
+                i++; continue
+            }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
@@ -7286,7 +9006,7 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK) {
 # parse_force_ops()) is untouched.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK) {
+function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
@@ -7298,6 +9018,13 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK) {
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
+            if (c == "`" && !bs_escaped(s, i)) {
+                backtick = !backtick; out = out c; i++; continue
+            }
+            if (backtick) {
+                out = out c
+                i++; continue
+            }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
@@ -7430,7 +9157,7 @@ function unmask_ws(s) {
 #      the #4523/#4601/#4685 data-loss shape -- never acceptable).
 #      UPDATED DECISION (#5351): the deferral no longer stands. The catastrophic
 #      tier proved the approach, so extract_write_targets() now ALSO calls
-#      mask_heredoc_bodies_selective() (see its END block below) -- both tiers
+#      mask_heredoc_bodies_selective() before qsplit() -- both tiers
 #      share the same interpreter-aware masking. _selective() recognizes an
 #      interpreter-fed opener and leaves that block's body VISIBLE to the scan
 #      (so a write into the main checkout inside a `bash <<'EOF' ... EOF` body
@@ -7492,6 +9219,7 @@ function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
     # (`$((1 << 3))`) far more often than a real heredoc delimiter. A quoted
     # one (`<<"3"`) is unambiguous heredoc intent, so it stays recognized.
     if (qc == "" && d ~ /^[0-9]/) return ""
+    HEREDOC_DELIM_QUOTED = (qc != "")
     return d
 }
 function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC) {
@@ -7843,10 +9571,58 @@ function _mask_heredoc_body_lines(lines, from, to, MASKC,   j, body) {
 #     token in the payload can manufacture a second, spurious target. This
 #     mirrors the existing "target unresolvable -> fail closed" contract this
 #     file already applies elsewhere (#4921) rather than inventing a new one.
-function mask_heredoc_bodies_selective(s,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, closeat, p, off, MASKC, kind, hasmarker, first) {
+function _heredoc_var_reparsed(orig, name,   nl2, olines2, k, oln, ref, SQ, DQ, execarg, execpipe) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    ref = "[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
+    execarg = "(^|[ \t;&|`(])(eval|source|\\.|sh|bash|zsh|dash|ksh)([ \t]+-c)?[ \t]+(" DQ "|" SQ ")?[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
+    execpipe = "[$][{]?" name "[}]?.*[|][ \t]*(bash|sh|zsh|dash|ksh)([ \t]|$)"
+    nl2 = split(orig, olines2, "\n")
+    for (k = 1; k <= nl2; k++) {
+        oln = olines2[k]
+        if (oln !~ ref) continue
+        if (oln ~ execarg || oln ~ execpipe) return 1
+    }
+    return 0
+}
+function _heredoc_capture_reparsed(line, p, orig,   pre, before_cat, namere, name, SQ, DQ, BT) {
+    if (orig == "") return 0
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    pre = substr(line, 1, p - 1)
+    if (pre !~ /(^|[^A-Za-z0-9_])cat[ \t]*$/) return 0
+    before_cat = pre
+    sub(/cat[ \t]*$/, "", before_cat)
+    namere = "[A-Za-z_][A-Za-z0-9_]*=[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
+    if (!match(before_cat, namere)) return 0
+    name = substr(before_cat, RSTART, RLENGTH)
+    sub(/=.*/, "", name)
+    return _heredoc_var_reparsed(orig, name)
+}
+function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
+    BTC = sprintf("%c", 96)
+    for (j = from; j < to; j++) {
+        line = lines[j]
+        if (_HBEF_DEPTH > 0 || _HBEF_BTOPEN) _HBEF_LIVE[j] = 1
+        n = length(line)
+        for (k = 1; k <= n; k++) {
+            c = substr(line, k, 1)
+            if (c == "\\") { k++; continue }
+            if (c == BTC) { _HBEF_BTOPEN = !_HBEF_BTOPEN; _HBEF_LIVE[j] = 1; continue }
+            if (c == "$" && substr(line, k + 1, 1) == "(") { _HBEF_DEPTH++; _HBEF_LIVE[j] = 1; k++; continue }
+            if (c == "(" && _HBEF_DEPTH > 0) { _HBEF_DEPTH++; _HBEF_LIVE[j] = 1; continue }
+            if (c == ")" && _HBEF_DEPTH > 0) { _HBEF_DEPTH--; _HBEF_LIVE[j] = 1 }
+        }
+    }
+}
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
+    if (gh_body) {
+        for (i = 2; i <= nl; i++) start[i] = start[i-1] + length(lines[i-1]) + 1
+    }
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
@@ -7855,7 +9631,14 @@ function mask_heredoc_bodies_selective(s,   out, lines, nl, i, j, line, trimmed,
             if (p == 0) break
             p = off + p - 1
             off = p + 2
-            delim = heredoc_delim_at(line, p)
+            if (gh_body) {
+                # Ignore << inside a quoted argument or a shell comment.
+                delim = heredocs[start[i] + p]
+                delim_quoted = heredocs[start[i] + p, "quoted"]
+            } else {
+                delim = heredoc_delim_at(line, p)
+                delim_quoted = HEREDOC_DELIM_QUOTED
+            }
             if (delim == "") continue
             closeat = 0
             for (j = i + 1; j <= nl; j++) {
@@ -7865,10 +9648,23 @@ function mask_heredoc_bodies_selective(s,   out, lines, nl, i, j, line, trimmed,
             }
             if (closeat == 0) continue
             kind = interpreter_opener_kind(line)
-            if (kind == "") {
-                # Not interpreter-fed at all -- unchanged (mask, inert body).
+            # A captured script is shell input when it is interpreted later,
+            # regardless of quoting or expansions at capture time.
+            if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
+            if (kind == "" && delim_quoted) {
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
-            } else if (kind == "structured") {
+            } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
+                delete _HBEF_LIVE
+                _HBEF_DEPTH = 0
+                _HBEF_BTOPEN = 0
+                _heredoc_mark_live_lines(lines, i + 1, closeat)
+                for (j = i + 1; j < closeat; j++) {
+                    if (_HBEF_LIVE[j]) continue
+                    body = lines[j]
+                    gsub(/./, MASKC, body)
+                    lines[j] = body
+                }
+            } else if (shell_only && kind == "structured") {
                 bodytext = ""
                 for (j = i + 1; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
@@ -7901,6 +9697,1157 @@ function mask_heredoc_bodies_selective(s,   out, lines, nl, i, j, line, trimmed,
 }
 '
 
+# Unquoted-delimiter cat-heredoc masking for ask-tier scans (loom#6056/#7355/
+# #7498/#7970). Only the ask scans apply this second pass.
+_MASKHEREDOC_UNQUOTED_AWK='
+function _heredoc_body_expansion_free(lines, from, to,   j, line, k, n, c, BTC) {
+    BTC = sprintf("%c", 96)
+    for (j = from; j < to; j++) {
+        line = lines[j]
+        if (index(line, "$(") == 0 && index(line, BTC) == 0) continue
+        n = length(line)
+        for (k = 1; k <= n; k++) {
+            c = substr(line, k, 1)
+            if (c == "\\") { k++; continue }
+            if (c == BTC) return 0
+            if (c == "$" && substr(line, k + 1, 1) == "(") return 0
+        }
+    }
+    return 1
+}
+function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, start, wordend, qc, rest, pre, before_cat, capre, flagre, MASKC, SQ, DQ, BT) {
+    MASKC = sprintf("%c", 23)
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    capre = "(^|[ \t])((-m|--message|--body|--notes|--title|--comment|--search)[ \t]*=?|-f[ \t]+(body|message|comment|title|notes|search)=|[A-Za-z_][A-Za-z0-9_]*=)[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
+    flagre = "(^|[ \t])((-m|--message|--body|--notes|--title|--comment|--search)[ \t]*=?|-f[ \t]+(body|message|comment|title|notes|search)=)[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
+    nl = split(s, lines, "\n")
+    if (nl == 0) return ""
+    for (i = 1; i <= nl; i++) {
+        line = lines[i]
+        off = 1
+        while (1) {
+            p = index(substr(line, off), "<<")
+            if (p == 0) break
+            p = off + p - 1
+            off = p + 2
+            pre = substr(line, 1, p - 1)
+            if (pre !~ /(^|[^A-Za-z0-9_])cat[ \t]*$/) continue
+            before_cat = pre
+            sub(/cat[ \t]*$/, "", before_cat)
+            if (before_cat !~ capre) continue
+            if (before_cat !~ flagre && _heredoc_capture_reparsed(line, p, orig)) continue
+            start = p + 2
+            if (substr(line, start, 1) == "<") continue
+            if (substr(line, start, 1) == "-") start++
+            while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
+            qc = substr(line, start, 1)
+            if (qc == SQ || qc == DQ) continue
+            wordend = start
+            while (substr(line, wordend, 1) ~ /^[A-Za-z0-9_]$/) wordend++
+            if (wordend <= start) continue
+            delim = substr(line, start, wordend - start)
+            if (delim ~ /^[0-9]/) continue
+            rest = substr(line, wordend)
+            if (rest !~ /^[ \t]*$/) continue
+            closeat = 0
+            for (j = i + 1; j <= nl; j++) {
+                trimmed = lines[j]
+                sub(/^\t+/, "", trimmed)
+                if (trimmed == delim) { closeat = j; break }
+            }
+            if (closeat == 0) continue
+            if (!_heredoc_body_expansion_free(lines, i + 1, closeat)) continue
+            for (j = i + 1; j < closeat; j++) {
+                body = lines[j]
+                gsub(/./, MASKC, body)
+                lines[j] = body
+            }
+            i = closeat
+            break
+        }
+    }
+    out = lines[1]
+    for (i = 2; i <= nl; i++) out = out "\n" lines[i]
+    return out
+}
+'
+
+# Read the original command separately so prior redactions cannot hide a
+# later interpreter. Streaming both inputs also avoids argv/env size limits.
+mask_scan_heredocs() {
+    printf '%s' "$1" | awk -v mode="$3" "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
+        FILENAME != "-" { orig = orig (FNR > 1 ? "\n" : "") $0; next }
+        { buf = buf (FNR > 1 ? "\n" : "") $0 }
+        END {
+            buf = mask_heredoc_bodies_selective(buf, mode == "write", orig)
+            if (mode == "ask") buf = mask_unquoted_cat_heredoc_bodies(buf, orig)
+            printf "%s", buf
+        }' /dev/fd/3 - 3<<< "$2"
+}
+
+# =============================================================================
+# =============================================================================
+# COMMAND-WORD RESOLUTION through launcher wrappers (repo#585 review fix)
+#
+# Shared by the Git index, GitHub body, systemctl, SSH and printenv checks.
+# The latter three parsers originally stripped only a bare
+# leading `sudo ` and a narrow `env` form before treating the next token as
+# the command word, so `sudo -u root systemctl restart x` or `sudo --
+# printenv TOKEN` resolved the command word to `-u` / `--` and silently
+# ALLOWED — a regression versus the substring patterns they replaced, which
+# found the invocation after any wrapper options.
+#
+# cw_resolve(toks, m) walks toks[1..m] (one qsplit() segment, whitespace
+# split) past leading NAME=value assignments, shell grammar openers, and the
+# launcher wrappers sudo / doas / env / command / exec / nohup / nice / time /
+# timeout / stdbuf / ionice / setsid / xargs — each with its OWN option
+# grammar (flag clusters such as `-nu root`, attached `-uroot`, `--user=root`,
+# `--user root`, and the `--` terminator) — and returns:
+#     >0  index of the resolved command word
+#      0  no command word in the segment
+#     -1  AMBIGUOUS: a wrapper option this grammar does not model (`sudo -h`,
+#         `env -S "..."`, `ionice -p`, an unknown flag, ...), an unmodelled
+#         launcher (eval, find -exec, watch, flock, chroot, nsenter, busybox,
+#         ssh, sh/bash -c, ... — cw_ambiguous_launcher), or a token before
+#         the command word carrying a quote/backslash/`$` (a quoted value
+#         with a space, e.g. `sudo -p "x y"`, mis-splits — cw_tok_unsafe)
+# Callers FAIL CLOSED on -1 by checking EVERY token position of the segment
+# as a candidate command word, so an unmodelled wrapper form can only ever
+# add asks, never hide one.
+# =============================================================================
+_CMDWORD_AWK='
+function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
+function cw_assignment(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*=/ }
+function cw_base(w,   k) {
+    k = index(w, "/")
+    while (k > 0) { w = substr(w, k + 1); k = index(w, "/") }
+    return w
+}
+# Skip the options of a wrapper starting at toks[j]. sflag/sarg: short flag
+# letters without / with a required argument. lflag/larg: space-delimited
+# (" --a --b ") long options without / with a required argument. Returns the
+# index of the first non-option token, or -1 on an unmodelled option. Tokens
+# are already unquoted. opts records flags and (option, operand) pairs.
+function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg, opts,   t, k, c, n, name, eq, value) {
+    while (j <= m) {
+        t = toks[j]
+        if (t == "--") return j + 1
+        if (t == "-") { opts[t] = 1; j++; continue }
+        if (substr(t, 1, 1) != "-") return j
+        if (substr(t, 1, 2) == "--") {
+            eq = index(t, "=")
+            name = (eq > 0) ? substr(t, 1, eq - 1) : t
+            if (eq > 0 && (index(larg, " " name " ") || index(lflag, " " name " "))) {
+                opts[name, substr(t, eq + 1)] = 1
+                j++; continue
+            }
+            if (index(lflag, " " name " ")) { opts[name] = 1; j++; continue }
+            if (index(larg, " " name " ")) {
+                opts[name, toks[j + 1]] = 1
+                j += 2; continue
+            }
+            opts["unknown"] = j
+            return -1
+        }
+        n = length(t)
+        for (k = 2; k <= n; k++) {
+            c = substr(t, k, 1)
+            if (index(sflag, c)) { opts["-" c] = 1; continue }
+            if (index(sarg, c)) {
+                # Argument is the rest of this token, or the next token.
+                if (k == n) { j++; value = toks[j] }
+                else value = substr(t, k + 1)
+                opts["-" c, value] = 1
+                break
+            }
+            opts["unknown"] = j
+            return -1
+        }
+        j++
+    }
+    return j
+}
+# Launchers whose own argument grammar this resolver does NOT model — they
+# run a command found somewhere later in their arguments (eval, find -exec,
+# watch, flock, chroot, nsenter, busybox, ssh <host> <cmd>, sh/bash -c, ...).
+# Reaching one of these makes the segment AMBIGUOUS (-1), so callers check
+# every token: the replaced substring checks asked on all of these shapes,
+# and failing closed keeps that (repo#585 review).
+function cw_ambiguous_launcher(b) {
+    return (b ~ /^(eval|find|watch|flock|chroot|nsenter|busybox|ssh|mosh|sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|su|runuser|pkexec|script|strace|ltrace|unshare|taskset|chrt|numactl|prlimit|systemd-run|setpriv|sg|fakeroot|firejail|parallel|unbuffer|caffeinate|gtimeout|gnice|builtin|coproc|docker|podman|kubectl|lxc|vagrant|gdb|valgrind|perf|catchsegv|arch|torsocks|proxychains|proxychains4|dbus-run-session|xvfb-run|nix-shell|direnv|tmux|screen|expect)$/)
+}
+# The resolver splits on whitespace, so a quoted/escaped value with a space
+# (`sudo -p "x y" ...`, `env -u "A B" ...`, `FOO="a b" ...`, `-p x\ y`) is
+# broken across tokens and the walk lands on a fragment. Any token BEFORE the
+# resolved command word that carries a quote, backslash or `$` therefore makes
+# the segment ambiguous (-1) instead of trusting the split.
+function cw_tok_unsafe(t) { return (t ~ /[\047\042\\$]/) }
+function cw_resolve(toks, m,   j, k) {
+    j = cw_resolve_raw(toks, m)
+    if (j <= 0) return j
+    for (k = 1; k < j; k++)
+        if (cw_tok_unsafe(toks[k])) return -1
+    return j
+}
+function cw_resolve_raw(toks, m,   j, t, b, nj, words) {
+    for (j = 1; j <= m; j++) words[j] = cw_unq(toks[j])
+    j = 1
+    while (j <= m) {
+        t = toks[j]
+        if (t == "") { j++; continue }
+        if (cw_assignment(t)) { j++; continue }
+        b = cw_base(words[j])
+        if (b == "!" || b == "{" || b == "(" || b == "if" || b == "then" ||
+            b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
+            j++; continue
+        }
+        if (cw_ambiguous_launcher(b)) return -1
+        nj = cw_after_launcher(words, m, j, b)
+        if (nj == j) return j
+        if (nj < 0) return -1
+        j = nj
+    }
+    return 0
+}
+# Step over one launcher. Return j for an ordinary command, -1 for ambiguity.
+# env and exec expose their parsed options so callers can track inheritance.
+function cw_after_launcher(toks, m, j, b, opts, index_scan,   nj) {
+    if (b == "sudo") {
+        nj = cw_skip_opts(toks, m, j + 1, "ABbEeHiKklNnPSsVv", "aCcDgpRrTtUu",
+            " --askpass --background --bell --edit --set-home --login --remove-timestamp --reset-timestamp --list --no-update --non-interactive --preserve-groups --stdin --shell --version --validate --preserve-env --help ",
+            " --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ")
+    } else if (b == "doas") {
+        nj = cw_skip_opts(toks, m, j + 1, "nsL", "uC", "", "")
+    } else if (b == "env") {
+        nj = cw_skip_opts(toks, m, j + 1, "0iv", "uCP",
+            " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
+            " --unset --chdir ", opts)
+    } else if (b == "command") {
+        nj = cw_skip_opts(toks, m, j + 1, "pvV", "", "", "")
+    } else if (b == "exec") {
+        nj = cw_skip_opts(toks, m, j + 1, "cl", "a", "", "", opts)
+    } else if (b == "nohup") {
+        nj = cw_skip_opts(toks, m, j + 1, "", "", "", "")
+    } else if (b == "nice") {
+        nj = cw_skip_opts(toks, m, j + 1, "0123456789", "n", "", " --adjustment ")
+    } else if (b == "time") {
+        nj = cw_skip_opts(toks, m, j + 1, "apqvV", "fo",
+            " --append --portability --quiet --verbose ", " --format --output ")
+    } else if (b == "timeout") {
+        nj = cw_skip_opts(toks, m, j + 1, "v", "ks",
+            " --preserve-status --foreground --verbose ", " --kill-after --signal ")
+        if (nj > 0 && nj <= m) nj++    # the DURATION operand
+    } else if (b == "stdbuf") {
+        nj = cw_skip_opts(toks, m, j + 1, "", "eio", "", " --input --output --error ")
+    } else if (b == "ionice") {
+        nj = cw_skip_opts(toks, m, j + 1, "t", "cn", " --ignore ", " --class --classdata ")
+    } else if (b == "setsid") {
+        nj = cw_skip_opts(toks, m, j + 1, "cfw", "", " --ctty --fork --wait ", "")
+    } else if (b == "xargs") {
+        nj = cw_skip_opts(toks, m, j + 1, "0prtx", "adEILnPs",
+            " --null --interactive --no-run-if-empty --verbose --exit " (index_scan ? "--replace " : ""),
+            " --arg-file --delimiter --max-lines --max-args --max-procs --max-chars --process-slot-var ", opts)
+    } else {
+        return j
+    }
+    return nj
+}
+'
+
+# Shared shell word lexer for the GitHub body and Git index checks.
+_SHELL_WORDS_AWK='
+# Remove ONE quoting layer, shell-accurately: quotes at the outer level are
+# removed, quotes nested inside the other kind are preserved, so recursing into
+# `bash -c <SQ>echo "hi"<SQ>` still sees the inner double quotes.
+function shell_unquote(tok,   out, i, n, c, q) {
+    out = ""; n = length(tok); i = 1; q = ""
+    while (i <= n) {
+        c = substr(tok, i, 1)
+        if (q == SQ) {
+            if (c == SQ) q = ""; else out = out c
+            i++; continue
+        }
+        if (q == DQ) {
+            if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
+            if (c == DQ) { q = ""; i++; continue }
+            out = out c; i++; continue
+        }
+        if (c == SQ) { q = SQ; i++; continue }
+        if (c == DQ) { q = DQ; i++; continue }
+        if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
+        out = out c; i++
+    }
+    return out
+}
+
+# Recurse into every LIVE command substitution -- `$( … )` and backticks,
+# including inside double quotes -- and replace the span with an inert
+# placeholder so the outer lex is not confused by its separators. A span inside
+# SINGLE quotes is skipped: bash performs no expansion there at all, the same
+# floor strip_literal_text() records for its own single-quote carve-out.
+# Unbalanced/unterminated spans are left verbatim (fail-closed).
+function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
+    out = ""; n = length(s); i = 1; q = ""
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (q == SQ) { out = out c; if (c == SQ) q = ""; i++; continue }
+        if (q == DQ) {
+            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
+            if (c == DQ) { out = out c; q = ""; i++; continue }
+        } else {
+            if (c == SQ) { q = SQ; out = out c; i++; continue }
+            if (c == DQ) { q = DQ; out = out c; i++; continue }
+            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
+        }
+        if (c == "$" && substr(s, i + 1, 1) == "(") {
+            dep = 1; j = i + 2
+            while (j <= n) {
+                if (substr(s, j, 1) == "(") dep++
+                else if (substr(s, j, 1) == ")") { dep--; if (dep == 0) break }
+                j++
+            }
+            if (dep != 0) { out = out c; i++; continue }
+            inner = substr(s, i + 2, j - i - 2)
+            out = out shell_substitution(inner, depth)
+            i = j + 1
+            continue
+        }
+        if (c == "`") {
+            j = i + 1
+            while (j <= n && substr(s, j, 1) != "`") j++
+            if (j > n) { out = out c; i++; continue }
+            inner = substr(s, i + 1, j - i - 1)
+            out = out shell_substitution(inner, depth)
+            i = j + 1
+            continue
+        }
+        out = out c; i++
+    }
+    return out
+}
+
+'
+
+# Keep raw words ("w") and command separators ("s") distinct. Argument
+# consumers can also request redirection operators ("r") to skip their operands.
+# The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
+_SHELL_LEX_AWK='
+function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt, op, C) {
+    n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
+    while (i <= n) {
+        c = C[i]
+        if (q != "") {
+            cur = cur c
+            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
+            if (c == q) q = ""
+            i++; continue
+        }
+        if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
+        if (c == "\\") {
+            # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
+            # the word continues, so `git \<newline>  read-tree` is the same
+            # adjacent word pair as `git read-tree`.
+            if (C[i+1] == "\n") { i += 2; continue }
+            cur = cur c; i++; if (i <= n) { cur = cur C[i]; i++ }
+            continue
+        }
+        if (c == " " || c == "\t") {
+            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
+            i++; continue
+        }
+        if (redirections && (c == "<" || c == ">" || (c == "&" && C[i+1] == ">"))) {
+            if (cur != "" && (c == "&" || (cur !~ /^[0-9]+$/ && cur !~ /^\{[A-Za-z_][A-Za-z0-9_]*\}$/))) {
+                cnt++; tok[cnt] = cur; typ[cnt] = "w"
+            }
+            cur = ""
+            op = c C[i+1] C[i+2]
+            match(op, /^(&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
+            tok[++cnt] = substr(op, 1, RLENGTH)
+            typ[cnt] = "r"
+            i += RLENGTH
+            continue
+        }
+        if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
+            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
+            cnt++
+            if (c == "&" && C[i+1] == "&") { tok[cnt] = "&&"; i += 2 }
+            else if (c == "|" && C[i+1] == "|") { tok[cnt] = "||"; i += 2 }
+            else if (case_terminators && c == ";" && match(substr(s, i), /^(;;&|;;|;&)/)) {
+                tok[cnt] = substr(s, i, RLENGTH); i += RLENGTH
+            }
+            else { tok[cnt] = c; i++ }
+            typ[cnt] = "s"
+            continue
+        }
+        cur = cur c; i++
+    }
+    if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
+    return cnt
+}
+'
+_SHELL_WORDS_AWK+="$_SHELL_LEX_AWK"
+
+# GitHub text options publish a literal @path or @-. Match a flag and its
+# operand within one invocation. Quoted documentation is a single shell word.
+mask_gh_body_heredocs() {
+    awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_MASKHEREDOC_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END {
+            ml_segment(buf, segments, heredocs)
+            printf "%s", mask_heredoc_bodies_selective(buf, 0, buf, 1, heredocs)
+        }' <<< "$1"
+}
+
+gh_literal_body_rule() {
+    awk "$_SHELL_WORDS_AWK$_CMDWORD_AWK$_CDWORD_AWK"'
+    function gh_word(raw,   value) {
+        value = cmdword_static(raw)
+        return CMDW_UNKNOWN ? shell_unquote(raw) : value
+    }
+    function path_value(v) {
+        return v == "@-" || v ~ /^@(\/|~\/|\.\.?\/)/ ||
+               v ~ /^@[^[:space:]]*\.(md|markdown|txt|text|log|json|ya?ml|diff|patch|out)$/
+    }
+    function env_copy(src, dst,   k) {
+        delete dst
+        if (src[live]) for (k in src) if (src[k]) dst[k] = src[k]
+    }
+    # Only reachable paths participate. Bindings are possible markers (1).
+    # A declaration can also be definite (2) when present on every path.
+    function env_merge_into(dst, src,   k) {
+        if (!src[live]) return
+        if (!dst[live]) { env_copy(src, dst); return }
+        for (k in dst) if (dst[k] == 2 && src[k] != 2) dst[k] = 1
+        for (k in src) if (src[k] && !dst[k]) dst[k] = 1
+    }
+    function env_changed(prev, cur,   k) {
+        for (k in cur) if (cur[k] && cur[k] != prev[k]) return 1
+        return 0
+    }
+    # A return, break or continue has no ordinary successor. Save its bindings
+    # for the enclosing function or loop. Child shells discard their jumps.
+    function save_jump(kind, bound,   k, i) {
+        jump_kind[++jump_count] = kind
+        i = 0
+        for (k in bound) if (bound[k]) {
+            jump_key[jump_count, ++i] = k
+            jump_value[jump_count, i] = bound[k]
+        }
+        jump_size[jump_count] = i
+    }
+    function collect_jumps(start, kind, dst,   j, i, snapshot) {
+        for (j = start + 1; j <= jump_count; j++) if (jump_kind[j] == kind) {
+            delete snapshot
+            for (i = 1; i <= jump_size[j]; i++)
+                snapshot[jump_key[j,i]] = jump_value[j,i]
+            env_merge_into(dst, snapshot)
+            delete jump_kind[j]
+        }
+        while (jump_count > start && !(jump_count in jump_kind)) jump_count--
+    }
+    # Keep each function local in its own frame. At a
+    # conditional declaration, either binding can be visible on the next read.
+    function reads_marker(bound, name,   f) {
+        for (f = frame; f > 0; f--) if (bound["local", f, name]) {
+            if (bound["value", f, name]) return 1
+            if (bound["local", f, name] == 2) return 0
+        }
+        return bound[name]
+    }
+    function write_marker(bound, name, value, scoped,   f, uncertain) {
+        if (scoped == 1) bound["local", frame, name] = 2
+        for (f = (scoped == -1 ? 0 : frame); f > 0; f--) if (bound["local", f, name]) {
+            if (value) bound["value", f, name] = 1
+            else if (!uncertain) delete bound["value", f, name]
+            if (bound["local", f, name] == 2) return
+            uncertain = 1
+        }
+        if (value) bound[name] = 1
+        else if (!uncertain) delete bound[name]
+    }
+    function bind_word(raw, bound, scoped,   eq, name, rhs, val, ref, is_marker) {
+        eq = index(raw, "=")
+        name = substr(raw, 1, eq - 1)
+        rhs = substr(raw, eq + 1)
+        val = gh_word(rhs)
+        if ((rhs == val || rhs == DQ val DQ) &&
+            val ~ /^[$]([A-Za-z_][A-Za-z0-9_]*|[{][A-Za-z_][A-Za-z0-9_]*[}])$/) {
+            ref = val
+            gsub(/[$}{]/, "", ref)
+            is_marker = reads_marker(bound, ref)
+        } else is_marker = path_value(val)
+        write_marker(bound, name, is_marker, scoped)
+    }
+    function gh_options(words, n, i, verb, bound,   opt, raw, value, name, separate) {
+        for (; i <= n; i++) {
+            raw = words[i]
+            opt = gh_word(raw)
+            if (opt == "--") break
+            if (verb == "api") {
+                if (opt !~ /^(-f|--raw-field)(=|$)/ && opt !~ /^-f./) {
+                    if (opt ~ /^(-[FHqXpt]|--(field|header|jq|method|preview|template|hostname|input|cache))$/) i++
+                    continue
+                }
+            } else if (opt !~ /^(-b|--body)(=|$)/ && opt !~ /^-b./) {
+                if (opt ~ /^(-[BFRmt]|--(base|body-file|repo|milestone|title|type|parent|attach|(add|remove)-(assignee|label|project|reviewer|blocking|blocked-by|sub-issue)))$/) i++
+                continue
+            }
+            separate = (opt == "-b" || opt == "--body" || opt == "-f" || opt == "--raw-field")
+            if (separate) {
+                if (++i > n) break
+                raw = words[i]
+                value = gh_word(raw)
+            } else {
+                value = opt
+                sub(/^(--raw-field=|--body=|-[bf]=?)/, "", value)
+            }
+            if (verb == "api") {
+                if (sub(/^body=/, "", value) && path_value(value)) return "gh-api-rawfield-body-literal-at"
+                continue
+            }
+            if (value == "@-" || value ~ /^@[\/.~]/) return "gh-" verb "-body-literal-at"
+            # Only an active expansion can supply a variable. Quoting the
+            # dollar in single quotes or escaping it supplies literal text.
+            if (!separate) {
+                sub(/^(-b=?|--body=)/, "", raw)
+                sub(/^"(-b=?|--body=)/, "\"", raw)
+            }
+            if (raw == value || raw == DQ value DQ) {
+                if (value !~ /^[$]([A-Za-z_][A-Za-z0-9_]*|[{][A-Za-z_][A-Za-z0-9_]*[}])$/) continue
+                name = value
+                gsub(/[$}{]/, "", name)
+                if (reads_marker(bound, name)) return "gh-" verb "-body-literal-at-var"
+            }
+        }
+        return ""
+    }
+    function discard_locals(bound,   k, prefix) {
+        prefix = "local" SUBSEP frame SUBSEP
+        for (k in bound) if (index(k, prefix) == 1) {
+            delete bound["value", frame, substr(k, length(prefix) + 1)]
+            delete bound[k]
+        }
+    }
+    function forget_function(bound, name,   k, prefix) {
+        prefix = "fn" SUBSEP name SUBSEP
+        for (k in bound) if (index(k, prefix) == 1) delete bound[k]
+        delete bound["defined", name]
+    }
+    function inspect(words, n, depth, bound, i,   j, cmd, subcmd, u, end_opts, child_env, local_decl, status, name, unset_fn) {
+        if (i > n) {
+            status = "success"
+            for (j = 1; j <= n; j++) {
+                bind_word(words[j], bound)
+                if (index(words[j], marker)) status = ""
+            }
+            return status
+        }
+        if (words[i] == "true" || words[i] == ":") return "success"
+        if (words[i] == "false") return "failure"
+        if (words[i] ~ /^(export|readonly|local|declare|typeset)$/) {
+            local_decl = (frame && words[i] ~ /^(local|declare|typeset)$/)
+            if (words[i] == "local" && !frame) return "failure"
+            for (j = i + 1; j <= n; j++) {
+                u = gh_word(words[j])
+                if (u ~ /^-/) {
+                    if (u ~ /^-[a-zA-Z]*g/) local_decl = -1
+                    continue
+                }
+                if (words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                    bind_word(words[j], bound, local_decl)
+                } else {
+                    name = u; sub(/=.*/, "", name)
+                    if (u ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                        write_marker(bound, name, path_value(substr(u, index(u, "=") + 1)), local_decl)
+                    } else if (local_decl == 1 && name ~ /^[A-Za-z_][A-Za-z0-9_]*$/)
+                        bound["local", frame, name] = 2
+                }
+            }
+            return
+        }
+        if (words[i] == "unset") {
+            end_opts = 0
+            for (j = i + 1; j <= n; j++) {
+                u = shell_unquote(words[j])
+                if (!end_opts) {
+                    if (u == "--") { end_opts = 1; continue }
+                    if (u ~ /^-[a-zA-Z]*f/) unset_fn = 1
+                    if (u ~ /^-/) continue
+                }
+                if (u ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                    if (unset_fn) forget_function(bound, u)
+                    else write_marker(bound, u, 0)
+                }
+            }
+            return
+        }
+        cmd = cw_resolve_raw(words, n)
+        # The wrapper resolver returns -1 for shells. Their -c operand is
+        # executable source, unlike a title or body passed to gh.
+        if (cmd < 0) {
+            if (cw_base(shell_unquote(words[i])) ~ /^(sh|bash|dash|ksh|zsh)$/) {
+                for (j = i + 1; j < n; j++) {
+                    if (words[j] ~ /^-[a-zA-Z]*c$/) {
+                        delete child_env
+                        env_copy(bound, child_env)
+                        for (cmd = 1; cmd < i; cmd++) bind_word(words[cmd], child_env)
+                        scan_shell_text(gh_word(words[j + 1]), depth + 1, child_env)
+                        return
+                    }
+                }
+            }
+            # For launchers with unknown options, consider whole command
+            # words only. Quoted sentences still occupy one word.
+            cmd = i
+            while (cmd <= n && shell_unquote(words[cmd]) != "gh") cmd++
+        }
+        if (cmd <= 0 || cmd >= n || cw_base(shell_unquote(words[cmd])) != "gh") return
+        subcmd = shell_unquote(words[++cmd])
+        if (subcmd == "api") hit = gh_options(words, n, cmd + 1, subcmd, bound)
+        else if (subcmd ~ /^(issue|pr)$/ && cmd < n) {
+            subcmd = shell_unquote(words[++cmd])
+            if (subcmd ~ /^(comment|edit)$/) hit = gh_options(words, n, cmd + 1, subcmd, bound)
+        }
+    }
+    # Inspect substitutions when their word is reached. They inherit the
+    # preceding assignments and their own assignments stay in the subshell.
+    function shell_substitution(inner, depth) {
+        nested[++sequence] = inner
+        return marker sequence marker
+    }
+    function scan_word_substitutions(word, depth, bound,   id) {
+        if (!bound[live]) return
+        while (hit == "" && match(word, marker "[0-9]+" marker)) {
+            id = substr(word, RSTART + 1, RLENGTH - 2)
+            word = substr(word, RSTART + RLENGTH)
+            if (id in nested) scan_shell_text(nested[id], depth + 1, bound)
+        }
+    }
+    function skip_redirections(tok, typ, st, depth, env, failed,   p) {
+        p = st["pos"]
+        if (p <= st["n"] && typ[p] == "r") env_merge_into(failed, env)
+        while (hit == "" && p <= st["n"] && typ[p] == "r") {
+            p++
+            if (p <= st["n"] && typ[p] == "w") {
+                scan_word_substitutions(tok[p], depth, env)
+                p++
+            }
+        }
+        st["pos"] = p
+    }
+    function is_case_delim(tok, typ, p, n) {
+        return (p + 1 <= n && typ[p] == "s" && tok[p] == ";" && typ[p + 1] == "s" &&
+                (tok[p + 1] == ";" || tok[p + 1] == "&"))
+    }
+    function list_stop(tok, typ, p, n, stop_mode) {
+        if (p > n) return 1
+        if (stop_mode == ")") return (typ[p] == "s" && tok[p] == ")")
+        if (stop_mode == "}") return (typ[p] == "w" && tok[p] == "}")
+        if (stop_mode == "if_cond") return (typ[p] == "w" && (tok[p] == "then" || tok[p] == "fi"))
+        if (stop_mode == "if_body") return (typ[p] == "w" && (tok[p] == "elif" || tok[p] == "else" || tok[p] == "fi"))
+        if (stop_mode == "loop_cond") return (typ[p] == "w" && (tok[p] == "do" || tok[p] == "done"))
+        if (stop_mode == "loop_body") return (typ[p] == "w" && tok[p] == "done")
+        if (stop_mode == "case_body") return ((typ[p] == "w" && tok[p] == "esac") || is_case_delim(tok, typ, p, n))
+        return 0
+    }
+    function parse_if(tok, typ, st, depth, env_in, env_t, env_f,
+                      cond_in, c_out, c_t, c_f, b_out, b_t, b_f, has_else) {
+        st["pos"]++
+        delete cond_in; delete env_t; delete env_f; delete c_out; delete c_t; delete c_f
+        delete b_out; delete b_t; delete b_f
+        env_copy(env_in, cond_in)
+        has_else = 0
+        while (hit == "" && st["pos"] <= st["n"]) {
+            parse_list(tok, typ, st, depth + 1, cond_in, c_out, c_t, c_f, "if_cond")
+            if (hit != "") return
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "then") {
+                st["pos"]++
+                parse_list(tok, typ, st, depth + 1, c_t, b_out, b_t, b_f, "if_body")
+                env_merge_into(env_t, b_t); env_merge_into(env_f, b_f)
+            } else {
+                env_merge_into(env_t, c_out); env_merge_into(env_f, c_out)
+                break
+            }
+            env_copy(c_f, cond_in)
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "elif") {
+                st["pos"]++
+                continue
+            }
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "else") {
+                has_else = 1
+                st["pos"]++
+                parse_list(tok, typ, st, depth + 1, cond_in, b_out, b_t, b_f, "if_body")
+                env_merge_into(env_t, b_t); env_merge_into(env_f, b_f)
+            }
+            break
+        }
+        if (!has_else) env_merge_into(env_t, cond_in)
+        if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "fi") st["pos"]++
+        skip_redirections(tok, typ, st, depth, env_in, env_f)
+    }
+    function parse_while(tok, typ, st, depth, env_in, env_t, env_f,
+                         is_until, loop_start, pass, iter_env, next_iter,
+                         c_out, c_t, c_f, b_out, b_t, b_f, jumps, exits) {
+        is_until = (tok[st["pos"]] == "until")
+        st["pos"]++
+        loop_start = st["pos"]
+        delete iter_env; delete next_iter
+        delete c_out; delete c_t; delete c_f; delete b_out; delete b_t; delete b_f
+        env_copy(env_in, iter_env)
+        st["loop"]++; jumps = jump_count
+        for (pass = 1; pass <= 2 && hit == ""; pass++) {
+            st["pos"] = loop_start
+            parse_list(tok, typ, st, depth + 1, iter_env, c_out, c_t, c_f, "loop_cond")
+            if (hit != "") return
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "do") {
+                st["pos"]++
+                if (is_until) parse_list(tok, typ, st, depth + 1, c_f, b_out, b_t, b_f, "loop_body")
+                else parse_list(tok, typ, st, depth + 1, c_t, b_out, b_t, b_f, "loop_body")
+                if (hit != "") return
+                collect_jumps(jumps, "break" st["loop"], exits)
+                collect_jumps(jumps, "continue" st["loop"], b_t)
+                env_merge_into(b_out, b_t)
+                env_copy(iter_env, next_iter)
+                env_merge_into(next_iter, b_out)
+                if (!env_changed(iter_env, next_iter)) break
+                env_copy(next_iter, iter_env)
+            } else {
+                env_copy(c_out, b_out)
+                break
+            }
+        }
+        if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "done") st["pos"]++
+        # A loop whose first condition skips the body succeeds. Otherwise
+        # the last body status and any loop-control commands may affect exit.
+        if (is_until) env_copy(c_t, env_t)
+        else env_copy(c_f, env_t)
+        env_merge_into(env_t, b_t)
+        env_merge_into(env_t, exits)
+        env_copy(b_f, env_f)
+        st["loop"]--
+        skip_redirections(tok, typ, st, depth, env_in, env_f)
+    }
+    function parse_for(tok, typ, st, depth, env_in, env_t, env_f,
+                       var_name, has_in, count, items, any_path, static_words,
+                       w, val, dep, body_start, pass, body_in, next_in, b_out, b_t, b_f, exact, jumps, exits) {
+        static_words = (tok[st["pos"]] == "for")
+        st["pos"]++
+        delete body_in; delete next_in; delete b_out; delete b_t; delete b_f
+        var_name = ""; has_in = 0; count = 0; any_path = 0
+        if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "(") {
+            dep = 0
+            while (st["pos"] <= st["n"]) {
+                if (typ[st["pos"]] == "s" && tok[st["pos"]] == "(") dep++
+                else if (typ[st["pos"]] == "s" && tok[st["pos"]] == ")") { dep--; if (dep == 0) { st["pos"]++; break } }
+                st["pos"]++
+            }
+            static_words = 0
+        } else {
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" &&
+                tok[st["pos"]] ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                var_name = tok[st["pos"]++]
+            }
+            while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "\n") st["pos"]++
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "in") {
+                has_in = 1
+                st["pos"]++
+                while (hit == "" && st["pos"] <= st["n"] && typ[st["pos"]] == "w") {
+                    w = tok[st["pos"]]
+                    scan_word_substitutions(w, depth, env_in)
+                    val = gh_word(w)
+                    if (CMDW_UNKNOWN || index(w, marker) || w ~ /^~/) static_words = 0
+                    items[++count] = path_value(val)
+                    if (items[count]) any_path = 1
+                    st["pos"]++
+                }
+            }
+        }
+        while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" &&
+               (tok[st["pos"]] == ";" || tok[st["pos"]] == "\n")) st["pos"]++
+        env_copy(env_in, body_in)
+        exact = (has_in && static_words && var_name != "")
+        if (!exact && any_path && var_name != "") write_marker(body_in, var_name, 1)
+        if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "do") {
+            st["pos"]++
+            body_start = st["pos"]
+            st["loop"]++; jumps = jump_count
+            # Even an empty list must consume its body tokens. A dead
+            # environment does that without changing or inspecting bindings.
+            if (exact && !count) delete body_in
+            for (pass = 1; hit == ""; pass++) {
+                st["pos"] = body_start
+                if (exact && count) write_marker(body_in, var_name, items[pass])
+                parse_list(tok, typ, st, depth + 1, body_in, b_out, b_t, b_f, "loop_body")
+                if (hit != "") return
+                collect_jumps(jumps, "break" st["loop"], exits)
+                collect_jumps(jumps, "continue" st["loop"], b_t)
+                env_merge_into(b_out, b_t)
+                if (exact) {
+                    if (pass >= count || !b_out[live]) break
+                    env_copy(b_out, body_in)
+                    continue
+                }
+                env_copy(body_in, next_in)
+                env_merge_into(next_in, b_out)
+                if (pass == 2 || !env_changed(body_in, next_in)) break
+                env_copy(next_in, body_in)
+            }
+            st["loop"]--
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "done") st["pos"]++
+        } else {
+            env_copy(body_in, b_out)
+        }
+        env_copy(b_t, env_t); env_copy(b_f, env_f)
+        env_merge_into(env_t, exits)
+        if (!exact || !count) env_merge_into(env_t, env_in)
+        skip_redirections(tok, typ, st, depth, env_in, env_f)
+    }
+    function parse_case(tok, typ, st, depth, env_in, env_t, env_f,
+                        remaining, fall_env, clause_in, b_out, b_t, b_f,
+                        raw, subject, literal, pattern, possible, certain) {
+        st["pos"]++
+        delete env_t; delete env_f; delete fall_env; delete clause_in
+        delete b_out; delete b_t; delete b_f
+        env_copy(env_in, remaining)
+        raw = tok[st["pos"]]
+        subject = gh_word(raw)
+        literal = (!CMDW_UNKNOWN && !index(raw, marker) && raw !~ /^~/)
+        scan_word_substitutions(raw, depth, env_in)
+        st["pos"]++
+        while (hit == "" && st["pos"] <= st["n"]) {
+            if (typ[st["pos"]] == "w" && tok[st["pos"]] == "in") { st["pos"]++; break }
+            if (typ[st["pos"]] == "w" && tok[st["pos"]] == "esac") break
+            if (typ[st["pos"]] == "w") scan_word_substitutions(tok[st["pos"]], depth, env_in)
+            st["pos"]++
+        }
+        while (hit == "" && st["pos"] <= st["n"]) {
+            while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" &&
+                   (tok[st["pos"]] == "\n" || tok[st["pos"]] == ";")) st["pos"]++
+            if (st["pos"] > st["n"]) break
+            if (typ[st["pos"]] == "w" && tok[st["pos"]] == "esac") { st["pos"]++; break }
+            if (typ[st["pos"]] == "s" && tok[st["pos"]] == "(") st["pos"]++
+            certain = 0; possible = 0
+            while (hit == "" && st["pos"] <= st["n"]) {
+                if (typ[st["pos"]] == "s" && tok[st["pos"]] == ")") { st["pos"]++; break }
+                if (typ[st["pos"]] == "w" && tok[st["pos"]] == "esac") break
+                if (typ[st["pos"]] == "w") {
+                    raw = tok[st["pos"]]
+                    if (!certain) scan_word_substitutions(raw, depth, remaining)
+                    pattern = gh_word(raw)
+                    if (raw == "*") certain = 1
+                    else if (!literal || CMDW_UNKNOWN || index(raw, marker) || raw ~ /^~/) possible = 1
+                    else if ((":" pattern) == (":" subject)) certain = 1
+                }
+                st["pos"]++
+            }
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "esac") {
+                st["pos"]++
+                break
+            }
+            env_copy(fall_env, clause_in)
+            delete fall_env
+            if (certain || possible) env_merge_into(clause_in, remaining)
+            if (certain) delete remaining
+            parse_list(tok, typ, st, depth + 1, clause_in, b_out, b_t, b_f, "case_body")
+            if (hit != "") return
+            if (is_case_delim(tok, typ, st["pos"], st["n"])) {
+                if (tok[st["pos"] + 1] == "&") {
+                    st["pos"] += 2
+                    env_copy(b_out, fall_env)
+                    continue
+                }
+                st["pos"] += 2
+                if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "&") {
+                    st["pos"]++
+                    env_merge_into(remaining, b_out)
+                    continue
+                }
+            }
+            env_merge_into(env_t, b_t); env_merge_into(env_f, b_f)
+        }
+        env_merge_into(env_t, remaining)
+        env_merge_into(env_t, fall_env); env_merge_into(env_f, fall_env)
+        skip_redirections(tok, typ, st, depth, env_in, env_f)
+    }
+    function definition_body(tok, typ, p, n,   keyword) {
+        keyword = (tok[p] == "function")
+        if (keyword) p++
+        if (typ[p] != "w" || tok[p] !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+        p++
+        if (tok[p] == "(" && tok[p + 1] == ")") p += 2
+        else if (!keyword) return 0
+        while (p <= n && tok[p] == "\n") p++
+        return (p <= n ? p : 0)
+    }
+    # Function definitions reference the original tokens. Parse the body with
+    # an unreachable input at declaration and with caller bindings at invocation.
+    function call_function(words, i, name, depth, bound, env_t, env_f,
+                           prefix, k, st, args, j, t, f, jumps) {
+        prefix = "fn" SUBSEP name SUBSEP
+        frame++
+        for (k in bound) if (bound[k] && index(k, prefix) == 1) {
+            st["pos"] = substr(k, length(prefix) + 1) + 0
+            st["n"] = body_end[st["pos"]]
+            st["function"] = 1
+            env_copy(bound, args)
+            for (j = 1; j < i; j++) bind_word(words[j], args, 1)
+            jumps = jump_count
+            parse_command(body_tok, body_typ, st, depth + 1, args, t, f)
+            collect_jumps(jumps, "return-success", t)
+            collect_jumps(jumps, "return-failure", f)
+            jump_count = jumps
+            discard_locals(t); discard_locals(f)
+            env_merge_into(env_t, t); env_merge_into(env_f, f)
+            if (hit != "") break
+        }
+        frame--
+    }
+    function parse_command(tok, typ, st, depth, env_in, env_t, env_f,
+                           p, words, m, cur_env, sub_out, sub_t, sub_f, dead,
+                           body, name, i, status, redirected, jumps, level) {
+        # Exact literal loops and repeated calls can multiply the work of a
+        # short, nested program. Use the existing inconclusive-scan verdict.
+        if (depth > 32 || ++steps > 20000) { hit = "gh-body-scan-error"; return }
+        delete words; delete cur_env; delete sub_out; delete sub_t; delete sub_f
+        p = st["pos"]
+        if (p > st["n"]) {
+            env_copy(env_in, env_t); env_copy(env_in, env_f)
+            return
+        }
+        body = definition_body(tok, typ, p, st["n"])
+        if (body) {
+            name = (tok[p] == "function" ? tok[p + 1] : tok[p])
+            st["pos"] = body
+            delete dead
+            parse_command(tok, typ, st, depth + 1, dead, sub_t, sub_f)
+            body_end[body] = st["pos"] - 1
+            env_copy(env_in, env_t); delete env_f
+            if (env_in[live]) {
+                forget_function(env_t, name)
+                env_t["defined", name] = 2
+                env_t["fn", name, body] = 1
+            }
+            return
+        }
+        if (typ[p] == "s" && tok[p] == "(") {
+            st["pos"]++
+            jumps = jump_count
+            parse_list(tok, typ, st, depth + 1, env_in, sub_out, sub_t, sub_f, ")")
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == ")") st["pos"]++
+            # Subshell assignments stay local to the child process.
+            delete env_t; delete env_f
+            if (sub_t[live] || jump_count > jumps) env_copy(env_in, env_t)
+            if (sub_f[live] || jump_count > jumps) env_copy(env_in, env_f)
+            jump_count = jumps
+            skip_redirections(tok, typ, st, depth, env_in, env_f)
+            return
+        }
+        if (typ[p] == "w" && tok[p] == "{") {
+            st["pos"]++
+            parse_list(tok, typ, st, depth + 1, env_in, sub_out, sub_t, sub_f, "}")
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "}") st["pos"]++
+            env_copy(sub_t, env_t); env_copy(sub_f, env_f)
+            skip_redirections(tok, typ, st, depth, env_in, env_f)
+            return
+        }
+        if (typ[p] == "w" && tok[p] == "if") {
+            parse_if(tok, typ, st, depth, env_in, env_t, env_f)
+            return
+        }
+        if (typ[p] == "w" && (tok[p] == "while" || tok[p] == "until")) {
+            parse_while(tok, typ, st, depth, env_in, env_t, env_f)
+            return
+        }
+        if (typ[p] == "w" && (tok[p] == "for" || tok[p] == "select")) {
+            parse_for(tok, typ, st, depth, env_in, env_t, env_f)
+            return
+        }
+        if (typ[p] == "w" && tok[p] == "case") {
+            parse_case(tok, typ, st, depth, env_in, env_t, env_f)
+            return
+        }
+        m = 0
+        while (hit == "" && st["pos"] <= st["n"] && typ[st["pos"]] != "s") {
+            if (typ[st["pos"]] == "r") {
+                redirected = 1
+                st["pos"]++
+                if (st["pos"] <= st["n"] && typ[st["pos"]] == "w") {
+                    scan_word_substitutions(tok[st["pos"]], depth, env_in)
+                    st["pos"]++
+                }
+            } else {
+                scan_word_substitutions(tok[st["pos"]], depth, env_in)
+                words[++m] = tok[st["pos"]]
+                st["pos"]++
+            }
+        }
+        delete env_t; delete env_f
+        if (!env_in[live] || hit != "") return
+        i = 1
+        while (i <= m && words[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) i++
+        name = gh_word(words[i])
+        if (env_in["defined", name]) {
+            call_function(words, i, name, depth, env_in, env_t, env_f)
+            if (redirected) env_merge_into(env_f, env_in)
+            if (env_in["defined", name] == 2 || hit != "") return
+        }
+        if (redirected) env_merge_into(env_f, env_in)
+        if (name == "return" && st["function"]) {
+            status = gh_word(words[i + 1])
+            if (status !~ /^[0-9]+$/ || status % 256 == 0) save_jump("return-success", env_in)
+            if (status !~ /^[0-9]+$/ || status % 256 != 0) save_jump("return-failure", env_in)
+            return
+        }
+        if ((name == "break" || name == "continue") && st["loop"]) {
+            level = (i == m ? 1 : gh_word(words[i + 1]))
+            if (level ~ /^[1-9][0-9]*$/) {
+                if (level > st["loop"]) level = st["loop"]
+                save_jump(name (st["loop"] - level + 1), env_in)
+                return
+            }
+        }
+        env_copy(env_in, cur_env)
+        status = inspect(words, m, depth, cur_env, i)
+        if (status != "failure") env_merge_into(env_t, cur_env)
+        if (status != "success") env_merge_into(env_f, cur_env)
+    }
+    function parse_pipeline(tok, typ, st, depth, env_in, env_t, env_f,
+                            negated, piped, c_t, c_f, stage_t, stage_f, jumps) {
+        delete c_t; delete c_f; delete stage_t; delete stage_f
+        negated = 0
+        while (st["pos"] <= st["n"] && typ[st["pos"]] == "w") {
+            if (tok[st["pos"]] == "!") { negated = !negated; st["pos"]++; continue }
+            if (tok[st["pos"]] == "time") {
+                st["pos"]++
+                if (st["pos"] <= st["n"] && typ[st["pos"]] == "w" && tok[st["pos"]] == "-p") st["pos"]++
+                continue
+            }
+            break
+        }
+        jumps = jump_count
+        parse_command(tok, typ, st, depth, env_in, c_t, c_f)
+        piped = 0
+        while (hit == "" && st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "|") {
+            piped = 1
+            st["pos"]++
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "&") st["pos"]++
+            while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "\n") st["pos"]++
+            parse_command(tok, typ, st, depth, env_in, stage_t, stage_f)
+        }
+        # Each pipeline stage runs in its own child process; parent bindings survive.
+        if (piped) {
+            jump_count = jumps
+            env_copy(env_in, env_t); env_copy(env_in, env_f)
+        } else if (negated) {
+            env_copy(c_f, env_t); env_copy(c_t, env_f)
+        } else {
+            env_copy(c_t, env_t); env_copy(c_f, env_f)
+        }
+    }
+    function parse_and_or(tok, typ, st, depth, env_in, env_t, env_f,
+                          cur_t, cur_f, next_t, next_f, op) {
+        delete cur_t; delete cur_f; delete next_t; delete next_f
+        parse_pipeline(tok, typ, st, depth, env_in, cur_t, cur_f)
+        while (hit == "" && st["pos"] <= st["n"] && typ[st["pos"]] == "s" &&
+               (tok[st["pos"]] == "&&" || tok[st["pos"]] == "||")) {
+            op = tok[st["pos"]++]
+            while (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "\n") st["pos"]++
+            if (op == "&&") {
+                parse_pipeline(tok, typ, st, depth, cur_t, next_t, next_f)
+                env_merge_into(cur_f, next_f)
+                env_copy(next_t, cur_t)
+            } else {
+                parse_pipeline(tok, typ, st, depth, cur_f, next_t, next_f)
+                env_merge_into(cur_t, next_t)
+                env_copy(next_f, cur_f)
+            }
+        }
+        env_copy(cur_t, env_t)
+        env_copy(cur_f, env_f)
+    }
+    function parse_list(tok, typ, st, depth, env_in, env_out, env_t, env_f, stop_mode,
+                        cur_env, last_t, last_f, ao_t, ao_f, before_pos, jumps) {
+        if (depth > 32) { hit = "gh-body-scan-error"; return }
+        delete cur_env; delete last_t; delete last_f; delete ao_t; delete ao_f
+        env_copy(env_in, cur_env)
+        env_copy(env_in, last_t)
+        env_copy(env_in, last_f)
+        while (hit == "" && st["pos"] <= st["n"]) {
+            while (st["pos"] <= st["n"]) {
+                if (list_stop(tok, typ, st["pos"], st["n"], stop_mode)) break
+                if (typ[st["pos"]] == "s" && (tok[st["pos"]] == ";" || tok[st["pos"]] == "\n")) {
+                    st["pos"]++
+                    continue
+                }
+                break
+            }
+            if (list_stop(tok, typ, st["pos"], st["n"], stop_mode)) break
+            before_pos = st["pos"]
+            jumps = jump_count
+            parse_and_or(tok, typ, st, depth, cur_env, ao_t, ao_f)
+            if (hit != "") break
+            if (st["pos"] <= st["n"] && typ[st["pos"]] == "s" && tok[st["pos"]] == "&") {
+                st["pos"]++
+                # Backgrounded lists run in a child process and do not mutate parent bindings.
+                jump_count = jumps
+                env_copy(cur_env, last_t)
+                env_copy(cur_env, last_f)
+            } else {
+                env_copy(ao_t, last_t)
+                env_copy(ao_f, last_f)
+                env_copy(ao_t, cur_env)
+                env_merge_into(cur_env, ao_f)
+            }
+            if (st["pos"] == before_pos) st["pos"]++
+        }
+        env_copy(cur_env, env_out)
+        env_copy(last_t, env_t)
+        env_copy(last_f, env_f)
+    }
+    function scan_shell_text(s, depth, inherited,   st, out_env, out_t, out_f, jumps) {
+        if (depth > 32) { hit = "gh-body-scan-error"; return }
+        delete st
+        delete out_env; delete out_t; delete out_f
+        s = shell_extract_subst(s, depth)
+        st["pos"] = last_token + 1
+        last_token = shell_lex(s, body_tok, body_typ, 1, last_token)
+        st["n"] = last_token
+        jumps = jump_count
+        parse_list(body_tok, body_typ, st, depth, inherited, out_env, out_t, out_f, "")
+        jump_count = jumps
+    }
+    BEGIN { SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); marker = sprintf("%c", 29) }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END { live = ":reachable"; root_env[live] = 1; scan_shell_text(buf, 0, root_env); print hit }'
+}
+
+if [[ "$COMMAND" == *gh* && "$COMMAND" == *@* && ( "$COMMAND" == *body* || "$COMMAND" == *-b* ) ]]; then
+    gh_body_scan="$COMMAND_NO_COMMENT"
+    if [[ "$gh_body_scan" == *"<<"* ]]; then
+        apply_scan_mask gh_body_scan mask_gh_body_heredocs
+    fi
+    gh_body_rule=$(gh_literal_body_rule <<< "$gh_body_scan") || gh_body_rule=gh-body-scan-error
+    case "$gh_body_rule" in
+        gh-body-scan-error)
+            deny "Could not inspect the GitHub body arguments." "$gh_body_rule" ;;
+        gh-api-rawfield-body-literal-at)
+            deny "gh api --raw-field posts @path and @- literally. Use -F/--field to read the body from a file or stdin." "$gh_body_rule" ;;
+        gh-*-body-literal-at*)
+            deny "The GitHub --body option posts @path and @- literally. Use --body-file <path> to read a file or --body-file - to read stdin." "$gh_body_rule" ;;
+    esac
+fi
+
+# Heredoc-body masking for COMMAND_ASK_SCAN (loom#5779/#6056/#7355/#7970/#8156).
+# Applied AFTER _SQL_SCAN (preserving repo#721's psql/duckdb heredoc denies) and
+# BEFORE write-confinement / force-op / ASK_PATTERNS / stash-scope / cloud-ask.
+# Interpreter-fed bodies (including structured python/perl/ruby/node when
+# shell_only is unset) and re-parsed NAME=$(cat <<...) captures stay visible.
+if [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; then
+    apply_scan_mask COMMAND_ASK_SCAN mask_scan_heredocs "$COMMAND" ask
+fi
+
 # =============================================================================
 # extract_write_targets() — Bash-tool write-idiom target extraction (#4178).
 #
@@ -7925,6 +10872,11 @@ function mask_heredoc_bodies_selective(s,   out, lines, nl, i, j, line, trimmed,
 # (phantom `<repo>/<` targets on `tee f < in`) and, for `cp`/`mv` — whose
 # destination is the LAST non-flag token — a false ALLOW where a trailing
 # `< in` displaced the real destination. See the inline comment at the scan.
+# A heredoc / here-string operator (`<<`, `<<-`, `<<<`; bare or attached to
+# its delimiter / word, optionally fd-prefixed) is excluded the same way
+# (repo#917): the heredoc machinery masks only the BODY, so the opener token
+# otherwise reached these loops as an operand -- both the false DENY and,
+# for every last-operand idiom (cp/mv, ln/install), the false ALLOW.
 #
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
@@ -8047,7 +10999,11 @@ extract_write_targets() {
     # guard's separate, older qsplit() copy — the two must not both define a
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    local write_scan="$1"
+    if [[ "$write_scan" == *"<<"* ]]; then
+        apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
+    fi
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -8319,12 +11275,157 @@ extract_write_targets() {
         }
         varmap[vname] = vval
     }
+    # repo#944: extract every outermost live `<(...)` / `>(...)` process
+    # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
+    # (and recording `ps_owned[id] = 1`) while replacing its span in the
+    # returned outer string with `<(PSMARK id PSMARK)` / `>(PSMARK id PSMARK)`.
+    # The enclosing segment stays intact (no trailing `)` glued to inner paths,
+    # no `;`/`|` inside `<(...)` tearing the outer segment), and each inner
+    # body is judged as its own segment stream in the enclosing segment-s cwd
+    # and variable environment. Nested process substitutions stay verbatim
+    # inside `q_text[id]` and are extracted in turn when `id` is popped.
+    #
+    # Quoting rules follow bash: `<(` / `>(` is live ONLY when unquoted at its
+    # own shell level (top level, or inside an unquoted region of `$(...)`,
+    # backticks, or an enclosing process substitution). Inside single quotes,
+    # ANSI-C `$SQ...SQ` quotes, or double quotes, `<(` and `>(` are literal
+    # data -- unlike `$(` and backticks, which still expand inside double
+    # quotes and open a fresh unquoted level of their own. Inside plain single
+    # quotes backslashes are literal, so the next SQ always closes the span.
+    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
+        if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
+        n = split(s, C, "")
+        split("", kind)
+        split("", qs)
+        qs[0] = ""
+        dep = 0
+        ps_dep = 0
+        ps_op = ""
+        ps_start = 0
+        out_start = 1
+        out = ""
+        i = 1
+        while (i <= n) {
+            c = C[i]
+            inq = qs[dep]
+            # Plain single-quoted span: backslash is literal; next SQ closes.
+            if (inq == SQ) {
+                if (c == SQ) qs[dep] = ""
+                i++
+                continue
+            }
+            # ANSI-C `$SQ...SQ` span: backslash escapes SQ; no substitutions expand.
+            if (inq == "A") {
+                if (c == SQ && !bs_escaped(s, i)) qs[dep] = ""
+                i++
+                continue
+            }
+            # Backtick span closes at the next unescaped backtick regardless of
+            # inner quoting (matching subst_depth()).
+            if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
+                qs[dep] = ""
+                dep--
+                i++
+                continue
+            }
+            # Double-quoted span: only `$(` and backticks open a nested level;
+            # `<(` and `>(` remain literal data.
+            if (inq == DQ) {
+                if (!bs_escaped(s, i)) {
+                    if (c == DQ) { qs[dep] = ""; i++; continue }
+                    if (c == "$" && i < n && C[i + 1] == "(") {
+                        dep++; kind[dep] = "P"; qs[dep] = ""
+                        i += 2; continue
+                    }
+                    if (c == BQ) {
+                        dep++; kind[dep] = "B"; qs[dep] = ""
+                        i++; continue
+                    }
+                }
+                i++
+                continue
+            }
+            # Unquoted at current depth.
+            if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
+                if (c == "$" && i < n && C[i + 1] == SQ) {
+                    qs[dep] = "A"; i += 2; continue
+                }
+                if (c == SQ || c == DQ) {
+                    qs[dep] = c; i++; continue
+                }
+                if (c == "$" && i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "P"; qs[dep] = ""
+                    i += 2; continue
+                }
+                if (c == BQ) {
+                    dep++; kind[dep] = "B"; qs[dep] = ""
+                    i++; continue
+                }
+                if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "S"; qs[dep] = ""
+                    if (ps_dep == 0) {
+                        out = out substr(s, out_start, i - out_start)
+                        ps_dep = dep
+                        ps_op = c
+                        ps_start = i + 2
+                    }
+                    i += 2; continue
+                }
+                if (c == "(" && dep > 0) {
+                    dep++; kind[dep] = "p"; qs[dep] = ""
+                    i++; continue
+                }
+                if (c == ")" && dep > 0 && kind[dep] != "B") {
+                    if (dep == ps_dep) {
+                        dep--
+                        ps_dep = 0
+                        ps_body = substr(s, ps_start, i - ps_start)
+                        if (ps_body !~ /^[ \t\n]*$/) {
+                            id = ++q_tail
+                            q_text[id] = ps_body
+                            q_cwd[id] = curcwd
+                            q_vm_n[id] = 0
+                            ps_owned[id] = 1
+                            out = out ps_op "(" PSMARK id PSMARK ")"
+                        } else {
+                            out = out ps_op "()"
+                        }
+                        out_start = i + 1
+                    } else {
+                        dep--
+                    }
+                    i++; continue
+                }
+            }
+            i++
+        }
+        # Unclosed `<(` or `>(`: fail closed by queuing whatever was captured.
+        if (ps_dep > 0) {
+            ps_body = substr(s, ps_start)
+            if (ps_body !~ /^[ \t\n]*$/) {
+                id = ++q_tail
+                q_text[id] = ps_body
+                q_cwd[id] = curcwd
+                q_vm_n[id] = 0
+                ps_owned[id] = 1
+                out = out ps_op "(" PSMARK id PSMARK ")"
+            } else {
+                out = out ps_op "()"
+            }
+        } else {
+            out = out substr(s, out_start)
+        }
+        return out
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
         # carries as a separator, so one head is told from the next even when
         # a head holds an embedded newline.
         HSEP = sprintf("%c", 30)
+        # Process-substitution placeholder tag (repo#944): EOT, stripped before
+        # masking so it never reaches tokens or emitted write targets.
+        PSMARK = sprintf("%c", 4)
         DQ = sprintf("%c", 34)
         SQ = sprintf("%c", 39)
         # Backtick — legacy command substitution. dequote_expandable()
@@ -8348,26 +11449,31 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        # Heredoc-body masking (#5000) runs BEFORE qsplit(): once a heredoc
-        # body write-idiom-looking bytes (`>`, `;`, `tee`, ...) are replaced
-        # with inert placeholders, nothing dangerous-looking is left to
-        # misread on those lines. A real write-idiom byte OUTSIDE any
-        # recognized heredoc body, even later in the SAME multi-line command,
-        # is untouched and still flows through the unchanged pipeline below.
-        #
-        # INTERPRETER-AWARE (#5351): use the _selective() variant, not plain
-        # mask_heredoc_bodies(). A write-idiom line inside a body handed to an
-        # interpreter (`bash <<'EOF' ... EOF`, `sh -s <<EOF`, `cat <<EOF |
-        # bash`, ...) is genuinely LIVE code to that inner interpreter, so
-        # masking it would blank a real out-of-worktree write into an ALLOW --
-        # exactly what KNOWN LIMITATIONS #1 recorded as an interpreter-fed gap
-        # in this ask-tier scan. _selective() leaves an interpreter-fed body
-        # VISIBLE (so the write reaches the confinement check) while still
-        # masking every INERT sink body (`cat <<'EOF' ... EOF`,
-        # `--body "$(cat <<'EOF' ... EOF)"`), preserving the #4914/#5000/#5181
-        # false-positive fixes. This gives the confinement tier the SAME
-        # interpreter-awareness the catastrophic tier already has (#5198/#5205).
-        buf = mask_heredoc_bodies_selective(buf)
+        # repo#944: process the outer command buffer first, then each queued
+        # `<(...)` / `>(...)` process-substitution body in its own subshell
+        # (inheriting the enclosing segment-s cwd and varmap, with fresh
+        # control-flow state so changes inside one subshell never leak).
+        q_head = 1
+        q_tail = 1
+        q_text[1] = buf
+        q_cwd[1] = startcwd
+        q_vm_n[1] = 0
+        while (q_head <= q_tail) {
+        cur_buf = q_text[q_head]
+        curcwd = q_cwd[q_head]
+        delete varmap
+        vm_n = q_vm_n[q_head]
+        for (vk = 1; vk <= vm_n; vk++) {
+            varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
+        }
+        FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        q_head++
+
+        delete ps_owned
+        ps_before = q_tail
+        out_buf = extract_proc_subst(cur_buf, ps_owned)
+        has_ps = (q_tail > ps_before)
+
         # Quote-aware segmentation (#3755), plus the FIRST command of every
         # `$( … )`/backtick substitution as its own appended segment (repo#439).
         #
@@ -8388,8 +11494,25 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(buf)
-        hbuf = subst_heads(buf, HSEP)
+        qbuf = qsplit(out_buf)
+        hbuf = subst_heads(out_buf, HSEP)
+
+        delete seg_ps
+        if (has_ps) {
+            n_raw = split(qbuf, raw_segs, "\n")
+            for (ri = 1; ri <= n_raw; ri++) {
+                tmp = raw_segs[ri]
+                while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
+                    pid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
+                    if (pid in ps_owned) {
+                        seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
+                    }
+                    tmp = substr(tmp, RSTART + RLENGTH)
+                }
+            }
+            gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
+            gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
+        }
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
         #
@@ -8461,6 +11584,20 @@ extract_write_targets() {
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) curcwd = UNK
+            if ((i in seg_ps) && seg_ps[i] != "") {
+                n_sp = split(seg_ps[i], sp_ids, " ")
+                for (sj = 1; sj <= n_sp; sj++) {
+                    pid = sp_ids[sj] + 0
+                    q_cwd[pid] = curcwd
+                    vm_n = 0
+                    for (vk in varmap) {
+                        vm_n++
+                        q_vm_k[pid, vm_n] = vk
+                        q_vm_v[pid, vm_n] = varmap[vk]
+                    }
+                    q_vm_n[pid] = vm_n
+                }
+            }
             kb = FL_EFF
             if (seg == "") continue
             flow_track(seg)
@@ -8684,11 +11821,29 @@ extract_write_targets() {
             #   `</tmp/in`  (attached, optionally fd-prefixed) consumes only
             #               itself.
             #
+            # HEREDOC / HERE-STRING OPERATORS ARE EXCLUDED THE SAME WAY
+            # (repo#917). `<<` / `<<-` / `<<<` feed stdin too, so neither the
+            # operator nor its delimiter / word is ever a write-target
+            # operand. mask_heredoc_bodies_selective() masks only the BODY:
+            # the opener token survives into toks[], the `[^<]` guard below
+            # used to refuse it, and the loops read it as one of their own
+            # operands -- a false DENY (phantom `<checkout>/<<BODY` on
+            # `tee /tmp/f.md <<BODY`), and for the last-operand idioms
+            # (cp/mv, ln/install) a false ALLOW: a trailing opener displaced
+            # the REAL destination (`cp /tmp/a <main>/p.sh <<EOF`).
+            #   `<<` / `<<-` / `<<<` (bare, optionally fd-prefixed) consume the
+            #               NEXT non-empty token (the delimiter / word).
+            #   `<<WORD` / `<<-WORD` / `<<<word`, delimiter bare or quoted
+            #               (attached, optionally fd-prefixed), consume only
+            #               themselves.
+            # Bare forms are tested FIRST: a lone `<<<` would otherwise
+            # satisfy the attached pattern and leave its word to be scanned.
+            #
             # QUOTE AWARENESS COMES FREE, no mask_gt()-style parallel
             # tokenization needed: qsplit() preserves quote characters
             # VERBATIM in toks[] and mask_ws() guarantees a quoted span never
             # spans two tokens, so a quoted/escaped literal filename that
-            # merely BEGINS with `<` (single-quoted, double-quoted, or
+            # merely BEGINS with `<` or `<<` (single-quoted, double-quoted, or
             # backslash-escaped) starts its token with the quote/backslash
             # byte and can never match the anchored patterns here -- it stays
             # a scanned write target, opening no new escape vector, which is
@@ -8697,22 +11852,28 @@ extract_write_targets() {
             # MID-token inside a quoted span; these patterns only ever look at
             # the first bytes of a token, so that case cannot arise.)
             #
-            # Deliberately NOT matched: `<<`, `<<-`, `<<<`. Those are heredoc
-            # /herestring operators handled separately by the pre-tokenization
-            # heredoc machinery above (mask_heredoc_bodies_selective) and by
-            # #5232/#5233; the `[^<]` guard below keeps this fix strictly
-            # disjoint from that one.
+            # Deliberately NOT matched (repo#917): an opener glued to the END
+            # of a real operand (`tee x<<EOF`). The whole word stays a
+            # scanned target -- the operand plus the opener bytes, judged on
+            # the leading bytes of that operand -- so that spelling costs at
+            # most a false deny and never hides the operand; splitting it
+            # would need a quote-aware `<` mask, since a `<<` inside a quoted
+            # filename is literal data.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
-                if (toks[j] ~ /^[0-9]*<$/) {
+                if (toks[j] ~ /^[0-9]*(<|<<-?|<<<)$/) {
                     stdin_redir[j] = 1
                     for (k = j + 1; k <= m; k++) {
                         if (toks[k] == "") continue
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (toks[j] ~ /^[0-9]*<[^<]/) {
+                } else if (toks[j] ~ /^[0-9]*<[^<(]/ || toks[j] ~ /^[0-9]*<<[^ \t]/) {
+                    # repo#944: exclude `<(...)` (process substitution is a
+                    # filename operand like `/dev/fd/63`, not an attached stdin
+                    # redirection; `< <(...)` is still consumed by the bare `<`
+                    # branch above).
                     stdin_redir[j] = 1
                 }
             }
@@ -8766,19 +11927,36 @@ extract_write_targets() {
                     print curcwd SEP resolve_var(toks[j])
                 }
             } else if (toks[1] == "sed") {
-                has_i = 0
-                nf = 0
+                has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir) continue
-                    if (toks[j] ~ /^-i/) has_i = 1
-                    if (toks[j] ~ /^-/) continue
-                    if (toks[j] == "") continue
-                    nf++
-                    nfargs[nf] = toks[j]
+                    if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
+                    arg = toks[j]
+                    if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
+                        after_i = 0
+                        continue  # BSD sed -i with an empty backup suffix
+                    }
+                    after_i = 0
+                    if (!end_options) {
+                        if (arg == "--") { end_options = 1; continue }
+                        # Short options may be clustered. The first e/f consumes
+                        # its script; the first i consumes the attached suffix.
+                        if (arg == "--expression" || arg == "--file" || arg ~ /^-[^-ief]*[ef]$/) {
+                            have_script = 1; j++; continue
+                        }
+                        if (arg ~ /^--(expression|file)=/ || arg ~ /^-[^-ief]*[ef]./) {
+                            have_script = 1; continue
+                        }
+                        if (arg ~ /^--in-place(=|$)/ || arg ~ /^-[^-ief]*i/) {
+                            has_i = 1; after_i = (arg == "-i"); continue
+                        }
+                        if (arg ~ /^-./) continue
+                    }
+                    nfargs[++nf] = arg
                 }
-                if (has_i && nf >= 2) {
-                    for (j = 2; j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
+                if (has_i) {
+                    # Without an explicit script option, the first operand is the script.
+                    for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
@@ -8821,26 +11999,19 @@ extract_write_targets() {
                     if (op != "") print curcwd SEP resolve_var(op)
                     continue
                 }
-                # repo#785: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is process
-                # substitution, not a redirect to a file named `(cmd)`, so the
-                # attached-form test above excludes it. The INNER command is
-                # still judged: `>(tee F)` writes F, so its operands are write
-                # targets. (A bare `>` followed by a separate `(x)` token is
-                # judged as written by the bare-operator branch above.)
-                if (mt ~ /^[0-9]*>>?\(tee$/) {
-                    for (k = j + 1; k <= m; k++) {
-                        if (toks[k] == "" || toks[k] ~ /^-/) continue
-                        op = toks[k]
-                        sub(/\)+$/, "", op)
-                        if (op != "") print curcwd SEP resolve_var(op)
-                        if (toks[k] ~ /\)$/) break
-                    }
-                }
+                # repo#785 / repo#944: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is
+                # process substitution, not a redirect to a file named `(cmd)`,
+                # so the attached-form test above excludes it. Its inner
+                # command (tee, cp, mv, sed -i, mkdir, >, ...) is judged as
+                # its own segment stream via extract_proc_subst() above. (A
+                # bare `>` followed by a separate `(x)` token is still judged
+                # as written by the bare-operator branch above.)
             }
             # repo#600: an unresolvable command word (or a cd behind a group /
             # conditional prefix) leaves every LATER segment with an unknown
             # cwd. Applied after this segment-s own writes were emitted.
             if (pend_unknown) curcwd = UNK
+        }
         }
     }'
 }
@@ -9299,7 +12470,12 @@ if worktree_isolation_guard_enabled && \
     if [[ -n "$CWD" && -d "$CWD" ]]; then
         _wt_common=$(cd "$CWD" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null) || _wt_common=""
         if [[ -n "$_wt_common" ]]; then
-            _WT_MAIN_ROOT=$(cd "$CWD" 2>/dev/null && cd "$_wt_common/.." 2>/dev/null && pwd -P) || _WT_MAIN_ROOT=""
+            # `$_wt_common` is RELATIVE from the main checkout (`.git`), and
+            # bash consults CDPATH for such an operand, echoing the directory
+            # it entered when an entry locates it. An inherited `CDPATH=.`
+            # made this a two-line root no target ever matched, failing the
+            # confinement open (repo#907); the prefix empties it for the lookup.
+            _WT_MAIN_ROOT=$(cd "$CWD" 2>/dev/null && CDPATH='' cd "$_wt_common/.." 2>/dev/null && pwd -P) || _WT_MAIN_ROOT=""
             # ...and the LOGICAL spelling of the same root (symlinks intact).
             # `pwd -P` alone was NOT sufficient (#4495): the write targets this
             # block compares against are produced by normalize_abs_path(), which
@@ -9309,7 +12485,8 @@ if worktree_isolation_guard_enabled && \
             # never string-matched the physical root, so EVERY Bash write into
             # the main checkout was silently allowed there — the exact #4178
             # escape this block exists to close. Both spellings are checked.
-            _WT_MAIN_ROOT_LOGICAL=$(cd "$CWD" 2>/dev/null && cd "$_wt_common/.." 2>/dev/null && pwd) || _WT_MAIN_ROOT_LOGICAL=""
+            # CDPATH='' for the same reason as above (repo#907).
+            _WT_MAIN_ROOT_LOGICAL=$(cd "$CWD" 2>/dev/null && CDPATH='' cd "$_wt_common/.." 2>/dev/null && pwd) || _WT_MAIN_ROOT_LOGICAL=""
         fi
     fi
     [[ -n "$_WT_MAIN_ROOT" ]] || _WT_MAIN_ROOT="$REPO_ROOT"
@@ -10179,7 +13356,9 @@ _force_detached_reset_recovery_ok() {
     top=$(cd "$top" 2>/dev/null && pwd -P) || return 1
     common=$(git -C "$fcwd" rev-parse --git-common-dir 2>/dev/null) || return 1
     [[ -n "$common" ]] || return 1
-    main=$(cd "$fcwd" 2>/dev/null && cd "$common/.." 2>/dev/null && pwd -P) || return 1
+    # CDPATH='' so a relative common dir cannot echo a second line into $main
+    # and hide that the cwd IS the main checkout (repo#907).
+    main=$(cd "$fcwd" 2>/dev/null && CDPATH='' cd "$common/.." 2>/dev/null && pwd -P) || return 1
     [[ -n "$main" && "$top" != "$main" ]] || return 1
     [[ -f "$top/.loom-managed" && ! -L "$top/.loom-managed" ]] || return 1
     case "$rtarget" in
@@ -10203,9 +13382,19 @@ _force_detached_reset_recovery_ok() {
 # `--ha''rd`, `"git"`) still reaches the parser, which decodes each word
 # statically. `push`/`reset` also admit the parse without a literal `git`, so
 # an undecodable command word (`$G reset --hard`) fails closed there.
-_FORCE_PRESCAN="${COMMAND_ASK_SCAN//[\"\'\\]/}"
-if [[ "$_FORCE_PRESCAN" == *git* || "$_FORCE_PRESCAN" == *push* || "$_FORCE_PRESCAN" == *reset* ]] && \
-   echo "$_FORCE_PRESCAN" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard|push[^;&|]*[[:space:]]\+[^[:space:]])'; then
+force_op_possible() {
+    local scan="$1"
+    # Bash 3.2 global pattern substitution is quadratic on long input.
+    # Delete the three ASCII quoting bytes in one pass. If tr fails, let
+    # the full parser decide using the original command.
+    if [[ "$scan" == *[\"\'\\]* ]]; then
+        scan=$(printf '%s' "$scan" | LC_ALL=C tr -d '\042\047\134') || return 0
+    fi
+    [[ "$scan" == *git* || "$scan" == *push* || "$scan" == *reset* ]] &&
+        echo "$scan" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard|push[^;&|]*[[:space:]]\+[^[:space:]])'
+}
+
+if force_op_possible "$COMMAND_ASK_SCAN"; then
     _FORCE_MODE=$(force_scope_mode)
     if [[ "$_FORCE_MODE" != "off" ]]; then
         _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD")
@@ -10926,9 +14115,9 @@ ASK_PATTERNS=(
     # string, so a mid-quote prose mention such as `echo "… gh pr close …"` still
     # matches on its leading space — an accepted limitation shared with the
     # ALWAYS_BLOCK tier; command-word segment classification is #3757's scope.)
-    '(^|[;&|[:space:]])git clean -fd'
-    '(^|[;&|[:space:]])git checkout \.'
-    '(^|[;&|[:space:]])git restore \.'
+    '(^|[;&|(`[:space:]])git clean -fd'
+    '(^|[;&|(`[:space:]])git checkout \.'
+    '(^|[;&|(`[:space:]])git restore \.'
 
     # GitHub operations that are genuinely hard to reverse. `gh release delete`
     # removes published artifacts/tags — it STAYS an ungated ask. The reversible
@@ -10936,8 +14125,10 @@ ASK_PATTERNS=(
     # were REMOVED from this array (#3757): they are trivially undone (gh pr
     # reopen / gh issue reopen / recreate the label) and are only asked for when
     # a repo opts IN via guards.reversibleGh (REVERSIBLE_GH_ASK_PATTERNS below).
-    '(^|[;&|[:space:]])gh release delete'
-
+    #
+    # Shell metacharacters (including redirects) end the subcommand word.
+    # The hyphen in delete-asset is part of a distinct subcommand (loom#5260).
+    '(^|[(;&|[:space:]])gh[[:blank:]]+release[[:blank:]]+delete([()<>;&|[:space:]]|$)'
     # NOTE: cloud CLI (aws) + docker ASK patterns are NOT in this ungated array.
     # They live in CLOUD_ASK_PATTERNS below, gated by cloud_guard_enabled() so
     # cloud-dev repos can opt down (LOOM_GUARD_CLOUD=0 / guards.cloudCli:false).
@@ -10969,153 +14160,249 @@ for pattern in "${ASK_PATTERNS[@]}"; do
     fi
 done
 
-# =============================================================================
-# COMMAND-WORD RESOLUTION through launcher wrappers (repo#585 review fix)
-#
-# Shared by systemctl_ask_reason(), ssh_cat_ask_reason() and
-# printenv_ask_reason() below. Those parsers originally stripped only a bare
-# leading `sudo ` and a narrow `env` form before treating the next token as
-# the command word, so `sudo -u root systemctl restart x` or `sudo --
-# printenv TOKEN` resolved the command word to `-u` / `--` and silently
-# ALLOWED — a regression versus the substring patterns they replaced, which
-# found the invocation after any wrapper options.
-#
-# cw_resolve(toks, m) walks toks[1..m] (one qsplit() segment, whitespace
-# split) past leading NAME=value assignments, shell grammar openers, and the
-# launcher wrappers sudo / doas / env / command / exec / nohup / nice / time /
-# timeout / stdbuf / ionice / setsid / xargs — each with its OWN option
-# grammar (flag clusters such as `-nu root`, attached `-uroot`, `--user=root`,
-# `--user root`, and the `--` terminator) — and returns:
-#     >0  index of the resolved command word
-#      0  no command word in the segment
-#     -1  AMBIGUOUS: a wrapper option this grammar does not model (`sudo -h`,
-#         `env -S "..."`, `ionice -p`, an unknown flag, ...), an unmodelled
-#         launcher (eval, find -exec, watch, flock, chroot, nsenter, busybox,
-#         ssh, sh/bash -c, ... — cw_ambiguous_launcher), or a token before
-#         the command word carrying a quote/backslash/`$` (a quoted value
-#         with a space, e.g. `sudo -p "x y"`, mis-splits — cw_tok_unsafe)
-# Callers FAIL CLOSED on -1 by checking EVERY token position of the segment
-# as a candidate command word, so an unmodelled wrapper form can only ever
-# add asks, never hide one.
-# =============================================================================
-_CMDWORD_AWK='
-function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
-function cw_base(w,   k) {
-    k = index(w, "/")
-    while (k > 0) { w = substr(w, k + 1); k = index(w, "/") }
-    return w
+# Shell-word segmentation and unquoting shared by argument-aware ask checks
+# (gh_release_delete_ask, docker_rm_volumes_ask). Splits via qsplit() with
+# QS_MARK so redirection ampersands (2>&1, &>file) rejoin their owning segment,
+# preserves line continuations, and unquotes words while dropping redirections.
+# An ANSI-C escape we cannot decode marks the word unresolved. Both callers
+# consult that marker in positions that can change their decision.
+_SH_WORDS_AWK='
+BEGIN {
+    SH_UNKNOWN = sprintf("%c", 14)
+    SH_CONTROL["a"] = "\a"
+    SH_CONTROL["b"] = "\b"
+    SH_CONTROL["e"] = SH_CONTROL["E"] = sprintf("%c", 27)
+    SH_CONTROL["f"] = "\f"
+    SH_CONTROL["n"] = "\n"
+    SH_CONTROL["r"] = "\r"
+    SH_CONTROL["t"] = "\t"
+    SH_CONTROL["v"] = "\v"
 }
-# Skip the options of a wrapper starting at toks[j]. sflag/sarg: short flag
-# letters without / with a required argument. lflag/larg: space-delimited
-# (" --a --b ") long options without / with a required argument. Returns the
-# index of the first non-option token, or -1 on an unmodelled option.
-function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg,   t, k, c, n, name, eq) {
-    while (j <= m) {
-        t = cw_unq(toks[j])
-        if (t == "--") return j + 1
-        if (t == "-") { j++; continue }
-        if (substr(t, 1, 1) != "-") return j
-        if (substr(t, 1, 2) == "--") {
-            eq = index(t, "=")
-            name = (eq > 0) ? substr(t, 1, eq - 1) : t
-            if (eq > 0 && (index(larg, " " name " ") || index(lflag, " " name " "))) { j++; continue }
-            if (index(lflag, " " name " ")) { j++; continue }
-            if (index(larg, " " name " ")) { j += 2; continue }
-            return -1
+function sh_split_segs(s, out,   raw, segs, n, i, seg, mk, k, cnt) {
+    mk = sprintf("%c", 5)
+    split("", out)
+    cnt = 0
+    raw = qsplit(s, SH_UNKNOWN) subst_heads(s)
+    n = split(raw, segs, "\n")
+    for (i = 1; i <= n; i++) {
+        seg = segs[i]
+        k = "N"
+        if (length(seg) >= 2 && substr(seg, 1, 1) == mk) {
+            k = substr(seg, 2, 1)
+            seg = substr(seg, 3)
         }
-        n = length(t)
-        for (k = 2; k <= n; k++) {
-            c = substr(t, k, 1)
-            if (index(sflag, c)) continue
-            if (index(sarg, c)) {
-                # Argument is the rest of this token, or the next token.
-                if (k == n) j++
-                break
-            }
-            return -1
-        }
-        j++
-    }
-    return j
-}
-# Launchers whose own argument grammar this resolver does NOT model — they
-# run a command found somewhere later in their arguments (eval, find -exec,
-# watch, flock, chroot, nsenter, busybox, ssh <host> <cmd>, sh/bash -c, ...).
-# Reaching one of these makes the segment AMBIGUOUS (-1), so callers check
-# every token: the replaced substring checks asked on all of these shapes,
-# and failing closed keeps that (repo#585 review).
-function cw_ambiguous_launcher(b) {
-    return (b ~ /^(eval|find|watch|flock|chroot|nsenter|busybox|ssh|mosh|sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|su|runuser|pkexec|script|strace|ltrace|unshare|taskset|chrt|numactl|prlimit|systemd-run|setpriv|sg|fakeroot|firejail|parallel|unbuffer|caffeinate|gtimeout|gnice|builtin|coproc|docker|podman|kubectl|lxc|vagrant|gdb|valgrind|perf|catchsegv|arch|torsocks|proxychains|proxychains4|dbus-run-session|xvfb-run|nix-shell|direnv|tmux|screen|expect)$/)
-}
-# The resolver splits on whitespace, so a quoted/escaped value with a space
-# (`sudo -p "x y" ...`, `env -u "A B" ...`, `FOO="a b" ...`, `-p x\ y`) is
-# broken across tokens and the walk lands on a fragment. Any token BEFORE the
-# resolved command word that carries a quote, backslash or `$` therefore makes
-# the segment ambiguous (-1) instead of trusting the split.
-function cw_tok_unsafe(t) { return (t ~ /[\047\042\\$]/) }
-function cw_resolve(toks, m,   j, k) {
-    j = cw_resolve_raw(toks, m)
-    if (j <= 0) return j
-    for (k = 1; k < j; k++)
-        if (cw_tok_unsafe(toks[k])) return -1
-    return j
-}
-function cw_resolve_raw(toks, m,   j, t, b, nj) {
-    j = 1
-    while (j <= m) {
-        t = toks[j]
-        if (t == "") { j++; continue }
-        if (t ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
-        b = cw_base(cw_unq(t))
-        if (b == "!" || b == "{" || b == "(" || b == "if" || b == "then" ||
-            b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
-            j++; continue
-        }
-        if (cw_ambiguous_launcher(b)) return -1
-        if (b == "sudo") {
-            nj = cw_skip_opts(toks, m, j + 1, "ABbEeHiKklNnPSsVv", "aCcDgpRrTtUu",
-                " --askpass --background --bell --edit --set-home --login --remove-timestamp --reset-timestamp --list --no-update --non-interactive --preserve-groups --stdin --shell --version --validate --preserve-env --help ",
-                " --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ")
-        } else if (b == "doas") {
-            nj = cw_skip_opts(toks, m, j + 1, "nsL", "uC", "", "")
-        } else if (b == "env") {
-            nj = cw_skip_opts(toks, m, j + 1, "0iv", "uCP",
-                " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
-                " --unset --chdir ")
-        } else if (b == "command") {
-            nj = cw_skip_opts(toks, m, j + 1, "pvV", "", "", "")
-        } else if (b == "exec") {
-            nj = cw_skip_opts(toks, m, j + 1, "cl", "a", "", "")
-        } else if (b == "nohup") {
-            nj = cw_skip_opts(toks, m, j + 1, "", "", "", "")
-        } else if (b == "nice") {
-            nj = cw_skip_opts(toks, m, j + 1, "0123456789", "n", "", " --adjustment ")
-        } else if (b == "time") {
-            nj = cw_skip_opts(toks, m, j + 1, "apqvV", "fo",
-                " --append --portability --quiet --verbose ", " --format --output ")
-        } else if (b == "timeout") {
-            nj = cw_skip_opts(toks, m, j + 1, "v", "ks",
-                " --preserve-status --foreground --verbose ", " --kill-after --signal ")
-            if (nj > 0 && nj <= m) nj++    # the DURATION operand
-        } else if (b == "stdbuf") {
-            nj = cw_skip_opts(toks, m, j + 1, "", "eio", "", " --input --output --error ")
-        } else if (b == "ionice") {
-            nj = cw_skip_opts(toks, m, j + 1, "t", "cn", " --ignore ", " --class --classdata ")
-        } else if (b == "setsid") {
-            nj = cw_skip_opts(toks, m, j + 1, "cfw", "", " --ctty --fork --wait ", "")
-        } else if (b == "xargs") {
-            nj = cw_skip_opts(toks, m, j + 1, "0prtx", "adEILnPs",
-                " --null --interactive --no-run-if-empty --verbose --exit ",
-                " --arg-file --delimiter --max-lines --max-args --max-procs --max-chars --process-slot-var ")
+        if (k == "R" && cnt > 0) {
+            out[cnt] = out[cnt] "&" seg
+        } else if (k == "N" && cnt > 0 && bs_escaped(out[cnt], length(out[cnt]) + 1)) {
+            out[cnt] = substr(out[cnt], 1, length(out[cnt]) - 1) seg
         } else {
-            return j
+            out[++cnt] = seg
         }
-        if (nj < 0) return -1
-        j = nj
     }
-    return 0
+    return cnt
+}
+function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    split("", words)
+    cnt = 0
+    n = length(seg)
+    i = 1
+    w = ""
+    inw = 0
+    q = ""
+    skip_redir = 0
+    while (i <= n) {
+        c = substr(seg, i, 1)
+        if (q == SQ) {
+            if (c == SQ) { q = "" }
+            else { w = w c }
+            i++
+            continue
+        }
+        if (q == "ASQ") {
+            if (c == SQ) { q = "" }
+            else if (c == "\\" && i < n) {
+                nc = substr(seg, i + 1, 1)
+                if (nc == "\\" || nc == SQ || nc == DQ || nc == "?") w = w nc
+                else if (nc in SH_CONTROL) w = w SH_CONTROL[nc]
+                else w = w SH_UNKNOWN
+                i += 2
+                continue
+            } else { w = w c }
+            i++
+            continue
+        }
+        if (q == DQ) {
+            if (c == DQ) { q = "" }
+            else if (c == "\\" && i < n) {
+                nc = substr(seg, i + 1, 1)
+                if (nc == DQ || nc == "\\" || nc == "$" || nc == "`") {
+                    w = w nc
+                    i += 2
+                    continue
+                }
+                w = w c
+            } else {
+                w = w c
+            }
+            i++
+            continue
+        }
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i++
+            continue
+        }
+        if (c == "(" || c == ")") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i++
+            continue
+        }
+        if (c == "&" && i < n && substr(seg, i + 1, 1) == ">") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            i += 2
+            if (i <= n && substr(seg, i, 1) == ">") i++
+            skip_redir = 1
+            continue
+        }
+        if (c == "<" || c == ">") {
+            if (inw) {
+                if (skip_redir) { skip_redir = 0 }
+                else if (w !~ /^[0-9]+$/) { words[++cnt] = w }
+                w = ""
+                inw = 0
+            }
+            if (i < n) {
+                nc = substr(seg, i + 1, 1)
+                if ((c == ">" && (nc == ">" || nc == "&" || nc == "|")) ||
+                    (c == "<" && (nc == "<" || nc == "&" || nc == ">"))) {
+                    i++
+                    if (c == "<" && nc == "<" && i < n && substr(seg, i + 1, 1) == "-") i++
+                }
+            }
+            skip_redir = 1
+            i++
+            continue
+        }
+        if (c == "$" && i < n) {
+            nc = substr(seg, i + 1, 1)
+            if (nc == SQ) { q = "ASQ"; inw = 1; i += 2; continue }
+            if (nc == DQ) { q = DQ; inw = 1; i += 2; continue }
+        }
+        if (c == SQ || c == DQ) {
+            q = c
+            inw = 1
+            i++
+            continue
+        }
+        if (c == "\\" && i < n) {
+            nc = substr(seg, i + 1, 1)
+            if (nc == "\n") { i += 2; continue }
+            w = w nc
+            inw = 1
+            i += 2
+            continue
+        }
+        w = w c
+        inw = 1
+        i++
+    }
+    if (inw && !skip_redir) words[++cnt] = w
+    return cnt
+}
+function sh_unresolved(word) { return index(word, SH_UNKNOWN) != 0 }
+function sh_command_matches(word, name) {
+    return !cw_assignment(word) && (cw_base(word) == name || sh_unresolved(word))
+}
+function sh_nested_command(word, name) {
+    return word ~ /[ \t]/ && (index(word, name) || index(word, "$" sprintf("%c", 39)))
+}
+# Also search for a wrapped command when a command or wrapper option was
+# unresolved. An operand following a known command does not affect its identity.
+function sh_command_index(words, m,   c, i) {
+    c = cw_resolve(words, m)
+    for (i = 1; i <= c; i++)
+        if (!cw_assignment(words[i]) && sh_unresolved(words[i])) return -1
+    return c
 }
 '
+
+# Catch shell-quoted spellings of `gh release delete` (e.g. `gh release "delete"`,
+# `gh release delete""`, `gh -R o/r release delete`) that bypass the raw
+# ASK_PATTERNS regex above while keeping `gh release delete-asset` allowed.
+gh_release_delete_ask() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
+    BEGIN { QS_MARK = 1; buf = "" }
+    function gh_rel_del_check(words, m, c,   j, tok) {
+        if (m - c + 1 < 3) return 0  # gh release delete
+        if (!sh_command_matches(words[c], "gh")) return 0
+        j = c + 1
+        while (j <= m) {
+            tok = words[j]
+            if (sh_unresolved(tok)) return 1
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok == "-R" || tok == "--repo") { j += 2; continue }
+            j++
+        }
+        if (j > m || (words[j] != "release" && !sh_unresolved(words[j]))) return 0
+        j++
+        while (j <= m) {
+            tok = words[j]
+            if (sh_unresolved(tok)) return 1
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok == "-R" || tok == "--repo") { j += 2; continue }
+            j++
+        }
+        return (j <= m && (words[j] == "delete" || sh_unresolved(words[j])))
+    }
+    function gh_rel_del_scan(text, depth,   segs, ns, si, words, m, c, k) {
+        ns = sh_split_segs(text, segs)
+        for (si = 1; si <= ns; si++) {
+            m = sh_words(segs[si], words)
+            if (m < 3) continue
+            c = sh_command_index(words, m)
+            if (c > 0) {
+                if (gh_rel_del_check(words, m, c)) return 1
+            } else if (c < 0) {
+                for (k = 1; k <= m; k++) {
+                    if (gh_rel_del_check(words, m, k)) return 1
+                    if (depth == 0 && sh_nested_command(words[k], "gh")) {
+                        if (gh_rel_del_scan(words[k], 1)) return 1
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        if (gh_rel_del_scan(buf, 0)) print "gh release delete"
+    }'
+}
+if [[ ( "$COMMAND_ASK_SCAN" == *"gh"* && "$COMMAND_ASK_SCAN" == *"release"* ) || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
+    _GH_RELEASE_DEL_ASK=$(gh_release_delete_ask "$COMMAND_ASK_SCAN") || _GH_RELEASE_DEL_ASK=""
+    if [[ -n "$_GH_RELEASE_DEL_ASK" ]]; then
+        ask "Command requires confirmation: $COMMAND" "ask:$_GH_RELEASE_DEL_ASK"
+    fi
+fi
 
 # Ported from rjwalters/loom guard-destructive-generic.sh at 2072f82b
 # (rjwalters/repo#585, part of #579): the three checks below replace the plain
@@ -11183,6 +14470,7 @@ systemctl_ask_reason() {
         return ""
     }
     {
+        if (!index(cw_unq($0), "systemctl")) next
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
@@ -11263,6 +14551,7 @@ ssh_cat_ask_reason() {
         return ""
     }
     {
+        if (!index($0, "/.ssh/")) next
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
@@ -11336,12 +14625,37 @@ printenv_ask_reason() {
         }
         return ""
     }
+    # True when seg is solely a standalone quoted variable assignment
+    # (`NAME="..."` / `NAME='...'`, with optional `export `) whose quoted value
+    # carries no live command substitution (loom#7795). Leaves assignment
+    # prefixes followed by a command (`FOO="a b" printenv API_KEY`, repo#585)
+    # and live substitutions (`FOO="$(printenv API_KEY)"`) unskipped.
+    function pe_is_inert_assign(seg,   rest, qc, SQ, DQ, j, endpos, inner, tail) {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        if (!match(seg, /^(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=/)) return 0
+        rest = substr(seg, RLENGTH + 1)
+        qc = substr(rest, 1, 1)
+        if (qc != SQ && qc != DQ) return 0
+        endpos = 0
+        for (j = 2; j <= length(rest); j++) {
+            if (substr(rest, j, 1) == qc && !(qc == DQ && bs_escaped(rest, j))) { endpos = j; break }
+        }
+        if (endpos == 0) return 0
+        tail = substr(rest, endpos + 1)
+        if (tail !~ /^[ \t]*$/) return 0
+        inner = substr(rest, 2, endpos - 2)
+        if (qc == DQ && has_live_subst(inner)) return 0
+        return 1
+    }
     {
+        if (!index(cw_unq($0), "printenv")) next
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
+            if (pe_is_inert_assign(seg)) continue
             m = split(seg, toks, /[ \t]+/)
             if (m < 2) continue
             # Resolve the command word through sudo/env/... wrappers and
@@ -11721,7 +15035,7 @@ done
 # Hot path: gated behind a `read-tree` substring test at the call site, so the
 # awk fork only happens for a command that mentions the phrase at all.
 # =============================================================================
-_INDEXMUT_AWK="$_HASLIVESUBST_AWK"'
+_INDEXMUT_AWK="$_HASLIVESUBST_AWK$_SHELL_WORDS_AWK$_CMDWORD_AWK"'
 # Basename of a command word (so /usr/bin/git is still git).
 function im_base(w,   p, k) {
     p = w
@@ -11774,17 +15088,6 @@ function im_legacy(s) {
     if (s ~ /(^|[;&|(`]|[ \t\n])git[ \t]+read-tree/) IMHIT = 1
 }
 
-# Words that may PRECEDE the real command word without being it: shell
-# grammar keywords/openers and env-preserving launcher prefixes.
-function im_is_prefix(b) {
-    return (b == "{" || b == "!" || b == "if" || b == "then" || b == "else" ||
-            b == "elif" || b == "while" || b == "until" || b == "do" ||
-            b == "time" || b == "command" || b == "builtin" || b == "exec" ||
-            b == "nohup" || b == "sudo" || b == "doas" || b == "env" ||
-            b == "stdbuf" || b == "nice" || b == "ionice" || b == "setsid" ||
-            b == "xargs")
-}
-
 # git GLOBAL options that consume the NEXT word as their value, so the
 # subcommand walk does not mistake the value for the subcommand. This is what
 # makes `git -c core.quotepath=false read-tree` visible.
@@ -11792,6 +15095,16 @@ function im_git_opt_takes_value(u) {
     return (u == "-c" || u == "-C" || u == "--git-dir" || u == "--work-tree" ||
             u == "--namespace" || u == "--exec-path" || u == "--super-prefix" ||
             u == "--config-env")
+}
+
+function im_git_reads_tree(words, i, hi,   u) {
+    if (im_base(words[i]) != "git") return 0
+    for (i++; i <= hi; i++) {
+        u = words[i]
+        if (length(u) <= 1 || substr(u, 1, 1) != "-") return u == "read-tree"
+        if (im_git_opt_takes_value(u)) i++
+    }
+    return 0
 }
 
 # NAME of a shell assignment token, or "" when the token is not one. Tested on
@@ -11811,30 +15124,6 @@ function im_persist_sep(sep) {
 function im_hd_index(u) {
     if (match(u, /^IMHD[0-9]+IM$/)) return substr(u, 5, length(u) - 6) + 0
     return 0
-}
-
-# Remove ONE quoting layer, shell-accurately: quotes at the outer level are
-# removed, quotes nested inside the other kind are preserved, so recursing into
-# `bash -c <SQ>echo "hi"<SQ>` still sees the inner double quotes.
-function im_unquote(tok,   out, i, n, c, q) {
-    out = ""; n = length(tok); i = 1; q = ""
-    while (i <= n) {
-        c = substr(tok, i, 1)
-        if (q == SQ) {
-            if (c == SQ) q = ""; else out = out c
-            i++; continue
-        }
-        if (q == DQ) {
-            if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
-            if (c == DQ) { q = ""; i++; continue }
-            out = out c; i++; continue
-        }
-        if (c == SQ) { q = SQ; i++; continue }
-        if (c == DQ) { q = DQ; i++; continue }
-        if (c == "\\") { i++; if (i <= n) out = out substr(tok, i, 1); i++; continue }
-        out = out c; i++
-    }
-    return out
 }
 
 # Replace each heredoc BODY with a marker word on the opener line, remembering
@@ -11900,54 +15189,6 @@ function im_mask_heredocs(s,   lines, nl, i, j, line, delim, closeat, trimmed,
     return out
 }
 
-# Recurse into every LIVE command substitution -- `$( … )` and backticks,
-# including inside double quotes -- and replace the span with an inert
-# placeholder so the outer lex is not confused by its separators. A span inside
-# SINGLE quotes is skipped: bash performs no expansion there at all, the same
-# floor strip_literal_text() records for its own single-quote carve-out.
-# Unbalanced/unterminated spans are left verbatim (fail-closed).
-function im_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
-    out = ""; n = length(s); i = 1; q = ""
-    while (i <= n) {
-        c = substr(s, i, 1)
-        if (q == SQ) { out = out c; if (c == SQ) q = ""; i++; continue }
-        if (q == DQ) {
-            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
-            if (c == DQ) { out = out c; q = ""; i++; continue }
-        } else {
-            if (c == SQ) { q = SQ; out = out c; i++; continue }
-            if (c == DQ) { q = DQ; out = out c; i++; continue }
-            if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
-        }
-        if (c == "$" && substr(s, i + 1, 1) == "(") {
-            dep = 1; j = i + 2
-            while (j <= n) {
-                if (substr(s, j, 1) == "(") dep++
-                else if (substr(s, j, 1) == ")") { dep--; if (dep == 0) break }
-                j++
-            }
-            if (dep != 0) { out = out c; i++; continue }
-            inner = substr(s, i + 2, j - i - 2)
-            im_scan(inner, depth + 1)
-            out = out "IMSUB"
-            i = j + 1
-            continue
-        }
-        if (c == "`") {
-            j = i + 1
-            while (j <= n && substr(s, j, 1) != "`") j++
-            if (j > n) { out = out c; i++; continue }
-            inner = substr(s, i + 1, j - i - 1)
-            im_scan(inner, depth + 1)
-            out = out "IMSUB"
-            i = j + 1
-            continue
-        }
-        out = out c; i++
-    }
-    return out
-}
-
 # LIVE expansions inside an UNQUOTED-delimiter heredoc body.
 #
 # `cat > f <<QUOTED` is genuinely literal, but a bare `cat > f <<EOF` is NOT:
@@ -11958,7 +15199,7 @@ function im_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 # is data -- so this scans the spans and nothing else, which is why a plain
 # `cat > f <<EOF` body naming the index command stays allow.
 #
-# DELIBERATELY QUOTE-BLIND, unlike im_extract_subst(): quote characters carry
+# DELIBERATELY QUOTE-BLIND, unlike shell_extract_subst(): quote characters carry
 # no quoting meaning inside a heredoc body, so a span wrapped in single quotes
 # there is expanded exactly like a bare one. A BACKSLASH is the one suppressor
 # the shell honours, so it is honoured here too. An unbalanced/unterminated
@@ -11977,7 +15218,7 @@ function im_hd_expand(s, depth,   n, i, c, j, dep) {
                 j++
             }
             if (dep != 0) { im_legacy(s); return }
-            im_scan(substr(s, i + 2, j - i - 2), depth + 1)
+            scan_shell_text(substr(s, i + 2, j - i - 2), depth + 1)
             i = j + 1
             continue
         }
@@ -11985,7 +15226,7 @@ function im_hd_expand(s, depth,   n, i, c, j, dep) {
             j = i + 1
             while (j <= n && substr(s, j, 1) != "`") j++
             if (j > n) { im_legacy(s); return }
-            im_scan(substr(s, i + 1, j - i - 1), depth + 1)
+            scan_shell_text(substr(s, i + 1, j - i - 1), depth + 1)
             i = j + 1
             continue
         }
@@ -11993,78 +15234,84 @@ function im_hd_expand(s, depth,   n, i, c, j, dep) {
     }
 }
 
-# Quote-aware lexer. tok[]/typ[] hold words ("w", quote characters PRESERVED so
-# im_assign_name() can tell an assignment from a quoted look-alike) and
-# separators ("s": ; && || | & newline ( ) ).
-function im_lex(s, tok, typ,   n, i, c, cur, q, cnt) {
-    n = length(s); i = 1; cur = ""; q = ""; cnt = 0
-    while (i <= n) {
-        c = substr(s, i, 1)
-        if (q != "") {
-            cur = cur c
-            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur substr(s, i, 1); i++; continue }
-            if (c == q) q = ""
-            i++; continue
-        }
-        if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
-        if (c == "\\") {
-            # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
-            # the word continues, so `git \<newline>  read-tree` is the same
-            # adjacent word pair as `git read-tree`.
-            if (substr(s, i + 1, 1) == "\n") { i += 2; continue }
-            cur = cur c; i++; if (i <= n) { cur = cur substr(s, i, 1); i++ }
-            continue
-        }
-        if (c == " " || c == "\t") {
-            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
-            i++; continue
-        }
-        if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
-            if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
-            cnt++
-            if (c == "&" && substr(s, i + 1, 1) == "&") { tok[cnt] = "&&"; i += 2 }
-            else if (c == "|" && substr(s, i + 1, 1) == "|") { tok[cnt] = "||"; i += 2 }
-            else { tok[cnt] = c; i++ }
-            typ[cnt] = "s"
-            continue
-        }
-        cur = cur c; i++
-    }
-    if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w" }
-    return cnt
-}
-
 # Index of the command word in tok[lo..hi] (assignments and launcher prefixes
-# skipped), or 0 when the segment has none.
-function im_cmdidx(tok, typ, lo, hi,   i, b) {
+# skipped), 0 when the segment has none, or -1 for unknown launcher options.
+# scope["index"] is 0 for the real index, 1 for a shell-local assignment,
+# and 2 for an index supplied in the command environment.
+function im_cmdidx(tok, words, lo, hi, scope,   i, b, j, opts, opt, parts, value, k) {
     i = lo
     while (i <= hi) {
-        if (typ[i] != "w") { i++; continue }
-        if (im_assign_name(tok[i]) != "") { i++; continue }
-        b = im_base(im_unquote(tok[i]))
-        if (b == "" || im_is_prefix(b)) { i++; continue }
-        return i
+        if (im_assign_name(tok[i]) != "") {
+            if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") scope["index"] = 2
+            i++; continue
+        }
+        b = im_base(words[i])
+        if (b ~ /^(\{|!|if|then|else|elif|while|until|do|builtin)$/) { i++; continue }
+        split("", opts)
+        j = cw_after_launcher(words, hi, i, b, opts, 1)
+        if (j == i) return i
+        if (j < 0) {
+            if (b == "env") scope["env_option"] = opts["unknown"]
+            return -1
+        }
+        # sudo/doas policy may reset the environment. env and exec have
+        # explicit reset options; an assignment after a reset still counts.
+        if (b == "sudo" || b == "doas" || (b == "exec" && "-c" in opts))
+            scope["index"] = 0
+        if (b == "xargs") {
+            for (opt in opts) {
+                split(opt, parts, SUBSEP)
+                if (parts[1] != "--replace" && parts[1] != "-I") continue
+                value = (parts[2] == "" ? "{}" : parts[2])
+                # Replacement can rewrite the executable or its arguments.
+                if (index(words[j], value)) return -1
+                if (im_base(words[j]) ~ /^(echo|printf)$/) continue
+                for (k = j + 1; k <= hi; k++) if (index(words[k], value)) return -1
+            }
+        }
+        if (b == "env") {
+            if ("-i" in opts || "--ignore-environment" in opts || "-" in opts)
+                scope["index"] = 0
+            for (opt in opts) {
+                split(opt, parts, SUBSEP)
+                if (parts[1] != "-u" && parts[1] != "--unset") continue
+                if (parts[2] == "GIT_INDEX_FILE" || parts[2] !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || parts[2] ~ /IMSUB/)
+                    scope["index"] = 0
+            }
+        }
+        i = j
     }
     return 0
 }
 
 # Does tok[lo..hi] name a shell that will EXECUTE ITS STDIN (no -c payload)?
-function im_seg_is_stdin_shell(tok, typ, lo, hi,   ci, j) {
-    ci = im_cmdidx(tok, typ, lo, hi)
+function im_seg_is_stdin_shell(tok, words, lo, hi,   ci, j) {
+    ci = im_cmdidx(tok, words, lo, hi)
+    if (ci < 0) return 1  # An unresolved pipeline sink might execute its input.
     if (ci == 0) return 0
-    if (!im_is_stdin_shell(im_base(im_unquote(tok[ci])))) return 0
+    if (!im_is_stdin_shell(im_base(words[ci]))) return 0
     for (j = ci + 1; j <= hi; j++) {
-        if (typ[j] == "w" && im_unquote(tok[j]) == "-c") return 0
+        if (words[j] == "-c") return 0
     }
     return 1
 }
 
-function im_segments(tok, typ, n, depth,
+function im_compound_end(word) {
+    if (word == "{") return "}"
+    if (word == "case") return "esac"
+    if (word ~ /^(for|select|while|until)$/) return "done"
+    return ""
+}
+
+function im_segments(tok, typ, n, depth, inherited,
                      ns, sstart, send, ssep, feeds, k, i, hi, j, b, u,
-                     seg_iso, env_iso, assigned, payload, hdk) {
+                     seg_iso, env_iso, child_iso, assigned, payload, hdk, scope, words, straight_line,
+                     branch_depth, fallthrough_iso, merged_iso, command_start, conditional,
+                     nesting, closer, end_word, uncertain, prev_sep,
+                     unexport, functions_only, mentions_tree, possible_git) {
     ns = 1; sstart[1] = 1
     for (i = 1; i <= n; i++) {
-        if (typ[i] != "s") continue
+        if (typ[i] != "s") { words[i] = shell_unquote(tok[i]); continue }
         send[ns] = i - 1
         ssep[ns] = tok[i]
         ns++
@@ -12078,57 +15325,180 @@ function im_segments(tok, typ, n, depth,
     for (k = 1; k <= ns; k++) feeds[k] = 0
     for (k = ns - 1; k >= 1; k--) {
         if (ssep[k] != "|") continue
-        if (feeds[k + 1] || im_seg_is_stdin_shell(tok, typ, sstart[k + 1], send[k + 1])) feeds[k] = 1
+        if (feeds[k + 1] || im_seg_is_stdin_shell(tok, words, sstart[k + 1], send[k + 1])) feeds[k] = 1
     }
 
-    env_iso = 0
+    env_iso = inherited
     for (k = 1; k <= ns; k++) {
+        prev_sep = ssep[k - 1]
+        # A case pattern may contain reserved words and an optional opening
+        # parenthesis. Its closing parenthesis starts the arm in the same shell.
+        if (closer[nesting] == "esac" && prev_sep ~ /^(;;&|;;|;&)$/) closer[nesting] = "pattern"
+        if (closer[nesting] == "pattern" && prev_sep == ")") closer[nesting] = "esac"
+        else if (prev_sep == "(" && closer[nesting] != "pattern") closer[++nesting] = ")"
+        else if (prev_sep == ")" && closer[nesting] == ")") {
+            nesting--
+            # An empty () introduces a function body; its bindings are deferred.
+            if (ssep[k - 2] == "(" && sstart[k - 1] > send[k - 1]) conditional = 1
+        }
+        if (prev_sep ~ /[&|]/) conditional = 1
         i = sstart[k]; hi = send[k]
+        if (i > hi) continue  # A newline after && or || continues the same list.
+        straight_line = !nesting && !uncertain && !conditional
+        conditional = 0
+        # Match raw reserved words at command position. Quoted words are commands.
+        while (i <= hi) {
+            u = tok[i]
+            if (closer[nesting] == "pattern") {
+                if (u == "in" && tok[i + 1] == "esac") u = tok[++i]
+                if (u != "esac" || prev_sep == "(" || prev_sep == "|") break
+                closer[nesting] = "esac"
+            }
+            # Suppress persistent assignments inside groups and loops, then
+            # resume tracking at their matching terminator.
+            end_word = im_compound_end(u)
+            if (end_word != "") {
+                closer[++nesting] = end_word
+                straight_line = 0
+                if (u == "case") {
+                    closer[nesting] = "pattern"
+                    if (tok[i + 2] == "in" && tok[i + 3] == "esac") nesting--  # empty case
+                    break
+                }
+                if (u == "for" || u == "select") break  # loop header
+                i++; continue
+            }
+            if (u == "}" || u == "done" || u == "esac") {
+                if (closer[nesting] == u) nesting--
+                else uncertain = 1
+                break
+            }
+            if (u == "time") {
+                j = i + 1
+                if (tok[j] == "-p") j++
+                if (!im_compound_end(tok[j]) && tok[j] !~ /^(!|if|coproc)$/) break
+                i = j; continue
+            }
+            if (u == "do" || u == "!") {
+                straight_line = 0
+                i++; continue
+            }
+            if (u == "function" || u == "coproc") {
+                straight_line = 0
+                i++
+                if (u == "function" || (tok[i] ~ /^[A-Za-z_][A-Za-z0-9_]*$/ &&
+                    !im_compound_end(tok[i]) && tok[i] != "if" &&
+                    (im_compound_end(tok[i + 1]) || tok[i + 1] == "if"))) i++
+                if (i > hi) conditional = 1
+                continue
+            }
+            if (u !~ /^(if|then|elif|else|fi)$/) break
+            i++
+            # A child after fi inherits only what is common to all paths.
+            if (u == "if") {
+                branch_depth++
+                fallthrough_iso[branch_depth] = env_iso
+                merged_iso[branch_depth] = (straight_line ? 2 : env_iso)
+            } else if (!branch_depth) {
+                uncertain = 1
+                straight_line = 0
+            } else if (u == "then") {
+                fallthrough_iso[branch_depth] = env_iso
+            } else {
+                if (env_iso < merged_iso[branch_depth]) merged_iso[branch_depth] = env_iso
+                env_iso = fallthrough_iso[branch_depth]
+                if (u == "else") fallthrough_iso[branch_depth] = 2
+                if (u == "fi") {
+                    if (merged_iso[branch_depth] < env_iso) env_iso = merged_iso[branch_depth]
+                    if (ssep[k] == "|" || ssep[k] == "&") env_iso = 0
+                    branch_depth--
+                }
+            }
+        }
         if (i > hi) continue
+        command_start = i
         seg_iso = env_iso
         assigned = 0
         # Assignment PREFIX of this simple command.
         while (i <= hi && typ[i] == "w" && im_assign_name(tok[i]) != "") {
-            if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") { seg_iso = 1; assigned = 1 }
+            if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") { seg_iso = 2; assigned = 1 }
             i++
         }
         if (i > hi) {
             # Assignments only: these DO persist into the following segments.
-            if (assigned && im_persist_sep(ssep[k])) env_iso = 1
+            if (assigned && straight_line && !env_iso && im_persist_sep(ssep[k])) env_iso = 1
             continue
         }
-        # Launcher prefixes (env/sudo/…) may carry further assignments.
-        while (i <= hi && typ[i] == "w") {
-            if (im_assign_name(tok[i]) != "") {
-                if (im_assign_name(tok[i]) == "GIT_INDEX_FILE") seg_iso = 1
-                i++; continue
+        split("", scope)
+        scope["index"] = seg_iso
+        i = im_cmdidx(tok, words, i, hi, scope)
+        if (i < 0) {
+            # With static argv the unknown option obscures the command
+            # position. Try each candidate. Keep the conservative decision
+            # when a split string, replacement, or expansion can supply it.
+            mentions_tree = 0
+            possible_git = ("env_option" in scope)
+            for (j = sstart[k]; j <= hi; j++) {
+                u = words[j]
+                hdk = im_hd_index(u)
+                if (hdk) u = IMHD[hdk]
+                if (index(u, "read-tree")) mentions_tree = 1
+                if (im_git_reads_tree(words, j, hi) || im_base(u) == "xargs" || cw_ambiguous_launcher(im_base(u)) ||
+                    index(u, "IMSUB") || u !~ /^[[:alnum:]_.\/%:=,+@-]+$/) possible_git = 1
             }
-            b = im_base(im_unquote(tok[i]))
-            if (b == "" || im_is_prefix(b)) { i++; continue }
-            break
+            if (mentions_tree && possible_git) IMHIT = 1
+            continue
         }
-        if (i > hi) continue
-        b = im_base(im_unquote(tok[i]))
+        if (!i) continue
+        seg_iso = scope["index"]
+        child_iso = (seg_iso == 2 ? 2 : 0)
+        b = im_base(words[i])
 
         # Heredoc bodies OWNED by this segment, routed by what the owning
         # command does with its stdin. Done before the branches below so every
         # command word reaches it, including `git` and `export`.
         for (j = sstart[k]; j <= hi; j++) {
             if (typ[j] != "w") continue
-            hdk = im_hd_index(im_unquote(tok[j]))
+            hdk = im_hd_index(words[j])
             if (hdk == 0) continue
-            if (im_is_interp(b) || feeds[k]) im_scan(IMHD[hdk], depth + 1)
+            if (im_is_interp(b)) scan_shell_text(IMHD[hdk], depth + 1, child_iso)
+            else if (feeds[k]) scan_shell_text(IMHD[hdk], depth + 1)
             else if (!im_is_inert_sink(b)) im_legacy(IMHD[hdk])
             else if (!IMHDQ[hdk]) im_hd_expand(IMHD[hdk], depth)
         }
 
-        if (b == "export") {
+        if (b == "unset") {
             for (j = i + 1; j <= hi; j++) {
-                if (typ[j] != "w") continue
-                if (im_assign_name(tok[j]) == "GIT_INDEX_FILE" && im_persist_sep(ssep[k])) env_iso = 1
+                u = words[j]
+                if (u == "GIT_INDEX_FILE" || u ~ /[$`\\]/ || index(u, "IMSUB")) env_iso = 0
             }
             continue
         }
+        if (b == "export") {
+            unexport = functions_only = 0
+            for (j = i + 1; j <= hi && words[j] ~ /^-[fnp]+$/; j++) {
+                if (index(words[j], "n")) unexport = 1
+                if (index(words[j], "f")) functions_only = 1
+            }
+            if (j <= hi && words[j] == "--") j++
+            else if (j <= hi && words[j] ~ /^-/) { env_iso = 0; continue }
+            if (functions_only) continue
+            for (; j <= hi; j++) {
+                u = words[j]
+                sub(/=.*/, "", u)
+                if (unexport) {
+                    if (u == "GIT_INDEX_FILE" || u ~ /[$`\\]/ || index(u, "IMSUB")) env_iso = 0
+                } else if (im_assign_name(tok[j]) == "GIT_INDEX_FILE" && straight_line &&
+                           i == command_start && im_persist_sep(ssep[k])) {
+                    env_iso = 2
+                }
+            }
+            continue
+        }
+
+        # An unknown command in a shell body may be a function or builtin
+        # which changes its environment before the next segment runs.
+        if (inherited && b !~ /^(git|cd|pwd|echo|true|false|:)$/) env_iso = 0
 
         if (im_is_interp(b)) {
             # Every argument of an interpreter is shell SOURCE: scan each one
@@ -12138,30 +15508,20 @@ function im_segments(tok, typ, n, depth,
             payload = ""
             for (j = i + 1; j <= hi; j++) {
                 if (typ[j] != "w") continue
-                u = im_unquote(tok[j])
+                u = words[j]
                 if (im_hd_index(u) > 0) continue
                 if (substr(u, 1, 1) == "-") continue
                 payload = payload (payload == "" ? "" : " ") u
-                im_scan(u, depth + 1)
+                scan_shell_text(u, depth + 1, child_iso)
             }
-            if (payload != "") im_scan(payload, depth + 1)
+            if (payload != "") scan_shell_text(payload, depth + 1, child_iso)
+            if (b == "eval" || b == "source" || b == ".") env_iso = 0
             continue
         }
 
-        if (b == "git") {
-            j = i + 1
-            while (j <= hi && typ[j] == "w") {
-                u = im_unquote(tok[j])
-                if (length(u) > 1 && substr(u, 1, 1) == "-") {
-                    if (im_git_opt_takes_value(u)) j += 2; else j++
-                    continue
-                }
-                break
-            }
-            if (j <= hi && typ[j] == "w" && im_unquote(tok[j]) == "read-tree") {
-                if (!seg_iso) IMHIT = 1
-                continue
-            }
+        if (im_git_reads_tree(words, i, hi)) {
+            if (!seg_iso) IMHIT = 1
+            continue
         }
 
         # LENIENT NET -- the old regex, re-expressed per segment: an ADJACENT
@@ -12170,29 +15530,89 @@ function im_segments(tok, typ, n, depth,
         # pass does not model (`timeout 5 git read-tree`).
         for (j = i; j < hi; j++) {
             if (typ[j] != "w" || typ[j + 1] != "w") continue
-            if (im_base(im_unquote(tok[j])) == "git" && im_unquote(tok[j + 1]) == "read-tree") {
-                if (!seg_iso) IMHIT = 1
+            if (im_base(words[j]) == "git" && words[j + 1] == "read-tree") {
+                # This fallback does not know how the command was launched.
+                # Only the precise git walk can rely on a newly inherited index.
+                if (!seg_iso || inherited) IMHIT = 1
             }
         }
 
         if (feeds[k]) {
             for (j = i + 1; j <= hi; j++) {
                 if (typ[j] != "w") continue
-                u = im_unquote(tok[j])
+                u = words[j]
                 if (im_hd_index(u) > 0) continue
-                im_scan(u, depth + 1)
+                scan_shell_text(u, depth + 1)
             }
         }
     }
 }
 
-function im_scan(s, depth,   tok, typ, n) {
+# For this literal subset, env -S and the shell lexer agree on word boundaries
+# and quote removal. Leave GNU escapes, expansions and option-leading strings
+# to the conservative launcher scan.
+function im_literal_env_split(value,   n, i, t, typ, word, quoted) {
+    if (value ~ /[\\$`\n]/ || index(value, "IMSUB")) return 0
+    n = shell_lex(value, t, typ, 0, 0, 1)
+    if (!n || shell_unquote(t[1]) !~ /^[[:alnum:]_.\/]/) return 0
+    quoted = SQ "[^" SQ "]*" SQ "|" DQ "[^" DQ "]*" DQ
+    for (i = 1; i <= n; i++) {
+        word = t[i]
+        gsub(quoted, "Q", word)
+        if (typ[i] != "w" || word !~ /^[[:alnum:]_.\/%:=,+@-]+$/) return 0
+    }
+    return 1
+}
+
+# env -S inserts the split words at the option position. Preserve the raw
+# shell quoting of every other argument.
+function im_expand_env_split(tok, typ, n,   words, scope, lo, i, pos, last, raw, value, out, changed) {
+    for (i = 1; i <= n; i++) if (typ[i] == "w") words[i] = shell_unquote(tok[i])
+    lo = 1
+    for (i = 1; i <= n + 1; i++) {
+        if (i <= n && typ[i] != "s") continue
+        split("", scope)
+        im_cmdidx(tok, words, lo, i - 1, scope)
+        lo = i + 1
+        pos = scope["env_option"]
+        if (!pos) continue
+        last = pos
+        if (words[pos] == "-S" || words[pos] == "--split-string") {
+            if (++last >= i) continue
+            value = words[last]
+        } else if (words[pos] ~ /^(-S|--split-string=)/) {
+            value = words[pos]
+            sub(/^(-S|--split-string=)/, "", value)
+        } else continue
+        raw = tok[last]
+        gsub(/\\"/, "", raw)  # A shell-escaped double quote can be a literal quote for env.
+        if (raw ~ /\\/ || !im_literal_env_split(value)) continue
+        tok[pos] = value
+        if (last != pos) tok[last] = ""
+        changed = 1
+    }
+    if (!changed) return ""
+    for (i = 1; i <= n; i++) out = out " " tok[i]
+    return out
+}
+
+function shell_substitution(inner, depth) {
+    scan_shell_text(inner, depth + 1)
+    return "IMSUB"
+}
+function scan_shell_text(s, depth, inherited,   tok, typ, n, expanded, pass) {
     if (index(s, "read-tree") == 0 && index(s, "IMHD") == 0) return
     if (depth > 5) { IMHIT = 1; return }
     s = im_mask_heredocs(s)
-    s = im_extract_subst(s, depth)
-    n = im_lex(s, tok, typ)
-    im_segments(tok, typ, n, depth)
+    s = shell_extract_subst(s, depth)
+    n = shell_lex(s, tok, typ, 0, 0, 1)
+    for (pass = 0; pass < 5 && s ~ /-S|--split-string/; pass++) {
+        expanded = im_expand_env_split(tok, typ, n)
+        if (expanded == "") break
+        s = expanded
+        n = shell_lex(s, tok, typ, 0, 0, 1)
+    }
+    im_segments(tok, typ, n, depth, inherited)
 }
 
 BEGIN {
@@ -12205,7 +15625,7 @@ BEGIN {
 }
 { buf = buf (NR > 1 ? "\n" : "") $0 }
 END {
-    im_scan(buf, 0)
+    scan_shell_text(buf, 0)
     printf "%d", IMHIT
 }
 '
@@ -12231,6 +15651,1875 @@ index_mutation_unisolated() {
     fi
     return 1
 }
+
+# Self-contained lexer helpers for resolve_primary_mutations() (2AMLogic/loom#16469):
+# operator-recording qsplit(), #6968/#8025/#8211/#16267 mask_ws(), and cmd_is_prefix().
+# Kept scoped to PCM so Repo Skills' shared _QSPLIT_AWK / _MASKWS_AWK contracts
+# (subst_inner / QS_MARK) remain untouched.
+_PCM_LEX_AWK='
+function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C) {
+    SQ = sprintf("%c", 39)   # single quote
+    DQ = sprintf("%c", 34)   # double quote
+    out = ""
+    qsplit_nops = 0
+    if (s !~ /[;&|\\]/) return s
+    n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
+    i = 1
+    while (i <= n) {
+        c = C[i]
+        if (c == DQ || c == SQ) {
+            qc = c
+            ci = 0
+            scanfrom = i + 1
+            while (1) {
+                ci = 0
+                for (j = scanfrom; j <= n; j++) {
+                    if (C[j] != qc) continue
+                    if (qc == DQ) {
+                        # ESCAPED CLOSING QUOTE (#8166 -- see the header
+                        # comment above for the measured fail-OPEN this
+                        # closes and for why the direction is not free).
+                        # Count the CONTIGUOUS backslash run immediately
+                        # behind this candidate, stopping at the opening
+                        # quote (bk > i, never walking outside the span --
+                        # the opening quote itself is already known to be
+                        # unescaped, since the #8025 branch consumed any
+                        # escaped one before the DQ/SQ branch could see it).
+                        # An ODD run means this quote is backslash-escaped
+                        # literal data, not the closer: keep scanning.
+                        #
+                        # Contiguity makes the backward count exactly
+                        # equivalent to a forward even/odd parity walk from
+                        # the start of the span -- the same rule
+                        # has_live_subst() (#7498) applies -- because any
+                        # non-backslash byte resets parity to even.
+                        #
+                        # DQ only: inside SINGLE quotes a backslash has no
+                        # escaping power in real bash, so a `'"'"'` really does
+                        # close the span and applying parity there would
+                        # over-extend it (making live text inert -- the
+                        # fail-open direction, for no correctness gain).
+                        bs = 0
+                        bk = j - 1
+                        while (bk > i && C[bk] == "\\") { bs++; bk-- }
+                        if (bs % 2 == 1) continue
+                    }
+                    ci = j; break
+                }
+                if (ci == 0) break
+                # Single-quote embedded-apostrophe idiom (#6968): closing
+                # quote, backslash-escaped literal apostrophe, reopening
+                # quote (the standard way to embed a literal apostrophe in
+                # otherwise-single-quoted text, e.g. editing prose containing
+                # "dont") is ONE unbroken shell word -- no real
+                # separator/whitespace ever sits between the pieces -- so if
+                # this candidate closing quote is immediately followed by
+                # that 4-byte idiom, the word really continues past it. Keep
+                # searching for the closing quote of the NEXT chained span
+                # instead of stopping here, so `inner` below spans the WHOLE
+                # word and any `;`/`&`/`|`/`$(`/backtick embedded inside a
+                # later chained span is judged in the correct (still-quoted)
+                # context rather than treated as if the word already ended.
+                if (qc == SQ && ci + 3 <= n && C[ci + 1] == "\\" && C[ci + 2] == SQ && C[ci + 3] == SQ) {
+                    scanfrom = ci + 4
+                    continue
+                }
+                break
+            }
+            if (ci == 0) {
+                # Unterminated quote: fall back to separator-active processing so
+                # a stray quote never suppresses a real split (never widen a deny).
+                # Since #8166 this also covers a double-quoted span in which
+                # EVERY remaining same-type quote is backslash-escaped -- which
+                # really is unterminated to the shell too (it would prompt for
+                # more input), so the same fail-closed fallback is the right
+                # answer and the separators after it stay live.
+                out = out c
+                i++
+                continue
+            }
+            inner = substr(s, i + 1, ci - i - 1)
+            if (join_lines_only || inner !~ /[;&|]/ || !has_live_subst(inner)) {
+                # Joining lines preserves the entire span. During segmentation,
+                # only an inert span keeps its separators literal.
+                out = out substr(s, i, ci - i + 1)
+                i = ci + 1
+                continue
+            }
+            # Span carries command substitution: keep separators ACTIVE inside
+            # the span (so a real `|`/`;`/`&` smuggled inside a `"$(a|halt)"`
+            # still splits as intended) -- but walk directly from i+1 up to the
+            # ALREADY-LOCATED closing quote at `ci` and emit that exact byte
+            # literally, never falling back through the top of this loop for
+            # it (#6472). Before this fix the code copied only the OPENING
+            # quote and resumed the top-level, quote-state-BLIND loop one
+            # character at a time: when that loop naturally reached the real
+            # closing quote (the very same `ci` position already found above),
+            # the `c == DQ || c == SQ` branch fired again and misread it as a
+            # BRAND NEW quote opening, scanning forward for the NEXT same-type
+            # quote character elsewhere in the command and treating everything
+            # in between -- including a live top-level separator -- as inert
+            # quoted data to copy verbatim. That is exactly the
+            # `$((...))`-in-a-double-quoted-sed-script false positive: in
+            # `sed -n "$((L-60)),$((L+40))p" file | grep -i pattern`, the
+            # sed script'"'"'s own closing `"` "reopens" a phantom span that runs
+            # to the NEXT unrelated `"` later in the command (`grep -i`'"'"'s
+            # pattern quote), silently absorbing the real pipe between them and
+            # merging two pipeline segments into one -- which is how a later
+            # segment'"'"'s `-i`-prefixed token ends up inside the earlier `sed`
+            # segment'"'"'s own argument list, producing a phantom write-target `|`.
+            out = out c   # the opening quote, emitted literally
+            k = i + 1
+            while (k < ci) {
+                ch = C[k]
+                if (ch == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; k++; continue }
+                if (ch == "&") {
+                    if (C[k + 1] == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; k += 2; continue }
+                    if (C[k + 1] == ">") { out = out ch; k++; continue }   # &> / &>> redirection (#16203, see header)
+                    out = out "\n"; qsplit_op[++qsplit_nops] = "&"; k++; continue
+                }
+                if (ch == "|") {
+                    if (C[k + 1] == "|") { out = out "\n"; qsplit_op[++qsplit_nops] = "||"; k += 2; continue }
+                    out = out "\n"; qsplit_op[++qsplit_nops] = "|"; k++; continue
+                }
+                out = out ch
+                k++
+            }
+            out = out qc   # the real closing quote -- emitted literally, never re-opened
+            i = ci + 1
+            continue
+        }
+        if (c == "\\" && i < n && C[i + 1] == "\\") {
+            # BACKSLASH PARITY (#7978 -- MUST stay immediately above the
+            # continuation branch below). An escaped literal backslash: emit
+            # BOTH bytes and consume BOTH, so the second one can never be
+            # re-examined on the next iteration as the START of a
+            # continuation. Without this, `foo\\` + a real newline -- an
+            # escaped literal backslash followed by an ordinary UNESCAPED
+            # line end, i.e. two separate shell statements -- had its second
+            # backslash paired with the newline by the branch below and the
+            # statement boundary silently deleted, hiding the command word of
+            # the SECOND statement from every toks[1]-keyed write idiom
+            # (cp / mv / sed -i / mkdir). That was a live worktree-write-
+            # confinement bypass, not a cosmetic over-join.
+            #
+            # Consuming pairs atomically is exactly equivalent to the
+            # even/odd backslash-parity scan has_live_subst() (line ~1539,
+            # #7498) already performs for the same reason: only a backslash
+            # preceded by an EVEN number of backslashes is itself live.
+            out = out c C[i + 1]
+            i += 2
+            continue
+        }
+        if (c == "\\" && i < n && (C[i + 1] == DQ || C[i + 1] == SQ)) {
+            # ESCAPED QUOTE (#8025 -- MUST stay BELOW the `\\` pair branch
+            # directly above, so backslash parity is already settled by the
+            # time this is reached). Only a backslash with EVEN parity behind
+            # it gets here, so it really is the shell'"'"'s escape character and
+            # the quote after it is a LITERAL quote character that opens
+            # NOTHING.
+            #
+            # Emit BOTH bytes and consume BOTH, so that quote character can
+            # never be re-examined on the next iteration by the DQ/SQ branch
+            # at the top of this loop. Without this, an unquoted `\"` / `\'"'"'`
+            # opened a PHANTOM quoted span running to the next same-type
+            # quote character anywhere later in the command, and every
+            # `;`/`&`/`|` in that stretch was copied verbatim as inert quoted
+            # data instead of being split on -- deleting a real statement
+            # boundary and hiding the following statement'"'"'s command word from
+            # toks[1], which is exactly what gates the cp / mv / sed -i /
+            # mkdir branches of extract_write_targets(). Same fail-OPEN
+            # direction as the #7978 parity bug (a live worktree-write-
+            # confinement bypass), different and independent cause: that one
+            # was the continuation branch, this one the quote branch.
+            #
+            # Direction of this branch, stated explicitly: it can only ever
+            # ADD segment boundaries the real shell also has (an escaped
+            # quote is not a quote, so the separators after it are live) --
+            # never remove one. It therefore cannot hide a command word from
+            # toks[1]; at worst it surfaces one more command word to check.
+            #
+            # The token TEXT is preserved byte-for-byte (both bytes are
+            # emitted, nothing is elided), so qsplit()'"'"'s verbatim-value
+            # contract -- depended on by extract_rm_targets()/
+            # parse_force_ops() -- is unchanged.
+            out = out c C[i + 1]
+            i += 2
+            continue
+        }
+        if (c == "\\" && i < n && C[i + 1] == "\n") {
+            # Unquoted line continuation (see header comment above): the real
+            # shell deletes BOTH the backslash and the newline and joins the
+            # two physical lines into one logical command -- so this emits
+            # nothing at all (never a "\n", unlike the separators below,
+            # which really do end a statement).
+            #
+            # Reached only with EVEN backslash parity behind it (the branch
+            # directly above consumed every `\\` pair), so this backslash is
+            # genuinely the escape character and the newline is genuinely
+            # elided by the shell.
+            i += 2
+            continue
+        }
+        # The rm scanner first joins continued physical lines, then uses the
+        # operators from a separate qsplit call for each logical line.
+        if (join_lines_only) { out = out c; i++; continue }
+        # Keep descriptor duplication and clobber redirections in the segment
+        # whose argv they decorate. An escaped angle bracket is ordinary data.
+        if (c == "\\" && C[i+1] ~ /^[<>]$/) { out = out c C[i+1]; i += 2; continue }
+        if ((c ~ /^[<>]$/ && C[i+1] == "&") || (c == ">" && C[i+1] == "|")) {
+            out = out c C[i+1]; i += 2; continue
+        }
+        if (c == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; i++; continue }
+        if (c == "&") {
+            if (i < n && C[i + 1] == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; continue }
+            if (i < n && C[i + 1] == ">") { out = out c; i++; continue }   # &> / &>> redirection (#16203, see header)
+            out = out "\n"; qsplit_op[++qsplit_nops] = "&"; i++; continue
+        }
+        if (c == "|") {
+            if (i < n && C[i + 1] == "|") { out = out "\n"; qsplit_op[++qsplit_nops] = "||"; i += 2; continue }
+            out = out "\n"; qsplit_op[++qsplit_nops] = "|"; i++; continue
+        }
+        out = out c
+        i++
+    }
+    return out
+}
+function cmd_is_keyword(b) {
+    return (b == "{" || b == "!" || b == "if" || b == "then" || b == "else" ||
+            b == "elif" || b == "while" || b == "until" || b == "do" ||
+            b == "time" || b == "command" || b == "builtin")
+}
+function cmd_is_launcher(b) {
+    return (b == "exec" || b == "nohup" || b == "sudo" || b == "doas" ||
+            b == "env" || b == "stdbuf" || b == "nice" || b == "ionice" ||
+            b == "setsid" || b == "timeout" || b == "xargs")
+}
+function cmd_is_prefix(b) {
+    return (cmd_is_keyword(b) || cmd_is_launcher(b))
+}
+function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C) {
+    if (s !~ /[ \t]/) return s
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
+    TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
+    out = ""
+    n = split(s, C, "")    # C[i] is character i of s (#16267)
+    i = 1
+    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    esc = 0    # previous byte was an unescaped backslash (mode 0/2 only, #8025)
+    btick = 0  # inside an unquoted `...` command substitution (#8211)
+    while (i <= n) {
+        c = C[i]
+        if (esc) {
+            # This byte is backslash-escaped literal data -- never a quote
+            # toggle (#8025). Byte-for-byte the same esc branch mask_gt()
+            # carries (#6472), so the two passes reach the same quote-state
+            # conclusion at every position, which is what the #4934 header
+            # above requires of them.
+            #
+            # Whitespace is STILL masked when this escaped byte sits INSIDE a
+            # quoted span, for the same reason every other byte there is: it
+            # is one shell word with its neighbours, so splitting on it would
+            # break the token. An escaped space OUTSIDE any quote is left
+            # unmasked, exactly as before this change -- modelling `a\ b` as
+            # one word is a separate behavioural question this fix
+            # deliberately does not open.
+            esc = 0
+            if (mode != 0 && c == " ") { out = out SPMASK; i++; continue }
+            if (mode != 0 && c == "\t") { out = out TABMASK; i++; continue }
+            out = out c
+            i++
+            continue
+        }
+        if (c == "\\" && mode != 1) {
+            # Single-quoted mode (mode == 1) never reaches here: a backslash
+            # has no escaping power inside single quotes in real bash, so it
+            # must stay a plain literal byte there and must never suppress
+            # the next quote-close check -- nor disturb the #6968
+            # embedded-apostrophe idiom detected in the mode==1 branch below.
+            # mask_gt() states and implements this identically.
+            esc = 1
+            out = out c
+            i++
+            continue
+        }
+        if (mode == 0) {
+            # An unquoted backtick span makes the quote characters inside it
+            # literal data (#8211 -- see the header above for the measured
+            # fail-OPEN and for why the direction is not free).
+            if (c == "`") { btick = 1 - btick; out = out c; i++; continue }
+            if (c == SQ && !btick) { mode = 1; out = out c; i++; continue }
+            if (c == DQ && !btick) { mode = 2; out = out c; i++; continue }
+            out = out c
+            i++
+            continue
+        }
+        if (mode == 1) {
+            # Single-quoted: only the matching quote ends the span -- EXCEPT
+            # the embedded-apostrophe idiom (#6968): close-quote,
+            # backslash-escaped literal apostrophe, reopen-quote, with no
+            # real separator between the pieces, is still ONE unbroken shell
+            # word (e.g. editing prose containing "dont": don+\x27+t, spelled
+            # '"'"'don'"'"'\'"'"''"'"'t'"'"'). Toggling mode 1->0->1 through
+            # those 4 bytes nets back to mode 1 by luck only at THIS instant
+            # -- it drops through mode 0 for the zero-width gap between the
+            # two reopening quote chars, and the SECOND of those two chars
+            # then (correctly, from a byte-count standpoint, but for the
+            # WRONG reason) opens a fresh quoted span whose closer is
+            # whatever quote char comes next in the string -- which may not
+            # be the real end of this word. Detecting the exact 4-byte run
+            # and staying in mode 1 across it (never toggling out) keeps a
+            # real interior space inside the idiom masked and the true
+            # closing quote later in the word recognized as such.
+            if (c == SQ) {
+                if (i + 3 <= n && C[i + 1] == "\\" && C[i + 2] == SQ && C[i + 3] == SQ) {
+                    out = out (C[i] C[i + 1] C[i + 2] C[i + 3])
+                    i += 4
+                    continue
+                }
+                mode = 0; out = out c; i++; continue
+            }
+            if (c == " ") { out = out SPMASK; i++; continue }
+            if (c == "\t") { out = out TABMASK; i++; continue }
+            out = out c
+            i++
+            continue
+        }
+        # mode == 2 (double-quoted): only the matching quote ends the span.
+        if (c == DQ) { mode = 0; out = out c; i++; continue }
+        if (c == " ") { out = out SPMASK; i++; continue }
+        if (c == "\t") { out = out TABMASK; i++; continue }
+        out = out c
+        i++
+    }
+    return out
+}
+function unmask_ws(s) {
+    gsub(sprintf("%c", 2), " ", s)
+    gsub(sprintf("%c", 3), "\t", s)
+    return s
+}
+'
+
+# PCM scans one physical line at a time. Exclude complete documentation
+# commands using the original text: comment stripping can change the apparent
+# end of a heredoc. Mixed commands and shell inputs keep the normal scan.
+primary_checkout_document_only() {
+    local cmd="$1" masked word body_command newline=$'\n'
+    [[ "$cmd" == *"$newline"* ]] || return 1
+    if [[ "$cmd" == *"--body"* ]]; then
+        # One invocation with literal option words and a single-quoted body.
+        # Only the body can span lines. Match the entire input so an executable
+        # suffix or an interpreter wrapper still goes through the resolver.
+        # The command is one of the sanctioned issue/PR/comment writers
+        # (#15504): create-issue.sh is the mandated way to file (CLAUDE.md,
+        # #5047), with or without the leading `./`.
+        word="[[:alnum:]_./:@%+=,-]+|'[^'${newline}]*'|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
+        body_command="^[[:blank:]]*(gh[[:blank:]]+issue[[:blank:]]+(create|comment)"
+        body_command+="|gh[[:blank:]]+pr[[:blank:]]+create"
+        body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh)"
+        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+'[^']*'"
+        body_command+="([[:blank:]]+($word))*[[:blank:]]*$"
+        [[ "$cmd" =~ $body_command ]] && return 0
+    fi
+    [[ "$cmd" == *"<<"* ]] || return 1
+    # A changed buffer proves that the whole command consisted of recognized,
+    # terminated blocks. Leave all other consumers and unquoted bodies visible.
+    masked=$(mask_catastrophic_filesink_heredocs "$cmd" primary-checkout) || return 1
+    [[ -n "$masked" && "$masked" != "$cmd" ]]
+}
+
+# List every `git checkout|switch|commit` segment of a command with the cwd it
+# would run in (#13589), plus `gh pr checkout` segments (#14973). One line per
+# segment, with Git cwd, subcommand, git-dir, work-tree, argument kinds,
+# redirections, shell cwd for file probes, and arguments separated by \037.
+# gh segments carry the subcmd marker "gh-pr-checkout". Threads `cd <dir>` across segments (same as
+# resolve_stash_cwd) and a `git -C <dir>` global option (relative -C joins the
+# running cwd). Only a segment whose COMMAND WORD is `git`, `gh pr checkout` or
+# `cd` counts, so quoted text mentioning `git commit` is inert. The command
+# word is looked for past what may PRECEDE it in its segment (#15523): `(`,
+# `{`, assignments, the shell keywords and command launchers cmd_is_prefix()
+# names (`if`, `then`, `do`, `!`, `time`, `nohup`, `command`, `nice`,
+# `timeout 5`, `xargs -I{}`, ...) together with the options and operands of
+# those launchers -- the list index_mutation_unisolated() skips with, not a
+# second copy of it. Until then the segment was judged by its first word, so
+# `then git commit -m z` and `timeout 5 git commit -m z` were allowed. A `cd`
+# moves the tracked cwd only behind a keyword or a same-shell builtin
+# (`time cd <dir>`, `command cd <dir>`): behind a process launcher it is an
+# external command and changes nothing.
+#
+# COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
+# process substitutions `<( ...)` / `>( ...)` run their body as a command, in
+# a subshell that has the parent's cwd, wherever they sit: bare, in double
+# quotes, in an assignment, in an `if` condition. Before #15505 none of those
+# was a record, because a segment was judged only by its FIRST word (`echo`,
+# `x=$(git`, `if`, ...), so `x=$(git commit -m z)` parked the primary checkout
+# exactly as the bare form does and was allowed. Each segment now also has its
+# LIVE substitution bodies scanned as command text of their own (pcm_bodies /
+# pcm_text), recursively:
+#
+#   - cwd. A body is scanned with the cwd in effect where it appears (after
+#     the `cd` segments before it), and a `cd` inside the body stays inside
+#     the body: `cd <worktree> && echo "$(git commit -m z)"` commits in the
+#     worktree and is allowed.
+#   - live vs inert is the even-backslash rule has_live_subst() applies:
+#     single-quoted text and a backslashed `\$(` / backquote are data. Inside
+#     DOUBLE quotes a substitution is live and a single quote is just a
+#     character.
+#   - only `git commit|switch|checkout` and `gh pr checkout` make a record, so
+#     every read-only capture (`x=$(git rev-parse HEAD)`,
+#     `echo "$(git status)"`) is unaffected and needs no rule of its own.
+#
+# SUBSHELL SCOPES (#15523). The tracked cwd belongs to a shell ENVIRONMENT,
+# not to a line: a `cd` sticks only inside the environment that ran it. A
+# context (pcm_ctx*) is the state of one environment -- the cwd at each open
+# `( ... )` depth -- and each of the following runs in a child environment,
+# is scanned with a context of its own, and never hands its `cd` back:
+#   - a `( ... )` group, also one that spans physical lines. `{ ...; }` is
+#     the current shell, so a `cd` in it still threads;
+#   - a pipeline element (`cd X | cat`) and a backgrounded list (`cd X &`);
+#   - a heredoc body: its lines are scanned in a scope of their own, seeded
+#     with the cwd at the opener and dropped at the delimiter line, so a `cd`
+#     written in the body moves nothing that follows the heredoc;
+#   - a substitution body. The body is REMOVED from the text the segment scan
+#     sees, so a command inside it is recorded once, against the cwd of the
+#     body, and never a second time against the cwd of the line.
+# A substitution that is not closed on its opener line continues on the
+# following physical lines: the open frame keeps the context of its body
+# until the line that carries its closing delimiter, and the rest of that
+# line is read in the enclosing context.
+#
+# HEREDOC BODIES. The hook reads a command line by line, so it must know where
+# a heredoc body starts and ends -- otherwise `x=$(git commit -m z)` written
+# INSIDE one starts denying, and this repo's own comment idiom writes exactly
+# that text: `post-comment.sh N --body-file - <<'EOF'`. An opener on a line
+# (`<<DELIM`, `<<-DELIM`, `<<'DELIM'`, `<<"DELIM"`) puts the lines up to its
+# delimiter line into body mode. Body mode is only ever MORE literal than a
+# command line, never less, and gates ONLY the substitution scan:
+#   - quoted delimiter: the shell does not expand the body. Its segments are
+#     still scanned exactly as before #15505 (a bare `git commit -m z` line in
+#     it keeps denying -- a pre-existing false positive, #15487, not changed
+#     here), its substitutions are not scanned.
+#   - unquoted delimiter: the shell expands the body's substitutions before
+#     the sink reads a byte, inside single quotes in the body too, so they are
+#     scanned with quote characters as data -- the model im_hd_expand() uses.
+# `<<<` (a here-string) and a left shift in an arithmetic expansion are not
+# heredoc openers.
+#
+# KNOWN LIMITATIONS (recorded, each with its direction and measured against
+# real bash -- 1-4 come with the substitution scan):
+#   1. FAIL-OPEN. A `case` pattern paren inside a substitution
+#      (`$(case $x in a) git commit -m z;; esac)`) is read as the closing
+#      paren of the substitution, so the arm's command is not scanned as a
+#      body.
+#   2. FAIL-OPEN. A substitution nested deeper than PCM_MAXD others is not
+#      resolved.
+#   3. FAIL-CLOSED. A left shift in the arithmetic COMMAND (`(( a << b ))`)
+#      is mistaken for an unquoted heredoc, so the lines up to one equal to
+#      `b` get the quote-blind substitution scan.
+#   4. FAIL-CLOSED on a shell that still honours it. A delimiter quoted with
+#      backquotes (`<<`EOF``, a deprecated spelling) is not recognised as a
+#      heredoc, so the body is scanned as ordinary lines. bash 5.2 ignores
+#      that quoting and expands the body anyway (measured), where the scan is
+#      right.
+#   5. Both directions, the PER-LINE model, and only inside a substitution
+#      that spans lines. A quote, a line continuation or a `case` pattern
+#      that spans two lines of such a body is read from a fresh quote state
+#      on the second line, so a `cd` or a command after it can be bound to
+#      the wrong scope. The line itself, a `( ... )` group and a heredoc body
+#      keep their scope across lines (#15523); before it a `cd` inside any of
+#      them, in a pipeline element, or in the body of a heredoc moved the cwd
+#      of everything scanned after it (false allow from the primary with a
+#      worktree named, false deny the other way round).
+#   6. Unchanged, out of scope here: (#14973) git/gh inside a child script or
+#      an interpreter argument (`bash -c '...'`); a heredoc body still has its
+#      lines scanned as commands (#15487), so prose in it that begins with
+#      `git commit` denies; a command word that is neither a keyword nor a
+#      known launcher still hides what follows it in the same segment --
+#      `for f in a; do git commit` is seen because `do` is a keyword, the arm
+#      of a `case` and the body of a shell function are not; and the string
+#      operand of `env -S` is not split into the command it names.
+# #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
+# 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
+# arm below walks them before matching `pr checkout`. Args are emitted with
+# tokens joined by \036 (PCMSEP) rather than spaces, so a quoted token that
+# CONTAINS spaces (`git checkout "file with spaces"`) survives the bash-side
+# re-split as one token.
+# Decode words once while their quotes are available. Consecutive literal
+# assignments in a simple command list can establish the next command's target.
+resolve_primary_mutations() {
+    # #16475: the newline-separated keyword/builtin list travels in the
+    # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
+    # macOS awk splits UTF-8 characters into bytes even in a UTF-8 locale.
+    # Run the lexer in the byte locale so each byte is valid input to its regexes.
+    printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" PCM_START_CWD="$2" \
+        LC_ALL=C awk -v home="$HOME" \
+        "$_HASLIVESUBST_AWK""$_PCM_LEX_AWK""$_SHELL_LEX_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+    # ---- command substitutions (#15505); see the header above ----
+    #
+    # mode of the text being scanned:
+    #   0  not expanded by the shell -- the body of a heredoc with a QUOTED
+    #      delimiter: segments only, exactly as before #15505
+    #   1  ordinary command text
+    #   2  expanded by the shell with quote characters as DATA -- the body of
+    #      a heredoc with an unquoted delimiter, or an arithmetic expansion
+    # depth counts substitution nesting and is bounded by PCM_MAXD.
+
+    # Position of the character that ENDS a substitution whose body starts at
+    # i: the ")" closing a "$(" (quotes tracked, parens nested), or the
+    # backquote closing an old-style span -- there the first unescaped
+    # backquote ends it and quote characters inside carry no meaning.
+    # 0 = unterminated in s.
+    # s is walked by index into C, the per-character array of s that the
+    # caller built with split(s, C, ""), passed by reference and never
+    # rebuilt here: the recursive calls below run on the same s. Not
+    # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
+    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
+        n = length(s); st = ""; dep = 0
+        while (i <= n) {
+            c = C[i]
+            if (st == SQ) { if (c == SQ) st = ""; i++; continue }
+            if (c == "\\") { i += 2; continue }
+            if (kind == "`") {
+                if (c == "`") return i
+                i++
+                continue
+            }
+            if (st == DQ) {
+                if (c == DQ) st = ""
+                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
+                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+                i++
+                continue
+            }
+            if (c == SQ) { st = SQ; i++; continue }
+            if (c == DQ) { st = DQ; i++; continue }
+            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "(") { dep++; i++; continue }
+            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
+            i++
+        }
+        return 0
+    }
+
+    # Queue, for the lines that follow, the heredoc whose opener starts at the
+    # head of t (`<<` or `<<-`). The delimiter is the whole shell word: any
+    # run of bare characters and single-quoted, double-quoted and backslash parts up to an unquoted
+    # blank or metacharacter; the heredoc is QUOTED (no expansion in its body)
+    # when any part of the word was quoted. A bare word must start like an
+    # identifier (so `(( 1<<2 ))` is not taken for an opener). Several
+    # openers on one line queue in order: their bodies follow in that order.
+    function pcm_heredoc(t,    n, i, c, d, w, q, dash, j, C) {
+        n = split(t, C, ""); i = 3; dash = 0
+        if (i <= n && C[i] == "-") { dash = 1; i++ }
+        while (i <= n && (C[i] == " " || C[i] == "\t")) i++
+        c = (i <= n ? C[i] : "")
+        if (!(c == SQ || c == DQ || c == "\\" || c ~ /[A-Za-z_]/)) return
+        w = ""; q = 0
+        while (i <= n) {
+            c = C[i]
+            if (c == SQ) {
+                j = index(substr(t, i + 1), SQ); q = 1
+                if (j == 0) { w = w substr(t, i + 1); break }
+                w = w substr(t, i + 1, j - 1); i += j + 1
+                continue
+            }
+            if (c == DQ) {
+                q = 1; i++
+                while (i <= n && (c = C[i]) != DQ) {
+                    if (c == "\\" && i + 1 <= n && C[i + 1] ~ /[$`"\\]/) { i++; c = C[i] }
+                    w = w c; i++
+                }
+                i++
+                continue
+            }
+            if (c == "\\") { w = w (i + 1 <= n ? C[i + 1] : ""); i += 2; q = 1; continue }
+            if (c ~ /[ \t;&|<>()]/) break
+            w = w c; i++
+        }
+        PCM_HDN++
+        PCM_HDW[PCM_HDN] = w
+        PCM_HDD[PCM_HDN] = dash
+        PCM_HDQ[PCM_HDN] = q
+    }
+
+    # Every LIVE substitution body of s at the top level of s, in TEXT order,
+    # with the heredoc openers of s interleaved at their positions:
+    #   B[k, "k"]  "b" for a substitution body, "h" for a heredoc opener
+    #   B[k, "o"]  the first character of its opener ("$", backquote, "<", ">")
+    #   B[k, "c"]  the character that closes it: ")" or a backquote
+    #   B[k, "p"]  the first character of its body
+    #   B[k, "e"]  the character that closes it, or one past the end of s when
+    #              it is unterminated there: it continues past a line break
+    #   B[k, "t"]  the body (all that is left of s when it is unterminated)
+    # A process substitution (`<( ... )`, `>( ... )`) runs its body exactly as
+    # a command substitution does, so it is collected with them (#15523).
+    # pcm_close finds each end. Entries are appended from index base (a
+    # recursive call for an arithmetic expansion must not overwrite the
+    # entries already found). Returns the number of entries.
+    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
+        n = split(s, C, ""); i = 1; ne = base   # C[i] is character i of s (#16267)
+        # Quote state carries across physical lines at the top level (a
+        # multi-line single-quoted argument); a nested scan starts clean.
+        st = (top ? PCM_ST : "")
+        while (i <= n) {
+            c = C[i]
+            if (mode == 1 && st == SQ) { if (c == SQ) st = ""; i++; continue }
+            if (mode == 1 && st == "A") {
+                # ANSI-C quoting: a backslash escapes the next character, even a quote.
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) st = ""
+                i++
+                continue
+            }
+            if (c == "\\") { i += 2; continue }
+            if (mode == 1) {
+                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
+                if (st == "" && c == SQ) { st = SQ; i++; continue }
+                if (c == DQ) { st = (st == DQ) ? "" : DQ; i++; continue }
+                if (st == "" && c == "<" && i + 2 <= n && (C[i] C[i + 1] C[i + 2]) == "<<<") { i += 3; continue }
+                if (st == "" && c == "<" && i + 1 <= n && (C[i] C[i + 1]) == "<<") {
+                    ne++
+                    B[ne, "k"] = "h"; B[ne, "o"] = i
+                    i += 2
+                    continue
+                }
+            }
+            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((" \
+               && (ac = pcm_close(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
+                # An arithmetic expansion is not a command; a substitution
+                # nested in one is, and runs in the same cwd.
+                k0 = ne + 1
+                ne = pcm_bodies(substr(s, i + 3, ac - i - 3), 2, B, ne)
+                for (j = k0; j <= ne; j++) { B[j, "o"] += i + 2; B[j, "p"] += i + 2; B[j, "e"] += i + 2 }
+                i = ac + 2
+                continue
+            }
+            kind = ""
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { kind = ")"; pfrom = i + 2 }
+            else if (c == "`") { kind = "`"; pfrom = i + 1 }
+            else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
+            if (kind == "") { i++; continue }
+            j = pcm_close(s, pfrom, kind, C)
+            ne++
+            B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
+            B[ne, "e"] = (j == 0) ? n + 1 : j
+            B[ne, "t"] = (j == 0) ? substr(s, pfrom) : substr(s, pfrom, j - pfrom)
+            i = (j == 0) ? n + 1 : j + 1
+        }
+        if (top) PCM_ST = st
+        return ne
+    }
+
+    # t with the characters from..to replaced by blanks, built by doubling so
+    # a multi-KB single-line body stays O(log n) in mawk/BSD awk (#16138). The
+    # segment scan must not see inside a substitution body: pcm_text scans the
+    # body as text of its own, in the scope it runs in.
+    function pcm_blank(t, from, to,    out, chunk, n) {
+        if (to < from) return t
+        n = to - from + 1
+        out = ""; chunk = " "
+        while (length(out) < n) {
+            if (length(out) + length(chunk) <= n) { out = out chunk; chunk = chunk chunk }
+            else chunk = substr(chunk, 1, n - length(out))
+        }
+        return substr(t, 1, from - 1) out substr(t, to + 1)
+    }
+
+    # Trim leading and trailing spaces/tabs by walking from the ends. An
+    # unanchored `sub(/[ \t]+$/, "", seg)` scans from every byte of the blank
+    # run pcm_blank just placed inside `$(...)` to the closing `)` (#16138).
+    function pcm_trim(s,    a, b, c, n, C) {
+        a = 1; n = split(s, C, ""); b = n
+        while (a <= b && ((c = C[a]) == " " || c == "\t")) a++
+        if (a > b) return ""
+        while (b > a && ((c = C[b]) == " " || c == "\t")) b--
+        return (a == 1 && b == n) ? s : substr(s, a, b - a + 1)
+    }
+
+    # A context is the state of one shell environment: cwd and Git selectors at each open
+    # `( ... )` depth, depth 0 first, joined by \036.
+    function pcm_ctxdepth(ctx,    a) {
+        return (ctx == "" ? 0 : split(ctx, a, "\036") - 1)
+    }
+    # The cwd at depth d. A depth the context does not reach inherits its
+    # deepest cwd, as a subshell that opens inherits the cwd of its parent.
+    function pcm_ctxget(ctx, d,    n, a) {
+        n = split(ctx, a, "\036")
+        if (n == 0) return ""
+        if (d > n - 1) d = n - 1
+        return a[d + 1]
+    }
+    # The context after a command at depth d left its cwd at val: every level
+    # it opens on the way is inherited, every level deeper than d is gone.
+    function pcm_ctxput(ctx, d, val,    n, a, i, out) {
+        n = split(ctx, a, "\036")
+        if (n == 0) { n = 1; a[1] = "" }
+        if (d > n - 1) for (i = n; i <= d; i++) a[i + 1] = a[n]
+        a[d + 1] = val
+        out = a[1]
+        for (i = 2; i <= d + 1; i++) out = out "\036" a[i]
+        return out
+    }
+    # The context with every level deeper than d dropped: their parens closed.
+    function pcm_ctxcut(ctx, d,    n, a, i, out) {
+        n = split(ctx, a, "\036")
+        if (n == 0) return ctx
+        if (d < 0) d = 0
+        if (d >= n - 1) return ctx
+        out = a[1]
+        for (i = 2; i <= d + 1; i++) out = out "\036" a[i]
+        return out
+    }
+    # The context after a backgrounded list: what it was when the list
+    # started. A `( ... )` the list opened and has not closed yet stays open
+    # on top of that, with the cwd it inherits -- whatever ran inside the
+    # list ran in a child environment.
+    function pcm_ctxrestore(ctx, base,    n, nb, deepest, out) {
+        if (base == "") return ctx
+        n = pcm_ctxdepth(ctx); nb = pcm_ctxdepth(base)
+        deepest = pcm_ctxget(base, nb)
+        out = base
+        while (nb < n) { out = out "\036" deepest; nb++ }
+        return out
+    }
+
+    # The structural parentheses of t -- outside quotes and outside the
+    # substitutions pcm_bodies scans as bodies of their own -- into PCM_PO
+    # (opened) and PCM_PC (closed). A `(` opens in front of the command word
+    # of its segment and a `)` closes behind it; unquoted, neither can sit
+    # among the words of a simple command.
+    function pcm_parens(t, mode,    n, i, c, st, j, C) {
+        n = split(t, C, ""); st = ""; PCM_PO = 0; PCM_PC = 0
+        for (i = 1; i <= n; i++) {
+            c = C[i]
+            if (mode != 2 && st == SQ) { if (c == SQ) st = ""; continue }
+            if (mode != 2 && st == "A") {
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) st = ""
+                i++
+                continue
+            }
+            if (c == "\\") { i += 2; continue }
+            if (c == "`") { j = pcm_close(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
+            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = pcm_close(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
+            if (mode != 2) {
+                if (st == DQ) { if (c == DQ) st = ""; continue }
+                if (c == SQ) { st = SQ; continue }
+                if (c == DQ) { st = DQ; continue }
+                if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
+            }
+            if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
+            if (c == "(") PCM_PO++
+            else if (c == ")") PCM_PC++
+        }
+    }
+
+    # Expand simple parameters only. Substituted bytes are data and never
+    # go back through quote removal or parameter expansion.
+    function pcm_word(raw, mode, quoted_params_only,   out, q, i, j, c, tail, after, name, value, n, C) {
+        if (raw ~ /[\001\036\037]/) return UNKNOWN   # reserved by the record format
+        out = q = ""
+        n = split(raw, C, "")   # C[i] is character i of raw (#16267)
+        for (i = 1; i <= n; i++) {
+            c = C[i]
+            if (q == SQ) {
+                if (c == SQ) q = ""; else out = out c
+            } else if (c == DQ) {
+                q = (q == DQ ? "" : DQ)
+            } else if (c == SQ && q == "") {
+                q = SQ
+            } else if (c == "\\") {
+                tail = (i < n ? C[i + 1] : "")
+                if (tail == "") return UNKNOWN
+                if (q == "" || index(DQ "\\$`", tail)) { out = out tail; i++ }
+                else out = out c
+            } else if (c == "$") {
+                tail = substr(raw, i)
+                if (!match(tail, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+                    # Special parameters, substitutions and dollar-prefixed
+                    # quotes are unsupported. Else the dollar is literal.
+                    after = substr(tail, 2, 1)
+                    if (after != "" && (index("{([0123456789@*#?$!-", after) ||
+                        (q == "" && (after == SQ || after == DQ)))) {
+                        return (mode == "argument" ? out UNKNOWN : UNKNOWN)
+                    }
+                    out = out c
+                    continue
+                }
+                if (mode == "assignment" || mode == "literal") return UNKNOWN
+                name = substr(tail, 2, RLENGTH - 1)
+                i += RLENGTH - 1
+                # A simple expansion in an earlier argument cannot introduce
+                # shell syntax. Its value is immaterial when checking syntax.
+                if (mode == "syntax") {
+                    # A quoted scalar stays in this word even when unset.
+                    if (quoted_params_only && q != DQ) return UNKNOWN
+                    continue
+                }
+                if (substr(name, 1, 1) == "{") name = substr(name, 2, length(name) - 2)
+                value = (name in binding ? binding[name] : UNKNOWN)
+                if (q == "" && value !~ /^[a-zA-Z0-9_.\/-]+$/ &&
+                    !(mode == "argument" && value == "" && out != "")) value = UNKNOWN
+                if (value == UNKNOWN && mode != "argument") return UNKNOWN
+                out = out value
+            } else if (mode == "syntax" && q == "" && c == "{") {
+                # A simple brace group has no comma or range to expand.
+                # This includes Git reflog and peel suffixes (@{1}, ^{tree}).
+                j = i + 1
+                while (j <= n && C[j] ~ /^[a-zA-Z0-9_-]$/) j++
+                if (C[j] != "}") return UNKNOWN
+                out = out substr(raw, i, j - i + 1)
+                i = j
+            } else if (c == "`" ||
+                       (mode == "assignment" && q == "" && c !~ /[a-zA-Z0-9_.\/-]/) ||
+                       # Match shell syntax so non-ASCII text and embedded # stay literal.
+                       (mode == "syntax" && q == "" &&
+                        (c ~ /[[:cntrl:] ]/ || index("*?[()<>|;&", c) ||
+                         (c == "#" && i == 1) ||
+                         (c == "~" && (i == 1 || C[i-1] ~ /^[=:]$/))))) {
+                return (mode == "argument" ? out UNKNOWN : UNKNOWN)
+            } else out = out c
+        }
+        return (q == "" ? out : UNKNOWN)
+    }
+    # Multiple possible argv boundaries can reach the same word. Help must
+    # be established on every path there. Merging at the word index bounds
+    # the work even with many adjacent uncertain operands.
+    function pcm_reach(paths, at, help) {
+        if (!(at in paths) || !help) paths[at] = help
+    }
+    # Return true when every reachable interpretation is help (or, while
+    # scanning gh global options, does not invoke PR checkout at all).
+    # The help bit means "definitely true". A false or unknown explicit gh
+    # value clears it; a later known value can set it again.
+    function pcm_only_help(subcmd, first, last, initial,   paths, gh, leading, required, optional, longs, count, i, j, arg, flag, rest, help, width, opt) {
+        leading = (subcmd == "gh-global")
+        gh = (leading || subcmd == "gh-pr-checkout")
+        if (gh) {
+            required = "Rb"
+            count = split("--repo --branch --worktree", longs)
+        } else if (subcmd == "commit") {
+            required = "mFcCt"; optional = "Su"
+            count = split("--message --file --reedit-message --reuse-message --template --author --date --fixup --squash --trailer --cleanup --pathspec-from-file", longs)
+        } else if (subcmd == "checkout") {
+            required = "bB"
+            count = split("--orphan --conflict --pathspec-from-file", longs)
+        } else {
+            required = "cC"
+            count = split("--orphan --conflict --create --force-create", longs)
+        }
+        paths[first] = initial
+        for (i = first; i <= last; i++) {
+            if (!(i in paths)) continue
+            arg = argv[i]; help = paths[i]; width = 1
+            if (leading && arg !~ /^-/) {
+                if (arg == "pr" && i < last && argv[i+1] == "checkout" &&
+                    !pcm_only_help("gh-pr-checkout", i+2, last, help)) return 0
+                continue
+            }
+            if (arg == "--" && !leading) {
+                if (!help) return 0
+                continue
+            }
+            if (substr(arg, 1, 1) == UNKNOWN) return 0
+            if (arg == "--help") help = 1
+            else if (gh && arg ~ /^--help=/)
+                help = (substr(arg, 8) ~ /^(1|t|T|true|TRUE|True)$/)
+            else if (arg ~ /^--[^=]+$/) {
+                for (opt = 1; opt <= count; opt++)
+                    if (arg == longs[opt] || (!gh && index(longs[opt], arg) == 1)) {
+                        width = 2
+                        break
+                    }
+            } else if (arg ~ /^-[^-]/) {
+                for (j = 2; j <= length(arg); j++) {
+                    flag = substr(arg, j, 1); rest = substr(arg, j+1)
+                    if (index(required, flag)) {
+                        if (rest == "") width = 2
+                        # A wholly unknown suffix can be empty (consume the
+                        # next word) or nonempty (leave it in option position).
+                        else if (rest ~ /^\001+$/) pcm_reach(paths, i+2, help)
+                        break
+                    }
+                    if (index(optional, flag)) break  # attached operand only
+                    if (flag == UNKNOWN) {
+                        # Unknown bundle text may contain a value-taking flag.
+                        if (gh) help = 0
+                        pcm_reach(paths, i+2, help)
+                        break
+                    }
+                    if (flag == "h") {
+                        if (gh && substr(rest, 1, 1) == "=") {
+                            help = (substr(rest, 2) ~ /^(1|t|T|true|TRUE|True)$/)
+                            break
+                        }
+                        help = 1
+                    }
+                }
+            }
+            if (!gh && help) continue  # Git help cannot be turned off later.
+            pcm_reach(paths, i+width, help)
+        }
+        if (leading) return 1
+        return (!(last+1 in paths) || paths[last+1]) && (!(last+2 in paths) || paths[last+2])
+    }
+    # Recognize assignment-only segments, including literal export writes.
+    function pcm_assignments(words, n,   first, j, at, name, raw, value) {
+        first = (words[1] == "export" ? 2 : 1)
+        if (first > n) return 0
+        for (j = first; j <= n; j++)
+            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
+                !(first == 2 && words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*$/)) return 0
+        for (j = first; j <= n; j++) {
+            at = index(words[j], "=")
+            if (!at) continue   # export NAME preserves its shell value
+            name = substr(words[j], 1, at - 1)
+            raw = unmask_ws(substr(words[j], at + 1))
+            value = pcm_word(raw, "assignment")
+            if (value == UNKNOWN) {
+                if (pcm_word(raw, "syntax") == UNKNOWN) return 0
+                delete binding[name]
+            } else binding[name] = value
+        }
+        return 1
+    }
+    # A plain command ends the current bindings but permits fresh ones later.
+    # With compound syntax or a shell builtin that can change how a later
+    # assignment behaves (e.g. readonly), the scanner cannot prove that write.
+    function pcm_plain_command(words, n,   j, cmd) {
+        cmd = words[1]
+        if (cmd !~ /^[a-zA-Z0-9_.\/:+-]+$/ || shell_words == "") return 0
+        if (index("\n" shell_words "\n", "\n" cmd "\n") &&
+            cmd !~ /^(:|cd|echo|false|printf|pwd|test|true|unset)$/) return 0
+        for (j = 2; j <= n; j++)
+            if (pcm_word(unmask_ws(words[j]), "syntax") == UNKNOWN) return 0
+        return 1
+    }
+
+    # Only retain selectors across these builtins when the arguments prove a
+    # lookup or ordinary output. command can also run a variable-writing
+    # builtin, and printf can write through either -v or a %n conversion.
+    function pcm_readonly_builtin(cmd, w, n,    i, arg) {
+        if (cmd != "command" && cmd != "printf") return 0
+        for (i = 2; i <= n; i++)
+            if (pcm_word(w[i], "syntax", 1) == UNKNOWN) return 0
+        i = 2
+        arg = pcm_word(w[i], "literal")
+        if (cmd == "command") {
+            if (arg == "-p") arg = pcm_word(w[++i], "literal")
+            return arg ~ /^-[pvV]*[vV][pvV]*$/
+        }
+        if (arg == "--") arg = pcm_word(w[++i], "literal")
+        else if (arg ~ /^-/) return 0
+        # Accept literal formats with ordinary conversions and escapes.
+        # An unknown format, or any unsupported directive, stays conservative.
+        return i <= n && arg != UNKNOWN && arg ~ /^([^%\\]|\\[abefnrtv\\]|%%|%[-+ #0-9.]*[bcsqdiouxXfFeEgGaA])*$/
+    }
+
+    # Keep the export attribute as well as the value. A bare assignment is
+    # shell-local until exported, but a reassignment retains an existing export.
+    # Each scope holds cwd, GIT_DIR and GIT_WORK_TREE, in that order. Selector
+    # values are prefixed by E (exported) or L (local), or are wholly unknown.
+    function pcm_shell_selectors(seg, state, definite,    w, typ, n, argc, j, first, cmd, word, name, slot, value, attr, unexport, plain) {
+        if (!state[2] && !state[3] && seg !~ /GIT_(DIR|WORK_TREE)/) return
+        n = shell_lex(seg, w, typ, 1)
+        for (j = 1; j <= n; j++) {
+            if (w[j] ~ /^#/) break
+            if (typ[j] == "r") { definite = 0; j++; continue }
+            if (typ[j] != "w") definite = 0
+            w[++argc] = w[j]
+        }
+        plain = (n == argc)
+        n = argc
+        first = 1
+        while (first <= n && w[first] ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) first++
+        cmd = (first <= n ? pcm_word(w[first], "literal") : "")
+        if (cmd == "export" || cmd == "unset") {
+            # These builtins can operate on a temporary prefix binding.
+            if (first > 1) definite = 0
+            first++
+            unexport = (cmd == "export" && w[first] == "-n")
+            if (unexport || (cmd == "unset" && w[first] == "-v")) first++
+            if (w[first] == "--") first++
+        } else if (first > n) first = 1
+        else {
+            # A command prefix lasts only for that invocation. An unmodelled
+            # shell builtin can itself change variables in the current shell.
+            if (plain && first == 1 && pcm_readonly_builtin(cmd, w, n)) return
+            if (cmd == UNKNOWN || (index("\n" shell_words "\n", "\n" cmd "\n") &&
+                cmd !~ /^(:|cd|echo|false|pwd|test|true)$/)) {
+                if (state[2] || index(seg, "GIT_DIR")) state[2] = UNKNOWN
+                if (state[3] || index(seg, "GIT_WORK_TREE")) state[3] = UNKNOWN
+            }
+            return
+        }
+        for (j = first; j <= n; j++) {
+            word = pcm_word(w[j], "literal")
+            name = (word == UNKNOWN ? w[j] : word)
+            sub(/=.*/, "", name)
+            if (sub(/(\[.*\]|\+)$/, "", name)) definite = 0
+            slot = (name == "GIT_DIR" ? 2 : (name == "GIT_WORK_TREE" ? 3 : 0))
+            if (!slot) {
+                # Options and indirect names are outside the literal model.
+                if (cmd != "" && (word ~ /^-/ || word == UNKNOWN)) {
+                    state[2] = state[3] = UNKNOWN
+                    return
+                }
+                continue
+            }
+            attr = substr(state[slot], 1, 1)
+            if (!definite) state[slot] = UNKNOWN
+            else if (cmd == "unset") state[slot] = ""
+            else if (index(w[j], "=")) {
+                value = pcm_selector(w[j], 1, "literal")
+                if (cmd == "export") attr = (unexport ? "L" : "E")
+                state[slot] = (attr == UNKNOWN ? UNKNOWN : (attr == "" ? "L" : attr) value)
+            } else if (cmd == "export")
+                state[slot] = (unexport ? "L" : "E") (attr == "E" || attr == "L" ? substr(state[slot], 2) : UNKNOWN)
+        }
+    }
+
+    # The index of the command word in toks[1..m]: the first `git`, `gh` or
+    # `cd` past what may precede it. Skipped on the way: assignments, the
+    # shell keywords and the command launchers cmd_is_prefix() names, and
+    # after a launcher its options, the operands of those options and its own
+    # assignments (`timeout 5 git commit`, `xargs -I{} git commit`,
+    # `nice -n 10 git commit`, `env -u K V=1 git commit`); a word right after
+    # an option is the operand of that option unless it is the command itself.
+    # 0 when the words run out, or a word that is none of these comes first.
+    # PCM_EXT is set when a launcher was crossed: what follows runs as a
+    # child process, not as a builtin of this shell. Record the two repository
+    # selectors here so the Git option loop can override each one independently.
+    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
+        j = 1; skipopts = 0; PCM_EXT = 0; PCM_CHILD_CWD = cwd
+        while (j <= m) {
+            b = toks[j]
+            if (b == "git" || b == "gh" || b == "cd") {
+                # A generic launcher may discard assignments or change cwd.
+                if (uncertain || !parsed) for (name in selectors) selectors[name] = UNKNOWN
+                if (uncertain && chdir_seen) PCM_CHILD_CWD = UNKNOWN
+                return j
+            }
+            # env receives shell words, including a wholly quoted NAME=value.
+            if (envargs) b = pcm_word(b, "argument")
+            if (envargs && (b == "-C" || b == "--chdir" || b ~ /^(-C.|--chdir=)/)) {
+                if (b == "-C" || b == "--chdir") dir = pcm_selector(toks[++j], 0, "literal")
+                else {
+                    dir = pcm_selector(toks[j], 0, "literal")
+                    sub(/^(-C|--chdir=)/, "", dir)
+                }
+                chdir_seen = 1
+                if (!parsed || uncertain || dir == UNKNOWN || dir == "")
+                    PCM_CHILD_CWD = UNKNOWN
+                else {
+                    # cwd is still shell-quoted for the final quote-removal pass.
+                    PCM_CHILD_CWD = (dir ~ /^\// ? "" : envcwd "/")
+                    gsub(SQ, SQ DQ SQ DQ SQ, dir)
+                    PCM_CHILD_CWD = PCM_CHILD_CWD SQ dir SQ
+                }
+                j++; continue
+            }
+            if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                name = substr(b, 1, index(b, "=") - 1)
+                if (name == "GIT_DIR" || name == "GIT_WORK_TREE")
+                    selectors[name] = pcm_selector(toks[j], 1, "literal")
+                j++; continue
+            }
+            if (envargs && (b == "-i" || b == "-" || b == "--ignore-environment")) {
+                delete selectors["GIT_DIR"]; delete selectors["GIT_WORK_TREE"]
+                j++; continue
+            }
+            if (envargs && (b == "-u" || b == "--unset" || b ~ /^(-u.|--unset=)/)) {
+                if (b == "-u" || b == "--unset") name = pcm_word(toks[++j], "literal")
+                else { name = pcm_word(toks[j], "literal"); sub(/^(-u|--unset=)/, "", name) }
+                if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) uncertain = 1
+                else delete selectors[name]
+                j++; continue
+            }
+            if (envargs && b == "--") { j++; continue }
+            if (cmd_is_prefix(b)) {
+                envargs = (b == "env")
+                if (envargs) envcwd = PCM_CHILD_CWD
+                if (cmd_is_launcher(b)) {
+                    PCM_EXT = 1
+                    if (!envargs) uncertain = 1
+                }
+                j++; skipopts = 1; prevflag = 0; continue
+            }
+            if (skipopts) {
+                uncertain = 1
+                # Only a lone short flag or a long flag without `=` may take
+                # the next word as its operand; `-I{}` and `--signal=TERM`
+                # carry theirs attached (`xargs -I{} echo git commit`).
+                if (b ~ /^-/) {
+                    prevflag = (b ~ /^-[A-Za-z]$/ || (b ~ /^--/ && index(b, "=") == 0))
+                    j++; continue
+                }
+                if (b ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j++; continue }
+                if (prevflag) { prevflag = 0; j++; continue }
+            }
+            return 0
+        }
+        return 0
+    }
+
+    # Shell redirections take their operand out of argv wherever they appear.
+    # Keep truncating destinations for the separate pathspec-file size check.
+    function pcm_git_words(seg, toks,    raw, type, n, i, m, op, file) {
+        n = shell_lex(seg, raw, type, 1)
+        for (i = 1; i <= n; i++) {
+            if (type[i] == "w") { toks[++m] = raw[i]; continue }
+            if (type[i] != "r" || type[i+1] != "w") return 0
+            op = raw[i++]
+            if (op ~ /^(>|>\||&>|>&)$/ && !(op == ">&" && raw[i] ~ /^([0-9]+-?|-)$/)) {
+                file = pcm_word(raw[i], "argument")
+                if (pcm_word(raw[i], "syntax") == UNKNOWN || file == "") file = UNKNOWN
+                PCM_WRITES = PCM_WRITES (PCM_WRITES == "" ? "" : PCMSEP) file
+            }
+        }
+        return m
+    }
+
+    # Fields for absent selectors are empty. An explicit value that needs shell
+    # expansion cannot establish that the target is an independent checkout.
+    function pcm_selector(raw, joined, mode,    value) {
+        if (pcm_word(raw, "syntax") == UNKNOWN) return UNKNOWN
+        value = pcm_word(raw, mode == "" ? "argument" : mode)
+        if (joined) sub(/^[^=]*=/, "", value)
+        return (value == "" || index(value, UNKNOWN) ? UNKNOWN : value)
+    }
+
+    # Display commands leave the cwd and worktree paths intact, but the shell
+    # can still redirect their output or evaluate their arguments first.
+    function pcm_probe_readonly(seg,    w, type, n, i) {
+        if (seg !~ /^(pwd|echo|true|false|:|command|printf|git[ \t]+status)([ \t]|$)/) return 0
+        n = shell_lex(seg, w, type, 1)
+        for (i = 1; i <= n; i++)
+            if (type[i] != "w") return 0
+        if (w[1] == "command" || w[1] == "printf") return pcm_readonly_builtin(w[1], w, n)
+        for (i = 2; i <= n; i++)
+            if (pcm_word(w[i], "syntax", 1) == UNKNOWN) return 0
+        return 1
+    }
+
+    # A literal cd step connected by && establishes the next probe directory.
+    # Reject CDPATH searches and parent traversal (logical vs physical cd).
+    function pcm_probe_cd(seg, cwd,    w, type, n, dir) {
+        if (seg !~ /^cd[ \t]/) return ""
+        n = shell_lex(seg, w, type, 1)
+        if ((n != 2 && !(n == 3 && w[2] == "--")) ||
+            type[n] != "w" || pcm_word(w[n], "syntax") == UNKNOWN) return ""
+        dir = pcm_word(w[n], "literal")
+        if (dir == "" || dir == UNKNOWN || dir ~ /^-/ || dir ~ /(^|\/)\.\.(\/|$)/ ||
+            (ENVIRON["CDPATH"] != "" && dir !~ /^(\/|\.(\/|$))/)) return ""
+        return (dir ~ /^\// ? w[n] : cwd "/" w[n])
+    }
+
+    # One command segment, starting in cwd: returns the cwd after it.
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
+        if (seg == "") return cwd
+        PCM_WRITES = ""
+        if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
+            parsed = pcm_git_words(seg, toks)
+        m = parsed
+        if (!m) {
+            wseg = mask_ws(seg)
+            m = split(wseg, toks, /[ \t]+/)
+            if (m == 0) return cwd
+            for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+        }
+        for (slot = 2; slot <= 3; slot++) {
+            name = (slot == 2 ? "GIT_DIR" : "GIT_WORK_TREE")
+            if (state[slot] == UNKNOWN) selectors[name] = UNKNOWN
+            else if (substr(state[slot], 1, 1) == "E") selectors[name] = substr(state[slot], 2)
+        }
+        ci = pcm_cmdidx(toks, m, selectors, parsed, cwd)
+        if (ci == 0) return cwd
+        can_probe = can_probe && parsed && ci == 1
+        if (!can_probe) PCM_WRITES = UNKNOWN
+        for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
+        m -= ci - 1
+        if (toks[1] == "cd") {
+            # Behind a launcher this is not the builtin: it runs in a child
+            # process and the cwd of the line is whatever it was.
+            if (PCM_EXT) return cwd
+            if (m >= 2 && toks[2] != "" && toks[2] != "-") {
+                cdarg = expand_cd_arg(toks[2], home)
+                cdclass = strip_cd_quoting(cdarg)
+                if (cdclass ~ /^\//) cwd = cdarg
+                else if (cwd != "") cwd = cwd "/" cdarg
+            }
+            return cwd
+        }
+        # `gh [global flags] pr checkout <N>` (#14973, #15003): gh fetches the
+        # PR head into the checkout and moves it there. Resolved from the
+        # segment cwd (a `cd` prefix threads through above; gh has no -C
+        # option). Emitted with a marker subcmd the caller denies outright.
+        if (toks[1] == "gh") {
+            for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
+            if (!pcm_only_help("gh-global", 2, m, 0))
+                printf "%s\037gh-pr-checkout\037\037\037\037\037\037\n", PCM_CHILD_CWD
+            return cwd
+        }
+        gcwd = PCM_CHILD_CWD
+        k = 2
+        while (k <= m && (opt = pcm_word(toks[k], "argument")) ~ /^-/) {
+            if (opt == "-C" && k < m) {
+                carg = expand_cd_arg(toks[k+1], home)
+                if (strip_cd_quoting(carg) ~ /^\//) gcwd = carg
+                else if (gcwd != "") gcwd = gcwd "/" carg
+                k += 2
+            } else if (opt ~ /^--(git-dir|work-tree)(=|$)/) {
+                if (index(opt, "=")) value = pcm_selector(toks[k], 1)
+                else value = pcm_selector(toks[++k], 0)
+                if (opt ~ /^--git-dir/) selectors["GIT_DIR"] = value
+                else selectors["GIT_WORK_TREE"] = value
+                k++
+            } else if ((opt == "-c" || opt == "--namespace" || opt == "--config-env" || opt == "--super-prefix") && k < m) {
+                k += 2
+            } else {
+                k++
+            }
+        }
+        if (k > m) return cwd
+        sub_ = toks[k]
+        if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
+        for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
+        if (pcm_only_help(sub_, k+1, m, 0)) return cwd
+        args = kinds = ""
+        for (j = k + 1; j <= m; j++) {
+            args = args (j > k + 1 ? PCMSEP : "") argv[j]
+            if (sub_ != "checkout") continue
+            kind = "U"   # word splitting or shell syntax we cannot resolve
+            if (argv[j] != "" && !index(argv[j], UNKNOWN) && pcm_word(toks[j], "syntax") != UNKNOWN) kind = "L"
+            else if (parsed && pcm_word(toks[j], "syntax", 1) != UNKNOWN) kind = "Q"
+            else if (can_probe && toks[j] ~ /[*?\[]/ && toks[j] !~ /[\047"\\$`]/) {
+                # The probe expands the raw pattern. Only the unquoted glob
+                # characters may need expansion; validate the literal pieces
+                # with the same grammar as a plain filename.
+                value = toks[j]
+                gsub(/[][?*]/, "x", value)
+                if (pcm_word(value, "syntax") != UNKNOWN) kind = "G"
+            }
+            kinds = kinds kind
+        }
+        # The fallback split cannot distinguish redirection targets from argv.
+        if (!parsed && index(kinds, "U")) kinds = ""
+        printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n", gcwd, sub_, selectors["GIT_DIR"], selectors["GIT_WORK_TREE"], kinds, PCM_WRITES, (can_probe ? cwd : ""), args
+        return cwd
+    }
+
+    # The literal-assignment bindings and list state (#15003) belong to one
+    # command line; a substitution body is a subshell with its own list, so
+    # its scan starts clean and gives the outer state back untouched (#15505).
+    function pcm_enter(d,    name, c) {
+        SV_simple[d] = simple_list; SV_prev[d] = previous_assignment; SV_op[d] = next_op
+        SV_lctx[d] = PCM_LCTX
+        c = 0
+        for (name in binding) { SV_name[d, ++c] = name; SV_val[d, c] = binding[name]; delete binding[name] }
+        SV_n[d] = c
+        simple_list = 1; previous_assignment = 0; next_op = ";"
+    }
+    function pcm_leave(d,    name, c, j) {
+        for (name in binding) delete binding[name]
+        c = SV_n[d]
+        for (j = 1; j <= c; j++) binding[SV_name[d, j]] = SV_val[d, j]
+        simple_list = SV_simple[d]; previous_assignment = SV_prev[d]; next_op = SV_op[d]
+        PCM_LCTX = SV_lctx[d]
+    }
+
+    # A substitution whose body runs on past the end of its line. The lines
+    # that follow are read in frame f until its closing delimiter turns up:
+    # PCM_FK[f] that delimiter, PCM_FD[f] the depth of its scan, PCM_FCTX[f]
+    # the context of its body, PCM_FM[f] whether it sits in a heredoc body,
+    # PCM_FP[f] the frame it was opened in (0: none). PCM_CUR is the innermost
+    # open frame; frames are numbered once and never reused.
+    function pcm_open(f, kind, d, parent, mode) {
+        PCM_FK[f] = kind; PCM_FD[f] = d; PCM_FP[f] = parent
+        PCM_FM[f] = (parent ? PCM_FM[parent] : mode)
+        PCM_FCTX[f] = ""
+        PCM_CUR = f
+    }
+
+    # Scan s -- a line of command text, or a substitution body -- segment by
+    # segment; returns the context after the LAST segment.
+    #
+    # The LIVE substitution bodies of s are found on the RAW text and blanked
+    # out of the text the segments are cut from: qsplit cuts a line at a
+    # separator inside a substitution too (`echo "$(cd X && git commit)"`),
+    # and a body cut into the segments of the line would both lose the cd of the
+    # body and record its commands a second time, against the cwd of the
+    # line. Each body is scanned before the segment its opener sits in, in
+    # the cwd in effect for that segment (a subshell, so its context does not
+    # come back out), and the heredoc openers are followed in the same text
+    # order, seeded with that same cwd.
+    #
+    # The command of a segment runs at the depth of its `(`: the context is read
+    # one level deeper per paren the segment opens, written back there, and
+    # cut back by the parens it closes. A pipeline element or a backgrounded
+    # list is a child environment too: the cwd it leaves is not kept.
+    function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd) {
+        ne = 0
+        if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
+        t = s
+        for (k = 1; k <= ne; k++)
+            if (B[k, "k"] == "b") t = pcm_blank(t, B[k, "p"], B[k, "e"] - 1)
+        n = split(qsplit(t), segs, "\n")
+        # qsplit_op is global and a nested scan below calls qsplit again.
+        nops = qsplit_nops
+        for (i = 1; i <= nops; i++) ops[i] = qsplit_op[i]
+        can_probe = (NR == 1 && !depth && mode == 1 && !ne)
+        # Start offset of every segment in s (qsplit keeps every other byte).
+        off = 1
+        for (i = 1; i <= n; i++) {
+            so[i] = off
+            pcm_parens(segs[i], mode); PO[i] = PCM_PO; PC[i] = PCM_PC
+            if (segs[i] == "") continue
+            o = index(substr(t, off), segs[i])
+            if (o > 1) so[i] = off + o - 1
+            off = so[i] + length(segs[i])
+        }
+        k = 1
+        for (i = 1; i <= n; i++) {
+            hi = (i < n) ? so[i + 1] : length(t) + 1
+            seg = pcm_trim(segs[i])
+            if (seg == "") continue
+            if (PO[i] || PC[i]) can_probe = 0
+            # Keep a trailing operator across physical lines, including blanks.
+            before = next_op
+            next_op = (i <= nops ? ops[i] : ";")
+            # A new list starts after ; or &: a backgrounded list is a child
+            # environment, and when its & arrives the context goes back to this.
+            if (before == ";" || before == "&") PCM_LCTX = ctx
+            # The command runs one environment deeper per paren it opens.
+            d = pcm_ctxdepth(ctx) + PO[i]
+            scope = pcm_ctxget(ctx, d)
+            split(scope, state, "\037")
+            cwd = state[1]
+            first_body = k
+            while (k <= ne && B[k, "o"] < hi) {
+                if (B[k, "k"] == "h") {
+                    # The body runs in a shell of its own that starts here.
+                    hd0 = PCM_HDN
+                    pcm_heredoc(substr(s, B[k, "o"]))
+                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = scope
+                } else {
+                    # Not closed on this line: the body goes on, in a frame
+                    # that keeps the context of the body (pushed first, so a
+                    # frame the scan of the body opens itself hangs under it).
+                    opened = (B[k, "e"] > length(s))
+                    f = 0
+                    if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode) }
+                    pcm_enter(depth + 1)
+                    subctx = pcm_text(B[k, "t"], scope, depth + 1, 1)
+                    pcm_leave(depth + 1)
+                    if (opened) PCM_FCTX[f] = subctx
+                }
+                k++
+            }
+            inherit_bindings = previous_assignment && (before == ";" || before == "&&")
+            definite = simple_list && k == first_body && (before == ";" || before == "&" || inherit_bindings)
+            bodyseg = seg
+            sub(/^([ \t(]|\{[ \t])+/, "", bodyseg)
+            for (closers = PC[i]; closers > 0; closers--) sub(/\)[ \t]*$/, "", bodyseg)
+            if (!inherit_bindings) for (name in binding) delete binding[name]
+            # An assignment-only segment is no command (it changes no cwd), but
+            # its parens still open and close environments like those of any
+            # other segment do.
+            only_assignments = 0
+            if (simple_list) {
+                m = split(mask_ws(seg), words, /[ \t]+/)
+                if (pcm_assignments(words, m)) {
+                    # Only an unconditional assignment sequence can supply
+                    # values past a statement boundary.
+                    previous_assignment = (before == ";" || before == "&" || inherit_bindings)
+                    only_assignments = 1
+                } else simple_list = pcm_plain_command(words, m)
+            }
+            nctx = cwd
+            cd_cwd = (can_probe && next_op == "&&" ? pcm_probe_cd(seg, cwd) : "")
+            if (!only_assignments) {
+                previous_assignment = 0
+                nctx = (cd_cwd != "" ? cd_cwd : pcm_seg(bodyseg, cwd, can_probe && next_op != "&", state))
+            }
+            # After a cd, only && proves that every directory change succeeded.
+            # With just read-only commands so far, ; preserves the cwd as well.
+            if (cd_cwd != "") probe_after_cd = 1
+            else can_probe = (can_probe && (next_op == "&&" || (next_op == ";" && !probe_after_cd)) &&
+                              pcm_probe_readonly(seg))
+            pcm_shell_selectors(bodyseg, state, definite)
+            if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
+            ctx = pcm_ctxput(ctx, d, nctx)
+            # A pipeline element leaves its cwd where it found it.
+            if (before == "|" || next_op == "|") ctx = pcm_ctxput(ctx, d, scope)
+            # A backgrounded list is a child environment of its own.
+            if (next_op == "&") ctx = pcm_ctxrestore(ctx, PCM_LCTX)
+            nd = d - PC[i]
+            ctx = pcm_ctxcut(ctx, (nd < 0 ? 0 : nd))
+        }
+        return ctx
+    }
+
+    # The line continues a substitution that is still open: its text up to
+    # the closing delimiter of the innermost open frame is the body of that
+    # frame. Returns what follows the delimiter, for the enclosing context.
+    function pcm_frame(line,    f, j, fmode, C) {
+        while (PCM_CUR > 0 && line != "") {
+            f = PCM_CUR
+            split(line, C, "")   # pcm_close indexes C (#16267)
+            j = pcm_close(line, 1, PCM_FK[f], C)
+            # A frame inside an unquoted heredoc body holds shell code: live
+            # text, quotes and all. Any other frame may hold a heredoc of its
+            # own, whose body lines keep the mode of their delimiter.
+            fmode = 1
+            if (PCM_FM[f] != 2 && PCM_HDI <= PCM_HDN)
+                fmode = (PCM_HDQ[PCM_HDI] ? 0 : 2)
+            pcm_enter(PCM_FD[f])
+            PCM_FCTX[f] = pcm_text((j == 0 ? line : substr(line, 1, j - 1)), PCM_FCTX[f], PCM_FD[f], fmode)
+            pcm_leave(PCM_FD[f])
+            if (j == 0) return ""
+            PCM_CUR = PCM_FP[f]
+            line = substr(line, j + 1)
+        }
+        return line
+    }
+
+    BEGIN {
+        PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
+        simple_list = 1; next_op = ";"
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        shell_words = ENVIRON["PCM_SHELL_WORDS"]
+        PCM_MAXD = 8
+        # Appended cd and -C operands retain shell quoting until the probe.
+        # Protect literal quote and backslash bytes in the supplied cwd.
+        startcwd = ENVIRON["PCM_START_CWD"]
+        if (startcwd ~ /[\047"\\]/) {
+            gsub(SQ, SQ DQ SQ DQ SQ, startcwd)
+            startcwd = SQ startcwd SQ
+        }
+        TCTX = startcwd     # the context of the command text itself
+        PCM_LCTX = startcwd # the context at the start of the current list
+        PCM_HDN = 0     # heredocs queued by the openers seen so far
+        PCM_HDI = 1     # the queued heredoc whose body the next lines are
+        HCTX = ""       # the context inside that body
+        PCM_HDJ = 0     # the queued heredoc HCTX belongs to
+        PCM_FN = 0      # substitution frames ever opened
+        PCM_CUR = 0     # the innermost one still open; 0 = none
+        PCM_ST = ""     # quote state at the end of the previous line
+    }
+    {
+        # The heredoc queue is textual: a line equal to the current delimiter
+        # ends that body whatever else the line is to a substitution still open.
+        inhdoc = (PCM_HDI <= PCM_HDN); wadhoc = 0
+        if (inhdoc) {
+            hdline = $0
+            if (PCM_HDD[PCM_HDI]) sub(/^\t+/, "", hdline)
+            if (hdline == PCM_HDW[PCM_HDI]) {
+                wadhoc = 1
+                if (++PCM_HDI > PCM_HDN) { PCM_HDN = 0; PCM_HDI = 1; PCM_HDJ = 0 }
+            }
+        }
+        # 1. Inside a substitution left open on an earlier line.
+        line = pcm_frame($0)
+        if (line == "") next
+        # 2. A heredoc body line: scanned in the scope of that body, which
+        #    the delimiter line ends. Body mode gates ONLY the substitution
+        #    scan: the segments are scanned as they always were.
+        if (inhdoc) {
+            if (wadhoc) next
+            if (PCM_HDI != PCM_HDJ) { HCTX = PCM_HDC[PCM_HDI]; PCM_HDJ = PCM_HDI }
+            HCTX = pcm_text(line, HCTX, 0, (PCM_HDQ[PCM_HDI] ? 0 : 2))
+            next
+        }
+        # 3. Ordinary command text.
+        TCTX = pcm_text(line, TCTX, 0, 1)
+    }'
+}
+
+# Is `$2` a target a `git checkout <path>` could restore — a path present in
+# the working tree, or a tracked one (the classic restore of a file deleted
+# from the worktree)? Resolved relative to `$1`, the cwd the git invocation
+# resolves to. Used by the primary-checkout mutation guard to keep file
+# restores allowed while denying checkout targets that are no ref and no path
+# (#14973).
+primary_checkout_target_is_path() {
+    local cwd="$1" pos="$2"
+    shift 2
+    [[ -e "$cwd/$pos" ]] && return 0
+    git "$@" ls-files --error-unmatch -- "$pos" >/dev/null 2>&1
+}
+
+# Expand only the simple glob classified by pcm_seg, in the shell cwd (git
+# -C does not affect expansion). Before -- every match must be a non-option.
+primary_checkout_glob_has_paths() (
+    local dir="$1" pattern="$2" after_separator="$3" path IFS=''
+    [[ -n "$dir" ]] && cd -- "$dir" || return 1
+    set +f
+    shopt -s nullglob
+    local -a paths
+    # shellcheck disable=SC2206
+    paths=( $pattern )
+    [[ ${#paths[@]} -gt 0 ]] || return 1
+    if [[ "$after_separator" == false ]]; then
+        for path in "${paths[@]}"; do
+            [[ "$path" != -* ]] || return 1
+        done
+    fi
+)
+
+# Git can switch to the revision if the pathspec file is empty. Only inspect
+# the size of a regular file for a simple command, accounting for any file
+# the shell will truncate before it starts Git.
+primary_checkout_has_pathspec_file() {
+    local cwd="$1" file="$2" writes="$3" shell_cwd="$4" output
+    local -a outputs
+    [[ -n "$cwd" && -n "$shell_cwd" && -n "$file" && "$file" != - && "$writes" != *$'\001'* ]] || return 1
+    [[ "$file" == /* ]] || file="$cwd/$file"
+    [[ -f "$file" && -s "$file" ]] || return 1
+    IFS=$'\036' read -r -a outputs <<< "$writes"
+    for output in "${outputs[@]}"; do
+        [[ "$output" == /* ]] || output="$shell_cwd/$output"   # shell cwd, before git -C
+        [[ ! "$output" -ef "$file" ]] || return 1
+    done
+    return 0
+}
+
+# All worktrees of one repository share this directory, including when the
+# primary checkout stores its Git metadata outside the working tree (#15483).
+primary_checkout_common_dir() (
+    local common
+    CDPATH=''
+    cd -- "$1" 2>/dev/null || exit 1
+    common=$(git rev-parse --git-common-dir 2>/dev/null) || exit 1
+    [[ -n "$common" ]] || exit 1
+    cd -P -- "$common" 2>/dev/null && pwd -P
+)
+
+# The roots the machine workspace registry lists (#15499) — the daemon's own
+# file ($LOOM_WORKSPACES_PATH, else ~/.loom/workspaces.json; see
+# loom-daemon/src/workspace_registry.rs), one absolute root per line. Only
+# `workspaces[].root` is read, which is all the daemon's loader accepts. A
+# missing, unreadable or malformed registry yields nothing, so the verdict for
+# a repository outside LOOM_WORKSPACE is then exactly what it was without a
+# registry: never an error, never a deny. jq is a hard dependency of this hook
+# (verified before its input is parsed).
+primary_checkout_registry_roots() {
+    local path="${LOOM_WORKSPACES_PATH:-${HOME:+$HOME/.loom/workspaces.json}}"
+    [[ -n "$path" ]] || return 0
+    jq -r '.workspaces[]?.root? // empty | select(type == "string" and startswith("/"))' "$path" 2>/dev/null || :
+}
+
+# Does a registered root's repository have `$1` — the physical Git common
+# directory primary_checkout_common_dir resolves — as its own common directory
+# (#15499)? A sibling Loom workspace's primary clone parks off the default
+# branch exactly as the agent's own does. The registry is read once per hook
+# run, and only once a command has already resolved to a primary checkout
+# outside LOOM_WORKSPACE, so no other path pays for it. In the standard
+# checkout layout a root's `.git` directory IS that common directory, so the
+# comparison is one stat pair with no fork; only a `.git` file (a separate Git
+# directory, or a linked worktree) or no `.git` at all resolves it with git.
+primary_checkout_registry_protected() {
+    local common="$1" root
+    if [[ -z "${_pcm_registry_loaded:-}" ]]; then
+        _pcm_registry_loaded=1
+        _pcm_registry_roots=$(primary_checkout_registry_roots)
+    fi
+    while IFS= read -r root; do
+        [[ -n "$root" && -d "$root" ]] || continue   # a root removed since it was registered
+        [[ "$root/.git" -ef "$common" ]] && return 0
+        [[ -d "$root/.git" ]] && continue   # standard layout: already compared, no fork
+        [[ "$(primary_checkout_common_dir "$root")" -ef "$common" ]] && return 0
+    done <<< "$_pcm_registry_roots"
+    return 1
+}
+
+# Use Git's per-worktree HEAD directory for branch identity. A linked
+# worktree's .git file resolves to its private directory, even when the
+# caller explicitly supplies that file as --git-dir.
+primary_checkout_is_protected() {
+    local cwd="$1" dirs gitdir common
+    shift
+    dirs=$(git -C "$cwd" "$@" rev-parse --absolute-git-dir --git-common-dir 2>/dev/null) || return 1
+    { IFS= read -r gitdir && IFS= read -r common; } <<< "$dirs" || return 1
+    [[ "$common" == /* ]] || common="$cwd/$common"
+    [[ "$gitdir" -ef "$common" ]] || return 1
+    [[ -z "$_pcm_ws_common" || "$_pcm_ws_common" -ef "$common" ]] || primary_checkout_registry_protected "$common" || return 1
+    _pcm_location="targeting the PRIMARY checkout with Git directory $gitdir"
+}
+
+# =============================================================================
+# PRIMARY-CHECKOUT MUTATION (#13589) — deny `git commit`, `git switch`,
+# `git checkout -b/-B/--detach`, and `git checkout <branch|sha>` when the
+# resolved cwd (honouring `cd X &&` and `git -C X`) is the WORKSPACE's PRIMARY
+# checkout during an AGENT STEP. Builder/Doctor work in worktrees; a stray
+# commit or branch switch in the primary clone parks it off the default branch
+# (2AMLogic/repo, loom-worker-4, 2026-11-04) and holds fleet sync.
+#
+# Agent step = LOOM_SWEEP_ID, LOOM_WORKTREE_PATH or LOOM_WORKSPACE is exported
+# (the dispatcher sets them; an operator's interactive session has none, so is
+# untouched). Deny, not ask: headless fleet runs have nobody to answer an ask.
+#
+# LOOM_WORKSPACE is a marker too (#16371): the role runner starts every tick in
+# the workspace's primary checkout (role_runner/launch.rs:
+# current_dir(workspace_root)) and exports LOOM_WORKSPACE, LOOM_ROLE and
+# LOOM_RUNTIME into it — never LOOM_SWEEP_ID or LOOM_WORKTREE_PATH — so a
+# ratification reviewer that fetched a PR head and ran `git checkout prN` in
+# the cwd it was given was allowed, and three chip checkouts stayed parked on
+# PR branches for 17–22 h. Every Loom-spawned session exports LOOM_WORKSPACE
+# (sweep dispatch, role-runner tick, tmux/MOM launch, phase run); it is also
+# the scope variable below, so one variable both marks the step and names its
+# workspace.
+#
+# The workspace is the repository LOOM_WORKSPACE names (the dispatcher exports
+# it into the step's session). Its primary checkout uses the common Git
+# directory as its own Git directory. Linked worktrees share the common
+# directory but have their own Git directories. With no usable LOOM_WORKSPACE
+# the guard fails closed and denies any primary checkout.
+#
+# Also protected (#15499): every root the machine workspace registry lists. On
+# a multi-workspace host a sibling Loom workspace's primary clone is "a
+# repository other than LOOM_WORKSPACE's", and a stray commit there parks it
+# off the default branch exactly as in the agent's own.
+# primary_checkout_registry_protected() says when the registry is read.
+#
+# Allowed shapes (legitimate primary-clone callers):
+#   - checkout/switch whose target is main or master (Auditor's
+#     `git checkout -B main origin/main`, `git checkout main`)
+#   - `git checkout -- <path>` / `git checkout <path>` (file restore: a path
+#     present in the working tree, or tracked — incl. one deleted from the
+#     worktree) and -h
+#   - anything inside a linked worktree, anything in a repository that is
+#     neither the workspace's nor a registered root's, and all of worktree.sh,
+#     check-main-clean.sh, resync-installed.sh, merge-pr.sh, version.sh (their
+#     internal git calls are invisible to this hook; only the top-level command
+#     text is scanned).
+# Also denied (#14973): `git checkout <target>` whose target is no ref git can
+# name and no path — the shape of `git fetch origin pull/N/head:prN && git
+# checkout prN` and `git checkout FETCH_HEAD` after a fetch, which park the
+# primary checkout on a PR head — and `gh pr checkout <N>`, which does the
+# same via gh. A target like that has no successful git meaning (a pathspec
+# matching no tracked file is an error), so denying it costs no working
+# invocation.
+# Also denied (#15505): the same mutation inside a LIVE command substitution
+# (`$(...)`, backquotes) — bare, in double quotes, in an assignment, in an
+# `if` condition — because the body is a command that runs in the parent's
+# cwd. It used to be allowed: resolve_primary_mutations() judged a segment
+# only by its first word. Single-quoted, backslash-escaped and quoted-heredoc
+# text stays inert, and read-only captures (`x=$(git rev-parse HEAD)`) are
+# unaffected. Scope and the recorded limits: that function's header.
+# Also denied (#15523): the same mutation behind a shell keyword or a command
+# launcher (`then git commit -m z`, `time git commit -m z`,
+# `timeout 5 git commit -m z`, `xargs -I{} git commit -m z`), inside a
+# process substitution (`diff <(git commit -m z) f`), and inside a command
+# substitution that spans lines. And the cwd a record carries is the one the
+# command really runs in: a `cd` inside a heredoc body, a `( ... )` group, a
+# pipeline element, a backgrounded list or a substitution moves only the
+# commands that follow it THERE, so `cat <<'EOF'` / `cd <worktree>` / `EOF` /
+# `git commit -m z` is denied again and the worktree-side forms stay allowed.
+# It used to be allowed: resolve_primary_mutations() judged a segment by its
+# first word and threaded one cwd through every line.
+# Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
+# owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
+# and a bare `git checkout -` (always the @{-1} previous-branch switch, even
+# when a file literally named `-` exists — only `git checkout -- -` restores
+# such a file). Quoted targets (`git checkout '*.md'`, `git checkout "path
+# with spaces"`, `git checkout 'main'`) are unquoted — and a `"$VAR"` target
+# fed by an earlier same-command literal assignment (`BR=main; git checkout
+# "$BR"`) is resolved — before the main/master, ref and path classification,
+# so a legitimate quoted restore or return-to-default is no longer misread as
+# the #14973 catch-all (a false deny).
+# Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
+# =============================================================================
+if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
+   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
+   && primary_checkout_mutation_guard_enabled \
+   && ! primary_checkout_document_only "$COMMAND"; then
+    _pcm_ws_common=""
+    if [[ "${LOOM_WORKSPACE:-}" == /* && "$(git -C "$LOOM_WORKSPACE" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
+        _pcm_ws_common=$(primary_checkout_common_dir "$LOOM_WORKSPACE") || _pcm_ws_common=""
+    fi
+    while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_gitdir _pcm_worktree _pcm_kinds _pcm_writes _pcm_shell_cwd _pcm_args; do
+        [[ -z "$_pcm_sub" ]] && continue
+        if [[ "$_pcm_cwd" == *[\'\"\\]* ]]; then
+            strip_target_quoting "$_pcm_cwd" && _pcm_cwd="$_UNQUOTED_TARGET"
+        fi
+        if [[ "$_pcm_shell_cwd" == *[\'\"\\]* ]]; then
+            strip_target_quoting "$_pcm_shell_cwd" && _pcm_shell_cwd="$_UNQUOTED_TARGET"
+        fi
+        [[ "$_pcm_cwd" == *$'\001'* || -d "$_pcm_cwd" ]] || continue
+        # Relative selectors are interpreted after all -C options. Only pass
+        # repository selectors to Git; no other options from the command run.
+        _pcm_select=()
+        [[ -z "$_pcm_gitdir" ]] || _pcm_select+=("--git-dir=$_pcm_gitdir")
+        [[ -z "$_pcm_worktree" ]] || _pcm_select+=("--work-tree=$_pcm_worktree")
+        _pcm_git=(-C "$_pcm_cwd" "${_pcm_select[@]}")
+        _pcm_path_cwd="$_pcm_cwd"
+        if [[ "$_pcm_cwd$_pcm_gitdir$_pcm_worktree" == *$'\001'* ]]; then
+            _pcm_location="with an unresolved repository selector that may target the PRIMARY checkout"
+            _pcm_path_cwd=""
+        else
+            _pcm_top=$(git "${_pcm_git[@]}" rev-parse --show-toplevel 2>/dev/null) || continue
+            if ! primary_checkout_is_protected "$_pcm_cwd" "${_pcm_select[@]}"; then
+                # A switch/checkout using another index can still write files
+                # in the primary checkout when only one selector is supplied,
+                # or the explicit work tree and Git directory point apart.
+                [[ ${#_pcm_select[@]} -gt 0 && "$_pcm_sub" != commit ]] || continue
+                primary_checkout_is_protected "$_pcm_top" || continue
+            fi
+            if [[ ${#_pcm_select[@]} -gt 0 && "$_pcm_sub" == checkout ]]; then
+                # Outside an explicit work tree Git resolves file operands
+                # from its root. Inside it Git retains the caller's prefix.
+                _pcm_prefix=$(git "${_pcm_git[@]}" rev-parse --show-prefix 2>/dev/null) || continue
+                _pcm_path_cwd="$_pcm_top/$_pcm_prefix"
+            fi
+        fi
+
+        # #15003: args arrive PCMSEP-joined (\036, see
+        # resolve_primary_mutations) so a quoted token containing spaces
+        # stays ONE field here; IFS is a non-whitespace separator, so read
+        # performs no whitespace trimming/collapsing on the tokens.
+        IFS=$'\036' read -r -a _pcm_t <<< "$_pcm_args"
+        _pcm_deny=false
+        _pcm_dashdash=false
+        _pcm_detach=false
+        _pcm_patch=false
+        _pcm_creates=false
+        _pcm_new=""
+        _pcm_pos=""        # branch, revision, or lone path
+        _pcm_has_paths=false
+        _pcm_known_options=true
+        _pcm_pathspec_file=""
+        _pcm_prev=""
+        for _pcm_i in "${!_pcm_t[@]}"; do
+            _pcm_a=${_pcm_t[_pcm_i]}
+            _pcm_kind=${_pcm_kinds:_pcm_i:1}
+            if [[ "$_pcm_kind" == G && -z "$_pcm_prev" && ( "$_pcm_dashdash" == true || -n "$_pcm_pos" ) ]] &&
+               primary_checkout_glob_has_paths "$_pcm_shell_cwd" "$_pcm_a" "$_pcm_dashdash"; then
+                _pcm_has_paths=true
+                continue
+            fi
+            # Before --, an expansion can introduce an option or its operand.
+            # After --, an uncertain word cannot take away an established path.
+            if [[ "$_pcm_dashdash" == false && "$_pcm_kind" != L ]]; then
+                _pcm_known_options=false
+            fi
+            if [[ -z "$_pcm_prev" && "$_pcm_dashdash" == false ]]; then
+                case "$_pcm_a" in
+                    --) _pcm_dashdash=true; continue ;;
+                    --?*)
+                        _pcm_opt="${_pcm_a%%=*}"
+                        # Git accepts unique prefixes and rejects ambiguous
+                        # ones. Match --force itself before --force-create.
+                        for _pcm_long in --force --progress --detach --no-detach --conflict \
+                            --orphan --create --force-create --patch --no-patch --pathspec-from-file --no-pathspec-from-file; do
+                            if [[ "$_pcm_long" == "$_pcm_opt"* ]]; then _pcm_opt="$_pcm_long"; break; fi
+                        done
+                        case "$_pcm_opt" in
+                            --detach) _pcm_detach=true; continue ;;
+                            --no-detach) _pcm_detach=false; continue ;;
+                            --patch) _pcm_patch=true; continue ;;
+                            --no-patch) _pcm_patch=false; continue ;;
+                            --orphan|--create|--force-create) _pcm_creates=true; _pcm_prev=branch ;;
+                            --conflict) _pcm_prev=operand ;;
+                            --pathspec-from-file) _pcm_prev=pathspec ;;
+                            --no-pathspec-from-file) _pcm_pathspec_file=""; continue ;;
+                            *) continue ;;
+                        esac
+                        [[ "$_pcm_a" == *=* ]] || continue
+                        _pcm_a="${_pcm_a#*=}" ;;
+                    -?*)
+                        # Only no-argument flags can precede p in a bundle.
+                        [[ "$_pcm_a" =~ ^-[23dflmq]*p ]] && _pcm_patch=true
+                        [[ "$_pcm_a" =~ ^-[^-bBcC]*d ]] && _pcm_detach=true
+                        if [[ "$_pcm_a" =~ ^-[^-bBcC]*[bBcC](.*)$ ]]; then
+                            _pcm_creates=true
+                            _pcm_new="${BASH_REMATCH[1]}"
+                            [[ -n "$_pcm_new" ]] || _pcm_prev=branch
+                        fi
+                        continue ;;
+                esac
+            fi
+            case "$_pcm_prev" in
+                branch) _pcm_new="$_pcm_a" ;;
+                pathspec) _pcm_pathspec_file="$_pcm_a" ;;
+                "")
+                    if [[ "$_pcm_sub" == checkout && ( "$_pcm_dashdash" == true || -n "$_pcm_pos" ) ]]; then
+                        # A quoted scalar is one operand, even if empty.
+                        if [[ "$_pcm_kind" == L || "$_pcm_kind" == Q ]]; then _pcm_has_paths=true; fi
+                    elif [[ -z "$_pcm_pos" ]]; then
+                        _pcm_pos="$_pcm_a"
+                    fi ;;
+            esac
+            _pcm_prev=""
+        done
+        _pcm_target="$_pcm_pos"
+        [[ "$_pcm_creates" == false ]] || _pcm_target="$_pcm_new"
+        _pcm_cmd="git $_pcm_sub"
+        case "$_pcm_sub" in
+            commit) _pcm_deny=true ;;
+            gh-pr-checkout)
+                _pcm_deny=true
+                _pcm_cmd="gh pr checkout" ;;
+            switch)
+                if [[ "$_pcm_detach" == true || ( "$_pcm_target" != main && "$_pcm_target" != master ) ]]; then
+                    _pcm_deny=true
+                fi ;;
+            checkout)
+                if [[ "$_pcm_detach" == true ]]; then
+                    _pcm_deny=true
+                elif [[ "$_pcm_creates" == true ]]; then
+                    [[ "$_pcm_new" == main || "$_pcm_new" == master ]] || _pcm_deny=true
+                elif [[ "$_pcm_known_options" == true && ( "$_pcm_patch" == true || "$_pcm_has_paths" == true ) ]]; then
+                    :   # Patch mode can restore from a tree-ish without pathspecs.
+                elif [[ "$_pcm_known_options" == true && -n "$_pcm_pathspec_file" ]] &&
+                     { [[ "$_pcm_pos" == HEAD ]] || primary_checkout_has_pathspec_file "$_pcm_path_cwd" "$_pcm_pathspec_file" "$_pcm_writes" "$_pcm_shell_cwd"; }; then
+                    :   # An empty list at HEAD also preserves the current branch.
+                elif [[ -z "$_pcm_path_cwd" && -n "$_pcm_pos" ]]; then
+                    _pcm_deny=true   # cannot resolve this ref or path in an unknown repository
+                elif [[ "$_pcm_pos" == main || "$_pcm_pos" == master ]]; then
+                    # A default-named tag without a local branch detaches HEAD.
+                    if ! git "${_pcm_git[@]}" show-ref --verify --quiet "refs/heads/$_pcm_pos" &&
+                       git "${_pcm_git[@]}" rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null; then
+                        _pcm_deny=true
+                    fi
+                elif [[ "$_pcm_dashdash" == true && -n "$_pcm_pos" ]]; then
+                    _pcm_deny=true   # the word before a trailing -- is a revision
+                elif [[ "$_pcm_pos" == *$'\001'* ]]; then
+                    _pcm_deny=true   # unresolved shell word cannot establish a literal path
+                elif [[ "$_pcm_pos" == "-" ]]; then
+                    # #15003: `git checkout -` always switches to @{-1} — git
+                    # treats a bare `-` as the previous branch even when a
+                    # file literally named `-` exists, so this is checked
+                    # BEFORE the path probe (restoring such a file takes
+                    # `git checkout -- -`, the explicit pathspec form above).
+                    _pcm_deny=true
+                elif [[ -n "$_pcm_pos" ]] \
+                     && git "${_pcm_git[@]}" rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null 2>&1; then
+                    _pcm_deny=true   # a branch / sha, not a path
+                elif [[ -n "$_pcm_pos" ]] && primary_checkout_target_is_path "$_pcm_path_cwd" "$_pcm_pos" "${_pcm_git[@]}"; then
+                    :   # a working-tree or tracked path: a file restore
+                elif [[ -n "$_pcm_pos" ]]; then
+                    # Not main/master, not a commit git can name, not a path:
+                    # a ref this same command is about to create (`git fetch
+                    # origin pull/N/head:prN && git checkout prN`), a
+                    # FETCH_HEAD after a fetch, or nothing git can act on at
+                    # all (#14973). git errors on a pathspec that matches no
+                    # tracked file, so denying costs no working invocation.
+                    _pcm_deny=true
+                fi ;;
+        esac
+        if [[ "$_pcm_deny" == true ]]; then
+            deny "Blocked: $COMMAND ($_pcm_cmd $_pcm_location during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .claude/skills/repo/config.json or .loom/config.json, or export REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0 (or LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0) in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
+        fi
+    done < <(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD")
+fi
 
 # =============================================================================
 # git read-tree WITHOUT an isolating GIT_INDEX_FILE assignment
@@ -12260,12 +17549,18 @@ index_mutation_unisolated() {
 # heredocs), and is an isolating GIT_INDEX_FILE= assignment in force FOR THAT
 # invocation (assignment prefix, env/sudo-carried, or a persistent earlier
 # export/standalone assignment). A quoted `--body` value or literal heredoc
-# body that merely MENTIONS the phrase no longer asks. TIER: stays ASK here
-# (Loom escalated this to deny in loom#7795; the canonical guard keeps its
-# documented ask contract — see the PR body for the rationale).
+# body that merely MENTIONS the phrase no longer asks. TIER: governed by
+# git_read_tree_mode() (guards.gitReadTree / REPO_GUARD_GIT_READ_TREE /
+# LOOM_GUARD_GIT_READ_TREE): defaults to ASK here (#585); headless autonomous
+# repos (e.g. Loom, loom#7795 / loom#16469) select "deny" for a lossless
+# refusal naming git merge-tree --write-tree and GIT_INDEX_FILE=$(mktemp).
 # =============================================================================
 if [[ "$COMMAND_NO_COMMENT" == *"read-tree"* ]] && index_mutation_unisolated "$COMMAND_NO_COMMENT"; then
-    ask "Command requires confirmation: $COMMAND (this 'git read-tree' targets the REAL staging index — a bare form empties it outright with no reflog trace; use 'git merge-tree --write-tree <base> <branch>' for a merge preview, or isolate with GIT_INDEX_FILE=\$(mktemp) on THAT invocation)" "git-read-tree"
+    if [[ "$(git_read_tree_mode)" == "deny" ]]; then
+        deny "Blocked: $COMMAND (this 'git read-tree' targets the REAL staging index — a bare form empties it outright, turning every tracked file into a phantom staged deletion, and no reflog entry is written, so the damage is silent and near-unrecoverable. Nothing has been run: your index is intact, so just rerun against an isolated index. Merge preview with no index at all: 'git merge-tree --write-tree <base> <branch>'. Temporary index: 'GIT_INDEX_FILE=\$(mktemp) git read-tree <tree>' — a GIT_INDEX_FILE= assignment on THAT invocation passes through untouched)" "git-read-tree"
+    else
+        ask "Command requires confirmation: $COMMAND (this 'git read-tree' targets the REAL staging index — a bare form empties it outright with no reflog trace; use 'git merge-tree --write-tree <base> <branch>' for a merge preview, or isolate with GIT_INDEX_FILE=\$(mktemp) on THAT invocation)" "git-read-tree"
+    fi
 fi
 
 # True if $1 (the ask-scan form of a command) contains at least one stash
@@ -12483,11 +17778,13 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
     _stash_effective_cwd="$CWD"
     _stash_effective_gitdir=""
     _stash_effective_worktree=""
+    _stash_pop_args=""
     if [[ -n "$CWD" ]]; then
         _stash_resolved=$(resolve_stash_cwd "$COMMAND_NO_COMMENT" "$CWD")
         _stash_effective_cwd=$(printf '%s\n' "$_stash_resolved" | sed -n '1p')
         _stash_effective_gitdir=$(printf '%s\n' "$_stash_resolved" | sed -n '2p')
         _stash_effective_worktree=$(printf '%s\n' "$_stash_resolved" | sed -n '3p')
+        _stash_pop_args=$(printf '%s\n' "$_stash_resolved" | sed -n '4p')
         [[ -z "$_stash_effective_cwd" ]] && _stash_effective_cwd="$CWD"
     fi
     # repo#600: resolve_stash_cwd() reports the _LOOM_UNKNOWN_CWD sentinel
@@ -12574,7 +17871,9 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
 
         _stash_common=$(cd "$_stash_effective_cwd" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null) || _stash_common=""
         if [[ -n "$_stash_common" ]]; then
-            _stash_common_parent=$(cd "$_stash_effective_cwd" 2>/dev/null && cd "$_stash_common/.." 2>/dev/null && pwd -P) || _stash_common_parent=""
+            # CDPATH='' so a relative common dir cannot echo a second line and
+            # misfile the main checkout as a linked worktree (repo#907).
+            _stash_common_parent=$(cd "$_stash_effective_cwd" 2>/dev/null && CDPATH='' cd "$_stash_common/.." 2>/dev/null && pwd -P) || _stash_common_parent=""
         fi
     fi
 
@@ -12582,7 +17881,23 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
         # MAIN CHECKOUT. Only the RECOVERY half is gated; a stash create here
         # stays allowed (the create-side deny below is linked-worktree only).
         if [[ "$_stash_is_recover" == true ]]; then
-        ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear in the MAIN checkout can destroy operator-preserved state — the main checkout's stash stack is operator-owned, not scratch space for an integration check. Run test-merges in an isolated worktree instead; set guards.stashScope:false / REPO_GUARD_STASH_SCOPE=0 to disable this ask)" "stash-scope:main-checkout"
+            _stash_pop_hint=""
+            _stash_wrapper="$_stash_toplevel/.loom/scripts/safe-stash-pop.sh"
+            if [[ -n "$_stash_pop_args" && -f "$_stash_wrapper" ]]; then
+                printf -v _stash_preview 'bash %q --repo %q --dry-run' "$_stash_wrapper" "$_stash_toplevel"
+                if [[ "$_stash_pop_args" == manual ]]; then
+                    _stash_pop_hint=" To use the preview below, supply the original stash ref and keep --index if the pop requested it.
+$_stash_preview [--index] <original-stash-ref>"
+                else
+                    _stash_pop_hint=" Preview the requested pop with
+$_stash_preview $_stash_pop_args"
+                fi
+                _stash_pop_hint+="
+Check the reported checkout, stash entry and index setting before rerunning without --dry-run. On conflict the wrapper rolls the tree back when safe (exit 3). Check the result before using the tree. Rollback can fail (exit 4), and --no-restore leaves conflicts in place (exit 5)."
+            fi
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear in the MAIN checkout can destroy operator-preserved state. Inspect the shared stack with 'git stash list' before confirming recovery. For a clean baseline, run 'git worktree add --detach <new-path> HEAD' from the main checkout. If ./.loom/scripts/worktree.sh is installed there, you can also run './.loom/scripts/worktree.sh stash-push main' before the comparison and './.loom/scripts/worktree.sh stash-pop main' afterward. This pair uses refs/loom/stash-baseline/main. To recover a 'loom-quarantine:' entry, set stash_commit to its full commit ID from git stash list --format='%H %gs' and owning_worktree to its checkout path from 'git worktree list'. Run
+git -C \"\${owning_worktree:?}\" stash apply \"\${stash_commit:?}\"
+This keeps the stash entry. Verify the tracked and untracked files in the owning worktree before dropping it. Set guards.stashScope:false or export REPO_GUARD_STASH_SCOPE=0 in the agent's own environment before the session to disable this ask. An inline assignment on the Git command does not reach this hook.)${_stash_pop_hint}" "stash-scope:main-checkout"
         fi
     elif [[ -n "$_stash_toplevel" && -n "$_stash_common_parent" ]]; then
         # cwd is a linked worktree, not the main checkout. Count the repo's
@@ -12616,7 +17931,7 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
             fi
         fi
         if [[ "$_stash_is_recover" == true && "$_stash_worktree_count" -ge 3 ]]; then
-            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear from a linked worktree can destroy ANOTHER agent's WIP — refs/stash is a single stack SHARED across every linked worktree of this repo, not per-worktree, and $((_stash_worktree_count - 1)) linked worktrees are currently active. Use a per-worktree WIP ref instead of the shared stash stack; set guards.stashScope:false / REPO_GUARD_STASH_SCOPE=0 to disable this ask)" "stash-scope:worktree-collision"
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear from a linked worktree can destroy ANOTHER builder's WIP. The $((_stash_worktree_count - 1)) linked worktrees share a single refs/stash stack. Inspect it with 'git stash list' before confirming recovery. For a clean baseline, leave your WIP in place and run 'git worktree add --detach <new-path> HEAD' from the checkout you want to compare. For a Loom-managed issue worktree, if ./.loom/scripts/worktree.sh is installed in the main checkout, run './.loom/scripts/worktree.sh snapshot <issue-number>' there to save a patch, or './.loom/scripts/worktree.sh stash-push <issue-number>' and './.loom/scripts/worktree.sh stash-pop <issue-number>' for a baseline comparison. Set guards.stashScope:false or export REPO_GUARD_STASH_SCOPE=0 in the agent's own environment before the session to disable this ask. An inline assignment on the Git command does not reach this hook.)" "stash-scope:worktree-collision"
         fi
     elif [[ "$_stash_is_recover" == true && ( "$_stash_effective_cwd" != "$CWD" || -n "$_stash_effective_gitdir" ) ]]; then
         # A `cd <dir>` prefix, or a --git-dir/GIT_DIR override, resolved to a
@@ -12642,9 +17957,7 @@ fi
 # `create-*`, `terminate-instances`, `stop-instances`, `lambda invoke`,
 # `lambda publish*`, `sns publish`, etc. still ask.
 #
-# The docker entries already name only mutating verbs (rm/rmi/stop/kill/restart)
-# and never match read-only `docker ps`/`docker logs`, so they are unchanged —
-# they only move under this toggle.
+# Docker entries cover volume-removing rm, rmi, stop, kill and restart.
 # =============================================================================
 CLOUD_ASK_PATTERNS=(
     # aws mutating subcommands (verb-anchored). The service list covers the
@@ -12662,23 +17975,154 @@ CLOUD_ASK_PATTERNS=(
     # (make-bucket) is mutating and was caught by the old bare `aws s3` prefix.
     'aws s3 (rm|rb|cp|mv|sync|mb)'
 
-    # Docker operations (already mutating-verb only; does not match docker ps/logs)
-    'docker rm'
     'docker rmi'
     'docker stop'
     'docker kill'
     'docker restart'
 )
 
-# Scanned against COMMAND_ASK_SCAN, not the raw COMMAND_NO_COMMENT (repo#188
-# parity fix) — same reasoning as the SQL DDL and force-op blocks above, and
-# the same copy the ungated ASK_PATTERNS loop already used. A cloud verb quoted
-# inside an issue body is documentation, not an invocation.
-for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
-    if echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern" && cloud_guard_enabled; then
-        ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$pattern"
+# Confirm removal of anonymous volumes on `docker rm` (#5823). Segment- and
+# shell-word-parsed so quoted options ("--volumes=true", "-v=1", --volumes="true")
+# match the exact argv Docker's pflag parser receives, while disabled Go
+# strconv.ParseBool spellings ("--volumes=false", "-v=0") and non-volume
+# removals allow. In a short cluster, an explicit `=value` applies only to the
+# last flag; earlier flags in the cluster (e.g. `v` in `-vf=false`) stay enabled.
+docker_rm_volumes_ask() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CMDWORD_AWK$_SH_WORDS_AWK"'
+    BEGIN { QS_MARK = 1; buf = "" }
+    # Only a known Go false spelling proves an assigned volume flag is off.
+    # Keep scanning so each later assignment replaces the previous decision.
+    function volume_may_be_enabled(val) { return val !~ /^(0|f|F|false|False|FALSE)$/ }
+    function docker_rm_check(words, m, c,   j, tok, name, rest, eq, flags, val, init, last, vol) {
+        if (m - c + 1 < 3) return 0  # docker rm -v
+        if (!sh_command_matches(words[c], "docker")) return 0
+        j = c + 1
+        while (j <= m) {
+            tok = words[j]
+            if (sh_unresolved(tok)) return 1
+            if (tok == "--") { j++; break }
+            if (substr(tok, 1, 1) != "-") break
+            if (tok ~ /^(--config|--context|--host|--log-level|--tlscacert|--tlscert|--tlskey|-c|-H|-l)$/) {
+                j += 2
+                continue
+            }
+            j++
+        }
+        if (j <= m && words[j] == "container") j++
+        if (j > m) return 0
+        if (sh_unresolved(words[j])) return 1
+        if (words[j] != "rm") return 0
+        j++
+        vol = 0
+        while (j <= m) {
+            tok = words[j]
+            if (tok == "--") break
+            if (sh_unresolved(tok)) {
+                # If the name itself is unknown, it could be the terminator.
+                # Only a known option name lets us apply last-option precedence.
+                name = tok
+                sub(/=.*/, "", name)
+                if (sh_unresolved(name)) return 1
+            }
+            if (tok == "--volumes") {
+                vol = 1
+            } else if (substr(tok, 1, 10) == "--volumes=") {
+                vol = volume_may_be_enabled(substr(tok, 11))
+            } else if (substr(tok, 1, 1) == "-" && substr(tok, 2, 1) != "-" && length(tok) >= 2) {
+                rest = substr(tok, 2)
+                eq = index(rest, "=")
+                if (eq == 0) {
+                    if (rest ~ /^[a-zA-Z]*v[a-zA-Z]*$/) vol = 1
+                } else {
+                    flags = substr(rest, 1, eq - 1)
+                    val = substr(rest, eq + 1)
+                    if (flags ~ /^[a-zA-Z]+$/) {
+                        init = substr(flags, 1, length(flags) - 1)
+                        last = substr(flags, length(flags), 1)
+                        if (index(init, "v") > 0) vol = 1
+                        if (last == "v") vol = volume_may_be_enabled(val)
+                    }
+                }
+            }
+            j++
+        }
+        return vol
+    }
+    function docker_rm_scan(text, depth,   segs, ns, si, words, m, c, k) {
+        ns = sh_split_segs(text, segs)
+        for (si = 1; si <= ns; si++) {
+            m = sh_words(segs[si], words)
+            if (m < 2) continue
+            c = sh_command_index(words, m)
+            if (c > 0) {
+                if (docker_rm_check(words, m, c)) return 1
+            } else if (c < 0) {
+                for (k = 1; k <= m; k++) {
+                    if (docker_rm_check(words, m, k)) return 1
+                    if (depth == 0 && sh_nested_command(words[k], "docker")) {
+                        if (docker_rm_scan(words[k], 1)) return 1
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        if (docker_rm_scan(buf, 0)) print "docker rm -v"
+    }'
+}
+
+# Scanned against COMMAND_CLOUD_ASK_SCAN (branched lazily off COMMAND_NO_COMMENT
+# with for-loop word-list, query-sink, dead-assignment, literal-text,
+# positional-allowlist, and heredoc masking — loom#6002/#6269/#7498 — without
+# ever feeding those query-sink masks back into COMMAND_ASK_SCAN, whose SQL-DDL
+# and write-confinement consumers must keep seeing raw grep/sed/awk/jq args).
+if [[ "$COMMAND_ASK_SCAN" == *"aws "* || "$COMMAND_ASK_SCAN" == *"docker "* ]]; then
+    COMMAND_CLOUD_ASK_SCAN="$COMMAND_NO_COMMENT"
+    if [[ "$COMMAND_CLOUD_ASK_SCAN" == *"for "* && "$COMMAND_CLOUD_ASK_SCAN" == *" in "* && "$COMMAND_CLOUD_ASK_SCAN" == *"done"* ]]; then
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN mask_catastrophic_forloop_wordlist
     fi
-done
+    if [[ "$COMMAND_NO_COMMENT" == *"echo"* || "$COMMAND_NO_COMMENT" == *"printf"* || \
+          "$COMMAND_NO_COMMENT" == *"jq"* || "$COMMAND_NO_COMMENT" == *"grep"* || "$COMMAND_NO_COMMENT" == *"rg"* || \
+          "$COMMAND_NO_COMMENT" == *"sed"* || "$COMMAND_NO_COMMENT" == *"awk"* ]] && \
+       [[ "$(command_has_shell_segment "$COMMAND_NO_COMMENT")" == "no" ]]; then
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN strip_datasink_literals query
+    fi
+    if [[ "$COMMAND_CLOUD_ASK_SCAN" == *"--body"* || "$COMMAND_CLOUD_ASK_SCAN" == *"--message"* || \
+          "$COMMAND_CLOUD_ASK_SCAN" == *"--title"* || "$COMMAND_CLOUD_ASK_SCAN" == *"--notes"* || \
+          "$COMMAND_CLOUD_ASK_SCAN" == *"--comment"* || "$COMMAND_CLOUD_ASK_SCAN" == *"-m"* || \
+          "$COMMAND_CLOUD_ASK_SCAN" == *"--search"* || "$COMMAND_CLOUD_ASK_SCAN" == *"--arg"* ]]; then
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN strip_literal_text
+    fi
+    if [[ "$COMMAND_CLOUD_ASK_SCAN" == *'"'* || "$COMMAND_CLOUD_ASK_SCAN" == *"'"* ]]; then
+        if [[ -n "${_POSITIONAL_MASK_CMDRE:-}" ]]; then
+            apply_scan_mask COMMAND_CLOUD_ASK_SCAN mask_ask_positional_args "$_POSITIONAL_MASK_CMDRE"
+        fi
+    fi
+    if [[ "$COMMAND_CLOUD_ASK_SCAN" == *"="* && ( "$COMMAND_CLOUD_ASK_SCAN" == *'"'* || "$COMMAND_CLOUD_ASK_SCAN" == *"'"* ) ]]; then
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN mask_catastrophic_var_assignment "$COMMAND"
+    fi
+    if [[ "$COMMAND_CLOUD_ASK_SCAN" == *"<<"* ]]; then
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN mask_scan_heredocs "$COMMAND" ask
+    fi
+    for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
+        if echo "$COMMAND_CLOUD_ASK_SCAN" | grep -qE "$pattern" && cloud_guard_enabled; then
+            ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$pattern"
+        fi
+    done
+fi
+if [[ "$COMMAND_ASK_SCAN" == *"docker"* || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
+    if ! _DOCKER_RM_ASK=$(docker_rm_volumes_ask "$COMMAND_ASK_SCAN"); then
+        _DOCKER_RM_ASK=""
+        if echo "$COMMAND_ASK_SCAN" | grep -qE 'docker[[:blank:]]+rm([[:space:]]|$)'; then
+            _DOCKER_RM_ASK="docker rm"
+        fi
+    fi
+    if [[ -n "$_DOCKER_RM_ASK" ]] && cloud_guard_enabled; then
+        ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$_DOCKER_RM_ASK"
+    fi
+fi
 
 # =============================================================================
 # NOTE: This file is the CANONICAL generic repository-hygiene guard
