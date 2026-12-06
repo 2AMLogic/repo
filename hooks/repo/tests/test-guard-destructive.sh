@@ -10807,15 +10807,9 @@ echo -e "${YELLOW}--- repo#949: an assignment before a separator keeps an inert 
 # `V=/x && cat > /tmp/f.txt <<'EOF'` + body `echo a > b` was denied with
 # worktree-write-confinement from the main checkout, although the body is inert
 # data for `cat` and the unprefixed `cat > /tmp/f.txt <<'EOF'` masks it. Cause:
-# interpreter_opener_kind() splits the opener line on `[;&|]+` and trimmed only
-# the LEADING whitespace of each segment, so the text before a spaced `&&`
-# arrived as `V=/x ` and split() on /[ \t]+/ produced a trailing EMPTY token.
-# Step (1) stripped the assignment and left that token in the command-word seat,
-# where it read as the fail-closed "empty word" of loom#5226: the kind came back
-# `unresolvable`, the body stayed visible to the write scan, and the scan judged
-# a write that exists only inside the heredoc. Trimming the trailing whitespace
-# too removes the token at its source, so an assignments-only segment reaches the
-# `j > m` skip it always had.
+# The old classifier split the entire opener on separators. Trailing whitespace
+# in an assignment-only segment created an empty command word. A preceding
+# interpreter could also supply the scan mode for an unrelated receiver.
 #
 # Nothing here executes: every command is a STRING handed to the guard, and each
 # delimiter is quoted unless stated. `echo a > b` in a MASKED body is not a
@@ -10891,19 +10885,23 @@ assert_deny_tag "#949: write marker inside a 'V=/x && python3' heredoc denies as
     "V=/x && python3 - <<'PY'"$'\n'"open(\"x\", \"w\").write(\"y\")"$'\n'"PY" \
     "$WTC949_MAIN" "worktree-write-confinement-opaque-heredoc"
 
+# The receiver selects the write scan even when a separate command uses the
+# other language. This read-only Python comparison is safe from either cwd.
+wc949 allow "bash --version && python3 - <<'EOF'" "print(2 > 1)"
+wc949 allow "printf '%s' '<<UNUSED' && python3 - <<'EOF'" "print(2 > 1)"
 # ---- (g) The fail-closed tail (loom#5226) still holds where it was meant to:
 # ---- a command word that resolves to no name keeps its body visible.
 wc949 deny "\$SHELL <<'EOF'" "$_wc949_live"
 wc949 deny "\$(which bash) <<'EOF'" "$_wc949_live"
 wc949 deny "\${INTERP} <<'EOF'" "$_wc949_live"
 
-# ---- (h) The classifier itself on the opener lines: interpreter_opener_kind()
-# ---- and its helper are extracted from the hook by name (as the
-# ---- apply_scan_mask block above is), which pins the KIND and not only the
-# ---- verdict. Each row is `<expected kind | none> => <opener line>`.
+# ---- (h) Check the scan mode independently of the guard verdict. Only the
+# ---- receiver and its downstream pipeline can determine how the body is read.
 _c949_fns=$(mktemp 2>/dev/null)
 _c949_rows=$(mktemp 2>/dev/null)
-sed -n -e '/^function _interp_basename(/,/^}/p' -e '/^function interpreter_opener_kind(/,/^}/p' "$GUARD" > "$_c949_fns"
+awk '/^_(MASKHEREDOC|SHELL_LEX|CMDWORD)_AWK=\047$/ { emit = 1; next }
+     /^\047$/ { emit = 0 }
+     emit' "$GUARD" > "$_c949_fns"
 cat > "$_c949_rows" <<'_c949_openers'
 none => V=/x && cat > /tmp/f.txt <<'EOF'
 none => V=/x ; cat > /tmp/f.txt <<'EOF'
@@ -10931,6 +10929,25 @@ shell => cat <<'EOF' | sudo bash
 structured => V=/x && python3 - <<'PY'
 structured => V=/x && perl <<'EOF'
 structured => /usr/bin/python3 <<'PY'
+shell => V=/x && python3 --version && bash <<'EOF'
+structured => V=/x && bash --version && python3 <<'EOF'
+none => python3 --version && cat <<'EOF'
+structured => python3 <<'EOF' && bash --version
+none => cat <<'EOF' || python3 --version
+shell => python3 --version | bash <<'EOF'
+shell => cat <<'EOF' | python3 | env bash
+shell => python3 <<'EOF' |& bash
+structured => cat <<'EOF' | python3
+structured => printf '%s; bash |' && <<'EOF' python3
+shell => <<'EOF' bash 'an argument; python3'
+shell => bash 2>&1 <<'EOF'
+unresolvable => { printf fixture; } <<'EOF'
+unresolvable => python3 --version && "$INTERP" <<'EOF'
+unresolvable => python3 <<'EOF' | "$INTERP"
+none => V=$(pwd) && cat <<'EOF'
+none => gh pr comment 1 --body "$(cat <<'EOF'
+shell => eval "$(cat <<'EOF'
+shell => cat <<'EOF' | sudo -u nobody bash
 unresolvable => $SHELL <<'EOF'
 unresolvable => $(which bash) <<'EOF'
 unresolvable => ${INTERP} <<'EOF'
@@ -10946,8 +10963,15 @@ if grep -q '^function interpreter_opener_kind(' "$_c949_fns" && grep -q '^functi
             if (p == 0) { print "  row without the \" => \" separator: " $0; next }
             want = substr($0, 1, p - 1)
             if (want == "none") want = ""
-            got = interpreter_opener_kind(substr($0, p + 4))
+            line = substr($0, p + 4)
+            got = interpreter_opener_kind(line, index(line, "<<"))
             if (got != want) printf "  want=[%s] got=[%s] <- %s\n", want, got, substr($0, p + 4)
+            delim = heredoc_delim_at(line, index(line, "<<"))
+            input = line "\nfixture\n" delim
+            masked = mask_heredoc_bodies_selective(input, 1, input)
+            visible = index(masked, "\nfixture\n") > 0
+            if (visible != (want == "shell" || want == "unresolvable"))
+                print "  unexpected write-scan visibility for: " line
         }
         END { if (NR == 0) { print "  no opener rows read"; exit 1 } }' "$_c949_rows" 2>&1) \
         || _c949_bad="$_c949_bad"$'\n'"  (awk exited non-zero)"
@@ -10955,10 +10979,10 @@ fi
 rm -f "$_c949_fns" "$_c949_rows"
 if [[ -z "$_c949_bad" ]]; then
     PASS=$((PASS + 1))
-    echo -e "  ${GREEN}PASS${NC}: #949: interpreter_opener_kind() classifies assignment-prefixed openers by command word"
+    echo -e "  ${GREEN}PASS${NC}: #949: heredoc scan mode and body visibility follow the receiver"
 else
     FAIL=$((FAIL + 1))
-    echo -e "  ${RED}FAIL${NC}: #949: interpreter_opener_kind() classifies assignment-prefixed openers by command word"
+    echo -e "  ${RED}FAIL${NC}: #949: heredoc scan mode and body visibility follow the receiver"
     echo "$_c949_bad"
 fi
 
