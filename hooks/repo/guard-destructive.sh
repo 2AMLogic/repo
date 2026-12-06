@@ -1602,6 +1602,12 @@ function bs_escaped(s, i,   bs, p) {
     for (p = i - 1; p >= 1 && substr(s, p, 1) == "\\"; p--) bs++
     return (bs % 2)
 }
+# A pair of unescaped dollars expands to the shell PID. Only an unpaired
+# dollar directly before a single quote introduces ANSI-C quoting.
+function ansi_quote_prefix(s, i,    p) {
+    for (p = i - 1; p > 0 && substr(s, p, 1) == "$" && !bs_escaped(s, p); p--) {}
+    return (i - 1 - p) % 2
+}
 # subst_depth(s, d) — fill d[i] with the number of `$( … )`/backtick command
 # substitutions enclosing byte i of s (#436).
 #
@@ -1777,7 +1783,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
         i++
     }
 }
-function trusted_close(s, n, ci, qc, dqc, d, dep0,   j) {
+function trusted_close(s, n, ci, qc, dqc, d, dep0, match_info,   j) {
     while (ci > 0 && (bs_escaped(s, ci) || (qc == dqc && d[ci] != dep0))) {
         j = ci + 1
         ci = 0
@@ -1785,6 +1791,9 @@ function trusted_close(s, n, ci, qc, dqc, d, dep0,   j) {
             if (substr(s, j, 1) == qc && (qc != dqc || d[j] == dep0)) { ci = j; break }
         }
     }
+    # Comment recognition uses the lexical extent even when the stricter
+    # segmentation rule below declines to record that closing boundary.
+    match_info["close"] = ci
     if (ci > 1 && substr(s, ci - 1, 1) == "\\") return 0
     return ci
 }
@@ -2126,7 +2135,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
-            ansi = ansi_marker != "" && qc == SQ && i > 1 && substr(s, i - 1, 1) == "$" && !bs_escaped(s, i - 1)
+            ansi = ansi_marker != "" && qc == SQ && ansi_quote_prefix(s, i)
             # …and a backslash-escaped `"` is not a CLOSE either (#548). Inside
             # `"…"` bash reads `\"` as a literal quote and the span runs on, so
             # ending it there made the following REAL close open a bogus span:
@@ -2517,7 +2526,7 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
 # removes or alters a segment, so no existing verdict can be widened.
 function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
                     hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
-                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, acd, sdep, segbeg, lstart, opline,
+                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, match_info, quoted_through, sdep, segbeg, lstart, opline,
                     cmt, ostart, odep, pd) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -2780,8 +2789,12 @@ function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i,
             # pass their own depth check trivially (see trusted_close()-s doc
             # comment in _ESCAPE_AWK) since a single quote-s close is always the
             # very next single-quote byte, nesting depth notwithstanding.
-            tc = trusted_close(s, n, ci, qc, DQ, sdep, sdep[i])
-            if (tc > 0) { acs[++acn] = tc; acd[acn] = sdep[i] + 0 }
+            tc = trusted_close(s, n, ci, qc, DQ, sdep, sdep[i], match_info)
+            if (tc > 0) acs[++acn] = tc
+            # An ambiguous segmentation boundary cannot prove a later hash
+            # unquoted. With no matching close, keep recording through EOF.
+            if (!match_info["close"]) quoted_through = n
+            else if (match_info["close"] > quoted_through) quoted_through = match_info["close"]
             i++
             continue
         }
@@ -2811,11 +2824,11 @@ function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i,
                 pc == "&" || pc == "|" || pc == "(" || pc == ")" ||
                 pc == "<" || pc == ">") {
                 incmt = 1
-                # Unquoted context for substitution recording: no active span
-                # at all, or every open one belonging to a shallower shell
-                # than this byte (a comment INSIDE a substitution that sits in
-                # a quoted span is a comment for that inner shell).
-                if (acn == 0 || sdep[i] + 0 > acd[acn]) cmt = 1
+                # Each substitution body handles its own comments when segmented.
+                # Only a hash outside both the body and any surrounding quote
+                # can suppress later substitutions in this shell.
+                if (!odep && i > quoted_through && !bs_escaped(s, i) &&
+                    (i == 1 || !bs_escaped(s, i - 1))) cmt = 1
             }
         }
         # A BACKSLASH-ESCAPED leading `<` (`\<<WORD`) is a literal `<` inside a
@@ -5164,7 +5177,7 @@ strip_datasink_literals() {
                 # quote) still closes.
                 #
                 # ANSI-C (issue #1005, row 5). A single quote preceded by an
-                # unescaped dollar opens a $S...S string, where a backslash
+                # unpaired, unescaped dollar opens a $S...S string, where a backslash
                 # DOES escape for bash. Pairing it as a plain S...S span made
                 # the quote after a backslash the close, so the REAL close
                 # re-opened a span and inverted the parity of every later
@@ -5173,7 +5186,7 @@ strip_datasink_literals() {
                 # write scan then read as one quoted word, and the cp stayed
                 # invisible. Such a span closes at its last quote; an escaped
                 # dollar (\$S) is a plain S...S span to bash and stays one here.
-                ansi = (qc == SQ && i > 1 && C[i - 1] == "$" && !bs_escaped(s, i - 1))
+                ansi = (qc == SQ && ansi_quote_prefix(s, i))
                 for (j = i + 1; j <= n; j++) {
                     if (C[j] == qc && !((qc == DQ || ansi) && bs_escaped(s, j)) && \
                         (qc != DQ || sdep[j] == sdep[i])) { ci = j; break }
@@ -6193,73 +6206,78 @@ done
 # retain the remaining input when nested shell syntax makes the boundary
 # uncertain. The scanner runs only when a hash is present.
 # =============================================================================
-if [[ "$COMMAND" == *"#"* ]]; then
-    # A quoted hash belongs to its argument. Losing the rest of that line
-    # can hide a subsequent write. Keep ambiguous nested shell input intact.
-    #
-    # A CLOSED `$( )`/backtick substitution is not ambiguous (issue #1005,
-    # row 1). The stripper used to stop at the first opener, so a comment
-    # AFTER a closed substitution survived into every reader of this copy and
-    # its words were judged as command text: `cp /tmp/src.txt <main>/e.sh #
-    # "c"` behind an `echo "$(id)x" &&` prefix took `"c"` for the cp
-    # destination and allowed a write into the main checkout. subst_depth()
-    # now carries the walk across the substitution: bytes at a depth greater
-    # than zero are copied untouched (the inner shell owns its own quoting
-    # and comments, issue #980), and depth-zero comment stripping resumes at
-    # the closing byte with the quote state and word boundary this walk had
-    # before the opener. Only a depth-zero hash outside quotes is ever cut.
-    #
-    # A `$(` or backtick between single quotes is literal text, but the depth
-    # map cannot tell it apart and raises the depth there too. Inside a
-    # single-quoted span this walk therefore follows the quotes themselves,
-    # and when the span closes it remembers how high the map was left (bias):
-    # a later byte is inside a REAL substitution only when it is deeper than
-    # that, so text after `echo S a $( S ; ...` is still read at the top
-    # level, with the comment cutting it always had. The three uncertain
-    # openers below still retain the remaining input wherever they appear.
-    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk "$_ESCAPE_AWK"'
+strip_shell_comments() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK"'
+        # Return the closing byte, or zero to preserve the remaining input.
+        function subst_close(start,   j, ch) {
+            if (C[start] == bq) {
+                for (j = start + 1; j <= n; j++)
+                    if (C[j] == bq && !bs_escaped(buf, j)) return j
+                return 0
+            }
+            # A literal opener in a quoted word or previous comment can
+            # leave the depth map out of sync with the outer quote walk.
+            if (sdep[start - 1] + 0 != 0 || sdep[start] != 1) return 0
+            for (j = start + 2; j <= n && sdep[j] > 0; j++) {
+                ch = C[j]
+                # A case pattern can have a closing paren without an opener.
+                if (!sdq[j] && ch == "c" && substr(buf, j, 4) == "case" &&
+                    C[j - 1] !~ /[[:alnum:]_]/ && C[j + 4] !~ /[[:alnum:]_]/) return 0
+                # These constructs can also change which parens the shell counts.
+                if ((!sdq[j] && ch == "#" && C[j - 1] ~ /[[:space:];&|()<>]/) ||
+                    (ch == "$" && C[j + 1] == "{") ||
+                    (ch == "\\" && (C[j + 1] == "\n" || C[j + 1] == sq)) ||
+                    (ch ~ /[<>]/ && substr(buf, j, 2) ~ /^(<<|<\(|>\()$/)) return 0
+            }
+            return (j <= n && C[j] == ")") ? j : 0
+        }
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
-            subst_depth(buf, sdep, sdq)
-            for (i = 1; i <= length(buf); i++) {
-                c = substr(buf, i, 1)
+            bq = sprintf("%c", 96)
+            subst_depth(buf, sdep, sdq, C)
+            n = length(buf)
+            for (i = 1; i <= n; i++) {
+                c = C[i]
                 if (quote != sq && c == "\\") {
                     out = out substr(buf, i, 2)
                     i++
                     boundary = 0
                     continue
                 }
-                if (quote != sq && substr(buf, i, 2) ~ /^(<<|<\(|>\()$/) {
-                    printf "%s%s", out, substr(buf, i)
-                    exit
-                }
-                dep = sdep[i] + 0
-                if (dep < bias) bias = dep
+                if (quote != sq && substr(buf, i, 2) ~ /^(<<|<\(|>\()$/) break
                 if (quote == sq) {
                     out = out c
-                    if (c == sq) { quote = ""; bias = dep; boundary = 0 }
+                    if (c == sq && !(ansi && bs_escaped(buf, i))) { quote = ""; boundary = 0 }
                     continue
                 }
-                if (dep > bias) {
-                    out = out c
+                if ((c == "$" && C[i + 1] == "(") || c == bq) {
+                    j = subst_close(i)
+                    if (!j) break
+                    out = out substr(buf, i, j - i + 1)
+                    i = j
+                    boundary = 0
                     continue
                 }
                 if (quote != "") {
                     if (c == quote) quote = ""
                 } else if (c == sq || c == "\"") {
                     quote = c
+                    ansi = (c == sq && ansi_quote_prefix(buf, i))
                 } else if (c == "#" && (i == 1 || boundary)) {
-                    while (i <= length(buf) && substr(buf, i, 1) != "\n") i++
-                    if (i <= length(buf)) out = out "\n"
+                    while (i <= n && C[i] != "\n") i++
+                    if (i <= n) out = out "\n"
                     boundary = 1
                     continue
                 }
                 boundary = (quote == "" && c ~ /[ \t\n]/)
                 out = out c
             }
-            printf "%s", out
-        }') || COMMAND_NO_COMMENT="$COMMAND"
+            printf "%s%s", out, substr(buf, i)
+        }'
+}
+if [[ "$COMMAND" == *"#"* ]]; then
+    COMMAND_NO_COMMENT=$(strip_shell_comments "$COMMAND") || COMMAND_NO_COMMENT="$COMMAND"
 else
     COMMAND_NO_COMMENT="$COMMAND"
 fi

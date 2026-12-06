@@ -11082,6 +11082,79 @@ assert_allow "#1005 row 5 control: a plain single-quoted backslash keeps its ver
 # The same words are not data once they are outside any quotes.
 assert_deny "#1005 row 5 control: an unquoted rm after an ANSI-C string still denies" \
     "echo $ACS1005 rm -rf /" "$REPO_ROOT"
+# Check intermediate text and substitution spans directly. All of these
+# commands print data; a wrong boundary is visible even without a deny rule.
+scan_helpers_1005=$(mktemp)
+sed -n "/^_ESCAPE_AWK=/,/^'$/p
+        /^_HASLIVESUBST_AWK=/,/^'$/p
+        /^_ML_QSPLIT_AWK=/,/^'$/p
+        /^strip_shell_comments() {$/,/^}$/p
+        /^strip_datasink_literals() {$/,/^}$/p" "$GUARD" > "$scan_helpers_1005"
+# shellcheck disable=SC1090
+source "$scan_helpers_1005"
+rm -f "$scan_helpers_1005"
+
+recorded_bodies_1005() {
+    PARSE_INPUT="$1" awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK"'
+        BEGIN {
+            s = ENVIRON["PARSE_INPUT"]
+            ml_segment(s, segs, hds, spans)
+            for (i = 1; i <= length(s); i++) {
+                if (!(i in spans)) continue
+                start = i + (substr(s, i, 1) == "$" ? 2 : 1)
+                print substr(s, start, spans[i] - start)
+            }
+        }'
+}
+
+assert_scan_1005() {
+    local description=$1 scan=$2 input=$3 expected=$4 actual
+    TOTAL=$((TOTAL + 1))
+    if actual=$("$scan" "$input") && [[ "$actual" == "$expected" ]]; then
+        PASS=$((PASS + 1))
+        printf '  %bPASS%b: %s\n' "$GREEN" "$NC" "$description"
+    else
+        FAIL=$((FAIL + 1))
+        printf '  %bFAIL%b: %s\n       Expected <%s>, got <%s>\n' "$RED" "$NC" "$description" "$expected" "$actual"
+    fi
+}
+
+for literal_opener in '$(' '`'; do
+    sample="echo 'a $literal_opener' "'&& echo "x $(echo "a # b") y"; echo tail'
+    assert_scan_1005 "#1005: quoted literal $literal_opener preserves the tail" \
+        strip_shell_comments "$sample" "$sample"
+done
+sample='echo "$(case x in x) echo "a # b" ;; esac)"; echo tail'
+assert_scan_1005 '#1005: case pattern close preserves the tail' strip_shell_comments "$sample" "$sample"
+sample='echo "$(printf "a # b")"'
+assert_scan_1005 '#1005: strip only the outer comment' strip_shell_comments "$sample # tail" "$sample "
+
+for sample in 'echo `echo x # data` $(printf y)' 'echo "`echo x # data` $(printf y)"' \
+              'echo `echo x # data` `printf y`'; do
+    assert_scan_1005 '#1005: both sibling bodies survive a backtick comment' \
+        recorded_bodies_1005 "$sample" $'echo x # data\nprintf y'
+done
+sample='echo "$(printf x) # $(printf y) \\"'
+assert_scan_1005 '#1005: quoted hash with a backslash before the closing quote' \
+    recorded_bodies_1005 "$sample # "'$(printf ignored)' $'printf x\nprintf y'
+sample='echo "x # $(printf y) \\"'
+assert_scan_1005 '#1005: quoted hash before the first substitution' \
+    recorded_bodies_1005 "$sample" 'printf y'
+sample=$'echo "x\n# $(printf y) \\\\"'
+assert_scan_1005 '#1005: the same active quote spans lines' recorded_bodies_1005 "$sample" 'printf y'
+
+# Even active dollar counts expand as PID pairs followed by a plain quote.
+# With an odd count, the unpaired dollar introduces an ANSI-C string.
+for dollars in '$$' '$$$$' '\$' '\$$$'; do
+    sample="echo $dollars'a\\' && printf z; echo 'q'"
+    assert_scan_1005 "#1005: plain quote after $dollars" strip_datasink_literals \
+        "$sample" "echo $dollars'XX' && printf z; echo 'X'"
+done
+for dollars in '$' '$$$' '\$$'; do
+    sample="echo $dollars'a\\'' && printf z; echo 'q'"
+    assert_scan_1005 "#1005: ANSI-C quote after $dollars" strip_datasink_literals \
+        "$sample" "echo $dollars'XXX' && printf z; echo 'X'"
+done
 echo ""
 
 # =========================================================================
