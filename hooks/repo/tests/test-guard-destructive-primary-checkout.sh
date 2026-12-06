@@ -712,6 +712,21 @@ pcm_redir_deny "a backgrounded list does not carry the proof to the next command
 # there and a taken one puts it in the named primary checkout.
 pcm_redir_deny "cd <primary> </missing; commit from a worktree cwd is denied" \
     "cd $PC_REPO </nonexistent-input; git commit -m z" "$PC_WT"
+# Use an input that opens successfully. The dry-run is only passed to the
+# hook as text. Check both directions so a stale or nonexistent cwd is visible.
+for _pcm_dir in "$PC_REPO" "$PC_WT"; do
+    for _pcm_cd in "</dev/null cd $_pcm_dir" "cd </dev/null $_pcm_dir" \
+                   "cd $_pcm_dir </dev/null" "cd ${_pcm_dir}</dev/null"; do
+        if [[ "$_pcm_dir" == "$PC_REPO" ]]; then
+            pc_run "$_pcm_cd && git commit --dry-run" "$PC_WT" "$AGENT"
+            pc_check deny "redirected cd reaches the primary checkout" "$_pcm_cd" 'targeting the PRIMARY checkout'
+        else
+            assert_allow_env "redirected cd reaches the worktree: $_pcm_cd" "$AGENT" \
+                "$_pcm_cd && git commit --dry-run" "$PC_REPO"
+        fi
+    done
+done
+unset _pcm_dir _pcm_cd
 # A failed open fails an && list, so a command it reaches runs in the operand.
 assert_allow_env "cd <worktree> </missing && commit from the primary cwd is allowed" "$AGENT" \
     "cd $PC_WT </nonexistent-input && git commit -m z" "$PC_REPO"
@@ -735,8 +750,19 @@ assert_allow_env "control: cd <worktree>; commit from the primary cwd is allowed
     "cd $PC_WT; git commit -m z" "$PC_REPO"
 assert_allow_env "a later plain cd replaces the unknown directory" "$AGENT" \
     "cd $PC_WT </nonexistent-input; cd $PC_WT; git commit -m z" "$PC_REPO"
-assert_allow_env "an absolute cd on the || branch proves the directory again" "$AGENT" \
+assert_allow_env "both paths of the OR-list establish the same directory" "$AGENT" \
     "cd $PC_WT </nonexistent-input || cd $PC_WT; git commit -m z" "$PC_REPO"
+# Both branches name existing directories. Distinct worktree subdirectories
+# should produce the unresolved-cwd decision whichever path succeeds.
+for _pcm_input in /dev/null "$PC_REPO/missing-input"; do
+    pc_run "cd $PC_WT/src <$_pcm_input || cd $PC_WT; git commit --dry-run" "$PC_REPO" "$AGENT"
+    pc_check deny "distinct OR-list destinations leave the cwd unknown" "$_pcm_input" 'unresolved repository selector'
+done
+unset _pcm_input
+assert_allow_env "equal literal destinations with different quoting agree" "$AGENT" \
+    "cd '$PC_WT' </dev/null || cd $PC_WT; git commit --dry-run" "$PC_REPO"
+pc_run "cd $PC_WT/src </dev/null || (cd $PC_WT) && git commit --dry-run" "$PC_REPO" "$AGENT"
+pc_check deny "a successful fallback subshell leaves its parent cwd uncertain" "$PC_WT" 'unresolved repository selector'
 # A quoted or escaped angle bracket inside the operand is data, not a
 # redirection: its directory stays proven.
 mkdir -p "$PC_WT/redirect>dir"

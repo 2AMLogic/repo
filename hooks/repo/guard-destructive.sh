@@ -16984,11 +16984,12 @@ resolve_primary_mutations() {
 
     # Shell redirections take their operand out of argv wherever they appear.
     # Keep truncating destinations for the separate pathspec-file size check.
-    function pcm_git_words(seg, toks,    raw, type, n, i, m, op, file) {
+    function pcm_command_words(seg, toks,    raw, type, n, i, m, op, file) {
         n = shell_lex(seg, raw, type, 1)
         for (i = 1; i <= n; i++) {
             if (type[i] == "w") { toks[++m] = raw[i]; continue }
             if (type[i] != "r" || type[i+1] != "w") return 0
+            PCM_REDIRECTED = 1
             op = raw[i++]
             if (op ~ /^(>|>\||&>|>&)$/ && !(op == ">&" && raw[i] ~ /^([0-9]+-?|-)$/)) {
                 file = pcm_word(raw[i], "argument")
@@ -17034,22 +17035,15 @@ resolve_primary_mutations() {
         return (dir ~ /^\// ? w[n] : cwd "/" w[n])
     }
 
-    # Whether a segment carries a redirection: shell_lex gives every
-    # redirection operator, wherever it sits and however it is glued to a word,
-    # the type "r". An angle bracket inside quotes or behind a backslash is
-    # data, not one.
-    function pcm_cd_redir(seg,    w, type, n, i) {
-        n = shell_lex(seg, w, type, 1)
-        for (i = 1; i <= n; i++) if (type[i] == "r") return 1
-        return 0
-    }
-
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name, maybe_redirected_cd) {
         if (seg == "") return cwd
         PCM_WRITES = ""
-        if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
-            parsed = pcm_git_words(seg, toks)
+        PCM_REDIRECTED = 0
+        maybe_redirected_cd = (index(seg, "cd") && seg ~ /[<>]/)
+        if ((maybe_redirected_cd || ((index(seg, "git") || index(seg, "gh")) && seg ~ /checkout|switch|commit/)) &&
+            seg !~ /`|[$<>]\(|\$\047/)
+            parsed = pcm_command_words(seg, toks)
         m = parsed
         if (!m) {
             wseg = mask_ws(seg)
@@ -17063,7 +17057,7 @@ resolve_primary_mutations() {
             else if (substr(state[slot], 1, 1) == "E") selectors[name] = substr(state[slot], 2)
         }
         ci = pcm_cmdidx(toks, m, selectors, parsed, cwd)
-        if (ci == 0) return cwd
+        if (ci == 0) return (maybe_redirected_cd && !parsed ? UNKNOWN : cwd)
         can_probe = can_probe && parsed && ci == 1
         if (!can_probe) PCM_WRITES = UNKNOWN
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
@@ -17072,9 +17066,15 @@ resolve_primary_mutations() {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
-            if (m >= 2 && toks[2] != "" && toks[2] != "-") {
-                cdarg = expand_cd_arg(toks[2], home)
+            j = (toks[2] == "--" ? 3 : 2)
+            if (maybe_redirected_cd && !parsed) return UNKNOWN
+            if (PCM_REDIRECTED && (m != j || toks[j] == "-")) return PCM_COND UNKNOWN
+            if (m >= j && toks[j] != "" && toks[j] != "-") {
+                cdarg = expand_cd_arg(toks[j], home)
                 cdclass = strip_cd_quoting(cdarg)
+                if (PCM_REDIRECTED && (cdclass == "" || cdclass ~ /^-/ ||
+                    pcm_word(cdarg, "syntax") == UNKNOWN || pcm_word(cdarg, "literal") == UNKNOWN))
+                    return PCM_COND UNKNOWN
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
             }
@@ -17083,7 +17083,7 @@ resolve_primary_mutations() {
             # then runs in the directory the cd started in. No open is provable,
             # so this directory is only conditional. pcm_text lets the && list
             # joined to the cd rely on it and turns it unknown everywhere else.
-            if (pcm_cd_redir(seg)) return PCM_COND cwd
+            if (PCM_REDIRECTED) return PCM_COND cwd
             return cwd
         }
         # `gh [global flags] pr checkout <N>` (#14973, #15003): gh fetches the
@@ -17144,6 +17144,18 @@ resolve_primary_mutations() {
         return cwd
     }
 
+    # Join the directory on the skipped path with the one left by the fallback.
+    # A redirected fallback keeps its success requirement even when paths agree.
+    function pcm_or_cwd(skipped, fallback,    dest, literal) {
+        dest = (substr(fallback, 1, 1) == PCM_COND ? substr(fallback, 2) : fallback)
+        if (dest == skipped) return fallback
+        literal = pcm_word(dest, "literal")
+        if (literal != UNKNOWN && literal == pcm_word(skipped, "literal") &&
+            pcm_word(dest, "syntax") != UNKNOWN && pcm_word(skipped, "syntax") != UNKNOWN)
+            return fallback
+        return PCM_COND UNKNOWN
+    }
+
     # The literal-assignment bindings and list state (#15003) belong to one
     # command line; a substitution body is a subshell with its own list, so
     # its scan starts clean and gives the outer state back untouched (#15505).
@@ -17194,7 +17206,7 @@ resolve_primary_mutations() {
     # cut back by the parens it closes. A pipeline element or a backgrounded
     # list is a child environment too: the cwd it leaves is not kept.
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, cond, run, held) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, cond, run, held, skipped_cwd) {
         ne = 0
         if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         t = s
@@ -17240,8 +17252,9 @@ resolve_primary_mutations() {
             # the cd is relied on runs in that directory throughout.
             run = scope; held = 0
             cond = (substr(cwd, 1, 1) == PCM_COND)
+            skipped_cwd = (cond ? substr(cwd, 2) : cwd)
             if (cond) {
-                cwd = substr(cwd, 2)
+                cwd = skipped_cwd
                 run = cwd "\037" state[2] "\037" state[3]
                 if (before == "&&" || before == "|") {
                     if (PO[i]) scope = run
@@ -17249,6 +17262,8 @@ resolve_primary_mutations() {
                 } else {
                     cwd = UNKNOWN
                     scope = run = UNKNOWN "\037" state[2] "\037" state[3]
+                    # A fallback subshell cannot establish its parent cwd.
+                    if (before == "||" && PO[i]) ctx = pcm_ctxput(ctx, d - PO[i], run)
                 }
             }
             first_body = k
@@ -17302,6 +17317,7 @@ resolve_primary_mutations() {
             if (cd_cwd != "") probe_after_cd = 1
             else can_probe = (can_probe && (next_op == "&&" || (next_op == ";" && !probe_after_cd)) &&
                               pcm_probe_readonly(seg))
+            if (before == "||" && !PO[i]) nctx = pcm_or_cwd(skipped_cwd, nctx)
             pcm_shell_selectors(bodyseg, state, definite)
             if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
             # What a segment left behind stays as conditional as the cd it ran on.
@@ -17585,6 +17601,7 @@ primary_checkout_is_protected() {
 # on the cd leaves the directory behind it unknown -- the fail-closed path an
 # unresolvable `-C` takes -- except inside the && list joined to the cd: a
 # failed open fails that list, so nothing in it runs in the wrong directory.
+# After a || fallback, both paths must establish the same directory.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
