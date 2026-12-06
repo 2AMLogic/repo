@@ -11413,7 +11413,7 @@ extract_write_targets() {
     # taken before any piece is joined, so a long preamble before a wide
     # expression costs one scan and no string building. WT_BRACED records that
     # at least one expression was expanded.
-    function wt_brace_parts(w, mw, W, MW, n,   r, bp, be, nc, C, A, na, pre, mpre, PW, PMW, np, k, a, b, TW, TMW, nx, XA, XMA, XS, XN, off, tot, i, p) {
+    function wt_brace_parts(w, mw, W, MW, n,   r, bp, be, nc, C, A, MA, na, pre, mpre, PW, PMW, np, k, a, b, TW, TMW, nx, XA, XMA, XS, XN, off, tot, i, p) {
         if (index(w, "$") > 0 || index(w, BQ) > 0) return -1
         r = wt_brace_find(w, C)
         if (r < 0) return -1
@@ -11435,6 +11435,7 @@ extract_write_targets() {
             for (k = 1; k <= nc + 1; k++) {
                 b = (k <= nc) ? C[k] : be
                 A[++na] = substr(w, a + 1, b - a - 1)
+                MA[na] = substr(mw, a + 1, b - a - 1)
                 a = b
             }
         } else {
@@ -11445,7 +11446,8 @@ extract_write_targets() {
         tot = 0
         for (k = 1; k <= na; k++) {
             split("", TW); split("", TMW)
-            nx = wt_brace_parts(A[k], A[k], TW, TMW, 0)
+            # Generated sequence elements are unquoted letters or numbers.
+            nx = wt_brace_parts(A[k], (nc > 0 ? MA[k] : A[k]), TW, TMW, 0)
             if (nx < 0) return -1
             for (i = 1; i <= nx; i++) { XA[++off] = TW[i]; XMA[off] = TMW[i] }
             XS[k] = off - nx + 1
@@ -12093,9 +12095,20 @@ extract_write_targets() {
             if (cidx <= m) {
                 nw = wt_cmd_words(toks[cidx], mtoks[cidx], CW, CMW)
                 if (nw != 1 || CW[1] != toks[cidx]) {
-                    for (j = m; j > cidx; j--) {
-                        toks[j + nw - 1] = toks[j]
-                        mtoks[j + nw - 1] = mtoks[j]
+                    # Move the suffix toward the empty slots so each source
+                    # token and its quote mask survive until they are copied.
+                    if (nw == 0) {
+                        for (j = cidx + 1; j <= m; j++) {
+                            toks[j - 1] = toks[j]
+                            mtoks[j - 1] = mtoks[j]
+                        }
+                        delete toks[m]
+                        delete mtoks[m]
+                    } else if (nw > 1) {
+                        for (j = m; j > cidx; j--) {
+                            toks[j + nw - 1] = toks[j]
+                            mtoks[j + nw - 1] = mtoks[j]
+                        }
                     }
                     for (j = 1; j <= nw; j++) {
                         toks[cidx + j - 1] = CW[j]

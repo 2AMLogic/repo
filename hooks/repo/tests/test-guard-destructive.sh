@@ -10973,6 +10973,8 @@ _1012_deny=(
     "{\"cp\",x} /tmp/src.txt $WTC1012_MAIN/|brace list holding a quoted cp|"
     "{cp,x} /tmp/src.txt $WTC1012_MAIN/e.sh|brace list, file destination|e.sh"
     "{,cp} /tmp/src.txt $WTC1012_MAIN/e.sh|brace list with an empty first alternative|e.sh"
+    "{,} true >$WTC1012_MAIN/out ok|empty expansion before a redirection with a trailing argument|out"
+    "{,} cp /tmp/src.txt $WTC1012_MAIN/copy.txt|empty expansion before cp|copy.txt"
     "c{p,x} /tmp/src.txt $WTC1012_MAIN/e.sh|brace list with a preamble|e.sh"
     "{c{p,q},x} /tmp/src.txt $WTC1012_MAIN/e.sh|nested brace list|e.sh"
     "c{p..r} /tmp/src.txt $WTC1012_MAIN/e.sh|letter sequence with a preamble|e.sh"
@@ -11071,6 +11073,8 @@ assert_allow "#1012: cp behind a blank-bearing assignment into the acting worktr
     "X='a b' cp /tmp/src.txt $WTC1012_WT/ok.sh" "$WTC1012_WT"
 assert_allow "#1012: brace-list cp into the acting worktree allows" \
     "{cp,x} /tmp/src.txt $WTC1012_WT/ok.sh" "$WTC1012_WT"
+assert_allow "#1012: cp after an empty expansion into the acting worktree allows" \
+    "{,} cp /tmp/src.txt $WTC1012_WT/copy.txt" "$WTC1012_WT"
 
 # ---- (f) Same-command variables keep their rules around a blank-bearing
 # ---- assignment: a static literal still resolves and is judged, a proven
@@ -11086,6 +11090,8 @@ assert_deny_tag "#1012: an unassigned variable after a blank-bearing assignment 
 # ---- the verdict it had.
 assert_allow "#1012: the brace-list idiom as double-quoted echo data is inert" \
     "echo \"{cp,ls} /tmp/src.txt $WTC1012_MAIN/e.sh\"" "$WTC1012_WT"
+assert_allow "#1012: a quoted greater-than sign in a brace alternative stays data" \
+    "{true,\">$WTC1012_MAIN/out\"} ok" "$WTC1012_WT"
 assert_allow "#1012: the brace-list idiom in a comment is inert" \
     "echo hi # {cp,ls} /tmp/src.txt $WTC1012_MAIN/" "$WTC1012_WT"
 assert_allow "#1012: quoted braces are literal and allow" \
