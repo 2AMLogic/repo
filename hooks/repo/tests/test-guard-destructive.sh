@@ -10889,6 +10889,12 @@ assert_deny_tag "#949: write marker inside a 'V=/x && python3' heredoc denies as
 # other language. This read-only Python comparison is safe from either cwd.
 wc949 allow "bash --version && python3 - <<'EOF'" "print(2 > 1)"
 wc949 allow "printf '%s' '<<UNUSED' && python3 - <<'EOF'" "print(2 > 1)"
+wc949 allow "python3 - <<'EOF' # compare \`scores\`" 'print(2 > 1)'
+wc949 allow "printf '%s' '\`scores\`' && cat <<'EOF'" 'level > threshold'
+wc949 allow "cat <<'EOF'; stamp=\$(date +%F)" 'level > threshold'
+wc949 allow "<<'EOF'" 'level > threshold'
+wc949 allow "V=/x <<'EOF'" 'level > threshold'
+wc949 allow ": <<'EOF'" 'level > threshold'
 # ---- (g) The fail-closed tail (loom#5226) still holds where it was meant to:
 # ---- a command word that resolves to no name keeps its body visible.
 wc949 deny "\$SHELL <<'EOF'" "$_wc949_live"
@@ -10945,8 +10951,21 @@ unresolvable => { printf fixture; } <<'EOF'
 unresolvable => python3 --version && "$INTERP" <<'EOF'
 unresolvable => python3 <<'EOF' | "$INTERP"
 none => V=$(pwd) && cat <<'EOF'
+none => stamp=$(printf '%s' "$(date +%F)") && cat <<'EOF'
+none => printf '%s' $'it\'s a `score`' && cat <<'EOF'
+structured => python3 - <<'EOF' # compare `scores` with $(
+shell => cat <<'EOF' | bash # compare `scores`
+unresolvable => `command -v bash` <<'EOF'
+unresolvable => cat <<'EOF' | "$(command -v bash)"
+none => <<'EOF'
+none => V=/x <<'EOF'
+none => : <<'EOF'
+shell => <<'EOF' | bash
+unresolvable => cat <<'EOF' |
 none => gh pr comment 1 --body "$(cat <<'EOF'
+none => gh pr comment 1 --body "$(cat <<'EOF' # prose
 shell => eval "$(cat <<'EOF'
+shell => eval "$(cat <<'EOF' # script
 shell => cat <<'EOF' | sudo -u nobody bash
 unresolvable => $SHELL <<'EOF'
 unresolvable => $(which bash) <<'EOF'

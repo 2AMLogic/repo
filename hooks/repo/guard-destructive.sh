@@ -9339,7 +9339,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function _interp_command_kind(words, n,   i, j, base, opts, args, saw_command) {
+function _interp_command_kind(words, n, has_redir,   i, j, base, opts, args, saw_command) {
     for (i = 1; i <= n; i++) args[i] = cw_unq(words[i])
     for (i = 1; i <= n; i++) {
         if (cw_assignment(words[i])) continue
@@ -9359,26 +9359,21 @@ function _interp_command_kind(words, n,   i, j, base, opts, args, saw_command) {
         if (j == i) return "" # ordinary named sink
         i = j - 1
     }
-    return (n && !saw_command) ? "" : "unresolvable"
+    # Assignments and redirections alone supply no command to read the body.
+    return (!saw_command && (n || has_redir)) ? "" : "unresolvable"
 }
-function interpreter_opener_kind(line, p,   before, tail, n, i, first, found, tok, typ, words, m, kind, result) {
+function interpreter_opener_kind(line, p,   before, tail, n, i, first, found, tok, typ, words, m, has_redir, kind, result) {
     # A simple cat capture passes the body as an argument to the enclosing
     # command. Keep eval/shell captures visible and ordinary text options inert.
     before = substr(line, 1, p - 1)
     tail = substr(line, p)
     if (match(before, /"?([$][(]|`)[ \t]*cat[ \t]*$/)) {
         before = substr(before, 1, RSTART - 1)
-        if (tail !~ /^<<-?[ \t]*[\047\042]?[A-Za-z0-9_]+[\047\042]?[ \t]*$/) return "unresolvable"
+        if (tail !~ /^<<-?[ \t]*[\047\042]?[A-Za-z0-9_]+[\047\042]?([ \t]+#.*)?[ \t]*$/) return "unresolvable"
         before = before "$capture "
+        line = before tail
+        p = length(before) + 1
     }
-    # The word lexer expects substitutions to have been extracted by its
-    # caller. A simple substitution is one dynamic word. With nested syntax
-    # or backticks the receiver is uncertain, so keep shell scanning.
-    gsub(/[$][(][A-Za-z0-9_.\/ \t-]+[)]/, "$dynamic", before)
-    gsub(/[$][(][A-Za-z0-9_.\/ \t-]+[)]/, "$dynamic", tail)
-    line = before tail
-    p = length(before) + 1
-    if (index(line, "$(") || index(line, "`")) return "unresolvable"
     n = shell_lex(line, tok, typ, 1, 0, 0, p)
     first = 1
     for (i = 1; i <= n; i++) {
@@ -9391,15 +9386,17 @@ function interpreter_opener_kind(line, p,   before, tail, n, i, first, found, to
         if (typ[i] == "w") { words[++m] = tok[i]; continue }
         if (typ[i] == "r" || typ[i] == "h") {
             if (typ[++i] != "w") return "unresolvable"
+            has_redir = 1
             continue
         }
-        kind = _interp_command_kind(words, m)
+        kind = _interp_command_kind(words, m, has_redir)
         if (kind == "shell" || kind == "unresolvable") return kind
         if (kind == "structured") result = kind
         if (tok[i] ~ /^[()]$/) return "unresolvable"
         if (tok[i] != "|" && tok[i] != "|&") break
         delete words
         m = 0
+        has_redir = 0
     }
     return result
 }
@@ -10046,15 +10043,73 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 # distinguish a stderr pipeline from a list boundary.
 # The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
 _SHELL_LEX_AWK='
-function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_at,   n, i, c, cur, q, cnt, op, C, SQ, DQ) {
+# Position of the character that ENDS a substitution whose body starts at
+# i: the ")" closing a "$(" (quotes tracked, parens nested), or the
+# backquote closing an old-style span -- there the first unescaped
+# backquote ends it and quote characters inside carry no meaning.
+# A zero result means the end is missing or ambiguous in heredoc mode.
+# s is walked by index into C, the per-character array of s that the
+# caller built with split(s, C, ""), passed by reference and never
+# rebuilt here: the recursive calls below run on the same s. Not
+# substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
+function shell_subst_end(s, i, kind, C, heredoc_depth,    n, c, st, dep, j, SQ, DQ, next_depth) {
+    if (heredoc_depth > 32) return 0
+    next_depth = (heredoc_depth ? heredoc_depth + 1 : 0)
+    SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+    n = length(s); st = ""; dep = 0
+    while (i <= n) {
+        c = C[i]
+        if (st == SQ) { if (c == SQ) st = ""; i++; continue }
+        if (c == "\\") { i += 2; continue }
+        if (kind == "`") {
+            if (c == "`") return i
+            i++
+            continue
+        }
+        # A heredoc pipeline needs a proven word boundary. These constructs
+        # require shell grammar beyond balancing quotes and parentheses.
+        if (heredoc_depth && st == "" && (c == "#" || (c == "<" && C[i+1] == "<") ||
+            (c == "$" && (C[i+1] == "{" || C[i+1] == SQ)) ||
+            (c == "c" && substr(s, i, 4) == "case" && C[i+4] ~ /[ \t\n<>]/))) return 0
+        if (c == "`" || (c == "$" && C[i+1] == "(")) {
+            if (c == "`") j = shell_subst_end(s, i + 1, "`", C, next_depth)
+            else j = shell_subst_end(s, i + 2, ")", C, next_depth)
+            if (!j) return 0
+            i = j + 1
+            continue
+        }
+        if (c == DQ) { st = (st == DQ ? "" : DQ); i++; continue }
+        if (st == DQ) { i++; continue }
+        if (c == SQ) { st = SQ; i++; continue }
+        if (c == "(") { dep++; i++; continue }
+        if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
+        i++
+    }
+    return 0
+}
+
+function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_at,   n, i, c, cur, q, cnt, op, C, SQ, DQ, endpos) {
     SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
     n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
     while (i <= n) {
         c = C[i]
+        if (heredoc_at && q == "" && c == "$" && C[i+1] == SQ) {
+            q = "ansi"; cur = cur c SQ; i += 2; continue
+        }
+        if (heredoc_at && (q == "" || q == DQ) && (c == "`" || (c == "$" && C[i+1] == "("))) {
+            # Keep substitutions within their word. Only their position as a
+            # command word can make the receiver dynamic.
+            if (c == "`") endpos = shell_subst_end(s, i + 1, "`", C, 1)
+            else endpos = shell_subst_end(s, i + 2, ")", C, 1)
+            if (!endpos) return -1
+            cur = cur "$dynamic"
+            i = endpos + 1
+            continue
+        }
         if (q != "") {
             cur = cur c
-            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
-            if (c == q) q = ""
+            if ((q == DQ || q == "ansi") && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
+            if (c == q || (q == "ansi" && c == SQ)) q = ""
             i++; continue
         }
         if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
@@ -10094,6 +10149,8 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_a
             }
             else { tok[cnt] = c; i++ }
             typ[cnt] = "s"
+            # Commands after the receiving pipeline cannot read this heredoc.
+            if (heredoc_at && i > heredoc_at && tok[cnt] != "|" && tok[cnt] != "|&") break
             continue
         }
         cur = cur c; i++
@@ -16207,8 +16264,6 @@ resolve_primary_mutations() {
     printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" PCM_START_CWD="$2" \
         LC_ALL=C awk -v home="$HOME" \
         "$_HASLIVESUBST_AWK""$_PCM_LEX_AWK""$_SHELL_LEX_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
-    # ---- command substitutions (#15505); see the header above ----
-    #
     # mode of the text being scanned:
     #   0  not expanded by the shell -- the body of a heredoc with a QUOTED
     #      delimiter: segments only, exactly as before #15505
@@ -16216,44 +16271,6 @@ resolve_primary_mutations() {
     #   2  expanded by the shell with quote characters as DATA -- the body of
     #      a heredoc with an unquoted delimiter, or an arithmetic expansion
     # depth counts substitution nesting and is bounded by PCM_MAXD.
-
-    # Position of the character that ENDS a substitution whose body starts at
-    # i: the ")" closing a "$(" (quotes tracked, parens nested), or the
-    # backquote closing an old-style span -- there the first unescaped
-    # backquote ends it and quote characters inside carry no meaning.
-    # 0 = unterminated in s.
-    # s is walked by index into C, the per-character array of s that the
-    # caller built with split(s, C, ""), passed by reference and never
-    # rebuilt here: the recursive calls below run on the same s. Not
-    # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
-    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
-        n = length(s); st = ""; dep = 0
-        while (i <= n) {
-            c = C[i]
-            if (st == SQ) { if (c == SQ) st = ""; i++; continue }
-            if (c == "\\") { i += 2; continue }
-            if (kind == "`") {
-                if (c == "`") return i
-                i++
-                continue
-            }
-            if (st == DQ) {
-                if (c == DQ) st = ""
-                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
-                i++
-                continue
-            }
-            if (c == SQ) { st = SQ; i++; continue }
-            if (c == DQ) { st = DQ; i++; continue }
-            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "(") { dep++; i++; continue }
-            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
-            i++
-        }
-        return 0
-    }
 
     # Queue, for the lines that follow, the heredoc whose opener starts at the
     # head of t (`<<` or `<<-`). The delimiter is the whole shell word: any
@@ -16307,7 +16324,7 @@ resolve_primary_mutations() {
     #   B[k, "t"]  the body (all that is left of s when it is unterminated)
     # A process substitution (`<( ... )`, `>( ... )`) runs its body exactly as
     # a command substitution does, so it is collected with them (#15523).
-    # pcm_close finds each end. Entries are appended from index base (a
+    # shell_subst_end finds each end. Entries are appended from index base (a
     # recursive call for an arithmetic expansion must not overwrite the
     # entries already found). Returns the number of entries.
     function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
@@ -16339,7 +16356,7 @@ resolve_primary_mutations() {
                 }
             }
             if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((" \
-               && (ac = pcm_close(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
+               && (ac = shell_subst_end(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
                 # An arithmetic expansion is not a command; a substitution
                 # nested in one is, and runs in the same cwd.
                 k0 = ne + 1
@@ -16353,7 +16370,7 @@ resolve_primary_mutations() {
             else if (c == "`") { kind = "`"; pfrom = i + 1 }
             else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
             if (kind == "") { i++; continue }
-            j = pcm_close(s, pfrom, kind, C)
+            j = shell_subst_end(s, pfrom, kind, C)
             ne++
             B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
             B[ne, "e"] = (j == 0) ? n + 1 : j
@@ -16454,16 +16471,16 @@ resolve_primary_mutations() {
                 continue
             }
             if (c == "\\") { i += 2; continue }
-            if (c == "`") { j = pcm_close(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
-            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = pcm_close(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
+            if (c == "`") { j = shell_subst_end(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
+            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = shell_subst_end(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = shell_subst_end(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (mode != 2) {
                 if (st == DQ) { if (c == DQ) st = ""; continue }
                 if (c == SQ) { st = SQ; continue }
                 if (c == DQ) { st = DQ; continue }
                 if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
             }
-            if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
+            if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = shell_subst_end(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (c == "(") PCM_PO++
             else if (c == ")") PCM_PC++
         }
@@ -17122,8 +17139,8 @@ resolve_primary_mutations() {
     function pcm_frame(line,    f, j, fmode, C) {
         while (PCM_CUR > 0 && line != "") {
             f = PCM_CUR
-            split(line, C, "")   # pcm_close indexes C (#16267)
-            j = pcm_close(line, 1, PCM_FK[f], C)
+            split(line, C, "")   # shell_subst_end indexes C (#16267)
+            j = shell_subst_end(line, 1, PCM_FK[f], C)
             # A frame inside an unquoted heredoc body holds shell code: live
             # text, quotes and all. Any other frame may hold a heredoc of its
             # own, whose body lines keep the mode of their delimiter.
