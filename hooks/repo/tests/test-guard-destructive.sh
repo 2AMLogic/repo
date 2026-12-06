@@ -10801,6 +10801,197 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: a shell comment inside a \$( ) body hides the write after it (issue #980) ---${NC}"
+# =========================================================================
+# A comment runs to the end of its line, so in
+#     x=$(echo hi # don't
+#     )
+#     cp /tmp/src.txt <main>/e.sh
+# the `)` closes the substitution and the cp is a live top-level command (bash
+# 5.2.21 creates the file). Every lexer in extract_write_targets() tracked
+# quotes and nothing else, so the apostrophe in the comment opened a span the
+# shell never opened: subst_depth() never closed the substitution, qsplit()
+# paired that apostrophe with a later one, and mask_ws() masked the whitespace
+# after it, so `cp /tmp/src.txt <main>/e.sh` arrived as ONE token and `cp` was
+# never a command word. `# plain` denied; only the apostrophe made the
+# difference. COMMAND_NO_COMMENT cannot help: its stripper stops at a `$( )`,
+# a backtick and a heredoc opener, and the #968 top-level blanker is depth 0
+# only. Teaching subst_depth() alone is not enough either: mask_ws() and
+# mask_gt() keep their own quote state, and still opened the span.
+#
+# Fix: blank_subst_comments() in hooks/repo/guard-destructive.sh runs before
+# any lexer in extract_write_targets() reads the buffer and replaces every
+# comment that sits inside a `$( )`/backtick body with same-length spaces. It
+# asks subst_depth() (in its opt-in comment mode) where the comments are, so
+# there is ONE model of the rule: an unescaped `#` that starts a word in
+# UNQUOTED context — at the start of a body, or after a blank, newline, `;`,
+# `&`, `|`, `<`, `>`, `(`, an opening backtick, a line continuation, or the
+# `)` that closed a plain `(`. A `#` anywhere else is an ordinary byte:
+# `a#b`, `X=#v`, `$#`, `${#v}`, a `\#`, an escaped blank or `;`, the `)` of a
+# `$( )`, the close of a backtick, anything inside quotes or inside `${ … }`.
+# A `$( )`/backtick opened inside the comment is copied unchanged, because in
+# an unquoted-delimiter heredoc body the OUTER shell expands it (#5351).
+#
+# The "floor" rows below each pin one refusal: blanking there would hide a
+# write that really runs. The allow rows pin the other direction: comment
+# text is not scanned, and a genuinely quoted span keeps its verdict.
+read -r WTC980_MAIN WTC980_WT <<< "$(make_wt_confinement_repo)"
+NL980=$'\n'
+TAB980=$'\t'
+WTC980_E="$WTC980_MAIN/e.sh"
+
+# wtc980_deny <description> <line>... — the arguments become the lines of one
+# command issued from the managed worktree; assert the guard denies with the
+# worktree-write-confinement tag and names <main>/e.sh.
+wtc980_deny() {
+    local desc="$1" cmd="" l
+    shift
+    for l in "$@"; do cmd="$cmd$l$NL980"; done
+    assert_deny_tag_target "$desc" "${cmd%"$NL980"}" "$WTC980_WT" \
+        "worktree-write-confinement" "$WTC980_E"
+}
+
+# wtc980_floor <description> <line>... — same shape; assert the guard still
+# denies with the worktree-write-confinement tag. The floor pins the VERDICT
+# only: on one line the `)` that closes the body can stay glued to the target
+# the deny names (`…/e.sh)`), with or without this change.
+wtc980_floor() {
+    local desc="$1" cmd="" l
+    shift
+    for l in "$@"; do cmd="$cmd$l$NL980"; done
+    assert_deny_tag "$desc" "${cmd%"$NL980"}" "$WTC980_WT" "worktree-write-confinement"
+}
+
+# ---- (a) The reported row in every write idiom, and the plain-comment control.
+wtc980_deny "#980: \"x=\$(echo hi # don't)\" then cp into the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980 control: \"x=\$(echo hi # plain)\" then cp keeps denying naming the path" \
+    "x=\$(echo hi # plain" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: \"x=\$(echo hi # don't)\" then '>' into the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "id > $WTC980_E"
+wtc980_deny "#980: \"x=\$(echo hi # don't)\" then '>>' into the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "id >> $WTC980_E"
+wtc980_deny "#980: \"x=\$(echo hi # don't)\" then tee into the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "id | tee $WTC980_E"
+wtc980_deny "#980: \"x=\$(echo hi # don't)\" then mv into the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "mv /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: \"x=\$(echo hi # don't)\" then sed -i into the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "sed -i s/a/b/ $WTC980_E"
+wtc980_deny "#980: \"x=\$(echo hi # don't)\" then install into the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "install /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: \"x=\$(echo hi # don't)\" then mkdir in the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "mkdir $WTC980_E"
+
+# ---- (b) Where the comment sits and what it holds.
+wtc980_deny "#980: the comment is the first thing in the body" \
+    "x=\$(# don't" "echo hi)" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: a double quote in the comment" \
+    "x=\$(echo hi # say \"ok" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: both quote kinds in the comment" \
+    "x=\$(echo hi # it's \"both\"" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: parentheses in the comment" \
+    "x=\$(echo hi # (note) don't" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: a comment-only line, the usual multi-line spelling" \
+    "files=\$(" "  # don't touch the main checkout" "  ls dir" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: a tab before the hash" \
+    "x=\$(echo hi${TAB980}# don't" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: the cp runs inside the body on the line after the comment" \
+    "x=\$(echo hi # don't" "echo x; cp /tmp/src.txt $WTC980_E" ")"
+wtc980_deny "#980: a double-quoted substitution" \
+    "echo \"\$(echo hi # it's)\"" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: the comment follows a subshell in the body" \
+    "x=\$( (echo hi) # don't" "echo more)" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: the comment is glued to a plain paren's close" \
+    "x=\$( (echo hi)# don't" "echo more)" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: the comment apostrophe pairs with a later one; cp after ';' still denies" \
+    "x=\$(echo hi # don't" ")" "cp /tmp/src.txt $WTC980_E; echo \"it's fine\""
+wtc980_deny "#980: the comment apostrophe pairs with a later one; '|' before tee still denies" \
+    "x=\$(echo hi # don't" ")" "id | tee $WTC980_E; echo \"it's fine\""
+wtc980_deny "#980: the cp follows the close on the same line" \
+    "x=\$(echo hi # don't" "); cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: the cp follows the close after '&&'" \
+    "x=\$(echo hi # don't" ") && cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: a relative write after a cd into the main checkout denies naming the path" \
+    "x=\$(echo hi # don't" ")" "cd $WTC980_MAIN; cp /tmp/src.txt e.sh"
+wtc980_deny "#980: the comment starts on a continued line" \
+    "x=\$(echo hi \\" "# don't" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: a hash after '\${v:-…}' is still a comment once the braces close" \
+    "x=\$(echo \${v:-\"a # b\"} # don't" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: a substitution inside a shell-fed heredoc body" \
+    "bash <<'EOF'" "x=\$(echo hi # don't" ")" "cp /tmp/src.txt $WTC980_E" "EOF"
+wtc980_deny "#980: a nested substitution inside double quotes, closed on the next line" \
+    "x=\$(echo \"\$(echo hi # don't" ")\"" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: a literal backslash ends the line before the comment" \
+    "x=\$(echo hi \\\\" "# don't" ")" "cp /tmp/src.txt $WTC980_E"
+wtc980_deny "#980: a live substitution glued to a backtick close on the comment's line" \
+    "x=\`echo hi # don't\`\$(cp /tmp/src.txt $WTC980_E)"
+wtc980_deny "#980: the comment apostrophe pairs with a quoted redirect target" \
+    "x=\$(echo hi # don't" ")" "id > '$WTC980_E'"
+
+# ---- (c) Floor: a hash that is NOT a comment start. Blank any of these and
+# ---- the cp that follows it on the same line disappears.
+wtc980_floor "#980 floor: a mid-word hash (a#b) is not a comment" \
+    "x=\$(echo a#b; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a hash after '=' (X=#v) is not a comment" \
+    "x=\$(X=#v; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a backslash-escaped hash is not a comment" \
+    "x=\$(echo a \\#b; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a hash after an escaped blank is not a comment" \
+    "x=\$(echo a\\ #b; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a hash after an escaped ';' is not a comment" \
+    "x=\$(echo a\\;#b; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a hash after the ')' of a nested \$( ) is not a comment" \
+    "x=\$(echo \$(echo x)#y; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a hash after a backtick's close is not a comment" \
+    "x=\$(echo \`echo x\`#y; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: \$# and \${#v} are not comments" \
+    "x=\$(echo \${#v} \$#; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a hash inside double quotes in the body is not a comment" \
+    "x=\$(echo \"a # b\"; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a hash inside single quotes in the body is not a comment" \
+    "x=\$(echo 'a # b'; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a hash inside \${v:-a # b} is data" \
+    "x=\$(echo \${v:-a # b}; cp /tmp/src.txt $WTC980_E)"
+wtc980_floor "#980 floor: a \$( ) after a hash in an unquoted heredoc opened inside the body still denies" \
+    "x=\$(cat <<EOF" "hello # world \$(cp /tmp/src.txt $WTC980_E)" "EOF" ")"
+wtc980_floor "#980 floor: a \$( ) after a hash and an apostrophe in a shell-fed heredoc inside the body still denies" \
+    "x=\$(bash <<EOF" "# don't \$(cp /tmp/src.txt $WTC980_E)" "EOF" ")"
+
+# ---- (d) A genuinely single-quoted span in a substitution keeps its verdict
+# ---- (the #539 family still denies; nothing here is a comment).
+assert_deny_tag_target "#980 control (#539): a quoted paren before a cp still denies" \
+    "echo \"\$(printf \")\" )\" && cp /tmp/src.txt $WTC980_E; echo \"z\"" "$WTC980_WT" \
+    "worktree-write-confinement" "$WTC980_E"
+assert_deny_tag_target "#980 control (#539): a single-quoted paren across a newline still denies" \
+    "x=\$(echo ')'$NL980)$NL980""cp /tmp/src.txt $WTC980_E" "$WTC980_WT" \
+    "worktree-write-confinement" "$WTC980_E"
+assert_deny_tag "#980 control: a single-quoted span across a newline keeps the cwd unknown for a relative write" \
+    "x=\$(echo 'multi${NL980}line it is'${NL980})${NL980}cp /tmp/src.txt ./ok.sh" "$WTC980_WT" \
+    "worktree-write-confinement-unknown-cwd"
+assert_deny_tag_target "#980 control: a backtick body's comment apostrophe still denies" \
+    "x=\`echo hi # don't\`$NL980""cp /tmp/src.txt $WTC980_E" "$WTC980_WT" \
+    "worktree-write-confinement" "$WTC980_E"
+
+# ---- (e) Allow controls: nothing here writes outside the acting worktree.
+assert_allow "#980: a cp inside the acting worktree after the comment allows" \
+    "x=\$(echo hi # don't${NL980})${NL980}cp /tmp/src.txt ./ok.sh" "$WTC980_WT"
+assert_allow "#980: a hash inside a single-quoted span in the body is data" \
+    "V=\$(echo '#tag'); cp /tmp/src.txt ./ok.sh" "$WTC980_WT"
+assert_allow "#980: a '>' inside the comment is data" \
+    "x=\$(echo hi # a > b${NL980})${NL980}cp /tmp/src.txt ./ok.sh" "$WTC980_WT"
+assert_allow "#980: a single-quoted span across a newline before a worktree write allows" \
+    "x=\$(echo 'multi${NL980}line it is'${NL980})${NL980}cp /tmp/src.txt $WTC980_WT/ok.sh" "$WTC980_WT"
+assert_allow "#980: a worktree write with a trailing comment after the substitution allows" \
+    "x=\$(echo hi)${NL980}cp /tmp/src.txt ./ok.sh # note" "$WTC980_WT"
+assert_allow "#980: a write idiom that exists only inside the comment is comment text" \
+    "x=\$(echo hi # ; cp /tmp/src.txt $WTC980_E${NL980})" "$WTC980_WT"
+assert_allow "#980: a '>' that exists only inside the comment is comment text" \
+    "x=\$(echo hi # id > $WTC980_E${NL980})${NL980}echo done" "$WTC980_WT"
+
+rm -rf "$WTC980_MAIN"
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \

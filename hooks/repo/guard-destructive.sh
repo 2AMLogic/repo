@@ -1670,7 +1670,85 @@ function bs_escaped(s, i,   bs, p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+#
+# COMMENTS inside an open substitution (repo#980) — OPT-IN, via the CMT_MODE
+# global, so that every other consumer of this depth keeps its byte-for-byte
+# pre-#980 walk. Only blank_subst_comments() below turns it on.
+#
+# A comment runs to the end of its line and none of it is syntax, but this
+# walk tracked quotes and nothing else, so an apostrophe in one opened an inner
+# span the inner shell never opened. From a worktree cwd (S = the apostrophe,
+# which this single-quoted awk source cannot hold literally):
+#   x=$(echo hi # donS
+#   )
+#   cp /tmp/src.txt <main>/e.sh
+# really runs the cp — the `)` closes the substitution — yet the walk left the
+# span open, the `)` stayed literal and every later byte sat at depth > 0.
+# `# plain` denied; only the apostrophe made the difference.
+#
+# In comment mode an unescaped `#` at the start of a word, in UNQUOTED context
+# at depth > 0, begins a comment that ends at the next newline. cmt_word_start()
+# below is the whole word-start rule (measured on bash 5.2.21). Inside the
+# comment:
+#   - quote characters, parens and every other byte are INERT: `q[i]` is 1, so
+#     subst_inner()/subst_heads() never read a separator there as live;
+#   - a `$(` or a backtick STILL opens a nested level. In a real comment that
+#     is text, but in the body of an unquoted-delimiter heredoc — which
+#     mask_heredoc_bodies_selective() (#5351) deliberately leaves visible to
+#     the write scan — the OUTER shell expands it and never looks at `#`, so
+#     `# world $(cp … <main>/e.sh)` really runs the cp. Treating it as live
+#     everywhere keeps that deny and costs only a false positive on a real
+#     comment holding a write idiom, exactly the verdict the pre-#980 walk
+#     already gave;
+#   - `${ … }` is one word: while its braces are open no `#` is a comment
+#     start (`${v:-a # b}; cp …` really runs the cp), so brace[dep] counts the
+#     `${`/`}` pairs of this level and an unclosed `${` simply leaves comment
+#     recognition off for the rest of the level.
+#
+# SAFETY DIRECTION. The comment map this produces is consumed in ONE place,
+# blank_subst_comments(), and nothing else changes unless CMT_MODE is set.
+# Blank a `#` that bash does not take as a comment start and the rest of its
+# line disappears from the scan, so the word-start test is deliberately exact
+# where bash was measured and REFUSES everywhere else (a `)` that closed a
+# `$( )` or a backtick, a closing quote, `}`, any ordinary byte, an escaped
+# byte, anything inside quotes or `${ … }`): an unrecognised comment leaves
+# the pre-#980 input in place, which is the state this fix started from.
+# A substitution opened inside a comment and still open at its newline is
+# over-approximated as live: its level simply never closes, so every later
+# separator still starts an inner segment — the #436 fail-closed path.
+#
+# The optional 5th argument receives the comment map: cm[i] = 1 for every byte
+# of comment text AT ITS OWN DEPTH. Bytes of a nested substitution opened
+# inside the comment carry the deeper depth and are NOT marked, which is what
+# keeps them visible to the blanker.
+#
+# cmt_word_start(s, i, kc) — does the unescaped `#` at byte i of s begin a
+# comment? bash starts one only where a new WORD may begin:
+#   - the byte before it, looking past a line continuation (`\` + newline
+#     joins two lines and belongs to no word), is an unescaped blank, newline,
+#     `;`, `&`, `|`, `<` or `>`;
+#   - or that byte is `(`: the first byte of a `$( )` body, or the first after
+#     a plain `(`. `$(#b` and `(#b` are comments;
+#   - or it is an OPENING backtick (kc records no close there);
+#   - or it is the `)` that closed a PLAIN `(` (kc == "p"): `(echo a)#b` is a
+#     comment. The `)` that closed a `$( )`, a `$(( ))` or a backtick is not —
+#     `$(echo x)#foo` prints `x#foo`, the word simply runs on.
+# Every other byte means mid-word: `a#b`, `X=#v`, `$#`, `${#v}`, `a\ #b`,
+# `a\;#b`, `}#b`, `"a"#b`. kc[] is the span kind each closing `)`/backtick
+# ended, recorded by subst_depth() as it walks.
+function cmt_word_start(s, i, kc,   p, c, BQ) {
+    BQ = sprintf("%c", 96)   # backtick
+    p = i - 1
+    while (p >= 2 && substr(s, p, 1) == "\n" && substr(s, p - 1, 1) == "\\" && !bs_escaped(s, p - 1)) p -= 2
+    if (p < 1) return 0
+    if (bs_escaped(s, p)) return 0
+    c = substr(s, p, 1)
+    if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "<" || c == ">" || c == "(") return 1
+    if (c == ")") return (kc[p] == "p")
+    if (c == BQ) return (kc[p] != "B")
+    return 0
+}
+function subst_depth(s, d, q, C, cm,   n, i, c, j, dep, kind, qs, inq, SQ, DQ, BQ, cmk, kc, brace) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1678,11 +1756,37 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     split("", d)
     split("", q)
     split("", kind)
-    split("", qs)            # qs[k] — inner-shell open quote char at depth k
+    split("", qs)            # qs[k]    — inner-shell open quote char at depth k
+    split("", cmk)           # cmk[k]   — newline index ending the comment open at depth k
+    split("", kc)            # kc[i]    — span kind a closing `)`/backtick at byte i ended
+    split("", brace)         # brace[k] — open `${` pairs at depth k (comment mode)
+    split("", cm)            # cm[i]    — byte i is comment text at its own depth
     dep = 0
     i = 1
     while (i <= n) {
         c = C[i]
+        # Comment inside an open substitution (repo#980; see the header).
+        if (CMT_MODE && dep > 0 && qs[dep] == "") {
+            if (i < cmk[dep] + 0) {
+                # Comment text. Only a live `$(`/backtick opener falls through
+                # to the nesting handling below; every other byte is inert.
+                if (!(!bs_escaped(s, i) && ((c == "$" && i < n && C[i + 1] == "(") || c == BQ))) {
+                    d[i] = dep; q[i] = 1; cm[i] = 1; i++
+                    continue
+                }
+            } else {
+                # `${ … }` is one word: its blanks do not start a word.
+                if (!bs_escaped(s, i) && c == "$" && i < n && C[i + 1] == "{") brace[dep]++
+                if (!bs_escaped(s, i) && c == "}" && brace[dep] + 0 > 0) brace[dep]--
+                if (c == "#" && !bs_escaped(s, i) && brace[dep] + 0 == 0 && cmt_word_start(s, i, kc)) {
+                    j = i
+                    while (j <= n && C[j] != "\n") j++
+                    cmk[dep] = j
+                    d[i] = dep; q[i] = 1; cm[i] = 1; i++
+                    continue
+                }
+            }
+        }
         # Only syntax characters consult the preceding backslash run.
         if ((c == BQ || c == SQ || c == DQ || c == "$" || c == "(" || c == ")") && !bs_escaped(s, i)) {
             inq = (dep > 0) ? qs[dep] : ""
@@ -1691,6 +1795,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             # branch below (and abandons any inner span still open at its level).
             if (c == BQ && dep > 0 && kind[dep] == "B") {
                 qs[dep] = ""
+                kc[i] = "B"
                 dep--
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
@@ -1705,6 +1810,8 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                     dep++
                     kind[dep] = "P"
                     qs[dep] = ""
+                    cmk[dep] = 0
+                    brace[dep] = 0
                     d[i] = dep
                     d[i + 1] = dep
                     q[i] = 0
@@ -1716,6 +1823,8 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                     dep++
                     kind[dep] = "B"
                     qs[dep] = ""
+                    cmk[dep] = 0
+                    brace[dep] = 0
                     d[i] = dep
                     q[i] = 0
                     i++
@@ -1739,6 +1848,8 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 dep++
                 kind[dep] = "P"
                 qs[dep] = ""
+                cmk[dep] = 0
+                brace[dep] = 0
                 d[i] = dep
                 d[i + 1] = dep
                 q[i] = 0
@@ -1750,6 +1861,8 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 dep++
                 kind[dep] = "B"
                 qs[dep] = ""
+                cmk[dep] = 0
+                brace[dep] = 0
                 d[i] = dep
                 q[i] = 0
                 i++
@@ -1759,12 +1872,15 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 dep++
                 kind[dep] = "p"
                 qs[dep] = ""
+                cmk[dep] = 0
+                brace[dep] = 0
                 d[i] = dep
                 q[i] = 0
                 i++
                 continue
             }
             if (c == ")" && dep > 0 && kind[dep] != "B") {
+                kc[i] = kind[dep]
                 dep--
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
@@ -1776,6 +1892,47 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
         q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
         i++
     }
+}
+# blank_subst_comments(s) — s with the text of every comment that sits INSIDE a
+# `$( … )`/backtick body replaced by same-length spaces (repo#980).
+#
+# This is the ONE consumer of the comment mode of subst_depth(), the reason the
+# mode exists: the write scan (extract_write_targets()) runs several lexers
+# over one buffer — extract_proc_subst(), qsplit(), subst_heads(), mask_ws(),
+# mask_gt() — and each keeps its own quote state. Teaching the depth walk alone
+# changed nothing: mask_ws() still opened a span at the apostrophe in the
+# comment and `cp /tmp/src.txt <main>/e.sh` still arrived as one token.
+# Blanking the comment before any of them reads the buffer hands all of them
+# the same comment-free text.
+#
+# BLANKS, not deletion: every comment byte becomes a space, so byte offsets,
+# line count and the origlen/stripped arithmetic of the segment loop are
+# unchanged, a comment-only line trims to the empty segment that loop already
+# skips, and the words of a comment can no longer be operands of a command.
+# The newline that ends a comment is kept. A `$( )`/backtick opened inside the
+# comment is copied unchanged (it is at a deeper depth, so the comment map
+# does not mark it) — the #5351 over-approximation; see subst_depth().
+#
+# Depth 0 is NOT the business of this function: a top-level comment belongs
+# to #968. Nothing outside a comment changes; a buffer with no `#` is
+# returned as is.
+function blank_subst_comments(s,   d, q, C, cm, n, i, j, out) {
+    if (index(s, "#") == 0) return s
+    split("", d); split("", q); split("", C); split("", cm)
+    CMT_MODE = 1
+    subst_depth(s, d, q, C, cm)
+    CMT_MODE = 0
+    n = length(s)
+    out = ""
+    i = 1
+    while (i <= n) {
+        if (i in cm) { out = out " "; i++; continue }
+        j = i
+        while (j <= n && !(j in cm)) j++
+        out = out substr(s, i, j - i)
+        i = j
+    }
+    return out
 }
 function trusted_close(s, n, ci, qc, dqc, d, dep0,   j) {
     while (ci > 0 && (bs_escaped(s, ci) || (qc == dqc && d[ci] != dep0))) {
@@ -11486,7 +11643,11 @@ extract_write_targets() {
 
         delete ps_owned
         ps_before = q_tail
-        out_buf = extract_proc_subst(cur_buf, ps_owned)
+        # repo#980: a comment inside a `$( )`/backtick body is blanked before
+        # any lexer below reads the buffer — the outer command and each
+        # process-substitution body alike, since a body is parsed by its own
+        # shell from scratch. See blank_subst_comments().
+        out_buf = extract_proc_subst(blank_subst_comments(cur_buf), ps_owned)
         has_ps = (q_tail > ps_before)
 
         # Quote-aware segmentation (#3755), plus the FIRST command of every
