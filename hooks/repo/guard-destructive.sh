@@ -11111,13 +11111,15 @@ extract_write_targets() {
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution, brace expansion and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
-    function creator_targets(cmd,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
+    # j0 is the index of the first operand (repo#1012: one past the command
+    # word, which need not be toks[1]).
+    function creator_targets(cmd, j0,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
                 " mode owner group suffix target-directory strip-program "
         nf = 0; tdir = ""; hasd = 0; dd = 0
-        for (j = 2; j <= m; j++) {
+        for (j = j0; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir) continue
             t = toks[j]
             if (t == "") continue
@@ -11290,6 +11292,240 @@ extract_write_targets() {
         }
         varmap[vname] = vval
     }
+    # ---- repo#1012: reading the COMMAND POSITION of a segment ---------------
+    #
+    # The idiom branches used to name the idiom from toks[1] alone. bash reads
+    # the command word as the first word that is neither an assignment (stripped
+    # above) nor a redirection, cuts a redirection glued to that word off before
+    # the parser sees anything else (`cp>f a b` runs cp), and brace-expands the
+    # word first (`{cp,ls} a b` runs cp with `ls` as its first operand). The
+    # order is the lexer order: the word ends at its first unquoted `<`/`>`,
+    # and only what precedes it is brace-expanded (`{cp>x,ls}` is the command
+    # `{cp` with stdout to a file named `x,ls}`).
+    #
+    # Everything here is static. Text is never evaluated: a word whose value
+    # needs runtime state (a `$`, a backtick) and a brace expansion this cannot
+    # prove are left as written, so they name no idiom and keep the verdict they
+    # always had.
+    #
+    # wt_brace_find(w, C): the first brace expression of w that bash expands --
+    # an unquoted `{` closed by an unquoted `}` in the same word, holding either
+    # an unquoted comma at its own depth or a sequence expression. A `{...}`
+    # with neither (`{cp}`) is literal and the scan steps past it. Reports the
+    # position of the `{` in WT_BP, of the `}` in WT_BE and of its own-depth
+    # commas in C[1..WT_BC]. Returns 1 when found, 0 when the word holds none,
+    # and -1 at an unterminated `{`: every word bash builds from it keeps that
+    # brace, so none can be an idiom.
+    function wt_brace_find(w, C,   n, i, c, j, cc, in_s, in_d, js, jd, dep, nc, found, SQ, DQ) {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        WT_BP = 0; WT_BE = 0; WT_BC = 0
+        split("", C)
+        if (index(w, "{") == 0) return 0
+        n = length(w)
+        in_s = 0
+        in_d = 0
+        for (i = 1; i <= n; i++) {
+            c = substr(w, i, 1)
+            if (in_s) { if (c == SQ) in_s = 0; continue }
+            if (in_d) {
+                if (c == "\\") { i++; continue }
+                if (c == DQ) in_d = 0
+                continue
+            }
+            if (c == "\\") { i++; continue }
+            if (c == SQ) { in_s = 1; continue }
+            if (c == DQ) { in_d = 1; continue }
+            if (c != "{") continue
+            dep = 1; nc = 0; found = 0
+            js = 0
+            jd = 0
+            for (j = i + 1; j <= n; j++) {
+                cc = substr(w, j, 1)
+                if (js) { if (cc == SQ) js = 0; continue }
+                if (jd) {
+                    if (cc == "\\") { j++; continue }
+                    if (cc == DQ) jd = 0
+                    continue
+                }
+                if (cc == "\\") { j++; continue }
+                if (cc == SQ) { js = 1; continue }
+                if (cc == DQ) { jd = 1; continue }
+                if (cc == "{") { dep++; continue }
+                if (cc == "}") { dep--; if (dep == 0) { found = 1; break }; continue }
+                if (cc == "," && dep == 1) C[++nc] = j
+            }
+            if (!found) return -1
+            if (nc > 0 || wt_is_seq(substr(w, i + 1, j - i - 1))) {
+                WT_BP = i; WT_BE = j; WT_BC = nc
+                return 1
+            }
+            i = j
+        }
+        return 0
+    }
+    # wt_is_seq(b): whether the brace body b is a sequence expression, the only
+    # form bash expands without a comma -- `X..Y` or `X..Y..Z` with X and Y two
+    # single letters or two integers and Z an integer. Anything else (`cp..x`,
+    # `x..3`) is literal.
+    function wt_is_seq(b) {
+        if (b ~ /^[A-Za-z]\.\.[A-Za-z](\.\.-?[0-9]+)?$/) return 1
+        if (b ~ /^-?[0-9]+\.\.-?[0-9]+(\.\.-?[0-9]+)?$/) return 1
+        return 0
+    }
+    # wt_seq(b, E): the elements of the vetted sequence expression b, appended
+    # to E[]; returns their number, or 0 past WT_WORD_CAP. X to Y inclusive in
+    # ASCII or numeric order, stepping by the absolute value of Z (bash reads a
+    # negative step as its magnitude and a zero step as 1); integers are
+    # zero-padded to the wider endpoint when an endpoint begins with a zero.
+    function wt_seq(b, E,   p, r, x, y, z, ax, ay, st, n, i, v, up, pad, ltr) {
+        p = index(b, "..")
+        x = substr(b, 1, p - 1)
+        r = substr(b, p + 2)
+        p = index(r, "..")
+        if (p > 0) { y = substr(r, 1, p - 1); z = substr(r, p + 2) } else { y = r; z = "" }
+        st = 1
+        if (z != "") { st = z + 0; if (st < 0) st = -st; if (st == 0) st = 1 }
+        ltr = (x ~ /^[A-Za-z]$/)
+        if (ltr) { ax = index(WT_ASC, x); ay = index(WT_ASC, y) } else { ax = x + 0; ay = y + 0 }
+        up = (ax <= ay)
+        n = int((up ? ay - ax : ax - ay) / st) + 1
+        if (n > WT_WORD_CAP) return 0
+        pad = 0
+        if (!ltr && x ~ /^0[0-9]*$/) pad = length(x)
+        if (!ltr && y ~ /^0[0-9]*$/ && length(y) > pad) pad = length(y)
+        for (i = 0; i < n; i++) {
+            v = up ? ax + i * st : ax - i * st
+            if (ltr) E[i + 1] = substr(WT_ASC, v, 1)
+            else E[i + 1] = pad ? sprintf("%0*d", pad, v) : v ""
+        }
+        return n
+    }
+    # wt_brace_parts(w, mw, W, MW, n): the pieces w brace-expands to, appended
+    # to W[] / MW[] (raw and quote-masked) -- w itself when it holds no
+    # expression -- with EMPTY pieces kept, since they only disappear once the
+    # text around an expression is joined (`a{,b}` gives `a`). An expression
+    # is read once: the pieces of the text after it (pw) are shared by every
+    # alternative (x), and each is joined to the text before it (pre), in the
+    # order pre x pw. Returns the new count, or -1 when the result is not
+    # statically provable: w holds a `$` or a backtick, a brace is left
+    # unterminated, or the expansion passes WT_WORD_CAP pieces -- the count is
+    # taken before any piece is joined, so a long preamble before a wide
+    # expression costs one scan and no string building. WT_BRACED records that
+    # at least one expression was expanded.
+    function wt_brace_parts(w, mw, W, MW, n,   r, bp, be, nc, C, A, MA, na, pre, mpre, PW, PMW, np, k, a, b, TW, TMW, nx, XA, XMA, XS, XN, off, tot, i, p) {
+        if (index(w, "$") > 0 || index(w, BQ) > 0) return -1
+        r = wt_brace_find(w, C)
+        if (r < 0) return -1
+        if (r == 0) {
+            W[++n] = w; MW[n] = mw
+            return n
+        }
+        WT_BRACED = 1
+        # The expression position is read before the recursive call, which
+        # finds (and reports) an expression of its own.
+        bp = WT_BP; be = WT_BE; nc = WT_BC
+        np = wt_brace_parts(substr(w, be + 1), substr(mw, be + 1), PW, PMW, 0)
+        if (np < 0) return -1
+        pre = substr(w, 1, bp - 1); mpre = substr(mw, 1, bp - 1)
+        # The alternatives of a comma list, or the elements of a sequence.
+        na = 0
+        if (nc > 0) {
+            a = bp
+            for (k = 1; k <= nc + 1; k++) {
+                b = (k <= nc) ? C[k] : be
+                A[++na] = substr(w, a + 1, b - a - 1)
+                MA[na] = substr(mw, a + 1, b - a - 1)
+                a = b
+            }
+        } else {
+            na = wt_seq(substr(w, bp + 1, be - bp - 1), A)
+            if (na == 0) return -1
+        }
+        off = 0
+        tot = 0
+        for (k = 1; k <= na; k++) {
+            split("", TW); split("", TMW)
+            # Generated sequence elements are unquoted letters or numbers.
+            nx = wt_brace_parts(A[k], (nc > 0 ? MA[k] : A[k]), TW, TMW, 0)
+            if (nx < 0) return -1
+            for (i = 1; i <= nx; i++) { XA[++off] = TW[i]; XMA[off] = TMW[i] }
+            XS[k] = off - nx + 1
+            XN[k] = nx
+            tot += nx * np
+            if (tot > WT_WORD_CAP) return -1
+        }
+        for (k = 1; k <= na; k++) {
+            for (i = 0; i < XN[k]; i++) {
+                for (p = 1; p <= np; p++) {
+                    n++
+                    W[n] = pre XA[XS[k] + i] PW[p]
+                    MW[n] = mpre XMA[XS[k] + i] PMW[p]
+                }
+            }
+        }
+        return n
+    }
+    # wt_brace_expand(w, mw, W, MW, n): the WORDS bash builds from w by brace
+    # expansion (wt_brace_parts), appended to W[] / MW[]; w itself when it holds
+    # no expression, and nothing for a word that expands to nothing (`{,}`), as
+    # in bash. Returns the new count, or -1 when the expansion is unprovable.
+    function wt_brace_expand(w, mw, W, MW, n,   P, PM, np, i) {
+        np = wt_brace_parts(w, mw, P, PM, 0)
+        if (np < 0) return -1
+        for (i = 1; i <= np; i++) {
+            if (P[i] == "") continue
+            W[++n] = P[i]; MW[n] = PM[i]
+        }
+        return n
+    }
+    # wt_cmd_words(w, mw, W, MW): the words bash reads from the token (w, mw)
+    # standing at the command position -- the head before any redirection glued
+    # to it, brace-expanded, then the redirection tokens of the tail, a new one
+    # at each unquoted `<`/`>` that does not continue the operator before it
+    # (`<<`, `<>`). Returns their number in W[] / MW[]. The tail tokens land in
+    # toks[] as ordinary attached forms, so the `>` scan below judges their
+    # targets unchanged. A `<`/`>` inside a `$( )` or a backtick is not an
+    # operator at this level (subst_depth) and the token is kept whole.
+    function wt_cmd_words(w, mw, W, MW,   sd, qd, rp, head, mhead, tail, mtail, n, k, i, c, pc, start) {
+        split("", W); split("", MW)
+        WT_BRACED = 0
+        rp = 0
+        if (index(mw, "<") > 0 || index(mw, ">") > 0) {
+            rp = redir_pos(mw)
+            if (rp > 0) {
+                subst_depth(w, sd, qd)
+                if (sd[rp] > 0) rp = 0
+            }
+        }
+        head = ""; mhead = ""; tail = ""; mtail = ""
+        if (rp > 1) {
+            head = substr(w, 1, rp - 1); mhead = substr(mw, 1, rp - 1)
+            tail = substr(w, rp);        mtail = substr(mw, rp)
+        } else if (rp < 1) {
+            head = w; mhead = mw
+        } else {
+            tail = w; mtail = mw
+        }
+        n = 0
+        if (head != "") {
+            n = wt_brace_expand(head, mhead, W, MW, 0)
+            if (n < 0) { split("", W); split("", MW); W[1] = head; MW[1] = mhead; n = 1 }
+        }
+        k = length(tail)
+        start = 1
+        for (i = 2; i <= k; i++) {
+            c = substr(mtail, i, 1)
+            pc = substr(mtail, i - 1, 1)
+            if ((c == "<" || c == ">") && pc != "<" && pc != ">" && sd[rp + i - 1] == 0) {
+                n++
+                W[n] = substr(tail, start, i - start); MW[n] = substr(mtail, start, i - start)
+                start = i
+            }
+        }
+        if (tail != "") { n++; W[n] = substr(tail, start); MW[n] = substr(mtail, start) }
+        return n
+    }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
     # (and recording `ps_owned[id] = 1`) while replacing its span in the
@@ -11451,6 +11687,10 @@ extract_write_targets() {
         # (see record_assign). The leading "$" is load-bearing: it routes into
         # the existing unresolved-chain refusal inside resolve_var().
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
+        # repo#1012: the printable ASCII row, for bash letter sequences.
+        WT_ASC = ""
+        for (wti = 1; wti < 127; wti++) WT_ASC = WT_ASC sprintf("%c", wti)
+        WT_WORD_CAP = 64
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
@@ -11643,6 +11883,27 @@ extract_write_targets() {
                 }
             }
             segprefix = 0
+            # repo#1012: a provable assignment prefix is consumed with the same
+            # word walk the cd classifier uses (skip_assign_words above). The
+            # `NAME=[^ \t]*` match below ended a word at the first blank, so a
+            # value holding a quoted or `$( )` blank was cut in two (an
+            # assignment of a single-quoted `a b` left `b` and its closing
+            # quote standing where the command word belongs) and the write
+            # idiom behind it named nothing. That match is kept for a prefix
+            # that is not provably followed by another word (an unterminated
+            # quote), so every verdict those inputs had is unchanged; after a
+            # proven strip nothing is left for it to match.
+            aoff = skip_assign_words(seg)
+            if (aoff > 1 && aoff <= length(seg)) {
+                # shell_words() takes the segment-kind ARRAY its other callers
+                # own; an empty one is enough for a plain string (mawk checks
+                # the argument type at the call).
+                split("", AWKIND)
+                na = shell_words(substr(seg, 1, aoff - 1), AW, 0, AWKIND)
+                for (aj = 1; aj <= na; aj++) record_assign(AW[aj])
+                seg = substr(seg, aoff)
+                segprefix = 1
+            }
             while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/)) {
                 assignword = substr(seg, 1, RLENGTH)
                 seg = substr(seg, RLENGTH + 1)
@@ -11812,6 +12073,65 @@ extract_write_targets() {
                 continue
             }
 
+            # COMMAND POSITION (repo#1012): the word the idiom branches name is
+            # the first word after any leading redirection (`>f cp a b`,
+            # `2>/dev/null cp a b`, `> /dev/null cp a b` all run cp). The reader
+            # is the cwd tracker one (cd_skip_prefix, repo#604); its "extent
+            # unprovable" answer (-1, a process substitution target) falls back
+            # to toks[1], the reading these branches always had.
+            #
+            # That word is then replaced by the words bash reads from it
+            # (wt_cmd_words, see its header): a redirection glued to it becomes
+            # tokens of its own, so the `>` scan below judges the target as it
+            # does any attached form, and a brace expression becomes the words
+            # it expands to, the first of which is the command and the rest
+            # ordinary operands. toks[]/mtoks[] are rebuilt in place BEFORE the
+            # stdin/stdout exclusion marks are taken, so the new tokens are
+            # marked like any others. Nothing changes for a plain word.
+            cidx = cd_skip_prefix(toks, 1, m)
+            if (cidx == -1) cidx = 1
+            WT_BRACED = 0
+            nw = 0
+            if (cidx <= m) {
+                nw = wt_cmd_words(toks[cidx], mtoks[cidx], CW, CMW)
+                if (nw != 1 || CW[1] != toks[cidx]) {
+                    # Move the suffix toward the empty slots so each source
+                    # token and its quote mask survive until they are copied.
+                    if (nw == 0) {
+                        for (j = cidx + 1; j <= m; j++) {
+                            toks[j - 1] = toks[j]
+                            mtoks[j - 1] = mtoks[j]
+                        }
+                        delete toks[m]
+                        delete mtoks[m]
+                    } else if (nw > 1) {
+                        for (j = m; j > cidx; j--) {
+                            toks[j + nw - 1] = toks[j]
+                            mtoks[j + nw - 1] = mtoks[j]
+                        }
+                    }
+                    for (j = 1; j <= nw; j++) {
+                        toks[cidx + j - 1] = CW[j]
+                        mtoks[cidx + j - 1] = CMW[j]
+                    }
+                    m += nw - 1
+                    mm = m
+                }
+            }
+            # The command word. A word that came out of a brace expansion is
+            # resolved by the shared recognizer (cmdword_static), since the
+            # expansion joins quoted pieces (`{"cp",x}` is cp). A word that was
+            # written outright keeps the literal comparison it always had; the
+            # quoted, escaped and path-spelled command words are repo#991.
+            cmdw = ""
+            if (cidx <= m) {
+                cmdw = toks[cidx]
+                if (WT_BRACED && nw >= 1) {
+                    cmdw = cmdword_static(cmdw)
+                    if (CMDW_UNKNOWN) cmdw = ""
+                }
+            }
+
             # STDIN-REDIRECTION EXCLUSION (#5369) -- `<` is a redirection
             # operator, never a write-target operand, so neither it nor the
             # file it reads FROM may be scanned as a write target by the
@@ -11935,16 +12255,20 @@ extract_write_targets() {
                 }
             }
 
-            if (toks[1] == "tee") {
-                for (j = 2; j <= m; j++) {
+            # repo#1012: the idiom is named from the word at the COMMAND POSITION
+            # (cmdw, see above), never from toks[1], and the operand loops start
+            # right after that word, so a leading redirection word is never read
+            # as an operand.
+            if (cmdw == "tee") {
+                for (j = cidx + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
                     print curcwd SEP resolve_var(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (cmdw == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = cidx + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
                     arg = toks[j]
                     if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
@@ -11973,10 +12297,10 @@ extract_write_targets() {
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (cmdw == "cp" || cmdw == "mv") {
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = cidx + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
@@ -11984,8 +12308,8 @@ extract_write_targets() {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
-                creator_targets(toks[1])
+            } else if (cmdw == "mkdir" || cmdw == "touch" || cmdw == "ln" || cmdw == "install") {
+                creator_targets(cmdw, cidx + 1)
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -12458,12 +12782,26 @@ _wt_dist_scratch_path() {
     return 1
 }
 
+# repo#1012: the pre-check reads a copy of the command in which every tab is a
+# blank. `cp`, `mv` and `ln` are matched with the blank that follows the name,
+# and a tab is that blank as much as a space is (`cp<TAB>/tmp/a <main>/b` is
+# cp), so a tab-separated spelling never reached the scan that splits on
+# `[ \t]+` and would have seen it.
+#
+# A `{` that is not a parameter expansion admits the command as well: a brace
+# expression in the command position (`{cp,ls} a b`, `c{p,x} a b`) expands to
+# the idiom as its first word, and no pattern here can see a name the braces
+# split. Quoted and escaped braces are admitted too; like every other match
+# here, that only costs one run of a scan that decides nothing by itself.
 if worktree_isolation_guard_enabled && \
-   { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
+   { _WT_TAB=$'\t'
+     _WT_SCAN="${COMMAND_ASK_SCAN//$_WT_TAB/ }"
+     [[ "$_WT_SCAN" == *">"* ]] || [[ "$_WT_SCAN" == *"tee"* ]] || \
+     [[ "$_WT_SCAN" == *"sed"* ]] || [[ "$_WT_SCAN" == *"cp "* ]] || \
+     [[ "$_WT_SCAN" == *"mv "* ]] || [[ "$_WT_SCAN" == *"<<"* ]] || \
+     [[ "$_WT_SCAN" == *"mkdir"* ]] || [[ "$_WT_SCAN" == *"touch"* ]] || \
+     [[ "$_WT_SCAN" == *"ln "* ]] || [[ "$_WT_SCAN" == *"install"* ]] || \
+     [[ "${_WT_SCAN//\$\{/}" == *'{'* ]]; }; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
