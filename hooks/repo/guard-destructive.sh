@@ -9293,6 +9293,14 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
 # `echo "installs bash" <<EOF` does NOT match, since "bash" there is a bare
 # argument, not the command word.
 #
+# A command substitution is itself a command line (repo#974): a heredoc opened
+# INSIDE one is fed to the command word that follows its still-open `$(` or
+# backtick -- `V=$(bash <<EOF`, `V="$(sh <<EOF`, `echo "$(bash <<EOF`,
+# `V=$(python3 - <<PY` -- so that text is classified too. The optional p is the
+# 1-based offset of this heredoc `<<` in line and selects the substitution
+# open AT THE OPENER; without it the end of the line stands in (whole-line
+# form, the reference boolean below).
+#
 # Recognizing the command word robustly (#5205, widened #5226): the
 # interpreter word is matched against the path BASENAME of each segment
 # command word, after normalizing away the shell decorations that do not
@@ -9346,7 +9354,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
+function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, k, c, sp, opens, BQ) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -9406,7 +9414,35 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
         if (base == "" || base ~ /[$`]/)
             return "unresolvable"
     }
-    return ""
+    # (4) repo#974: the heredoc may be opened inside a command substitution
+    # (`V=$(bash <<EOF`, `V="$(sh <<EOF`, `echo "$(bash <<EOF`, the backtick
+    # spelling). The tokenizer glues the opener onto the assignment or
+    # argument in front of it (`V=$(bash`), so step (1) strips that as an
+    # assignment and `<<EOF` -- or an interpreter flag -- takes the
+    # command-word seat. Everything after the innermost `$(` / backtick that
+    # is still open at the `<<` (offset p) is the command line that owns the
+    # heredoc, whether its closer is missing or comes later on the line; a
+    # substitution closed BEFORE the opener is not. A plain `(` (a subshell,
+    # `<(cmd)`, a quoted one) holds only its own `)`, so when it is the
+    # innermost the substitution below it is the context.
+    if (!p) p = length(line) + 1
+    BQ = sprintf("%c", 96)
+    sp = 0
+    for (k = 1; k < p; k++) {
+        c = substr(line, k, 1)
+        if (c == "\\") { k++; continue }
+        if (c == "$" && substr(line, k + 1, 1) == "(") { opens[++sp] = k; k++; continue }
+        if (c == "(") { opens[++sp] = 0; continue }
+        if (c == ")") { if (sp > 0) sp--; continue }
+        if (c == BQ) {
+            if (sp > 0 && opens[sp] < 0) sp--
+            else opens[++sp] = -k
+        }
+    }
+    while (sp > 0 && opens[sp] == 0) sp--
+    if (sp == 0) return ""
+    k = opens[sp]
+    return interpreter_opener_kind(k < 0 ? substr(line, 1 - k) : substr(line, k + 2))
 }
 # Boolean wrapper over interpreter_opener_kind() -- kept so any FUTURE caller
 # that only needs "is this opener interpreter-fed at all" (the pre-#331
@@ -9662,7 +9698,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            kind = interpreter_opener_kind(line)
+            kind = interpreter_opener_kind(line, p)
             # A captured script is shell input when it is interpreted later,
             # regardless of quoting or expansions at capture time.
             if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
