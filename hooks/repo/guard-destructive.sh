@@ -30,13 +30,17 @@
 #         <script-dir>/../logs/hook-errors.log, and resolves to allow (fail
 #         open) to prevent infinite retry loops in Claude Code.
 #
-# Config: guards.* keys are read from two config locations —
-#           .claude/skills/repo/config.json   (Repo Skills' own; WINS)
-#           .loom/config.json                 (legacy/Loom; fallback)
-#         primaryCheckoutMutation, gitReadTree and the read-only fast path also check
-#         .loom-project/project.json between those locations.
-#         Env vars override config; the REPO_* name wins over the legacy
-#         LOOM_* name. Both names are a stable part of this interface.
+# Config: guards.* keys are read from the config locations, in this order —
+#           .repo/config.json                (repo-owned; the only home a
+#                                             LINKED consumer has — repo#880)
+#           .claude/skills/repo/config.json   (Repo Skills' own copy-mode home)
+#           .loom/config.json                (legacy/Loom; fallback)
+#         The read-only fast path, primaryCheckoutMutation and gitReadTree
+#         also check .loom-project/project.json before .loom/config.json.
+#         The first file that DEFINES a key wins it; the others are not
+#         consulted for that key. Env vars override config; the REPO_* name
+#         wins over the legacy LOOM_* name. Both names are a stable part of
+#         this interface.
 #
 #   Toggle (config key)          REPO_* env                     legacy LOOM_* env              default
 #   guards.readOnlyFastPath      REPO_GUARD_READONLY_FASTPATH   LOOM_GUARD_READONLY_FASTPATH   on
@@ -99,6 +103,99 @@
 
 # Determine log directory relative to this script's location
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
+
+# =============================================================================
+# LINKED-MODE RUNTIME OUTPUT (INSTALLER-CONTRACT.md L4, repo#880).
+#
+# In a linked consumer this script runs out of a read-only version tree
+# (<link-root>/repo/<channel>/skills/repo/hooks/), so `${SCRIPT_DIR}/../logs`
+# resolves INTO the link root — a place no agent session may write, and one
+# that is shared by every consumer on the machine (a decision log there would
+# mix repos). There the logs move to the consumer's own `.repo/logs/`, found
+# from the harness (CLAUDE_PROJECT_DIR) or by walking up from a directory the
+# payload names — never from this script's location, which under a link is
+# the wrong way to find the repo (L4). When linked but no consumer root can be
+# resolved, logging is skipped outright: a guard must not write under the link
+# root, and must not drop a log into whatever the cwd happens to be.
+#
+# Copy mode is untouched: a copy under .claude/skills/repo/hooks/ is not inside
+# a version tree, so the defaults stay exactly `${SCRIPT_DIR}/../logs/...`.
+# Fork-free (builtins only) and re-run once CWD and REPO_ROOT are known.
+# =============================================================================
+REPO_SKILLS_LINKED=false
+REPO_LOGS_ROOT=""
+REPO_HOOK_ERROR_LOG_DEFAULT=""
+REPO_DECISION_LOG_DEFAULT=""
+
+_repo_skills_inside_version_tree() {
+    # This script is <version>/skills/repo/hooks/<name>, so the version root is
+    # THREE levels up; it carries VERSION and layout_version by contract (L1)
+    # and the dispatcher (L6). In a copy install that resolves to the consumer's
+    # .claude/, which has none of them.
+    [[ -f "$SCRIPT_DIR/../../../VERSION" && -f "$SCRIPT_DIR/../../../layout_version" \
+       && -f "$SCRIPT_DIR/../../../hooks/dispatch.sh" ]]
+}
+
+_repo_skills_nearest_consumer() {  # <start-dir> -> prints the consumer root, or nothing
+    local d="$1"
+    [[ -n "$d" && -d "$d" && "$d" == /* ]] || return 0
+    while :; do
+        if [[ -f "$d/.repo/install-metadata.json" || -d "$d/.git" ]]; then
+            printf '%s' "$d"
+            return 0
+        fi
+        [[ "$d" == "/" ]] && return 0
+        d="${d%/*}"
+        [[ -z "$d" ]] && d="/"
+    done
+}
+
+_repo_skills_log_home() {
+    local d cand
+    REPO_SKILLS_LINKED=false
+    REPO_LOGS_ROOT=""
+    if [[ -n "${CLAUDE_PROJECT_DIR:-}" && -d "$CLAUDE_PROJECT_DIR" ]] && {
+        [[ -L "$CLAUDE_PROJECT_DIR/.claude/skills/repo" || -f "$CLAUDE_PROJECT_DIR/.repo/install-metadata.json" ]]; }; then
+        REPO_SKILLS_LINKED=true
+        REPO_LOGS_ROOT="$CLAUDE_PROJECT_DIR"
+        return 0
+    fi
+    _repo_skills_inside_version_tree || return 0
+    REPO_SKILLS_LINKED=true
+    if [[ -n "${CLAUDE_PROJECT_DIR:-}" && -d "$CLAUDE_PROJECT_DIR" ]]; then
+        REPO_LOGS_ROOT="$CLAUDE_PROJECT_DIR"
+        return 0
+    fi
+    # REPO_ROOT (git toplevel of the payload cwd) is the better anchor when it
+    # is known; CWD may be a subdirectory of the consumer.
+    for d in "${REPO_ROOT:-}" "${CWD:-}"; do
+        cand="$(_repo_skills_nearest_consumer "$d")"
+        if [[ -n "$cand" ]]; then
+            REPO_LOGS_ROOT="$cand"
+            return 0
+        fi
+    done
+    return 0
+}
+
+_repo_skills_apply_log_home() {
+    REPO_HOOK_ERROR_LOG_DEFAULT="${SCRIPT_DIR}/../logs/hook-errors.log"
+    REPO_DECISION_LOG_DEFAULT="${SCRIPT_DIR}/../logs/guard-decisions.log"
+    if [[ "$REPO_SKILLS_LINKED" == true ]]; then
+        if [[ -n "$REPO_LOGS_ROOT" ]]; then
+            REPO_HOOK_ERROR_LOG_DEFAULT="$REPO_LOGS_ROOT/.repo/logs/hook-errors.log"
+            REPO_DECISION_LOG_DEFAULT="$REPO_LOGS_ROOT/.repo/logs/guard-decisions.log"
+        else
+            # Linked, consumer unknown: no safe place to write. Empty = skip.
+            REPO_HOOK_ERROR_LOG_DEFAULT=""
+            REPO_DECISION_LOG_DEFAULT=""
+        fi
+    fi
+    HOOK_ERROR_LOG="$REPO_HOOK_ERROR_LOG_DEFAULT"
+    DECISION_LOG="${REPO_GUARD_DECISION_LOG_FILE:-${LOOM_GUARD_DECISION_LOG_FILE:-$REPO_DECISION_LOG_DEFAULT}}"
+}
+
+_repo_skills_log_home
 HOOK_ERROR_LOG="${SCRIPT_DIR}/../logs/hook-errors.log"
 
 # Decision telemetry log (issue #3771) — a SEPARATE JSONL file from
@@ -109,6 +206,8 @@ HOOK_ERROR_LOG="${SCRIPT_DIR}/../logs/hook-errors.log"
 # test seam; also lets an operator point the log elsewhere). Off by default —
 # see decision_log_enabled() below.
 DECISION_LOG="${REPO_GUARD_DECISION_LOG_FILE:-${LOOM_GUARD_DECISION_LOG_FILE:-${SCRIPT_DIR}/../logs/guard-decisions.log}}"
+# Resolve the defaults set above for the mode this run is in (linked vs copy).
+_repo_skills_apply_log_home
 
 # ensure_log_dir <log-file> — create the log file's directory and make that
 # directory ignore its own contents (repo#482).
@@ -156,6 +255,8 @@ ensure_log_dir() {  # <log-file-path>
 # Log a diagnostic error message (best-effort, never fails the script)
 log_hook_error() {
     local msg="$1"
+    # Empty path = linked mode with no resolvable consumer root (L4): skip.
+    [[ -n "$HOOK_ERROR_LOG" ]] || return 0
     # Ensure log directory exists (and ignores itself — see ensure_log_dir)
     ensure_log_dir "$HOOK_ERROR_LOG"
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-destructive] $msg" >> "$HOOK_ERROR_LOG" 2>/dev/null || true
@@ -249,6 +350,9 @@ log_guard_decision() {
             2>/dev/null) || return 0
     fi
     [[ -n "$line" ]] || return 0
+    # Empty path = linked mode with no resolvable consumer root (L4): skip,
+    # and never let ensure_log_dir fall back to the cwd (dirname of "" is ".").
+    [[ -n "$DECISION_LOG" ]] || return 0
     ensure_log_dir "$DECISION_LOG"
     # Group the append so a FAILED >> redirection (unwritable/nonexistent dir)
     # has its bash-level error caught by the group's stderr redirect too — a bare
@@ -280,6 +384,12 @@ fi
 
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null) || COMMAND=""
 CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null) || CWD=""
+
+# Linked, and the consumer is still unknown: the payload's cwd may name it now.
+if [[ "$REPO_SKILLS_LINKED" == true && -z "$REPO_LOGS_ROOT" ]]; then
+    _repo_skills_log_home
+    _repo_skills_apply_log_home
+fi
 
 # If no command to check, allow
 if [[ -z "$COMMAND" ]]; then
@@ -353,8 +463,10 @@ fi
 # =============================================================================
 
 # Locate the nearest guard config ROOT by walking up from CWD, fork-free (no git
-# rev-parse): a directory holding EITHER Repo Skills' own config
-# (.claude/skills/repo/config.json) OR the legacy .loom/config.json. Cached.
+# rev-parse): a directory holding a Repo Skills config — the repo-owned
+# `.repo/config.json` (repo#880; the only home a LINKED consumer has, since
+# .claude/skills/repo is a symlink there) OR the copy-mode
+# (.claude/skills/repo/config.json) — OR the legacy .loom/config.json. Cached.
 # Best-effort: empty when neither is found.
 #
 # Why the fast path does NOT call guard_cfg()/guard_cfg_array() below: those
@@ -370,7 +482,7 @@ fastpath_config_root() {
         local d="$CWD"
         if [[ -n "$d" && "$d" == /* ]]; then
             while :; do
-                if [[ -f "$d/.claude/skills/repo/config.json" || -f "$d/.loom-project/project.json" || -f "$d/.loom/config.json" ]]; then
+                if [[ -f "$d/.repo/config.json" || -f "$d/.claude/skills/repo/config.json" || -f "$d/.loom-project/project.json" || -f "$d/.loom/config.json" ]]; then
                     _FASTPATH_CFG_ROOT="$d"
                     break
                 fi
@@ -393,7 +505,7 @@ _fastpath_tiered_get() {
     local key="$1" root cfg value
     root=$(fastpath_config_root)
     [[ -n "$root" ]] || return 0
-    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
+    for cfg in "$root/.repo/config.json" "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
         [[ -f "$cfg" ]] || continue
         value=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) and .[$k] != null then (.[$k] | tostring) else empty end)' "$cfg" 2>/dev/null) || value=""
         if [[ -n "$value" ]]; then
@@ -413,7 +525,7 @@ _fastpath_tiered_get_array() {
     local key="$1" root cfg has
     root=$(fastpath_config_root)
     [[ -n "$root" ]] || return 0
-    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
+    for cfg in "$root/.repo/config.json" "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
         [[ -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k) and .[$k] != null)' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -686,6 +798,11 @@ elif [[ -n "$CWD" ]]; then
     # CWD doesn't exist (e.g., deleted worktree) — log but continue without repo root
     log_hook_error "cwd does not exist: $CWD — skipping repo root resolution"
 fi
+# Linked, and the consumer is still unknown: the git toplevel names it now.
+if [[ "$REPO_SKILLS_LINKED" == true && -z "$REPO_LOGS_ROOT" ]]; then
+    _repo_skills_log_home
+    _repo_skills_apply_log_home
+fi
 
 # =============================================================================
 # Shared config reader for the guards.* toggles below.
@@ -693,9 +810,10 @@ fi
 # guard_cfg <key> — echo .guards.<key> via jq
 # tostring (booleans as "true"/"false", strings as their bare text), or "unset"
 # when the key is absent, the file is missing/malformed, or there is no repo
-# root. Repo Skills' own config (.claude/skills/repo/config.json) WINS over the
-# legacy Loom location (.loom/config.json). Only primaryCheckoutMutation and
-# gitReadTree also consult the Loom project config between them. Any jq failure reads
+# root. The repo-owned `.repo/config.json` (repo#880 — the only home a LINKED
+# consumer has) WINS over the copy-mode location, which WINS over the legacy
+# Loom location (.loom/config.json). primaryCheckoutMutation and gitReadTree also
+# consult .loom-project/project.json before the legacy location. Any jq failure reads
 # as unset and never trips the ERR trap; each caller applies its own default
 # and polarity, so a malformed config always falls through to that caller's
 # safe default.
@@ -706,7 +824,7 @@ guard_cfg() {
     case "$key" in
         primaryCheckoutMutation|gitReadTree) project_cfg="$REPO_ROOT/.loom-project/project.json" ;;
     esac
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$project_cfg" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.repo/config.json" "$REPO_ROOT/.claude/skills/repo/config.json" "$project_cfg" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         val=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) then (.[$k] | tostring) else "unset" end)' "$cfg" 2>/dev/null) || val="unset"
         if [[ -n "$val" && "$val" != "unset" ]]; then
@@ -729,7 +847,7 @@ guard_cfg() {
 # =============================================================================
 guard_cfg_array() {
     local key="$1" cfg has
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.repo/config.json" "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k))' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -1189,10 +1307,11 @@ resolve_worktree_root() {
         printf '%s/%s' "${LOOM_WORKTREE_ROOT%/}" "$(basename "$repo_root")"
         return 0
     fi
-    # 2. Config key worktree.root (absolute only), read from both config
-    #    locations — repo config wins over legacy .loom.
+    # 2. Config key worktree.root (absolute only), read from every config
+    #    location — the repo-owned .repo/config.json wins over the copy-mode
+    #    location, which wins over legacy .loom.
     local config_file
-    for config_file in "$repo_root/.claude/skills/repo/config.json" "$repo_root/.loom/config.json"; do
+    for config_file in "$repo_root/.repo/config.json" "$repo_root/.claude/skills/repo/config.json" "$repo_root/.loom/config.json"; do
         [[ -f "$config_file" ]] || continue
         local cfg_root
         cfg_root=$(jq -r '.worktree.root? // empty' "$config_file" 2>/dev/null) || cfg_root=""
