@@ -442,6 +442,100 @@ assert_deny_env "second heredoc is unquoted: its live substitution is denied" "$
 assert_allow_env "operator session substitution (no agent env) is untouched" "" \
     'x=$(git commit -m z)' "$PC_REPO"
 
+# --- #990: an ANSI-C string ends at its real close, not at an escaped quote ---
+# `$'a\''` is one word holding a-quote. qsplit() and mask_ws() (_PCM_LEX_AWK)
+# read it with the ordinary single-quote rule: the escaped quote closed the
+# span, the real close opened a phantom one, and everything up to the next
+# unrelated quote -- separators and the command behind them -- was quoted data.
+# The trailing `echo 'y'` supplies that quote. Without it the phantom span is
+# unterminated and the fallback keeps the separators live, which is why the
+# reported rows carry it. The tag is the decision log's pattern field (#3772).
+PC_ANSI="\$'a\\''"   # the six bytes $ ' a \ ' '
+for _pcm_row in \
+    "$PC_ANSI ; git checkout -b feature/x; echo 'y'|primary-checkout-mutation:checkout|" \
+    "$PC_ANSI ; git commit -m x; echo 'y'|primary-checkout-mutation:commit|" \
+    "$PC_ANSI ; git commit -m x --amend; echo 'y'|primary-checkout-mutation:commit|" \
+    "$PC_ANSI ; git switch -c feature/x; echo 'y'|primary-checkout-mutation:switch|" \
+    "$PC_ANSI ; git checkout --detach; echo 'y'|primary-checkout-mutation:checkout|" \
+    "$PC_ANSI ; git -C $PC_REPO switch -c x; echo 'y'|primary-checkout-mutation:switch|wt" \
+    "$PC_ANSI ; gh pr checkout 5; echo 'y'|primary-checkout-mutation:gh-pr-checkout|"; do
+    IFS='|' read -r _pcm_cmd _pcm_want _pcm_where <<< "$_pcm_row"
+    _pcm_cwd="$PC_REPO"
+    [[ "$_pcm_where" == wt ]] && _pcm_cwd="$PC_WT"
+    _pcm_dl="$(mktemp)"
+    pc_run "$_pcm_cmd" "$_pcm_cwd" "$AGENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_pcm_dl"
+    TOTAL=$((TOTAL + 1))
+    if pc_matches deny && [[ "$(tail -1 "$_pcm_dl" | jq -r '.pattern')" == "$_pcm_want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_pcm_cmd denies with tag $_pcm_want"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_pcm_cmd denies with tag $_pcm_want"
+        echo "       Record: $(cat "$_pcm_dl" 2>/dev/null)"
+    fi
+    rm -f "$_pcm_dl"
+done
+unset _pcm_row _pcm_cmd _pcm_want _pcm_where _pcm_cwd _pcm_dl
+assert_deny_env "#990 ANSI-C: the row without a trailing quoted word is denied" "$AGENT" \
+    "$PC_ANSI ; git commit -m x" "$PC_REPO"
+assert_deny_env "#990 ANSI-C: behind && instead of ;" "$AGENT" "$PC_ANSI && git commit -m x" "$PC_REPO"
+assert_deny_env "#990 ANSI-C: the commit on the line after the string" "$AGENT" \
+    "$PC_ANSI;${PC_NL}git commit -m x" "$PC_REPO"
+assert_deny_env "#990 ANSI-C: an escaped quote in mid-string" "$AGENT" \
+    "\$'a\\'b' ; git commit -m x" "$PC_REPO"
+# One segment, so qsplit() is not involved: mask_ws() made the assignment and
+# the whole command ONE word, and no command word was found in it.
+assert_deny_env "#990 ANSI-C: an assignment carrying the string does not absorb the command" "$AGENT" \
+    "FOO=$PC_ANSI git commit -m x" "$PC_REPO"
+# The segment holds the string, so pcm_git_words() does not lex it and its
+# words come from mask_ws() alone: a single quote INSIDE a double-quoted word
+# is data there and must not end that word.
+assert_deny_env "#990 ANSI-C: a single quote inside a double-quoted assignment before the commit" "$AGENT" \
+    "MSG=\"it's fine\" git commit -m $PC_ANSI" "$PC_REPO"
+assert_deny_env "#990 ANSI-C: the string as the message argument of a commit in the primary" "$AGENT" \
+    "git commit -m $PC_ANSI" "$PC_REPO"
+assert_allow_env "#990 ANSI-C: the string as the message argument of a commit inside a worktree" "$AGENT" \
+    "git commit -m $PC_ANSI" "$PC_WT"
+# A `$` that completes `$$` is the PID, and the quote after it opens an
+# ORDINARY word (bash 5.2: `echo $$'a\'` prints the PID and `a\`). The command
+# is therefore live, and a rule that took any `$'` for the opener would allow it.
+assert_deny_env "#990: a PID before the quote leaves an ordinary quoted word, so the command runs" "$AGENT" \
+    "\$\$'a\\' ; git commit -m x; echo 'y'" "$PC_REPO"
+assert_allow_env "#990: a PID before the quote keeps the command inside the quoted word" "$AGENT" \
+    "\$\$'a\\'' ; git commit -m x; echo 'y" "$PC_REPO"
+# The string sits inside a command substitution. pcm_close() looked for the
+# closing paren with the ordinary quote rule, so the escaped quote ended the
+# span and a paren the string holds passed for the delimiter: the body stopped
+# there and the rest of the string was read as line text.
+assert_deny_env "#990 ANSI-C: a paren behind an escaped quote does not close the substitution" "$AGENT" \
+    "x=\$(y=\$'a\\')b' ; git commit -m z; echo 'y')" "$PC_REPO"
+assert_deny_env "#990 control: the same substitution without the escaped quote" "$AGENT" \
+    "x=\$(y=\$'a\\)b' ; git commit -m z; echo 'y')" "$PC_REPO"
+assert_allow_env "#990 ANSI-C: the same command inside a worktree is allowed" "$AGENT" \
+    "$PC_ANSI ; git commit -m x; echo 'y'" "$PC_WT"
+assert_allow_env "#990 ANSI-C: an operator session (no agent env) is untouched" "" \
+    "$PC_ANSI ; git commit -m x; echo 'y'" "$PC_REPO"
+
+# Controls: these verdicts predate #990 and must not move.
+assert_deny_env "#990 control: a benign ANSI-C string before a commit" "$AGENT" \
+    "\$'ab' ; git commit -m x" "$PC_REPO"
+assert_deny_env "#990 control: an ANSI-C string with an escaped newline before a commit" "$AGENT" \
+    "echo \$'a\\nb' ; git commit -m x" "$PC_REPO"
+assert_deny_env "#990 control: an ANSI-C string ending in an escaped backslash before a commit" "$AGENT" \
+    "echo \$'a\\\\' ; git commit -m x" "$PC_REPO"
+assert_deny_env "#990 control: a plain quoted argument before a commit" "$AGENT" \
+    "echo 'ab' ; git commit -m x" "$PC_REPO"
+assert_deny_env "#990 control: an escaped dollar is an ordinary quoted word before a commit" "$AGENT" \
+    "echo \$'ab' ; git commit -m x" "$PC_REPO"
+assert_allow_env "#990 control: a benign ANSI-C string" "$AGENT" "echo \$'ab'" "$PC_REPO"
+assert_allow_env "#990 control: an ANSI-C string with an escaped newline" "$AGENT" "echo \$'a\\nb'" "$PC_REPO"
+assert_allow_env "#990 control: an ANSI-C string ending in an escaped backslash" "$AGENT" "echo \$'a\\\\'" "$PC_REPO"
+assert_allow_env "#990 control: a plain quoted argument" "$AGENT" "echo 'ab'" "$PC_REPO"
+assert_allow_env "#990 control: an escaped dollar is an ordinary quoted word" "$AGENT" "echo \$'ab'" "$PC_REPO"
+assert_allow_env "#990 control: an ANSI-C string with an escaped quote" "$AGENT" "echo $PC_ANSI" "$PC_REPO"
+assert_allow_env "#990 control: inside double quotes the bytes are literal" "$AGENT" "echo \"$PC_ANSI\"" "$PC_REPO"
+assert_allow_env "#990 control: a quoted mention after an escaped quote stays inside the string" "$AGENT" \
+    "echo \$'it\\'s git commit -m z'" "$PC_REPO"
+assert_allow_env "#990 control: an operator session commits as before" "" "git commit -m x" "$PC_REPO"
+
 # --- #15523 gap 1: a guarded command that does not START its segment ---
 # The resolver judged a segment by its first word, so `then git commit -m z`
 # and `timeout 5 git commit -m z` were no record at all, and each of them
