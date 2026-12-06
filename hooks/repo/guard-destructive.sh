@@ -11940,15 +11940,32 @@ extract_write_targets() {
             gl_n = 0
             for (j = 1; j <= m; j++) {
                 gl_p = match(ltoks[j], /<([^(]|$)/)
+                gl_off = 1
                 if (gl_p > 1 && substr(toks[j], 1, gl_p - 1) ~ /[^0-9]/) {
                     gl_t[++gl_n] = substr(toks[j], 1, gl_p - 1)
                     gl_m[gl_n] = substr(mtoks[j], 1, gl_p - 1)
-                    gl_t[++gl_n] = substr(toks[j], gl_p)
-                    gl_m[gl_n] = substr(mtoks[j], gl_p)
-                } else {
-                    gl_t[++gl_n] = toks[j]
-                    gl_m[gl_n] = mtoks[j]
+                    gl_off = gl_p
                 }
+                # A later input redirection glued behind the first one
+                # (tee<a.txt< b.txt: stdin from a.txt, then from b.txt) is
+                # cut the same way, so each opener reaches the exclusion
+                # below as its own token and consumes its own filename.
+                # The remainder is scanned after its leading fd digits and
+                # opener run (<, <<, <<-, <<<).
+                while (gl_p > 0) {
+                    gl_rl = substr(ltoks[j], gl_off)
+                    gl_s = 1
+                    while (substr(gl_rl, gl_s, 1) ~ /[0-9]/) gl_s++
+                    while (substr(gl_rl, gl_s, 1) == "<") gl_s++
+                    gl_q = match(substr(gl_rl, gl_s), /<([^(]|$)/)
+                    if (gl_q == 0) break
+                    gl_c = gl_s + gl_q - 1
+                    gl_t[++gl_n] = substr(toks[j], gl_off, gl_c - 1)
+                    gl_m[gl_n] = substr(mtoks[j], gl_off, gl_c - 1)
+                    gl_off += gl_c - 1
+                }
+                gl_t[++gl_n] = substr(toks[j], gl_off)
+                gl_m[gl_n] = substr(mtoks[j], gl_off)
             }
             if (gl_n != m) {
                 for (j = 1; j <= gl_n; j++) { toks[j] = gl_t[j]; mtoks[j] = gl_m[j] }

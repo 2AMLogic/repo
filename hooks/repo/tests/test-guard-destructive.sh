@@ -5497,6 +5497,12 @@ assert_allow "issue #932: a real input redirect after attached process substitut
 assert_deny_reason_matches "issue #932: the guard still checks a write inside an attached process substitution" \
     "touch /var/tmp/wtc-932<(touch $WTC_MAIN/inner-932)" \
     "write to '[^']*/inner-932' resolves to the main repository checkout" "$WTC_MAIN"
+# Adjacent input redirections: tee reads nothing and writes only stdout, so
+# the second input file must be consumed by its own `<`, not read as an operand.
+assert_allow "issue #932: tee with adjacent input redirections writes only stdout" \
+    "tee<first.txt< $WTC_WT/second.txt" "$WTC_WT"
+assert_allow "issue #932: tee with an attached second input redirection allows" \
+    "tee<first.txt<$WTC_WT/second.txt" "$WTC_WT"
 
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
