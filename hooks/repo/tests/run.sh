@@ -34,6 +34,7 @@
 # commands/repo/tests/test-resync-installed.sh,
 # commands/repo/tests/test-resync-ignore.sh,
 # commands/repo/tests/test-installer-contract.sh,
+# commands/repo/tests/test-installer-cdpath.sh,
 # commands/repo/tests/test-repo-scrub-forks.sh,
 # commands/repo/tests/test-readme-layout-block.sh,
 # commands/repo/tests/test-skill-commands-table.sh,
@@ -1130,6 +1131,42 @@ else
     PASS=$((PASS + IC_PASS))
     FAIL=$((FAIL + IC_FAIL))
     record_suite "test-installer-contract.sh" "$IC_PASS" "$IC_FAIL" "contract conformance"
+fi
+
+# Installer-side CDPATH immunity (repo#926): install.sh, uninstall.sh,
+# scripts/repo/resync-installed.sh and scripts/version.sh must resolve a
+# relative operand to the directory the operator means even when CDPATH is
+# exported, instead of a same-named directory on that path. Same delegation
+# shape as every suite above.
+echo
+echo "-- installer-side CDPATH immunity (delegated suite) --"
+CP_TEST="$TESTS_DIR/../../../commands/repo/tests/test-installer-cdpath.sh"
+if [[ ! -f "$CP_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-installer-cdpath.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-installer-cdpath.sh" "$CP_TEST"
+else
+    CP_OUT="$(bash "$CP_TEST" 2>&1)"
+    CP_STATUS=$?
+    CP_PASS="$(suite_count Passed "$CP_OUT")"
+    CP_FAIL="$(suite_count Failed "$CP_OUT")"
+    if ! [[ "$CP_PASS" =~ ^[0-9]+$ && "$CP_FAIL" =~ ^[0-9]+$ ]]; then
+        CP_PASS=0
+        CP_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-installer-cdpath.sh" "$CP_STATUS"
+        strip_ansi "$CP_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$CP_STATUS" -ne 0 || "$CP_FAIL" -ne 0 ]]; then
+        [[ "$CP_FAIL" -eq 0 ]] && CP_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-installer-cdpath.sh" "$CP_PASS" "$CP_FAIL" "$CP_STATUS"
+        print_failures "$CP_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-installer-cdpath.sh" "$CP_PASS"
+    fi
+    PASS=$((PASS + CP_PASS))
+    FAIL=$((FAIL + CP_FAIL))
+    record_suite "test-installer-cdpath.sh" "$CP_PASS" "$CP_FAIL" "installer-side CDPATH immunity"
 fi
 
 # Fork-network sweep (repo#185) — separate from any code/search-based sweep
