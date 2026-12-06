@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
+- **Destructive-command guard ports Loom's SQL DDL exec-gate, `mkdir` variable resolution, `cargo-clean` dual-env message, and write-confinement fixes (Loom #16468).** `hooks/repo/guard-destructive.sh` now gates SQL DDL denies (`DROP DATABASE`/`DROP TABLE`/`DROP SCHEMA`/`TRUNCATE TABLE`) on actual SQL executors (`sql_ddl_exec_match()` with command-wrapper unwrapping), resolves mid-token `$VAR` paths in `mkdir`/write targets, names both `REPO_GUARD_CARGO_CLEAN=0` and `LOOM_GUARD_CARGO_CLEAN=0` in `cargo clean` denies, passes `extract_write_targets`'s awk program via `-f <(printf ...)` to stay clear of Linux's 128 KiB `MAX_ARG_STRLEN` limit, and ports the Loom write-confinement fixes (heredoc/herestring operand exclusion, `.loom-project/project.json` tier fallback, `((...))`/`[[...]]`/`$((...))` comparison masking, nested `$(...)` paren stripping, quote-aware assignment tokenization, per-line unquoted-heredoc live-substitution tracking preserving `repo#722`, BSD `sed -i ''` / `-e`/`-f`/`--` / embedded-apostrophe handling, `/tmp` `for`-loop variable scratch writes, and anchored Champion state-file allowlisting). Inert for non-Loom repos without `.loom-project/` or Champion paths.
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.14 (2026-12-06)

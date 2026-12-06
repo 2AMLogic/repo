@@ -336,17 +336,29 @@ assert_contains "guard covers git stash pop/drop/clear" "$(cat "$GUARD_SH")" \
     'stash[[:space:]]+(pop|drop|clear)'
 assert_contains "stash guard is toggleable" "$(cat "$GUARD_SH")" \
     "REPO_GUARD_STASH_SCOPE"
-# The four checks that must scan the literal-redacted copy, not the raw command.
+
+# Exercise the hook with the same DDL text as prose and as database input.
+assert_sql_guard_decision() {
+    local label="$1" expected="$2" cmd="$3" decision
+    if decision=$(jq -n --arg cmd "$cmd" --arg cwd "$REPO_ROOT" \
+        '{tool_name:"Bash", tool_input:{command:$cmd}, cwd:$cwd}' \
+        | REPO_GUARD_SQL=1 REPO_GUARD_DECISION_LOG=0 bash "$GUARD_SH" \
+        | jq -r '.hookSpecificOutput.permissionDecision'); then
+        # The guard allows a command by exiting successfully with no output.
+        assert_eq "$label" "$expected" "${decision:-allow}"
+    else
+        no "$label" "guard invocation or decision parsing failed"
+    fi
+}
+assert_sql_guard_decision "quoted DDL in prose is allowed" allow "echo 'DROP TABLE example;'"
+assert_sql_guard_decision "quoted DDL piped to a database client is denied" deny \
+    "echo 'DROP TABLE example;' | sqlite3 :memory:"
+assert_sql_guard_decision "a prose heredoc containing DDL is allowed" allow \
+    "cat <<'SQL'"$'\nDROP TABLE example;\nSQL'
+assert_sql_guard_decision "a database client reading DDL from a heredoc is denied" deny \
+    "sqlite3 :memory: <<'SQL'"$'\nDROP TABLE example;\nSQL'
+
 GUARD_TXT="$(cat "$GUARD_SH")"
-# The SQL scan input is _SQL_SCAN: it must start from COMMAND_ASK_SCAN (never
-# raw $COMMAND), optionally heredoc-masked from that same copy, and the DDL
-# grep must read _SQL_SCAN.
-assert_contains "SQL DDL scan input is seeded from the redacted working copy" "$GUARD_TXT" \
-    '_SQL_SCAN="$COMMAND_ASK_SCAN"'
-assert_contains "SQL DDL heredoc masking derives from the redacted working copy" "$GUARD_TXT" \
-    '_SQL_SCAN=$(_sql_scan_mask_heredocs "$COMMAND_ASK_SCAN")'
-assert_contains "SQL DDL scans the redacted working copy" "$GUARD_TXT" \
-    'echo "$_SQL_SCAN" | grep -qiE "$SQL_DDL_PATTERN"'
 # Exercise the cloud scan even for grep, which normally takes the read-only fast path.
 # The hook allows silently and emits a JSON decision when it asks or denies.
 assert_cloud_decision() {
