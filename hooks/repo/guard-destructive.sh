@@ -11086,7 +11086,9 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    # The combined awk program can exceed the per-argument exec limit on Linux.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" \
+        -f <(printf '%s\n' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11445,7 +11447,8 @@ extract_write_targets() {
     # to E[]; returns their number, or 0 past WT_WORD_CAP. X to Y inclusive in
     # ASCII or numeric order, stepping by the absolute value of Z (bash reads a
     # negative step as its magnitude and a zero step as 1); integers are
-    # zero-padded to the wider endpoint when an endpoint begins with a zero.
+    # zero-padded to the wider endpoint (including its sign) when either
+    # endpoint has a leading zero before another digit.
     function wt_seq(b, E,   p, r, x, y, z, ax, ay, st, n, i, v, up, pad, ltr) {
         p = index(b, "..")
         x = substr(b, 1, p - 1)
@@ -11460,8 +11463,8 @@ extract_write_targets() {
         n = int((up ? ay - ax : ax - ay) / st) + 1
         if (n > WT_WORD_CAP) return 0
         pad = 0
-        if (!ltr && x ~ /^0[0-9]*$/) pad = length(x)
-        if (!ltr && y ~ /^0[0-9]*$/ && length(y) > pad) pad = length(y)
+        if (x ~ /^-?0[0-9]/ || y ~ /^-?0[0-9]/)
+            pad = (length(x) > length(y)) ? length(x) : length(y)
         for (i = 0; i < n; i++) {
             v = up ? ax + i * st : ax - i * st
             if (ltr) E[i + 1] = substr(WT_ASC, v, 1)
@@ -11555,43 +11558,38 @@ extract_write_targets() {
     # toks[] as ordinary attached forms, so the `>` scan below judges their
     # targets unchanged. A `<`/`>` inside a `$( )` or a backtick is not an
     # operator at this level (subst_depth) and the token is kept whole.
-    function wt_cmd_words(w, mw, W, MW,   sd, qd, rp, head, mhead, tail, mtail, n, k, i, c, pc, start) {
+    function wt_cmd_words(w, mw, W, MW,   sd, qd, ops, pos, nr, i, c, pair, size, head, mhead, n) {
         split("", W); split("", MW)
         WT_BRACED = 0
-        rp = 0
-        if (index(mw, "<") > 0 || index(mw, ">") > 0) {
-            rp = redir_pos(mw)
-            if (rp > 0) {
-                subst_depth(w, sd, qd)
-                if (sd[rp] > 0) rp = 0
+        nr = 0
+        if (index(mw, "<") || index(mw, ">")) {
+            # mw already masks quoted >. Use the stdin mask from the operand
+            # reader for <, and check escape parity for unquoted > as well.
+            ops = mask_lt(mw)
+            subst_depth(w, sd, qd)
+            for (i = 1; i <= length(ops); i++) {
+                c = substr(ops, i, 1)
+                if (c != "<" && c != ">") continue
+                if (sd[i] || bs_escaped(ops, i) || substr(ops, i + 1, 1) == "(") continue
+                pos[++nr] = i
+                pair = substr(ops, i, 2)
+                if (substr(ops, i, 3) == "<<<") i += 2
+                else if (pair == "<<" || pair == "<>" || pair == ">>") i++
             }
         }
-        head = ""; mhead = ""; tail = ""; mtail = ""
-        if (rp > 1) {
-            head = substr(w, 1, rp - 1); mhead = substr(mw, 1, rp - 1)
-            tail = substr(w, rp);        mtail = substr(mw, rp)
-        } else if (rp < 1) {
-            head = w; mhead = mw
-        } else {
-            tail = w; mtail = mw
-        }
+        pos[nr + 1] = length(w) + 1
+        head = substr(w, 1, pos[1] - 1)
+        mhead = substr(mw, 1, pos[1] - 1)
         n = 0
         if (head != "") {
             n = wt_brace_expand(head, mhead, W, MW, 0)
             if (n < 0) { split("", W); split("", MW); W[1] = head; MW[1] = mhead; n = 1 }
         }
-        k = length(tail)
-        start = 1
-        for (i = 2; i <= k; i++) {
-            c = substr(mtail, i, 1)
-            pc = substr(mtail, i - 1, 1)
-            if ((c == "<" || c == ">") && pc != "<" && pc != ">" && sd[rp + i - 1] == 0) {
-                n++
-                W[n] = substr(tail, start, i - start); MW[n] = substr(mtail, start, i - start)
-                start = i
-            }
+        for (i = 1; i <= nr; i++) {
+            size = pos[i + 1] - pos[i]
+            W[++n] = substr(w, pos[i], size)
+            MW[n] = substr(mw, pos[i], size)
         }
-        if (tail != "") { n++; W[n] = substr(tail, start); MW[n] = substr(mtail, start) }
         return n
     }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
@@ -12194,12 +12192,25 @@ extract_write_targets() {
             #     2<in into 2 + <in would hand cp/mv a phantom last operand
             #     that displaces the real destination.
             #
-            # toks[] and mtoks[] are rewritten together (a cut is the same
-            # byte offset in both, since every view is byte-for-byte the same
-            # length), and a token only ever maps to one or two entries, so
-            # the rewrite overwrites every old index and `m` grows.
+            # Rebuild the raw words and masks together. Read the command word
+            # in full before splitting operands so consecutive input and output
+            # redirections stay visible to the same lexer.
+            cidx = cd_skip_prefix(toks, 1, m)
+            if (cidx == -1) cidx = 1
+            gl_cmd = 0
+            WT_BRACED = 0
+            nw = 0
             gl_n = 0
             for (j = 1; j <= m; j++) {
+                if (j == cidx) {
+                    gl_cmd = gl_n + 1
+                    nw = wt_cmd_words(toks[j], mtoks[j], CW, CMW)
+                    for (k = 1; k <= nw; k++) {
+                        gl_t[++gl_n] = CW[k]
+                        gl_m[gl_n] = CMW[k]
+                    }
+                    continue
+                }
                 gl_p = match(ltoks[j], /<([^(]|$)/)
                 gl_off = 1
                 if (gl_p > 1 && substr(toks[j], 1, gl_p - 1) ~ /[^0-9]/) {
@@ -12228,56 +12239,11 @@ extract_write_targets() {
                 gl_t[++gl_n] = substr(toks[j], gl_off)
                 gl_m[gl_n] = substr(mtoks[j], gl_off)
             }
-            if (gl_n != m) {
-                for (j = 1; j <= gl_n; j++) { toks[j] = gl_t[j]; mtoks[j] = gl_m[j] }
-                m = gl_n
-            }
+            for (j = 1; j <= gl_n; j++) { toks[j] = gl_t[j]; mtoks[j] = gl_m[j] }
+            for (j = gl_n + 1; j <= m; j++) { delete toks[j]; delete mtoks[j] }
+            m = gl_n
+            cidx = gl_cmd ? gl_cmd : m + 1
 
-            # COMMAND POSITION (repo#1012): the word the idiom branches name is
-            # the first word after any leading redirection (`>f cp a b`,
-            # `2>/dev/null cp a b`, `> /dev/null cp a b` all run cp). The reader
-            # is the cwd tracker one (cd_skip_prefix, repo#604); its "extent
-            # unprovable" answer (-1, a process substitution target) falls back
-            # to toks[1], the reading these branches always had.
-            #
-            # That word is then replaced by the words bash reads from it
-            # (wt_cmd_words, see its header): a redirection glued to it becomes
-            # tokens of its own, so the `>` scan below judges the target as it
-            # does any attached form, and a brace expression becomes the words
-            # it expands to, the first of which is the command and the rest
-            # ordinary operands. toks[]/mtoks[] are rebuilt in place BEFORE the
-            # stdin/stdout exclusion marks are taken, so the new tokens are
-            # marked like any others. Nothing changes for a plain word.
-            cidx = cd_skip_prefix(toks, 1, m)
-            if (cidx == -1) cidx = 1
-            WT_BRACED = 0
-            nw = 0
-            if (cidx <= m) {
-                nw = wt_cmd_words(toks[cidx], mtoks[cidx], CW, CMW)
-                if (nw != 1 || CW[1] != toks[cidx]) {
-                    # Move the suffix toward the empty slots so each source
-                    # token and its quote mask survive until they are copied.
-                    if (nw == 0) {
-                        for (j = cidx + 1; j <= m; j++) {
-                            toks[j - 1] = toks[j]
-                            mtoks[j - 1] = mtoks[j]
-                        }
-                        delete toks[m]
-                        delete mtoks[m]
-                    } else if (nw > 1) {
-                        for (j = m; j > cidx; j--) {
-                            toks[j + nw - 1] = toks[j]
-                            mtoks[j + nw - 1] = mtoks[j]
-                        }
-                    }
-                    for (j = 1; j <= nw; j++) {
-                        toks[cidx + j - 1] = CW[j]
-                        mtoks[cidx + j - 1] = CMW[j]
-                    }
-                    m += nw - 1
-                    mm = m
-                }
-            }
             # The command word. A word that came out of a brace expansion is
             # resolved by the shared recognizer (cmdword_static), since the
             # expansion joins quoted pieces (`{"cp",x}` is cp). A word that was
@@ -12509,7 +12475,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
@@ -12939,11 +12905,8 @@ _wt_dist_scratch_path() {
     return 1
 }
 
-# repo#1012: the pre-check reads a copy of the command in which every tab is a
-# blank. `cp`, `mv` and `ln` are matched with the blank that follows the name,
-# and a tab is that blank as much as a space is (`cp<TAB>/tmp/a <main>/b` is
-# cp), so a tab-separated spelling never reached the scan that splits on
-# `[ \t]+` and would have seen it.
+# cp, mv and ln end at a blank (space or tab) or a redirection operator.
+# The general output-redirection check already admits every `>` spelling.
 #
 # A `{` that is not a parameter expansion admits the command as well: a brace
 # expression in the command position (`{cp,ls} a b`, `c{p,x} a b`) expands to
@@ -12951,14 +12914,12 @@ _wt_dist_scratch_path() {
 # split. Quoted and escaped braces are admitted too; like every other match
 # here, that only costs one run of a scan that decides nothing by itself.
 if worktree_isolation_guard_enabled && \
-   { _WT_TAB=$'\t'
-     _WT_SCAN="${COMMAND_ASK_SCAN//$_WT_TAB/ }"
-     [[ "$_WT_SCAN" == *">"* ]] || [[ "$_WT_SCAN" == *"tee"* ]] || \
-     [[ "$_WT_SCAN" == *"sed"* ]] || [[ "$_WT_SCAN" == *"cp "* ]] || \
-     [[ "$_WT_SCAN" == *"mv "* ]] || [[ "$_WT_SCAN" == *"<<"* ]] || \
-     [[ "$_WT_SCAN" == *"mkdir"* ]] || [[ "$_WT_SCAN" == *"touch"* ]] || \
-     [[ "$_WT_SCAN" == *"ln "* ]] || [[ "$_WT_SCAN" == *"install"* ]] || \
-     [[ "${_WT_SCAN//\$\{/}" == *'{'* ]]; }; then
+   { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *cp[[:blank:]'<']* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *mv[[:blank:]'<']* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *ln[[:blank:]'<']* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]] || \
+     [[ "${COMMAND_ASK_SCAN//\$\{/}" == *'{'* ]]; }; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 

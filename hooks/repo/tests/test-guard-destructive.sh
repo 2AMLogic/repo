@@ -11111,6 +11111,53 @@ for _r1012 in "${_1012_deny[@]}"; do
         "$_cmd1012" "$WTC1012_WT" "$_C1012" "$_t1012"
 done
 
+# A literal angle bracket belongs to the output filename. Check the complete
+# target so splitting the name at that byte cannot satisfy the assertion.
+for _angle1012 in '<' '>'; do
+    _target1012="$WTC1012_MAIN/alpha${_angle1012}beta"
+    for _word1012 in "'$_target1012'" "\"$_target1012\"" "$WTC1012_MAIN/alpha\\${_angle1012}beta"; do
+        assert_deny_tag_target "#1012: preserve the whole filename in $_word1012" \
+            "true>$_word1012" "$WTC1012_WT" "$_C1012" "$_target1012"
+    done
+done
+
+# Both redirects belong to the command word even when stdin appears first.
+assert_deny_tag_target "#1012: preserve the output after an attached input" \
+    "true</dev/null>'$WTC1012_MAIN/alpha<beta'" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/alpha<beta"
+
+# Keep the rest of each command free of other admission triggers.
+for _cmd1012 in cp mv ln; do
+    for _space1012 in ' ' ''; do
+        assert_deny_tag_target "#1012: $_cmd1012 with '${_space1012}<' reaches its destination check" \
+            "${_cmd1012}${_space1012}</dev/null source $WTC1012_MAIN/result" \
+            "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/result"
+    done
+done
+
+# Compare every element, including intermediate values and the sign change.
+# Use literal expectations so the test also runs on older host shells.
+_seq1012=$(sed -n '/^    function wt_seq(/,/^    }$/p' "$GUARD")
+for _row1012 in '09..111..50|009 059 109' '-02..1|-02 -01 000 001' \
+                '111..09..50|111 061 011' '0..12..5|0 5 10'; do
+    IFS='|' read -r _range1012 _want1012 <<< "$_row1012"
+    _got1012=$(awk -v range="$_range1012" "$_seq1012"'
+        BEGIN {
+            WT_WORD_CAP = 64
+            n = wt_seq(range, words)
+            for (i = 1; i <= n; i++) printf "%s%s", (i == 1 ? "" : " "), words[i]
+        }')
+    TOTAL=$((TOTAL + 1))
+    if [[ "$_got1012" == "$_want1012" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: #1012: {$_range1012} expands to $_want1012"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: #1012: {$_range1012} produced '$_got1012', expected '$_want1012'"
+    fi
+done
+assert_deny_tag_target "#1012: a padded brace element keeps its spelling in the target path" \
+    "{touch,$WTC1012_MAIN/{09..111..50}}" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/009"
+
 # ---- (b) The deny reason names the protected path, one row per case.
 assert_deny_reason_matches "write-confinement (#1012): the glued-redirection cp names the main-checkout path in its reason" \
     "cp>f /tmp/src.txt $WTC1012_MAIN/e.sh" \
