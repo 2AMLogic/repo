@@ -473,6 +473,57 @@ done
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" assert_allow \
     "a leading comment preserves the pwd capture used for fetch recovery" \
     $'# recovery\n'"$recovery_command" "$FORCE_DETACHED_WT"
+# repo#909: a dispatched session exports its git config overrides as
+# GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> pairs
+# (spawn-claude.sh injects user.useConfigOnly=true). Each pair is set on the
+# guard invocation, not on the suite's environment, so the cases hold whether
+# or not the suite itself inherits a pair (repo#906).
+with_config_override() {
+    local count="$1" key="$2" value="$3"
+    shift 3
+    GIT_CONFIG_COUNT="$count" GIT_CONFIG_KEY_0="$key" GIT_CONFIG_VALUE_0="$value" "$@"
+}
+for global_config in /dev/null "$color_config"; do
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" with_config_override 1 user.useConfigOnly true assert_allow \
+        "#9885 fetch and recover with global config ${global_config##*/} and the dispatched GIT_CONFIG pair" \
+        "$recovery_command" "$FORCE_DETACHED_WT"
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$global_config" with_config_override 0 '' '' assert_allow \
+        "#9885 fetch and recover with global config ${global_config##*/} and GIT_CONFIG_COUNT=0" \
+        "$recovery_command" "$FORCE_DETACHED_WT"
+done
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" with_config_override 1 user.useConfigOnly true assert_allow \
+    "a leading comment preserves the pwd capture used for fetch recovery with the dispatched GIT_CONFIG pair" \
+    $'# recovery\n'"$recovery_command" "$FORCE_DETACHED_WT"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" with_config_override 0 '' '' assert_allow \
+    "a leading comment preserves the pwd capture used for fetch recovery with GIT_CONFIG_COUNT=0" \
+    $'# recovery\n'"$recovery_command" "$FORCE_DETACHED_WT"
+# Control: an injected key meets the same key list as a key from a config
+# file, so it cannot preserve checkout evidence either -- whatever its case,
+# whatever it rewrites, and even when it is merely unlisted. Git refuses to
+# read a malformed pair at all, which fails closed the same way.
+for injected_pair in 'core.hooksPath=/nonexistent' 'Core.HooksPath=/nonexistent' \
+    'core.fsmonitor=fixture' 'core.sshCommand=fixture' 'foo.bar=true' \
+    'url.https://example.invalid/.insteadOf=origin' 'include.path=/nonexistent'; do
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 \
+        "${injected_pair%%=*}" "${injected_pair#*=}" assert_ask_reason_matches \
+        "a GIT_CONFIG pair injecting ${injected_pair%%=*} cannot preserve checkout evidence" \
+        "$recovery_command" 'branch it acts on is unknown' "$FORCE_DETACHED_WT"
+done
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override abc '' '' assert_ask \
+    "a malformed GIT_CONFIG_COUNT cannot preserve checkout evidence" \
+    "$recovery_command" "$FORCE_DETACHED_WT"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 '' '' assert_ask \
+    "a GIT_CONFIG pair with an empty key cannot preserve checkout evidence" \
+    "$recovery_command" "$FORCE_DETACHED_WT"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 credential.helper fixture assert_allow \
+    "a GIT_CONFIG pair injecting credential.helper preserves the checkout while the origin URL is the local path origin" \
+    "$recovery_command" "$FORCE_DETACHED_WT"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" assert_allow \
+    "a GIT_CONFIG_PARAMETERS entry with user.useConfigOnly preserves the saved checkout" \
+    "$recovery_command" "$FORCE_DETACHED_WT"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'core.hooksPath'='/nonexistent'" assert_ask_reason_matches \
+    "a GIT_CONFIG_PARAMETERS entry injecting core.hooksPath cannot preserve checkout evidence" \
+    "$recovery_command" 'branch it acts on is unknown' "$FORCE_DETACHED_WT"
 assert_allow "force-op:detached + \$(pwd) capture (#9885): braced \${WORKTREE_ABS} form with NO preceding cd also resolves and allows" \
     "WORKTREE_ABS=\"\$(pwd)\"
 git -C \"\${WORKTREE_ABS}\" reset --hard origin/main" "$FORCE_DETACHED_WT"
@@ -1541,6 +1592,22 @@ GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_allow \
     'W=$(pwd)
 # fetch the remote refs
 git -C "$W" fetch origin; '"$force_path_check" "$FORCE_PROT_FEATURE"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 user.useConfigOnly true assert_allow \
+    "a plain fetch preserves the checkout for an immediate use of the saved cwd with the dispatched GIT_CONFIG pair" \
+    "$fetch_prefix; $force_path_check" "$FORCE_PROT_FEATURE"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 0 '' '' assert_allow \
+    "a plain fetch preserves the checkout for an immediate use of the saved cwd with GIT_CONFIG_COUNT=0" \
+    "$fetch_prefix; $force_path_check" "$FORCE_PROT_FEATURE"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 user.useConfigOnly true assert_allow \
+    "a comment between pwd and fetch preserves the saved checkout with the dispatched GIT_CONFIG pair" \
+    'W=$(pwd)
+# fetch the remote refs
+git -C "$W" fetch origin; '"$force_path_check" "$FORCE_PROT_FEATURE"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 0 '' '' assert_allow \
+    "a comment between pwd and fetch preserves the saved checkout with GIT_CONFIG_COUNT=0" \
+    'W=$(pwd)
+# fetch the remote refs
+git -C "$W" fetch origin; '"$force_path_check" "$FORCE_PROT_FEATURE"
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null assert_ask_reason_matches \
     "another command after fetch expires the saved cwd" \
     "$fetch_prefix; $fs_change; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
@@ -1551,6 +1618,9 @@ for config_key in credential.helper remote.origin.fetch; do
         "$fetch_prefix; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
     git config --file "$color_config" --unset "$config_key"
 done
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" with_config_override 1 credential.helper fixture assert_ask_reason_matches \
+    "a fetch with credential.helper from a GIT_CONFIG pair cannot preserve checkout evidence" \
+    "$fetch_prefix; $force_path_check" 'branch it acts on is unknown' "$FORCE_PROT_FEATURE"
 git -C "$FORCE_PROT_FEATURE" config core.hooksPath custom-hooks
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" assert_ask_reason_matches \
     "a fetch with custom hooks cannot preserve checkout evidence" \
