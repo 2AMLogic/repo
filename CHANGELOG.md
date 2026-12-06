@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.27.17 (2026-12-06)
+
+- The worktree write-confinement guard checks up to 500 write targets per command. When confinement is active, it denies commands that exceed the limit, as well as commands whose target scan fails or whose target list arrives incomplete. When confinement is inactive, independent guard checks still run (#1017).
+
 ## 0.27.16 (2026-12-06)
 
-- **The worktree write-confinement guard judges every write target, not only the first 20, and handles scanner errors explicitly (#1017).** `extract_write_targets()` emits one record per recognized write idiom, harmless ones included, and its caller piped those records through `head -20`. Twenty harmless redirects (`echo x > /dev/null` x20) in front of a `cp` into the main checkout made that `cp` the 21st record: it was dropped before the confinement loop ran, nothing denied or asked, and the write was allowed from a worktree cwd. The peer-worktree deny under a valid `LOOM_WORKTREE_PATH` was hidden the same way. The loop now judges every record up to a ceiling of 500, and the 501st record is a deny (`worktree-write-confinement-too-many-targets`) rather than a skip. Scanner exit status is captured at the assignment before it can trigger the hook-wide `ERR` trap: when confinement is active (managed worktree or valid pin), an incomplete scan discards partial output and fails closed (`worktree-write-confinement-scan-failed`); when confinement is inactive, the loop is skipped and independent checks later in the hook still run. The ceiling keeps the category's fail-open contract: it is not denied when the toggle is off, or when no managed worktree exists and no session worktree is assigned. The ceiling exists because judging a record forks twice (about 4-5 ms per record on a loaded Linux host), so an unbounded loop would let a long enough command stall the hook until the harness timed it out, which is not a deny. It takes 500 redirects, or a `tee`/`sed -i` naming 500 files one by one, to reach it; a glob, `find -exec` or `xargs` is a single record. Verdicts for commands with 20 records or fewer are unchanged. 29 new cases in `test-guard-destructive.sh` (22 for padded writes and the ceiling, 7 for scanner-error handling under active and inactive confinement).
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
