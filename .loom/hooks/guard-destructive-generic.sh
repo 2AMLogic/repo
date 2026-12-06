@@ -3795,25 +3795,16 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function is_interpreter_opener(line, shell_only,   n, segs, i, seg, m, toks, j, base) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
     #
-    # shell_only (#6353): an OPTIONAL second argument. When truthy, only the
-    # genuine SHELL interpreters (bash/sh/zsh/dash/ksh/eval/source/.) count as
-    # "interpreter-fed" -- python[0-9.]*/perl/ruby/node/nodejs do NOT, even
-    # though they are still real interpreters. Left unset ("", falsy) by
-    # every pre-existing caller, so the default behavior (all of the above
-    # count) is UNCHANGED for them. Only the write-confinement scan inside
-    # extract_write_targets() (below) passes shell_only=1 -- see the comment
-    # at that call site for why: `>`/`>=`/`<`/`<=` is a live redirect ONLY in
-    # real shell syntax; in Python/Perl/Ruby/JS source it is an ordinary
-    # comparison/generic operator, so leaving heredoc bodies fed to those
-    # languages visible to a shell-write-idiom scan buys no real protection
-    # (their actual writes go through language-level APIs this scanner does
-    # not parse regardless) while manufacturing false DENYs on ordinary code
-    # like `if len(affected) > 20:` (#6353).
+    # Returns the KIND of interpreter feeding the heredoc (repo#331, forward-
+    # ported with repo#722 for Loom #16442): "shell" (bash/sh/zsh/dash/ksh/
+    # eval/source/.), "structured" (python[0-9.]*/perl/ruby/node/nodejs),
+    # "unresolvable" (fail-closed tail: a command word that resolves to no
+    # name at all), or "" (not interpreter-fed).
     n = split(line, segs, /[;&|]+/)
     for (i = 1; i <= n; i++) {
         seg = segs[i]
@@ -3844,20 +3835,180 @@ function is_interpreter_opener(line, shell_only,   n, segs, i, seg, m, toks, j, 
         }
         if (j > m) continue
         base = _interp_basename(toks[j])
-        if (shell_only) {
-            if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
-                return 1
-        } else {
-            if (base ~ /^(bash|sh|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|nodejs|eval|source|\.)$/)
-                return 1
+        # SHELL-family interpreters treat a heredoc body as genuine SHELL
+        # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
+        # idioms extract_write_targets() looks for -- so this kind keeps the
+        # body scanned exactly as before (the original #5351 behavior, no
+        # change here).
+        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
+            return "shell"
+        # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
+        # the body to a language with its OWN grammar, in which a bare `>` is
+        # routinely a comparison/generic operator, not a redirection (#331:
+        # `while depth > 0 and i < len(src):` inside a Python heredoc was
+        # misread by the extract_write_targets() shell-syntax `>` scan as a
+        # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
+        # below applies a dedicated write-marker scan for this kind instead of
+        # handing the raw body to the shell-syntax scanner.
+        #
+        # A structured token does NOT end the scan: a LATER segment may be the
+        # shell that actually owns the heredoc (`python3 -c pass; bash <<EOF`,
+        # `cat <<EOF | python3 | bash`). shell/unresolvable anywhere on the
+        # line wins over structured, so remember it and keep walking; it is
+        # returned only if no segment resolves to a shell/unresolvable word.
+        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/) {
+            seen_structured = 1
+            continue
         }
         # (3) Fail CLOSED on a command word that resolves to no name at all --
         # a variable / command substitution, or an empty word. See the
         # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
-        # (`cat`, `tee`, a repo script) keep masking, per #5181.
+        # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
+        # same as "shell" (body stays fully visible, unmasked) since this
+        # guard cannot prove what the resolved interpreter actually is.
         if (base == "" || base ~ /[$`]/)
-            return 1
+            return "unresolvable"
     }
+    if (seen_structured) return "structured"
+    return ""
+}
+# Boolean wrapper over interpreter_opener_kind(), carrying the shell_only
+# narrowing of this copy (#6353): an OPTIONAL second argument. When truthy, only
+# the genuine SHELL interpreters (bash/sh/zsh/dash/ksh/eval/source/.) count as
+# "interpreter-fed" -- python[0-9.]*/perl/ruby/node/nodejs do NOT, even though
+# they are still real interpreters. Left unset ("", falsy) by every
+# pre-existing caller, so the default behavior (all of the above count) is
+# UNCHANGED for them. Only the write-confinement scan inside
+# extract_write_targets() (below) passes shell_only=1 -- see the comment at
+# that call site for why: `>`/`>=`/`<`/`<=` is a live redirect ONLY in real
+# shell syntax; in Python/Perl/Ruby/JS source it is an ordinary
+# comparison/generic operator, so leaving heredoc bodies fed to those
+# languages visible to a shell-write-idiom scan buys no real protection
+# (their actual writes go through language-level APIs this scanner does not
+# parse regardless) while manufacturing false DENYs on ordinary code like
+# `if len(affected) > 20:` (#6353). Defined ON TOP of interpreter_opener_kind()
+# -- never a separate hand-copied regex -- so the two can never drift apart.
+# The unresolvable fail-closed tail counts as interpreter-fed in BOTH modes.
+function is_interpreter_opener(line, shell_only,   kind) {
+    kind = interpreter_opener_kind(line)
+    if (shell_only) return (kind == "shell" || kind == "unresolvable")
+    return (kind != "")
+}
+# structured_body_has_write_marker() (repo#331) -- true when a heredoc body fed to
+# a STRUCTURED (non-shell) interpreter -- python/perl/ruby/node, per
+# interpreter_opener_kind() above -- contains a write-mode marker: an
+# explicit write/append/create/exclusive-mode `open(...)`/`File.open(...)`
+# call, a qualified stdlib/runtime call that writes, renames, or deletes a
+# file (`os.remove(`, `shutil.rmtree(`, `Path(...).unlink(`, the Ruby
+# `FileUtils.rm*` family, the Node `fs.writeFile*` family, ...), or a sign the
+# payload spawns a NESTED shell at all (`subprocess.*`, `os.system(`,
+# backticks, the Node `child_process`/`execSync(` family) -- since this guard cannot see into whatever
+# command string reaches that nested shell, "it shells out" is itself treated
+# as unresolvable and therefore a marker (same "unresolvable => fail closed"
+# contract as the rest of this file, e.g. #4921).
+#
+# Deliberately NOT a marker: a bare `>`/`>>` character anywhere in the body.
+# That is precisely the false-positive vector #331 reported -- Python/Perl/
+# Ruby/JS all use `>` as an ordinary comparison/generic operator, and treating
+# its mere presence as "this heredoc writes a file" is the exact bug this
+# function exists to stop reproducing one level up. A REAL redirection reaching
+# an actual shell from inside one of these languages is instead caught via the
+# "spawns a nested shell" markers above.
+#
+# Deliberately broad ACROSS all four structured languages rather than keyed to
+# which one actually opened THIS heredoc (interpreter_opener_kind() already
+# collapsed that distinction to "structured") -- a marker false-HIT only ever
+# costs one extra deny on a payload that turns out to be read-only, never a
+# missed real write, matching the "narrow, never widen a deny into an allow"
+# contract this file states throughout (e.g. the dequote_expandable() header).
+#
+# Deliberately excludes generic, unqualified method names that collide with
+# extremely common non-filesystem operations (`.write(` -- stdout/socket/
+# buffer writes are routine in read-only analysis/reporting scripts, exactly
+# the #331 false-positive class this fix targets; `.replace(`/`rename(` without
+# a qualifying prefix -- string methods, not filesystem calls, and the #331
+# repro script itself calls `.replace(` on a string). The bare `unlink(`/
+# `rename(`/`system(` markers ARE kept (word-boundary guarded below) because
+# Perl has no dotted stdlib namespace -- `unlink $f;` / `system("cmd")` are
+# its ordinary idiom for exactly these operations, and dropping them would
+# silently stop catching real Perl writes/shell-outs.
+function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    BQ = sprintf("%c", 96)    # backtick
+
+    if (body == "") return 0
+    qc = "[" SQ DQ "]"
+
+    # Explicit write/append/create/exclusive `open(...)` mode -- Python
+    # `open(f, "w")` / `open(path, mode="wb")`, Ruby `File.open(p, "a")` --
+    # a quote character immediately followed by w/a/x (case-insensitive)
+    # ANYWHERE after a comma inside the SAME `open(...)` call. The comma is
+    # load-bearing: it is what tells the mode argument apart from the first
+    # (filename) argument, whose OWN value may innocently begin with any of
+    # those letters (`open("write_report.txt")` is an ordinary DEFAULT-mode
+    # -- i.e. read-only -- open whose filename happens to start with "w"; a
+    # bare quote-then-letter test with no comma requirement misread that as
+    # a write-mode marker). The default / explicit read mode with no comma at
+    # all (`open(f)`, `open(f, "r")` -- the exact safehouse#112 shape) never
+    # matches.
+    re = "open\\([^)]*,[^)]*" qc "[wWaAxX]"
+    if (match(body, re)) return 1
+
+    # Perl classic two-arg `open(FH, ">file")` / `open FH, ">file"` --
+    # `>`/`>>` as the FIRST character of the mode/target string argument.
+    re = "open[ \t]*\\(?[^" DQ SQ "\n]*,[ \t]*" qc ">"
+    if (match(body, re)) return 1
+
+    # Qualified stdlib/runtime calls that write, rename, or delete a file --
+    # module- or class-qualified, so a plain substring match is not expected
+    # to collide with an unrelated identifier.
+    if (index(body, "os.remove(")     > 0) return 1
+    if (index(body, "os.unlink(")     > 0) return 1
+    if (index(body, "os.rename(")     > 0) return 1
+    if (index(body, "os.replace(")    > 0) return 1
+    if (index(body, "os.write(")      > 0) return 1
+    if (index(body, "shutil.rmtree(") > 0) return 1
+    if (index(body, "shutil.move(")   > 0) return 1
+    if (index(body, "shutil.copy")    > 0) return 1   # copy/copy2/copyfile/copytree
+    if (index(body, ".write_text(")   > 0) return 1
+    if (index(body, ".write_bytes(")  > 0) return 1
+    if (index(body, ".writelines(")   > 0) return 1
+    if (index(body, ".unlink(")       > 0) return 1
+    if (index(body, ".rmdir(")        > 0) return 1
+    if (index(body, "File.write(")    > 0) return 1
+    if (index(body, "File.delete(")   > 0) return 1
+    if (index(body, "FileUtils.rm")   > 0) return 1
+    if (index(body, "FileUtils.mv")   > 0) return 1
+    if (index(body, "FileUtils.cp")   > 0) return 1
+    if (index(body, "IO.write(")      > 0) return 1
+    if (index(body, "fs.writeFile")   > 0) return 1
+    if (index(body, "fs.appendFile")  > 0) return 1
+    if (index(body, "fs.unlink")      > 0) return 1
+    if (index(body, "fs.rmSync")      > 0) return 1
+    if (index(body, "fs.rmdirSync")   > 0) return 1
+    if (index(body, "fs.rename")      > 0) return 1
+
+    # Nested-shell spawn -- the marker list above cannot enumerate every write
+    # a shelled-out command string might perform, so ANY sign the payload
+    # spawns a shell at all is itself a marker (fail closed on the unresolved
+    # command string), including a genuine `>`/`>>` reaching a REAL shell via
+    # `os.system("cmd > file")` / `subprocess.run("cmd > file", shell=True)`.
+    if (index(body, "os.system(")     > 0) return 1
+    if (index(body, "os.popen(")      > 0) return 1
+    if (index(body, "subprocess.")    > 0) return 1
+    if (index(body, "child_process")  > 0) return 1
+    if (index(body, "execSync(")      > 0) return 1
+    if (index(body, BQ)               > 0) return 1
+
+    # Bare, unqualified Perl idiom (no dotted stdlib namespace exists to
+    # qualify these) -- word-boundary guarded so a substring collision inside
+    # an unrelated identifier (`ecosystem(`, `resystem(`) is not mistaken for
+    # the call itself.
+    if (match(body, "(^|[^A-Za-z0-9_])unlink[ \t]*\\(")) return 1
+    if (match(body, "(^|[^A-Za-z0-9_])rename[ \t]*\\(")) return 1
+    if (match(body, "(^|[^A-Za-z0-9_])system[ \t]*\\(")) return 1
+
     return 0
 }
 # Same closed-block detection as mask_heredoc_bodies(), but SKIPS masking
@@ -3940,7 +4091,7 @@ function is_interpreter_opener(line, shell_only,   n, segs, i, seg, m, toks, j, 
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, delim, delim_quoted, closeat, p, off, MASKC) {
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -3962,7 +4113,43 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            if (delim_quoted && !is_interpreter_opener(line, shell_only) &&
+            # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
+            # sentinel; forward-ported for Loom #16442). Scoped to the
+            # write-confinement scan (shell_only=1, the ONLY caller that
+            # passes it): there, this copy already masks a python/perl/ruby/
+            # node body instead of handing its `>`-comparison grammar to the
+            # shell-idiom scanner (#6353) -- which also hid its real,
+            # language-level writes (`open(p, "w")`). structured_body_has_
+            # write_marker() is the sound replacement for that masking: a
+            # body carrying a write-mode marker is normalized to ONE
+            # unambiguous write idiom at the first line of the body (so the
+            # existing scanner yields exactly one target, resolved against
+            # the tracked cwd) and the remaining lines are masked; a body
+            # with no marker falls through to the masking branches below,
+            # byte-for-byte as before. Deliberately NOT applied to the
+            # non-shell_only callers: the catastrophic tier keeps these
+            # bodies VISIBLE so its own scans (#5198/#5205) still see a live
+            # forge call inside them.
+            hasmarker = 0
+            if (shell_only && interpreter_opener_kind(line) == "structured") {
+                bodytext = ""
+                for (j = i + 1; j < closeat; j++)
+                    bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
+                hasmarker = structured_body_has_write_marker(bodytext)
+            }
+            if (hasmarker) {
+                first = 1
+                for (j = i + 1; j < closeat; j++) {
+                    if (first) {
+                        lines[j] = "> __loom_opaque_heredoc_write__"
+                        first = 0
+                    } else {
+                        body = lines[j]
+                        gsub(/./, MASKC, body)
+                        lines[j] = body
+                    }
+                }
+            } else if (delim_quoted && !is_interpreter_opener(line, shell_only) &&
                 !_heredoc_quoted_capture_reparsed(line, p, orig)) {
                 # A quoted delimiter means the WHOLE body is inert to the
                 # outer shell (no expansion of any kind) -- mask every line,
@@ -5499,11 +5686,28 @@ resolve_stash_cwd() {
 #      speculatively" rule for mask_heredoc_bodies);
 #   4. the very next line after the delimiter line is `)` + that same opening
 #      quote — i.e. the substitution ends immediately, with nothing chained
-#      after the heredoc inside it.
+#      after the heredoc inside it;
+#   5. the body ITSELF carries no `$(` or backtick on any line. A single-quoted
+#      heredoc delimiter genuinely prevents the outer shell from expanding a
+#      `$(…)`/backtick that appears IN the body — `cat` only ever sees and
+#      echoes it as literal text — so this condition is a deliberately
+#      CONSERVATIVE belt-and-suspenders floor, not a correctness requirement:
+#      it keeps this masking pass narrowly scoped to bodies that cannot even
+#      be misread as carrying a substitution, rather than trusting every
+#      caller of this function to reason about heredoc-quoting semantics.
+#      PORTED from hooks/repo/guard-destructive.sh (repo#317 / PR #322), which
+#      carries the identical fifth condition and asks that the two files'
+#      behavior stay in sync. It lived here once and was silently reverted by
+#      the 0.18.13 -> 0.18.96 resync, which re-vendored the four-condition
+#      upstream copy; this file is pinned in .loom/resync-ignore, so the port
+#      now sticks (issue #1059).
 # Condition 4 is what keeps a `--body "$(cat <<QUOTED_DELIM … QUOTED_DELIM`
 # <newline> `rm -rf /` <newline> `)"` command denying: bash ends the heredoc at
 # the delimiter line and then genuinely RUNS the following line inside the
-# substitution, so nothing is masked there. Condition 1 is what keeps an
+# substitution, so nothing is masked there. Condition 5 is what keeps a
+# `--body "$(cat <<QUOTED_DELIM` <newline> `$(rm -rf /)` <newline>
+# `QUOTED_DELIM` <newline> `)"` command denying even though the nested
+# `$(rm -rf /)` never actually executes. Condition 1 is what keeps an
 # INTERPRETER-FED heredoc denying — a body consumed by `bash <<DELIM`,
 # `sh -s <<DELIM`, or `cat <<DELIM … | sh` is live code
 # to the inner shell, and none of those match `<flag> <quote>$(cat`. This is the
@@ -5523,11 +5727,11 @@ resolve_stash_cwd() {
 strip_literal_text() {
     printf '%s' "$1" | awk "$_HASLIVESUBST_AWK"'
     # Mask the body of a `<flag> "$(cat <<QUOTED_DELIM … DELIM\n)"` heredoc.
-    # See the header comment above for the four conditions and why each is
+    # See the header comment above for the five conditions and why each is
     # load-bearing. Body bytes are replaced 1:1 with "X" so the buffer keeps
     # its byte offsets and line count; the opener line, the delimiter line and
     # everything outside the body are left untouched.
-    function mask_flag_cat_heredocs(s,   lines, nl, i, j, line, pre, oq, delim, dq, closeat, trimmed, body, dashform) {
+    function mask_flag_cat_heredocs(s,   lines, nl, i, j, line, pre, oq, delim, dq, closeat, trimmed, body, dashform, dirty) {
         if (index(s, "<<") == 0) return s
         nl = split(s, lines, "\n")
         for (i = 1; i <= nl; i++) {
@@ -5563,6 +5767,13 @@ strip_literal_text() {
             #     after the heredoc inside `$( … )` is masked away.
             if (closeat == nl) continue
             if (substr(lines[closeat + 1], 1, 2) != ")" oq) continue
+            # (5) the body must carry no `$(`/backtick on ANY line — a
+            #     deliberately conservative floor, see the header comment.
+            dirty = 0
+            for (j = i + 1; j < closeat; j++) {
+                if (index(lines[j], "$(") != 0 || index(lines[j], "`") != 0) { dirty = 1; break }
+            }
+            if (dirty) continue
             for (j = i + 1; j < closeat; j++) {
                 body = lines[j]
                 gsub(/./, "X", body)
@@ -5862,8 +6073,62 @@ mask_ask_positional_args() {
 # descriptive text -- unmasked and still visible to the raw scan below.
 # Single-quoted spans are untouched (still a plain same-character scan):
 # real bash gives backslash no special meaning inside single quotes.
+#
+# INERT PIPE TARGETS (issue #305 / #1059). The #6068 pipe-destination check
+# fails closed on ANY `|`, so the guard's own self-test idiom -- a PreToolUse
+# JSON payload echoed as quoted data and piped into a guard script --
+# hard-denied on the dangerous command quoted INSIDE the JSON. That is #305,
+# the false positive PR #309 closed by porting the canonical guard's #53
+# data-sink redaction; the 0.18.13 -> 0.18.96 resync silently reverted that
+# port. A pipe is now carved out of the fail-closed rule when EVERY
+# quote-aware segment of the command is led by a word from a small allowlist
+# of sinks that never execute their standard input (dsink_pipe_inert()
+# below). This is deliberately STRICTER than the canonical guard's
+# command_has_shell_segment() gate, which redacts for every non-shell pipe
+# target: `echo '<payload>' | ssh host`, `| env`, `| python3`, `| sudo -s`
+# and `| docker run -i img sh` all still reach the raw scan here, exactly as
+# before this change. One non-allowlisted command word anywhere in the
+# command -- `| cat | sh`, `| xargs`, even an unrelated `; ls` -- keeps the
+# whole command on the fail-closed side. Only the catastrophic-tier copy is
+# affected: the ask tier never runs this pass for echo/printf.
 mask_catastrophic_positional_args() {
-    printf '%s' "$1" | awk "$_HASLIVESUBST_AWK"'
+    # The program is prefixed with _QSPLIT_AWK (not just _HASLIVESUBST_AWK)
+    # because dsink_pipe_inert() segments the command with the file's shared
+    # quote-aware qsplit(), so it can never disagree with the other parsers
+    # about where a segment starts.
+    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    # dsink_basename(tok): the command-word identity of a segment token --
+    # quotes and backslashes removed, then the path basename (`/bin/cat` and
+    # `"cat"` are cat), the same reduction _interp_basename() applies to
+    # interpreter words in the heredoc masking pass.
+    function dsink_basename(tok,   base) {
+        base = tok
+        gsub(/["\\]/, "", base)
+        sub(/.*\//, "", base)
+        return base
+    }
+    # dsink_pipe_inert(cmd): true when EVERY quote-aware segment of cmd is led
+    # by an inert pipe target (the dsink_inert allowlist built in BEGIN).
+    # Whole-command on purpose: the data an echo/printf emits flows through
+    # every later stage of its pipeline, so a shell anywhere after the first
+    # pipe (`echo x | cat | sh`) must veto the redaction just like an
+    # immediate `| sh` does. A leading bare `VAR=value` prefix is skipped; it
+    # assigns, it does not execute. A word that resolves to no allowlisted
+    # name -- a variable, a command substitution, a wrapper such as sudo --
+    # is not inert, so the test fails closed.
+    function dsink_pipe_inert(cmd,   segs, n, i, seg, toks) {
+        n = split(qsplit(cmd), segs, "\n")
+        for (i = 1; i <= n; i++) {
+            seg = segs[i]
+            sub(/^[ \t]+/, "", seg)
+            while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/)) seg = substr(seg, RLENGTH + 1)
+            sub(/^[ \t]+/, "", seg)
+            if (seg == "") continue
+            split(seg, toks, /[ \t]+/)
+            if (!(dsink_basename(toks[1]) in dsink_inert)) return 0
+        }
+        return 1
+    }
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -5890,10 +6155,13 @@ mask_catastrophic_positional_args() {
         # span there would blind the raw scan to a genuinely dangerous
         # command. The pipe-destination check below therefore only masks an
         # echo/printf argument span when it is NOT immediately followed by a
-        # `|` (fails closed on ANY pipe target, not just shell interpreters,
-        # since telling a safe sink like `tee`/`cat` apart from `sh`/`bash`
-        # here is not worth the added complexity -- same fail-closed
-        # philosophy as the $(`/backtick inertness check just below). A
+        # `|`, or when every segment of the command is led by an inert pipe
+        # target (dsink_pipe_inert(), issue #305/#1059; see the INERT PIPE
+        # TARGETS paragraph in the shell header above). Any other pipe target
+        # fails closed, not just a shell: telling an arbitrary sink apart
+        # from `sh`/`bash` is exactly what the allowlist declines to guess
+        # at -- same fail-closed philosophy as the $(`/backtick inertness
+        # check just below). A
         # second, similar fail-closed carve-out (below, at the masking
         # decision itself) also leaves a MULTI-LINE echo/printf argument
         # span fully unmasked: #6068'\''s own target shape is a single-line
@@ -5905,11 +6173,23 @@ mask_catastrophic_positional_args() {
         flagre = "([ \t]+-[A-Za-z0-9_-]+)*"
         anchor = "(^|[ \t\n;&|`(])" cmdre flagre "[ \t]+"
         buf = ""
+        # INERT PIPE TARGETS (issue #305 / #1059): the only pipe destinations
+        # an echo/printf argument may be masked across. Each word reads its
+        # standard input and either prints it or writes it to a named file;
+        # none executes it as a command in any argument form, which is why
+        # xargs, ssh, env, sudo, sed, awk and every interpreter are absent.
+        # echo/printf are listed so the data source itself counts as inert.
+        dsink_n = split("echo printf cat head tail wc jq grep egrep fgrep tee " \
+            "guard-destructive.sh guard-destructive-generic.sh", dsink_words, " ")
+        for (dsink_k = 1; dsink_k <= dsink_n; dsink_k++) dsink_inert[dsink_words[dsink_k]] = 1
     }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         s = buf
         out = ""
+        # Tri-state, computed at most once: -1 unknown, 1 every segment is an
+        # inert pipe target, 0 not. buf is the untouched whole command.
+        dsink_ok = -1
         while (match(s, anchor)) {
             pre     = substr(s, 1, RSTART - 1)
             matched = substr(s, RSTART, RLENGTH)
@@ -5997,7 +6277,10 @@ mask_catastrophic_positional_args() {
                 }
             }
             if (is_echo_printf && substr(rest, 1, 1) == "|") {
-                out = out argspan_raw
+                if (dsink_ok < 0) dsink_ok = dsink_pipe_inert(buf)
+                # Piped into something that is not provably an inert sink:
+                # leave the span visible (argspan_raw).
+                out = out (dsink_ok ? argspan_masked : argspan_raw)
             } else {
                 out = out argspan_masked
             }
@@ -10037,7 +10320,19 @@ _wt_dist_scratch_path() {
 if worktree_isolation_guard_enabled && \
    { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]]; }; then
+     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; }; then
+    # `<<` is ALSO in this pre-check (repo#331, forward-ported with repo#722
+    # for Loom #16442): a structured-interpreter (python/perl/ruby/node)
+    # heredoc body containing a write-mode marker but none of the literal
+    # shell bytes above -- `open(f, "w")`, `os.remove(...)`,
+    # `shutil.rmtree(...)` -- must still reach extract_write_targets() for its
+    # structured_body_has_write_marker() carve-out (see
+    # mask_heredoc_bodies_selective()) to have a chance to convert that marker
+    # into the synthetic `> __loom_opaque_heredoc_write__` write idiom. Without
+    # `<<` here, such a command never even reaches the segmenter and the
+    # write-mode marker is never seen -- a silent hole in the safety floor,
+    # not merely a missed optimization.
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
@@ -10287,6 +10582,19 @@ if worktree_isolation_guard_enabled && \
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
+
+        # mask_heredoc_bodies_selective() (repo#331 mechanism, forward-ported
+        # from Loom's defaults/hooks/guard-destructive-generic.sh with repo#722
+        # for Loom #16442) stands in for the target of a write-marker
+        # interpreter heredoc with a sentinel word. Judge it as the cwd (`.'),
+        # so the confinement test below treats it exactly like a relative
+        # write, but remember it so the final deny can say what actually
+        # happened (repo#722).
+        _wopaque=0
+        if [[ "$_wtarget" == "__loom_opaque_heredoc_write__" ]]; then
+            _wopaque=1
+            _wtarget="."
+        fi
 
         # Same-command $VAR/${VAR} resolution (#4881) happens inside
         # extract_write_targets(): a target whose leading `$NAME`/`${NAME}`
@@ -10619,6 +10927,9 @@ if worktree_isolation_guard_enabled && \
         # base is resolved off the same main-checkout root so the "a managed
         # worktree exists" gate stays consistent with the containment test.
         if _wt_isolation_in_play; then
+            if [[ "$_wopaque" -eq 1 ]]; then
+                deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement-opaque-heredoc"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+            fi
             deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
         fi
     done <<< "$WRITE_TARGETS"

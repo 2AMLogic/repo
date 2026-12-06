@@ -7,6 +7,8 @@
 # hooks/guard-destructive-generic.sh
 #   — repo#441 (ports repo#439) + repo#545 (ports repo#436/#437)
 #     + repo#955 (ports repo#941)
+#     + issue #1059 (restores ports a resync had reverted: #305, repo#317,
+#       repo#331/#722)
 # hooks/tests/test-guard-destructive-generic.sh
 #   — the test suite of those ports (repo-owned; see THE TEST SUITE below)
 #
@@ -67,6 +69,42 @@
 #     split off `)>log` reaches that loop as a word of its own and a bare
 #     redirect used to displace the copy's destination (grouped or not).
 #
+# (d) issue #1059 — three ports that the 0.18.13 -> 0.18.96 resync had
+#     silently reverted: it re-vendored the upstream copy over the #309, #322
+#     and #374 ports, and the suite stayed red because no runner executed it.
+#     Each carries its provenance at the code site:
+#
+#       * repo#331 / repo#722 — the structured-interpreter heredoc write
+#         marker: `interpreter_opener_kind()`,
+#         `structured_body_has_write_marker()` and the
+#         `worktree-write-confinement-opaque-heredoc` deny. NOT a divergence.
+#         It is `defaults/`'s own code, forward-ported there for Loom #16442
+#         (dd23df5f5 + f76e87516, shipping since Loom 0.20.92) and spliced in
+#         verbatim; this pinned copy merely lags `defaults/`, so a resync
+#         would deliver the same lines. It needs (c)'s `_run_awk_prog()`: the
+#         splice pushes the write-target awk program past the single-argv cap.
+#       * repo#317 — the fifth condition of mask_flag_cat_heredocs(): a
+#         quoted-delimiter heredoc body that itself carries a `$(`/backtick is
+#         never masked out of the catastrophic scan. Ported from the canonical
+#         guard, which asks that the two files stay in sync. A DELIBERATE
+#         DIVERGENCE: `defaults/` documents the opposite for its own copy (a
+#         quoted delimiter makes the body inert, so it masks it on purpose),
+#         and the suite's two (e) safety rows pin this copy to the stricter
+#         answer.
+#       * `INERT PIPE TARGETS` — the carve-out in
+#         mask_catastrophic_positional_args() that lets an echo/printf
+#         argument be masked across a pipe into a sink that never executes
+#         its input (#305). `defaults/` fails closed on any `|` (#6068), which
+#         re-exposed #305. A DELIBERATE DIVERGENCE, and deliberately stricter
+#         than the canonical guard's shell-segment gate: `| ssh`, `| xargs`,
+#         `| sudo -s` and every interpreter still fail closed here.
+#
+#     Retirement follows the disposition for each: the first converges on the
+#     next resync once the pin is lifted; the other two need an upstream PR,
+#     or a decision to take `defaults/`'s policy (flip the two (e) rows and
+#     the (a) piped rows). hooks/repo/tests/run.sh now delegates the suite
+#     (issue #1059), so any of them reverting turns `pnpm test` red.
+#
 # `.loom/docs/repo-owned-files.md` gives exactly two durable dispositions for
 # a bug in an installed Loom file: **upstream it** to `rjwalters/loom`'s
 # `defaults/` tree, or **pin it** here. Upstreaming was attempted first and is
@@ -99,7 +137,7 @@
 # to deliver. Declaring the pin is what the installed-file-write guard (#7995)
 # requires before an agent may edit the file, and it also keeps
 # `uninstall --clean` from removing it as unmanaged. The repo#941 rows
-# (repo#955) are its newest section.
+# (repo#955) and the #1059 rows are its newest sections.
 #
 # EXPECTED NOTICE: `defaults/` has nothing at that path, so every resync run
 # ends with `pin had no effect: 'hooks/tests/test-guard-destructive-generic.sh'`.
@@ -112,6 +150,8 @@
 # One upstream PR retires ports (a) AND (b) together — do not split them; (b)
 # builds on (a)'s `subst_depth()` and is meaningless without it. (c) is
 # independent and could retire on its own; in practice it rides the same PR.
+# Of (d), only two of the three are divergences that need upstreaming; the
+# write marker is already `defaults/`'s own code.
 #
 # Upstream tracker: 2AMLogic/loom#16873, the re-vendor of this repo's guard
 # ports into Loom's `defaults/` (it names repo#947 and repo#955 as
@@ -127,7 +167,10 @@
 #        search this file for `repo#545`;
 #      * (c) the `GROUP OPENERS` peel and `group_closer_norm()` /
 #        `group_close_tail()` with their call sites — search this file for
-#        `repo#955`.
+#        `repo#955`;
+#      * (d) `INERT PIPE TARGETS` in mask_catastrophic_positional_args() and
+#        the fifth condition of mask_flag_cat_heredocs() — search this file
+#        for `issue #1059` and `repo#317`.
 #    Carry the `sdaware` rationale upstream too: `defaults/`' own copy is the
 #    one that will grow more `qsplit()` consumers, so the reason the mode is
 #    opt-in must travel with the code.
@@ -142,7 +185,10 @@
 #    back as UNDECLARED stricter divergences and say so by name. (c) is netted
 #    by the `repo#941` section of the test suite instead: the corpus compares
 #    the two guards, and canonical denies those shapes only once
-#    2AMLogic/repo#961 lands.
+#    2AMLogic/repo#961 lands. (d) is netted the same way, by the suite's (a),
+#    (e), (f) and (g) sections — and since issue #1059 that suite is
+#    delegated by hooks/repo/tests/run.sh, so a reverted port is a red
+#    `pnpm test` on both CI jobs, not a file someone must remember to run.
 #
 # KNOWN FALSE POSITIVE: `resync-installed.sh` may print "pin had no effect" for
 # `hooks/guard-destructive-generic.sh`. It is harmless -- DO NOT remove the pin

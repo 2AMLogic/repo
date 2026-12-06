@@ -21,6 +21,9 @@
 # catastrophic scan, loom#9870, and the floor's awk independence),
 # test-guard-destructive-primary-checkout.sh (primary-checkout mutation guard,
 # loom#13589 / loom#16469),
+# .loom/hooks/tests/test-guard-destructive-generic.sh (the Loom vendored
+# guard's own regression suite for the ports pinned into it, issue #1059;
+# skipped and reported in a checkout that carries no .loom/ copy),
 # test-session-start-handoff.sh, test-install-claude-md-markers.sh,
 # test-install-sidecar-untracking.sh, test-install-guard-coexistence.sh,
 # test-install-codex-skill.sh,
@@ -1282,6 +1285,47 @@ else
     PASS=$((PASS + GE_PASS))
     FAIL=$((FAIL + GE_FAIL))
     record_suite "test-guard-equivalence.sh" "$GE_PASS" "$GE_FAIL" "vendored-guard equivalence"
+fi
+
+# Loom's vendored fallback guard, .loom/hooks/guard-destructive-generic.sh
+# (issue #1059). That copy is pinned in .loom/resync-ignore because it carries
+# ports from the canonical guard, and its own suite is the regression net for
+# them: a resync once re-vendored the file over three of those ports and the
+# suite stayed red for four months because no runner executed it. Delegating it
+# here is what puts a reverted port on both CI jobs. Same delegation shape as
+# every suite above. The suite lives under .loom/, which only a
+# Loom-installed checkout carries, so an absent suite is SKIPPED and reported
+# (a breakdown row, never a silent pass) instead of being folded in as either
+# a pass or a failure.
+echo
+echo "-- test-guard-destructive-generic.sh (Loom vendored guard, delegated suite) --"
+VG_TEST="$TESTS_DIR/../../../.loom/hooks/tests/test-guard-destructive-generic.sh"
+if [[ ! -f "$VG_TEST" ]]; then
+    printf '  ok   %-52s -> SKIPPED (no Loom vendored-guard suite in this checkout)\n' \
+        "test-guard-destructive-generic.sh"
+    record_suite "test-guard-destructive-generic.sh" 0 0 "SKIPPED: not in this checkout"
+else
+    VG_OUT="$(bash "$VG_TEST" 2>&1)"
+    VG_STATUS=$?
+    VG_PASS="$(suite_count Passed "$VG_OUT")"
+    VG_FAIL="$(suite_count Failed "$VG_OUT")"
+    if ! [[ "$VG_PASS" =~ ^[0-9]+$ && "$VG_FAIL" =~ ^[0-9]+$ ]]; then
+        VG_PASS=0
+        VG_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-destructive-generic.sh" "$VG_STATUS"
+        strip_ansi "$VG_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$VG_STATUS" -ne 0 || "$VG_FAIL" -ne 0 ]]; then
+        [[ "$VG_FAIL" -eq 0 ]] && VG_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-destructive-generic.sh" "$VG_PASS" "$VG_FAIL" "$VG_STATUS"
+        print_failures "$VG_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-generic.sh" "$VG_PASS"
+    fi
+    PASS=$((PASS + VG_PASS))
+    FAIL=$((FAIL + VG_FAIL))
+    record_suite "test-guard-destructive-generic.sh" "$VG_PASS" "$VG_FAIL" "Loom vendored guard ports"
 fi
 
 # Quoted vs unquoted guard-destructive.sh settings entry (repo#798): the

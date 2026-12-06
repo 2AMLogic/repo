@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Test suite for .loom/hooks/guard-destructive-generic.sh's echo/printf
-# data-sink redaction (issue #305, porting the upstream #53 fix).
+# Regression suite for the ports into .loom/hooks/guard-destructive-generic.sh
+# (Loom's vendored fallback guard). It began with the echo/printf data-sink
+# redaction (issue #305, porting the #53 fix) and grew one section per port.
 #
 # Usage: ./.loom/hooks/tests/test-guard-destructive-generic.sh
 #
@@ -10,36 +11,49 @@
 # Before #305 it had NO dedicated test file at all in .loom/hooks/tests/
 # (only test-guard-background-subagents.sh, test-guard-loom-workspace.sh,
 # test-guard-worktree-paths.sh, test-methodology-inject.sh, and
-# test-skill-router.sh existed here). #305 ported strip_datasink_literals()
-# and command_has_shell_segment() from the canonical guard's #53 fix — since
-# Loom's dispatcher (.loom/hooks/guard-destructive.sh) cannot yet select the
-# canonical guard in a repo like this one (probe (c), #5916, is permanently
-# inert), every session that falls back to THIS file needs the #53 fix too.
+# test-skill-router.sh existed here). #305 fixed an echo/printf false
+# positive by porting the canonical guard's #53 fix — since Loom's dispatcher
+# (.loom/hooks/guard-destructive.sh) cannot yet select the canonical guard in
+# a repo like this one (probe (c), #5916, is permanently inert), every session
+# that falls back to THIS file needs the fix too. A resync later re-vendored
+# the file over that port; the copy now reaches the same verdict through its
+# own #6068 echo/printf masking plus the inert-pipe carve-out (issue #1059).
 #
-# This suite is DELIBERATELY narrow in scope: it covers only the ported
-# echo/printf data-sink redaction and its safety floor (mirroring the
-# relevant cases from hooks/repo/tests/test-guard-destructive.sh's own
-# "Data-sink (echo/printf) quoted-literal false positive (#53)" section), not
-# a full port of that suite's ~1400+ cases. Broader regression coverage for
-# this vendored file already exists indirectly via
-# hooks/repo/tests/test-guard-destructive.sh's own
-# "equivalence: ..." assertions, which run the SAME write-target fixtures
-# through both the canonical guard and this vendored copy and fail if this
-# copy is ever WEAKER.
+# Each section mirrors the matching rows of hooks/repo/tests/
+# test-guard-destructive.sh (the canonical guard's own suite) for ONE port —
+# never a full port of that suite's ~1400+ cases. The two guards are also
+# compared verdict by verdict by commands/repo/tests/test-guard-equivalence.sh.
 #
 # Covered here:
 #   (a) the exact `rm -rf /` inside quoted echo JSON data -> allow (the #305
-#       repro: a guard self-test payload piped into a guard script)
+#       repro: a guard self-test payload piped into a guard script), the
+#       inert-pipe carve-out that restores it, and that carve-out's floor
 #   (b) a real, un-quoted-as-data destructive command -> still denied
 #   (c) `echo '<payload>' | sh` (data piped into a shell that would execute
-#       it) -> still denied (the command_has_shell_segment() gate)
+#       it) -> still denied (the pipe-destination rule)
 #   (d) a quoted redirect target after echo/printf -> still confined
 #       correctly by Bash-tool write confinement (the `redir` flag /
 #       repo#197 case — the redaction must never blind write-target
 #       extraction to a real destination path)
-#   ...plus a handful of closely-related safety-floor cases (command
-#   substitution / backtick smuggling, bash -c / sh -c not being data sinks,
-#   a real command in a separate pipeline segment, and the ask-tier mirror).
+#   (e) heredoc-wrapped `--body "$(cat <<'EOF' … EOF)"` values that quote an
+#       example command (Loom #317 / PR #322) -> allow, and the nested
+#       `$(…)`/backtick floor -> still denied
+#   (f) a bare `>`/`<` comparison inside a python/perl/ruby/node heredoc is
+#       not a redirection (repo#331 / PR #374), and a write-mode marker in
+#       that body is still confined
+#   ...plus later ports into this pinned copy (qsplit's single-quote fix
+#   #447, the group-token write idioms repo#941, the `-f`-loaded awk program
+#   Loom #16766), each in its own section below.
+#
+# Every section of this file pins a PORT into the copy above, so the suite is
+# the regression net for exactly the failure that shaped it: a resync once
+# re-vendored the file over three of those ports (issue #1059 -- the #305,
+# #317 and #331 sections went red for four months because nothing ran them).
+# hooks/repo/tests/run.sh now delegates this suite, so a reverted port turns
+# `pnpm test` red on both CI jobs instead of waiting for someone to run the
+# file by hand. The summary therefore ends with the runner's standard
+# Total/Passed/Failed block (its `suite_count` reads those lines); the
+# `N/M passed` line and the exit status are kept for standalone use.
 #
 # The hook under test is the canonical source at .loom/hooks/ (there is no
 # defaults/ mirror for this file — it is the Repo-Skills-vendored fallback
@@ -49,6 +63,27 @@
 # this actual repo checkout. Exit 0 = all pass, 1 = fail.
 
 set -euo pipefail
+
+# --- Ambient guard-env neutralization (mirrors the #134 block in
+# hooks/repo/tests/test-guard-destructive.sh) --------------------------------
+# A Loom-dispatched session exports LOOM_FORCE_SCOPE, LOOM_WORKTREE_PATH,
+# LOOM_ROLE ... into every shell it spawns, and under run.sh this suite
+# inherits whatever the CI job provides. Those are exactly the toggles the
+# no-env rows below exercise the DEFAULT for, so an ambient value would
+# silently redefine "default" without a line of this file changing. Unset
+# every toggle this guard reads, so a verdict never depends on the calling
+# shell. A row that needs a non-default value (assert_deny_tag's decision
+# log) still sets it explicitly on the guard's own command line.
+for _guard_env_var in \
+    LOOM_GUARD_READONLY_FASTPATH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
+    LOOM_GUARD_REVERSIBLE_GH LOOM_GUARD_DECISION_LOG \
+    LOOM_GUARD_DECISION_LOG_FILE LOOM_RM_SCOPE LOOM_FORCE_SCOPE \
+    LOOM_DEFAULT_BRANCH LOOM_GUARD_STASH_SCOPE LOOM_GUARD_CARGO_CLEAN \
+    LOOM_GUARD_SCRATCH_ROOT LOOM_GUARD_WORKTREE_ISOLATION \
+    LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_ROLE; do
+    unset "$_guard_env_var"
+done
+unset _guard_env_var CARGO_TARGET_DIR
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -176,6 +211,39 @@ assert_deny "(c) safety: echo '<danger>' | bash still denies (piped to shell)" \
 
 assert_deny "(c) safety: printf '<danger>' | sh still denies (piped to shell)" \
     "printf '%s' '$_DS_DANGER' | sh"
+
+# --- INERT PIPE TARGETS (issue #1059). The copy's #6068 pipe-destination rule
+# fails closed on ANY `|`, which re-exposed the #305 repro above after a
+# resync re-vendored the file over the #309 port. A pipe is now carved out of
+# that rule when EVERY segment of the command is led by a sink that never
+# executes its standard input (dsink_pipe_inert() in the guard). The first
+# row is the same repro through the plainest inert sink.
+assert_allow "(a) #305: echo JSON self-test payload piped into cat is allowed (inert sink)" \
+    "$(printf 'echo %s%s%s | cat' \
+        "'" '{"tool_name":"Bash","tool_input":{"command":"'"$_DS_DANGER"'"}}' "'")"
+
+assert_allow "(a) #305: single-quoted danger piped into tee is allowed (inert sink)" \
+    "echo '$_DS_DANGER' | tee out.txt"
+
+# --- SAFETY FLOOR of the carve-out: it is STRICTER than the canonical guard's
+# shell-segment gate, which redacts for every non-shell pipe target. One
+# non-allowlisted command word anywhere in the command -- a shell later in
+# the pipeline, a program that runs its input, an unrelated command -- keeps
+# the whole span visible to the raw scan.
+assert_deny "(a) safety: echo '<danger>' | cat | sh still denies (a shell later in the pipeline)" \
+    "echo '$_DS_DANGER' | cat | sh"
+
+assert_deny "(a) safety: echo '<danger>' | xargs still denies (xargs runs its input)" \
+    "echo '$_DS_DANGER' | xargs"
+
+assert_deny "(a) safety: echo '<danger>' | ssh myhost still denies (the remote shell runs it)" \
+    "echo '$_DS_DANGER' | ssh myhost"
+
+assert_deny "(a) safety: echo '<danger>' | sudo -s still denies (a root shell reads stdin)" \
+    "echo '$_DS_DANGER' | sudo -s"
+
+assert_deny "(a) safety: echo '<danger>' | cat; ls still denies (a non-inert segment anywhere)" \
+    "echo '$_DS_DANGER' | cat; ls"
 
 echo ""
 echo "=== (d) write confinement / repo#197: quoted redirect target after echo/printf ==="
@@ -369,6 +437,44 @@ WTC331_OUTER_EOF
 )
 assert_deny "(f) #331: genuine bash-fed heredoc redirection into the main checkout still denies" \
     "$WTC331_BASH_REDIRECT_CMD" "$WTC331_MAIN"
+
+# Issue #1059: the rows below pin the write-marker branch as it stands in
+# Loom's defaults/ copy (forward-ported there with repo#722 for Loom #16442),
+# which this pinned copy lags. The marker scan is not keyed to the delimiter,
+# and a structured token never shadows a later shell.
+WTC331_RMTREE_CMD=$(cat <<'WTC331_OUTER_EOF'
+python3 - <<'PYEOF'
+import shutil
+shutil.rmtree("build")
+PYEOF
+WTC331_OUTER_EOF
+)
+assert_deny "(f) #331 safety floor: python heredoc with shutil.rmtree(...) still denies" \
+    "$WTC331_RMTREE_CMD" "$WTC331_MAIN"
+
+WTC331_UNQ_OPEN_W_CMD=$(cat <<'WTC331_OUTER_EOF'
+python3 - <<PYEOF
+open("evil.py", "w")
+PYEOF
+WTC331_OUTER_EOF
+)
+assert_deny "(f) #331 safety floor: unquoted-delimiter python heredoc with explicit write-mode open(...) still denies" \
+    "$WTC331_UNQ_OPEN_W_CMD" "$WTC331_MAIN"
+
+WTC331_LATER_SHELL_CMD=$(cat <<'WTC331_OUTER_EOF'
+python3 -c pass; bash <<'PYEOF'
+echo pwned > evil.sh
+PYEOF
+WTC331_OUTER_EOF
+)
+assert_deny "(f) #331: a shell that follows a python token on the opener line still owns the heredoc -- its redirection into the main checkout denies" \
+    "$WTC331_LATER_SHELL_CMD" "$WTC331_MAIN"
+
+# The opaque target stands for the cwd: run from the managed worktree itself,
+# the same write-marker heredoc is allowed, so the deny never widens past the
+# main-checkout confinement rule it stands in for.
+assert_allow "(f) #331: write-marker python heredoc run from the worktree itself is allowed" \
+    "$WTC331_OPEN_W_CMD" "$WTC331_WT"
 
 git -C "$WTC331_MAIN" worktree remove --force "$WTC331_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC331_MAIN" && "$WTC331_MAIN" != "/" && -d "$WTC331_MAIN" ]]; then
@@ -760,5 +866,47 @@ git -C "$WTC955_MAIN" worktree remove --force "$WTC955_WT" >/dev/null 2>&1 || tr
 rm -rf "$WTC955_MAIN"
 
 echo ""
+echo "=== (g) which tier denies the re-ported safety rows (issue #1059) ==="
+echo ""
+
+# The (e) and (f) safety rows went green again in #1059. A deny is only the
+# intended one if it came from the tier that owns the row: (f) from the
+# write-confinement scan under the opaque-heredoc tag repo#722 introduced, (e)
+# from the catastrophic pattern scan. assert_deny_tag() and
+# assert_deny_reason_matches() are the repo#941 section's helpers above.
+read -r WTC1059_MAIN WTC1059_WT <<< "$(make_wt_confinement_repo)"
+
+assert_deny_tag "(g) #331: python heredoc open(..., \"w\") denies from confinement as an opaque heredoc write" \
+    "$WTC331_OPEN_W_CMD" "$WTC1059_MAIN" "worktree-write-confinement-opaque-heredoc"
+assert_deny_tag "(g) #331: python heredoc os.remove(...) denies from confinement as an opaque heredoc write" \
+    "$WTC331_OS_REMOVE_CMD" "$WTC1059_MAIN" "worktree-write-confinement-opaque-heredoc"
+assert_deny_tag "(g) #331: perl heredoc unlink(...) denies from confinement as an opaque heredoc write" \
+    "$WTC331_PERL_UNLINK_CMD" "$WTC1059_MAIN" "worktree-write-confinement-opaque-heredoc"
+assert_deny_tag "(g) #331: unquoted-delimiter write-marker heredoc denies from confinement as an opaque heredoc write" \
+    "$WTC331_UNQ_OPEN_W_CMD" "$WTC1059_MAIN" "worktree-write-confinement-opaque-heredoc"
+# The shell-owned body is confined by the ORDINARY write target it carries,
+# not by the opaque stand-in.
+assert_deny_tag "(g) #331: a heredoc a later bash segment owns denies with the plain confinement tag" \
+    "$WTC331_LATER_SHELL_CMD" "$WTC1059_MAIN" "worktree-write-confinement"
+
+_HD1059_NESTED_CMD="$(printf 'gh pr comment 315 --body "$(cat <<'"'"'EOF'"'"'\n$(%s)\nEOF\n)"' "$_HD_DANGER")"
+assert_deny_reason_matches "(g) #317: nested \$(danger) in a quoted heredoc body denies on the catastrophic pattern scan" \
+    "$_HD1059_NESTED_CMD" "Command matches dangerous pattern: rm" "$WTC1059_WT"
+unset _HD1059_NESTED_CMD
+
+git -C "$WTC1059_MAIN" worktree remove --force "$WTC1059_WT" >/dev/null 2>&1 || true
+rm -rf "$WTC1059_MAIN"
+
+echo ""
 echo "=== $PASS/$TOTAL passed ==="
+
+# hooks/repo/tests/run.sh folds this suite into `pnpm test` and reads the
+# three lines below (its suite_count / print_failures helpers). Keep them the
+# last thing printed, exactly once.
+echo ""
+echo "========================================="
+echo "  Total:  $TOTAL"
+printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
+printf "  ${RED}Failed${NC}: %s\n" "$FAIL"
+echo "========================================="
 [[ "$FAIL" -eq 0 ]]
