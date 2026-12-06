@@ -3112,11 +3112,11 @@ parse_force_ops() {
     # (fo_cw). fo_checkout_write(sc, T, k, m) returns the label of a form
     # that REWRITES the work tree git resolves -- "pull", "merge", "checkout",
     # "reset --hard", "apply" or "stash pop" -- or "" for a read-only form.
-    # pull and merge always write. reset writes only with a decoded --hard.
+    # Pull writes unless it is a dry run. Merge writes. Reset requires --hard.
     # stash pop is the one stash form in scope. checkout writes unless it
     # names no operand and no state-changing flag. apply writes unless git is
     # only asked to inspect (--check / --stat / --numstat / --summary with no
-    # --apply, which git honours over all four). -h / --help never writes.
+    # --apply or --build-fake-ancestor). A help flag must be an option.
     # FAIL CLOSED: a word needing runtime expansion before --, an option
     # outside the tables here (abbreviated long options included), a
     # redirection whose extent is unprovable and any stash option ahead of the
@@ -3125,14 +3125,11 @@ parse_force_ops() {
     # not one of the six words and keeps the verdict it always had. Nothing is
     # expanded.
     #
-    # fo_cw_split(o) -- split decoded long option o at "=" into CW_NAME /
-    # CW_VAL, fold a leading "--no-" back into the positive name, and return 1
-    # when that negation was present (a negated option never takes a value).
-    function fo_cw_split(o,   p) {
-        CW_VAL = ""
-        CW_NAME = o
-        p = index(o, "=")
-        if (p > 0) { CW_VAL = substr(o, p + 1); CW_NAME = substr(o, 1, p - 1) }
+    # Keep the presence of "=" even for an empty value: it satisfies the
+    # option without consuming the next argument. Negations take no value.
+    function fo_cw_split(o) {
+        CW_EQUALS = index(o, "=")
+        CW_NAME = CW_EQUALS ? substr(o, 1, CW_EQUALS - 1) : o
         if (index(CW_NAME, "--no-") == 1) { CW_NAME = "--" substr(CW_NAME, 6); return 1 }
         return 0
     }
@@ -3166,32 +3163,32 @@ parse_force_ops() {
     # value unless negated or glued; --track and --recurse-submodules take an
     # optional GLUED value only, so `--track origin/x` keeps origin/x as the
     # operand. Words after -- are pathspecs, whatever they decode to.
-    function fo_cw_checkout(T, m, from, to,    j, o, raw, nj, pos, st, unk, end, i, c, n, neg) {
+    function fo_cw_checkout(T, m, from, to,    j, o, nj, pos, st, force, unk, end, i, c, n, neg, need_value) {
         pos = 0; st = 0; unk = 0; end = 0
         for (j = from; j <= to; j++) {
             nj = cd_redir_skip(T, j, m)
             if (nj == -1) { unk = 1; break }
             if (nj != j) { j = nj - 1; continue }
-            raw = T[j]
-            if (raw == "--") { end = 1; continue }
             if (end) { pos++; continue }
-            o = cmdword_static(raw)
+            o = cmdword_static(T[j])
             if (CMDW_UNKNOWN) { unk = 1; break }
+            if (need_value) { need_value = 0; continue }
+            if (o == "--") { end = 1; continue }
             if (o == "-h" || o == "--help") return 0
             if (o !~ /^-/) { pos++; continue }
             if (o ~ /^--/) {
                 neg = fo_cw_split(o)
                 if (CW_NAME == "--detach" || CW_NAME == "--orphan" || CW_NAME == "--patch" || \
                     CW_NAME == "--pathspec-from-file") st = 1
+                else if (CW_NAME == "--force") force = !neg
                 else if (CW_NAME != "--guess" && CW_NAME != "--overlay" && CW_NAME != "--quiet" && \
                          CW_NAME != "--recurse-submodules" && CW_NAME != "--progress" && \
-                         CW_NAME != "--merge" && CW_NAME != "--track" && CW_NAME != "--force" && \
+                         CW_NAME != "--merge" && CW_NAME != "--track" && \
                          CW_NAME != "--ours" && CW_NAME != "--theirs" && \
                          CW_NAME != "--ignore-other-worktrees" && CW_NAME != "--overwrite-ignore" && \
                          CW_NAME != "--ignore-skip-worktree-bits" && CW_NAME != "--pathspec-file-nul" && \
                          CW_NAME != "--conflict") { unk = 1; break }
-                if (!neg && CW_VAL == "" && (CW_NAME == "--orphan" || CW_NAME == "--pathspec-from-file" || \
-                                             CW_NAME == "--conflict")) j++
+                if (CW_NAME ~ /^--(orphan|pathspec-from-file|conflict)$/) need_value = !neg && !CW_EQUALS
                 continue
             }
             n = length(o)
@@ -3199,12 +3196,14 @@ parse_force_ops() {
                 c = substr(o, i, 1)
                 if (c == "h") return 0
                 if (c == "d" || c == "p") { st = 1; continue }
-                if (c == "b" || c == "B") { st = 1; if (i == n) j++; break }
-                if (index("lqftm23", c) == 0) { unk = 1; break }
+                if (c == "f") { force = 1; continue }
+                if (c == "b" || c == "B") { st = 1; need_value = (i == n); break }
+                if (c == "t" && i < n) { unk = 1; break }  # attached tracking mode
+                if (index("lqtm23", c) == 0) { unk = 1; break }
             }
             if (unk) break
         }
-        return (pos > 0 || st || unk)
+        return (pos > 0 || st || force || unk)
     }
     # fo_cw_apply(T, m, from, to) -- 1 when git would APPLY the patch. A
     # patch is only inspected when one of --check / --stat / --numstat /
@@ -3214,58 +3213,91 @@ parse_force_ops() {
     # the rest of the cluster or the next word; --exclude, --include,
     # --whitespace, --directory and --build-fake-ancestor take a separate
     # value unless negated or glued. Words after -- are patch files.
-    function fo_cw_apply(T, m, from, to,    j, o, raw, nj, chk, stt, nst, smy, ap, unk, end, i, c, n, neg, takes) {
+    function fo_cw_apply(T, m, from, to,    j, o, nj, chk, stt, nst, smy, ap, ancestor, unk, end, i, c, n, neg, need_value) {
         chk = 0; stt = 0; nst = 0; smy = 0; ap = 0; unk = 0; end = 0
         for (j = from; j <= to; j++) {
             nj = cd_redir_skip(T, j, m)
             if (nj == -1) { unk = 1; break }
             if (nj != j) { j = nj - 1; continue }
-            raw = T[j]
-            if (raw == "--") { end = 1; continue }
             if (end) continue
-            o = cmdword_static(raw)
+            o = cmdword_static(T[j])
             if (CMDW_UNKNOWN) { unk = 1; break }
+            if (need_value) { need_value = 0; continue }
+            if (o == "--" || o == "--end-of-options") { end = 1; continue }
             if (o == "-h" || o == "--help") return 0
             if (o !~ /^-/) continue
             if (o ~ /^--/) {
                 neg = fo_cw_split(o)
-                takes = 0
                 if (CW_NAME == "--check") chk = !neg
                 else if (CW_NAME == "--stat") stt = !neg
                 else if (CW_NAME == "--numstat") nst = !neg
                 else if (CW_NAME == "--summary") smy = !neg
                 else if (CW_NAME == "--apply") ap = !neg
-                else if (CW_NAME == "--build-fake-ancestor" || CW_NAME == "--whitespace" || \
-                         CW_NAME == "--directory" || CW_NAME == "--exclude" || CW_NAME == "--include") takes = 1
+                else if (CW_NAME == "--build-fake-ancestor") {
+                    ancestor = !neg
+                    need_value = !neg && !CW_EQUALS
+                } else if (CW_NAME ~ /^--(whitespace|directory|exclude|include)$/) need_value = !neg && !CW_EQUALS
                 else if (CW_NAME != "--add" && CW_NAME != "--index" && CW_NAME != "--intent-to-add" && \
                          CW_NAME != "--cached" && CW_NAME != "--unsafe-paths" && CW_NAME != "--3way" && \
                          CW_NAME != "--ignore-space-change" && CW_NAME != "--ignore-whitespace" && \
                          CW_NAME != "--reverse" && CW_NAME != "--unidiff-zero" && CW_NAME != "--reject" && \
                          CW_NAME != "--allow-overlap" && CW_NAME != "--verbose" && CW_NAME != "--quiet" && \
                          CW_NAME != "--inaccurate-eof" && CW_NAME != "--recount" && CW_NAME != "--allow-empty") { unk = 1; break }
-                if (takes && !neg && CW_VAL == "") j++
                 continue
             }
             n = length(o)
             for (i = 2; i <= n; i++) {
                 c = substr(o, i, 1)
                 if (c == "h") return 0
-                if (c == "p" || c == "C") { if (i == n) j++; break }
+                if (c == "p" || c == "C") { need_value = (i == n); break }
                 if (index("zN3Rvq", c) == 0) { unk = 1; break }
             }
             if (unk) break
         }
         if (unk) return 1
-        return (ap || !(chk || stt || nst || smy))
+        return (ancestor || ap || !(chk || stt || nst || smy))
     }
-    function fo_checkout_write(sc, T, k, m,   j, t) {
-        if (sc == "pull" || sc == "merge") {
-            for (j = k + 1; j <= m; j++) {
-                t = cmdword_static(T[j])
-                if (!CMDW_UNKNOWN && (t == "-h" || t == "--help")) return ""
+    # Pull exits after fetching on an effective --dry-run. Its -n flag
+    # suppresses diffstat. For both pull and merge, a help word is only
+    # meaningful as an option, never as a value, redirect target or ref.
+    function fo_cw_pull_merge(sc, T, from, to,   j, nj, o, neg, need_value, dry, i, c) {
+        for (j = from; j <= to; j++) {
+            nj = cd_redir_skip(T, j, to)
+            if (nj == -1) return 1
+            if (nj != j) { j = nj - 1; continue }
+            o = cmdword_static(T[j])
+            if (CMDW_UNKNOWN) return 1
+            if (need_value) { need_value = 0; continue }
+            if (o == "--" || o == "--end-of-options") break
+            if (o == "-h" || o == "--help" || o == "--help-all") return 0
+            if (o ~ /^--/) {
+                neg = fo_cw_split(o)
+                if (sc == "pull" && CW_NAME == "--dry-run") dry = !neg
+                else if (CW_NAME ~ /^--(cleanup|strategy|strategy-option)$/ ||
+                         (sc == "merge" && CW_NAME ~ /^--(message|file|into-name)$/) ||
+                         (sc == "pull" && CW_NAME ~ /^--(upload-pack|depth|shallow-since|shallow-exclude|deepen|refmap|server-option|negotiation-tip|negotiation-restrict|negotiation-include)$/))
+                    need_value = !neg && !CW_EQUALS
+                # These take no separate value, including optional arguments.
+                else if (CW_NAME !~ /^--(verbose|quiet|progress|stat|summary|compact-summary|log|signoff|squash|commit|edit|ff|ff-only|verify|verify-signatures|autostash|gpg-sign|allow-unrelated-histories)$/ &&
+                         !(sc == "pull" && CW_NAME ~ /^--(recurse-submodules|rebase|all|append|force|tags|prune|jobs|keep|unshallow|update-shallow|ipv4|ipv6|show-forced-updates|set-upstream)$/) &&
+                         !(sc == "merge" && CW_NAME ~ /^--(rerere-autoupdate|abort|quit|continue|overwrite-ignore)$/)) return 1
+            } else if (o ~ /^-./) {
+                for (i = 2; i <= length(o); i++) {
+                    c = substr(o, i, 1)
+                    if (c == "h") return 0
+                    if (index(sc == "pull" ? "sXo" : "sXmF", c)) {
+                        need_value = (i == length(o))
+                        break
+                    }
+                    if (c == "S" || (sc == "pull" && (c == "j" || c == "r"))) break
+                    if (!index(sc == "pull" ? "vqnaftpk46" : "vqne", c)) return 1
+                }
             }
-            return sc
         }
+        return !dry
+    }
+    function fo_checkout_write(sc, T, k, m) {
+        if (sc == "pull" || sc == "merge") return fo_cw_pull_merge(sc, T, k + 1, m) ? sc : ""
         if (sc == "reset") return fo_cw_reset(T, k + 1, m) ? "reset --hard" : ""
         if (sc == "stash") return fo_cw_stash(T, m, k + 1, m) ? "stash pop" : ""
         if (sc == "checkout") return fo_cw_checkout(T, m, k + 1, m) ? "checkout" : ""
@@ -13204,8 +13236,8 @@ if worktree_isolation_guard_enabled && \
     #     not) and anything outside the main checkout keep their existing
     #     guards.
     #   - with a selector the named directory is the work tree: inside the
-    #     main checkout and neither a managed nor a git-registered linked
-    #     worktree, it is the primary checkout's own tree.
+    #     main checkout, a subdirectory belongs to the checkout that Git
+    #     discovers there independently of the selectors.
     #   - both are judged on the PHYSICAL spelling, so a symlinked path to the
     #     same checkout classifies identically.
     #   - an operand this guard cannot resolve statically (an expansion, a
@@ -13237,17 +13269,23 @@ if worktree_isolation_guard_enabled && \
             _cw_dest=$(git -C "$_cw_cwd" ${_cw_select[@]+"${_cw_select[@]}"} rev-parse --show-toplevel 2>/dev/null) || continue
             [[ "$_cw_dest" == /* ]] || continue
             _cw_phys=$(cd -P "$_cw_dest" 2>/dev/null && pwd -P) || _cw_phys="$_cw_dest"
-            if [[ ${#_cw_select[@]} -eq 0 ]]; then
-                [[ "$_cw_phys" == "$_WT_MAIN_ROOT" || "$_cw_phys" == "$_WT_MAIN_ROOT_LOGICAL" ]] || continue
-            else
-                case "$_cw_phys" in
-                    "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT"/*) ;;
-                    "$_WT_MAIN_ROOT_LOGICAL"|"$_WT_MAIN_ROOT_LOGICAL"/*) ;;
-                    *) continue ;;
-                esac
-                _in_any_managed_worktree "$_cw_phys" && continue
-                _wt_in_registered_worktree "$_cw_phys" && continue
-            fi
+            case "$_cw_phys" in
+                "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT_LOGICAL") ;;  # primary checkout
+                "$_WT_MAIN_ROOT"/*|"$_WT_MAIN_ROOT_LOGICAL"/*)
+                    # Discovery already returned the root of a nested checkout.
+                    # An explicit selector can also name a primary-owned subdir.
+                    [[ ${#_cw_select[@]} -gt 0 ]] || continue
+                    _in_any_managed_worktree "$_cw_phys" && continue
+                    _wt_in_registered_worktree "$_cw_phys" && continue
+                    _cw_owner=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+                        git -C "$_cw_phys" rev-parse --show-toplevel 2>/dev/null) || _cw_owner=""
+                    if [[ "$_cw_owner" == "$_WT_MAIN_ROOT"/* ]] &&
+                       [[ "$_cw_phys" == "$_cw_owner" || "$_cw_phys" == "$_cw_owner"/* ]]; then
+                        continue
+                    fi
+                    ;;
+                *) continue ;;
+            esac
             deny "BLOCKED: 'git ${_cw_op}' issued from a Loom-managed worktree would rewrite the main repository checkout ('${_WT_MAIN_ROOT}'): Git's working directory resolves to '${_cw_dest}' through its -C / cd / --work-tree / GIT_WORK_TREE selectors, and that is the main checkout, not the worktree this request started in ('${REPO_ROOT}'). This is a worktree-isolation bypass via a work-tree-writing git subcommand (pull, merge, checkout, reset --hard, apply, stash pop) -- do NOT retry it through another selector spelling. Run the command inside your issue worktree ($(_wt_worktree_hint)) instead; maintenance of the main checkout belongs to the operator. ${_WT_OPTOUT_HINT} (#963)" \
                 "worktree-write-confinement" "$(_wt_confinement_context "$_cw_dest" "$_cw_phys") gitOp=${_cw_op}"
         done <<< "$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD" checkout-write)"

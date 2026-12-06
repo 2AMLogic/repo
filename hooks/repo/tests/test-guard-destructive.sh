@@ -5790,6 +5790,43 @@ assert_deny "checkout-write (#963): 'apply --check --no-check' applies again, de
 assert_deny "checkout-write (#963): apply reading the patch from stdin denies" \
     "git -C $CW_MAIN apply < $CW_PATCH" "$CW_WT1"
 
+# A forced checkout can restore files even without a branch or pathspec.
+for _cw_args in '-f' '--force' '-qf' '--no-force -f' '--progress --force'; do
+    assert_deny_tag "checkout-write (#963): checkout $_cw_args can restore the current branch" \
+        "git -C $CW_MAIN checkout $_cw_args" "$CW_WT1" "$_CWT963"
+done
+assert_allow "checkout-write (#963): cancelling force on a bare checkout leaves it read-only" \
+    "git -C $CW_MAIN checkout -f --no-force" "$CW_WT1"
+
+# --build-fake-ancestor produces an index even with inspection flags. Its
+# filename (including a flag-shaped one) is data; its negation clears it.
+for _cw_args in '--check --build-fake-ancestor temp.index' '--build-fake-ancestor=temp.index --stat' \
+                '--summary --build-fake-ancestor --help' '--numstat --build-fake-ancestor -h'; do
+    assert_deny_tag "checkout-write (#963): apply $_cw_args can write an index" \
+        "git -C $CW_MAIN apply $_cw_args $CW_PATCH" "$CW_WT1" "$_CWT963"
+done
+assert_allow "checkout-write (#963): cancelling fake-ancestor generation leaves ordinary patch inspection" \
+    "git -C $CW_MAIN apply --build-fake-ancestor=temp.index --no-build-fake-ancestor --check $CW_PATCH" "$CW_WT1"
+assert_deny_tag "checkout-write (#963): an empty attached include value leaves the following apply flag active" \
+    "git -C $CW_MAIN apply --stat --include= --apply $CW_PATCH" "$CW_WT1" "$_CWT963"
+
+# Pull -n means no diffstat. Only an effective --dry-run prevents integration.
+for _cw_args in '--dry-run' '--no-dry-run --dry-run origin main' 'origin --dry-run -- main' \
+                '--depth 1 --dry-run' '-q --rebase --dry-run' '-s ort --dry-run' \
+                '--dry-run --server-option --no-dry-run' '--dry-run -- --no-dry-run'; do
+    assert_allow "checkout-write (#963): pull $_cw_args previews the fetch" \
+        "git -C $CW_MAIN pull $_cw_args" "$CW_WT1"
+done
+for _cw_args in '-n' '--dry-run --no-dry-run' '-- --dry-run' '--server-option --dry-run' \
+                '-qo --dry-run' '--strategy --help' '--server-option </dev/null --dry-run'; do
+    assert_deny_tag "checkout-write (#963): pull $_cw_args has no active preview or help option" \
+        "git -C $CW_MAIN pull $_cw_args" "$CW_WT1" "$_CWT963"
+done
+for _cw_args in '-m --help topic' '--message -h topic' '-m </dev/null -h topic' '"--" --help'; do
+    assert_deny_tag "checkout-write (#963): merge $_cw_args treats the help word as data" \
+        "git -C $CW_MAIN merge $_cw_args" "$CW_WT1" "$_CWT963"
+done
+
 # ---- Left to their existing guards: writes inside a linked worktree, the
 # ---- acting one included, and clones of other repositories wherever they sit. ----
 assert_allow "checkout-write (#963): pull in the acting worktree allows" \
@@ -5808,6 +5845,16 @@ assert_allow "checkout-write (#963): an unrelated clone allows" \
     "git -C $CW_OTHER pull" "$CW_WT1"
 assert_allow "checkout-write (#963): a clone of another repository nested in the main checkout's directory allows" \
     "git -C $CW_MAIN/nested pull" "$CW_WT1"
+for _cw_selector in "--git-dir=$CW_MAIN/nested/.git" "--work-tree=$CW_MAIN/nested" \
+                    "--git-dir=$CW_MAIN/nested/.git --work-tree=$CW_MAIN/nested"; do
+    assert_allow "checkout-write (#963): the nested checkout selected by $_cw_selector allows" \
+        "git -C $CW_MAIN/nested $_cw_selector pull" "$CW_WT1"
+done
+mkdir -p "$CW_MAIN/nested/sub"
+assert_allow "checkout-write (#963): an explicit work tree inside the nested checkout belongs to it" \
+    "git --work-tree=$CW_LINK/nested/sub pull" "$CW_WT1"
+assert_deny_tag "checkout-write (#963): a nested Git directory cannot exempt a work tree owned by the primary" \
+    "git --git-dir=$CW_MAIN/nested/.git --work-tree=$CW_SUB pull" "$CW_WT1" "$_CWT963"
 assert_allow "checkout-write (#963): --work-tree override aimed at the acting worktree allows" \
     "git -C $CW_MAIN --work-tree $CW_WT1 checkout -- x" "$CW_WT1"
 assert_ask "checkout-write (#963): --work-tree override aimed at a sibling worktree keeps its force-op ask" \
