@@ -6392,6 +6392,30 @@ assert_deny_tag "#959: the command after a read-only case substitution remains v
     "echo \"\$(case x in x) printf '%s' \"esac )\";; esac)\" && cp /tmp/input $WTC539_MAIN/result" \
     "$WTC539_WT" "worktree-write-confinement"
 
+# A read-only command can be allowed even when the scanner misses its close.
+# Exercise the production depth map directly. Each fixture has just one level.
+source <(sed -n "/^_ESCAPE_AWK='$/,/^'$/p" "$GUARD")
+for case_text in \
+    $'$(case x in\n # choose a default\n (x) printf ok;;\n esac)' \
+    $'$(case x in # ignore esac ) " $(\n (x) printf ok;; esac)' \
+    $'$(case x in (y) :;;# another arm\n (x) printf ok;; esac)' \
+    '$(case x in ("#"|\#|x#y) printf ok;; esac)'; do
+    TOTAL=$((TOTAL + 1))
+    if CASE_TEXT="$case_text" awk "$_ESCAPE_AWK"'
+        BEGIN {
+            s = ENVIRON["CASE_TEXT"]
+            subst_depth(s, d)
+            for (i = 1; i <= length(s); i++)
+                if (!(i in d) || d[i] != (i < length(s))) exit 1
+        }'; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: #959: case substitution closes at its last byte"
+    else
+        FAIL=$((FAIL + 1))
+        printf '  FAIL: #959: incorrect case substitution depth for %s\n' "$case_text"
+    fi
+done
+
 git -C "$WTC539_MAIN" worktree remove --force "$WTC539_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC539_MAIN" && "$WTC539_MAIN" != "/" && -d "$WTC539_MAIN" ]]; then
     rm -rf "$WTC539_MAIN"

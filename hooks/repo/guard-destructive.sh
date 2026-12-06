@@ -1698,6 +1698,18 @@ function subst_depth(s, d, q, C, arm,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ,
     while (i <= n) {
         c = C[i]
         if (cases && dep > 0 && qs[dep] == "") {
+            # A comment between case patterns leaves the next arm pending.
+            # Keep its bytes at this depth and process the newline normally.
+            if (c == "#" && !start[dep] && phase[dep, nesting[dep]] ~ /^(first|pattern)$/) {
+                while (i <= n && C[i] != "\n") {
+                    # An unescaped backtick still ends a backtick substitution.
+                    if (kind[dep] == "B" && C[i] == BQ && !bs_escaped(s, i)) break
+                    d[i] = dep
+                    q[i] = 0
+                    i++
+                }
+                continue
+            }
             # Remember word starts even for quoted/expanded words, so a quoted
             # subject counts as a word but quoted keywords are never syntax.
             if (c ~ /[ \t\n;&|<>()]/ && (C[i - 1] != "\\" || !bs_escaped(s, i))) {
