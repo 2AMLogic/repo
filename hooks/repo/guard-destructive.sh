@@ -1602,6 +1602,18 @@ function bs_escaped(s, i,   bs, p) {
     for (p = i - 1; p >= 1 && substr(s, p, 1) == "\\"; p--) bs++
     return (bs % 2)
 }
+# ansi_c_opener(s, i) -- 1 when the unquoted single quote at byte i of s is
+# preceded by a live `$` available to start an ANSI-C `$S...S` quote (S =
+# single quote), 0 otherwise. Bash consumes consecutive unescaped `$` pairs
+# left-to-right as the process-ID parameter `$$`, so only an odd-length run
+# of unescaped `$` immediately before byte i leaves a `$` free to open an
+# ANSI-C span (e.g. `$S`, `$$$S`, `\$$S`, not `$$S`, `$$$$S`, `\$S`, `\\$$S`,
+# `\$$$S`).
+function ansi_c_opener(s, i,   ds, p) {
+    ds = 0
+    for (p = i - 1; p >= 1 && substr(s, p, 1) == "$" && !bs_escaped(s, p); p--) ds++
+    return (ds % 2)
+}
 # subst_depth(s, d) — fill d[i] with the number of `$( … )`/backtick command
 # substitutions enclosing byte i of s (#436).
 #
@@ -1655,22 +1667,41 @@ function bs_escaped(s, i,   bs, p) {
 #   - a BACKTICK span-s close is recognised regardless of qs[], because bash
 #     delimits `…` by scanning for the next unescaped backtick without honouring
 #     the quoting of the text between.
-# Escape parity is bs_escaped() for both quote kinds, matching the convention
-# qsplit()/ml_segment()/trusted_close() already use. That is exact for double
-# quotes and over-broad for single ones (bash treats a backslash inside S…S as
-# literal, so `\S` really does close the span) — over-broad in the fail-closed
-# direction: the span stays open longer, the depth stays > 0 longer, and the
-# consumers keep re-emitting inner segments rather than dropping them.
+#
+# ESCAPE PARITY (repo#967). Openers and DOUBLE-quoted spans follow bs_escaped(),
+# matching the convention qsplit()/ml_segment()/trusted_close() use. A PLAIN
+# single-quoted inner span does not: between two single quotes bash has no
+# escape at all, so a backslash there is an ordinary literal byte and the very
+# next single quote closes the span, backslash-escaped or not - the same
+# next-quote rule those lexers apply. This walk used to run that close through
+# parity too, and documented that as over-broad in the fail-closed direction.
+# It was, for the redirect spelling: a `>` token is found wherever it sits in
+# the head subst_heads() captures. It was NOT for the command-word idioms, which
+# must be the command word of their own segment. For the shape below (S = a
+# single quote, BS = one backslash byte) the real close is the second S, so the
+# `;` is a live separator and `cp` runs in the subshell:
+#   echo "$(echo S a BS S ; cp /tmp/s <main>/x)"
+# This walk kept the span open instead, read the `;` as quoted data and never
+# made `cp` a command word, so that write into the main checkout was ALLOWED.
+# The ONE exception is an ANSI-C span, where the backslash becomes
+# an escape character again: there a quote behind a backslash run does NOT
+# close, and the span ends at the next unescaped one (the same test qsplit()
+# makes). ansi[k] records whether the open single-quoted span at depth k was
+# opened by a live dollar (odd-length run of unescaped `$`, via
+# ansi_c_opener(), since `$$` is consumed as the process-ID parameter).
 #
 # SAFETY DIRECTION. Recognising an inner quoted `)` as literal only ever DELAYS
-# the close, so a byte-s depth can rise but never fall relative to the old
-# walk. Every consumer reads depth > 0 as "inside a substitution", whose
-# contents are re-emitted as their own segments (subst_inner()/subst_heads())
-# rather than masked — so a delayed close adds segment boundaries. Unbalanced
-# input stays fail-closed by the same mechanism the #436 header describes: an
-# inner quote with no partner leaves every later byte at depth > 0, where each
-# separator still starts an inner segment.
-function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+# the close (#539), so that rule can raise a byte-s depth but never lower it,
+# and the delayed close only adds segment boundaries. The exact single-quote
+# close (repo#967) can instead close EARLIER than the old parity walk did, at
+# the position bash itself closes the span; every byte after it is then read as
+# the live code it is, which is where the new inner segment comes from. Every
+# consumer still reads depth > 0 as "inside a substitution", whose contents are
+# re-emitted as their own segments (subst_inner()/subst_heads()) rather than
+# masked, and each separator outside an inner quote still starts one. A quote
+# with no partner is exact as well: it really does quote everything after it,
+# and bash refuses the whole command.
+function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, ansi, SQ, DQ, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1679,12 +1710,19 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     split("", q)
     split("", kind)
     split("", qs)            # qs[k] — inner-shell open quote char at depth k
+    split("", ansi)          # ansi[k] - 1 when the S-span at depth k is ANSI-C
     dep = 0
     i = 1
     while (i <= n) {
         c = C[i]
-        # Only syntax characters consult the preceding backslash run.
-        if ((c == BQ || c == SQ || c == DQ || c == "$" || c == "(" || c == ")") && !bs_escaped(s, i)) {
+        # Only syntax characters consult the preceding backslash run. The ONE
+        # exception is a single quote CLOSING a plain inner single-quoted span
+        # (repo#967): between two single quotes bash has no escape at all, so
+        # the backslash before it is an ordinary literal byte and the quote
+        # closes the span escaped or not. An ANSI-C span keeps the parity gate:
+        # there the backslash is a real escape.
+        if ((c == BQ || c == SQ || c == DQ || c == "$" || c == "(" || c == ")") &&
+            (!bs_escaped(s, i) || (c == SQ && dep > 0 && qs[dep] == SQ && !ansi[dep]))) {
             inq = (dep > 0) ? qs[dep] : ""
             # A backtick span ends at the next unescaped backtick whatever the
             # inner text quotes, so its close is resolved BEFORE the quote-state
@@ -1730,6 +1768,10 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             # only inside a substitution; at the top level this stays blind.
             if (dep > 0 && (c == SQ || c == DQ)) {
                 qs[dep] = c
+                # An ANSI-C span (a live dollar available to open `$S...S`, not
+                # the tail of `$$`) is the one single-quoted span where a
+                # backslash escapes again.
+                ansi[dep] = (c == SQ && ansi_c_opener(s, i)) ? 1 : 0
                 d[i] = dep
                 q[i] = 0
                 i++
@@ -2126,7 +2168,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
-            ansi = ansi_marker != "" && qc == SQ && i > 1 && substr(s, i - 1, 1) == "$" && !bs_escaped(s, i - 1)
+            ansi = ansi_marker != "" && qc == SQ && ansi_c_opener(s, i)
             # …and a backslash-escaped `"` is not a CLOSE either (#548). Inside
             # `"…"` bash reads `\"` as a literal quote and the span runs on, so
             # ending it there made the following REAL close open a bogus span:
@@ -11362,6 +11404,9 @@ extract_write_targets() {
             }
             # Unquoted at current depth.
             if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
+                if (c == "$" && i < n && C[i + 1] == "$") {
+                    i += 2; continue
+                }
                 if (c == "$" && i < n && C[i + 1] == SQ) {
                     qs[dep] = "A"; i += 2; continue
                 }
@@ -11555,11 +11600,11 @@ extract_write_targets() {
         # keeps quote state correctly threaded across every embedded newline,
         # heredoc or not.
         #
-        # The subst_heads() segments are the ONE exception, and each is masked
-        # IN ISOLATION rather than threaded (repo#439). A head is a copy of
-        # text that ALSO appears inside the outer stream, so the outer stream-s
-        # quote state at its end says nothing about the head. Threading it
-        # through was an escape. For
+        # The substitution-s own segments are the exception. Each subst_heads()
+        # segment is masked IN ISOLATION rather than threaded (repo#439). A head
+        # is a copy of text that ALSO appears inside the outer stream, so the
+        # outer stream-s quote state at its end says nothing about the head.
+        # Threading it through was an escape. For
         #     echo "x $(echo "y<APOS>z" > <main>/e.sh) q"
         # (<APOS> is an apostrophe, spelled out because this awk program is
         # itself single-quoted) the outer segment reads, byte by byte, as `"x $(echo "` (closed) then
@@ -11570,13 +11615,49 @@ extract_write_targets() {
         # the view the shell has of it (the substitution-s body is parsed by
         # its own shell, from scratch). A head is never threaded INTO the outer
         # stream either, because the outer stream is masked before any head.
-        wbuf = mask_ws(qbuf)
+        #
+        # The subst_inner() segments are masked in isolation for the same
+        # reason (repo#967). qsplit() appends them to the outer stream, and
+        # threading the whole buffer carried the quote mode standing at the END
+        # of the outer stream -- or of the inner segment before -- into them.
+        # Neither is a mode the inner shell is in: a segment starts right after
+        # a live separator and is parsed from scratch. mask_ws() reads the
+        # outer stream as one flat quote walk, so to it the inner shell-s own
+        # quotes are ordinary bytes, and one apostrophe in a nested
+        # double-quoted string --
+        #     echo "$(echo "it<APOS>s" ; cp /tmp/a <main>/f)"
+        # (<APOS> spelled out as above) leaves that walk in single-quote mode at
+        # the end of the outer stream. Every appended segment was then masked as
+        # quoted data, the spaces of ` cp /tmp/a <main>/f` included, so `cp` was
+        # never a command word and bash really wrote into the main checkout. A
+        # segment can END in an open quote as well: subst_inner() cuts it at the
+        # first separator at or below its depth, and that separator may sit
+        # inside a nested substitution whose quotes the segment did not open.
+        # Masking each inner segment in isolation, whole (before any
+        # "\n"-split, so a newline inside its OWN quoted span still threads), is
+        # the view the shell has of it. `$0` is rebuilt byte for byte, so the
+        # segment count and indexes the process-substitution bookkeeping above
+        # recorded against qbuf still line up.
+        HM = sprintf("%c", 5) "H"   # substitution head: own subshell
+        imk = "\n" HM               # boundary of a subst_inner() segment
+        cut = index(qbuf, imk)
+        obuf = (cut > 0) ? substr(qbuf, 1, cut - 1) : qbuf
+        wbuf = mask_ws(obuf)
         gbuf = mask_gt(wbuf)
-        $0 = qbuf
+        $0 = obuf
+        rest = (cut > 0) ? substr(qbuf, cut + length(imk)) : ""
+        while (rest != "") {
+            nx = index(rest, imk)
+            iseg = (nx > 0) ? substr(rest, 1, nx - 1) : rest
+            iw = mask_ws(iseg)
+            $0 = $0 imk iseg
+            wbuf = wbuf imk iw
+            gbuf = gbuf imk mask_gt(iw)
+            rest = (nx > 0) ? substr(rest, nx + length(imk)) : ""
+        }
         nh = split(hbuf, heads, HSEP)
         for (k = 2; k <= nh; k++) {
             hw = mask_ws(heads[k])
-            HM = sprintf("%c", 5) "H"   # substitution head: own subshell
             $0 = $0 "\n" HM heads[k]
             wbuf = wbuf "\n" HM hw
             gbuf = gbuf "\n" HM mask_gt(hw)
@@ -14351,6 +14432,7 @@ function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ)
         }
         if (c == "$" && i < n) {
             nc = substr(seg, i + 1, 1)
+            if (nc == "$") { w = w "$$"; inw = 1; i += 2; continue }
             if (nc == SQ) { q = "ASQ"; inw = 1; i += 2; continue }
             if (nc == DQ) { q = DQ; inw = 1; i += 2; continue }
         }
