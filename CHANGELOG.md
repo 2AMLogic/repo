@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
+- **The worktree write-confinement guard judges the operand of `>&word` (#943).** Bash treats `>&word` as a descriptor duplication only when `word` is a digit run, `digit-` or `-`; any other word names the file standard output is sent to (`>&word` is `>word`, and a space may follow the `&`). `echo hi>&<main>/evil.sh`, `exec>&<main>/evil.sh` and `cp /tmp/a /tmp/b>&<main>/evil.sh` each create that file, but the guard's tokenizer cut the command at the `&` and its `2>&1` handling swallowed the word that followed, so from a builder worktree every such write into the main checkout was allowed. The operand is now classified where it appears — at the top level and inside `$(...)`, backticks and live `bash <<EOF` bodies — and a file word goes through the same resolver as an ordinary `>` target: same-command variable resolution, quoting and cwd, with an unresolved target failing closed under `worktree-write-confinement-unresolved-var`. Descriptor duplications (`2>&1`, `>&2`, `2>&-`, `2>&1-`, `exec 3>&1`), `&> /dev/null`, quoted and escaped text and non-interpreter heredoc bodies keep allowing. The issue's control row `echo hi><main>/evil.sh` is allowed on `main` independently of this change: that is the glued-operator case tracked by #935. 72 new cases in `test-guard-destructive.sh`; 28 failed against the unmodified guard and 44 are controls that give the same verdict against both.
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.14 (2026-12-06)
