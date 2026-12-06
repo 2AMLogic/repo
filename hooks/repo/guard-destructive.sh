@@ -7976,16 +7976,96 @@ strip_target_quoting() {
 
 # =============================================================================
 # _scan_token_quoting() — the single shell-accurate quote-removal /
-# backslash-unescaping pass shared by the two helpers above.
+# backslash-unescaping pass shared by the helpers above.
 #
 #   $1  raw token (quote characters preserved verbatim, per qsplit's contract)
 #   $2  text substituted for each EXPANDABLE `$`; empty keeps the `$` literal
+#
+# ANSI-C quoting (repo#1009). A `$` outside quotes that is followed directly
+# by `'` opens `$'…'`: its dollar is quoting syntax, not an expansion, a
+# backslash escapes the next character (a quote included) and the string ends
+# at the next unescaped `'`. Inside double quotes `$'` is literal data, as in
+# bash. Each escape is decoded: `\'` `\"` `\\` `\?`, the control letters
+# `\a\b\e\E\f\n\r\t\v`, `\xHH`, octal `\NNN` and the ASCII range of
+# `\uHHHH` / `\UHHHHHHHH`. An escape whose byte this guard cannot fix -- one
+# bash does not define, whose result depends on the bash version (`\q` keeps
+# its backslash in bash 5.2 and loses it in bash 3.2) or on the locale (a
+# `\xHH` / `\u` above ASCII, `\cX`, a NUL) -- becomes the unknown marker SOH
+# (0x01), the byte mark_expandable_dollars() already uses for a `$` it cannot
+# resolve, so every consumer treats the location as unresolved and fails
+# closed instead of judging a path the shell never has. The `$` of `$'…'` was
+# read as an unexpanded variable and the quotes then dropped, so a `cd $'ab'`
+# cwd reached the filesystem probe as `<dir>/$ab`: the probe missed a
+# directory that exists and the primary-checkout record behind it was dropped.
 #
 # Sets _SCANNED_TOKEN. Returns 0 when every quote was closed, 1 when the token
 # ended inside an unterminated quote (callers decide the fallback; no caller
 # may treat an unterminated quote as license to widen an allow).
 # =============================================================================
 _SCANNED_TOKEN=""
+_STQ_UNKNOWN=$'\001'
+_STQ_VAL=-1
+_STQ_N=0
+_STQ_DEC=""
+_STQ_LEN=1
+
+# _stq_digits TOK INDEX MAX RADIX -- the value of at most MAX digits of TOK
+# (0-based INDEX) in the given radix, -1 when there is none. _STQ_N is how
+# many digits it read.
+_stq_digits() {
+    local tok="$1" i=$2 max=$3 radix=$4 d v=0 k=0
+    while [[ $k -lt $max && $(( i + k )) -lt ${#tok} ]]; do
+        d="${tok:i+k:1}"
+        if [[ $radix -eq 16 ]]; then
+            [[ "$d" == [0-9a-fA-F] ]] || break
+            v=$((v * 16 + 16#$d))
+        else
+            [[ "$d" == [0-7] ]] || break
+            v=$((v * 8 + 8#$d))
+        fi
+        k=$((k + 1))
+    done
+    _STQ_N=$k
+    if [[ $k -eq 0 ]]; then _STQ_VAL=-1; else _STQ_VAL=$v; fi
+}
+
+# _stq_ansi_escape TOK INDEX -- one backslash escape of an ANSI-C string;
+# TOK[INDEX] is the character after the backslash. _STQ_DEC is the decoded
+# character (the unknown marker when the byte is not fixed), _STQ_LEN how many
+# characters the escape consumed, never fewer than one.
+_stq_ansi_escape() {
+    local tok="$1" i=$2 c max
+    c="${tok:i:1}"
+    _STQ_LEN=1
+    _STQ_VAL=-1
+    _STQ_DEC="$_STQ_UNKNOWN"
+    case "$c" in
+        \'|\"|\\|\?) _STQ_DEC="$c" ;;
+        a) _STQ_DEC=$'\a' ;;
+        b) _STQ_DEC=$'\b' ;;
+        e|E) _STQ_DEC=$'\033' ;;
+        f) _STQ_DEC=$'\f' ;;
+        n) _STQ_DEC=$'\n' ;;
+        r) _STQ_DEC=$'\r' ;;
+        t) _STQ_DEC=$'\t' ;;
+        v) _STQ_DEC=$'\v' ;;
+        x)
+            _stq_digits "$tok" $((i + 1)) 2 16
+            _STQ_LEN=$((1 + _STQ_N)) ;;
+        [0-7])
+            _stq_digits "$tok" "$i" 3 8
+            _STQ_LEN=$_STQ_N ;;
+        u|U)
+            if [[ "$c" == u ]]; then max=4; else max=8; fi
+            _stq_digits "$tok" $((i + 1)) "$max" 16
+            _STQ_LEN=$((1 + _STQ_N)) ;;
+    esac
+    if [[ $_STQ_VAL -ge 1 && $_STQ_VAL -le 127 ]]; then
+        printf -v _STQ_DEC '%03o' "$_STQ_VAL"
+        printf -v _STQ_DEC '%b' "\\$_STQ_DEC"
+    fi
+}
+
 _scan_token_quoting() {
     local tok="$1" dollar="$2"
     # Named _stq_out (not "out") to avoid colliding, in shellcheck's
@@ -8014,6 +8094,29 @@ _scan_token_quoting() {
                 i=$((i + 1))
                 [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
             '$')
+                if [[ $in_d -eq 0 && "${tok:i+1:1}" == "'" ]]; then
+                    # ANSI-C string: decode through its closing quote.
+                    i=$((i + 2))
+                    while [[ $i -lt $n ]]; do
+                        c="${tok:i:1}"
+                        if [[ "$c" == "'" ]]; then
+                            i=$((i + 1))
+                            continue 2
+                        fi
+                        if [[ "$c" == "\\" ]]; then
+                            i=$((i + 1))
+                            [[ $i -lt $n ]] || break
+                            _stq_ansi_escape "$tok" "$i"
+                            _stq_out+="$_STQ_DEC"
+                            i=$((i + _STQ_LEN))
+                            continue
+                        fi
+                        _stq_out+="$c"
+                        i=$((i + 1))
+                    done
+                    _SCANNED_TOKEN="$_stq_out"
+                    return 1
+                fi
                 if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
             *)
                 _stq_out+="$c" ;;
@@ -8119,25 +8222,91 @@ function expand_cd_arg(tok, home) {
 # deliberately left untouched (out of scope for a leading-`/` classification
 # test, and the existing unresolved-`$` detector downstream,
 # mark_expandable_dollars()/#4921, still needs the RAW curcwd this function
-# never touches).
+# never touches) -- with ONE exception:
+#
+# ANSI-C quoting (repo#1009). A `$'…'` string is the exception because its
+# opener is a `$`: left untouched, `$'\x2ftmp'` decoded to `$/x2ftmp`, never
+# started with `/`, and an ABSOLUTE directory was joined onto the tracked cwd
+# as a relative one -- the wrong cwd for every consumer, and on the shell side
+# a probe that missed a directory which exists (a dropped primary-checkout
+# record). A `$` outside quotes followed directly by `'` therefore opens an
+# ANSI-C string here too, decoded with the same escape table as
+# _scan_token_quoting() (cd_ansi_escape): the byte is fixed for `\'` `\"` `\\`
+# `\?`, the control letters, `\xHH`, octal and the ASCII range of `\u`/`\U`;
+# anything else becomes the unknown marker SOH (0x01), which is never `/`.
+# The callers keep threading the RAW argument; this only decides absolute
+# versus relative, exactly as before.
 #
 # Returns the token UNCHANGED whenever a quote is left open at end-of-token
-# (in_s or in_d still true) -- an unbalanced/unterminated quote can therefore
-# only ever KEEP today's classification, never flip a relative-looking token
-# into an absolute one it never proved (same fallback contract as
-# strip_target_quoting()/#4926 and the #4933 leading/trailing strip it
-# replaces here).
+# (in_s, in_d or an ANSI-C string still open) -- an unbalanced/unterminated
+# quote can therefore only ever KEEP today's classification, never flip a
+# relative-looking token into an absolute one it never proved (same fallback
+# contract as strip_target_quoting()/#4926 and the #4933 leading/trailing
+# strip it replaces here).
 # =============================================================================
 _CDQUOTE_AWK='
-function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
+# cd_digits(tok, i, digits, maxd): the value of at most maxd characters of tok
+# from i that appear in digits, -1 when there is none. CDQ_N is how many it read.
+function cd_digits(tok, i, digits, maxd,   v, d, n) {
+    v = 0
+    CDQ_N = 0
+    n = length(tok)
+    while (CDQ_N < maxd && i + CDQ_N <= n && (d = index(digits, tolower(substr(tok, i + CDQ_N, 1)))) > 0) {
+        v = v * length(digits) + d - 1
+        CDQ_N++
+    }
+    return (CDQ_N > 0 ? v : -1)
+}
+# One backslash escape of an ANSI-C string: tok[i] is the character after the
+# backslash. CDQ_VAL is the decoded byte, or the unknown marker when the byte
+# is not fixed for every bash and locale (see the header above); CDQ_LEN is
+# how many characters the escape consumed, never fewer than one.
+function cd_ansi_escape(tok, i,   c, v) {
+    c = substr(tok, i, 1)
+    CDQ_LEN = 1
+    CDQ_VAL = sprintf("%c", 1)
+    v = -1
+    if (c == "\047" || c == "\"" || c == "\\" || c == "?") CDQ_VAL = c
+    else if (c == "e" || c == "E") CDQ_VAL = sprintf("%c", 27)
+    else if (index("abefnrtv", c)) CDQ_VAL = substr("\007\010\033\014\012\015\011\013", index("abefnrtv", c), 1)
+    else if (c == "x") {
+        v = cd_digits(tok, i + 1, "0123456789abcdef", 2)
+        CDQ_LEN = 1 + CDQ_N
+    } else if (c ~ /^[0-7]$/) {
+        v = cd_digits(tok, i, "01234567", 3)
+        CDQ_LEN = CDQ_N
+    } else if (c == "u" || c == "U") {
+        v = cd_digits(tok, i + 1, "0123456789abcdef", (c == "u" ? 4 : 8))
+        CDQ_LEN = 1 + CDQ_N
+    }
+    # A NUL truncates the string in bash and a byte above ASCII is encoded
+    # per locale: neither is a byte this guard can name.
+    if (v >= 1 && v <= 127) CDQ_VAL = sprintf("%c", v)
+}
+function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, in_a, sq, dq) {
     sq = sprintf("%c", 39)
     dq = sprintf("%c", 34)
     out = ""
     n = length(tok)
     in_s = 0
     in_d = 0
+    in_a = 0
     for (i = 1; i <= n; i++) {
         c = substr(tok, i, 1)
+        if (in_a) {
+            # ANSI-C: a backslash escapes the next character, a quote included.
+            if (c == "\\") {
+                if (i == n) break
+                cd_ansi_escape(tok, i + 1)
+                out = out CDQ_VAL
+                i += CDQ_LEN
+            } else if (c == sq) {
+                in_a = 0
+            } else {
+                out = out c
+            }
+            continue
+        }
         if (in_s) {
             if (c == sq) { in_s = 0 } else { out = out c }
             continue
@@ -8150,9 +8319,13 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
             if (in_d) { in_d = 0 } else { in_d = 1 }
             continue
         }
+        if (c == "$" && substr(tok, i + 1, 1) == sq) {
+            if (in_d) { out = out c } else { in_a = 1; i++ }
+            continue
+        }
         out = out c
     }
-    if (in_s || in_d) return tok
+    if (in_s || in_d || in_a) return tok
     return out
 }
 '
@@ -16869,6 +17042,62 @@ resolve_primary_mutations() {
         return (dir ~ /^\// ? w[n] : cwd "/" w[n])
     }
 
+    # The fallback split is blind to an escaped quote inside an ANSI-C string
+    # (a dollar, a quote, a backslash-escaped quote, then the closing quote).
+    # mask_ws() takes the escaped quote for the closing one and the real
+    # closer for a new opening quote, so the span never ends and the blank
+    # after it is masked: in `git -C <such an operand> commit -m x` the word
+    # `commit` never reached the option loop and the segment produced no
+    # record at all (repo#1009). repo#990 tracks that boundary in the lexers
+    # themselves; until it lands each token is read again here, with the
+    # escape rule of ANSI-C quoting, and cut at a blank that lies outside
+    # every quote, which is where a shell word really ends. A token that was
+    # cut correctly has no such blank -- its blanks are all quoted -- and
+    # comes back as it went in. Only boundaries move: every byte,
+    # backslashes included, is kept.
+    function pcm_recut(toks, m,    j, n, i, c, q, w, k, out, C) {
+        k = 0
+        for (j = 1; j <= m; j++) {
+            n = split(toks[j], C, "")
+            q = ""
+            w = ""
+            for (i = 1; i <= n; i++) {
+                c = C[i]
+                if (q == "A") {
+                    if (c == "\\" && i < n) { w = w c C[i + 1]; i++; continue }
+                    if (c == SQ) q = ""
+                    w = w c
+                    continue
+                }
+                if (q == SQ) {
+                    if (c == SQ) q = ""
+                    w = w c
+                    continue
+                }
+                if (q == DQ) {
+                    if (c == "\\" && i < n) { w = w c C[i + 1]; i++; continue }
+                    if (c == DQ) q = ""
+                    w = w c
+                    continue
+                }
+                if (c == "\\" && i < n) { w = w c C[i + 1]; i++; continue }
+                if (c == SQ) { q = SQ; w = w c; continue }
+                if (c == DQ) { q = DQ; w = w c; continue }
+                if (c == "$" && C[i + 1] == SQ) { q = "A"; w = w c C[i + 1]; i++; continue }
+                if (c == " " || c == "\t") {
+                    if (w != "") out[++k] = w
+                    w = ""
+                    continue
+                }
+                w = w c
+            }
+            if (w != "") out[++k] = w
+        }
+        for (j = 1; j <= k; j++) toks[j] = out[j]
+        for (j = k + 1; j <= m; j++) delete toks[j]
+        return k
+    }
+
     # One command segment, starting in cwd: returns the cwd after it.
     function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
@@ -16881,6 +17110,7 @@ resolve_primary_mutations() {
             m = split(wseg, toks, /[ \t]+/)
             if (m == 0) return cwd
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+            if (index(seg, "$" SQ)) m = pcm_recut(toks, m)
         }
         for (slot = 2; slot <= 3; slot++) {
             name = (slot == 2 ? "GIT_DIR" : "GIT_WORK_TREE")

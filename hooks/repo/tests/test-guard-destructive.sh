@@ -4592,6 +4592,19 @@ assert_deny_tag 'write-confinement (#293): quoted "$VAR" redirect into the main 
 assert_deny_tag 'write-confinement (#293): resolved literal with `..` escaping into main denies' \
     "V=\"$WTC_WT/../../..\"; cp /tmp/src.txt \"\$V/evil.sh\"" "$WTC_WT" "worktree-write-confinement"
 
+# repo#1009: an ANSI-C `$'…'` operand is decoded like any other quoted one, so
+# the write is judged against the directory it really lands in -- no longer
+# denied as an unexpanded variable, and no longer judged against a cwd the
+# shell never has.
+assert_deny_tag "write-confinement (#1009): cd \$'<main>' then a relative cp denies" \
+    "cd \$'$WTC_MAIN' && cp /tmp/src.txt ./e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "write-confinement (#1009): an ANSI-C target resolving into the main checkout denies" \
+    "cp /tmp/src.txt \$'$WTC_MAIN/evil.sh'" "$WTC_WT" "worktree-write-confinement"
+assert_allow "write-confinement (#1009): an ANSI-C target resolving into the worktree allows" \
+    "cp /tmp/src.txt \$'$WTC_WT/scratch.txt'" "$WTC_WT"
+assert_deny_tag "write-confinement (#1009): an ANSI-C escape this guard cannot decode fails closed" \
+    "cp /tmp/src.txt \$'\x2fmain\q/evil.sh'" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+
 # repo#785: the inner command of a `>(...)` process substitution is still judged.
 assert_deny_tag "write-confinement (#785): '>(tee main/x)' still denies" \
     "echo x >(tee $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
