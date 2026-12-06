@@ -1705,9 +1705,9 @@ function subst_depth(s, d, q, C, arm,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ,
     while (i <= n) {
         c = C[i]
         if (cases && dep > 0 && qs[dep] == "") {
-            # A comment between case patterns leaves the next arm pending.
-            # Keep its bytes at this depth and process the newline normally.
-            if (c == "#" && !start[dep] && phase[dep, nesting[dep]] ~ /^(first|pattern)$/) {
+            # In any active case, a word-boundary comment leaves the parser
+            # state alone. Keep its bytes at this depth and process the newline.
+            if (c == "#" && !start[dep] && nesting[dep] > 0) {
                 while (i <= n && C[i] != "\n") {
                     # An unescaped backtick still ends a backtick substitution.
                     if (kind[dep] == "B" && C[i] == BQ && !bs_escaped(s, i)) break
