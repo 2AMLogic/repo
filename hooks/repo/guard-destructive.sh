@@ -2095,7 +2095,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker, stderr_pipe,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2226,6 +2226,8 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         }
         if (c == "|") {
             if (i < n && substr(s, i + 1, 1) == "|") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "O" : ""); i += 2; continue }
+            # The write scan tracks assignment scope across both pipeline operators.
+            if (stderr_pipe && substr(s, i + 1, 1) == "&" && !bs_escaped(s, i)) i++
             out = out "\n" (QS_MARK ? sprintf("%c", 5) "P" : ""); i++; continue
         }
         out = out c
@@ -11033,7 +11035,7 @@ extract_write_targets() {
     # this fail-open category would read as "no write target at all". stdin
     # still carries only the command text.
     printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" \
-        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MKTEMP_REBIND_AWK""$_SAMECMD_ORDER_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11437,11 +11439,66 @@ extract_write_targets() {
         G[hj] = substr(G[hj], hi + 1)
         return hj
     }
+    # Unconditional adoption needs a straight-line path to the declaration.
+    # Earlier compound syntax or a command that can change shell attributes
+    # makes that proof unavailable in this flat list of segments.
+    function wt_plain_declaration_context(   k, prior) {
+        for (k = 1; k < i; k++) {
+            prior = _mktemp_strip_cmd_prefix(samecmd_trim(segs[k]))
+            if (samecmd_opens_compound(prior) || SK[k] == "H" || prior ~ /[()#`]/ || \
+                prior ~ /^(time|if|while|until|eval|source|\.|declare|typeset|local|readonly|enable|alias)([ \t<>]|$)/)
+                return 0
+        }
+        return 1
+    }
+    # Ordinary assignment words and declaration operands have their own
+    # value tracking. Other shell writers (read, unset, printf -v, etc.)
+    # can invalidate a literal even without an assignment word.
+    function wt_may_rebind(seg, name,   cmd) {
+        cmd = seg
+        while (sub(/^(if|then|elif|else|while|until|do|!)[ \t]+/, "", cmd)) ;
+        cmd = substr(cmd, skip_assign_words(cmd))
+        if (cmd ~ /^(export|readonly)([ \t]|$)/) return 0
+        if (cmd ~ /^\(\(/ || cmd ~ /^(declare|typeset|local|let)([ \t]|$)/) return 1
+        return _mktemp_is_other_rebind(cmd, name)
+    }
+    # Keep just the prefix names explicitly adopted by export or readonly.
+    # With an unknown operand or mode, every prefix is a possible rebind.
+    function wt_adopt_names(W, first, last, values,   j, nj, w, name, named, remove_attr, rhs) {
+        for (j = first; j <= last;) {
+            nj = cd_redir_skip(W, j, last)
+            if (nj < 0) return 0
+            if (nj > j) { j = nj; continue }
+            w = W[j++]
+            if (substr(w, 1, 1) == "#") break
+            if (w == "--") continue
+            if (j == first + 1 && W[first - 1] == "export" && w == "-n") { remove_attr = 1; continue }
+            if (match(w, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
+                name = substr(w, 1, RLENGTH - 1)
+                rhs = substr(w, RLENGTH + 1)
+                if (name in values) {
+                    if (values[name] != wt_literal_rhs(rhs)) values[name] = AMBIG
+                    named[name] = 1
+                } else if (wt_literal_rhs(rhs) == AMBIG) return 0
+                continue
+            }
+            name = cmdword_static(w)
+            if (CMDW_UNKNOWN || name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+            if (!remove_attr) named[name] = 1
+        }
+        for (name in values) if (!(name in named)) delete values[name]
+        return 1
+    }
+    function wt_literal_rhs(rhs,   val) {
+        val = static_path_word(rhs, "")
+        if (val == UNK || redir_pos(rhs) || index(rhs, ":~") || index(rhs, "$") || index(rhs, BQ)) return AMBIG
+        return val
+    }
     # Return the command after an assignment prefix. shell_words keeps a
     # quoted value or substitution together even when it spans T[] tokens.
     # A declaration takes assignment operands; other commands receive their
     # prefix temporarily. With no command the assignments themselves run.
-    function wt_assign_command(T, j, nt, decl, direct,   text, at, words, values, k, m, p, nj, w, name, rhs, val, last, continued, plain) {
+    function wt_assign_command(T, j, nt, decl, direct,   text, at, words, values, k, m, p, nj, w, name, rhs, val, last, continued, plain, cmdidx, retained, after) {
         text = ""
         for (k = j; k <= nt; k++) {
             at[length(text) + 1] = k
@@ -11461,16 +11518,21 @@ extract_write_targets() {
             if (match(w, /^[A-Za-z_][A-Za-z0-9_]*\+?=/)) {
                 name = substr(w, 1, RLENGTH - 1)
                 rhs = substr(w, RLENGTH + 1)
-                val = static_path_word(rhs, "")
-                if (sub(/\+$/, "", name) || val == UNK || redir_pos(rhs) || index(rhs, ":~") || index(rhs, "$") || index(rhs, BQ))
-                    val = AMBIG
+                val = sub(/\+$/, "", name) ? AMBIG : wt_literal_rhs(rhs)
                 if ((name in values) && values[name] != val) val = AMBIG
                 values[name] = val
                 nj = k + 1
             } else {
                 nj = cd_redir_skip(words, k, m)
                 if (nj == k) {
-                    if (!decl) return (p in at) ? at[p] : last
+                    if (!decl) {
+                        cmdidx = (p in at) ? at[p] : last
+                        if (w != "export" && w != "readonly") return cmdidx
+                        plain = wt_adopt_names(words, k + 1, m, values) && plain
+                        direct = direct && wt_plain_declaration_context()
+                        retained = direct && !redir_pos(segs[i]) && SK[i + 1] != "R"
+                        break
+                    }
                     # Declaration attributes can transform an otherwise literal value.
                     if (w !~ /^[A-Za-z_][A-Za-z0-9_]*$/ && w != "--" && !(decl == "export" && w == "-n")) plain = 0
                     nj = k + 1
@@ -11479,17 +11541,27 @@ extract_write_targets() {
             }
             while (k < nj) p += length(words[k++]) + 1
         }
+        after = flow_next_kind(SK, i, n)
         for (name in values) {
             # A conditional assignment can be skipped. Retain a binding only
             # if taking the assignment would leave exactly the same literal.
             if (plain && (name in varmap) && varmap[name] == values[name]) continue
-            # A new literal from an assignment-only command is available to
-            # its && successors, after its own redirections have succeeded.
+            # A later && operand proves the assignment and any redirections
+            # succeeded. A plain declaration that unconditionally adopts a
+            # prefix without redirections also establishes it across a newline
+            # or semicolon.
             if (plain && direct && !(name in varmap) && values[name] != AMBIG && \
-                (kb == "N" || kb == "S" || kb == "A") && flow_next_kind(SK, i, n) == "A")
-                wt_on_success[name] = values[name]
+                (kb == "N" || kb == "S" || kb == "A")) {
+                if (after == "A") wt_on_success[name] = values[name]
+                else if (retained && kb != "A" && (after == "S" || after == "N")) {
+                    varmap[name] = values[name]
+                    wt_binding_scope[name] = "shell"
+                    continue
+                }
+            }
             varmap[name] = AMBIG
         }
+        if (cmdidx) return cmdidx
         if (continued) return last
         return (k <= m) ? at[p] : nt + 1
     }
@@ -11778,7 +11850,7 @@ extract_write_targets() {
         curcwd = q_cwd[q_head]
         delete varmap
         delete wt_on_success
-        delete wt_success_chain
+        delete wt_binding_scope
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
@@ -11812,7 +11884,7 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(out_buf)
+        qbuf = qsplit(out_buf, "", 1)
         hbuf = subst_heads(out_buf, HSEP)
 
         delete seg_ps
@@ -11906,12 +11978,17 @@ extract_write_targets() {
                 if (FL_EFF == "A") {
                     for (vk in wt_on_success) {
                         varmap[vk] = wt_on_success[vk]
-                        wt_success_chain[vk] = 1
+                        wt_binding_scope[vk] = "success"
                     }
-                } else {
-                    # Outside the && list the assignment may never have run.
-                    for (vk in wt_success_chain) varmap[vk] = AMBIG
-                    delete wt_success_chain
+                }
+                # Every stage inherits the condition on its pipeline. Only
+                # success-dependent bindings expire at a list boundary.
+                for (vk in wt_binding_scope) {
+                    if ((wt_binding_scope[vk] == "success" && FL_EFF != "P" && FL_EFF != "A") || \
+                        FL_EFF == "H" || wt_may_rebind(seg, vk)) {
+                        varmap[vk] = AMBIG
+                        delete wt_binding_scope[vk]
+                    }
                 }
                 delete wt_on_success
             }

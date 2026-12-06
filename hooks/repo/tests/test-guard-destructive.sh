@@ -5571,6 +5571,17 @@ assert_allow "repo#953: a successful redirected assignment establishes the scrat
     'V=/tmp 2>/dev/null && touch "$V/sample"' "$WTC_WT"
 assert_allow "repo#953: descriptor duplication also establishes the path for the success chain" \
     'V=/tmp 2>&1 && : && touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: all stages inherit the assignment guarding their pipeline" \
+    'V=/tmp 2>/dev/null && printf ok | tee "$V/sample" | cat > "$V/copy"' "$WTC_WT"
+assert_allow "repo#953: the next command in the success chain inherits the pipeline binding" \
+    'V=/tmp 2>/dev/null && printf ok | cat && touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: a stderr pipeline carries the same success condition" \
+    'V=/tmp 2>&1 && printf ok |& tee "$V/sample"' "$WTC_WT"
+assert_deny_tag "repo#953: the pipeline binding expires on the failure branch" \
+    'V=/tmp 2>/dev/null && printf ok | cat || touch "$V/sample"' \
+    "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_wtc953_deny "repo#953: the guarded pipeline still checks the resolved destination" \
+    "V=\"$WTC_MAIN\" 2>/dev/null && printf ok | tee \"\$V/sample\"" "$WTC_MAIN/sample"
 assert_allow "repo#953: a combined output redirection preserves a command-local assignment" \
     'V=/tmp/blue; V=/tmp/green &>/dev/null printf ok; touch "$V/sample"' "$WTC_WT"
 assert_allow "repo#953: a redirection before both assignments preserves their scratch paths" \
@@ -5597,6 +5608,32 @@ assert_allow "repo#953: a command-local assignment in a branch preserves the pri
     'V=/tmp/blue; if true; then V=/tmp/green printf ok; fi; touch "$V/sample"' "$WTC_WT"
 assert_allow "repo#953: a bare command-local assignment also preserves the prior path" \
     'V=/tmp/blue; V=/tmp/green printf ok; touch "$V/sample"' "$WTC_WT"
+for decl953 in export readonly; do
+    assert_allow "repo#953: $decl953 retains a named prefix for a later scratch write" \
+        "V=/tmp $decl953 V; touch \"\$V/sample\"" "$WTC_WT"
+    assert_allow "repo#953: $decl953 retains multiple named prefixes" \
+        "A=/tmp V='/tmp/scratch dir' $decl953 -- A V; touch \"\$A/sample\" \"\$V/sample\"" "$WTC_WT"
+    assert_deny_tag "repo#953: $decl953 leaves an unmentioned prefix temporary" \
+        "A=/tmp V=/tmp $decl953 A; touch \"\$V/sample\"" \
+        "$WTC_WT" "worktree-write-confinement-unresolved-var"
+    assert_deny_tag "repo#953: a skipped $decl953 cannot establish a path" \
+        "false && V=/tmp $decl953 V; touch \"\$V/sample\"" \
+        "$WTC_WT" "worktree-write-confinement-unresolved-var"
+    assert_wtc953_deny "repo#953: $decl953 retains a protected destination for the containment check" \
+        "V=\"$WTC_MAIN\" $decl953 V; touch \"\$V/sample\"" "$WTC_MAIN/sample"
+    assert_deny_tag "repo#953: a declaration uses the outer path for its own redirection" \
+        "V=/tmp $decl953 V > \"\$V/sample\"" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+    assert_deny_tag "repo#953: a piped $decl953 cannot establish a parent shell binding" \
+        "V=/tmp $decl953 V | cat; touch \"\$V/sample\"" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+done
+unset decl953
+assert_deny_tag "repo#953: clearing an adopted name invalidates its scratch path" \
+    'V=/tmp export V; unset V; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow "repo#953: a temporary assignment leaves an adopted path intact" \
+    'V=/tmp export V; V=/tmp/other printf ok; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: removing the export attribute keeps an outer path" \
+    'V=/tmp; V=/tmp/other export -n V; touch "$V/sample"' "$WTC_WT"
+
 assert_allow "repo#953: a descriptor duplication before the command preserves its temporary assignment" \
     'V=/tmp/blue; if true; then V=/tmp/green 2>&1 printf ok; fi; touch "$V/sample"' "$WTC_WT"
 assert_deny_tag "repo#953: a descriptor duplication alone leaves an assignment persistent" \
