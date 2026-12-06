@@ -637,8 +637,12 @@ repo#816. The `repo` column is verified on every test run.
 | C10 repo-owned pins | ❌ reinstall rewrites a pinned file; resync and uninstall honor it | ❌ | ✅ | ❌ |
 
 Conformance work is tracked per tool: Loom
-[2AMLogic/loom#16917](https://github.com/2AMLogic/loom/issues/16917) for C3,
-C5, C6, C7, C9 and C10 and
+[2AMLogic/loom#16917](https://github.com/2AMLogic/loom/issues/16917) holds
+reports for C3, C5, C9 and C10 (its triage limits the active decision to C10).
+Loom's C6 and C7 gaps (the missing sidecar install timestamp; resync exits 3 and
+75) are recorded observations with no loom tracker entry; their evidence is the
+[batch record on repo#816](https://github.com/2AMLogic/repo/issues/816#issuecomment-7453979028).
+Loom's C4 and C8 are tracked at
 [rjwalters/loom#5517](https://github.com/rjwalters/loom/issues/5517) for C4 and
 C8, Anvil
 [rjwalters/anvil#894](https://github.com/rjwalters/anvil/issues/894), squad
