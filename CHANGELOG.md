@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
+- **The guard denies, instead of parsing for seconds, a command that nests hundreds of unclosed command substitutions (#977).** `subst_heads()` re-emits the first command of every `$( … )`/backtick substitution as its own segment for the scans that judge commands inside substitutions, and builds each one by appending every byte to every substitution still open. Openers left open at the end of the command never close, so 2,000 of them made a 4 KB command take 3.3 s to check and 4,000 made 8 KB take 23 s, against 0.2 s for the same length with the openers closed. The walk now charges itself a fixed work budget; once the budget is spent the guard denies the command explicitly (`parse-budget-exhausted`) instead of allowing it after the long parse. Ordinary commands are unaffected: 1,000 closed substitutions use 7% of the budget.
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.14 (2026-12-06)
