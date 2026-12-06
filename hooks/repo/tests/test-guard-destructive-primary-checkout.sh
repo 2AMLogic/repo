@@ -386,6 +386,30 @@ assert_deny_env "single-quoted substitution in an unquoted-delimiter heredoc bod
 assert_deny_env "a substitution after a quoted heredoc closes is live again" "$AGENT" \
     "cat <<'EOF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF${PC_NL}echo \"\$(git commit -m z)\"" "$PC_REPO"
 
+# --- DENY (repo#1064): a parenthesis inside a braced parameter expansion ----
+# bash pairs `${ … }` first, so the ")" in ${y//)/} is data and does not end
+# the "$( … )" it sits in: the body runs the command after the ";". The body
+# end was counted paren by paren, cut at that ")" and left the rest inside the
+# double quote, so each of the first four ALLOWED a commit in the primary
+# checkout. Measured against bash 5.2.21 with `git` replaced by a logging
+# function. The fifth was already denied: this walk follows the quotes of the
+# body, and the single quote opened one there.
+assert_deny_env "the ) inside an expansion does not end the substitution body" "$AGENT" \
+    "echo \"\$(cd $PC_REPO && echo \${y//)/} ; git commit -m z)\"" "$PC_WT"
+assert_deny_env "a nested expansion hides the same body" "$AGENT" \
+    "echo \"\$(cd $PC_REPO && echo \${x:-\${y//)/}} ; git commit -m z)\"" "$PC_WT"
+assert_deny_env "an assignment capture behind an expansion is denied" "$AGENT" \
+    "x=\"\$(cd $PC_REPO && echo \${y//)/} ; git commit -m z)\"" "$PC_WT"
+assert_deny_env "an escaped backslash before a live \$ does not hide the expansion" "$AGENT" \
+    "echo \"\$(cd $PC_REPO && echo \\\\\${y//)/} ; git commit -m z)\"" "$PC_WT"
+assert_deny_env "a single quote inside the expansion stays data to the outer scan" "$AGENT" \
+    "echo \"\$(cd $PC_REPO && echo \${x:-')'} ; git commit -m z)\"" "$PC_WT"
+# No substitution at all: the ")" inside a top-level expansion was counted as
+# a structural parenthesis, and that count dropped the subshell scope the `cd`
+# had opened, so the commit was read against the worktree.
+assert_deny_env "the ) inside an expansion does not close the ( cd <primary> ... ) group" "$AGENT" \
+    "( cd $PC_REPO && echo \${y//)/} ; git commit -m z )" "$PC_WT"
+
 # --- ALLOW controls (#15505): inert text and read-only captures ---
 assert_allow_env "read-only capture x=(git rev-parse HEAD) in primary is allowed" "$AGENT" \
     'x=$(git rev-parse HEAD)' "$PC_REPO"
@@ -405,6 +429,12 @@ assert_allow_env "single-quoted backtick text is inert" "$AGENT" \
     "echo '\`git commit -m z\`'" "$PC_REPO"
 assert_allow_env "backslash-escaped substitution in double quotes is inert" "$AGENT" \
     'echo "\$(git commit -m z)"' "$PC_REPO"
+# repo#1064 controls: the body end is read past `${ … }`, so these keep the
+# verdict they had, which is also what bash runs.
+assert_allow_env "an expansion that holds the paren commits nothing on its own" "$AGENT" \
+    "echo \"\$(cd $PC_REPO && echo \"\${y//)/}\")\"" "$PC_WT"
+assert_allow_env "an escaped \$ before { opens no expansion, so the ) after it ends the body" "$AGENT" \
+    "echo \"\$(cd $PC_REPO && echo \\\${y//)/} ; git commit -m z)\"" "$PC_WT"
 assert_allow_env "git commit -m (date) inside a worktree is allowed" "$AGENT" \
     "git commit -m \"\$(date)\"" "$PC_WT"
 assert_allow_env "cd <worktree> then a substitution runs in the worktree and is allowed" "$AGENT" \

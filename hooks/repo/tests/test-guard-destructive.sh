@@ -10231,6 +10231,100 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
 fi
 
+# --- repo#1064: a parenthesis inside a braced parameter expansion is data ----
+# bash pairs `${ … }` before it reads anything else in the word, so the ")" in
+# ${y//)/} does not end the "$( … )" it sits in, and the body runs the command
+# after the ";". The walk that finds a substitution body counted parentheses
+# without reading the brace, cut the body at that ")" and left the rest of it
+# inside the double quote as inert text, so every row below was ALLOWED.
+# Measured against bash 5.2.21 with `git` replaced by a logging function: each
+# row executes `git` in the body, with x set and with x unset. (A double quote
+# inside the expansion already asked, by accident of the same cut: see the
+# controls below.)
+_rt1064_rows=(
+    'echo "$(echo ${y//)/} ; git read-tree HEAD)"'
+    'x="$(echo ${y//)/} ; git read-tree HEAD)"'
+    'echo "$(echo ${y//)/} && git read-tree HEAD)"'
+    'echo "$(echo ${x:0:1)} ; git read-tree HEAD)"'
+    'case $x in *) echo "$(echo ${y//)/} ; git read-tree HEAD)" ;; esac'
+    'echo "$(echo ${x:-${y//)/}} ; git read-tree HEAD)"'
+    'echo "$(echo ${x:-'"'"')'"'"'} ; git read-tree HEAD)"'
+    'echo "$(echo ${x:-'"'"'a)'"'"'} ; git read-tree HEAD)"'
+    'echo "$(echo ${y//(/} ; git read-tree HEAD)"'
+    'echo "$(echo \\${y//)/} ; git read-tree HEAD)"'
+)
+# The reported case row, echo "$(case $x in *) echo ${y//)/} ; git read-tree
+# HEAD ;; esac)", is the same defect in a case ARM, and it needs a second fix
+# to be seen: the ")" after a case pattern must not end the body either
+# (#1040). On a base without that fix the row is cut at the pattern, with or
+# without an expansion in it, so the arm form above is what this suite pins.
+for _rt_cmd in "${_rt1064_rows[@]}"; do
+    assert_ask "repo#1064: a paren in \${ … } does not end the body (default ask): $_rt_cmd" \
+        "$_rt_cmd" "$RT_DEFAULT_REPO"
+    assert_deny_env "repo#1064: a paren in \${ … } does not end the body (deny): $_rt_cmd" \
+        "REPO_GUARD_GIT_READ_TREE=deny" "$_rt_cmd" "$RT_DEFAULT_REPO"
+done
+unset _rt_cmd _rt1064_rows
+
+# Controls: each verdict is the one the walk gave before the fix, and the one
+# bash's own parse gives. A double quote inside the expansion asked before the
+# fix too: the cut left the rest of the body unquoted, where the word walk saw
+# it. The body is now read to its real end, so the same verdict comes from the
+# command sitting inside the body.
+assert_ask "repo#1064 control: an expansion without a paren keeps asking" \
+    'echo "$(echo ${y//,/} ; git read-tree HEAD)"' "$RT_DEFAULT_REPO"
+assert_ask "repo#1064 control: a double quote inside the expansion is data to the outer scan" \
+    'echo "$(echo ${x:-")"} ; git read-tree HEAD)"' "$RT_DEFAULT_REPO"
+assert_ask "repo#1064 control: a double-quoted paren inside the expansion keeps asking" \
+    'echo "$(echo ${x:-"a)"} ; git read-tree HEAD)"' "$RT_DEFAULT_REPO"
+assert_allow "repo#1064 control: an expansion that holds the paren, on its own, stays allowed" \
+    'echo "$(echo "${y//)/}")"' "$RT_DEFAULT_REPO"
+assert_ask "repo#1064 control: the body ends at its real ) and the command after ; keeps asking" \
+    'echo "$(echo "${y//)/}" ; git read-tree HEAD)"' "$RT_DEFAULT_REPO"
+
+# An expansion that cannot be read to its end leaves the substitution verbatim
+# (fail-closed fallback). bash stops at such an expansion and runs nothing; in
+# an unquoted substitution the verbatim text stays visible to the word walk.
+assert_allow "repo#1064: a nested expansion that closes is harmless on its own" \
+    'echo "$(echo "${x:-${y//)/}}")"' "$RT_DEFAULT_REPO"
+assert_allow "repo#1064: an expansion that never closes leaves a quoted substitution verbatim" \
+    'echo "$(echo ${y//)/ ; git read-tree HEAD)"' "$RT_DEFAULT_REPO"
+assert_ask "repo#1064: an expansion that never closes keeps an unquoted substitution visible" \
+    'x=$(echo ${y//)/ ; git read-tree HEAD)' "$RT_DEFAULT_REPO"
+# "\$" is a literal dollar sign: it opens no expansion, so the ")" after it
+# does end the body and what follows is quoted text.
+assert_allow "repo#1064: an escaped \$ before { opens no expansion" \
+    'echo "$(echo \${y//)/} ; git read-tree HEAD)"' "$RT_DEFAULT_REPO"
+
+# The same walk reads a LIVE substitution inside an unquoted-delimiter heredoc
+# body. A quoted delimiter makes the body literal and nothing in it is read.
+_rt1064_hd='cat > /tmp/rt1064-notes <<EOF
+$(echo ${y//)/} ; git read-tree HEAD)
+EOF'
+assert_ask "repo#1064 heredoc: a paren in an expansion does not end the live span" \
+    "$_rt1064_hd" "$RT_DEFAULT_REPO"
+assert_deny_env "repo#1064 heredoc: the same span denies under the env override" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "$_rt1064_hd" "$RT_DEFAULT_REPO"
+unset _rt1064_hd
+assert_allow "repo#1064 heredoc control: a quoted delimiter keeps the body literal" \
+    'cat > /tmp/rt1064-notes <<'"'"'EOF'"'"'
+$(echo ${y//)/} ; git read-tree HEAD)
+EOF' "$RT_DEFAULT_REPO"
+assert_allow "repo#1064 heredoc control: an escaped \$ opens no expansion" \
+    'cat > /tmp/rt1064-notes <<EOF
+$(echo \${y//)/} ; git read-tree HEAD)
+EOF' "$RT_DEFAULT_REPO"
+assert_allow "repo#1064 heredoc control: an expansion that holds the paren stays allowed" \
+    'cat > /tmp/rt1064-notes <<EOF
+$(echo "${y//)/}")
+EOF' "$RT_DEFAULT_REPO"
+# An expansion that never closes hands the whole body to the pre-#7923 regex,
+# the fallback an unbalanced "$( … )" already gets there.
+assert_ask "repo#1064 heredoc: an expansion that never closes fails closed" \
+    'cat > /tmp/rt1064-notes <<EOF
+$(echo ${y//)/ ; git read-tree HEAD)
+EOF' "$RT_DEFAULT_REPO"
+
 rm -rf "$RT_DEFAULT_REPO" "$RT_LOOM_DENY_REPO" "$RT_NULL_REPO" "$RT_OFF_REPO" \
        "$RT_ALLOW_REPO" "$RT_BOOL_REPO" "$RT_MALFORMED_REPO" "$RT_REPO_SKILL_DENY" \
        "$RT_PROJECT_DENY" "$RT_PRECEDENCE_REPO" "$RT_OTHER_GUARDS"
