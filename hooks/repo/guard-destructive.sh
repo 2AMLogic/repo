@@ -8463,7 +8463,7 @@ function cd_glued_close(tok,   n, i, c, in_s, in_d, SQ, DQ) {
     DQ = sprintf("%c", 34)
     in_s = 0
     in_d = 0
-    for (i = 1; i < n; i++) {
+    for (i = 1; i <= n; i++) {
         c = substr(tok, i, 1)
         if (in_s) { if (c == SQ) in_s = 0; continue }
         if (in_d) {
@@ -8472,10 +8472,11 @@ function cd_glued_close(tok,   n, i, c, in_s, in_d, SQ, DQ) {
             continue
         }
         if (c == "\\") { i++; continue }
+        if (i == n) return 1
         if (c == SQ) in_s = 1
         else if (c == DQ) in_d = 1
     }
-    return (in_s || in_d) ? 0 : 1
+    return 0
 }
 function cd_word_class(toks, m, start,   j, w, pre, cls, gopen, gused, tj, lim, sv, ok, c) {
     CDW_IDX = 0
@@ -8959,8 +8960,7 @@ function flow_track(seg,   w, nm) {
 #                    words `{` / `}` as whole words, in order;
 #   GP_CASE          the bare word `case` occurs: its pattern terminators are
 #                    `)` too, so the paren pairing cannot be trusted;
-#   GP_ENDCL         the segment ends with a `)` / `}` closer and only blanks
-#                    (or a comment) follow it;
+#   GP_POS, GP_END   byte offset of each event and the end of non-comment text;
 #   GP_FAIL          a `${` never closes: the text cannot be delimited.
 # Skipped: quoted spans, backslash escapes, a `#` that starts a word (the
 # comment runs to the end of the segment -- qsplit cuts at the newline),
@@ -8968,9 +8968,12 @@ function flow_track(seg,   w, nm) {
 # GP_TQ carries the open TOP-LEVEL quote across segments: qsplit keeps the
 # separators of a live-substitution span active, so a segment can begin
 # inside a quote bash has not closed yet.
-function grp_word(word) {
+function grp_word(word, pos) {
     if (word == "case") GP_CASE = 1
-    else if (word == "{" || word == "}") GP_EV[++GP_NE] = word
+    else if (word == "{" || word == "}") {
+        GP_EV[++GP_NE] = word
+        GP_POS[GP_NE] = pos
+    }
 }
 # grp_param_end(s, i, d) -- index of the `}` closing the `${` at s[i] (d from
 # subst_depth), or 0 when it cannot be delimited.
@@ -8996,7 +8999,7 @@ function grp_param_end(s, i, d,   n, dep, c, qc, j, SQ, DQ) {
     }
     return 0
 }
-function grp_walk(s,   n, i, e, c, d, q, inw, word, t, SQ, DQ) {
+function grp_walk(s,   n, i, e, c, d, q, inw, word, SQ, DQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     n = length(s)
@@ -9006,56 +9009,77 @@ function grp_walk(s,   n, i, e, c, d, q, inw, word, t, SQ, DQ) {
     split("", GP_EV)
     GP_NE = 0
     GP_CASE = 0
-    GP_ENDCL = 0
+    GP_END = n
     GP_FAIL = 0
-    inw = 0
-    word = ""
+    # Any nonliteral part makes the whole word ineligible as a reserved
+    # word. Keep a nonmatching byte even when the quoted part is empty.
+    inw = (GP_TQ != "")
+    word = inw ? ":" : ""
     for (i = 1; i <= n; i++) {
         c = substr(s, i, 1)
-        if (d[i] > 0) continue
+        if (d[i] > 0) { word = ":"; inw = 1; continue }
         # The closing byte of a substitution carries the OUTER depth.
         if (c == ")" && i > 1 && d[i - 1] > 0) continue
         if (GP_TQ == SQ) {
             if (c == SQ) GP_TQ = ""
             continue
         }
-        if (c == "\\") { i++; inw = 1; continue }
+        if (c == "\\") { i++; word = ":"; inw = 1; continue }
         if (GP_TQ == DQ) {
             if (c == DQ) GP_TQ = ""
             continue
         }
-        if (c == SQ || c == DQ) { GP_TQ = c; inw = 1; continue }
+        if (c == SQ || c == DQ) { GP_TQ = c; word = ":"; inw = 1; continue }
         if (c == " " || c == "\t" || c == "\n") {
-            if (inw) { grp_word(word); inw = 0; word = "" }
+            if (inw) { grp_word(word, i - 1); inw = 0; word = "" }
             continue
         }
-        if (c == "#" && !inw) break
+        if (c == "#" && !inw) { GP_END = i - 1; break }
         if (c == "(" || c == ")") {
-            if (inw) { grp_word(word); inw = 0; word = "" }
+            if (inw) { grp_word(word, i - 1); inw = 0; word = "" }
             GP_EV[++GP_NE] = c
+            GP_POS[GP_NE] = i
             continue
         }
         if (c == "$" && substr(s, i + 1, 1) == "{") {
             e = grp_param_end(s, i, d)
             if (e == 0) { GP_FAIL = 1; return }
             i = e
+            word = ":"
             inw = 1
             continue
         }
         word = word c
         inw = 1
     }
-    if (inw) grp_word(word)
-    t = s
-    sub(/[ \t\n]+$/, "", t)
-    GP_ENDCL = (GP_NE > 0 && (GP_EV[GP_NE] == ")" || GP_EV[GP_NE] == "}") && \
-               substr(t, length(t), 1) == GP_EV[GP_NE]) ? 1 : 0
+    if (inw) grp_word(word, n)
+}
+# A brace can carry its cwd into later commands only when every surrounding
+# subshell has a saved entry state to restore. Unknown shell syntax cannot
+# establish that proof. Index the depth before each segment once per stream
+# on the first nonterminal brace, then compare it with the tracked frames.
+function grp_index_parents(segs, n,   i, e, depth, ambiguous) {
+    GP_TQ = ""
+    depth = 0
+    for (i = 1; i <= n; i++) {
+        GP_PAREN_DEPTH[i] = (ambiguous || GP_TQ != "") ? -1 : depth
+        if (ambiguous) continue
+        grp_walk(segs[i])
+        if (GP_FAIL || GP_CASE) ambiguous = 1
+        for (e = 1; e <= GP_NE; e++) {
+            if (GP_EV[e] == "(") depth++
+            else if (GP_EV[e] == ")") {
+                depth--
+                if (depth < 0) ambiguous = 1
+            }
+        }
+    }
 }
 # flow_group_scan(i0, n, segs, SK, kind) -- repo#957. From the segment i0 that
 # opens a `(` / `{` group with a literal cd, find the segment where that group
 # closes and the separator kind AFTER it, refusing every shape whose directory
 # this scan cannot scope soundly. Returns 1 when the group is simple enough to
-# track and leaves the closer in FL_GC and the kind after it in FL_GK.
+# track and leaves the closer in FL_GC.
 # Refused:
 #   - anything but the opener itself as the first event;
 #   - a closer that does not end its segment, except for the closers of
@@ -9071,9 +9095,8 @@ function grp_walk(s,   n, i, e, c, d, q, inw, word, t, SQ, DQ) {
 # The appended substitution segments (kind H) are not refused here but never
 # benefit from the group: see the END loop, which keeps them on an unknown
 # cwd once a group was tracked.
-function flow_group_scan(i0, n, segs, SK, kind,   i, e, dep, bdep, t) {
+function flow_group_scan(i0, n, segs, SK, kind,   i, e, dep, bdep, t, trail, k, parents) {
     FL_GC = 0
-    FL_GK = ""
     GP_TQ = ""
     dep = 0
     bdep = 0
@@ -9102,36 +9125,39 @@ function flow_group_scan(i0, n, segs, SK, kind,   i, e, dep, bdep, t) {
         # groups may follow it (nothing is judged between them). Anything
         # else behind it -- a redirection or a word -- runs in the directory
         # of the parent shell, which this scan cannot split off.
-        for (e = e + 1; e <= GP_NE; e++) if (GP_EV[e] != ")") return 0
-        if (!GP_ENDCL) return 0
+        t = substr(segs[i], GP_POS[e] + 1, GP_END - GP_POS[e])
+        if (t !~ /^[ \t)]*$/) return 0
         if (kind == "{") {
             # The reserved word stands alone: `}` alone or before the `)` of
             # an enclosing subshell.
-            t = segs[i]
+            t = substr(segs[i], 1, GP_END)
             sub(/^[ \t]+/, "", t)
             sub(/[ \t\n]+$/, "", t)
             if (t !~ /^[}][ \t]*[)]?$/) return 0
+            if (i < n) {
+                if (!(i0 in GP_PAREN_DEPTH)) grp_index_parents(segs, n)
+                parents = 0
+                for (k = 1; k <= GS_N; k++) if (GS_KIND[k] == "(") parents++
+                if (GP_PAREN_DEPTH[i0] != parents) return 0
+            }
         }
         FL_GC = i
-        FL_GK = flow_next_kind(SK, i, n)
-        if (FL_GK == "O") return 0
-        if (kind == "{" && (FL_GK == "P" || FL_GK == "B")) return 0
+        trail = flow_next_kind(SK, i, n)
+        if (trail == "O") return 0
+        if (kind == "{" && (trail == "P" || trail == "B")) return 0
         return 1
     }
     return 0
 }
-# flow_group_push(kind, cwd, alt, i) -- record a tracked group that opened at
-# segment i (flow_group_scan just ran): the directory state of the shell
-# ENTERING the group, the opener, the closer and the kind after it. A subshell
-# puts the entering state back when it closes (GS_N / GS_* are the stack).
-function flow_group_push(kind, cwd, alt, i) {
+# Save the directory and pending failure path on entry to a tracked group.
+function flow_group_push(kind, cwd, alt) {
     GS_N++
     GS_KIND[GS_N] = kind
     GS_CWD[GS_N] = cwd
     GS_ALT[GS_N] = alt
-    GS_OPEN[GS_N] = i
     GS_CLOSE[GS_N] = FL_GC
-    GS_TRAIL[GS_N] = FL_GK
+    GS_FAILURE[GS_N] = failcwd
+    GS_MISSING[GS_N] = failmissing
 }
 '
 # Shell-side spelling of unknown_cwd() above -- the two MUST stay byte-equal.
@@ -11871,7 +11897,8 @@ extract_write_targets() {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
         }
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
-        altcwd = ""; GS_N = 0; GS_EVER = 0
+        altcwd = ""; failcwd = ""; failmissing = 0; GS_N = 0; GS_EVER = 0
+        delete GP_PAREN_DEPTH
         q_head++
 
         delete ps_owned
@@ -11988,17 +12015,18 @@ extract_write_targets() {
         for (i = 1; i <= n; i++) {
             # repo#957: a tracked group whose closer was the previous segment.
             # A subshell never changes the directory of the shell that
-            # started it, so the state saved on entry is put back. A brace
-            # group keeps what its body reached -- except that when the next
-            # command needs the group to have SUCCEEDED and the group status
-            # is the opening cd own status (the closer follows the opener
-            # directly), only the directory of the successful cd can still be
-            # current, so the second candidate is dropped. This runs BEFORE
-            # flow_begin() of this segment, which may still make the cwd
-            # unknown (a cd that may have been skipped stays ambiguous).
+            # started it, including any failure path in the enclosing list.
+            # A brace keeps its body state. A skipped outer list can still
+            # rejoin when a later command runs unconditionally.
             while (GS_N > 0 && GS_CLOSE[GS_N] == i - 1) {
-                if (GS_KIND[GS_N] == "(") { curcwd = GS_CWD[GS_N]; altcwd = GS_ALT[GS_N] }
-                else if (GS_TRAIL[GS_N] == "A" && GS_CLOSE[GS_N] == GS_OPEN[GS_N] + 1) altcwd = ""
+                if (GS_KIND[GS_N] == "(") {
+                    curcwd = GS_CWD[GS_N]; altcwd = GS_ALT[GS_N]
+                    failcwd = GS_FAILURE[GS_N]; failmissing = GS_MISSING[GS_N]
+                } else if (GS_FAILURE[GS_N] != "") {
+                    if (failcwd != "" && failcwd != GS_FAILURE[GS_N]) failcwd = UNK
+                    else failcwd = GS_FAILURE[GS_N]
+                    if (GS_MISSING[GS_N]) failmissing = 1
+                }
                 GS_N--
             }
             # repo#957: the appended substitution segments (kind H) are judged
@@ -12016,6 +12044,17 @@ extract_write_targets() {
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) { curcwd = UNK; altcwd = "" }
+            # A failed opening cd skips its && list. A semicolon before the
+            # group closer does not run another command or change its status.
+            # At the first independent command, judge both paths. If the
+            # destination was missing or a third cwd is needed, fail closed.
+            if (failcwd != "" && FL_EFF != "A" && FL_EFF != "P" && FL_EFF != "R" && \
+                seg !~ /^([})][ \t]*)*(#.*)?$/) {
+                if (failmissing || (altcwd != "" && altcwd != failcwd)) curcwd = UNK
+                altcwd = failcwd
+                failcwd = ""
+                failmissing = 0
+            }
             if ((i in seg_ps) && seg_ps[i] != "") {
                 n_sp = split(seg_ps[i], sp_ids, " ")
                 for (sj = 1; sj <= n_sp; sj++) {
@@ -12149,7 +12188,7 @@ extract_write_targets() {
                 # shell was in on entry is saved for a subshell to put back
                 # when the group closes; flow_group_scan() above has already
                 # accepted the shape of the group.
-                if (ggrp != "") { flow_group_push(ggrp, curcwd, altcwd, i); GS_EVER = 1 }
+                if (ggrp != "") { flow_group_push(ggrp, curcwd, altcwd); GS_EVER = 1 }
                 if (cdtok != "" && cdtok != "-") {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
                     # SAME-COMMAND LITERAL RESOLUTION OF THE cd ARGUMENT
@@ -12242,20 +12281,16 @@ extract_write_targets() {
                          cdclass ~ /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/)) cdfresh = 1
                     cdbase = curcwd
                     ka = flow_next_kind(SK, i, n)
-                    # repo#957: two possible directories. After the opening
-                    # cd of a tracked group that is joined by `;` or a
-                    # newline, the next command runs whether the cd succeeded
-                    # or not, so a relative write is judged from the
-                    # destination AND from the directory the group was
-                    # entered from (altcwd; emit() below emits one record per
-                    # candidate). Another `;`-joined cd on top of an existing
-                    # second candidate would leave four directories: that is
-                    # not representable, so it fails closed. A `&&`-joined cd
-                    # moves both candidates alike.
-                    entcwd = curcwd
                     entalt = altcwd
-                    two = (ggrp != "" && ka != "A")
-                    if (entalt != "" && ka != "A" && cdclass !~ /^\// && !cdfresh) { curcwd = UNK; altcwd = ""; continue }
+                    if (ggrp != "") {
+                        # While success is required only the destination is
+                        # current. Remember the entry for the next list break,
+                        # even when it occurs after the closing brace.
+                        failcwd = (entalt == "") ? curcwd : UNK
+                        failmissing = cd_unreached(cdarg, cdbase, "S", home)
+                    } else if (entalt != "" && ka != "A") {
+                        curcwd = UNK; altcwd = ""; continue
+                    }
                     if (cdclass ~ /^\// || cdfresh) {
                         curcwd = cdarg
                     } else if (curcwd != "" && curcwd != UNK) {
@@ -12266,9 +12301,8 @@ extract_write_targets() {
                         else if (entalt != UNK) altcwd = entalt "/" cdarg
                     }
                     # repo#625: a cd to a missing directory fails and stays put
-                    if (cd_unreached(cdarg, cdbase, ka, home)) curcwd = UNK
-                    if (two) altcwd = entcwd
-                    else if (altcwd == curcwd) altcwd = ""
+                    if (ggrp == "" && cd_unreached(cdarg, cdbase, ka, home)) curcwd = UNK
+                    if (altcwd == curcwd) altcwd = ""
                 }
                 continue
             }

@@ -5145,6 +5145,45 @@ assert_deny_tag "write-confinement (#957, cwd=worktree): an absolute write into 
     "( cd /tmp && echo x > out.txt ) ; echo x > $WTC_MAIN/evil.sh" "$WTC_WT" "$_C957"
 assert_deny_tag "write-confinement (#957, cwd=worktree): a second group that reaches <main>" \
     "( cd /tmp && echo x > out.txt ) ; ( cd $WTC_MAIN && echo y > out.txt )" "$WTC_WT" "$_C957"
+# The scan must use the position of the matched shell delimiter. A literal
+# final parenthesis in a filename never terminates a group.
+assert_deny_tag 'group redirect with an escaped paren in the filename' \
+    '( cd /tmp && true ) > report\)' "$WTC_MAIN" "$_U957"
+assert_deny_tag 'group redirect with a substitution after the filename' \
+    '( cd /tmp && true ) > report $(true)' "$WTC_MAIN" "$_U957"
+assert_deny 'group redirect with a substitution in the filename' \
+    '( cd /tmp && true ) > report$(true)' "$WTC_MAIN"
+assert_deny_tag 'escaped trailing paren belongs to the cd operand' \
+    "(cd $WTC_WT\\); echo x > report )" "$WTC_WT" "$_U957"
+
+# A brace inside an untracked subshell cannot establish the parent shell cwd.
+assert_deny 'parent resumes after adjacent brace and subshell closers' \
+    '( true; { cd /tmp; } ) && echo x > report' "$WTC_MAIN"
+assert_deny 'parent resumes after an intervening subshell command' \
+    '( true; { cd /tmp && true; }; true ) && echo x > report' "$WTC_MAIN"
+
+# A list break makes the entry directory reachable again, including when
+# the group closes first. All commands are passed as data to the hook.
+for _c957 in "$WTC_MAIN" "$WTC_WT"; do
+    assert_deny 'failed cd can reach a command after the opening AND list' \
+        '( cd /dev/null && true; echo x > report )' "$_c957"
+    assert_deny 'failed cd can reach the next line of the brace group' \
+        "{ cd /dev/null && true$_NL957 echo x > report; }" "$_c957"
+    assert_deny 'unconditional command in brace can mask cd failure' \
+        '{ cd /dev/null && true; true; } && echo x > report' "$_c957"
+    assert_deny 'an unclassifiable destination rejoins after the brace' \
+        '{ cd /dev/null && true; }; echo x > report' "$_c957"
+done
+assert_deny_tag 'protected entry rejoins after a successful-path command' \
+    '{ cd /tmp && true; }; echo x > report' "$WTC_MAIN" "$_C957"
+assert_deny_tag 'entry rejoins even when the AND list continues past the brace' \
+    '{ cd /tmp && true; } && true; echo x > report' "$WTC_MAIN" "$_C957"
+assert_allow 'both candidate directories after the brace are permitted' \
+    '{ cd /tmp && true; }; echo x > report' "$WTC_WT"
+assert_deny_tag 'the successful cd destination is still checked after the list ends' \
+    "{ cd $WTC_MAIN && true; }; echo x > report" "$WTC_WT" "$_C957"
+assert_deny_tag 'a nested absolute cd cannot discard either entry candidate' \
+    '( cd /tmp; ( cd /var; echo x > report ) )' "$WTC_MAIN" "$_U957"
 unset _NL957 _U957 _C957 _V957 _c957 _w957
 
 # repo#604: a cd behind a leading redirection (`>/dev/null cd X`) and cd
