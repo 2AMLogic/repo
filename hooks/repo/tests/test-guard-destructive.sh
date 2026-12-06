@@ -10801,6 +10801,145 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #967: an escaped quote inside an inner single-quoted span no longer hides a write ---${NC}"
+# =========================================================================
+#
+# subst_depth() ran the CLOSE of an inner single-quoted span through backslash
+# parity, like every other syntax byte. Between single quotes bash has no
+# escape at all, so for
+#     echo "$(echo 'a\' ; cp /tmp/src.txt <main>/x)"
+# the quote after the backslash really ends the span and the `;` is a live
+# separator. The walk kept the span open to end of input instead, read the `;`
+# as quoted data and never made `cp` the command word of its own segment, so
+# the command-word idioms (cp/mv/tee/sed -i) ALLOWED a write into the main
+# checkout that bash really performs. The `>` spelling denied all along, because
+# a redirect token is found wherever it sits in the captured head.
+#
+# Two changes close it:
+#   - subst_depth() ends a PLAIN inner single-quoted span at its next quote,
+#     escaped or not. An ANSI-C span ($'...') keeps the parity rule, because
+#     there the backslash is a real escape again.
+#   - extract_write_targets() masks the subst_inner() segments in isolation
+#     instead of threading them through the outer stream's quote walk (the
+#     subst_heads() segments already were). Threading leaked whatever quote
+#     mode that flat walk ended in into the next segment -- an apostrophe in a
+#     nested double-quoted string, or a segment cut while a nested span is
+#     still open -- and masked its whitespace, so its command word was never
+#     seen. Both leaked shapes really write into the main checkout.
+read -r WTC967_MAIN WTC967_WT <<< "$(make_wt_confinement_repo)"
+
+# ---- (a) The reported rows: every write idiom behind the shape denies with
+# ---- worktree-write-confinement and names the exact main-checkout path.
+assert_deny_tag_target "#967: escaped quote in \$( ) then ; cp into main denies naming the path" \
+    "echo \"\$(echo 'a\\' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: escaped quote in \$( ) then ; mv into main denies naming the path" \
+    "echo \"\$(echo 'a\\' ; mv /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: escaped quote in \$( ) then ; tee into main denies naming the path" \
+    "echo \"\$(echo 'a\\' ; tee $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: escaped quote in \$( ) then ; sed -i on main denies naming the path" \
+    "echo \"\$(echo 'a\\' ; sed -i s/a/b/ $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: the > spelling of the same shape still denies (as before)" \
+    "echo \"\$(echo 'a\\' ; id > $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: the >> spelling of the same shape still denies (as before)" \
+    "echo \"\$(echo 'a\\' ; id >> $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: control without the backslash still denies" \
+    "echo \"\$(echo 'a' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+# Every row is a shape bash really parses -- these denies guard executable
+# commands, not syntax errors (contrast the #130 KNOWN LIMIT family).
+assert_shell_accepts "#967: the escaped-quote-in-\$( ) shape is real bash" \
+    "echo \"\$(echo 'a\\' ; cp /tmp/src.txt /dev/null)\""
+assert_shell_accepts "#967: the ANSI-C spelling is real bash" \
+    "echo \"\$(echo \$'a\\'' ; cp /tmp/src.txt /dev/null)\""
+
+# ---- (b) The same shape behind every other separator and placement.
+assert_deny_tag "#967: a | after the escaped quote still exposes cp" \
+    "echo \"\$(echo 'a\\' | cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: an && after the escaped quote still exposes cp" \
+    "echo \"\$(echo 'a\\' && cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: an || after the escaped quote still exposes cp" \
+    "echo \"\$(echo 'a\\' || cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: a ; with no space after the escaped quote still exposes cp" \
+    "echo \"\$(echo 'a\\'; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: the backtick spelling of the same shape denies" \
+    "echo \"\`echo 'a\\' ; cp /tmp/src.txt $WTC967_MAIN/x\`\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: the shape in an assignment RHS denies" \
+    "X=\$(echo 'a\\' ; cp /tmp/src.txt $WTC967_MAIN/x)" "$WTC967_WT" \
+    "worktree-write-confinement"
+
+# ---- (c) ANSI-C quoting is the exception, and must stay one: between $'...'
+# ---- a backslash IS an escape, so the quote after it does not close the span
+# ---- and the write after the real close is still seen.
+assert_deny_tag "#967: ANSI-C \$'a\\'' then ; cp into main denies" \
+    "echo \"\$(echo \$'a\\'' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: ANSI-C \$'a\\'' then a > into main denies" \
+    "echo \"\$(echo \$'a\\'' ; id > $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: ANSI-C \$'a\\'' inside a nested double-quoted span denies" \
+    "echo \"\$(echo \"\$'a\\''\" ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+
+# ---- (d) The isolation half: a quote state left open by a PREVIOUS segment
+# ---- must not mask the next one. All three really write into the main
+# ---- checkout, and all three ALLOWED before (the first is the issue's own
+# ---- shape nested once; the other two predate it).
+assert_deny_tag "#967: the shape nested in a second \$( ) still denies" \
+    "echo \"\$(echo 'a\\' ; echo \"\$(echo 'b\\' ; cp /tmp/src.txt $WTC967_MAIN/x)\")\"" \
+    "$WTC967_WT" "worktree-write-confinement"
+assert_shell_accepts "#967: the nested shape is real bash" \
+    "echo \"\$(echo 'a\\' ; echo \"\$(echo 'b\\' ; id > /dev/null)\")\""
+assert_deny_tag "#967: an apostrophe in a nested double-quoted span does not mask the cp after it" \
+    "echo \"\$(echo \"it's\" ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: an apostrophe in a nested double-quoted span does not mask the > after it" \
+    "echo \"\$(echo \"it's\" ; id > $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_shell_accepts "#967: the apostrophe-in-nested-quotes shape is real bash" \
+    "echo \"\$(echo \"it's\" ; id > /dev/null)\""
+
+# ---- (e) No widened deny: the same shapes aimed INSIDE the acting worktree,
+# ---- at /tmp scratch, or carrying no write idiom at all are still ALLOWED.
+assert_allow "#967: the shape cp-ing INSIDE the acting worktree is allowed" \
+    "echo \"\$(echo 'a\\' ; cp /tmp/src.txt $WTC967_WT/ok.sh)\"" "$WTC967_WT"
+assert_allow "#967: the shape writing to /tmp scratch is allowed" \
+    "echo \"\$(echo 'a\\' ; id > /tmp/loom-967-scratch.txt)\"" "$WTC967_WT"
+assert_allow "#967: cp mentioned only as echo data behind the shape is allowed" \
+    "echo \"\$(echo 'a\\' ; echo cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT"
+assert_allow "#967: the escaped quote with no write idiom at all is allowed" \
+    "echo \"\$(echo 'a\\' ; git log --oneline)\"" "$WTC967_WT"
+assert_allow "#967: the apostrophe shape with no write idiom at all is allowed" \
+    "echo \"\$(echo \"it's\" ; git log --oneline)\"" "$WTC967_WT"
+assert_allow "#967: the ANSI-C shape cp-ing INSIDE the acting worktree is allowed" \
+    "echo \"\$(echo \$'a\\'' ; cp /tmp/src.txt $WTC967_WT/ok.sh)\"" "$WTC967_WT"
+
+# ---- (f) The top-level rules the change must leave alone (#548 / #113): an
+# ---- escaped quote OUTSIDE a substitution is literal text and opens nothing.
+assert_deny_tag "#967: an escaped quote at the top level still exposes a cp" \
+    "echo 'a\\' ; cp /tmp/src.txt $WTC967_MAIN/x" "$WTC967_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#967: an escaped quote before a substitution still exposes a cp" \
+    "echo \\'a\\' ; echo \"\$(echo x)\" ; cp /tmp/src.txt $WTC967_MAIN/x" "$WTC967_WT" \
+    "worktree-write-confinement"
+
+git -C "$WTC967_MAIN" worktree remove --force "$WTC967_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC967_MAIN" && "$WTC967_MAIN" != "/" && -d "$WTC967_MAIN" ]]; then
+    rm -rf "$WTC967_MAIN"
+fi
+
+echo ""
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
