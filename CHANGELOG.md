@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The worktree write-confinement guard now tracks a `cd` inside a `$( )`/backtick body in the substitution's own directory (#1015).** `echo "$(cd <main-checkout> && echo x > evil.sh)"` issued from a Loom-managed worktree was allowed although bash wrote into the main checkout. `extract_write_targets()` appended the commands inside a command substitution after the outer segments and threaded one working directory through the flat list, so a write was visited before the `cd` that precedes it in the same body and was judged from the worktree, where the same relative name is a permitted write. The backtick, unquoted and `X=$(…)` spellings and every other write idiom the scan recognizes behaved the same way. The reverse order also denied commands that write nothing outside the caller: one substitution's `cd` moved the shared directory under the write of another, so `echo "$(cd <main-checkout> && echo a)" "$(echo x > ok.sh)"` was denied from the main checkout. Each substitution body is now scanned as its own command list. It starts in the working directory of the segment it sits in, tracks its own `cd`s in shell order with the existing literal-directory resolution, and the caller resumes with its own directory, as bash runs it (`cd /tmp; echo "$(cd /)"; echo x > f` writes `/tmp/f`). A body whose `cd` cannot be resolved, is conditional, or sits in a group or a pipeline fails closed with the tag the identical list gets at the top level. The enclosing command keeps the verdicts it had: a redirect target that carries a substitution is still read exactly as typed. Two verdicts of the enclosing command change with the same mechanism. A body's quotes no longer reach the outer scan, so `echo "$(echo "it's")" && cp /tmp/a <main-checkout>/f` is denied instead of allowed, and `echo "$(echo "a > b")"` is allowed instead of denied. An unclosed `$(`, which bash cannot parse, now fails closed for every write idiom that follows it into the main checkout, where only `>` did. Of the original 76 cases in `test-guard-destructive.sh`, 35 failed against the unmodified guard (30 with an allow: 21 on a command bash runs that writes into the main checkout and 9 on a shape bash would not run or would write only conditionally; 1 with a deny that named a phantom target; 4 with a false deny) and 40 give the same verdict against both. The `>&word` row is asserted once the operand classification from #943 is present. An additional regression test covers a filename with a command substitution immediately followed by an input redirect (#932).
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
