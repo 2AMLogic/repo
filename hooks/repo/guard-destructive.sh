@@ -5009,7 +5009,7 @@ strip_datasink_literals() {
             # quoted one (repo#197). Only echo/printf were affected; cat, tee,
             # cp, mv and sed -i confine quoted targets correctly because they
             # are not data sinks.
-            if (c == ">") { out = out c; i++; redir = 1; continue }
+            if (c == ">" && !bs_escaped(s, i)) { out = out c; i++; redir = 1; continue }
             # repo#1002: a `!` directly after it completes the CLOBBER OVERRIDE
             # (`>!`, `2>!`), the zsh spelling of the same redirection. It is
             # part of the operator, not the first byte of an echo argument, so
@@ -11524,11 +11524,15 @@ extract_write_targets() {
     #       reading the lone operand is an ambiguous script and is skipped.
     #
     # The caller checks the first records from each reading independently.
+    # At a visible ">", an odd backslash count makes it part of the word.
+    function bang_operator(g, p) {
+        return substr(g, p + 1, 1) == "!" && !bs_escaped(g, p)
+    }
     function bang_seg(g,   p, from) {
         from = 1
         while ((p = index(substr(g, from), ">")) > 0) {
             p += from - 1
-            if (substr(g, p + 1, 1) == "!") return 1
+            if (bang_operator(g, p)) return 1
             from = p + 1
         }
         return 0
@@ -11539,7 +11543,7 @@ extract_write_targets() {
         while ((p = index(substr(g, from), ">")) > 0) {
             p += from - 1
             # An ordinary `>` is copied alone and the walk goes on past it.
-            clob = (substr(g, p + 1, 1) == "!")
+            clob = bang_operator(g, p)
             out = out substr(s, from, p - from + 1) (clob ? " " : "")
             from = p + (clob ? 2 : 1)
         }

@@ -5650,6 +5650,12 @@ assert_allow "issue #1002: separately quoted '>' and '!' arguments allow" \
     "echo '>' '!' x" "$WTC_MAIN"
 assert_allow "issue #1002: an escaped '>' is an argument, not an operator" \
     "echo x \\>! $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "issue #1002: escaped '>!' stays inside the absolute touch operand from the main checkout" \
+    'touch /tmp/report\>!draft' "$WTC_MAIN"
+assert_allow "issue #1002: a real clobber redirection preserves an escaped '>!' in the same command" \
+    "touch /tmp/report\\>!$WTC_MAIN/draft >! /tmp/wtc-1002-log" "$WTC_WT"
+assert_allow "issue #1002: quoted echo data after an escaped '>!' is still data" \
+    'echo \>! "never run rm -rf / here"' "$WTC_WT"
 assert_allow "issue #1002: an escaped '!' is the first byte of an ordinary target" \
     "echo x >\\! $WTC_MAIN/evil.sh" "$WTC_WT"
 assert_allow "issue #1002: a single-quoted '!' is the first byte of an ordinary target" \
