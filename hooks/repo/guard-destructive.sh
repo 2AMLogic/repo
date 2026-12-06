@@ -11428,27 +11428,35 @@ extract_write_targets() {
     # ask Bash whether the prefix through a candidate close is complete.
     # Only use the result to bound uncertainty. The ordinary scanner still
     # visits every command and marks assignments within that bound.
-    function opaque_group_end(s, start, last_close,   i, first, parser) {
+    # Use system() rather than close(cmd): POSIX leaves close() on a pipe
+    # implementation-defined, and macOS one-true-awk (20200816) returns 0
+    # regardless of child exit status.
+    function sh_quote_sq(s,   q) {
+        q = s
+        gsub(SQ, SQ DQ SQ DQ SQ, q)
+        return SQ q SQ
+    }
+    function bash_syntax_complete(frag,   q) {
+        if (length(frag) > 32768) return 0
+        q = sh_quote_sq(frag)
+        if (length(q) > 65536) return 0
+        return system("msg=$(printf " SQ "%s\\n" SQ " " q " | bash --noprofile --norc -pn 2>&1) && test -z " DQ "$msg" DQ) == 0
+    }
+    function opaque_group_end(s, start, last_close,   i, first) {
         if (last_close < start) return length(s)
         first = index(substr(s, start), ")") + start - 1
         if (!index(substr(s, first + 1, last_close - first), "=")) return last_close
 
-        # Data goes to stdin of a fixed, non-interactive syntax check.
-        # Reject warnings too (e.g. EOF in a heredoc). Drain the pipe on
-        # early rejection so a long input cannot terminate awk via SIGPIPE.
-        parser = "{ msg=$(bash --noprofile --norc -pn 2>&1) && test -z \"$msg\"; } || { cat >/dev/null; exit 1; }"
         if (!probe_checked) {
-            print "(" | parser
-            probe_supported = (close(parser) > 0)
+            probe_supported = (!bash_syntax_complete("(") && bash_syntax_complete("( : )"))
             probe_checked = 1
         }
-        # Bound the cost on long or malformed input. If this awk cannot
+        # Bound the cost on long or malformed input. If this awk/shell cannot
         # report the child status, or the budget runs out, stay conservative.
         for (i = first; probe_supported && scope_probes < 16 && i < last_close; i++) {
             if (substr(s, i, 1) != ")") continue
             scope_probes++
-            print substr(s, start, i - start + 1) | parser
-            if (close(parser) == 0) return i
+            if (bash_syntax_complete(substr(s, start, i - start + 1))) return i
         }
         return last_close
     }

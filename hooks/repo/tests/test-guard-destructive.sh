@@ -5445,6 +5445,12 @@ assert_deny_tag 'issue #941: an assignment in a case group cannot supply a paren
     '( case ok in ok) : ;; esac; LOG941=/dev/null ); : > "$LOG941"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
 assert_deny_tag 'issue #941: a case pattern close cannot expose a child binding between siblings' \
     '( case ok in ok) : ;; esac; LOG941=/dev/null ); : > "$LOG941"; ( : )' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow 'issue #941: a single-quoted paren inside an opaque group preserves a parent redirect between siblings' \
+    "( echo case ')' ); LOG941=/dev/null; : > \"\$LOG941\"; ( : )" "$WTC_WT"
+assert_allow 'issue #941: a multiline case group preserves a parent redirect between siblings' \
+    '( case ok in
+  ok) : ;;
+esac ); LOG941=/dev/null; : > "$LOG941"; ( : )' "$WTC_WT"
 
 assert_allow 'issue #941: a command substitution leaves a sibling assignment in the parent' \
     'LOG941=/dev/null OTHER941=$( :; ( INNER941=x ); : ); : > "$LOG941"' "$WTC_WT"
