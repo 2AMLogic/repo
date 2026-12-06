@@ -16235,14 +16235,22 @@ primary_checkout_mask_data() {
         # printf must write ordinary strings to stdout (no -v or %n).
         fmt = "(" sq "([^" sq "%-]|%[%s])([^" sq "%]|%[%s])*" sq "|" dq "%s(\\\\n)?" dq "|%s)"
         consumer = "(cat|wc|grep|fgrep|egrep|head|cut|tr|echo|printf" space "(--" space ")?" fmt ")"
-        stage = "^" blank "(" assignments space ")?" consumer "(" space arg ")*" trailing
+        prefix = "^" blank "(" assignments space ")?"
+        # Plain sort filters stdin. Keep options that name files or invoke
+        # other programs on the ordinary command scan.
+        sort_filter = "sort(" space "(-[bdfghinrRuV]+|--unique|--reverse|--numeric-sort|--))*"
+        stage = prefix "(" consumer "(" space arg ")*|" sort_filter ")" trailing
+        # A different literal command can precede a data pipeline. Recognize
+        # its boundary using the same word grammar, and copy it for the resolver.
+        redirect = blank "[0-9]*(<|>>?)" blank word
+        ordinary = prefix word "(" space arg "|" redirect ")*" trailing
         hd = "^<<-?" blank "(" sq "[A-Za-z0-9_]+" sq "|" dq "[A-Za-z0-9_]+" dq ")" trailing
     }
     # Return the length up to, but excluding, the next list separator.
-    function pipeline_length(input,    rest, delim, opener, dash) {
+    function pipeline_length(input, stage_pattern,    rest, delim, opener, dash) {
         rest = input
         do {
-            if (!match(rest, stage)) return 0
+            if (!match(rest, stage_pattern)) return 0
             rest = substr(rest, RLENGTH + 1)
             if (match(rest, hd)) {
                 if (delim != "") return 0
@@ -16277,15 +16285,19 @@ primary_checkout_mask_data() {
                 rest = substr(rest, RLENGTH + 1)
                 out = out "\n"
             }
-            if (rest ~ /^[ \t]*(#[^\n]*)?$/) exit
-            n = pipeline_length(rest)
+            if (rest ~ /^[ \t]*(#[^\n]*)?$/) { rest = ""; break }
+            n = pipeline_length(rest, stage)
             if (n) {
                 part = substr(rest, 1, n)
                 if (index(part, "\n")) { part = ":"; changed = 1 }
-            } else if (match(rest, bindings)) {
+            } else if (match(rest, bindings) && substr(rest, RLENGTH + 1) ~ /^(;|&&|\|\||\n|$)/) {
                 n = RLENGTH
-                if (substr(rest, n + 1) !~ /^(;|&&|\|\||\n|$)/) break
                 part = substr(rest, 1, n)
+            } else if ((n = pipeline_length(rest, ordinary))) {
+                part = substr(rest, 1, n)
+                # The whole pipeline stays visible, including any earlier
+                # assignments or cd commands it can depend on.
+                scan_end = length(out) + n
             } else break
             out = out part
             rest = substr(rest, n + 1)
@@ -16293,7 +16305,9 @@ primary_checkout_mask_data() {
             out = out substr(rest, 1, RLENGTH)
             rest = substr(rest, RLENGTH + 1)
         }
-        if (rest == "") exit
+        # A final run of data commands needs no scan. Every ordinary command
+        # before it still does, even if the last data pipeline ended at EOF.
+        if (rest == "") { printf "%s", substr(out, 1, scan_end + 0); exit }
         if (!changed) exit 1
         printf "%s%s", out, rest
     }'

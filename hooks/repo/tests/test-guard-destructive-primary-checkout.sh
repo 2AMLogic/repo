@@ -712,6 +712,24 @@ literal_example="Example:
 "
 assert_allow_env "grep searches for a multiline literal pattern" "$AGENT" \
     "grep -F '$literal_example' README.md" "$PC_REPO"
+for separator in ' && ' "$PC_NL" '; ' ' || '; do
+    assert_allow_env "grep after git status treats a multiline pattern as data ($(printf %q "$separator"))" "$AGENT" \
+        "git status --short${separator}grep -F '$literal_example' README.md" "$PC_REPO"
+done
+assert_allow_env "printf after git status prints a multiline literal" "$AGENT" \
+    "git status --short${PC_NL}printf '%s\n' '$literal_example'" "$PC_REPO"
+assert_allow_env "sort reads an example from a quoted heredoc" "$AGENT" \
+    "sort -u <<'EOF'${PC_NL}${literal_example}EOF" "$PC_REPO"
+assert_allow_env "a read-only pipeline can precede a sorted heredoc" "$AGENT" \
+    "LC_ALL=C git status --short 2>/dev/null | wc -l && sort --unique <<'EOF'${PC_NL}${literal_example}EOF" "$PC_REPO"
+assert_deny_env "a primary checkout before a multiline search still counts" "$AGENT" \
+    "git checkout other && grep -F '$literal_example' README.md" "$PC_REPO"
+assert_allow_env "a worktree cd before a multiline search applies to the following checkout" "$AGENT" \
+    "cd '$PC_WT' && grep -F '$literal_example' README.md; git checkout other" "$PC_REPO"
+assert_deny_env "a checkout after git status and a sorted heredoc still counts" "$AGENT" \
+    "git status && sort -u <<'EOF'${PC_NL}${literal_example}EOF${PC_NL}git checkout other" "$PC_REPO"
+assert_deny_env "a shell reading sorted input keeps its executable scan" "$AGENT" \
+    "git status && sort -u <<'EOF' | sh${PC_NL}${literal_example}EOF" "$PC_REPO"
 assert_allow_env "a multiline literal assignment is inert" "$AGENT" \
     "example='$literal_example'" "$PC_REPO"
 for example in '"git" commit -m z' 'git commit -m z'; do
