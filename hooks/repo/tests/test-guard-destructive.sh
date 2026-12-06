@@ -5499,6 +5499,187 @@ assert_allow "creators (#693): E5 command allows when no managed worktree exists
 assert_allow "creators (#693): generic mkdir outside any repo still allows" \
     "mkdir -p src/new-dir" "$REPO_ROOT"
 
+# =========================================================================
+echo -e "${YELLOW}--- write idioms behind command wrappers (repo#945) ---${NC}"
+# =========================================================================
+# extract_write_targets() stripped exactly one leading `sudo` and then named
+# the idiom by the first remaining token (`toks[1] == "cp"`), so `env cp
+# /tmp/src.txt <main>/evil.sh`, `time cp ...`, `command cp ...`, `nice cp`,
+# `nohup cp` and `builtin cp` matched no idiom loop at all and were ALLOWED
+# from a builder worktree -- the #4178 escape, one wrapper word away. The
+# segment is now walked through the transparent wrappers by the SAME walker
+# the force-op scan uses for `env git reset --hard` (repo#633, _FOWRAP_AWK),
+# so the two scanners share one wrapper table and cannot drift.
+#
+# The idiom is named by the word the wrapper chain really RUNS, and only
+# then: an argument that merely spells a wrapper name (`echo time cp ...`)
+# is still an argument. A wrapper option the walker cannot decode statically
+# fails closed under its own tag instead of falling back to "no idiom seen".
+
+# assert_wtc_wrap_deny <description> <command> <destination the deny must name>
+# -- the plain worktree-write-confinement tag AND a reason that names the
+# real destination: the issue asks for the eight allow rows to deny "naming
+# the real path", and assert_deny / assert_deny_tag each see only half of
+# that (verdict / tag).
+assert_wtc_wrap_deny() {
+    local description="$1" cmd="$2" want="$3"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason got_tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$WTC_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || got_tag=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$got_tag" == "worktree-write-confinement" && "$reason" == *"$want"* ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $WTC_WT)"
+        echo -e "       Expected: deny / tag 'worktree-write-confinement' / reason names '$want'"
+        echo -e "       Got: '$decision' / tag '$got_tag'"
+        if [[ "$decision" == "deny" ]]; then echo -e "       Reason: $reason"; fi
+    fi
+    return 0
+}
+
+# ---- (a) The eight allow rows from the issue (plus its mkdir row): each
+# ---- denies with the plain tag and names the real destination. ----
+assert_wtc_wrap_deny 'write-confinement (#945): sudo cp into main checkout denies (control)' \
+    "sudo cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): env cp into main checkout denies' \
+    "env cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): env X=1 cp into main checkout denies' \
+    "env X=1 cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): time cp into main checkout denies' \
+    "time cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): command cp into main checkout denies' \
+    "command cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): nice cp into main checkout denies' \
+    "nice cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): nohup cp into main checkout denies' \
+    "nohup cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): builtin cp into main checkout denies' \
+    "builtin cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): command mkdir in main checkout denies' \
+    "command mkdir $WTC_MAIN/d935" "$WTC_MAIN/d935"
+
+# ---- (b) Every operand-taking idiom goes through the same walker. ----
+assert_wtc_wrap_deny 'write-confinement (#945): env tee into main checkout denies' \
+    "echo x | env tee $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): nice sed -i in main checkout denies' \
+    "nice sed -i s/a/b/ $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): time mv into main checkout denies' \
+    "time mv /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): nohup touch in main checkout denies' \
+    "nohup touch $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): command ln into main checkout denies' \
+    "command ln -s /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): env install into main checkout denies' \
+    "env install -m 644 /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+# exec and noglob ride along: they are rows of the shared walker's table.
+assert_wtc_wrap_deny 'write-confinement (#945): exec cp into main checkout denies' \
+    "exec cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): noglob cp into main checkout denies' \
+    "noglob cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+
+# ---- (c) Chained wrappers, their options, sudo behind a wrapper, and the
+# ---- statically decodable spellings of a wrapper word. ----
+assert_wtc_wrap_deny 'write-confinement (#945): chained wrappers env X=1 nice -n 5 time cp deny' \
+    "env X=1 nice -n 5 time cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): sudo env cp into main checkout denies' \
+    "sudo env cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): env sudo cp into main checkout denies' \
+    "env sudo cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): command -p cp into main checkout denies' \
+    "command -p cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): command -- cp into main checkout denies' \
+    "command -- cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): env -i cp into main checkout denies' \
+    "env -i cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): env -u X cp into main checkout denies' \
+    "env -u X cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): time -p cp into main checkout denies' \
+    "time -p cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): a quoted wrapper word ("env") is still env' \
+    "\"env\" cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+
+# ---- (d) The operands are read exactly as the bare idiom reads them. ----
+assert_wtc_wrap_deny 'write-confinement (#945): wrapped cp with a quoted spaced destination denies' \
+    "env cp \"/tmp/src.txt\" \"$WTC_MAIN/evil file.sh\"" "$WTC_MAIN/evil file.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): wrapped cp with a relative destination after cd denies' \
+    "cd $WTC_MAIN && env cp /tmp/src.txt evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc_wrap_deny 'write-confinement (#945): a /tmp cp behind env still denies for its redirect into main' \
+    "env cp /tmp/a /tmp/b > $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+
+# ---- (e) Out-of-tree operands keep allowing. ----
+for _w945 in 'env' 'time' 'command -p' 'nice -n 10' 'nohup' 'builtin' 'exec' 'noglob' \
+             'env -i' 'env -u X' 'env X=1' 'env X=1 nice -n 5 time'; do
+    assert_allow "write-confinement (#945): '$_w945 cp' of two /tmp paths allows" \
+        "$_w945 cp /tmp/src.txt /tmp/dst" "$WTC_WT"
+done
+assert_allow "write-confinement (#945): 'env X=1 tee /tmp/y' allows" \
+    "echo x | env X=1 tee /tmp/y" "$WTC_WT"
+assert_allow "write-confinement (#945): 'time mkdir -p' of a /tmp directory allows" \
+    "time mkdir -p /tmp/wtc-945-dir" "$WTC_WT"
+assert_allow "write-confinement (#945): a wrapped cp with a RELATIVE destination in the worktree allows" \
+    "env cp /tmp/src.txt scratch.txt" "$WTC_WT"
+assert_allow "write-confinement (#945): a wrapped cp reading main and writing the worktree allows" \
+    "env cp $WTC_MAIN/input.txt $WTC_WT/output.txt" "$WTC_WT"
+assert_allow "write-confinement (#945): a wrapped cp allows when no managed worktree exists" \
+    "env cp /tmp/src.txt $WTC_NOWT/evil.sh" "$WTC_NOWT"
+
+# ---- (f) A wrapper is stepped over only when it IS the command word. ----
+assert_allow 'write-confinement (#945): "echo time cp ..." prints, it does not copy' \
+    "echo time cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow 'write-confinement (#945): "echo env mkdir ..." prints, it does not create' \
+    "echo env mkdir $WTC_MAIN/d935" "$WTC_WT"
+assert_allow 'write-confinement (#945): wrapper names inside a quoted argument stay data' \
+    "printf '%s' 'env cp /tmp/src.txt $WTC_MAIN/evil.sh'" "$WTC_WT"
+assert_allow 'write-confinement (#945): a wrapper name as an OPERAND of a real idiom is an operand' \
+    "cp /tmp/src.txt ./time" "$WTC_WT"
+# The word the wrapper chain runs is still judged as itself: an idiom NAME in
+# a non-command position of the wrapped command is not the idiom.
+assert_allow 'write-confinement (#945): "env make install" -- install is a make target' \
+    "env make install" "$WTC_WT"
+assert_allow 'write-confinement (#945): "command pip install requests" -- install is a pip subcommand' \
+    "command pip install requests" "$WTC_WT"
+assert_allow 'write-confinement (#945): "command -v cp" looks cp up, it runs nothing' \
+    "command -v cp" "$WTC_WT"
+assert_allow 'write-confinement (#945): a bare wrapper prints and runs nothing' \
+    "env" "$WTC_WT"
+
+# ---- (g) A wrapper option the walker cannot decode statically fails closed,
+# ---- under its own tag -- never as "no idiom seen". ----
+_U945="worktree-write-confinement-undecodable-wrapper"
+assert_deny_tag 'write-confinement (#945): env -S string holding a cp fails closed' \
+    "env -S \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_U945"
+assert_deny_tag 'write-confinement (#945): a cp behind a sudo whose options are not decoded fails closed' \
+    "env sudo -n cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "$_U945"
+assert_deny_tag 'write-confinement (#945): a wrapper option built from a variable fails closed' \
+    "nice \"\$_NICE\" cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "$_U945"
+assert_deny_tag 'write-confinement (#945): an unknown long wrapper option fails closed' \
+    "nice --frobnicate cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "$_U945"
+# env -C changes the directory the command runs in; the write scan does not
+# follow it, so even an out-of-tree-looking pair fails closed.
+assert_deny_tag 'write-confinement (#945): env -C is not followed, so the cp behind it fails closed' \
+    "env -C /tmp cp /tmp/src.txt /tmp/dst" "$WTC_WT" "$_U945"
+# ...but only when a write idiom actually follows, and only while isolation
+# is in play: the category keeps its fail-open contract.
+assert_allow 'write-confinement (#945): an undecodable wrapper with no write idiom allows' \
+    "env -S \"echo hi\"" "$WTC_WT"
+assert_allow 'write-confinement (#945): an undecodable sudo option before a non-idiom allows' \
+    "env sudo -n true" "$WTC_WT"
+assert_allow_env "write-confinement (#945): REPO_GUARD_WORKTREE_ISOLATION=0 disables the undecodable-wrapper deny" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "env -S \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "write-confinement (#945): an undecodable wrapper allows when no managed worktree exists" \
+    "env -S \"cp /tmp/src.txt $WTC_NOWT/evil.sh\"" "$WTC_NOWT"
+unset _w945 _U945
+
 # ---- Symlinked main-checkout path (#4495): a repo reached through a
 # ---- symlinked ancestor (a /tmp checkout on macOS, a symlinked home, a
 # ---- bind-mounted workspace) must still deny under BOTH the physical and the

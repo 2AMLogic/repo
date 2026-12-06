@@ -785,8 +785,10 @@ guard_cfg_array() {
 # `cp "/tmp/src.txt" "<main-checkout>/evil.sh"` issued from a builder worktree
 # went from `deny` (worktree-write-confinement) to ALLOW, because
 # extract_write_targets() could no longer see the masked destination path.
-# cp/mv/tee/sed are exactly the command words extract_write_targets() recognizes
-# as write idioms (its `toks[1] == "tee" / "sed" / "cp" / "mv"` scans; `>`/`>>`
+# cp/mv/tee/sed are exactly the command words extract_write_targets()
+# recognizes as write idioms (its `"tee"` / `"sed"` / `"cp"` / `"mv"`
+# command-word scans, taken at the word the segment runs -- toks[CW], so a
+# wrapper chain cannot hide them, repo#945; `>`/`>>`
 # redirection has no command word and is never maskable by construction), so
 # excluding them restores the pre-#195 deny in every configuration.
 #
@@ -3060,7 +3062,7 @@ parse_force_ops() {
     # through a separate descriptor so stdin still carries only the command text.
     printf '%s' "$scan" | FO_START_CWD="$2" FO_HOME="$HOME" FO_SHELL_PARAMS="$shell_params" awk -v fo_cd_only="$scan_complete" -v cdpath_set="$cdpath_set" -v fo_phys_uncertain="$phys_opt" \
         -v has_cat="$has_cat" -v has_realpath="$has_realpath" -v plain_fetch="$plain_fetch" \
-        -f <(printf '%s' "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK"'
+        -f <(printf '%s' "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_FOWRAP_AWK"'
     # repo#612 helpers. fo_is_force(w, sc) -- w (already decoded) is a force
     # flag of push (--force, -f, --force-with-lease[=...]) or reset (--hard),
     # selected by sc.
@@ -3199,20 +3201,19 @@ parse_force_ops() {
     # ---- repo#633: transparent command wrappers before the git word ----
     # `command git`, `env git`, `exec git`, `nice git`, `nohup git`,
     # `time git`, `builtin git`, `noglob git` and a `sudo` behind another
-    # wrapper all run git itself, so fo_unwrap() walks them (and their
-    # options) and returns the index of the word they run. It fails closed:
-    # a wrapper option this scan cannot decode statically sets FW_UNDEC (the
-    # caller then emits the FO_UNDEC sentinel when a push/reset word and a
-    # force flag follow), and an operand that needs runtime expansion makes
-    # the cwd or the git dir UNKNOWN. Nothing is ever evaluated.
+    # wrapper all run git itself. The walk is the shared _FOWRAP_AWK fragment
+    # (repo#945 moved it there, so extract_write_targets() names a write
+    # idiom by the same word through the same one wrapper table). It fails
+    # closed: a wrapper option the walk cannot decode statically sets
+    # FW_UNDEC (the caller then emits the FO_UNDEC sentinel when a push/reset
+    # word and a force flag follow), and an operand that needs runtime
+    # expansion makes the cwd or the git dir UNKNOWN. Nothing is ever
+    # evaluated.
     #
-    # fo_lit(s) -- a DECODED word as a raw single-quoted literal for
-    # fo_join() and cmdword_static(); a word holding a single quote becomes a
-    # lone dollar, which never decodes (unknown).
-    function fo_lit(s) {
-        if (index(s, SQ1)) return "$"
-        return SQ1 s SQ1
-    }
+    # THIS scan-s four hooks into the walk -- what a decoded wrapper option
+    # or argument means for a FORCE OP. All four are about the repository and
+    # the cwd git sees; none is about which command runs.
+    #
     # fo_env_clear() -- the wrapper runs git with an empty environment
     # (env -i, env -, exec -c), so earlier GIT_DIR / GIT_WORK_TREE
     # assignments no longer apply and git discovers the repo from its cwd.
@@ -3226,12 +3227,14 @@ parse_force_ops() {
         if (envgd_set) envgd_raw = "$"
         if (envwt_set) envwt_raw = "$"
     }
-    # fo_wassign(raw) -- 1 when raw is a NAME=value word after a wrapper
-    # (env and sudo take them as arguments, the time keyword as a prefix
-    # assignment). GIT_DIR / GIT_WORK_TREE feed the same env selectors a
-    # leading assignment does. An appending += and a value starting with a
+    # fo_wassign(raw) -- RECORD a NAME=value word after a wrapper. The walk
+    # has already classified the word as one (fo_is_assign, _FOWRAP_AWK) and
+    # steps over it; env and sudo take them as arguments, the time keyword as
+    # a prefix assignment. GIT_DIR / GIT_WORK_TREE feed the same env selectors
+    # a leading assignment does. An appending += and a value starting with a
     # tilde (bash expands it in an assignment-shaped argument, zsh does not)
-    # become a lone dollar, so the selector is unknown.
+    # become a lone dollar, so the selector is unknown. The return value is
+    # the classification, kept for readability; the walk does not read it.
     function fo_wassign(raw,   d, nm, v, app) {
         if (raw ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) {
             nm = raw; sub(/\+?=.*$/, "", nm)
@@ -3269,86 +3272,6 @@ parse_force_ops() {
             if (c == "c") fo_env_clear()
         }
     }
-    # fo_short(T, m, w, wr, noarg, witharg) -- decode the short-option
-    # cluster T[w] of wrapper wr. A letter in noarg takes no value; a letter
-    # in witharg takes the rest of the cluster or the next word. Any other
-    # letter sets FW_UNDEC. Returns the index of the next word.
-    function fo_short(T, m, w, wr, noarg, witharg,   o, j, c, n) {
-        o = cmdword_static(T[w])
-        n = length(o)
-        for (j = 2; j <= n; j++) {
-            c = substr(o, j, 1)
-            if (index(noarg, c)) { fo_optfx(wr, c, ""); continue }
-            if (index(witharg, c)) {
-                if (j < n) { fo_optfx(wr, c, fo_lit(substr(o, j + 1))); return w + 1 }
-                if (w + 1 > m) { FW_UNDEC = 1; return w + 1 }
-                fo_optfx(wr, c, T[w + 1])
-                return w + 2
-            }
-            FW_UNDEC = 1
-            return w + 1
-        }
-        return w + 1
-    }
-    # fo_wopts(T, m, w, wr) -- walk the options of wrapper wr starting at
-    # T[w]; returns the index of the first word after them. Sets FW_UNDEC on
-    # an option it does not know, FW_NOTRUN when the wrapper only reports on
-    # the command instead of running it (command -v / -V).
-    function fo_wopts(T, m, w, wr,   o, v) {
-        while (w <= m && !FW_UNDEC) {
-            o = cmdword_static(T[w])
-            # A NAME=value word ends the options even when its value needs
-            # expansion; fo_wassign() then records it (unknown).
-            if (CMDW_UNKNOWN && T[w] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return w
-            if (CMDW_UNKNOWN) { FW_UNDEC = 1; return w }
-            if (o == "--") return w + 1
-            if (wr == "env" && o == "-") { fo_env_clear(); w++; continue }
-            if (o !~ /^-./) return w
-            if (wr == "command") {
-                if (o !~ /^-[pvV]+$/) { FW_UNDEC = 1; return w }
-                if (o ~ /[vV]/) { FW_NOTRUN = 1; return w }
-                w++; continue
-            }
-            if (wr == "env") {
-                if (o == "--ignore-environment") { fo_env_clear(); w++; continue }
-                if (o == "--null" || o == "--debug" || o == "--list-signal-handling" || \
-                    o ~ /^--(block|default|ignore)-signal(=.*)?$/) { w++; continue }
-                if (o == "--unset" || o == "--chdir") {
-                    if (w + 1 > m) { FW_UNDEC = 1; return w }
-                    fo_optfx("env", (o == "--unset") ? "u" : "C", T[w + 1])
-                    w += 2; continue
-                }
-                if (o ~ /^--(unset|chdir)=/) {
-                    v = o; sub(/^--[a-z]+=/, "", v)
-                    fo_optfx("env", (o ~ /^--unset=/) ? "u" : "C", fo_lit(v))
-                    w++; continue
-                }
-                if (o ~ /^--/) { FW_UNDEC = 1; return w }
-                w = fo_short(T, m, w, "env", "i0v", "uC"); continue
-            }
-            if (wr == "exec") {
-                if (o ~ /^--/) { FW_UNDEC = 1; return w }
-                w = fo_short(T, m, w, "exec", "cl", "a"); continue
-            }
-            if (wr == "nice") {
-                if (o ~ /^--?[0-9]+$/ || o ~ /^--adjustment=/) { w++; continue }
-                if (o == "--adjustment") { w += 2; continue }
-                if (o ~ /^--/) { FW_UNDEC = 1; return w }
-                w = fo_short(T, m, w, "nice", "", "n"); continue
-            }
-            if (wr == "time") {
-                if (o == "--append" || o == "--verbose" || o == "--portability" || o == "--quiet" || \
-                    o ~ /^--(format|output)=/) { w++; continue }
-                if (o == "--format" || o == "--output") { w += 2; continue }
-                if (o ~ /^--/) { FW_UNDEC = 1; return w }
-                w = fo_short(T, m, w, "time", "pavq", "fo"); continue
-            }
-            # nohup, builtin, noglob and sudo: no option is decoded.
-            FW_UNDEC = 1
-            return w
-        }
-        return w
-    }
     # fo_undec_hit(T, m) -- fail-closed test for an undecodable wrapper: some
     # decodable word of T[1..m], read whitespace-split (env -S takes the
     # whole command as ONE word), is push or reset, and some piece is a
@@ -3365,26 +3288,6 @@ parse_force_ops() {
             }
         }
         return (hs && hf)
-    }
-    # fo_unwrap(T, m) -- index of the word the leading wrapper chain of
-    # T[1..m] runs (1 when there is no wrapper). FW_CWD is the cwd that
-    # word runs in (curcwd, moved by env -C).
-    function fo_unwrap(T, m,   w, ww, wrapped) {
-        FW_UNDEC = 0; FW_NOTRUN = 0; FW_CWD = curcwd
-        w = 1; wrapped = 0
-        while (w <= m) {
-            if (wrapped && fo_wassign(T[w])) { w++; continue }
-            ww = cmdword_static(T[w])
-            if (CMDW_UNKNOWN) return w
-            if (ww != "command" && ww != "env" && ww != "exec" && ww != "nice" && \
-                ww != "nohup" && ww != "time" && ww != "builtin" && ww != "noglob" && \
-                ww != "sudo") return w
-            if (ww == "sudo") fo_env_uncertain()
-            wrapped = 1
-            w = fo_wopts(T, m, w + 1, ww)
-            if (FW_UNDEC || FW_NOTRUN) return w
-        }
-        return w
     }
     # ---- same-command variable resolution at the -C / cd operands ----------
     # loom#6152/#6724/#9885/#7532/#9312. varmap holds the value the shell is
@@ -4245,7 +4148,9 @@ parse_force_ops() {
             # time / builtin / noglob (and a sudo behind one of them) to the
             # word they run, so `env git reset --hard` is the same force op
             # as the bare form. env NAME=value and -u / -i feed the GIT_DIR /
-            # GIT_WORK_TREE selectors above; env -C moves the process cwd.
+            # GIT_WORK_TREE selectors above; env -C moves the process cwd
+            # (FW_CWD starts as the tracked cwd and fo_optfx moves it).
+            FW_CWD = curcwd
             fs = fo_unwrap(T, m)
             if (FW_NOTRUN) continue
             if (FW_UNDEC) {
@@ -8821,11 +8726,198 @@ function flow_track(seg,   w, nm) {
     else if (w ~ /^(esac|\})([ \t]|$)/) { if (FL_OPQ > 0) FL_OPQ-- }
 }
 '
+# =============================================================================
+# TRANSPARENT COMMAND WRAPPERS -- the shared wrapper walk (repo#633, repo#945)
+#
+# `command git`, `env git`, `exec git`, `nice git`, `nohup git`, `time git`,
+# `builtin git`, `noglob git` and a `sudo` behind one of them all run the same
+# command with the same operands. A scanner that names what a segment does by
+# its FIRST word therefore sees nothing behind one of them. fo_unwrap() walks
+# a leading chain of these wrappers, and the options of each, and returns the
+# index of the word the chain runs (1 when there is no wrapper).
+#
+# It is static: every word is decoded with cmdword_static() (_CDWORD_AWK) and
+# nothing is ever evaluated. Two scanners use it through ONE wrapper table, so
+# the two cannot drift:
+#
+#   parse_force_ops()        `env git reset --hard` is the force op #633 asks
+#                            about;
+#   extract_write_targets()  `env cp /tmp/x <main>/evil.sh` is the write #945
+#                            confines.
+#
+# Result (globals set by fo_unwrap):
+#
+#   FW_UNDEC = 1   an option of a wrapper could not be decoded: an option the
+#                  walk does not model, an option word or value that needs
+#                  runtime expansion, or ANY option of nohup / builtin /
+#                  noglob / sudo, whose option tables are deliberately not
+#                  modelled. Where the command word starts is then unknown;
+#                  the returned index is that of the undecodable word.
+#   FW_NOTRUN = 1  the wrapper only reports on the command (`command -v`,
+#                  `command -V`), so nothing runs.
+#   FW_WRAP        the wrapper whose options were being walked, decoded (for
+#                  a caller that names it in a diagnosis).
+#   When the COMMAND word itself cannot be decoded (`env $X a b`) neither
+#   flag is set and CMDW_UNKNOWN is left as cmdword_static() set it: the
+#   returned index is that of the word, exactly as if it had stood first.
+#
+# CONSUMER HOOKS. The walk calls four functions that every awk program using
+# this fragment MUST define, because only the consumer knows what a decoded
+# wrapper option means for what it is scanning:
+#   fo_wassign(raw)      a NAME=value word after a wrapper. Whether to step
+#                        over it is decided by the shared fo_is_assign(); the
+#                        hook only RECORDS the word.
+#   fo_env_clear()       the wrapper runs the command with an empty
+#                        environment (env -i, env -, --ignore-environment,
+#                        exec -c).
+#   fo_env_uncertain()   sudo may or may not pass the environment on.
+#   fo_optfx(wr, c, v)   the effect of short option c of wrapper wr. The walk
+#                        reports every option it decodes as a short letter
+#                        (--unset is u, --chdir is C); v is the value as a
+#                        raw word, or as a single-quoted literal when it was
+#                        attached to the option (fo_lit()). An option with no
+#                        effect on the consumer may do nothing here.
+#
+# A consumer that cannot follow an option sets FW_UNDEC from its hook: the
+# walk stops there, so the option is never silently skipped.
+#
+# Every consumer fails closed on FW_UNDEC in its own vocabulary -- the
+# FO_UNDEC cpath for the force-op scan, the undecodable-wrapper write target
+# for the write scan. Neither may treat an undecodable wrapper as an absent
+# one: that is the pre-#945 allow.
+#
+# NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
+# =============================================================================
+_FOWRAP_AWK='
+# fo_lit(s) -- a DECODED word as a raw single-quoted literal, for a consumer
+# hook and cmdword_static(); a word holding a single quote becomes a lone
+# dollar, which never decodes (unknown).
+function fo_lit(s,   sq) {
+    sq = sprintf("%c", 39)
+    if (index(s, sq)) return "$"
+    return sq s sq
+}
+# fo_is_assign(raw) -- 1 when raw is a NAME=value word after a wrapper, bare
+# or statically quoted. CMDW_UNKNOWN is left as cmdword_static() set it.
+function fo_is_assign(raw,   d) {
+    if (raw ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return 1
+    d = cmdword_static(raw)
+    if (CMDW_UNKNOWN) return 0
+    return (d ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/)
+}
+# fo_short(T, m, w, wr, noarg, witharg) -- decode the short-option
+# cluster T[w] of wrapper wr. A letter in noarg takes no value; a letter
+# in witharg takes the rest of the cluster or the next word. Any other
+# letter sets FW_UNDEC. Returns the index of the next word.
+function fo_short(T, m, w, wr, noarg, witharg,   o, j, c, n) {
+    o = cmdword_static(T[w])
+    n = length(o)
+    for (j = 2; j <= n; j++) {
+        c = substr(o, j, 1)
+        if (index(noarg, c)) { fo_optfx(wr, c, ""); continue }
+        if (index(witharg, c)) {
+            if (j < n) { fo_optfx(wr, c, fo_lit(substr(o, j + 1))); return w + 1 }
+            if (w + 1 > m) { FW_UNDEC = 1; return w + 1 }
+            fo_optfx(wr, c, T[w + 1])
+            return w + 2
+        }
+        FW_UNDEC = 1
+        return w + 1
+    }
+    return w + 1
+}
+# fo_wopts(T, m, w, wr) -- walk the options of wrapper wr starting at
+# T[w]; returns the index of the first word after them. Sets FW_UNDEC on
+# an option it does not know, FW_NOTRUN when the wrapper only reports on
+# the command instead of running it (command -v / -V).
+function fo_wopts(T, m, w, wr,   o, v) {
+    while (w <= m && !FW_UNDEC) {
+        o = cmdword_static(T[w])
+        # A NAME=value word ends the options even when its value needs
+        # expansion; fo_unwrap() then steps over it and the consumer hook
+        # records it (unknown).
+        if (CMDW_UNKNOWN && T[w] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return w
+        if (CMDW_UNKNOWN) { FW_UNDEC = 1; return w }
+        if (o == "--") return w + 1
+        if (wr == "env" && o == "-") { fo_env_clear(); w++; continue }
+        if (o !~ /^-./) return w
+        if (wr == "command") {
+            if (o !~ /^-[pvV]+$/) { FW_UNDEC = 1; return w }
+            if (o ~ /[vV]/) { FW_NOTRUN = 1; return w }
+            w++; continue
+        }
+        if (wr == "env") {
+            if (o == "--ignore-environment") { fo_env_clear(); w++; continue }
+            if (o == "--null" || o == "--debug" || o == "--list-signal-handling" || \
+                o ~ /^--(block|default|ignore)-signal(=.*)?$/) { w++; continue }
+            if (o == "--unset" || o == "--chdir") {
+                if (w + 1 > m) { FW_UNDEC = 1; return w }
+                fo_optfx("env", (o == "--unset") ? "u" : "C", T[w + 1])
+                w += 2; continue
+            }
+            if (o ~ /^--(unset|chdir)=/) {
+                v = o; sub(/^--[a-z]+=/, "", v)
+                fo_optfx("env", (o ~ /^--unset=/) ? "u" : "C", fo_lit(v))
+                w++; continue
+            }
+            if (o ~ /^--/) { FW_UNDEC = 1; return w }
+            w = fo_short(T, m, w, "env", "i0v", "uC"); continue
+        }
+        if (wr == "exec") {
+            if (o ~ /^--/) { FW_UNDEC = 1; return w }
+            w = fo_short(T, m, w, "exec", "cl", "a"); continue
+        }
+        if (wr == "nice") {
+            if (o ~ /^--?[0-9]+$/ || o ~ /^--adjustment=/) { w++; continue }
+            if (o == "--adjustment") { w += 2; continue }
+            if (o ~ /^--/) { FW_UNDEC = 1; return w }
+            w = fo_short(T, m, w, "nice", "", "n"); continue
+        }
+        if (wr == "time") {
+            if (o == "--append" || o == "--verbose" || o == "--portability" || o == "--quiet" || \
+                o ~ /^--(format|output)=/) { w++; continue }
+            if (o == "--format" || o == "--output") { w += 2; continue }
+            if (o ~ /^--/) { FW_UNDEC = 1; return w }
+            w = fo_short(T, m, w, "time", "pavq", "fo"); continue
+        }
+        # nohup, builtin, noglob and sudo: no option is decoded.
+        FW_UNDEC = 1
+        return w
+    }
+    return w
+}
+# fo_unwrap(T, m) -- index of the word the leading wrapper chain of
+# T[1..m] runs (1 when there is no wrapper). A wrapper is stepped over
+# only where the chain makes it the command word, never in an argument
+# position.
+function fo_unwrap(T, m,   w, ww, wrapped) {
+    FW_UNDEC = 0; FW_NOTRUN = 0; FW_WRAP = ""
+    w = 1; wrapped = 0
+    while (w <= m) {
+        if (wrapped && fo_is_assign(T[w])) { fo_wassign(T[w]); w++; continue }
+        ww = cmdword_static(T[w])
+        if (CMDW_UNKNOWN) return w
+        if (ww != "command" && ww != "env" && ww != "exec" && ww != "nice" && \
+            ww != "nohup" && ww != "time" && ww != "builtin" && ww != "noglob" && \
+            ww != "sudo") return w
+        if (ww == "sudo") fo_env_uncertain()
+        wrapped = 1
+        FW_WRAP = ww
+        w = fo_wopts(T, m, w + 1, ww)
+        if (FW_UNDEC || FW_NOTRUN) return w
+    }
+    return w
+}
+'
 # Shell-side spelling of unknown_cwd() above -- the two MUST stay byte-equal.
 _LOOM_UNKNOWN_CWD=$'\016LOOM_UNKNOWN_CWD'
 # Shell-side spelling of parse_force_ops' FO_UNDEC sentinel (repo#612) -- the
 # two MUST stay byte-equal.
 _LOOM_UNDECODABLE_FORCE_OP=$'\016LOOM_UNDECODABLE_FORCE_OP'
+# Shell-side spelling of extract_write_targets()' undecodable-wrapper write
+# target (repo#945) -- the two MUST stay byte-equal. The awk side prints it
+# followed by a space and the wrapper name it could not decode.
+_LOOM_UNDECODABLE_WRAPPER_WRITE='__loom_undecodable_wrapper_write__'
 
 # cmd_has_unproven_cwd_change TEXT -- succeed when ANY segment of TEXT
 # (including the first command of every $( )/backtick substitution) has a
@@ -10864,6 +10956,27 @@ fi
 #     rather than guessed — allow on uncertainty, never deny on uncertainty.
 #   - `cp` / `mv ... <dest>`     — the LAST non-flag argument (the common
 #     `cp/mv src... dest` shape).
+#   - `mkdir` / `touch` / `ln` / `install` — the created paths (creator_targets,
+#     repo#693).
+#
+# COMMAND WRAPPERS (repo#945). Every idiom above is named by the word the
+# segment really RUNS, not by its first word: a leading chain of transparent
+# command wrappers (command, env, exec, nice, nohup, time, builtin, noglob,
+# and a sudo behind one of them — with their options and env NAME=value
+# arguments) is walked first by the SAME walker the force-op scan uses for
+# `env git reset --hard` (repo#633, _FOWRAP_AWK), so `env cp /tmp/x
+# <main>/evil.sh` is the cp it always was to the shell. Until repo#945 only a
+# leading `sudo` was stripped and the idiom was named by `toks[1]`, so every
+# other wrapper hid the write (#4178 escape). Two rules keep that walk honest:
+#   - a wrapper is stepped over only where the chain makes it the command
+#     word, never in an argument position: `echo time cp a b` stays an echo;
+#   - a wrapper option the walk cannot decode statically fails CLOSED. The
+#     operands cannot be read then, so when a write idiom name follows at all
+#     the segment is emitted as the undecodable-wrapper target
+#     (_LOOM_UNDECODABLE_WRAPPER_WRITE, plus the wrapper's name) and the shell
+#     layer denies under worktree-write-confinement-undecodable-wrapper —
+#     "no idiom seen" would be the pre-#945 allow again. env -C is in that
+#     class here: it moves the command's cwd, which this scan does not follow.
 #
 # In the three idiom scans above (NOT the `>`/`>>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
@@ -11003,7 +11116,14 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    # The assembled awk program (the shared fragments plus the inline part,
+    # ~110 KB) is streamed through a separate descriptor for the same reason
+    # parse_force_ops() streams its own: Linux caps ONE argv string at 128 KB
+    # (MAX_ARG_STRLEN), and an awk that fails to exec prints nothing -- which
+    # this fail-open category would read as "no write target at all". stdin
+    # still carries only the command text.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v undec_target="$_LOOM_UNDECODABLE_WRAPPER_WRITE" \
+        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_FOWRAP_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11096,13 +11216,16 @@ extract_write_targets() {
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution, brace expansion and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
+    # Operands start AFTER the command word toks[CW] (repo#945: a leading
+    # wrapper chain has already been walked, so CW is 1 only when the segment
+    # carried no wrapper).
     function creator_targets(cmd,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
                 " mode owner group suffix target-directory strip-program "
         nf = 0; tdir = ""; hasd = 0; dd = 0
-        for (j = 2; j <= m; j++) {
+        for (j = CW + 1; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir) continue
             t = toks[j]
             if (t == "") continue
@@ -11153,6 +11276,46 @@ extract_write_targets() {
         } else if (nf == 1 && cmd == "ln") {
             print curcwd SEP "."
         }
+    }
+    # ---- repo#945: THIS scan-s four hooks into the shared wrapper walk
+    # (_FOWRAP_AWK), which names the idiom by the word the wrapper chain
+    # really runs instead of by toks[1]. A decoded wrapper option changes
+    # only the environment the command sees or the directory it runs in;
+    # neither changes WHICH word is the command, so three of the four
+    # hooks record nothing:
+    #   - an `env X=1` / `time X=1` argument is NOT recorded in varmap. The
+    #     shell expands a write idiom-s own operands BEFORE the wrapper
+    #     runs, from the environment it already had, so `$X` in an operand
+    #     never holds that value; resolving it would be a fabrication. The
+    #     operand keeps the ordinary unresolved-`$` fail-closed verdict.
+    #   - an emptied or sudo-filtered environment moves no write target.
+    function fo_wassign(raw) { return 0 }
+    function fo_env_clear() { return 0 }
+    function fo_env_uncertain() { return 0 }
+    # env -C DIR / --chdir=DIR runs the command IN DIR, so a relative
+    # operand lands there and not in the tracked cwd. This scan does not
+    # follow DIR (the force-op scan resolves it against the git selectors;
+    # here it would need a cwd thread of its own), so it refuses to guess:
+    # the walk stops undecodable and the segment fails closed below.
+    function fo_optfx(wr, c, v) {
+        if (wr == "env" && c == "C") FW_UNDEC = 1
+        return 0
+    }
+    # wt_undec_hit(T, from, m) -- fail-closed test for an undecodable wrapper:
+    # some statically decodable word of T[from..m], read whitespace-split
+    # (env -S takes the whole command as ONE word), names a write idiom. The
+    # mirror of the force-op scan-s fo_undec_hit().
+    function wt_undec_hit(T, from, m,   j, w, np, P, q) {
+        for (j = from; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir) continue
+            w = cmdword_static(T[j])
+            if (CMDW_UNKNOWN) continue
+            np = split(w, P, /[ \t\n]+/)
+            for (q = 1; q <= np; q++)
+                if (P[q] == "tee" || P[q] == "sed" || P[q] == "cp" || P[q] == "mv" || \
+                    P[q] == "mkdir" || P[q] == "touch" || P[q] == "ln" || P[q] == "install") return 1
+        }
+        return 0
     }
     function resolve_var_core(tok,   vname, rest, vv) {
         if (substr(tok, 1, 1) != "$") return tok
@@ -11715,16 +11878,47 @@ extract_write_targets() {
                 }
             }
 
-            if (toks[1] == "tee") {
-                for (j = 2; j <= m; j++) {
+            # repo#945: name the idiom by the word the segment really RUNS.
+            # A leading chain of transparent command wrappers (command, env,
+            # exec, nice, nohup, time, builtin, noglob, and a sudo behind one
+            # of them -- the same one wrapper table the force-op scan walks,
+            # _FOWRAP_AWK) all run the same cp/tee/sed with the same
+            # operands, but every idiom branch below compared toks[1], so
+            # `env cp /tmp/src.txt <main>/evil.sh` was named `env`, matched
+            # no branch, and was allowed from a builder worktree. CW is the
+            # index of that word in toks[] (1 when there is no wrapper); the
+            # branches read their operands from CW + 1 exactly as they read
+            # them from 2 before. A wrapper is stepped over only here, where
+            # the chain makes it the command word -- never in an argument
+            # position, so `echo time cp a b` stays an echo.
+            #
+            # Fail closed on a wrapper the walk cannot decode (FW_UNDEC): an
+            # option it does not model, an option word that needs runtime
+            # expansion, any option of nohup/builtin/noglob/sudo, or env -C
+            # (see fo_optfx above). Where the command word starts is then
+            # unknown, so the operands cannot be read; falling through to
+            # "no idiom seen" would be the pre-#945 allow again. When a write
+            # idiom name follows at all, the segment is emitted as the
+            # undecodable-wrapper target instead and the shell layer fails
+            # closed on it. The redirection scan below still runs over the
+            # whole segment: the shell opens those in the tracked cwd,
+            # whatever the wrapper does.
+            CW = fo_unwrap(toks, m)
+            if (FW_UNDEC) {
+                if (wt_undec_hit(toks, CW, m)) print curcwd SEP undec_target " " FW_WRAP
+                CW = 0
+            }
+
+            if (toks[CW] == "tee") {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
                     print curcwd SEP resolve_var(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (toks[CW] == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
                     arg = toks[j]
                     if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
@@ -11753,10 +11947,10 @@ extract_write_targets() {
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (toks[CW] == "cp" || toks[CW] == "mv") {
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
@@ -11764,8 +11958,8 @@ extract_write_targets() {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
-                creator_targets(toks[1])
+            } else if (toks[CW] == "mkdir" || toks[CW] == "touch" || toks[CW] == "ln" || toks[CW] == "install") {
+                creator_targets(toks[CW])
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -11815,7 +12009,7 @@ extract_write_targets() {
             # cwd. Applied after this segment-s own writes were emitted.
             if (pend_unknown) curcwd = UNK
         }
-    }'
+    }')
 }
 
 # =============================================================================
@@ -12722,6 +12916,26 @@ if worktree_isolation_guard_enabled && \
         if [[ "$_wtarget" == "__loom_opaque_heredoc_write__" ]]; then
             _wopaque=1
             _wtarget="."
+        fi
+
+        # repo#945: a write idiom (cp/mv/tee/sed -i/mkdir/touch/ln/install)
+        # follows a command wrapper whose options extract_write_targets()
+        # cannot decode statically -- an option it does not model, one built
+        # from a variable or substitution, any option of sudo / nohup /
+        # builtin / noglob, or env -C -- so it cannot read the idiom's
+        # operands at all. The scan names the wrapper after a space.
+        # Falling back to "no target seen" would be the pre-#945 allow (the
+        # whole defect), so an unresolvable segment fails closed exactly like
+        # an unresolvable `$VAR` target (#4921) -- and it is DENY, not ask,
+        # for the reason the tmpfs block below gives: an ask is unanswerable
+        # in the headless sweeps where this actually happens. Like every deny
+        # here it only fires while worktree isolation is in play.
+        if [[ "$_wtarget" == "$_LOOM_UNDECODABLE_WRAPPER_WRITE "* ]]; then
+            if _wt_isolation_in_play; then
+                _wundecwrap="${_wtarget#* }"
+                deny "BLOCKED: a cp/mv/tee/sed -i/mkdir/touch/ln/install follows the command wrapper '${_wundecwrap}' with an option this guard cannot decode statically (one it does not model, one built from a variable or substitution, any option of sudo/nohup/builtin/noglob, or env -C, which changes the directory the command runs in), so it cannot read the write target — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#945). Run the command without the wrapper or without the wrapper's options. Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-undecodable-wrapper" "$(_wt_confinement_context)"
+            fi
+            continue
         fi
 
         # Same-command $VAR/${VAR} resolution (#4881) happens inside
