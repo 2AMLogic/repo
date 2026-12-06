@@ -11477,8 +11477,8 @@ extract_write_targets() {
     #
     # SAFETY DIRECTION. Blanking can only be narrowing when the `#` really
     # starts a comment, so the test is a SUBSET of the rule bash applies and
-    # the walk GIVES UP (returns the still-untouched remainder verbatim, i.e.
-    # exactly the pre-repo#968 input) wherever it cannot prove the quote state:
+    # the walk returns the entire original buffer if it cannot prove the quote
+    # state. Keeping earlier blanks would change how the next lexer pairs quotes.
     #   - word start: start of buffer, or an UNESCAPED blank, newline, `;`,
     #     `&`, `<` or `>` directly before the `#`. `|` is deliberately absent
     #     too: inside `[[ x =~ a|#b ]]` and the extglob `@(a|#b)` the `#` after
@@ -11493,11 +11493,10 @@ extract_write_targets() {
     #     quote, a double-quoted span at its trusted_close() partner (unescaped,
     #     same substitution depth, #453), and the whole span is skipped
     #     whatever substitutions it carries. An unterminated or ambiguous span
-    #     ends the walk where it begins.
+    #     triggers this fallback.
     #   - an ANSI-C opener (`$SQ` in unquoted context, found by the walk
-    #     itself) ends the walk there and returns the rest untouched. In that
-    #     span bash and the shared lexers disagree: a backslash escapes inside
-    #     it for bash but not for mask_ws()/qsplit() (repo#966, its own issue).
+    #     itself) also triggers this fallback. Bash recognizes backslash
+    #     escapes in that span, while mask_ws()/qsplit() do not (repo#966).
     #     A dollar sign inside quotes or after a backslash is not an opener.
     #   - `${ ... }` with a plain body is skipped whole (a `#` after a blank in
     #     its word is data, e.g. `${v:-a # b}`); a body holding a quote, `$`,
@@ -11583,7 +11582,7 @@ extract_write_targets() {
             if (c == SQ) {
                 j = i + 1
                 while (j <= n && substr(s, j, 1) != SQ) j++
-                if (j > n) return out substr(s, i)
+                if (j > n) return s
                 out = out substr(s, i, j - i + 1)
                 i = j + 1
                 continue
@@ -11591,14 +11590,14 @@ extract_write_targets() {
             if (c == DQ) {
                 j = i + 1
                 while (j <= n && !(substr(s, j, 1) == DQ && !bs_escaped(s, j))) j++
-                if (j > n) return out substr(s, i)
+                if (j > n) return s
                 tc = trusted_close(s, n, j, DQ, DQ, d, dep)
-                if (tc <= 0) return out substr(s, i)
+                if (tc <= 0) return s
                 out = out substr(s, i, tc - i + 1)
                 i = tc + 1
                 continue
             }
-            if (c == "$" && substr(s, i + 1, 1) == SQ) return out substr(s, i)
+            if (c == "$" && substr(s, i + 1, 1) == SQ) return s
             if (c == "$" && substr(s, i + 1, 1) == "{") {
                 # Parameter expansion: a `#` in its word (`${v:-a # b}`) is not
                 # a comment. Skip a plain body; give up on anything complex.
@@ -11606,7 +11605,7 @@ extract_write_targets() {
                 body = (j > 0) ? substr(s, i + 2, j - 1) : ""
                 if (j == 0 || index(body, SQ) || index(body, DQ) || index(body, "$") ||
                     index(body, BQ) || index(body, "\\") || index(body, "{") || index(body, "("))
-                    return out substr(s, i)
+                    return s
                 out = out substr(s, i, j + 2)
                 i += j + 2
                 continue

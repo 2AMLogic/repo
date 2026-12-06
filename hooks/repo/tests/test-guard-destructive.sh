@@ -11085,11 +11085,23 @@ assert_deny_tag_target "#968 floor: a hash inside double quotes inside a bare \$
     "echo \$(echo \"a # b\") && cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \
     "worktree-write-confinement" "$WTC968_E"
 
-# ---- (h) Floor: ANSI-C quoting is #966's. A buffer holding `$'` is returned
-# ---- untouched, so this row keeps the verdict it has on main (there the
-# ---- comment apostrophe happens to close the span the lexers open early).
+# ---- (h) A real ANSI-C opener or a complex parameter expansion falls back
+# ---- to scanning the original buffer, including any earlier comments.
 wtc968_deny "#968 floor (untouched path, #966): an ANSI-C string before the comment keeps denying" \
     "echo \$'it\\'s' # don't" "cp /tmp/src.txt $WTC968_E"
+
+# The final printf only prints a quoted example. Returning a partly blanked
+# buffer changes which apostrophes pair and exposes the redirection as syntax.
+assert_allow "#968: ANSI-C fallback preserves the quoted argument to printf" \
+    "bash <<'EOF'${NL968}echo hi # don't${NL968}echo \$'x' # don't${NL968}printf '%s' 'example > $WTC968_E'${NL968}EOF" "$WTC968_WT"
+assert_allow "#968: nested parameter fallback preserves the quoted argument to printf" \
+    "bash <<'EOF'${NL968}echo hi # don't${NL968}echo \${a:-\${b}} # don't${NL968}printf '%s' 'example > $WTC968_E'${NL968}EOF" "$WTC968_WT"
+
+# The fallback must also keep a write target seen before the unsupported syntax.
+wtc968_deny "#968: ANSI-C fallback retains an earlier write target" \
+    "echo sample > $WTC968_E # note" "echo \$'x'"
+wtc968_deny "#968: nested parameter fallback retains an earlier write target" \
+    "echo sample > $WTC968_E # note" 'echo ${a:-${b}}'
 
 # ---- (i) A comment-only segment is blank, so flow_begin() carries the `&&`
 # ---- over it to the next line, exactly as over an empty continuation line.
