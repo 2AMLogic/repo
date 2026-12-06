@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.27.17 (2026-12-06)
+
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes indexed-array shifts from heredocs inside command substitutions. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
+
 ## 0.27.16 (2026-12-06)
 
-- **The worktree write-confinement guard recognizes every heredoc delimiter bash does (#1023).** The delimiter reader accepted a bare `[A-Za-z0-9_]+` word only, so three real spellings opened no heredoc for the guard: one beginning with a digit (`cat <<3`), one holding punctuation (`cat <<EOF.x`, cut to `EOF`) and a backslash-quoted one (`cat <<\EOF`). No body was masked, and a double quote in that body then swallowed the next command: `cat <<3` / `x "` / `3` / `cp /tmp/src.txt <main-checkout>/e.sh; echo '"'` ran the cp in bash and was allowed from a managed worktree, while the same command with `<<EOF` denied. The same shape inside `"$(cat <<3 … 3)"` was allowed too. The delimiter is now read as one complete shell word, the way bash's tokenizer reads it (quote removal, never expansion), and its quoted status reaches the body classifier. A `<<` is a left shift exactly while arithmetic is open around it — `$(( 1 << 3 ))`, `(( n = 1 << 3 ))`, `$[ 1 << 3 ]`, on the same line or still open from an earlier one — which replaces the old guess that refused every bare digit word, and also stops reading a word operand such as `echo $(( x << n ))` as an opener when a later line reads `n`. A bare digit word inside quoted text (`python3 -c "print(1 << 3)"`) is still refused. A write idiom on a body line of a digit-delimited heredoc, which bash never runs, no longer denies either. The existing cases of the suite keep their verdicts. 67 new cases in `test-guard-destructive.sh`; 28 failed against the unmodified guard (24 with a false allow, 4 with a false deny) and 39 are safety-floor and control cases that give the same verdict against both.
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
