@@ -1851,6 +1851,297 @@ function has_live_subst(str,    i, c, bs, n, C) {
 '
 
 # =============================================================================
+# SHELL WORD POSITIONS (#992)
+#
+# The redaction passes below each find their anchor with a plain regex over
+# the whole command buffer and never ask where bash would have read that text.
+# A text-carrying flag that itself sits INSIDE a quoted argument therefore
+# still anchored strip_literal_text(), whose span regex then ran from that
+# flag to the NEXT quote of its kind — a quote belonging to a later command —
+# and blanked everything between as an inert value. From a managed worktree,
+#
+#     echo "a --body " ; cp /tmp/src.txt <main>/e.sh; echo '"'
+#
+# paired the quote closing echo's argument with the one opening `echo '"'`,
+# redacted ` ; cp /tmp/src.txt <main>/e.sh; echo ` as a --body value, and the
+# #4178 write-confinement scan — fed exactly that redacted copy — never saw
+# the write bash really performs. #548 fixed the CLOSE half of the same regex
+# (an escaped quote is not a close); this is the START half: the flag has to
+# be a word of the command at all.
+#
+# shell_quote_map(s, Q) answers that question the way bash's own lexer would.
+# It fills Q[i] = 0 when byte i of s is a position at which the shell parses
+# the COMMAND (outside every quote, comment, heredoc body and parameter
+# expansion, at its own `$( )` nesting depth), and Q[i] = 1 everywhere else.
+# A consumer accepts an anchor only where Q is 0 at its first byte.
+#
+# The rules are bash's, pinned row by row in test-guard-destructive.sh:
+#   - a plain single-quoted span ends at its next quote byte: a backslash is an
+#     ordinary character between them, so `'a\'` IS closed (a "treat the
+#     backslash as an escape" shortcut gets that wrong, and getting it wrong
+#     re-opens this very bypass);
+#   - an ANSI-C `$'…'` span is the opposite: a backslash escapes the quote,
+#     which is the #966 spelling of this defect;
+#   - inside a double-quoted span a backslash escapes `"` and only `$(`,
+#     backticks and `${` still open a nested level of their own — `<(` and
+#     `>(` are literal there, as they are in bash;
+#   - `${…}` is a level of its own. bash scans it for the closing `}` with a
+#     nested `"…"` that is opaque (a `}` inside it does not close), a nested
+#     `'…'` only when the expansion itself is not inside double quotes, and
+#     nested `$(` / backticks / `${`. `"${x:--" --body "}" ; cp …` is real,
+#     parseable bash in which the cp runs — a `${`-blind walk reads the quote
+#     after `--body ` as the opener of a live flag value;
+#   - a `#` that begins a word starts a comment to the end of the line;
+#   - a here-document body is not command text. The opener is located exactly
+#     (the delimiter word after quote removal, with `<<-` tab stripping) and
+#     its body lines are marked 1 through the terminator line. `<<` inside
+#     arithmetic (`$(( … ))`, or a `(( … ))` command) is a shift and opens
+#     nothing;
+#   - a backtick span closes at the next unescaped backtick whatever is quoted
+#     inside it, and a plain `(` nests only inside an open substitution — the
+#     two subst_depth() conventions, kept so the walks agree.
+#
+# FAIL CLOSED. Where the walk cannot establish the parse — a heredoc that is
+# never terminated, or one whose delimiter word runs past the line — every
+# byte from the point where that body starts on is marked 1, so the
+# consumer redacts nothing there. The rest of the opener line is command
+# text for bash either way and keeps its normal marking. Every approximation
+# therefore errs toward NOT redacting: the worst case is a false ask/deny on
+# text a human would have to untangle by hand, never a hidden write. One
+# deliberate cost of that direction: the substitutions that DO run inside an
+# unquoted-delimiter heredoc body (`cat <<EOF` / `$(cmd)` / `EOF`) are marked
+# inert with the rest of the body, so a text flag inside one of them is not
+# redacted. That only matters when such a flag quotes a catastrophic phrase.
+#
+# Lives in its own awk source string, prepended after _ESCAPE_AWK (it uses
+# bs_escaped()) and ahead of _HASLIVESUBST_AWK at each consuming program, the
+# same mechanism as _HASLIVESUBST_AWK itself.
+#
+# The awk below is SINGLE-QUOTED: an apostrophe anywhere inside it, including
+# in a comment, terminates the string. Keep the comments apostrophe-free.
+# =============================================================================
+_QUOTEMAP_AWK='
+# Number of backslashes immediately before byte i, read from the split array.
+# The same evidence bs_escaped() reads, without a substr() call: one-true-awk
+# walks the whole string on every substr(), and this walk asks once per byte
+# of a long commit message. Only a byte that can be syntax is worth asking.
+function bs_run(C, i,    r) {
+    r = 0
+    while (i - r > 1 && C[i - r - 1] == "\\") r++
+    return r
+}
+# The here-document opened by the `<<` at byte i: its delimiter after quote
+# removal, or "" when that `<<` is not an opener this walk can read. The
+# delimiter characters are left in pdc[row, 1..len]; HD_DASH / HD_END are set
+# as a second and third result.
+#
+# The word is read the way bash reads a here-document delimiter: it ends at
+# the first unquoted metacharacter and is NEVER expanded (a bare `$X`, `~`
+# or `{a,b}` is literal), so only quote removal applies -- `\x` is x, a
+# single-quoted part is verbatim, a double-quoted part keeps its own
+# backslash escapes. A word that cannot be reduced that way, or one that
+# runs past the line, is left unread rather than guessed: a terminator found
+# too early is the one direction that can expose code.
+function hd_word(C, i, row, pdc,    SQ, DQ, BQ, start, j, c, q, d, x) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    HD_DASH = 0
+    HD_END = i + 2
+    start = i + 2
+    if (C[start] == "-") { HD_DASH = 1; start++ }
+    while (C[start] == " " || C[start] == "\t") start++
+    d = ""
+    j = start
+    while ((c = C[j]) != "") {
+        if (c ~ /^[ \t\n;&|<>()]$/) break
+        j++
+        if (c == "\\") {
+            c = C[j]
+            if (c == "" || c == "\n") return ""
+            d = d c
+            j++
+            continue
+        }
+        if (c == SQ || c == DQ) {
+            while ((q = C[j]) != "" && q != c) {
+                if (q == "\n") return ""
+                if (q == "\\" && c == DQ) {
+                    q = C[j + 1]
+                    if (q == "\n") return ""
+                    if (q == DQ || q == "\\" || q == "$" || q == BQ) { d = d q; j += 2 }
+                    else { d = d "\\"; j++ }
+                    continue
+                }
+                d = d q
+                j++
+            }
+            if (q == "") return ""
+            j++
+            continue
+        }
+        d = d c
+    }
+    if (d == "") return ""
+    for (x = 1; x <= length(d); x++) pdc[row, x] = substr(d, x, 1)
+    HD_END = j
+    return d
+}
+function shell_quote_map(s, Q,    n, C, i, k, t, c, nc, inq, esc, dep, kind, qs, rdq,
+                              np, pdep, pdelim, pdash, pdc, e, b, x, eol, m, ok, found, d,
+                              SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)   # single quote
+    DQ = sprintf("%c", 34)   # double quote
+    BQ = sprintf("%c", 96)   # backtick
+    n = split(s, C, "")
+    qs[0] = ""
+    dep = 0
+    np = 0                   # heredocs opened on the line being walked, in read order
+    i = 1
+    while (i <= n) {
+        c = C[i]
+        nc = C[i + 1]
+        inq = qs[dep]
+        # A byte that cannot be syntax is never escaped in a way that matters.
+        esc = 0
+        if (c == SQ || c == DQ || c == BQ || c == "$" || c == "<" || c == ">" || \
+            c == "(" || c == ")" || c == "}" || c == "#" || c == "\n") esc = bs_run(C, i) % 2
+        # A backtick span closes at the next unescaped backtick whatever is
+        # quoted inside it, so this is tested before the span states.
+        if (c == BQ && !esc && dep > 0 && kind[dep] == "B") {
+            Q[i] = (qs[dep - 1] != "" || kind[dep - 1] == "R")
+            qs[dep] = ""
+            dep--
+            i++
+            continue
+        }
+        # Plain single quote: a backslash is an ordinary byte here.
+        if (inq == SQ) {
+            Q[i] = 1
+            if (c == SQ) qs[dep] = ""
+            i++
+            continue
+        }
+        # ANSI-C quote: a backslash escapes the quote; nothing expands.
+        if (inq == "A") {
+            Q[i] = 1
+            if (c == SQ && !esc) qs[dep] = ""
+            i++
+            continue
+        }
+        if (inq == DQ) {
+            Q[i] = 1
+            if (!esc) {
+                if (c == DQ) { qs[dep] = ""; i++; continue }
+                # Inside a `"…"` nested in `${…}` the whole span is opaque to
+                # the brace scan, so nothing opens a level from here.
+                if (kind[dep] != "R") {
+                    if (c == "$" && nc == "(" && C[i + 2] == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; dep++; kind[dep] = "m"; qs[dep] = ""; Q[i + 1] = 1; Q[i + 2] = 1; i += 3; continue }
+                    if (c == "$" && nc == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; Q[i + 1] = 1; i += 2; continue }
+                    if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
+                }
+                if (c == "$" && nc == "{") { dep++; kind[dep] = "R"; rdq[dep] = 1; qs[dep] = ""; Q[i + 1] = 1; i += 2; continue }
+            }
+            i++
+            continue
+        }
+        if (kind[dep] == "R") {
+            # Bare inside `${…}`: expansion text, never a word of the command.
+            Q[i] = 1
+            if (!esc) {
+                if (c == DQ) { qs[dep] = DQ; i++; continue }
+                if (c == SQ && !rdq[dep]) { qs[dep] = SQ; i++; continue }
+                if (c == "}") { qs[dep] = ""; dep--; i++; continue }
+                if (c == "$" && nc == "(" && C[i + 2] == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; dep++; kind[dep] = "m"; qs[dep] = ""; Q[i + 1] = 1; Q[i + 2] = 1; i += 3; continue }
+                if (c == "$" && nc == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; Q[i + 1] = 1; i += 2; continue }
+                if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
+                if (c == "$" && nc == "{") { dep++; kind[dep] = "R"; rdq[dep] = rdq[dep - 1]; qs[dep] = ""; Q[i + 1] = 1; i += 2; continue }
+            }
+            i++
+            continue
+        }
+        # Unquoted: a position at which the shell reads the command.
+        Q[i] = 0
+        if (esc) { i++; continue }
+        # The line that carried a here-document opener has ended: the bodies
+        # follow, in read order, and run through their terminator lines.
+        if (c == "\n" && np > 0 && dep <= pdep) {
+            Q[i] = 1
+            k = i + 1
+            for (t = 1; t <= np; t++) {
+                found = 0
+                m = length(pdelim[t])
+                e = k
+                while (e <= n && m > 0) {
+                    eol = e
+                    while (eol <= n && C[eol] != "\n") eol++
+                    b = e
+                    if (pdash[t]) while (b < eol && C[b] == "\t") b++
+                    if (eol - b == m) {
+                        ok = 1
+                        for (x = 1; x <= m; x++) if (C[b + x - 1] != pdc[t, x]) { ok = 0; break }
+                        if (ok) { found = 1; break }
+                    }
+                    e = eol + 1
+                }
+                # Mark this body through its terminator line before the next
+                # one is located: a later heredoc that cannot be located fails
+                # closed and returns, and this body must not be left as code.
+                # An unterminated heredoc runs to the end of the input, and so
+                # does one whose opener this walk could not read.
+                eol = found ? eol + 1 : n + 1
+                for (x = k; x < eol; x++) Q[x] = 1
+                if (!found) return
+                k = eol
+            }
+            i = k
+            np = 0
+            continue
+        }
+        if (c == SQ || c == DQ) { qs[dep] = c; i++; continue }
+        if (c == "$" && nc == SQ) { qs[dep] = "A"; i += 2; continue }
+        if (c == "$" && nc == "(") {
+            dep++; kind[dep] = "P"; qs[dep] = ""
+            # `$((` opens arithmetic, where `<<` is a shift, not a heredoc.
+            if (C[i + 2] == "(") { dep++; kind[dep] = "m"; qs[dep] = ""; Q[i + 1] = 1; Q[i + 2] = 1; i += 3; continue }
+            Q[i + 1] = 1; i += 2; continue
+        }
+        if (c == "$" && nc == "{") { dep++; kind[dep] = "R"; rdq[dep] = 0; qs[dep] = ""; Q[i + 1] = 1; i += 2; continue }
+        if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
+        if ((c == "<" || c == ">") && nc == "(") { dep++; kind[dep] = "S"; qs[dep] = ""; Q[i + 1] = 1; i += 2; continue }
+        # `((` in command position is an arithmetic command.
+        if (c == "(" && nc == "(" && (i == 1 || C[i - 1] ~ /[ \t\n;&|{(]/)) {
+            dep++; kind[dep] = "p"; qs[dep] = ""
+            dep++; kind[dep] = "m"; qs[dep] = ""
+            i += 2; continue
+        }
+        if (c == "(" && dep > 0) { dep++; kind[dep] = (kind[dep - 1] == "m") ? "m" : "p"; qs[dep] = ""; i++; continue }
+        if (c == ")" && dep > 0 && kind[dep] != "B") { qs[dep] = ""; dep--; i++; continue }
+        # A `#` that begins a word: comment text to the end of the line.
+        if (c == "#" && (i == 1 || C[i - 1] ~ /[ \t\n;&|()<>]/)) {
+            while (i <= n && C[i] != "\n") { Q[i] = 1; i++ }
+            continue
+        }
+        if (c == "<" && nc == "<" && kind[dep] != "m") {
+            # `<<<` is a here-string: the word after it is an ordinary word.
+            if (C[i + 2] == "<") { i += 3; continue }
+            # The rest of the opener line is command text whichever kind of
+            # `<<` this is, so the walk simply goes on past the operator;
+            # only where the body ends depends on the delimiter.
+            np++
+            pdelim[np] = hd_word(C, i, np, pdc)
+            pdash[np] = HD_DASH
+            if (np == 1) { pdep = dep }
+            if (pdelim[np] == "") i += 2
+            else i = HD_END
+            continue
+        }
+        i++
+    }
+}
+'
+
+# =============================================================================
 # QUOTE-AWARE COMMAND SEGMENTATION (#3755)
 #
 # The three segment parsers below (parse_force_ops, lifecycle_or_cloud_reason,
@@ -4475,13 +4766,17 @@ parse_force_ops() {
 # `gh issue close` quoted inside a `--comment`/`--body` value prompted for
 # confirmation despite no such command actually being run.
 #
-# Safety floor preserved two ways:
+# Safety floor preserved three ways:
 #   - `-c` is deliberately NOT a text-carrying flag, so `bash -c '<payload>'`
 #     is never redacted and its payload stays caught by the raw scan.
 #   - a quoted span is redacted ONLY when it carries no command-substitution or
 #     backtick opener (`$(` — which also subsumes the arithmetic `$((` — or a
 #     backtick). So a smuggling attempt like `git commit -m "$(git push --force
 #     origin main)"` is left intact and still hard-denies.
+#   - a flag is redacted only where bash reads a WORD (#992, shell_quote_map()):
+#     one spelled inside a quoted argument, a comment or a heredoc body is not
+#     a flag, so its span can no longer run on to a quote that belongs to a
+#     later command and blank a write sitting between the two.
 # Each redacted span is replaced by a SAME-LENGTH placeholder so byte offsets of
 # the surrounding command are unchanged. Best-effort like COMMAND_NO_COMMENT:
 # it does not model backslash-escaped quotes, but since the result feeds only
@@ -4643,7 +4938,7 @@ dequote_inert_spans() {
 # keep the two files' behavior in sync.
 # =============================================================================
 strip_literal_text() {
-    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_QUOTEMAP_AWK$_HASLIVESUBST_AWK"'
     # Mask the body of a `<flag> "$(cat <<QUOTED_DELIM … DELIM\n)"` heredoc.
     # See the header comment above for the four conditions and why each is
     # load-bearing. Body bytes are replaced 1:1 with "X" so the buffer keeps
@@ -4750,10 +5045,36 @@ strip_literal_text() {
         # reads this span, the only text left inside it is `$(cat <<QDELIMQ`,
         # the delimiter, and `)`.
         s = mask_flag_cat_heredocs(buf)
+        # START POSITION (#992). `re` is matched over the whole buffer and
+        # used to take a flag wherever it appeared, a quoted argument of an
+        # unrelated command included; its span then ran on to the next quote
+        # of that kind, which belonged to a LATER command. From a worktree
+        # cwd, `echo "a --body " ; cp /tmp/src.txt <main>/e.sh; echo Q` (Q
+        # being a double quote in single quotes) was redacted up to that
+        # trailing quote and the cp vanished from the write-confinement scan.
+        # The map is taken AFTER the heredoc pre-pass (a blanked body keeps
+        # its offsets, so positions still line up) and a match is accepted
+        # only where its flag is a word of the command.
+        shell_quote_map(s, QM)
         out = ""
         while (match(s, re)) {
             pre     = substr(s, 1, RSTART - 1)
             matched = substr(s, RSTART, RLENGTH)
+            # `out` has consumed length(out) bytes of the buffer (every
+            # rewrite below is same-length); the flag is the first `-` of the
+            # match, directly after its one-byte boundary.
+            fstart = length(out) + RSTART - 1 + index(matched, "-")
+            if (QM[fstart]) {
+                # The flag is quoted text, not a flag: its quoted span runs
+                # from a quote bash already closed. Copy the flag name
+                # verbatim and resume right after it, so a genuine flag
+                # further along the same line is still found and redacted.
+                fend = index(matched, "-")
+                while (substr(matched, fend, 1) ~ /^[-A-Za-z0-9_]$/) fend++
+                out = out pre substr(matched, 1, fend - 1)
+                s = substr(s, RSTART + fend - 1)
+                continue
+            }
             s       = substr(s, RSTART + RLENGTH)
             # Locate the opening quote inside the matched span.
             qpos = 0
@@ -5207,7 +5528,7 @@ mask_ask_positional_args() {
     # would be silently decoded back to a bare "." before the regex engine
     # ever sees it, defeating the escaping and emitting a spurious "unknown
     # escape sequence" warning). ENVIRON values are passed through verbatim.
-    printf '%s' "$1" | CMDRE_FOR_AWK="$2" awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
+    printf '%s' "$1" | CMDRE_FOR_AWK="$2" awk "$_ESCAPE_AWK$_QUOTEMAP_AWK$_HASLIVESUBST_AWK"'
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -5222,11 +5543,34 @@ mask_ask_positional_args() {
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         s = buf
+        # START POSITION (#992): the anchor regex takes the command name
+        # wherever it is spelled, inside a quoted argument of an unrelated
+        # command included. The quote closing THAT argument then read as the
+        # opener of the first positional argument, everything up to a quote
+        # in a later command was masked as positional data, and a
+        # `; cp … <main>/f` sitting between the two left COMMAND_ASK_SCAN
+        # before extract_write_targets() ran. Accept the anchor only where
+        # the command name is a word of the command.
+        shell_quote_map(s, QM)
         out = ""
         while (match(s, anchor)) {
             pre     = substr(s, 1, RSTART - 1)
             matched = substr(s, RSTART, RLENGTH)
             rest    = substr(s, RSTART + RLENGTH)
+            # `out` has consumed length(out) bytes of the buffer. The command
+            # name follows the one-byte boundary, or opens the match when the
+            # boundary is the empty start-of-buffer alternative.
+            cstart = length(out) + RSTART - 1
+            for (i = 1; substr(matched, i, 1) ~ /^[ \t\n;&|`(]$/; i++) cstart++
+            cstart++
+            if (QM[cstart]) {
+                # Quoted text, not a command: copy through the first byte of
+                # the name and resume after it, so a genuine invocation
+                # further along is still found.
+                out = out pre substr(matched, 1, i)
+                s = substr(s, RSTART + i)
+                continue
+            }
             out = out pre matched
             # Mask every consecutive quoted positional argument immediately
             # following the anchor (whitespace-separated). Stops at the first
@@ -5319,7 +5663,7 @@ mask_catastrophic_var_assignment() {
 # --arg/--argjson), the loop ends the command, and the body has no nested
 # loops or shell re-parsers (loom#6002/#6069/#7288/#7498/#7515).
 mask_catastrophic_forloop_wordlist() {
-    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_QUOTEMAP_AWK$_HASLIVESUBST_AWK"'
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -5335,10 +5679,30 @@ mask_catastrophic_forloop_wordlist() {
     END {
         s = buf
         openre = "(^|[ \t\n;&|`(])for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]+"
+        # START POSITION (#992): the opener regex takes `for x in` wherever
+        # it is spelled, inside a quoted argument of an unrelated command
+        # included. The quote closing THAT argument then read as the opener
+        # of the first word-list literal, the live commands between it and a
+        # quote in a later command were masked as the word list, and the
+        # catastrophic scan lost them:
+        #   ls "a for x in " ; <payload>; ls " ; do x" ; echo "$x" ; : ; # done
+        # Accept the opener only where `for` is a word of the command.
+        shell_quote_map(s, QM)
         out = ""
         while (match(s, openre)) {
             pre     = substr(s, 1, RSTART - 1)
             matched = substr(s, RSTART, RLENGTH)
+            # `out` has consumed length(out) bytes of the buffer. `for`
+            # opens the match when the boundary is the empty
+            # start-of-buffer alternative, and follows it otherwise.
+            hstart = (substr(matched, 1, 1) == "f") ? 1 : 2
+            if (QM[length(out) + RSTART - 1 + hstart]) {
+                # Quoted text, not a loop: copy through `for` and resume
+                # after it, so a genuine loop further along is still found.
+                out = out pre substr(matched, 1, hstart + 2)
+                s = substr(s, RSTART + hstart + 2)
+                continue
+            }
             varname = extract_varname(matched)
             cursor  = substr(s, RSTART + RLENGTH)
 
