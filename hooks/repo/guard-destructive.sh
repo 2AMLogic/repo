@@ -11375,6 +11375,40 @@ extract_write_targets() {
     # data -- unlike `$(` and backticks, which still expand inside double
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
+    #
+    # repo#1088: PSMARK is not a fixed byte. The END block sets it from
+    # ps_sentinel() for the whole command, and every occurrence of it in the
+    # returned string is a placeholder this function wrote -- never a byte
+    # copied from the command text.
+    #
+    # ps_sentinel(s): the placeholder sentinel for command buffer s -- a run
+    # of EOT bytes one longer than the longest EOT run in s, so the sentinel
+    # cannot occur in any byte the command text supplies. With a fixed
+    # one-byte tag, later command text carrying a literal EOT<id>EOT (data to
+    # bash) matched the same `PSMARK "[0-9]+" PSMARK` scan as the placeholder
+    # of an EARLIER process substitution and re-tied that substitution to the
+    # later segment-s cwd: `cat <(echo x > evil.sh); cd /tmp; echo <EOT>2<EOT>`
+    # issued from the main checkout was judged in /tmp and allowed. The
+    # marker-shaped text is left in place as data, so the strip below no
+    # longer deletes it out of a quoted write target either.
+    #
+    # The sentinel is chosen once, from the outermost buffer: every queued
+    # body is a substring of it, so it holds for nested rounds as well. A
+    # command with no EOT byte keeps the one-byte sentinel.
+    function ps_sentinel(s,   eot, C, n, i, run, best, mark) {
+        eot = sprintf("%c", 4)
+        if (index(s, eot) == 0) return eot
+        n = split(s, C, "")
+        run = 0
+        best = 0
+        for (i = 1; i <= n; i++) {
+            if (C[i] == eot) { run++; if (run > best) best = run }
+            else run = 0
+        }
+        mark = eot
+        for (i = 0; i < best; i++) mark = mark eot
+        return mark
+    }
     function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
         if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
         n = split(s, C, "")
@@ -11506,8 +11540,10 @@ extract_write_targets() {
         # carries as a separator, so one head is told from the next even when
         # a head holds an embedded newline.
         HSEP = sprintf("%c", 30)
-        # Process-substitution placeholder tag (repo#944): EOT, stripped before
-        # masking so it never reaches tokens or emitted write targets.
+        # Process-substitution placeholder tag (repo#944): a run of EOT bytes,
+        # stripped before masking so it never reaches tokens or emitted write
+        # targets. One byte here; the END block lengthens it per command so
+        # the command text itself can never contain it (repo#1088).
         PSMARK = sprintf("%c", 4)
         DQ = sprintf("%c", 34)
         SQ = sprintf("%c", 39)
@@ -11532,6 +11568,12 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
+        # repo#1088: pick the placeholder sentinel for THIS command before the
+        # first extraction, so no byte of the command text can match it (see
+        # ps_sentinel). PSLEN is the byte count the seg_ps scan below strips
+        # from each side of a match.
+        PSMARK = ps_sentinel(buf)
+        PSLEN = length(PSMARK)
         # repo#944: process the outer command buffer first, then each queued
         # `<(...)` / `>(...)` process-substitution body in its own subshell
         # (inheriting the enclosing segment-s cwd and varmap, with fresh
@@ -11582,11 +11624,16 @@ extract_write_targets() {
 
         delete seg_ps
         if (has_ps) {
+            # Associate each placeholder with the segment it sits in. Every
+            # PSMARK here was written by extract_proc_subst(): the sentinel is
+            # longer than any EOT run the command text carries, so a literal
+            # EOT<id>EOT in a later segment stays data and cannot re-tie an
+            # earlier process substitution to that segment-s cwd (#1088).
             n_raw = split(qbuf, raw_segs, "\n")
             for (ri = 1; ri <= n_raw; ri++) {
                 tmp = raw_segs[ri]
                 while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
-                    pid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
+                    pid = substr(tmp, RSTART + PSLEN, RLENGTH - 2 * PSLEN) + 0
                     if (pid in ps_owned) {
                         seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
                     }

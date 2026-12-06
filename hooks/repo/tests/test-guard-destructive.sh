@@ -10873,6 +10873,37 @@ assert_deny_tag_target "#944: literal backslash inside single quotes does not hi
     "echo 'a\\' <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
     "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
 
+# ---- repo#1088: the guard tags each extracted process substitution with an
+# ---- internal EOT<id>EOT placeholder while it scans the outer command.
+# ---- Command text carrying the same bytes is DATA. It must not tie an
+# ---- earlier '<(...)' / '>(...)' to the directory of a later segment, and
+# ---- it must reach the write-target scan unchanged. The 0x04 (EOT) bytes
+# ---- here are literal; make_input passes them to the hook as JSON data.
+WTC944_EOT=$'\x04'
+assert_deny_tag_target "#1088: literal EOT2EOT after 'cd /tmp' cannot move an earlier '<(...)' to /tmp" \
+    "cat <(echo pwned > evil_ps.sh); cd /tmp; echo ${WTC944_EOT}2${WTC944_EOT}" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil_ps.sh"
+assert_deny_tag_target "#1088: literal EOT2EOT after 'cd /tmp' cannot move an earlier '>(...)'" \
+    "ls x>(echo pwned > evil_ps.sh); cd /tmp; echo ${WTC944_EOT}2${WTC944_EOT}" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil_ps.sh"
+assert_deny_tag_target "#1088: literal EOT3EOT cannot move a nested '<(...)'" \
+    "cat <(cat <(echo pwned > evil_ps.sh); cd /tmp; echo ${WTC944_EOT}3${WTC944_EOT})" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil_ps.sh"
+assert_deny_tag_target "#1088: a two-byte EOT run around the id cannot move an earlier '<(...)'" \
+    "cat <(echo pwned > evil_ps.sh); cd /tmp; echo ${WTC944_EOT}${WTC944_EOT}2${WTC944_EOT}${WTC944_EOT}" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil_ps.sh"
+assert_deny_tag_target "#1088: EOT2EOT inside a quoted redirect target is scanned as written" \
+    "cat <(true); echo hi > \"$WTC944_MAIN/e${WTC944_EOT}2${WTC944_EOT}vil.sh\"" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/e${WTC944_EOT}2${WTC944_EOT}vil.sh"
+assert_allow "#1088: '<(...)' writing inside the acting worktree keeps its directory despite a later EOT2EOT" \
+    "cat <(cp /tmp/src.txt $WTC944_WT/ok.sh); cd /tmp; echo ${WTC944_EOT}2${WTC944_EOT}" "$WTC944_WT"
+assert_allow "#1088: '>(...)' writing inside the acting worktree keeps its directory despite a later EOT2EOT" \
+    "ls x>(cp /tmp/src.txt $WTC944_WT/ok.sh); cd /tmp; echo ${WTC944_EOT}2${WTC944_EOT}" "$WTC944_WT"
+assert_allow "#1088: '<(...)' after 'cd /tmp' still inherits /tmp despite a later EOT2EOT" \
+    "cd /tmp; cat <(echo hi > ok.txt); echo ${WTC944_EOT}2${WTC944_EOT}" "$WTC944_MAIN"
+assert_allow "#1088: an EOT2EOT before 'cd /tmp' does not pin a later '<(...)' to the old directory" \
+    "echo ${WTC944_EOT}2${WTC944_EOT}; cd /tmp; cat <(echo hi > ok.txt)" "$WTC944_MAIN"
+
 # ---- (c) repo#785 allow regressions + safe in-worktree / /tmp / quoted cases.
 assert_allow "#944 (#785 regression): 'ls >(true)' allows" \
     "ls >(true)" "$WTC944_MAIN"
