@@ -752,6 +752,7 @@ version, and the repo-owned `.repo/`:
 | `.repo/` path | Role |
 |---|---|
 | `install-metadata.json` | the L5 file (tracked; committed) |
+| `linked-uninstall-preserved` | A linked uninstall writes this record only when real directories occupy paths that a later copy uninstall could delete. Uninstall removes the links, metadata and hooks while preserving those directories on every retry. Moving the directories aside and rerunning uninstall clears the record. A new copy installation restores the usual copy uninstall behavior. |
 | `config.json` | the guard's toggles — read FIRST at every config site in both modes; a copy install's `.claude/skills/repo/config.json` moves here on `--link` |
 | `logs/` | the hooks' runtime output in linked mode (self-ignoring); a copy install's `logs/` moves here on `--link` |
 | `resync-ignore` | a second pin-list location, read alongside `.claude/skills/repo/resync-ignore` in both modes; `--link` refuses a consumer with a pin in either |

@@ -6,6 +6,17 @@ linked_link_specs() {
   printf '%s\tcodex-skills\n' "$CODEX_SKILL_REL"
 }
 
+# When a linked uninstall leaves real directories at copy-install paths, keep
+# its removal policy after the links and install metadata are gone. Otherwise
+# the next invocation cannot distinguish those directories from a copy install.
+LINKED_UNINSTALL_RECEIPT=.repo/linked-uninstall-preserved
+LINKED_UNINSTALL_MESSAGE='Repo Skills linked uninstall preserved real directories here. Move them aside and rerun uninstall to clear this record.'
+
+linked_uninstall_receipt_present() {
+  local file="$1/$LINKED_UNINSTALL_RECEIPT"
+  [[ -f "$file" && ! -L "$file" ]] && [[ "$(cat "$file")" == "$LINKED_UNINSTALL_MESSAGE" ]]
+}
+
 # Recover the channel from the exact link shape written for this surface.
 # This is lexical on purpose: an unmounted channel still belongs to us.
 linked_surface_channel() {  # <consumer-root> <consumer-relative-path>

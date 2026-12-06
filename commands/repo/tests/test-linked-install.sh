@@ -302,6 +302,10 @@ assert_eq "no file under either version tree changed across the pointer moves" "
 host_install "$ROOT" --activate 0.0.0 --channel stable
 assert_eq "activating a version with no tree fails (exit 1)" "1" "$HOST_RC"
 assert_eq "a failed activation leaves the channel untouched" "versions/$VER" "$(readlink "$ROOT/repo/stable")"
+EMPTY_ROOT="$SCRATCH/activate-empty"; new_root "$EMPTY_ROOT"
+host_install "$EMPTY_ROOT" --activate 9.9.9 --channel stable
+assert_eq "activating on an unprovisioned root fails" "1" "$HOST_RC"
+assert_eq "failed activation leaves the entire root empty" "" "$(find "$EMPTY_ROOT" -mindepth 1)"
 HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$ROOT" --activate "$VER" >/dev/null 2>&1 </dev/null
 assert_eq "--activate without --channel is refused" "1" "$?"
 host_install "$ROOT" --dry-run --activate 9.9.9 --channel canary
@@ -1033,64 +1037,121 @@ echo "-- review regressions: uninstall safety, host serialization, flag validati
 # a link belongs is the consumer's own and is reported, never deleted.
 RD="$SCRATCH/consumer-realdirs"; new_target "$RD"
 link_install "$RD" --link --root "$ROOT" -y
-for rel in .claude/skills/repo .claude/commands/repo; do
-    rm -f "$RD/$rel"; mkdir -p "$RD/$rel"; echo mine >"$RD/$rel/team-notes.md"
+for rel in .claude/skills/repo .claude/commands/repo .agents/skills/repo; do
+    rm -f "$RD/$rel"; mkdir -p "$RD/$rel"
 done
-UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
-assert_eq "linked uninstall over real Claude directories exits 0" "0" "$UN_RC"
-for rel in .claude/skills/repo .claude/commands/repo; do
-    if [[ -f "$RD/$rel/team-notes.md" ]]; then ok "linked uninstall keeps $rel/team-notes.md"; else no "linked uninstall keeps $rel/team-notes.md"; fi
+mkdir -p "$RD/.agents/skills/repo-readme"
+for slug in repo repo-readme; do
+    cp "$ROOT/repo/stable/codex-skills/$slug/SKILL.md" "$RD/.agents/skills/$slug/SKILL.md"
 done
-assert_contains "the left-behind directory is reported with its contents" "$UN_OUT" "team-notes.md"
+preserved=(.claude/skills/repo .claude/commands/repo .agents/skills/repo .agents/skills/repo-readme)
+for rel in "${preserved[@]}"; do printf 'notes for %s\n' "$rel" >"$RD/$rel/team-notes.md"; done
+for run in 1 2; do
+    UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
+    assert_eq "linked uninstall over preserved directories exits 0 on run $run" "0" "$UN_RC"
+    for rel in "${preserved[@]}"; do
+        assert_eq "uninstall $run preserves $rel/team-notes.md" "notes for $rel" "$(cat "$RD/$rel/team-notes.md" 2>/dev/null)"
+    done
+    assert_contains "uninstall $run reports the files it preserved" "$UN_OUT" "team-notes.md"
+    assert_eq "uninstall $run leaves no dispatcher entries" "0" "$(wired_count "$RD" dispatch.sh || true)"
+    assert_eq "uninstall $run leaves no installed metadata" "" "$(find "$RD/.repo" -name install-metadata.json)"
+done
+for rel in "${preserved[@]}"; do mv "$RD/$rel" "$SCRATCH/saved-${rel//\//-}"; done
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" >/dev/null
+assert_eq "cleanup after moving the directories removes the receipt" "" "$(find "$RD/.repo" -type f 2>/dev/null)"
 
-RC2="$SCRATCH/consumer-realcodex"; new_target "$RC2"
-link_install "$RC2" --link --root "$ROOT" -y
-rm -f "$RC2/.agents/skills/repo"
-mkdir -p "$RC2/.agents/skills/repo" "$RC2/.agents/skills/repo-readme"
-cp "$ROOT/repo/stable/codex-skills/repo/SKILL.md" "$RC2/.agents/skills/repo/SKILL.md"
-cp "$ROOT/repo/stable/codex-skills/repo-readme/SKILL.md" "$RC2/.agents/skills/repo-readme/SKILL.md"
-echo mine >"$RC2/.agents/skills/repo/team-notes.md"
-echo mine >"$RC2/.agents/skills/repo-readme/team-notes.md"
-UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RC2" 2>&1)"; UN_RC=$?
-assert_eq "linked uninstall over copied marked Codex directories exits 0" "0" "$UN_RC"
-for rel in .agents/skills/repo .agents/skills/repo-readme; do
-    if [[ -f "$RC2/$rel/team-notes.md" ]]; then ok "linked uninstall keeps $rel/team-notes.md"; else no "linked uninstall keeps $rel/team-notes.md"; fi
+# A remaining link still proves the mode if the metadata disappeared first.
+# Creating a receipt must not replace an unrelated consumer file at its path.
+partial="$SCRATCH/no-metadata-real-directory"; new_target "$partial"
+link_install "$partial" --link --root "$ROOT" -y
+rm "$partial/.repo/install-metadata.json" "$partial/.claude/commands/repo"
+mkdir "$partial/.claude/commands/repo"
+echo 'local notes' >"$partial/.claude/commands/repo/team-notes.md"
+receipt="$partial/.repo/linked-uninstall-preserved"
+echo 'consumer file' >"$receipt"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$partial" >/dev/null 2>&1
+assert_eq "a receipt name collision refuses uninstall" "1" "$?"
+assert_eq "...and leaves the consumer file intact" "consumer file" "$(cat "$receipt")"
+assert_eq "...before removing the remaining links" "2" "$(find "$partial" -type l | wc -l | tr -d ' ')"
+mv "$receipt" "$SCRATCH/consumer-receipt"
+for run in 1 2; do
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$partial" >/dev/null
+    assert_eq "metadata-less uninstall $run succeeds" "0" "$?"
+    assert_eq "...and preserves the real directory" "local notes" "$(cat "$partial/.claude/commands/repo/team-notes.md" 2>/dev/null)"
+done
+mv "$partial/.claude/commands/repo" "$SCRATCH/consumer-notes"
+copy_install "$partial"
+assert_eq "a fresh copy install clears the receipt" "" "$(find "$partial" -name linked-uninstall-preserved)"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$partial" >/dev/null
+assert_eq "the subsequent copy uninstall removes its payload" "" "$(find "$partial/.claude" "$partial/.agents" -name 'repo*' 2>/dev/null)"
+
+# Losing one link does not stop cleanup.
+for rel in .claude/skills/repo .claude/commands/repo .agents/skills/repo; do
+    partial="$SCRATCH/partial-${rel//\//-}"; new_target "$partial"
+    link_install "$partial" --link --root "$ROOT" -y
+    rm "$partial/$rel"
+    UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$partial" 2>&1)"; UN_RC=$?
+    assert_eq "uninstall with $rel already missing exits 0" "0" "$UN_RC"
+    assert_eq "...removes the remaining links" "" "$(find "$partial" -type l)"
+    assert_eq "...removes every dispatcher entry" "0" "$(wired_count "$partial" dispatch.sh || true)"
+    assert_eq "...removes linked metadata" "" "$(find "$partial" -name install-metadata.json)"
 done
 
-# (2)+(3) Host mutations are serialized: while another host operation holds the
-# lock, install / activate / prune wait instead of racing it.
+# Hold the same kernel lock a host writer takes. Readiness is signalled only
+# after acquisition. Killing the holder releases it to all queued operations.
+hold_host_lock() {
+    local root="$1" ready="$2" tick
+    python3 - "$root" "$ready" <<'PY' &
+import fcntl, os, pathlib, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+pathlib.Path(sys.argv[2]).touch()
+time.sleep(60)
+PY
+    HOLDER=$!
+    for ((tick=0; tick<100; tick++)); do
+        [[ -f "$ready" ]] && return 0
+        sleep 0.05
+    done
+    no "test process acquired host lock" "$root"
+    return 1
+}
+
 HL="$SCRATCH/hostlock"; new_root "$HL"
 host_install "$HL" --channel stable
-assert_eq "host install for the lock scenario succeeds" "0" "$HOST_RC"
-sleep 300 & HOLDER=$!
-mkdir "$HL/repo/.host.lock"; echo "$HOLDER" >"$HL/repo/.host.lock/pid"
 SV="$SCRATCH/src-lock"; new_source_copy "$SV" "9.9.1"
-(HOME="$FAKE_HOME" bash "$SV/install.sh" --host --root "$HL" >"$SCRATCH/lock-install.out" 2>&1 </dev/null; echo $? >"$SCRATCH/lock-install.rc") & P1=$!
-(HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HL" --prune >"$SCRATCH/lock-prune.out" 2>&1 </dev/null; echo $? >"$SCRATCH/lock-prune.rc") & P2=$!
+hold_host_lock "$HL" "$SCRATCH/holder-ready"
+(HOME="$FAKE_HOME" bash "$SV/install.sh" --host --root "$HL" >"$SCRATCH/lock-install.out" 2>&1 </dev/null) & P1=$!
+(HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HL" --prune >"$SCRATCH/lock-prune.out" 2>&1 </dev/null) & P2=$!
+(HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HL" --activate "$VER" --channel canary >"$SCRATCH/lock-activate.out" 2>&1 </dev/null) & P3=$!
 sleep 1
-if [[ ! -d "$HL/repo/versions/9.9.1" && ! -e "$SCRATCH/lock-prune.rc" ]]; then ok "install and prune wait while the host lock is held"; else no "install and prune wait while the host lock is held"; fi
-rm -rf "$HL/repo/.host.lock"
-wait "$P1" "$P2"
-assert_eq "the waiting install then succeeds" "0" "$(cat "$SCRATCH/lock-install.rc")"
-assert_eq "the waiting prune then succeeds" "0" "$(cat "$SCRATCH/lock-prune.rc")"
-assert_eq "no staging directory is left behind or published inside a tree" "" "$(find "$HL/repo/versions" -name '.staging-*' 2>/dev/null)"
-assert_eq "the lock is released after each operation" "0" "$([[ ! -e "$HL/repo/.host.lock" ]] && echo 0 || echo 1)"
-# A lock whose holder died is reclaimed.
-kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
-mkdir "$HL/repo/.host.lock"; echo "$HOLDER" >"$HL/repo/.host.lock/pid"
-host_install "$HL" --channel stable
-assert_eq "a dead holder's lock is reclaimed" "0" "$HOST_RC"
-# Two same-version installs racing for real both end with one intact tree.
-HR="$SCRATCH/hostrace"; new_root "$HR"
-for i in 1 2 3; do
-    (HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HR" >/dev/null 2>&1 </dev/null; echo $? >"$SCRATCH/race-a.rc") & RA=$!
-    (HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HR" >/dev/null 2>&1 </dev/null; echo $? >"$SCRATCH/race-b.rc") & RB=$!
-    wait "$RA" "$RB"
-    assert_eq "racing same-version host installs both exit 0 (round $i)" "0 0" "$(cat "$SCRATCH/race-a.rc") $(cat "$SCRATCH/race-b.rc")"
+if kill -0 "$P1" "$P2" "$P3" 2>/dev/null && [[ ! -d "$HL/repo/versions/9.9.1" && ! -L "$HL/repo/canary" ]]; then
+    ok "install, activation and prune wait while the host lock is held"
+else
+    no "install, activation and prune wait while the host lock is held"
+fi
+kill -KILL "$HOLDER"; wait "$HOLDER" 2>/dev/null
+for pid in "$P1" "$P2" "$P3"; do
+    wait "$pid"; assert_eq "waiting host operation $pid succeeds after the holder dies" "0" "$?"
 done
+HR="$SCRATCH/hostrace"; new_root "$HR"
+hold_host_lock "$HR" "$SCRATCH/race-holder-ready"
+waiters=()
+for ((i=0; i<8; i++)); do
+    HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HR" >"$SCRATCH/race-$i.out" 2>&1 </dev/null &
+    waiters+=("$!")
+done
+sleep 1
+assert_eq "waiting installers leave the root empty" "" "$(find "$HR" -mindepth 1)"
+kill -KILL "$HOLDER"; wait "$HOLDER" 2>/dev/null
+for pid in "${waiters[@]}"; do
+    wait "$pid"; assert_eq "concurrent installer $pid succeeds on recovery" "0" "$?"
+done
+assert_eq "exactly one installer published the version" "1" "$(grep -l 'Wrote version tree' "$SCRATCH"/race-*.out | wc -l | tr -d ' ')"
+assert_eq "no competing staging tree was published" "" "$(find "$HR" -name '.staging-*')"
 host_install "$HR"
-assert_eq "an ordinary host install after the race reports the tree unchanged" "0" "$HOST_RC"
-assert_contains "...and says so" "$HOST_OUT" "unchanged"
+assert_eq "an ordinary host install after concurrent recovery verifies the tree" "0" "$HOST_RC"
+assert_contains "...and reports it unchanged" "$HOST_OUT" "unchanged"
 
 # (4) Host-only flags never fall through to a copy-mode install.
 FC="$SCRATCH/consumer-flags"; new_target "$FC"
@@ -1123,6 +1184,23 @@ link_install "$LC2" --link --root "$LR" -y
 if [[ "$LINK_RC" -ne 0 ]]; then ok "--link against a layout-2 channel is refused"; else no "--link against a layout-2 channel is refused" "$LINK_OUT"; fi
 assert_eq "...before any link is written" "" "$(find "$LC2/.claude" "$LC2/.agents" "$LC2/.repo" 2>/dev/null)"
 assert_contains "...naming both layouts" "$LINK_OUT" "layout 2"
+
+for marker_state in empty missing unreadable; do
+    case "$marker_state" in
+        empty) : >"$LR/repo/stable/layout_version" ;;
+        missing) rm "$LR/repo/stable/layout_version" ;;
+        unreadable)
+            printf '1\n' >"$LR/repo/stable/layout_version"
+            chmod 000 "$LR/repo/stable/layout_version"
+            [[ ! -r "$LR/repo/stable/layout_version" ]] || continue ;;
+    esac
+    before="$(tree_fingerprint "$LC2")"
+    link_install "$LC2" --link --root "$LR" -y
+    assert_eq "--link rejects a $marker_state layout marker" "1" "$LINK_RC"
+    assert_contains "...identifying the channel marker" "$LINK_OUT" "$LR/repo/stable/layout_version"
+    assert_eq "...before writing any consumer files" "$before" "$(tree_fingerprint "$LC2")"
+    assert_eq "...or creating any install directories" "" "$(find "$LC2" -mindepth 1 -maxdepth 1 ! -name .git)"
+done
 
 # ---------------------------------------------------------------------------
 echo ""

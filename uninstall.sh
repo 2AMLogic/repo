@@ -190,6 +190,10 @@ while IFS= read -r _rel; do
   fi
 done < <(linked_links_present)
 
+if linked_uninstall_receipt_present "$TARGET"; then
+  LINKED=true
+fi
+
 # Ours to remove only when the marker proves this package wrote it. A `repo`
 # skill someone else hand-authored under the shared .agents/skills/ namespace is
 # reported and left alone rather than deleted on a name collision.
@@ -300,10 +304,26 @@ fi
 # own (a team replaced the link, or copied files in): this uninstaller removes
 # recognised links and the wiring it owns, and reports a real directory with
 # its contents for manual cleanup rather than deleting it (repo#880, L7).
-LEFT_REAL_DIRS=()
+# Establish the receipt before removing the last link, including on a
+# metadata-less install. A failure or interruption is then safe to retry.
+preserving_dirs=false
+if [[ "$LINKED" == true ]]; then
+  for rel in .claude/skills/repo .claude/commands/repo; do
+    if [[ -d "$TARGET/$rel" && ! -L "$TARGET/$rel" ]]; then preserving_dirs=true; fi
+  done
+  if codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]]; then preserving_dirs=true; fi
+  if [[ "$preserving_dirs" == true ]] && ! linked_uninstall_receipt_present "$TARGET"; then
+    mkdir -p "$TARGET/.repo"
+    receipt="$TARGET/$LINKED_UNINSTALL_RECEIPT"
+    [[ ! -e "$receipt" && ! -L "$receipt" ]] || error "consumer-owned path at $receipt; move it aside and retry"
+    # Create exclusively. A consumer-owned file at this path stays intact.
+    (set -C; printf '%s\n' "$LINKED_UNINSTALL_MESSAGE" >"$receipt") ||
+      error "could not record preserved directories at $receipt; move the conflicting entry aside and retry"
+    info "Recorded the preserved directories policy in $LINKED_UNINSTALL_RECEIPT for future uninstall runs"
+  fi
+fi
 leave_real_dir() {  # <target-relative-path> — reports; never deletes
   local rel="$1" extra
-  LEFT_REAL_DIRS+=("$rel")
   warning "Left $rel/ in place: this is a linked install, so only links are removed, and this is a real directory. Contents:"
   while IFS= read -r extra; do warning "    ${extra#"$TARGET"/}"; done < <(find "$TARGET/$rel" -mindepth 1 2>/dev/null | LC_ALL=C sort)
   warning "  Remove it by hand if you do want it gone."
@@ -312,7 +332,7 @@ remove_installed_path() {  # <target-relative-dir>
   if [[ -L "$TARGET/$1" ]]; then
     if linked_surface_channel "$TARGET" "$1" >/dev/null; then rm -f -- "$TARGET/$1"; fi
   elif [[ "$LINKED" == true ]]; then
-    [[ -d "$TARGET/$1" ]] && leave_real_dir "$1"
+    if [[ -d "$TARGET/$1" ]]; then leave_real_dir "$1"; fi
   else
     rm -rf -- "${TARGET:?}/${1:?}"
   fi
@@ -353,6 +373,14 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
 
+# Remove the settings.json hook entry BEFORE pruning empty .claude dirs, so the
+# rmdir below can clean up an empty .claude if settings.json was the only file.
+if command -v jq >/dev/null 2>&1; then
+  if [[ "$LINKED" == true ]]; then _pt_label="PreToolUse dispatcher entry (linked mode)"; else _pt_label="PreToolUse guard entry"; fi
+  remove_settings_hook_entry "$TARGET/.claude/settings.json" "PreToolUse" "$HOOK_CMD" "$_pt_label"
+  remove_settings_hook_entry "$TARGET/.claude/settings.json" "SessionStart" "$SESSIONSTART_HOOK_CMD" "SessionStart handoff entry"
+fi
+
 # The linked-mode metadata file, and nothing else under .repo/ — the directory
 # is the consumer's own config home (config.json, logs/, release policy, scrub
 # settings all live there). Removed only when it records a linked install.
@@ -362,12 +390,9 @@ if [[ "$(_linked_field mode)" == linked ]]; then
   rmdir "$TARGET/.repo" 2>/dev/null || true
 fi
 
-# Remove the settings.json hook entry BEFORE pruning empty .claude dirs, so the
-# rmdir below can clean up an empty .claude if settings.json was the only file.
-if command -v jq >/dev/null 2>&1; then
-  if [[ "$LINKED" == true ]]; then _pt_label="PreToolUse dispatcher entry (linked mode)"; else _pt_label="PreToolUse guard entry"; fi
-  remove_settings_hook_entry "$TARGET/.claude/settings.json" "PreToolUse" "$HOOK_CMD" "$_pt_label"
-  remove_settings_hook_entry "$TARGET/.claude/settings.json" "SessionStart" "$SESSIONSTART_HOOK_CMD" "SessionStart handoff entry"
+if [[ "$preserving_dirs" == false ]] && linked_uninstall_receipt_present "$TARGET"; then
+  rm -f -- "$TARGET/$LINKED_UNINSTALL_RECEIPT"
+  rmdir "$TARGET/.repo" 2>/dev/null || true
 fi
 
 rmdir "$TARGET/.claude/skills" "$TARGET/.claude/commands" "$TARGET/.claude" 2>/dev/null || true

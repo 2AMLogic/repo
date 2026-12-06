@@ -371,44 +371,24 @@ host_channels_pointing_at() {
   return 0
 }
 
-# host_lock_acquire — serialize every host MUTATION (publish a version tree,
-# move a channel, prune) on one lock under the link root (repo#880, L1/L2).
-# Without it, two same-version installs both pass the "tree absent" test and the
-# loser's mv(1) moves its staging directory INSIDE the winner's tree, and a prune
-# can remove a version between an activation's check and its pointer move.
-# mkdir(2) is the atomic primitive (portable; no flock(1) on macOS). The lock is
-# re-entrant within one process (host_install calls host_activate), is released
-# by the EXIT trap, and a lock whose holder is gone is reclaimed.
-HOST_LOCK_HELD=false
-HOST_LOCK_DIR=""
-host_lock_release() {
-  if [[ "$HOST_LOCK_HELD" == true && -n "$HOST_LOCK_DIR" ]]; then
-    rm -rf -- "$HOST_LOCK_DIR"
-    HOST_LOCK_HELD=false
-  fi
-}
+# Lock the existing root directory itself. The Python child and this shell
+# share the open file description on fd 9, so the kernel keeps its flock
+# through the entire host operation and releases it when the holder exits.
+# No PID file to reclaim, and taking the lock leaves even an empty root intact.
 host_lock_acquire() {
-  [[ "$HOST_LOCK_HELD" == true ]] && return 0
-  [[ "$DRY_RUN" == true ]] && return 0
-  local dir="$LINK_ROOT/$LINKED_TOOL/.host.lock" waited=0 holder
-  mkdir -p "$LINK_ROOT/$LINKED_TOOL" || error "could not create $LINK_ROOT/$LINKED_TOOL"
-  until mkdir "$dir" 2>/dev/null; do
-    holder="$(cat "$dir/pid" 2>/dev/null || true)"
-    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
-      # Holder died without releasing: reclaim, then retry the atomic mkdir.
-      rm -rf -- "$dir"
-      continue
-    fi
-    if (( waited >= 600 )); then
-      error "another host operation holds $dir (pid ${holder:-unknown}); waited 60s. Re-run once it finishes, or remove the lock if that process is gone."
-    fi
-    sleep 0.1
-    waited=$((waited + 1))
-  done
-  HOST_LOCK_DIR="$dir"
-  HOST_LOCK_HELD=true
-  printf '%s\n' "$$" >"$dir/pid"
-  trap host_lock_release EXIT
+  exec 9<"$LINK_ROOT"
+  python3 - "$LINK_ROOT" <<'PY'
+import fcntl
+import signal
+import sys
+
+def timed_out(signum, frame):
+    sys.exit(f"Timed out waiting for another host operation on {sys.argv[1]}")
+
+signal.signal(signal.SIGALRM, timed_out)
+signal.alarm(60)
+fcntl.flock(9, fcntl.LOCK_EX)
+PY
 }
 
 # host_activate <version> <channel> — repoint a channel ATOMICALLY (L2): the
@@ -421,7 +401,6 @@ host_activate() {
   local v="$1" channel="$2" vdir chan tmp
   host_validate_channel_name "$channel"
   [[ "$v" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || error "not a version: '$v'"
-  host_lock_acquire
   vdir="$(linked_version_dir "$LINK_ROOT" "$v")"
   chan="$(linked_channel_dir "$LINK_ROOT" "$channel")"
   if [[ ! -f "$vdir/VERSION" ]]; then
@@ -499,7 +478,6 @@ host_prune() {
     info "Nothing to prune: no versions under $LINK_ROOT/$LINKED_TOOL"
     return 0
   fi
-  host_lock_acquire
   for entry in "$LINK_ROOT/$LINKED_TOOL/versions"/*/; do
     entry="${entry%/}"
     [[ -d "$entry" ]] || continue
@@ -540,12 +518,6 @@ host_prune() {
 host_install() {
   local tree stage
   tree="$(linked_version_dir "$LINK_ROOT" "$VERSION")"
-  if [[ ! -d "$tree" && "$DRY_RUN" != true ]]; then
-    # Publishing is a mutation: serialize it, then look again — a concurrent
-    # winner may have published this version while we waited, and the loser
-    # must compare that tree rather than move its staging directory into it.
-    host_lock_acquire
-  fi
   if [[ -d "$tree" ]]; then
     stage="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-host.XXXXXX")"
     host_stage_or_die "$stage"
@@ -618,6 +590,9 @@ host_mode() {
   fi
   if [[ -n "$LINK_CHANNEL" ]]; then host_validate_channel_name "$LINK_CHANNEL"; fi
   linked_resolve_root
+  if [[ "$DRY_RUN" != true && "$LIST_REQUESTED" != true ]]; then
+    host_lock_acquire
+  fi
   if [[ "$HOST_PRUNE" == true ]]; then host_prune; exit 0; fi
   if [[ "$LIST_REQUESTED" == true && -z "$ACTIVATE" ]]; then host_list; exit 0; fi
   if [[ -n "$ACTIVATE" ]]; then host_activate "$ACTIVATE" "$LINK_CHANNEL"; exit 0; fi
@@ -1043,10 +1018,13 @@ link_mode() {
   # The channel's layout must be one THIS installer writes (L7): linking against
   # another layout would record this installer's layout and leave a consumer
   # that resync then refuses. Checked before anything in the consumer changes.
-  local channel_layout
-  channel_layout="$(tr -d '[:space:]' <"$LINKED_CHANNEL_HOME/layout_version" 2>/dev/null || true)"
-  if [[ -n "$channel_layout" && "$channel_layout" != "$REPO_SKILLS_LINKED_LAYOUT_VERSION" ]]; then
-    error "channel '$LINK_CHANNEL' at $LINKED_CHANNEL_HOME is linked-layout $channel_layout, but this installer (v$VERSION) writes layout $REPO_SKILLS_LINKED_LAYOUT_VERSION; nothing was changed. Link with an installer release that writes layout $channel_layout (or re-host the channel from this source: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL)."
+  local channel_layout layout_marker="$LINKED_CHANNEL_HOME/layout_version"
+  if [[ ! -f "$layout_marker" || ! -r "$layout_marker" ]] ||
+     ! channel_layout="$(cat "$layout_marker")" || [[ -z "$channel_layout" ]]; then
+    error "channel '$LINK_CHANNEL' needs a readable, nonempty $layout_marker (expected layout $REPO_SKILLS_LINKED_LAYOUT_VERSION). Re-host the channel from a complete release."
+  fi
+  if [[ "$channel_layout" != "$REPO_SKILLS_LINKED_LAYOUT_VERSION" ]]; then
+    error "channel '$LINK_CHANNEL' at $layout_marker is linked-layout $channel_layout, but this installer (v$VERSION) writes layout $REPO_SKILLS_LINKED_LAYOUT_VERSION; nothing was changed. Link with an installer release that writes layout $channel_layout (or re-host the channel from this source: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL)."
   fi
   local previous_dispatch="$LINKED_DISPATCH_PATH"
   LINKED_DISPATCH_PATH="$LINKED_CHANNEL_HOME/hooks/dispatch.sh"
@@ -2183,6 +2161,12 @@ else
       fi
     fi
   fi
+fi
+
+# The copy payload is installed again. Its ordinary uninstall policy applies.
+if linked_uninstall_receipt_present "$TARGET"; then
+  rm -f -- "$TARGET/$LINKED_UNINSTALL_RECEIPT"
+  rmdir "$TARGET/.repo" 2>/dev/null || true
 fi
 
 # 4. CLAUDE.md block (replace existing block in place, else append).
