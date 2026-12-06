@@ -714,6 +714,45 @@ assert_allow_env "grep searches for a multiline literal pattern" "$AGENT" \
     "grep -F '$literal_example' README.md" "$PC_REPO"
 assert_allow_env "a multiline literal assignment is inert" "$AGENT" \
     "example='$literal_example'" "$PC_REPO"
+for example in '"git" commit -m z' 'git commit -m z'; do
+    sample="Example:${PC_NL}${example}${PC_NL}"
+    assignment="v='$sample'"
+    assert_allow_env "echo reads an assigned example of $example" "$AGENT" \
+        "${assignment}${PC_NL}"'echo "$v"' "$PC_REPO"
+    assert_allow_env "wc follows an assigned example of $example" "$AGENT" \
+        "${assignment}${PC_NL}wc -l README.md" "$PC_REPO"
+    assert_allow_env "echo follows an assigned example of $example after a semicolon" "$AGENT" \
+        "$assignment; echo done" "$PC_REPO"
+    assert_allow_env "a second assignment follows an assigned example of $example" "$AGENT" \
+        "${assignment}${PC_NL}b=2" "$PC_REPO"
+    assert_allow_env "grep with a locale prefix searches for $example" "$AGENT" \
+        "LC_ALL=C grep -F '$sample' README.md" "$PC_REPO"
+    assert_allow_env "a trailing comment after printing $example is inert" "$AGENT" \
+        "printf '%s\n' '$sample' # print it" "$PC_REPO"
+    assert_allow_env "a leading comment before printing $example is inert" "$AGENT" \
+        "# print an example${PC_NL}printf '%s\n' '$sample'" "$PC_REPO"
+    assert_allow_env "a comment on the cat opener leaves $example inert" "$AGENT" \
+        "cat <<'EOF' # print an example${PC_NL}${sample}EOF" "$PC_REPO"
+done
+unset assignment sample
+assert_allow_env "multiple assignments can prefix a later pipeline stage" "$AGENT" \
+    "cat README.md | LC_ALL=C LC_MESSAGES= grep -F '$literal_example'" "$PC_REPO"
+assert_allow_env "a hash within a literal pattern stays in the word" "$AGENT" \
+    "LC_ALL=C grep -F '# $literal_example' README.md # search" "$PC_REPO"
+assert_allow_env "a commented assignment after a quoted heredoc stays inert" "$AGENT" \
+    "cat <<'EOF'${PC_NL}text${PC_NL}EOF${PC_NL}v='$literal_example' # example${PC_NL}wc -l README.md" "$PC_REPO"
+assert_deny_env "a live commit follows a literal assignment and a comment" "$AGENT" \
+    "v='some${PC_NL}notes' # example ends here${PC_NL}git commit -m x" "$PC_REPO"
+assert_deny_env "a commented data prefix leaves a following primary checkout visible" "$AGENT" \
+    "printf '%s\n' '$literal_example' # print it${PC_NL}git checkout other" "$PC_REPO"
+assert_allow_env "a commented data prefix leaves a following worktree checkout visible" "$AGENT" \
+    "printf '%s\n' '$literal_example' # print it${PC_NL}cd '$PC_WT' && git checkout other" "$PC_REPO"
+assert_deny_env "a live checkout follows the terminator of a commented heredoc" "$AGENT" \
+    "cat <<'EOF' # example${PC_NL}${literal_example}EOF${PC_NL}git checkout other" "$PC_REPO"
+assert_deny_env "a hash attached to a heredoc delimiter is part of the word" "$AGENT" \
+    "cat <<'EOF'#tag${PC_NL}text${PC_NL}EOF#tag${PC_NL}git checkout other${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "a shell still receives its input after a locale-prefixed data stage" "$AGENT" \
+    "LC_ALL=C printf '%s\n' '$literal_example' | sh" "$PC_REPO"
 assert_allow_env "wc counts a quoted heredoc" "$AGENT" \
     "wc -l <<'EOF'${PC_NL}${literal_example}EOF" "$PC_REPO"
 assert_allow_env "wc counts multiline printf output" "$AGENT" \

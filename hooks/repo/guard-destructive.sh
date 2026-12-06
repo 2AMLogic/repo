@@ -16055,21 +16055,31 @@ function unmask_ws(s) {
 }
 '
 
-# Consume a leading pipeline only when every stage takes literal data. Work on
-# the original buffer so a newline inside a quoted word cannot start a command.
-# Leave the remaining list and its separators intact for the cwd-aware scan.
+# Recognize literal assignments and pipelines of data consumers across physical
+# lines. Keep assignments in the input to the cwd-aware scan if an unrecognized
+# command follows, since its target can depend on an assigned value.
 primary_checkout_mask_data() {
     printf '%s' "$1" | LC_ALL=C awk '
     BEGIN {
         sq = sprintf("%c", 39); dq = sprintf("%c", 34)
         blank = "[ \t]*"; space = "[ \t]+"
+        # The shared comment stripper stops at heredocs. Here a comment must
+        # follow blanks outside the final word or quoted delimiter.
+        trailing = "(" space "#[^\n]*)?" blank
         literal = sq "[^" sq "]*(" sq dq sq dq sq "[^" sq "]*)*" sq
         word = "(" literal "|[[:alnum:]_./:@%+=,-]+|" dq "[[:alnum:][:space:]_./:@%+=," sq "-]*" dq ")"
+        name = "[A-Za-z_][A-Za-z0-9_]*"
+        assignment = name "=" word "?"
+        assignments = assignment "(" space assignment ")*"
+        bindings = "^" blank assignments trailing
+        # A quoted scalar is one argument to a data consumer. Keep the command
+        # name, printf format, and assignment values on the literal grammar.
+        arg = "(" word "|" dq "[$](" name "|[{]" name "[}])" dq ")"
         # printf must write ordinary strings to stdout (no -v or %n).
         fmt = "(" sq "([^" sq "%-]|%[%s])([^" sq "%]|%[%s])*" sq "|" dq "%s(\\\\n)?" dq "|%s)"
-        stage = "^" blank "(cat|wc|grep|fgrep|egrep|head|cut|tr|echo|printf" space "(--" space ")?" fmt ")" \
-                "(" space word ")*" blank
-        hd = "^<<-?" blank "(" sq "[A-Za-z0-9_]+" sq "|" dq "[A-Za-z0-9_]+" dq ")" blank
+        consumer = "(cat|wc|grep|fgrep|egrep|head|cut|tr|echo|printf" space "(--" space ")?" fmt ")"
+        stage = "^" blank "(" assignments space ")?" consumer "(" space arg ")*" trailing
+        hd = "^<<-?" blank "(" sq "[A-Za-z0-9_]+" sq "|" dq "[A-Za-z0-9_]+" dq ")" trailing
     }
     # Return the length up to, but excluding, the next list separator.
     function pipeline_length(input,    rest, delim, opener, dash) {
@@ -16082,7 +16092,7 @@ primary_checkout_mask_data() {
                 opener = substr(rest, 1, RLENGTH)
                 rest = substr(rest, RLENGTH + 1)
                 dash = (substr(opener, 3, 1) == "-")
-                sub(/^<<-?[ \t]*/, "", opener); sub(/[ \t]+$/, "", opener)
+                sub(/^<<-?[ \t]*/, "", opener); sub(/[ \t]+(#.*)?$/, "", opener)
                 delim = substr(opener, 2, length(opener) - 2)
             }
             if (substr(rest, 1, 1) != "|" || substr(rest, 1, 2) == "||") break
@@ -16104,17 +16114,28 @@ primary_checkout_mask_data() {
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         rest = buf
-        while ((n = pipeline_length(rest)) > 0) {
-            pipeline = substr(rest, 1, n)
-            if (index(pipeline, "\n")) { pipeline = ":"; changed = 1 }
-            out = out pipeline
+        while (rest != "") {
+            # At a list boundary blank lines and whole comment lines are trivia.
+            if (match(rest, /^([ \t]*(#[^\n]*)?\n)+/)) {
+                rest = substr(rest, RLENGTH + 1)
+                out = out "\n"
+            }
+            if (rest ~ /^[ \t]*(#[^\n]*)?$/) exit
+            n = pipeline_length(rest)
+            if (n) {
+                part = substr(rest, 1, n)
+                if (index(part, "\n")) { part = ":"; changed = 1 }
+            } else if (match(rest, bindings)) {
+                n = RLENGTH
+                if (substr(rest, n + 1) !~ /^(;|&&|\|\||\n|$)/) break
+                part = substr(rest, 1, n)
+            } else break
+            out = out part
             rest = substr(rest, n + 1)
             if (!match(rest, /^(;|&&|\|\||\n)[ \t\n]*/)) break
             out = out substr(rest, 1, RLENGTH)
             rest = substr(rest, RLENGTH + 1)
         }
-        # A final literal assignment cannot affect the target of a later command.
-        if (rest ~ ("^" blank "[A-Za-z_][A-Za-z0-9_]*=" word blank "$")) rest = ""
         if (rest == "") exit
         if (!changed) exit 1
         printf "%s%s", out, rest
@@ -16127,10 +16148,11 @@ primary_checkout_scan_required() {
     local cmd="$1" masked word body_word body_command newline=$'\n'
     _pcm_scan="$COMMAND_NO_COMMENT"
     [[ "$cmd" == *"$newline"* ]] || return 0
-    if masked=$(primary_checkout_mask_data "$cmd"); then
+    # Mask the same comment-stripped buffer that the resolver will read.
+    # Document writers and heredoc delimiters below still use the original.
+    if masked=$(primary_checkout_mask_data "$_pcm_scan"); then
         [[ -n "$masked" ]] || return 1
-        # Keep the existing comment stripping when it changed the input.
-        if [[ "$cmd" == "$_pcm_scan" ]]; then _pcm_scan=$masked; fi
+        _pcm_scan=$masked
     fi
     body_word="'[^']*('\"'\"'[^']*)*'"
     word="[[:alnum:]_./:@%+=,-]+|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
