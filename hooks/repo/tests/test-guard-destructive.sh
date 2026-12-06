@@ -5391,6 +5391,116 @@ assert_deny_reason_matches "issue #917 safety: the deny names the file, not the 
     "tee ./f917.md <<'BODY'${_HD917}BODY" \
     "write to '[^']*/f917\\.md' resolves to the main repository checkout" "$WTC_MAIN"
 
+# ---- Issue #948: spaced `>` comparisons inside `[[ ]]`, `(( ))`, and `$(( ))`
+# ---- are comparison/shift operators, not file redirections. Every row from
+# ---- the issue is tested from BOTH cwds (main checkout and linked worktree),
+# ---- alongside the safety floor proving real redirections next to, nested
+# ---- inside, or disguised as those constructs still deny.
+assert_allow "issue #948: [[ \"\$a\" > \"\$b\" ]] && echo hi allows from main cwd" \
+    '[[ "$a" > "$b" ]] && echo hi' "$WTC_MAIN"
+assert_allow "issue #948: [[ \"\$a\" > \"\$b\" ]] && echo hi allows from worktree cwd" \
+    '[[ "$a" > "$b" ]] && echo hi' "$WTC_WT"
+assert_allow "issue #948: if [[ \"\$a\" > \"\$b\" ]]; then echo hi; fi allows from main cwd" \
+    'if [[ "$a" > "$b" ]]; then echo hi; fi' "$WTC_MAIN"
+assert_allow "issue #948: if [[ \"\$a\" > \"\$b\" ]]; then echo hi; fi allows from worktree cwd" \
+    'if [[ "$a" > "$b" ]]; then echo hi; fi' "$WTC_WT"
+assert_allow "issue #948: if (( a > b )); then echo hi; fi allows from main cwd" \
+    'if (( a > b )); then echo hi; fi' "$WTC_MAIN"
+assert_allow "issue #948: if (( a > b )); then echo hi; fi allows from worktree cwd" \
+    'if (( a > b )); then echo hi; fi' "$WTC_WT"
+assert_allow "issue #948: echo \$(( a > b )) allows from main cwd" \
+    'echo $(( a > b ))' "$WTC_MAIN"
+assert_allow "issue #948: echo \$(( a > b )) allows from worktree cwd" \
+    'echo $(( a > b ))' "$WTC_WT"
+assert_allow "issue #948: x=\$(( a > b )); echo \"\$x\" allows from main cwd" \
+    'x=$(( a > b )); echo "$x"' "$WTC_MAIN"
+assert_allow "issue #948: x=\$(( a > b )); echo \"\$x\" allows from worktree cwd" \
+    'x=$(( a > b )); echo "$x"' "$WTC_WT"
+assert_allow "issue #948: echo \$(( \$(echo 1) > 0 )) allows from main cwd" \
+    'echo $(( $(echo 1) > 0 ))' "$WTC_MAIN"
+assert_allow "issue #948: echo \$(( \$(echo 1) > 0 )) allows from worktree cwd" \
+    'echo $(( $(echo 1) > 0 ))' "$WTC_WT"
+assert_allow "issue #948: [[ 1 > 0 ]] && echo hi allows from main cwd" \
+    '[[ 1 > 0 ]] && echo hi' "$WTC_MAIN"
+assert_allow "issue #948: [[ 1 > 0 ]] && echo hi allows from worktree cwd" \
+    '[[ 1 > 0 ]] && echo hi' "$WTC_WT"
+assert_allow "issue #948: test \"\$a\" -gt \"\$b\" && echo hi (control) allows from main cwd" \
+    'test "$a" -gt "$b" && echo hi' "$WTC_MAIN"
+assert_allow "issue #948: test \"\$a\" -gt \"\$b\" && echo hi (control) allows from worktree cwd" \
+    'test "$a" -gt "$b" && echo hi' "$WTC_WT"
+assert_allow "issue #948: [[ -f <main>/x ]] stays allow from main cwd" \
+    "[[ -f $WTC_MAIN/x ]]" "$WTC_MAIN"
+assert_allow "issue #948: [[ -f <main>/x ]] stays allow from worktree cwd" \
+    "[[ -f $WTC_MAIN/x ]]" "$WTC_WT"
+# Additional valid conditional/arithmetic forms: double-quoted $(( )), multi-clause
+# &&/;, bitwise >>, grouped parens, negated ! [[ ]], brace group, quoted ]], nested $( ).
+assert_allow "issue #948: double-quoted echo \"\$(( a > b ))\" allows from main cwd" \
+    'echo "$(( a > b ))"' "$WTC_MAIN"
+assert_allow "issue #948: [[ a > b && c > d ]] allows across && split from main cwd" \
+    '[[ a > b && c > d ]]' "$WTC_MAIN"
+assert_allow "issue #948: for (( i = 0; i > 10; i++ )); do echo \"\$i\"; done allows from main cwd" \
+    'for (( i = 0; i > 10; i++ )); do echo "$i"; done' "$WTC_MAIN"
+assert_allow "issue #948: echo \$(( 16 >> 2 )) bitwise right shift allows from main cwd" \
+    'echo $(( 16 >> 2 ))' "$WTC_MAIN"
+assert_allow "issue #948: (( (a + 1) > b )) grouped arithmetic allows from main cwd" \
+    '(( (a + 1) > b ))' "$WTC_MAIN"
+assert_allow "issue #948: echo \$(( a > b && c > d )) allows across && inside \$(( ))" \
+    'echo $(( a > b && c > d ))' "$WTC_MAIN"
+assert_allow "issue #948: if ! [[ \"\$a\" > \"\$b\" ]]; then echo hi; fi allows from main cwd" \
+    'if ! [[ "$a" > "$b" ]]; then echo hi; fi' "$WTC_MAIN"
+assert_allow "issue #948: [[ \"\$a\" > \"b ]] c\" ]] with quoted ]] allows from main cwd" \
+    '[[ "$a" > "b ]] c" ]]' "$WTC_MAIN"
+assert_allow "issue #948: { [[ a > b ]]; } brace group allows from main cwd" \
+    '{ [[ a > b ]]; }' "$WTC_MAIN"
+assert_allow "issue #948: echo \"\$([[ \"\$a\" > \"\$b\" ]] && echo yes)\" allows from main cwd" \
+    'echo "$([[ "$a" > "$b" ]] && echo yes)"' "$WTC_MAIN"
+
+# ---- Issue #948 safety floor: real redirections adjacent to, nested inside, or
+# ---- outside closed [[ ]] / (( )) / $(( )) must keep denying, and single `[`
+# ---- is NOT a conditional keyword in bash (`[ a > b ]` really writes `b`).
+assert_deny_tag "issue #948 safety: [[ a > b ]] > <main>/x denies from main cwd" \
+    "[[ a > b ]] > $WTC_MAIN/x" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: [[ a > b ]] > <main>/x denies from worktree cwd" \
+    "[[ a > b ]] > $WTC_MAIN/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: (( a > b )) > <main>/x denies from main cwd" \
+    "(( a > b )) > $WTC_MAIN/x" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: (( a > b )) > <main>/x denies from worktree cwd" \
+    "(( a > b )) > $WTC_MAIN/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: echo \$(( a > b )) > <main>/x denies from worktree cwd" \
+    "echo \$(( a > b )) > $WTC_MAIN/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: x=\$(( a > b )) > <main>/x denies from worktree cwd" \
+    "x=\$(( a > b )) > $WTC_MAIN/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: if [[ \"\$a\" > \"\$b\" ]]; then echo hi > <main>/x; fi denies" \
+    "if [[ \"\$a\" > \"\$b\" ]]; then echo hi > $WTC_MAIN/x; fi" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: if (( a > b )); then echo hi > <main>/x; fi denies" \
+    "if (( a > b )); then echo hi > $WTC_MAIN/x; fi" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: real redirect inside nested \$(...) in \$(( )) denies" \
+    "echo \$(( \$(echo 1 > $WTC_MAIN/x) > 0 ))" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: real redirect inside nested \$(...) in [[ ]] denies" \
+    "[[ \"\$(echo 1 > $WTC_MAIN/x)\" > \"0\" ]]" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: process substitution <(echo 1 > <main>/x) inside [[ ]] denies" \
+    "[[ -r <(echo 1 > $WTC_MAIN/x) ]]" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: process substitution >(tee <main>/x) inside [[ ]] denies" \
+    "[[ -w >(tee $WTC_MAIN/x) ]]" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: [ a > b ] really writes b and denies from main cwd" \
+    '[ a > b ]' "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: test a > b really writes b and denies from main cwd" \
+    'test a > b' "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: [[ in argument position is not a conditional (echo [[ a > <main>/x ]])" \
+    "echo [[ a > $WTC_MAIN/x ]]" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: nested subshell ((echo hi > <main>/x); echo bye) denies" \
+    "((echo hi > $WTC_MAIN/x); echo bye)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: subshell in cmd subst echo \$((echo hi > <main>/x); echo bye) denies" \
+    "echo \$((echo hi > $WTC_MAIN/x); echo bye)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: spaced closing parens (( a > <main>/x ) ) is a subshell and denies" \
+    "(( a > $WTC_MAIN/x ) )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: unclosed [[ fails closed and denies" \
+    "[[ a > $WTC_MAIN/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: unclosed (( fails closed and denies" \
+    "(( a > $WTC_MAIN/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #948 safety: # comment containing \$(( does not mask next line's redirect" \
+    "# \$(( a > b${_NL917}echo hi > $WTC_MAIN/x${_NL917}# ))" "$WTC_WT" "worktree-write-confinement"
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)
