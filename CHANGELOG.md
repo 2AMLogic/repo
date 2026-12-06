@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The guard finds the end of a `$( … )` body behind a `case` pattern, so a case arm inside double quotes no longer hides a command (#1040).** The `git read-tree` index scan and the primary-checkout scan counted parentheses to find the closing `)`, and took the `)` after a `case` pattern for it. In `echo "$(case $x in *) git read-tree HEAD ;; esac)"` the arm stayed inside the double quote, as inert data, and the command was allowed. The body end is now found by one walk, `shell_close()`, shared by the index scan, the `gh … --body` literal rule and the primary-checkout scan. It reads `case`, `in` and `esac` the way bash does, as bare words in command position, and it follows the quotes of the body (#1007). The reported rows ask by default and deny under `REPO_GUARD_GIT_READ_TREE=deny`. `echo "$(echo case in point ; git read-tree HEAD)"` keeps asking, and `echo "$(echo 'case in point')"` stays allowed.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
