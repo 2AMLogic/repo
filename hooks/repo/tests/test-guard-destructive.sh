@@ -5567,6 +5567,29 @@ assert_deny_tag "repo#953: an assignment behind the word is not recorded: then V
 assert_deny_tag "repo#953: a conditional reassignment invalidates a prior path" \
     'V=/tmp/blue; if true; then V=/tmp/green; fi; touch "$V/sample"' \
     "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow "repo#953: a successful redirected assignment establishes the scratch path" \
+    'V=/tmp 2>/dev/null && touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: descriptor duplication also establishes the path for the success chain" \
+    'V=/tmp 2>&1 && : && touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: a combined output redirection preserves a command-local assignment" \
+    'V=/tmp/blue; V=/tmp/green &>/dev/null printf ok; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: a redirection before both assignments preserves their scratch paths" \
+    '2>/dev/null A=/tmp V="/tmp/scratch dir" && touch "$A/sample" "$V/sample"' "$WTC_WT"
+assert_wtc953_deny "repo#953: a resolved redirected assignment still checks the destination" \
+    "V=\"$WTC_MAIN\" 2>&1 && touch \"\$V/sample\"" "$WTC_MAIN/sample"
+assert_allow "repo#953: both paths through a conditional leave the same value" \
+    'V=/tmp; if true; then V="/tmp"; fi; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: exporting the same path in a branch preserves it" \
+    'V=/tmp; if true; then export V=/tmp; fi; touch "$V/sample"' "$WTC_WT"
+assert_deny_tag "repo#953: an assignment that the or-list can skip establishes no path" \
+    'true || V=/tmp 2>/dev/null && touch "$V/sample"' \
+    "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: a success-only binding expires when the conditional list ends" \
+    'false && V=/tmp 2>/dev/null && :; touch "$V/sample"' \
+    "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: a declaration that transforms its operand cannot prove the same path" \
+    'V=/tmp; if true; then declare -u V=/tmp; fi; touch "$V/sample"' \
+    "$WTC_WT" "worktree-write-confinement-unresolved-var"
 assert_deny_tag "repo#953: an assignment-only list invalidates each name even with a spaced RHS" \
     'V=/tmp/blue; if true; then A=$(printf green) V+=/suffix; fi; touch "$V/sample"' \
     "$WTC_WT" "worktree-write-confinement-unresolved-var"

@@ -11441,41 +11441,55 @@ extract_write_targets() {
     # quoted value or substitution together even when it spans T[] tokens.
     # A declaration takes assignment operands; other commands receive their
     # prefix temporarily. With no command the assignments themselves run.
-    function wt_assign_command(T, j, nt, decl,   text, at, words, names, k, m, p, nj, w, name, last, continued) {
+    function wt_assign_command(T, j, nt, decl, direct,   text, at, words, values, k, m, p, nj, w, name, rhs, val, last, continued, plain) {
         text = ""
         for (k = j; k <= nt; k++) {
             at[length(text) + 1] = k
             text = text T[k] " "
         }
-        # qsplit separates a dup at its ampersand. Look through the dup to
-        # decide whether there is a command in the same simple command.
-        # Return its operator here so FL_RPEND can resume the outer walk.
+        # Rejoin redirections split at an ampersand before deciding whether
+        # a command follows. A split dup needs its fd operator reattached.
         for (last = nt; last >= j && T[last] == ""; last--) ;
         continued = (last >= j && T[last] ~ /^[0-9]*[<>]$/ && i < n && SK[i + 1] == "R")
-        if (continued) {
-            sub(/[ \t]+$/, "", text)
-            for (k = i + 1; k <= n && SK[k] == "R"; k++) text = text "&" segs[k]
-        }
+        if (continued) sub(/[ \t]+$/, "", text)
+        for (k = i + 1; k <= n && SK[k] == "R"; k++) text = text "&" segs[k]
         m = shell_words(text, words, 0)
+        plain = !SW_OPEN
         p = 1
         for (k = 1; k <= m;) {
             w = words[k]
             if (match(w, /^[A-Za-z_][A-Za-z0-9_]*\+?=/)) {
                 name = substr(w, 1, RLENGTH - 1)
-                sub(/\+$/, "", name)
-                names[name] = 1
+                rhs = substr(w, RLENGTH + 1)
+                val = static_path_word(rhs, "")
+                if (sub(/\+$/, "", name) || val == UNK || redir_pos(rhs) || index(rhs, ":~") || index(rhs, "$") || index(rhs, BQ))
+                    val = AMBIG
+                if ((name in values) && values[name] != val) val = AMBIG
+                values[name] = val
                 nj = k + 1
             } else {
                 nj = cd_redir_skip(words, k, m)
                 if (nj == k) {
                     if (!decl) return (p in at) ? at[p] : last
+                    # Declaration attributes can transform an otherwise literal value.
+                    if (w !~ /^[A-Za-z_][A-Za-z0-9_]*$/ && w != "--" && !(decl == "export" && w == "-n")) plain = 0
                     nj = k + 1
                 }
-                if (nj < 0) break
+                if (nj < 0) { plain = 0; break }
             }
             while (k < nj) p += length(words[k++]) + 1
         }
-        for (name in names) varmap[name] = AMBIG
+        for (name in values) {
+            # A conditional assignment can be skipped. Retain a binding only
+            # if taking the assignment would leave exactly the same literal.
+            if (plain && (name in varmap) && varmap[name] == values[name]) continue
+            # A new literal from an assignment-only command is available to
+            # its && successors, after its own redirections have succeeded.
+            if (plain && direct && !(name in varmap) && values[name] != AMBIG && \
+                (kb == "N" || kb == "S" || kb == "A") && flow_next_kind(SK, i, n) == "A")
+                wt_on_success[name] = values[name]
+            varmap[name] = AMBIG
+        }
         if (continued) return last
         return (k <= m) ? at[p] : nt + 1
     }
@@ -11485,11 +11499,14 @@ extract_write_targets() {
     # follows them. rpend: this segment continues a bare fd operator that
     # qsplit() cut at the `&` of `2>&1`, so its first word is the dup target
     # and never the command.
-    function wt_cmdword(T, G, n, rpend,   j, j0, nj, w, fh, t) {
+    function wt_cmdword(T, G, n, rpend,   j, j0, nj, w, fh, t, direct) {
         j = 1
         while (j <= n && T[j] == "") j++
         if (rpend) j++
         j0 = j
+        # Only an assignment in the original simple command can establish
+        # a new binding. An assignment behind shell grammar may be skipped.
+        direct = (!rpend && segs[i] !~ /^[ \t]*sudo[ \t]/)
         fh = 0
         while (j <= n) {
             w = T[j]
@@ -11499,8 +11516,13 @@ extract_write_targets() {
             # closing parentheses in the first word of this segment.
             if (j == j0 && FL_WCASE > 0 && !rpend) {
                 t = wt_pat_close(T, G, n, j, 1)
-                if (t > 0) { j = t; continue }
+                if (t > 0) { direct = 0; j = t; continue }
             }
+            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return wt_assign_command(T, j, n, "", direct)
+            nj = cd_redir_skip(T, j, n)
+            if (nj == -1) break
+            if (nj > j) { fh = 0; j = nj; continue }
+            direct = 0
             # A reserved word glued to the operator behind it (`then>f cp ...`,
             # `then(cp ...)`): bash delimits the word at the operator. The word
             # is cut off the token and the operator stays in it, for the
@@ -11564,10 +11586,6 @@ extract_write_targets() {
                 if (FL_WCASE > 0) FL_WCASE--
                 break
             }
-            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return wt_assign_command(T, j, n)
-            nj = cd_redir_skip(T, j, n)
-            if (nj == -1) break
-            if (nj > j) { j = nj; continue }
             break
         }
         return j
@@ -11759,6 +11777,8 @@ extract_write_targets() {
         cur_buf = q_text[q_head]
         curcwd = q_cwd[q_head]
         delete varmap
+        delete wt_on_success
+        delete wt_success_chain
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
@@ -11882,6 +11902,19 @@ extract_write_targets() {
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) curcwd = UNK
+            if (seg != "" && FL_EFF != "R") {
+                if (FL_EFF == "A") {
+                    for (vk in wt_on_success) {
+                        varmap[vk] = wt_on_success[vk]
+                        wt_success_chain[vk] = 1
+                    }
+                } else {
+                    # Outside the && list the assignment may never have run.
+                    for (vk in wt_success_chain) varmap[vk] = AMBIG
+                    delete wt_success_chain
+                }
+                delete wt_on_success
+            }
             if ((i in seg_ps) && seg_ps[i] != "") {
                 n_sp = split(seg_ps[i], sp_ids, " ")
                 for (sj = 1; sj <= n_sp; sj++) {
@@ -11942,7 +11975,7 @@ extract_write_targets() {
                 assignwords[++nassign] = assignword
             }
             segprefix = (nassign > 0)
-            if (declaration || seg == "") {
+            if (declaration || (seg == "" && SK[i + 1] != "R")) {
                 for (j = 1; j <= nassign; j++) record_assign(assignwords[j])
             } else {
                 # A command prefix is temporary. Leave it for wt_cmdword()
@@ -12251,7 +12284,7 @@ extract_write_targets() {
             # steps over stays in toks[] for the redirection scan below.
             CW = wt_cmdword(toks, mtoks, m, rpend)
             if (toks[CW] ~ /^(export|readonly|declare|typeset|local)$/) {
-                wt_assign_command(toks, CW + 1, m, 1)
+                wt_assign_command(toks, CW + 1, m, toks[CW])
             }
             # A bare fd operator that ENDS this segment (`2>`, cut at the `&`
             # of `2>&1`) hands the next segment its dup target as that
