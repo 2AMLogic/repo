@@ -8578,7 +8578,7 @@ function cd_seg_class(mseg,   off, cm, j) {
 # With first_seg and the segment kinds, read from that offset in the original buffer
 # through its first outer separator. SW_LAST includes all the inner fragments.
 # Expose unquoted grouping tokens and collect live arithmetic for path proofs.
-function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
+function shell_words(s, W, first_seg, kinds, split_redirs,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -8626,6 +8626,16 @@ function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q,
         }
         if (lvl == 0 && q == "" && (c == " " || c == "\t")) {
             if (inw) { W[++cnt] = w; w = ""; inw = 0 }
+            continue
+        }
+        # An assignment RHS ends before a glued redirection. Expose the
+        # operator as a separate word so cd_redir_skip can skip its operand.
+        if (split_redirs && !lvl && q == "" && nx != "(" && (c ~ /[<>]/ || (c == "&" && nx == ">"))) {
+            if (inw && (c == "&" || w !~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$/)) W[++cnt] = w
+            match(substr(s, i, 3), /^(&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
+            W[++cnt] = substr(s, i, RLENGTH)
+            i += RLENGTH - 1
+            w = ""; inw = 0
             continue
         }
         inw = 1
@@ -11352,29 +11362,41 @@ extract_write_targets() {
             }
         }
     }
-    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
+    function record_assign(word, bindings, whole_word,   eqpos, vname, vval, vlen, c1, c2) {
         eqpos = index(word, "=")
         if (eqpos < 2) return
         vname = substr(word, 1, eqpos - 1)
         vval = substr(word, eqpos + 1)
+        if (sub(/\+$/, "", vname)) {
+            bindings[vname] = AMBIG
+            return
+        }
         # Non-static RHS -> poison, never store. Checked on the raw value.
         if (index(vval, BQ) > 0 || index(vval, "$") > 0) {
-            varmap[vname] = AMBIG
+            bindings[vname] = AMBIG
             return
         }
         vlen = length(vval)
-        if (vlen >= 2) {
+        if (whole_word) {
+            # The assignment-prefix walk has a complete shell word. Only
+            # inherit a value we can decode literally, including its spaces.
+            if (vval ~ /(^|:)~|[<>]\(/) vval = AMBIG
+            else {
+                vval = cmdword_static(vval)
+                if (CMDW_UNKNOWN || checked_path(vval) == UNK) vval = AMBIG
+            }
+        } else if (vlen >= 2) {
             c1 = substr(vval, 1, 1)
             c2 = substr(vval, vlen, 1)
             if ((c1 == DQ && c2 == DQ) || (c1 == SQ && c2 == SQ)) {
                 vval = substr(vval, 2, vlen - 2)
             }
         }
-        if ((vname in varmap) && varmap[vname] != vval) {
-            varmap[vname] = AMBIG
+        if ((vname in bindings) && bindings[vname] != vval) {
+            bindings[vname] = AMBIG
             return
         }
-        varmap[vname] = vval
+        bindings[vname] = vval
     }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
@@ -11613,15 +11635,48 @@ extract_write_targets() {
     # snapshot_scope(id) — a queued subshell (a process substitution, repo#944,
     # or a command substitution, repo#1015) starts in the cwd of the segment
     # its marker sits in and sees the variables assigned so far.
-    function snapshot_scope(id,   vk, vm_n) {
+    function snapshot_scope(id, bindings,   vk, vm_n) {
         q_cwd[id] = curcwd
         vm_n = 0
-        for (vk in varmap) {
+        for (vk in bindings) {
             vm_n++
             q_vm_k[id, vm_n] = vk
-            q_vm_v[id, vm_n] = varmap[vk]
+            q_vm_v[id, vm_n] = bindings[vk]
         }
         q_vm_n[id] = vm_n
+    }
+    function snapshot_cs(text, bindings,   id) {
+        while (match(text, CS_PATTERN)) {
+            id = cs_id(text)
+            text = substr(text, RSTART + RLENGTH)
+            if (id in cs_owned) {
+                snapshot_scope(id, bindings)
+                delete cs_owned[id]
+            }
+        }
+    }
+    # Assignment RHS expansions see earlier prefix assignments. Command and
+    # declaration arguments expand before those assignments take effect.
+    function snapshot_segment_cs(raw, masked, kind,   words, nwords, j, nj, key, prefix) {
+        if (!index(raw, CSMARK)) return
+        # A line inside a quoted argument can resemble an assignment list.
+        # Only interpret the prefix if its whitespace agrees with the mask
+        # from the whole buffer, which carries quote state across newlines.
+        if (kind != "R" && index(raw, "=") && mask_ws(raw) == masked) {
+            for (key in varmap) prefix[key] = varmap[key]
+            nwords = shell_words(raw, words, 0, SK, 1)
+            for (j = 1; j <= nwords; j++) {
+                nj = cd_redir_skip(words, j, nwords)
+                if (nj < 0) break
+                if (nj > j) { j = nj - 1; continue }
+                if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) break
+                snapshot_cs(words[j], prefix)
+                record_assign(words[j], prefix, 1)
+            }
+        }
+        # Each owned ID is consumed once. Everything outside an assignment
+        # RHS gets the environment from before this simple command.
+        snapshot_cs(raw, varmap)
     }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -11707,8 +11762,7 @@ extract_write_targets() {
         qbuf = qsplit(out_buf)
 
         delete seg_ps
-        delete seg_cs
-        if (has_ps || has_cs) {
+        if (has_ps) {
             n_raw = split(qbuf, raw_segs, "\n")
             for (ri = 1; ri <= n_raw; ri++) {
                 tmp = raw_segs[ri]
@@ -11719,19 +11773,8 @@ extract_write_targets() {
                     }
                     tmp = substr(tmp, RSTART + RLENGTH)
                 }
-                # repo#1015: same mapping for the command-substitution markers,
-                # which stay in the stream until the token split (cs_restore()).
-                tmp = raw_segs[ri]
-                while (has_cs && match(tmp, CS_PATTERN)) {
-                    cid = cs_id(tmp)
-                    if (cid in cs_owned) {
-                        seg_cs[ri] = (seg_cs[ri] == "" ? cid : seg_cs[ri] " " cid)
-                        delete cs_owned[cid]
-                    }
-                    tmp = substr(tmp, RSTART + RLENGTH)
-                }
             }
-            if (has_ps) gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
+            gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
         }
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
@@ -11795,7 +11838,7 @@ extract_write_targets() {
                 n_sp = split(seg_ps[i], sp_ids, " ")
                 for (sj = 1; sj <= n_sp; sj++) {
                     pid = sp_ids[sj] + 0
-                    snapshot_scope(pid)
+                    snapshot_scope(pid, varmap)
                 }
             }
             # repo#1015: a command substitution is a subshell of the caller,
@@ -11803,12 +11846,7 @@ extract_write_targets() {
             # cwd as it stands now (a cd in this segment has not happened yet)
             # and the variables assigned so far. Its body is judged when its
             # queue slot comes up and never flows back into this stream.
-            if ((i in seg_cs) && seg_cs[i] != "") {
-                n_cs = split(seg_cs[i], cs_ids, " ")
-                for (sj = 1; sj <= n_cs; sj++) {
-                    snapshot_scope(cs_ids[sj] + 0)
-                }
-            }
+            if (has_cs) snapshot_segment_cs(segs[i], wsegs[i], SK[i])
             kb = FL_EFF
             if (seg == "") continue
             flow_track(seg)
@@ -11843,7 +11881,7 @@ extract_write_targets() {
                 assignword = substr(seg, 1, RLENGTH)
                 seg = substr(seg, RLENGTH + 1)
                 sub(/[ \t]+$/, "", assignword)
-                record_assign(assignword)
+                record_assign(assignword, varmap)
                 segprefix = 1
             }
             # A segment that was NOTHING but assignments writes nothing.

@@ -11101,6 +11101,33 @@ assert_deny_tag_target "#1015: an outer literal assignment resolves the inner cd
 assert_allow "#1015: the same resolution into the worktree allows" \
     "V=\"$WTC1015_WT\"; echo \"\$(cd \"\$V\" && echo x > ok.sh)\"" "$WTC1015_WT"
 
+# Bash expands assignment right-hand sides from left to right. Command
+# arguments (including declaration arguments) expand before prefix assignments.
+assert_allow '#1015: a $() assignment sees the directory assigned to its left' \
+    'REPORT_DIR=/tmp RESULT=$(touch "$REPORT_DIR/report.txt")' "$WTC1015_WT"
+assert_allow '#1015: a backtick assignment sees the earlier directory for cd' \
+    'REPORT_DIR=/tmp RESULT=`cd "$REPORT_DIR" && touch report.txt`' "$WTC1015_WT"
+assert_allow '#1015: a backtick RHS sees a binding between two substitutions' \
+    'FIRST=$(printf label) REPORT_DIR=/tmp SECOND=`touch "$REPORT_DIR/report.txt"`' "$WTC1015_WT"
+assert_allow '#1015: a quoted directory with spaces survives an assignment prefix' \
+    'REPORT_DIR="/tmp/report dir" RESULT=$(touch "$REPORT_DIR/report.txt") true' "$WTC1015_WT"
+assert_allow '#1015: a redirection between assignments preserves RHS order' \
+    'REPORT_DIR=/tmp </dev/null RESULT=$(touch "$REPORT_DIR/report.txt")' "$WTC1015_WT"
+assert_deny_tag_target '#1015: a glued redirect is outside the value inherited by an append RHS' \
+    "REPORT_DIR=\"$WTC1015_MAIN/report dir\"</dev/null RESULT+=\$(touch \"\$REPORT_DIR/report.txt\")" "$WTC1015_WT" \
+    "worktree-write-confinement" "$WTC1015_MAIN/report dir/report.txt"
+assert_deny_tag_target '#1015: an assignment RHS resolves a protected directory exactly' \
+    "REPORT_DIR=\"$WTC1015_MAIN\" RESULT=\$(touch \"\$REPORT_DIR/report.txt\")" "$WTC1015_WT" \
+    "worktree-write-confinement" "$WTC1015_MAIN/report.txt"
+assert_deny_tag '#1015: an assignment to the right is invisible in an earlier $()' \
+    'RESULT=$(touch "$REPORT_DIR/report.txt") REPORT_DIR=/tmp' "$WTC1015_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag '#1015: a backtick assignment cannot see its own new value or a later directory' \
+    'REPORT_DIR=`touch "$REPORT_DIR/report.txt"` REPORT_DIR=/tmp' "$WTC1015_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag '#1015: an ordinary argument expands before the prefix assignments' \
+    'REPORT_DIR=/tmp printf %s "$(touch "$REPORT_DIR/report.txt")"' "$WTC1015_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag '#1015: declaration arguments expand together' \
+    'export REPORT_DIR=/tmp RESULT=$(touch "$REPORT_DIR/report.txt")' "$WTC1015_WT" "worktree-write-confinement-unresolved-var"
+
 # ---- (h) Nesting: a substitution inside a body gets that body's cwd, and a
 # ---- body inside a process substitution gets the same treatment.
 assert_deny_tag_target "#1015: the inner cd is tracked one level down" \
