@@ -1561,12 +1561,20 @@ resolve_default_branch() {
 # it:
 #   - SKIPS backslash-escaped quotes (`\"` is literal text, never a real close);
 #   - returns 0 — meaning "do not record a close, walk the span the legacy way" —
-#     when no unescaped candidate exists, or when the candidate directly follows
-#     a backslash run (`\\"`). There the escaped BACKSLASH makes the pairing
-#     genuinely ambiguous (the quote is real, but the shell re-parses quoting
-#     inside `$( )`), and recording it would end the span at a position the
-#     legacy walk pairs differently — the one direction that can lose a segment
-#     boundary. Returning 0 reproduces the pre-#113 walk for that span exactly.
+#     when no unescaped candidate exists;
+#   - RECORDS a candidate that directly follows a backslash run of EVEN parity
+#     (repo#982). It used to return 0 there too, calling the pairing ambiguous.
+#     It is not: the loop above has already established that the quote is
+#     unescaped and sits at the opener-s own depth, so it is the real close.
+#     Refusing to record it handed that close to the legacy walk, whose opener
+#     test accepts any unescaped quote. The REAL close then opened a bogus span
+#     that paired with a later quote, and the inert branch copied everything
+#     between the two verbatim. For
+#         echo "$(id)BSBS" && cp /tmp/s <main>/e.sh; echo "z"
+#     (BSBS = two backslash bytes) `&&` and `;` never split, `cp` was never a
+#     command word, and the write into the main checkout that bash performs was
+#     ALLOWED. Only an EVEN run can reach that point: an odd one is escaped, and
+#     the loop above has already skipped it.
 #   - for a DOUBLE-quoted span (`qc == dqc`), also SKIPS a same-kind quote that
 #     sits at a DEEPER `$( )`/backtick substitution nesting depth than the
 #     opening quote itself (#453). A `"` nested one substitution level below the
@@ -1582,12 +1590,17 @@ resolve_default_branch() {
 #     no expansion of any kind, so a `$(` appearing between them is inert LITERAL
 #     text with no bearing on where the span ends, and depth-filtering it would
 #     wrongly skip the correct (and only) close.
-# Every use of THESE HELPERS is narrowing: treating something as
-# escaped/ambiguous/depth-mismatched only falls back to (or stays in)
-# separator-ACTIVE segmentation. That is a property of the helpers, not an
-# unconditional property of the lexers — see the KNOWN LIMIT note on the
-# inert-span branch (#130) for the one shape where correcting the active-span
-# pairing lets a STRAY unmatched quote pair differently than it did before #113.
+# Every use of THESE HELPERS is narrowing: treating something as escaped or
+# depth-mismatched only falls back to (or stays in) separator-ACTIVE
+# segmentation, and recording a real close resumes ordinary walking right after
+# it. That is a property of the helpers, not an unconditional property of the
+# lexers — see the KNOWN LIMIT note on the inert-span branch (#130) for the one
+# shape where correcting the active-span pairing lets a STRAY unmatched quote
+# pair differently than it did before #113. The even-run close (repo#982) joins
+# that corrected pairing: for
+#     echo "$(id)BSBS" " ; <destructive> ; echo "trailing"
+# the stray quote now pairs with the later one, exactly as it already did for
+# the same command WITHOUT the backslash — an odd quote count bash rejects.
 #
 # Lives in its own awk source string, prepended to BOTH lexer sources, so
 # qsplit() and ml_segment() share ONE definition and cannot drift (#113).
@@ -1785,7 +1798,6 @@ function trusted_close(s, n, ci, qc, dqc, d, dep0,   j) {
             if (substr(s, j, 1) == qc && (qc != dqc || d[j] == dep0)) { ci = j; break }
         }
     }
-    if (ci > 1 && substr(s, ci - 1, 1) == "\\") return 0
     return ci
 }
 '
@@ -1875,14 +1887,14 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # was swallowed as bogus inert text.
 # The token VALUES are preserved verbatim (unlike a redaction approach), so
 # extract_rm_targets still sees the real `rm` targets. Best-effort like
-# strip_literal_text(): where a BACKSLASH makes the quote pairing ambiguous both
-# lexers resolve it in the one direction that keeps separators ACTIVE, so the
-# result can only gain segment boundaries, never lose them (#113):
+# strip_literal_text(): where a BACKSLASH touches the quote pairing both lexers
+# follow bash parity, so the result can only gain segment boundaries, never
+# lose them (#113, repo#982):
 #   - a backslash-escaped quote (`\"`) never OPENS a span — it is literal text —
 #     so it can no longer start a bogus inert run that swallows real separators;
 #   - the close index an ACTIVE span records is resolved by trusted_close():
-#     escaped candidates are skipped, and an ambiguous one (`\\"`) records
-#     nothing at all so that span is walked exactly the legacy way;
+#     escaped candidates are skipped, and every other one is recorded, a quote
+#     behind an EVEN backslash run included (repo#982; it is the real close);
 #   - an unterminated quote advances ONE character with separators still active
 #     (both lexers) instead of swallowing the remainder of the buffer.
 # For every command the shell can actually PARSE, none of these widens a deny
@@ -2187,7 +2199,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             # REMEMBER where the span really ENDS (#113) so the char-walk does not
             # re-read that quote as a NEW opener — which used to swallow
             # everything after the span. `trusted_close()` resolves the real close
-            # (skipping backslash-escaped quotes, refusing an ambiguous one, and —
+            # (skipping backslash-escaped quotes and —
             # for a double-quoted span — refusing a same-kind quote nested at a
             # DEEPER substitution depth, #453); see the ml_segment() copy of this
             # guard for the full rationale — both lexers share the defect and
@@ -2527,11 +2539,14 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
         # their own close) resumes correct segmentation right after the real close
         # while leaving in-span matching exactly as it was.
         #
-        # The close index is only authoritative when a BACKSLASH did not make the
-        # pairing ambiguous — see the escaped-quote rules in the shared header
-        # above and the three escape-aware branches below. With those in place
-        # this produces MORE segment boundaries than before for every command the
-        # shell can PARSE, so it cannot turn an existing deny into an allow there.
+        # The close index is authoritative: trusted_close() records only an
+        # unescaped same-kind quote at the opener-s own depth, including one
+        # that follows an EVEN backslash run (repo#982; an odd run is an
+        # escaped quote and is skipped). See the escaped-quote rules in the
+        # shared header above and the three escape-aware branches below. With
+        # those in place this produces MORE segment boundaries than before for
+        # every command the shell can PARSE, so it cannot turn an existing deny
+        # into an allow there.
         #
         # KNOWN LIMIT (#130) — it is NOT an unconditional guarantee. Correcting
         # the pairing also frees a STRAY unmatched quote sitting after the span to

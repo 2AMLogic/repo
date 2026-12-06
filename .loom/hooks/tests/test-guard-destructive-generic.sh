@@ -450,5 +450,101 @@ assert_shell_accepts "#447/#453: nested shape C is parseable" "$_Q447_NC"
 assert_deny "#447/#453: nested shape C (/etc target, cat inner command) denies" "$_Q447_NC"
 
 echo ""
+echo "=== active quoted span closed after an escaped backslash (repo#982, direct fallback coverage) ==="
+echo ""
+# `"$(id)\\"` is a double-quoted command substitution whose real close follows
+# an escaped backslash; everything after that close is live shell. The
+# CANONICAL guard allowed `echo "$(id)\\" && cp /tmp/src.txt <main>/e.sh; echo
+# "z"`: its trusted_close() recorded no close for a candidate behind a
+# backslash run, so the real close re-opened a bogus span that paired with a
+# later quote and swallowed the write. repo#982 requires both installations to
+# give this family the same verdicts, so these cases run the SAME rows directly
+# against THIS vendored file.
+#
+# No parser change was needed here. This qsplit() is a single-pass walk that
+# consumes an active span up to the close it already located and emits that
+# close literally (#6472), so it never re-opened the span. The cases pin that,
+# so the two guards cannot drift apart on the family. The fallback logs its
+# decisions under the legacy LOOM_ names only, so the tag assertion sets those.
+read -r WTC982F_MAIN WTC982F_WT <<< "$(make_wt_confinement_repo)"
+
+# Assert a deny AND the tag the fallback logged AND, when given, the
+# destination its reason names.
+assert_deny_tag_target() {
+    local desc="$1" cmd="$2" cwd="$3" want_tag="$4" want_target="${5:-}"
+    local logdir log out decision tag reason ok
+    logdir="$(mktemp -d)"
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$log" "$HOOK" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null) || decision=""
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null) || reason=""
+    rm -rf "$logdir"
+    ok=0
+    if [[ "$decision" == "deny" && "$tag" == "$want_tag" ]]; then
+        if [[ -z "$want_target" || "$reason" == *"$want_target"* ]]; then ok=1; fi
+    fi
+    if [[ "$ok" == "1" ]]; then
+        pass "$desc"
+    else
+        fail "$desc (expected deny / tag '$want_tag'${want_target:+ naming '$want_target'}, got: '$decision' / tag '$tag' / reason '${reason:0:160}')"
+    fi
+}
+
+# (a) The six protected writes: deny, tagged worktree-write-confinement, and
+# the reason names the primary-checkout destination.
+assert_deny_tag_target "#982: \"\$(id)\\\\\" then && cp into main denies naming the destination" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT" \
+    "worktree-write-confinement" "$WTC982F_MAIN/e.sh"
+assert_deny_tag_target "#982: \"\$(id)\\\\\" then && a piped tee into main denies naming the destination" \
+    "echo \"\$(id)\\\\\" && echo x | tee $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT" \
+    "worktree-write-confinement" "$WTC982F_MAIN/e.sh"
+assert_deny_tag_target "#982: the backtick spelling of the same shape denies naming the destination" \
+    "echo \"\`id\`\\\\\" && cp /tmp/src.txt $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT" \
+    "worktree-write-confinement" "$WTC982F_MAIN/e.sh"
+assert_deny_tag_target "#982: the shape in an assignment RHS denies naming the destination" \
+    "x=\"\$(id)\\\\\" && cp /tmp/src.txt $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT" \
+    "worktree-write-confinement" "$WTC982F_MAIN/e.sh"
+assert_deny_tag_target "#982: two escaped backslashes before the close deny naming the destination" \
+    "echo \"\$(id)\\\\\\\\\" && cp /tmp/src.txt $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT" \
+    "worktree-write-confinement" "$WTC982F_MAIN/e.sh"
+assert_deny_tag_target "#982: the ANSI-C spelling of the same shape denies naming the destination" \
+    "\$'\$(id)\\\\' ; cp /tmp/src.txt $WTC982F_MAIN/e.sh; echo 'z'" "$WTC982F_WT" \
+    "worktree-write-confinement" "$WTC982F_MAIN/e.sh"
+
+# (b) The lifecycle case receives a lifecycle denial.
+assert_deny_tag_target "#982: a lifecycle command after the shape receives a lifecycle denial" \
+    "echo \"\$(id)\\\\\" ; halt; echo \"z\"" "$WTC982F_WT" "lifecycle"
+
+# (c) The five deny controls keep denying.
+assert_deny "#982 control: ACTIVE span with no backslash before its close denies" \
+    "echo \"\$(id)x\" && cp /tmp/src.txt $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT"
+assert_deny "#982 control: inert span with a plain escaped backslash denies" \
+    "echo \"a\\\\\" && cp /tmp/src.txt $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT"
+assert_deny "#982 control: the shape with no later quote denies" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982F_MAIN/e.sh" "$WTC982F_WT"
+assert_deny "#982 control: an escaped quote after the substitution denies" \
+    "echo \"\$(id)\\\\\\\"\" && cp /tmp/src.txt $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT"
+assert_deny "#982 control: the > spelling after the shape denies" \
+    "echo \"\$(id)\\\\\" && echo x > $WTC982F_MAIN/e.sh; echo \"z\"" "$WTC982F_WT"
+
+# (d) The benign allow controls keep allowing.
+assert_allow "#982: a plain escaped backslash in an inert span is allowed" \
+    'echo "a\\"' "$WTC982F_WT"
+assert_allow "#982: an ACTIVE span with no backslash before its close is allowed" \
+    'echo "$(id)x"' "$WTC982F_WT"
+assert_allow "#982: the shape with no write idiom at all is allowed" \
+    "echo \"\$(id)\\\\\" && echo \"z\"" "$WTC982F_WT"
+assert_allow "#982: the shape cp-ing INSIDE the acting worktree is allowed" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982F_WT/ok.sh; echo \"z\"" "$WTC982F_WT"
+assert_allow "#982: the shape writing to /tmp scratch is allowed" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt /tmp/loom-982-scratch.txt; echo \"z\"" "$WTC982F_WT"
+
+git -C "$WTC982F_MAIN" worktree remove --force "$WTC982F_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC982F_MAIN" && "$WTC982F_MAIN" != "/" && -d "$WTC982F_MAIN" ]]; then
+    rm -rf "$WTC982F_MAIN"
+fi
+
+echo ""
 echo "=== $PASS/$TOTAL passed ==="
 [[ "$FAIL" -eq 0 ]]

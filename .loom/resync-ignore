@@ -99,3 +99,26 @@
 # rjwalters/loom#13680. Do not patch the vendored `resync-installed.sh` here.
 # ---------------------------------------------------------------------------
 hooks/guard-destructive-generic.sh
+
+# ---------------------------------------------------------------------------
+# hooks/tests/test-guard-destructive-generic.sh
+#   — repo#982
+#
+# WHY THIS IS PINNED
+#
+# This suite was authored HERE: repo#305 (PR #309) created it and repo#317,
+# repo#331 and repo#447 extended it. It tests the vendored fallback guard pinned
+# just above and is not a copy of anything Loom's `defaults/` ships, so a
+# resync has nothing to refresh it from. Since #7995, though, the installed-file
+# write guard denies every agent edit to an UNPINNED path under `.loom/hooks/`,
+# and repo#982 requires direct fallback coverage in this file: the same rows the
+# canonical suite gains, asserted against the vendored guard (decision tag,
+# named primary-checkout destination, lifecycle denial). The pin is the repo
+# declaring the file its own, which is what turns that denial off for this one
+# file. Four earlier PRs edited it in place before that guard existed.
+#
+# The pin changes nothing about which guard the dispatcher selects, nor how
+# resync treats any other file. It can be retired if the file is ever upstreamed
+# to rjwalters/loom's `defaults/hooks/tests/`.
+# ---------------------------------------------------------------------------
+hooks/tests/test-guard-destructive-generic.sh
