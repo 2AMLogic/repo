@@ -501,14 +501,24 @@ GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$color_config" with_config_override 0 '
 # file, so it cannot preserve checkout evidence either -- whatever its case,
 # whatever it rewrites, and even when it is merely unlisted. Git refuses to
 # read a malformed pair at all, which fails closed the same way.
+# repo#963: each ask below is read with isolation disabled. From this managed
+# worktree an unproven -C binding leaves the destination unknown, which the
+# checkout-write confinement denies outright on the default settings (pinned
+# after the loop); the force-op ask is what these controls are about.
 for injected_pair in 'core.hooksPath=/nonexistent' 'Core.HooksPath=/nonexistent' \
     'core.fsmonitor=fixture' 'core.sshCommand=fixture' 'foo.bar=true' \
     'url.https://example.invalid/.insteadOf=origin' 'include.path=/nonexistent'; do
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null REPO_GUARD_WORKTREE_ISOLATION=0 with_config_override 1 \
         "${injected_pair%%=*}" "${injected_pair#*=}" assert_ask_reason_matches \
-        "a GIT_CONFIG pair injecting ${injected_pair%%=*} cannot preserve checkout evidence" \
+        "a GIT_CONFIG pair injecting ${injected_pair%%=*} cannot preserve checkout evidence (isolation off)" \
         "$recovery_command" 'branch it acts on is unknown' "$FORCE_DETACHED_WT"
 done
+# repo#963: the same unproven binding, isolation on (the default) -- the
+# destination of the reset cannot be resolved, so it fails closed as a deny.
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 \
+    core.hooksPath /nonexistent assert_deny \
+    "repo#963: a GIT_CONFIG pair injecting core.hooksPath leaves the destination unknown and denies" \
+    "$recovery_command" "$FORCE_DETACHED_WT"
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override abc '' '' assert_ask \
     "a malformed GIT_CONFIG_COUNT cannot preserve checkout evidence" \
     "$recovery_command" "$FORCE_DETACHED_WT"
@@ -521,8 +531,8 @@ GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 credent
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" assert_allow \
     "a GIT_CONFIG_PARAMETERS entry with user.useConfigOnly preserves the saved checkout" \
     "$recovery_command" "$FORCE_DETACHED_WT"
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'core.hooksPath'='/nonexistent'" assert_ask_reason_matches \
-    "a GIT_CONFIG_PARAMETERS entry injecting core.hooksPath cannot preserve checkout evidence" \
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null REPO_GUARD_WORKTREE_ISOLATION=0 GIT_CONFIG_PARAMETERS="'core.hooksPath'='/nonexistent'" assert_ask_reason_matches \
+    "a GIT_CONFIG_PARAMETERS entry injecting core.hooksPath cannot preserve checkout evidence (isolation off)" \
     "$recovery_command" 'branch it acts on is unknown' "$FORCE_DETACHED_WT"
 assert_allow "force-op:detached + \$(pwd) capture (#9885): braced \${WORKTREE_ABS} form with NO preceding cd also resolves and allows" \
     "WORKTREE_ABS=\"\$(pwd)\"
@@ -635,8 +645,14 @@ git -C \"\$WORKTREE_ABS\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
 # Control: a $(cat <file>) capture with NO preceding same-command `cd` (curcwd
 # is only the hook's own default invocation cwd, never proven) must NOT be
 # guessed -- stays fail-closed, still asks, mirroring the #6724 $(pwd) control.
-assert_ask "force-op:detached + \$(cat <file>) capture (#7532): \$(cat <file>) with NO preceding cd stays fail-closed, still asks" \
-    "WORKTREE_ABS=\$(cat $FORCE_7532_CATFILE)
+# repo#963: from this managed worktree the unproven binding leaves the
+# destination unknown, which the checkout-write confinement denies outright on
+# the default settings; the force-op ask is read with isolation disabled.
+assert_ask_env "force-op:detached + \$(cat <file>) capture (#7532): \$(cat <file>) with NO preceding cd stays fail-closed, still asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "WORKTREE_ABS=\$(cat $FORCE_7532_CATFILE)
+git -C \"\$WORKTREE_ABS\" reset --hard origin/main" "$FORCE_DETACHED_WT"
+assert_deny_env "repo#963: \$(cat <file>) with NO preceding cd leaves the destination unknown and denies" \
+    "" "WORKTREE_ABS=\$(cat $FORCE_7532_CATFILE)
 git -C \"\$WORKTREE_ABS\" reset --hard origin/main" "$FORCE_DETACHED_WT"
 
 # Control: this fix is scoped to the literal `cat <file>` substitution only --
@@ -1039,8 +1055,13 @@ assert_ask "repo#16496: a proven \$VAR is forgotten after eval, so a later -C \"
     "DOCS_WT=\"$FORCE_DETACHED_WT\"
 eval 'DOCS_WT=/somewhere/else'
 git -C \"\$DOCS_WT\" reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
-assert_ask "repo#16496: \$VAR captured by \$(pwd) after cd back to the primary checkout (not a managed worktree) still asks" \
-    "cd $FORCE_DETACHED_WT_REPO && WT=\$(pwd) && git -C \"\$WT\" reset --hard origin/main" "$FORCE_DETACHED_WT"
+# repo#963: the ask is read with isolation disabled -- on the default settings
+# the destination resolves to the PRIMARY checkout, which the checkout-write
+# confinement denies from the managed worktree (pinned beside it).
+assert_ask_env "repo#16496: \$VAR captured by \$(pwd) after cd back to the primary checkout (not a managed worktree) still asks (isolation off)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "cd $FORCE_DETACHED_WT_REPO && WT=\$(pwd) && git -C \"\$WT\" reset --hard origin/main" "$FORCE_DETACHED_WT"
+assert_deny_env "repo#963: \$VAR captured by \$(pwd) after cd back to the primary checkout resolves there and denies as confinement" \
+    "" "cd $FORCE_DETACHED_WT_REPO && WT=\$(pwd) && git -C \"\$WT\" reset --hard origin/main" "$FORCE_DETACHED_WT"
 
 # Rebound / shadowed $VAR must forget its earlier proven value (repo#887 review).
 # Glued redirections, here-strings, array subscripts, glued builtin flags,

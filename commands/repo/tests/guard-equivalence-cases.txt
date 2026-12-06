@@ -349,6 +349,19 @@ wt:git -c 'user.name=a b' -C {{MAIN}} reset --hard
 wt:git -C $(cd {{MAIN}} && pwd) reset --hard
 wt:echo "git -C '{{MAIN}}' reset --hard"
 
+# ── checkout-write confinement (repo#963) ─────────────────────────────────
+# A git subcommand that rewrites the work tree it resolves, aimed at the main
+# checkout from a managed worktree, takes the worktree-write-confinement deny
+# ahead of the force-op and stash asks. The vendored copy has no such rule: it
+# allows the four subcommands it never judged and only asks for the two its
+# own scans already covered. The inspection-only control is equal in both.
+wt:git -C {{MAIN}} pull
+wt:git -C {{MAIN}} merge develop
+wt:git -C {{MAIN}} checkout develop
+wt:git -C {{MAIN}} apply /tmp/p.diff
+wt:git -C {{MAIN}} stash pop
+wt:git -C {{MAIN}} apply --check /tmp/p.diff
+
 # ── cd behind a leading redirection / with options (repo#604) ─────────────
 wt:cd /tmp; >/dev/null cd {{MAIN}}; echo hi > out.log
 wt:cd /tmp; cd -P {{MAIN}}; echo hi > out.log
