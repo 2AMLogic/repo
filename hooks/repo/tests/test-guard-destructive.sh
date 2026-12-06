@@ -5561,6 +5561,26 @@ _c1002=""
 for _i in $(seq -w 1 19); do _c1002+="echo x >! /tmp/wtc-1002-a${_i}.txt; "; done
 assert_deny_tag "issue #1002 floor: a cp into the main checkout after nineteen '>!' targets still denies" \
     "${_c1002}cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+# Under SIGPIPE=SIG_IGN (GitHub Actions runners, Node.js, Claude Code), the
+# second pass must not write to a pipe already closed by a 20-line consumer:
+# BSD awk (macOS) and mawk emit an I/O error to stderr that breaks JSON parsing.
+_sigpipe_logdir=$(mktemp -d 2>/dev/null)
+_sigpipe_out=$( (trap '' PIPE; make_input "${_c1002}cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" \
+    | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$_sigpipe_logdir/decisions.log" "$GUARD" 2>&1) ) || true
+_sigpipe_dec=$(printf '%s\n' "$_sigpipe_out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null) || _sigpipe_dec="INVALID_JSON"
+_sigpipe_tag=$(tail -1 "$_sigpipe_logdir/decisions.log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || _sigpipe_tag=""
+rm -rf "$_sigpipe_logdir"
+TOTAL=$((TOTAL + 1))
+if [[ "$_sigpipe_dec" == "deny" && "$_sigpipe_tag" == "worktree-write-confinement" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: issue #1002 floor: nineteen '>!' targets under SIGPIPE=SIG_IGN emits clean deny JSON without stderr"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: issue #1002 floor: nineteen '>!' targets under SIGPIPE=SIG_IGN emits clean deny JSON without stderr"
+    echo -e "       Expected: deny / tag 'worktree-write-confinement'"
+    echo -e "       Got: '$_sigpipe_dec' / tag '$_sigpipe_tag' (raw: $_sigpipe_out)"
+fi
+unset _sigpipe_logdir _sigpipe_out _sigpipe_dec _sigpipe_tag
 unset _c1002 _i
 assert_allow "issue #1002: relative target inside the acting worktree allows" \
     "echo x >! ./wtc-1002-scratch.txt" "$WTC_WT"

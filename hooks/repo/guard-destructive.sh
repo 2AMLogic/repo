@@ -12138,6 +12138,39 @@ extract_write_targets() {
         }
         }
     }'
+    # Optional 3rd arg: cap emitted target lines here instead of piping to
+    # `| head -20`. Under SIGPIPE=SIG_IGN (GitHub Actions runners, Node.js,
+    # Claude Code), a downstream `head -20` closes the pipe once pass 1 emits
+    # 20 targets and leaves pass 2 writing to a closed pipe; BSD awk (macOS)
+    # and mawk then print an I/O error to stderr, corrupting the hook's JSON
+    # output stream when callers capture stderr alongside stdout. Capping in
+    # the function prevents early pipe closure and skips the second awk fork
+    # once the cap is already filled.
+    local limit="${3:-0}"
+    if [[ "$limit" -gt 0 ]]; then
+        local out line count=0
+        out=$(printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$prog") || out=""
+        if [[ -n "$out" ]]; then
+            while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                printf '%s\n' "$line"
+                count=$((count + 1))
+                if [[ "$count" -ge "$limit" ]]; then return 0; fi
+            done <<< "$out"
+        fi
+        if [[ "$write_scan" == *'>!'* ]]; then
+            out=$(printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v bang_pass=1 "$prog") || out=""
+            if [[ -n "$out" ]]; then
+                while IFS= read -r line; do
+                    [[ -z "$line" ]] && continue
+                    printf '%s\n' "$line"
+                    count=$((count + 1))
+                    if [[ "$count" -ge "$limit" ]]; then return 0; fi
+                done <<< "$out"
+            fi
+        fi
+        return 0
+    fi
     printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$prog"
     if [[ "$write_scan" == *'>!'* ]]; then
         printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v bang_pass=1 "$prog"
@@ -13036,7 +13069,7 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" 20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
@@ -14103,7 +14136,7 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
         if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* ]] && \
            printf '%s' "$COMMAND_NO_COMMENT" | grep -qE '(\.cargo/config(\.toml)?|config\.toml)'; then
             _TMPFS_CARGO_CONFIG_WRITE=""
-            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | head -20)" || _TMPFS_WRITE_TARGETS=""
+            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" 20)" || _TMPFS_WRITE_TARGETS=""
             while IFS=$'\037' read -r _wcwd _wtarget; do
                 [[ -n "$_wtarget" ]] || continue
                 # repo#600: an unknown cwd still ends in the target-s own
