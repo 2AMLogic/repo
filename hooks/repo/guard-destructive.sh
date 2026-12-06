@@ -11743,7 +11743,12 @@ extract_write_targets() {
             # recognizer (see COMMAND-WORD RECOGNITION further down). The
             # naive `NAME=[^ \t]*` strip splits `X=$(basename $F) cmd` inside
             # the substitution; skip_assign_words() does not.
-            cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            # qsplit leaves the operand of >& in the following segment. Give
+            # the command classifier a complete redirection so a leading >&
+            # alone cannot make the working directory unknown.
+            cdview = substr(wsegs[i], origlen - length(seg) + 1)
+            if (amp_gt_before(i + 1)) cdview = cdview "1"
+            cdk = cd_seg_class(cdview)
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CDW_ARG : ""
 
