@@ -11041,6 +11041,16 @@ assert_deny "#1022: jq is the same sink" \
 # ---- never runs.
 assert_allow "#1022: a quoted hash is not a comment" \
     'echo "a # b"'
+# Review regressions: prefixes must not change the verdict on the control.
+_1022_CTRL='echo a # '"r"'m -rf /'
+assert_allow "#1022: control after a single-line \${…} expansion" \
+    "echo \${value:-first second}${_1022_NL}${_1022_CTRL}"
+assert_allow "#1022: control after a multiline \${…} expansion" \
+    "echo \${value:-first${_1022_NL}second}${_1022_NL}${_1022_CTRL}"
+assert_allow "#1022: control after a plain comment on an earlier command" \
+    "true # note${_1022_NL}${_1022_CTRL}"
+assert_allow "#1022: control after a comment carrying an opening \${ on a non-sink" \
+    "true # \${${_1022_NL}${_1022_CTRL}"
 assert_allow "#1022: a trailing comment quoting a recursive-force delete is inert" \
     'echo a # rm -rf /'
 assert_allow "#1022: ...with a single quote in the comment" \

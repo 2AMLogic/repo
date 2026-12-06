@@ -4974,7 +4974,7 @@ strip_datasink_literals() {
             if (c == "#" && bd[0] == 0 && comment_opener(s, i)) break
             if (c == "$" && substr(s, i + 1, 1) == "{" && !bs_escaped(s, i)) pexp_open(sdep[i], bd)
             else if (c == "}" && !bs_escaped(s, i)) pexp_close(sdep[i], bd)
-            if (c == ";" || c == "&" || c == "|" || c == "\n") break
+            if (c == ";" || c == "&" || c == "|" || (c == "\n" && bd[0] == 0)) break
             out = out c
         }
         return out
@@ -5085,7 +5085,12 @@ strip_datasink_literals() {
         while (i <= n) {
             c = C[i]
             # A shell separator resets to command-word position.
-            if (c == ";" || c == "&" || c == "|" || c == "\n") {
+            # A newline inside an open unquoted `${…}` is argument text, not a
+            # separator: the expansion is one word, so resetting to
+            # command-word position would read `second}` of
+            # `${v:-first<NL>second}` as a command token and skip its closing
+            # brace, leaving the stack open (repo#1022 review).
+            if (c == ";" || c == "&" || c == "|" || (c == "\n" && bd[0] == 0)) {
                 out = out c; i++; atcmd = 1; sink = 0; redir = 0; continue
             }
             # Leading whitespace is copied without leaving command-word position.
@@ -5101,6 +5106,17 @@ strip_datasink_literals() {
             # cp, mv and sed -i confine quoted targets correctly because they
             # are not data sinks.
             if (c == ">") { out = out c; i++; redir = 1; continue }
+            # Comment handling (repo#1022). Any unquoted comment is consumed to
+            # the end of its physical line so its text never reaches the brace
+            # tracker below (`true # ${` must not open an expansion). Inside a
+            # data sink the text is redacted; elsewhere it is copied verbatim,
+            # so the downstream scans still see it. Gated on an EMPTY brace
+            # stack: inside an unquoted `${…}` a hash is argument text. The
+            # newline is left for the separator branch.
+            if (c == "#" && bd[0] == 0 && comment_opener(s, i)) {
+                while (i <= n && C[i] != "\n") { out = out (sink ? "X" : C[i]); i++ }
+                continue
+            }
             # Command-word position: read the first token and classify it.
             if (atcmd) {
                 atcmd = 0
@@ -5153,10 +5169,6 @@ strip_datasink_literals() {
             # argument text, not a comment (pexp_open below). The comment
             # needs no live-substitution floor — `$(` and a backtick inside it
             # are comment text, not expansions.
-            if (c == "#" && sink && bd[0] == 0 && comment_opener(s, i)) {
-                while (i <= n && C[i] != "\n") { out = out "X"; i++ }
-                continue
-            }
             # Mid-command: a quoted span is redacted only inside a data sink.
             #
             # A BACKSLASH-ESCAPED quote never OPENS a span (#548) — the same
