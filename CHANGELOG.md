@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The guard's primary-checkout rule fires on a quoted command word (#916).** `"git" commit -m z`, `'git' commit -m z`, `git "commit" -m z` and `"gh" pr checkout 7` were allowed in a workspace's primary checkout during an agent step while their bare spellings are denied: the shell removes the quotes before it looks the command up, so they are the same commands. Two things missed them, so neither was a record: the rule's trigger pre-filter wanted a blank directly behind the `git` word, and the resolver compared the quoted token itself. The pre-filter now admits a quote character on either side of `git`, `gh`, `pr` and `checkout`, and the resolver reads the command word, the subcommand and the `cd` after quote removal. A quoted `cd` is threaded like the bare one: `"cd" <worktree> && git commit -m z` is allowed where it was denied, and `"cd" <primary> && git commit -m z` from a worktree cwd is denied where it was allowed. An interpreter payload that carries a quoted command word (a multi-line `bash -c` argument, a `bash`-fed heredoc) denies as its bare form does. Unchanged: file restores, a return to the default branch, help, everything inside a linked worktree, quoted text that is not one of those words, and the sanctioned documentation forms. Literal multiline examples in ordinary print commands, GitHub comment bodies, and quoted heredocs to plain `cat` or `post-comment.sh --body-file -` are treated as data. A quote inside the word (`g"i"t commit`) or a backslash (`\git commit`) still stops at the pre-filter, as #916 scoped. Of the original 87 cases added to `test-guard-destructive-primary-checkout.sh`, 45 failed against the unmodified guard (41 expected a deny that came back `allow`, 4 expected an allow that came back `deny`); the other 42 are controls that pass against both.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
