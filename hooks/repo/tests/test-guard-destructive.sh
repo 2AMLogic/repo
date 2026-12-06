@@ -5627,6 +5627,36 @@ for decl953 in export readonly; do
         "V=/tmp $decl953 V | cat; touch \"\$V/sample\"" "$WTC_WT" "worktree-write-confinement-unresolved-var"
 done
 unset decl953
+# Inspecting a path or assigning another ordinary scalar leaves the path known.
+for stmt953 in 'declare -p V >/dev/null' 'typeset -p V' 'declare OTHER=ok' \
+               'typeset OTHER=ok' 'readonly OTHER=ok' 'let OTHER=1' '(( OTHER=1 ))'; do
+    assert_allow "repo#953: $stmt953 preserves an adopted path" \
+        "V=/tmp export V; $stmt953; touch \"\$V/sample\"" "$WTC_WT"
+    assert_allow "repo#953: $stmt953 permits later adoption of a scratch path" \
+        "$stmt953; V=/tmp export V; touch \"\$V/sample\"" "$WTC_WT"
+done
+assert_allow "repo#953: inspect multiple scalars with a separate redirection operand" \
+    'V=/tmp export V; declare -p -- "V" OTHER > "/dev/null"; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: multiple literal declarations preserve an unrelated path" \
+    'declare A="one two" AB=ok; V=/tmp export V; typeset VA=ok "B=two words"; touch "$V/sample"' "$WTC_WT"
+for stmt953 in 'declare OTHER=ok V=changed' 'typeset -u V' 'let V=1' '(( V=1 ))' \
+               'declare -n OTHER=V' 'declare OTHER=(one two)' 'let OTHER=V++'; do
+    assert_deny_tag "repo#953: $stmt953 can change the adopted path" \
+        "V=/tmp export V; $stmt953; touch \"\$V/sample\"" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+done
+assert_deny_tag "repo#953: an earlier readonly name cannot acquire a new path" \
+    'readonly V; V=/tmp export V; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: a prior indirect declaration leaves a later adoption uncertain" \
+    'declare -n OTHER=V; V=/tmp export V; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: quoting the declaration builtin preserves attribute uncertainty" \
+    '"typeset" -i OTHER; declare OTHER=1; V=/tmp export V; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow "repo#953: declarations are checked separately for each prefix being adopted" \
+    'readonly A; A=/tmp V=/tmp export A V; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: an unrelated scalar also preserves a path adopted by readonly" \
+    'V=/tmp readonly V; let OTHER=1; touch "$V/sample"' "$WTC_WT"
+assert_wtc953_deny "repo#953: an inspected path still goes through destination containment" \
+    "V=\"$WTC_MAIN\" export V; declare -p V >/dev/null; touch \"\$V/sample\"" "$WTC_MAIN/sample"
+unset stmt953
 assert_deny_tag "repo#953: clearing an adopted name invalidates its scratch path" \
     'V=/tmp export V; unset V; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
 assert_allow "repo#953: a temporary assignment leaves an adopted path intact" \

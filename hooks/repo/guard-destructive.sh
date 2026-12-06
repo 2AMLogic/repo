@@ -11439,27 +11439,108 @@ extract_write_targets() {
         G[hj] = substr(G[hj], hi + 1)
         return hj
     }
-    # Unconditional adoption needs a straight-line path to the declaration.
-    # Earlier compound syntax or a command that can change shell attributes
-    # makes that proof unavailable in this flat list of segments.
-    function wt_plain_declaration_context(   k, prior) {
-        for (k = 1; k < i; k++) {
-            prior = _mktemp_strip_cmd_prefix(samecmd_trim(segs[k]))
-            if (samecmd_opens_compound(prior) || SK[k] == "H" || prior ~ /[()#`]/ || \
-                prior ~ /^(time|if|while|until|eval|source|\.|declare|typeset|local|readonly|enable|alias)([ \t<>]|$)/)
-                return 0
+    # Return read, write (with the scalar names it can affect), or empty
+    # for unknown effects. Both sides of a prefix declaration use this proof.
+    function wt_scalar_effect(cmd, names,   words, m, j, op, w, pos, target, options, inspect, wrote) {
+        delete names
+        cmd = samecmd_trim(cmd)
+        if (cmd ~ /^\(\(/) {
+            if (cmd !~ /^\(\([ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*[+-]?[0-9]+[ \t]*\)\)$/) return ""
+            sub(/^\(\([ \t]*/, "", cmd)
+            sub(/[ \t]*=.*/, "", cmd)
+            names[cmd] = 1
+            return "write"
         }
-        return 1
+        # Array initializers and shell groups need more than scalar word parsing.
+        if (cmd ~ /[()]/) return ""
+        m = shell_words(cmd, words, 0)
+        op = words[1]
+        if (SW_OPEN || op !~ /^(declare|typeset|readonly|local|let)$/) return ""
+        options = 1
+        for (j = 2; j <= m; j++) {
+            w = words[j]
+            pos = redir_pos(w)
+            if (pos) {
+                # Only an ordinary file redirection with a literal target.
+                # An fd variable or an expansion can assign a shell variable.
+                target = substr(w, pos)
+                sub(/^(>>?|<)/, "", target)
+                if (target == "") target = words[++j]
+                if (target == "" || target ~ /^[&|]/ || wt_literal_rhs(target) == AMBIG) return ""
+                w = substr(w, 1, pos - 1)
+                if (w ~ /^[0-9]*$/) continue
+            }
+            if (options && w == "--") { options = 0; continue }
+            if (options && w == "-p" && op != "let") { inspect = 1; continue }
+            options = 0
+            if (inspect) {
+                w = cmdword_static(w)
+                if (CMDW_UNKNOWN || w !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
+                continue
+            }
+            if (op == "let") {
+                w = cmdword_static(w)
+                if (CMDW_UNKNOWN || w !~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*[+-]?[0-9]+$/) return ""
+                sub(/[ \t]*=.*/, "", w)
+            } else if (match(w, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
+                pos = RLENGTH
+                if (wt_literal_rhs(substr(w, pos + 1)) == AMBIG) return ""
+                w = substr(w, 1, pos - 1)
+            } else {
+                # A declaration builtin also interprets a quoted NAME=value.
+                w = wt_literal_rhs(w)
+                sub(/=.*/, "", w)
+                if (w !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
+            }
+            names[w] = 1
+            wrote = 1
+        }
+        return wrote ? "write" : "read"
     }
-    # Ordinary assignment words and declaration operands have their own
-    # value tracking. Other shell writers (read, unset, printf -v, etc.)
-    # can invalidate a literal even without an assignment word.
-    function wt_may_rebind(seg, name,   cmd) {
+    # Check the history once per buffer. Unknown attributes can make an
+    # ordinary assignment indirect. A known readonly affects just its names.
+    function wt_plain_declaration_context(name,   k, raw, prior, prefix, names, v, words, head) {
+        while (!wt_context_unknown && wt_context_through < i - 1) {
+            k = ++wt_context_through
+            raw = samecmd_trim(segs[k])
+            prior = _mktemp_strip_cmd_prefix(substr(raw, skip_assign_words(raw)))
+            prefix = substr(raw, 1, length(raw) - length(prior))
+            # A decorated command word can still name a declaration. Keep an
+            # unknown command position opaque when proving ordinary scalars.
+            if (prior != "" && prior !~ /^\(\(/ && prior !~ /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/:+-]*([ \t]|$)/) {
+                shell_words(prior, words, 0)
+                head = cmdword_static(words[1])
+                if (CMDW_UNKNOWN || head !~ /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/:+-]*$/) { wt_context_unknown = 1; break }
+                prior = head substr(prior, length(words[1]) + 1)
+            }
+            if (SK[k] == "H") wt_context_unknown = 1
+            else if (prior ~ /^(declare|typeset|local|readonly|let)([ \t<>]|$)/ || prior ~ /^\(\(/) {
+                wt_context_unknown = (prefix !~ /^([A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.\/+:-]*[ \t]+)*$/ || \
+                                      SK[k + 1] == "R" || !wt_scalar_effect(prior, names))
+                if (!wt_context_unknown && prior ~ /^readonly([ \t]|$)/) {
+                    for (v in names) wt_readonly[v] = 1
+                }
+            } else if (samecmd_opens_compound(prior) || prior ~ /[()#`]/ || \
+                       prior ~ /^(time|if|while|until|eval|source|\.|enable|alias|command|builtin|exec)([ \t<>]|$)/)
+                wt_context_unknown = 1
+        }
+        return !wt_context_unknown && !(name in wt_readonly)
+    }
+    # Ordinary assignment words and export/readonly operands have their own
+    # value tracking. A literal assignment to a different name preserves the
+    # path only in a context where that name cannot be an indirect writer.
+    function wt_may_rebind(seg, name,   cmd, prefix, names, effect) {
         cmd = seg
         while (sub(/^(if|then|elif|else|while|until|do|!)[ \t]+/, "", cmd)) ;
-        cmd = substr(cmd, skip_assign_words(cmd))
+        prefix = skip_assign_words(cmd)
+        cmd = substr(cmd, prefix)
         if (cmd ~ /^(export|readonly)([ \t]|$)/) return 0
-        if (cmd ~ /^\(\(/ || cmd ~ /^(declare|typeset|local|let)([ \t]|$)/) return 1
+        if (cmd ~ /^\(\(/ || cmd ~ /^(declare|typeset|local|let)([ \t<>]|$)/) {
+            if (prefix != 1 || SK[i + 1] == "R") return 1
+            effect = wt_scalar_effect(cmd, names)
+            if (effect == "read") return 0
+            return (effect != "write" || (name in names) || !wt_plain_declaration_context(""))
+        }
         return _mktemp_is_other_rebind(cmd, name)
     }
     # Keep just the prefix names explicitly adopted by export or readonly.
@@ -11529,7 +11610,6 @@ extract_write_targets() {
                         cmdidx = (p in at) ? at[p] : last
                         if (w != "export" && w != "readonly") return cmdidx
                         plain = wt_adopt_names(words, k + 1, m, values) && plain
-                        direct = direct && wt_plain_declaration_context()
                         retained = direct && !redir_pos(segs[i]) && SK[i + 1] != "R"
                         break
                     }
@@ -11551,6 +11631,7 @@ extract_write_targets() {
             # prefix without redirections also establishes it across a newline
             # or semicolon.
             if (plain && direct && !(name in varmap) && values[name] != AMBIG && \
+                (!cmdidx || wt_plain_declaration_context(name)) && \
                 (kb == "N" || kb == "S" || kb == "A")) {
                 if (after == "A") wt_on_success[name] = values[name]
                 else if (retained && kb != "A" && (after == "S" || after == "N")) {
@@ -11851,6 +11932,8 @@ extract_write_targets() {
         delete varmap
         delete wt_on_success
         delete wt_binding_scope
+        delete wt_readonly
+        wt_context_through = wt_context_unknown = 0
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
