@@ -9997,13 +9997,49 @@ function shell_unquote(tok,   out, i, n, c, q) {
     return out
 }
 
+# Position of the character that ENDS a substitution whose body starts at i:
+# the ")" closing a "$(" -- quotes tracked, parens and nested substitutions
+# counted, the same walk as pcm_close() -- or the backquote closing an
+# old-style span, where quote characters carry no meaning and the first
+# unescaped backquote ends it. 0 = unterminated in s.
+function shell_close(s, i, kind,   n, c, q, dep, j) {
+    n = length(s); q = ""; dep = 0
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (q == SQ) { if (c == SQ) q = ""; i++; continue }
+        if (c == "\\") { i += 2; continue }
+        if (kind == "`") {
+            if (c == "`") return i
+            i++
+            continue
+        }
+        if (q == DQ) {
+            if (c == DQ) q = ""
+            else if (c == "`") { j = shell_close(s, i + 1, "`"); if (j == 0) return 0; i = j + 1; continue }
+            else if (c == "$" && substr(s, i + 1, 1) == "(") { j = shell_close(s, i + 2, ")"); if (j == 0) return 0; i = j + 1; continue }
+            i++
+            continue
+        }
+        if (c == SQ) { q = SQ; i++; continue }
+        if (c == DQ) { q = DQ; i++; continue }
+        if (c == "`") { j = shell_close(s, i + 1, "`"); if (j == 0) return 0; i = j + 1; continue }
+        if (c == "$" && substr(s, i + 1, 1) == "(") { j = shell_close(s, i + 2, ")"); if (j == 0) return 0; i = j + 1; continue }
+        if (c == "(") { dep++; i++; continue }
+        if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
+        i++
+    }
+    return 0
+}
+
 # Recurse into every LIVE command substitution -- `$( … )` and backticks,
 # including inside double quotes -- and replace the span with an inert
 # placeholder so the outer lex is not confused by its separators. A span inside
 # SINGLE quotes is skipped: bash performs no expansion there at all, the same
 # floor strip_literal_text() records for its own single-quote carve-out.
 # Unbalanced/unterminated spans are left verbatim (fail-closed).
-function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
+# The end of a `$( … )` body is found by shell_close(), so a paren inside a
+# quoted word of the body does not end it (#1007).
+function shell_extract_subst(s, depth,   out, n, i, c, q, j, inner) {
     out = ""; n = length(s); i = 1; q = ""
     while (i <= n) {
         c = substr(s, i, 1)
@@ -10017,13 +10053,8 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
             if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
         }
         if (c == "$" && substr(s, i + 1, 1) == "(") {
-            dep = 1; j = i + 2
-            while (j <= n) {
-                if (substr(s, j, 1) == "(") dep++
-                else if (substr(s, j, 1) == ")") { dep--; if (dep == 0) break }
-                j++
-            }
-            if (dep != 0) { out = out c; i++; continue }
+            j = shell_close(s, i + 2, ")")
+            if (j == 0) { out = out c; i++; continue }
             inner = substr(s, i + 2, j - i - 2)
             out = out shell_substitution(inner, depth)
             i = j + 1

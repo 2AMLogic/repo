@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
+
+- **The guard finds the end of a `$( … )` body with quote tracking, so a quoted paren no longer hides a command inside the body (#1007).** `shell_extract_subst()`, shared by the `git read-tree` index scan and the `gh … --body` literal rule, ended a command substitution at the first unbalanced `)` even when that paren sat inside a quoted word of the body. `x=$(y='a)' ; git read-tree HEAD)` therefore left the rest of the body inside a swallowed quote and was allowed. The body end is now found by `shell_close()`, the same walk `pcm_close()` uses: single and double quotes, backslash escapes and nested substitutions are followed, and an unterminated body is still left verbatim. The three reported rows now ask by default and deny under `REPO_GUARD_GIT_READ_TREE=deny`.
 
 ## 0.27.14 (2026-12-06)
 
