@@ -5504,6 +5504,150 @@ assert_allow "creators (#693): E5 command allows when no managed worktree exists
 assert_allow "creators (#693): generic mkdir outside any repo still allows" \
     "mkdir -p src/new-dir" "$REPO_ROOT"
 
+# ---- Destination idioms: wget -O / curl -o / dd of= / unzip -d / tar -C /
+# ---- rsync SRC DEST (#946) ----
+# Each command names its write destination as an option value or as the last
+# operand of the cp/mv shape. The first rows are the issue's own table, run
+# from the builder worktree cwd with the destination in the main checkout.
+# The guard only parses: nothing here is executed. What is deliberately NOT
+# recognized (git clone, a write-class `git -C`, interpreter payloads, and
+# the default-destination forms such as `tar -x` with no `-C`) is recorded as
+# known limits in the extract_write_targets() header.
+assert_deny_tag "destinations (#946): dd of= into main checkout denies" \
+    "dd if=/tmp/src.txt of=$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny "destinations (#946): dd of= with a quoted value into main denies" \
+    "dd if=/tmp/src.txt of=\"$WTC_MAIN/quoted.sh\"" "$WTC_WT"
+assert_deny "destinations (#946): dd with the whole of= operand quoted denies" \
+    "dd \"of=$WTC_MAIN/quoted.sh\"" "$WTC_WT"
+assert_deny "destinations (#946): dd of= resolves a same-command variable, then denies" \
+    "D=$WTC_MAIN; dd if=/tmp/src.txt of=\$D/out.sh" "$WTC_WT"
+assert_deny_tag "destinations (#946): wget -O into main checkout denies" \
+    "wget -O $WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny "destinations (#946): wget --output-document DIR into main denies" \
+    "wget --output-document $WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT"
+assert_deny "destinations (#946): wget --output-document=DIR into main denies" \
+    "wget --output-document=$WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT"
+assert_deny "destinations (#946): wget -qO cluster into main denies" \
+    "wget -qO $WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT"
+assert_deny_tag "destinations (#946): curl -o into main checkout denies" \
+    "curl -o $WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny "destinations (#946): curl --output DIR into main denies" \
+    "curl --output $WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT"
+assert_deny "destinations (#946): curl --output=DIR into main denies" \
+    "curl --output=$WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT"
+assert_deny "destinations (#946): curl -fsSLo cluster into main denies" \
+    "curl -fsSLo $WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT"
+assert_deny "destinations (#946): curl -o with an attached value into main denies" \
+    "curl -sLo$WTC_MAIN/evil.sh https://example.com/x" "$WTC_WT"
+assert_deny "destinations (#946): a second curl -o into main denies" \
+    "curl -sL https://example.com/a -o $WTC_WT/a -o $WTC_MAIN/b" "$WTC_WT"
+assert_deny "destinations (#946): curl -o resolves a same-command variable, then denies" \
+    "W=$WTC_MAIN; curl -o \"\$W/out.txt\" https://example.com/x" "$WTC_WT"
+assert_deny_tag "destinations (#946): curl -o with an unexpanded variable fails closed" \
+    "curl -o \"\$DEST/x\" https://example.com/x" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "destinations (#946): rsync into main checkout denies" \
+    "rsync /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny "destinations (#946): rsync -a of a directory into main denies" \
+    "rsync -a /tmp/src/ $WTC_MAIN/" "$WTC_WT"
+assert_deny "destinations (#946): rsync into main with a trailing --exclude PATTERN denies" \
+    "rsync -a /tmp/src/ $WTC_MAIN/ --exclude node_modules" "$WTC_WT"
+assert_deny_tag "destinations (#946): tar -x -C main (the issue row) denies" \
+    "tar -x -C $WTC_MAIN" "$WTC_WT" "worktree-write-confinement"
+assert_deny "destinations (#946): tar -xzf -C main denies" \
+    "tar -xzf /tmp/a.tgz -C $WTC_MAIN" "$WTC_WT"
+assert_deny "destinations (#946): tar --extract --directory main denies" \
+    "tar --extract --directory $WTC_MAIN -f /tmp/a.tar" "$WTC_WT"
+assert_deny "destinations (#946): tar --directory=main denies" \
+    "tar -xzf /tmp/a.tgz --directory=$WTC_MAIN" "$WTC_WT"
+assert_deny "destinations (#946): an absolute second tar -C restarts from the root and denies" \
+    "tar -xzf /tmp/a.tgz -C /tmp -C $WTC_MAIN" "$WTC_WT"
+assert_deny "destinations (#946): old-style tar xzf -C main denies" \
+    "tar xzf /tmp/a.tgz -C $WTC_MAIN" "$WTC_WT"
+assert_deny "destinations (#946): tar -xvC with an attached directory denies" \
+    "tar -xvC$WTC_MAIN -f /tmp/a.tar" "$WTC_WT"
+assert_deny "destinations (#946): sudo tar -xzf -C main denies" \
+    "sudo tar -xzf /tmp/a.tgz -C $WTC_MAIN" "$WTC_WT"
+assert_deny "destinations (#946): relative tar -C after cd into main denies" \
+    "cd $WTC_MAIN && tar -xzf /tmp/a.tgz -C ." "$WTC_WT"
+assert_deny_tag "destinations (#946): unzip -d into main checkout denies" \
+    "unzip /tmp/x.zip -d $WTC_MAIN" "$WTC_WT" "worktree-write-confinement"
+assert_deny "destinations (#946): unzip -d into a main subdirectory denies" \
+    "unzip /tmp/x.zip -d $WTC_MAIN/sub" "$WTC_WT"
+assert_deny "destinations (#946): unzip -d with a quoted directory denies" \
+    "unzip -q /tmp/x.zip -d \"$WTC_MAIN/quoted\"" "$WTC_WT"
+assert_deny "destinations (#946): unzip -qd with an attached directory denies" \
+    "unzip -qd$WTC_MAIN /tmp/x.zip" "$WTC_WT"
+assert_deny "destinations (#946): unzip -d after an -x list still denies" \
+    "unzip /tmp/x.zip -x nope -d $WTC_MAIN" "$WTC_WT"
+assert_deny "destinations (#946): relative curl -o after cd into main denies" \
+    "cd $WTC_MAIN && curl -o out.txt https://example.com/x" "$WTC_WT"
+assert_deny "destinations (#946): relative unzip -d after cd into main denies" \
+    "cd $WTC_MAIN && unzip /tmp/x.zip -d sub" "$WTC_WT"
+# The issue's control row: the idiom that already denied keeps denying.
+assert_deny "destinations (#946): control, cp into main checkout still denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+
+assert_allow "destinations (#946): dd of= into the worktree allows" \
+    "dd if=/tmp/src.txt of=$WTC_WT/out.sh" "$WTC_WT"
+assert_allow "destinations (#946): dd of= to /tmp allows" \
+    "dd if=/tmp/src.txt of=/tmp/out.sh" "$WTC_WT"
+assert_allow "destinations (#946): dd reading main and writing /tmp allows" \
+    "dd if=$WTC_MAIN/in.txt of=/tmp/out.sh" "$WTC_WT"
+assert_allow "destinations (#946): wget -O into the worktree allows" \
+    "wget -O $WTC_WT/out.sh https://example.com/x" "$WTC_WT"
+assert_allow "destinations (#946): wget -O to /tmp allows" \
+    "wget -O /tmp/out.sh https://example.com/x" "$WTC_WT"
+assert_allow "destinations (#946): wget -nv -O cluster into the worktree allows" \
+    "wget -nv -O $WTC_WT/o.txt https://example.com/x" "$WTC_WT"
+assert_allow "destinations (#946): wget -qO- piped to tar -C /tmp allows from the worktree" \
+    "wget -qO- https://example.com/data.tar.gz | tar -xz -C /tmp/unpack" "$WTC_WT"
+assert_allow "destinations (#946): curl -o into the worktree allows" \
+    "curl -o $WTC_WT/out.sh https://example.com/x" "$WTC_WT"
+assert_allow "destinations (#946): curl -o /dev/null allows" \
+    "curl -o /dev/null https://example.com/x" "$WTC_WT"
+assert_allow "destinations (#946): curl -o - is stdout and allows" \
+    "curl -o - https://example.com/x | grep x" "$WTC_WT"
+assert_allow "destinations (#946): curl -o resolves a same-command worktree variable and allows" \
+    "W=$WTC_WT; curl -o \"\$W/out.txt\" https://example.com/x" "$WTC_WT"
+# A cluster letter that takes a value ends the walk: the `o` inside the
+# attached user agent must not be read as `-o`. Judged from the main cwd, so
+# a phantom relative target would land in the main checkout and deny.
+assert_allow "destinations (#946): curl -A with an attached value containing 'o' is not an output" \
+    "curl -A \"Mozilla/5.0\" https://example.com/x" "$WTC_MAIN"
+assert_allow "destinations (#946): curl with no -o piped to sudo tee /usr/share allows" \
+    "curl -fsSL https://pkgs.example.com/x.gpg | sudo tee /usr/share/keyrings/x.gpg >/dev/null" "$WTC_WT"
+assert_allow "destinations (#946): rsync into the worktree allows" \
+    "rsync /tmp/src.txt $WTC_WT/out.sh" "$WTC_WT"
+assert_allow "destinations (#946): rsync reading main into /tmp allows" \
+    "rsync -a $WTC_MAIN/src/ /tmp/dest/" "$WTC_WT"
+assert_allow "destinations (#946): rsync into the worktree with a trailing --exclude allows" \
+    "rsync -a /tmp/src/ $WTC_WT/ --exclude node_modules" "$WTC_WT"
+assert_allow "destinations (#946): rsync --dry-run into main writes nothing and allows" \
+    "rsync --dry-run -a /tmp/src/ $WTC_MAIN/" "$WTC_WT"
+assert_allow "destinations (#946): rsync -avn cluster into main writes nothing and allows" \
+    "rsync -avn /tmp/src/ $WTC_MAIN/" "$WTC_WT"
+assert_allow "destinations (#946): tar -C into the worktree allows" \
+    "tar -xzf /tmp/a.tgz -C $WTC_WT/sub" "$WTC_WT"
+assert_allow "destinations (#946): tar -C to /tmp allows" \
+    "tar -xzf /tmp/a.tgz -C /tmp/unpack" "$WTC_WT"
+# Outside extract mode a -C directory is READ, never written.
+assert_allow "destinations (#946): tar -c -C main archives it and allows" \
+    "tar -czf /tmp/main.tgz -C $WTC_MAIN ." "$WTC_WT"
+assert_allow "destinations (#946): tar -t -C main lists and allows" \
+    "tar -tf /tmp/a.tgz -C $WTC_MAIN" "$WTC_WT"
+assert_allow "destinations (#946): tar -xO -C main extracts to stdout and allows" \
+    "tar -xOf /tmp/a.tar -C $WTC_MAIN some/file" "$WTC_WT"
+assert_allow "destinations (#946): unzip -d into the worktree allows" \
+    "unzip /tmp/x.zip -d $WTC_WT/out" "$WTC_WT"
+assert_allow "destinations (#946): unzip -d to /tmp allows" \
+    "unzip /tmp/x.zip -d /tmp/out" "$WTC_WT"
+assert_allow "destinations (#946): unzip -l of an archive in main only reads it" \
+    "unzip -l $WTC_MAIN/x.zip" "$WTC_WT"
+assert_allow_env "destinations (#946): rsync into main allows with REPO_GUARD_WORKTREE_ISOLATION=0" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "rsync -a /tmp/src/ $WTC_MAIN/" "$WTC_WT"
+assert_allow "destinations (#946): curl -o into main allows when no managed worktree exists" \
+    "curl -o $WTC_NOWT/out.txt https://example.com/x" "$WTC_NOWT"
+
 # ---- Symlinked main-checkout path (#4495): a repo reached through a
 # ---- symlinked ancestor (a /tmp checkout on macOS, a symlinked home, a
 # ---- bind-mounted workspace) must still deny under BOTH the physical and the
@@ -5640,7 +5784,7 @@ fi
 # closes that off regardless of operator config; these cases prove it, using
 # the QUOTED spellings (unquoted targets are unmaskable by construction —
 # mask_ask_positional_args() only ever touches quoted arguments).
-PMWTC_ALLOWLIST='{"guards":{"positionalMaskAllowlist":["cp","mv","tee","sed","/bin/cp","mytool.sh"]}}'
+PMWTC_ALLOWLIST='{"guards":{"positionalMaskAllowlist":["cp","mv","tee","sed","/bin/cp","mytool.sh","rsync","curl","tar","wget","unzip","dd"]}}'
 # shellcheck disable=SC2046 # main/wt are mktemp paths, never contain IFS chars
 read -r PMWTC_MAIN PMWTC_WT <<< "$(make_wt_confinement_repo)"
 mkdir -p "$PMWTC_WT/.claude/skills/repo"
@@ -5654,6 +5798,22 @@ assert_deny "#195 regression: tee with quoted target into main checkout still de
     "echo x | tee \"$PMWTC_MAIN/evil.sh\"" "$PMWTC_WT"
 assert_deny "#195 regression: sed -i with quoted target into main checkout still denies with sed in positionalMaskAllowlist" \
     "sed -i \"s/a/b/\" \"$PMWTC_MAIN/evil.sh\"" "$PMWTC_WT"
+# The #946 destination idioms are in the mandatory exclusion for the same
+# reason, in the exact shape the masker blanks — a quoted operand or option
+# value directly after the command word and its flags. Removing any of the
+# six names from _POSITIONAL_MASK_NEVER turns its row into an allow.
+assert_deny "#195 regression: rsync with quoted destination into main still denies with rsync in positionalMaskAllowlist" \
+    "rsync -a \"/tmp/src/\" \"$PMWTC_MAIN/\"" "$PMWTC_WT"
+assert_deny "#195 regression: curl -o with a quoted file into main still denies with curl in positionalMaskAllowlist" \
+    "curl -o \"$PMWTC_MAIN/evil.sh\" https://example.com/x" "$PMWTC_WT"
+assert_deny "#195 regression: tar -xC with a quoted directory into main still denies with tar in positionalMaskAllowlist" \
+    "tar -xC \"$PMWTC_MAIN/evil\" -f /tmp/a.tar" "$PMWTC_WT"
+assert_deny "#195 regression: wget --output-document with a quoted file into main still denies with wget in positionalMaskAllowlist" \
+    "wget --output-document \"$PMWTC_MAIN/evil.sh\" https://example.com/x" "$PMWTC_WT"
+assert_deny "#195 regression: unzip -qd with a quoted directory into main still denies with unzip in positionalMaskAllowlist" \
+    "unzip -qd \"$PMWTC_MAIN/evil\" /tmp/x.zip" "$PMWTC_WT"
+assert_deny "#195 regression: dd with a quoted of= operand into main still denies with dd in positionalMaskAllowlist" \
+    "dd \"of=$PMWTC_MAIN/evil.sh\"" "$PMWTC_WT"
 # The exclusion compares BASENAMES, so a path-qualified allowlist entry
 # ("/bin/cp", present in the fixture config above) cannot smuggle an excluded
 # command name past the set either. Defense in depth: extract_write_targets()
@@ -10806,7 +10966,7 @@ echo ""
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
     "aws iam delete-user --user-name bob"
 assert_ask "#914: aws iam delete-access-key asks" \
-    "aws iam delete-access-key --access-key-id AKIAIOSFODNN7EXAMPLE"
+    "aws iam delete-access-key --access-key-id example-key-id"
 assert_ask "#914: 'sudo aws iam delete-role' asks" \
     "sudo aws iam delete-role --role-name admin"
 # Quote-aware / case-insensitive: the catastrophic tier this entry left scanned

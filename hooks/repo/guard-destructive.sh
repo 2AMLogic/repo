@@ -776,7 +776,10 @@ guard_cfg_array() {
 #   extract_write_targets (#4178         DENY   NO — extracts a write idiom's own
 #   worktree-write-confinement)                 target PATH from this scan;
 #                                               masking that argument blinds the
-#                                               confinement deny. => cp|mv|tee|sed
+#                                               confinement deny.
+#                                               => cp|mv|tee|sed|mkdir|touch|
+#                                                  ln|install|dd|wget|curl|
+#                                                  rsync|tar|unzip
 #   tmpfs_scratch_assignments            DENY   yes — no exclusion needed. It
 #   (tmpfs-scratch-dir, shapes 1-3,             reads a leading `VAR=` run and a
 #   #454/#461)                                  `--target-dir` flag value, neither
@@ -795,7 +798,12 @@ guard_cfg_array() {
 # cp/mv/tee/sed are exactly the command words extract_write_targets() recognizes
 # as write idioms (its `toks[1] == "tee" / "sed" / "cp" / "mv"` scans; `>`/`>>`
 # redirection has no command word and is never maskable by construction), so
-# excluding them restores the pre-#195 deny in every configuration.
+# excluding them restores the pre-#195 deny in every configuration. The creator
+# words (#693) and the destination-idiom words of #946 (dd, wget, curl, rsync,
+# tar, unzip) are excluded for the same reason: rsync's destination is a
+# positional operand, and for the others a QUOTED option value or operand
+# directly follows the command word and its flags — the exact shape
+# mask_ask_positional_args() masks.
 #
 # Comparison is on the BASENAME of the configured entry, so a path-qualified
 # spelling (`/bin/cp`, `./tee`) cannot smuggle an excluded name past the set.
@@ -809,7 +817,7 @@ guard_cfg_array() {
 # exists to read. Extend _POSITIONAL_MASK_NEVER whenever a new deny-tier
 # consumer of COMMAND_ASK_SCAN is added with a recognizable command word.
 # =============================================================================
-_POSITIONAL_MASK_NEVER='grep egrep fgrep rg cp mv tee sed mkdir touch ln install'
+_POSITIONAL_MASK_NEVER='grep egrep fgrep rg cp mv tee sed mkdir touch ln install dd wget curl rsync tar unzip'
 _POSITIONAL_MASK_CMDRE_CACHE=""
 _POSITIONAL_MASK_CMDRE_DONE=""
 positional_mask_cmdre() {
@@ -10879,8 +10887,16 @@ fi
 #     rather than guessed — allow on uncertainty, never deny on uncertainty.
 #   - `cp` / `mv ... <dest>`     — the LAST non-flag argument (the common
 #     `cp/mv src... dest` shape).
+#   - `mkdir` / `touch` / `ln` / `install` — each path a creator makes
+#     (creator_targets(), #693).
+#   - a destination OPTION, or a last operand of the cp/mv shape (#946) —
+#     see dest_opt_targets(), dd_targets(), tar_targets() and
+#     rsync_dest_target():
+#       wget -O F  |  --output-document[=]F      curl -o F  |  --output[=]F
+#       unzip -d DIR                              dd of=F
+#       tar -x -C DIR  |  --directory[=]DIR      rsync SRC... DEST
 #
-# In the three idiom scans above (NOT the `>`/`>>` scan, which has its own
+# In the idiom scans above (NOT the `>`/`>>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
 # (#5369): neither the operator token (`<`, `0<`, `</path`) nor the file a
 # bare `<` reads FROM is a write target. Skipping it fixes both a false DENY
@@ -10891,7 +10907,75 @@ fi
 # its delimiter / word, optionally fd-prefixed) is excluded the same way
 # (repo#917): the heredoc machinery masks only the BODY, so the opener token
 # otherwise reached these loops as an operand -- both the false DENY and,
-# for every last-operand idiom (cp/mv, ln/install), the false ALLOW.
+# for every last-operand idiom (cp/mv, ln/install), the false ALLOW. The #946
+# destination idioms honour both exclusions the same way, so a redirection
+# token is never read there as an option value or as an operand.
+#
+# DESTINATION-IDIOM RULES (#946), shared by the four functions named above:
+#   - A target is emitted only when the command NAMES its destination, as an
+#     option value or an operand.
+#   - The value is taken raw, quotes preserved, exactly like a cp/mv operand,
+#     so the downstream quote removal, the same-command `$NAME` resolution
+#     (resolve_var()) and the fail-closed treatment of an unresolved `$` all
+#     apply to it unchanged.
+#   - `-` as the value of `wget -O` or `curl -o` is stdout, not a file, and
+#     is skipped.
+#   - A short-option cluster (`-qO F`, `-fsSLo F`) is walked from the left
+#     and only across letters KNOWN to be boolean flags of that command. The
+#     destination letter yields the value (attached or next) and ends the
+#     cluster; any letter this scan does not model ends it as well, because
+#     that letter may be an option carrying an attached value (`curl
+#     -A"Mozilla/5.0"` must never be read as `-o zilla/5.0"`).
+#
+# KNOWN LIMITS OF THE DESTINATION IDIOMS (#946) -- deliberate, recorded so a
+# later reader does not mistake them for oversights. Each is a missed target
+# (an allow), never a false deny:
+#   - Default destination. `tar -x` with no `-C`, `unzip X.zip` with no
+#     `-d`, `wget URL` with no `-O` and `curl -O` all write into the process
+#     cwd and emit nothing, so `cd <primary> && tar -xzf a.tgz` is not
+#     confined here. A destination the command does not name is never
+#     guessed: for unzip and wget that would also mean parsing their
+#     read-only modes (`unzip -l`, `wget --spider`) to stay free of false
+#     denies, and tar is kept to the same rule.
+#   - Other destination-bearing options of the same commands: archive
+#     creation (`tar -c|-r|-u -f ARCHIVE`), `wget -P` / `-o` / `-a`,
+#     `curl --output-dir`, `-D` / `--dump-header`, `-c` / `--cookie-jar`,
+#     `--trace`, `--stderr`.
+#   - `git clone URL DIR`: the positional directory is ambiguous with the
+#     command's options.
+#   - Interpreter payloads (`python3 -c 'open(f, "w")'`, `perl -i`, `node -e`):
+#     not statically knowable. A STRUCTURED-interpreter HEREDOC body that
+#     carries a write-mode marker is a separate mechanism
+#     (mask_heredoc_bodies_selective() and the opaque-heredoc sentinel, #331
+#     / #722), not this scan.
+#   - The bare command word only. A path-qualified spelling (`/usr/bin/curl`)
+#     or a wrapper other than the `sudo` / `NAME=value` prefixes every idiom
+#     here shares is not recognised; neither is an abbreviated long option
+#     (`--out=/x`).
+#   - rsync: a value-taking option ABSENT from rsync_dest_target()'s table,
+#     spelled with a SEPARATE value after the destination (`rsync src <dest>
+#     --new-opt VALUE`), displaces the destination.
+#   - dd: an `of=` key quoted only in part (`o"f"=F`) is not recognised.
+#
+# `git -C <primary> ...` -- DECIDED, NOT AN IDIOM OF THIS FUNCTION (#946). The
+# subcommands that rewrite the checkout `git -C` selects -- `pull`, `merge`,
+# `checkout`, `reset --hard`, `apply`, `stash pop` -- are writes into that
+# checkout, but none carries a destination OPERAND: the target is the work
+# tree git discovers from the `-C` directory, unless `--work-tree` /
+# `GIT_WORK_TREE` aims it elsewhere. Two other scans in this file already
+# resolve exactly that with git's real option arity, and each covers its own
+# subcommand there: parse_force_ops() threads `git -C` into the force-op cwd,
+# so `git -C <primary> reset --hard` already asks under `force-op:*` (any
+# force op in the default `all` mode, a protected branch or detached HEAD in
+# `protected` mode, nothing when `guards.forceScope` is `off`), and
+# resolve_stash_cwd() does the same for `git -C <primary> stash pop` under
+# `stash-scope:*`. Confining the remaining four belongs in that force-op
+# scan -- parse_force_ops() emitting the resolved work tree for a
+# write-class subcommand -- not in this tokenizer, where a third copy of
+# git's global-option walk would drift from the other two.
+# Until that lands, `pull`, `merge`, `checkout` and `apply` through `git -C`
+# are not confined (an allow), and the two covered subcommands ask rather
+# than deny.
 #
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
@@ -11168,6 +11252,215 @@ extract_write_targets() {
         } else if (nf == 1 && cmd == "ln") {
             print curcwd SEP "."
         }
+    }
+    # emit_target(raw) -- print one "cwd SEP target" line for a raw
+    # destination token, quotes preserved exactly like a cp/mv operand, after
+    # the same-command $NAME resolution every other idiom applies.
+    function emit_target(raw) {
+        print curcwd SEP resolve_var(raw)
+    }
+    # next_arg(j) -- index of the first non-empty, non-redirection token
+    # after j (the skip creator_targets() applies to its own value lookups),
+    # or m + 1 when the segment ends first.
+    function next_arg(j,   k) {
+        k = j + 1
+        while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
+        return k
+    }
+    # dest_opt_targets() -- destination extraction for the commands whose
+    # write target is the VALUE OF AN OPTION rather than an operand (#946):
+    #   wget   -O F / --output-document F / --output-document=F
+    #   curl   -o F / --output F / --output=F  (curl takes one -o per URL;
+    #          every one of them is emitted)
+    #   unzip  -d DIR
+    # Reads the segment tokens (toks[]/m, stdin_redir/stdout_redir) as
+    # globals, like the tee/sed/cp-mv branches, and prints one "cwd SEP
+    # target" line per destination for the unchanged containment loop below.
+    # A short option takes its value attached (-oF) or as the next token, and
+    # a cluster is walked letter by letter: a destination letter yields its
+    # value and ends the cluster; a letter KNOWN to be a boolean flag of that
+    # command is stepped over; any other letter ends the cluster unread,
+    # because it may carry an attached value (curl -A"Mozilla/5.0" must not
+    # be read as -o with the value zilla/5.0"). Each boolean table holds only
+    # letters that take no value in that command, so a letter missing from it
+    # costs a missed target and never a phantom one. Best effort, not a shell
+    # parser: the KNOWN LIMITS list in the header names what is not read.
+    function dest_opt_targets(cmd,   dests, longd, bools, j, k, p, c, t, val) {
+        if (cmd == "wget") {
+            dests = "O"; longd = "output-document"
+            bools = "VhbdqvncNS46xErkKmpHLF"
+        } else if (cmd == "curl") {
+            dests = "o"; longd = "output"
+            bools = "afqGgIk46jlLMnNZ#pJORSsvV0123B"
+        } else {
+            dests = "d"; longd = ""
+            bools = "plftuzvTnqoajUCLXVKM"
+        }
+        for (j = 2; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir) continue
+            t = toks[j]
+            if (t == "--") break
+            if (t ~ /^--/) {
+                if (longd == "") continue
+                if (t == "--" longd) {
+                    k = next_arg(j)
+                    if (k > m) break
+                    val = toks[k]; j = k
+                } else if (index(t, "--" longd "=") == 1) {
+                    val = substr(t, length(longd) + 4)
+                } else continue
+                # `-` is stdout for wget -O and curl -o, never a file.
+                if (val != "-") emit_target(val)
+                continue
+            }
+            if (t !~ /^-[^-]/) continue
+            for (p = 2; p <= length(t); p++) {
+                c = substr(t, p, 1)
+                if (index(dests, c) > 0) {
+                    if (p < length(t)) val = substr(t, p + 1)
+                    else {
+                        k = next_arg(j)
+                        if (k > m) break
+                        val = toks[k]; j = k
+                    }
+                    if (val != "-") emit_target(val)
+                    break
+                }
+                if (index(bools, c) > 0) continue
+                break
+            }
+        }
+    }
+    # dd_targets() -- `dd` names its output with the of=FILE operand (#946),
+    # not with a flag. Every other operand (if=, count=, conv=, ...) is
+    # read-only data. A fully quoted operand (double or single quotes around
+    # the whole of=FILE word) is the same write; a key quoted only in part
+    # (o"f"=F) is not recognised.
+    function dd_targets(j, t) {
+        for (j = 2; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir) continue
+            t = toks[j]
+            if (substr(t, 1, 3) == "of=") {
+                emit_target(substr(t, 4))
+            } else if (substr(t, 2, 3) == "of=" && (substr(t, 1, 1) == DQ || substr(t, 1, 1) == SQ)) {
+                # The closing quote is still on F; keep the opening one, so F
+                # is emitted as the quoted token it is.
+                emit_target(substr(t, 1, 1) substr(t, 5))
+            }
+        }
+    }
+    # tar_targets() -- `tar` extracts into the directory named by -C DIR /
+    # --directory DIR / --directory=DIR (#946). Three facts about tar decide
+    # what is emitted:
+    #   - `-C` is an ordinary option of the READ operations as well (`tar -c
+    #     -C <primary> .` archives that directory and writes nothing there),
+    #     so a `-C` directory is a write target in EXTRACT mode only (-x,
+    #     --extract, --get). With another operation named, with extraction to
+    #     stdout (-O, --to-stdout, --to-command=CMD), or with no operation
+    #     this scan could read, nothing is emitted.
+    #   - tar changes directory through its `-C` options in order, each one
+    #     relative to the last, so they are composed in that order (an
+    #     absolute one restarts from the root) and the final directory is the
+    #     single target. A relative result is emitted relative, for the shell
+    #     layer to join onto the tracked cwd.
+    #   - an old-style first argument without the dash (`tar xzf a.tgz -C
+    #     DIR`) is the same option cluster. It is read only when it is
+    #     nothing but letters and digits, so an archive name is never taken
+    #     for one.
+    # Beyond the operation letters and `-C`, a cluster letter is stepped over
+    # only when it is a long-standing boolean flag of both GNU tar and bsdtar
+    # (`-xvzf`, `-xvC DIR`); any other letter may carry a value, so the
+    # cluster ends there unread.
+    function tar_targets(j, t, p, c, k, val, mode, nd, d, comp, dclass, tostdout,   dirs) {
+        split("", dirs)
+        mode = ""; nd = 0; tostdout = 0
+        for (j = 2; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir) continue
+            t = toks[j]
+            if (t == "--") break
+            if (t == "--extract" || t == "--get") { mode = "x"; continue }
+            if (t == "--to-stdout" || t == "--to-command" || index(t, "--to-command=") == 1) { tostdout = 1; continue }
+            if (index(" --create --append --update --catenate --concatenate --list --diff --compare --delete --test-label ", " " t " ") > 0) {
+                mode = "other"
+                continue
+            }
+            if (index(t, "--directory=") == 1) { dirs[++nd] = substr(t, 13); continue }
+            if (t == "--directory") {
+                k = next_arg(j)
+                if (k > m) break
+                dirs[++nd] = toks[k]; j = k
+                continue
+            }
+            if (t ~ /^--/) continue
+            if (j == 2 && t ~ /^[a-zA-Z][a-zA-Z0-9]*$/) p = 1
+            else if (t ~ /^-[^-]/) p = 2
+            else continue
+            for (; p <= length(t); p++) {
+                c = substr(t, p, 1)
+                if (c == "x") { mode = "x"; continue }
+                if (index("crtudA", c) > 0) { mode = "other"; continue }
+                if (c == "O") { tostdout = 1; continue }
+                if (c == "C") {
+                    if (p < length(t)) val = substr(t, p + 1)
+                    else {
+                        k = next_arg(j)
+                        if (k > m) break
+                        val = toks[k]; j = k
+                    }
+                    dirs[++nd] = val
+                    break
+                }
+                if (index("vzjJZphkmMP", c) > 0) continue
+                break
+            }
+        }
+        if (mode != "x" || tostdout || nd == 0) return
+        comp = ""
+        for (j = 1; j <= nd; j++) {
+            d = dirs[j]
+            dclass = strip_cd_quoting(d)
+            if (dclass == "") continue
+            if (dclass ~ /^\// || comp == "") comp = d
+            else comp = comp "/" d
+        }
+        if (comp != "") emit_target(comp)
+    }
+    # rsync_dest_target() -- `rsync SRC... DEST` has the cp/mv shape: the
+    # destination is the LAST operand (#946). rsync accepts its options after
+    # the operands too, and an option that takes a SEPARATE value would then
+    # displace the real destination (`rsync src <dest> --exclude .git`), so
+    # the value of every option in RSYNC_VALOPTS is skipped on the way to
+    # that last operand. The table holds only options verified to consume a
+    # value (rsync 3.2.8: --help, then a dry run of each); one missing from
+    # it is a known limit (header), never a phantom target.
+    # A dry run (`-n` / `--dry-run`) writes nothing, so it emits nothing: in a
+    # short cluster the `n` is read the same way a destination letter is in
+    # dest_opt_targets(), stepped over only boolean letters.
+    function rsync_dest_target(j, t, p, c, nf, last, skipval, endopts, dry) {
+        nf = 0; skipval = 0; endopts = 0; dry = 0
+        for (j = 2; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir) continue
+            t = toks[j]
+            if (t == "") continue
+            if (skipval) { skipval = 0; continue }
+            if (!endopts && t == "--") { endopts = 1; continue }
+            if (!endopts && t ~ /^-/) {
+                if (t == "--dry-run") dry = 1
+                else if (t ~ /^-[^-]/) {
+                    for (p = 2; p <= length(t); p++) {
+                        c = substr(t, p, 1)
+                        if (c == "n") { dry = 1; break }
+                        if (index("vcqrRbudlLkKHpEAXogDtUNOJSWxmi046zPaCIys", c) > 0) continue
+                        break
+                    }
+                }
+                skipval = (index(" " RSYNC_VALOPTS " ", " " t " ") > 0)
+                continue
+            }
+            nf++
+            last = t
+        }
+        if (nf >= 2 && !dry) emit_target(last)
     }
     function resolve_var_core(tok,   vname, rest, vv) {
         if (substr(tok, 1, 1) != "$") return tok
@@ -11451,6 +11744,9 @@ extract_write_targets() {
         # (see record_assign). The leading "$" is load-bearing: it routes into
         # the existing unresolved-chain refusal inside resolve_var().
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
+        # rsync options that consume a SEPARATE value (rsync_dest_target()).
+        # Space-delimited so an exact whole-word match is one index() test.
+        RSYNC_VALOPTS = "--backup-dir --block-size --chown --chmod --compress-level --compare-dest --copy-as --copy-dest --debug --exclude --exclude-from --files-from --filter --groupmap --iconv --include --include-from --info --link-dest --log-file --log-file-format --max-size --min-size --only-write-batch --out-format --partial-dir --password-file --port --protocol --read-batch --remote-option --rsh --rsync-path --skip-compress --sockopts --suffix --temp-dir --timeout --usermap --write-batch -B -M -T -e -f"
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
@@ -11986,6 +12282,14 @@ extract_write_targets() {
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
             } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
                 creator_targets(toks[1])
+            } else if (toks[1] == "wget" || toks[1] == "curl" || toks[1] == "unzip") {
+                dest_opt_targets(toks[1])
+            } else if (toks[1] == "dd") {
+                dd_targets()
+            } else if (toks[1] == "tar") {
+                tar_targets()
+            } else if (toks[1] == "rsync") {
+                rsync_dest_target()
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -12463,7 +12767,16 @@ if worktree_isolation_guard_enabled && \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
+     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"curl "* ]] || [[ "$COMMAND_ASK_SCAN" == *"wget "* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"unzip "* ]] || [[ "$COMMAND_ASK_SCAN" == *"rsync "* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"tar "* ]] || \
+     [[ "$COMMAND_ASK_SCAN" =~ (^|[^A-Za-z0-9_])dd[[:space:]] ]]; }; then
+    # The #946 command words (curl/wget/unzip/rsync/tar/dd) widen this
+    # pre-check only. `dd` is matched as a whole word so that every
+    # `git add` does not pay for the block below; a false match on any of
+    # these substrings is harmless, since extract_write_targets() still
+    # emits a target only for a recognized idiom.
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
@@ -13302,7 +13615,7 @@ if worktree_isolation_guard_enabled && \
             if [[ "$_wopaque" -eq 1 ]]; then
                 deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-heredoc" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
             fi
-            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir/touch/ln/install — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
+            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir/touch/ln/install/dd of=/wget -O/curl -o/rsync/tar -C/unzip -d — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
         fi
     done <<< "$WRITE_TARGETS"
 fi
