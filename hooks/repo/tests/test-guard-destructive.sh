@@ -114,6 +114,20 @@ run_guard() {
     return $exit_code
 }
 
+# Allocate a scratch directory for this suite's own files. Echoes only the
+# new path; callers append their file name (`$(scratch_dir)/decisions.log`).
+# When mktemp fails, its stderr is kept, a diagnostic naming the fixture
+# allocation follows it, and the nonzero status lets `set -e` stop the caller
+# before it uses the path (repo#1027).
+scratch_dir() {
+    local dir
+    if ! dir=$(mktemp -d); then
+        echo "test-guard-destructive: fixture scratch-directory allocation failed (mktemp -d)" >&2
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
+
 # --- SQL opt-out helpers (guards.sqlDdl / LOOM_GUARD_SQL) ---
 
 # Create a throwaway git repo whose .loom/config.json holds the given JSON.
@@ -4418,6 +4432,31 @@ assert_allow "write-confinement (#785): '&>(cmd)' allows" \
 assert_allow "write-confinement (#785): '>>(cmd)' allows" \
     "ls >>(true)" "$WTC_MAIN"
 
+# The suffixed scratch allocations in this suite (the four decision logs
+# below, wtc722_check, the "owning worktree" fixture, the #907 log) go through
+# scratch_dir(). Prove its failure contract (repo#1027) on the real
+# definition: in a child with this file's shell options, mktemp is stubbed to
+# fail, and the standalone suffixed assignment must stop before the sentinel
+# with the allocator's message and the fixture's diagnostic both on stderr.
+_scratch_err=$(mktemp)
+_scratch_rc=0
+_scratch_out=$(bash -euo pipefail -c '
+    mktemp() { echo "stub mktemp: distinctive allocator message" >&2; return 23; }
+    eval "$1"
+    _probe_log=$(scratch_dir)/decisions.log
+    echo SENTINEL
+' _ "$(declare -f scratch_dir)" 2>"$_scratch_err") || _scratch_rc=$?
+_scratch_err_text=$(<"$_scratch_err")
+rm -f "$_scratch_err"
+if [[ "$_scratch_rc" -ne 0 && "$_scratch_out" != *SENTINEL* \
+      && "$_scratch_err_text" == *"distinctive allocator message"* \
+      && "$_scratch_err_text" == *"scratch-directory allocation failed"* ]]; then
+    dl_assert "scratch_dir: a failed allocation stops the caller and keeps mktemp's stderr plus a fixture diagnostic" 0
+else
+    dl_assert "scratch_dir: a failed allocation stops the caller and keeps mktemp's stderr plus a fixture diagnostic" 1 \
+        "exit: $_scratch_rc; stdout: ${_scratch_out:-<empty>}; stderr: ${_scratch_err_text:-<empty>}"
+fi
+
 # The decision tag itself — dedicated check since assert_deny only inspects
 # permissionDecision, and this is the exact probe Loom's dispatcher greps for
 # (grep -q 'worktree-write-confinement' hooks/repo/guard-destructive.sh). The
@@ -4426,7 +4465,7 @@ assert_allow "write-confinement (#785): '>>(cmd)' allows" \
 # telemetry) — so verify it via the JSONL decision log, the same mechanism the
 # "Decision telemetry log (#3771)" section above already exercises.
 TOTAL=$((TOTAL + 1))
-WTC_TAG_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+WTC_TAG_LOG=$(scratch_dir)/decisions.log
 make_input "echo x > $WTC_MAIN/evil.sh" "$WTC_WT" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_TAG_LOG" "$GUARD" >/dev/null 2>&1 || true
 if [[ -f "$WTC_TAG_LOG" ]] && [[ "$(tail -1 "$WTC_TAG_LOG" | jq -r '.pattern' 2>/dev/null)" == "worktree-write-confinement" ]]; then
@@ -4449,7 +4488,7 @@ rm -rf "$(dirname "$WTC_TAG_LOG")"
 # ---- specific write target the containment test judged, for every
 # ---- worktree-write-confinement[-unresolved-var] deny.
 TOTAL=$((TOTAL + 1))
-WTC_CTX_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+WTC_CTX_LOG=$(scratch_dir)/decisions.log
 make_input "echo x > $WTC_MAIN/evil.sh" "$WTC_WT" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_CTX_LOG" "$GUARD" >/dev/null 2>&1 || true
 WTC_CTX_VAL="$(tail -1 "$WTC_CTX_LOG" 2>/dev/null | jq -r '.context // empty' 2>/dev/null)"
@@ -4470,7 +4509,7 @@ rm -rf "$(dirname "$WTC_CTX_LOG")"
 # site — case (1) of the #4921 block above) — its context is the raw
 # (unresolvable) target token, not an _wabs-resolved path.
 TOTAL=$((TOTAL + 1))
-WTC_CTX_VAR_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+WTC_CTX_VAR_LOG=$(scratch_dir)/decisions.log
 make_input 'echo x > $DEST' "$WTC_WT" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_CTX_VAR_LOG" "$GUARD" >/dev/null 2>&1 || true
 WTC_CTX_VAR_VAL="$(tail -1 "$WTC_CTX_VAR_LOG" 2>/dev/null | jq -r '.context // empty' 2>/dev/null)"
@@ -4491,7 +4530,7 @@ rm -rf "$(dirname "$WTC_CTX_VAR_LOG")"
 # log_guard_decision(). rm -rf / is the same fixture the "(a)" telemetry test
 # above uses.
 TOTAL=$((TOTAL + 1))
-WTC_CTX_ABSENT_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+WTC_CTX_ABSENT_LOG=$(scratch_dir)/decisions.log
 make_input "rm -rf /" "$REPO_ROOT" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_CTX_ABSENT_LOG" "$GUARD" >/dev/null 2>&1 || true
 if [[ -f "$WTC_CTX_ABSENT_LOG" ]] \
@@ -5945,7 +5984,7 @@ WTC722_REDIR_CMD="$(printf '%s\n' "python3 - <<'EOF'" 'print(1)' 'EOF') > src/fi
 wtc722_check() { # desc cmd cwd expect-pattern expect-reason-substr reject-reason-substr
     TOTAL=$((TOTAL + 1))
     local log out ctx
-    log=$(mktemp -d 2>/dev/null)/decisions.log
+    log=$(scratch_dir)/decisions.log
     out=$(make_input "$2" "$3" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>/dev/null) || true
     if [[ "$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null)" == "$4" ]] && \
        [[ "$out" == *"$5"* ]] && [[ "$out" != *"$6"* ]] && \
@@ -7019,7 +7058,7 @@ git -C "$SG_MAIN" config user.email test@example.com
 echo original > "$SG_MAIN/tracked.txt"
 git -C "$SG_MAIN" add tracked.txt
 git -C "$SG_MAIN" commit -qm "Track the file to quarantine"
-SG_EXT_DIR="$(mktemp -d 2>/dev/null)/owning worktree"
+SG_EXT_DIR="$(scratch_dir)/owning worktree"
 git -C "$SG_MAIN" worktree add -q -b "sg-ext-$$" "$SG_EXT_DIR" >/dev/null 2>&1
 echo edited > "$SG_MAIN/tracked.txt"
 echo new > "$SG_MAIN/new.txt"
@@ -10700,7 +10739,7 @@ assert_wc allow "#907: a /tmp write from the main checkout allows with CDPATH=."
 # -- on the read: an allow writes no log, and under `set -euo pipefail` the
 # -- failed tail would abort the suite instead of recording this one FAIL.
 TOTAL=$((TOTAL + 1))
-_c907_log=$(mktemp -d 2>/dev/null)/decisions.log
+_c907_log=$(scratch_dir)/decisions.log
 make_input 'echo hi > out.log' "$CDP907_MAIN" | \
     env CDPATH=. REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$_c907_log" "$GUARD" >/dev/null 2>&1 || true
 _c907_ctx="$(tail -1 "$_c907_log" 2>/dev/null | jq -r '.context // empty' 2>/dev/null || true)"

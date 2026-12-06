@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The guard denies, instead of parsing for seconds, a command that nests hundreds of unclosed command substitutions (#977).** `subst_heads()` re-emits the first command of every `$( … )`/backtick substitution as its own segment for the scans that judge commands inside substitutions, and builds each one by appending every byte to every substitution still open. Openers left open at the end of the command never close, so 2,000 of them made a 4 KB command take 3.3 s to check and 4,000 made 8 KB take 23 s, against 0.2 s for the same length with the openers closed. The walk now charges itself a fixed work budget; once the budget is spent the guard denies the command explicitly (`parse-budget-exhausted`) instead of allowing it after the long parse. Ordinary commands are unaffected: 1,000 closed substitutions use 7% of the budget.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
