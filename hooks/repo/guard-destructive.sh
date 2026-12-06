@@ -2095,7 +2095,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker, stderr_pipe,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2226,6 +2226,8 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         }
         if (c == "|") {
             if (i < n && substr(s, i + 1, 1) == "|") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "O" : ""); i += 2; continue }
+            # The write scan tracks assignment scope across both pipeline operators.
+            if (stderr_pipe && substr(s, i + 1, 1) == "&" && !bs_escaped(s, i)) i++
             out = out "\n" (QS_MARK ? sprintf("%c", 5) "P" : ""); i++; continue
         }
         out = out c
@@ -10893,6 +10895,15 @@ fi
 # otherwise reached these loops as an operand -- both the false DENY and,
 # for every last-operand idiom (cp/mv, ln/install), the false ALLOW.
 #
+# Every operand-taking idiom above (`tee`, `sed -i`, `cp`, `mv`, and the
+# creators `mkdir` / `touch` / `ln` / `install`, repo#693) is named by the
+# word the segment RUNS, never by its first word (repo#953, COMMAND POSITION
+# below): the reserved words, function heads, case patterns and redirections
+# bash puts in command position before the command are walked first, so
+# `then cp /tmp/a <main>/x` is the cp it always was to the shell. A `{ ... }`
+# brace group or a `( ... )` subshell around the command (repo#941) and a
+# command wrapper such as `time` / `env` (repo#945) are not walked here.
+#
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
 # relative target against the worktree, not the hook's cwd) — global awk
@@ -10981,9 +10992,8 @@ fi
 #   NAME=value                       (bare)
 #   export/readonly/declare/typeset/local [-flags] NAME=value [NAME2=value2]
 #   A=1 B=2                          (several assignments in one segment)
-#   A=1 some-command args…           (env-var prefix — A recorded, then the
-#                                     REST of the segment is still scanned as
-#                                     a command for write idioms)
+#   A=1 some-command args…           (temporary prefix; scan the command
+#                                     using the bindings visible to its shell)
 #
 # CONFLICTING ASSIGNMENTS ARE UNRESOLVABLE (#4914 review): the scan is not
 # control-flow aware — qsplit() flattens `||`/`&&`/`;` into plain segments — so
@@ -11018,7 +11028,14 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    # The assembled awk program (the shared fragments plus the inline part,
+    # ~123 KB) is streamed through a separate descriptor for the same reason
+    # parse_force_ops() streams its own: Linux caps ONE argv string at 128 KB
+    # (MAX_ARG_STRLEN), and an awk that fails to exec prints nothing -- which
+    # this fail-open category would read as "no write target at all". stdin
+    # still carries only the command text.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" \
+        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MKTEMP_REBIND_AWK""$_SAMECMD_ORDER_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11111,13 +11128,16 @@ extract_write_targets() {
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution, brace expansion and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
+    # Operands start AFTER the command word toks[CW] (repo#953: reserved
+    # words, a case pattern, a function head or a redirection may precede
+    # it, so CW is 1 only when the segment starts with its command).
     function creator_targets(cmd,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
                 " mode owner group suffix target-directory strip-program "
         nf = 0; tdir = ""; hasd = 0; dd = 0
-        for (j = 2; j <= m; j++) {
+        for (j = CW + 1; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir) continue
             t = toks[j]
             if (t == "") continue
@@ -11289,6 +11309,439 @@ extract_write_targets() {
             return
         }
         varmap[vname] = vval
+    }
+    # =================================================================
+    # COMMAND POSITION (repo#953) -- the word a segment really RUNS.
+    # =================================================================
+    # Every idiom branch below names the idiom by ONE word of the segment,
+    # and until repo#953 that word was toks[1]. toks[1] is the command word
+    # only when nothing stands before it, and bash puts several kinds of
+    # grammar there. qsplit() cuts on `; | &` and on newlines only, so the
+    # segment that holds the write often BEGINS with one of them:
+    #
+    #   then cp ...   else cp ...   do cp ...       the body of if / while /
+    #   ! cp ...                                    until / for / case, and the
+    #                                               negation of a pipeline
+    #   if cp ...    elif cp ...                   the CONDITION of the
+    #   while cp ...   until cp ...                conditional or loop: it
+    #                                               runs too
+    #   case x in x) cp ...                         a case head, or, on the
+    #   x) cp ...                                   next line, a bare arm
+    #   f() { cp ...    function f { cp ...         a function definition
+    #
+    # `then cp /tmp/a <main>/x` matched no branch and was ALLOWED from a
+    # builder worktree -- the same cp, with the same operands, as a bare
+    # form that denies. wt_cmdword() walks the words that stand in command
+    # position before the command and returns the index of the command word;
+    # the branches read it as toks[CW] and their operands from CW + 1.
+    #
+    # Only COMMAND POSITION is walked. A reserved word is the reserved word
+    # only there: an assignment named then (`then=1 cp ...`) and an argument
+    # named then (`echo then cp ...`) keep their verdicts, because the walk
+    # compares the whole bare word and stops at the first word that is not
+    # one of its own. A quoted or escaped spelling (`<APOS>then<APOS> cp ...`,
+    # where <APOS> is an apostrophe spelled out because this awk program is
+    # itself single-quoted) is a command word of its own, never the reserved
+    # word, and is not stepped over either.
+    #
+    # What bash allows between one of those words and the command is stepped
+    # over as well, since the same idiom hides behind it:
+    #   - a redirection: `then 2>/dev/null cp ...`, and a bare leading one
+    #     (`2>/dev/null cp ...`), which is the same walk with no word in
+    #     front. The redirection word STAYS in toks[] -- the `>` scan further
+    #     down still judges its target -- and one whose extent cd_redir_skip()
+    #     cannot prove ends the walk, so nothing is guessed past it;
+    #   - a NAME=value prefix. A command receives it temporarily. An
+    #     assignment alone in a branch can persist, invalidating a binding
+    #     that later segments would otherwise use.
+    #
+    # A function head is `NAME()`, `NAME ()` or `function NAME [()]`. The
+    # body that follows is a compound command, and the `NAME()` form REQUIRES
+    # a brace group, so a `{` right behind the head is stepped over with it.
+    # A `{` anywhere else is a brace group of its own (repo#941), as is `(`.
+    # `time`, `builtin` and `command` are wrappers, not reserved words here.
+    #
+    # A case arm is found by its closer: the first unquoted `)` that closes
+    # no bracket of its own (`pattern)`, `(pattern)` with the optional leading
+    # paren bash allows, `+(a|b))`). After a `case` head the closer may sit in
+    # a later word (`case $x in x) cp ...`). A word that BEGINS a segment and
+    # ends with that closer is an arm only while a `case` is open (FL_WCASE,
+    # tracked here in command position), so a `)` closing something else
+    # is never taken for a pattern. Only the closer is cut off its word; what
+    # follows in the same word stays (`x)>f` keeps `>f`).
+    #
+    # This is a walk over WORDS, never a shell parser: it names the command
+    # the shell runs whenever that command is spelled plainly behind the
+    # grammar above, and it names nothing new anywhere else -- a word that is
+    # not recognised ends the walk exactly where toks[1] would have.
+    # wt_pat_close(T, G, n, j0, first) -- the `)` that ends a case pattern,
+    # searched from word T[j0]. With first = 0 the scan continues through the
+    # words that follow (a `case` head). With first = 1 the closer must end
+    # the pattern word or follow it after whitespace. A substitution inside
+    # the pattern can itself span tokens. Quotes, `$( ...)`, backticks,
+    # arithmetic and extglob brackets are walked level by level, so a `)`
+    # inside any of them is data. An unquoted `(` opening a word at the outer
+    # level is the optional paren bash allows in front of a pattern and opens
+    # nothing. On success the word that held the closer is cut, in T[] and in
+    # its quote-masked twin G[], down to what followed the closer, and its
+    # index is returned; 0 when there is none (nothing is changed).
+    function wt_pat_close(T, G, n, j0, first,   j, s, L, i, c, nx, dep, q, qs, kind, hj, hi, SQ, DQ, BQ) {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        BQ = sprintf("%c", 96)
+        dep = 0; hj = 0; hi = 0
+        split("", qs); split("", kind); qs[0] = ""
+        for (j = j0; j <= n && hj == 0; j++) {
+            s = T[j]
+            L = length(s)
+            for (i = 1; i <= L; i++) {
+                c = substr(s, i, 1)
+                nx = (i < L) ? substr(s, i + 1, 1) : ""
+                q = qs[dep]
+                # Backticks close at the next unescaped backtick, whatever
+                # the quoting of the text between.
+                if (kind[dep] == "B") {
+                    if (c == "\\") i++
+                    else if (c == BQ) dep--
+                    continue
+                }
+                if (q == SQ) {
+                    if (c == SQ) qs[dep] = ""
+                    continue
+                }
+                if (c == "\\") { i++; continue }
+                if (q == DQ) {
+                    if (c == DQ) { qs[dep] = ""; continue }
+                    if (c == "$" && nx == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i++; continue }
+                    if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; continue }
+                    continue
+                }
+                if (c == SQ || c == DQ) { qs[dep] = c; continue }
+                if (c == "$" && nx == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i++; continue }
+                if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; continue }
+                if (c == "(") {
+                    if (!(dep == 0 && i == 1)) { dep++; kind[dep] = "p"; qs[dep] = "" }
+                    continue
+                }
+                if (c == ")") {
+                    if (dep > 0) { dep--; continue }
+                    hj = j; hi = i
+                    break
+                }
+            }
+            if (hj == 0 && first && dep == 0 && qs[dep] == "") {
+                if (j == j0 && s == "(") continue
+                if (j == n || substr(T[j + 1], 1, 1) != ")") return 0
+            }
+        }
+        if (hj == 0) return 0
+        T[hj] = substr(T[hj], hi + 1)
+        G[hj] = substr(G[hj], hi + 1)
+        return hj
+    }
+    # Return read, write (with the scalar names it can affect), or empty
+    # for unknown effects. Both sides of a prefix declaration use this proof.
+    function wt_scalar_effect(cmd, names,   words, m, j, op, w, pos, target, options, inspect, wrote) {
+        delete names
+        cmd = samecmd_trim(cmd)
+        if (cmd ~ /^\(\(/) {
+            if (cmd !~ /^\(\([ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*[+-]?[0-9]+[ \t]*\)\)$/) return ""
+            sub(/^\(\([ \t]*/, "", cmd)
+            sub(/[ \t]*=.*/, "", cmd)
+            names[cmd] = 1
+            return "write"
+        }
+        # Array initializers and shell groups need more than scalar word parsing.
+        if (cmd ~ /[()]/) return ""
+        m = shell_words(cmd, words, 0)
+        op = words[1]
+        if (SW_OPEN || op !~ /^(declare|typeset|readonly|local|let)$/) return ""
+        options = 1
+        for (j = 2; j <= m; j++) {
+            w = words[j]
+            pos = redir_pos(w)
+            if (pos) {
+                # Only an ordinary file redirection with a literal target.
+                # An fd variable or an expansion can assign a shell variable.
+                target = substr(w, pos)
+                sub(/^(>>?|<)/, "", target)
+                if (target == "") target = words[++j]
+                if (target == "" || target ~ /^[&|]/ || wt_literal_rhs(target) == AMBIG) return ""
+                w = substr(w, 1, pos - 1)
+                if (w ~ /^[0-9]*$/) continue
+            }
+            if (options && w == "--") { options = 0; continue }
+            if (options && w == "-p" && op != "let") { inspect = 1; continue }
+            options = 0
+            if (inspect) {
+                w = cmdword_static(w)
+                if (CMDW_UNKNOWN || w !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
+                continue
+            }
+            if (op == "let") {
+                w = cmdword_static(w)
+                if (CMDW_UNKNOWN || w !~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*[+-]?[0-9]+$/) return ""
+                sub(/[ \t]*=.*/, "", w)
+            } else if (match(w, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
+                pos = RLENGTH
+                if (wt_literal_rhs(substr(w, pos + 1)) == AMBIG) return ""
+                w = substr(w, 1, pos - 1)
+            } else {
+                # A declaration builtin also interprets a quoted NAME=value.
+                w = wt_literal_rhs(w)
+                sub(/=.*/, "", w)
+                if (w !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
+            }
+            names[w] = 1
+            wrote = 1
+        }
+        return wrote ? "write" : "read"
+    }
+    # Check the history once per buffer. Unknown attributes can make an
+    # ordinary assignment indirect. A known readonly affects just its names.
+    function wt_plain_declaration_context(name,   k, raw, prior, prefix, names, v, words, head) {
+        while (!wt_context_unknown && wt_context_through < i - 1) {
+            k = ++wt_context_through
+            raw = samecmd_trim(segs[k])
+            prior = _mktemp_strip_cmd_prefix(substr(raw, skip_assign_words(raw)))
+            prefix = substr(raw, 1, length(raw) - length(prior))
+            # A decorated command word can still name a declaration. Keep an
+            # unknown command position opaque when proving ordinary scalars.
+            if (prior != "" && prior !~ /^\(\(/ && prior !~ /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/:+-]*([ \t]|$)/) {
+                shell_words(prior, words, 0)
+                head = cmdword_static(words[1])
+                if (CMDW_UNKNOWN || head !~ /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/:+-]*$/) { wt_context_unknown = 1; break }
+                prior = head substr(prior, length(words[1]) + 1)
+            }
+            if (SK[k] == "H") wt_context_unknown = 1
+            else if (prior ~ /^(declare|typeset|local|readonly|let)([ \t<>]|$)/ || prior ~ /^\(\(/) {
+                wt_context_unknown = (prefix !~ /^([A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.\/+:-]*[ \t]+)*$/ || \
+                                      SK[k + 1] == "R" || !wt_scalar_effect(prior, names))
+                if (!wt_context_unknown && prior ~ /^readonly([ \t]|$)/) {
+                    for (v in names) wt_readonly[v] = 1
+                }
+            } else if (samecmd_opens_compound(prior) || prior ~ /[()#`]/ || \
+                       prior ~ /^(time|if|while|until|eval|source|\.|enable|alias|command|builtin|exec)([ \t<>]|$)/)
+                wt_context_unknown = 1
+        }
+        return !wt_context_unknown && !(name in wt_readonly)
+    }
+    # Ordinary assignment words and export/readonly operands have their own
+    # value tracking. A literal assignment to a different name preserves the
+    # path only in a context where that name cannot be an indirect writer.
+    function wt_may_rebind(seg, name,   cmd, prefix, names, effect) {
+        cmd = seg
+        while (sub(/^(if|then|elif|else|while|until|do|!)[ \t]+/, "", cmd)) ;
+        prefix = skip_assign_words(cmd)
+        cmd = substr(cmd, prefix)
+        if (cmd ~ /^(export|readonly)([ \t]|$)/) return 0
+        if (cmd ~ /^\(\(/ || cmd ~ /^(declare|typeset|local|let)([ \t<>]|$)/) {
+            if (prefix != 1 || SK[i + 1] == "R") return 1
+            effect = wt_scalar_effect(cmd, names)
+            if (effect == "read") return 0
+            return (effect != "write" || (name in names) || !wt_plain_declaration_context(""))
+        }
+        return _mktemp_is_other_rebind(cmd, name)
+    }
+    # Keep just the prefix names explicitly adopted by export or readonly.
+    # With an unknown operand or mode, every prefix is a possible rebind.
+    function wt_adopt_names(W, first, last, values,   j, nj, w, name, named, remove_attr, rhs) {
+        for (j = first; j <= last;) {
+            nj = cd_redir_skip(W, j, last)
+            if (nj < 0) return 0
+            if (nj > j) { j = nj; continue }
+            w = W[j++]
+            if (substr(w, 1, 1) == "#") break
+            if (w == "--") continue
+            if (j == first + 1 && W[first - 1] == "export" && w == "-n") { remove_attr = 1; continue }
+            if (match(w, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
+                name = substr(w, 1, RLENGTH - 1)
+                rhs = substr(w, RLENGTH + 1)
+                if (name in values) {
+                    if (values[name] != wt_literal_rhs(rhs)) values[name] = AMBIG
+                    named[name] = 1
+                } else if (wt_literal_rhs(rhs) == AMBIG) return 0
+                continue
+            }
+            name = cmdword_static(w)
+            if (CMDW_UNKNOWN || name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+            if (!remove_attr) named[name] = 1
+        }
+        for (name in values) if (!(name in named)) delete values[name]
+        return 1
+    }
+    function wt_literal_rhs(rhs,   val) {
+        val = static_path_word(rhs, "")
+        if (val == UNK || redir_pos(rhs) || index(rhs, ":~") || index(rhs, "$") || index(rhs, BQ)) return AMBIG
+        return val
+    }
+    # Return the command after an assignment prefix. shell_words keeps a
+    # quoted value or substitution together even when it spans T[] tokens.
+    # A declaration takes assignment operands; other commands receive their
+    # prefix temporarily. With no command the assignments themselves run.
+    function wt_assign_command(T, j, nt, decl, direct,   text, at, words, values, k, m, p, nj, w, name, rhs, val, last, continued, plain, cmdidx, retained, after) {
+        text = ""
+        for (k = j; k <= nt; k++) {
+            at[length(text) + 1] = k
+            text = text T[k] " "
+        }
+        # Rejoin redirections split at an ampersand before deciding whether
+        # a command follows. A split dup needs its fd operator reattached.
+        for (last = nt; last >= j && T[last] == ""; last--) ;
+        continued = (last >= j && T[last] ~ /^[0-9]*[<>]$/ && i < n && SK[i + 1] == "R")
+        if (continued) sub(/[ \t]+$/, "", text)
+        for (k = i + 1; k <= n && SK[k] == "R"; k++) text = text "&" segs[k]
+        m = shell_words(text, words, 0)
+        plain = !SW_OPEN
+        p = 1
+        for (k = 1; k <= m;) {
+            w = words[k]
+            if (match(w, /^[A-Za-z_][A-Za-z0-9_]*\+?=/)) {
+                name = substr(w, 1, RLENGTH - 1)
+                rhs = substr(w, RLENGTH + 1)
+                val = sub(/\+$/, "", name) ? AMBIG : wt_literal_rhs(rhs)
+                if ((name in values) && values[name] != val) val = AMBIG
+                values[name] = val
+                nj = k + 1
+            } else {
+                nj = cd_redir_skip(words, k, m)
+                if (nj == k) {
+                    if (!decl) {
+                        cmdidx = (p in at) ? at[p] : last
+                        if (w != "export" && w != "readonly") return cmdidx
+                        plain = wt_adopt_names(words, k + 1, m, values) && plain
+                        retained = direct && !redir_pos(segs[i]) && SK[i + 1] != "R"
+                        break
+                    }
+                    # Declaration attributes can transform an otherwise literal value.
+                    if (w !~ /^[A-Za-z_][A-Za-z0-9_]*$/ && w != "--" && !(decl == "export" && w == "-n")) plain = 0
+                    nj = k + 1
+                }
+                if (nj < 0) { plain = 0; break }
+            }
+            while (k < nj) p += length(words[k++]) + 1
+        }
+        after = flow_next_kind(SK, i, n)
+        for (name in values) {
+            # A conditional assignment can be skipped. Retain a binding only
+            # if taking the assignment would leave exactly the same literal.
+            if (plain && (name in varmap) && varmap[name] == values[name]) continue
+            # A later && operand proves the assignment and any redirections
+            # succeeded. A plain declaration that unconditionally adopts a
+            # prefix without redirections also establishes it across a newline
+            # or semicolon.
+            if (plain && direct && !(name in varmap) && values[name] != AMBIG && \
+                (!cmdidx || wt_plain_declaration_context(name)) && \
+                (kb == "N" || kb == "S" || kb == "A")) {
+                if (after == "A") wt_on_success[name] = values[name]
+                else if (retained && kb != "A" && (after == "S" || after == "N")) {
+                    varmap[name] = values[name]
+                    wt_binding_scope[name] = "shell"
+                    continue
+                }
+            }
+            varmap[name] = AMBIG
+        }
+        if (cmdidx) return cmdidx
+        if (continued) return last
+        return (k <= m) ? at[p] : nt + 1
+    }
+    # wt_cmdword(T, G, n, rpend) -- index in T[1..n] of the word the segment
+    # runs (COMMAND POSITION above): past the reserved words, function heads,
+    # case patterns and redirections that stand before it. n + 1 when nothing
+    # follows them. rpend: this segment continues a bare fd operator that
+    # qsplit() cut at the `&` of `2>&1`, so its first word is the dup target
+    # and never the command.
+    function wt_cmdword(T, G, n, rpend,   j, j0, nj, w, fh, t, direct) {
+        j = 1
+        while (j <= n && T[j] == "") j++
+        if (rpend) j++
+        j0 = j
+        # Only an assignment in the original simple command can establish
+        # a new binding. An assignment behind shell grammar may be skipped.
+        direct = (!rpend && segs[i] !~ /^[ \t]*sudo[ \t]/)
+        fh = 0
+        while (j <= n) {
+            w = T[j]
+            if (w == "") { j++; continue }
+            # A pattern may itself be named case, with a separate delimiter.
+            # Recheck its suffix: a pipe inside an extglob can leave multiple
+            # closing parentheses in the first word of this segment.
+            if (j == j0 && FL_WCASE > 0 && !rpend) {
+                t = wt_pat_close(T, G, n, j, 1)
+                if (t > 0) { direct = 0; j = t; continue }
+            }
+            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return wt_assign_command(T, j, n, "", direct)
+            nj = cd_redir_skip(T, j, n)
+            if (nj == -1) break
+            if (nj > j) { fh = 0; j = nj; continue }
+            direct = 0
+            # A reserved word glued to the operator behind it (`then>f cp ...`,
+            # `then(cp ...)`): bash delimits the word at the operator. The word
+            # is cut off the token and the operator stays in it, for the
+            # redirection walk below and for the `>` scan after it.
+            if (match(w, /^(if|elif|then|else|do|while|until|!)[<>()]/)) {
+                T[j] = substr(w, RLENGTH); G[j] = substr(G[j], RLENGTH)
+                continue
+            }
+            if (w == "!" || w == "if" || w == "elif" || w == "then" || w == "else" || \
+                w == "do" || w == "while" || w == "until") { j++; continue }
+            if (w == "coproc") {
+                j++
+                # coproc NAME { ... }: the NAME is there only in front of a
+                # brace group, which is the body (coproc cp a b runs cp).
+                if (j + 1 <= n && T[j + 1] == "{" && T[j] != "") { j++; fh = 1 }
+                continue
+            }
+            # A function head: NAME(), NAME () or function NAME [()], the
+            # parens possibly glued to the body opener (`f(){ ... }`, `f (){`).
+            # The parens delimit, so what is glued behind them is a word of
+            # its own to bash: it is cut off and read again by the next turn
+            # of the walk. fh then says a `{` is the body, not a brace group.
+            if (w == "function" || match(w, /^[A-Za-z_][A-Za-z0-9_.:+@%-]*\(\)/) || \
+                (match(w, /^[A-Za-z_][A-Za-z0-9_.:+@%-]*$/) && j + 1 <= n && match(T[j + 1], /^\(\)/))) {
+                if (w == "function") {
+                    j++
+                    if (j > n) { fh = 1; break }
+                    w = T[j]
+                }
+                if (match(w, /^[A-Za-z_][A-Za-z0-9_.:+@%-]*\(\)/)) {
+                    T[j] = substr(w, RLENGTH + 1); G[j] = substr(G[j], RLENGTH + 1)
+                    fh = 1
+                    continue
+                }
+                if (match(w, /^[A-Za-z_][A-Za-z0-9_.:+@%-]*$/) && j + 1 <= n && match(T[j + 1], /^\(\)/)) {
+                    j++
+                    T[j] = substr(T[j], RLENGTH + 1); G[j] = substr(G[j], RLENGTH + 1)
+                    fh = 1
+                    continue
+                }
+                # `function NAME` with no parens: the name is the head.
+                j++
+                fh = 1
+                continue
+            }
+            if (fh && w == "{") { j++; fh = 0; continue }
+            fh = 0
+            if (w == "case") {
+                FL_WCASE++
+                t = wt_pat_close(T, G, n, j + 1, 0)
+                if (t == 0) {
+                    # An empty case may close on the same line as its head.
+                    for (t = n; t > j && T[t] == ""; t--) ;
+                    if (T[t] == "esac" && T[t - 1] == "in") FL_WCASE--
+                    break
+                }
+                j = t
+                continue
+            }
+            if (w == "esac") {
+                if (FL_WCASE > 0) FL_WCASE--
+                break
+            }
+            break
+        }
+        return j
     }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
@@ -11477,11 +11930,16 @@ extract_write_targets() {
         cur_buf = q_text[q_head]
         curcwd = q_cwd[q_head]
         delete varmap
+        delete wt_on_success
+        delete wt_binding_scope
+        delete wt_readonly
+        wt_context_through = wt_context_unknown = 0
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
         }
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        FL_WCASE = 0; FL_RPEND = 0
         q_head++
 
         delete ps_owned
@@ -11509,7 +11967,7 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(out_buf)
+        qbuf = qsplit(out_buf, "", 1)
         hbuf = subst_heads(out_buf, HSEP)
 
         delete seg_ps
@@ -11599,6 +12057,24 @@ extract_write_targets() {
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) curcwd = UNK
+            if (seg != "" && FL_EFF != "R") {
+                if (FL_EFF == "A") {
+                    for (vk in wt_on_success) {
+                        varmap[vk] = wt_on_success[vk]
+                        wt_binding_scope[vk] = "success"
+                    }
+                }
+                # Every stage inherits the condition on its pipeline. Only
+                # success-dependent bindings expire at a list boundary.
+                for (vk in wt_binding_scope) {
+                    if ((wt_binding_scope[vk] == "success" && FL_EFF != "P" && FL_EFF != "A") || \
+                        FL_EFF == "H" || wt_may_rebind(seg, vk)) {
+                        varmap[vk] = AMBIG
+                        delete wt_binding_scope[vk]
+                    }
+                }
+                delete wt_on_success
+            }
             if ((i in seg_ps) && seg_ps[i] != "") {
                 n_sp = split(seg_ps[i], sp_ids, " ")
                 for (sj = 1; sj <= n_sp; sj++) {
@@ -11614,6 +12090,13 @@ extract_write_targets() {
                 }
             }
             kb = FL_EFF
+            # repo#953: a segment that qsplit() started at the `&` of a
+            # redirection (`2>&1`) continues the bare fd operator the previous
+            # one ended with; FL_RPEND says whether that previous one was
+            # nothing but redirections, so the first word here is the dup
+            # target. Read before anything below can end this segment early.
+            rpend = (SK[i] == "R" && FL_RPEND)
+            FL_RPEND = 0
             if (seg == "") continue
             flow_track(seg)
 
@@ -11636,19 +12119,28 @@ extract_write_targets() {
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
-            if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+            declaration = (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/)
+            if (declaration) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            segprefix = 0
+            assignment_seg = seg
+            nassign = 0
             while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/)) {
                 assignword = substr(seg, 1, RLENGTH)
                 seg = substr(seg, RLENGTH + 1)
                 sub(/[ \t]+$/, "", assignword)
-                record_assign(assignword)
-                segprefix = 1
+                assignwords[++nassign] = assignword
+            }
+            segprefix = (nassign > 0)
+            if (declaration || (seg == "" && SK[i + 1] != "R")) {
+                for (j = 1; j <= nassign; j++) record_assign(assignwords[j])
+            } else {
+                # A command prefix is temporary. Leave it for wt_cmdword()
+                # to distinguish from an assignment with only redirections.
+                seg = assignment_seg
             }
             # A segment that was NOTHING but assignments writes nothing.
             # Anything left over keeps flowing into the command scan below
@@ -11935,16 +12427,49 @@ extract_write_targets() {
                 }
             }
 
-            if (toks[1] == "tee") {
-                for (j = 2; j <= m; j++) {
+            # repo#953: name the idiom by the word the segment really RUNS.
+            # A segment that qsplit() cut on `; | &` or a newline often begins
+            # with grammar that stands in command position before the command
+            # -- `then cp ...`, `! cp ...`, `do cp ...`, `if cp ...` (the
+            # condition runs too), a case head or arm, a function head, and
+            # the redirections and NAME=value words bash allows between them
+            # -- and every branch below compared toks[1], so each of those was
+            # named after its first word, matched no branch, and was allowed
+            # from a builder worktree. CW is the index of the command word
+            # after that walk (wt_cmdword(), COMMAND POSITION above; 1 when
+            # nothing precedes it, m + 1 when nothing follows); the branches
+            # read their operands from CW + 1 exactly as they read them from
+            # 2 before. The walk changes no verdict anywhere else: a word it
+            # does not recognise ends it on the spot, and every word it
+            # steps over stays in toks[] for the redirection scan below.
+            CW = wt_cmdword(toks, mtoks, m, rpend)
+            if (toks[CW] ~ /^(export|readonly|declare|typeset|local)$/) {
+                wt_assign_command(toks, CW + 1, m, toks[CW])
+            }
+            # A bare fd operator that ENDS this segment (`2>`, cut at the `&`
+            # of `2>&1`) hands the next segment its dup target as that
+            # segment-s first word -- but only when nothing but redirections
+            # preceded it here; after `cmd 2>&1 x y` the words that follow
+            # are arguments of cmd, and stay unseen.
+            for (rlast = m; rlast >= 1 && toks[rlast] == ""; rlast--) ;
+            if (rlast >= 1 && toks[rlast] ~ /^[0-9]*[<>]$/) {
+                for (rj = CW; rj < rlast; rj = rn) {
+                    rn = cd_redir_skip(toks, rj, rlast)
+                    if (rn == -1 || rn <= rj || rn > rlast) break
+                }
+                FL_RPEND = (rj == rlast)
+            }
+
+            if (toks[CW] == "tee") {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
                     print curcwd SEP resolve_var(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (toks[CW] == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
                     arg = toks[j]
                     if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
@@ -11973,10 +12498,10 @@ extract_write_targets() {
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (toks[CW] == "cp" || toks[CW] == "mv") {
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
@@ -11984,8 +12509,8 @@ extract_write_targets() {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
-                creator_targets(toks[1])
+            } else if (toks[CW] == "mkdir" || toks[CW] == "touch" || toks[CW] == "ln" || toks[CW] == "install") {
+                creator_targets(toks[CW])
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -12028,7 +12553,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
