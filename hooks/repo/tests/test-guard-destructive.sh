@@ -5409,7 +5409,7 @@ assert_wtc953_deny "repo#953: a pattern built from a substitution denies: case \
 assert_wtc953_deny "repo#953: an arm whose pattern is a substitution with a blank denies (multi-line)" \
     "case \$x in${_NL953}\$(echo a)) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac" "$WTC_MAIN/evil.sh"
 assert_wtc953_deny "repo#953: an arm whose pattern is a backtick substitution denies (multi-line)" \
-    "case \$x in${_NL953}`echo a`) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac" "$WTC_MAIN/evil.sh"
+    "case \$x in${_NL953}\`echo a\`) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac" "$WTC_MAIN/evil.sh"
 assert_allow "repo#953: an arm whose pattern is a substitution, writing to /tmp, allows (multi-line)" \
     "case \$x in${_NL953}\$(echo a)) cp /tmp/src.txt /tmp/dst ;;${_NL953}esac" "$WTC_WT"
 assert_wtc953_deny "repo#953: a pattern named then denies: case \$x in then) cp <main>/evil.sh ;;" \
@@ -5421,6 +5421,21 @@ assert_wtc953_deny "repo#953: the second arm of a one-line case denies" \
 assert_wtc953_deny "repo#953: a case nested in an arm denies" \
     "case \$a in${_NL953}x) case \$b in${_NL953}y) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac ;;${_NL953}esac" \
     "$WTC_MAIN/evil.sh"
+assert_deny_tag "repo#953: a case opened after then recognizes its next-line arm" \
+    'if true; then case key in
+        key) touch "$unknown" ;;
+    esac; fi' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: closing an inner case leaves the next outer arm active" \
+    'case outer in
+        inner) case key in key) : ;; esac ;;
+        outer) touch "$unknown" ;;
+    esac' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+for _pattern953 in 'key)' 'key )' 'case )' '( key )'; do
+    assert_deny_tag "repo#953: arm delimiter in $_pattern953 selects the same command" \
+        "case key in${_NL953}$_pattern953 touch \"\$unknown\" ;;${_NL953}esac" \
+        "$WTC_WT" "worktree-write-confinement-unresolved-var"
+done
+unset _pattern953
 assert_deny_tag "repo#953: a function defined in a case arm denies: case \$x in x) f() { mkdir <main>/d953; } ;;" \
     "case \$x in x) f() { mkdir $WTC_MAIN/d953; } ;; esac" "$WTC_WT" "worktree-write-confinement"
 assert_deny_tag "repo#953: a redirection glued to the arm closer is still a write: case \$x in x)><main>/log ;;" \
@@ -5549,6 +5564,24 @@ assert_deny_tag "repo#953: then cp /tmp/src.txt \"\$OTHER/evil.sh\" denies (unre
     "if false; then cp /tmp/src.txt \"\$OTHER/evil.sh\"; fi" "$WTC_WT" "worktree-write-confinement-unresolved-var"
 assert_deny_tag "repo#953: an assignment behind the word is not recorded: then V=<main>; ... \"\$V/evil.sh\"" \
     "if false; then V=\"$WTC_MAIN\"; cp /tmp/src.txt \"\$V/evil.sh\"; fi" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: a conditional reassignment invalidates a prior path" \
+    'V=/tmp/blue; if true; then V=/tmp/green; fi; touch "$V/sample"' \
+    "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: an assignment-only list invalidates each name even with a spaced RHS" \
+    'V=/tmp/blue; if true; then A=$(printf green) V+=/suffix; fi; touch "$V/sample"' \
+    "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow "repo#953: a command-local assignment in a branch preserves the prior path" \
+    'V=/tmp/blue; if true; then V=/tmp/green printf ok; fi; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: a bare command-local assignment also preserves the prior path" \
+    'V=/tmp/blue; V=/tmp/green printf ok; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: a descriptor duplication before the command preserves its temporary assignment" \
+    'V=/tmp/blue; if true; then V=/tmp/green 2>&1 printf ok; fi; touch "$V/sample"' "$WTC_WT"
+assert_deny_tag "repo#953: a descriptor duplication alone leaves an assignment persistent" \
+    'V=/tmp/blue; if true; then V=/tmp/green 2>&1; fi; touch "$V/sample"' \
+    "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: a declaration in a branch also invalidates a prior path" \
+    'V=/tmp/blue; if true; then export -n V=/tmp/green; fi; touch "$V/sample"' \
+    "$WTC_WT" "worktree-write-confinement-unresolved-var"
 
 # ---- Data that merely looks like the grammar is not walked: a quoted
 # ---- continuation line, a heredoc body, a message body. ----

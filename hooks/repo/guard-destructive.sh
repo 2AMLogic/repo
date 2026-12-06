@@ -10990,9 +10990,8 @@ fi
 #   NAME=value                       (bare)
 #   export/readonly/declare/typeset/local [-flags] NAME=value [NAME2=value2]
 #   A=1 B=2                          (several assignments in one segment)
-#   A=1 some-command args…           (env-var prefix — A recorded, then the
-#                                     REST of the segment is still scanned as
-#                                     a command for write idioms)
+#   A=1 some-command args…           (temporary prefix; scan the command
+#                                     using the bindings visible to its shell)
 #
 # CONFLICTING ASSIGNMENTS ARE UNRESOLVABLE (#4914 review): the scan is not
 # control-flow aware — qsplit() flattens `||`/`&&`/`;` into plain segments — so
@@ -11350,10 +11349,9 @@ extract_write_targets() {
     #     front. The redirection word STAYS in toks[] -- the `>` scan further
     #     down still judges its target -- and one whose extent cd_redir_skip()
     #     cannot prove ends the walk, so nothing is guessed past it;
-    #   - a `NAME=value` prefix behind one of those words. The string scan
-    #     above strips assignments only at the head of the segment, so the
-    #     walk skips the word. It does not RECORD it: the value stays an
-    #     unresolvable `$NAME` further down, which fails closed.
+    #   - a NAME=value prefix. A command receives it temporarily. An
+    #     assignment alone in a branch can persist, invalidating a binding
+    #     that later segments would otherwise use.
     #
     # A function head is `NAME()`, `NAME ()` or `function NAME [()]`. The
     # body that follows is a compound command, and the `NAME()` form REQUIRES
@@ -11366,7 +11364,7 @@ extract_write_targets() {
     # paren bash allows, `+(a|b))`). After a `case` head the closer may sit in
     # a later word (`case $x in x) cp ...`). A word that BEGINS a segment and
     # ends with that closer is an arm only while a `case` is open (FL_WCASE,
-    # tracked on the quote-masked segments), so a `)` closing something else
+    # tracked here in command position), so a `)` closing something else
     # is never taken for a pattern. Only the closer is cut off its word; what
     # follows in the same word stays (`x)>f` keeps `>f`).
     #
@@ -11376,10 +11374,9 @@ extract_write_targets() {
     # not recognised ends the walk exactly where toks[1] would have.
     # wt_pat_close(T, G, n, j0, first) -- the `)` that ends a case pattern,
     # searched from word T[j0]. With first = 0 the scan continues through the
-    # words that follow (a `case` head). With first = 1 it must end the first
-    # word, or the word in which a bracket or quote that word left open
-    # closes (a pattern holds no unquoted blank, but `$(echo a))` is split at
-    # the blank inside the substitution). Quotes, `$( ...)`, backticks,
+    # words that follow (a `case` head). With first = 1 the closer must end
+    # the pattern word or follow it after whitespace. A substitution inside
+    # the pattern can itself span tokens. Quotes, `$( ...)`, backticks,
     # arithmetic and extglob brackets are walked level by level, so a `)`
     # inside any of them is data. An unquoted `(` opening a word at the outer
     # level is the optional paren bash allows in front of a pattern and opens
@@ -11430,15 +11427,57 @@ extract_write_targets() {
                     break
                 }
             }
-            # first: the closer must end the first word, or the word in which
-            # a bracket or quote that word left open closes (`$(echo a))` is
-            # split at the blank inside the substitution).
-            if (hj == 0 && first && dep == 0 && qs[dep] == "") return 0
+            if (hj == 0 && first && dep == 0 && qs[dep] == "") {
+                if (j == j0 && s == "(") continue
+                if (j == n || substr(T[j + 1], 1, 1) != ")") return 0
+            }
         }
         if (hj == 0) return 0
         T[hj] = substr(T[hj], hi + 1)
         G[hj] = substr(G[hj], hi + 1)
         return hj
+    }
+    # Return the command after an assignment prefix. shell_words keeps a
+    # quoted value or substitution together even when it spans T[] tokens.
+    # A declaration takes assignment operands; other commands receive their
+    # prefix temporarily. With no command the assignments themselves run.
+    function wt_assign_command(T, j, nt, decl,   text, at, words, names, k, m, p, nj, w, name, last, continued) {
+        text = ""
+        for (k = j; k <= nt; k++) {
+            at[length(text) + 1] = k
+            text = text T[k] " "
+        }
+        # qsplit separates a dup at its ampersand. Look through the dup to
+        # decide whether there is a command in the same simple command.
+        # Return its operator here so FL_RPEND can resume the outer walk.
+        for (last = nt; last >= j && T[last] == ""; last--) ;
+        continued = (last >= j && T[last] ~ /^[0-9]*[<>]$/ && i < n && SK[i + 1] == "R")
+        if (continued) {
+            sub(/[ \t]+$/, "", text)
+            for (k = i + 1; k <= n && SK[k] == "R"; k++) text = text "&" segs[k]
+        }
+        m = shell_words(text, words, 0)
+        p = 1
+        for (k = 1; k <= m;) {
+            w = words[k]
+            if (match(w, /^[A-Za-z_][A-Za-z0-9_]*\+?=/)) {
+                name = substr(w, 1, RLENGTH - 1)
+                sub(/\+$/, "", name)
+                names[name] = 1
+                nj = k + 1
+            } else {
+                nj = cd_redir_skip(words, k, m)
+                if (nj == k) {
+                    if (!decl) return (p in at) ? at[p] : last
+                    nj = k + 1
+                }
+                if (nj < 0) break
+            }
+            while (k < nj) p += length(words[k++]) + 1
+        }
+        for (name in names) varmap[name] = AMBIG
+        if (continued) return last
+        return (k <= m) ? at[p] : nt + 1
     }
     # wt_cmdword(T, G, n, rpend) -- index in T[1..n] of the word the segment
     # runs (COMMAND POSITION above): past the reserved words, function heads,
@@ -11455,6 +11494,13 @@ extract_write_targets() {
         while (j <= n) {
             w = T[j]
             if (w == "") { j++; continue }
+            # A pattern may itself be named case, with a separate delimiter.
+            # Recheck its suffix: a pipe inside an extglob can leave multiple
+            # closing parentheses in the first word of this segment.
+            if (j == j0 && FL_WCASE > 0 && !rpend) {
+                t = wt_pat_close(T, G, n, j, 1)
+                if (t > 0) { j = t; continue }
+            }
             # A reserved word glued to the operator behind it (`then>f cp ...`,
             # `then(cp ...)`): bash delimits the word at the operator. The word
             # is cut off the token and the operator stays in it, for the
@@ -11503,18 +11549,22 @@ extract_write_targets() {
             if (fh && w == "{") { j++; fh = 0; continue }
             fh = 0
             if (w == "case") {
+                FL_WCASE++
                 t = wt_pat_close(T, G, n, j + 1, 0)
-                if (t == 0) break
+                if (t == 0) {
+                    # An empty case may close on the same line as its head.
+                    for (t = n; t > j && T[t] == ""; t--) ;
+                    if (T[t] == "esac" && T[t - 1] == "in") FL_WCASE--
+                    break
+                }
                 j = t
                 continue
             }
-            if (j == j0 && FL_WCASE > 0) {
-                t = wt_pat_close(T, G, n, j, 1)
-                if (t > 0) { j = t; continue }
+            if (w == "esac") {
+                if (FL_WCASE > 0) FL_WCASE--
+                break
             }
-            # A NAME=value prefix (an appending += too). Skipped, never
-            # recorded -- see COMMAND POSITION.
-            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { j++; continue }
+            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return wt_assign_command(T, j, n)
             nj = cd_redir_skip(T, j, n)
             if (nj == -1) break
             if (nj > j) { j = nj; continue }
@@ -11856,11 +11906,6 @@ extract_write_targets() {
             FL_RPEND = 0
             if (seg == "") continue
             flow_track(seg)
-            # repo#953: case-statement nesting, for the pattern peel in
-            # wt_cmdword(). Read on the quote-masked segment: a `case` / `esac`
-            # inside a quoted span is data, and there its blank is masked.
-            if (wsegs[i] ~ /^[ \t]*case([ \t]|$)/) FL_WCASE++
-            else if (wsegs[i] ~ /^[ \t]*esac([ \t]|$)/) { if (FL_WCASE > 0) FL_WCASE-- }
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
@@ -11881,19 +11926,28 @@ extract_write_targets() {
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
-            if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+            declaration = (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/)
+            if (declaration) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            segprefix = 0
+            assignment_seg = seg
+            nassign = 0
             while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/)) {
                 assignword = substr(seg, 1, RLENGTH)
                 seg = substr(seg, RLENGTH + 1)
                 sub(/[ \t]+$/, "", assignword)
-                record_assign(assignword)
-                segprefix = 1
+                assignwords[++nassign] = assignword
+            }
+            segprefix = (nassign > 0)
+            if (declaration || seg == "") {
+                for (j = 1; j <= nassign; j++) record_assign(assignwords[j])
+            } else {
+                # A command prefix is temporary. Leave it for wt_cmdword()
+                # to distinguish from an assignment with only redirections.
+                seg = assignment_seg
             }
             # A segment that was NOTHING but assignments writes nothing.
             # Anything left over keeps flowing into the command scan below
@@ -12196,6 +12250,9 @@ extract_write_targets() {
             # does not recognise ends it on the spot, and every word it
             # steps over stays in toks[] for the redirection scan below.
             CW = wt_cmdword(toks, mtoks, m, rpend)
+            if (toks[CW] ~ /^(export|readonly|declare|typeset|local)$/) {
+                wt_assign_command(toks, CW + 1, m, 1)
+            }
             # A bare fd operator that ENDS this segment (`2>`, cut at the `&`
             # of `2>&1`) hands the next segment its dup target as that
             # segment-s first word -- but only when nothing but redirections
