@@ -13,6 +13,7 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-06
 
+- **Issue #773** (closed): Recent Champion merges resolved the concern that workers could no longer merge PRs.
 - **Issue #944** (closed): Check commands inside process substitutions for worktree confinement
 - **PR #951**: fix(guard): judge process substitution inner commands as segments
 
