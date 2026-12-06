@@ -12560,13 +12560,25 @@ _wt_dist_scratch_path() {
     return 1
 }
 
-# Quote removal can expose any command name, and env can carry the
-# invocation in an option. Only skip the parser for unambiguous misses.
+# Quote removal and line continuations can expose a split command name
+# (e.g. 'c'p, m\v, "e"nv), and env can carry the invocation in an option.
+# Check the unstripped text first to avoid forking, then strip ASCII quoting
+# bytes and newlines in one pass with tr (bash 3.2 global pattern substitution
+# is quadratic on long input) so unrelated quoted commands skip the parser.
 _wt_may_have_write() {
-    case "$1" in
-        *">"*|*"<<"*|*tee*|*sed*|*cp*|*mv*|*mkdir*|*touch*|*ln*|*install*|*env*|*\'*|*\"*|*\\*) return 0 ;;
-        *) return 1 ;;
+    local _scan="$1"
+    case "$_scan" in
+        *">"*|*"<<"*|*tee*|*sed*|*cp*|*mv*|*mkdir*|*touch*|*ln*|*install*|*env*) return 0 ;;
     esac
+    case "$_scan" in
+        *\'*|*\"*|*\\*)
+            _scan=$(printf '%s' "$_scan" | LC_ALL=C tr -d '\042\047\134\012') || return 0
+            case "$_scan" in
+                *tee*|*sed*|*cp*|*mv*|*mkdir*|*touch*|*ln*|*install*|*env*) return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
 }
 if worktree_isolation_guard_enabled && _wt_may_have_write "$COMMAND_ASK_SCAN"; then
     _WT_WRITE_BASE=""

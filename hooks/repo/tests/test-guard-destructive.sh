@@ -5647,6 +5647,10 @@ assert_wtc_wrap_deny 'write-confinement (#945): quoted child command reaches the
     "command 'c'p /tmp/input $WTC_MAIN/output" "$WTC_MAIN/output"
 assert_wtc_wrap_deny 'write-confinement (#945): escaped child command reaches the parser' \
     "time m\\v /tmp/input $WTC_MAIN/output" "$WTC_MAIN/output"
+assert_wtc_wrap_deny 'write-confinement (#945): line-continued child command reaches the parser' \
+    $'command c\\\np /tmp/input '"$WTC_MAIN/output" "$WTC_MAIN/output"
+assert_deny_tag 'write-confinement (#945): quoted env with opaque split string reaches the parser' \
+    '"e"nv -S "$CHILD"' "$WTC_WT" "worktree-write-confinement-undecodable-wrapper"
 assert_wtc_wrap_deny 'write-confinement (#945): tab-delimited child command reaches the parser' \
     $'command ln\t/tmp/input '"$WTC_MAIN/output" "$WTC_MAIN/output"
 assert_wtc_wrap_deny 'write-confinement (#945): fd duplication is absent from the child argv' \
