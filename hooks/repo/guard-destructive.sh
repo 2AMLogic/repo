@@ -1602,6 +1602,18 @@ function bs_escaped(s, i,   bs, p) {
     for (p = i - 1; p >= 1 && substr(s, p, 1) == "\\"; p--) bs++
     return (bs % 2)
 }
+# ansi_c_opener(s, i) -- 1 when the unquoted single quote at byte i of s is
+# preceded by a live `$` available to start an ANSI-C `$S...S` quote (S =
+# single quote), 0 otherwise. Bash consumes consecutive unescaped `$` pairs
+# left-to-right as the process-ID parameter `$$`, so only an odd-length run
+# of unescaped `$` immediately before byte i leaves a `$` free to open an
+# ANSI-C span (e.g. `$S`, `$$$S`, `\$$S`, not `$$S`, `$$$$S`, `\$S`, `\\$$S`,
+# `\$$$S`).
+function ansi_c_opener(s, i,   ds, p) {
+    ds = 0
+    for (p = i - 1; p >= 1 && substr(s, p, 1) == "$" && !bs_escaped(s, p); p--) ds++
+    return (ds % 2)
+}
 # subst_depth(s, d) — fill d[i] with the number of `$( … )`/backtick command
 # substitutions enclosing byte i of s (#436).
 #
@@ -1675,7 +1687,8 @@ function bs_escaped(s, i,   bs, p) {
 # an escape character again: there a quote behind a backslash run does NOT
 # close, and the span ends at the next unescaped one (the same test qsplit()
 # makes). ansi[k] records whether the open single-quoted span at depth k was
-# opened by an unescaped dollar.
+# opened by a live dollar (odd-length run of unescaped `$`, via
+# ansi_c_opener(), since `$$` is consumed as the process-ID parameter).
 #
 # SAFETY DIRECTION. Recognising an inner quoted `)` as literal only ever DELAYS
 # the close (#539), so that rule can raise a byte-s depth but never lower it,
@@ -1755,9 +1768,10 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, ansi, SQ, DQ, BQ
             # only inside a substitution; at the top level this stays blind.
             if (dep > 0 && (c == SQ || c == DQ)) {
                 qs[dep] = c
-                # An ANSI-C span (a dollar directly before the opening quote) is
-                # the one single-quoted span where a backslash escapes again.
-                ansi[dep] = (c == SQ && i > 1 && C[i - 1] == "$" && !bs_escaped(s, i - 1)) ? 1 : 0
+                # An ANSI-C span (a live dollar available to open `$S...S`, not
+                # the tail of `$$`) is the one single-quoted span where a
+                # backslash escapes again.
+                ansi[dep] = (c == SQ && ansi_c_opener(s, i)) ? 1 : 0
                 d[i] = dep
                 q[i] = 0
                 i++
@@ -2154,7 +2168,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
-            ansi = ansi_marker != "" && qc == SQ && i > 1 && substr(s, i - 1, 1) == "$" && !bs_escaped(s, i - 1)
+            ansi = ansi_marker != "" && qc == SQ && ansi_c_opener(s, i)
             # …and a backslash-escaped `"` is not a CLOSE either (#548). Inside
             # `"…"` bash reads `\"` as a literal quote and the span runs on, so
             # ending it there made the following REAL close open a bogus span:
@@ -11390,6 +11404,9 @@ extract_write_targets() {
             }
             # Unquoted at current depth.
             if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
+                if (c == "$" && i < n && C[i + 1] == "$") {
+                    i += 2; continue
+                }
                 if (c == "$" && i < n && C[i + 1] == SQ) {
                     qs[dep] = "A"; i += 2; continue
                 }
@@ -14415,6 +14432,7 @@ function sh_words(seg, words,   n, i, c, nc, w, inw, q, skip_redir, cnt, SQ, DQ)
         }
         if (c == "$" && i < n) {
             nc = substr(seg, i + 1, 1)
+            if (nc == "$") { w = w "$$"; inw = 1; i += 2; continue }
             if (nc == SQ) { q = "ASQ"; inw = 1; i += 2; continue }
             if (nc == DQ) { q = DQ; inw = 1; i += 2; continue }
         }

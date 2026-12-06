@@ -10880,7 +10880,10 @@ assert_deny_tag "#967: the shape in an assignment RHS denies" \
 
 # ---- (c) ANSI-C quoting is the exception, and must stay one: between $'...'
 # ---- a backslash IS an escape, so the quote after it does not close the span
-# ---- and the write after the real close is still seen.
+# ---- and the write after the real close is still seen. Consecutive unescaped
+# ---- dollar pairs (`$$`) are consumed by bash as the process-ID parameter, so
+# ---- a single quote after `$$` (or any even run of unescaped `$`) uses plain
+# ---- single-quote rules, while an odd run (`$'`, `$$$'`, `\$$'`) opens ANSI-C.
 assert_deny_tag "#967: ANSI-C \$'a\\'' then ; cp into main denies" \
     "echo \"\$(echo \$'a\\'' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
     "worktree-write-confinement"
@@ -10890,11 +10893,65 @@ assert_deny_tag "#967: ANSI-C \$'a\\'' then a > into main denies" \
 assert_deny_tag "#967: ANSI-C \$'a\\'' inside a nested double-quoted span denies" \
     "echo \"\$(echo \"\$'a\\''\" ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
     "worktree-write-confinement"
+assert_shell_accepts "#967: PID parameter \$\$ followed by plain single quote is real bash" \
+    '$(printf %s $$'\''x\'\'')'
+assert_allow "#967: read-only \$(printf %s \$\$'x\\') is allowed" \
+    'echo "$(printf %s $$'\''x\'\'')"' "$WTC967_WT"
+# Direct read-only subst_depth() regression: at the final `)`, the walker must
+# report depth=0 quoted=0 for `$(printf %s $$'x\')` and every odd/even `$` run.
+_967_esc_awk=$(awk '/^_ESCAPE_AWK='\''/{f=1; next} f && /^'\''$/{exit} f{print}' "$GUARD")
+for _967_sd_case in \
+    '$(printf %s '\''x\'\'')' \
+    '$(printf %s $'\''x\'\'''\'')' \
+    '$(printf %s $$'\''x\'\'')' \
+    '$(printf %s $$$'\''x\'\'''\'')' \
+    '$(printf %s $$$$'\''x\'\'')' \
+    '$(printf %s \$$'\''x\'\'''\'')' \
+    '$(printf %s \\$$'\''x\'\'')' \
+    '$(printf %s \$$$'\''x\'\'')'; do
+    TOTAL=$((TOTAL + 1))
+    _967_sd_got=$(printf '%s\n' "$_967_sd_case" | awk "$_967_esc_awk"'
+        { subst_depth($0, d, q); n = length($0); printf "depth=%d quoted=%d", d[n], q[n] }
+    ')
+    if [[ "$_967_sd_got" == "depth=0 quoted=0" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: #967: subst_depth closes at final ')' for $_967_sd_case"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: #967: subst_depth closes at final ')' for $_967_sd_case"
+        echo -e "       Expected: depth=0 quoted=0, Got: $_967_sd_got"
+    fi
+done
+unset _967_esc_awk _967_sd_case _967_sd_got
+assert_deny_tag_target "#967: \$\$'x\\' (PID + plain quote) then ; cp into main denies naming the path" \
+    "echo \"\$(printf %s \$\$'x\\' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: \$\$\$\$'x\\' (two PIDs + plain quote) then ; cp into main denies naming the path" \
+    "echo \"\$(printf %s \$\$\$\$'x\\' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: \\\\\$\$'x\\' (escaped backslash + PID + plain quote) then ; cp into main denies naming the path" \
+    "echo \"\$(printf %s \\\\\$\$'x\\' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: \\\$\$\$'x\\' (escaped dollar + PID + plain quote) then ; cp into main denies naming the path" \
+    "echo \"\$(printf %s \\\$\$\$'x\\' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: \$\$\$'x\\'' (PID + ANSI-C) then ; cp into main denies naming the path" \
+    "echo \"\$(printf %s \$\$\$'x\\'' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: \\\$\$'x\\'' (escaped dollar + ANSI-C) then ; cp into main denies naming the path" \
+    "echo \"\$(printf %s \\\$\$'x\\'' ; cp /tmp/src.txt $WTC967_MAIN/x)\"" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_deny_tag_target "#967: \$\$'x\\' before process substitution <(cp ...) denies naming the path" \
+    "cat \$\$'x\\' <(cp /tmp/src.txt $WTC967_MAIN/x) 'z'" "$WTC967_WT" \
+    "worktree-write-confinement" "$WTC967_MAIN/x"
+assert_ask "#967: \$\$'x\\' before ; docker rm -fv (qsplit marker path) still asks" \
+    "true \$\$'x\\' ; docker rm -fv mybox ; true 'z'"
 
 # ---- (d) The isolation half: a quote state left open by a PREVIOUS segment
 # ---- must not mask the next one. All three really write into the main
-# ---- checkout, and all three ALLOWED before (the first is the issue's own
-# ---- shape nested once; the other two predate it).
+# ---- checkout: the first (the issue's own shape nested once) denied on main
+# ---- and flipped to allow under a subst_depth()-only fix before segment
+# ---- isolation was added; the other two already allowed on main.
 assert_deny_tag "#967: the shape nested in a second \$( ) still denies" \
     "echo \"\$(echo 'a\\' ; echo \"\$(echo 'b\\' ; cp /tmp/src.txt $WTC967_MAIN/x)\")\"" \
     "$WTC967_WT" "worktree-write-confinement"
