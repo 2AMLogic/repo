@@ -305,6 +305,40 @@ saved_guard_policy() {  # -> the saved guardHook string, or empty
 # merge_settings_hook and unwire_own_guard so they cannot drift apart.
 GUARD_IS_OURS_JQ='def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\""))); '
 
+# quote_own_hook_entries <settings-file> <event> <our-cmd>...
+# Rewrite each bare <our-cmd> under hooks.<event> to its double-quoted form.
+# The command is run by a shell, so a bare ${CLAUDE_PROJECT_DIR}/... is split
+# at the first space of a checkout path that has one and the hook never runs:
+# no handoff note, and for the guard no guard. New entries are written quoted
+# (below); this heals the ones an earlier installer wrote. Only an entry that
+# equals one of our own commands exactly is touched, and a file with nothing to
+# heal is not rewritten.
+quote_own_hook_entries() {
+  local settings="$1" event="$2" tmp cmds_json
+  shift 2
+  cmds_json="$(jq -nc '$ARGS.positional' --args "$@")"
+  [[ -f "$settings" ]] && jq -e . "$settings" >/dev/null 2>&1 || return 0
+  jq -e --arg e "$event" --argjson cmds "$cmds_json" '
+      (.hooks[$e] // []) | any(.[]?; (.hooks // []) | any(.[]?; (.command // "") as $c | $cmds | index($c)))
+    ' "$settings" >/dev/null 2>&1 || return 0
+  tmp="$(mktemp)"
+  if jq --arg e "$event" --argjson cmds "$cmds_json" '
+      .hooks[$e] |= map(
+        if (.hooks | type) == "array"
+        then .hooks |= map(
+          if (.command // "") as $c | $cmds | index($c)
+          then .command = ("\"" + .command + "\"")
+          else . end)
+        else . end)
+    ' "$settings" >"$tmp"; then
+    mv "$tmp" "$settings"
+    success "Quoted our $event hook command in .claude/settings.json"
+  else
+    rm -f "$tmp"
+    warning "Failed to update $settings — left unchanged"
+  fi
+}
+
 # existing_guard_wired <settings-file> <our-cmd>
 # True (0) when a destructive-command guard matching guard-destructive.sh is
 # ALREADY wired under a PreToolUse/Bash hook in <settings-file>, under some
@@ -540,6 +574,8 @@ merge_settings_hook() {
     return
   fi
 
+  quote_own_hook_entries "$settings" PreToolUse "$cmd"
+
   # Idempotent re-install: our exact command is already present.
   if jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
         (.hooks.PreToolUse // []) | any(.[]?;
@@ -567,9 +603,9 @@ merge_settings_hook() {
         if (.hooks.PreToolUse | any(.[]?; .matcher == "Bash"))
         then .hooks.PreToolUse |= map(
           if .matcher == "Bash"
-          then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
+          then .hooks = ((.hooks // []) + [{type: "command", command: ("\"" + $c + "\"")}])
           else . end)
-        else .hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: $c}]}]
+        else .hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: ("\"" + $c + "\"")}]}]
         end
       ' "$settings" >"$tmp"; then
     mv "$tmp" "$settings"
@@ -640,6 +676,8 @@ merge_settings_sessionstart_hook() {
     return
   fi
 
+  quote_own_hook_entries "$settings" SessionStart "$cmd" "$abs"
+
   # Idempotent re-install: our exact command is already present under EVERY
   # source matcher we manage (a partial wiring falls through and is completed).
   # is_ours accepts the bare and the double-quoted form of BOTH spellings.
@@ -671,9 +709,9 @@ merge_settings_sessionstart_hook() {
           if (.hooks.SessionStart | any(.[]?; .matcher == $m))
           then .hooks.SessionStart |= map(
             if (.matcher == $m) and (((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))) | not)
-            then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
+            then .hooks = ((.hooks // []) + [{type: "command", command: ("\"" + $c + "\"")}])
             else . end)
-          else .hooks.SessionStart += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
+          else .hooks.SessionStart += [{matcher: $m, hooks: [{type: "command", command: ("\"" + $c + "\"")}]}]
           end)
       ' "$settings" >"$tmp"; then
     mv "$tmp" "$settings"
