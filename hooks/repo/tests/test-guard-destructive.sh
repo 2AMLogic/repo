@@ -5183,6 +5183,396 @@ done
 rmdir "$WTC_WT/+1"
 unset _U626 _NL626 _P626 _c626 _w626 _p626 _sep _sn
 
+# ---- repo#953: a write idiom behind a reserved word is the same write. ----
+# extract_write_targets() named the idiom by toks[1], and qsplit() cuts on
+# `; | &` and newlines only, so the segment that holds the write often BEGINS
+# with the grammar bash puts in front of the command: `then cp ...`, `else cp
+# ...`, `do cp ...`, `! cp ...`, the `if` / `elif` / `while` / `until` whose
+# condition runs the command, a case head or arm, a function head. No idiom
+# branch fired, and each of those was ALLOWED from a builder worktree while
+# bash performed the write. The idiom is now named by the word the segment
+# really RUNS (wt_cmdword(): reserved words, function heads, case patterns
+# and the redirections and NAME=value words bash allows between them and the
+# command are walked first). A reserved word is the reserved word only in
+# command position: an assignment or an argument that is merely NAMED then
+# keeps its verdict. Nothing below is executed -- each row only reaches the
+# hook as JSON against the disposable WTC fixture.
+#
+# The rows of the report first: each denies under the plain
+# worktree-write-confinement tag and names the REAL path.
+_M953="${WTC_MAIN//./\\.}"
+_NL953=$'\n'
+# assert_wtc953_deny <description> <command> <path the deny must name> -- the
+# verdict AND the tag AND the path in one row: assert_deny and assert_deny_tag
+# each see only part of that (verdict / tag).
+assert_wtc953_deny() {
+    local description="$1" cmd="$2" path="$3"
+    assert_deny_tag "$description" "$cmd" "$WTC_WT" "worktree-write-confinement"
+    assert_deny_reason_matches "$description (names the real path)" "$cmd" \
+        "write to '${path//./\\.}' resolves to the main repository checkout" "$WTC_WT"
+}
+assert_wtc953_deny "repo#953: if false; then cp <main>/evil.sh; fi denies" \
+    "if false; then cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: the else branch: if true; then :; else cp <main>/evil.sh; fi denies" \
+    "if true; then :; else cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: the else of an elif chain denies" \
+    "if false; then :; elif false; then :; else cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: while false; do cp <main>/evil.sh; done denies" \
+    "while false; do cp /tmp/src.txt $WTC_MAIN/evil.sh; done" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: until false; do cp <main>/evil.sh; done denies" \
+    "until false; do cp /tmp/src.txt $WTC_MAIN/evil.sh; done" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: for f in a; do cp <main>/evil.sh; done denies" \
+    "for f in a; do cp /tmp/src.txt $WTC_MAIN/evil.sh; done" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: ! cp <main>/evil.sh denies" \
+    "! cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: ! mkdir <main>/d953 denies" \
+    "! mkdir $WTC_MAIN/d953" "$WTC_MAIN/d953"
+assert_wtc953_deny "repo#953: case x in x) cp <main>/evil.sh ;; esac denies" \
+    "case x in x) cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: f() { cp <main>/evil.sh; }; f denies" \
+    "f() { cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: function f { cp <main>/evil.sh; }; f denies" \
+    "function f { cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+
+# ---- The controls of the report keep their verdicts: a reserved word is the
+# ---- reserved word only in command position. An assignment named then, and
+# ---- an argument named then, are not the reserved word; a quoted or escaped
+# ---- spelling is a command word of its own (bash runs a command named
+# ---- then), not the reserved word either. ----
+assert_deny_tag "repo#953 control: echo hi | tee <main>/evil.sh still denies" \
+    "echo hi | tee $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_wtc953_deny "repo#953 control: then=1; cp <main>/evil.sh denies (an assignment named then)" \
+    "then=1; cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953 control: then=1 cp <main>/evil.sh denies (an assignment PREFIX named then)" \
+    "then=1 cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_allow "repo#953 control: echo then cp /tmp/src.txt <main>/evil.sh allows (an argument named then)" \
+    "echo then cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953 control: echo do cp <main>/evil.sh allows (an argument named do)" \
+    "echo do cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953 control: 'then' cp <main>/evil.sh allows (a quoted word is a command, not the reserved word)" \
+    "'then' cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953 control: \"then\" cp <main>/evil.sh allows (double-quoted)" \
+    "\"then\" cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953 control: th'en cp <main>/evil.sh allows (partly quoted)" \
+    "th'en cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953 control: \\then cp <main>/evil.sh allows (backslash-escaped)" \
+    "\\then cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953 control: echo function cp <main>/evil.sh allows (function as an argument)" \
+    "echo function cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953 control: echo case cp <main>/evil.sh allows (case as an argument)" \
+    "echo case cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+
+# ---- Out-of-tree bodies keep allowing: nothing here writes near the
+# ---- checkout, so a deny on any of them would be a new regression. ----
+assert_allow "repo#953: if false; then cp /tmp/src.txt /tmp/dst; fi allows" \
+    "if false; then cp /tmp/src.txt /tmp/dst; fi" "$WTC_WT"
+assert_allow "repo#953: ! cp /tmp/src.txt /tmp/dst allows" \
+    "! cp /tmp/src.txt /tmp/dst" "$WTC_WT"
+assert_allow "repo#953: f() { cp /tmp/src.txt /tmp/dst; }; f allows" \
+    "f() { cp /tmp/src.txt /tmp/dst; }; f" "$WTC_WT"
+assert_allow "repo#953: ! mkdir /tmp/d953 allows" \
+    "! mkdir /tmp/d953" "$WTC_WT"
+assert_allow "repo#953: function f { mkdir -p /tmp/d953; }; f allows" \
+    "function f { mkdir -p /tmp/d953; }; f" "$WTC_WT"
+assert_allow "repo#953: case x in x) echo hi | tee /tmp/d953.txt ;; esac allows" \
+    "case x in x) echo hi | tee /tmp/d953.txt ;; esac" "$WTC_WT"
+assert_allow "repo#953: while true; do mkdir -p /tmp/d953; done allows" \
+    "while true; do mkdir -p /tmp/d953; done" "$WTC_WT"
+assert_allow "repo#953: until true; do sed -i s/a/b/ /tmp/d953.txt; done allows" \
+    "until true; do sed -i s/a/b/ /tmp/d953.txt; done" "$WTC_WT"
+assert_allow "repo#953: an absolute write inside the worktree behind a reserved word allows" \
+    "if false; then cp /tmp/src.txt $WTC_WT/out.txt; fi" "$WTC_WT"
+# A relative operand is judged against the tracked cwd exactly as the bare
+# form is: inside the acting worktree it is a worktree write.
+assert_allow "repo#953: a relative copy in a for-loop body allows (worktree-relative)" \
+    "for f in a b; do cp \"\$f\" backup/; done" "$WTC_WT"
+assert_allow "repo#953: a relative copy in an if body allows (worktree-relative)" \
+    "if [ -f x ]; then cp x y; fi" "$WTC_WT"
+assert_allow "repo#953: a relative append in a while body allows (worktree-relative)" \
+    "while read -r line; do echo \"\$line\" >> out.log; done" "$WTC_WT"
+assert_allow "repo#953: a relative tee in a negated pipeline allows (worktree-relative)" \
+    "! echo hi | tee out.log" "$WTC_WT"
+
+# ---- Every idiom is named behind a reserved word, all from the worktree cwd. ----
+assert_deny_tag "repo#953: then echo hi | tee <main>/evil.sh denies" \
+    "if false; then echo hi | tee $WTC_MAIN/evil.sh; fi" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#953: then sed -i <main>/evil.sh denies" \
+    "if false; then sed -i s/a/b/ $WTC_MAIN/evil.sh; fi" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#953: then mv /tmp/src.txt <main>/evil.sh denies" \
+    "if false; then mv /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#953: then touch <main>/evil.sh denies" \
+    "if false; then touch $WTC_MAIN/evil.sh; fi" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#953: then ln -s /tmp/src.txt <main>/evil.sh denies" \
+    "if false; then ln -s /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#953: then install -m 644 /tmp/src.txt <main>/evil.sh denies" \
+    "if false; then install -m 644 /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_WT" "worktree-write-confinement"
+assert_wtc953_deny "repo#953: do mkdir <main>/d953 denies and names the directory" \
+    "for f in a; do mkdir $WTC_MAIN/d953; done" "$WTC_MAIN/d953"
+assert_wtc953_deny "repo#953: do sed -i names the file it edits" \
+    "while false; do sed -i s/a/b/ $WTC_MAIN/evil.sh; done" "$WTC_MAIN/evil.sh"
+# A quoted destination behind a reserved word is judged like a bare one.
+assert_deny_tag "repo#953: then cp /tmp/src.txt '<main>/evil.sh' (quoted target) denies" \
+    "if false; then cp /tmp/src.txt '$WTC_MAIN/evil.sh'; fi" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#953: then cp /tmp/src.txt \"<main>/evil.sh\" (double-quoted target) denies" \
+    "if false; then cp /tmp/src.txt \"$WTC_MAIN/evil.sh\"; fi" "$WTC_WT" "worktree-write-confinement"
+# An assignment made earlier in the command still resolves behind a reserved word.
+assert_deny_reason_matches "repo#953: V=<main>; then cp /tmp/src.txt \"\$V/evil.sh\" names the resolved file" \
+    "V=\"$WTC_MAIN\"; if false; then cp /tmp/src.txt \"\$V/evil.sh\"; fi" \
+    "write to '$_M953/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+# A source read from the main checkout is not a write: the destination alone is judged.
+assert_allow "repo#953: then cp <main>/input.txt out.txt allows (main only read)" \
+    "if false; then cp $WTC_MAIN/input.txt out.txt; fi" "$WTC_WT"
+
+# ---- The heads whose CONDITION runs the command. ----
+assert_wtc953_deny "repo#953: if cp <main>/evil.sh; then ... denies (the condition runs)" \
+    "if cp /tmp/src.txt $WTC_MAIN/evil.sh; then :; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: elif cp <main>/evil.sh; then ... denies (the condition runs)" \
+    "if false; then :; elif cp /tmp/src.txt $WTC_MAIN/evil.sh; then :; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: while cp <main>/evil.sh; do ... denies (the condition runs)" \
+    "while cp /tmp/src.txt $WTC_MAIN/evil.sh; do :; done" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: until cp <main>/evil.sh; do ... denies (the condition runs)" \
+    "until cp /tmp/src.txt $WTC_MAIN/evil.sh; do :; done" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: coproc cp <main>/evil.sh denies (coproc runs the command)" \
+    "coproc cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_deny_tag "repo#953: coproc NAME { cp <main>/evil.sh; } denies" \
+    "coproc C { cp /tmp/src.txt $WTC_MAIN/evil.sh; }" "$WTC_WT" "worktree-write-confinement"
+# for / case take no command directly after the word: nothing is peeled there.
+assert_allow "repo#953: for cp in a; do :; done allows (the loop variable is named cp)" \
+    "for cp in a; do :; done" "$WTC_WT"
+assert_allow "repo#953: case cp in x) : ;; esac allows (the word is matched, not run)" \
+    "case cp in x) : ;; esac" "$WTC_WT"
+
+# ---- Function heads, every spelling; the `name()` form requires a brace
+# ---- group as its body, and that opener goes with the head. ----
+assert_wtc953_deny "repo#953: f() { cp <main>/evil.sh; } denies (no call)" \
+    "f() { cp /tmp/src.txt $WTC_MAIN/evil.sh; }" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: f () { cp <main>/evil.sh; }; f denies (a blank before the parens)" \
+    "f () { cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: f(){ cp <main>/evil.sh; }; f denies (the body opener glued)" \
+    "f(){ cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: f (){ cp <main>/evil.sh; }; f denies (parens and opener glued)" \
+    "f (){ cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: function f() { cp <main>/evil.sh; }; f denies" \
+    "function f() { cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: function f () { cp <main>/evil.sh; }; f denies" \
+    "function f () { cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: function f(){ cp <main>/evil.sh; }; f denies (the body opener glued)" \
+    "function f(){ cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: a multi-line function body: f() {<newline>cp <main>/evil.sh<newline>} denies" \
+    "f() {${_NL953}cp /tmp/src.txt $WTC_MAIN/evil.sh${_NL953}}" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: a multi-line function head and body deny (function f() {)" \
+    "function f() {${_NL953}cp /tmp/src.txt $WTC_MAIN/evil.sh${_NL953}}${_NL953}f" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: f() if cp <main>/evil.sh; then :; fi denies (an if as the body)" \
+    "f() if cp /tmp/src.txt $WTC_MAIN/evil.sh; then :; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: function f while cp <main>/evil.sh; do :; done denies" \
+    "function f while cp /tmp/src.txt $WTC_MAIN/evil.sh; do :; done" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: f() case x in x) cp <main>/evil.sh ;; esac denies (a case as the body)" \
+    "f() case x in x) cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: ! f() { cp <main>/evil.sh; }; f denies (a negated definition)" \
+    "! f() { cp /tmp/src.txt $WTC_MAIN/evil.sh; }; f" "$WTC_MAIN/evil.sh"
+assert_allow "repo#953: f() { cp /tmp/src.txt /tmp/dst; } allows (no call)" \
+    "f() { cp /tmp/src.txt /tmp/dst; }" "$WTC_WT"
+assert_allow "repo#953: f(){ cp /tmp/src.txt /tmp/dst; }; f allows" \
+    "f(){ cp /tmp/src.txt /tmp/dst; }; f" "$WTC_WT"
+assert_allow "repo#953: function f { cp /tmp/src.txt /tmp/dst; }; f allows" \
+    "function f { cp /tmp/src.txt /tmp/dst; }; f" "$WTC_WT"
+# A word that merely ends in parens is not a function head.
+assert_allow "repo#953: echo f() cp /tmp/src.txt <main>/evil.sh allows (parens in an argument)" \
+    "echo f() cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+
+# ---- case: the head on one line, the arm on the next, the arm header on a
+# ---- line of its own, the optional leading paren, a quoted or extglob
+# ---- pattern, a pattern that spells a reserved word, a later arm, nesting. ----
+assert_wtc953_deny "repo#953: a multi-line case arm denies (case \$x in<newline>a) cp <main>/evil.sh ;;)" \
+    "case \$x in${_NL953}a) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: an arm header on its own line denies (a)<newline>cp <main>/evil.sh)" \
+    "case \$x in${_NL953}a)${_NL953}cp /tmp/src.txt $WTC_MAIN/evil.sh${_NL953};;${_NL953}esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: a later arm of a multi-line case denies" \
+    "case \$x in${_NL953}a) : ;;${_NL953}b) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: the optional leading paren denies: case \$x in (x) cp <main>/evil.sh ;;" \
+    "case \$x in (x) cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: the optional leading paren on its own line denies" \
+    "case \$x in${_NL953}(x) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: a quoted pattern with a blank denies: case \$x in 'a b') cp <main>/evil.sh ;;" \
+    "case \$x in 'a b') cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: a quoted pattern holding a paren denies: case \$x in 'a)b') cp <main>/evil.sh ;;" \
+    "case \$x in 'a)b') cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: an extglob pattern denies: case \$x in +(a|b)) cp <main>/evil.sh ;;" \
+    "case \$x in +(a|b)) cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: a pattern built from a substitution denies: case \$(echo x) in x) cp <main>/evil.sh ;;" \
+    "case \$(echo x) in x) cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: an arm whose pattern is a substitution with a blank denies (multi-line)" \
+    "case \$x in${_NL953}\$(echo a)) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: an arm whose pattern is a backtick substitution denies (multi-line)" \
+    "case \$x in${_NL953}`echo a`) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac" "$WTC_MAIN/evil.sh"
+assert_allow "repo#953: an arm whose pattern is a substitution, writing to /tmp, allows (multi-line)" \
+    "case \$x in${_NL953}\$(echo a)) cp /tmp/src.txt /tmp/dst ;;${_NL953}esac" "$WTC_WT"
+assert_wtc953_deny "repo#953: a pattern named then denies: case \$x in then) cp <main>/evil.sh ;;" \
+    "case \$x in then) cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: a pattern named ! denies: case \$x in !) cp <main>/evil.sh ;;" \
+    "case \$x in !) cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: the second arm of a one-line case denies" \
+    "case \$x in x) : ;; y) cp /tmp/src.txt $WTC_MAIN/evil.sh ;; esac" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: a case nested in an arm denies" \
+    "case \$a in${_NL953}x) case \$b in${_NL953}y) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac ;;${_NL953}esac" \
+    "$WTC_MAIN/evil.sh"
+assert_deny_tag "repo#953: a function defined in a case arm denies: case \$x in x) f() { mkdir <main>/d953; } ;;" \
+    "case \$x in x) f() { mkdir $WTC_MAIN/d953; } ;; esac" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#953: a redirection glued to the arm closer is still a write: case \$x in x)><main>/log ;;" \
+    "case \$x in x)>$WTC_MAIN/log953 ;; esac" "$WTC_WT" "worktree-write-confinement"
+assert_allow "repo#953: a multi-line case writing to /tmp allows" \
+    "case \$x in${_NL953}a) cp /tmp/src.txt /tmp/dst ;;${_NL953}esac" "$WTC_WT"
+assert_allow "repo#953: a one-line case with a worktree-relative copy allows" \
+    "case \$x in a) mkdir -p sub/dir ;; esac" "$WTC_WT"
+assert_allow "repo#953: an arm that only reads allows" \
+    "case \$x in${_NL953}a) cat $WTC_MAIN/input.txt ;;${_NL953}esac" "$WTC_WT"
+
+# ---- What bash allows between the reserved word and the command: a
+# ---- redirection, and a NAME=value prefix. The same walk names the command
+# ---- behind a bare leading redirection (2>/dev/null cp ...), which is that
+# ---- shape with no word in front. The redirection itself stays a write of
+# ---- its own. ----
+assert_wtc953_deny "repo#953: then 2>/dev/null cp <main>/evil.sh denies" \
+    "if true; then 2>/dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: then>log cp <main>/evil.sh denies (the operator glued to the word)" \
+    "if true; then>/dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: !>log cp <main>/evil.sh denies (the operator glued to the negation)" \
+    "!>/dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: then X=1 cp <main>/evil.sh denies (an assignment prefix behind the word)" \
+    "if true; then X=1 cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: ! X=1 cp <main>/evil.sh denies" \
+    "! X=1 cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: f() { X=1 cp <main>/evil.sh; } denies" \
+    "f() { X=1 cp /tmp/src.txt $WTC_MAIN/evil.sh; }" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: 2>/dev/null cp <main>/evil.sh denies (a bare leading redirection)" \
+    "2>/dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: >/dev/null cp <main>/evil.sh denies" \
+    ">/dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: > /dev/null cp <main>/evil.sh denies (the target as its own word)" \
+    "> /dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: 2>&1 cp <main>/evil.sh denies (the dup split at its ampersand)" \
+    "2>&1 cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: then 2>&1 cp <main>/evil.sh denies" \
+    "if true; then 2>&1 cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_MAIN/evil.sh"
+assert_wtc953_deny "repo#953: &>/dev/null cp <main>/evil.sh denies" \
+    "&>/dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+# The redirection word itself is still judged, and the command behind it too.
+assert_deny_reason_matches "repo#953: then><main>/log names the redirect target" \
+    "if true; then>$WTC_MAIN/log953 cp /tmp/src.txt /tmp/dst; fi" \
+    "write to '$_M953/log953' resolves to the main repository checkout" "$WTC_WT"
+assert_wtc953_deny "repo#953: 2><main>/log cp <main>/evil.sh denies naming the copy" \
+    "2>$WTC_MAIN/log953 cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_MAIN/evil.sh"
+# After a command word, the words that follow a dup are its ARGUMENTS.
+assert_allow "repo#953: echo 2>&1 cp /tmp/src.txt <main>/evil.sh allows (arguments of echo)" \
+    "echo 2>&1 cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953: echo hi 2>/dev/null cp /tmp/src.txt <main>/evil.sh allows (a redirection after the command)" \
+    "echo hi 2>/dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "repo#953: 2>/dev/null cp /tmp/src.txt /tmp/dst allows" \
+    "2>/dev/null cp /tmp/src.txt /tmp/dst" "$WTC_WT"
+assert_allow "repo#953: if true; then 2>/dev/null cp /tmp/src.txt /tmp/dst; fi allows" \
+    "if true; then 2>/dev/null cp /tmp/src.txt /tmp/dst; fi" "$WTC_WT"
+# A redirection this scan cannot prove the extent of ends the walk: nothing
+# is guessed past it (the pre-repo#953 verdict, never a wider deny).
+assert_allow "repo#953: echo then 2>/dev/null cp /tmp/src.txt <main>/evil.sh allows (then is an argument)" \
+    "echo then 2>/dev/null cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+
+# ---- The cwd tracker stays in step. The walk runs after the cwd
+# ---- classification, so a relative operand behind a reserved word is
+# ---- judged against the SAME cwd the bare form is: the tracked one when it
+# ---- is known, and it fails closed when that cwd is unknown -- a cd in the
+# ---- condition, an or-branch after a cd, or an arm of a multi-line case
+# ---- (the shape the redirection form has failed closed on since repo#601). ----
+assert_allow "repo#953: a relative copy behind a reserved word allows from the worktree (known cwd)" \
+    "if false; then cp /tmp/src.txt rel.txt; fi" "$WTC_WT"
+assert_allow "repo#953: cd /tmp && if false; then cp /tmp/src.txt rel.txt; fi allows" \
+    "cd /tmp && if false; then cp /tmp/src.txt rel.txt; fi" "$WTC_WT"
+assert_allow "repo#953: cd /tmp; do cp /tmp/src.txt rel.txt; done in a loop allows" \
+    "cd /tmp; for f in a; do cp /tmp/src.txt rel.txt; done" "$WTC_WT"
+assert_deny_reason_matches "repo#953: a tracked cd governs a relative copy behind a reserved word (then)" \
+    "cd $WTC_MAIN && if false; then cp /tmp/src.txt rel.sh; fi" \
+    "write to '$_M953/rel\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "repo#953: a tracked cd governs a relative copy behind a reserved word (do)" \
+    "cd $WTC_MAIN; for f in a; do cp /tmp/src.txt rel.sh; done" \
+    "write to '$_M953/rel\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "repo#953: a tracked cd governs a relative mkdir behind a negation" \
+    "cd $WTC_MAIN; ! mkdir rel.d" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#953: a relative mkdir behind a reserved word from the main checkout denies" \
+    "if false; then mkdir rel.d; fi" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "repo#953: if cd /tmp; then cp rel.sh fails closed on the unknown cwd" \
+    "if cd /tmp; then cp /tmp/src.txt rel.sh; fi" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: while cd /tmp; do cp rel.sh fails closed on the unknown cwd" \
+    "while cd /tmp; do cp /tmp/src.txt rel.sh; done" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: until cd /tmp; do cp rel.sh fails closed on the unknown cwd" \
+    "until cd /tmp; do cp /tmp/src.txt rel.sh; done" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: if cd /tmp; then tee rel.sh fails closed on the unknown cwd" \
+    "if cd /tmp; then echo hi | tee rel.sh; fi" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: if cd /tmp; then sed -i rel.sh fails closed on the unknown cwd" \
+    "if cd /tmp; then sed -i s/a/b/ rel.sh; fi" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: if cd /tmp; then mkdir rel.d fails closed on the unknown cwd" \
+    "if cd /tmp; then mkdir rel.d; fi" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: a relative copy in an or-branch behind a negation fails closed (cd /tmp || ! cp)" \
+    "cd /tmp || ! cp /tmp/src.txt rel.sh" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: the bare form fails closed the same way (if cd /tmp; then cp)" \
+    "if cd /tmp; cp /tmp/src.txt rel.sh; fi" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+# A multi-line case: the cwd is unknown from the head on, as it has been for
+# the redirection form since repo#601; the operand idioms now agree with it.
+assert_deny_tag "repo#953: a relative copy in a multi-line case arm fails closed on the unknown cwd" \
+    "case \$x in${_NL953}a) cp /tmp/src.txt rel.sh ;;${_NL953}esac" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: ... as the redirection in the same arm already does" \
+    "case \$x in${_NL953}a) echo hi > rel.sh ;;${_NL953}esac" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: a relative mkdir in a later arm of a one-line case fails closed too" \
+    "case \$x in a) : ;; b) mkdir rel.d ;; esac" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: a relative copy in a multi-line function body fails closed (repo#601)" \
+    "f() {${_NL953}cp /tmp/src.txt rel.sh${_NL953}}" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_allow "repo#953: an absolute /tmp write after a multi-line case head allows (its own path)" \
+    "case \$x in${_NL953}a) : ;;${_NL953}esac${_NL953}cp /tmp/src.txt /tmp/dst" "$WTC_WT"
+
+# ---- A cd behind a reserved word is still an UNPROVEN change (repo#600):
+# ---- the peel does not make it tracked. ----
+assert_deny_tag "repo#953: then cd /tmp && cp rel.txt still fails closed (the cd is not adopted)" \
+    "if true; then cd /tmp && cp /tmp/src.txt rel.txt; fi" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "repo#953: ! cd /tmp && cp rel.txt fails closed" \
+    "! cd /tmp && cp /tmp/src.txt rel.txt" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+
+# ---- Unresolvable `$` operands keep failing closed behind a reserved word,
+# ---- exactly as the bare form does: the walk does not resolve anything. ----
+assert_deny_tag "repo#953: for f in a; do touch \"\$f\"; done denies (unresolved-var, like bare touch \"\$f\")" \
+    "for f in a; do touch \"\$f\"; done" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: touch \"\$f\" denies (the bare form)" \
+    "touch \"\$f\"" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: then cp /tmp/src.txt \"\$OTHER/evil.sh\" denies (unresolved-var)" \
+    "if false; then cp /tmp/src.txt \"\$OTHER/evil.sh\"; fi" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: an assignment behind the word is not recorded: then V=<main>; ... \"\$V/evil.sh\"" \
+    "if false; then V=\"$WTC_MAIN\"; cp /tmp/src.txt \"\$V/evil.sh\"; fi" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+
+# ---- Data that merely looks like the grammar is not walked: a quoted
+# ---- continuation line, a heredoc body, a message body. ----
+assert_allow "repo#953: a quoted continuation line that begins with then cp allows" \
+    "echo \"x${_NL953}then cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "repo#953: a quoted continuation line that begins with do cp allows" \
+    "echo \"x${_NL953}do cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "repo#953: a quoted continuation line that begins with a case arm allows" \
+    "echo \"x${_NL953}case \$y in${_NL953}a) cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "repo#953: a quoted continuation line that begins with a function head allows" \
+    "echo \"x${_NL953}f() { cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "repo#953: a heredoc body holding a case arm allows" \
+    "cat <<'EOF953'${_NL953}case \$x in${_NL953}a) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;${_NL953}esac${_NL953}EOF953" "$WTC_WT"
+assert_allow "repo#953: a heredoc body holding a function body allows" \
+    "cat > /tmp/d953.sh <<'EOF953'${_NL953}f() {${_NL953}cp /tmp/src.txt $WTC_MAIN/evil.sh${_NL953}}${_NL953}EOF953" "$WTC_WT"
+assert_allow "repo#953: a commit message holding then cp allows" \
+    "git commit -m \"if true; then cp /tmp/src.txt $WTC_MAIN/evil.sh; fi\"" "$WTC_WT"
+assert_allow "repo#953: a comment holding a case arm allows" \
+    "echo hi # case \$x in a) cp /tmp/src.txt $WTC_MAIN/evil.sh ;;" "$WTC_WT"
+
+# ---- Like every deny here, only while worktree isolation is in play. ----
+assert_allow_env "repo#953: E5 then cp <main>/evil.sh allows with REPO_GUARD_WORKTREE_ISOLATION=0" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "if false; then cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_WT"
+assert_allow_env "repo#953: E5 then cp <main>/evil.sh allows with the legacy LOOM_ name" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "if false; then cp /tmp/src.txt $WTC_MAIN/evil.sh; fi" "$WTC_WT"
+assert_allow "repo#953: E5 then mkdir outside any repo still allows" \
+    "if false; then mkdir -p src/new-dir; fi" "$REPO_ROOT"
+unset _M953 _NL953
+
 # ---- (d) Quoting subtleties: dequote_expandable() must refuse any token
 # ---- where bash would NOT expand the `$`, or where a backtick hides a
 # ---- component the guard cannot see. ----

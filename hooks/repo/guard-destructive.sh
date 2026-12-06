@@ -10878,6 +10878,15 @@ fi
 # otherwise reached these loops as an operand -- both the false DENY and,
 # for every last-operand idiom (cp/mv, ln/install), the false ALLOW.
 #
+# Every operand-taking idiom above (`tee`, `sed -i`, `cp`, `mv`, and the
+# creators `mkdir` / `touch` / `ln` / `install`, repo#693) is named by the
+# word the segment RUNS, never by its first word (repo#953, COMMAND POSITION
+# below): the reserved words, function heads, case patterns and redirections
+# bash puts in command position before the command are walked first, so
+# `then cp /tmp/a <main>/x` is the cp it always was to the shell. A `{ ... }`
+# brace group or a `( ... )` subshell around the command (repo#941) and a
+# command wrapper such as `time` / `env` (repo#945) are not walked here.
+#
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
 # relative target against the worktree, not the hook's cwd) — global awk
@@ -11003,7 +11012,14 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    # The assembled awk program (the shared fragments plus the inline part,
+    # ~123 KB) is streamed through a separate descriptor for the same reason
+    # parse_force_ops() streams its own: Linux caps ONE argv string at 128 KB
+    # (MAX_ARG_STRLEN), and an awk that fails to exec prints nothing -- which
+    # this fail-open category would read as "no write target at all". stdin
+    # still carries only the command text.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" \
+        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11096,13 +11112,16 @@ extract_write_targets() {
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution, brace expansion and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
+    # Operands start AFTER the command word toks[CW] (repo#953: reserved
+    # words, a case pattern, a function head or a redirection may precede
+    # it, so CW is 1 only when the segment starts with its command).
     function creator_targets(cmd,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
                 " mode owner group suffix target-directory strip-program "
         nf = 0; tdir = ""; hasd = 0; dd = 0
-        for (j = 2; j <= m; j++) {
+        for (j = CW + 1; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir) continue
             t = toks[j]
             if (t == "") continue
@@ -11274,6 +11293,219 @@ extract_write_targets() {
             return
         }
         varmap[vname] = vval
+    }
+    # =================================================================
+    # COMMAND POSITION (repo#953) -- the word a segment really RUNS.
+    # =================================================================
+    # Every idiom branch below names the idiom by ONE word of the segment,
+    # and until repo#953 that word was toks[1]. toks[1] is the command word
+    # only when nothing stands before it, and bash puts several kinds of
+    # grammar there. qsplit() cuts on `; | &` and on newlines only, so the
+    # segment that holds the write often BEGINS with one of them:
+    #
+    #   then cp ...   else cp ...   do cp ...       the body of if / while /
+    #   ! cp ...                                    until / for / case, and the
+    #                                               negation of a pipeline
+    #   if cp ...    elif cp ...                   the CONDITION of the
+    #   while cp ...   until cp ...                conditional or loop: it
+    #                                               runs too
+    #   case x in x) cp ...                         a case head, or, on the
+    #   x) cp ...                                   next line, a bare arm
+    #   f() { cp ...    function f { cp ...         a function definition
+    #
+    # `then cp /tmp/a <main>/x` matched no branch and was ALLOWED from a
+    # builder worktree -- the same cp, with the same operands, as a bare
+    # form that denies. wt_cmdword() walks the words that stand in command
+    # position before the command and returns the index of the command word;
+    # the branches read it as toks[CW] and their operands from CW + 1.
+    #
+    # Only COMMAND POSITION is walked. A reserved word is the reserved word
+    # only there: an assignment named then (`then=1 cp ...`) and an argument
+    # named then (`echo then cp ...`) keep their verdicts, because the walk
+    # compares the whole bare word and stops at the first word that is not
+    # one of its own. A quoted or escaped spelling (`<APOS>then<APOS> cp ...`,
+    # where <APOS> is an apostrophe spelled out because this awk program is
+    # itself single-quoted) is a command word of its own, never the reserved
+    # word, and is not stepped over either.
+    #
+    # What bash allows between one of those words and the command is stepped
+    # over as well, since the same idiom hides behind it:
+    #   - a redirection: `then 2>/dev/null cp ...`, and a bare leading one
+    #     (`2>/dev/null cp ...`), which is the same walk with no word in
+    #     front. The redirection word STAYS in toks[] -- the `>` scan further
+    #     down still judges its target -- and one whose extent cd_redir_skip()
+    #     cannot prove ends the walk, so nothing is guessed past it;
+    #   - a `NAME=value` prefix behind one of those words. The string scan
+    #     above strips assignments only at the head of the segment, so the
+    #     walk skips the word. It does not RECORD it: the value stays an
+    #     unresolvable `$NAME` further down, which fails closed.
+    #
+    # A function head is `NAME()`, `NAME ()` or `function NAME [()]`. The
+    # body that follows is a compound command, and the `NAME()` form REQUIRES
+    # a brace group, so a `{` right behind the head is stepped over with it.
+    # A `{` anywhere else is a brace group of its own (repo#941), as is `(`.
+    # `time`, `builtin` and `command` are wrappers, not reserved words here.
+    #
+    # A case arm is found by its closer: the first unquoted `)` that closes
+    # no bracket of its own (`pattern)`, `(pattern)` with the optional leading
+    # paren bash allows, `+(a|b))`). After a `case` head the closer may sit in
+    # a later word (`case $x in x) cp ...`). A word that BEGINS a segment and
+    # ends with that closer is an arm only while a `case` is open (FL_WCASE,
+    # tracked on the quote-masked segments), so a `)` closing something else
+    # is never taken for a pattern. Only the closer is cut off its word; what
+    # follows in the same word stays (`x)>f` keeps `>f`).
+    #
+    # This is a walk over WORDS, never a shell parser: it names the command
+    # the shell runs whenever that command is spelled plainly behind the
+    # grammar above, and it names nothing new anywhere else -- a word that is
+    # not recognised ends the walk exactly where toks[1] would have.
+    # wt_pat_close(T, G, n, j0, first) -- the `)` that ends a case pattern,
+    # searched from word T[j0]. With first = 0 the scan continues through the
+    # words that follow (a `case` head). With first = 1 it must end the first
+    # word, or the word in which a bracket or quote that word left open
+    # closes (a pattern holds no unquoted blank, but `$(echo a))` is split at
+    # the blank inside the substitution). Quotes, `$( ...)`, backticks,
+    # arithmetic and extglob brackets are walked level by level, so a `)`
+    # inside any of them is data. An unquoted `(` opening a word at the outer
+    # level is the optional paren bash allows in front of a pattern and opens
+    # nothing. On success the word that held the closer is cut, in T[] and in
+    # its quote-masked twin G[], down to what followed the closer, and its
+    # index is returned; 0 when there is none (nothing is changed).
+    function wt_pat_close(T, G, n, j0, first,   j, s, L, i, c, nx, dep, q, qs, kind, hj, hi, SQ, DQ, BQ) {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        BQ = sprintf("%c", 96)
+        dep = 0; hj = 0; hi = 0
+        split("", qs); split("", kind); qs[0] = ""
+        for (j = j0; j <= n && hj == 0; j++) {
+            s = T[j]
+            L = length(s)
+            for (i = 1; i <= L; i++) {
+                c = substr(s, i, 1)
+                nx = (i < L) ? substr(s, i + 1, 1) : ""
+                q = qs[dep]
+                # Backticks close at the next unescaped backtick, whatever
+                # the quoting of the text between.
+                if (kind[dep] == "B") {
+                    if (c == "\\") i++
+                    else if (c == BQ) dep--
+                    continue
+                }
+                if (q == SQ) {
+                    if (c == SQ) qs[dep] = ""
+                    continue
+                }
+                if (c == "\\") { i++; continue }
+                if (q == DQ) {
+                    if (c == DQ) { qs[dep] = ""; continue }
+                    if (c == "$" && nx == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i++; continue }
+                    if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; continue }
+                    continue
+                }
+                if (c == SQ || c == DQ) { qs[dep] = c; continue }
+                if (c == "$" && nx == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i++; continue }
+                if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; continue }
+                if (c == "(") {
+                    if (!(dep == 0 && i == 1)) { dep++; kind[dep] = "p"; qs[dep] = "" }
+                    continue
+                }
+                if (c == ")") {
+                    if (dep > 0) { dep--; continue }
+                    hj = j; hi = i
+                    break
+                }
+            }
+            # first: the closer must end the first word, or the word in which
+            # a bracket or quote that word left open closes (`$(echo a))` is
+            # split at the blank inside the substitution).
+            if (hj == 0 && first && dep == 0 && qs[dep] == "") return 0
+        }
+        if (hj == 0) return 0
+        T[hj] = substr(T[hj], hi + 1)
+        G[hj] = substr(G[hj], hi + 1)
+        return hj
+    }
+    # wt_cmdword(T, G, n, rpend) -- index in T[1..n] of the word the segment
+    # runs (COMMAND POSITION above): past the reserved words, function heads,
+    # case patterns and redirections that stand before it. n + 1 when nothing
+    # follows them. rpend: this segment continues a bare fd operator that
+    # qsplit() cut at the `&` of `2>&1`, so its first word is the dup target
+    # and never the command.
+    function wt_cmdword(T, G, n, rpend,   j, j0, nj, w, fh, t) {
+        j = 1
+        while (j <= n && T[j] == "") j++
+        if (rpend) j++
+        j0 = j
+        fh = 0
+        while (j <= n) {
+            w = T[j]
+            if (w == "") { j++; continue }
+            # A reserved word glued to the operator behind it (`then>f cp ...`,
+            # `then(cp ...)`): bash delimits the word at the operator. The word
+            # is cut off the token and the operator stays in it, for the
+            # redirection walk below and for the `>` scan after it.
+            if (match(w, /^(if|elif|then|else|do|while|until|!)[<>()]/)) {
+                T[j] = substr(w, RLENGTH); G[j] = substr(G[j], RLENGTH)
+                continue
+            }
+            if (w == "!" || w == "if" || w == "elif" || w == "then" || w == "else" || \
+                w == "do" || w == "while" || w == "until") { j++; continue }
+            if (w == "coproc") {
+                j++
+                # coproc NAME { ... }: the NAME is there only in front of a
+                # brace group, which is the body (coproc cp a b runs cp).
+                if (j + 1 <= n && T[j + 1] == "{" && T[j] != "") { j++; fh = 1 }
+                continue
+            }
+            # A function head: NAME(), NAME () or function NAME [()], the
+            # parens possibly glued to the body opener (`f(){ ... }`, `f (){`).
+            # The parens delimit, so what is glued behind them is a word of
+            # its own to bash: it is cut off and read again by the next turn
+            # of the walk. fh then says a `{` is the body, not a brace group.
+            if (w == "function" || match(w, /^[A-Za-z_][A-Za-z0-9_.:+@%-]*\(\)/) || \
+                (match(w, /^[A-Za-z_][A-Za-z0-9_.:+@%-]*$/) && j + 1 <= n && match(T[j + 1], /^\(\)/))) {
+                if (w == "function") {
+                    j++
+                    if (j > n) { fh = 1; break }
+                    w = T[j]
+                }
+                if (match(w, /^[A-Za-z_][A-Za-z0-9_.:+@%-]*\(\)/)) {
+                    T[j] = substr(w, RLENGTH + 1); G[j] = substr(G[j], RLENGTH + 1)
+                    fh = 1
+                    continue
+                }
+                if (match(w, /^[A-Za-z_][A-Za-z0-9_.:+@%-]*$/) && j + 1 <= n && match(T[j + 1], /^\(\)/)) {
+                    j++
+                    T[j] = substr(T[j], RLENGTH + 1); G[j] = substr(G[j], RLENGTH + 1)
+                    fh = 1
+                    continue
+                }
+                # `function NAME` with no parens: the name is the head.
+                j++
+                fh = 1
+                continue
+            }
+            if (fh && w == "{") { j++; fh = 0; continue }
+            fh = 0
+            if (w == "case") {
+                t = wt_pat_close(T, G, n, j + 1, 0)
+                if (t == 0) break
+                j = t
+                continue
+            }
+            if (j == j0 && FL_WCASE > 0) {
+                t = wt_pat_close(T, G, n, j, 1)
+                if (t > 0) { j = t; continue }
+            }
+            # A NAME=value prefix (an appending += too). Skipped, never
+            # recorded -- see COMMAND POSITION.
+            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { j++; continue }
+            nj = cd_redir_skip(T, j, n)
+            if (nj == -1) break
+            if (nj > j) { j = nj; continue }
+            break
+        }
+        return j
     }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
@@ -11467,6 +11699,7 @@ extract_write_targets() {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
         }
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        FL_WCASE = 0; FL_RPEND = 0
         q_head++
 
         delete ps_owned
@@ -11599,8 +11832,20 @@ extract_write_targets() {
                 }
             }
             kb = FL_EFF
+            # repo#953: a segment that qsplit() started at the `&` of a
+            # redirection (`2>&1`) continues the bare fd operator the previous
+            # one ended with; FL_RPEND says whether that previous one was
+            # nothing but redirections, so the first word here is the dup
+            # target. Read before anything below can end this segment early.
+            rpend = (SK[i] == "R" && FL_RPEND)
+            FL_RPEND = 0
             if (seg == "") continue
             flow_track(seg)
+            # repo#953: case-statement nesting, for the pattern peel in
+            # wt_cmdword(). Read on the quote-masked segment: a `case` / `esac`
+            # inside a quoted span is data, and there its blank is masked.
+            if (wsegs[i] ~ /^[ \t]*case([ \t]|$)/) FL_WCASE++
+            else if (wsegs[i] ~ /^[ \t]*esac([ \t]|$)/) { if (FL_WCASE > 0) FL_WCASE-- }
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
@@ -11920,16 +12165,46 @@ extract_write_targets() {
                 }
             }
 
-            if (toks[1] == "tee") {
-                for (j = 2; j <= m; j++) {
+            # repo#953: name the idiom by the word the segment really RUNS.
+            # A segment that qsplit() cut on `; | &` or a newline often begins
+            # with grammar that stands in command position before the command
+            # -- `then cp ...`, `! cp ...`, `do cp ...`, `if cp ...` (the
+            # condition runs too), a case head or arm, a function head, and
+            # the redirections and NAME=value words bash allows between them
+            # -- and every branch below compared toks[1], so each of those was
+            # named after its first word, matched no branch, and was allowed
+            # from a builder worktree. CW is the index of the command word
+            # after that walk (wt_cmdword(), COMMAND POSITION above; 1 when
+            # nothing precedes it, m + 1 when nothing follows); the branches
+            # read their operands from CW + 1 exactly as they read them from
+            # 2 before. The walk changes no verdict anywhere else: a word it
+            # does not recognise ends it on the spot, and every word it
+            # steps over stays in toks[] for the redirection scan below.
+            CW = wt_cmdword(toks, mtoks, m, rpend)
+            # A bare fd operator that ENDS this segment (`2>`, cut at the `&`
+            # of `2>&1`) hands the next segment its dup target as that
+            # segment-s first word -- but only when nothing but redirections
+            # preceded it here; after `cmd 2>&1 x y` the words that follow
+            # are arguments of cmd, and stay unseen.
+            for (rlast = m; rlast >= 1 && toks[rlast] == ""; rlast--) ;
+            if (rlast >= 1 && toks[rlast] ~ /^[0-9]*[<>]$/) {
+                for (rj = CW; rj < rlast; rj = rn) {
+                    rn = cd_redir_skip(toks, rj, rlast)
+                    if (rn == -1 || rn <= rj || rn > rlast) break
+                }
+                FL_RPEND = (rj == rlast)
+            }
+
+            if (toks[CW] == "tee") {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
                     print curcwd SEP resolve_var(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (toks[CW] == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
                     arg = toks[j]
                     if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
@@ -11958,10 +12233,10 @@ extract_write_targets() {
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (toks[CW] == "cp" || toks[CW] == "mv") {
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = CW + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
@@ -11969,8 +12244,8 @@ extract_write_targets() {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
-                creator_targets(toks[1])
+            } else if (toks[CW] == "mkdir" || toks[CW] == "touch" || toks[CW] == "ln" || toks[CW] == "install") {
+                creator_targets(toks[CW])
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -12013,7 +12288,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
