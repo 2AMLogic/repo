@@ -5010,6 +5010,16 @@ strip_datasink_literals() {
             # cp, mv and sed -i confine quoted targets correctly because they
             # are not data sinks.
             if (c == ">") { out = out c; i++; redir = 1; continue }
+            # repo#1002: a `!` directly after it completes the CLOBBER OVERRIDE
+            # (`>!`, `2>!`), the zsh spelling of the same redirection. It is
+            # part of the operator, not the first byte of an echo argument, so
+            # the word after it is still the redirection target and is kept.
+            # Without this, the QUOTED target of an echo redirection was
+            # blanked to X bytes before extract_write_targets() ran, and the
+            # zsh write to it was gone. (bash reads that word as an argument
+            # of echo and writes a file named `!`; keeping the word visible
+            # there costs only a redaction this pass never needed to make.)
+            if (c == "!" && redir && C[i - 1] == ">") { out = out c; i++; continue }
             # Command-word position: read the first token and classify it.
             if (atcmd) {
                 atcmd = 0
@@ -10880,6 +10890,13 @@ fi
 #   - `cp` / `mv ... <dest>`     — the LAST non-flag argument (the common
 #     `cp/mv src... dest` shape).
 #
+# `>!` / `>>!` (repo#1002) is the clobber-override output redirection of zsh;
+# bash reads the same bytes as `>`/`>>` plus a target that begins with `!`.
+# The hook cannot know which shell runs the command, so a command that may
+# carry the operator is scanned TWICE, once per reading, and the union of their
+# writes is confined (bang_seg() inside the awk program tabulates what each
+# shell writes, including where a following word changes role between the two).
+#
 # In the three idiom scans above (NOT the `>`/`>>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
 # (#5369): neither the operator token (`<`, `0<`, `</path`) nor the file a
@@ -11018,7 +11035,11 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    # The program is held in a variable so that it can run twice (repo#1002):
+    # once as it is, and once more with bang_pass set when the command text
+    # may carry the zsh clobber override. The second pass prints AFTER the
+    # first, so every target the first pass reports keeps its place.
+    local prog="$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11455,6 +11476,77 @@ extract_write_targets() {
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
     }
+    # bang_seg(g) / bang_read(s, g) -- repo#1002. The CLOBBER OVERRIDE of zsh:
+    # `>!` and `>>!`, bare or fd-prefixed, are output redirections that also
+    # override noclobber. bash has no such operator and reads the same bytes as
+    # `>` or `>>` plus a target word that begins with the `!`. One byte
+    # sequence, two commands:
+    #
+    #     echo x >! OUT      bash: writes a file named `!`; OUT is an
+    #                         argument of the command
+    #                        zsh:  writes OUT
+    #     echo x >!OUT       bash: writes `!OUT`       zsh: writes OUT
+    #
+    # The hook cannot know which shell runs the command (the Bash tool runs zsh
+    # on macOS, repo#626), so this program runs TWICE over a command that may
+    # carry the operator and the union of the writes each pass finds is
+    # confined. The FIRST pass is the unmodified scan of the unmodified text.
+    # It already reads every `>` test, every idiom loop and the cd recognizer
+    # exactly the way bash runs the command: it took the `!` for the first
+    # byte of the target. The SECOND pass (bang_pass) rewrites each segment
+    # that carries the operator, in place, as the text zsh runs:
+    #
+    #     the `!` becomes a space:   `>! OUT` -> `>  OUT`   `>!OUT` -> `> OUT`
+    #
+    # and runs the same loop over it, so nothing below has to learn a second
+    # operator spelling and the pass keeps its own cwd, variable and
+    # control-flow state for that reading. The plain operator is what remains,
+    # and no `>!` is left for a later test to read by another rule (`>!!f` is
+    # the zsh operator with the target `!f`, not two operators).
+    #
+    # g is the mask_gt() view of the segment (a `>` inside quotes is SOH
+    # there) and s one of its byte-aligned views, so the operator is found by
+    # the SAME quote model every later test uses -- there is no second lexer
+    # to drift. A `!` that is quoted or backslash-escaped is the first byte of
+    # an ordinary target in both shells and is not matched.
+    #
+    # Neither pass alone is enough. Each of these wrote into the main checkout
+    # from a worktree while the scan, which only knew the bash reading, found
+    # no such target:
+    #   cp /tmp/src <main>/evil.sh >! /tmp/log
+    #       zsh copies into the main checkout; under the bash reading
+    #       /tmp/log is the LAST operand and displaces the destination.
+    #   >! /tmp/log cd <main>; echo x > evil.sh
+    #       zsh changes directory; the bash reading runs /tmp/log.
+    # And this one is invisible from the other side:
+    #   sed -i >! /tmp/log <main>/note.txt
+    #       bash edits the note (/tmp/log is the script); under the zsh
+    #       reading the lone operand is an ambiguous script and is skipped.
+    #
+    # The first pass keeps its place at the head of the output: the shell
+    # layer judges a bounded number of targets, first ones first, so a write
+    # the first pass reports is never displaced by the second.
+    function bang_seg(g,   p, from) {
+        from = 1
+        while ((p = index(substr(g, from), ">")) > 0) {
+            p += from - 1
+            if (substr(g, p + 1, 1) == "!") return 1
+            from = p + 1
+        }
+        return 0
+    }
+    function bang_read(s, g,   p, from, out, clob) {
+        from = 1
+        out = ""
+        while ((p = index(substr(g, from), ">")) > 0) {
+            p += from - 1
+            # An ordinary `>` is copied alone and the walk goes on past it.
+            clob = (substr(g, p + 1, 1) == "!")
+            out = out substr(s, from, p - from + 1) (clob ? " " : "")
+            from = p + (clob ? 2 : 1)
+        }
+        return out substr(s, from)
+    }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
     # accumulation strip_literal_text() already uses), then do ALL
@@ -11590,6 +11682,23 @@ extract_write_targets() {
             segs[i] = flow_unmark(segs[i]); SK[i] = FL_KIND
             wsegs[i] = flow_unmark(wsegs[i])
             gsegs[i] = flow_unmark(gsegs[i])
+        }
+        # repo#1002: the SECOND pass (bang_pass) reads every segment that
+        # carries a clobber override (`>!`, `>>!`) the way zsh runs it -- see
+        # bang_seg(). Only the three byte-aligned views of such a segment are
+        # rewritten, in place. Its separator kind and its process
+        # substitutions are untouched, and the loop below derives its
+        # control-flow effect and its directory change from the rewritten
+        # text exactly as it does for any other segment, so it needs to know
+        # nothing about the operator. The first pass runs this program on the
+        # unmodified text with bang_pass unset.
+        if (bang_pass) {
+            for (i = 1; i <= n; i++) {
+                if (!bang_seg(gsegs[i])) continue
+                segs[i] = bang_read(segs[i], gsegs[i])
+                wsegs[i] = bang_read(wsegs[i], gsegs[i])
+                gsegs[i] = bang_read(gsegs[i], gsegs[i])
+            }
         }
         for (i = 1; i <= n; i++) {
             seg = segs[i]
@@ -12029,6 +12138,10 @@ extract_write_targets() {
         }
         }
     }'
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$prog"
+    if [[ "$write_scan" == *'>!'* ]]; then
+        printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v bang_pass=1 "$prog"
+    fi
 }
 
 # =============================================================================

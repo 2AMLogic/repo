@@ -5396,6 +5396,210 @@ assert_deny_reason_matches "issue #917 safety: the deny names the file, not the 
     "tee ./f917.md <<'BODY'${_HD917}BODY" \
     "write to '[^']*/f917\\.md' resolves to the main repository checkout" "$WTC_MAIN"
 
+# ---- Issue #1002: `>!` and `>>!` are the CLOBBER-OVERRIDE output redirections
+# ---- of zsh (the Bash tool's shell on macOS, repo#626). bash has no such
+# ---- operator and reads the same bytes as `>` / `>>` plus a target word that
+# ---- begins with the `!`. The hook cannot know which shell will run the
+# ---- command, so extract_write_targets() scans such a command TWICE -- once
+# ---- as written, which is how bash runs it, and once with the `!` replaced by
+# ---- a space, which is how zsh runs it -- and confines the union of the
+# ---- writes; strip_datasink_literals() keeps the quoted word after the
+# ---- operator as a redirection target for the same reason. 33 of the 71 cases
+# ---- below fail against the unmodified guard: its attached-form test read the
+# ---- `!` as the first byte of the filename, so the scan saw a phantom
+# ---- in-worktree `!`, and every deny below that names a main-checkout file
+# ---- ALLOWED from the worktree cwd. Nothing below is executed: each command
+# ---- only reaches the hook as JSON against the disposable main/worktree
+# ---- roots of this fixture.
+# ---- (a) The issue's rows, and write / append x separated / attached x
+# ---- optional fd prefix.
+assert_deny_tag "issue #1002: control -- 'echo x > <main checkout target>' denies" \
+    "echo x > $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x >! <main checkout target>' (separated) denies" \
+    "echo x >! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x >!<main checkout target>' (attached) denies" \
+    "echo x >!$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x 2>! <main checkout target>' denies" \
+    "echo x 2>! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x 2>!<main checkout target>' (fd-prefixed, attached) denies" \
+    "echo x 2>!$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x >>! <main checkout target>' (append) denies" \
+    "echo x >>! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x >>!<main checkout target>' (append, attached) denies" \
+    "echo x >>!$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x 2>>! <main checkout target>' (append, fd-prefixed) denies" \
+    "echo x 2>>! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x &>! <main checkout target>' (stdout and stderr) denies" \
+    "echo x &>! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'echo x &>>! <main checkout target>' (stdout and stderr, append) denies" \
+    "echo x &>>! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+# A quoted target. echo is a data sink, so this row also pins the redaction
+# pass: it used to blank the quoted word after `>!` as echo data before the
+# write scan ran, and the target of the zsh write was gone.
+assert_deny_tag "issue #1002: double-quoted target denies" \
+    "echo x >! \"$WTC_MAIN/evil.sh\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: single-quoted target denies" \
+    "echo x >! '$WTC_MAIN/evil.sh'" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: a quoted '>' argument before it changes nothing" \
+    "echo '>' >! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: a later '2>&1' on the same command denies" \
+    "echo x >! $WTC_MAIN/evil.sh 2>&1" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: an earlier '2>&1' on the same command denies" \
+    "echo x 2>&1 >! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: relative target from the main checkout's own cwd denies" \
+    "echo x >! evil.sh" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #1002: relative target after cd into the main checkout denies" \
+    "cd $WTC_MAIN && echo x >! evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: second segment after '&&' denies" \
+    "true && echo x >! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: a real pipe after the redirection denies" \
+    "echo x >! $WTC_MAIN/evil.sh | cat" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: quoted \"\$VAR\" target resolving into the main checkout denies" \
+    "V=\"$WTC_MAIN\"; echo x >! \"\$V/evil.sh\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: a line continuation between the operator and its target denies" \
+    "echo x >! \\
+$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: the operator opening the next line denies" \
+    "echo x
+>! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+# A substitution is executed whatever quotes it; its first command is judged
+# as its own segment (repo#439), where the operator was read the same way.
+assert_deny_tag "issue #1002: target inside a command substitution denies" \
+    "echo \"\$(cat foo >! $WTC_MAIN/evil.sh)\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: target inside a backtick substitution denies" \
+    "echo \`cat foo >! $WTC_MAIN/evil.sh\`" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: target inside a process substitution denies" \
+    "echo >(cat foo >! $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+# ---- (b) The redirections of a cd segment open in the PRE-cd cwd (repo#604)
+# ---- and are read by cd_redir_targets(), a second site with its own operator
+# ---- test, which the two readings now feed the plain operator.
+assert_deny_tag "issue #1002: leading '>! target cd /tmp' denies (repo#604)" \
+    ">! $WTC_MAIN/evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: leading attached '>!target cd /tmp' denies (repo#604)" \
+    ">!$WTC_MAIN/evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: trailing '>! target' on a cd segment denies (repo#604)" \
+    "cd /tmp >! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: relative '>! target cd /tmp' from the main checkout denies (repo#604)" \
+    "cd $WTC_MAIN && >! evil.sh cd /tmp" "$WTC_WT" "worktree-write-confinement"
+# ---- (c) Operand roles. The word after a bare `>!` is the redirection target
+# ---- to zsh and an argument of the command to bash, so each idiom is judged
+# ---- under both parses. The first two rows are the two readings disagreeing:
+# ---- each allows under exactly one shell, and the union denies.
+assert_deny_tag "issue #1002: cp into the main checkout with a trailing '>! /tmp/log' denies (zsh copies; bash sees no destination)" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh >! /tmp/wtc-1002-log" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: 'sed -i >! /tmp/log <main checkout file>' denies (bash edits the file; zsh edits nothing)" \
+    "sed -i >! /tmp/wtc-1002-sed $WTC_MAIN/note.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: cp with its destination after a bare '>!' denies" \
+    "cp /tmp/src.txt >! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: cp with its destination after an attached '>!target' denies" \
+    "cp /tmp/src.txt >!$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: tee of an out-of-tree file whose command line writes a main-checkout file '>!' denies" \
+    "echo x | tee /tmp/wtc-1002-out >! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: touch of an out-of-tree file whose command line writes a main-checkout file '>!' denies" \
+    "touch /tmp/wtc-1002-t >! $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: sed -i on a main-checkout file with a trailing '>! /tmp/log' denies" \
+    "sed -i s/a/b/ $WTC_MAIN/note.txt >! /tmp/wtc-1002-log" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: mv into the main checkout with a trailing '>! /tmp/log' denies" \
+    "mv /tmp/src.txt $WTC_MAIN/evil.sh >! /tmp/wtc-1002-log" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: ln link into the main checkout with a trailing '>! /tmp/log' denies" \
+    "ln -s /tmp/src.txt $WTC_MAIN/link >! /tmp/wtc-1002-log" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1002: install into the main checkout with a trailing '>! /tmp/log' denies" \
+    "install /tmp/src.txt $WTC_MAIN/prog >! /tmp/wtc-1002-log" "$WTC_WT" "worktree-write-confinement"
+# ---- (d) A directory change. A leading redirection hides which word is the
+# ---- command: `>! LOG cd DIR` is `cd DIR` to zsh and runs LOG to bash;
+# ---- `>! cd DIR` is the reverse. Each reading that has the cd leaves the
+# ---- later cwd unknown, so the relative write fails closed (repo#600).
+assert_deny_tag "issue #1002: '>! /tmp/log cd <main checkout>; relative write' is unknown (zsh reads the cd)" \
+    ">! /tmp/wtc-1002-log cd $WTC_MAIN; echo x > evil.sh" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "issue #1002: '>! cd <main checkout>; relative write' is unknown (bash reads the cd)" \
+    ">! cd $WTC_MAIN; echo x > evil.sh" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "issue #1002 floor: '> /tmp/log cd <main checkout>; relative write' is unknown (#604)" \
+    "> /tmp/wtc-1002-log cd $WTC_MAIN; echo x > evil.sh" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "issue #1002 floor: 'cd <main checkout> >! /tmp/log; relative write' is unknown (#604)" \
+    "cd $WTC_MAIN >! /tmp/wtc-1002-log; echo x > evil.sh" "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+# ---- (e) The readings disagree once more from the main checkout's own cwd:
+# ---- bash writes a file named `!../…` INSIDE the checkout, zsh a file in its
+# ---- parent directory. A filename that begins with a literal exclamation mark
+# ---- keeps the protection it always had.
+assert_deny_tag "issue #1002: a bash filename beginning with '!' inside the main checkout denies" \
+    "echo x >!../wtc-1002-out.txt" "$WTC_MAIN" "worktree-write-confinement"
+# ---- The deny names the FILE, as the `>` control's does -- never the operator.
+assert_deny_reason_matches "issue #1002: the deny names the file written '>!', not the operator" \
+    "echo x >! $WTC_MAIN/evil.sh" \
+    "write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "issue #1002: the attached spelling names the file too" \
+    "echo x >!$WTC_MAIN/evil.sh" \
+    "write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+
+# ---- Issue #1002 allow group: every possible write is permitted, and every
+# ---- `>`-and-`!` byte sequence that is not the operator in either shell. The
+# ---- quoted-data cases run from the MAIN checkout's own cwd (a sibling
+# ---- managed worktree exists), where a phantom relative target would be
+# ---- cwd-joined into the checkout and denied -- the #340 false-deny
+# ---- condition.
+assert_allow "issue #1002: 'echo x >! /tmp/out.txt' (out-of-tree) allows" \
+    "echo x >! /tmp/wtc-1002-out.txt" "$WTC_WT"
+assert_allow "issue #1002: attached out-of-tree '>!/tmp/out.txt' allows" \
+    "echo x >!/tmp/wtc-1002-out.txt" "$WTC_WT"
+assert_allow "issue #1002: fd-prefixed out-of-tree '2>! /tmp/err.txt' allows" \
+    "echo x 2>! /tmp/wtc-1002-err.txt" "$WTC_WT"
+assert_allow "issue #1002: out-of-tree append '>>! /tmp/out.txt' allows" \
+    "echo x >>! /tmp/wtc-1002-out.txt" "$WTC_WT"
+assert_allow "issue #1002: out-of-tree '>! /tmp/out.txt 2>&1' allows" \
+    "echo x >! /tmp/wtc-1002-out.txt 2>&1" "$WTC_WT"
+assert_allow "issue #1002: '>! /dev/null' allows" \
+    "echo x >! /dev/null" "$WTC_WT"
+# From the main checkout's own cwd the operator is never allowed: to bash the
+# target is `!` or `!…`, a relative file inside the checkout, so one reading
+# always writes there however out-of-tree the zsh target is.
+assert_deny_tag "issue #1002 floor: a '>!' from the main checkout's own cwd denies (bash writes its '!' file into the checkout)" \
+    "echo x >! /tmp/wtc-1002-out.txt" "$WTC_MAIN" "worktree-write-confinement"
+# The pass that reads the command the way bash does prints first, so a write
+# it reports keeps its place in the bounded list of targets the shell layer
+# judges; the pass that adds the zsh reading never displaces it.
+_c1002=""
+for _i in $(seq -w 1 19); do _c1002+="echo x >! /tmp/wtc-1002-a${_i}.txt; "; done
+assert_deny_tag "issue #1002 floor: a cp into the main checkout after nineteen '>!' targets still denies" \
+    "${_c1002}cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+unset _c1002 _i
+assert_allow "issue #1002: relative target inside the acting worktree allows" \
+    "echo x >! ./wtc-1002-scratch.txt" "$WTC_WT"
+assert_allow "issue #1002: attached relative target inside the acting worktree allows" \
+    "echo x >!wtc-1002-scratch.txt" "$WTC_WT"
+assert_allow "issue #1002: absolute target inside the acting worktree allows" \
+    "echo x >! $WTC_WT/wtc-1002-scratch.txt" "$WTC_WT"
+assert_allow "issue #1002: quoted target with a space inside the acting worktree allows" \
+    "echo x >! \"$WTC_WT/wtc 1002 scratch.txt\"" "$WTC_WT"
+assert_allow "issue #1002: out-of-tree '>! target cd /tmp' allows (repo#604)" \
+    ">! /tmp/wtc-1002-out.txt cd /tmp" "$WTC_WT"
+# An ordinary `>!` writes a file and runs no cd, so the cwd stays known.
+assert_allow "issue #1002: an in-worktree '>!' keeps the cwd known for a later relative write" \
+    "echo hi >! wtc-1002-a.log; echo hi > wtc-1002-b.log" "$WTC_WT"
+assert_allow "issue #1002: an in-worktree '>!' on an '&&' chain keeps the cwd known" \
+    "echo hi >! wtc-1002-a.log && echo hi > wtc-1002-b.log" "$WTC_WT"
+assert_allow "issue #1002: a tracked cd is kept through a following '>!'" \
+    "cd /tmp && echo x >! wtc-1002-out.txt" "$WTC_WT"
+# A quoted word AFTER the target is data in both shells: only /tmp is written.
+assert_allow "issue #1002: a quoted word after an out-of-tree '>!' target is data" \
+    "echo x >! /tmp/wtc-1002-out.txt \"$WTC_MAIN/evil.sh\"" "$WTC_WT"
+# Quoted or escaped punctuation is data in both shells.
+assert_allow "issue #1002: double-quoted data containing '>!' allows" \
+    "echo \"a >! b\"" "$WTC_MAIN"
+assert_allow "issue #1002: single-quoted data containing '>!' allows" \
+    "echo 'a >! b'" "$WTC_MAIN"
+assert_allow "issue #1002: separately quoted '>' and '!' arguments allow" \
+    "echo '>' '!' x" "$WTC_MAIN"
+assert_allow "issue #1002: an escaped '>' is an argument, not an operator" \
+    "echo x \\>! $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "issue #1002: an escaped '!' is the first byte of an ordinary target" \
+    "echo x >\\! $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "issue #1002: a single-quoted '!' is the first byte of an ordinary target" \
+    "echo x >'!'$WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "issue #1002: a double-quoted '!' is the first byte of an ordinary target" \
+    "echo x >\"!\"$WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "issue #1002: an exclamation mark after a space is an ordinary target" \
+    "echo x > ! $WTC_MAIN/evil.sh" "$WTC_WT"
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)
