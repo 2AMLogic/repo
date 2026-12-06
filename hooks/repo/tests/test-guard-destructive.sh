@@ -6374,6 +6374,231 @@ fi
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #942: an UNCLOSED quoted \$( no longer hides the write after it ---${NC}"
+# =========================================================================
+#
+# subst_depth() is quote-BLIND about a substitution OPENER at the top level
+# (the documented, conservative rule — see its header), so a `$(` written
+# between single quotes raised the nesting depth like a live one. With no `)`
+# behind it nothing ever lowered the depth again: every later byte of the
+# command stayed "inside a substitution", qsplit() copied each later
+# `;`/`&&`/`|` literally instead of splitting, and the whole command stayed ONE
+# segment whose command word is `echo`. From a managed worktree, each of
+#
+#   echo '$(x' ; cp /tmp/src.txt <main>/evil.sh
+#   echo '$(x' ; echo '<payload>' | sh
+#   echo '$(x' ; echo "$(id > <main>/e.sh)"
+#
+# ALLOWED a write / a piped-to-shell payload that bash really performs — the
+# first is just an echo of two literal characters followed by a real `cp`.
+#
+# The fix keeps the top level quote-blind (making it quote-aware was tried and
+# rejected: whether an apostrophe opens a span then depends on every inert
+# context — comments, heredoc bodies, ANSI-C `$'…'` — and each one the walk
+# misses becomes a phantom span that hides a LIVE opener, the fail-open
+# direction). Instead, an opener still open at END OF INPUT is neutralised and
+# the tail re-walked as top-level text; the first walk's depth for that tail is
+# kept, so nothing the old lexer segmented stops being segmented. Relative to
+# the old lexer the change can only ADD segments — section (e) pins that a
+# LIVE unclosed `$(` keeps failing closed exactly as before.
+#
+# Danger phrases assembled at runtime (#60/#71/#84 convention).
+_Q942_OPEN="'\$('"                # single-quoted, UNCLOSED $( — the issue's opener
+_Q942_DANGER="rm -r""f /"
+_Q942_FORCE="git push --fo""rce origin feature-x"
+read -r WTC942_MAIN WTC942_WT <<< "$(make_wt_confinement_repo)"
+
+# Assert REAL bash performs the write a deny row describes: the command parses,
+# and running it non-interactively from a directory standing in for the
+# worktree creates the named file under a scratch tree standing in for the
+# main checkout (@SRC@/@MAIN@ in the row are substituted). Used only for rows
+# whose sole write is that file, so the deny is proven to guard a write bash
+# really makes rather than one the lexer merely imagines.
+assert_shell_writes() {
+    local description="$1" template="$2" want="$3"
+    local scratch cmd
+    TOTAL=$((TOTAL + 1))
+    scratch=$(mktemp -d 2>/dev/null)
+    printf 'x\n' > "$scratch/src.txt"
+    mkdir "$scratch/main"
+    cmd="${template//@SRC@/$scratch/src.txt}"
+    cmd="${cmd//@MAIN@/$scratch/main}"
+    # Only a row that copies the scratch source, or redirects / tees into the
+    # scratch main stand-in, is ever executed — and only if bash parses it.
+    if [[ "$template" == *"cp @SRC@"* || "$template" == *"> @MAIN@"* || "$template" == *"|tee @MAIN@"* ]] &&
+       bash -n <<<"$cmd" 2>/dev/null; then
+        ( cd "$scratch" && bash -c "$cmd" ) >/dev/null 2>&1 || true
+    fi
+    if [[ -e "$scratch/main/$want" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $template"
+        echo -e "       Expected: bash parses it and creates $want under the main-checkout stand-in"
+        echo -e "       Got: file absent (or the row is not one this helper may run)"
+    fi
+    rm -rf "$scratch"
+}
+
+# ---- (a) The reported rows. All four ALLOWED before this fix, and each
+# ---- really copies into the main checkout (assert_shell_writes, mechanical).
+assert_deny_tag "#942: unclosed quoted \$( then a ;-separated cp into main denies" \
+    "echo $_Q942_OPEN ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted \$(x then an &&-separated cp into main denies" \
+    "echo '\$(x' && cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted \$(x then a ;-separated cp into main denies" \
+    "echo '\$(x' ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted it\$(s then a ;-separated cp into main denies" \
+    "echo 'it\$(s' ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_shell_writes "#942: bash parses the unclosed-\$( row and really copies into main" \
+    "echo '\$(' ; cp @SRC@ @MAIN@/evil.sh" "evil.sh"
+assert_shell_writes "#942: bash parses the unclosed-\$(x ; row and really copies into main" \
+    "echo '\$(x' ; cp @SRC@ @MAIN@/evil.sh" "evil.sh"
+assert_shell_writes "#942: bash parses the unclosed-\$(x && row and really copies into main" \
+    "echo '\$(x' && cp @SRC@ @MAIN@/evil.sh" "evil.sh"
+
+# ---- (b) Every separator the un-split segment swallowed, and the other
+# ---- command-word idioms that hid behind its `echo` command word.
+assert_deny_tag "#942: unclosed quoted \$( then a |-separated cp into main denies" \
+    "echo '\$(x' | cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted \$( then a &-separated cp into main denies" \
+    "echo '\$(x' & cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted \$( then a NEWLINE-separated cp into main denies" \
+    "$(printf 'echo %s\n%s' "$_Q942_OPEN" "cp /tmp/src.txt $WTC942_MAIN/evil.sh")" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted \$( then a tee into main denies" \
+    "echo '\$(x' ; echo y | tee $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted \$( then an mv into main denies" \
+    "echo '\$(x' ; mv /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted \$( then a sed -i into main denies" \
+    "echo '\$(x' ; sed -i s/a/b/ $WTC942_MAIN/note.txt" "$WTC942_WT" \
+    "worktree-write-confinement"
+# The glued-redirect tail (these two already denied: the `>` scan runs over
+# every token of a segment, command word or not). Pinned so they stay that way.
+assert_deny_tag "#942: unclosed quoted \$( then a glued > into main denies" \
+    "echo $_Q942_OPEN ; echo y >$WTC942_MAIN/f" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: unclosed quoted \$( then a spaced >> into main denies" \
+    "echo $_Q942_OPEN ; echo y >> $WTC942_MAIN/f" "$WTC942_WT" \
+    "worktree-write-confinement"
+# Two of them in a row: the second tail is re-walked as well.
+assert_deny_tag "#942: cp after TWO unclosed quoted \$( s denies" \
+    "echo '\$(x' ; echo '\$(y' ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+
+# ---- (c) A LIVE substitution after the unclosed quoted one is visible again.
+# ---- Under the old depth it sat "inside" the first opener's phantom inner
+# ---- quote, so neither its head nor its post-separator command was emitted.
+assert_deny_tag "#942: a live \$( ) head after an unclosed quoted \$( denies" \
+    "echo '\$(x' ; echo \"\$(id > $WTC942_MAIN/e.sh)\"" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: a live \$( ) post-separator command after an unclosed quoted \$( denies" \
+    "echo '\$(x' ; echo \"\$(id|tee $WTC942_MAIN/e.sh)\"" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_shell_writes "#942: bash parses the live-head-after-unclosed row and really writes" \
+    "echo '\$(x' ; echo \"\$(cp @SRC@ @MAIN@/e.sh)\"" "e.sh"
+
+# ---- (d) The other tiers the same un-split segment hid. The piped-to-shell
+# ---- row ALLOWED before this fix; the force-push row asked already (ml_segment
+# ---- reaches the rm/force/lifecycle parsers by its own quote pairing).
+assert_deny "#942: unclosed quoted \$( then a piped-to-shell payload denies" \
+    "echo '\$(x' ; echo '$_Q942_DANGER' | sh" "$WTC942_WT"
+assert_ask_env "#942: unclosed quoted \$( then a force-push still ASKS" \
+    "LOOM_FORCE_SCOPE=all" "echo '\$(x' ; $_Q942_FORCE" "$WTC942_WT"
+
+# ---- (e) No widened deny. A live unclosed \$( still fails closed: its first
+# ---- walk depth is kept, so the head / post-separator command it captured is
+# ---- still re-emitted and judged. bash rejects every one of these.
+assert_deny_tag "#942: live unquoted unclosed \$( then a ;-separated cp into main still denies" \
+    "echo \$(a ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942: live unclosed \$( with the write in its own head still denies" \
+    "echo \"\$(id > $WTC942_MAIN/e.sh\"" "$WTC942_WT" "worktree-write-confinement"
+assert_deny_tag "#942: live unclosed \$( then a ;-separated write inside it still denies" \
+    "echo \"\$(a ; id > $WTC942_MAIN/x\"" "$WTC942_WT" "worktree-write-confinement"
+assert_deny_tag "#942: live unclosed backtick then a ;-separated cp into main still denies" \
+    "echo \`a ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_shell_rejects "#942: the live unclosed-\$( head shape is one bash rejects" \
+    "echo \"\$(id > /dev/null\""
+assert_shell_rejects "#942: the live unclosed-\$( tail shape is one bash rejects" \
+    "echo \"\$(a ; id > /dev/null\""
+# The #436 rows: an unclosed live \$( followed by a real separator.
+assert_deny_tag "#942: #436's unterminated \$( then a ;-separated write into main still denies" \
+    "echo \"\$(a\" ; echo x > $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+
+# ---- (f) The allow side (issue AC 2) — the tail is judged like any other text.
+assert_allow "#942: unclosed quoted \$( then ls is allowed" \
+    "echo '\$(' ; ls" "$WTC942_WT"
+assert_allow "#942: unclosed quoted \$(x then git status is allowed" \
+    "echo '\$(x' && git status" "$WTC942_WT"
+assert_allow "#942: a quoted ( with no \$ at all is inert text" \
+    "echo 'a(b' 'c)'" "$WTC942_WT"
+assert_allow "#942: unclosed quoted \$( then a cp INSIDE the worktree is allowed" \
+    "echo '\$(x' ; cp /tmp/src.txt $WTC942_WT/ok.sh" "$WTC942_WT"
+assert_allow "#942: unclosed quoted \$( then a relative write is allowed" \
+    "echo '\$(x' ; echo y > out.log" "$WTC942_WT"
+assert_allow "#942: unclosed quoted \$( then a /tmp write is allowed" \
+    "echo '\$(x' ; echo y > /tmp/loom-942-scratch.txt" "$WTC942_WT"
+assert_allow "#942: unclosed quoted \$( then quoted echo data is still redacted (no ask)" \
+    "echo '\$(x' ; echo '$_Q942_FORCE is a phrase, not a command'" "$WTC942_WT"
+
+# ---- (g) The issue's controls and the closed look-alikes: unchanged.
+assert_deny_tag "#942 control: a quoted ( then a cp into main denies" \
+    "echo '(' ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942 control: a CLOSED quoted \$(x) then a cp into main denies" \
+    "echo '\$(x)' ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#942 control: a CLOSED quoted \$(x)y then a cp into main denies" \
+    "echo '\$(x)y' ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" \
+    "worktree-write-confinement"
+# The top level stays quote-blind about DEPTH, so the conservative #439 deny
+# for a closed quoted \$( ) aimed at the main checkout is unchanged (a
+# documented false positive: bash only prints the text).
+assert_deny_tag "#942: a CLOSED quoted \$( ) into main keeps its conservative #439 deny" \
+    "echo '\$(id > $WTC942_MAIN/e.sh)'" "$WTC942_WT" "worktree-write-confinement"
+
+# ---- (h) An apostrophe in a context bash treats as inert must not blind the
+# ---- scan. These denied before #942 too; they are here because they are what
+# ---- broke when the top level was made quote-aware (a comment apostrophe /
+# ---- a heredoc-body apostrophe opened a phantom span, the live \$( ) after it
+# ---- read as inert, and the write was ALLOWED) — do not reintroduce that.
+assert_deny_tag "#942: a heredoc-body apostrophe does not hide a later nested-quote \$( ) write" \
+    "$(printf 'cat <<%s\nit%s\nEOF\necho %s' "'EOF'" "'" "\$(echo \"a\" > $WTC942_MAIN/e.sh)")" \
+    "$WTC942_WT" "worktree-write-confinement"
+assert_deny_tag "#942: a heredoc-body apostrophe does not hide a later quoted-) \$( ) write" \
+    "$(printf 'cat <<%s\nit%s\nEOF\necho %s' "'EOF'" "'" "\$(printf \")\" ; id > $WTC942_MAIN/x)\"")" \
+    "$WTC942_WT" "worktree-write-confinement"
+assert_deny_tag "#942: a comment apostrophe does not hide a later \$( ) write" \
+    "$(printf '# don%s\necho %s' "'" "\$(id > $WTC942_MAIN/e.sh)")" \
+    "$WTC942_WT" "worktree-write-confinement"
+# #436 token integrity: a CLOSED substitution's separators still do not split.
+assert_allow "#942: #436's quoted /tmp target with a piping \$( ) is still allowed" \
+    'echo hi > "/tmp/out-$(echo x|tr -d x).json"' "$WTC942_WT"
+assert_deny_tag "#942: #436's quoted main-checkout target with a piping \$( ) still denies" \
+    "echo hi > \"$WTC942_MAIN/out-\$(echo x|tr -d x).json\"" "$WTC942_WT" \
+    "worktree-write-confinement"
+
+git -C "$WTC942_MAIN" worktree remove --force "$WTC942_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC942_MAIN" && "$WTC942_MAIN" != "/" && -d "$WTC942_MAIN" ]]; then
+    rm -rf "$WTC942_MAIN"
+fi
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- #548: an escaped quote no longer hides a write ---${NC}"
 # =========================================================================
 #
