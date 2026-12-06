@@ -1351,6 +1351,22 @@ codex_target_is_foreign() {
   [[ -f "$CODEX_SKILL_MD" ]] && ! codex_skill_is_managed "$CODEX_SKILL_MD"
 }
 
+report_legacy_reference() {
+  if [[ "$1" == pinned ]]; then
+    # Dry run lists the pin declarations together below.
+    [[ "$DRY_RUN" == true ]] || info "Pinned (repo-owned, left alone): $2"
+  elif [[ "$DRY_RUN" == true ]]; then
+    echo "  (migration: removes $TARGET/$2 — now redundant with the repo-<verb> skills)"
+  else
+    success "Removed legacy $2 (the command procedures are now the repo-<verb> skills)"
+  fi
+}
+
+CODEX_MANAGED=false
+if [[ "$CODEX" == true ]] && ! codex_target_is_foreign; then
+  CODEX_MANAGED=true
+fi
+
 echo ""
 info "Repo Skills v$VERSION ($COMMIT) → $TARGET"
 [[ "$DEV" == true ]] && info "Dev mode: symlinking source files (edits are live)"
@@ -1397,7 +1413,7 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  $TARGET/$CODEX_SKILL_REL/SKILL.md (Codex skill: canonical body, Codex-native frontmatter)"
     echo "  $TARGET/$CODEX_SKILL_REL/install-metadata.json"
     echo "  $TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX<verb>/SKILL.md (one Codex skill per command)"
-    [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && echo "  (migration: removes $TARGET/$CODEX_REFERENCES_REL/ — now redundant with the repo-<verb> skills)"
+    codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
   fi
   if [[ "$DEV" == true ]]; then
     echo "  $TARGET/.gitignore (.claude/ entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/ entry"); CLAUDE.md skipped in dev mode)"
@@ -1415,7 +1431,7 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  $TARGET/.gitignore (.claude/skills/repo/.install-local.json entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/.install-local.json entry"))"
     echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block)"
   fi
-  _dry_run_retired="$(retire_installed_files "$TARGET" true)"
+  _dry_run_retired="$(retire_installed_files "$TARGET" true "$CODEX_MANAGED" "$SOURCE_ROOT")"
   if [[ -n "$_dry_run_retired" ]]; then
     echo "Would remove (retired by this tool):"
     while IFS=$'\t' read -r _v _p; do echo "  $TARGET/$_p"; done <<<"$_dry_run_retired"
@@ -1450,12 +1466,20 @@ if [[ "$TARGET_IS_LINKED" == true ]]; then
 fi
 
 # Clear retired paths before replacing payload files or stamping the new version.
-_retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
-if codex_skill_is_managed "$TARGET/$_retired_skill" && resync_ignore_is_pinned "$_retired_skill"; then
-  info "Pinned (repo-owned, left alone): $_retired_skill"
+for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
+  retired_path_is_codex "$_retired_rel" && continue
+  if [[ -e "$TARGET/$_retired_rel" || -L "$TARGET/$_retired_rel" ]] && resync_ignore_is_pinned "$_retired_rel"; then
+    info "Pinned (repo-owned, left alone): $_retired_rel"
+  fi
+done
+if [[ "$CODEX_MANAGED" == true ]]; then
+  _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
+  if codex_skill_is_managed "$TARGET/$_retired_skill" --include-pinned && resync_ignore_is_pinned "$_retired_skill"; then
+    info "Pinned (repo-owned, left alone): $_retired_skill"
+  fi
 fi
 _retired_status=0
-_retired_output="$(retire_installed_files "$TARGET" false)" || _retired_status=$?
+_retired_output="$(retire_installed_files "$TARGET" false "$CODEX_MANAGED" "$SOURCE_ROOT")" || _retired_status=$?
 while IFS=$'\t' read -r _v _p; do
   case "$_v" in
     removed) success "Removed retired $_p" ;;
@@ -1936,6 +1960,9 @@ elif codex_target_is_foreign; then
   warning "it untouched — the Claude Code surface installed normally. Move or rename that"
   warning "skill and re-run to install the Codex surface too, or pass --no-codex to silence this."
 else
+  # Check the existing umbrella's marker before installation can create one.
+  codex_migrate_unpinned_references "$TARGET" false report_legacy_reference ||
+    error "Could not finish migrating $CODEX_REFERENCES_REL. Fix the reported paths and re-run the installer."
   mkdir -p "$TARGET/$CODEX_SKILL_REL"
   # Not an install_file() call (it is generated, never symlinked), so the C10 pin
   # has to be consulted explicitly here — a pin honored on the Claude surface but
@@ -1954,17 +1981,6 @@ else
     fi
   fi
 
-  # Migration (repo#676): the umbrella no longer carries references/. Only
-  # removed once SKILL.md is proven ours (codex_target_is_foreign was false above).
-  _keep_reference=""
-  if [[ -e "$TARGET/$RETIRED_CODEX_REFERENCE" || -L "$TARGET/$RETIRED_CODEX_REFERENCE" ]] &&
-     resync_ignore_is_pinned "$RETIRED_CODEX_REFERENCE"; then
-    _keep_reference="${RETIRED_CODEX_REFERENCE##*/}"
-    info "Pinned (repo-owned, left alone): $RETIRED_CODEX_REFERENCE"
-  fi
-  while IFS= read -r _legacy_reference; do
-    success "Removed legacy $_legacy_reference (the command procedures are now the repo-<verb> skills)"
-  done < <(codex_migrate_references "$TARGET" "$_keep_reference")
   CODEX_INSTALLED=true
 
   # Per-command skills (repo#676): each selected command is also its own
@@ -1977,7 +1993,7 @@ else
     [[ -n "$cmd" ]] || continue
     cmd_rel="$(codex_command_skill_rel "$cmd")"
     cmd_md="$TARGET/$cmd_rel/SKILL.md"
-    if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md"; then
+    if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md" --include-pinned; then
       warning "$cmd_rel/SKILL.md exists but carries no Repo Skills marker; leaving it untouched"
       CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))
     elif resync_ignore_is_pinned "$cmd_rel/SKILL.md"; then
@@ -2165,7 +2181,7 @@ run_gitignore_sweep() {
   if [[ "$CODEX_INSTALLED" == true ]]; then
     local d
     for d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
-      [[ -f "${d}SKILL.md" ]] && codex_skill_is_managed "${d}SKILL.md" && payload_dirs+=("${d%/}")
+      [[ -f "${d}SKILL.md" ]] && codex_skill_is_managed "${d}SKILL.md" --include-pinned && payload_dirs+=("${d%/}")
     done
   fi
   warn_gitignored_payload "$TARGET" "${payload_dirs[@]}"

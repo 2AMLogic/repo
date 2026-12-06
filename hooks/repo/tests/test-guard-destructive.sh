@@ -64,7 +64,9 @@ for _guard_env_var in \
     REPO_GUARD_MOUNTS_FILE LOOM_GUARD_MOUNTS_FILE \
     REPO_GUARD_SCRATCH_ROOT LOOM_GUARD_SCRATCH_ROOT \
     REPO_GUARD_WORKTREE_ISOLATION LOOM_GUARD_WORKTREE_ISOLATION \
-    LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_ROLE; do
+    REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION \
+    REPO_GUARD_GIT_READ_TREE LOOM_GUARD_GIT_READ_TREE \
+    LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_WORKSPACE LOOM_SWEEP_ID LOOM_ROLE; do
     unset "$_guard_env_var"
 done
 unset _guard_env_var
@@ -266,6 +268,31 @@ assert_ask_reason_matches() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd"
         echo -e "       Expected: ask with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
+# Assert the guard denies AND the deny reason matches an extended regex.
+assert_deny_reason_matches() {
+    local description="$1"
+    local cmd="$2"
+    local pattern="$3"
+    local cwd="${4:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+
+    local output reason
+    output=$(run_guard "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny with reason matching /$pattern/"
         echo -e "       Got: $output"
     fi
 }
@@ -535,6 +562,101 @@ assert_allow "#3757: gh label delete no longer asks by default (reversible)" \
 assert_ask "Ask for gh release delete" \
     "gh release delete v1.0"
 
+# loom#5260: right-hand anchor so `gh release delete` doesn't substring-match
+# `gh release delete-asset` (a distinct, far-less-destructive subcommand that only removes
+# one uploaded artifact, not the whole release/tag).
+assert_ask "#5260: output redirection ends the release subcommand word" \
+    "gh release delete>output.log example-tag"
+assert_ask "#5260: input redirection ends the release subcommand word" \
+    "gh release delete<input.txt example-tag"
+assert_ask "#5260: double-quoted delete subcommand still asks" \
+    'gh release "delete" example-tag'
+assert_ask "#5260: single-quoted delete subcommand still asks" \
+    "gh release 'delete' example-tag"
+assert_ask "#5260: trailing empty quotes on delete subcommand still asks" \
+    'gh release delete"" example-tag'
+assert_allow "#5260: redirecting asset deletion still allows" \
+    "gh release delete-asset>output.log example-tag example.txt"
+assert_allow "#5260: quoted delete-asset subcommand still allows" \
+    'gh release "delete-asset" example-tag example.txt'
+
+# Bash decodes this neutral word to "blue". The static tokenizer leaves its
+# hex escape unresolved, which matters in a verb or option but not in data.
+ansi_word="\$'b\\x6cue'"
+assert_ask "#5260: unresolved ANSI-C release verb asks" \
+    "gh release $ansi_word --help"
+assert_allow "#5260: unresolved release view operand is data" \
+    "gh release view $ansi_word --help"
+assert_allow "#5260: a literal ANSI-C verb still resolves" \
+    "gh release \$'list' --help"
+assert_ask "#5260: a physical newline in an ANSI-C verb stays in one unresolved word" \
+    "gh release \$'blue
+sky' --help"
+assert_allow "#5260: an escaped apostrophe and semicolon stay inside the argument" \
+    "gh release view \$'team\\'s; blue' --help"
+
+# These quoting cases exercise both the release and Docker checks through
+# the hook. Feed it command text so Bash does not expand the escapes first.
+for escape in a b e E f n r t v; do
+    assert_allow "#5260: ANSI-C escape $escape stays in the release verb" \
+        "gh release \$'delete\\$escape' --help"
+done
+assert_allow "ANSI-C whitespace in shell assignments" \
+    "NL=\$'\n' TAB=\$'\t' echo ok"
+assert_allow "ANSI-C whitespace in IFS before rm" \
+    "IFS=\$'\n' rm -v foo"
+assert_allow "ANSI-C whitespace in env assignments" \
+    "env A=\$'1\n2' B=\$'3\n4' echo hi"
+assert_allow "ssh tr takes two quoted whitespace arguments" \
+    "ssh host tr \$'\t' \$'\n'"
+assert_allow "find passes quoted whitespace to printf" \
+    "find . -exec printf \$'\t' \$'\n' {} +"
+assert_allow "docker exec passes quoted whitespace to tr" \
+    "docker exec app tr \$'\t' \$'\n'"
+assert_allow "kubectl exec passes quoted whitespace to tr" \
+    "kubectl exec pod -- tr \$'\t' \$'\n'"
+assert_allow "ssh grep takes two quoted patterns containing tabs" \
+    "ssh host grep -F \$'a\tb' \$'c\td'"
+assert_allow "unresolved shell assignment values before echo" \
+    "NL=\$'\x0a' TAB=\$'\x09' echo ok"
+assert_allow "unresolved IFS before rm" \
+    "IFS=\$'\x0a' rm -v foo"
+assert_allow "unresolved env assignment values before echo" \
+    "env A=\$'\x0a' B=\$'\x09' echo hi"
+assert_allow "wrapped env assignments with unresolved values before rm" \
+    "ssh host env NL=\$'\x0a' TAB=\$'\x09' rm -v foo"
+assert_allow "a gh path in an env assignment is data" \
+    "ssh host env TOOL=\$'\x0a'/gh release $ansi_word --help"
+assert_allow "a Docker path in an env assignment is data" \
+    "ssh host env TOOL=\$'\x0a'/docker rm -v foo"
+assert_allow "two unresolved tr operands at the end of an ssh command" \
+    "ssh host tr \$'\x09' \$'\x0a'"
+assert_ask "#5260: release deletion after an unresolved assignment still asks" \
+    "NL=\$'\x0a' gh release 'delete' --help"
+assert_ask "#5823: volume removal after an unresolved env assignment still asks" \
+    "env NL=\$'\x0a' docker rm '-v' --help"
+
+assert_allow "#5260: gh release delete-asset no longer false-asks" \
+    "gh release delete-asset v0.18.0 repo-daemon-aarch64-unknown-linux-gnu -y"
+
+assert_allow "#5260: gh release delete-asset after a ; separator no longer false-asks" \
+    "git status; gh release delete-asset v0.18.0 asset.tar.gz -y"
+
+assert_allow "#5260: gh release delete-asset after a && separator no longer false-asks" \
+    "gh release upload v0.18.0 asset.tar.gz && gh release delete-asset v0.18.0 old-asset.tar.gz -y"
+
+assert_allow "#5260: sudo-wrapped gh release delete-asset no longer false-asks" \
+    "sudo gh release delete-asset v0.18.0 asset.tar.gz -y"
+
+assert_allow "#5260: other gh release subcommands remain unaffected (list)" \
+    "gh release list"
+
+assert_allow "#5260: other gh release subcommands remain unaffected (view)" \
+    "gh release view v1.0"
+
+assert_allow "#5260: other gh release subcommands remain unaffected (create)" \
+    "gh release create v1.0"
+
 # --- #3756: ask-tier command-position anchoring + literal-text redaction ---
 # The ASK_PATTERNS loop used to grep bare, unanchored substrings against a copy
 # that was only comment-stripped (never literal-redacted), so an ask-phrase that
@@ -578,8 +700,95 @@ assert_ask_env "#3756/#3757: chained 'git status && gh issue close' asks when op
 assert_allow "Allow aws s3 ls (read-only, #3593)" \
     "aws s3 ls"
 
-assert_ask "Ask for docker rm" \
+# loom#5823: a bare/ID/name-only `docker rm` no longer asks — it cannot destroy
+# images, volumes, or networks, only container instances. See the `-v`/
+# `--volumes` cases below for the variant that still asks.
+assert_allow "#5823: bare docker rm (no -v) no longer asks" \
     "docker rm my-container"
+
+# #5823: self-scoped shapes from the issue's own guard-decision-log evidence.
+assert_allow "#5823: docker ps --filter ancestor piped into xargs docker rm -f" \
+    'docker ps -a --filter ancestor=ubuntu:24.04 -q | xargs -r docker rm -f'
+assert_allow "#5823: bare docker rm -f with multiple container IDs" \
+    "docker rm -f df60ea7c97d4 53e1711f53d2 4429725527f7"
+assert_allow "#5823: docker ps filter piped into xargs docker rm -f, trailing pipe to tail" \
+    'docker ps -a --filter ancestor=ubuntu:24.04 -q | xargs -r docker rm -f 2>&1 | tail -5'
+
+# #5823: the volume-destroying variant (-v / --volumes) is the shape that
+# actually can take out state a different container still depends on, so it
+# stays covered at the ask tier even though it targets a self-named container.
+assert_ask "#5823: docker rm -v (volumes flag) still asks" \
+    "docker rm -v my-container"
+assert_ask "#5823: docker rm --volumes still asks" \
+    "docker rm --volumes my-container"
+assert_ask "#5823: docker rm -fv (combined short flags with v) still asks" \
+    "docker rm -fv my-container"
+
+for volume_flag in --volumes -v -fv; do
+    for value in 1 t T true True TRUE; do
+        assert_ask "#5823: $volume_flag=$value enables volume removal" \
+            "docker rm $volume_flag=$value my-container"
+    done
+    for value in 0 f F false False FALSE; do
+        assert_allow "#5823: $volume_flag=$value disables volume removal" \
+            "docker rm $volume_flag=$value my-container"
+    done
+    assert_ask "#5823: $volume_flag with an unresolved setting asks" \
+        "docker rm $volume_flag=\"\$REMOVE_VOLUMES\" --help"
+    assert_allow "#5823: a later false overrides unresolved $volume_flag" \
+        "docker rm $volume_flag=\$REMOVE_VOLUMES --volumes=false --help"
+    assert_ask "#5823: unresolved $volume_flag overrides an earlier false" \
+        "docker rm --volumes=false $volume_flag=\$REMOVE_VOLUMES --help"
+done
+assert_ask "#5823: unresolved ANSI-C word in Docker option position asks" \
+    "docker rm $ansi_word --help"
+assert_allow "#5823: unresolved Docker operand after the terminator is data" \
+    "docker rm --help -- $ansi_word"
+assert_ask "#5823: an explicit value on a later flag leaves v enabled" \
+    "docker rm -vf=false my-container"
+assert_ask "#5823: a quoted true value enables volume removal" \
+    'docker rm --volumes="true" my-container'
+assert_allow "#5823: a quoted false value disables volume removal" \
+    'docker rm --volumes="false" my-container'
+for volume_flag in --volumes -v -fv; do
+    assert_ask "#5823: double-quoted bare $volume_flag still asks" \
+        "docker rm \"$volume_flag\" my-container"
+    assert_ask "#5823: single-quoted bare $volume_flag still asks" \
+        "docker rm '$volume_flag' my-container"
+    assert_ask "#5823: double-quoted whole $volume_flag=true asks" \
+        "docker rm \"$volume_flag=true\" my-container"
+    assert_ask "#5823: single-quoted whole $volume_flag=1 asks" \
+        "docker rm '$volume_flag=1' my-container"
+    assert_allow "#5823: double-quoted whole $volume_flag=false allows" \
+        "docker rm \"$volume_flag=false\" my-container"
+    assert_allow "#5823: single-quoted whole $volume_flag=0 allows" \
+        "docker rm '$volume_flag=0' my-container"
+done
+assert_ask "#5823: double-quoted whole -vf=false leaves v enabled" \
+    'docker rm "-vf=false" my-container'
+assert_ask "#5823: single-quoted whole -vf=false leaves v enabled" \
+    "docker rm '-vf=false' my-container"
+assert_ask "#5823: help-only invocation with value-quoted --volumes=\"true\" asks" \
+    'docker rm --volumes="true" --help'
+assert_ask "#5823: help-only invocation with whole-quoted \"--volumes=true\" asks" \
+    'docker rm "--volumes=true" --help'
+assert_allow "#5823: help-only invocation with whole-quoted \"--volumes=false\" allows" \
+    'docker rm "--volumes=false" --help'
+assert_ask "#5823: mid-word quoted --\"volumes\"=true asks" \
+    'docker rm --"volumes"=true my-container'
+assert_ask "#5823: backslash-escaped --volumes\\=true asks" \
+    'docker rm --volumes\=true my-container'
+assert_allow "#5823: backslash-escaped --volumes\\=false allows" \
+    'docker rm --volumes\=false my-container'
+assert_ask "#5823: piped xargs with quoted \"-v\" asks" \
+    'docker ps -a -q | xargs -r docker rm "-v"'
+assert_allow "#5823: flags after -- terminator are container names, not options" \
+    "docker rm -- -v"
+
+# #5823: a container name that merely CONTAINS "-v" must not false-match the
+# volume-flag heuristic — the flag detection is whitespace-boundary-anchored.
+assert_allow "#5823: container name containing '-v' substring does not false-ask" \
+    "docker rm my-container-v1"
 
 assert_ask "Ask for docker rmi" \
     "docker rmi my-image"
@@ -850,8 +1059,8 @@ assert_allow "Cloud: aws sns list-topics is read-only (allow, #3595)" \
     "aws sns list-topics"
 
 # --- Docker verbs unchanged: mutating asks, read-only allowed (toggle on) ---
-assert_ask "Cloud: docker rm still asks" \
-    "docker rm my-container"
+assert_ask "Cloud: docker rm -v still asks" \
+    "docker rm -v my-container"
 assert_ask "Cloud: docker stop still asks" \
     "docker stop my-container"
 assert_allow "Cloud: docker ps still allowed (read-only)" \
@@ -873,37 +1082,43 @@ assert_allow "Cloud config-off: aws ec2 run-instances allowed" \
     "aws ec2 run-instances --image-id ami-123" "$CLOUD_OFF_REPO"
 assert_allow "Cloud config-off: aws lambda invoke allowed (#3595)" \
     "aws lambda invoke --function-name f out.json" "$CLOUD_OFF_REPO"
-assert_allow "Cloud config-off: docker rm allowed" \
-    "docker rm my-container" "$CLOUD_OFF_REPO"
+assert_allow "Cloud config-off: az group delete allowed" \
+    "az group delete my-rg --yes" "$CLOUD_OFF_REPO"
+assert_allow "Cloud config-off: gcloud instance delete allowed" \
+    "gcloud compute instances delete vm1" "$CLOUD_OFF_REPO"
+assert_ask "Cloud config-off: aws iam delete-user still asks" \
+    "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
+assert_allow "Cloud config-off: docker rm -v allowed" \
+    "docker rm -v my-container" "$CLOUD_OFF_REPO"
 
 # --- Default-on (absent/malformed config) still asks on mutating cloud calls ---
 assert_ask "Cloud config-absent: aws ec2 terminate-instances still asks" \
     "aws ec2 terminate-instances --instance-ids i-1234" "$CLOUD_ABSENT_REPO"
 assert_ask "Cloud malformed-config: aws ec2 run-instances still asks" \
     "aws ec2 run-instances --image-id ami-123" "$CLOUD_BAD_REPO"
-assert_ask "Cloud config-on: docker rm still asks" \
-    "docker rm my-container" "$CLOUD_ON_REPO"
+assert_ask "Cloud config-on: docker rm -v still asks" \
+    "docker rm -v my-container" "$CLOUD_ON_REPO"
 
 # --- Env override: LOOM_GUARD_CLOUD=0 bypasses even when config says true ---
 assert_allow_env "LOOM_GUARD_CLOUD=0 overrides config-on: aws ec2 terminate allowed" \
     "LOOM_GUARD_CLOUD=0" "aws ec2 terminate-instances --instance-ids i-1234" "$CLOUD_ON_REPO"
 assert_allow_env "LOOM_GUARD_CLOUD=0: aws lambda invoke allowed (#3595)" \
     "LOOM_GUARD_CLOUD=0" "aws lambda invoke --function-name f out.json" "$CLOUD_ON_REPO"
-assert_allow_env "LOOM_GUARD_CLOUD=0: docker rm allowed" \
-    "LOOM_GUARD_CLOUD=0" "docker rm my-container" "$CLOUD_ON_REPO"
+assert_allow_env "LOOM_GUARD_CLOUD=0: docker rm -v allowed" \
+    "LOOM_GUARD_CLOUD=0" "docker rm -v my-container" "$CLOUD_ON_REPO"
 
 # --- Env override: LOOM_GUARD_CLOUD=1 forces on even when config says false ---
 assert_ask_env "LOOM_GUARD_CLOUD=1 overrides config-off: aws ec2 terminate asks" \
     "LOOM_GUARD_CLOUD=1" "aws ec2 terminate-instances --instance-ids i-1234" "$CLOUD_OFF_REPO"
-assert_ask_env "LOOM_GUARD_CLOUD=1 overrides config-off: docker rm asks" \
-    "LOOM_GUARD_CLOUD=1" "docker rm my-container" "$CLOUD_OFF_REPO"
+assert_ask_env "LOOM_GUARD_CLOUD=1 overrides config-off: docker rm -v asks" \
+    "LOOM_GUARD_CLOUD=1" "docker rm -v my-container" "$CLOUD_OFF_REPO"
 
 # --- Catastrophic denies are NOT gated by the cloud toggle (stay hard denies) ---
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rb still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rm --recursive still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
-assert_deny_env "Cloud toggle off does NOT weaken: aws iam delete-user still denied" \
+assert_ask_env "Cloud toggle off: aws iam delete-user still asks" \
     "LOOM_GUARD_CLOUD=0" "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-stack still denied" \
     "LOOM_GUARD_CLOUD=0" "aws cloudformation delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
@@ -4024,8 +4239,7 @@ assert_allow_env "REPO_GUARD_SQL=0 allows DROP TABLE" \
 assert_allow_env "REPO_GUARD_CLOUD=0 allows aws ec2 terminate-instances" \
     "REPO_GUARD_CLOUD=0" "aws ec2 terminate-instances --instance-ids i-1234"
 # Repo Skills refinement: the az/gcloud delete denies are gated by the cloud
-# toggle (first-class teardown for cloud-managing repos), unlike Loom's copy
-# which hard-denied them unconditionally.
+# toggle (first-class teardown for cloud-managing repos).
 assert_allow_env "REPO_GUARD_CLOUD=0 allows az group delete (gated cloud deny)" \
     "REPO_GUARD_CLOUD=0" "az group delete my-rg --yes"
 assert_allow_env "REPO_GUARD_CLOUD=0 allows gcloud instances delete (gated cloud deny)" \
@@ -4173,6 +4387,17 @@ assert_deny "write-confinement: tee into main checkout denies" \
     "echo x | tee $WTC_MAIN/evil.sh" "$WTC_WT"
 assert_deny "write-confinement: sed -i into main checkout denies" \
     "sed -i s/a/b/ $WTC_MAIN/evil.sh" "$WTC_WT"
+# Separate sed script operands from files edited in place (loom#11074).
+assert_allow "sed script file in main is an input" \
+    "sed -i -f $WTC_MAIN/change.sed $WTC_WT/note.txt" "$WTC_WT"
+assert_allow "BSD empty backup suffix with explicit expression" \
+    "sed -i '' -e s/a/b/ $WTC_WT/note.txt" "$WTC_WT"
+assert_deny "sed attached expression still checks its first file operand" \
+    "sed -i -nes/a/b/p $WTC_MAIN/note.txt" "$WTC_WT"
+assert_deny "sed long script option still checks files following --" \
+    "sed -i --file=change.sed -- $WTC_MAIN/note.txt" "$WTC_WT"
+assert_allow "continued cp reads main and writes the worktree" \
+    "cp $WTC_MAIN/input.txt "$'\\\n'" $WTC_WT/output.txt" "$WTC_WT"
 assert_deny "write-confinement: cp into main checkout denies" \
     "cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
 assert_deny "write-confinement: mv into main checkout denies" \
@@ -5079,6 +5304,97 @@ assert_deny_tag "issue #340: tee <main checkout target> >/dev/null still denies"
     "tee $WTC_MAIN/evil.sh >/dev/null" "$WTC_WT" "worktree-write-confinement"
 assert_deny_tag "issue #340: cat f | sudo tee <main checkout target> >/dev/null still denies" \
     "cat /tmp/wtc-340-in.gpg | sudo tee $WTC_MAIN/evil.sh >/dev/null" "$WTC_WT" "worktree-write-confinement"
+
+# ---- Issue #917: a heredoc / here-string OPERATOR on a write idiom's command
+# ---- line (`tee FILE <<'BODY'`) is not a write target. The heredoc machinery
+# ---- (mask_heredoc_bodies_selective) masks the BODY only -- the opener token
+# ---- survives into the token stream, and the stdin-redirect exclusion in
+# ---- extract_write_targets() deliberately did not match `<<` (its `[^<]`
+# ---- guard). The tee/sed/cp/mv/mkdir/touch/ln/install loops therefore
+# ---- scanned the opener as one of their own operands:
+# ----   * false DENY from the main checkout's own cwd -- `<<BODY` was
+# ----     cwd-joined into a phantom `<checkout>/<<BODY` write target;
+# ----   * false ALLOW (the serious direction, same class as the `< in`
+# ----     destination displacement) from the worktree cwd -- cp/mv/ln/install
+# ----     take their destination from the LAST operand, which a trailing
+# ----     opener displaced, so `cp /tmp/src <main>/evil.sh <<'EOF'` was waved
+# ----     through on the strength of a phantom in-worktree target.
+# ---- Both directions are pinned here.
+_NL917=$'\n'
+_HD917="${_NL917}body text${_NL917}"
+assert_allow "issue #917: tee /tmp/x.md <<'BODY' (the issue's exact repro) allows" \
+    "tee /tmp/wtc-917-x.md <<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<BODY (bare delimiter) allows" \
+    "tee /tmp/wtc-917-x.md <<BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<\"BODY\" (double-quoted delimiter) allows" \
+    "tee /tmp/wtc-917-x.md <<\"BODY\"${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<-BODY (dash form) allows" \
+    "tee /tmp/wtc-917-x.md <<-BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md << BODY (spaced delimiter) allows" \
+    "tee /tmp/wtc-917-x.md << BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md 0<<'BODY' (fd-prefixed) allows" \
+    "tee /tmp/wtc-917-x.md 0<<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: a command after the terminator (wc -c) still allows" \
+    "tee /tmp/wtc-917-x.md <<'BODY'${_HD917}BODY${_NL917}wc -c /tmp/wtc-917-x.md" "$WTC_MAIN"
+assert_allow "issue #917: piped tee with a heredoc and a trailing stderr redirect allows" \
+    "cat /etc/hosts | tee /tmp/wtc-917-x.md 2>/dev/null <<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<< \"here string\" (bare here-string) allows" \
+    "tee /tmp/wtc-917-x.md <<< \"here string\"" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<<\"attached\" (attached here-string) allows" \
+    "tee /tmp/wtc-917-x.md <<<\"attached\"" "$WTC_MAIN"
+assert_allow "issue #917: cp with a trailing heredoc operator and out-of-tree operands allows" \
+    "cp /tmp/src.txt /tmp/wtc-917-dst.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: mv with a trailing heredoc operator and out-of-tree operands allows" \
+    "mv /tmp/wtc-917-dst.txt /tmp/wtc-917-dst2.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: sed -i with a trailing heredoc operator and an out-of-tree file allows" \
+    "sed -i s/a/b/ /tmp/wtc-917-sed.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: mkdir with a trailing heredoc operator and an out-of-tree operand allows" \
+    "mkdir -p /tmp/wtc-917-dir <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: ln with a trailing heredoc operator and out-of-tree operands allows" \
+    "ln -s /tmp/src.txt /tmp/wtc-917-link <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: install with a trailing heredoc operator and out-of-tree operands allows" \
+    "install /tmp/src.txt /tmp/wtc-917-bin <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: cp reading main and writing the worktree with a trailing heredoc allows" \
+    "cp $WTC_MAIN/input.txt $WTC_WT/output.txt <<'EOF'${_HD917}EOF" "$WTC_WT"
+
+# ---- Safety floor: a REAL in-repo target is still denied, and the deny names
+# ---- that target -- never the opener. ----
+assert_deny_tag "issue #917 safety: tee <main checkout target> <<'BODY' still denies" \
+    "echo x | tee $WTC_MAIN/evil.sh <<'BODY'${_HD917}BODY" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: a heredoc operator never hides an earlier real tee operand" \
+    "echo x | tee /tmp/wtc-917-x.md $WTC_MAIN/evil.sh <<'BODY'${_HD917}BODY" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: sed -i on a main checkout file with a trailing <<'EOF' denies" \
+    "sed -i s/a/b/ $WTC_MAIN/note.txt <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: mkdir in the main checkout with a trailing <<'EOF' denies" \
+    "mkdir $WTC_MAIN/d917 <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: touch in the main checkout with a trailing <<'EOF' denies" \
+    "touch $WTC_MAIN/t917 <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+# cp/mv/ln/install take their destination from the LAST operand: before #917 a
+# trailing opener displaced it, so each of these was ALLOWED from the worktree
+# cwd (the phantom `<worktree>/<<'EOF'` target sat inside the acting worktree).
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing <<'EOF' denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing bare << EOF denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh << EOF${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing here-string denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh <<< data" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: mv into main checkout with a trailing <<'EOF' denies" \
+    "mv /tmp/src.txt $WTC_MAIN/evil.sh <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: ln link into main checkout with a trailing <<'EOF' denies" \
+    "ln -s /tmp/src.txt $WTC_MAIN/link <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: install into main checkout with a trailing <<'EOF' denies" \
+    "install /tmp/src.txt $WTC_MAIN/prog <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+# The exclusion is anchored at the START of an UNQUOTED token: a quoted
+# literal operand that merely BEGINS with `<<` is a real path and stays a
+# scanned write target (the `<` exclusion's own quote contract -- a leading
+# quote byte can never match).
+assert_deny_tag "issue #917 safety: a double-quoted main-checkout operand named '<<BODY' still denies" \
+    "cp /tmp/src.txt \"$WTC_MAIN/<<BODY\"" "$WTC_WT" "worktree-write-confinement"
+# From the main checkout's own cwd the relative target is cwd-joined into the
+# checkout: the deny must name THAT file, not the heredoc opener.
+assert_deny_reason_matches "issue #917 safety: the deny names the file, not the heredoc opener" \
+    "tee ./f917.md <<'BODY'${_HD917}BODY" \
+    "write to '[^']*/f917\\.md' resolves to the main repository checkout" "$WTC_MAIN"
 
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
@@ -6475,6 +6791,190 @@ assert_allow "stash (#204): GIT_DIR= env-prefix + '-C <worktree>' from main does
 assert_allow "stash (#204): '-C <main>' + '--git-dir=' with stash list stays read-only" \
     "git -C $STASH_MAIN --git-dir=$STASH_MAIN/.git stash list" "$STASH_WT"
 
+# =========================================================================
+# Stash-scope recovery guidance (loom#6076, loom#6501, loom#5217, loom#5173)
+#
+# The asks above are correct and stay asks. What a headless caller needs when
+# nobody can answer one is a command to rerun with, so the message names the
+# sanctioned replacement. These cases pin the MESSAGE (the message is the fix),
+# in the main checkout and in a linked worktree:
+#   - main checkout: `worktree.sh stash-push main` / `stash-pop main` for every
+#     recovery subcommand; `safe-stash-pop.sh` ONLY for `pop`, and ONLY when the
+#     wrapper file exists (never name a replacement that is not there).
+#   - linked worktree with a sibling: names the per-issue snapshot and
+#     stash-push/stash-pop pair, and says whose WIP is at risk. The sibling
+#     count comes from `git worktree list`, so a worktree created by another
+#     tool (outside .loom/worktrees, no sentinel) still counts.
+# The tier is unchanged: asks stay asks, and the replacement commands never
+# contain a raw `git stash pop|drop|clear`, so they are guard-transparent.
+# =========================================================================
+echo -e "${YELLOW}--- stash-scope recovery guidance (loom#6076, #6501, #5217, #5173) ---${NC}"
+
+# Assert the guard asks AND the ask reason does NOT match an extended regex.
+assert_ask_reason_lacks() {
+    local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
+       ! echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: ask with reason NOT matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
+# --- main checkout: replacement pair named for pop, drop and clear ---------
+read -r SG_MAIN SG_WT <<< "$(make_wt_confinement_repo)"
+for _sg_sub in pop drop clear; do
+    assert_ask_reason_matches "stash guidance: main-checkout '$_sg_sub' ask names 'worktree.sh stash-push main'" \
+        "git stash $_sg_sub" "worktree\.sh stash-push main" "$SG_MAIN"
+    assert_ask_reason_matches "stash guidance: main-checkout '$_sg_sub' ask names 'worktree.sh stash-pop main'" \
+        "git stash $_sg_sub" "worktree\.sh stash-pop main" "$SG_MAIN"
+    assert_ask_reason_matches "stash guidance: main-checkout '$_sg_sub' ask still documents the REPO_GUARD_STASH_SCOPE opt-out" \
+        "git stash $_sg_sub" "REPO_GUARD_STASH_SCOPE=0" "$SG_MAIN"
+done
+assert_ask_reason_matches "stash guidance: standalone main checkout gets a plain Git baseline" \
+    "git stash drop" "git worktree add --detach" "$SG_MAIN"
+assert_ask_reason_matches "stash guidance: main baseline helpers require Loom in the main checkout" \
+    "git stash drop" "If .*worktree\.sh is installed.*stash-push main" "$SG_MAIN"
+# The same message is produced when the main checkout is reached via -C from a worktree.
+assert_ask_reason_matches "stash guidance: 'git -C <main> stash pop' from a worktree names 'worktree.sh stash-push main'" \
+    "git -C $SG_MAIN stash pop" "worktree\.sh stash-push main" "$SG_WT"
+
+# The replacement pair is guard-transparent (no raw `git stash pop|drop|clear`).
+assert_allow "stash guidance: 'worktree.sh stash-push main' is ungated in the main checkout" \
+    "./.loom/scripts/worktree.sh stash-push main" "$SG_MAIN"
+assert_allow "stash guidance: 'worktree.sh stash-pop main' is ungated in the main checkout" \
+    "./.loom/scripts/worktree.sh stash-pop main" "$SG_MAIN"
+assert_allow "stash guidance: the full 'stash-push main && <check>; stash-pop main' chain is ungated" \
+    "./.loom/scripts/worktree.sh stash-push main && shellcheck install.sh; ./.loom/scripts/worktree.sh stash-pop main" "$SG_MAIN"
+
+# --- main checkout: safe-stash-pop.sh wrapper absent vs present ------------
+assert_ask_reason_lacks "stash guidance: pop with NO wrapper installed does not name safe-stash-pop.sh" \
+    "git stash pop" "safe-stash-pop\.sh" "$SG_MAIN"
+IFS=$'\t' read -r SG_WRAP_MAIN SG_WRAP_WT <<< "$(make_wt_confinement_repo_spaced)"
+mkdir -p "$SG_WRAP_MAIN/.loom/scripts"
+: > "$SG_WRAP_MAIN/.loom/scripts/safe-stash-pop.sh"
+assert_ask_reason_matches "stash guidance: pop with the wrapper installed names safe-stash-pop.sh" \
+    "git stash pop" "safe-stash-pop\.sh" "$SG_WRAP_MAIN"
+assert_ask_reason_matches "stash guidance: the wrapper hint explains the rollback-on-conflict contract" \
+    "git stash pop" "rolls the tree back" "$SG_WRAP_MAIN"
+assert_ask_reason_matches "stash guidance: wrapper distinguishes failed and disabled rollback" \
+    "git stash pop" "exit 4.*--no-restore.*exit 5" "$SG_WRAP_MAIN"
+
+# Check the suggested command itself, including shell quoting for a path with a
+# space. The triggering git command is also echoed in the reason.
+SG_WRAP_ROOT=$(cd "$SG_WRAP_MAIN" && pwd -P)
+printf -v SG_PREVIEW "bash %q --repo %q --dry-run --index 'stash@{1}'" \
+    "$SG_WRAP_ROOT/.loom/scripts/safe-stash-pop.sh" "$SG_WRAP_ROOT"
+SG_OUTPUT=$(run_guard "git -C \"$SG_WRAP_MAIN\" stash pop --index 'stash@{1}'" "$SG_WRAP_WT")
+if jq -e --arg preview "$SG_PREVIEW" '.hookSpecificOutput |
+    .permissionDecision == "ask" and (.permissionDecisionReason | split("\n") | index($preview) != null)' \
+    <<< "$SG_OUTPUT" >/dev/null; then
+    dl_assert "stash guidance: preview selects main, the older entry and index restore from a worktree" 0
+else
+    dl_assert "stash guidance: preview selects main, the older entry and index restore from a worktree" 1 "$SG_OUTPUT"
+fi
+assert_ask_reason_matches "stash guidance: numeric shorthand selects the same reflog entry" \
+    "git stash pop 2" "dry-run 'stash@\{2\}'" "$SG_WRAP_MAIN"
+assert_ask_reason_matches "stash guidance: a computed ref requires the caller to supply the original entry" \
+    'git stash pop "$entry"' "supply the original stash ref" "$SG_WRAP_MAIN"
+assert_ask_reason_lacks "stash guidance: a later pop does not supply a replacement for a main-checkout drop" \
+    "git stash drop && git stash pop" "safe-stash-pop\.sh" "$SG_WRAP_MAIN"
+assert_ask_reason_matches "stash guidance: a chained 'git status && git stash pop' also names the wrapper" \
+    "git status && git stash pop" "safe-stash-pop\.sh" "$SG_WRAP_MAIN"
+assert_ask_reason_lacks "stash guidance: drop is NOT redirected to the pop wrapper (wrapper installed)" \
+    "git stash drop" "safe-stash-pop\.sh" "$SG_WRAP_MAIN"
+assert_ask_reason_lacks "stash guidance: clear is NOT redirected to the pop wrapper (wrapper installed)" \
+    "git stash clear" "safe-stash-pop\.sh" "$SG_WRAP_MAIN"
+assert_allow "stash guidance: invoking safe-stash-pop.sh itself stays ungated in the main checkout" \
+    "./.loom/scripts/safe-stash-pop.sh --json" "$SG_WRAP_MAIN"
+# The tier is unchanged with the wrapper present: still an ask, never an allow.
+assert_ask "stash guidance: a raw pop still asks when the wrapper is installed" \
+    "git stash pop" "$SG_WRAP_MAIN"
+# The opt-out still silences the ask outright (guidance does not make it sticky).
+mkdir -p "$SG_WRAP_MAIN/.claude/skills/repo"
+printf '%s' '{"guards":{"stashScope":false}}' > "$SG_WRAP_MAIN/.claude/skills/repo/config.json"
+assert_allow "stash guidance: guards.stashScope:false still disables the main-checkout ask" \
+    "git stash pop" "$SG_WRAP_MAIN"
+
+# --- replay a main-checkout quarantine into its owning worktree -----------
+git -C "$SG_MAIN" config user.name test
+git -C "$SG_MAIN" config user.email test@example.com
+echo original > "$SG_MAIN/tracked.txt"
+git -C "$SG_MAIN" add tracked.txt
+git -C "$SG_MAIN" commit -qm "Track the file to quarantine"
+SG_EXT_DIR="$(mktemp -d 2>/dev/null)/owning worktree"
+git -C "$SG_MAIN" worktree add -q -b "sg-ext-$$" "$SG_EXT_DIR" >/dev/null 2>&1
+echo edited > "$SG_MAIN/tracked.txt"
+echo new > "$SG_MAIN/new.txt"
+git -C "$SG_MAIN" stash push -q --include-untracked -m 'loom-quarantine: test' -- tracked.txt new.txt
+SG_QUARANTINE=$(git -C "$SG_MAIN" rev-parse refs/stash)
+echo later > "$SG_MAIN/tracked.txt"
+git -C "$SG_MAIN" stash push -qm "Another worktree's entry" -- tracked.txt
+SG_STACK=$(git -C "$SG_MAIN" stash list --format=%H)
+
+# Run the command the caller actually sees, with the quarantine's commit and
+# destination. Applying the latest entry would restore the wrong contents.
+SG_REPLAY=$(run_guard "git stash drop" "$SG_MAIN" | jq -r '.hookSpecificOutput |
+    select(.permissionDecision == "ask") | .permissionDecisionReason |
+    split("\n")[] | select(startswith("git -C "))')
+if [[ -n "$SG_REPLAY" ]] &&
+   (cd "$SG_MAIN" && owning_worktree="$SG_EXT_DIR" stash_commit="$SG_QUARANTINE" bash -eu -c "$SG_REPLAY") &&
+   [[ "$(cat "$SG_EXT_DIR/tracked.txt")" == edited && "$(cat "$SG_EXT_DIR/new.txt")" == new &&
+      "$(git -C "$SG_MAIN" stash list --format=%H)" == "$SG_STACK" ]]; then
+    dl_assert "stash guidance: printed quarantine replay restores tracked and untracked files and keeps the stack" 0
+else
+    dl_assert "stash guidance: printed quarantine replay restores tracked and untracked files and keeps the stack" 1 "Printed command: $SG_REPLAY"
+fi
+
+# --- linked worktree with siblings: collision message ----------------------
+# Main + issue-1 (managed) + the external sibling above (no Loom sentinel).
+assert_ask_reason_matches "stash guidance: collision ask names whose WIP is at risk (sibling from another tool)" \
+    "git stash pop" "ANOTHER builder's WIP" "$SG_WT"
+assert_ask_reason_matches "stash guidance: collision ask names the per-issue snapshot alternative" \
+    "git stash pop" "worktree\.sh snapshot <issue-number>" "$SG_WT"
+assert_ask_reason_matches "stash guidance: collision ask documents the stash-push/stash-pop alternative" \
+    "git stash pop" "stash-push <issue-number>.*stash-pop <issue-number>" "$SG_WT"
+assert_ask_reason_matches "stash guidance: collision ask documents the REPO_GUARD_STASH_SCOPE opt-out" \
+    "git stash pop" "REPO_GUARD_STASH_SCOPE=0" "$SG_WT"
+assert_ask_reason_matches "stash guidance: collision ask also fires for drop" \
+    "git stash drop" "ANOTHER builder's WIP" "$SG_WT"
+assert_ask_reason_matches "stash guidance: collision ask also fires for clear" \
+    "git stash clear" "stash-push <issue-number>" "$SG_WT"
+assert_ask_reason_matches "stash guidance: cd <worktree> hop from the main checkout still gets the collision message" \
+    "cd $SG_WT && git stash pop" "ANOTHER builder's WIP" "$SG_MAIN"
+assert_ask_reason_matches "stash guidance: external worktrees get a plain Git baseline" \
+    "git stash drop" "git worktree add --detach" "$SG_EXT_DIR"
+assert_ask_reason_matches "stash guidance: per-issue helpers require a managed issue worktree and Loom" \
+    "git stash drop" "Loom-managed issue worktree.*worktree\.sh is installed.*snapshot <issue-number>" "$SG_EXT_DIR"
+# The collision ask never recommends the pop wrapper (that is a main-checkout concern).
+assert_ask_reason_lacks "stash guidance: collision ask does not name safe-stash-pop.sh" \
+    "git stash pop" "safe-stash-pop\.sh" "$SG_WT"
+
+# Genuine recovery confirmation and the replacements stay as before.
+assert_allow "stash guidance: 'worktree.sh stash-push <N>' is ungated from a worktree with siblings" \
+    "./.loom/scripts/worktree.sh stash-push 1" "$SG_WT"
+assert_allow "stash guidance: 'worktree.sh stash-pop <N>' is ungated from a worktree with siblings" \
+    "./.loom/scripts/worktree.sh stash-pop 1" "$SG_WT"
+assert_allow "stash guidance: 'worktree.sh snapshot <N>' is ungated from a worktree with siblings" \
+    "./.loom/scripts/worktree.sh snapshot 1" "$SG_WT"
+
+# A worktree with NO sibling has nobody to collide with: recovery allows, no ask.
+read -r SG_SOLO_MAIN SG_SOLO_WT <<< "$(make_wt_confinement_repo)"
+assert_allow "stash guidance: recovery from a linked worktree with no sibling stays allowed" \
+    "git stash pop" "$SG_SOLO_WT"
+
+rm -rf "$SG_MAIN" "$(dirname "$SG_WRAP_MAIN")" "$SG_SOLO_MAIN" "$(dirname "$SG_EXT_DIR")"
+unset _sg_sub
+
 echo ""
 
 # =========================================================================
@@ -7556,7 +8056,235 @@ assert_allow "#580: ask-tier phrase quoted in a gh --search value does not false
 assert_ask "#580: ask-tier phrase outside the masked --search value still asks" \
     'gh issue list --search "x" --limit 5; git reset --hard'
 
+# gh reads standard input through a file option. A text option posts @- verbatim.
+assert_deny_tag "comment text option rejects literal stdin marker" \
+    "gh pr comment 1 --body @-" "$REPO_ROOT" "gh-comment-body-literal-at"
+assert_deny_tag "edit text option rejects a variable holding the stdin marker" \
+    'msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "a mention with a hyphen is ordinary comment text" \
+    "gh issue comment 1 --body @-example"
+for _gh_sub in comment edit; do
+    assert_deny_tag "$_gh_sub rejects an exactly quoted stdin marker" \
+        "gh pr $_gh_sub 1 --body '@-' --repo o/r" "$REPO_ROOT" "gh-${_gh_sub}-body-literal-at"
+    assert_allow "$_gh_sub accepts a quoted sentence beginning with @-" \
+        "gh pr $_gh_sub 1 --body '@- is documented here'"
+    assert_allow "$_gh_sub accepts a quoted hyphenated mention" \
+        "gh pr $_gh_sub 1 --body '@-example'"
+    assert_deny_tag "$_gh_sub rejects a variable containing exactly @-" \
+        "first='@-' msg=\"@-\"; gh issue $_gh_sub 1 -b \"\$msg\"" "$REPO_ROOT" "gh-${_gh_sub}-body-literal-at-var"
+    assert_allow "$_gh_sub accepts a variable containing a sentence beginning with @-" \
+        "msg=\"@- is documented here\"; gh issue $_gh_sub 1 -b \"\$msg\""
+    assert_allow "$_gh_sub accepts a variable containing a hyphenated mention" \
+        "msg=\"@-example\"; gh issue $_gh_sub 1 -b \"\$msg\""
+done
+assert_allow "text concatenated after a quoted marker is part of the body" \
+    "gh issue edit 1 --body '@-'example"
+assert_deny_tag "empty quotes after the marker leave the body exactly @-" \
+    "gh issue edit 1 --body '@-'\"\"; echo done" "$REPO_ROOT" "gh-edit-body-literal-at"
+assert_allow "a newline inside a quoted body is part of the sentence" \
+    'gh pr comment 1 --body "@-
+is documented here"'
+# GitHub flags and assignments mentioned as documentation are text. Compare
+# the same examples with an interpreter reading the heredoc as shell input.
+for _gh_sub in comment edit; do
+    assert_allow "$_gh_sub accepts a body documenting the flag" \
+        "gh issue $_gh_sub 1 --body 'Explain why --body @- posts literal text.'"
+    assert_allow "$_gh_sub ignores an assignment and option quoted as prose" \
+        "gh pr $_gh_sub 1 -b 'Example: msg=@-; gh pr $_gh_sub 1 --body \$msg'"
+    assert_allow "$_gh_sub ignores a quoted assignment when the real body uses a variable" \
+        "printf '%s' 'example msg=@-'; gh pr $_gh_sub 1 --body \"\$msg\""
+    for _gh_source in literal variable; do
+        _gh_example="gh pr $_gh_sub 1 --body @-"
+        _gh_tag="gh-$_gh_sub-body-literal-at"
+        if [[ "$_gh_source" == variable ]]; then
+            _gh_example="msg=@-; gh pr $_gh_sub 1 --body \"\$msg\""
+            _gh_tag="$_gh_tag-var"
+        fi
+        for _gh_delimiter in "'DOC'" DOC; do
+            assert_allow "$_gh_sub $_gh_source example in cat heredoc ($_gh_delimiter)" \
+                "cat <<$_gh_delimiter
+$_gh_example
+DOC"
+        done
+        assert_deny_tag "$_gh_sub $_gh_source body in an interpreted heredoc" \
+            "sh <<'DOC'
+$_gh_example
+DOC" "$REPO_ROOT" "$_gh_tag"
+    done
+done
+assert_allow "title-only edit documents the body option" \
+    "gh issue edit 123 --title 'Document --body @- behavior'"
+assert_allow "a title can consist of the option name" \
+    "gh issue edit --title '--body' @-"
+assert_allow "an API field value documents a raw-field option" \
+    "gh api example -f 'body=Use -f body=@- as an example.'"
+assert_allow "a single-quoted variable name is literal body text" \
+    "msg=@-; gh issue edit 1 --body '\$msg'"
+assert_deny_tag "a command substitution inherits an earlier body assignment" \
+    'msg=@-; printf "%s" "$(gh pr comment 1 --body "$msg")"' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "a variable set only in a substitution does not supply the outer body" \
+    'printf "%s" "$(msg=@-)"; gh pr comment 1 --body "$msg"'
+assert_deny_tag "an executable body option after quoted documentation still matches" \
+    "gh issue edit 1 --title 'Document --body @-' --body @-" "$REPO_ROOT" "gh-edit-body-literal-at"
+assert_deny_tag "a real raw field after a field documenting the option still matches" \
+    "gh api example -f 'title=Document -f body=@-' -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "a redirect adjacent to the marker ends the body word" \
+    "gh pr comment 1 --body @->/dev/null" "$REPO_ROOT" "gh-comment-body-literal-at"
+assert_allow "a quoted redirect belongs to the body value" \
+    "gh pr comment 1 --body '@->/dev/null'"
+assert_deny_tag "a quoted heredoc example leaves the following real command visible" \
+    "printf '%s' \"<<'DOC'\"
+gh issue edit 1 --body @-
+DOC" "$REPO_ROOT" "gh-edit-body-literal-at"
+# Child processes (subshells, pipeline stages, background jobs) keep their
+# assignments local; conditional branches preserve incoming bindings when skipped.
+for _gh_sub in comment edit; do
+    _gh_tag="gh-$_gh_sub-body-literal-at-var"
+    assert_allow "$_gh_sub keeps parent body when a subshell assigns @-" \
+        "msg='Release notes'; ( msg=@- ); gh issue $_gh_sub 1 --body \"\$msg\""
+    assert_deny_tag "$_gh_sub keeps parent @- when a subshell assigns draft" \
+        "msg=@-; ( msg=draft ); gh issue $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_allow "$_gh_sub keeps parent body when a pipeline stage assigns @-" \
+        "msg='Release notes'; msg=@- | cat; gh pr $_gh_sub 1 --body \"\$msg\""
+    assert_deny_tag "$_gh_sub keeps parent @- when a pipeline stage assigns draft" \
+        "msg=@-; msg=draft | cat; gh pr $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_deny_tag "$_gh_sub catches an inline then assignment of @-" \
+        "if true; then msg=@-; fi; gh issue $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+    assert_deny_tag "$_gh_sub keeps parent @- when false && skips draft" \
+        "msg=@-; false && msg=draft; gh pr $_gh_sub 1 --body \"\$msg\"" "$REPO_ROOT" "$_gh_tag"
+done
+assert_deny_tag "subshell inherits parent @- for gh inside parentheses" \
+    'msg=@-; ( gh issue edit 1 --body "$msg" )' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "subshell local reassignment applies only inside the subshell" \
+    'msg=@-; ( msg=draft; gh issue edit 1 --body "$msg" )'
+assert_allow "second pipeline stage does not inherit first stage @-" \
+    'msg="Release notes"; msg=@- | gh pr comment 1 --body "$msg"'
+assert_deny_tag "second pipeline stage inherits parent @- over first stage draft" \
+    'msg=@-; msg=draft | gh pr comment 1 --body "$msg"' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "brace group inside a pipeline stage stays local to the pipeline" \
+    'msg="Release notes"; { msg=@-; } | cat; gh issue edit 1 --body "$msg"'
+assert_deny_tag "brace group inside a pipeline stage applies to its own gh" \
+    'msg="Release notes"; { msg=@-; gh issue edit 1 --body "$msg"; } | cat' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "backgrounded @- assignment stays local" \
+    'msg="Release notes"; msg=@- & gh issue edit 1 --body "$msg"'
+assert_deny_tag "backgrounded draft assignment does not clear parent @-" \
+    'msg=@-; msg=draft & gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "true || skips draft assignment and preserves parent @-" \
+    'msg=@-; true || msg=draft; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "true && branch assigns @- over ordinary parent body" \
+    'msg=draft; true && msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "false || branch assigns @- over ordinary parent body" \
+    'msg=draft; false || msg=@-; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "gh chained after && runs only when draft assignment succeeded" \
+    'msg=@-; true && msg=draft && gh issue edit 1 --body "$msg"'
+assert_deny_tag "gh chained after || sees parent @- when && assignment was skipped" \
+    'msg=@-; false && msg=draft || gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "both && and || branches overwriting @- allow following gh" \
+    'msg=@-; test -f x && msg=draft || msg=notes; gh issue edit 1 --body "$msg"'
+assert_deny_tag "skipped if branch preserves parent @-" \
+    'msg=@-; if false; then msg=draft; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "if and else both overwriting @- allow following gh" \
+    'msg=@-; if test -f x; then msg=draft; else msg=notes; fi; gh issue edit 1 --body "$msg"'
+assert_deny_tag "inline else assignment sets @-" \
+    'msg=draft; if false; then msg=ok; else msg=@-; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "inline elif then assignment sets @-" \
+    'msg=draft; if false; then msg=a; elif true; then msg=@-; else msg=b; fi; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "brace group in current shell persists @-" \
+    'msg=draft; { msg=@-; }; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "brace group in current shell clears @-" \
+    'msg=@-; { msg=draft; }; gh issue edit 1 --body "$msg"'
+assert_deny_tag "inline for-do assignment sets @-" \
+    'for x in 1; do msg=@-; done; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "case branch without catch-all preserves parent @-" \
+    'msg=@-; case x in y) msg=draft ;; esac; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "case inside a subshell keeps @- local" \
+    'msg="Release notes"; ( case x in x) msg=@- ;; esac ); gh issue edit 1 --body "$msg"'
+assert_deny_tag "case inside a subshell preserves parent @-" \
+    'msg=@-; ( case x in x) msg=draft ;; esac ); gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "unconditional unset clears parent @-" \
+    'msg=@-; unset msg; gh issue edit 1 --body "$msg"'
+assert_deny_tag "conditional unset preserves parent @-" \
+    'msg=@-; false && unset msg; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+
+# Swapping the two values checks an ordinary update and the literal marker
+# through exactly the same control flow.
+for _gh_body in draft @-; do
+    if [[ "$_gh_body" == draft ]]; then _gh_other=@-; else _gh_other=draft; fi
+    for _gh_setup in \
+        "msg=$_gh_body; choose() { msg=$_gh_other; }" \
+        "msg=$_gh_body; choose() { local msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; function choose { local msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; choose() { local msg; msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; choose() { if check; then local msg=$_gh_other; fi; }; choose" \
+        "msg=$_gh_other; choose() { msg=$_gh_body; }; choose" \
+        "msg=$_gh_other; choose() { msg=$_gh_body; return 0; msg=$_gh_other; }; choose" \
+        "msg=$_gh_body; false && msg=$_gh_other" \
+        "msg=$_gh_body; true || msg=$_gh_other" \
+        "msg=$_gh_other; true && msg=$_gh_body" \
+        "msg=$_gh_other; false || msg=$_gh_body" \
+        "msg=$_gh_body; if false; then msg=$_gh_other; fi" \
+        "msg=$_gh_other; if false; then :; elif true; then msg=$_gh_body; else :; fi" \
+        "msg=$_gh_body; while false; do msg=$_gh_other; done" \
+        "msg=$_gh_body; until true; do msg=$_gh_other; done" \
+        "msg=$_gh_other; while true; do msg=$_gh_body; break; done" \
+        "msg=$_gh_other; until false; do msg=$_gh_body; break; done" \
+        "msg=$_gh_other; case x in y) : ;; x) msg=$_gh_body ;; *) msg=$_gh_other ;; esac" \
+        "msg=$_gh_body; case x in y) msg=$_gh_other ;; esac" \
+        "for msg in $_gh_other '$_gh_body'; do :; done" \
+        "for msg in $_gh_body $_gh_other; do break; done" \
+        "for msg in $_gh_other $_gh_body; do continue; msg=$_gh_other; done" \
+        "for item in $_gh_other '$_gh_body'; do msg=\$item; done" \
+        "msg=$_gh_body; for x in; do msg=$_gh_other; done"; do
+        if [[ "$_gh_body" == draft ]]; then
+            assert_allow "ordinary body after $_gh_setup" "$_gh_setup; gh issue edit 1 --body \"\$msg\""
+        else
+            assert_deny_tag "literal marker after $_gh_setup" "$_gh_setup; gh pr comment 1 --body \"\$msg\"" \
+                "$REPO_ROOT" "gh-comment-body-literal-at-var"
+        fi
+    done
+done
+assert_deny_tag "local marker applies inside a called function" \
+    'msg=draft; post() { local msg=@-; gh issue comment 1 --body "$msg"; }; post' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "a skipped command substitution does not post a body" \
+    'false && echo "$(gh pr comment 1 --body @-)"'
+assert_allow "a function definition does not execute its body" \
+    'post() { gh pr edit 1 --body @-; }; :'
+assert_deny_tag "conditional function definitions keep both possible bodies" \
+    'post() { msg=draft; }; if check; then post() { msg=@-; }; fi; post; gh issue edit 1 --body "$msg"' \
+    "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_allow "a nested function assigns to the visible local" \
+    'msg=draft; inner() { msg=@-; }; outer() { local msg; inner; }; outer; gh pr edit 1 --body "$msg"'
+assert_allow "unsetting a function restores the builtin status" \
+    'false() { :; }; unset -f false; msg=draft; false && msg=@-; gh pr edit 1 --body "$msg"'
+assert_deny_tag "a redirection can prevent a known overwrite" \
+    'msg=@-; { msg=draft; } >"$file"; gh pr edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "unknown command status keeps the incoming marker possible" \
+    'msg=@-; check && msg=draft; gh issue edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "unknown command status keeps the assigned marker possible" \
+    'msg=draft; check && msg=@-; gh pr edit 1 --body "$msg"' "$REPO_ROOT" "gh-edit-body-literal-at-var"
+assert_deny_tag "a loop body sees its first item before the final ordinary item" \
+    'for msg in @- draft; do gh pr comment 1 --body "$msg"; done' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+
 # --- gh pr/issue comment|edit --body @path (literal-@ data loss) ---
+assert_deny_tag "raw API field rejects literal stdin marker" \
+    "gh api repos/o/r/issues/1/comments -f body=@-" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects an exactly quoted stdin marker" \
+    "gh api example -f body='@-'" "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects the stdin marker when the whole field is quoted" \
+    'gh api example --raw-field="body=@-"' "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "raw API field rejects the stdin marker after a quoted key" \
+    'gh api example -f "body="@-' "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_allow "raw API field accepts a quoted sentence beginning with @-" \
+    "gh api example -f body='@- is documented here'"
+assert_allow "raw API field accepts the sentence when the whole field is quoted" \
+    'gh api example --raw-field="body=@- is documented here"'
+assert_allow "raw API field accepts a hyphenated mention" \
+    'gh api example -f "body=@-example"'
+assert_allow "typed API field reads stdin" "gh api repos/o/r/issues/1/comments -F body=@-"
+assert_allow "raw API field example inside a plain text heredoc" \
+    "cat <<'DOC'
+gh api repos/o/r/issues/1/comments -f body=@notes.md
+DOC"
 assert_deny_tag "#580: gh pr comment --body @path (unquoted)" \
     'gh pr comment 123 --body @/tmp/review.md' "$REPO_ROOT" "gh-comment-body-literal-at"
 assert_deny "#580: gh pr comment --body \"@path\" (double-quoted)" \
@@ -7808,6 +8536,8 @@ echo -e "${YELLOW}--- write confinement / managed worktree rules (#582) ---${NC}
 
 # Verdict helper: cwd + space-separated env assignments + command. Prints
 # deny / ask / allow (anything that is neither a deny nor an ask is an allow).
+# The assignments go to `env(1)` as written, so `-u NAME` (unset for that one
+# invocation, repo#907) is accepted in the same slot.
 _wc_verdict() {
     local cwd="$1" envs="$2" cmd="$3" out
     local -a ea=()
@@ -9252,6 +9982,950 @@ assert_deny "#721: wrangler d1 execute --command DDL is denied" \
     "wrangler d1 execute DB --command \"$_H_DDL users\""
 assert_deny "#721: heredoc DDL on a non-masked line outside body is denied" \
     "cat > /tmp/b.md <<'EOF'"$'\n'"ok"$'\n'"EOF"$'\n'"psql -c '$_H_DDL users'"
+
+# =========================================================================
+# gitReadTree tier toggle (2AMLogic/loom#16469): default ask, opt-in deny
+# =========================================================================
+echo "--- gitReadTree tier toggle (default ask, opt-in deny) ---"
+
+RT_DEFAULT_REPO=$(make_sql_repo '{}')
+RT_LOOM_DENY_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"deny"}}')
+RT_NULL_REPO=$(make_sql_repo '{"guards":{"gitReadTree":null}}')
+RT_OFF_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"off"}}')
+RT_ALLOW_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"allow"}}')
+RT_BOOL_REPO=$(make_sql_repo '{"guards":{"gitReadTree":false}}')
+
+RT_MALFORMED_REPO=$(mktemp -d 2>/dev/null)
+git -C "$RT_MALFORMED_REPO" init -q >/dev/null 2>&1
+mkdir -p "$RT_MALFORMED_REPO/.loom"
+printf '%s' '{not-json' > "$RT_MALFORMED_REPO/.loom/config.json"
+
+RT_REPO_SKILL_DENY=$(mktemp -d 2>/dev/null)
+git -C "$RT_REPO_SKILL_DENY" init -q >/dev/null 2>&1
+mkdir -p "$RT_REPO_SKILL_DENY/.claude/skills/repo"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_REPO_SKILL_DENY/.claude/skills/repo/config.json"
+
+RT_PROJECT_DENY=$(mktemp -d 2>/dev/null)
+git -C "$RT_PROJECT_DENY" init -q >/dev/null 2>&1
+mkdir -p "$RT_PROJECT_DENY/.loom-project" "$RT_PROJECT_DENY/.loom"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_PROJECT_DENY/.loom-project/project.json"
+printf '%s' '{"guards":{"gitReadTree":"ask"}}' > "$RT_PROJECT_DENY/.loom/config.json"
+
+RT_PRECEDENCE_REPO=$(mktemp -d 2>/dev/null)
+git -C "$RT_PRECEDENCE_REPO" init -q >/dev/null 2>&1
+mkdir -p "$RT_PRECEDENCE_REPO/.claude/skills/repo" "$RT_PRECEDENCE_REPO/.loom"
+printf '%s' '{"guards":{"gitReadTree":"ask"}}' > "$RT_PRECEDENCE_REPO/.claude/skills/repo/config.json"
+printf '%s' '{"guards":{"gitReadTree":"deny"}}' > "$RT_PRECEDENCE_REPO/.loom/config.json"
+
+# A project-tier read-tree preference must leave existing scalar and array guards alone.
+RT_OTHER_GUARDS=$(make_sql_repo '{"guards":{"reversibleGh":false,"rmAllowDirs":["/srv/clones"]}}')
+mkdir -p "$RT_OTHER_GUARDS/.loom-project"
+printf '%s' '{"guards":{"reversibleGh":true,"rmAllowDirs":[]}}' > "$RT_OTHER_GUARDS/.loom-project/project.json"
+assert_allow "gitReadTree project tier leaves reversibleGh on its original config" \
+    "gh issue close 42" "$RT_OTHER_GUARDS"
+assert_allow "gitReadTree project tier leaves rmAllowDirs on its original config" \
+    "rm -rf /srv/clones/example" "$RT_OTHER_GUARDS"
+
+# Check the command word both directly and when deciding if a pipeline runs shell input.
+assert_allow "gitReadTree: env -i echo prints the git arguments" \
+    "env -i echo git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: env split-string printf prints the subcommand name" \
+    "env -S 'printf %s' read-tree" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: short split-string prints with a quoted format" \
+    "env -S 'printf \"%s\"' read-tree" "$RT_DEFAULT_REPO"
+assert_allow "gitReadTree: long split-string keeps a quoted format in one argument" \
+    "env --split-string='printf \"command: %s\"' read-tree" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: shell-escaped double quotes reach the split-string parser" \
+    'env -S "printf \"%s\"" read-tree' "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: quoted option operand inside the split string belongs to git" \
+    "env -S \"git -C 'path with spaces'\" read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_ask "gitReadTree: a quoted shell payload inside the split string still runs" \
+    "env --split-string='sh -c \"git -C . read-tree HEAD\"'" "$RT_DEFAULT_REPO"
+assert_deny "gitReadTree: env split-string can supply git and its options" \
+    "env -S 'git -C .' read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: split-string leaves a quoted git option operand intact" \
+    "env --split-string=git -C 'a path with spaces' read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: a split-string pipeline sink can print its arguments" \
+    "printf 'git -C . read-tree HEAD' | env -S 'printf %s' sh" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: xargs replacement leaves printf arguments inert" \
+    "xargs --replace={} printf '%s' read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: xargs replacement launches git with its options" \
+    "xargs --replace={} git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: printing a subcommand name from a launcher heredoc" \
+    "env -S 'cat' <<'EOF'
+read-tree
+EOF" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a split-string shell executes a heredoc" \
+    "env -S 'sh' <<'EOF'
+git -C . read-tree HEAD
+EOF" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: ambiguous launcher with static printf arguments is inert" \
+    "sudo -h buildhost printf %s read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: ambiguous launcher still guards a git invocation" \
+    "sudo -h buildhost git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: sudo flag leaves printf as the command" \
+    "sudo --non-interactive printf git -c core.quotepath=false read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_deny "gitReadTree: option value named like a command is still an operand" \
+    "env -u cat timeout --signal TERM 5 git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: wrapped echo at the end of a pipeline only prints sh" \
+    "printf 'git -c core.quotepath=false read-tree HEAD' | env -i echo sh" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: wrapped sh executes its pipeline input" \
+    "printf 'git -c core.quotepath=false read-tree HEAD' | env -u cat sh" "$RT_LOOM_DENY_REPO"
+
+assert_allow "gitReadTree: timeout passes the isolated index to a child shell" \
+    "GIT_INDEX_FILE=/tmp/review-898-index timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: timeout child shell using the real index is guarded" \
+    "timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: child shell that unsets the index uses the real index" \
+    "GIT_INDEX_FILE=/tmp/i timeout 5 sh -c 'unset GIT_INDEX_FILE; git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a launcher that clears the environment restores the real index" \
+    "GIT_INDEX_FILE=/tmp/i env -i sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: removing the index from the child environment restores the guard" \
+    "GIT_INDEX_FILE=/tmp/i env -u GIT_INDEX_FILE sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: a fresh assignment after env -i reaches the interpreter" \
+    "env -i GIT_INDEX_FILE=/tmp/i timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: an exported index reaches the timeout child" \
+    "export GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a shell-local index is not inherited by the timeout child" \
+    "GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a skipped export does not isolate the timeout child" \
+    "false && export GIT_INDEX_FILE=/tmp/i; timeout 5 sh -c 'git -c core.quotepath=false read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree: wrapped shell inherits its index for a quoted heredoc" \
+    "GIT_INDEX_FILE=/tmp/i timeout 5 sh <<'EOF'
+git -c core.quotepath=false read-tree HEAD
+EOF" "$RT_LOOM_DENY_REPO"
+
+# The hook inspects these child commands as text. Both kinds of child use
+# the same branch join and the same exported environment.
+for _rt_form in 'shell payload' 'shell heredoc'; do
+    _rt_child="sh -c 'git -C . read-tree HEAD'"
+    if [[ "$_rt_form" == 'shell heredoc' ]]; then
+        _rt_child="sh <<'EOF'
+git -C . read-tree HEAD
+EOF"
+    fi
+    assert_deny "gitReadTree: a conditional export may be skipped before the $_rt_form" \
+        "if test -f flag; then :; export GIT_INDEX_FILE=/tmp/i; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: export in the same arm reaches the $_rt_form" \
+        "if test -f flag; then export GIT_INDEX_FILE=/tmp/i; $_rt_child
+fi" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: either arm supplies an isolated index to the $_rt_form" \
+        "if test -f flag; then export GIT_INDEX_FILE=/tmp/a; else export GIT_INDEX_FILE=/tmp/b; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: an elif arm can remove the index before the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; if test -f a; then :; elif test -f b; then export -n GIT_INDEX_FILE; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: a whole conditional may be skipped before the $_rt_form" \
+        "test -f flag && if test -f a; then export GIT_INDEX_FILE=/tmp/a; else export GIT_INDEX_FILE=/tmp/b; fi; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: an unconditional export after a list reaches the $_rt_form" \
+        "test -f flag && :; export GIT_INDEX_FILE=/tmp/i; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_allow "gitReadTree: removing an unrelated export preserves the index for the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; export -n OTHER; $_rt_child" "$RT_LOOM_DENY_REPO"
+    assert_deny "gitReadTree: removing the index export restores the guard for the $_rt_form" \
+        "export GIT_INDEX_FILE=/tmp/i; export -n OTHER GIT_INDEX_FILE; $_rt_child" "$RT_LOOM_DENY_REPO"
+done
+unset _rt_child _rt_form
+
+# Once a compound command finishes, a later top-level export reaches git.
+for _rt_prefix in '(pwd)' '{ pwd; }' 'for x in a; do :; done' \
+    'while false; do :; done' 'case x in x) : ;; (for) : ;; esac' \
+    'f() { :; }' '! true' '{ for x in a; do (pwd); done; }'; do
+    assert_allow "gitReadTree: an export after $_rt_prefix reaches git" \
+        "$_rt_prefix; export GIT_INDEX_FILE=/tmp/i; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+done
+unset _rt_prefix
+assert_deny "gitReadTree: a subshell export stays in the subshell" \
+    "(export GIT_INDEX_FILE=/tmp/i); git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: defining a function does not run its export" \
+    "f() { export GIT_INDEX_FILE=/tmp/i; }; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: closing an inner group leaves the loop conditional" \
+    "while false; do { :; }; export GIT_INDEX_FILE=/tmp/i; done; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: a case pattern named esac does not end the case" \
+    "case x in other|esac) export GIT_INDEX_FILE=/tmp/i ;; esac; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: closing a group leaves a subsequent conditional export conditional" \
+    "(pwd); false && export GIT_INDEX_FILE=/tmp/i; git -C . read-tree HEAD" "$RT_LOOM_DENY_REPO"
+
+assert_allow "gitReadTree: removing an unrelated export preserves the index for git" \
+    "export GIT_INDEX_FILE=/tmp/i; export -n OTHER; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree: git uses the real index after export -n GIT_INDEX_FILE" \
+    "export GIT_INDEX_FILE=/tmp/i; export -n GIT_INDEX_FILE; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+
+# Default ask preserved when unconfigured, null, malformed, or given an off/allow value.
+assert_ask "gitReadTree default(ask): bare git read-tree asks" \
+    "git read-tree" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree default(ask): timeout-prefixed git -c read-tree asks" \
+    "timeout 5 git -c core.quotepath=false read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree null config falls through to ask" \
+    "git read-tree HEAD" "$RT_NULL_REPO"
+assert_ask "gitReadTree malformed config falls through to ask" \
+    "git read-tree HEAD" "$RT_MALFORMED_REPO"
+assert_ask "gitReadTree 'off' is not an off-switch (stays ask)" \
+    "git read-tree HEAD" "$RT_OFF_REPO"
+assert_ask "gitReadTree 'allow' is not an off-switch (stays ask)" \
+    "git read-tree HEAD" "$RT_ALLOW_REPO"
+assert_ask "gitReadTree boolean false is ignored (stays ask)" \
+    "git read-tree HEAD" "$RT_BOOL_REPO"
+
+# Deny mode via config tiers (.loom/config.json, .loom-project/project.json, .claude/skills/repo/config.json).
+assert_deny "gitReadTree deny (.loom/config.json): bare git read-tree denies" \
+    "git read-tree" "$RT_LOOM_DENY_REPO"
+assert_deny_reason_matches "gitReadTree deny names merge-tree --write-tree and GIT_INDEX_FILE" \
+    "git read-tree HEAD" "git merge-tree --write-tree.*GIT_INDEX_FILE" "$RT_LOOM_DENY_REPO"
+assert_deny_reason_matches "gitReadTree deny states nothing has been run (lossless refusal)" \
+    "git read-tree HEAD" "Nothing has been run" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny (.claude/skills/repo/config.json): denies" \
+    "git read-tree HEAD" "$RT_REPO_SKILL_DENY"
+assert_deny "gitReadTree deny (.loom-project/project.json beats .loom ask): denies" \
+    "git read-tree HEAD" "$RT_PROJECT_DENY"
+assert_ask "gitReadTree precedence (.claude/skills/repo ask beats .loom deny): asks" \
+    "git read-tree HEAD" "$RT_PRECEDENCE_REPO"
+
+# Structural coverage under deny mode (wrappers, non-adjacent options, heredocs, isolation carve-out).
+assert_deny "gitReadTree deny: bash -c wrapped git read-tree denies" \
+    "bash -c 'git read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: eval wrapped git read-tree denies" \
+    "eval 'git read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: timeout-prefixed git -c read-tree denies" \
+    "timeout 5 git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: sudo -E git -c read-tree denies" \
+    "sudo -E git -c core.quotepath=false read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: unquoted-delimiter heredoc substitution denies" \
+    "$(printf "cat > /tmp/f <<EOF\n\$(git read-tree HEAD)\nEOF\n")" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree deny: GIT_INDEX_FILE-isolated git read-tree still allows" \
+    "GIT_INDEX_FILE=\$(mktemp) git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree deny: quoted --body mention stays inert" \
+    "gh issue create --title t --body 'the guard blocks git read-tree HEAD in main'" "$RT_LOOM_DENY_REPO"
+
+# Env overrides: REPO_GUARD_GIT_READ_TREE > LOOM_GUARD_GIT_READ_TREE > config > default.
+assert_deny_env "gitReadTree: LOOM_GUARD_GIT_READ_TREE=deny overrides default ask" \
+    "LOOM_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_deny_env "gitReadTree: REPO_GUARD_GIT_READ_TREE=deny overrides default ask" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask_env "gitReadTree: LOOM_GUARD_GIT_READ_TREE=ask overrides config deny" \
+    "LOOM_GUARD_GIT_READ_TREE=ask" "git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_ask_env "gitReadTree: REPO_GUARD_GIT_READ_TREE=ask overrides config deny" \
+    "REPO_GUARD_GIT_READ_TREE=ask" "git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=deny REPO_GUARD_GIT_READ_TREE=ask "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=ask beats LOOM_GUARD_GIT_READ_TREE=deny"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=ask beats LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
+fi
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=ask REPO_GUARD_GUARD_UNUSED=1 REPO_GUARD_GIT_READ_TREE=deny "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=deny beats LOOM_GUARD_GIT_READ_TREE=ask"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: REPO_GUARD_GIT_READ_TREE=deny beats LOOM_GUARD_GIT_READ_TREE=ask: $_rt_out"
+fi
+
+TOTAL=$((TOTAL + 1))
+_rt_out=$(make_input "git read-tree HEAD" "$RT_DEFAULT_REPO" \
+    | env LOOM_GUARD_GIT_READ_TREE=deny REPO_GUARD_GIT_READ_TREE=off "$GUARD" 2>&1) || true
+if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
+fi
+
+rm -rf "$RT_DEFAULT_REPO" "$RT_LOOM_DENY_REPO" "$RT_NULL_REPO" "$RT_OFF_REPO" \
+       "$RT_ALLOW_REPO" "$RT_BOOL_REPO" "$RT_MALFORMED_REPO" "$RT_REPO_SKILL_DENY" \
+       "$RT_PROJECT_DENY" "$RT_PRECEDENCE_REPO" "$RT_OTHER_GUARDS"
+unset _rt_out
+
+# =========================================================================
+# Loom convergence slice (#16467): masking, heredoc capture-to-interpreter,
+# --body @path / gh api -f body=@path, #12076 backtick-span quoting,
+# #7795 standalone inert printenv assignments, and #4262 .loom-project tier
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Loom #16467 convergence: masking, heredocs, @path, backtick quoting, .loom-project tier ---${NC}"
+
+_P_S3RB="aws s3 ""rb"
+_P_S3SYNC="aws s3 ""sync"
+_P_DPRUNE="docker system ""prune"
+_P_RESET="git reset ""--hard origin/main"
+
+# --- Dead variable assignment masking (loom#6269, #7498) ---
+assert_allow "loom#6269: standalone single-quoted assignment with catastrophic phrase allows" \
+    "PATTERN='catastrophic:${_P_S3RB}'"
+assert_allow "loom#6269: standalone double-quoted assignment with catastrophic phrase allows" \
+    "PATTERN=\"catastrophic:${_P_S3RB}\""
+assert_allow "loom#6269: export-prefixed dead assignment allows" \
+    "export PATTERN='catastrophic:${_P_S3RB}'"
+assert_allow "loom#6269: standalone cloud-ask assignment allows" \
+    "SYNC_PAT='${_P_S3SYNC} s3://a s3://b'"
+assert_allow "loom#6269: standalone assignment before an unrelated command allows" \
+    "LABEL='${_P_S3RB}'; wc -l notes.txt"
+assert_deny_env "assignment-shaped command argument stays visible on the full scan" \
+    "REPO_GUARD_READONLY_FASTPATH=0" "wc label=\"${_P_S3RB}\""
+assert_ask "command environment prefix stays visible to the cloud scan" \
+    "LABEL='${_P_S3SYNC}' wc -l notes.txt"
+assert_deny "exported assignment before a child process stays visible" \
+    "export LABEL='${_P_S3RB}'; wc -l notes.txt"
+assert_deny_env "reassigning an inherited environment variable keeps it exported" \
+    "MASK_TEST_LABEL=old" "MASK_TEST_LABEL='${_P_S3RB}'; wc -l notes.txt"
+assert_allow "loom#7498: dead assignment with escaped-backtick catastrophic phrase allows" \
+    "PATTERN=\"see \\\`catastrophic:${_P_S3RB}\\\` here\""
+assert_allow "loom#7498: dead assignment with escaped \\\$(...) catastrophic phrase allows" \
+    "PATTERN=\"see \\\$(${_P_S3RB} s3://prod --force) here\""
+assert_deny "loom#7498: assignment with live backtick substitution still denies" \
+    "PATTERN=\"\`${_P_S3RB} s3://prod --force\`\""
+assert_deny "loom#6269: assignment read via eval still denies" \
+    "PATTERN='catastrophic:${_P_S3RB}'; eval \"\$PATTERN\""
+assert_deny "loom#6068: assignment read via printf \${VAR} still denies" \
+    "PATTERN='catastrophic:${_P_S3RB}'; printf '%s' \"\${PATTERN}\""
+
+# --- For-loop word-list masking (loom#6002/#6069/#7288/#7498/#7515) ---
+assert_allow "loom#6002: for-loop feeding --search allows catastrophic word-list literal" \
+    "for q in \"sql-ddl\" \"catastrophic:${_P_S3RB}\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#6002: for-loop feeding --search allows cloud-ask word-list literal" \
+    "for q in \"sql-ddl\" \"${_P_S3SYNC}\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#6069: for-loop with echo heading and --search allows" \
+    "for q in \"sql-ddl\" \"catastrophic:${_P_S3RB}\"; do echo \"=== \$q ===\"; gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "loom#7288: for-loop with escaped-quote exact-phrase --search allows" \
+    "for q in \"catastrophic:${_P_S3RB}\"; do gh issue list --search \"\\\"\$q\\\"\" --limit 5; done"
+assert_allow "loom#7515: for-loop with echo and jq --arg filter script allows" \
+    "for p in \"catastrophic:${_P_S3RB}\"; do echo \"=== \$p ===\"; jq -r --arg p \"XX\" 'select(.pattern == \$p) | .ts' log.jsonl; done"
+assert_allow "query and loop masks both apply to the same command" \
+    "grep '${_P_DPRUNE}' notes; for item in '${_P_S3RB}'; do echo \"\$item\"; done"
+assert_allow "loom#7498: for-loop word-list with escaped backticks allows" \
+    "for q in \"sql-ddl\" \"\\\`catastrophic:${_P_S3RB}\\\`\"; do gh issue list --search \"\$q\" --limit 5; done"
+assert_allow "inert loop word containing an escaped double quote allows" \
+    'for item in "example \"'"${_P_S3RB}"'"; do echo "$item"; done'
+assert_deny "loop word stays visible when the last value is printed after done" \
+    "for item in '${_P_S3RB}'; do echo \"\$item\"; done; printf '%s' \"\$item\""
+assert_ask "post-loop braced read keeps the cloud phrase visible" \
+    "for item in '${_P_S3SYNC}'; do echo \"\$item\"; done
+wc \"\${item}\""
+assert_deny "loom#6002: for-loop feeding eval still denies" \
+    "for q in \"${_P_S3RB} s3://prod --force\"; do eval \"\$q\"; done"
+assert_deny "loom#7498: for-loop word-list with live \$(...) still denies" \
+    "for q in \"sql-ddl\" \"\$(${_P_S3RB} s3://prod --force)\"; do gh issue list --search \"\$q\" --limit 5; done"
+
+# --- Cloud-ask query-sink isolation (loom#6002/#7498) ---
+assert_allow "loom#6002: jq filter script quoting catastrophic aws phrase allows" \
+    "jq -c 'select(.pattern == \"catastrophic:${_P_S3RB}\")' log.jsonl | tail -5"
+assert_allow "loom#7498: grep pattern quoting aws phrase inside escaped backticks allows" \
+    "grep -n \"run \\\`${_P_S3RB}\\\` here\" notes.md"
+assert_ask "loom#6002: real aws s3 sync still asks" \
+    "${_P_S3SYNC} s3://a s3://b"
+
+# --- Whole-line catastrophic comment masking (loom#6394) ---
+assert_allow "loom#6394: single-line whole-line comment quoting aws s3 rb allows" \
+    "# ${_P_S3RB} mentioned in comment"
+assert_allow "loom#6394: multi-line command with whole-line comment quoting docker system prune allows" \
+    "echo ok"$'\n'"# ${_P_DPRUNE} mentioned in comment"$'\n'"echo done"
+assert_deny "escaped double quote keeps the following hash line inside the argument" \
+    "wc \"one \\\"two
+# ${_P_S3RB}
+three\""
+assert_allow "an even backslash run closes the quote before a real comment" \
+    'wc "one \\"'$'\n'"# ${_P_S3RB}"
+assert_allow "an escaped opening quote leaves the following comment unquoted" \
+    'wc \"'$'\n'"# ${_P_S3RB}"
+assert_deny "a hash on a continued word stays part of the argument" \
+    'wc one\'$'\n'"# ${_P_S3RB}"
+assert_deny "loom#6394: '#'-looking line inside open quote of eval'd var still denies" \
+    "VAR=\"line one"$'\n'"# ${_P_S3RB} inside open quote"$'\n'"line three\"; eval \"\$VAR\""
+assert_deny "loom#6394: '#'-looking line inside heredoc body still denies" \
+    "cat <<'EOF'"$'\n'"# ${_P_S3RB} inside heredoc"$'\n'"EOF"
+
+# --- check-duplicate.sh positional masking & ASK_PATTERNS backtick boundary (loom#5838/#5235/#5783/#7498/#7515) ---
+assert_allow "loom#5838: check-duplicate.sh positional args quoting catastrophic phrase allows" \
+    "./.loom/scripts/check-duplicate.sh \"Fix ${_P_S3RB} check\" \"mentions ${_P_DPRUNE}\""
+assert_allow "loom#7515: check-duplicate.sh DESCRIPTION with escaped inner quotes allows" \
+    "./.loom/scripts/check-duplicate.sh \"Title\" \"for p in \\\"catastrophic:${_P_S3RB}\\\"; do echo \\\"\$p\\\"; done\""
+assert_allow "loom#7498: check-duplicate.sh DESCRIPTION with escaped-backtick git clean allows" \
+    './.loom/scripts/check-duplicate.sh "Title" "see \`git clean -fd\` as prose"'
+assert_ask "loom#7498: check-duplicate.sh DESCRIPTION with live backtick git clean still asks" \
+    './.loom/scripts/check-duplicate.sh "Title" "see `git clean -fd` as prose"'
+assert_ask "loom#7498: check-duplicate.sh DESCRIPTION with live \$(git clean -fd) still asks" \
+    './.loom/scripts/check-duplicate.sh "Title" "see $(git clean -fd) as prose"'
+assert_deny "loom#5838: real catastrophic command chained after check-duplicate.sh still denies" \
+    "./.loom/scripts/check-duplicate.sh \"t\" \"d\" && ${_P_S3RB} s3://prod --force"
+
+# --- Heredoc ask masking & capture-to-interpreter detection (loom#5779/#6056/#7970/#8003/#8156/#7498) ---
+assert_ask "loom#5779: live git reset --hard in bash <<'EOF' still asks" \
+    "bash <<'EOF'"$'\n'"${_P_RESET}"$'\n'"EOF"
+assert_allow "loom#6056: unquoted --body heredoc with escaped markdown fences and \$VAR allows" \
+    'VERDICT_SHA="abc123"
+gh pr comment 1 --body "$(cat <<EOF
+\`\`\`bash
+'"${_P_RESET}"'
+\`\`\`
+sha=$VERDICT_SHA
+EOF
+)"'
+assert_allow "loom#7498: unquoted --body heredoc with escaped \\\$(...) allows" \
+    'gh pr comment 1 --body "$(cat <<EOF
+literal \$(date)
+'"${_P_RESET}"'
+EOF
+)"'
+assert_ask "loom#6056: unquoted --body heredoc with live backtick still asks" \
+    'gh pr comment 1 --body "$(cat <<EOF
+prose `git clean -fd` more
+EOF
+)"'
+assert_ask "loom#6056: unquoted --body heredoc with escaped backslash before backtick still asks" \
+    'gh pr comment 1 --body "$(cat <<EOF
+prose \\`git clean -fd` more
+EOF
+)"'
+assert_ask "loom#6056: unquoted cat-heredoc piped to bash still asks" \
+    "cat <<EOF | bash"$'\n'"${_P_RESET}"$'\n'"EOF"
+assert_ask "loom#6056: unquoted cat-heredoc captured by eval still asks" \
+    'eval "$(cat <<EOF
+'"${_P_RESET}"'
+EOF
+)"'
+assert_allow "loom#7970: NAME= unquoted heredoc capture read only via echo allows" \
+    'R=$(cat <<EOF
+'"${_P_RESET}"'
+literal \$(date)
+EOF
+)
+echo "$R"'
+assert_ask "loom#7970: NAME= unquoted heredoc capture fed to eval still asks" \
+    'R=$(cat <<EOF
+'"${_P_RESET}"'
+EOF
+)
+eval "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to eval still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+eval "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to sh -c still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+sh -c "$R"'
+assert_ask "loom#8156: NAME= quoted heredoc capture piped to bash still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+echo "$R" | bash'
+assert_ask "loom#8156: NAME= quoted heredoc capture fed to source still asks" \
+    'R=$(cat <<'\''EOF'\''
+'"${_P_RESET}"'
+EOF
+)
+source "$R"'
+
+# Exercise the same update used by each scan, including partial failure and
+# successful empty output. Source only the adapter (the hook consumes stdin).
+mask_adapter=$(mktemp)
+sed -n '/^apply_scan_mask() {$/,/^}$/p' "$GUARD" > "$mask_adapter"
+TOTAL=$((TOTAL + 1))
+if (
+    source "$mask_adapter"
+    partial_mask() { printf 'partial'; return 1; }
+    original=$'first line\nmarker\n'
+    scan=$original
+    apply_scan_mask scan false && [[ "$scan" == "$original" ]] &&
+        apply_scan_mask scan partial_mask && [[ "$scan" == "$original" ]] &&
+        apply_scan_mask scan true && [[ -z "$scan" ]]
+); then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: failed scan masks preserve the prior input"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: failed scan masks preserve the prior input"
+fi
+rm -f "$mask_adapter"
+
+# --- printenv standalone inert quoted assignment (loom#7795) ---
+assert_allow "loom#7795: standalone quoted assignment mentioning printenv SECRET/TOKEN/KEY allows" \
+    'HELD="- #6290: name-allowlist printenv SECRET/TOKEN/KEY ask pattern"
+printf "%s\n" "$HELD"'
+assert_allow "loom#7795: standalone quoted assignment read via eval allows" \
+    'NOTE="ran printenv SECRET_KEY earlier"
+eval "$NOTE"'
+assert_ask "loom#7795: live substitution inside assignment still asks" \
+    'NOTE="$( printenv SECRET_KEY )"'
+
+# --- gh api -f body=@path inside interpreter heredocs ---
+assert_deny_tag "loom#5198: gh api -f body=@path inside bash heredoc still denies" \
+    "bash <<'EOF'"$'\n'"gh api repos/o/r/issues/1/comments -f body=@/tmp/note.md"$'\n'"EOF" \
+    "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+assert_deny_tag "loom#5205: gh api -f body=@path inside /usr/bin/python3 heredoc still denies" \
+    "/usr/bin/python3 <<'PY'"$'\n'"gh api repos/o/r/issues/1/comments -f body=@/tmp/note.md"$'\n'"PY" \
+    "$REPO_ROOT" "gh-api-rawfield-body-literal-at"
+
+# Captures are only passed to the hook as input. The hook inspects the text.
+read -r CAPTURE_MAIN CAPTURE_WT <<< "$(make_wt_confinement_repo)"
+for delimiter in "'EOF'" "EOF"; do
+    capture="NOTE=\$(cat <<$delimiter
+gh api example -f body=@-
+EOF
+)"
+    assert_deny_tag "raw-field scan sees a reinterpreted $delimiter capture" \
+        "$capture"$'\n''sh -c "$NOTE"' "$CAPTURE_WT" "gh-api-rawfield-body-literal-at"
+
+    capture="NOTE=\$(cat <<$delimiter
+printf marker > '$CAPTURE_MAIN/marker'
+EOF
+)"
+    assert_deny_tag "write scan sees a reinterpreted $delimiter capture" \
+        "$capture"$'\n''sh -c "$NOTE"' "$CAPTURE_WT" "worktree-write-confinement"
+    assert_allow "write scan masks a $delimiter capture read only as data" \
+        "$capture"$'\n''printf "%s" "$NOTE"' "$CAPTURE_WT"
+done
+assert_allow "raw-field scan masks an inert quoted capture" \
+    $'NOTE=$(cat <<\'EOF\'\ngh api example -f body=@-\nEOF\n)\nprintf "%s" "$NOTE"' "$CAPTURE_WT"
+
+# --- Quoted '>' inside backticks (loom#12076) ---
+assert_allow "loom#12076: single-quoted --jq with quoted '>' inside backticks allows" \
+    "X=\`gh api repos/o/r/issues/1/comments --jq '.[] | select(.created_at > \"2026-10-15T05:50:00Z\") | .body'\`" \
+    "$CAPTURE_MAIN"
+assert_deny "loom#12076: real redirect after closed quote inside backticks still denies" \
+    "X=\`echo 'a>b' > $CAPTURE_MAIN/f.sh\`" "$CAPTURE_WT"
+git -C "$CAPTURE_MAIN" worktree remove --force "$CAPTURE_WT" >/dev/null 2>&1 || true
+[[ -n "$CAPTURE_MAIN" && "$CAPTURE_MAIN" != "/" && -d "$CAPTURE_MAIN" ]] && rm -rf "$CAPTURE_MAIN"
+
+# --- .loom-project/project.json intermediate fast-path config tier (loom#4262) ---
+if [[ "$_FP_AMBIENT_ON" == "1" ]]; then
+    LP4262_EXTRA=$(mktemp -d); git -C "$LP4262_EXTRA" init -q
+    mkdir -p "$LP4262_EXTRA/.loom-project"
+    printf '%s' '{"guards":{"readOnlyFastPathExtra":["psql"]}}' > "$LP4262_EXTRA/.loom-project/project.json"
+    assert_allow "loom#4262: readOnlyFastPathExtra from .loom-project/project.json admits psql" \
+        "psql -c '$_FP_DDL'" "$LP4262_EXTRA"
+
+    LP4262_TIER=$(mktemp -d); git -C "$LP4262_TIER" init -q
+    mkdir -p "$LP4262_TIER/.loom-project" "$LP4262_TIER/.loom"
+    printf '%s' '{"guards":{"readOnlyFastPath":false}}' > "$LP4262_TIER/.loom-project/project.json"
+    printf '%s' '{"guards":{"readOnlyFastPath":true}}' > "$LP4262_TIER/.loom/config.json"
+    assert_deny "loom#4262: .loom-project/project.json readOnlyFastPath=false beats legacy .loom true" \
+        "grep '$_FP_DDL' schema.sql" "$LP4262_TIER"
+
+    LP4262_WIN=$(mktemp -d); git -C "$LP4262_WIN" init -q
+    mkdir -p "$LP4262_WIN/.claude/skills/repo" "$LP4262_WIN/.loom-project"
+    printf '%s' '{"guards":{"readOnlyFastPath":true}}' > "$LP4262_WIN/.claude/skills/repo/config.json"
+    printf '%s' '{"guards":{"readOnlyFastPath":false}}' > "$LP4262_WIN/.loom-project/project.json"
+    assert_allow_silent "loom#4262: .claude/skills/repo/config.json still beats .loom-project/project.json" \
+        "grep '$_FP_DDL' schema.sql" "$LP4262_WIN"
+
+    for _d in "$LP4262_EXTRA" "$LP4262_TIER" "$LP4262_WIN"; do
+        [[ -n "$_d" && "$_d" != "/" && -d "$_d/.git" ]] && rm -rf "$_d"
+    done
+fi
+
+# =========================================================================
+# repo#907: an inherited CDPATH must not change a verdict
+# =========================================================================
+# From the main checkout `git rev-parse --git-common-dir` prints a RELATIVE
+# path (`.git`), and the guard turns it into the main-checkout root with
+# `cd "<common>/.."`. Bash consults CDPATH for a relative operand whose first
+# component is not `.` or `..` (`.git/..` qualifies) and, when an entry
+# locates it, echoes the directory it entered. With a CDPATH holding `.`
+# (`export CDPATH=.:~` is a common login-shell setting) each such root came
+# back as TWO newline-joined lines, no containment test matched, and three
+# verdicts failed OPEN:
+#
+#   _WT_MAIN_ROOT / _WT_MAIN_ROOT_LOGICAL   a Bash write into the main checkout was allowed
+#   _stash_common_parent                    the main-checkout stash-recovery ask was skipped
+#   force-op family root (detached reset)   the carve-out no longer saw that the cwd IS the main checkout
+#
+# Every case injects CDPATH per invocation -- the hook reads its own
+# environment -- so nothing here depends on an ambient value. `.` locates
+# the operand on bash 3.2.57 and 5.2; an empty entry (`:`) does not echo
+# there, so that case is a regression guard rather than a reproduction.
+echo -e "${YELLOW}--- inherited CDPATH (repo#907) ---${NC}"
+
+# Main checkout plus ONE managed linked worktree. With exactly two
+# `git worktree list` entries a stash recovery misfiled under "linked
+# worktree" falls through every ask (three entries would still ask, under
+# the wrong reason), which is the fail-open shape.
+CDP907_BASE=$(mktemp -d 2>/dev/null)
+CDP907_MAIN="$CDP907_BASE/main"
+mkdir -p "$CDP907_MAIN"
+git -C "$CDP907_MAIN" init -q >/dev/null 2>&1
+_wc_git -C "$CDP907_MAIN" commit -q --allow-empty -m init >/dev/null 2>&1
+git -C "$CDP907_MAIN" update-ref refs/remotes/origin/main HEAD >/dev/null 2>&1
+CDP907_WT="$CDP907_MAIN/.loom/worktrees/issue-1"
+_wc_git -C "$CDP907_MAIN" worktree add -q -b feature/issue-1 "$CDP907_WT" >/dev/null 2>&1
+printf '# Loom-managed worktree marker\n# Issue: 1\n# Branch: feature/issue-1\n' > "$CDP907_WT/.loom-managed"
+git -C "$CDP907_MAIN" update-ref refs/remotes/origin/feature/issue-1 HEAD >/dev/null 2>&1
+CDP907_PHYS="$(cd "$CDP907_MAIN" && pwd -P)"
+
+# -- write confinement, cwd = the main checkout (the relative-common-dir shape) --
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH=:" \
+    "$CDP907_MAIN" "CDPATH=:" 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH" 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with an absolute CDPATH" \
+    "$CDP907_MAIN" "CDPATH=/tmp" 'echo hi > out.log'
+# Every write idiom the confinement block judges, relative or absolute: a
+# malformed root misses all of them alike.
+for _c907_cmd in 'echo x >> out.log' 'echo x | tee out.log' 'sed -i s/a/b/ out.log' \
+                 'cp /tmp/src.txt out.log' 'mv /tmp/src.txt out.log' 'mkdir -p new-dir' \
+                 'echo x > ./out.log' 'echo x > src/f' 'cp /tmp/a '"$CDP907_MAIN"'/src/f'; do
+    assert_wc deny "#907 ($_c907_cmd): a write into the main checkout denies with CDPATH=." \
+        "$CDP907_MAIN" "CDPATH=." "$_c907_cmd"
+done
+# From the linked worktree's cwd the common dir is already absolute; the
+# verdict must be the same either way.
+assert_wc deny "#907: an absolute write into the main checkout denies from the worktree cwd with CDPATH=." \
+    "$CDP907_WT" "CDPATH=." "echo x > $CDP907_MAIN/evil.sh"
+
+# -- no behaviour change outside the main checkout --
+assert_wc allow "#907: a relative write inside the worktree allows with CDPATH=." \
+    "$CDP907_WT" "CDPATH=." 'echo x > ./scratch.txt'
+assert_wc allow "#907: a write into the worktree from the main checkout allows with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." "echo x > $CDP907_WT/scratch.txt"
+assert_wc allow "#907: a /tmp write from the main checkout allows with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'echo x > /tmp/cdp907-scratch.txt'
+
+# -- the resolved roots are single-line: the deny decision log's context field
+# -- carries both spellings the containment test compares against. `|| true`
+# -- on the read: an allow writes no log, and under `set -euo pipefail` the
+# -- failed tail would abort the suite instead of recording this one FAIL.
+TOTAL=$((TOTAL + 1))
+_c907_log=$(mktemp -d 2>/dev/null)/decisions.log
+make_input 'echo hi > out.log' "$CDP907_MAIN" | \
+    env CDPATH=. REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$_c907_log" "$GUARD" >/dev/null 2>&1 || true
+_c907_ctx="$(tail -1 "$_c907_log" 2>/dev/null | jq -r '.context // empty' 2>/dev/null || true)"
+rm -rf "$(dirname "$_c907_log")"
+if [[ "$_c907_ctx" == "wtMainRoot=$CDP907_PHYS wtMainRootLogical="* && "$_c907_ctx" != *$'\n'* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #907: wtMainRoot/wtMainRootLogical are single-line in the deny context under CDPATH=."
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #907: wtMainRoot/wtMainRootLogical are single-line in the deny context under CDPATH=."
+    echo -e "       Got context: ${_c907_ctx:-<empty>}"
+fi
+
+# -- stash scope: cwd is the main checkout, so the recovery ask is the
+# -- MAIN-checkout one --
+assert_wc ask "#907: 'git stash pop' in the main checkout asks with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'git stash pop'
+assert_wc_reason "#907: the CDPATH=. stash ask names the MAIN checkout" \
+    "$CDP907_MAIN" "CDPATH=." 'git stash pop' "in the MAIN checkout"
+assert_wc ask "#907: 'git stash pop' in the main checkout asks with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH" 'git stash pop'
+
+# -- force-op family: a detached MAIN checkout carrying a sentinel at its own
+# -- toplevel is exactly what the managed-worktree carve-out must refuse --
+_c907_protected="LOOM_FORCE_SCOPE=protected"
+git -C "$CDP907_MAIN" checkout -q --detach >/dev/null 2>&1 || true
+: > "$CDP907_MAIN/.loom-managed"
+assert_wc ask "#907: a detached MAIN checkout's 'git reset --hard origin/main' asks with CDPATH=." \
+    "$CDP907_MAIN" "$_c907_protected CDPATH=." 'git reset --hard origin/main'
+assert_wc ask "#907: a detached MAIN checkout's 'git reset --hard origin/main' asks with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH $_c907_protected" 'git reset --hard origin/main'
+# The genuine carve-out -- a detached managed worktree resetting to its own
+# branch -- must keep allowing.
+git -C "$CDP907_WT" checkout -q --detach >/dev/null 2>&1 || true
+assert_wc allow "#907: a detached managed worktree's recovery reset still allows with CDPATH=." \
+    "$CDP907_WT" "$_c907_protected CDPATH=." 'git reset --hard origin/feature/issue-1'
+
+git -C "$CDP907_MAIN" worktree remove --force "$CDP907_WT" >/dev/null 2>&1 || true
+rm -rf "$CDP907_BASE"
+echo ""
+
+# =========================================================================
+echo -e "${YELLOW}--- repo#944: process substitution inner commands are judged as segments ---${NC}"
+# =========================================================================
+#
+# Process substitutions (`<(cmd)` and `>(cmd)`) are executed by the shell
+# regardless of the outer command that consumes them. Previously only the
+# special-case `>(tee ...)` form (whitespace-separated) was scanned; any
+# other inner write idiom (`cp`, `mv`, `sed -i`, `mkdir`, `touch`, `>`,
+# `<(tee ...)`, or glued `x>(...)`) escaped worktree confinement.
+read -r WTC944_MAIN WTC944_WT <<< "$(make_wt_confinement_repo)"
+
+assert_deny_tag_target() {
+    local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_target="$5"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision got_tag got_ctx
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || got_tag=""
+    got_ctx=$(tail -1 "$log" 2>/dev/null | jq -r '.context // ""' 2>/dev/null) || got_ctx=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]] \
+       && { [[ "$got_ctx" == *" target=${want_target}" ]] || [[ "$got_ctx" == *" target=${want_target} "* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected: deny / tag '$want_tag' / target '$want_target'"
+        echo -e "       Got: '$decision' / tag '$got_tag' / ctx '$got_ctx'"
+    fi
+}
+
+# ---- (a) The reported reproduction rows (issue #944): every inner write
+# ---- idiom denies with worktree-write-confinement naming the exact path.
+assert_deny_tag_target "#944: 'cat <(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cat <(tee <main>/evil.sh)' denies naming real path" \
+    "cat <(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x>(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "ls x>(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x >(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "ls x >(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x>(sed -i s/a/b/ <main>/note.txt)' denies naming real path" \
+    "ls x>(sed -i s/a/b/ $WTC944_MAIN/note.txt)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/note.txt"
+assert_deny_tag_target "#944: 'ls x>(mkdir <main>/d935)' denies naming real path" \
+    "ls x>(mkdir $WTC944_MAIN/d935)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/d935"
+assert_deny_tag_target "#944: 'ls x>(tee <main>/evil.sh)' denies naming real path" \
+    "ls x>(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944 control: 'cp /tmp/src.txt <main>/evil.sh' denies naming real path" \
+    "cp /tmp/src.txt $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+
+# ---- (b) Additional inner idioms, multi-command bodies, nesting, quotes, cwd.
+assert_deny_tag_target "#944: 'echo x >(tee <main>/evil.sh)' denies naming real path" \
+    "echo x >(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: redirect inside '<(...)' denies naming real path (no trailing ')')" \
+    "cat <(echo x > $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: semicolon list inside '<(...)' denies naming real path" \
+    "cat <(echo x; cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: pipeline inside '<(...)' denies naming real path" \
+    "cat <(echo x | tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: touch inside '<(...)' denies naming real path" \
+    "cat <(touch $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: mv inside '<(...)' denies naming real path" \
+    "cat <(mv /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: nested process substitution denies naming real path" \
+    "cat <(cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh))" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution inside '\$(...)' denies naming real path" \
+    "echo \"\$(cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh))\"" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: '\$(...)' write inside '<(...)' denies naming real path" \
+    "cat <(echo \"\$(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\")" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution inside backticks denies naming real path" \
+    "echo \"\`cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\`\"" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: unclosed '<(' fails closed naming real path" \
+    "cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: inner '(...)' before ';' inside '<(...)' does not end body early" \
+    "cat <( (echo hi); cp /tmp/src.txt $WTC944_MAIN/evil.sh )" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: double-quoted ')' inside '<(...)' does not end body early" \
+    "cat <(echo \"a)b\" && cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: single-quoted ')' inside '<(...)' does not end body early" \
+    "cat <(echo 'a)b' && cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: ANSI-C quoted escaped quote does not swallow following '<(...)'" \
+    "cat \$'a\\'b' <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: '<(echo hi)' as first arg to cp still denies destination in main" \
+    "cp <(echo hi) $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: single-word '<(cat)' as first arg to cp still denies destination in main" \
+    "cp <(cat) $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution before 'cd /tmp' is judged in pre-cd cwd" \
+    "cat <(echo hi > evil.sh); cd /tmp" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cd /tmp' inside first '<(...)' does not leak to second '<(...)'" \
+    "diff <(cd /tmp; echo hi > ok.txt) <(echo hi > evil.sh)" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cd <main>' inside '<(...)' denies inner relative write" \
+    "cat <(cd $WTC944_MAIN; echo hi > evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: outer variable assignment resolves inside '<(...)'" \
+    "V=\"$WTC944_MAIN\"; cat <(cp /tmp/src.txt \"\$V/evil.sh\")" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: literal backslash inside single quotes does not hide following '<(...)'" \
+    "echo 'a\\' <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+
+# ---- (c) repo#785 allow regressions + safe in-worktree / /tmp / quoted cases.
+assert_allow "#944 (#785 regression): 'ls >(true)' allows" \
+    "ls >(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls 2>(true)' allows" \
+    "ls 2>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'diff <(a) <(b)' allows" \
+    "diff <(a) <(b)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls >>(true)' allows" \
+    "ls >>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls &>(true)' allows" \
+    "ls &>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls >(true) >/dev/null' allows" \
+    "ls >(true) >/dev/null" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): '>(true) cd /tmp' allows" \
+    ">(true) cd /tmp" "$WTC944_MAIN"
+assert_allow "#944: process substitution writing inside acting worktree allows" \
+    "cat <(cp /tmp/src.txt $WTC944_WT/ok.sh)" "$WTC944_WT"
+assert_allow "#944: process substitution writing to /tmp allows" \
+    "cat <(echo hi > /tmp/loom-944-scratch.txt)" "$WTC944_MAIN"
+assert_allow "#944: process substitution after 'cd /tmp' inherits /tmp cwd and allows" \
+    "cd /tmp; cat <(echo hi > ok.txt)" "$WTC944_MAIN"
+assert_allow "#944: double-quoted '<(...)' is literal text and allows" \
+    "echo \"cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\"" "$WTC944_WT"
+assert_allow "#944: single-quoted '<(...)' is literal text and allows" \
+    "echo 'cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)'" "$WTC944_WT"
+assert_allow "#944: ANSI-C quoted '<(...)' is literal text and allows" \
+    "cat \$'<(cp /tmp/src.txt $WTC944_MAIN/evil.sh)'" "$WTC944_WT"
+assert_allow "#944: double-quoted '>(...)' is literal text and allows" \
+    "echo \"ls x>(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\"" "$WTC944_WT"
+assert_allow "#944: '< <(cmd)' stdin redirection from process substitution allows" \
+    "tee /tmp/loom-944-ok.txt < <(echo hi)" "$WTC944_MAIN"
+
+rm -rf "$WTC944_MAIN"
+echo ""
+
+# =========================================================================
+# #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
+# =========================================================================
+assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
+    "aws iam delete-user --user-name bob"
+assert_ask "#914: aws iam delete-access-key asks" \
+    "aws iam delete-access-key --access-key-id AKIAIOSFODNN7EXAMPLE"
+assert_ask "#914: 'sudo aws iam delete-role' asks" \
+    "sudo aws iam delete-role --role-name admin"
+# Quote-aware / case-insensitive: the catastrophic tier this entry left scanned
+# a dequoted copy case-insensitively, so these spellings were hard denies on
+# main. They run as the same command, so they must ask, never allow (review
+# of #919).
+assert_ask "#914: aws iam \"delete-user\" (double-quoted subcommand) asks" \
+    'aws iam "delete-user" --user-name bob'
+assert_ask "#914: aws iam 'delete-user' (single-quoted subcommand) asks" \
+    "aws iam 'delete-user' --user-name bob"
+assert_ask "#914: aws iam \"delete\"-user (quoted prefix) asks" \
+    'aws iam "delete"-user --user-name bob'
+assert_ask "#914: sudo aws iam \"delete-user\" asks" \
+    'sudo aws iam "delete-user" --user-name bob'
+assert_ask "#914: upper-case AWS IAM DELETE-USER asks" \
+    'AWS IAM DELETE-USER --user-name bob'
+assert_ask "#914: aws iam delete\\-user (backslash-escaped) asks" \
+    'aws iam delete\-user --user-name bob'
+# Command-position coverage: the old unanchored catastrophic entry hard-denied
+# subshells, substitutions, backticks and path-qualified invocations, so they
+# must still ask (under the default config) and never fall to allow (review of
+# #919, second pass).
+assert_ask "#914: subshell (aws iam delete-user) asks" \
+    '(aws iam delete-user --user-name bob)'
+assert_ask "#914: subshell with quoted subcommand asks" \
+    '(aws iam "delete-user" --user-name bob)'
+assert_ask "#914: subshell with upper-case spelling asks" \
+    '(AWS IAM DELETE-USER --user-name bob)'
+assert_ask "#914: command substitution with upper-case spelling asks" \
+    'echo $(AWS IAM DELETE-USER --user-name bob)'
+assert_ask "#914: backtick substitution with upper-case spelling asks" \
+    'echo `AWS IAM DELETE-USER --user-name bob`'
+assert_ask "#914: path-qualified aws with quoted subcommand asks" \
+    '/usr/local/bin/aws iam "delete-user" --user-name bob'
+assert_ask "#914: ./aws iam delete-user asks" \
+    './aws iam delete-user --user-name bob'
+assert_ask "#914: sudo /usr/bin/aws iam delete-user asks" \
+    'sudo /usr/bin/aws iam delete-user --user-name bob'
+# The ungated opt-out promise: guards.cloudCli:false never silences IAM deletion,
+# in any command position.
+for _914_iam_form in '(aws iam delete-user --user-name bob)' \
+                     'echo $(aws iam delete-user --user-name bob)' \
+                     'echo `aws iam delete-user --user-name bob`' \
+                     'cat <(aws iam delete-user --user-name bob)' \
+                     'echo hi >(aws iam delete-user --user-name bob)' \
+                     'if (aws iam delete-user --user-name bob); then echo ok; fi' \
+                     'echo y | (aws iam delete-user --user-name bob)' \
+                     '/usr/local/bin/aws iam delete-user --user-name bob'; do
+    assert_ask_env "#914: REPO_GUARD_CLOUD=0 still asks for '$_914_iam_form'" \
+        "REPO_GUARD_CLOUD=0" "$_914_iam_form"
+done
+# Prose that merely mentions the phrase is not a command position.
+assert_allow "#914: jq prose mentioning aws iam delete-user stays allowed" \
+    "jq -n '{cmd:\"aws iam delete-user\"}'"
+assert_allow "#914: sed pattern mentioning aws iam delete stays allowed" \
+    "sed -n '/aws iam delete/p' file.txt"
+# (The default config still asks via the toggle-gated cloud-cli substring entry;
+# with the cloud toggle off, only the ungated IAM entry could ask, and it must
+# not match a different binary.)
+assert_allow_env "#914: myaws iam delete-user (different binary) is not the ungated IAM ask" \
+    "REPO_GUARD_CLOUD=0" 'myaws iam delete-user --user-name bob'
+assert_allow "#914: aws iam list-users stays allowed" \
+    'aws iam list-users'
+assert_allow "#914: quoted aws iam list-users prose stays allowed" \
+    'echo "aws iam list-users"'
+
+assert_deny_reason_matches "#914: an Azure delete after IAM denies" \
+    "aws iam delete-user --user-name bob && az group delete --name rg1 --yes" "cloud resource deletion: az delete"
+assert_deny_reason_matches "#914: a Google Cloud delete before IAM denies" \
+    "gcloud compute instances delete vm1 && aws iam delete-user --user-name bob" "cloud resource deletion: gcloud delete"
+assert_deny_reason_matches "#914: a lifecycle command after IAM denies" \
+    "aws iam delete-user --user-name bob && halt" "system lifecycle command: halt"
+assert_deny_env "#914: a later read-tree deny outranks IAM confirmation" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "aws iam delete-user --user-name bob && git read-tree HEAD"
+assert_deny_env "#914: read-tree before IAM also denies" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "git read-tree HEAD; aws iam delete-user --user-name bob"
+
+TOTAL=$((TOTAL + 1))
+_914_iam_out=$(run_guard 'aws iam delete-user --user-name bob')
+_914_iam_reason=$(echo "$_914_iam_out" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+if echo "$_914_iam_out" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
+   [[ "$_914_iam_reason" == *"requires confirmation"* && "$_914_iam_reason" != *"REPO_GUARD_CLOUD=0"* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #914: the IAM confirmation offers no toggle (it is ungated)"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #914: the IAM confirmation offers no toggle (it is ungated)"
+    echo -e "       Got: $_914_iam_out"
+fi
+
+# <command> -> "<decision> <pattern>" from the decision log's last record
+_914_logged_decision() {
+    local log_dir log
+    log_dir=$(mktemp -d 2>/dev/null)
+    log="$log_dir/decisions.log"
+    make_input "$1" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" >/dev/null 2>&1 || true
+    tail -1 "$log" 2>/dev/null | jq -r '"\(.decision) \(.pattern)"' 2>/dev/null || true
+    rm -rf "$log_dir"
+}
+_914_log_expect=(
+    "az group delete --name rg1 --yes|deny lifecycle-or-cloud-delete"
+    "aws iam delete-user --user-name bob|ask ask:(^|[;&|(\`[:space:]])([^[:space:];&|(\`\"']+/)?aws iam delete"
+    "aws iam delete-user --user-name bob && halt|deny lifecycle-or-cloud-delete"
+)
+for _914_row in "${_914_log_expect[@]}"; do
+    TOTAL=$((TOTAL + 1))
+    _914_cmd="${_914_row%%|*}"
+    _914_want="${_914_row#*|}"
+    _914_got="$(_914_logged_decision "$_914_cmd")"
+    if [[ "$_914_got" == "$_914_want" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: #914: decision log records '$_914_want' for '$_914_cmd'"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: #914: decision log records '$_914_want' for '$_914_cmd'"
+        echo -e "       Got: ${_914_got:-<no record>}"
+    fi
+done
+echo ""
 
 # =========================================================================
 # Summary

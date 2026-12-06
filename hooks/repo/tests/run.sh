@@ -15,6 +15,12 @@
 # to the headline aggregate, so a miswired block can never make the headline
 # diverge from the breakdown (repo#44). Currently delegated:
 # test-guard-destructive.sh (the full guard regression suite),
+# test-guard-destructive-force-scope.sh (the force-op scope family ported from
+# the Loom guard, in its own file),
+# test-guard-destructive-filesink-heredoc.sh (file-write heredocs vs. the
+# catastrophic scan, loom#9870, and the floor's awk independence),
+# test-guard-destructive-primary-checkout.sh (primary-checkout mutation guard,
+# loom#13589 / loom#16469),
 # test-session-start-handoff.sh, test-install-claude-md-markers.sh,
 # test-install-sidecar-untracking.sh, test-install-guard-coexistence.sh,
 # test-install-codex-skill.sh,
@@ -84,6 +90,12 @@ fi
 
 PASS=0
 FAIL=0
+
+# Neutralize ambient Loom agent-step markers so inline smoke cases (e.g.
+# `git commit -m ...` in $WORK_REPO, a primary checkout) test the non-agent
+# default even when run inside a Loom-dispatched session (loom#15496).
+unset LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKSPACE \
+      REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION
 
 # A scratch git repo used as `cwd` so the hook's REPO_ROOT resolution and
 # config-file reads have somewhere to land.
@@ -198,7 +210,6 @@ expect deny  "rm -rf /etc (top-level)"        "$WORK_REPO" "rm -rf /etc"
 expect deny  "rm -rf /tmp/.. (traversal)"     "$WORK_REPO" "rm -rf /tmp/.."
 expect deny  "force-push main"                "$WORK_REPO" "git push --force origin main"
 expect deny  "force-push -f master"           "$WORK_REPO" "git push -f origin master"
-expect deny  "aws iam delete"                 "$WORK_REPO" "aws iam delete-role --role-name admin"
 expect deny  "aws cloudformation delete-stack" "$WORK_REPO" "aws cloudformation delete-stack --stack-name prod"
 expect deny  "aws s3 rb"                       "$WORK_REPO" "aws s3 rb s3://my-bucket"
 expect deny  "fork bomb"                       "$WORK_REPO" ':(){ :|:& };:'
@@ -220,7 +231,13 @@ expect ask   "git push --force (no branch)"    "$WORK_REPO" "git push --force"
 expect ask   "git reset --hard"                "$WORK_REPO" "git reset --hard HEAD~1"
 expect ask   "git clean -fd"                   "$WORK_REPO" "git clean -fd"
 expect ask   "kubectl delete"                  "$WORK_REPO" "kubectl delete pod mypod"
-expect ask   "docker rm"                       "$WORK_REPO" "docker rm mycontainer"
+# docker rm is narrowed to its volume-destroying variant (loom#5823): a bare
+# `docker rm <container>` only removes container instances, so it no longer asks.
+expect allow "docker rm (bare, loom#5823)"       "$WORK_REPO" "docker rm mycontainer"
+expect ask   "docker rm -v (volumes)"            "$WORK_REPO" "docker rm -v mycontainer"
+# gh release delete stays an ungated ask; delete-asset no longer false-asks (loom#5260).
+expect ask   "gh release delete" "$WORK_REPO" "gh release delete v1.0"
+expect allow "gh release delete-asset (loom#5260)" "$WORK_REPO" "gh release delete-asset v1.0 a.tar.gz -y"
 expect ask   "cat ~/.ssh/id_rsa"               "$WORK_REPO" "cat ~/.ssh/id_rsa"
 # gh pr close is reversible -> allowed by default, ask is opt-IN (loom#3757).
 expect allow "gh pr close (reversible, default)" "$WORK_REPO" "gh pr close 42"
@@ -228,6 +245,7 @@ expect ask   "gh pr close w/ reversibleGh opt-in" "$WORK_REPO" REPO_GUARD_REVERS
 # aws read-only verbs no longer prompt (verb-narrowed cloud asks, loom#3593).
 expect allow "aws s3 ls (read-only)"           "$WORK_REPO" "aws s3 ls"
 expect ask   "aws s3 cp (mutating)"            "$WORK_REPO" "aws s3 cp ./f s3://b/f"
+expect ask   "aws iam delete"                 "$WORK_REPO" "aws iam delete-role --role-name admin"
 
 echo "-- allow (safe) --"
 expect allow "ls -la"                          "$WORK_REPO" "ls -la"
@@ -253,7 +271,7 @@ expect deny  "REPO_GUARD_SQL=1 forces on"      "$WORK_REPO" REPO_GUARD_SQL=1 "ps
 echo "-- toggle: cloud guard off --"
 expect allow "REPO_GUARD_CLOUD=0 aws ec2 terminate" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws ec2 terminate-instances --instance-ids i-1"
 expect allow "REPO_GUARD_CLOUD=0 az group delete"   "$WORK_REPO" REPO_GUARD_CLOUD=0 "az group delete --name rg1 --yes"
-expect deny  "REPO_GUARD_CLOUD=0 keeps aws iam delete" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
+expect ask   "REPO_GUARD_CLOUD=0 keeps aws iam delete an ask" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
 
 echo "-- toggle via config file (.claude/skills/repo/config.json) --"
 CFG_REPO="$(mktemp -d)"
@@ -319,6 +337,109 @@ else
     PASS=$((PASS + GD_PASS))
     FAIL=$((FAIL + GD_FAIL))
     record_suite "test-guard-destructive.sh" "$GD_PASS" "$GD_FAIL" "full regression"
+fi
+
+# force-scope: a scope family ported from the Loom guard, in its own file so it stays
+# runnable standalone (./hooks/repo/tests/test-guard-destructive-force-scope.sh).
+echo
+echo "-- test-guard-destructive-force-scope.sh (delegated suite) --"
+FO_TEST="$TESTS_DIR/test-guard-destructive-force-scope.sh"
+if [[ ! -f "$FO_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-guard-destructive-force-scope.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-guard-destructive-force-scope.sh" "$FO_TEST"
+else
+    FO_OUT="$(bash "$FO_TEST" 2>&1)"
+    FO_STATUS=$?
+    FO_PASS="$(suite_count Passed "$FO_OUT")"
+    FO_FAIL="$(suite_count Failed "$FO_OUT")"
+    if ! [[ "$FO_PASS" =~ ^[0-9]+$ && "$FO_FAIL" =~ ^[0-9]+$ ]]; then
+        FO_PASS=0
+        FO_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-destructive-force-scope.sh" "$FO_STATUS"
+        strip_ansi "$FO_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$FO_STATUS" -ne 0 || "$FO_FAIL" -ne 0 ]]; then
+        [[ "$FO_FAIL" -eq 0 ]] && FO_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-destructive-force-scope.sh" "$FO_PASS" "$FO_FAIL" "$FO_STATUS"
+        print_failures "$FO_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-force-scope.sh" "$FO_PASS"
+    fi
+    PASS=$((PASS + FO_PASS))
+    FAIL=$((FAIL + FO_FAIL))
+    record_suite "test-guard-destructive-force-scope.sh" "$FO_PASS" "$FO_FAIL" "force-op scope: same-command \$NAME resolution"
+fi
+
+# Direct file-write heredocs vs. the catastrophic scan (loom#9870) and the
+# denial floor's independence from awk. Its own file, same delegation shape as
+# the full regression suite above.
+echo
+echo "-- test-guard-destructive-filesink-heredoc.sh (delegated suite) --"
+FS_TEST="$TESTS_DIR/test-guard-destructive-filesink-heredoc.sh"
+if [[ ! -f "$FS_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-guard-destructive-filesink-heredoc.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-guard-destructive-filesink-heredoc.sh" "$FS_TEST"
+else
+    FS_OUT="$(bash "$FS_TEST" 2>&1)"
+    FS_STATUS=$?
+    FS_PASS="$(suite_count Passed "$FS_OUT")"
+    FS_FAIL="$(suite_count Failed "$FS_OUT")"
+    if ! [[ "$FS_PASS" =~ ^[0-9]+$ && "$FS_FAIL" =~ ^[0-9]+$ ]]; then
+        FS_PASS=0
+        FS_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-destructive-filesink-heredoc.sh" "$FS_STATUS"
+        strip_ansi "$FS_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$FS_STATUS" -ne 0 || "$FS_FAIL" -ne 0 ]]; then
+        [[ "$FS_FAIL" -eq 0 ]] && FS_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-destructive-filesink-heredoc.sh" "$FS_PASS" "$FS_FAIL" "$FS_STATUS"
+        print_failures "$FS_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-filesink-heredoc.sh" "$FS_PASS"
+    fi
+    PASS=$((PASS + FS_PASS))
+    FAIL=$((FAIL + FS_FAIL))
+    record_suite "test-guard-destructive-filesink-heredoc.sh" "$FS_PASS" "$FS_FAIL" "file-write heredocs"
+fi
+
+# Primary-checkout mutation guard (loom#13589, ported in 2AMLogic/loom#16469):
+# default-off outside Loom agent steps; active when LOOM_SWEEP_ID /
+# LOOM_WORKTREE_PATH / LOOM_WORKSPACE is exported.
+echo
+echo "-- test-guard-destructive-primary-checkout.sh (delegated suite) --"
+PCM_TEST="$TESTS_DIR/test-guard-destructive-primary-checkout.sh"
+if [[ ! -f "$PCM_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-guard-destructive-primary-checkout.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-guard-destructive-primary-checkout.sh" "$PCM_TEST"
+else
+    PCM_OUT="$(bash "$PCM_TEST" 2>&1)"
+    PCM_STATUS=$?
+    PCM_PASS="$(suite_count Passed "$PCM_OUT")"
+    PCM_FAIL="$(suite_count Failed "$PCM_OUT")"
+    if ! [[ "$PCM_PASS" =~ ^[0-9]+$ && "$PCM_FAIL" =~ ^[0-9]+$ ]]; then
+        PCM_PASS=0
+        PCM_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-destructive-primary-checkout.sh" "$PCM_STATUS"
+        strip_ansi "$PCM_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$PCM_STATUS" -ne 0 || "$PCM_FAIL" -ne 0 ]]; then
+        [[ "$PCM_FAIL" -eq 0 ]] && PCM_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-destructive-primary-checkout.sh" "$PCM_PASS" "$PCM_FAIL" "$PCM_STATUS"
+        print_failures "$PCM_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-primary-checkout.sh" "$PCM_PASS"
+        strip_ansi "$PCM_OUT" | sed -n '/100 KB single-line substitution body/p'
+    fi
+    strip_ansi "$PCM_OUT" | sed -n '/^ *PASS: primary-checkout substr byte-walk/p'
+    PASS=$((PASS + PCM_PASS))
+    FAIL=$((FAIL + PCM_FAIL))
+    record_suite "test-guard-destructive-primary-checkout.sh" "$PCM_PASS" "$PCM_FAIL" "primary-checkout mutation guard"
 fi
 
 # The SessionStart handoff hook ships its own suite rather than inline cases:
