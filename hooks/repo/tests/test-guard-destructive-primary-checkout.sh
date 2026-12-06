@@ -1724,6 +1724,210 @@ assert_deny_env "cat: a double-quoted variable target stays outside the allowanc
 git checkout nosuchref
 EOF" "$PC_REPO"
 
+# --- repo#921: sanctioned comment writers and apostrophe-bearing --body ------
+# Same state as the #15504 block above. post-comment.sh, gh pr comment and
+# gh issue comment fed from stdin (`--body-file - <<'DELIM'`) and single-quoted
+# `--body` values carrying the `'"'"'` contraction idiom are inert
+# documentation; each new allowance is pinned by executable deny controls.
+post_comment_doc="./.loom/scripts/post-comment.sh 1 --body-file - <<'EOF'
+git commit -m z
+EOF"
+post_comment_table_doc="./.loom/scripts/post-comment.sh 1 --body-file - <<'EOF'
+| git commit -m z | deny |
+EOF"
+gh_pr_comment_stdin_doc="gh pr comment 7 --body-file - <<'EOF'
+git commit -m z
+EOF"
+gh_issue_comment_stdin_doc="gh issue comment 1 --body-file - <<'EOF'
+git commit -m z
+EOF"
+assert_allow_env "post-comment.sh stdin body contains a bare git commit line" "$AGENT" "$post_comment_doc" "$PC_REPO"
+assert_allow_env "post-comment.sh stdin body contains a git commit probe table row" "$AGENT" "$post_comment_table_doc" "$PC_REPO"
+assert_allow_env "post-comment.sh without the leading ./ reads a git commit line from stdin" "$AGENT" \
+    ".loom/scripts/post-comment.sh 1 --body-file - <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_allow_env "post-comment.sh stdin body with literal flags (--pr, --repo)" "$AGENT" \
+    "./.loom/scripts/post-comment.sh 7 --pr --repo owner/repo --body-file - <<'EOF'
+| git commit -m z | deny |
+EOF" "$PC_REPO"
+assert_allow_env "gh pr comment stdin body contains a bare git commit line" "$AGENT" "$gh_pr_comment_stdin_doc" "$PC_REPO"
+assert_allow_env "gh pr comment stdin body with literal --repo option" "$AGENT" \
+    "gh pr comment 7 --repo owner/repo --body-file - <<'EOF'
+| git commit -m z | deny |
+EOF" "$PC_REPO"
+assert_allow_env "gh issue comment stdin body contains a bare git commit line" "$AGENT" "$gh_issue_comment_stdin_doc" "$PC_REPO"
+assert_allow_env "gh issue comment stdin body with dash heredoc and double-quoted literal option" "$AGENT" \
+    "gh issue comment 1 --repo \"owner/repo\" --body-file - <<-'EOF'
+	git commit -m z
+	EOF" "$PC_REPO"
+
+# Apostrophe-bearing single-quoted --body values using the '"'"' idiom.
+assert_allow_env "gh issue create --body with '\"'\"' apostrophe carries a checkout example" "$AGENT" \
+    "gh issue create --title t --body 'it'\"'\"'s line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_allow_env "gh issue comment --body with '\"'\"' apostrophe carries a commit example" "$AGENT" \
+    "gh issue comment 1 --body 'it'\"'\"'s line one
+git commit -m z
+'" "$PC_REPO"
+assert_allow_env "gh pr create --body with multiple '\"'\"' apostrophes carries a checkout example" "$AGENT" \
+    "gh pr create --title t --body 'it'\"'\"'s don'\"'\"'t
+git checkout nosuchref
+'" "$PC_REPO"
+assert_allow_env "create-issue.sh --body with '\"'\"' apostrophe carries a checkout example" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body 'it'\"'\"'s line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_allow_env "gh issue comment --body with '\"'\"' apostrophe at word boundaries" "$AGENT" \
+    "gh issue comment 1 --body ''\"'\"'starts
+git commit -m z
+ends'\"'\"''" "$PC_REPO"
+
+# Deny controls for the new stdin-fed comment openers.
+assert_deny_env "post-comment.sh: commit chained on the opener line" "$AGENT" \
+    "./.loom/scripts/post-comment.sh 1 --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "gh pr comment: commit chained on the opener line" "$AGENT" \
+    "gh pr comment 7 --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "gh issue comment: commit chained with semicolon on the opener line" "$AGENT" \
+    "gh issue comment 1 --body-file - <<'EOF'; git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "post-comment.sh: checkout after the heredoc terminator" "$AGENT" \
+    "./.loom/scripts/post-comment.sh 1 --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "gh pr comment: checkout after the heredoc terminator" "$AGENT" \
+    "gh pr comment 7 --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "gh issue comment: checkout after the heredoc terminator" "$AGENT" \
+    "gh issue comment 1 --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "post-comment.sh: unquoted heredoc delimiter" "$AGENT" \
+    "./.loom/scripts/post-comment.sh 1 --body-file - <<EOF
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "gh pr comment: unquoted heredoc delimiter" "$AGENT" \
+    "gh pr comment 7 --body-file - <<EOF
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "gh issue comment: unquoted heredoc delimiter" "$AGENT" \
+    "gh issue comment 1 --body-file - <<EOF
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "post-comment.sh: heredoc fed to bash executes" "$AGENT" \
+    "bash <<'EOF'
+./.loom/scripts/post-comment.sh 1 --body-file -
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "gh pr comment: heredoc fed to python3 executes" "$AGENT" \
+    "python3 - <<'EOF'
+gh pr comment 7 --body-file -
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "gh issue comment: multiline bash -c argument executes" "$AGENT" \
+    "bash -c 'gh issue comment 1 --body-file - <<EOF
+y
+EOF
+git commit -m z'" "$PC_REPO"
+assert_deny_env "post-comment.sh: --body-file names a path, not stdin" "$AGENT" \
+    "./.loom/scripts/post-comment.sh 1 --body-file notes.md <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "gh pr comment: --body-file names a path, not stdin" "$AGENT" \
+    "gh pr comment 7 --body-file notes.md <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "gh issue comment: --body-file names a path, not stdin" "$AGENT" \
+    "gh issue comment 1 --body-file notes.md <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "post-comment.sh: command substitution in an option word stays visible" "$AGENT" \
+    "./.loom/scripts/post-comment.sh 1 --repo \"\$(git checkout nosuchref)\" --body-file - <<'EOF'
+y
+EOF" "$PC_REPO"
+assert_deny_env "post-comment.sh: backtick substitution in an option word stays visible" "$AGENT" \
+    "./.loom/scripts/post-comment.sh 1 --repo \"\`git checkout nosuchref\`\" --body-file - <<'EOF'
+y
+EOF" "$PC_REPO"
+assert_deny_env "gh pr comment: command substitution in an option word stays visible" "$AGENT" \
+    "gh pr comment 7 --repo \"\$(git checkout nosuchref)\" --body-file - <<'EOF'
+y
+EOF" "$PC_REPO"
+assert_deny_env "gh pr comment: backtick substitution in an option word stays visible" "$AGENT" \
+    "gh pr comment 7 --repo \"\`git checkout nosuchref\`\" --body-file - <<'EOF'
+y
+EOF" "$PC_REPO"
+assert_deny_env "gh issue comment: command substitution in an option word stays visible" "$AGENT" \
+    "gh issue comment 1 --repo \"\$(git checkout nosuchref)\" --body-file - <<'EOF'
+y
+EOF" "$PC_REPO"
+assert_deny_env "gh issue comment: backtick substitution in an option word stays visible" "$AGENT" \
+    "gh issue comment 1 --repo \"\`git checkout nosuchref\`\" --body-file - <<'EOF'
+y
+EOF" "$PC_REPO"
+assert_deny_env "post-comment.sh: a file write before it could replace its script" "$AGENT" \
+    "cat > .loom/scripts/post-comment.sh <<'EOF'
+x
+EOF
+./.loom/scripts/post-comment.sh 1 --body-file - <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "gh pr comment: a file write before it could replace gh" "$AGENT" \
+    "cat > gh <<'EOF'
+x
+EOF
+gh pr comment 7 --body-file - <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "post-comment.sh: reached through a path other than [.]/.loom/scripts/post-comment.sh" "$AGENT" \
+    "../.loom/scripts/post-comment.sh 1 --body-file - <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "post-comment.sh: missing numeric issue/PR argument" "$AGENT" \
+    "./.loom/scripts/post-comment.sh --body-file - <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "post-comment.sh: double-quoted variable argument stays outside the allowance" "$AGENT" \
+    "./.loom/scripts/post-comment.sh \"\$N\" --body-file - <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+assert_deny_env "gh pr comment: a '<' inside a quoted option word misplaces the delimiter read" "$AGENT" \
+    "gh pr comment 7 --repo 'a<<' --body-file - <<'EOF'
+git commit -m z
+EOF" "$PC_REPO"
+
+# Deny controls for the --body arm with apostrophe quoting.
+assert_deny_env "gh issue create --body: arbitrary double-quoted command substitution spliced into body" "$AGENT" \
+    "gh issue create --title t --body 'it'\"\$(git commit -m z)\"'s line one
+line two'" "$PC_REPO"
+assert_deny_env "gh issue create --body: arbitrary double-quoted text spliced into body is not admitted" "$AGENT" \
+    "gh issue create --title t --body 'it'\"not-a-quote\"'s line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_deny_env "gh issue create --body: backslash-escaped apostrophe is outside the '\"'\"' idiom" "$AGENT" \
+    "gh issue create --title t --body 'it'\''s line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_deny_env "gh issue comment --body: commit chained after apostrophe-bearing body" "$AGENT" \
+    "gh issue comment 1 --body 'it'\"'\"'s line one
+line two' && git commit -m x" "$PC_REPO"
+assert_deny_env "gh issue create --body: command substitution in double-quoted option word stays visible" "$AGENT" \
+    "gh issue create --title \"\$(git checkout nosuchref)\" --body 'it'\"'\"'s line one
+line two'" "$PC_REPO"
+assert_deny_env "gh issue comment --body: backtick in double-quoted option word stays visible" "$AGENT" \
+    "gh issue comment 1 --repo \"\`git checkout nosuchref\`\" --body 'it'\"'\"'s line one
+line two'" "$PC_REPO"
+
 assert_allow_env "worktree.sh invocation is allowed" "$AGENT" "./.loom/scripts/worktree.sh 5" "$PC_REPO"
 assert_allow_env "merge-pr.sh invocation is allowed" "$AGENT" "./.loom/scripts/merge-pr.sh 5" "$PC_REPO"
 assert_allow_env "resync-installed.sh invocation is allowed" "$AGENT" "./.loom/scripts/resync-installed.sh" "$PC_REPO"
