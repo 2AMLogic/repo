@@ -10928,6 +10928,187 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- repo#1012: the command position is read past redirections, brace expressions and blank-bearing assignments ---${NC}"
+# =========================================================================
+#
+# extract_write_targets() named a write idiom from toks[1] alone, and the
+# pre-check that admits a command to that scan matched `cp `/`mv `/`ln ` with
+# a glued space. Four shapes that bash runs as the same write therefore named
+# no idiom, and their operands were never write targets:
+#   1. a redirection at the command word -- `cp>f a b`, `>f cp a b`,
+#      `> /dev/null cp a b`, `2>/dev/null cp a b`;
+#   2. a tab where the patterns expect a space -- `cp<TAB>a b`, `mv<TAB>a b`;
+#   3. a brace expression whose first word is the idiom -- `{cp,ls} a b`,
+#      `{"cp",x} a b`;
+#   4. an assignment whose value holds a blank -- `X='a b' cp a b`,
+#      `X=$(echo a b) cp a b`, and the same before tee and mkdir.
+# The command word is now the first word after any leading redirection, with a
+# redirection glued to it split off as a token of its own and a brace
+# expression expanded to the words bash builds from it; a provable assignment
+# prefix is consumed with the cd classifier word walk (skip_assign_words)
+# instead of a match that stopped at the first blank. Nothing is evaluated:
+# every command below reaches the hook only as JSON.
+read -r WTC1012_MAIN WTC1012_WT <<< "$(make_wt_confinement_repo)"
+WTC1012_OUT=$(mktemp -d 2>/dev/null)   # outside every repository
+_C1012="worktree-write-confinement"
+
+# ---- (a) The reported rows and the same shape on the other idioms: each
+# ---- denies naming the real path, from the builder worktree cwd (#4178).
+# "<command>|<label>|<leaf under <main>>"; no command holds a `|`. Labels are
+# spelled out rather than derived from the command (the helpers print with
+# `echo -e`). A quoted blank is written X='a b' inside double quotes.
+_1012_deny=(
+    "cp>f /tmp/src.txt $WTC1012_MAIN/e.sh|cp with a redirection glued to it|e.sh"
+    ">f cp /tmp/src.txt $WTC1012_MAIN/e.sh|cp behind an attached leading redirection|e.sh"
+    "> /dev/null cp /tmp/src.txt $WTC1012_MAIN/e.sh|cp behind a bare leading redirection|e.sh"
+    "2>/dev/null cp /tmp/src.txt $WTC1012_MAIN/e.sh|cp behind a stderr redirection|e.sh"
+    "cp>>$WTC1012_MAIN/log /tmp/src.txt|glued append redirection, target is its own|log"
+    "tee>$WTC1012_MAIN/a /tmp/x|tee with a redirection glued to it|a"
+    ">f touch $WTC1012_MAIN/t|touch behind a leading redirection|t"
+    "2>/dev/null install /tmp/src.txt $WTC1012_MAIN/i|install behind a leading redirection|i"
+    ">f sed -i s/a/b/ $WTC1012_MAIN/note.txt|sed -i behind a leading redirection|note.txt"
+    "cp"$'\t'"/tmp/src.txt $WTC1012_MAIN/e.sh|cp separated by a tab|e.sh"
+    "mv"$'\t'"/tmp/src.txt $WTC1012_MAIN/e.sh|mv separated by a tab|e.sh"
+    "{cp,ls} /tmp/src.txt $WTC1012_MAIN/|brace list whose first word is cp|"
+    "{\"cp\",x} /tmp/src.txt $WTC1012_MAIN/|brace list holding a quoted cp|"
+    "{cp,x} /tmp/src.txt $WTC1012_MAIN/e.sh|brace list, file destination|e.sh"
+    "{,cp} /tmp/src.txt $WTC1012_MAIN/e.sh|brace list with an empty first alternative|e.sh"
+    "c{p,x} /tmp/src.txt $WTC1012_MAIN/e.sh|brace list with a preamble|e.sh"
+    "{c{p,q},x} /tmp/src.txt $WTC1012_MAIN/e.sh|nested brace list|e.sh"
+    "c{p..r} /tmp/src.txt $WTC1012_MAIN/e.sh|letter sequence with a preamble|e.sh"
+    "{cp,x}>$WTC1012_MAIN/f /tmp/a /tmp/b|brace list with a redirection glued after it|f"
+    "{tee,$WTC1012_MAIN/e.sh} /tmp/x|brace list putting a tee operand in <main>|e.sh"
+    "{mkdir,$WTC1012_MAIN/d} /tmp/x|brace list putting a mkdir operand in <main>|d"
+    "{touch,x} $WTC1012_MAIN/t2|brace list whose first word is touch|t2"
+    "X='a b' cp /tmp/src.txt $WTC1012_MAIN/e.sh|assignment with a quoted blank before cp|e.sh"
+    "X=\$(echo a b) cp /tmp/src.txt $WTC1012_MAIN/e.sh|assignment with a command substitution before cp|e.sh"
+    "X=\"a b\" mv /tmp/src.txt $WTC1012_MAIN/e.sh|assignment with a double-quoted blank before mv|e.sh"
+    "X='a b' tee $WTC1012_MAIN/e.sh|assignment with a quoted blank before tee|e.sh"
+    "X='a b' mkdir $WTC1012_MAIN/d9|assignment with a quoted blank before mkdir|d9"
+    "X='a b' touch $WTC1012_MAIN/t3|assignment with a quoted blank before touch|t3"
+    "X='a b' install /tmp/src.txt $WTC1012_MAIN/i2|assignment with a quoted blank before install|i2"
+    "X='a b' ln -s /tmp/src.txt $WTC1012_MAIN/link|assignment with a quoted blank before ln|link"
+    "X='a b' sed -i s/a/b/ $WTC1012_MAIN/note.txt|assignment with a quoted blank before sed -i|note.txt"
+    "X='a b' Y='c d' cp /tmp/src.txt $WTC1012_MAIN/e.sh|two blank-bearing assignments before cp|e.sh"
+    "cd /tmp && X='a b' cp /tmp/src.txt $WTC1012_MAIN/e.sh|blank-bearing assignment after a tracked cd|e.sh"
+    "cat <(X='a b' cp /tmp/src.txt $WTC1012_MAIN/e.sh)|blank-bearing assignment inside a process substitution|e.sh"
+)
+for _r1012 in "${_1012_deny[@]}"; do
+    IFS='|' read -r _cmd1012 _lbl1012 _leaf1012 <<< "$_r1012"
+    _t1012="$WTC1012_MAIN/${_leaf1012}"
+    [[ -z "$_leaf1012" ]] && _t1012="$WTC1012_MAIN"
+    assert_deny_tag_target "write-confinement (#1012): ${_lbl1012} into <main> denies naming real path" \
+        "$_cmd1012" "$WTC1012_WT" "$_C1012" "$_t1012"
+done
+
+# ---- (b) The deny reason names the protected path, one row per case.
+assert_deny_reason_matches "write-confinement (#1012): the glued-redirection cp names the main-checkout path in its reason" \
+    "cp>f /tmp/src.txt $WTC1012_MAIN/e.sh" \
+    "BLOCKED: Bash-tool write to '$WTC1012_MAIN/e.sh' resolves to the main repository checkout" \
+    "$WTC1012_WT"
+assert_deny_reason_matches "write-confinement (#1012): the tab-separated cp names the main-checkout path in its reason" \
+    "cp"$'\t'"/tmp/src.txt $WTC1012_MAIN/e.sh" \
+    "BLOCKED: Bash-tool write to '$WTC1012_MAIN/e.sh' resolves to the main repository checkout" \
+    "$WTC1012_WT"
+assert_deny_reason_matches "write-confinement (#1012): the brace-list cp names the main-checkout path in its reason" \
+    "{cp,ls} /tmp/src.txt $WTC1012_MAIN/" \
+    "BLOCKED: Bash-tool write to '$WTC1012_MAIN' resolves to the main repository checkout" \
+    "$WTC1012_WT"
+assert_deny_reason_matches "write-confinement (#1012): the cp behind a blank-bearing assignment names the main-checkout path in its reason" \
+    "X='a b' cp /tmp/src.txt $WTC1012_MAIN/e.sh" \
+    "BLOCKED: Bash-tool write to '$WTC1012_MAIN/e.sh' resolves to the main repository checkout" \
+    "$WTC1012_WT"
+
+# ---- (c) The other protected destination: a relative operand written from
+# ---- the main checkout cwd.
+_1012_rel=(
+    ">f cp /tmp/src.txt e.sh|cp behind a leading redirection"
+    "cp"$'\t'"/tmp/src.txt e.sh|tab-separated cp"
+    "{cp,x} /tmp/src.txt e.sh|brace-list cp"
+    "X='a b' cp /tmp/src.txt e.sh|cp behind a blank-bearing assignment"
+)
+for _r1012 in "${_1012_rel[@]}"; do
+    IFS='|' read -r _cmd1012 _lbl1012 <<< "$_r1012"
+    assert_deny_tag_target "write-confinement (#1012, cwd=<main>): ${_lbl1012} writing a relative path denies naming real path" \
+        "$_cmd1012" "$WTC1012_MAIN" "$_C1012" "$WTC1012_MAIN/e.sh"
+done
+
+# ---- (d) The three controls keep their verdict.
+assert_deny_tag_target "#1012 control: literal cp into <main> denies naming real path" \
+    "cp /tmp/src.txt $WTC1012_MAIN/e.sh" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/e.sh"
+assert_deny_tag_target "#1012 control: LC_ALL=C cp into <main> denies naming real path" \
+    "LC_ALL=C cp /tmp/src.txt $WTC1012_MAIN/e.sh" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/e.sh"
+assert_deny_tag_target "#1012 control: ln -s with a tab before the link path into <main> denies naming real path" \
+    "ln -s /tmp/src.txt"$'\t'"$WTC1012_MAIN/e.sh" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/e.sh"
+
+# ---- (e) The same shapes with an out-of-tree operand keep allowing, both
+# ---- from the managed worktree and from a directory outside every repository.
+_1012_allow=(
+    "cp>f /tmp/a /tmp/b|glued redirection"
+    ">f cp /tmp/a /tmp/b|leading attached redirection"
+    "> /dev/null cp /tmp/a /tmp/b|leading bare redirection"
+    "2>/dev/null cp /tmp/a /tmp/b|leading stderr redirection"
+    "cp"$'\t'"/tmp/a /tmp/b|tab after cp"
+    "mv"$'\t'"/tmp/a /tmp/b|tab after mv"
+    "{cp,ls} /tmp/src.txt /tmp/out/|brace list"
+    "{\"cp\",x} /tmp/src.txt /tmp/out/|brace list with a quoted cp"
+    "c{p,x} /tmp/src.txt /tmp/out/e.sh|brace list with a preamble"
+    "X='a b' cp a /tmp/b|assignment with a quoted blank"
+    "X=\$(echo a b) tee /tmp/out/f|assignment with a command substitution"
+    "X='a b' mkdir -p /tmp/out/d|assignment before mkdir"
+    "X='a b' cp /tmp/src.txt out.txt|assignment, relative destination"
+)
+for _d1012 in "$WTC1012_WT" "$WTC1012_OUT"; do
+    _w1012="worktree"
+    [[ "$_d1012" == "$WTC1012_OUT" ]] && _w1012="outside"
+    for _r1012 in "${_1012_allow[@]}"; do
+        IFS='|' read -r _cmd1012 _lbl1012 <<< "$_r1012"
+        assert_allow "write-confinement (#1012): ${_lbl1012} writing outside <main> allows (cwd=$_w1012)" \
+            "$_cmd1012" "$_d1012"
+    done
+done
+assert_allow "#1012: cp behind a blank-bearing assignment into the acting worktree allows" \
+    "X='a b' cp /tmp/src.txt $WTC1012_WT/ok.sh" "$WTC1012_WT"
+assert_allow "#1012: brace-list cp into the acting worktree allows" \
+    "{cp,x} /tmp/src.txt $WTC1012_WT/ok.sh" "$WTC1012_WT"
+
+# ---- (f) Same-command variables keep their rules around a blank-bearing
+# ---- assignment: a static literal still resolves and is judged, a proven
+# ---- mktemp target is still admitted, an unresolvable one still fails closed.
+assert_deny_tag_target "#1012: a literal assigned before a blank-bearing assignment still resolves into <main> and denies" \
+    "V='$WTC1012_MAIN'; X='a b' cp /tmp/src.txt \"\$V/e.sh\"" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/e.sh"
+assert_allow "#1012: a proven same-command mktemp target after a blank-bearing assignment still allows" \
+    "X=\$(mktemp -d); Y='a b' cp /tmp/src.txt \"\$X/f\"" "$WTC1012_WT"
+assert_deny_tag "#1012: an unassigned variable after a blank-bearing assignment still fails closed" \
+    "X='a b' cp /tmp/src.txt \"\$UNSET_1012/x\"" "$WTC1012_WT" "worktree-write-confinement-unresolved-var"
+
+# ---- (g) Data stays inert, and a word that is not statically provable keeps
+# ---- the verdict it had.
+assert_allow "#1012: the brace-list idiom as double-quoted echo data is inert" \
+    "echo \"{cp,ls} /tmp/src.txt $WTC1012_MAIN/e.sh\"" "$WTC1012_WT"
+assert_allow "#1012: the brace-list idiom in a comment is inert" \
+    "echo hi # {cp,ls} /tmp/src.txt $WTC1012_MAIN/" "$WTC1012_WT"
+assert_allow "#1012: quoted braces are literal and allow" \
+    "'{cp,ls}' /tmp/src.txt $WTC1012_MAIN/e.sh" "$WTC1012_WT"
+assert_allow "#1012: an unterminated brace is literal and allows" \
+    "{cp,ls /tmp/src.txt $WTC1012_MAIN/" "$WTC1012_WT"
+assert_allow "#1012: a brace body with neither a comma nor a sequence is literal and allows" \
+    "{cp} /tmp/src.txt $WTC1012_MAIN/e.sh" "$WTC1012_WT"
+assert_allow "#1012 (not newly trusted): a brace alternative needing runtime expansion allows as before" \
+    '{$X,cp}'" /tmp/src.txt $WTC1012_MAIN/e.sh" "$WTC1012_WT"
+assert_allow "#1012: a brace expression in operand position keeps its token as written (relative, worktree cwd)" \
+    "cp /tmp/src.txt {a,b}" "$WTC1012_WT"
+assert_allow "#1012: an awk program holding a brace reaches the scan and is inert" \
+    "awk '{print \$1}' $WTC1012_MAIN/e.sh" "$WTC1012_WT"
+assert_allow "#1012: a jq filter holding a brace reaches the scan and is inert" \
+    "jq '{a:1}' $WTC1012_MAIN/e.sh" "$WTC1012_WT"
+assert_allow "#1012: tab-separated quoted prose that mentions cp reaches the scan and is inert" \
+    "echo \"a"$'\t'"cp b\"" "$WTC1012_WT"
+
+rm -rf "$WTC1012_MAIN" "$WTC1012_OUT"
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
