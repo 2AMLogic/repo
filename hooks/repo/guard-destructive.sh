@@ -17147,6 +17147,7 @@ resolve_primary_mutations() {
     # Join the directory on the skipped path with the one left by the fallback.
     # A redirected fallback keeps its success requirement even when paths agree.
     function pcm_or_cwd(skipped, fallback,    dest, literal) {
+        if (substr(skipped, 1, 1) == PCM_COND) skipped = substr(skipped, 2)
         dest = (substr(fallback, 1, 1) == PCM_COND ? substr(fallback, 2) : fallback)
         if (dest == skipped) return fallback
         literal = pcm_word(dest, "literal")
@@ -17206,7 +17207,7 @@ resolve_primary_mutations() {
     # cut back by the parens it closes. A pipeline element or a backgrounded
     # list is a child environment too: the cwd it leaves is not kept.
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, cond, run, held, skipped_cwd) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, cond, run, held) {
         ne = 0
         if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         t = s
@@ -17252,9 +17253,8 @@ resolve_primary_mutations() {
             # the cd is relied on runs in that directory throughout.
             run = scope; held = 0
             cond = (substr(cwd, 1, 1) == PCM_COND)
-            skipped_cwd = (cond ? substr(cwd, 2) : cwd)
             if (cond) {
-                cwd = skipped_cwd
+                cwd = substr(cwd, 2)
                 run = cwd "\037" state[2] "\037" state[3]
                 if (before == "&&" || before == "|") {
                     if (PO[i]) scope = run
@@ -17317,7 +17317,7 @@ resolve_primary_mutations() {
             if (cd_cwd != "") probe_after_cd = 1
             else can_probe = (can_probe && (next_op == "&&" || (next_op == ";" && !probe_after_cd)) &&
                               pcm_probe_readonly(seg))
-            if (before == "||" && !PO[i]) nctx = pcm_or_cwd(skipped_cwd, nctx)
+            if (before == "||" && !PO[i]) nctx = pcm_or_cwd(state[1], nctx)
             pcm_shell_selectors(bodyseg, state, definite)
             if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
             # What a segment left behind stays as conditional as the cd it ran on.
