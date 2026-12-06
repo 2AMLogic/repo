@@ -7719,10 +7719,12 @@ mark_expandable_dollars() {
 # to the literal `$X`/`~` and still resolves as a plain relative path,
 # exactly as today (#4382 / #4921 contracts preserved).
 #
-# Returns 0 when every quote in the token is balanced (the caller may use
+# Returns 0 when every quote in the token is closed (the caller may use
 # _UNQUOTED_TARGET). Returns 1 on an unterminated quote — the caller MUST
 # then fall back to the raw, quote-preserved token, so an unbalanced quote
 # can only ever keep today's verdict, never widen a deny into an allow.
+# Quotes are tracked per shell level, so a quoted `$( … )` holding a nested
+# double-quoted string is closed, not unterminated (#1049).
 # =============================================================================
 # =============================================================================
 # resolve_stash_cwd — the effective cwd a `git stash pop/drop/clear` runs in.
@@ -7981,9 +7983,56 @@ strip_target_quoting() {
 #   $1  raw token (quote characters preserved verbatim, per qsplit's contract)
 #   $2  text substituted for each EXPANDABLE `$`; empty keeps the `$` literal
 #
-# Sets _SCANNED_TOKEN. Returns 0 when every quote was closed, 1 when the token
-# ended inside an unterminated quote (callers decide the fallback; no caller
-# may treat an unterminated quote as license to widen an allow).
+# Sets _SCANNED_TOKEN. Returns 0 when the token did not end inside an open
+# quote, 1 when it did (callers decide the fallback; no caller may treat an
+# unterminated quote as license to widen an allow).
+#
+# Quoting is tracked PER SHELL LEVEL (repo#1049). bash parses the body of a
+# command substitution — `$( … )` or `` ` … ` `` — as a command of its own,
+# so quotes inside it open and close independently of the enclosing word and
+# the enclosing quote state resumes when the substitution closes:
+#
+#   "/tmp/a $(echo "it's") b"    ONE balanced double-quoted word; bash writes
+#                                /tmp/a it's b — the apostrophe is data inside
+#                                the substitution's own "…"
+#
+# A single flat walk read the inner `"` as closing the outer span and the
+# apostrophe as opening a single-quoted run that never closes. It reported an
+# unterminated quote, strip_target_quoting() kept the RAW token, and because
+# that token starts with `"` rather than `/` an absolute path was classified
+# RELATIVE and cwd-joined. From a main-checkout cwd a /tmp scratch write was
+# then denied as a write into the main checkout, and from a worktree cwd a
+# target whose literal root IS the main checkout was allowed as a
+# worktree-relative one.
+#
+# Entering a substitution pushes the enclosing level's quote flags, paren
+# depth and backtick flag (one `_stq_f` frame each) and the body starts with
+# a clean state; its closing delimiter pops the frame. `pd` is the paren
+# depth of the innermost open `$( … )`: a paren counts only there, and only
+# outside quotes at that level. `bt` is set inside a backtick body, whose
+# closing backtick bash finds with a RAW scan — a backtick ends the body even
+# where the body's own quotes are open, and a backslash before `$`, `` ` ``,
+# `\` or `"` only shields that character; the body is parsed only afterwards,
+# with that same fresh state.
+#
+# Deliberately still static, and fail-closed where static is not enough:
+#   - an OPEN QUOTE at the innermost level is reported (return 1), so
+#     genuinely incomplete input keeps the caller's raw-token fallback. A
+#     frame still on the stack is not: it means the token was CUT inside a
+#     substitution (extract_write_targets() hands over just
+#     `"/tmp/a $(echo "$(echo` for `"/tmp/a $(echo "$(echo "it's")") b"`),
+#     and _SCANNED_TOKEN is then a quote-removed PREFIX of the real word —
+#     it classifies the word's literal root more truly than the raw token,
+#     which a leading quote makes look relative;
+#   - `$( … )` closes at the first unquoted `)` of its own depth. A `)` the
+#     real parser treats as punctuation — a `case` pattern's `)` — can end
+#     the body early; the rest is then scanned with the enclosing state,
+#     exactly as the flat walk scanned it, so that shape keeps its previous
+#     verdict (where a substitution really ends is #942 / #967's question);
+#   - ANSI-C `$'…'` is not recognised (#966): the `$` is copied and the `'`
+#     opens an ordinary single-quoted run, as before;
+#   - `${ … }` is not a level of its own: its content is scanned with the
+#     enclosing state, as before (#1078 tracks the `${X:-"it's"}` default).
 # =============================================================================
 _SCANNED_TOKEN=""
 _scan_token_quoting() {
@@ -7995,9 +8044,35 @@ _scan_token_quoting() {
     # does not scope-isolate that particular check across sibling functions.
     local _stq_out="" c
     local n=${#tok}
-    local i=0 in_s=0 in_d=0
+    local i=0 in_s=0 in_d=0 pd=0 bt=0 _stq_top=0
+    # One frame per open substitution: "<in_s> <in_d> <pd> <bt>" of the level
+    # it encloses, restored when the substitution closes.
+    local -a _stq_f=()
     while [[ $i -lt $n ]]; do
         c="${tok:i:1}"
+        # The raw scan of a backtick body: a backslash before `$`, `` ` ``,
+        # `\` or `"` only keeps that character from ending the body and is
+        # dropped, even inside the body's own quotes. A shielded backtick is
+        # data; the other three then follow the ordinary rules below.
+        if [[ $bt -eq 1 && "$c" == '\' ]]; then
+            case "${tok:i+1:1}" in
+                '$' | '\' | '"')
+                    i=$((i + 1))
+                    continue ;;
+                '`')
+                    _stq_out+="${tok:i+1:1}"
+                    i=$((i + 2))
+                    continue ;;
+            esac
+        fi
+        if [[ $bt -eq 1 && "$c" == '`' ]]; then
+            _stq_top=$(( ${#_stq_f[@]} - 1 ))
+            read -r in_s in_d pd bt <<< "${_stq_f[_stq_top]}"
+            unset '_stq_f[_stq_top]'
+            _stq_out+="$c"
+            i=$((i + 1))
+            continue
+        fi
         if [[ $in_s -eq 1 ]]; then
             # Inside '…': nothing expands; only the closing quote is special.
             if [[ "$c" == "'" ]]; then in_s=0; else _stq_out+="$c"; fi
@@ -8014,7 +8089,33 @@ _scan_token_quoting() {
                 i=$((i + 1))
                 [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
             '$')
-                if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
+                if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi
+                # `$( … )`: the body is parsed with a quote state of its own.
+                if [[ "${tok:i+1:1}" == '(' ]]; then
+                    _stq_f+=("$in_s $in_d $pd $bt")
+                    in_s=0; in_d=0; pd=1; bt=0
+                    _stq_out+='('
+                    i=$((i + 1))
+                fi ;;
+            '`')
+                # Old-style command substitution: same independent quote state.
+                _stq_f+=("$in_s $in_d $pd $bt")
+                in_s=0; in_d=0; pd=0; bt=1
+                _stq_out+="$c" ;;
+            '(')
+                # A paren inside this level's own "…" is data (#539).
+                [[ $in_d -eq 0 && $pd -gt 0 ]] && pd=$((pd + 1))
+                _stq_out+="$c" ;;
+            ')')
+                if [[ $in_d -eq 0 && $pd -eq 1 ]]; then
+                    # Closes the innermost `$( … )`: resume the enclosing state.
+                    _stq_top=$(( ${#_stq_f[@]} - 1 ))
+                    read -r in_s in_d pd bt <<< "${_stq_f[_stq_top]}"
+                    unset '_stq_f[_stq_top]'
+                elif [[ $in_d -eq 0 && $pd -gt 1 ]]; then
+                    pd=$((pd - 1))
+                fi
+                _stq_out+="$c" ;;
             *)
                 _stq_out+="$c" ;;
         esac

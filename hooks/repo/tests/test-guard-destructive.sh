@@ -5259,6 +5259,68 @@ assert_allow 'write-confinement (#293): cd "<worktree literal>" (quoted) + relat
 assert_deny_tag 'write-confinement (#293): cd <main literal> + relative write still denies' \
     "cd $WTC_MAIN && cp /tmp/generated.v evil.sh" "$WTC_WT" "worktree-write-confinement"
 
+# ---- (g) repo#1049: a quoted target whose command substitution holds a
+# ---- nested double-quoted string. `"/tmp/a $(echo "it's") b"` is ONE
+# ---- balanced double-quoted word: bash parses the body of `$( … )` with a
+# ---- quote state of its own and resumes the enclosing quotes at the `)`.
+# ---- The shared scanner behind strip_target_quoting() /
+# ---- mark_expandable_dollars() walked the token flat instead, so the inner
+# ---- `"` closed the outer span and the apostrophe opened a single-quoted
+# ---- run that never closed. It reported an unterminated quote, the
+# ---- classification fell back to the RAW token, and because that token
+# ---- starts with `"` rather than `/` an ABSOLUTE /tmp path was classed
+# ---- RELATIVE and cwd-joined. Each cwd exposes one half of the defect:
+# ---- from the MAIN checkout the fabricated location sits inside the main
+# ---- checkout and a /tmp scratch write was DENIED; from a worktree cwd a
+# ---- target whose literal root IS the main checkout was ALLOWED.
+assert_shell_accepts "write-confinement (#1049): the nested-quoted target is parseable (so the allow below matters)" \
+    'echo x > "/tmp/wtc-1049/a $(echo "it'"'"'s") b"'
+assert_shell_accepts "write-confinement (#1049): the backtick spelling of the same target is parseable" \
+    'echo x > "/tmp/wtc-1049/a `echo "it'"'"'s"` b"'
+# Dots in the mktemp path are ERE metacharacters; anchor the whole root.
+_re1049_main="${WTC_MAIN//./\\.}"
+for _c1049 in "$WTC_MAIN" "$WTC_WT"; do
+    _w1049="main"; [[ "$_c1049" == "$WTC_WT" ]] && _w1049="worktree"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): quoted /tmp target holding \$(echo \"it's\") allows" \
+        'echo x > "/tmp/wtc-1049/a $(echo "it'"'"'s") b"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): cp destination holding \$(echo \"it's\") allows" \
+        'cp /tmp/src.txt "/tmp/wtc-1049/a $(echo "it'"'"'s") b"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): quoted /tmp target holding \$(printf \"it's\") allows" \
+        'echo x > "/tmp/wtc-1049/a $(printf "it'"'"'s") b"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): backtick substitution holding \"it's\" allows" \
+        'echo x > "/tmp/wtc-1049/a `echo "it'"'"'s"` b"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): control, substitution with no nested string, still allows" \
+        'echo x > "/tmp/wtc-1049/a $(echo b c) d"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): quote state resumes at each of two nested closes" \
+        'echo x > "/tmp/wtc-1049/a $(echo "$(echo "it'"'"'s")") b"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): a paren inside the substitution's own double quotes is data" \
+        'echo x > "/tmp/wtc-1049/a $(echo "(") b"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): a paren inside the substitution's own single quotes is data" \
+        'echo x > "/tmp/wtc-1049/a $(echo '"'"')x'"'"') b"' "$_c1049"
+    assert_deny_tag "write-confinement (#1049, cwd=$_w1049): a main-checkout target with the same nested quoting denies" \
+        "echo x > \"$WTC_MAIN/a \$(echo \"it's\") b\"" "$_c1049" "worktree-write-confinement"
+    assert_deny_tag "write-confinement (#1049, cwd=$_w1049): an unassigned \$DEST still fails closed" \
+        'echo x > "$DEST/a b"' "$_c1049" "worktree-write-confinement-unresolved-var"
+    assert_deny_tag "write-confinement (#1049, cwd=$_w1049): an unassigned \$DEST before the substitution still fails closed" \
+        'echo x > "$DEST/a $(echo "it'"'"'s") b"' "$_c1049" "worktree-write-confinement-unresolved-var"
+done
+# The deny is now reached through the ABSOLUTE classification, not the
+# cwd-joined raw fallback: it names the target with its quotes removed,
+# <main>/a $(echo it's) b — no quote character between the main root and
+# `a`, and none around `it's`.
+assert_deny_reason_matches "write-confinement (#1049): the main-checkout deny names the unquoted absolute target" \
+    "echo x > \"$WTC_MAIN/a \$(echo \"it's\") b\"" \
+    "write to '${_re1049_main}/a \\\$\\(echo it's\\) b' resolves to the main repository checkout" "$WTC_MAIN"
+# Safety floor: genuinely INCOMPLETE input keeps today's verdict. A token
+# that ends inside an OPEN quote is still reported unterminated, the raw
+# token is kept, and (bash rejects the command anyway) a main-checkout cwd
+# still denies the relative fallback instead of promoting it to /tmp.
+assert_shell_rejects "write-confinement (#1049): a substitution left open inside its own quotes is not parseable" \
+    'echo x > "/tmp/wtc-1049/a $(echo "it'"'"'s'
+assert_deny_tag "write-confinement (#1049): an open inner quote keeps the raw fallback (main cwd denies)" \
+    'echo x > "/tmp/wtc-1049/a $(echo "it'"'"'s' "$WTC_MAIN" "worktree-write-confinement"
+unset _c1049 _w1049 _re1049_main
+
 # ---- Allow cases: writes that stay inside the acting worktree, or land
 # ---- somewhere this guard does not protect. ----
 assert_allow "write-confinement: absolute write inside the worktree itself allows" \
