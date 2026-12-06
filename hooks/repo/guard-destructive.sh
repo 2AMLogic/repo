@@ -8549,7 +8549,8 @@ function cd_seg_class(mseg,   off, cm, j) {
 # With first_seg and the segment kinds, read from that offset in the original buffer
 # through its first outer separator. SW_LAST includes all the inner fragments.
 # Expose unquoted grouping tokens and collect live arithmetic for path proofs.
-function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
+# With group_at, return the matching subshell close, or 0 if unproven.
+function shell_words(s, W, first_seg, kinds, group_at,   nesting, escaped_at, n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -8566,10 +8567,31 @@ function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q,
     inw = 0
     lvl = 0
     qs[0] = ""
-    for (i = (first_seg ? ml_segbeg[first_seg] : 1); i <= n; i++) {
+    for (i = (group_at ? group_at + 1 : (first_seg ? ml_segbeg[first_seg] : 1)); i <= n; i++) {
         c = substr(s, i, 1)
         nx = (i < n) ? substr(s, i + 1, 1) : ""
         q = qs[lvl]
+        if (group_at && q == "ansi") {
+            if (c == "\\") i++
+            else if (c == SQ) qs[lvl] = ""
+            continue
+        }
+        if (group_at && q == "") {
+            # Here-doc bodies and case patterns can contain unmatched parens.
+            if ((c == "<" && nx == "<") ||
+                (c == "c" && substr(s, i, 4) == "case" && substr(s, i + 4, 1) ~ /[ \t\n<>]/ &&
+                 substr(s, i - 1, 1) ~ /[ \t\n;&|()]/)) return 0
+            if (c == "#" && !lvl && substr(s, i - 1, 1) ~ /[ \t\n;&|()]/ && escaped_at != i - 1) {
+                while (i <= n && substr(s, i, 1) != "\n") i++
+                continue
+            }
+            if (c == "$" && nx == SQ) { qs[lvl] = "ansi"; i++; continue }
+            if (!lvl && c == "(") nesting++
+            if (!lvl && c == ")") {
+                if (!nesting) return i
+                nesting--
+            }
+        }
         if (first_seg) {
             # Comments, heredocs and case patterns inside a substitution
             # need shell grammar to distinguish data from a closing delimiter.
@@ -8601,7 +8623,7 @@ function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q,
         }
         inw = 1
         if (q == SQ) { if (c == SQ) qs[lvl] = ""; w = w c; continue }
-        if (c == "\\") { w = w c nx; i++; continue }
+        if (c == "\\") { escaped_at = i + 1; w = w c nx; i++; continue }
         if (c == BQ && lvl > 0 && kind[lvl] == "B" && q == "") { lvl--; w = w c; continue }
         if (q == DQ) {
             if (c == DQ) { qs[lvl] = ""; w = w c; continue }
@@ -8641,6 +8663,7 @@ function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q,
         }
         w = w c
     }
+    if (group_at) return 0
     if (inw) W[++cnt] = w
     # SW_OPEN: the segment ended inside a quote or substitution, so the last
     # word continues past it (the caller may rejoin following segments).
@@ -10884,7 +10907,8 @@ fi
 # <main>/b; }` began a segment whose first token was `{` and no idiom loop
 # above fired. The opener is peeled off the head of the segment before the
 # assignment scan and the closer off the token stream before the idiom
-# loops (GROUP OPENERS / group_closer_norm() in the END block).
+# loops. A proven subshell body inherits a copy of the parent bindings
+# through the child-shell queue. A brace group keeps the current bindings.
 #
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
@@ -11291,40 +11315,33 @@ extract_write_targets() {
     # command word it was missing, or judges the real destination instead of
     # `)`; the one deny that lifts is the phantom `)` target of
     # `( cd /tmp && cp /tmp/src.txt /tmp/dst )`.
-    function group_closer_norm(   k, j, t, mt) {
+    function group_closer_norm(   k, j, t, mt, n) {
         k = 0
         for (j = 1; j <= m; j++) {
             t = toks[j]
             mt = mtoks[j]
-            # The redirection of the group glued to its closer (`( … )>log`,
-            # `)2>err`, `){fd}>f`): the operator is a word of its own.
-            if (substr(t, 1, 1) == ")" && substr(t, 2, 1) ~ /[<>{}&0-9]/) { t = substr(t, 2); mt = substr(mt, 2) }
-            if (t == ")") continue
-            if (group_close_tail(t)) { t = substr(t, 1, length(t) - 1); mt = substr(mt, 1, length(mt) - 1) }
-            k++
-            toks[k] = t
+            if (match(t, /^\)+/) && (RLENGTH == length(t) || substr(t, RLENGTH + 1, 1) ~ /[<>{}&0-9]/)) {
+                n = RLENGTH
+                t = substr(t, n + 1); mt = substr(mt, n + 1)
+            }
+            n = group_close_tail(t)
+            if (n) { t = substr(t, 1, length(t) - n); mt = substr(mt, 1, length(mt) - n) }
+            if (t == "") continue
+            toks[++k] = t
             mtoks[k] = mt
         }
         for (j = m; j > k; j--) { delete toks[j]; delete mtoks[j] }
         return k
     }
-    # group_close_tail(tok) -- 1 when tok ends with a `)` that is neither
-    # quoted nor backslash-escaped and closes no bracket opened inside tok.
-    # Walks the word once with the quote rules mask_gt() uses (#548): an
-    # escaped quote opens nothing, `\"` does not close a double-quoted span,
-    # a single-quoted span ends at its next quote. Outside single quotes a
-    # `(` opens a bracket level -- plain, `$(`, `$((`, `<(`, `>(`, extglob --
-    # and a `)` closes one; inside double quotes only `$( … )` still nests.
-    # The last byte is the candidate and is not walked. A word left open at
-    # the end (an unterminated quote, an unclosed bracket) is not provable
-    # and returns 0.
-    function group_close_tail(tok,   n, i, c, q, dep) {
+    # Count the consecutive unmatched closing parentheses at the end of a
+    # word in one pass. Escaped, quoted and balanced parentheses are data.
+    function group_close_tail(tok,   n, i, c, q, dep, tail) {
         n = length(tok)
-        if (n < 1 || substr(tok, n, 1) != ")") return 0
-        if (bs_escaped(tok, n)) return 0
-        q = ""; dep = 0
-        for (i = 1; i < n; i++) {
+        if (substr(tok, n, 1) != ")") return 0
+        for (i = 1; i <= n; i++) {
             c = substr(tok, i, 1)
+            if (q == "" && c == ")" && !dep) { tail++; continue }
+            tail = 0
             if (q == SQ) { if (c == SQ) q = ""; continue }
             if (q == DQ) {
                 if (c == "\\") { i++; continue }
@@ -11338,15 +11355,15 @@ extract_write_targets() {
             if (c == "(") dep++
             else if (c == ")" && dep > 0) dep--
         }
-        return (q == "" && dep == 0)
+        return tail
     }
     function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
         eqpos = index(word, "=")
         if (eqpos < 2) return
         vname = substr(word, 1, eqpos - 1)
         vval = substr(word, eqpos + 1)
-        # Non-static RHS -> poison, never store. Checked on the raw value.
-        if (index(vval, BQ) > 0 || index(vval, "$") > 0) {
+        # An uncertain scope or a non-static RHS cannot prove a binding.
+        if (uncertain_group || index(vval, BQ) > 0 || index(vval, "$") > 0) {
             varmap[vname] = AMBIG
             return
         }
@@ -11363,6 +11380,13 @@ extract_write_targets() {
             return
         }
         varmap[vname] = vval
+    }
+    function group_position(s, i,   j, c) {
+        j = i - 1
+        while (j > 0 && substr(s, j, 1) ~ /[ \t]/) j--
+        if (!j) return 1
+        c = substr(s, j, 1)
+        return (c ~ /[;&|\n]/ || (c == "{" && j < i - 1)) && !bs_escaped(s, j)
     }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
@@ -11381,8 +11405,11 @@ extract_write_targets() {
     # data -- unlike `$(` and backticks, which still expand inside double
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
-        if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
+    # A parenthesized command in list position also runs in a child
+    # environment. Queue it through the same inheritance path as <(...).
+    # Keep its redirections in the parent, where their words expand.
+    function extract_child_shells(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, endpos, words, kinds, comment_end) {
+        if (!index(s, "(")) return s
         n = split(s, C, "")
         split("", kind)
         split("", qs)
@@ -11434,6 +11461,10 @@ extract_write_targets() {
                 i++
                 continue
             }
+            if (!dep && c == "#" && (i == 1 || C[i - 1] ~ /[ \t\n;&|()]/) && !bs_escaped(s, i - 1)) {
+                comment_end = i
+                while (comment_end <= n && C[comment_end] != "\n") comment_end++
+            }
             # Unquoted at current depth.
             if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
                 if (c == "$" && i < n && C[i + 1] == SQ) {
@@ -11459,6 +11490,23 @@ extract_write_targets() {
                         ps_start = i + 2
                     }
                     i += 2; continue
+                }
+                if (c == "(" && !dep && i > comment_end && C[i + 1] != "(" && group_position(s, i)) {
+                    endpos = shell_words(s, words, 0, kinds, i)
+                    if (endpos) {
+                        id = ++q_tail
+                        q_text[id] = substr(s, i + 1, endpos - i - 1)
+                        q_cwd[id] = curcwd
+                        q_group[id] = 1
+                        ps_owned[id] = 1
+                        out = out substr(s, out_start, i - out_start) ":" PSMARK id PSMARK
+                        out_start = endpos + 1
+                        i = out_start
+                        continue
+                    }
+                    # Keep scanning the original words if the boundary needs
+                    # more grammar. Bindings assigned here cannot prove paths.
+                    uncertain_group = 1
                 }
                 if (c == "(" && dep > 0) {
                     dep++; kind[dep] = "p"; qs[dep] = ""
@@ -11538,8 +11586,8 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        # repo#944: process the outer command buffer first, then each queued
-        # `<(...)` / `>(...)` process-substitution body in its own subshell
+        # Process the outer command first, then each queued process
+        # substitution or parenthesized group in its own subshell
         # (inheriting the enclosing segment-s cwd and varmap, with fresh
         # control-flow state so changes inside one subshell never leak).
         q_head = 1
@@ -11560,7 +11608,11 @@ extract_write_targets() {
 
         delete ps_owned
         ps_before = q_tail
-        out_buf = extract_proc_subst(cur_buf, ps_owned)
+        uncertain_group = 0
+        out_buf = extract_child_shells(cur_buf, ps_owned)
+        # Keep the group opener for the conservative grouped-cd classifier.
+        # The matching closer already delimited this queued body.
+        if (q_group[q_head - 1]) out_buf = "(" out_buf
         has_ps = (q_tail > ps_before)
 
         # Quote-aware segmentation (#3755), plus the FIRST command of every
@@ -12133,7 +12185,7 @@ extract_write_targets() {
                 # process substitution, not a redirect to a file named `(cmd)`,
                 # so the attached-form test above excludes it. Its inner
                 # command (tee, cp, mv, sed -i, mkdir, >, ...) is judged as
-                # its own segment stream via extract_proc_subst() above. (A
+                # its own segment stream via extract_child_shells() above. (A
                 # bare `>` followed by a separate `(x)` token is still judged
                 # as written by the bare-operator branch above.)
             }

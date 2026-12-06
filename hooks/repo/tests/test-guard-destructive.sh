@@ -278,10 +278,14 @@ assert_deny_reason_matches() {
     local cmd="$2"
     local pattern="$3"
     local cwd="${4:-$REPO_ROOT}"
-    TOTAL=$((TOTAL + 1))
 
-    local output reason
-    output=$(run_guard "$cmd" "$cwd") || true
+    local output reason status=0
+    output=$(run_guard "$cmd" "$cwd") || status=$?
+    if [[ -n ${5:-} && $status -eq 0 && -z $output ]]; then
+        echo -e "  ${YELLOW}XFAIL${NC}: $description ($5)"
+        return
+    fi
+    TOTAL=$((TOTAL + 1))
     reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
 
     if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
@@ -5342,20 +5346,15 @@ assert_deny_tag "issue #941: ( mkdir <main>/d941 ) denies" \
 assert_deny_reason_matches "issue #941: ( mkdir <main>/d941 ) names the directory" \
     "( mkdir $WTC_MAIN/d941 )" \
     "write to '$_M941/d941' resolves to the main repository checkout" "$WTC_WT"
-# The head of a backtick substitution reaches the scan as its own segment
-# and opens with the same `(cp`. The report's own row also has a `>` glued
-# to the operand in front of it, which is issue #935's (glued_gt_space()):
-# until that pass exists the destination arrives here as the one word
-# `<main>>out`, which does not lie inside the checkout, so that row denies
-# only once both fixes are in. The group half of it is pinned by the
-# backtick rows further down.
-if grep -q 'function glued_gt_space' "$GUARD" 2>/dev/null; then
-    assert_deny_reason_matches "issue #941: echo \`(cp <main>>out)\` (backtick head) denies and names the checkout" \
-        "echo \`(cp /tmp/src.txt $WTC_MAIN>out)\`" \
-        "write to '$_M941' resolves to the main repository checkout" "$WTC_WT"
-else
-    echo -e "  ${YELLOW}SKIP${NC}: issue #941: echo \`(cp <main>>out)\` denies -- needs the glued-operator pass of #935 (glued_gt_space) to read <main>>out as <main> plus a redirect"
-fi
+# The open #935 dependency can still produce a clean allow. Exercise the
+# acceptance case on every run. #972 tracks removing this exception.
+# Set REPO_GUARD_REQUIRE_941=1 to require the correct decision now.
+_group941_pending="tracked in #972, pending #935"
+if [[ ${REPO_GUARD_REQUIRE_941:-0} == 1 ]]; then _group941_pending=""; fi
+assert_deny_reason_matches "issue #941: grouped copy with attached redirect names the checkout" \
+    "echo \`(cp /tmp/src.txt $WTC_MAIN>out)\`" \
+    "write to '$_M941' resolves to the main repository checkout" "$WTC_WT" "$_group941_pending"
+unset _group941_pending
 # Control: the pipe already split this one into a `tee` segment.
 assert_deny_tag "issue #941 control: { echo x | tee <main>/evil.sh; } still denies" \
     "{ echo x | tee $WTC_MAIN/evil.sh; }" "$WTC_WT" "worktree-write-confinement"
@@ -5367,6 +5366,29 @@ assert_deny_reason_matches "issue #941: V=<main> assigned inside the group resol
     "write to '$_M941/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
 assert_deny_tag "issue #941: an assignment prefix on the write inside the group is stepped over: ( V=x cp /tmp/src.txt <main>/evil.sh )" \
     "( V=x cp /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+
+# Assignment scope is observable after the closing parenthesis. Brace
+# groups execute in the current shell and retain their assignments.
+assert_allow 'issue #941: a subshell reassignment preserves the outer path' \
+    'D=/tmp/outer; ( D=/tmp/inner ); touch "$D/file"' "$WTC_WT"
+assert_allow 'issue #941: nested subshells restore the enclosing binding' \
+    '( D=/tmp/outer; (D=/tmp/inner); touch "$D/file" )' "$WTC_WT"
+assert_deny_tag 'issue #941: a subshell-only binding is unresolved in the parent' \
+    '(D=/tmp/inner); touch "$D/file"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow 'issue #941: a quoted closing parenthesis does not end the assignment scope' \
+    'D=/tmp/outer; ( printf "%s" ")"; D=/tmp/inner ); touch "$D/file"' "$WTC_WT"
+assert_allow 'issue #941: a brace group shares its binding with the parent' \
+    '{ D=/tmp/outer; }; touch "$D/file"' "$WTC_WT"
+assert_allow 'issue #941: a subshell redirect uses the parent binding' \
+    'D=/tmp/outer; ( D=/tmp/inner ) > "$D/log"' "$WTC_WT"
+assert_deny_tag 'issue #941: a child binding cannot supply the group redirect' \
+    '( D=/tmp/inner ) > "$D/log"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow 'issue #941: spaced closing parentheses leave the copy destination intact' \
+    '( ( cp /tmp/src.txt /tmp/dst ) )' "$WTC_MAIN"
+assert_allow 'issue #941: adjacent closing parentheses leave the copy destination intact' \
+    '( ( cp /tmp/src.txt /tmp/dst ))' "$WTC_MAIN"
+assert_allow 'issue #941: adjacent closing parentheses can touch the destination and redirect' \
+    '( ( cp /tmp/src.txt /tmp/dst))>/tmp/log' "$WTC_MAIN"
 
 # ---- Out-of-tree groups keep allowing. Nothing here writes near the
 # ---- checkout, so a false deny on any of them would be a new regression. ----
