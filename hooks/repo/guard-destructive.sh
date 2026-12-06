@@ -1595,6 +1595,10 @@ resolve_default_branch() {
 # needs for the DOUBLE-quote check above) lives here too, for the same reason —
 # #453 needed it available to ml_segment(), which qsplit()-only placement
 # (its pre-#453 home) did not provide.
+# quote_modes() (the per-shell-level quote state the masking passes read,
+# repo#1028) and flat_modes() (the legacy walk it is intersected with on
+# unbalanced input) live here too: both share bs_escaped(), and every
+# mask_ws()/mask_gt() call site already prepends this string.
 # =============================================================================
 _ESCAPE_AWK='
 function bs_escaped(s, i,   bs, p) {
@@ -1787,6 +1791,175 @@ function trusted_close(s, n, ci, qc, dqc, d, dep0,   j) {
     }
     if (ci > 1 && substr(s, ci - 1, 1) == "\\") return 0
     return ci
+}
+# quote_modes(s, m) — fill m[i] with the quoting state of byte i of s the way
+# the shell reads it — tracked PER SHELL LEVEL (repo#1028):
+#   0  outside quotes        1  inside single quotes
+#   2  inside double quotes  3  inside a `$( … )`/backtick body that sits in a
+#                               QUOTED word (opaque to the outer shell)
+# Returns 0 when the walk ends outside every quote and substitution, 1 when
+# the buffer is UNBALANCED (it ends inside one). mask_ws()/mask_gt() (the
+# masking passes under extract_write_targets()) read m[] instead of each
+# running its own flat quote walk.
+#
+# WHY A LEVEL. A flat walk reads every quote byte of the command as one
+# sequence, but bash re-parses quoting from scratch inside every `$( … )` and
+# backtick substitution. qsplit() segments with that model, so for
+#   echo "$(echo "it<APOS>s")" ; cp /tmp/src.txt <main>/e.sh
+# (<APOS> is an apostrophe, spelled out because this awk program is itself
+# single-quoted) it emitted the right two segments — and masking then lost the
+# second one: the inner `"` read as the OUTER close, the apostrophe as the
+# opener of a single-quoted run nothing ever closes, and every space from there
+# to the end of the buffer was masked as quoted data. `cp` never became a
+# command word and the write into the main checkout ALLOWED. mask_gt() walked
+# the same way, so the `>` and `tee` spellings allowed too. It mis-read live
+# quoting in the other direction as well: `echo <APOS>a > b<APOS>` after that
+# shape false-denied from the main checkout on a phantom redirect. (repo#439
+# met the same flat walk on the appended substitution segments and answers it
+# by masking those in isolation; a write AFTER a closed substitution lives in
+# the outer stream, which is what this function fixes.)
+#
+# THE WALK is bash quoting, nothing more. qs[k] is the quote open at
+# substitution depth k (nothing, single or double); each opener parks the
+# enclosing state and its close resumes it:
+#   - between single quotes nothing expands: only the next single quote ends
+#     the span, so a `$(`/backtick there is literal text and never opens a
+#     level. (This is where the walk deliberately differs from subst_depth(),
+#     which is quote-blind at depth 0 because its own consumers want the
+#     conservative reading; here the exact reading is what keeps a later line
+#     after `echo <APOS>$(a<APOS> ` live.)
+#   - between double quotes a `$( )` or a backtick still expands and opens a
+#     level; a backslash-escaped quote is literal (#548);
+#   - unquoted, `$(` opens a paren level that its matching `)` closes (plain
+#     parentheses inside it nest, so `$(( … ))` and a subshell body balance),
+#     and a backtick opens a level the next unescaped backtick closes;
+#   - an UNCLOSED level or quote simply runs to the end of the string.
+#
+# STATE 3 — A SUBSTITUTION INSIDE A QUOTED WORD IS OPAQUE. bash never splits
+# a quoted word, not even at an unquoted space inside a `$( … )` it contains,
+# and the body is code for the INNER shell only. So when an opener is met while
+# its own level is inside quotes (state 1, 2 or 3), everything up to its close
+# — nested substitutions included — is held as data. That keeps the word ONE
+# token (the #436 token-integrity property: `"/tmp/out-$(echo $F | tr -d
+# x).json"`), where a per-level walk that resumed splitting inside the body
+# would shred it into a phantom target. An UNQUOTED substitution keeps the
+# token split it always had (state 0 at its opener: its body is walked
+# unquoted, exactly as the flat walk did).
+#
+# Nothing inside a held body is lost to the scan: every command a substitution
+# runs is re-emitted by subst_heads()/subst_inner() and masked in isolation
+# from an unquoted start (repo#439), which is the view its own shell has of it.
+#
+# UNBALANCED INPUT. bash rejects a command that ends inside a quote or a
+# `$( )`, so nothing in it executes — but this file pins fail-closed verdicts
+# for those shapes (repo#436), and a lexer this small can also read a construct
+# it does not model (an ANSI-C `$S…S`, a `case` pattern) as unbalanced. So the
+# callers never simply trust an unbalanced walk: they intersect it with the
+# legacy flat walk (flat_modes()), leaving a byte masked only where BOTH walks
+# mask it. Every token boundary and `>` the flat walk exposed stays exposed —
+# the old verdicts are a subset of the new ones — while the tail after a closed
+# quoted substitution is still read the exact way (the #1028 fix) even when
+# some later construct left the buffer unbalanced.
+#
+# DIRECTION. Against the flat walk this only unmasks bytes bash parses as live
+# code of the OUTER shell and masks bytes bash parses as data there. A byte
+# left UNMASKED is one the shell splits as a token boundary or reads as a `>`
+# operator, so unmasking can only EXPOSE a write idiom, never hide one. On
+# unbalanced input the intersection with flat_modes() keeps that property.
+function quote_modes(s, m,   n, i, c, lvl, k, o, qs, opq, kind, par, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)   # single quote
+    DQ = sprintf("%c", 34)   # double quote
+    BQ = sprintf("%c", 96)   # backtick
+    n = length(s)
+    split("", qs)            # qs[k]  — quote open at substitution depth k
+    split("", opq)           # opq[k] — that level sits inside a quoted word
+    split("", kind)          # kind[k] — "P" a `$( )` level, "B" a backtick one
+    split("", par)           # par[k] — plain parentheses open inside a "P" level
+    lvl = 0
+    qs[0] = ""
+    opq[0] = 0
+    for (i = 1; i <= n; i++) {
+        k = opq[lvl] ? 3 : (qs[lvl] == SQ ? 1 : qs[lvl] == DQ ? 2 : 0)
+        m[i] = k
+        c = substr(s, i, 1)
+        if (c == "\\" && qs[lvl] != SQ) {
+            # Outside single quotes a backslash makes the next byte literal.
+            if (i < n) { m[i + 1] = k; i++ }
+            continue
+        }
+        if (qs[lvl] == SQ) {
+            if (c == SQ) qs[lvl] = ""
+            continue
+        }
+        if (qs[lvl] == DQ && c == DQ) { qs[lvl] = ""; continue }
+        if (c == BQ) {
+            if (lvl > 0 && kind[lvl] == "B") { lvl--; continue }
+            o = (qs[lvl] != "" || opq[lvl]) ? 1 : 0
+            lvl++
+            kind[lvl] = "B"; qs[lvl] = ""; par[lvl] = 0; opq[lvl] = o
+            continue
+        }
+        if (c == "$" && i < n && substr(s, i + 1, 1) == "(") {
+            o = (qs[lvl] != "" || opq[lvl]) ? 1 : 0
+            lvl++
+            kind[lvl] = "P"; qs[lvl] = ""; par[lvl] = 0; opq[lvl] = o
+            m[i + 1] = k
+            i++
+            continue
+        }
+        if (qs[lvl] == DQ) continue
+        if (lvl > 0 && kind[lvl] == "P") {
+            if (c == "(") { par[lvl]++; continue }
+            if (c == ")") {
+                if (par[lvl] > 0) par[lvl]--
+                else lvl--
+                continue
+            }
+        }
+        if (c == SQ) qs[lvl] = SQ
+        else if (c == DQ) qs[lvl] = DQ
+    }
+    return (lvl > 0 || qs[lvl] != "") ? 1 : 0
+}
+# flat_modes(s, f, gt) — the quote state the masking passes used before
+# repo#1028: ONE flat walk with no notion of a shell level, kept only to
+# intersect an unbalanced quote_modes() walk with (see UNBALANCED INPUT above).
+# f[i] is 1 inside a single- or double-quoted span. Inside an unquoted
+# backtick span the two passes differed — mask_gt() (gt = 1) still masked a
+# `>` between the quotes the body itself opened, mask_ws() (gt = 0) copied the
+# body verbatim — and both behaviours are reproduced so the intersection
+# exposes exactly what each pass exposed before.
+function flat_modes(s, f, gt,   n, i, c, mode, bt, iq, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    n = length(s)
+    mode = 0
+    bt = 0
+    iq = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (mode == 0) {
+            if (c == BQ && !bs_escaped(s, i)) { bt = !bt; iq = ""; f[i] = 0; continue }
+            if (bt) {
+                if (gt) {
+                    if (c == iq && (c == SQ || !bs_escaped(s, i))) iq = ""
+                    else if (iq == "" && (c == SQ || c == DQ) && !bs_escaped(s, i)) iq = c
+                    f[i] = (iq != "") ? 1 : 0
+                } else {
+                    f[i] = 0
+                }
+                continue
+            }
+            if (c == SQ && !bs_escaped(s, i)) { mode = 1; f[i] = 0; continue }
+            if (c == DQ && !bs_escaped(s, i)) { mode = 2; f[i] = 0; continue }
+            f[i] = 0
+            continue
+        }
+        f[i] = 1
+        if (mode == 1) { if (c == SQ) mode = 0 }
+        else if (c == DQ && !bs_escaped(s, i)) mode = 0
+    }
 }
 '
 
@@ -8888,15 +9061,29 @@ cmd_has_unproven_cwd_change() {
 # a command that writes nothing to the filesystem (#4245; same failure class
 # as the #3755 qsplit()/#3679 strip_literal_text() quoting fixes above).
 #
-# mask_gt() walks the string tracking quote state (single-quoted,
-# double-quoted, unquoted) and replaces every `>` found INSIDE a quoted span
-# with SOH (0x01, a character that can never appear in a shell command and so
-# can never itself be mis-split into a phantom target). It otherwise returns
-# the input UNCHANGED byte-for-byte (same length, same whitespace positions),
-# so a caller can split both the original and the masked string on whitespace
-# and get IDENTICAL token boundaries — the masked tokens are used only to
-# DECIDE whether a token is a real (unquoted) redirection operator; the
-# ORIGINAL tokens are still used to extract the actual target text.
+# mask_gt() replaces every `>` found INSIDE a quoted span with SOH (0x01, a
+# character that can never appear in a shell command and so can never itself
+# be mis-split into a phantom target). It reads the quoting from the shared
+# quote_modes() (in _ESCAPE_AWK above) — PER SHELL LEVEL, exactly as bash
+# parses it — and otherwise returns the input UNCHANGED byte-for-byte (same
+# length, same whitespace positions), so a caller can split both the original
+# and the masked string on whitespace and get IDENTICAL token boundaries — the
+# masked tokens are used only to DECIDE whether a token is a real (unquoted)
+# redirection operator; the ORIGINAL tokens are still used to extract the
+# actual target text.
+#
+# SHELL LEVELS (repo#1028). Both masking passes used to run their own FLAT
+# quote walk over the whole buffer. That lost the write AFTER a closed
+# `$( )`: for `echo "$(echo "it's")" ; cp /tmp/src.txt <main>/e.sh` qsplit()
+# had already produced the right segments, but the walk read the inner `"` as
+# the outer close and the apostrophe as the opener of a single-quoted run
+# nothing closes, so the whole tail was masked as quoted data — `cp` was never
+# a command word, this pass masked the `>` spelling the same way, and both
+# wrote into the main checkout under an ALLOW. quote_modes() keeps one quote
+# state per substitution depth (an opener starts a fresh parse, its close
+# resumes the enclosing state, and a substitution inside a quoted word is
+# held as one opaque token); see its own header for that rule, for how an
+# unbalanced buffer stays fail-closed, and for the direction argument.
 #
 # ESCAPE PARITY (#548). This scan used to be deliberately escape-BLIND, on the
 # argument that its input has already been through other escape-blind passes and
@@ -8927,47 +9114,14 @@ cmd_has_unproven_cwd_change() {
 # mis-indexes.
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
-    SQ = sprintf("%c", 39)    # single quote
-    DQ = sprintf("%c", 34)    # double quote
+function mask_gt(s,   out, n, i, c, m, f, MASK) {
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted ">" (never a real char)
-    out = ""
     n = length(s)
-    i = 1
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
-    while (i <= n) {
+    if (quote_modes(s, m)) flat_intersect(s, m, f, 1)
+    out = ""
+    for (i = 1; i <= n; i++) {
         c = substr(s, i, 1)
-        if (mode == 0) {
-            if (c == "`" && !bs_escaped(s, i)) {
-                backtick = !backtick; inner_quote = ""; out = out c; i++; continue
-            }
-            if (backtick) {
-                if (c == inner_quote && (c == SQ || !bs_escaped(s, i))) inner_quote = ""
-                else if (inner_quote == "" && (c == SQ || c == DQ) && !bs_escaped(s, i)) inner_quote = c
-                out = out (inner_quote != "" && c == ">" ? MASK : c)
-                i++; continue
-            }
-            # An escaped quote is literal text, not an opener (#548).
-            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
-            if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
-            out = out c
-            i++
-            continue
-        }
-        if (mode == 1) {
-            # Single-quoted: only the matching quote ends the span, escaped or
-            # not -- a backslash between S...S is an ordinary literal byte.
-            if (c == SQ) { mode = 0; out = out c; i++; continue }
-            out = out (c == ">" ? MASK : c)
-            i++
-            continue
-        }
-        # mode == 2 (double-quoted): the matching quote ends the span unless it
-        # is backslash-escaped, in which case bash reads it as literal text and
-        # the span runs on (#548).
-        if (c == DQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
-        out = out (c == ">" ? MASK : c)
-        i++
+        out = out (c == ">" && m[i] != 0 ? MASK : c)
     }
     return out
 }
@@ -8991,8 +9145,9 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # a main-checkout DENY into an ALLOW (#4934).
 #
 # mask_ws() is the same masking technique as mask_gt() above (#4245), applied
-# to whitespace instead of `>`: it walks the string tracking quote state and
-# replaces every space/tab found INSIDE a quoted span with a placeholder
+# to whitespace instead of `>`: it reads the quoting from the same shared
+# quote_modes() (per shell level, repo#1028 — see the SHELL LEVELS note above)
+# and replaces every space/tab found INSIDE a quoted span with a placeholder
 # character that can never appear in real shell text (STX 0x02 for a masked
 # space, ETX 0x03 for a masked tab), so `split(seg, toks, /[ \t]+/)` never
 # splits inside a quoted span -- a quoted path containing spaces now yields
@@ -9021,49 +9176,26 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # parse_force_ops()) is untouched.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
-    SQ = sprintf("%c", 39)    # single quote
-    DQ = sprintf("%c", 34)    # double quote
-    SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
-    TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
-    out = ""
+# flat_intersect(s, m, f, gt) — an unbalanced buffer: keep a byte masked only
+# where the legacy flat walk (flat_modes(), in _ESCAPE_AWK above) masks it too.
+function flat_intersect(s, m, f, gt,   n, i) {
     n = length(s)
-    i = 1
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
-    while (i <= n) {
+    flat_modes(s, f, gt)
+    for (i = 1; i <= n; i++) if (f[i] == 0) m[i] = 0
+}
+function mask_ws(s,   out, n, i, c, m, f, SPMASK, TABMASK) {
+    SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
+    TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a masked tab
+    n = length(s)
+    if (quote_modes(s, m)) flat_intersect(s, m, f, 0)
+    out = ""
+    for (i = 1; i <= n; i++) {
         c = substr(s, i, 1)
-        if (mode == 0) {
-            if (c == "`" && !bs_escaped(s, i)) {
-                backtick = !backtick; out = out c; i++; continue
-            }
-            if (backtick) {
-                out = out c
-                i++; continue
-            }
-            # An escaped quote is literal text, not an opener (#548).
-            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
-            if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
-            out = out c
-            i++
-            continue
+        if (m[i] != 0) {
+            if (c == " ") c = SPMASK
+            else if (c == "\t") c = TABMASK
         }
-        if (mode == 1) {
-            # Single-quoted: only the matching quote ends the span, escaped or
-            # not -- a backslash between S...S is an ordinary literal byte.
-            if (c == SQ) { mode = 0; out = out c; i++; continue }
-            if (c == " ") { out = out SPMASK; i++; continue }
-            if (c == "\t") { out = out TABMASK; i++; continue }
-            out = out c
-            i++
-            continue
-        }
-        # mode == 2 (double-quoted): the matching quote ends the span unless it
-        # is backslash-escaped (#548).
-        if (c == DQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
-        if (c == " ") { out = out SPMASK; i++; continue }
-        if (c == "\t") { out = out TABMASK; i++; continue }
         out = out c
-        i++
     }
     return out
 }
@@ -11541,35 +11673,34 @@ extract_write_targets() {
         # copies verbatim (it finds the matching closing quote by index, not
         # by line), so by construction every "\n" surviving in its output
         # already sits OUTSIDE any then-open quote from the perspective of
-        # qsplit() itself -- but mask_ws() and mask_gt() do their own independent
-        # char-by-char quote tracking, and calling them per-SEGMENT (after
-        # `split($0, segs, "\n")`) resets that tracking to "unquoted" at every
-        # such newline, discarding the "still inside this quote" context a
-        # PRIOR segment established. A `>` sitting on the continuation line of
-        # an otherwise-inert multi-line double-quoted string is then
-        # misread as a live redirection operator, manufacturing a phantom
-        # write target for text that never reaches the shell as anything but
-        # quoted data (#5157). This is the direct multi-line analog of the
-        # single-line #4245 fix and the heredoc-body #5000 fix above --
-        # masking the WHOLE buffer once, before any "\n"-splitting happens,
-        # keeps quote state correctly threaded across every embedded newline,
-        # heredoc or not.
+        # qsplit() itself -- but mask_ws() and mask_gt() keep their own quote
+        # tracking (quote_modes(), per shell level -- repo#1028), and calling
+        # them per-SEGMENT (after `split($0, segs, "\n")`) resets that tracking
+        # to "unquoted" at every such newline, discarding the "still inside
+        # this quote" context a PRIOR segment established. A `>` sitting on the
+        # continuation line of an otherwise-inert multi-line double-quoted
+        # string is then misread as a live redirection operator, manufacturing
+        # a phantom write target for text that never reaches the shell as
+        # anything but quoted data (#5157). This is the direct multi-line
+        # analog of the single-line #4245 fix and the heredoc-body #5000 fix
+        # above -- masking the WHOLE buffer once, before any "\n"-splitting
+        # happens, keeps quote state correctly threaded across every embedded
+        # newline, heredoc or not.
         #
         # The subst_heads() segments are the ONE exception, and each is masked
-        # IN ISOLATION rather than threaded (repo#439). A head is a copy of
-        # text that ALSO appears inside the outer stream, so the outer stream-s
-        # quote state at its end says nothing about the head. Threading it
-        # through was an escape. For
-        #     echo "x $(echo "y<APOS>z" > <main>/e.sh) q"
-        # (<APOS> is an apostrophe, spelled out because this awk program is
-        # itself single-quoted) the outer segment reads, byte by byte, as `"x $(echo "` (closed) then
-        # an apostrophe that OPENS a single-quoted run the outer text never
-        # closes — so the mode carried into the appended head was "inside
-        # quotes", and the head-s own `>` was masked as data. The same applies
-        # head to head. Masking each head from an unquoted start is exactly
-        # the view the shell has of it (the substitution-s body is parsed by
-        # its own shell, from scratch). A head is never threaded INTO the outer
-        # stream either, because the outer stream is masked before any head.
+        # IN ISOLATION rather than threaded (repo#439). A head is a COPY of
+        # text that ALSO appears inside the outer stream, so whatever quote
+        # state the outer stream-s walk ends in says nothing about the head:
+        # threading it through was an escape (for `echo "x $(echo "y<APOS>z" >
+        # <main>/e.sh)" -- <APOS> is an apostrophe, spelled out because this
+        # awk program is itself single-quoted -- the mode carried into the
+        # appended head masked the head-s own `>` as data). Masking each head
+        # from an unquoted start is exactly the view the shell has of it (the
+        # substitution-s body is parsed by its own shell, from scratch) -- the
+        # same per-level rule quote_modes() applies inside the outer stream
+        # (repo#1028). The same applies head to head. A head is never threaded
+        # INTO the outer stream either, because the outer stream is masked
+        # before any head.
         wbuf = mask_ws(qbuf)
         gbuf = mask_gt(wbuf)
         $0 = qbuf
