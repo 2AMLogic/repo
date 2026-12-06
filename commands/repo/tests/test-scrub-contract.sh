@@ -298,9 +298,8 @@ assert_contains "SKILL.md states deferral is conditional" "$SKILL_TXT" \
     "Deferral by other tooling is conditional"
 assert_contains "SKILL.md records the single-marker hazard" "$SKILL_TXT" \
     "switches which guard runs entirely"
-# The IAM-deletion divergence those docs used to record was closed by the
-# cloud-delete retiering (#914): both guards ask now, so neither doc may still
-# describe IAM deletion as this guard's hard deny, and both must say so.
+# Both guards now ask for bare IAM deletes. The Azure and Google Cloud denies
+# remain deliberate differences.
 assert_not_contains "SKILL.md no longer records the IAM-deletion divergence" "$SKILL_TXT" \
     "stricter on IAM deletion"
 assert_not_contains "README no longer records the IAM-deletion divergence" "$README_TXT" \
@@ -309,6 +308,10 @@ assert_contains "SKILL.md records the closed IAM-deletion divergence" "$SKILL_TX
     "both copies now ask"
 assert_contains "README records the closed IAM-deletion divergence" "$README_TXT" \
     "now ask in both copies"
+assert_contains "SKILL.md records the Azure and Google Cloud deny default" "$SKILL_TXT" \
+    'az … delete` and `gcloud … delete` by default'
+assert_contains "README records the Azure and Google Cloud deny default" "$README_TXT" \
+    'az … delete` and `gcloud … delete` by default'
 
 # The docs now claim the deferral HOLDS, which is only true while the guard
 # actually emits the marker. If the marker is ever removed or renamed, the

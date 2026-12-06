@@ -257,32 +257,15 @@ log_guard_decision() {
     return 0
 }
 
-# Deferred cloud-delete confirmation (issue #914, Loom #4216). The two
-# cloud-delete asks — the az/gcloud `… delete` branch of the lifecycle/cloud
-# check and the `aws iam delete` entry of ASK_PATTERNS — are remembered here
-# instead of being offered where they are detected; the block at the very end
-# of the scan offers the first one recorded. An ask offered mid-scan ends the
-# scan, so a compound command carrying both a cloud delete and a hard-denied
-# operation (for example `az group delete … && git read-tree …`) would come
-# back as a confirmation that, once granted, also runs the denied half.
-# Remembering it lets every deny tier answer first.
-_CLOUD_DELETE_ASK=()  # (<what is being deleted>, <decision-log tag>)
-pending_cloud_ask() {  # <what> <tag>
-    if (( ${#_CLOUD_DELETE_ASK[@]} == 0 )); then
-        _CLOUD_DELETE_ASK=("$1" "$2")
-    fi
-}
+# An IAM deletion can share a command with an operation that a later guard denies.
+# Save its ask tag until the scan finishes (#914).
+_PENDING_IAM_DELETE_TAG=""
 
-# Top-level error trap: on ANY unexpected error, output valid JSON "allow"
-# and log the failure for debugging. This prevents Claude Code from showing
-# "PreToolUse:Bash hook error" which causes infinite retry loops.
-# One exception, introduced with the deferred cloud-delete confirmation
-# above: while that confirmation is pending it has not been offered yet, so
-# an allow here would silently run the delete. Fail closed for that one
-# case; every other failure still allows, exactly as before.
+# An unexpected error normally allows the command to avoid hook-error retry loops.
+# Fail closed if the scan stops before offering a pending IAM confirmation.
 trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"
-      if (( ${#_CLOUD_DELETE_ASK[@]} )); then
-          deny "BLOCKED: could not finish checking a command that needs confirmation (${_CLOUD_DELETE_ASK[0]})" "cloud-delete-incomplete-scan"
+      if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
+          deny "BLOCKED: could not finish checking a command that needs confirmation (IAM credential deletion: aws iam delete)" "cloud-delete-incomplete-scan"
       fi
       exit 0' ERR
 
@@ -5793,7 +5776,7 @@ toggle_hint_for_tag() {
     local env="" key=""
     case "$1" in
         sql-ddl|sql-delete-no-where)  env="REPO_GUARD_SQL=0";                key='"guards.sqlDdl": false' ;;
-        cloud-cli:*|cloud-delete-ask) env="REPO_GUARD_CLOUD=0";              key='"guards.cloudCli": false' ;;
+        cloud-cli:*)                  env="REPO_GUARD_CLOUD=0";              key='"guards.cloudCli": false' ;;
         reversible-gh:*)              env="REPO_GUARD_REVERSIBLE_GH=1";      key='"guards.reversibleGh": true' ;;
         cargo-clean-scope-outside-repo) env="REPO_GUARD_CARGO_CLEAN=0";      key='"guards.cargoCleanScope": false' ;;
         rm-scope-outside-repo)        env="REPO_RM_SCOPE=off";               key='"guards.rmScope": "off"'
@@ -6305,21 +6288,16 @@ lifecycle_or_cloud_reason() {
     }'
 }
 
-# Lifecycle denies are unconditional. The az/gcloud delete branch was retiered
-# from a deny to an ask (Loom #4216, issue #914) and keeps the cloud-CLI toggle
-# as its gate (Repo Skills refinement): for a repo whose job IS managing cloud
-# infra, `az`/`gcloud … delete` is first-class teardown, so guards.cloudCli:
-# false / REPO_GUARD_CLOUD=0 skips the ask entirely. Every emitted reason is
-# inspected (not just the first) so a lifecycle deny — earlier or later in the
-# same compound command — always outranks the cloud-delete ask (`az group
-# delete … && halt` denies). The ask itself is remembered for the deferred
-# block at the end of the scan (see pending_cloud_ask), not offered here.
+# Lifecycle denies are unconditional. The az/gcloud delete denies are gated by
+# the cloud-CLI toggle (Repo Skills refinement): for a repo whose job IS
+# managing cloud infra, `az`/`gcloud … delete` is first-class teardown, so
+# guards.cloudCli:false / REPO_GUARD_CLOUD=0 downgrades those denies to allow.
+# Every emitted reason is inspected (not just the first) so a skipped cloud
+# reason can never mask a lifecycle deny later in the same command.
 while IFS= read -r _lifecycle_reason; do
     [[ -z "$_lifecycle_reason" ]] && continue
     if [[ "$_lifecycle_reason" == "cloud resource deletion:"* ]]; then
-        if cloud_guard_enabled; then
-            pending_cloud_ask "$_lifecycle_reason" "cloud-delete-ask"
-        fi
+        cloud_guard_enabled && deny "BLOCKED: $_lifecycle_reason" "lifecycle-or-cloud-delete"
     else
         deny "BLOCKED: $_lifecycle_reason" "lifecycle-or-cloud-delete"
     fi
@@ -10909,6 +10887,11 @@ fi
 # (phantom `<repo>/<` targets on `tee f < in`) and, for `cp`/`mv` — whose
 # destination is the LAST non-flag token — a false ALLOW where a trailing
 # `< in` displaced the real destination. See the inline comment at the scan.
+# A heredoc / here-string operator (`<<`, `<<-`, `<<<`; bare or attached to
+# its delimiter / word, optionally fd-prefixed) is excluded the same way
+# (repo#917): the heredoc machinery masks only the BODY, so the opener token
+# otherwise reached these loops as an operand -- both the false DENY and,
+# for every last-operand idiom (cp/mv, ln/install), the false ALLOW.
 #
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
@@ -11307,12 +11290,157 @@ extract_write_targets() {
         }
         varmap[vname] = vval
     }
+    # repo#944: extract every outermost live `<(...)` / `>(...)` process
+    # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
+    # (and recording `ps_owned[id] = 1`) while replacing its span in the
+    # returned outer string with `<(PSMARK id PSMARK)` / `>(PSMARK id PSMARK)`.
+    # The enclosing segment stays intact (no trailing `)` glued to inner paths,
+    # no `;`/`|` inside `<(...)` tearing the outer segment), and each inner
+    # body is judged as its own segment stream in the enclosing segment-s cwd
+    # and variable environment. Nested process substitutions stay verbatim
+    # inside `q_text[id]` and are extracted in turn when `id` is popped.
+    #
+    # Quoting rules follow bash: `<(` / `>(` is live ONLY when unquoted at its
+    # own shell level (top level, or inside an unquoted region of `$(...)`,
+    # backticks, or an enclosing process substitution). Inside single quotes,
+    # ANSI-C `$SQ...SQ` quotes, or double quotes, `<(` and `>(` are literal
+    # data -- unlike `$(` and backticks, which still expand inside double
+    # quotes and open a fresh unquoted level of their own. Inside plain single
+    # quotes backslashes are literal, so the next SQ always closes the span.
+    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
+        if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
+        n = split(s, C, "")
+        split("", kind)
+        split("", qs)
+        qs[0] = ""
+        dep = 0
+        ps_dep = 0
+        ps_op = ""
+        ps_start = 0
+        out_start = 1
+        out = ""
+        i = 1
+        while (i <= n) {
+            c = C[i]
+            inq = qs[dep]
+            # Plain single-quoted span: backslash is literal; next SQ closes.
+            if (inq == SQ) {
+                if (c == SQ) qs[dep] = ""
+                i++
+                continue
+            }
+            # ANSI-C `$SQ...SQ` span: backslash escapes SQ; no substitutions expand.
+            if (inq == "A") {
+                if (c == SQ && !bs_escaped(s, i)) qs[dep] = ""
+                i++
+                continue
+            }
+            # Backtick span closes at the next unescaped backtick regardless of
+            # inner quoting (matching subst_depth()).
+            if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
+                qs[dep] = ""
+                dep--
+                i++
+                continue
+            }
+            # Double-quoted span: only `$(` and backticks open a nested level;
+            # `<(` and `>(` remain literal data.
+            if (inq == DQ) {
+                if (!bs_escaped(s, i)) {
+                    if (c == DQ) { qs[dep] = ""; i++; continue }
+                    if (c == "$" && i < n && C[i + 1] == "(") {
+                        dep++; kind[dep] = "P"; qs[dep] = ""
+                        i += 2; continue
+                    }
+                    if (c == BQ) {
+                        dep++; kind[dep] = "B"; qs[dep] = ""
+                        i++; continue
+                    }
+                }
+                i++
+                continue
+            }
+            # Unquoted at current depth.
+            if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
+                if (c == "$" && i < n && C[i + 1] == SQ) {
+                    qs[dep] = "A"; i += 2; continue
+                }
+                if (c == SQ || c == DQ) {
+                    qs[dep] = c; i++; continue
+                }
+                if (c == "$" && i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "P"; qs[dep] = ""
+                    i += 2; continue
+                }
+                if (c == BQ) {
+                    dep++; kind[dep] = "B"; qs[dep] = ""
+                    i++; continue
+                }
+                if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "S"; qs[dep] = ""
+                    if (ps_dep == 0) {
+                        out = out substr(s, out_start, i - out_start)
+                        ps_dep = dep
+                        ps_op = c
+                        ps_start = i + 2
+                    }
+                    i += 2; continue
+                }
+                if (c == "(" && dep > 0) {
+                    dep++; kind[dep] = "p"; qs[dep] = ""
+                    i++; continue
+                }
+                if (c == ")" && dep > 0 && kind[dep] != "B") {
+                    if (dep == ps_dep) {
+                        dep--
+                        ps_dep = 0
+                        ps_body = substr(s, ps_start, i - ps_start)
+                        if (ps_body !~ /^[ \t\n]*$/) {
+                            id = ++q_tail
+                            q_text[id] = ps_body
+                            q_cwd[id] = curcwd
+                            q_vm_n[id] = 0
+                            ps_owned[id] = 1
+                            out = out ps_op "(" PSMARK id PSMARK ")"
+                        } else {
+                            out = out ps_op "()"
+                        }
+                        out_start = i + 1
+                    } else {
+                        dep--
+                    }
+                    i++; continue
+                }
+            }
+            i++
+        }
+        # Unclosed `<(` or `>(`: fail closed by queuing whatever was captured.
+        if (ps_dep > 0) {
+            ps_body = substr(s, ps_start)
+            if (ps_body !~ /^[ \t\n]*$/) {
+                id = ++q_tail
+                q_text[id] = ps_body
+                q_cwd[id] = curcwd
+                q_vm_n[id] = 0
+                ps_owned[id] = 1
+                out = out ps_op "(" PSMARK id PSMARK ")"
+            } else {
+                out = out ps_op "()"
+            }
+        } else {
+            out = out substr(s, out_start)
+        }
+        return out
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
         # carries as a separator, so one head is told from the next even when
         # a head holds an embedded newline.
         HSEP = sprintf("%c", 30)
+        # Process-substitution placeholder tag (repo#944): EOT, stripped before
+        # masking so it never reaches tokens or emitted write targets.
+        PSMARK = sprintf("%c", 4)
         DQ = sprintf("%c", 34)
         SQ = sprintf("%c", 39)
         # Backtick — legacy command substitution. dequote_expandable()
@@ -11336,6 +11464,31 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
+        # repo#944: process the outer command buffer first, then each queued
+        # `<(...)` / `>(...)` process-substitution body in its own subshell
+        # (inheriting the enclosing segment-s cwd and varmap, with fresh
+        # control-flow state so changes inside one subshell never leak).
+        q_head = 1
+        q_tail = 1
+        q_text[1] = buf
+        q_cwd[1] = startcwd
+        q_vm_n[1] = 0
+        while (q_head <= q_tail) {
+        cur_buf = q_text[q_head]
+        curcwd = q_cwd[q_head]
+        delete varmap
+        vm_n = q_vm_n[q_head]
+        for (vk = 1; vk <= vm_n; vk++) {
+            varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
+        }
+        FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        q_head++
+
+        delete ps_owned
+        ps_before = q_tail
+        out_buf = extract_proc_subst(cur_buf, ps_owned)
+        has_ps = (q_tail > ps_before)
+
         # Quote-aware segmentation (#3755), plus the FIRST command of every
         # `$( … )`/backtick substitution as its own appended segment (repo#439).
         #
@@ -11356,8 +11509,25 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(buf)
-        hbuf = subst_heads(buf, HSEP)
+        qbuf = qsplit(out_buf)
+        hbuf = subst_heads(out_buf, HSEP)
+
+        delete seg_ps
+        if (has_ps) {
+            n_raw = split(qbuf, raw_segs, "\n")
+            for (ri = 1; ri <= n_raw; ri++) {
+                tmp = raw_segs[ri]
+                while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
+                    pid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
+                    if (pid in ps_owned) {
+                        seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
+                    }
+                    tmp = substr(tmp, RSTART + RLENGTH)
+                }
+            }
+            gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
+            gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
+        }
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
         #
@@ -11429,6 +11599,20 @@ extract_write_targets() {
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) curcwd = UNK
+            if ((i in seg_ps) && seg_ps[i] != "") {
+                n_sp = split(seg_ps[i], sp_ids, " ")
+                for (sj = 1; sj <= n_sp; sj++) {
+                    pid = sp_ids[sj] + 0
+                    q_cwd[pid] = curcwd
+                    vm_n = 0
+                    for (vk in varmap) {
+                        vm_n++
+                        q_vm_k[pid, vm_n] = vk
+                        q_vm_v[pid, vm_n] = varmap[vk]
+                    }
+                    q_vm_n[pid] = vm_n
+                }
+            }
             kb = FL_EFF
             if (seg == "") continue
             flow_track(seg)
@@ -11652,11 +11836,29 @@ extract_write_targets() {
             #   `</tmp/in`  (attached, optionally fd-prefixed) consumes only
             #               itself.
             #
+            # HEREDOC / HERE-STRING OPERATORS ARE EXCLUDED THE SAME WAY
+            # (repo#917). `<<` / `<<-` / `<<<` feed stdin too, so neither the
+            # operator nor its delimiter / word is ever a write-target
+            # operand. mask_heredoc_bodies_selective() masks only the BODY:
+            # the opener token survives into toks[], the `[^<]` guard below
+            # used to refuse it, and the loops read it as one of their own
+            # operands -- a false DENY (phantom `<checkout>/<<BODY` on
+            # `tee /tmp/f.md <<BODY`), and for the last-operand idioms
+            # (cp/mv, ln/install) a false ALLOW: a trailing opener displaced
+            # the REAL destination (`cp /tmp/a <main>/p.sh <<EOF`).
+            #   `<<` / `<<-` / `<<<` (bare, optionally fd-prefixed) consume the
+            #               NEXT non-empty token (the delimiter / word).
+            #   `<<WORD` / `<<-WORD` / `<<<word`, delimiter bare or quoted
+            #               (attached, optionally fd-prefixed), consume only
+            #               themselves.
+            # Bare forms are tested FIRST: a lone `<<<` would otherwise
+            # satisfy the attached pattern and leave its word to be scanned.
+            #
             # QUOTE AWARENESS COMES FREE, no mask_gt()-style parallel
             # tokenization needed: qsplit() preserves quote characters
             # VERBATIM in toks[] and mask_ws() guarantees a quoted span never
             # spans two tokens, so a quoted/escaped literal filename that
-            # merely BEGINS with `<` (single-quoted, double-quoted, or
+            # merely BEGINS with `<` or `<<` (single-quoted, double-quoted, or
             # backslash-escaped) starts its token with the quote/backslash
             # byte and can never match the anchored patterns here -- it stays
             # a scanned write target, opening no new escape vector, which is
@@ -11665,22 +11867,28 @@ extract_write_targets() {
             # MID-token inside a quoted span; these patterns only ever look at
             # the first bytes of a token, so that case cannot arise.)
             #
-            # Deliberately NOT matched: `<<`, `<<-`, `<<<`. Those are heredoc
-            # /herestring operators handled separately by the pre-tokenization
-            # heredoc machinery above (mask_heredoc_bodies_selective) and by
-            # #5232/#5233; the `[^<]` guard below keeps this fix strictly
-            # disjoint from that one.
+            # Deliberately NOT matched (repo#917): an opener glued to the END
+            # of a real operand (`tee x<<EOF`). The whole word stays a
+            # scanned target -- the operand plus the opener bytes, judged on
+            # the leading bytes of that operand -- so that spelling costs at
+            # most a false deny and never hides the operand; splitting it
+            # would need a quote-aware `<` mask, since a `<<` inside a quoted
+            # filename is literal data.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
-                if (toks[j] ~ /^[0-9]*<$/) {
+                if (toks[j] ~ /^[0-9]*(<|<<-?|<<<)$/) {
                     stdin_redir[j] = 1
                     for (k = j + 1; k <= m; k++) {
                         if (toks[k] == "") continue
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (toks[j] ~ /^[0-9]*<[^<]/) {
+                } else if (toks[j] ~ /^[0-9]*<[^<(]/ || toks[j] ~ /^[0-9]*<<[^ \t]/) {
+                    # repo#944: exclude `<(...)` (process substitution is a
+                    # filename operand like `/dev/fd/63`, not an attached stdin
+                    # redirection; `< <(...)` is still consumed by the bare `<`
+                    # branch above).
                     stdin_redir[j] = 1
                 }
             }
@@ -11806,26 +12014,19 @@ extract_write_targets() {
                     if (op != "") print curcwd SEP resolve_var(op)
                     continue
                 }
-                # repo#785: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is process
-                # substitution, not a redirect to a file named `(cmd)`, so the
-                # attached-form test above excludes it. The INNER command is
-                # still judged: `>(tee F)` writes F, so its operands are write
-                # targets. (A bare `>` followed by a separate `(x)` token is
-                # judged as written by the bare-operator branch above.)
-                if (mt ~ /^[0-9]*>>?\(tee$/) {
-                    for (k = j + 1; k <= m; k++) {
-                        if (toks[k] == "" || toks[k] ~ /^-/) continue
-                        op = toks[k]
-                        sub(/\)+$/, "", op)
-                        if (op != "") print curcwd SEP resolve_var(op)
-                        if (toks[k] ~ /\)$/) break
-                    }
-                }
+                # repo#785 / repo#944: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is
+                # process substitution, not a redirect to a file named `(cmd)`,
+                # so the attached-form test above excludes it. Its inner
+                # command (tee, cp, mv, sed -i, mkdir, >, ...) is judged as
+                # its own segment stream via extract_proc_subst() above. (A
+                # bare `>` followed by a separate `(x)` token is still judged
+                # as written by the bare-operator branch above.)
             }
             # repo#600: an unresolvable command word (or a cd behind a group /
             # conditional prefix) leaves every LATER segment with an unknown
             # cwd. Applied after this segment-s own writes were emitted.
             if (pend_unknown) curcwd = UNK
+        }
         }
     }'
 }
@@ -13907,9 +14108,7 @@ fi
 # REQUIRE CONFIRMATION - Potentially dangerous but sometimes legitimate
 # =============================================================================
 
-# The one ASK_PATTERNS entry whose confirmation is deferred to the end of the
-# scan rather than offered by the loop below, like the az/gcloud delete branch
-# of the lifecycle/cloud check (issue #914; see pending_cloud_ask).
+# Defer IAM deletion confirmation until later guards have checked the command.
 # The anchor covers the positions the old unanchored catastrophic entry did:
 # after ( or a backtick (subshell, $(...), <(...), >(...)) and behind an
 # optional path prefix (/usr/local/bin/aws, ./aws).
@@ -13958,8 +14157,7 @@ ASK_PATTERNS=(
     # cloud_guard_enabled(), so a repo that turned the cloud asks off for
     # EC2-churn convenience would silently allow IAM deletion too. Ungated here
     # means an interactive operator is always asked, and an unattended session
-    # still blocks. The az/gcloud `… delete` peer is handled by the segment
-    # parser above; both are deferred the same way (see pending_cloud_ask).
+    # still blocks.
     "$_IAM_DELETE_ASK_PATTERN"
 
     # NOTE: the remaining cloud CLI (aws) + docker ASK patterns are NOT in this
@@ -14004,7 +14202,7 @@ for pattern in "${ASK_PATTERNS[@]}"; do
     if [[ "$pattern" == "$_IAM_DELETE_ASK_PATTERN" ]]; then
         if echo "$COMMAND_ASK_SCAN" | grep -qiE "$pattern" || \
            echo "$_ASK_SCAN_DEQUOTED" | grep -qiE "$pattern"; then
-            pending_cloud_ask "IAM credential deletion: aws iam delete" "ask:$pattern"
+            _PENDING_IAM_DELETE_TAG="ask:$pattern"
         fi
     elif echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern"; then
         ask "Command requires confirmation: $COMMAND" "ask:$pattern"
@@ -17959,10 +18157,8 @@ if [[ "$COMMAND_ASK_SCAN" == *"aws "* || "$COMMAND_ASK_SCAN" == *"docker "* ]]; 
     fi
     for pattern in "${CLOUD_ASK_PATTERNS[@]}"; do
         if echo "$COMMAND_CLOUD_ASK_SCAN" | grep -qE "$pattern" && cloud_guard_enabled; then
-            # A cloud-delete confirmation already pending (offered at the end of
-            # the scan) covers this command; don't let this generic, toggle-
-            # gated ask preempt it and end the scan early (issue #914).
-            (( ${#_CLOUD_DELETE_ASK[@]} )) && continue
+            # The pending IAM confirmation covers this cloud ask. Keep scanning for denies.
+            [[ -n "$_PENDING_IAM_DELETE_TAG" ]] && continue
             ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$pattern"
         fi
     done
@@ -17989,18 +18185,11 @@ fi
 # =============================================================================
 
 # =============================================================================
-# CLOUD-DELETE CONFIRMATION - deferred from the lifecycle/cloud check and from
-# ASK_PATTERNS above (issue #914, Loom #4216)
-#
-# Offered here, as the last step of the scan, so that it can never preempt a
-# hard deny: every deny tier has run by now and none of them fired. A lifecycle
-# deny in the same compound command already answered above. An unattended
-# session has nobody to answer the confirmation, so the harness rejects the
-# tool call there; only an interactive operator can grant it.
+# IAM deletion confirmation follows the deny checks (#914).
 # =============================================================================
 
-if (( ${#_CLOUD_DELETE_ASK[@]} )); then
-    ask "Command requires confirmation: $COMMAND (${_CLOUD_DELETE_ASK[0]} — retiered from hard-deny to ask; an interactive operator confirms, a headless session still blocks)" "${_CLOUD_DELETE_ASK[1]}"
+if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
+    ask "Command requires confirmation: $COMMAND (IAM credential deletion: aws iam delete — retiered from hard-deny to ask; an interactive operator confirms, a headless session still blocks)" "$_PENDING_IAM_DELETE_TAG"
 fi
 
 # =============================================================================

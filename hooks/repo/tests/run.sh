@@ -219,9 +219,8 @@ expect deny  "docker system prune"             "$WORK_REPO" "docker system prune
 expect deny  "sudo halt (lifecycle)"           "$WORK_REPO" "sudo halt"
 expect deny  "reboot (lifecycle)"              "$WORK_REPO" "reboot"
 expect deny  "env FOO=bar poweroff"            "$WORK_REPO" "env FOO=bar poweroff"
-# az/gcloud deletes ask (retiered, Loom #4216 / #914) — see the ask section —
-# but a lifecycle deny still outranks that ask inside one compound command.
-expect deny  "az group delete && halt"         "$WORK_REPO" "az group delete --name rg1 --yes && halt"
+expect deny  "az group delete"                 "$WORK_REPO" "az group delete --name rg1 --yes"
+expect deny  "gcloud ... delete"               "$WORK_REPO" "gcloud compute instances delete vm1"
 expect deny  "DROP TABLE"                      "$WORK_REPO" "psql -c 'DROP TABLE users'"
 expect deny  "TRUNCATE TABLE"                  "$WORK_REPO" "mysql -e 'TRUNCATE TABLE logs'"
 expect deny  "DELETE without WHERE"            "$WORK_REPO" "psql -c 'DELETE FROM users'"
@@ -245,15 +244,7 @@ expect ask   "gh pr close w/ reversibleGh opt-in" "$WORK_REPO" REPO_GUARD_REVERS
 # aws read-only verbs no longer prompt (verb-narrowed cloud asks, loom#3593).
 expect allow "aws s3 ls (read-only)"           "$WORK_REPO" "aws s3 ls"
 expect ask   "aws s3 cp (mutating)"            "$WORK_REPO" "aws s3 cp ./f s3://b/f"
-# Cloud-delete retiering (Loom #4216 / #914): IAM, az and gcloud deletes ask
-# instead of hard-denying. IAM stays ungated; az/gcloud keep the cloud toggle.
-expect ask   "aws iam delete (retiered #914)"  "$WORK_REPO" "aws iam delete-role --role-name admin"
-expect ask   "az group delete (retiered #914)" "$WORK_REPO" "az group delete --name rg1 --yes"
-expect ask   "gcloud ... delete (retiered #914)" "$WORK_REPO" "gcloud compute instances delete vm1"
-# The confirmation is offered only after every deny tier ran, so it can never
-# preempt a hard deny (read-tree in deny mode stands in for a later tier).
-expect deny  "az group delete && git read-tree (deny outranks ask)" \
-    "$WORK_REPO" REPO_GUARD_GIT_READ_TREE=deny "az group delete --name rg1 --yes && git read-tree HEAD"
+expect ask   "aws iam delete"                 "$WORK_REPO" "aws iam delete-role --role-name admin"
 
 echo "-- allow (safe) --"
 expect allow "ls -la"                          "$WORK_REPO" "ls -la"
@@ -279,7 +270,6 @@ expect deny  "REPO_GUARD_SQL=1 forces on"      "$WORK_REPO" REPO_GUARD_SQL=1 "ps
 echo "-- toggle: cloud guard off --"
 expect allow "REPO_GUARD_CLOUD=0 aws ec2 terminate" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws ec2 terminate-instances --instance-ids i-1"
 expect allow "REPO_GUARD_CLOUD=0 az group delete"   "$WORK_REPO" REPO_GUARD_CLOUD=0 "az group delete --name rg1 --yes"
-expect deny  "REPO_GUARD_CLOUD=0 az group delete && halt" "$WORK_REPO" REPO_GUARD_CLOUD=0 "az group delete --name rg1 --yes && halt"
 expect ask   "REPO_GUARD_CLOUD=0 keeps aws iam delete an ask" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
 
 echo "-- toggle via config file (.claude/skills/repo/config.json) --"

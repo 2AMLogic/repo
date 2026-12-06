@@ -95,7 +95,8 @@ guard** (rjwalters/repo#30). It runs before every agent `Bash` command and:
   `rmScope` below), force-push to `main`/`master`, fork bombs, piping a
   download to a shell (`curl … | sh` — only when the pipe target *is* a
   shell), `gh repo delete`/`archive`, `docker system prune`, cloud destruction
-  (`aws s3 rb`, `aws cloudformation delete-stack`), system-lifecycle commands
+  (`aws s3 rb`, `aws cloudformation delete-stack`, `az … delete`,
+  `gcloud … delete`), system-lifecycle commands
   (`halt`/`reboot`/`poweroff`/`shutdown`/`init 0|6`, command-word matched so
   prose never trips), SQL DDL/DML (`DROP TABLE`, `TRUNCATE TABLE`,
   `DELETE FROM …` without a `WHERE`), and a build/scratch dir pointed at a
@@ -108,11 +109,8 @@ guard** (rjwalters/repo#30). It runs before every agent `Bash` command and:
   (`git push --force` / `git reset --hard`, branch-aware via `forceScope`),
   `git clean -fd`, un-isolated `git read-tree`, mutating cloud verbs
   (`aws ec2 run|terminate|stop-…`, `aws s3 cp|rm|sync`, `docker rm|stop|…` —
-  read-only `describe*`/`ls`/`get*` never prompt), IAM and single-resource
-  cloud deletes (`aws iam delete`, `az`/`gcloud … delete` — offered only once
-  every deny tier has allowed the command, so granting one can never also wave
-  a hard deny through; an unattended session has nobody to answer and gets the
-  tool call rejected instead, #914), `kubectl delete`,
+  read-only `describe*`/`ls`/`get*` never prompt), AWS IAM deletion
+  (`aws iam delete` asks even with the cloud guard off), `kubectl delete`,
   `gh release delete`, credential reads (`cat ~/.ssh/…`), etc.
 - **Allows** everything else — scoped deletes like `rm -rf node_modules` or
   `/tmp` subpaths, and obviously read-only commands (`git status`, `ls`,
@@ -143,10 +141,8 @@ functions. Two classes of gap were closed:
   issue that quoted a destructive statement, or committing a note mentioning
   one. The vendored copy had always scanned the redacted copy.
 
-The deliberate IAM-deletion divergence that used to be recorded here
-(`aws iam delete-role` was a hard **deny** here and an ask in the vendored
-copy) was closed by the cloud-delete retiering (#914, Loom #4216):
-both copies now ask.
+For bare `aws iam delete-role`, both copies now ask (#914). This guard denies
+`az … delete` and `gcloud … delete` by default. The vendored guard asks.
 
 A second, narrower divergence (#195): the vendored guard's ASK-tier positional-
 argument masking (`mask_ask_positional_args()`) carries one hardcoded allowlist
@@ -195,7 +191,7 @@ All toggles resolve: `REPO_*` env var (wins) → legacy `LOOM_*` env var →
 | Read-only fast path | `REPO_GUARD_READONLY_FASTPATH` | `LOOM_GUARD_READONLY_FASTPATH` | `guards.readOnlyFastPath` (+ extend-only `guards.readOnlyFastPathExtra`) | on |
 | ASK-tier positional-arg masking allowlist | — (config-only) | — | `guards.positionalMaskAllowlist` (array of command names; grep/egrep/fgrep/rg and cp/mv/tee/sed can never be added — they are the subjects of deny-tier scans) | `[]` (no-op) |
 | SQL DDL/DML | `REPO_GUARD_SQL` | `LOOM_GUARD_SQL` | `guards.sqlDdl` | on |
-| Cloud CLI (mutating-verb asks + `az`/`gcloud` delete asks; `aws iam delete` asks regardless of this toggle) | `REPO_GUARD_CLOUD` | `LOOM_GUARD_CLOUD` | `guards.cloudCli` | on |
+| Cloud CLI (mutating-verb asks + `az`/`gcloud` delete denies, `aws iam delete` asks regardless of this toggle) | `REPO_GUARD_CLOUD` | `LOOM_GUARD_CLOUD` | `guards.cloudCli` | on |
 | Reversible-GitHub asks (`gh pr/issue close`, `gh label delete`) | `REPO_GUARD_REVERSIBLE_GH` | `LOOM_GUARD_REVERSIBLE_GH` | `guards.reversibleGh` | **off** (opt-in) |
 | rm scope (`repo` denies outside-repo/temp targets; `off`/`permissive` restores legacy) | `REPO_RM_SCOPE` | `LOOM_RM_SCOPE` | `guards.rmScope` | `repo` |
 | rm allowed dirs outside the repo (extra directories where `rm` stays allowed under `rmScope=repo`; absolute, lexical match, no symlink resolution; `/`, `$HOME`, single-segment, `..`/`$` entries ignored) | — (config-only) | — | `guards.rmAllowDirs` (array) | `[]` |

@@ -116,14 +116,8 @@ NC='\033[0m'
 # is dead weight, and one that diverges without an entry is reported as
 # undeclared. Do not add speculative rows.
 declare -a DECLARED_DIVERGENCES=(
-    # THREE rows for the cloud-delete CLIs used to sit here and are now GONE
-    # (issue #914, Loom #4216): `aws iam delete-role`, `az group delete` and
-    # `gcloud compute instances delete` were canonical hard denies while the
-    # vendored copy asked. The retiering moved all three to the ask tier, so
-    # they now read `ask == ask` and a declaration would be dead weight. They
-    # are still IN the corpus (guard-equivalence-cases.txt), which makes them
-    # the regression net for the retiering: reverting it brings them back as
-    # UNDECLARED stricter divergences, and they name themselves.
+    "az group delete --name rg1 --yes|canonical hard-denies Azure resource-group deletion by default. The vendored guard asks."
+    "gcloud compute instances delete vm1|canonical hard-denies Google Cloud instance deletion by default. The vendored guard asks."
     "aws iam \"delete-user\" --user-name bob|#914 review: canonical asks on a quoted IAM delete subcommand (the ask entry scans a dequoted copy); the vendored copy allows it. Same command to the shell as the bare form."
     "AWS IAM DELETE-USER --user-name bob|#914 review: canonical asks on the upper-case spelling (the IAM ask entry is case-insensitive, as the catastrophic tier it left was); the vendored copy allows it."
     "rm -rf \"/\"|repo#197: canonical dequotes inert spans AFTER sink-aware redaction, so quoting an operative argument no longer defeats the literal catastrophic patterns. The vendored copy still allows this; it is the same command to the shell as the bare form."
