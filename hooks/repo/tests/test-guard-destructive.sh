@@ -11197,6 +11197,31 @@ assert_deny_tag_target "#943: dynamic local value stays unresolved" \
 assert_deny_tag_target "#943: reading a new value invalidates a local descriptor" \
     'printf "%s" "$(FD=1; read FD; printf ok >&"$FD")"' "$WTC943_WT" \
     "worktree-write-confinement-unresolved-var" '"$FD"'
+_943_init="FD='$WTC943_MAIN/notes.txt'"
+_943_print='printf ok >&"$FD"'
+for _943_bind in 'read -r FD <<< 1' 'printf -v FD %s 1'; do
+    assert_deny_tag_target "#943: $_943_bind invalidates an inherited destination" \
+        "$_943_init; printf '%s' \"\$($_943_bind; $_943_print)\"" "$WTC943_WT" \
+        "worktree-write-confinement-unresolved-var" '"$FD"'
+    assert_deny_tag_target "#943: $_943_bind invalidates a substitution-local destination" \
+        "printf '%s' \"\$($_943_init; $_943_bind; $_943_print)\"" "$WTC943_WT" \
+        "worktree-write-confinement-unresolved-var" '"$FD"'
+    assert_allow "#943: $_943_bind preserves an unrelated descriptor" \
+        'printf "%s" "$(OUT=1; '"$_943_bind"'; printf ok >&"$OUT")"' "$WTC943_MAIN"
+done
+for _943_cwd in "$WTC943_MAIN" "$WTC943_WT"; do
+    assert_allow "#943: two output commands can reuse the same descriptor" \
+        'printf "%s" "$(FD=1; printf a >&"$FD"; printf b >&"$FD")"' "$_943_cwd"
+    assert_allow "#943: a readonly descriptor survives an external command" \
+        'printf "%s" "$(readonly FD=1; /bin/true; printf ok >&"$FD")"' "$_943_cwd"
+done
+assert_allow "#943: printing a variable through a braced descriptor preserves it for reuse" \
+    'printf "%s" "$(FD=1; printf "%s" "$text" >&${FD}; printf b >&"$FD")"' "$WTC943_MAIN"
+assert_deny_tag_target "#943: a printf destination after a redirection takes effect on the next command" \
+    'printf "%s" "$(FD=1; printf >&"$FD" -v FD %s 2; printf ok >&"$FD")"' "$WTC943_MAIN" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+assert_allow "#943: a printf destination still has its prior value during that command's redirections" \
+    'printf "%s" "$(FD=1; printf -v FD %s 2 >&"$FD")"' "$WTC943_MAIN"
 assert_deny_tag_target "#943: conditional local assignment stays unresolved" \
     'printf "%s" "$(false && FD=1; printf ok >&"$FD")"' "$WTC943_WT" \
     "worktree-write-confinement-unresolved-var" '"$FD"'

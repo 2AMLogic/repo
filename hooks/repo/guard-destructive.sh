@@ -11022,7 +11022,7 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_SHELL_LEX_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11372,21 +11372,65 @@ extract_write_targets() {
         if (!CMDW_UNKNOWN && (v == "" || v ~ /^([0-9]+-?|-)$/)) return
         print curcwd SEP w
     }
+    # Account for simple commands whose effects on shell variables are known.
+    # Return false for an unknown command, expansion, or destination. The
+    # caller then drops all bindings, including ones inherited by this shell.
+    function amp_command_effects(seg,   raw, typ, argv, n, argc, j, redirect, w, value, cmd, dest) {
+        # The lexer omits the fd prefix. A {name} redirect itself binds name.
+        if (!amp_linear || seg ~ /\}[<>]/) return 0
+        n = shell_lex(seg, raw, typ, 1)
+        for (j = 1; j <= n; j++) {
+            redirect = (typ[j] == "r")
+            if (redirect) j++
+            if (typ[j] != "w") return 0
+            w = raw[j]
+            value = cmdword_static(w)
+            if (CMDW_UNKNOWN) {
+                # A simple parameter read has no assignment side effects. In
+                # argv only its quoted form is guaranteed to occupy one word.
+                if (w ~ /^".*"$/) w = substr(w, 2, length(w) - 2)
+                else if (!redirect) return 0
+                if (w !~ /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/) return 0
+                value = AMBIG
+            }
+            if (!redirect) argv[++argc] = value
+        }
+        cmd = argv[1]
+        if (cmd in FN) return 0
+        if (cmd ~ /^\// || cmd ~ /^(:|echo|true|false|pwd)$/) return 1
+        j = 2
+        if (cmd == "read" || cmd == "unset") {
+            if (cmd == "read" && argv[j] == "-r") j++
+            if (cmd == "unset" && argv[j] == "-v") j++
+            if (argv[j] == "--") j++
+            if (cmd == "read" && j > argc) delete varmap["REPLY"]
+            for (; j <= argc; j++) {
+                if (argv[j] !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+                delete varmap[argv[j]]
+            }
+            return 1
+        }
+        if (cmd != "printf") return 0
+        if (argv[j] ~ /^-v/) {
+            dest = substr(argv[j++], 3)
+            if (dest == "") dest = argv[j++]
+            if (dest !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+            delete varmap[dest]
+        }
+        if (argv[j] == "--") j++
+        else if (argv[j] ~ /^-/) return 0
+        # Only prove ordinary output formats. In particular %n binds a name.
+        return j <= argc && argv[j] != AMBIG && argv[j] ~ /^([^%\\]|\\[abefnrtv\\]|%%|%[-0-9.]*[bsq])*$/
+    }
     # Only a completed assignment command establishes a binding for a later
     # redirect in this subshell. An environment prefix belongs to its command,
     # and a conditional or non-static value cannot prove a descriptor.
     function amp_assign(seg, before, after,   words, count, first, j, name, eq, rhs, uncertain) {
         count = shell_words(seg, words)
         first = (words[1] ~ /^(export|readonly|declare|typeset|local)$/) ? 2 : 1
-        if (words[1] == "unset") {
-            for (j = 2; j <= count; j++) delete varmap[words[j]]
-            return
-        }
         for (j = first; j <= count; j++) {
-            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
-                # An unmodeled command may rebind a local. Its own redirects
-                # use the prior bindings; forget local proofs once it finishes.
-                amp_forget = 1
+            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/ || redir_pos(words[j])) {
+                if (!amp_command_effects(seg)) delete varmap
                 return
             }
         }
@@ -11394,7 +11438,6 @@ extract_write_targets() {
         for (j = first; j <= count; j++) {
             eq = index(words[j], "=")
             name = substr(words[j], 1, eq - 1)
-            amp_locals[name] = 1
             rhs = cmdword_static(substr(words[j], eq + 1))
             # The downstream path classifier receives shell spelling. A value
             # containing literal syntax bytes cannot be reparsed as a word.
@@ -11559,14 +11602,12 @@ extract_write_targets() {
         cur_buf = q_text[q_head]
         amp_only = q_amp[q_head]
         amp_linear = 1
-        amp_forget = 0
-        delete amp_locals
+        amp_command = ""
         curcwd = q_cwd[q_head]
         delete varmap
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
-            if (q_vm_local[q_head, vk]) amp_locals[q_vm_k[q_head, vk]] = 1
         }
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
         q_head++
@@ -11687,10 +11728,17 @@ extract_write_targets() {
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) curcwd = UNK
             if (amp_only && SK[i] == "H") continue
-            if (amp_only && amp_forget && SK[i] != "R") {
-                for (name in amp_locals) varmap[name] = AMBIG
-                delete amp_locals
-                amp_forget = 0
+            if (amp_only) {
+                # Redirects and nested substitutions see the pre-command map.
+                # Apply the entire previous command only at a real boundary.
+                if (SK[i] == "R") amp_command = amp_command "&" segs[i]
+                else {
+                    if (amp_command != "") amp_assign(amp_command, amp_before, SK[i])
+                    amp_command = seg
+                    amp_before = SK[i]
+                    if (seg ~ /^([(){}]|(if|elif|while|until|for|case|function)([ \t]|$))/ ||
+                        seg ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)/) amp_linear = 0
+                }
             }
             if ((i in seg_children) && seg_children[i] != "") {
                 n_sp = split(seg_children[i], sp_ids, " ")
@@ -11702,7 +11750,6 @@ extract_write_targets() {
                         vm_n++
                         q_vm_k[pid, vm_n] = vk
                         q_vm_v[pid, vm_n] = varmap[vk]
-                        q_vm_local[pid, vm_n] = (vk in amp_locals)
                     }
                     q_vm_n[pid] = vm_n
                 }
@@ -11727,12 +11774,7 @@ extract_write_targets() {
                     } else sub(/^[ \t]+/, "", seg)
                 }
             }
-            if (amp_only) {
-                if (seg ~ /^([(){}]|(if|elif|while|until|for|case|function)([ \t]|$))/ ||
-                    seg ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)/) amp_linear = 0
-                amp_assign(seg, SK[i], flow_next_kind(SK, i, n))
-                continue
-            }
+            if (amp_only) continue
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
             kb = FL_EFF
