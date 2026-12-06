@@ -8017,6 +8017,35 @@ assert_tmpfs_allow() {
     fi
 }
 
+# Both the worktree and tmpfs checks normalize each scratch path. Trace those
+# calls so this assertion can check every target without depending on the order
+# in which the extractor visits the parent and its subshell. The arguments to
+# the no-op select the tmpfs config check without writing a config file.
+_parent941=$(printf ' /tmp/parent941-%d' {1..12})
+_child941=$(printf ' /tmp/child941-%d' {1..12})
+TOTAL=$((TOTAL + 1))
+if make_input "touch$_parent941; ( touch$_child941 ); : target-dir config.toml" "$TMPFS_CWD" |
+    env REPO_GUARD_MOUNTS_FILE="$TMPFS_FIXTURE_MOUNTS" bash -x "$GUARD" 2>&1 |
+    awk '
+        BEGIN { policy = "worktree" }
+        $1 ~ /^[+]+$/ && $2 == "tmpfs_mount_table_path" { policy = "tmpfs" }
+        $1 ~ /^[+]+$/ && $2 == "normalize_abs_path" { seen[policy, $3] = 1 }
+        END {
+            for (i = 1; i <= 12; i++) {
+                parent = "/tmp/parent941-" i
+                child = "/tmp/child941-" i
+                if (!seen["worktree", parent] || !seen["worktree", child] ||
+                    !seen["tmpfs", parent] || !seen["tmpfs", child]) exit 1
+            }
+        }
+    '; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #941 both write checks inspect every parent and child target"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #941 both write checks must inspect every parent and child target"
+fi
+
 # --- Family 1: a resolved tmpfs/ramfs path denies ---
 
 assert_tmpfs_deny "#454: CARGO_TARGET_DIR into /dev/shm denies (the loom#8512 incident shape)" \

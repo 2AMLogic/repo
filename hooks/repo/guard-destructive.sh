@@ -13358,7 +13358,9 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    # Child shells can emit targets after the parent. Check the complete list.
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") ||
+        deny "Could not finish checking write targets for worktree confinement." "worktree-write-confinement"
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
@@ -14425,7 +14427,8 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
         if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* ]] && \
            printf '%s' "$COMMAND_NO_COMMENT" | grep -qE '(\.cargo/config(\.toml)?|config\.toml)'; then
             _TMPFS_CARGO_CONFIG_WRITE=""
-            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | head -20)" || _TMPFS_WRITE_TARGETS=""
+            _TMPFS_WRITE_TARGETS=$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE") ||
+                deny "Could not finish checking write targets for a Cargo configuration file." "tmpfs-scratch-dir:build.target-dir"
             while IFS=$'\037' read -r _wcwd _wtarget; do
                 [[ -n "$_wtarget" ]] || continue
                 # repo#600: an unknown cwd still ends in the target-s own
