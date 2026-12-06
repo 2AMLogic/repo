@@ -10928,6 +10928,138 @@ done
 echo ""
 
 # =========================================================================
+# #981 — a quote in the prose of a live line must not hide what follows an
+# unquoted-delimiter data heredoc.
+#
+# The body of `cat <<EOF` is data for the outer shell except for its live
+# `$( … )`/backtick spans. The write scan keeps those spans visible and used to
+# keep the WHOLE line carrying one, so a single apostrophe in the prose around
+# a span opened a quote for mask_ws()/mask_gt()/qsplit() that nothing ever
+# closed, and the write after the terminator arrived as ONE quoted token:
+#
+#     cat <<EOF
+#     It's $(date)
+#     EOF
+#     cp /tmp/src.txt <main>/e.sh          ALLOWED from a managed worktree
+#
+# Only that prose byte differed from `It is $(date)`, which denied. The body
+# is now masked byte by byte, leaving just the live spans visible.
+#
+# Rows are bash $'…' text; @MAIN@ and @WT@ stand for the fixture paths.
+# =========================================================================
+echo -e "${YELLOW}--- #981: prose quotes on a live unquoted-heredoc line ---${NC}"
+read -r WTC981_MAIN WTC981_WT <<< "$(make_wt_confinement_repo)"
+_h981() {
+    local s="$1"
+    s="${s//@MAIN@/$WTC981_MAIN}"
+    s="${s//@WT@/$WTC981_WT}"
+    printf '%s' "$s"
+}
+# The reported live line, as a prefix for the rows that vary what follows it.
+_H981_LIVE=$'cat <<EOF\nIt\'s $(date)\nEOF\n'
+
+# ---- (a) The reported rows: the apostrophe row denies like its two controls,
+# ---- each naming the exact primary-checkout target.
+assert_deny_tag_target "#981: an apostrophe on a live line no longer hides the cp after the terminator" \
+    "$(_h981 $'cat <<EOF\nIt\'s $(date)\nEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981 control: the same command without the apostrophe still denies" \
+    "$(_h981 $'cat <<EOF\nIt is $(date)\nEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981 control: a quoted delimiter (inert body) still denies" \
+    "$(_h981 $'cat <<\'EOF\'\nIt\'s $(date)\nEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+
+# ---- (b) The same defect through every prose byte the scanners treat as a
+# ---- quote, and through the other heredoc spellings.
+assert_deny_tag_target "#981: an apostrophe in the prose AFTER the substitution" \
+    "$(_h981 $'cat <<EOF\nx $(date) it\'s\nEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: an unbalanced double quote in the prose" \
+    "$(_h981 $'cat <<EOF\nHe said "hi $(date)\nEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: a backtick span with an apostrophe in the prose" \
+    "$(_h981 $'cat <<EOF\nIt\'s `date`\nEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: a prose line that looks like a shell comment after the live line" \
+    "$(_h981 $'cat <<EOF\nIt\'s $(date)\n# it\'s body text, not a comment\nEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: the tab-stripped '<<-' form" \
+    "$(_h981 $'cat <<-EOF\n\tIt\'s $(date)\n\tEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: a second, inert heredoc between the live one and the write" \
+    "$(_h981 $'cat <<EOF\nIt\'s $(date)\nEOF\ncat <<EOF\nplain\nEOF\ncp /tmp/src.txt @MAIN@/e.sh')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+
+# ---- (c) Every write idiom the confinement check covers, after the live line.
+assert_deny_tag_target "#981: redirect after such a line denies" \
+    "$(_h981 "${_H981_LIVE}echo x > @MAIN@/e.sh")" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: tee after such a line denies" \
+    "$(_h981 "${_H981_LIVE}echo x | tee @MAIN@/e.sh")" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: sed -i after such a line denies" \
+    "$(_h981 "${_H981_LIVE}sed -i s/a/b/ @MAIN@/e.sh")" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: mv after such a line denies" \
+    "$(_h981 "${_H981_LIVE}mv /tmp/src.txt @MAIN@/e.sh")" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981: mkdir after such a line denies" \
+    "$(_h981 "${_H981_LIVE}mkdir @MAIN@/d981")" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/d981"
+assert_deny_tag_target "#981: touch after such a line denies" \
+    "$(_h981 "${_H981_LIVE}touch @MAIN@/t981")" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/t981"
+assert_deny_tag_target "#981: operators in the prose are body text; a real cd-scoped write still denies" \
+    "$(_h981 $'cat <<EOF\na > b | c ; d && $(date) > out ; it\'s\nEOF\ncd @MAIN@ && echo x > src/f')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/src/f"
+
+# ---- (d) Controls that must keep allowing.
+assert_allow "#981: a write inside the acting worktree after such a line allows" \
+    "$(_h981 "${_H981_LIVE}cp /tmp/src.txt @WT@/ok.sh")" "$WTC981_WT"
+assert_allow "#981: a scratch write under /tmp after such a line allows" \
+    "$(_h981 "${_H981_LIVE}cp /tmp/src.txt /tmp/loom-981-scratch.sh")" "$WTC981_WT"
+assert_allow "#981 control: an inert quoted-delim body with prose apostrophes stays allowed" \
+    "$(_h981 $'cat <<\'EOF\'\nIt\'s "quoted" prose; it\'s fine > here\nEOF\ncp /tmp/src.txt ok.sh')" "$WTC981_WT"
+assert_allow "#981: a body line that merely looks like cp is data, not a write" \
+    "$(_h981 $'cat <<EOF\nIt\'s $(date)\ncp /tmp/src.txt @MAIN@/e.sh\nEOF\ncp /tmp/src.txt @WT@/ok.sh')" "$WTC981_WT"
+assert_allow "#981: text after a closed substitution on a body line is data (no phantom deny)" \
+    "$(_h981 $'cat <<EOF\nSee $(date) ; cp /tmp/src.txt @MAIN@/e.sh)\nEOF\ncp /tmp/src.txt @WT@/ok.sh')" "$WTC981_WT"
+assert_allow "#981: prose around substitutions with no write anywhere allows" \
+    "$(_h981 $'cat <<EOF\nIt\'s $(date) or $(hostname), it\'s fine\nEOF')" "$WTC981_WT"
+
+# ---- (e) Executable substitutions inside an unquoted heredoc keep denying.
+assert_deny_tag_target "#981 coverage: a write inside a substitution on an unquoted-heredoc line still denies" \
+    "$(_h981 $'cat <<EOF\nnote $(cp /tmp/src.txt @MAIN@/e.sh)\nEOF')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981 coverage: the same write after a prose apostrophe on that line" \
+    "$(_h981 $'cat <<EOF\nIt\'s $(cp /tmp/src.txt @MAIN@/e.sh)\nEOF')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+assert_deny_tag_target "#981 coverage: a multi-line substitution, a quoted paren on its first line" \
+    "$(_h981 $'cat <<EOF\nT $(echo "a)b\n" ; cp /tmp/src.txt @MAIN@/e.sh; echo "")\nEOF')" "$WTC981_WT" \
+    "worktree-write-confinement" "$WTC981_MAIN/e.sh"
+# Verdict-only rows: the target the scan names carries the span's closing byte.
+assert_wc deny "#981 coverage: a substitution that spans body lines, write on its second line" \
+    "$WTC981_WT" "" "$(_h981 $'cat <<EOF\nT $(echo a\ncp /tmp/src.txt @MAIN@/e.sh)\nEOF')"
+assert_wc deny "#981 coverage: a backtick span that spans body lines" \
+    "$WTC981_WT" "" "$(_h981 $'cat <<EOF\nIt\'s `echo a\ncp /tmp/src.txt @MAIN@/e.sh` tail\nEOF')"
+assert_wc deny "#981 coverage: a ')' inside '\${ ... }' does not end the substitution" \
+    "$WTC981_WT" "" "$(_h981 $'cat <<EOF\nT $(echo ${x:-a)} ; echo y\ncp /tmp/src.txt @MAIN@/e.sh)\nEOF')"
+assert_wc deny "#981 coverage: a ')' inside a comment does not end the substitution" \
+    "$WTC981_WT" "" "$(_h981 $'cat <<EOF\nT $(echo a #)\ncp /tmp/src.txt @MAIN@/e.sh\n)\nEOF')"
+assert_wc deny "#981 coverage: an interpreter-fed unquoted heredoc body is still scanned whole" \
+    "$WTC981_WT" "" "$(_h981 $'bash <<EOF\nit\'s $(date) it\'s\ncp /tmp/src.txt @MAIN@/e.sh\nEOF')"
+
+# ---- (f) The GitHub body check reads the same masked text.
+assert_deny_tag "#981: a real --body @- after an apostrophe live line is still caught" \
+    "$(_h981 "${_H981_LIVE}gh pr comment 1 --body @-")" "$REPO_ROOT" "gh-comment-body-literal-at"
+assert_allow "#981 control: the same example inside the heredoc body is data" \
+    "$(_h981 $'cat <<EOF\ngh pr comment 1 --body @-\nEOF')" "$REPO_ROOT"
+
+rm -rf "$WTC981_MAIN"
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
