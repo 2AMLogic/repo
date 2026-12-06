@@ -5404,6 +5404,171 @@ git -C "$WTC_NOWT" -c user.email=test@example.com -c user.name=test commit -q --
 assert_allow "write-confinement: no managed worktree exists anywhere -> fail open" \
     "echo x > $WTC_NOWT/evil.sh" "$WTC_NOWT"
 
+# ---- Fail CLOSED: the write-target scanner itself fails (repo#988). ----
+# extract_write_targets() is the only source of write targets this block has,
+# and the caller used to pipe it through `head -20`, which reports head's exit
+# status. A scanner that failed -- a missing or broken awk, a program argument
+# the kernel refuses to exec, an unreadable /dev/fd -- therefore looked exactly
+# like a scan that found no write target, and a write into the main checkout
+# from a worktree cwd was ALLOWED with no decision at all: a tooling failure
+# silently disabled worktree-write confinement. The caller now keeps the
+# scanner's own status, denies under a dedicated tag, and never judges the
+# records a failed scan emitted before it died.
+#
+# The shim directory is PREPENDED to PATH and holds ONLY a replacement awk, so
+# every other utility the hook needs (jq, git, sed, grep, head, ...) keeps
+# working. WTC_AWK_SHIM=all fails every awk call (a broken awk). =scan fails
+# only the write-target scanner's own invocation -- the one awk call that
+# assigns `-v startcwd=` -- and forwards every other awk call to the real awk,
+# so the rest of the hook behaves normally and the deny is attributable to the
+# scan alone. WTC_AWK_SHIM_RECORD, when set, is echoed first as a record the
+# scanner "emitted before it failed".
+WTC988_TAG="worktree-write-confinement-scan-failed"
+WTC988_REAL_AWK=$(command -v awk)
+WTC988_SHIM_DIR=$(mktemp -d 2>/dev/null)
+cat > "$WTC988_SHIM_DIR/awk" <<'WTC988_SHIM_EOF'
+#!/bin/sh
+_wtc988_prev=""
+for _wtc988_arg in "$@"; do
+    if [ "$_wtc988_prev" = -v ]; then
+        case "$_wtc988_arg" in
+            startcwd=*) _wtc988_scan=1 ;;
+        esac
+    fi
+    _wtc988_prev="$_wtc988_arg"
+done
+if [ "${WTC_AWK_SHIM:-}" = all ] || \
+   { [ "${WTC_AWK_SHIM:-}" = scan ] && [ "${_wtc988_scan:-}" = 1 ]; }; then
+    [ -z "${WTC_AWK_SHIM_RECORD:-}" ] || printf '%s\n' "$WTC_AWK_SHIM_RECORD"
+    exit "${WTC_AWK_SHIM_STATUS:-1}"
+fi
+exec "$WTC_AWK_SHIM_REAL" "$@"
+WTC988_SHIM_EOF
+chmod +x "$WTC988_SHIM_DIR/awk"
+
+# Run the guard with the awk shim first on PATH. <mode|"" (real awk)> <record>
+# <status> <cmd> <cwd> [env NAME=value ...]
+wtc988_run() {
+    local mode="$1" record="$2" status="$3" cmd="$4" cwd="$5"
+    shift 5
+    local p="$PATH"
+    if [[ -n "$mode" ]]; then
+        p="$WTC988_SHIM_DIR:$PATH"
+    fi
+    make_input "$cmd" "$cwd" | env PATH="$p" WTC_AWK_SHIM="$mode" \
+        WTC_AWK_SHIM_REAL="$WTC988_REAL_AWK" WTC_AWK_SHIM_RECORD="$record" \
+        WTC_AWK_SHIM_STATUS="$status" "$@" "$GUARD" 2>/dev/null
+}
+
+# <description> <reason regex> <mode> <record> <status> <cmd> <cwd>: the guard
+# denies, the decision log records WTC988_TAG, and the reason matches.
+wtc988_deny() {
+    local desc="$1" pattern="$2" mode="$3" record="$4" status="$5" cmd="$6" cwd="$7"
+    TOTAL=$((TOTAL + 1))
+    local log out decision reason tag
+    log=$(mktemp -d 2>/dev/null)/decisions.log
+    out=$(wtc988_run "$mode" "$record" "$status" "$cmd" "$cwd" \
+        REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log") || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null) || true
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null) || true
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || tag=""
+    rm -rf "$(dirname "$log")"
+    if [[ "$decision" == "deny" && "$tag" == "$WTC988_TAG" ]] && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Command: $cmd (cwd: $cwd, awk shim: ${mode:-none})"
+        echo -e "       Expected: deny / tag '$WTC988_TAG' / reason matching /$pattern/"
+        echo -e "       Got: '$decision' / tag '$tag'"
+        echo -e "       Reason: ${reason:-<none>}"
+    fi
+}
+
+# <description> <mode|""> <cmd> <cwd>: the guard exits 0 with no decision.
+wtc988_allow() {
+    local desc="$1" mode="$2" cmd="$3" cwd="$4"
+    TOTAL=$((TOTAL + 1))
+    local out rc=0
+    out=$(wtc988_run "$mode" "" 1 "$cmd" "$cwd") || rc=$?
+    if [[ "$rc" -eq 0 ]] && \
+       ! echo "$out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Command: $cmd (cwd: $cwd, awk shim: ${mode:-none})"
+        echo -e "       Expected: allow (exit 0, no decision)"
+        echo -e "       Exit code: $rc"
+        echo -e "       Got: $out"
+    fi
+}
+
+# A record the scanner emits is "<cwd><US><target>".
+WTC988_BENIGN=$(printf '%s\037%s' "$WTC_WT" /tmp/loom-988-benign.txt)
+WTC988_PROTECTED=$(printf '%s\037%s' "$WTC_WT" "$WTC_MAIN/evil.sh")
+
+# (a) The issue's reproduction: every awk on PATH fails, with status 127 --
+# what the shell reports when it cannot exec the program argument at all.
+wtc988_deny "write-confinement (#988): a broken awk fails the scan, which denies instead of allowing silently" \
+    "write-target scan failed \(exit status 127\)" \
+    all "" 127 "echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+# (b) Only the scanner's own awk call fails, with no output at all.
+wtc988_deny "write-confinement (#988): a scanner-only failure with empty output denies under its own tag" \
+    "write-target scan failed" \
+    scan "" 2 "echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+# (c) Records emitted before the failure are never judged: a benign /tmp
+# target, allowed on its own, must not turn the failed scan into an allow.
+wtc988_deny "write-confinement (#988): a benign record emitted before the scan failed is discarded" \
+    "write-target scan failed" \
+    scan "$WTC988_BENIGN" 1 "echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+# (d) ...and a protected one is not reported as an ordinary containment deny:
+# the reason names the scan failure, not the target.
+wtc988_deny "write-confinement (#988): a protected record emitted before the scan failed is not judged as a target" \
+    "write-target scan failed" \
+    scan "$WTC988_PROTECTED" 1 "echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+
+# A SUCCESSFUL scan with zero targets still runs straight through: the `sed`
+# substring pre-check lets this command reach the scanner, which finds no
+# write idiom (no -i) and exits 0 with no output.
+wtc988_allow "write-confinement (#988): a successful scan with zero targets allows" \
+    "" "sed -n 1p $WTC_MAIN/README.md" "$WTC_WT"
+# Successful scans keep their current decisions.
+wtc988_allow "write-confinement (#988): a successful scan still allows an ordinary worktree target" \
+    "" "echo x > $WTC_WT/out.txt" "$WTC_WT"
+assert_deny_tag "write-confinement (#988): a successful scan still denies a main-checkout target under the plain tag" \
+    "echo x > $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+
+# More than 20 targets in a successful scan, with more output than a pipe
+# buffer holds (roughly 150 KB with this fixture's paths). Had the scanner's
+# status been checked behind the old `| head -20` pipe, head would exit after
+# the 20th record and the scanner, still writing, would die of SIGPIPE -- a
+# nonzero status that is not a failure, so this must not become a deny. 25
+# short records do not exercise this: they fit in the pipe buffer and the
+# scanner exits 0 either way.
+WTC988_MANY=""
+for (( _i = 1; _i <= 2000; _i++ )); do
+    WTC988_MANY+="echo x > /tmp/loom-988-big-${_i}.txt; "
+done
+WTC988_MANY="${WTC988_MANY%; }"
+wtc988_allow "write-confinement (#988): a successful scan with 2000 benign targets, more output than a pipe buffer holds, allows" \
+    "" "$WTC988_MANY" "$WTC_WT"
+# The 20-record consumption limit itself is unchanged by #988: a target in the
+# 20th record is judged, one in the 21st is beyond the limit.
+WTC988_19BENIGN=""
+for (( _i = 1; _i <= 19; _i++ )); do
+    WTC988_19BENIGN+="echo x > /tmp/loom-988-limit-${_i}.txt; "
+done
+assert_deny_tag "write-confinement (#988): a main-checkout target in the 20th record is still judged" \
+    "${WTC988_19BENIGN}echo x > $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+wtc988_allow "write-confinement (#988): a main-checkout target in the 21st record is still beyond the 20-record limit" \
+    "" "${WTC988_19BENIGN}echo x > /tmp/loom-988-limit-20.txt; echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+
+# A scanner error does not activate confinement: with no managed worktree in
+# the repository, a failed scan fails open like every other deny in this block.
+wtc988_allow "write-confinement (#988): a failed scan in a checkout with no managed worktree still fails open" \
+    all "echo x > $WTC_NOWT/evil.sh" "$WTC_NOWT"
+rm -rf "$WTC988_SHIM_DIR"
+
 # ---- Toggle: guards.worktreeIsolation:false / REPO_GUARD_WORKTREE_ISOLATION=0
 # ---- / legacy LOOM_GUARD_WORKTREE_ISOLATION=0 disable the category even
 # ---- though a managed worktree genuinely exists. ----

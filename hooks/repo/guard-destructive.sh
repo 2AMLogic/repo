@@ -12923,7 +12923,25 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    # Keep the scanner's own exit status (repo#988). Piping it through
+    # `head -20` reported head's, so a scanner that failed -- a missing or
+    # broken awk, a program argument the kernel refuses to exec -- looked
+    # exactly like a scan that found nothing, and the write was allowed. The
+    # whole scan is captured first so the producer finishes with its real
+    # status: behind a `head -20` pipe a scan with more output than the pipe
+    # buffer holds died of SIGPIPE, which is not a failure. The 20-record
+    # limit is then applied to the captured text.
+    _wt_scan_status=0
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _wt_scan_status=$?
+    if [[ "$_wt_scan_status" -ne 0 ]]; then
+        # A scan that stopped early is missing every record after the point
+        # it died, so what it did emit proves nothing: never judge it.
+        WRITE_TARGETS=""
+        if _wt_isolation_in_play; then
+            deny "BLOCKED: the guard's write-target scan failed (exit status ${_wt_scan_status}), so this guard cannot tell where this command's Bash write lands — it may target the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. A scan that did not finish is not a scan that found nothing to confine: it fails closed like every case this check cannot resolve (#4921, repo#988). The command itself was not judged. If this repeats, awk is missing or broken for the hook on this host — report it with the exit status above instead of retrying the write through another spelling. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-scan-failed" "$(_wt_confinement_context)"
+        fi
+    fi
+    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
