@@ -4684,11 +4684,16 @@ D=\$(mktemp -d \$TMPDIR/p.XXXX); cp a \$D/" "$WTC_WT" "$_U597"
 if [[ "$_TMPDIR597_SAVED" == "__unset__" ]]; then unset TMPDIR; else export TMPDIR="$_TMPDIR597_SAVED"; fi
 rm -rf /tmp/loom-597-scratch "$WTC_MAIN/scratch"
 
-# repo#597 review: a relative write after `cd $D` lands in $D only if that cd
-# RAN, SUCCEEDED and was never undone. Every shape below writes out.log into
-# the ORIGINAL cwd at runtime, so each must deny from the MAIN checkout as
-# well as from the worktree (the earlier cases all ran from the worktree,
-# which hid these bypasses).
+# A subshell's cd leaves the parent in its original directory. The redirect
+# after the group therefore writes out.log in the enclosing checkout.
+_subshell597='(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log'
+assert_deny_tag 'write-confinement (#597): relative write after subshell cd lands in main' \
+    "$_subshell597" "$WTC_MAIN" "worktree-write-confinement"
+assert_allow 'write-confinement (#597): relative write after subshell cd stays in the worktree' \
+    "$_subshell597" "$WTC_WT"
+
+# repo#597: check the cd-chain proof from both starting directories. The
+# guard can rely on the temporary directory only while the cd is proven.
 for _c597 in "$WTC_MAIN" "$WTC_WT"; do
     _w597="main"; [[ "$_c597" == "$WTC_WT" ]] && _w597="worktree"
     assert_deny "write-confinement (#597, cwd=$_w597): cd \$D; cd - undoes the cd" \
@@ -4715,8 +4720,6 @@ for _c597 in "$WTC_MAIN" "$WTC_WT"; do
         'D=$(mktemp -d /tmp/p.XXXX) && cd $D && echo hi > $OLDPWD/out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): export binding status is not mktemp's" \
         'export D=$(mktemp -d /tmp/p.XXXX) && cd $D && echo hi > out.log' "$_c597"
-    assert_deny "write-confinement (#597, cwd=$_w597): binding inside a subshell group" \
-        '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): quoted cd \"\$D\" in a ; chain (empty D stays put)" \
         'D=$(mktemp -d /tmp/p.XXXX); cd "$D"; echo hi > out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): sourced script after cd \$D" \
