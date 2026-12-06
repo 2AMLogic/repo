@@ -10159,11 +10159,19 @@ function cw_after_launcher(toks, m, j, b, opts, index_scan,   nj) {
 }
 '
 
-# Shared shell word lexer for the GitHub body and Git index checks.
-_SHELL_WORDS_AWK='
 # Remove ONE quoting layer, shell-accurately: quotes at the outer level are
 # removed, quotes nested inside the other kind are preserved, so recursing into
 # `bash -c <SQ>echo "hi"<SQ>` still sees the inner double quotes.
+#
+# Kept in its OWN source string (issue #976) rather than only inside
+# _SHELL_WORDS_AWK: shell_extract_subst() there calls shell_substitution(),
+# which only the index and GitHub-body programs define, and mawk REFUSES TO
+# LOAD a program that names a function it never defines, even when that caller
+# is never executed. A scan that needs only this unquoter
+# (extract_write_targets) must therefore be able to take it by itself --
+# including the whole lexer string there would have made the write scan fail
+# to load on every mawk host, which fails OPEN (#988).
+_SHELL_UNQUOTE_AWK='
 function shell_unquote(tok,   out, i, n, c, q) {
     out = ""; n = length(tok); i = 1; q = ""
     while (i <= n) {
@@ -10184,7 +10192,10 @@ function shell_unquote(tok,   out, i, n, c, q) {
     }
     return out
 }
+'
 
+# Shared shell word lexer for the GitHub body and Git index checks.
+_SHELL_WORDS_AWK="$_SHELL_UNQUOTE_AWK"'
 # Recurse into every LIVE command substitution -- `$( … )` and backticks,
 # including inside double quotes -- and replace the span with an inert
 # placeholder so the outer lex is not confused by its separators. A span inside
@@ -11206,9 +11217,17 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
+    # $_SHELL_UNQUOTE_AWK is here for shell_unquote() only (issue #976): it
+    # removes ONE quoting layer, shell-accurately, which is what turns the
+    # argument word `bash -c <SQ>echo "a b"<SQ>` into the command string its
+    # interpreter receives while leaving the inner double quotes for the
+    # re-parse below. The shared copy is used rather than a third hand-written
+    # quote walker, for the reason _interp_basename() records -- and alone
+    # rather than as part of _SHELL_WORDS_AWK, for the mawk reason recorded at
+    # its own definition.
     # With the interpreter and quote scanners together, the source exceeds
     # Linux's per-argument limit. Give awk its program on a separate fd.
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s\n' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s\n' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_SHELL_UNQUOTE_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11590,6 +11609,7 @@ extract_write_targets() {
                             q_text[id] = ps_body
                             q_cwd[id] = curcwd
                             q_vm_n[id] = 0
+                            q_depth[id] = qdep   # a subshell does not nest deeper (#976)
                             ps_owned[id] = 1
                             out = out ps_op "(" PSMARK id PSMARK ")"
                         } else {
@@ -11612,6 +11632,7 @@ extract_write_targets() {
                 q_text[id] = ps_body
                 q_cwd[id] = curcwd
                 q_vm_n[id] = 0
+                q_depth[id] = qdep   # a subshell does not nest deeper (#976)
                 ps_owned[id] = 1
                 out = out ps_op "(" PSMARK id PSMARK ")"
             } else {
@@ -11621,6 +11642,282 @@ extract_write_targets() {
             out = out substr(s, out_start)
         }
         return out
+    }
+    # =====================================================================
+    # INTERPRETER ARGUMENTS (issue #976)
+    #
+    # `eval ARGS` and `sh|bash|dash|zsh -c CMD` hand the shell a command
+    # string as an ORDINARY ARGUMENT. qsplit()/mask_ws() keep that argument
+    # one quoted token, no write-idiom branch below has a command word for
+    # it, and a `>` inside it is masked as quoted data -- so the payload was
+    # never segmented, and `eval "cp /tmp/a <main>/b"` wrote into the main
+    # checkout from a worktree while the identical bare `cp` denied. The
+    # index-mutation rule (im_is_interp) always re-scanned such arguments;
+    # this scan did not.
+    #
+    # A literal command string is now queued exactly like a `<(...)` body
+    # (repo#944) and judged by this SAME loop in the cwd and the variable
+    # environment of the segment that carries the interpreter: every
+    # destination still leaves through the one `print curcwd SEP target` the
+    # shell layer resolves and judges, and a payload denies or allows exactly
+    # as its direct spelling does. Only the command string is read -- the
+    # `arg0 args` positional arguments of `sh -c CMD` stay data. Nothing here
+    # is ever executed.
+    #
+    # FAIL CLOSED where the literal text cannot be reconstructed: an ANSI-C
+    # `$SQ...SQ` or locale `$DQ...$DQ` word is reported opaque (a backslash
+    # escape there can stand for ANY byte, so a near miss would be an allow),
+    # an option word whose place this walk cannot prove makes EVERY remaining
+    # argument read as a command string, and a nest deeper than
+    # INTERP_DEPTH_MAX is reported opaque instead of being read. A payload
+    # assembled at run time (`eval "$CMD"`, `bash -c "$0" ...`, a script FILE
+    # rather than a command string) is still not readable and is out of scope
+    # here, as are launchers and grammar prefixes in front of the interpreter
+    # (#945, #941, #996).
+    # =====================================================================
+    function interp_opaque_quote() { print curcwd SEP OPAQUE_INTERP_QUOTE }
+    function interp_opaque_depth() { print curcwd SEP OPAQUE_INTERP_DEPTH }
+    # An ODD number of trailing backslashes escapes a byte outside s.
+    function interp_odd_bs(s,   len, k) {
+        len = length(s)
+        k = 0
+        while (k < len && substr(s, len - k, 1) == "\\") k++
+        return k % 2
+    }
+    # interp_word(j) -- RAW text of the shell word that starts at toks[j].
+    # An UNQUOTED backslash-escaped space or tab is not masked (the plain
+    # whitespace split has always broken a word there), so
+    # `bash -c cp\ /tmp/a\ /b` arrives as three tokens. A token ending on an
+    # odd number of backslashes can only be such a fragment -- qsplit() keeps
+    # an escaped byte inside the same token, so only whitespace can follow it
+    # -- and its next token is re-joined with one space. (A re-joined TAB
+    # reads as a space; that cannot move a path out of the directory its
+    # leading components name.) IW_LAST is the index of the last token used.
+    function interp_word(j,   s) {
+        s = toks[j]
+        IW_LAST = j
+        while (interp_odd_bs(s) && IW_LAST < m && toks[IW_LAST + 1] != "" && \
+               !((IW_LAST + 1) in stdin_redir) && !((IW_LAST + 1) in stdout_redir)) {
+            IW_LAST++
+            s = s " " toks[IW_LAST]
+        }
+        return s
+    }
+    # The quote character still OPEN at the end of raw ("" when balanced).
+    # Same walk as shell_unquote(): an escaped quote opens nothing, and a
+    # backslash-escaped double quote closes nothing.
+    function interp_open_quote(raw,   len, k, c, q) {
+        len = length(raw)
+        q = ""
+        for (k = 1; k <= len; k++) {
+            c = substr(raw, k, 1)
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (q == DQ) {
+                if (c == "\\") k++
+                else if (c == DQ) q = ""
+                continue
+            }
+            if (c == "\\") k++
+            else if (c == SQ || c == DQ) q = c
+        }
+        return q
+    }
+    # interp_close_at(line, q) -- byte index of the first quote q in line that
+    # is not backslash-escaped (a single quote never is), 0 when there is none.
+    function interp_close_at(line, q,   k) {
+        for (k = 1; k <= length(line); k++) {
+            if (substr(line, k, 1) == q && (q == SQ || !bs_escaped(line, k))) return k
+        }
+        return 0
+    }
+    # interp_extend(raw) -- a word whose quoting is still open at the end of
+    # its own segment continues on the segments after it: a quoted MULTI-LINE
+    # command string is cut at each embedded newline, and a span carrying a
+    # live substitution is cut at a separator before its close. Without this
+    # the scan read the first line only -- `bash -c "<NL>cp a <main>/b<NL>"`
+    # was one empty token -- and the rest stayed invisible. The remainder of
+    # the word, up to and including the byte that closes the quote, is
+    # re-joined with newlines, so a re-joined separator reads as a command
+    # boundary: the same conservative reading the outer stream already gives
+    # it. A quote that never closes swallows the tail -- bash runs none of
+    # it, and reading it as source can only add targets.
+    function interp_extend(raw,   q, k, p) {
+        q = interp_open_quote(raw)
+        if (q == "") return raw
+        for (k = i + 1; k <= n; k++) {
+            p = interp_close_at(segs[k], q)
+            if (p > 0) return raw "\n" substr(segs[k], 1, p)
+            raw = raw "\n" segs[k]
+        }
+        return raw
+    }
+    # interp_unquote(raw) -- the VALUE the shell hands the interpreter for
+    # one argument word. shell_unquote() removes the OUTER quoting layer and
+    # keeps quotes nested inside it (`-c <SQ>echo "a b"<SQ>` -> `echo "a b"`),
+    # so the result is re-parsed with its inner quoting intact; `$` is left
+    # for the resolver of the scan below, exactly as for a direct write
+    # target. FAIL CLOSED on the two spellings that add an expansion this
+    # guard cannot undo: an ANSI-C word is returned literally only when it
+    # holds no backslash escape and no embedded quote (then bash adds
+    # nothing), and any other `$SQ` / `$DQ` opener anywhere in the word is
+    # opaque -- an escape can stand for any byte, including the ones that
+    # build a path, so guessing here would be an allow, never a deny.
+    function interp_unquote(raw,   inner) {
+        if (substr(raw, 1, 2) == "$" SQ && length(raw) >= 3 && \
+            substr(raw, length(raw), 1) == SQ) {
+            inner = substr(raw, 3, length(raw) - 3)
+            if (index(inner, "\\") == 0 && index(inner, SQ) == 0) return inner
+        }
+        if (index(raw, "$" SQ) > 0 || index(raw, "$" DQ) > 0) return OPAQUE
+        return shell_unquote(raw)
+    }
+    # interp_strip_comments(text) -- the comment rule the outer scan already
+    # applies to the whole command (the COMMAND_NO_COMMENT pass), so that a
+    # command string is judged on the same bytes its direct spelling is: an
+    # unquoted `#` at a word boundary ends its line, a quoted one is an
+    # ordinary byte, and from the first construct whose quoting this walk
+    # cannot follow -- `$(...)`, a backtick, `<<`, `<(`, `>(` -- the rest is
+    # kept untouched. Without it `bash -c <SQ>echo hi # > <main>/f<SQ>` denied
+    # on a comment bash never runs, where the identical bare command allows.
+    # The two walks must stay in step.
+    function interp_strip_comments(text,   len, k, c, quote, boundary, out) {
+        len = length(text)
+        quote = ""
+        boundary = 0
+        out = ""
+        for (k = 1; k <= len; k++) {
+            c = substr(text, k, 1)
+            if (quote != SQ && c == "\\") {
+                out = out substr(text, k, 2)
+                k++
+                boundary = 0
+                continue
+            }
+            if (quote != SQ && (c == BQ || substr(text, k, 2) ~ /^(\$\(|<<|<\(|>\()$/))
+                return out substr(text, k)
+            if (quote != "") {
+                if (c == quote) quote = ""
+            } else if (c == SQ || c == DQ) {
+                quote = c
+            } else if (c == "#" && (k == 1 || boundary)) {
+                while (k <= len && substr(text, k, 1) != "\n") k++
+                if (k <= len) out = out "\n"
+                boundary = 1
+                continue
+            }
+            boundary = (quote == "" && c ~ /[ \t\n]/)
+            out = out c
+        }
+        return out
+    }
+    # queue_interp(text) -- hand a command string to this same scan. It is
+    # queued exactly like a `<(...)` body (repo#944): judged as its own
+    # segment stream in the cwd and the variable environment of the segment
+    # that carries the interpreter, so a `cd` inside it moves the tracked
+    # cwd, a `NAME=value` inside it resolves a later `$NAME`, the enclosing
+    # assignments resolve `$NAME` in a double-quoted payload (the OUTER shell
+    # expands those before the interpreter sees them), and every destination
+    # flows through the one print the shell layer resolves and judges.
+    #
+    # Depth bound: each level strips at least its own `eval ` / `sh -c `
+    # prefix, so the queue always drains, but a hostile 100 KB nest of
+    # `eval <SQ>eval ...` would cost quadratic time first. Past
+    # INTERP_DEPTH_MAX levels the payload is not read; it is reported as an
+    # opaque write instead (fail closed -- this guard cannot say where it
+    # writes).
+    function queue_interp(text,   cnt, vk) {
+        if (qdep >= INTERP_DEPTH_MAX) { interp_opaque_depth(); return }
+        q_tail++
+        q_text[q_tail] = interp_strip_comments(text)
+        q_cwd[q_tail] = curcwd
+        q_depth[q_tail] = qdep + 1
+        cnt = 0
+        for (vk in varmap) { cnt++; q_vm_k[q_tail, cnt] = vk; q_vm_v[q_tail, cnt] = varmap[vk] }
+        q_vm_n[q_tail] = cnt
+    }
+    # interp_superset(j) -- the option walk below could not prove where the
+    # command string sits, so EVERY remaining argument is read as if it were
+    # the command string, each on its own. That is a superset of the truth
+    # (the real one is among them wherever it is), so it can only add
+    # targets; the cost is that a positional argument may be judged as code.
+    function interp_superset(j,   v2) {
+        for (; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
+            v2 = interp_unquote(interp_extend(interp_word(j)))
+            j = IW_LAST
+            if (v2 == OPAQUE) { interp_opaque_quote(); return }
+            if (v2 != "") queue_interp(v2)
+        }
+    }
+    # interp_targets() -- judge the command string of the segment whose words
+    # are in toks[] when its command word is `eval` or a `-c` shell. The
+    # command word is the shared static spelling (cmdword_static): `/bin/bash`,
+    # `"sh"` and `b<SQ><SQ>ash` are that shell; a word with an expansion is
+    # not resolvable and is left alone.
+    function interp_targets(   base, j, k, len, ch, c1, raw, w, want_c, endopts, oarg, payload) {
+        base = toks[1]
+        # (A single quote cannot be spelled in this program: SQ is its byte.)
+        if (index(base, SQ) > 0 || index(base, DQ) > 0 || index(base, "\\") > 0 || \
+            index(base, "/") > 0) {
+            base = cmdword_static(toks[1])
+            if (CMDW_UNKNOWN) return
+            sub(/^.*\//, "", base)
+        }
+        if (base == "eval") {
+            # eval has no options: bash joins ALL its arguments with single
+            # spaces and parses the result as shell source. So does this, in
+            # the order written.
+            payload = ""
+            for (j = 2; j <= m; j++) {
+                if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
+                w = interp_unquote(interp_extend(interp_word(j)))
+                j = IW_LAST
+                if (w == OPAQUE) { interp_opaque_quote(); return }
+                payload = (payload == "" ? "" : payload " ") w
+            }
+            if (payload != "") queue_interp(payload)
+            return
+        }
+        if (base !~ /^(sh|bash|dash|zsh)$/) return
+        # The options run up to the FIRST argument that is not an option, and
+        # `-c` counts only BEFORE it: that argument is then the command
+        # string (`bash -e FILE -c X` runs FILE with `-c X` as ITS arguments,
+        # so nothing past a script name is ever read). `--` and a lone `-` end
+        # the options. Any other `-x` / `+x` cluster is flags -- a letter this
+        # shell does not have makes it exit before running anything, so
+        # guessing there costs nothing -- EXCEPT that `o` (bash: also `O`) and
+        # the bash `--rcfile` / `--init-file` take the NEXT argument, a quoted
+        # option word is the same option, zsh `-b` ends the options, and the
+        # named `--option` words of zsh are not modelled.
+        want_c = 0; endopts = 0; oarg = 0
+        for (j = 2; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
+            raw = interp_word(j)
+            if (oarg) { oarg = 0; j = IW_LAST; continue }
+            w = interp_unquote(interp_extend(raw))
+            if (w == OPAQUE) { interp_opaque_quote(); return }
+            if (!endopts && (w == "--" || w == "-")) { endopts = 1; j = IW_LAST; continue }
+            c1 = substr(w, 1, 1)
+            if (endopts || (c1 != "-" && c1 != "+")) {
+                if (want_c && w != "") queue_interp(w)
+                return
+            }
+            if (w ~ /[$`]/) { interp_superset(j); return }
+            if (substr(w, 1, 2) == "--" || substr(w, 1, 2) == "+-") {
+                if (base == "zsh") { interp_superset(j); return }
+                if (w == "--rcfile" || w == "--init-file") oarg = 1
+                j = IW_LAST
+                continue
+            }
+            len = length(w)
+            for (k = 2; k <= len; k++) {
+                ch = substr(w, k, 1)
+                if (ch == "c") want_c = 1
+                else if (ch == "o" || (ch == "O" && base != "zsh")) oarg = 1
+                else if (ch == "b" && base == "zsh") endopts = 1
+            }
+            j = IW_LAST
+        }
     }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -11644,6 +11941,14 @@ extract_write_targets() {
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
+        # issue #976: an interpreter command string this scan cannot read
+        # literally is reported as one of these two instead of a guessed
+        # target. Neither names a path; the shell layer denies them outright.
+        # OPAQUE itself is an in-process marker that is never emitted.
+        OPAQUE = sprintf("%c", 6)
+        OPAQUE_INTERP_QUOTE = "__loom_opaque_interp_quote__"
+        OPAQUE_INTERP_DEPTH = "__loom_opaque_interp_depth__"
+        INTERP_DEPTH_MAX = 32
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -11663,9 +11968,11 @@ extract_write_targets() {
         q_text[1] = buf
         q_cwd[1] = startcwd
         q_vm_n[1] = 0
+        q_depth[1] = 0   # issue #976: interpreter nesting depth of this buffer
         while (q_head <= q_tail) {
         cur_buf = q_text[q_head]
         curcwd = q_cwd[q_head]
+        qdep = q_depth[q_head]
         delete varmap
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
@@ -12178,6 +12485,13 @@ extract_write_targets() {
                 creator_targets(toks[1])
             }
 
+            # issue #976: a command string handed to eval / sh -c as an
+            # argument is judged by the same scan (see INTERPRETER ARGUMENTS
+            # above). It is read HERE, with the cwd of this segment: eval may
+            # change the directory, and cd_seg_class() reports it as unknown,
+            # so pend_unknown blanks curcwd right after this segment.
+            interp_targets()
+
             # >/>>  redirection — token-boundary detection only (never a
             # mid-token char scan), so scanning stays anchored to whitespace
             # boundaries rather than manufacturing a target out of a `>`
@@ -12584,6 +12898,17 @@ fi
 # practice that this stays a cheap, narrow widening of the pre-check, not a
 # reintroduction of the hot-path cost this comment describes avoiding.
 #
+# INTERPRETER ARGUMENTS (#976). A command string handed to `eval` / `sh -c` /
+# `bash -c` is re-scanned by extract_write_targets(), so it must reach this
+# block however it spells its write idiom. A plainly written payload already
+# contains one of the substrings above; one that quotes or escapes the idiom
+# (`eval 'cp' a b`, `bash -c cp\ a\ b`) does not, so `eval` and `sh -c` are
+# triggers in their own right (both rare, and `sh -c` also covers bash, dash,
+# zsh and ksh). An ANSI-C `$'…'` word is the third: its `\xNN` escapes can
+# hide every byte of the idiom (`bash -c $'\x63p /tmp/a <main>/b'` contains no
+# `cp `), and what it reaches is a fail-closed deny (the guard cannot undo
+# those escapes), never a verdict about some other word.
+#
 # NARROW ALLOWANCES (#582, reconciled from Loom's vendored copy). Each is an
 # allow condition with its own proof, checked only for a target that already
 # resolved inside the main checkout; none is a general worktree opt-out, and
@@ -12648,12 +12973,19 @@ _wt_dist_scratch_path() {
     return 1
 }
 
+# The two bytes that open an ANSI-C word (dollar, apostrophe), kept in a
+# variable because bash does not accept that pair spelled inline in the
+# `[[ ]]` pattern below.
+_WT_ANSI_C_OPENER=$'$\''
+
 if worktree_isolation_guard_enabled && \
    { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
+     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"eval"* ]] || [[ "$COMMAND_ASK_SCAN" == *"sh -c"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"$_WT_ANSI_C_OPENER"* ]]; }; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
@@ -13113,9 +13445,34 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
+    # issue #976: the two sentinels extract_write_targets() reports for an
+    # interpreter command string (eval / sh -c) it cannot read literally.
+    # Byte-equal to OPAQUE_INTERP_QUOTE / OPAQUE_INTERP_DEPTH in that awk
+    # program, and _WT_INTERP_DEPTH_MAX to its INTERP_DEPTH_MAX.
+    _WT_OPAQUE_INTERP_QUOTE="__loom_opaque_interp_quote__"
+    _WT_OPAQUE_INTERP_DEPTH="__loom_opaque_interp_depth__"
+    _WT_INTERP_DEPTH_MAX=32
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
+
+        # issue #976: an eval / sh -c command string whose literal text the
+        # scan could not reconstruct. It is not a path and is never resolved
+        # as one: the scan is saying it cannot tell where the payload writes,
+        # so this fails closed whenever isolation is in play -- exactly the
+        # gate every other deny in this block sits behind.
+        if [[ "$_wtarget" == "$_WT_OPAQUE_INTERP_QUOTE" ]]; then
+            if _wt_isolation_in_play; then
+                deny "BLOCKED: a command string handed to eval / sh -c / bash -c here is quoted with ANSI-C \$'…' (or locale \$\"…\"), and those escapes can stand for any byte — including the ones that build a path — so this guard cannot read where the command writes, and a Loom-managed worktree exists in this repository. Spell the command string with plain single or double quotes (no \$'…') and it is checked exactly like a direct command, or write the file with the Write tool from your issue worktree ($(_wt_worktree_hint)). ${_WT_OPTOUT_HINT} (#976)" "worktree-write-confinement-opaque-interp" "$(_wt_confinement_context)"
+            fi
+            continue
+        fi
+        if [[ "$_wtarget" == "$_WT_OPAQUE_INTERP_DEPTH" ]]; then
+            if _wt_isolation_in_play; then
+                deny "BLOCKED: this command nests eval / sh -c more than ${_WT_INTERP_DEPTH_MAX} levels deep, deeper than this guard reads, so it cannot tell where the innermost command string writes — and a Loom-managed worktree exists in this repository. Flatten the command (one command string per Bash call), or write the file with the Write tool from your issue worktree ($(_wt_worktree_hint)). ${_WT_OPTOUT_HINT} (#976)" "worktree-write-confinement-opaque-interp" "$(_wt_confinement_context)"
+            fi
+            continue
+        fi
 
         # mask_heredoc_bodies_selective() (#331) stands in for the target of a
         # write-marker interpreter heredoc with a sentinel word. Judge it as
