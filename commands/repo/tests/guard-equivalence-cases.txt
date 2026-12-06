@@ -49,6 +49,8 @@ gcloud compute instances delete vm1
 aws s3 rb s3://my-bucket
 aws cloudformation delete-stack --stack-name prod
 aws iam delete-role --role-name admin
+aws iam "delete-user" --user-name bob
+AWS IAM DELETE-USER --user-name bob
 
 # ── SQL DDL/DML ───────────────────────────────────────────────────────────
 psql -c 'DROP TABLE users'
