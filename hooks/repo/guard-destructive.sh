@@ -9615,20 +9615,194 @@ function _heredoc_capture_reparsed(line, p, orig,   pre, before_cat, namere, nam
     sub(/=.*/, "", name)
     return _heredoc_var_reparsed(orig, name)
 }
-function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
-    BTC = sprintf("%c", 96)
+# _heredoc_mask_body_prose(lines, from, to, MASKC) -- for an UNQUOTED-delimiter
+# heredoc whose body the OUTER shell expands (a plain `cat <<EOF` data sink),
+# blank every byte that is literal body text and keep ONLY the bytes of live
+# command substitutions visible (issue #981). Replaces the line-granular
+# _heredoc_mark_live_lines(), which kept a whole body line visible whenever it
+# carried any part of a `$( ... )`/backtick span.
+#
+# WHY BYTE GRANULARITY. The body text around a substitution is DATA for the
+# shell: bash expands `$( ... )`, backticks and `$VAR` in an unquoted body and
+# hands the result to `cat` -- it never parses the surrounding prose for
+# quotes, operators or redirections. The write scan, though, reads whatever
+# survives this pass with mask_ws()/mask_gt()/qsplit(), which track quote state
+# across the WHOLE buffer (#5157). One apostrophe in the prose of a live line,
+#
+#     cat <<EOF
+#     It<APOS>s $(date)         (<APOS> = an apostrophe, in prose; spelled
+#                               out because this awk program is single-quoted;
+#                               `$(date)` is live)
+#     EOF
+#     cp /tmp/src.txt <main-checkout>/e.sh
+#
+# opened a single-quoted span on that line which nothing ever closed, so the
+# newline, the terminator line and the `cp` after it all arrived as ONE quoted
+# token: `cp` was never a command word, and the write into the main checkout
+# was ALLOWED from a managed worktree (#981). Only that one prose byte
+# differed from the control (`It is $(date)`), which denied. An unbalanced
+# double quote or a stray backtick in the same prose did the same.
+#
+# WHAT STAYS VISIBLE. Exactly the live spans, delimiters included, plus every
+# byte of a span that is still open at the end of the body. Real newlines are
+# never touched, so the opener line, the terminator line and every command
+# after them reach the caller exactly as before, and a write idiom inside a
+# live substitution keeps denying the way it always has (#436/#439).
+#
+# HOW SPAN ENDS ARE FOUND. A span ends where bash ends it, never earlier --
+# masking a byte bash executes would hide a write. At the prose level a
+# backslash escapes the next byte (so `\$( ` and an escaped backtick are
+# literal while `\\` is consumed as a pair, the backslash parity
+# _heredoc_body_expansion_free() walks). Inside a span the text is ordinary
+# shell and the walk is quote-aware, which the old tracker was not:
+#   - a `)` between the inner shell own quotes does not close (`$(echo "a)b")`);
+#   - a `)` inside `${ ... }` does not close (bash reads `${x:-a)}` as one word);
+#   - a `#` that starts a word comments out the rest of the line, so a `)`
+#     there does not close either;
+#   - a backtick span closes on the next unescaped backtick outside a double
+#     quoted string, and may continue across body lines.
+# The old quote-blind tracker ended a span at the FIRST `)` it met, so the
+# lines a multi-line `$( ... )` really continued across were classed as inert
+# prose and masked -- hiding a write bash ran inside them. Those lines are
+# visible again here.
+#
+# FAIL CLOSED ON WHAT IS NOT MODELLED. Two constructs have no exact rule in
+# this walk, and meeting either stops the masking for the REST of the body:
+# every later byte is then left exactly as written, i.e. the pre-#981 view.
+#   - the `case` keyword: its `pattern)` terminators are unbalanced parens
+#     bash forgives until the matching `esac`, and telling that `esac` from an
+#     ordinary argument word needs a parser. Any `case` at a word boundary
+#     counts, argument or keyword alike.
+#   - a backslash immediately followed by a single quote INSIDE a single-quoted
+#     span: ANSI-C quoting escapes it there, plain single quotes do not.
+# An unbalanced `$(` or backtick likewise leaves its span open, so everything
+# after it stays visible. Each of these leaves MORE text for the scan, never
+# less.
+#
+# Scanner state, carried across the lines of ONE body (the caller resets it
+# per heredoc block): _HBPS_DEP is the nesting depth, 0 = literal body text;
+# _HBPS_KIND[d] records what opened level d ("P" = `$(`, "p" = a plain `(`,
+# "E" = `${`, "B" = a backtick); _HBPS_Q[d] is the quote open at that level;
+# _HBPS_BRC[d] the plain brace nesting inside an "E" level; _HBPS_PREV the
+# last byte read inside the open span on this line; _HBPS_BAIL is set once the
+# walk stops masking.
+function _hbps_open(kind) {
+    _HBPS_DEP++
+    _HBPS_KIND[_HBPS_DEP] = kind
+    _HBPS_Q[_HBPS_DEP] = ""
+    _HBPS_BRC[_HBPS_DEP] = 0
+    _HBPS_PREV = ""
+}
+# True when the current byte may START a comment (ident == 0: only after
+# whitespace, a newline or a separator -- `$(cmd)#x` is one word) or the
+# `case` keyword (ident == 1: at any word boundary).
+function _hbps_at_boundary(ident) {
+    if (_HBPS_PREV == "" || _HBPS_PREV == " " || _HBPS_PREV == "\t" || _HBPS_PREV == "\n") return 1
+    if (ident) return (_HBPS_PREV !~ /[A-Za-z0-9_]/)
+    return (_HBPS_PREV == ";" || _HBPS_PREV == "&" || _HBPS_PREV == "|")
+}
+function _heredoc_mask_body_prose(lines, from, to, MASKC,   j, line, n, k, c, nx, kd, q, out, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    _HBPS_DEP = 0
+    _HBPS_BAIL = 0
+    _HBPS_PREV = "\n"
     for (j = from; j < to; j++) {
         line = lines[j]
-        if (_HBEF_DEPTH > 0 || _HBEF_BTOPEN) _HBEF_LIVE[j] = 1
+        if (_HBPS_BAIL) continue
         n = length(line)
-        for (k = 1; k <= n; k++) {
-            c = substr(line, k, 1)
-            if (c == "\\") { k++; continue }
-            if (c == BTC) { _HBEF_BTOPEN = !_HBEF_BTOPEN; _HBEF_LIVE[j] = 1; continue }
-            if (c == "$" && substr(line, k + 1, 1) == "(") { _HBEF_DEPTH++; _HBEF_LIVE[j] = 1; k++; continue }
-            if (c == "(" && _HBEF_DEPTH > 0) { _HBEF_DEPTH++; _HBEF_LIVE[j] = 1; continue }
-            if (c == ")" && _HBEF_DEPTH > 0) { _HBEF_DEPTH--; _HBEF_LIVE[j] = 1 }
+        # No live byte on an inert line: mask it whole, as before.
+        if (_HBPS_DEP == 0 && index(line, "\\") == 0 && index(line, BQ) == 0 && index(line, "$(") == 0) {
+            gsub(/./, MASKC, line)
+            lines[j] = line
+            continue
         }
+        out = ""
+        k = 1
+        while (k <= n) {
+            c = substr(line, k, 1)
+            nx = (k < n) ? substr(line, k + 1, 1) : ""
+            if (_HBPS_DEP == 0) {
+                # Literal body text. A backslash escapes the next byte.
+                if (c == "\\") {
+                    out = out MASKC
+                    if (nx != "") out = out MASKC
+                    k += 2
+                    continue
+                }
+                if (c == BQ) { _hbps_open("B"); out = out c; k++; continue }
+                if (c == "$" && nx == "(") { _hbps_open("P"); out = out c nx; k += 2; continue }
+                out = out MASKC
+                k++
+                continue
+            }
+            # Inside a live span: the byte stays visible.
+            kd = _HBPS_KIND[_HBPS_DEP]
+            q = _HBPS_Q[_HBPS_DEP]
+            out = out c
+            if (kd == "B") {
+                if (c == "\\") { out = out nx; k += 2; continue }
+                if (q == DQ) { if (c == DQ) _HBPS_Q[_HBPS_DEP] = "" }
+                else if (c == DQ) _HBPS_Q[_HBPS_DEP] = DQ
+                else if (c == BQ) { _HBPS_DEP--; _HBPS_PREV = c; k++; continue }
+                k++
+                continue
+            }
+            if (q == SQ) {
+                if (c == "\\" && nx == SQ) {
+                    _HBPS_BAIL = 1
+                    out = out substr(line, k + 1)
+                    break
+                }
+                if (c == "\\") { out = out nx; k += 2; _HBPS_PREV = nx; continue }
+                if (c == SQ) _HBPS_Q[_HBPS_DEP] = ""
+                _HBPS_PREV = c
+                k++
+                continue
+            }
+            if (q == DQ) {
+                if (c == "\\") { out = out nx; k += 2; _HBPS_PREV = nx; continue }
+                if (c == DQ) _HBPS_Q[_HBPS_DEP] = ""
+                else if (c == "$" && nx == "(") { _hbps_open("P"); out = out nx; k += 2; continue }
+                else if (c == "$" && nx == "{") { _hbps_open("E"); out = out nx; k += 2; continue }
+                else if (c == BQ) { _hbps_open("B"); k++; continue }
+                _HBPS_PREV = c
+                k++
+                continue
+            }
+            # Unquoted inside the span.
+            if (c == "\\") { out = out nx; k += 2; _HBPS_PREV = nx; continue }
+            if (c == SQ) { _HBPS_Q[_HBPS_DEP] = SQ; _HBPS_PREV = c; k++; continue }
+            if (c == DQ) { _HBPS_Q[_HBPS_DEP] = DQ; _HBPS_PREV = c; k++; continue }
+            if (c == "$" && nx == "(") { _hbps_open("P"); out = out nx; k += 2; continue }
+            if (c == "$" && nx == "{") { _hbps_open("E"); out = out nx; k += 2; continue }
+            if (c == BQ) { _hbps_open("B"); k++; continue }
+            if (kd == "E") {
+                # `${ ... }`: parens are literal here; a plain brace nests.
+                if (c == "{") _HBPS_BRC[_HBPS_DEP]++
+                else if (c == "}") {
+                    if (_HBPS_BRC[_HBPS_DEP] > 0) _HBPS_BRC[_HBPS_DEP]--
+                    else { _HBPS_DEP--; _HBPS_PREV = c; k++; continue }
+                }
+                _HBPS_PREV = c
+                k++
+                continue
+            }
+            # "P" / "p": shell code. A plain `(` nests and its `)` closes.
+            if (c == "(") { _hbps_open("p"); k++; continue }
+            if (c == ")") { _HBPS_DEP--; _HBPS_PREV = c; k++; continue }
+            if (c == "#" && _hbps_at_boundary(0)) { out = out substr(line, k + 1); break }
+            if (c == "c" && _hbps_at_boundary(1) && substr(line, k, 4) == "case" && substr(line, k + 4, 1) !~ /[A-Za-z0-9_]/) {
+                _HBPS_BAIL = 1
+                out = out substr(line, k + 1)
+                break
+            }
+            _HBPS_PREV = c
+            k++
+        }
+        lines[j] = out
+        if (_HBPS_DEP > 0) _HBPS_PREV = "\n"
     }
 }
 function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
@@ -9669,16 +9843,10 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             if (kind == "" && delim_quoted) {
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
             } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
-                delete _HBEF_LIVE
-                _HBEF_DEPTH = 0
-                _HBEF_BTOPEN = 0
-                _heredoc_mark_live_lines(lines, i + 1, closeat)
-                for (j = i + 1; j < closeat; j++) {
-                    if (_HBEF_LIVE[j]) continue
-                    body = lines[j]
-                    gsub(/./, MASKC, body)
-                    lines[j] = body
-                }
+                # The outer shell expands this body: only the live
+                # substitution spans are shell-relevant, the prose around
+                # them is data (#981).
+                _heredoc_mask_body_prose(lines, i + 1, closeat, MASKC)
             } else if (shell_only && kind == "structured") {
                 bodytext = ""
                 for (j = i + 1; j < closeat; j++)
