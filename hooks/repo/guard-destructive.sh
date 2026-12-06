@@ -9363,24 +9363,44 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   rest, sep, nextsep, k, seg, m, toks, j, base, w, w2, hadclose, incase, kw, SQ, DQ, wc, qi, qc, qq, qesc) {
-    # Walk the command segments -- the text between ; & | (covers && and ||
-    # too) -- so a piped or chained interpreter is caught in ANY position,
-    # e.g. `cat <<EOF | bash` and `cat <<EOF | sudo bash`. sep is the
-    # separator in front of the segment being looked at ("" for the first).
+function interpreter_opener_kind(line,   rest, sep, nextsep, oplen, op2, k, seg, m, toks, j, base, w, w2, hadclose, incase, kw, SQ, DQ, wc, qi, qc, qq, qesc, pdepth, unmatched_start) {
+    # Walk the command segments -- the text between shell list/pipeline/case
+    # operators (;;&, ;;, ;&, &&, ||, |&, ;, &, |) -- so a piped or chained
+    # interpreter is caught in ANY position, e.g. `cat <<EOF | bash` and
+    # `cat <<EOF | sudo bash`. sep is the operator in front of the segment
+    # being looked at ("" for the first); incase persists across `|` pattern
+    # alternatives inside a confirmed `case` pattern list.
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     rest = line
     sep = ""
+    incase = 0
     while (rest != "") {
         k = match(rest, /[;&|]/)
         if (k == 0) { seg = rest; rest = ""; nextsep = "" }
-        else { seg = substr(rest, 1, k - 1); nextsep = substr(rest, k, 1); rest = substr(rest, k + 1) }
+        else {
+            seg = substr(rest, 1, k - 1)
+            nextsep = substr(rest, k, 1)
+            oplen = 1
+            if (substr(rest, k, 3) == ";;&") { nextsep = ";;&"; oplen = 3 }
+            else {
+                op2 = substr(rest, k, 2)
+                if (op2 == ";;" || op2 == ";&" || op2 == "&&" || op2 == "||" || op2 == "|&") {
+                    nextsep = op2
+                    oplen = 2
+                }
+            }
+            rest = substr(rest, k + oplen)
+        }
         sub(/^[ \t]+/, "", seg)
         m = split(seg, toks, /[ \t]+/)
-        if (m == 0) { sep = nextsep; continue }
+        if (m == 0) {
+            if (nextsep == ";;" || nextsep == ";&" || nextsep == ";;&") incase = 1
+            else if (nextsep != "|") incase = 0
+            sep = nextsep
+            continue
+        }
         j = 1
-        incase = 0
         # Each turn looks at the word in command position and either consumes
         # it as a prefix -- advancing j, or shortening the word in place and
         # looking at it again -- or classifies it.
@@ -9388,9 +9408,11 @@ function interpreter_opener_kind(line,   rest, sep, nextsep, k, seg, m, toks, j,
             w = toks[j]
             hadclose = 0
             # (0a) A reserved word glued to a subshell opener (`then(bash`,
-            #     `do(bash`, `time(bash`): `(` is a shell metacharacter, so
-            #     the reserved word ends there. Keep the rest for (0b).
-            if (match(w, /^(if|then|elif|else|while|until|do|time|[{])\(/)) {
+            #     `do(bash`, `time(bash`, `!(bash`): `(` is a shell
+            #     metacharacter, so the reserved word ends there. Keep the
+            #     rest for (0b). Skipped inside a confirmed `case` pattern
+            #     so an extglob pattern like `!(foo)|bar)` stays intact.
+            if (!incase && match(w, /^(!|if|then|elif|else|while|until|do|time|[{])\(/)) {
                 toks[j] = substr(w, RLENGTH)
                 continue
             }
@@ -9402,32 +9424,49 @@ function interpreter_opener_kind(line,   rest, sep, nextsep, k, seg, m, toks, j,
                 toks[j] = w2
                 continue
             }
-            # (0c) A closer glued to the END of the word (`| bash)`,
-            #     `| /bin/bash)`): the trailing `)` run ends the word, but
-            #     only when the text in front of it leaves every quote closed
-            #     and no backslash escape pending. A quoted or escaped `)` is
-            #     part of the command name (a single-quoted `bash)` runs a
-            #     command named `bash)`), so such a word is left alone.
+            # (0c) Unmatched closer(s) glued to the END of the word (`| bash)`,
+            #     `| /bin/bash)`): strip only trailing `)` outside quotes and
+            #     backslash escapes that do NOT close an unquoted `(` inside
+            #     this same word. That leaves a quoted or escaped `bash)`
+            #     intact as a literal command name and keeps balanced words
+            #     (`$(cat)`, `foo()`) from looking like closers or case labels.
+            qq = ""
+            qesc = 0
+            pdepth = 0
             wc = length(w)
-            while (wc >= 1 && substr(w, wc, 1) == ")") wc--
-            if (wc < length(w)) {
-                qq = ""
-                qesc = 0
-                for (qi = 1; qi <= wc; qi++) {
-                    qc = substr(w, qi, 1)
-                    if (qesc) { qesc = 0; continue }
-                    if (qc == "\\" && qq != SQ) { qesc = 1; continue }
-                    if (qq != "") { if (qc == qq) qq = ""; continue }
-                    if (qc == SQ || qc == DQ) qq = qc
+            unmatched_start = 0
+            for (qi = 1; qi <= wc; qi++) {
+                qc = substr(w, qi, 1)
+                if (qesc) { qesc = 0; unmatched_start = 0; continue }
+                if (qc == "\\" && qq != SQ) { qesc = 1; unmatched_start = 0; continue }
+                if (qq != "") {
+                    if (qc == qq) qq = ""
+                    unmatched_start = 0
+                    continue
                 }
-                if (qq == "" && !qesc) { hadclose = 1; w = substr(w, 1, wc); toks[j] = w }
+                if (qc == SQ || qc == DQ) { qq = qc; unmatched_start = 0; continue }
+                if (qc == "(") { pdepth++; unmatched_start = 0; continue }
+                if (qc == ")") {
+                    if (pdepth > 0) { pdepth--; unmatched_start = 0 }
+                    else if (unmatched_start == 0) { unmatched_start = qi }
+                    continue
+                }
+                unmatched_start = 0
+            }
+            if (unmatched_start > 0) {
+                hadclose = 1
+                w = substr(w, 1, unmatched_start - 1)
+                toks[j] = w
             }
             base = _interp_basename(w)
             # (1) Shell grammar whose NEXT word is the command. After
-            #     `case WORD in` every word up to and including the one
-            #     carrying the label `)` is a PATTERN, whatever it is
-            #     named -- `case $shell in bash) cat <<EOF` feeds `cat`.
+            #     `case WORD in` (and across `|` alternatives, or after a
+            #     `;;` / `;&` / `;;&` branch terminator) every word up to and
+            #     including the one carrying the label `)` is a confirmed
+            #     PATTERN, whatever it is named -- `case $sh in bash|zsh) cat`
+            #     and `case $sh in bash|python3) cat` feed `cat`.
             if (incase) {
+                if (w == "esac" && !hadclose) { incase = 0; break }
                 if (hadclose) incase = 0
                 j++
                 continue
@@ -9435,18 +9474,27 @@ function interpreter_opener_kind(line,   rest, sep, nextsep, k, seg, m, toks, j,
             if (w == "case") {
                 kw = j + 1
                 while (kw <= m && toks[kw] != "in") kw++
+                if (kw <= m) incase = 1
                 j = kw + 1
-                incase = 1
                 continue
             }
-            # A segment that OPENS with `word)` and does not continue a
-            # pipeline is a `case` branch label too -- `;; sh) cat <<EOF`,
-            # or `sh) cat <<EOF` at the start of a line -- whatever the
-            # pattern is named. `| bash)` is different: there the `)`
-            # closes the `$( ... )` the pipeline sits in, so `bash` IS the
-            # command and is classified below.
-            if (hadclose && sep != "|") { j++; continue }
-            if (w == "function") { j += 2; continue }
+            # A multi-line `case` branch at the start of a line (`sep == ""`
+            # and `j == 1`) opens with a resolvable `pattern)` followed by a
+            # command word (not a redirection such as `(bash) <<EOF`).
+            # Unresolvable words (`$(cat)`, `$x)`) and pipeline/list closers
+            # (`| bash)`, `; bash)`) are NOT case labels and fall through to
+            # command classification below.
+            if (hadclose && sep == "" && j == 1 && base != "" && base !~ /[$`]/ && j < m && toks[j+1] !~ /^[0-9]*[<>]/) {
+                j++
+                continue
+            }
+            if (w == "function") {
+                j += 2
+                if (j <= m && toks[j] == "()") j++
+                continue
+            }
+            if (w ~ /^[A-Za-z0-9_.:@+-]+\(\)$/) { j++; continue }
+            if (w ~ /^[A-Za-z0-9_.:@+-]+$/ && j < m && toks[j+1] == "()") { j += 2; continue }
             if (w ~ /^(!|[{]|if|then|elif|else|while|until|do)$/) { j++; continue }
             # (2) Strip a BARE `VAR=value` assignment prefix. This is ordinary
             # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
@@ -9491,12 +9539,14 @@ function interpreter_opener_kind(line,   rest, sep, nextsep, k, seg, m, toks, j,
             if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/)
                 return "structured"
             # (5) Any other word is the command word of this segment -- except
-            #     a `word)` with more words behind it, which in a pipeline
-            #     segment can only be a `case` alternative (`a|b) bash`), so
-            #     the command is the next word.
-            if (hadclose && j < m) { j++; continue }
+            #     a `word)` with more words behind it (not a redirection), such
+            #     as a multi-line `case` alternative (`a|b) bash`), so the
+            #     command is the next word.
+            if (hadclose && j < m && toks[j+1] !~ /^[0-9]*[<>]/) { j++; continue }
             break
         }
+        if (nextsep == ";;" || nextsep == ";&" || nextsep == ";;&") incase = 1
+        else if (nextsep != "|") incase = 0
         sep = nextsep
     }
     return ""

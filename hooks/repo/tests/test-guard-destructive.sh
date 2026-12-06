@@ -10983,6 +10983,33 @@ wt996() {
     wt996_cmd "$want" "$desc" "$cmd"
 }
 
+# Extract _interp_basename() and interpreter_opener_kind() directly from $GUARD
+# so we can assert the exact classifier result (e.g. "unresolvable" vs "shell"
+# vs "") independently of the token that follows or the end-to-end verdict.
+_WT996_AWK=$(mktemp)
+awk '
+    /^function _interp_basename\(/ { cap = 1 }
+    /^function is_interpreter_opener\(/ { cap = 0 }
+    cap { print }
+    END { print "{ print interpreter_opener_kind($0) }" }
+' "$GUARD" > "$_WT996_AWK"
+
+wt996_kind() {
+    local want="$1" desc="$2" opener="$3" got
+    TOTAL=$((TOTAL + 1))
+    got=$(printf '%s\n' "$opener" | awk -f "$_WT996_AWK")
+    if [[ "$got" == "$want" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Opener:   $opener"
+        echo -e "       Expected: '$want'"
+        echo -e "       Got:      '$got'"
+    fi
+}
+
 # ---- (a) The acceptance-criteria rows: shell grammar in front of the
 # ---- interpreter. Every one allowed from both cwds before the fix.
 wt996 deny "#996: subshell opener glued to the interpreter ((bash <<'EOF')" "(bash <<'EOF'" ")"
@@ -10999,6 +11026,10 @@ wt996 deny "#996: glued closer on a path-qualified interpreter (V=\$(cat <<'EOF'
 wt996 deny '#996: glued closer on a quoted interpreter (V=$(cat <<'"'"'EOF'"'"' | "bash"))' 'V=$(cat <<'"'"'EOF'"'"' | "bash")'
 wt996 deny '#996: doubled closer (V=$( (cat <<'"'"'EOF'"'"' | bash) ))' 'V=$( (cat <<'"'"'EOF'"'"' | bash) )'
 wt996 deny '#996: words after the closer (V=$(cat <<'"'"'EOF'"'"' | bash) echo hi)' 'V=$(cat <<'"'"'EOF'"'"' | bash) echo hi'
+wt996 deny "#996: glued closer behind ; (V=\$(cat <<'EOF'; bash))" "V=\$(cat <<'EOF'; bash)"
+wt996 deny "#996: glued closer behind && (V=\$(cat <<'EOF' && bash))" "V=\$(cat <<'EOF' && bash)"
+wt996 deny "#996: glued closer behind |& (V=\$(cat <<'EOF' |& bash))" "V=\$(cat <<'EOF' |& bash)"
+wt996 deny "#996: subshell with redirected heredoc ((bash) <<'EOF')" "(bash) <<'EOF'"
 # Controls that already denied: the closer alone never mattered.
 wt996 deny "control: unglosed command substitution (V=\$(cat <<'EOF' | bash)" "V=\$(cat <<'EOF' | bash"
 wt996 deny "control: space before the closer (V=\$(cat <<'EOF' | bash ))" "V=\$(cat <<'EOF' | bash )"
@@ -11011,6 +11042,8 @@ wt996 deny "#996: else takes a command (else bash <<'EOF')" "if false; then :; e
 wt996 deny "#996: until takes a command (until bash <<'EOF')" "until bash <<'EOF'" "do break; done"
 wt996 deny "#996: for ... do (for f in a; do bash <<'EOF')" "for f in a; do bash <<'EOF'" "done"
 wt996 deny "#996: reserved word glued to the opener (if true; then(bash <<'EOF')" "if true; then(bash <<'EOF'" ")"$'\n'"fi"
+wt996 deny "#996: negation glued to a subshell opener (!(bash <<'EOF')" "!(bash <<'EOF'" ")"
+wt996 deny "#996: nested negated subshell opener (!(!(bash <<'EOF'))" "!(!(bash <<'EOF'" "))"
 wt996 deny "#996: brace group around a subshell ({(bash <<'EOF')" "{(bash <<'EOF'" ")"$'\n'"}"
 wt996 deny "#996: time glued to the opener (time(bash <<'EOF')" "time(bash <<'EOF'" ")"
 wt996 deny "#996: time before a subshell (time (bash <<'EOF')" "time (bash <<'EOF'" ")"
@@ -11020,9 +11053,12 @@ wt996 deny "#996: double negation (! ! bash <<'EOF')" "! ! bash <<'EOF'"
 wt996 deny "#996: negated brace group (! { bash <<'EOF')" "! { bash <<'EOF'" "}"
 wt996 deny "#996: function keyword (function foo { bash <<'EOF')" "function foo { bash <<'EOF'" "}"$'\n'"foo"
 wt996 deny "#996: function keyword with parens (function foo() { bash <<'EOF')" "function foo() { bash <<'EOF'" "}"$'\n'"foo"
+wt996 deny "#996: function keyword with spaced parens (function foo () { bash <<'EOF')" "function foo () { bash <<'EOF'" "}"$'\n'"foo"
 wt996 deny "#996: function header (foo() { bash <<'EOF')" "foo() { bash <<'EOF'" "}"$'\n'"foo"
+wt996 deny "#996: function header with spaced parens (foo () { bash <<'EOF')" "foo () { bash <<'EOF'" "}"$'\n'"foo"
 wt996 deny "#996: case alternative behind a | (case x in a|b) bash <<'EOF')" "case x in a|b) bash <<'EOF'" ";; esac"
 wt996 deny "#996: later case branch behind ;; (case x in a) ;; b) bash <<'EOF')" "case x in a) ;; b) bash <<'EOF'" ";; esac"
+wt996 deny "#996: pipeline after esac closes case context (case x in a) : ;; esac | bash <<'EOF')" "case x in a) : ;; esac | bash <<'EOF'"
 wt996 deny "#996: optional paren on the pattern (case x in (x) bash <<'EOF')" "case x in (x) bash <<'EOF'" ";; esac"
 wt996 deny "#996: space before the label paren (case x in x ) bash <<'EOF')" "case x in x ) bash <<'EOF'" ";; esac"
 wt996 deny "#996: pattern named like the interpreter, interpreter as the command (case x in bash) bash <<'EOF')" "case x in bash) bash <<'EOF'" ";; esac"
@@ -11032,7 +11068,8 @@ wt996 deny "#996: command substitution as the case subject (case \$(uname) in Li
 # worktree (the opaque write is judged against the cwd).
 _WT996_PY_DO="for f in a; do python3 - <<'PY'"$'\n''open("x", "w")'$'\n'"PY"$'\n'"done"
 _WT996_PY_SUB="(python3 - <<'PY'"$'\n''open("x", "w")'$'\n'"PY"$'\n'")"
-for _wt996_cmd in "$_WT996_PY_DO" "$_WT996_PY_SUB"; do
+_WT996_PY_NEG="!(python3 - <<'PY'"$'\n''open("x", "w")'$'\n'"PY"$'\n'")"
+for _wt996_cmd in "$_WT996_PY_DO" "$_WT996_PY_SUB" "$_WT996_PY_NEG"; do
     assert_deny_reason_matches "#996: python write marker behind shell grammar ($_wt996_cmd; main-checkout cwd)" \
         "$_wt996_cmd" "$_WT996_OPAQUE" "$WTC996_MAIN"
     assert_allow "#996: python write marker behind shell grammar ($_wt996_cmd; worktree cwd)" \
@@ -11057,6 +11094,24 @@ wt996 deny 'control: unresolvable word ($SHELL <<'"'"'EOF'"'"'; loom#5226)' "\$S
 wt996 deny 'control: unresolvable word (${INTERP} <<'"'"'EOF'"'"'; loom#5226)' "\${INTERP} <<'EOF'"
 wt996 deny 'control: unresolvable word ($(which bash) <<'"'"'EOF'"'"'; loom#5226)' "\$(which bash) <<'EOF'"
 wt996 deny 'control: unresolvable word in command position ($(cat) bash <<'"'"'EOF'"'"')' "\$(cat) bash <<'EOF'"
+wt996 deny 'control: unresolvable word ahead of inert sink ($(cat) cat <<'"'"'EOF'"'"')' "\$(cat) cat <<'EOF'"
+wt996 deny 'control: unresolvable word with no following command ($(cat) <<'"'"'EOF'"'"')' "\$(cat) <<'EOF'"
+wt996 deny 'control: unconfirmed variable label outside case ($x) cat <<'"'"'EOF'"'"')' "\$x) cat <<'EOF'"
+wt996 deny 'control: unresolvable word with glued closer (V=$(cat <<'"'"'EOF'"'"' | $(cat)))' "V=\$(cat <<'EOF' | \$(cat))"
+
+# Direct classifier assertions: unresolved command words must classify as
+# "unresolvable" regardless of the token that follows, negated subshells as
+# "shell" (or "" for an inert sink), and case pattern alternatives as "".
+wt996_kind "unresolvable" "#996 classifier: \$(cat) bash <<'EOF' is unresolvable (not shell)" "\$(cat) bash <<'EOF'"
+wt996_kind "unresolvable" "#996 classifier: \$(cat) cat <<'EOF' is unresolvable (independent of next token)" "\$(cat) cat <<'EOF'"
+wt996_kind "unresolvable" "#996 classifier: \$(cat) <<'EOF' is unresolvable" "\$(cat) <<'EOF'"
+wt996_kind "unresolvable" "#996 classifier: \$x) cat <<'EOF' outside case is unresolvable" "\$x) cat <<'EOF'"
+wt996_kind "unresolvable" "#996 classifier: V=\$(cat <<'EOF' | \$(cat)) is unresolvable" "V=\$(cat <<'EOF' | \$(cat))"
+wt996_kind "shell" "#996 classifier: !(bash <<'EOF' is shell" "!(bash <<'EOF'"
+wt996_kind "" "#996 classifier: !(cat <<'EOF' is inert" "!(cat <<'EOF'"
+wt996_kind "" "#996 classifier: case zsh in bash|zsh) cat <<'EOF' is inert" "case zsh in bash|zsh) cat <<'EOF'"
+wt996_kind "" "#996 classifier: case python3 in bash|python3) cat <<'EOF' is inert" "case python3 in bash|python3) cat <<'EOF'"
+wt996_kind "shell" "#996 classifier: V=\$(cat <<'EOF' | bash) is shell" "V=\$(cat <<'EOF' | bash)"
 
 # ---- (e) Quoted data sent to a known sink stays inert: the grammar prefixes
 # ---- are consumed, and the sink -- not the prefix -- is classified.
@@ -11064,10 +11119,19 @@ wt996 allow "#996: inert sink behind then (if true; then cat <<'EOF')" "if true;
 wt996 allow "#996: inert sink in a brace group ({ cat <<'EOF')" "{ cat <<'EOF'" "}"
 wt996 allow "#996: inert sink in a subshell ((cat <<'EOF')" "(cat <<'EOF'" ")"
 wt996 allow "#996: inert sink behind negation (! cat <<'EOF')" "! cat <<'EOF'"
+wt996 allow "#996: inert sink behind negated subshell (!(cat <<'EOF')" "!(cat <<'EOF'" ")"
 wt996 allow "#996: inert sink behind do (for f in a; do cat <<'EOF')" "for f in a; do cat <<'EOF'" "done"
 wt996 allow "#996: inert sink in a function (function foo() { cat <<'EOF')" "function foo() { cat <<'EOF'" "}"$'\n'"foo"
 wt996 allow "#996: inert sink in a case branch (case x in x) cat <<'EOF')" "case x in x) cat <<'EOF'" ";; esac"
 wt996 allow "#996: case PATTERN named like the interpreter, cat as the command (case \$sh in bash) cat <<'EOF')" "case \$sh in bash) cat <<'EOF'" ";; esac"
+wt996 allow "#996: case alternatives with shell-named final pattern (case zsh in bash|zsh) cat <<'EOF')" "case zsh in bash|zsh) cat <<'EOF'" ";; esac"
+wt996 allow "#996: case alternatives with structured-named final pattern (case python3 in bash|python3) cat <<'EOF')" "case python3 in bash|python3) cat <<'EOF'" ";; esac"
+wt996 allow "#996: case multi-alternatives with shell and structured names (case \$sh in bash|python3|zsh) cat <<'EOF')" "case \$sh in bash|python3|zsh) cat <<'EOF'" ";; esac"
+wt996 allow "#996: case alternatives with optional leading paren (case \$sh in (bash|zsh) cat <<'EOF')" "case \$sh in (bash|zsh) cat <<'EOF'" ";; esac"
+wt996 allow "#996: case alternatives with spaces around | and ) (case \$sh in bash | python3 ) cat <<'EOF')" "case \$sh in bash | python3 ) cat <<'EOF'" ";; esac"
+wt996 allow "#996: later case branch behind ;; with shell alternatives (case \$sh in a) : ;; bash|zsh) cat <<'EOF')" "case \$sh in a) : ;; bash|zsh) cat <<'EOF'" ";; esac"
+wt996 allow "#996: later case branch behind ;; with structured alternative (case \$sh in a) : ;; bash|python3) cat <<'EOF')" "case \$sh in a) : ;; bash|python3) cat <<'EOF'" ";; esac"
+wt996 allow "#996: confirmed case branch with variable pattern (case \$v in \$x) cat <<'EOF')" "case \$v in \$x) cat <<'EOF'" ";; esac"
 wt996 allow "#996: case branch at the start of a line (bash) cat <<'EOF')" "bash) cat <<'EOF'" ";; esac"
 wt996 allow "#996: later case branch behind ;; with an interpreter-named pattern (case \$sh in zsh) : ;; bash) cat <<'EOF')" "case \$sh in zsh) : ;; bash) cat <<'EOF'" ";; esac"
 wt996 allow "#996: case PATTERN named like a structured interpreter (case \$sh in python3) cat <<'EOF')" "case \$sh in python3) cat <<'EOF'" ";; esac"
@@ -11076,14 +11140,13 @@ wt996 allow "#996: inert sink after the glued closer, words following (V=\$(cat 
 wt996 allow "#996: keyword inside quotes is a command name (if true; \"then\" bash <<'EOF')" "if true; \"then\" bash <<'EOF'" "fi"
 wt996 allow "#996: keyword behind a backslash is a command name (\\\\then bash <<'EOF')" "\\then bash <<'EOF'"
 wt996 allow "#996: brace glued to the next word is a command name ({bash <<'EOF')" "{bash <<'EOF'" "}"
-wt996 allow "#996: negation needs a blank (!(bash <<'EOF')" "!(bash <<'EOF'"
 wt996 allow "#996: quoted closer is part of the command name ('bash)' <<'EOF')" "'bash)' <<'EOF'"
 wt996 allow "#996: escaped closer is part of the command name (bash\\) <<'EOF')" "bash\\) <<'EOF'"
 wt996 allow "#996: a label outside case is a syntax error, not an interpreter (x) cat <<'EOF')" "x) cat <<'EOF'"
 wt996_cmd allow "#996: structured interpreter without a write marker behind do (for f in a; do python3 - <<'PY')" \
     "for f in a; do python3 - <<'PY'"$'\n'"print(1)"$'\n'"PY"$'\n'"done"
 wt996_cmd allow "#996: the issue-filing idiom keeps masking (gh issue comment --body \"\$(cat <<'EOF' ... EOF)\")" \
-    "gh issue comment 1 --body \"\$(cat <<'EOF'"$'\n'"$_WT996_BODY"$'\n'"EOF"$'\n'"\""
+    "gh issue comment 1 --body \"\$(cat <<'EOF'"$'\n'"$_WT996_BODY"$'\n'"EOF"$'\n'")\""
 
 # ---- (f) The same interpreter-fed shapes writing INSIDE the worktree allow:
 # ---- the body is visible now, and a worktree-local write is not a bypass.
@@ -11092,9 +11155,9 @@ wt996_cmd allow "#996: subshell heredoc writing inside the worktree ((bash <<'EO
 wt996_cmd allow "#996: then-heredoc writing inside the worktree (if true; then bash <<'EOF')" \
     "if true; then bash <<'EOF'"$'\n'"echo a > $WTC996_WT/b"$'\n'"EOF"$'\n'"fi"
 wt996_cmd allow "#996: glued-closer heredoc writing inside the worktree (V=\$(cat <<'EOF' | bash))" \
-    "V=\$(cat <<'EOF'"$'\n'"echo a > $WTC996_WT/b"$'\n'"EOF"$'\n'"| bash)"
+    "V=\$(cat <<'EOF' | bash)"$'\n'"echo a > $WTC996_WT/b"$'\n'"EOF"
 
-rm -rf "$WTC996_MAIN"
+rm -rf "$WTC996_MAIN" "$_WT996_AWK"
 echo ""
 
 # =========================================================================
