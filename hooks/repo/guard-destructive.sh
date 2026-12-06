@@ -12704,7 +12704,7 @@ if worktree_isolation_guard_enabled && \
         if (!match(rest, /^(!?[[:alpha:]_][[:alnum:]_]*|[0-9]+|[-*@#?$!])/)) return
         param_len = RLENGTH
         rest = substr(rest, param_len + 1)
-        if (match(rest, /^\/[/#%]?/)) {
+        if (match(rest, /^\/[\/#%]?/)) {
             pattern_start[dep] = length(acc) + i + 2 + param_len + RLENGTH
             path_text[dep] = 0
         } else if (rest ~ /^[?#%^,@]/ || rest ~ /^:([^+=-]|$)/) {
