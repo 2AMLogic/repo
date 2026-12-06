@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
+- **The guard finds the end of a `$( … )` body behind a `case` pattern, so a case arm inside double quotes no longer hides a command (#1040).** The `git read-tree` index scan and the primary-checkout scan counted parentheses to find the closing `)`, and took the `)` after a `case` pattern for it. In `echo "$(case $x in *) git read-tree HEAD ;; esac)"` the arm stayed inside the double quote, as inert data, and the command was allowed. The body end is now found by one walk, `shell_close()`, shared by the index scan, the `gh … --body` literal rule and the primary-checkout scan. It reads `case`, `in` and `esac` the way bash does, as bare words in command position, and it follows the quotes of the body (#1007). The reported rows ask by default and deny under `REPO_GUARD_GIT_READ_TREE=deny`. `echo "$(echo case in point ; git read-tree HEAD)"` keeps asking, and `echo "$(echo 'case in point')"` stays allowed.
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.14 (2026-12-06)

@@ -364,6 +364,30 @@ assert_deny_env "single quotes inside double quotes are literal, so the substitu
 assert_deny_env "substitution with git -C <primary> commit from a worktree cwd is denied" "$AGENT" \
     "echo \"\$(git -C $PC_REPO commit -m z)\"" "$PC_WT"
 
+# --- DENY (#1040): the ")" after a case pattern does not end the body ---
+# The walk that finds the end of a substitution took that ")" for the close,
+# so the arm was left behind in the double-quoted word of the echo instead of
+# being scanned as a body. Single-quoted literals need no escaping.
+for _pc_cmd in 'echo "$(case $x in *) echo "hi"; git commit -m z;; esac)"' \
+               'x="$(case $x in *) echo "hi"; git commit -m z;; esac)"' \
+               'git commit -m "$(case $x in *) echo "hi"; git commit -m z;; esac)"' \
+               'echo "$(case a in a) y="b)" ;; esac ; git commit -m z)"' \
+               'echo "$(case $x in *) echo "hi"; git switch other;; esac)"' \
+               'echo "$(case $x in *) echo "hi"; git checkout other;; esac)"' \
+               'echo "$(case $x in *) echo "hi"; gh pr checkout 7;; esac)"' \
+               'echo "$(if true; then case $x in *) echo "hi"; git commit -m z;; esac; fi)"' \
+               'echo "$(f() case $x in *) echo "hi"; git commit -m z;; esac)"'; do
+    assert_deny_env "a case arm inside a double-quoted substitution in primary is denied: $_pc_cmd" "$AGENT" \
+        "$_pc_cmd" "$PC_REPO"
+done
+unset _pc_cmd
+assert_allow_env "a case arm inside a double-quoted substitution inside a worktree is allowed" "$AGENT" \
+    'echo "$(case $x in *) echo "hi"; git commit -m z;; esac)"' "$PC_WT"
+assert_allow_env "a case arm that only quotes the command is inert text" "$AGENT" \
+    'echo "$(case $x in *) echo "git commit -m z";; esac)"' "$PC_REPO"
+assert_allow_env "a case arm that echoes text only is allowed" "$AGENT" \
+    'echo "$(case $x in *) echo "hi";; esac)"' "$PC_REPO"
+
 # The body runs in the cwd in effect WHERE it appears, and its own cd stays in
 # the subshell.
 assert_deny_env "cd <primary> then a substitution, from a worktree cwd, is denied" "$AGENT" \

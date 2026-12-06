@@ -8124,6 +8124,10 @@ assert_deny_tag "a command substitution inherits an earlier body assignment" \
     'msg=@-; printf "%s" "$(gh pr comment 1 --body "$msg")"' "$REPO_ROOT" "gh-comment-body-literal-at-var"
 assert_allow "a variable set only in a substitution does not supply the outer body" \
     'printf "%s" "$(msg=@-)"; gh pr comment 1 --body "$msg"'
+assert_deny_tag "a case arm inside the substitution inherits an earlier body assignment" \
+    'msg=@-; printf "%s" "$(case $msg in *) gh pr comment 1 --body "$msg";; esac)"' "$REPO_ROOT" "gh-comment-body-literal-at-var"
+assert_allow "a case arm inside the substitution with an ordinary body stays inert" \
+    'msg=draft; printf "%s" "$(case $msg in *) gh pr comment 1 --body "$msg";; esac)"'
 assert_deny_tag "an executable body option after quoted documentation still matches" \
     "gh issue edit 1 --title 'Document --body @-' --body @-" "$REPO_ROOT" "gh-edit-body-literal-at"
 assert_deny_tag "a real raw field after a field documenting the option still matches" \
@@ -10230,6 +10234,74 @@ if echo "$_rt_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/
 else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: gitReadTree: unknown REPO_GUARD_GIT_READ_TREE=off falls through to LOOM_GUARD_GIT_READ_TREE=deny: $_rt_out"
 fi
+
+# --- #1040: the ")" after a case pattern does not end a $( ) span -------------
+# bash runs the arm inside the substitution, so its command is judged. Each row
+# is first pinned as text bash really parses.
+for _rt_cmd in 'echo "$(case $x in *) git read-tree HEAD ;; esac)"' \
+               'x="$(case $x in *) git read-tree HEAD ;; esac)"' \
+               'git commit -m "$(case $x in *) git read-tree HEAD ;; esac)"' \
+               "echo \"\$(case a in a) y='b)' ;; esac ; git read-tree HEAD)\"" \
+               'echo "$(if true; then case $x in *) git read-tree HEAD ;; esac; fi)"' \
+               'echo "$(f() case $x in *) git read-tree HEAD ;; esac)"' \
+               'echo "$(case $x in *) echo hi; git read-tree HEAD ;; esac)"' \
+               'echo "$(case $x in *) echo esac; git read-tree HEAD ;; esac)"' \
+               'echo "$(case $x in *) echo esac;; y) git read-tree HEAD ;; esac)"' \
+               'echo "$(case $x in a) case $y in b) git read-tree HEAD ;; esac ;; esac)"' \
+               'echo "$(case $x in (a) git read-tree HEAD ;; esac)"' \
+               'echo "$(case $x in "a)") git read-tree HEAD ;; esac)"' \
+               'echo "$(case $x in a\)) git read-tree HEAD ;; esac)"' \
+               'echo "$(case $x in a) git read-tree HEAD ;;& b) y ;; esac)"' \
+               'echo "$(case $x in *) ! git read-tree HEAD ;; esac)"' \
+               'echo "$(case $x in *) { git read-tree HEAD; } ;; esac)"' \
+               'echo "$(case $x in *) (git read-tree HEAD) ;; esac)"' \
+               'echo "$(case $x in *) y <(git read-tree HEAD) ;; esac)"' \
+               'echo "$(case $x in *) for f in a; do git read-tree HEAD; done ;; esac)"' \
+               'echo "$(case $x in *) if true; then git read-tree HEAD; fi ;; esac)"' \
+               'echo "$(case x in esac)"; git read-tree HEAD' \
+               'echo "$(case x in a) ;; esac)"; git read-tree HEAD' \
+               'echo "$(case $x in *) y ;; esac)" ; git read-tree HEAD' \
+               'x=$(case x in *) y ;; esac) ; git read-tree HEAD' \
+               "echo \"\$(case \$x in *) y 2>&1 ;; esac)\"; git read-tree HEAD" \
+               "cat > /tmp/f <<EOF"$'\n'"\$(case \$x in *) git read-tree HEAD ;; esac)"$'\n'"EOF" \
+               "echo \"\$(case \$x in"$'\n'"  *) git read-tree HEAD ;;"$'\n'"esac)\"" \
+               "echo \"\$(case \$x in"$'\n'"  # a comment"$'\n'"  *) git read-tree HEAD ;; # another) comment"$'\n'"esac)\""; do
+    assert_shell_accepts "gitReadTree #1040: bash parses the case-shaped body: $_rt_cmd" "$_rt_cmd"
+    assert_ask "gitReadTree #1040: a case arm inside double quotes asks: $_rt_cmd" \
+        "$_rt_cmd" "$RT_DEFAULT_REPO"
+    assert_deny_env "gitReadTree #1040: a case arm inside double quotes denies under REPO_GUARD_GIT_READ_TREE=deny: $_rt_cmd" \
+        "REPO_GUARD_GIT_READ_TREE=deny" "$_rt_cmd" "$RT_DEFAULT_REPO"
+done
+unset _rt_cmd
+
+# Controls keep today's verdicts.
+assert_ask "gitReadTree #1040: an unquoted case-shaped substitution still asks" \
+    'x=$(case $x in *) git read-tree HEAD ;; esac)' "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree #1040: the word case as an argument does not open a case" \
+    'echo "$(echo case in point ; git read-tree HEAD)"' "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree #1040: the word case as an unquoted argument does not open a case" \
+    'x=$(echo case ; git read-tree HEAD)' "$RT_DEFAULT_REPO"
+assert_allow "gitReadTree #1040: a quoted case-shaped phrase is inert text" \
+    "echo \"\$(echo 'case in point')\"" "$RT_DEFAULT_REPO"
+assert_allow "gitReadTree #1040: a quoted case-shaped phrase is inert text under deny" \
+    "echo \"\$(echo 'case in point')\"" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree #1040: an arm that only mentions the command is inert text" \
+    "echo \"\$(case \$x in *) echo 'git read-tree HEAD' ;; esac)\"" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree #1040: case and esac as arguments are inert text" \
+    'echo "$(case x in *) echo esac ;; esac)"' "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree #1040: a quoted-delimiter heredoc keeps the span inert" \
+    "cat > /tmp/f <<'EOF'"$'\n'"\$(case \$x in *) git read-tree HEAD ;; esac)"$'\n'"EOF" "$RT_LOOM_DENY_REPO"
+
+# What bash rejects is left verbatim, as before: an unterminated case cannot
+# swallow the end of a span a shell would read.
+assert_shell_rejects "gitReadTree #1040: bash rejects a case left open inside double quotes" \
+    'echo "$(case $x in *) git read-tree HEAD"'
+assert_allow "gitReadTree #1040: the unterminated span is left verbatim" \
+    'echo "$(case $x in *) git read-tree HEAD"' "$RT_LOOM_DENY_REPO"
+assert_shell_rejects "gitReadTree #1040: bash rejects a case without esac" \
+    'echo "$(case x in a)"'
+assert_deny "gitReadTree #1040: an unterminated unquoted span keeps its text visible" \
+    'x=$(case $x in *) git read-tree HEAD' "$RT_LOOM_DENY_REPO"
 
 rm -rf "$RT_DEFAULT_REPO" "$RT_LOOM_DENY_REPO" "$RT_NULL_REPO" "$RT_OFF_REPO" \
        "$RT_ALLOW_REPO" "$RT_BOOL_REPO" "$RT_MALFORMED_REPO" "$RT_REPO_SKILL_DENY" \
