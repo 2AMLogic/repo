@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The confinement guard now checks commands at the start of `case` arms inside command substitutions (#959).** Previously, the substitution scanner treated the closing `)` of an unparenthesized case pattern as closing the surrounding `$( ... )`. The scanner now tracks `case` headers, patterns, comments, and arm bodies so both arm spellings stay inside the substitution and start a fresh command segment.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
