@@ -10922,6 +10922,16 @@ fi
 # a write (safe direction) or a missed target (also safe — the fail-open
 # contract this file uses everywhere: ambiguity never widens a deny).
 #
+# SHELL COMMENTS (repo#968). A comment is not syntax, but every lexer in the
+# program below tracks quotes and nothing else, so an apostrophe inside one
+# opened a span the shell never opened and hid the write that followed it.
+# COMMAND_ASK_SCAN is comment-stripped only up to the point its stripper
+# stops (a heredoc opener, a `$( )`, a backtick), and #5351 keeps an
+# interpreter-fed heredoc body visible on purpose, so the comments do reach
+# this scan. blank_shell_comments() therefore blanks every top-level comment
+# (same-length spaces) before any lexer reads the buffer — see the function
+# for the subset of bash's rule it applies and where it leaves the text alone.
+#
 # The `cd <path>` tracking now tilde/$HOME-expands its argument via
 # expand_cd_arg() (#5315, defined with _QSPLIT_AWK above) — see that function's
 # header for the exact expansion rules and the quoted/escaped/`~user` fallbacks.
@@ -11432,6 +11442,180 @@ extract_write_targets() {
         }
         return out
     }
+    # blank_shell_comments(s) (repo#968) -- replace every TOP-LEVEL shell comment
+    # with same-length blanks BEFORE any lexer in this program reads the buffer.
+    #
+    # A comment is a word-initial, unescaped `#` in UNQUOTED context, running to
+    # the end of its physical line; the shell discards it whole, so nothing in
+    # it is syntax. qsplit()/mask_ws()/mask_gt()/extract_proc_subst() and the
+    # substitution readers all track quotes and nothing else, so an apostrophe
+    # or a double quote INSIDE a comment opened a span the shell never opened:
+    # whitespace stayed masked (a later `cp ... <main>/e.sh` line arrived as ONE
+    # token, so `cp` was never a command word), a `>` was masked as data, and a
+    # separator inside the bogus inert span never split its segment -- the
+    # #4178 worktree-confinement escape, allowed from a managed-worktree cwd
+    # (S below is the apostrophe, which this single-quoted awk source cannot
+    # hold literally):
+    #     bash <<SQEOS
+    #     echo hi # donSt
+    #     cp /tmp/src.txt <main>/e.sh
+    #     EOS
+    # Only the apostrophe separates those rows from `# plain comment`, which
+    # denied. mask_heredoc_bodies_selective() (#5351) deliberately leaves an
+    # interpreter-fed body visible to this scan, and COMMAND_ASK_SCAN keeps the
+    # comment itself whenever the earlier comment stripper stopped at a heredoc
+    # opener, a `$(`/backtick or a `<(`/`>(`: either way the same bytes reach
+    # these lexers, and a top-level `# donSt` after such a stop allowed too.
+    #
+    # BLANKS, not deletion: every comment byte outside a substitution becomes a
+    # space, so byte offsets, line count and the origlen/stripped arithmetic of
+    # the segment loop below stay identical; a comment-only segment trims to the
+    # empty segment flow_begin() already handles; and the words of a trailing
+    # comment can no longer displace the last-operand destination of cp/mv
+    # (`cp /tmp/src.txt <main>/e.sh # note` used to judge the word `note`).
+    # Nothing outside a comment changes: the text is returned byte for byte.
+    #
+    # SAFETY DIRECTION. Blanking can only be narrowing when the `#` really
+    # starts a comment, so the test is a SUBSET of the rule bash applies and
+    # the walk returns the entire original buffer if it cannot prove the quote
+    # state. Keeping earlier blanks would change how the next lexer pairs quotes.
+    #   - word start: start of buffer, or an UNESCAPED blank, newline, `;`,
+    #     `&`, `<` or `>` directly before the `#`. `|` is deliberately absent
+    #     too: inside `[[ x =~ a|#b ]]` and the extglob `@(a|#b)` the `#` after
+    #     a bare `|` is pattern text, and `a|#b` as a pipeline comment is rare.
+    #     `(` and `)` are
+    #     deliberately absent -- `echo $(echo x)#foo` prints `x#foo` (measured,
+    #     bash 5.2.21) -- and so is any escaped byte: `X=#v`, `a#b`, `a\;#b`,
+    #     `a\ #b` and `\SQ#b` are each one word to bash.
+    #   - quote state follows the rules mask_ws()/mask_gt() already apply, so
+    #     this walk and those lexers agree on where a span ends: an
+    #     escaped byte is literal, a single-quoted span closes at its next
+    #     quote, a double-quoted span at its trusted_close() partner (unescaped,
+    #     same substitution depth, #453), and the whole span is skipped
+    #     whatever substitutions it carries. An unterminated or ambiguous span
+    #     triggers this fallback.
+    #   - an ANSI-C opener (`$SQ` in unquoted context, found by the walk
+    #     itself) also triggers this fallback. Bash recognizes backslash
+    #     escapes in that span, while mask_ws()/qsplit() do not (repo#966).
+    #     A dollar sign inside quotes or after a backslash is not an opener.
+    #   - `${ ... }` with a plain body is skipped whole (a `#` after a blank in
+    #     its word is data, e.g. `${v:-a # b}`); a body holding a quote, `$`,
+    #     backtick, backslash, `{` or `(` ends the walk.
+    #   - a substitution opened INSIDE a comment and still open at its newline
+    #     that NEVER closes in the buffer is comment text to the shell: the
+    #     comment line is blanked whole and
+    #     the depth of the rest is recomputed.
+    #   - substitution depth 0 only (subst_depth(), #436). A `#` inside a
+    #     `$( ... )`/backtick body belongs to the inner shell, whose own quote
+    #     state this walk does not model, so it is left exactly as before.
+    #   - INSIDE a comment only depth-0 bytes are blanked; bytes at a deeper
+    #     substitution depth are copied verbatim. In an UNQUOTED-delimiter
+    #     heredoc body the OUTER shell expands `$( )`/backticks first and never
+    #     looks at `#`, so `cat <<EOF` / `hello # world $(cp ... <main>/e.sh)`
+    #     / `EOF` really runs the cp: subst_heads() must still see it.
+    # Nothing at depth 0 after a genuine comment start is live for any reader
+    # of the text: a shell discards it in the lexer, and a data consumer (an
+    # unterminated or live-expanded heredoc line this scan happens to see) only
+    # prints it.
+    #
+    # NOT covered, deliberately: a `#` inside a substitution, ANSI-C quoting
+    # (above), and a stray apostrophe on a visible DATA line pairing with a
+    # later one (no comment is involved there at all). Each needs a quote-state
+    # model of its own.
+    function comment_word_start(s, i,   p) {
+        if (i == 1) return 1
+        if (bs_escaped(s, i - 1)) return 0
+        p = substr(s, i - 1, 1)
+        return (p == " " || p == "\t" || p == "\n" || p == ";" || p == "&" ||
+                p == "<" || p == ">")
+    }
+    function blank_shell_comments(s,   out, n, i, c, j, tc, dep, incm, d, q, SQ, DQ, BQ, cstart, olen, rest, d2, q2, k, body, sp, closes) {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        if (index(s, "#") == 0) return s
+        BQ = sprintf("%c", 96)
+        n = length(s)
+        subst_depth(s, d, q)
+        out = ""
+        incm = 0
+        i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            # The byte that CLOSES a substitution carries the outer depth.
+            dep = d[i] + 0
+            if (i > 1 && d[i - 1] + 0 > dep) dep = d[i - 1] + 0
+            if (incm) {
+                if (c == "\n") {
+                    incm = 0
+                    # A substitution that CLOSES later may be live: in an
+                    # unquoted-delimiter heredoc the outer shell expands it
+                    # across newlines, `#` meaning nothing. Leave it verbatim.
+                    # Only one that never closes in the buffer is comment text.
+                    closes = 0
+                    if (dep > 0) {
+                        for (k = i + 1; k <= n; k++) if (d[k] + 0 == 0) { closes = 1; break }
+                    }
+                    if (dep > 0 && !closes) {
+                        # A `$(`/backtick opened inside the comment is never closed:
+                        # to the shell that opener is comment text.
+                        # Blank the whole comment line and recompute the depth
+                        # of the rest, so punctuation in a comment cannot move
+                        # the substitution depth of later lines.
+                        sp = ""
+                        for (k = cstart; k < i; k++) sp = sp " "
+                        out = substr(out, 1, olen) sp
+                        rest = substr(s, i + 1)
+                        subst_depth(rest, d2, q2)
+                        delete d
+                        d[i] = 0
+                        for (k = 1; k <= length(rest); k++) d[i + k] = d2[k]
+                    }
+                    out = out c
+                }
+                else if (dep > 0) out = out c
+                else out = out " "
+                i++
+                continue
+            }
+            if (dep > 0) { out = out c; i++; continue }
+            if (c == "\\") { out = out substr(s, i, 2); i += 2; continue }
+            if (c == SQ) {
+                j = i + 1
+                while (j <= n && substr(s, j, 1) != SQ) j++
+                if (j > n) return s
+                out = out substr(s, i, j - i + 1)
+                i = j + 1
+                continue
+            }
+            if (c == DQ) {
+                j = i + 1
+                while (j <= n && !(substr(s, j, 1) == DQ && !bs_escaped(s, j))) j++
+                if (j > n) return s
+                tc = trusted_close(s, n, j, DQ, DQ, d, dep)
+                if (tc <= 0) return s
+                out = out substr(s, i, tc - i + 1)
+                i = tc + 1
+                continue
+            }
+            if (c == "$" && substr(s, i + 1, 1) == SQ) return s
+            if (c == "$" && substr(s, i + 1, 1) == "{") {
+                # Parameter expansion: a `#` in its word (`${v:-a # b}`) is not
+                # a comment. Skip a plain body; give up on anything complex.
+                j = index(substr(s, i + 2), "}")
+                body = (j > 0) ? substr(s, i + 2, j - 1) : ""
+                if (j == 0 || index(body, SQ) || index(body, DQ) || index(body, "$") ||
+                    index(body, BQ) || index(body, "\\") || index(body, "{") || index(body, "("))
+                    return s
+                out = out substr(s, i, j + 2)
+                i += j + 2
+                continue
+            }
+            if (c == "#" && comment_word_start(s, i)) { incm = 1; cstart = i; olen = length(out); out = out " "; i++; continue }
+            out = out c
+            i++
+        }
+        return out
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
@@ -11468,13 +11652,17 @@ extract_write_targets() {
         # `<(...)` / `>(...)` process-substitution body in its own subshell
         # (inheriting the enclosing segment-s cwd and varmap, with fresh
         # control-flow state so changes inside one subshell never leak).
+        #
+        # repo#968: every buffer is read through blank_shell_comments() first
+        # -- the outer command and each process-substitution body alike, since
+        # a body is parsed by its own shell from scratch (see the function).
         q_head = 1
         q_tail = 1
         q_text[1] = buf
         q_cwd[1] = startcwd
         q_vm_n[1] = 0
         while (q_head <= q_tail) {
-        cur_buf = q_text[q_head]
+        cur_buf = blank_shell_comments(q_text[q_head])
         curcwd = q_cwd[q_head]
         delete varmap
         vm_n = q_vm_n[q_head]

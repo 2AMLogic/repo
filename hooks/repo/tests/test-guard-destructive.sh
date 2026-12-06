@@ -10928,6 +10928,220 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: shell comments in interpreter-fed heredoc bodies (issue #968) ---${NC}"
+# =========================================================================
+# extract_write_targets() lexes quotes and nothing else, so an apostrophe in a
+# shell comment opened a quoted span the shell never opened: whitespace stayed
+# masked (the next `cp … <main>/e.sh` line arrived as ONE token, so `cp` was
+# never a command word), a `>` was masked as data, and — when a later
+# apostrophe paired with it — the separators between the two were swallowed as
+# inert span text. mask_heredoc_bodies_selective() (#5351) deliberately leaves
+# a `bash <<'EOF'` body visible to the write scan, and COMMAND_ASK_SCAN keeps a
+# top-level comment whenever the earlier comment stripper stopped at a heredoc
+# opener, a `$( )` or a backtick, so the same bytes reached the lexers both
+# ways. Only the apostrophe separated the reported rows from
+# `# plain comment`, which denied.
+#
+# Fix: blank_shell_comments() in hooks/repo/guard-destructive.sh blanks every
+# top-level shell comment (same-length spaces) before any lexer in
+# extract_write_targets() reads the buffer. It is a SUBSET of bash's comment
+# rule and leaves the buffer untouched wherever it cannot prove the quote
+# state, so each "floor" row below pins one refusal: a hash that is not a
+# comment start, a `$( )`/backtick the OUTER shell expands inside an unquoted
+# heredoc, a hash inside a substitution, an ANSI-C string (#966 owns that).
+#
+# Verdict and destination reuse assert_deny_tag_target() from the #944 block
+# above (decision-log tag plus the `target=` the deny names).
+read -r WTC968_MAIN WTC968_WT <<< "$(make_wt_confinement_repo)"
+NL968=$'\n'
+WTC968_E="$WTC968_MAIN/e.sh"
+
+# wtc968_deny <description> <body line>... — the lines become the body of a
+# `bash <<'EOF'` issued from the managed worktree; assert the guard denies
+# with the worktree-write-confinement tag and names <main>/e.sh.
+wtc968_deny() {
+    local desc="$1" body="" l
+    shift
+    for l in "$@"; do body="$body$l$NL968"; done
+    assert_deny_tag_target "$desc" "bash <<'EOF'$NL968${body}EOF" "$WTC968_WT" \
+        "worktree-write-confinement" "$WTC968_E"
+}
+
+# ---- (a) The reported rows, their `>` spelling and the plain-comment control.
+wtc968_deny "#968: \"echo hi # don't\" then cp into the main checkout denies naming the path" \
+    "echo hi # don't" "cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968: \"# it's a comment\" then '>' into the main checkout denies naming the path" \
+    "# it's a comment" "id > $WTC968_E"
+wtc968_deny "#968: \"echo hi # don't\" then '>' into the main checkout denies naming the path" \
+    "echo hi # don't" "id > $WTC968_E"
+wtc968_deny "#968 control: a plain comment then cp keeps denying naming the path" \
+    "echo hi # plain comment" "cp /tmp/src.txt $WTC968_E"
+
+# ---- (a2) Review findings on 1ae8d25: expansion words, `$` literals, backticks.
+wtc968_deny "#968: a hash inside \${v:-a # b} is data, so the cp after it on the line still denies" \
+    'echo ${value:-one # two}; cp /tmp/src.txt '"$WTC968_E"
+wtc968_deny "#968: a literal quoted dollar sign does not stop blanking of a later apostrophe comment" \
+    "printf '%s' '\$'" "echo hi # don't" "cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968: a lone backtick in a comment does not move the depth of the next line" \
+    'echo one # a ` b' "echo two # don't" "cp /tmp/src.txt $WTC968_E"
+
+# ---- (b) Every shell-fed heredoc consumer, and an unquoted delimiter.
+assert_deny_tag_target "#968: \"cat <<'EOF' | bash\" body comment apostrophe then cp denies" \
+    "cat <<'EOF' | bash$NL968# it's fine${NL968}cp /tmp/src.txt $WTC968_E${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968: \"sh -s <<'EOF'\" body comment apostrophe then cp denies" \
+    "sh -s <<'EOF'${NL968}echo hi # don't${NL968}cp /tmp/src.txt $WTC968_E${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968: \"bash <<EOF\" (unquoted delimiter) comment apostrophe then cp denies" \
+    "bash <<EOF${NL968}echo hi # don't${NL968}cp /tmp/src.txt $WTC968_E${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968: a live \$( ) after a comment apostrophe in \"bash <<EOF\" denies (outer shell expands it)" \
+    "bash <<EOF${NL968}echo hi # don't \$(cp /tmp/src.txt $WTC968_E)${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+
+# ---- (c) The comment apostrophe pairs with a later one, so the separators
+# ---- between them used to be copied as inert span text.
+wtc968_deny "#968: a later apostrophe pairs with the comment one; ';' before cp on that line still denies" \
+    "echo hi # don't" "cp /tmp/src.txt $WTC968_E; echo \"it's fine\""
+wtc968_deny "#968: a later apostrophe pairs with the comment one; cp after ';' still denies" \
+    "# it's fine" "echo \"it's\"; cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968: a later apostrophe pairs with the comment one; '|' before tee still denies" \
+    "echo hi # don't" "id | tee $WTC968_E; echo \"it's fine\""
+
+# ---- (d) Top-level comments the stripper left in place, and a trailing
+# ---- comment whose words used to displace cp's destination.
+assert_deny_tag_target "#968: a top-level \"# don't\" kept by the heredoc-opener stop no longer hides the next cp" \
+    "cat <<'EOF'${NL968}hello${NL968}EOF${NL968}echo hi # don't${NL968}cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968: a top-level \"# don't\" kept by the \$( ) stop no longer hides the next cp" \
+    "echo \"\$(echo hi)\" # don't${NL968}cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968: a top-level \"# don't\" kept by the backtick stop no longer hides the next cp" \
+    "echo \`echo hi\` # don't${NL968}cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968: a trailing comment no longer displaces cp's destination (heredoc stop)" \
+    "cat <<'EOF'${NL968}hello${NL968}EOF${NL968}cp /tmp/src.txt $WTC968_E # note" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968: a trailing comment no longer displaces cp's destination (\$( ) stop)" \
+    "echo \"\$(echo hi)\"${NL968}cp /tmp/src.txt $WTC968_E # note" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+
+# ---- (e) Floor: a hash that is NOT a comment start for bash. Blanking any of
+# ---- these would hide the cp that follows on the same line.
+wtc968_deny "#968 floor: a mid-word hash (X=a#b) is not a comment" \
+    "X=a#b; cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968 floor: a hash after '=' (X=#v) is not a comment" \
+    "X=#v; cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968 floor: a backslash-escaped hash is not a comment" \
+    "echo a \\#b; cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968 floor: a hash after the ')' of a substitution is not a comment" \
+    "echo \$(echo x)#y; cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968 floor: a hash after an escaped ';' is not a comment" \
+    "echo a\\;#b; cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968 floor: a hash after an escaped space is not a comment" \
+    "echo a\\ #b; cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968 floor: a hash after an escaped apostrophe is not a comment" \
+    "echo \\'#b; cp /tmp/src.txt $WTC968_E"
+
+# ---- (f) Floor: in an unquoted-delimiter data heredoc the OUTER shell expands
+# ---- a `$( )` the data consumer would call a comment, so it stays visible.
+assert_deny_tag_target "#968 floor: \$( ) after a hash in an unquoted cat heredoc still denies" \
+    "cat <<EOF${NL968}hello # world \$(cp /tmp/src.txt $WTC968_E)${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968 floor: \$( ) after a hash and an apostrophe in an unquoted cat heredoc still denies" \
+    "cat <<EOF${NL968}hello # world's \$(cp /tmp/src.txt $WTC968_E)${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+
+# ---- (f2) Review findings on 699812c: a substitution opened after a hash that
+# ---- CLOSES on a later line is live in an unquoted-delimiter heredoc.
+assert_deny_tag_target "#968 floor: multi-line \$( ) after a hash in \"cat <<EOF\" still denies" \
+    "cat <<EOF${NL968}hello # \$(cp /tmp/src.txt $WTC968_E${NL968})${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968 floor: multi-line \$( ) after a hash in \"bash <<EOF\" still denies" \
+    "bash <<EOF${NL968}echo hi # \$(cp /tmp/src.txt $WTC968_E${NL968})${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968 floor: multi-line backtick after a hash in \"cat <<EOF\" still denies" \
+    "cat <<EOF${NL968}hello # \`cp /tmp/src.txt $WTC968_E${NL968}\`${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968 floor: multi-line backtick after a hash in \"bash <<EOF\" still denies" \
+    "bash <<EOF${NL968}echo hi # \`cp /tmp/src.txt $WTC968_E${NL968}\`${NL968}EOF" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+
+# ---- (f3) Floor: a `#` after a bare `|` inside [[ ]] is pattern text, not a
+# ---- comment, so the `&& cp` after it on the same line stays visible.
+wtc968_deny "#968 floor: a hash after '|' in a [[ =~ ]] regex is not a comment" \
+    '[[ "#b" =~ a|#b ]] && cp /tmp/src.txt '"$WTC968_E"
+wtc968_deny "#968 floor: a hash after '|' in an extglob @( ) pattern is not a comment" \
+    '[[ "#b" == @(a|#b) ]] && cp /tmp/src.txt '"$WTC968_E"
+assert_deny_tag_target "#968 floor: a top-level [[ =~ a|#b ]] before a cp denies" \
+    "cat <<'EOF'${NL968}x${NL968}EOF${NL968}[[ \"#b\" =~ a|#b ]] && cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+
+# ---- (g) Floor: a hash inside a substitution belongs to the inner shell.
+assert_deny_tag_target "#968 floor: a hash inside inner double quotes inside \"\$( )\" is not a comment" \
+    "echo \"\$(echo \"a # b\")\" && cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+assert_deny_tag_target "#968 floor: a hash inside double quotes inside a bare \$( ) is not a comment" \
+    "echo \$(echo \"a # b\") && cp /tmp/src.txt $WTC968_E" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_E"
+
+# ---- (h) A real ANSI-C opener or a complex parameter expansion falls back
+# ---- to scanning the original buffer, including any earlier comments.
+wtc968_deny "#968 floor (untouched path, #966): an ANSI-C string before the comment keeps denying" \
+    "echo \$'it\\'s' # don't" "cp /tmp/src.txt $WTC968_E"
+
+# The final printf only prints a quoted example. Returning a partly blanked
+# buffer changes which apostrophes pair and exposes the redirection as syntax.
+assert_allow "#968: ANSI-C fallback preserves the quoted argument to printf" \
+    "bash <<'EOF'${NL968}echo hi # don't${NL968}echo \$'x' # don't${NL968}printf '%s' 'example > $WTC968_E'${NL968}EOF" "$WTC968_WT"
+assert_allow "#968: nested parameter fallback preserves the quoted argument to printf" \
+    "bash <<'EOF'${NL968}echo hi # don't${NL968}echo \${a:-\${b}} # don't${NL968}printf '%s' 'example > $WTC968_E'${NL968}EOF" "$WTC968_WT"
+
+# The fallback must also keep a write target seen before the unsupported syntax.
+wtc968_deny "#968: ANSI-C fallback retains an earlier write target" \
+    "echo sample > $WTC968_E # note" "echo \$'x'"
+wtc968_deny "#968: nested parameter fallback retains an earlier write target" \
+    "echo sample > $WTC968_E # note" 'echo ${a:-${b}}'
+
+# ---- (i) A comment-only segment is blank, so flow_begin() carries the `&&`
+# ---- over it to the next line, exactly as over an empty continuation line.
+assert_deny_tag_target "#968: \"cd <main> && # it's fine\" then a relative write denies naming the main-checkout path" \
+    "cat <<'EOF'${NL968}x${NL968}EOF${NL968}cd $WTC968_MAIN && # it's fine${NL968}echo hi > ok.txt" "$WTC968_WT" \
+    "worktree-write-confinement" "$WTC968_MAIN/ok.txt"
+assert_deny_tag_target "#968: a comment after \"false &&\" no longer ends the list, so a cd that may have been skipped leaves the cwd unknown" \
+    "cat <<'EOF'${NL968}x${NL968}EOF${NL968}false && # it's fine${NL968}cd /tmp; echo x > ok.txt" "$WTC968_MAIN" \
+    "worktree-write-confinement-unknown-cwd" "ok.txt"
+assert_allow "#968: \"cd /tmp && # it's fine\" then a relative write allows (the chain continues)" \
+    "cat <<'EOF'${NL968}x${NL968}EOF${NL968}cd /tmp && # it's fine${NL968}echo hi > loom-968-ok.txt" "$WTC968_WT"
+
+# ---- (j) Allow controls: nothing here writes outside the acting worktree.
+assert_allow "#968: a genuinely double-quoted apostrophe in a shell heredoc body allows" \
+    "bash <<'EOF'${NL968}echo \"it's fine\"${NL968}EOF" "$WTC968_WT"
+assert_allow "#968: a genuinely single-quoted span across a newline in a shell heredoc body allows" \
+    "bash <<'EOF'${NL968}echo 'multi${NL968}line it is'${NL968}EOF" "$WTC968_WT"
+assert_allow "#968: a single-quoted span holding a space before a worktree write allows" \
+    "bash <<'EOF'${NL968}msg='a b c'${NL968}cp /tmp/src.txt ./ok.sh${NL968}EOF" "$WTC968_WT"
+assert_allow "#968: hashes and apostrophes inside quotes in a shell heredoc body are data" \
+    "bash <<'EOF'${NL968}echo \"# not a comment\"; echo 'hash # inside'${NL968}echo \"it's # fine\"; echo '#' \"#\"${NL968}EOF" "$WTC968_WT"
+assert_allow "#968: comment-only lines holding apostrophes allow" \
+    "bash <<'EOF'$NL968# it's fine$NL968# don't touch main${NL968}echo done${NL968}EOF" "$WTC968_WT"
+assert_allow "#968: quoted spaced paths inside a comment are never scanned" \
+    "bash <<'EOF'$NL968# see 'a b c/d' and \"e f/g\" here${NL968}EOF" "$WTC968_WT"
+assert_allow "#968: a cp inside the acting worktree after an apostrophe comment allows" \
+    "bash <<'EOF'$NL968# don't touch main${NL968}cp /tmp/src.txt ./ok.sh${NL968}EOF" "$WTC968_WT"
+assert_allow "#968 control: an inert data heredoc (cat <<'EOF') with the reported body stays masked and allows" \
+    "cat <<'EOF'${NL968}echo hi # don't${NL968}cp /tmp/src.txt $WTC968_E${NL968}EOF" "$WTC968_WT"
+assert_allow "#968 control: a structured-interpreter heredoc with hash comments stays masked and allows" \
+    "python3 - <<'PYEOF'$NL968# it's a comment${NL968}print(1)${NL968}PYEOF" "$WTC968_WT"
+assert_allow "#968: a worktree write with a trailing comment allows" \
+    "cat <<'EOF'${NL968}hello${NL968}EOF${NL968}cp /tmp/src.txt ./ok.sh # note" "$WTC968_WT"
+assert_allow "#968: a /tmp write with a trailing apostrophe comment allows" \
+    "cat <<'EOF'${NL968}hello${NL968}EOF${NL968}cp /tmp/src.txt /tmp/loom-968-ok.txt # it's fine" "$WTC968_WT"
+
+rm -rf "$WTC968_MAIN"
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
