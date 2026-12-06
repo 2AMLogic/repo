@@ -5639,9 +5639,8 @@ command_has_shell_segment() {
 # Emit one record per closed block: opener line, terminator line, literal
 # destination (empty for a stdin-fed consumer). Discard all records on error.
 heredoc_filesink_blocks() {
-    # The PCM caller also knows the sanctioned stdin-fed writers read their
-    # text from stdin (#15487 verdict, #15504 issue filing). Keep those
-    # additional sinks local to PCM and require each one's whole invocation.
+    # PCM also accepts literal stdin for comment writers and cat on stdout.
+    # Keep these openers local to PCM and require the whole invocation.
     printf '%s' "$1" | awk -v consumer="${2:-}" '
     BEGIN {
         SQ = sprintf("%c", 39)
@@ -5653,10 +5652,9 @@ heredoc_filesink_blocks() {
         HD = "<<-?" WS DLM
         OPENER = "^" WS "cat[ \t]+(" RED WS HD "|" HD WS RED ")" WS "$"
         SP = "[ \t]+"
-        # A stdin-fed sink opener is a WHOLE line ending in `--body-file -` and
-        # one quoted heredoc, so stdin is the body and nothing else spans
-        # lines. Its option words are LITERAL -- the `--body` arm grammar of
-        # primary_checkout_document_only(): an unquoted word, a whole
+        # A stdin-fed writer matches a whole line ending in `--body-file -`
+        # and one quoted heredoc. Its option words are LITERAL -- the `--body` arm grammar of
+        # primary_checkout_scan_required(): an unquoted word, a whole
         # single-quoted word or a restricted double-quoted word, never `$`,
         # backtick, backslash, `;`, `&`, `|`, `(`, `)` or a newline, so nothing
         # expands, chains or groups. A quoted word may not contain `<` either:
@@ -5694,7 +5692,7 @@ heredoc_filesink_blocks() {
                "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
                "|" DQVAR "))"
         # DQVAR is admitted in the four value positions of THIS opener only:
-        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
+        # LIT, ISSUE, COMMENT, the cat openers and the #9870 catastrophic consumer take
         # literal words as before. post-verdict.sh validates each value itself
         # and hands the flags on as quoted data, never through eval.
         VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
@@ -5703,6 +5701,10 @@ heredoc_filesink_blocks() {
         ISSUE = "^" WS "(gh" SP "issue" SP "create" \
                 "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
                 "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+        COMMENT = "^" WS "(gh" SP "(issue|pr)" SP "comment" \
+                  "|([.]/)?[.]loom/scripts/post-comment[.]sh" SP "[0-9]+)" \
+                  "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+        CAT_STDOUT = "^" WS "cat" WS HD WS "$"
     }
     delim != "" {
         line = $0
@@ -5722,8 +5724,9 @@ heredoc_filesink_blocks() {
             if (!match(tgt, "^" TGT)) exit 1
             tgt = substr(tgt, 1, RLENGTH)
             if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
-        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
-            # A stdin-fed writer must come first: an earlier block could replace it.
+        } else if (consumer != "primary-checkout" || opener ||
+                   !($0 ~ VERDICT || $0 ~ ISSUE || $0 ~ COMMENT || $0 ~ CAT_STDOUT)) {
+            # A stdin-fed command must come first: an earlier block could replace it.
             exit 1
         }
         opener = NR
@@ -16052,12 +16055,107 @@ function unmask_ws(s) {
 }
 '
 
-# PCM scans one physical line at a time. Exclude complete documentation
-# commands using the original text: comment stripping can change the apparent
-# end of a heredoc. Mixed commands and shell inputs keep the normal scan.
-primary_checkout_document_only() {
-    local cmd="$1" masked word body_command newline=$'\n'
-    [[ "$cmd" == *"$newline"* ]] || return 1
+# Recognize literal assignments and pipelines of data consumers across physical
+# lines. Keep assignments in the input to the cwd-aware scan if an unrecognized
+# command follows, since its target can depend on an assigned value.
+primary_checkout_mask_data() {
+    printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN {
+        sq = sprintf("%c", 39); dq = sprintf("%c", 34)
+        blank = "[ \t]*"; space = "[ \t]+"
+        # The shared comment stripper stops at heredocs. Here a comment must
+        # follow blanks outside the final word or quoted delimiter.
+        trailing = "(" space "#[^\n]*)?" blank
+        literal = sq "[^" sq "]*(" sq dq sq dq sq "[^" sq "]*)*" sq
+        word = "(" literal "|[[:alnum:]_./:@%+=,-]+|" dq "[[:alnum:][:space:]_./:@%+=," sq "-]*" dq ")"
+        name = "[A-Za-z_][A-Za-z0-9_]*"
+        assignment = name "=" word "?"
+        assignments = assignment "(" space assignment ")*"
+        bindings = "^" blank assignments trailing
+        # A quoted scalar is one argument to a data consumer. Keep the command
+        # name, printf format, and assignment values on the literal grammar.
+        arg = "(" word "|" dq "[$](" name "|[{]" name "[}])" dq ")"
+        # printf must write ordinary strings to stdout (no -v or %n).
+        fmt = "(" sq "([^" sq "%-]|%[%s])([^" sq "%]|%[%s])*" sq "|" dq "%s(\\\\n)?" dq "|%s)"
+        consumer = "(cat|wc|grep|fgrep|egrep|head|cut|tr|echo|printf" space "(--" space ")?" fmt ")"
+        stage = "^" blank "(" assignments space ")?" consumer "(" space arg ")*" trailing
+        hd = "^<<-?" blank "(" sq "[A-Za-z0-9_]+" sq "|" dq "[A-Za-z0-9_]+" dq ")" trailing
+    }
+    # Return the length up to, but excluding, the next list separator.
+    function pipeline_length(input,    rest, delim, opener, dash) {
+        rest = input
+        do {
+            if (!match(rest, stage)) return 0
+            rest = substr(rest, RLENGTH + 1)
+            if (match(rest, hd)) {
+                if (delim != "") return 0
+                opener = substr(rest, 1, RLENGTH)
+                rest = substr(rest, RLENGTH + 1)
+                dash = (substr(opener, 3, 1) == "-")
+                sub(/^<<-?[ \t]*/, "", opener); sub(/[ \t]+(#.*)?$/, "", opener)
+                delim = substr(opener, 2, length(opener) - 2)
+            }
+            if (substr(rest, 1, 1) != "|" || substr(rest, 1, 2) == "||") break
+            rest = substr(rest, 2)
+            if (delim == "") sub(/^[ \t\n]+/, "", rest)
+        } while (1)
+        if (delim != "") {
+            if (substr(rest, 1, 1) != "\n") return 0
+            # Only an exact terminator ends the literal body. <<- also strips
+            # leading tabs. The quote and delimiter grammar above excludes ERE
+            # metacharacters from delim.
+            if (!match(rest, "\n" (dash ? "\t*" : "") delim "(\n|$)")) return 0
+            rest = substr(rest, RSTART + RLENGTH - 1)
+            if (substr(rest, 1, 1) != "\n") rest = ""
+        }
+        if (rest != "" && rest !~ /^(;|&&|\|\||\n)/) return 0
+        return length(input) - length(rest)
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        rest = buf
+        while (rest != "") {
+            # At a list boundary blank lines and whole comment lines are trivia.
+            if (match(rest, /^([ \t]*(#[^\n]*)?\n)+/)) {
+                rest = substr(rest, RLENGTH + 1)
+                out = out "\n"
+            }
+            if (rest ~ /^[ \t]*(#[^\n]*)?$/) exit
+            n = pipeline_length(rest)
+            if (n) {
+                part = substr(rest, 1, n)
+                if (index(part, "\n")) { part = ":"; changed = 1 }
+            } else if (match(rest, bindings)) {
+                n = RLENGTH
+                if (substr(rest, n + 1) !~ /^(;|&&|\|\||\n|$)/) break
+                part = substr(rest, 1, n)
+            } else break
+            out = out part
+            rest = substr(rest, n + 1)
+            if (!match(rest, /^(;|&&|\|\||\n)[ \t\n]*/)) break
+            out = out substr(rest, 1, RLENGTH)
+            rest = substr(rest, RLENGTH + 1)
+        }
+        if (rest == "") exit
+        if (!changed) exit 1
+        printf "%s%s", out, rest
+    }'
+}
+
+# PCM scans one physical line at a time. Check literal inputs before that
+# scan. Keep the original command available for document and delimiter checks.
+primary_checkout_scan_required() {
+    local cmd="$1" masked word body_word body_command newline=$'\n'
+    _pcm_scan="$COMMAND_NO_COMMENT"
+    [[ "$cmd" == *"$newline"* ]] || return 0
+    # Mask the same comment-stripped buffer that the resolver will read.
+    # Document writers and heredoc delimiters below still use the original.
+    if masked=$(primary_checkout_mask_data "$_pcm_scan"); then
+        [[ -n "$masked" ]] || return 1
+        _pcm_scan=$masked
+    fi
+    body_word="'[^']*('\"'\"'[^']*)*'"
+    word="[[:alnum:]_./:@%+=,-]+|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
     if [[ "$cmd" == *"--body"* ]]; then
         # One invocation with literal option words and a single-quoted body.
         # Only the body can span lines. Match the entire input so an executable
@@ -16065,19 +16163,19 @@ primary_checkout_document_only() {
         # The command is one of the sanctioned issue/PR/comment writers
         # (#15504): create-issue.sh is the mandated way to file (CLAUDE.md,
         # #5047), with or without the leading `./`.
-        word="[[:alnum:]_./:@%+=,-]+|'[^'${newline}]*'|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
-        body_command="^[[:blank:]]*(gh[[:blank:]]+issue[[:blank:]]+(create|comment)"
-        body_command+="|gh[[:blank:]]+pr[[:blank:]]+create"
-        body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh)"
-        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+'[^']*'"
+        word+="|'[^'${newline}]*'"
+        body_command="^[[:blank:]]*(gh[[:blank:]]+(issue|pr)[[:blank:]]+(create|comment)"
+        body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh"
+        body_command+="|([.]/)?[.]loom/scripts/post-comment[.]sh[[:blank:]]+[0-9]+)"
+        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+$body_word"
         body_command+="([[:blank:]]+($word))*[[:blank:]]*$"
-        [[ "$cmd" =~ $body_command ]] && return 0
+        [[ "$cmd" =~ $body_command ]] && return 1
     fi
-    [[ "$cmd" == *"<<"* ]] || return 1
+    [[ "$cmd" == *"<<"* ]] || return 0
     # A changed buffer proves that the whole command consisted of recognized,
     # terminated blocks. Leave all other consumers and unquoted bodies visible.
-    masked=$(mask_catastrophic_filesink_heredocs "$cmd" primary-checkout) || return 1
-    [[ -n "$masked" && "$masked" != "$cmd" ]]
+    masked=$(mask_catastrophic_filesink_heredocs "$cmd" primary-checkout) || return 0
+    [[ -z "$masked" || "$masked" == "$cmd" ]]
 }
 
 # List every `git checkout|switch|commit` segment of a command with the cwd it
@@ -16183,10 +16281,11 @@ primary_checkout_document_only() {
 #      of everything scanned after it (false allow from the primary with a
 #      worktree named, false deny the other way round).
 #   6. Unchanged, out of scope here: (#14973) git/gh inside a child script or
-#      an interpreter argument (`bash -c '...'`); a heredoc body still has its
-#      lines scanned as commands (#15487), so prose in it that begins with
-#      `git commit` denies; a command word that is neither a keyword nor a
-#      known launcher still hides what follows it in the same segment --
+#      an interpreter argument (`bash -c '...'`); outside the recognized
+#      document-only commands a heredoc body is scanned line by line (#15487),
+#      so prose beginning with `git commit` -- quoted or not (#916) -- denies;
+#      a command word that is neither a keyword nor a known launcher still
+#      hides what follows it in the same segment --
 #      `for f in a; do git commit` is seen because `do` is a keyword, the arm
 #      of a `case` and the body of a shell function are not; and the string
 #      operand of `env -S` is not split into the command it names.
@@ -16741,21 +16840,28 @@ resolve_primary_mutations() {
     # `nice -n 10 git commit`, `env -u K V=1 git commit`); a word right after
     # an option is the operand of that option unless it is the command itself.
     # 0 when the words run out, or a word that is none of these comes first.
+    # The three command words are read after quote removal (#916).
     # PCM_EXT is set when a launcher was crossed: what follows runs as a
     # child process, not as a builtin of this shell. Record the two repository
     # selectors here so the Git option loop can override each one independently.
-    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
+    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, cmdword, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
         j = 1; skipopts = 0; PCM_EXT = 0; PCM_CHILD_CWD = cwd
         while (j <= m) {
             b = toks[j]
-            if (b == "git" || b == "gh" || b == "cd") {
+            # The command word is compared after quote removal (#916), so the
+            # tokens "git", "gh" and g"i"t are the words git and gh. An
+            # unmatched quote or a parameter leaves the word unknown. This is
+            # the same literal decode pcm_seg() applies to toks[1], so the two
+            # always agree (also behind env: env "$X" stays unknown).
+            cmdword = pcm_word(b, "literal")
+            # env receives shell words, including a wholly quoted NAME=value.
+            if (envargs) b = pcm_word(b, "argument")
+            if (cmdword == "git" || cmdword == "gh" || cmdword == "cd") {
                 # A generic launcher may discard assignments or change cwd.
                 if (uncertain || !parsed) for (name in selectors) selectors[name] = UNKNOWN
                 if (uncertain && chdir_seen) PCM_CHILD_CWD = UNKNOWN
                 return j
             }
-            # env receives shell words, including a wholly quoted NAME=value.
-            if (envargs) b = pcm_word(b, "argument")
             if (envargs && (b == "-C" || b == "--chdir" || b ~ /^(-C.|--chdir=)/)) {
                 if (b == "-C" || b == "--chdir") dir = pcm_selector(toks[++j], 0, "literal")
                 else {
@@ -16870,7 +16976,7 @@ resolve_primary_mutations() {
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cmd, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
         if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
@@ -16893,7 +16999,9 @@ resolve_primary_mutations() {
         if (!can_probe) PCM_WRITES = UNKNOWN
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
-        if (toks[1] == "cd") {
+        # toks[1] is the command word pcm_cmdidx() found, quotes included.
+        cmd = pcm_word(toks[1], "literal")
+        if (cmd == "cd") {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
@@ -16909,7 +17017,7 @@ resolve_primary_mutations() {
         # PR head into the checkout and moves it there. Resolved from the
         # segment cwd (a `cd` prefix threads through above; gh has no -C
         # option). Emitted with a marker subcmd the caller denies outright.
-        if (toks[1] == "gh") {
+        if (cmd == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
                 printf "%s\037gh-pr-checkout\037\037\037\037\037\037\n", PCM_CHILD_CWD
@@ -16936,7 +17044,8 @@ resolve_primary_mutations() {
             }
         }
         if (k > m) return cwd
-        sub_ = toks[k]
+        # The subcommand is read after quote removal too (#916): `git "commit"`.
+        sub_ = pcm_word(toks[k], "literal")
         if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
         for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
         if (pcm_only_help(sub_, k+1, m, 0)) return cwd
@@ -17384,12 +17493,25 @@ primary_checkout_is_protected() {
 # "$BR"`) is resolved — before the main/master, ref and path classification,
 # so a legitimate quoted restore or return-to-default is no longer misread as
 # the #14973 catch-all (a false deny).
+# Also denied (#916): the command word and the subcommand with quotes around
+# them — `"git" commit -m z`, `'git' switch other`, `git "commit" -m z`,
+# `"gh" "pr" checkout 7` — and the `cd` that names the checkout is read the
+# same way, so `"cd" <worktree> && git commit -m z` runs in the worktree and
+# is allowed while `"cd" <primary> && git commit -m z` is denied.
+# resolve_primary_mutations() compares those words after quote removal, and
+# the trigger pre-filter admits a quote character on either side of `git`,
+# `gh`, `pr` and `checkout` -- only there, so `g"i"t commit` and `\git
+# commit` still stop at the pre-filter (out of scope, #916). It used to be
+# allowed: the pre-filter wanted a blank behind the `git` word, and the
+# resolver compared the quoted token itself. Quoted text that is not one of
+# those words stays inert (`echo "git commit"`, `x="git commit -m z"`,
+# `echo 'run "git" commit'`).
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
 # =============================================================================
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
-   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
+   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]"'"'"'])((git["'"'"']?[[:space:]].*(checkout|switch|commit))|(gh["'"'"']?[[:space:]].*pr["'"'"']?[[:space:]]+["'"'"']?checkout))' \
    && primary_checkout_mutation_guard_enabled \
-   && ! primary_checkout_document_only "$COMMAND"; then
+   && primary_checkout_scan_required "$COMMAND"; then
     _pcm_ws_common=""
     if [[ "${LOOM_WORKSPACE:-}" == /* && "$(git -C "$LOOM_WORKSPACE" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _pcm_ws_common=$(primary_checkout_common_dir "$LOOM_WORKSPACE") || _pcm_ws_common=""
@@ -17567,7 +17689,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         if [[ "$_pcm_deny" == true ]]; then
             deny "Blocked: $COMMAND ($_pcm_cmd $_pcm_location during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .claude/skills/repo/config.json or .loom/config.json, or export REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0 (or LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0) in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
         fi
-    done < <(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD")
+    done < <(resolve_primary_mutations "$_pcm_scan" "$CWD")
 fi
 
 # =============================================================================
