@@ -2095,7 +2095,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker, interp_body,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2219,6 +2219,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         # the segment the separator introduces: S ; A && O || P | B & R a
         # redirection ampersand (2>&1, &>f) that is not a separator at all.
         # Every other caller leaves QS_MARK unset and sees the old output.
+        if (interp_body && c ~ /[;|&]/ && bs_escaped(s, i)) { out = out c; i++; continue }
         if (c == ";") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "S" : ""); i++; continue }
         if (c == "&") {
             if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "A" : ""); i += 2; continue }
@@ -9971,19 +9972,11 @@ function cw_after_launcher(toks, m, j, b, opts, index_scan,   nj) {
 }
 '
 
+# Shared shell word lexer for the GitHub body and Git index checks.
+_SHELL_WORDS_AWK='
 # Remove ONE quoting layer, shell-accurately: quotes at the outer level are
 # removed, quotes nested inside the other kind are preserved, so recursing into
 # `bash -c <SQ>echo "hi"<SQ>` still sees the inner double quotes.
-#
-# Kept in its OWN source string (issue #976) rather than only inside
-# _SHELL_WORDS_AWK: shell_extract_subst() there calls shell_substitution(),
-# which only the index and GitHub-body programs define, and mawk REFUSES TO
-# LOAD a program that names a function it never defines, even when that caller
-# is never executed. A scan that needs only this unquoter
-# (extract_write_targets) must therefore be able to take it by itself --
-# including the whole lexer string there would have made the write scan fail
-# to load on every mawk host, which fails OPEN (#988).
-_SHELL_UNQUOTE_AWK='
 function shell_unquote(tok,   out, i, n, c, q) {
     out = ""; n = length(tok); i = 1; q = ""
     while (i <= n) {
@@ -10004,10 +9997,7 @@ function shell_unquote(tok,   out, i, n, c, q) {
     }
     return out
 }
-'
 
-# Shared shell word lexer for the GitHub body and Git index checks.
-_SHELL_WORDS_AWK="$_SHELL_UNQUOTE_AWK"'
 # Recurse into every LIVE command substitution -- `$( … )` and backticks,
 # including inside double quotes -- and replace the span with an inert
 # placeholder so the outer lex is not confused by its separators. A span inside
@@ -11029,15 +11019,7 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    # $_SHELL_UNQUOTE_AWK is here for shell_unquote() only (issue #976): it
-    # removes ONE quoting layer, shell-accurately, which is what turns the
-    # argument word `bash -c <SQ>echo "a b"<SQ>` into the command string its
-    # interpreter receives while leaving the inner double quotes for the
-    # re-parse below. The shared copy is used rather than a third hand-written
-    # quote walker, for the reason _interp_basename() records -- and alone
-    # rather than as part of _SHELL_WORDS_AWK, for the mawk reason recorded at
-    # its own definition.
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_SHELL_UNQUOTE_AWK"'
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11514,8 +11496,7 @@ extract_write_targets() {
         return s
     }
     # The quote character still OPEN at the end of raw ("" when balanced).
-    # Same walk as shell_unquote(): an escaped quote opens nothing, and a
-    # backslash-escaped double quote closes nothing.
+    # A backslash-escaped double quote neither opens nor closes a span.
     function interp_open_quote(raw,   len, k, c, q) {
         len = length(raw)
         q = ""
@@ -11561,25 +11542,54 @@ extract_write_targets() {
         }
         return raw
     }
-    # interp_unquote(raw) -- the VALUE the shell hands the interpreter for
-    # one argument word. shell_unquote() removes the OUTER quoting layer and
-    # keeps quotes nested inside it (`-c <SQ>echo "a b"<SQ>` -> `echo "a b"`),
-    # so the result is re-parsed with its inner quoting intact; `$` is left
-    # for the resolver of the scan below, exactly as for a direct write
-    # target. FAIL CLOSED on the two spellings that add an expansion this
-    # guard cannot undo: an ANSI-C word is returned literally only when it
-    # holds no backslash escape and no embedded quote (then bash adds
-    # nothing), and any other `$SQ` / `$DQ` opener anywhere in the word is
-    # opaque -- an escape can stand for any byte, including the ones that
-    # build a path, so guessing here would be an allow, never a deny.
-    function interp_unquote(raw,   inner) {
-        if (substr(raw, 1, 2) == "$" SQ && length(raw) >= 3 && \
-            substr(raw, length(raw), 1) == SQ) {
-            inner = substr(raw, 3, length(raw) - 3)
-            if (index(inner, "\\") == 0 && index(inner, SQ) == 0) return inner
+    # Decode one argv word in the calling shell. Its quotes and expansions
+    # take effect before the child parses the resulting command string.
+    function interp_unquote(raw,   k, len, c, nextc, q, out, ref, name, value) {
+        len = length(raw)
+        for (k = 1; k <= len; k++) {
+            c = substr(raw, k, 1)
+            if (q == SQ || q == "ansi") {
+                if (c == SQ) q = ""
+                else if (q == "ansi" && c == "\\") return OPAQUE
+                else out = out c
+                continue
+            }
+            nextc = substr(raw, k + 1, 1)
+            if (c == "\\") {
+                if (nextc == "\n") { k++; continue }
+                if (q != DQ || nextc == "$" || nextc == BQ || nextc == DQ || nextc == "\\") {
+                    out = out nextc; k++; continue
+                }
+            } else if (c == DQ) {
+                q = (q == DQ ? "" : DQ)
+                continue
+            } else if (!q && c == SQ) {
+                q = SQ
+                continue
+            } else if (c == "$") {
+                if (!q && nextc == DQ) return OPAQUE
+                if (!q && nextc == SQ) { q = "ansi"; k++; continue }
+                if (nextc ~ /[A-Za-z_{]/ && \
+                    match(substr(raw, k), /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+                    ref = substr(raw, k, RLENGTH)
+                    name = substr(ref, 2)
+                    if (nextc == "{") name = substr(name, 2, length(name) - 2)
+                    # Prefix assignments take effect only AFTER argv expansion.
+                    value = ""
+                    if (name in prefix_outer) value = prefix_outer[name]
+                    else if (name in varmap) value = varmap[name]
+                    # Only substitute bytes that survive both shell layers
+                    # literally. Keep an unknown bound to this layer even
+                    # when the child later assigns the same name.
+                    if (value ~ /^[A-Za-z0-9_.\/-]+$/) out = out value
+                    else out = out FROZEN_DOLLAR substr(ref, 2)
+                    k += length(ref) - 1
+                    continue
+                }
+            }
+            out = out c
         }
-        if (index(raw, "$" SQ) > 0 || index(raw, "$" DQ) > 0) return OPAQUE
-        return shell_unquote(raw)
+        return out
     }
     # interp_strip_comments(text) -- the comment rule the outer scan already
     # applies to the whole command (the COMMAND_NO_COMMENT pass), so that a
@@ -11603,6 +11613,10 @@ extract_write_targets() {
                 boundary = 0
                 continue
             }
+            # A real dollar-quote opener can also appear in the reconstructed
+            # source, after the calling shell has removed its quoting layer.
+            if (quote == "" && c == "$" && (substr(text, k+1, 1) == SQ || substr(text, k+1, 1) == DQ))
+                return OPAQUE
             if (quote != SQ && (c == BQ || substr(text, k, 2) ~ /^(\$\(|<<|<\(|>\()$/))
                 return out substr(text, k)
             if (quote != "") {
@@ -11637,8 +11651,9 @@ extract_write_targets() {
     # writes).
     function queue_interp(text,   cnt, vk) {
         if (qdep >= INTERP_DEPTH_MAX) { interp_opaque_depth(); return }
-        q_tail++
-        q_text[q_tail] = interp_strip_comments(text)
+        text = interp_strip_comments(text)
+        if (text == OPAQUE) { interp_opaque_quote(); return }
+        q_text[++q_tail] = text
         q_cwd[q_tail] = curcwd
         q_depth[q_tail] = qdep + 1
         cnt = 0
@@ -11664,7 +11679,7 @@ extract_write_targets() {
     # command word is the shared static spelling (cmdword_static): `/bin/bash`,
     # `"sh"` and `b<SQ><SQ>ash` are that shell; a word with an expansion is
     # not resolvable and is left alone.
-    function interp_targets(   base, j, k, len, ch, c1, raw, w, want_c, endopts, oarg, payload) {
+    function interp_targets(   base, j, k, len, ch, c1, raw, w, want_c, endopts, oarg, payload, argc, opt) {
         base = toks[1]
         # (A single quote cannot be spelled in this program: SQ is its byte.)
         if (index(base, SQ) > 0 || index(base, DQ) > 0 || index(base, "\\") > 0 || \
@@ -11674,15 +11689,14 @@ extract_write_targets() {
             sub(/^.*\//, "", base)
         }
         if (base == "eval") {
-            # eval has no options: bash joins ALL its arguments with single
-            # spaces and parses the result as shell source. So does this, in
-            # the order written.
-            payload = ""
+            # Bash consumes one optional leading -- and joins argv with spaces.
+            argc = 0
             for (j = 2; j <= m; j++) {
                 if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
                 w = interp_unquote(interp_extend(interp_word(j)))
                 j = IW_LAST
                 if (w == OPAQUE) { interp_opaque_quote(); return }
+                if (++argc == 1 && w == "--") continue
                 payload = (payload == "" ? "" : payload " ") w
             }
             if (payload != "") queue_interp(payload)
@@ -11698,7 +11712,7 @@ extract_write_targets() {
         # guessing there costs nothing -- EXCEPT that `o` (bash: also `O`) and
         # the bash `--rcfile` / `--init-file` take the NEXT argument, a quoted
         # option word is the same option, zsh `-b` ends the options, and the
-        # named `--option` words of zsh are not modelled.
+        # remaining unknown zsh options need the conservative fallback.
         want_c = 0; endopts = 0; oarg = 0
         for (j = 2; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
@@ -11708,14 +11722,24 @@ extract_write_targets() {
             if (w == OPAQUE) { interp_opaque_quote(); return }
             if (!endopts && (w == "--" || w == "-")) { endopts = 1; j = IW_LAST; continue }
             c1 = substr(w, 1, 1)
+            if (!endopts && c1 == FROZEN_DOLLAR) { interp_superset(j); return }
             if (endopts || (c1 != "-" && c1 != "+")) {
                 if (want_c && w != "") queue_interp(w)
                 return
             }
-            if (w ~ /[$`]/) { interp_superset(j); return }
+            if (w ~ /[$`]/ || index(w, FROZEN_DOLLAR)) { interp_superset(j); return }
             if (substr(w, 1, 2) == "--" || substr(w, 1, 2) == "+-") {
-                if (base == "zsh") { interp_superset(j); return }
-                if (w == "--rcfile" || w == "--init-file") oarg = 1
+                if (base == "zsh") {
+                    # These zsh options are boolean, including their negations.
+                    # zsh ignores case, hyphens and underscores in option names.
+                    opt = tolower(substr(w, 3))
+                    gsub(/[-_]/, "", opt)
+                    sub(/^no/, "", opt)
+                    if (w == "--emulate") oarg = 1
+                    else if (opt !~ /^(rcs|globalrcs|aliases|errexit|exec|interactive|login|pipefail|unset|verbose|xtrace)$/) {
+                        interp_superset(j); return
+                    }
+                } else if (w == "--rcfile" || w == "--init-file") oarg = 1
                 j = IW_LAST
                 continue
             }
@@ -11756,6 +11780,9 @@ extract_write_targets() {
         # target. Neither names a path; the shell layer denies them outright.
         # OPAQUE itself is an in-process marker that is never emitted.
         OPAQUE = sprintf("%c", 6)
+        # mark_expandable_dollars() uses SOH for a known expansion site.
+        # Carry that site through the child scan without letting it rebind.
+        FROZEN_DOLLAR = sprintf("%c", 1)
         OPAQUE_INTERP_QUOTE = "__loom_opaque_interp_quote__"
         OPAQUE_INTERP_DEPTH = "__loom_opaque_interp_depth__"
         INTERP_DEPTH_MAX = 32
@@ -11816,7 +11843,7 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(out_buf)
+        qbuf = qsplit(out_buf, "", qdep > 0)
         hbuf = subst_heads(out_buf, HSEP)
 
         delete seg_ps
@@ -11950,10 +11977,13 @@ extract_write_targets() {
                 }
             }
             segprefix = 0
+            delete prefix_outer
             while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/)) {
                 assignword = substr(seg, 1, RLENGTH)
                 seg = substr(seg, RLENGTH + 1)
                 sub(/[ \t]+$/, "", assignword)
+                pname = substr(assignword, 1, index(assignword, "=") - 1)
+                if (!(pname in prefix_outer)) prefix_outer[pname] = (pname in varmap) ? varmap[pname] : ""
                 record_assign(assignword)
                 segprefix = 1
             }
@@ -13399,7 +13429,7 @@ if worktree_isolation_guard_enabled && \
         # block, it only fires when a managed worktree actually exists for
         # this repo (_wt_isolation_in_play).
         # -------------------------------------------------------------
-        if [[ "$_wtarget" == *'$'* || "$_wcwd" == *'$'* ]]; then
+        if [[ "$_wtarget$_wcwd" == *'$'* || "$_wtarget$_wcwd" == *$'\001'* ]]; then
             mark_expandable_dollars "$_wtarget"
             _wmarked="$_MARKED_TOKEN"
             # The cwd itself can carry the unexpanded `$` instead of the
@@ -13412,6 +13442,11 @@ if worktree_isolation_guard_enabled && \
                 mark_expandable_dollars "$_wcwd"
                 _wmarkedcwd="$_MARKED_TOKEN"
             fi
+            # The caller of eval/-c may already have marked an outer dollar.
+            # The marked copies retain its provenance across inner quotes.
+            # Use the original spelling for path checks and diagnostics.
+            _wtarget="${_wtarget//$'\001'/$}"
+            _wcwd="${_wcwd//$'\001'/$}"
             if [[ "$_wmarked" == *$'\001'* || ( "$_wmarked" != /* && "$_wmarkedcwd" == *$'\001'* ) ]]; then
                 # (1) Root unknown — the token is a variable from the root
                 # down (`$DEST`, `$(mktemp)`) or is root + a variable
