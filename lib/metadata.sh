@@ -67,14 +67,11 @@ REPO_SKILLS_LINKED_LAYOUT_VERSION=1
 # mode: there is no source clone to point at.
 metadata_linked_json() {
   local link_root="$1" channel="$2" min_version="$3" guard_hook_policy="${4:-}"
-  echo "{"
-  echo "  \"mode\": \"linked\","
-  echo "  \"link_root\": \"$link_root\","
-  echo "  \"channel\": \"$channel\","
-  echo "  \"layout_version\": $REPO_SKILLS_LINKED_LAYOUT_VERSION,"
-  [[ "$guard_hook_policy" == disabled ]] && echo "  \"guardHook\": \"disabled\","
-  echo "  \"min_version\": \"$min_version\""
-  echo "}"
+  jq -n --arg root "$link_root" --arg channel "$channel" --arg min "$min_version" \
+    --argjson layout "$REPO_SKILLS_LINKED_LAYOUT_VERSION" --arg policy "$guard_hook_policy" '
+    {mode:"linked", link_root:$root, channel:$channel, layout_version:$layout}
+    + (if $policy == "disabled" then {guardHook:$policy} else {} end)
+    + {min_version:$min}'
 }
 
 # metadata_tracked_json <version> <commit> <dev> <filtered> <commands-newline-list> [guard_hook_installed] [guard_hook_policy] [tag]

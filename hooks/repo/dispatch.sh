@@ -59,7 +59,7 @@ fi
 TOOL_HOME="$(cd "$HERE/.." 2>/dev/null && pwd)" || TOOL_HOME=""
 CHANNEL="$(basename "$TOOL_HOME")"
 ROOT="$(cd "$TOOL_HOME/../.." 2>/dev/null && pwd)" || ROOT=""
-HOST_CMD="install.sh --host --root $ROOT --channel $CHANNEL"
+printf -v HOST_CMD 'install.sh --host --root %q --channel %q' "$ROOT" "$CHANNEL"
 
 fail_closed() {  # <what is wrong>
     echo "Repo Skills: $1." >&2

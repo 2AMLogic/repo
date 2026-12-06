@@ -247,13 +247,13 @@ if [[ -f "$LINKED_METADATA" && "$(json_string "$LINKED_METADATA" mode)" == linke
   LINK_CHANNEL_HOME="$LINK_ROOT/repo/$LINK_CHANNEL"
   if [[ -z "$LINK_ROOT" || -z "$LINK_CHANNEL" || ! -e "$LINK_CHANNEL_HOME/VERSION" ]]; then
     die "Linked consumer, but the channel '$LINK_CHANNEL' is missing from the link root (expected $LINK_CHANNEL_HOME/VERSION).
-        Nothing was written. Host-install it on this machine: install.sh --host --root ${LINK_ROOT:-<link-root>} --channel $LINK_CHANNEL"
+        Nothing was written. Host-install it on this machine: install.sh --host --root $(printf %q "${LINK_ROOT:-<link-root>}") --channel $(printf %q "$LINK_CHANNEL")"
   fi
   LINK_CHANNEL_LAYOUT="$(tr -d '[:space:]' <"$LINK_CHANNEL_HOME/layout_version" 2>/dev/null)"
   [[ -n "$LINK_CHANNEL_LAYOUT" ]] || LINK_CHANNEL_LAYOUT="(none)"
   if [[ "$LINK_LAYOUT" != "$LINK_CHANNEL_LAYOUT" ]]; then
     echo -e "${RED}✗ Linked consumer: layout_version differs — this repo was linked at $LINK_LAYOUT, channel '$LINK_CHANNEL' on this machine is $LINK_CHANNEL_LAYOUT. Nothing was written.
-  Re-link to adopt the channel's layout: <source>/install.sh --link=$LINK_CHANNEL '$TARGET'${NC}" >&2
+  Re-link to adopt the channel's layout: <source>/install.sh --link=$(printf %q "$LINK_CHANNEL") $(printf %q "$TARGET")${NC}" >&2
     exit 2
   fi
   LINK_CHANNEL_VERSION="$(tr -d '[:space:]' <"$LINK_CHANNEL_HOME/VERSION" 2>/dev/null)"

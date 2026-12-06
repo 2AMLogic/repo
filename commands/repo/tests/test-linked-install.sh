@@ -209,6 +209,21 @@ assert_eq "nothing under the link root is newer than the marker after a no-op --
     "$(find "$ROOT" -newer "$MARKER" 2>/dev/null)"
 assert_eq "exactly one version tree exists after two runs" "1" "$(ls "$ROOT/repo/versions" | wc -l | tr -d ' ')"
 
+# A dangling entry and a change to only one stored execute bit are both drift.
+ln -s missing "$TREE/commands/repo/extra"
+host_install "$ROOT"
+assert_eq "an extra dangling link makes an immutable tree differ" "1" "$HOST_RC"
+rm "$TREE/commands/repo/extra"
+if python3 -c 'import os, sys; sys.exit(not (os.stat(sys.argv[1]).st_mode & 0o010))' "$TREE/hooks/dispatch.sh"; then
+    changed_bit=g-x; original_bit=g+x
+else
+    changed_bit=g+x; original_bit=g-x
+fi
+chmod "$changed_bit" "$TREE/hooks/dispatch.sh"
+host_install "$ROOT"
+assert_eq "the tree comparison detects a changed group execute bit" "1" "$HOST_RC"
+chmod "$original_bit" "$TREE/hooks/dispatch.sh"
+
 # A tree that no longer matches this source is refused, not rewritten.
 BEFORE_MUTATE="$(tree_fingerprint "$TREE")"
 printf 'mutated\n' >>"$TREE/VERSION"
@@ -309,6 +324,13 @@ else
 fi
 
 # Prune: unreferenced trees go, channel-pointed trees stay, --dry-run removes nothing.
+for spelling in "$TREE" "./versions/../versions/$VER"; do
+    rm "$ROOT/repo/stable"
+    ln -s "$spelling" "$ROOT/repo/stable"
+    host_install "$ROOT" --prune --dry-run
+    assert_contains "pruning keeps the live tree for channel target $spelling" "$HOST_OUT" "kept $VER (pointed at by: stable)"
+done
+host_install "$ROOT" --activate "$VER" --channel stable
 host_install "$ROOT" --prune --dry-run
 assert_eq "--host --prune --dry-run exits 0" "0" "$HOST_RC"
 assert_contains "the dry run names the unreferenced tree it would remove" "$HOST_OUT" "Would remove version tree 9.9.9"
@@ -750,6 +772,41 @@ assert_contains "--link says it defers to the other guard" "$LINK_OUT" "deferrin
 assert_eq "no linked PreToolUse dispatcher is added beside another tool's guard" "" "$(wired_cmd "$CO" PreToolUse Bash)"
 assert_eq "the other guard's entry is kept" '${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh' "$(jq -r '.hooks.PreToolUse[] | select(.matcher=="Bash") | .hooks[0].command' "$CO/.claude/settings.json")"
 assert_eq "the SessionStart dispatcher is still wired" "2" "$(wired_count "$CO" "dispatch.sh")"
+# Reconcile a working install on channel and policy changes. A third-party
+# command can mention the dispatcher as data without being owned by it.
+REWIRE="$SCRATCH/consumer-rewire"; new_target "$REWIRE"
+link_install "$REWIRE" --link --root "$ROOT" -y
+settings="$REWIRE/.claude/settings.json"
+foreign_cmd="echo $ROOT/repo/stable/hooks/dispatch.sh"
+jq --arg cmd "$foreign_cmd" '.hooks.PreToolUse[0].hooks += [{type:"command",command:$cmd}]' "$settings" >"$settings.tmp"
+mv "$settings.tmp" "$settings"
+link_install "$REWIRE" --link=canary --root "$ROOT" -y
+assert_eq "all three matchers move to canary" "3" "$(wired_count "$REWIRE" '/canary/hooks/dispatch.sh')"
+assert_eq "only the third-party reference to stable survives" "1" "$(wired_count "$REWIRE" '/stable/hooks/dispatch.sh')"
+link_install "$REWIRE" --link=canary --root "$ROOT" --no-guard -y
+assert_eq "disabling an existing guard removes only the managed Bash hook" "$foreign_cmd" "$(wired_cmd "$REWIRE" PreToolUse Bash)"
+assert_eq "both SessionStart hooks stay on canary" "2" "$(wired_count "$REWIRE" '/canary/hooks/dispatch.sh')"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$REWIRE" >/dev/null
+assert_eq "uninstall preserves the foreign command and removes both channels' wiring" "$foreign_cmd" "$(jq -r '.hooks[][] | .hooks[].command' "$settings")"
+
+QUOTED_ROOT="$SCRATCH/Team \"A\" and O'Brien"
+new_root "$QUOTED_ROOT"
+host_install "$QUOTED_ROOT" --channel stable
+QUOTED_CONSUMER="$SCRATCH/quoted-consumer"; new_target "$QUOTED_CONSUMER"
+chmod 0555 "$QUOTED_ROOT"
+link_install "$QUOTED_CONSUMER" --link --root "$QUOTED_ROOT" -y
+chmod 0755 "$QUOTED_ROOT"
+assert_eq "a consumer links to a read-only host root" "0" "$LINK_RC"
+assert_eq "metadata round-trips quotes in the link root" "$QUOTED_ROOT" "$(jq -r .link_root "$QUOTED_CONSUMER/.repo/install-metadata.json")"
+quoted_cmd="$(wired_cmd "$QUOTED_CONSUMER" PreToolUse Bash)"
+printf '%s\\n' '{}' | sh -c "$quoted_cmd" >/dev/null 2>&1
+assert_eq "the generated shell command executes from a quoted path" "0" "$?"
+mv "$QUOTED_ROOT/repo/stable" "$QUOTED_ROOT/repo/offline"
+quoted_msg="$(sh -c "$quoted_cmd" </dev/null 2>&1)"
+assert_eq "the quoted dispatcher still fails closed when offline" "2" "$?"
+printf -v expected_repair 'install.sh --host --root %q --channel stable' "$QUOTED_ROOT"
+assert_contains "the repair command quotes the path as a shell argument" "$quoted_msg" "$expected_repair"
+
 [[ "$FAIL" -eq "$L6_FAIL" ]] && L6=yes
 
 # A linked consumer whose .repo/ metadata is absent (links committed, .repo/ not
@@ -901,10 +958,50 @@ CBOTH="$SCRATCH/consumer-bothcfg"; new_target "$CBOTH"
 copy_install "$CBOTH" -y
 printf '%s' '{"guards":{"sqlDdl":false}}' >"$CBOTH/.claude/skills/repo/config.json"
 mkdir -p "$CBOTH/.repo"; printf '%s' '{"guards":{"sqlDdl":true}}' >"$CBOTH/.repo/config.json"
+cfg_settings_before="$(cksum <"$CBOTH/.claude/settings.json")"
 link_install "$CBOTH" --link --root "$ROOT" -y
 assert_eq "--link refuses when both config.json homes exist (exit 1)" "1" "$LINK_RC"
 assert_contains "that refusal names .repo/config.json" "$LINK_OUT" ".repo/config.json"
 if [[ -d "$CBOTH/.claude/skills/repo" && ! -L "$CBOTH/.claude/skills/repo" ]]; then ok "that refusal leaves the copy install in place"; else no "that refusal leaves the copy install in place"; fi
+
+assert_eq "a config collision preserves the working settings byte-for-byte" "$cfg_settings_before" "$(cksum <"$CBOTH/.claude/settings.json")"
+
+BAD="$SCRATCH/bad-settings"; new_target "$BAD"; mkdir -p "$BAD/.claude"
+for invalid in '{' '{"hooks":{"SessionStart":"invalid"}}'; do
+    printf '%s' "$invalid" >"$BAD/.claude/settings.json"
+    link_install "$BAD" --link --root "$ROOT" -y
+    assert_eq "invalid hook settings refuse linking" "1" "$LINK_RC"
+    assert_eq "failed wiring preserves the original settings" "$invalid" "$(cat "$BAD/.claude/settings.json")"
+    if [[ ! -e "$BAD/.repo/install-metadata.json" && ! -L "$BAD/.claude/skills/repo" ]]; then
+        ok "failed wiring publishes neither metadata nor links"
+    else no "failed wiring published an incomplete install"; fi
+done
+
+COPY_EXTRAS="$SCRATCH/copy-extras"; new_target "$COPY_EXTRAS"; copy_install "$COPY_EXTRAS"
+mkdir -p "$COPY_EXTRAS/.agents/skills/repo/references"
+for rel in .agents/skills/repo-help/local-notes.txt .agents/skills/repo/references/team.md; do
+    echo keep >"$COPY_EXTRAS/$rel"
+    link_install "$COPY_EXTRAS" --link --root "$ROOT" --no-codex -y
+    assert_eq "copy conversion refuses an unknown file at $rel" "1" "$LINK_RC"
+    assert_contains "conversion reports the unknown file" "$LINK_OUT" "$rel"
+    assert_eq "conversion preserves the unknown file" "keep" "$(cat "$COPY_EXTRAS/$rel")"
+    rm -f "$COPY_EXTRAS/$rel"
+done
+link_install "$COPY_EXTRAS" --link --root "$ROOT" --no-codex -y
+assert_eq "a managed copy converts with --no-codex" "0" "$LINK_RC"
+if [[ ! -e "$COPY_EXTRAS/.agents/skills/repo" && ! -e "$COPY_EXTRAS/.agents/skills/repo-help" ]]; then
+    ok "--no-codex removes the copied umbrella and per-verb skills"
+else no "--no-codex left copied Codex skills"; fi
+
+FOREIGN_LINK="$SCRATCH/foreign-codex-link"; new_target "$FOREIGN_LINK"
+mkdir -p "$FOREIGN_LINK/.agents/skills" "$FOREIGN_LINK/hand-authored"
+ln -s "$FOREIGN_LINK/hand-authored" "$FOREIGN_LINK/.agents/skills/repo"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$FOREIGN_LINK" >/dev/null
+assert_eq "standalone uninstall keeps a foreign skill symlink" "$FOREIGN_LINK/hand-authored" "$(readlink "$FOREIGN_LINK/.agents/skills/repo")"
+link_install "$FOREIGN_LINK" --link --root "$ROOT" --no-codex -y
+copy_install "$FOREIGN_LINK"
+assert_eq "both mode switches preserve a foreign Codex symlink" "$FOREIGN_LINK/hand-authored" "$(readlink "$FOREIGN_LINK/.agents/skills/repo")"
+assert_eq "copy mode writes nothing under the foreign link" "" "$(ls -A "$FOREIGN_LINK/hand-authored")"
 
 # Switching linked -> copy is a plain copy install, and leaves no link behind.
 link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1

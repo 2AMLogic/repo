@@ -37,6 +37,7 @@ source "$SOURCE_ROOT/lib/shell-wrapper.sh"
 # that carries no Repo Skills marker is someone else's and is never deleted here.
 # shellcheck source=lib/codex-skill.sh
 source "$SOURCE_ROOT/lib/codex-skill.sh"
+source "$SOURCE_ROOT/lib/linked-install.sh"
 
 # The C10 repo-owned pin list (repo#511). Uninstall DOES remove a pinned path —
 # unlike install.sh and the resync, it is a deliberate "take this tool out"
@@ -86,7 +87,7 @@ SESSIONSTART_HOOK_CMD="\${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-
 # channel's hooks/dispatch.sh (INSTALLER-CONTRACT.md L6), and that absolute path
 # is what identifies the entry as ours. With an empty second argument the
 # predicate is exactly the historical one, so copy mode is unchanged.
-IS_OURS_JQ='def is_ours($c; $l): ((.command // "") | (. == $c or . == ("\"" + $c + "\"") or ($l != "" and contains($l)))); def is_ours($c): is_ours($c; ""); '
+IS_OURS_JQ="$LINKED_HOOK_JQ"
 
 # The linked dispatcher path of THIS target (set once $TARGET is known), or
 # empty for a copy install.
@@ -173,45 +174,27 @@ if [[ "$(_linked_field mode)" == linked ]]; then
   fi
 fi
 # The three links of the layout (lib/metadata.sh REPO_SKILLS_LINKED_LAYOUT_VERSION).
-LINKED_LINK_RELS=(.claude/commands/repo .claude/skills/repo "$CODEX_SKILL_REL")
-linked_links_present() {  # prints the target-relative links that exist (dangling included)
-  local rel
-  for rel in "${LINKED_LINK_RELS[@]}"; do
-    [[ -L "$TARGET/$rel" ]] && printf '%s\n' "$rel"
-  done
-  return 0
-}
-# A linked install is present when any of its links is, or its metadata says so.
-if [[ "$LINKED" != true ]] && [[ -n "$(linked_links_present)" ]]; then
-  LINKED=true
-fi
-# With the metadata gone, the dispatcher entries in settings.json still name the
-# channel's dispatch.sh, and removing the links alone would strand them (every
-# PreToolUse/SessionStart then fails closed on a dispatcher that no longer
-# exists). Recover the root and channel from a link target
-# (<root>/repo/<channel>/<sub>), read BEFORE the links are removed.
-if [[ "$LINKED" == true && -z "$LINKED_DISPATCH_PATH" ]]; then
-  for _rel in "${LINKED_LINK_RELS[@]}"; do
-    [[ -L "$TARGET/$_rel" ]] || continue
-    _t="$(readlink "$TARGET/$_rel" 2>/dev/null || true)"
-    _chan_dir="${_t%/*}"
-    case "$_rel" in
-      .claude/commands/repo) _chan_dir="${_t%/commands/repo}" ;;
-      .claude/skills/repo)   _chan_dir="${_t%/skills/repo}" ;;
-      *)                     _chan_dir="${_t%/codex-skills}" ;;
-    esac
-    if [[ "$_chan_dir" != "$_t" && "$_chan_dir" == /*/repo/* ]]; then
-      LINKED_DISPATCH_PATH="$_chan_dir/hooks/dispatch.sh"
-      break
+linked_links_present() {
+  local rel sub
+  while IFS=$'\t' read -r rel sub; do
+    if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then
+      printf '%s\n' "$rel"
     fi
-  done
-fi
+  done < <(linked_link_specs)
+}
+while IFS= read -r _rel; do
+  LINKED=true
+  if [[ -z "$LINKED_DISPATCH_PATH" ]]; then
+    _chan_dir="$(linked_surface_channel "$TARGET" "$_rel")"
+    LINKED_DISPATCH_PATH="$_chan_dir/hooks/dispatch.sh"
+  fi
+done < <(linked_links_present)
 
 # Ours to remove only when the marker proves this package wrote it. A `repo`
 # skill someone else hand-authored under the shared .agents/skills/ namespace is
 # reported and left alone rather than deleted on a name collision.
 codex_dir_is_ours() {
-  [[ -d "$CODEX_SKILL_DIR" ]] && codex_skill_is_managed "$CODEX_SKILL_MD"
+  [[ -d "$CODEX_SKILL_DIR" && ! -L "$CODEX_SKILL_DIR" ]] && codex_skill_is_managed "$CODEX_SKILL_MD"
 }
 
 # Per-command skills (repo#676): every `.agents/skills/repo-*/` whose SKILL.md
@@ -221,7 +204,7 @@ codex_command_dirs() {  # <managed|foreign>
   for d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
     [[ -d "$d" ]] || continue
     d="${d%/}"
-    if codex_skill_is_managed "$d/SKILL.md"; then
+    if [[ ! -L "$d" ]] && codex_skill_is_managed "$d/SKILL.md"; then
       [[ "$1" == managed ]] && echo "$d"
     else
       [[ "$1" == foreign ]] && echo "$d"
@@ -232,7 +215,7 @@ codex_command_dirs() {  # <managed|foreign>
 CODEX_CMD_OURS="$(codex_command_dirs managed)"
 CODEX_CMD_FOREIGN="$(codex_command_dirs foreign)"
 
-[[ -d "$TARGET/.claude/skills/repo" || -d "$TARGET/.claude/commands/repo" ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] \
+[[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] \
   || [[ "$LINKED" == true ]] \
   || { info "No Repo Skills install found in $TARGET"; exit 0; }
 
@@ -245,7 +228,7 @@ if [[ "$LINKED" == true ]]; then
   done < <(linked_links_present)
   [[ -f "$LINKED_METADATA" ]] && echo "  .repo/install-metadata.json (linked-mode metadata; other .repo/ files stay)"
   if [[ -n "$LINKED_ROOT" ]]; then
-    echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $LINKED_ROOT --prune)"
+    echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
   fi
 fi
 [[ -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
@@ -308,7 +291,11 @@ fi
 # follow it into the link root and delete the shared version tree), a copied
 # directory as a tree, exactly as before (repo#880, L7).
 remove_installed_path() {  # <target-relative-dir>
-  if [[ -L "$TARGET/$1" ]]; then rm -f -- "${TARGET:?}/${1:?}"; else rm -rf -- "${TARGET:?}/${1:?}"; fi
+  if [[ -L "$TARGET/$1" ]]; then
+    if linked_surface_channel "$TARGET" "$1" >/dev/null; then rm -f -- "$TARGET/$1"; fi
+  else
+    rm -rf -- "${TARGET:?}/${1:?}"
+  fi
 }
 remove_installed_path ".claude/skills/repo"
 remove_installed_path ".claude/commands/repo"
@@ -326,7 +313,7 @@ if [[ -n "$CODEX_CMD_OURS" ]]; then
   while IFS= read -r _d; do rm -rf -- "$_d"; done <<<"$CODEX_CMD_OURS"
   success "Removed per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)"
 fi
-if [[ -L "$CODEX_SKILL_DIR" ]]; then
+if linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null 2>&1; then
   rm -f -- "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL symlink"
   rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
@@ -342,7 +329,7 @@ fi
 # The linked-mode metadata file, and nothing else under .repo/ — the directory
 # is the consumer's own config home (config.json, logs/, release policy, scrub
 # settings all live there). Removed only when it records a linked install.
-if [[ "$LINKED" == true && -f "$LINKED_METADATA" ]]; then
+if [[ "$(_linked_field mode)" == linked ]]; then
   rm -f -- "$LINKED_METADATA"
   success "Removed .repo/install-metadata.json"
   rmdir "$TARGET/.repo" 2>/dev/null || true
