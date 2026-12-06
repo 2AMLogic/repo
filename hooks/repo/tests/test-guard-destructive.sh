@@ -4955,6 +4955,44 @@ for _c604 in "$WTC_MAIN" "$WTC_WT"; do
     assert_allow "write-confinement (#604, cwd=$_w604): absolute write after unknown cwd into /tmp" \
         'cd -x; echo hi > /tmp/ok.log' "$_c604"
 done
+
+# repo#1074: bash reads no cd option after the directory operand -- `cd DIR
+# -L`, `cd DIR -P` and `cd DIR --` are all `cd: too many arguments` (exit 1,
+# cwd unchanged) exactly like an ordinary second operand. cd_operand() kept
+# recognising the option tokens there and skipped them, so the cd counted as a
+# proven change into <wt> and a `;`-chained relative write -- which really
+# lands in the pre-cd cwd -- was judged against the worktree and allowed.
+# Option recognition is now limited to the prefix before the first operand,
+# so every trailing token is an extra argument and the cwd is unknown.
+_U1074="worktree-write-confinement-unknown-cwd"
+_NL1074=$'\n'
+for _c1074 in "$WTC_MAIN" "$WTC_WT"; do
+    _w1074="main"; [[ "$_c1074" == "$WTC_WT" ]] && _w1074="worktree"
+    for _tok in -L -P -- extra -LP; do
+        for _sep in '; ' "$_NL1074"; do
+            _sn1074="${_sep//$'\n'/<newline>}"
+            assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> $_tok${_sn1074}relative redirect" \
+                "cd $WTC_WT $_tok${_sep}echo hi > out.log" "$_c1074" "$_U1074"
+        done
+    done
+    # A quoted trailing option was already unprovable as a non-literal one;
+    # pinned so both rules keep the same verdict.
+    assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> quoted '-L'; relative redirect" \
+        "cd $WTC_WT '-L'; echo hi > out.log" "$_c1074" "$_U1074"
+    # Controls: a leading option or an explicit leading terminator still
+    # proves the change into <wt>, so the relative write lands there.
+    for _sp in "cd -L" "cd -P" "cd -LP" "cd --" "cd -L --" "cd -P --"; do
+        assert_allow "write-confinement (#1074, cwd=$_w1074): $_sp <wt>; relative write" \
+            "$_sp $WTC_WT; echo hi > out.log" "$_c1074"
+    done
+    # Sticky like any other unknown cwd: a later relative cd does not
+    # recover it, an absolute one does.
+    assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> -L; cd sub stays unknown" \
+        "cd $WTC_WT -L; cd sub && echo hi > out.log" "$_c1074" "$_U1074"
+    assert_allow "write-confinement (#1074, cwd=$_w1074): cd <wt> -L; absolute cd recovers" \
+        "cd $WTC_WT -L; cd /tmp; echo hi > out.log" "$_c1074"
+done
+unset _U1074 _NL1074 _c1074 _w1074 _tok _sep _sn1074 _sp
 echo ""
 
 # Statically provable spellings are tracked exactly like the literal word, in

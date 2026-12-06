@@ -8350,7 +8350,9 @@ function cd_skip_prefix(toks, j, m,   nj) {
 # or non-literal option, an extra operand, an option without an operand, or a
 # -P operand containing dot-dot whose physical meaning differs from the logical
 # one, or a directory-stack operand +N / -N / ~+ / ~- (repo#626)), 1
-# otherwise. After -- a leading dash is an operand.
+# otherwise. After -- a leading dash is an operand. Options are recognised
+# only before the first operand (repo#1074): bash reads none after it, so in
+# `cd DIR -L` the -L is an extra operand and the directory is unprovable.
 function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci, ch) {
     CDW_ARG = ""
     CDW_PHYS = 0
@@ -8375,7 +8377,7 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci,
         if (nj != p) { CDW_REDIR = 1; p = nj; continue }
         if (w == "") { p++; continue }
         if (redir_pos(w) > 0) return 0
-        if (!done) {
+        if (!done && nopd == 0) {
             if (w == "--") { done = 1; opts = 1; p++; continue }
             raw = w
             gsub(/[\\\047\042]/, "", raw)
