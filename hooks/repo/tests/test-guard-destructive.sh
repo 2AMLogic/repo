@@ -5249,6 +5249,148 @@ assert_deny_tag 'write-confinement (#293): root-unknown shape still fails closed
 assert_deny_tag 'write-confinement (#293): unknown-directory-component shape still fails closed (#4921)' \
     'echo x > ./$A/evil.sh' "$WTC_WT" "worktree-write-confinement-unresolved-var"
 
+# ---- repo#993: a known prefix ABOVE the protected area fails closed too. ----
+# `cd <main>; echo x > ../$X/e.sh` leaves the PARENT of the main checkout as
+# the known prefix. That prefix lies outside the protected area, so the #4921
+# test above allowed the target on its strength alone — although `$X` only
+# has to expand to the basename of the checkout to put the write right back
+# into it, the path the all-literal spelling (first control below) denies.
+# A known prefix must now be outside the protected area AND not an ancestor
+# of it.
+#
+# The unquoted `$(basename …)` row needs a second rule. The write-target
+# tokenizer splits a word at its first unquoted space, and an unquoted
+# expansion is the one place a word may contain one: only `../$(basename`
+# reaches the guard, so the `$` sits in the token's LAST component, where the
+# "variable only in the final component" carve-out applies. A token that ends
+# inside an expansion that never closes in it (a command substitution, `${…}`
+# or a backtick span) is a cut-off fragment; it is now judged by its known
+# prefix like any unknown DIRECTORY component, because the real word goes on
+# past the cut.
+#
+# The fixture's main checkout sits directly in the temp directory, so ITS
+# parent is that ancestor on Linux. An unrelated prefix is therefore built
+# one level deeper than a bare mktemp directory (a bare one shares it).
+_U993="worktree-write-confinement-unresolved-var"
+_C993="worktree-write-confinement"
+_OUT993="$(mktemp -d 2>/dev/null)"
+mkdir -p "$_OUT993/scratch"
+# (a) The three rows reported in the issue, from the canonical worktree cwd.
+assert_deny_tag 'write-confinement (#993): cd <main>; echo x > ../$X/e.sh fails closed' \
+    "cd $WTC_MAIN ; echo x > ../\$X/e.sh" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): cd <main>; echo x > ../$(basename <main>)/e.sh (unquoted) fails closed' \
+    "cd $WTC_MAIN ; echo x > ../\$(basename $WTC_MAIN)/e.sh" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): cd <main>; cp /tmp/src.txt ../$X/e.sh fails closed' \
+    "cd $WTC_MAIN ; cp /tmp/src.txt ../\$X/e.sh" "$WTC_WT" "$_U993"
+# (b) The same known prefix in its other spellings.
+assert_deny_tag 'write-confinement (#993): quoted "../$(basename <main>)/e.sh" fails closed' \
+    "cd $WTC_MAIN ; echo x > \"../\$(basename $WTC_MAIN)/e.sh\"" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): backtick spelling ../`basename <main>`/e.sh fails closed' \
+    "cd $WTC_MAIN ; echo x > ../\`basename $WTC_MAIN\`/e.sh" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): ../${X:-a b}/e.sh (cut inside the braces) fails closed' \
+    "cd $WTC_MAIN ; echo x > ../\${X:-a b}/e.sh" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): ../${X}/e.sh fails closed' \
+    "cd $WTC_MAIN ; echo x > ../\${X}/e.sh" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): absolute spelling <main>/../$X/e.sh fails closed' \
+    "echo x > $WTC_MAIN/../\$X/e.sh" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): && chain fails closed' \
+    "cd $WTC_MAIN && echo x > ../\$X/e.sh" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): session cwd already the main checkout, no cd' \
+    "echo x > ../\$X/e.sh" "$WTC_MAIN" "$_U993"
+# (c) Deny controls: the issue's three, plus the one spelling the unmodified
+# guard already denied — an absolute fragment whose literal part already lies
+# inside the checkout resolves there and keeps the plain containment deny.
+assert_deny_tag 'write-confinement (#993, control): all-literal ../<basename>/e.sh still denies under the plain tag' \
+    "cd $WTC_MAIN ; echo x > ../${WTC_MAIN##*/}/e.sh" "$WTC_WT" "$_C993"
+assert_deny_tag 'write-confinement (#993, control): cd <main> && echo x > $(echo e.sh) still denies' \
+    "cd $WTC_MAIN && echo x > \$(echo e.sh)" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993, control): cd <main>; echo x > e.sh still denies under the plain tag' \
+    "cd $WTC_MAIN ; echo x > e.sh" "$WTC_WT" "$_C993"
+assert_deny_tag 'write-confinement (#993, control): absolute <main>/$(basename <main>)/e.sh (unquoted) keeps the plain containment deny' \
+    "echo x > $WTC_MAIN/\$(basename $WTC_MAIN)/e.sh" "$WTC_WT" "$_C993"
+# (d) A `..` that provably stays outside keeps the allow: the known prefix is
+# neither inside the protected area nor above it.
+assert_allow 'write-confinement (#993): cd <unrelated dir>; echo x > ../$X/e.sh allows' \
+    "cd $_OUT993/scratch ; echo x > ../\$X/e.sh" "$WTC_WT"
+assert_allow 'write-confinement (#993): cd <unrelated parent>; echo x > sub/$X/e.sh allows' \
+    "cd $_OUT993 ; echo x > sub/\$X/e.sh" "$WTC_WT"
+assert_allow 'write-confinement (#993): absolute target under an unrelated prefix allows' \
+    "echo x > $_OUT993/\$X/e.sh" "$WTC_WT"
+# A fragment is judged by its known prefix, not denied outright: with an
+# unrelated prefix it allows exactly like the complete `$X` spelling beside it.
+assert_allow 'write-confinement (#993): unquoted ../$(basename <main>)/e.sh after cd <unrelated dir> allows' \
+    "cd $_OUT993/scratch ; echo x > ../\$(basename $WTC_MAIN)/e.sh" "$WTC_WT"
+assert_allow 'write-confinement (#993): backtick ../`basename <main>`/e.sh after cd <unrelated dir> allows' \
+    "cd $_OUT993/scratch ; echo x > ../\`basename $WTC_MAIN\`/e.sh" "$WTC_WT"
+# The repo#436 shape, unquoted here: a substitution in the FINAL component of
+# an outside scratch target is still an ordinary scratch write.
+assert_allow 'write-confinement (#993): unquoted $(…) in the final component of an outside target allows' \
+    "echo x > $_OUT993/out-\$(echo \$F|tr -d x).json" "$WTC_WT"
+# Boundary of the rule: a complete token whose VARIABLE is in the final
+# component only, under the checkout's parent, keeps the final-component
+# carve-out — its directory is fully known and is not inside the checkout.
+assert_allow 'write-confinement (#993): variable only in the final component under the checkout parent allows' \
+    "cd ${WTC_MAIN%/*} ; echo x > ${WTC_MAIN##*/}-\$X.log" "$WTC_WT"
+# A fragment whose known prefix is the acting worktree itself fails closed:
+# the hidden rest of the word can carry the write out of the worktree.
+assert_deny_tag 'write-confinement (#993): fragment relative to the worktree cwd fails closed' \
+    "echo x > out-\$(echo a b)/f" "$WTC_WT" "$_U993"
+# A slash inside a command argument belongs to the command: with the
+# cwd an ancestor of the checkout, a quoted final component that holds one is
+# still a final component (no unresolved directory), as at the merge base.
+assert_allow 'write-confinement (#993): quoted final component with $(basename fixed) allows' \
+    "cd ${WTC_MAIN%/*} ; echo x > \"report-\$(basename fixed).log\"" "$WTC_WT"
+assert_allow 'write-confinement (#993): quoted final component with $(basename /scratch/fixed) allows' \
+    "cd ${WTC_MAIN%/*} ; echo x > \"report-\$(basename /scratch/fixed).log\"" "$WTC_WT"
+assert_allow 'write-confinement (#993): quoted final component with a backtick span holding a slash allows' \
+    "cd ${WTC_MAIN%/*} ; echo x > \"report-\`basename /scratch/fixed\`.log\"" "$WTC_WT"
+# ...but a separator of the OUTER word after the expansion is a directory.
+assert_deny_tag 'write-confinement (#993): quoted "report-$(basename /s/f)/x.log" (directory component) fails closed' \
+    "cd ${WTC_MAIN%/*} ; echo x > \"report-\$(basename /scratch/fixed)/x.log\"" "$WTC_WT" "$_U993"
+# With MONTH unset, both spellings name month-daily/report.log.
+assert_deny_tag 'write-confinement (#993): the parameter default supplies the report directory separator' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH:-daily/report.log}"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): the outer word supplies the same report directory separator' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH:-daily}/report.log"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): nested parameter words can contribute a separator' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH:-${DAY:+daily/report.log}}"' "$WTC_WT" "$_U993"
+assert_allow 'write-confinement (#993): a command argument inside a default belongs to the command' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH:-$(basename /scratch/fixed)}.log"' "$WTC_WT"
+assert_allow 'write-confinement (#993): a default inside a command argument belongs to the command' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-$(basename ${MONTH:-/scratch/fixed}).log"' "$WTC_WT"
+assert_allow 'write-confinement (#993): substitution delimiters and pattern text stay out of the filename' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH//a\/b/c}.log"' "$WTC_WT"
+assert_allow 'write-confinement (#993): a separator in a removal pattern stays out of the filename' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH##*/}.log"' "$WTC_WT"
+assert_deny_tag 'write-confinement (#993): a separator in the replacement word reaches the path' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "month-${MONTH//a/daily/report.log}"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): a complete backtick directory uses the prefix before its opener' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "report-`basename /scratch/fixed`/daily.log"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): a later dollar leaves the first backtick prefix intact' \
+    "cd ${WTC_MAIN%/*} ; "'echo x > "report-`basename /scratch/fixed`/$DAY.log"' "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): a relative filename uses the expansion boundary in the tracked cwd' \
+    "cd ${WTC_MAIN%/*}/"'"report-`basename /scratch/fixed`" && echo x > daily.log' "$WTC_WT" "$_U993"
+assert_allow 'write-confinement (#993): a complete backtick directory under an unrelated prefix allows' \
+    "cd $_OUT993 ; "'echo x > "report-`basename /scratch/fixed`/daily.log"' "$WTC_WT"
+assert_allow 'write-confinement (#993): single-quoted backticks in a directory name are literal' \
+    "cd ${WTC_MAIN%/*} ; echo x > 'report-\`fixed\`/daily.log'" "$WTC_WT"
+# The literal prefix of a cut token comes from the lexer for EVERY opener: each
+# fragment below holds a `/` inside the opener, and its known prefix is the
+# cwd (an ancestor of the checkout), so each fails closed — a backtick too.
+assert_deny_tag 'write-confinement (#993): fragment x-$(/bin/echo q)/f prefix is the cwd' \
+    "cd ${WTC_MAIN%/*} ; echo x > x-\$(/bin/echo q)/f" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): fragment x-${X:-/a b}/f prefix is the cwd' \
+    "cd ${WTC_MAIN%/*} ; echo x > x-\${X:-/a b}/f" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): fragment x-`/bin/echo q`/f prefix is the cwd' \
+    "cd ${WTC_MAIN%/*} ; echo x > x-\`/bin/echo q\`/f" "$WTC_WT" "$_U993"
+# `~` is outside #993: a home directory above the checkout keeps its verdict.
+HOME="${WTC_MAIN%/*}" assert_allow 'write-confinement (#993, scope): ~/monthly-$MONTH/report.txt allows with the checkout under $HOME' \
+    "echo x > ~/monthly-\$MONTH/report.txt" "$WTC_WT"
+HOME="${WTC_MAIN%/*}" assert_allow 'write-confinement (#993, scope): ~/m-$(echo a b)/report.txt fragment allows with the checkout under $HOME' \
+    "echo x > ~/m-\$(echo a b)/report.txt" "$WTC_WT"
+rm -rf "$_OUT993"
+unset _U993 _C993 _OUT993
+
 # ---- (f) The `cd <literal>` + $VAR-free relative write shape, in both
 # ---- quoted and unquoted spellings, resolves through the existing
 # ---- cd-tracking and stays confined. ----
