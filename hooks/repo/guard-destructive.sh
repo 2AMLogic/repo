@@ -4976,10 +4976,24 @@ strip_datasink_literals() {
             if ((c == SQ || c == DQ) && !bs_escaped(s, i)) { q = c; out = out c; continue }
             if (c == "#" && !bd[0] && word_boundary(s, prev)) break
             track_pexp(s, i, c, bd)
-            if (!bd[0] && index(";&|\n", c)) break
+            if (!bd[0] && is_sep(s, i, c)) break
             out = out c
         }
         return out
+    }
+    # Is byte i (c) a live command separator? A backslash-escaped `;`, `&` or
+    # `|` is argument text (`echo first\;second # note`); an escaped newline is
+    # a continuation, which callers consume before reaching here.
+    function is_sep(s, i, c) {
+        return index(";&|\n", c) && (c == "\n" || !bs_escaped(s, i))
+    }
+    # Is the `$` at i the second byte of a `$$` (PID) token? Unescaped dollars
+    # pair left to right, so `$${` is `$$` then a literal brace, while `$$${`
+    # is `$$` then a real `${` opener. An escaped dollar breaks the run.
+    function dollar_paired(s, i,   j, k) {
+        k = 0
+        for (j = i - 1; j >= 1 && C[j] == "$" && !bs_escaped(s, j); j--) k++
+        return k % 2
     }
     # Return the next logical byte. Call outside single quotes and comments.
     # An escaped backslash is data, so its physical newline remains a boundary.
@@ -5010,7 +5024,7 @@ strip_datasink_literals() {
     # the stack non-empty longer — the conservative direction, since a non-empty
     # stack means "do not treat a hash as a comment".
     function track_pexp(s, i, c, stk) {
-        if (c == "$" && C[skip_continuations(s, i + 1)] == "{" && !bs_escaped(s, i))
+        if (c == "$" && C[skip_continuations(s, i + 1)] == "{" && !bs_escaped(s, i) && !dollar_paired(s, i))
             stk[++stk[0]] = sdep[i]
         else if (c == "}" && stk[0] && stk[stk[0]] == sdep[i] && !bs_escaped(s, i))
             stk[0]--
@@ -5088,7 +5102,7 @@ strip_datasink_literals() {
             # Copy nested command substitutions verbatim so their commands stay
             # visible and their separators cannot change the outer sink state.
             if (bd[0] && sdep[i] > bd[bd[0]]) { out = out c; i++; continue }
-            if (!bd[0] && index(";&|\n", c)) {
+            if (!bd[0] && is_sep(s, i, c)) {
                 out = out c; i++; atcmd = 1; sink = 0; redir = 0; continue
             }
             # Leading whitespace is copied without leaving command-word position.

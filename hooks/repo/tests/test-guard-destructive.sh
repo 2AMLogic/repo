@@ -11076,6 +11076,16 @@ assert_allow "#1022: control after a plain comment on an earlier command" \
     "true # note${_1022_NL}${_1022_CTRL}"
 assert_allow "#1022: control after a comment carrying an opening \${ on a non-sink" \
     "true # \${${_1022_NL}${_1022_CTRL}"
+for _1022_esc in ';' '&' '|'; do
+    assert_allow "#1022: an escaped $_1022_esc is argument text before a trailing comment" \
+        "echo first\\${_1022_esc}second # ${_1022_RM}"
+    assert_deny "#1022: sed veto sees -i after an escaped $_1022_esc" \
+        "sed 's|gh repo delete|X|' a\\${_1022_esc}b -i f"
+done
+assert_allow "#1022: control after a PID expansion followed by a literal brace" \
+    "true \$\${${_1022_NL}${_1022_CTRL}"
+assert_allow "#1022: control after a quoted literal brace" \
+    "true '{'${_1022_NL}${_1022_CTRL}"
 assert_allow "#1022: a trailing comment quoting a recursive-force delete is inert" \
     'echo a # rm -rf /'
 assert_allow "#1022: ...with a single quote in the comment" \
