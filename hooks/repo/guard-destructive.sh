@@ -7685,19 +7685,36 @@ wt_write_tmp_cwd_loop_var_safe() {
                 m = split(w, words, /[ \t]+/)
                 ok = (m >= 1)
                 for (k = 1; k <= m; k++) if (!lit_ok(words[k])) ok = 0
-                if (ok) { valid++; if (firstbind == 0) firstbind = i }
+                if (ok) { valid++; if (firstbind == 0) firstbind = i; for (k = 1; k <= m; k++) vals = vals "\n" words[k] }
             } else if (length(bseg) > length(varname) + 1 && substr(bseg, 1, length(varname) + 1) == varname "=") {
                 total++
                 w = strip_q(substr(bseg, length(varname) + 2))
-                if (lit_ok(w)) { valid++; if (firstbind == 0) firstbind = i }
+                if (lit_ok(w)) { valid++; if (firstbind == 0) firstbind = i; vals = vals "\n" w }
             } else if (_mktemp_is_other_rebind(seg, varname)) {
                 total++
             }
         }
-        if (total >= 1 && total == valid && cdat > 0 && useat > 0 && cdat < useat && firstbind > 0 && firstbind < useat) print "SAFE"
+        if (total >= 1 && total == valid && cdat > 0 && useat > 0 && cdat < useat && firstbind > 0 && firstbind < useat) print "SAFE" vals
         else print "UNSAFE"
     }') || verdict=""
-    [[ "$verdict" == "SAFE" ]]
+    [[ "${verdict%%$'\n'*}" == "SAFE" ]] || return 1
+    # Final-destination check: the spelling proof above says nothing about what
+    # already exists on disk. A pre-existing symlink at a candidate filename (or
+    # a scratch directory that itself resolves into a protected checkout) would
+    # redirect the write, so validate the scratch directory and every candidate
+    # path, final component included, before granting the exception.
+    local rcwd cand val
+    rcwd=$(realpath -m -- "$cwd" 2>/dev/null) || return 1
+    [[ -n "$rcwd" ]] || return 1
+    _wt_in_protected_area "$rcwd" && return 1
+    while IFS= read -r val; do
+        [[ -n "$val" ]] || continue
+        cand="$cwd/$val$suffix"
+        [[ -L "$cand" ]] && return 1
+        cand=$(realpath -m -- "$cand" 2>/dev/null) || return 1
+        _wt_in_protected_area "$cand" && return 1
+    done <<< "${verdict#*$'\n'}"
+    return 0
 }
 
 # wt_write_mktemp_cd_chain_ok NAME CMDTEXT -- repo#597: the extra proof the
@@ -9208,7 +9225,6 @@ function flow_begin(kind, seg,   r) {
     if (kind == "N" && FL_CARRY != "") { kind = FL_CARRY; FL_EFF = kind }
     FL_CARRY = ""
     if (kind == "A" || kind == "P" || kind == "R") return 0
-    if (FL_LOOP > 0 && (kind == "S" || kind == "N")) return 0
     if (kind == "O") {
         if (FL_LISTCD && seg !~ /^[ \t]*(sudo[ \t]+)?exit([ \t]|$)/) { FL_COND = 1; r = 1 }
         return r
@@ -9256,8 +9272,17 @@ function flow_track(seg,   w, nm) {
         FL_OPQ++
     } else if (w ~ /^(case|\{)([ \t]|$)/) FL_OPQ++
     else if (w ~ /^(esac|\})([ \t]|$)/) { if (FL_OPQ > 0) FL_OPQ-- }
-    else if (w ~ /^(for|while|until)([ \t]|$)/) FL_LOOP++
-    else if (w ~ /^done([ \t]|$)/) { if (FL_LOOP > 0) FL_LOOP-- }
+    else if (w ~ /^(for|while|until)([ \t]|$)/) {
+        # The directory inherited on entry is proven (the loop runs only if
+        # the change gating it succeeded), so set the pending conditional
+        # aside until the loop ends and track conditional changes made INSIDE
+        # the body with the ordinary list rules.
+        FL_LOOP++
+        FL_LSAVE[FL_LOOP] = FL_COND
+        FL_COND = 0
+    } else if (w ~ /^done([ \t]|$)/) {
+        if (FL_LOOP > 0) { if (FL_LSAVE[FL_LOOP]) FL_COND = 1; FL_LOOP-- }
+    }
 }
 '
 # Shell-side spelling of unknown_cwd() above -- the two MUST stay byte-equal.
@@ -11905,7 +11930,7 @@ extract_write_targets() {
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
         }
-        FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0; FL_LOOP = 0
         q_head++
 
         delete ps_owned

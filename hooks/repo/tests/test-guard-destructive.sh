@@ -11160,6 +11160,18 @@ assert_deny "#16468 (#12285 control): ln -s in command stays denied" \
 assert_deny "#16468 (#13608 control): relative write AFTER done; in conditional chain stays denied" \
     'mkdir -p /tmp/klt_probe && cd /tmp/klt_probe && for name in a b; do echo x > "$name.gds"; done; echo z > evil.sh' "$_WT16468_REPO"
 
+# Judge findings on #891: final-destination and loop-cwd tracking.
+_L891_DIR=$(mktemp -d /tmp/loom-891-XXXXXX)
+ln -s "$_WT16468_REPO/README.md" "$_L891_DIR/a.gds"
+assert_deny "#891: pre-existing symlink at a loop candidate filename into the checkout stays denied" \
+    "cd $_L891_DIR && for name in a b; do echo x > \"\$name.gds\"; done" "$_WT16468_REPO"
+_L891_OK=$(mktemp -d /tmp/loom-891-XXXXXX)
+assert_allow "#891 (control): same loop in a scratch dir with no pre-existing link allows" \
+    "cd $_L891_OK && for name in a b; do echo x > \"\$name.gds\"; done" "$_WT16468_REPO"
+assert_deny "#891: conditional cd inside a loop body leaves the cwd unknown for a later relative write" \
+    "for d in a b; do [ -d $_L891_OK ] && cd $_L891_OK; echo x > evil.sh; done" "$_WT16468_REPO"
+rm -rf "$_L891_DIR" "$_L891_OK"
+
 # --- 3j. #13180 Champion state files directly under git-common-dir ---
 _CD16468='$(git rev-parse --git-common-dir)'
 assert_allow "#16468 (#13180): pin write via \$(git rev-parse --git-common-dir) allows" \
