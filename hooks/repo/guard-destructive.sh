@@ -11227,6 +11227,7 @@ extract_write_targets() {
     # its own definition.
     # With the interpreter and quote scanners together, the source exceeds
     # Linux's per-argument limit. Give awk its program on a separate fd.
+    # shellcheck disable=SC2016 # Dollar expressions in the awk source are literal.
     printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s\n' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_SHELL_UNQUOTE_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
