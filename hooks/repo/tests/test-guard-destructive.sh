@@ -6884,6 +6884,34 @@ assert_shell_accepts "#992 fail-closed: ...and bash parses that (the payload is 
 --body \"x
 EOF2
 gh repo delete acme/widgets ; echo '\"'"
+# Decoys spelled inside a here-document DELIMITER word itself must also be
+# marked inert so the skipped delimiter bytes cannot anchor any of the three
+# consumers (strip_literal_text, mask_ask_positional_args,
+# mask_catastrophic_forloop_wordlist).
+assert_deny_tag_naming "#992: a '--body' decoy in a heredoc delimiter word, then cp into main, denies" \
+    "cat <<\" --body \" ; cp /tmp/src.txt $WTC992_MAIN/e.sh; echo '\"'" \
+    "$WTC992_WT" "$_W992_TAG" "$_W992_NAMED"
+assert_deny_tag_naming "#992: ...then a '>' redirect into main, denies" \
+    "cat <<\" --body \" ; echo x > $WTC992_MAIN/e.sh; echo '\"'" \
+    "$WTC992_WT" "$_W992_TAG" "$_W992_NAMED"
+assert_deny_tag_naming "#992: ...with a properly terminated multi-line heredoc, then cp into main, denies" \
+    "cat <<\" --body \"
+ --body 
+cp /tmp/src.txt $WTC992_MAIN/e.sh; echo '\"'" \
+    "$WTC992_WT" "$_W992_TAG" "$_W992_NAMED"
+assert_shell_accepts "#992: the terminated heredoc-delimiter decoy shape is real bash" \
+    "cat <<\" --body \"
+ --body 
+cp /tmp/a /dev/null; echo '\"'"
+assert_deny_tag_naming "#992: ...under '<<-' with a quoted delimiter word, then cp into main, denies" \
+    "cat <<-\" --body \" ; cp /tmp/src.txt $WTC992_MAIN/e.sh; echo '\"'" \
+    "$WTC992_WT" "$_W992_TAG" "$_W992_NAMED"
+assert_deny_tag_naming "#992: a positional-allowlist decoy in a heredoc delimiter word, then cp into main, denies" \
+    "cat <<\" ./.loom/scripts/check-duplicate.sh \" ; cp /tmp/src.txt $WTC992_MAIN/e.sh; ls '\"'" \
+    "$WTC992_WT" "$_W992_TAG" "$_W992_NAMED"
+assert_deny "#992: a 'for x in' decoy in a heredoc delimiter word hides no catastrophic payload" \
+    "cat <<\" for x in \" ; gh repo delete acme/widgets; ls \" ; do x\" ; echo \"\$x\" ; : ; # done" \
+    "$WTC992_WT"
 
 # ---- (h) The sibling anchors, measured the same way.
 # ---- (h1) mask_ask_positional_args(): the command name is the anchor, and a

@@ -2099,7 +2099,7 @@ function shell_quote_map(s, Q,    n, C, i, k, t, c, nc, inq, esc, dep, kind, qs,
             continue
         }
         if (c == SQ || c == DQ) { qs[dep] = c; i++; continue }
-        if (c == "$" && nc == SQ) { qs[dep] = "A"; i += 2; continue }
+        if (c == "$" && nc == SQ) { qs[dep] = "A"; Q[i + 1] = 1; i += 2; continue }
         if (c == "$" && nc == "(") {
             dep++; kind[dep] = "P"; qs[dep] = ""
             # `$((` opens arithmetic, where `<<` is a shift, not a heredoc.
@@ -2113,7 +2113,7 @@ function shell_quote_map(s, Q,    n, C, i, k, t, c, nc, inq, esc, dep, kind, qs,
         if (c == "(" && nc == "(" && (i == 1 || C[i - 1] ~ /[ \t\n;&|{(]/)) {
             dep++; kind[dep] = "p"; qs[dep] = ""
             dep++; kind[dep] = "m"; qs[dep] = ""
-            i += 2; continue
+            Q[i + 1] = 1; i += 2; continue
         }
         if (c == "(" && dep > 0) { dep++; kind[dep] = (kind[dep - 1] == "m") ? "m" : "p"; qs[dep] = ""; i++; continue }
         if (c == ")" && dep > 0 && kind[dep] != "B") { qs[dep] = ""; dep--; i++; continue }
@@ -2124,16 +2124,19 @@ function shell_quote_map(s, Q,    n, C, i, k, t, c, nc, inq, esc, dep, kind, qs,
         }
         if (c == "<" && nc == "<" && kind[dep] != "m") {
             # `<<<` is a here-string: the word after it is an ordinary word.
-            if (C[i + 2] == "<") { i += 3; continue }
+            if (C[i + 2] == "<") { Q[i] = 1; Q[i + 1] = 1; Q[i + 2] = 1; i += 3; continue }
             # The rest of the opener line is command text whichever kind of
             # `<<` this is, so the walk simply goes on past the operator;
-            # only where the body ends depends on the delimiter.
+            # only where the body ends depends on the delimiter. The operator
+            # and delimiter word themselves are marked 1 (inert) so a decoy
+            # flag/command spelled inside a quoted delimiter is never taken
+            # as a command word.
             np++
             pdelim[np] = hd_word(C, i, np, pdc)
             pdash[np] = HD_DASH
             if (np == 1) { pdep = dep }
-            if (pdelim[np] == "") i += 2
-            else i = HD_END
+            if (pdelim[np] == "") { Q[i] = 1; Q[i + 1] = 1; i += 2 }
+            else { for (x = i; x < HD_END; x++) Q[x] = 1; i = HD_END }
             continue
         }
         i++
@@ -5064,7 +5067,7 @@ strip_literal_text() {
             # rewrite below is same-length); the flag is the first `-` of the
             # match, directly after its one-byte boundary.
             fstart = length(out) + RSTART - 1 + index(matched, "-")
-            if (QM[fstart]) {
+            if (!(fstart in QM) || QM[fstart]) {
                 # The flag is quoted text, not a flag: its quoted span runs
                 # from a quote bash already closed. Copy the flag name
                 # verbatim and resume right after it, so a genuine flag
@@ -5563,7 +5566,7 @@ mask_ask_positional_args() {
             cstart = length(out) + RSTART - 1
             for (i = 1; substr(matched, i, 1) ~ /^[ \t\n;&|`(]$/; i++) cstart++
             cstart++
-            if (QM[cstart]) {
+            if (!(cstart in QM) || QM[cstart]) {
                 # Quoted text, not a command: copy through the first byte of
                 # the name and resume after it, so a genuine invocation
                 # further along is still found.
@@ -5696,7 +5699,8 @@ mask_catastrophic_forloop_wordlist() {
             # opens the match when the boundary is the empty
             # start-of-buffer alternative, and follows it otherwise.
             hstart = (substr(matched, 1, 1) == "f") ? 1 : 2
-            if (QM[length(out) + RSTART - 1 + hstart]) {
+            fpos = length(out) + RSTART - 1 + hstart
+            if (!(fpos in QM) || QM[fpos]) {
                 # Quoted text, not a loop: copy through `for` and resume
                 # after it, so a genuine loop further along is still found.
                 out = out pre substr(matched, 1, hstart + 2)
