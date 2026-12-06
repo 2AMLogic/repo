@@ -12129,7 +12129,31 @@ expand_leading_tilde() {
 # here is harmless because extract_rm_targets() emits a target only for a real
 # rm-flavored (substitution/rm command word + recursive-force flag) segment.
 if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-zA-Z]*[rf]'; then
-    RM_TARGETS=$(extract_rm_targets "$COMMAND" | head -20)
+    # Keep the scanner's own exit status (repo#1026). Piping it through
+    # `head -20` reported head's, so a scanner that failed -- a missing or
+    # broken awk, a program an awk dialect rejects -- looked exactly like a
+    # scan that found no rm target. The loop below is the ONLY consumer of the
+    # scan and decides per emitted target, so it produced no decision and the
+    # command was allowed. That is a hole in every rmScope mode: the
+    # catastrophic floor is unconditional, and a target its ALWAYS_BLOCK
+    # patterns do not match (`/tmp`, `/tmp/..`, `$(which rm) -rf /` -- they
+    # match just `/`, `~` and `$HOME` after a literal `rm`) is judged only
+    # here, while under rmScope=repo this scan is the whole scope check.
+    # The whole scan is captured first so the producer finishes with its real
+    # status: behind a `head -20` pipe a scan with more output than the pipe
+    # buffer holds died of SIGPIPE, which is not a failure. The 20-record
+    # limit is then applied to the captured text.
+    _rm_scan_status=0
+    RM_TARGETS=$(extract_rm_targets "$COMMAND") || _rm_scan_status=$?
+    if [[ "$_rm_scan_status" -ne 0 ]]; then
+        # A scan that stopped early is missing every target after the point it
+        # died, so what it did emit proves nothing: never judge it. This is a
+        # deny rather than an ask or a no-opinion for the reasons at the top
+        # of this block; rm is irreversible, and the failure is a host defect
+        # to report, not a per-command judgement to defer to a human.
+        deny "BLOCKED: the guard's rm-target scan failed (exit status ${_rm_scan_status}), so this guard cannot tell what this command deletes. The command carries a recursive/force rm, and its targets may be a protected system path (/, your home directory, a top-level directory) or outside repo scope. A scan that did not finish is not a scan that found nothing to protect: it fails closed like every rm target this guard cannot resolve (repo#1026). The command itself was not judged. If this repeats, awk is missing or broken for the hook on this host — report it with the exit status above instead of retrying the deletion through another spelling." "rm-target-scan-failed" "rmScanExitStatus=${_rm_scan_status}"
+    fi
+    RM_TARGETS=$(printf '%s\n' "$RM_TARGETS" | head -20)
 
     for target in $RM_TARGETS; do
         # Skip empty targets

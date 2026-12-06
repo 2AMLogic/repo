@@ -1435,6 +1435,244 @@ for _rmscope_dir in "$RMSCOPE_OFF_REPO" "$RMSCOPE_WT_REPO" "$RMSCOPE_ENVWT_REPO"
     [[ -n "$_rmscope_dir" && "$_rmscope_dir" != "/" && -d "$_rmscope_dir/.loom" ]] && rm -rf "$_rmscope_dir"
 done
 
+# =========================================================================
+echo -e "${YELLOW}--- rm-scope: a failed rm-target scan fails closed (repo#1026) ---${NC}"
+# =========================================================================
+#
+# extract_rm_targets() is the ONLY source of rm targets the consumer above has,
+# and that consumer decides per emitted target, so a scan that produced no
+# records produced no decision. The caller piped the scanner through
+# `head -20`, which reports head's exit status: a scanner that failed -- a
+# missing or broken awk, a program an awk dialect rejects -- was therefore
+# indistinguishable from a scan that found no rm target, and `rm -rf /tmp`
+# was ALLOWED with no decision at all. The caller now keeps the scanner's own
+# status, denies under a dedicated tag, and never judges the records a failed
+# scan emitted before it died.
+#
+# Why this is a deny rather than a no-opinion, in every rmScope mode: the
+# catastrophic floor (/, $HOME, a top-level directory) is unconditional, and
+# a target the ALWAYS_BLOCK patterns do not match (`/tmp`, `/tmp/..`,
+# `$(which rm) -rf /` -- they match just `/`, `~` and `$HOME` after a
+# literal `rm`) is judged only in this scan; under rmScope=repo (the
+# default) this scan IS the whole scope check.
+#
+# The shim directory is PREPENDED to PATH and holds ONLY a replacement awk, so
+# every other utility the hook needs (jq, git, sed, grep, head, ...) keeps
+# working. RMS1026_AWK_SHIM=all fails every awk call (a broken awk).
+# =scan replaces only the rm-target scanner's own invocation -- the one awk
+# call whose program defines `has_rf` -- and forwards every other call to the
+# real awk, so the rest of the hook behaves normally and the verdict is
+# attributable to the scan alone. In scan mode the shim IS the scanner's
+# process boundary: it emits RMS1026_SHIM_RECORD (when set) as the records the
+# scan "produced" and exits with RMS1026_SHIM_STATUS, which hands the consumer
+# synthetic records under a controlled status without extracting the guard's
+# internals by name (#16469). If a guard change renames `has_rf`, the selector
+# stops matching, the real scanner answers, and every scan-failure case FAILS
+# (an allow, or a deny under the plain tag); none can pass by accident.
+RMS1026_TAG="rm-target-scan-failed"
+RMS1026_REAL_AWK=$(command -v awk)
+RMS1026_SHIM_DIR=$(mktemp -d 2>/dev/null)
+RMS1026_LOG_DIR=$(mktemp -d 2>/dev/null)
+if [[ -n "$RMS1026_SHIM_DIR" && -d "$RMS1026_SHIM_DIR" && -n "$RMS1026_LOG_DIR" && -d "$RMS1026_LOG_DIR" ]]; then
+cat > "$RMS1026_SHIM_DIR/awk" <<'RMS1026_SHIM_EOF'
+#!/bin/sh
+_rms1026_scan=0
+for _rms1026_arg in "$@"; do
+    case "$_rms1026_arg" in
+        *has_rf*) _rms1026_scan=1 ;;
+    esac
+done
+if [ "${RMS1026_AWK_SHIM:-}" = all ] || \
+   { [ "${RMS1026_AWK_SHIM:-}" = scan ] && [ "$_rms1026_scan" = 1 ]; }; then
+    [ -z "${RMS1026_SHIM_RECORD:-}" ] || printf '%s\n' "$RMS1026_SHIM_RECORD"
+    exit "${RMS1026_SHIM_STATUS:-1}"
+fi
+exec "$RMS1026_AWK_REAL" "$@"
+RMS1026_SHIM_EOF
+chmod +x "$RMS1026_SHIM_DIR/awk"
+
+# <mode|""> <status> <record> <cmd> <cwd> [env NAME=value ...]: run the guard
+# with the awk shim first on PATH. An empty mode runs it with the real awk.
+rms1026_run() {
+    local mode="$1" status="$2" record="$3" cmd="$4" cwd="$5"
+    shift 5
+    local p="$PATH"
+    if [[ -n "$mode" ]]; then
+        p="$RMS1026_SHIM_DIR:$PATH"
+    fi
+    make_input "$cmd" "$cwd" | env PATH="$p" RMS1026_AWK_SHIM="$mode" \
+        RMS1026_AWK_REAL="$RMS1026_REAL_AWK" RMS1026_SHIM_STATUS="$status" \
+        RMS1026_SHIM_RECORD="$record" "$@" "$GUARD" 2>/dev/null
+}
+
+# <deny|allow> <want-tag> <reason-regex|""> <description> <mode> <status>
+# <record> <cmd> <cwd> [env...]: one case. A deny must be recorded in the
+# decision log under <want-tag>, with a reason matching <reason-regex> when
+# one is given; an allow must emit no decision at all.
+_rms1026_case() {
+    local want="$1" want_tag="$2" pattern="${3:-}" description="$4"
+    local mode="$5" status="$6" record="$7" cmd="$8" cwd="$9"
+    shift 9
+    TOTAL=$((TOTAL + 1))
+    local log out decision reason tag rc=0 ok=1
+    log="$RMS1026_LOG_DIR/decisions.log"
+    : > "$log"
+    out=$(rms1026_run "$mode" "$status" "$record" "$cmd" "$cwd" \
+        REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$@") || rc=$?
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null) || true
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null) || true
+    # `|| tag=""`: an allow verdict writes no decision log, and under
+    # `set -euo pipefail` the failed pipeline would abort the whole suite
+    # instead of recording this one FAIL.
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || tag=""
+    [[ "$rc" -eq 0 ]] || ok=0
+    if [[ "$want" == "allow" ]]; then
+        [[ -z "$decision" ]] || ok=0
+    else
+        [[ "$decision" == "deny" && "$tag" == "$want_tag" ]] || ok=0
+        if [[ -n "$pattern" ]]; then
+            echo "$reason" | grep -qE "$pattern" || ok=0
+        fi
+    fi
+    if [[ "$ok" -eq 1 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd, awk shim: ${mode:-none}, status: $status, record: '${record}')"
+        echo -e "       Expected: $want${want_tag:+ / tag '$want_tag'}"
+        echo -e "       Got: '${decision:-<none>}' / tag '${tag}' (exit $rc)"
+        echo -e "       Reason: ${reason:-<none>}"
+    fi
+}
+
+# <description> <reason regex> <mode> <status> <record> <cmd> <cwd> [env...]:
+# the guard denies, the decision log records RMS1026_TAG, and the reason matches.
+rms1026_deny_failed() {
+    local description="$1" pattern="$2"
+    shift 2
+    _rms1026_case deny "$RMS1026_TAG" "$pattern" "$description" "$@"
+}
+
+# <description> <want-tag> <mode> <status> <record> <cmd> <cwd> [env...]: the
+# guard denies under an ordinary rm tag (a successful scan's own decision).
+rms1026_deny_tag() {
+    local description="$1" want_tag="$2"
+    shift 2
+    _rms1026_case deny "$want_tag" "" "$description" "$@"
+}
+
+# <description> <mode> <status> <record> <cmd> <cwd> [env...]: the guard exits
+# 0 with no decision.
+rms1026_allow() {
+    local description="$1"
+    shift
+    _rms1026_case allow "" "" "$description" "$@"
+}
+
+# ---- The scan fails: full hook, every awk on PATH broken (status 127, what
+# ---- the shell reports when it cannot exec the program at all). ----
+rms1026_deny_failed "rm-scan (#1026): a broken awk fails the scan, which denies instead of allowing silently" \
+    "rm-target scan failed \(exit status 127\)" \
+    all 127 "" "rm -rf /tmp" "$REPO_ROOT"
+rms1026_allow "rm-scan (#1026): a broken awk does not make the guard deny everything (git commit still allows)" \
+    all 127 "" 'git commit -m "wip"' "$REPO_ROOT"
+
+# ---- The scan fails: only the scanner's own awk call, with no output. ----
+rms1026_deny_failed "rm-scan (#1026): a scanner-only failure with empty output denies under its own tag (status 2)" \
+    "rm-target scan failed \(exit status 2\)" \
+    scan 2 "" "rm -rf /tmp" "$REPO_ROOT"
+rms1026_deny_failed "rm-scan (#1026): a scanner-only failure with empty output denies under its own tag (status 127)" \
+    "rm-target scan failed \(exit status 127\)" \
+    scan 127 "" "rm -rf /tmp" "$REPO_ROOT"
+# The verdict is the same in the permissive mode: the catastrophic floor is
+# unconditional there too, and a target only normalization catches is lost
+# with the scan.
+rms1026_deny_failed "rm-scan (#1026): rmScope=off keeps the verdict (the catastrophic floor is unconditional)" \
+    "rm-target scan failed" \
+    scan 2 "" "rm -rf /tmp/.." "$REPO_ROOT" REPO_RM_SCOPE=off
+# Under rmScope=repo (the default) the scan is the whole scope check.
+rms1026_deny_failed "rm-scan (#1026): an outside-repo target is not allowed through when the scan fails (rmScope=repo)" \
+    "rm-target scan failed" \
+    scan 2 "" "rm -rf /opt/some-vendor/important" "$REPO_ROOT"
+rms1026_deny_failed "rm-scan (#1026): an unresolved-variable rm target is denied under the scan-failure tag when the scan fails" \
+    "rm-target scan failed" \
+    scan 2 "" 'rm -rf "$p"' "$REPO_ROOT"
+# A command-word substitution never matches the ALWAYS_BLOCK literal rm
+# patterns, so the scan is the only thing that ever judged it.
+rms1026_deny_failed "rm-scan (#1026): a command-word substitution rm is covered when the scan fails" \
+    "rm-target scan failed" \
+    scan 2 "" '$(which rm) -rf /' "$REPO_ROOT"
+# The cost side of the verdict: the allowlist is applied per record the scan
+# produces, so an allowlisted target cannot be recognised either.
+rms1026_deny_failed "rm-scan (#1026): an allowlisted target is denied too, because the allowlist needs the scan's records" \
+    "rm-target scan failed" \
+    scan 2 "" "rm -rf node_modules" "$REPO_ROOT"
+
+# ---- Records emitted before the failure are never judged. ----
+# A benign record (the allowlisted one allowed on its own just below) must
+# not turn the failed scan into an allow...
+rms1026_deny_failed "rm-scan (#1026): a benign record emitted before the scan failed is discarded" \
+    "rm-target scan failed" \
+    scan 2 "node_modules" "rm -rf /tmp" "$REPO_ROOT"
+# ...and a protected one is not reported as an ordinary protected-path deny:
+# the reason names the scan failure, not the target.
+rms1026_deny_failed "rm-scan (#1026): a protected record emitted before the scan failed is not judged as a target" \
+    "rm-target scan failed" \
+    scan 2 "/tmp" "rm -rf /tmp/x" "$REPO_ROOT"
+
+# ---- A SUCCESSFUL scan keeps today's behaviour, record for record. ----
+# Empty success: no records, no decision -- and not a scan-failure deny.
+rms1026_allow "rm-scan (#1026): a successful scan with zero records allows" \
+    scan 0 "" "rm -rf /tmp" "$REPO_ROOT"
+# Nonempty success: the records decide, under their ordinary tags.
+rms1026_deny_tag "rm-scan (#1026): a successful scan still denies a protected record under the plain tag" \
+    "rm-protected-path" scan 0 "/tmp" "rm -rf /tmp/x" "$REPO_ROOT"
+rms1026_allow "rm-scan (#1026): a successful scan still allows an allowlisted record" \
+    scan 0 "node_modules" "rm -rf /tmp" "$REPO_ROOT"
+# The real scanner, reaching an empty result: the pre-check matches the
+# `rm -rf` inside an inert echo argument, the scanner finds no rm segment and
+# exits 0 with no output.
+rms1026_allow "rm-scan (#1026): a successful real scan with zero records allows (rm -rf as quoted data)" \
+    "" 0 "" "echo 'run rm -rf there'" "$REPO_ROOT"
+
+# ---- The 20-record limit is unchanged, and truncation is not a scan failure.
+# ---- A protected target in the 20th record is judged; one in the 21st is
+# ---- beyond the limit. The second case pins the PRE-EXISTING limit, which
+# ---- this change retains: it asserts current behaviour, not a desired one.
+RMS1026_EPHEMERAL=""
+for (( _i = 1; _i <= 19; _i++ )); do
+    RMS1026_EPHEMERAL+="/tmp/loom-1026-limit-${_i} "
+done
+rms1026_deny_tag "rm-scan (#1026): a protected target in the 20th record is still judged" \
+    "rm-protected-path" "" 0 "" "rm -rf ${RMS1026_EPHEMERAL}/tmp" "$REPO_ROOT"
+rms1026_allow "rm-scan (#1026): a protected target in the 21st record is still beyond the 20-record limit" \
+    "" 0 "" "rm -rf ${RMS1026_EPHEMERAL}/tmp/loom-1026-limit-20 /tmp" "$REPO_ROOT"
+# A successful scan with more output than a pipe buffer holds (about 110 KB
+# here; the buffer is 64 KB on Linux and 16 KB by default on macOS). Had the
+# scanner's status been checked behind the old `| head -20` pipe, head would
+# exit after the 20th record and the scanner, still writing, would die of
+# SIGPIPE -- a nonzero status that is not a failure, so this must not become a
+# scan-failure deny.
+RMS1026_BIG=""
+for (( _i = 1; _i <= 2000; _i++ )); do
+    RMS1026_BIG+="/tmp/loom-1026-big-${_i}-0123456789abcdef0123456789abcdef "
+done
+rms1026_allow "rm-scan (#1026): a successful scan with 2000 targets, more output than a pipe buffer holds, allows" \
+    "" 0 "" "rm -rf ${RMS1026_BIG}" "$REPO_ROOT"
+
+# Cleanup guarded on the fixture directories: an empty variable here must
+# never widen into a recursive delete of the filesystem root (#1027).
+[[ -n "$RMS1026_SHIM_DIR" && -d "$RMS1026_SHIM_DIR" ]] && rm -rf "$RMS1026_SHIM_DIR"
+[[ -n "$RMS1026_LOG_DIR" && -d "$RMS1026_LOG_DIR" ]] && rm -rf "$RMS1026_LOG_DIR"
+else
+    TOTAL=$((TOTAL + 1))
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: rm-scan (#1026): the awk-shim fixture directories could not be created (mktemp -d)"
+    echo "       SKIP: every rm-scan (#1026) case needs the fixture"
+fi
+
 echo ""
 
 # =========================================================================
