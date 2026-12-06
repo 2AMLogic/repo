@@ -6371,6 +6371,60 @@ assert_allow "#539: #436's quoted /tmp target with a piping \$( ) is still allow
 assert_allow "#539: #433's escaped backtick code span is still not a head" \
     "gh pr comment 1 --body \"see \\\`id > $WTC539_MAIN/e.sh\\\` here\"" "$WTC539_WT"
 
+# #959: Case arms inside a command substitution are command positions. Send
+# the same operation through the hook directly and inside each arm spelling.
+for target in "$WTC539_MAIN" "$WTC539_WT"; do
+    for operation in "echo 1 > $target/result" "cp /tmp/input $target/result"; do
+        for arm in direct 'x)' '(x)' 'y|x)' 'y) :;; x)'; do
+            command_text=$operation
+            if [[ $arm != direct ]]; then
+                command_text="echo \"\$(case x in $arm $operation;; esac)\""
+            fi
+            if [[ $target == "$WTC539_MAIN" ]]; then
+                assert_deny_tag "#959: protected ${operation%% *} ($arm)" "$command_text" "$WTC539_WT" "worktree-write-confinement"
+            else
+                assert_allow "#959: worktree ${operation%% *} ($arm)" "$command_text" "$WTC539_WT"
+            fi
+        done
+    done
+done
+assert_allow "#959: quoted arm text stays literal" \
+    "echo \"\$(case x in x) printf '%s' 'esac ) > $WTC539_MAIN/result';; esac)\"" "$WTC539_WT"
+
+assert_allow "#959: nested cases, an esac pattern, and a quoted subject stay read-only" \
+    'echo "$(case "$x" in (x) case "$y" in (esac) echo esac;; y|esac) echo ")";; esac;; esac)"' "$WTC539_WT"
+assert_deny_tag "#959: the command after a read-only case substitution remains visible" \
+    "echo \"\$(case x in x) printf '%s' \"esac )\";; esac)\" && cp /tmp/input $WTC539_MAIN/result" \
+    "$WTC539_WT" "worktree-write-confinement"
+
+# A read-only command can be allowed even when the scanner misses its close.
+# Exercise the production depth map directly. Each fixture has just one level.
+# Extract the body directly rather than `source <(...)`, which is a silent
+# no-op in macOS bash 3.2 (#805 AC3).
+_ESCAPE_AWK=$(sed -n "/^_ESCAPE_AWK='$/,/^'$/p" "$GUARD" | sed -e '1d' -e '$d')
+for case_text in \
+    $'$(case x in\n # choose a default\n (x) printf ok;;\n esac)' \
+    $'$(case x in # ignore esac ) " $(\n (x) printf ok;; esac)' \
+    $'$(case x in (y) :;;# another arm\n (x) printf ok;; esac)' \
+    '$(case x in ("#"|\#|x#y) printf ok;; esac)' \
+    $'$(case x in \\\n  (x) printf ok;; esac)' \
+    $'$(case x in (y) :;; \\\n  (x) printf ok;; esac)'; do
+    TOTAL=$((TOTAL + 1))
+    if CASE_TEXT="$case_text" awk "$_ESCAPE_AWK"'
+        BEGIN {
+            s = ENVIRON["CASE_TEXT"]
+            subst_depth(s, d)
+            for (i = 1; i <= length(s); i++)
+                if (!(i in d) || d[i] != (i < length(s))) exit 1
+        }'; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: #959: case substitution closes at its last byte"
+    else
+        FAIL=$((FAIL + 1))
+        printf '  FAIL: #959: incorrect case substitution depth for %s\n' "$case_text"
+    fi
+done
+
 git -C "$WTC539_MAIN" worktree remove --force "$WTC539_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC539_MAIN" && "$WTC539_MAIN" != "/" && -d "$WTC539_MAIN" ]]; then
     rm -rf "$WTC539_MAIN"
@@ -10806,7 +10860,7 @@ echo ""
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
     "aws iam delete-user --user-name bob"
 assert_ask "#914: aws iam delete-access-key asks" \
-    "aws iam delete-access-key --access-key-id AKIAIOSFODNN7EXAMPLE"
+    "aws iam delete-access-key --access-key-id example-key-id"
 assert_ask "#914: 'sudo aws iam delete-role' asks" \
     "sudo aws iam delete-role --role-name admin"
 # Quote-aware / case-insensitive: the catastrophic tier this entry left scanned

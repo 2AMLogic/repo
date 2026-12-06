@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
+- **The confinement guard now checks commands at the start of `case` arms inside command substitutions (#959).** Previously, the substitution scanner treated the closing `)` of an unparenthesized case pattern as closing the surrounding `$( ... )`. The scanner now tracks `case` headers, patterns, comments, and arm bodies so both arm spellings stay inside the substitution and start a fresh command segment.
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.14 (2026-12-06)
