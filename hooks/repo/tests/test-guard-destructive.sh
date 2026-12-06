@@ -6462,6 +6462,29 @@ assert_shell_writes "#942: bash parses the unclosed-\$(x ; row and really copies
     "echo '\$(x' ; cp @SRC@ @MAIN@/evil.sh" "evil.sh"
 assert_shell_writes "#942: bash parses the unclosed-\$(x && row and really copies into main" \
     "echo '\$(x' && cp @SRC@ @MAIN@/evil.sh" "evil.sh"
+# …and the deny NAMES that target (issue AC 1). assert_deny_tag only sees the
+# verdict and the tag, so read the target from the deny decision log's context
+# field — the same mechanism as the #312 check in the write-confinement block.
+# On macOS the resolved root is the physical path, so either form is accepted.
+WTC942_MAIN_PHYS="$(cd "$WTC942_MAIN" && pwd -P)"
+TOTAL=$((TOTAL + 1))
+WTC942_CTX_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+make_input "echo $_Q942_OPEN ; cp /tmp/src.txt $WTC942_MAIN/evil.sh" "$WTC942_WT" | \
+    env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC942_CTX_LOG" "$GUARD" >/dev/null 2>&1 || true
+# `|| WTC942_CTX_VAL=""`: an allow verdict writes no decision log, and under
+# `set -euo pipefail` the failed `tail` would abort the whole suite instead of
+# recording this one FAIL (same trap assert_deny_tag guards against).
+WTC942_CTX_VAL="$(tail -1 "$WTC942_CTX_LOG" 2>/dev/null | jq -r '.context // empty' 2>/dev/null)" || WTC942_CTX_VAL=""
+if [[ "$WTC942_CTX_VAL" == *"target=$WTC942_MAIN/evil.sh"* ]] ||
+   [[ "$WTC942_CTX_VAL" == *"target=$WTC942_MAIN_PHYS/evil.sh"* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #942: the deny's decision log names the main-checkout target (context.target)"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #942: the deny's decision log names the main-checkout target (context.target)"
+    echo -e "       Got context: ${WTC942_CTX_VAL:-<empty>}"
+fi
+rm -rf "$(dirname "$WTC942_CTX_LOG")"
 
 # ---- (b) Every separator the un-split segment swallowed, and the other
 # ---- command-word idioms that hid behind its `echo` command word.
