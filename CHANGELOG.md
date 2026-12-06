@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The guard finds the end of a `$( … )` body with quote tracking, so a quoted paren no longer hides a command inside the body (#1007).** `shell_extract_subst()`, shared by the `git read-tree` index scan and the `gh … --body` literal rule, ended a command substitution at the first unbalanced `)` even when that paren sat inside a quoted word of the body. `x=$(y='a)' ; git read-tree HEAD)` therefore left the rest of the body inside a swallowed quote and was allowed. The body end is now found by `shell_close()`, the same walk `pcm_close()` uses: single and double quotes, backslash escapes and nested substitutions are followed, and an unterminated body is still left verbatim. The three reported rows now ask by default and deny under `REPO_GUARD_GIT_READ_TREE=deny`.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
