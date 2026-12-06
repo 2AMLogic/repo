@@ -1749,7 +1749,7 @@ _run_awk_prog() {
         trap 'rm -f -- "$_tmp" 2>/dev/null || true' EXIT
         trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 130' INT
         trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 143' TERM
-        printf '%s\n' "$_prog" >| "$_tmp" 2>/dev/null || exit 126
+        printf '%s\n' "$_prog" 2>/dev/null >| "$_tmp" || exit 126
         if [[ ${#_opts[@]} -gt 0 && $# -gt 0 ]]; then
             awk "${_opts[@]}" -f "$_tmp" "$@"
         elif [[ ${#_opts[@]} -gt 0 ]]; then
@@ -2039,6 +2039,33 @@ function bs_escaped(s, i,   bs, p) {
     for (p = i - 1; p >= 1 && substr(s, p, 1) == "\\"; p--) bs++
     return (bs % 2)
 }
+# Return the last byte of a Bash arithmetic closing token, or zero if the
+# first parenthesized word is a subshell or its boundary is uncertain.
+function arithmetic_end(s, start,   i, n, depth, c, q) {
+    n = length(s)
+    for (i = start + 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" && q != SQ) { i++; continue }
+        if (q != "") { if (c == q) q = ""; continue }
+        if (c == DQ || c == SQ || c == "`") { q = c; continue }
+        # A list or shell comment can contain a parenthesis that only looks
+        # like the end of this expression. Preserve those command segments.
+        if (c == ";" || (c == "#" && substr(s, i - 1, 1) ~ /[[:space:]()]/)) return 0
+        if (c == "(") depth++
+        if (c == ")") {
+            depth--
+            if (!depth) return (substr(s, i + 1, 1) == ")" ? i + 1 : 0)
+        }
+    }
+    return 0
+}
+function group_position(s, pos,   j, c) {
+    for (j = pos - 1; j > 0; j--) {
+        c = substr(s, j, 1)
+        if (c !~ /[ \t]/) return c ~ /[;|&(\n{]/ && !bs_escaped(s, j)
+    }
+    return 1
+}
 # subst_depth(s, d) — fill d[i] with the number of `$( … )`/backtick command
 # substitutions enclosing byte i of s.
 #
@@ -2222,7 +2249,8 @@ function subst_heads(s, sep,   d, n, i, c, dep, k, res, cseg, con, top, BQ) {
         if (c == "$" && i < n && substr(s, i + 1, 1) == "(" && !bs_escaped(s, i)) {
             for (k = 1; k <= top; k++) if (con[k]) cseg[k] = cseg[k] "$("
             top = d[i]       # the inner depth subst_depth() recorded
-            con[top] = 1
+            # An arithmetic expansion has operands, not a command head.
+            con[top] = !(substr(s, i + 2, 1) == "(" && arithmetic_end(s, i + 1))
             cseg[top] = ""
             i += 2
             continue
@@ -2258,7 +2286,7 @@ function subst_heads(s, sep,   d, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, sdaware,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, sdep, tc, tj, actend, sdready) {
+function qsplit(s, sdaware,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, sdep, tc, tj, actend, sdready, ae, level, grouped) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2536,6 +2564,32 @@ function qsplit(s, sdaware,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, sca
             i++
             continue
         }
+        if (sdaware && (c == "(" || c == ")") && i > actend &&
+            !sdep[i] && !(c == ")" && sdep[i-1]) && !bs_escaped(s, i)) {
+            if (c == "(") {
+                if (substr(s, i + 1, 1) == "(" && group_position(s, i)) {
+                    ae = arithmetic_end(s, i)
+                    if (ae) {
+                        # The arithmetic command occupies one command position.
+                        # Its substitutions still get their own original-text
+                        # scans via subst_inner() and subst_heads().
+                        out = out ":"
+                        i = ae + 1
+                        continue
+                    }
+                }
+                if (scope_marks) {
+                    grouped[++level] = group_position(s, i)
+                    if (grouped[level]) out = out "\n" ENTER_GROUP "\n"
+                }
+            } else if (scope_marks && level && c == ")") {
+                if (grouped[level--]) {
+                    out = out "\n" LEAVE_GROUP "\n"
+                    i++
+                    continue
+                }
+            }
+        }
         if (c == ";") { out = out "\n"; i++; continue }
         if (c == "&") {
             if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n"; i += 2; continue }
@@ -2560,7 +2614,10 @@ function qsplit(s, sdaware,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, sca
     # `$(` leaves every later byte at depth > 0, but each separator after it
     # still starts an inner segment, so a trailing `; <destructive command>`
     # is still segmented and still reaches the scan.
-    if (sdaware) return out subst_inner(s, sdep)
+    if (sdaware) {
+        if (scope_marks && has_live_subst(s)) out = out "\n" SUBST_GROUP "\n"
+        return out subst_inner(s, sdep)
+    }
     return out
 }
 '
@@ -8614,10 +8671,11 @@ rm_scope_literal_same_command_resolve() {
 # allows, and as one argument awk never starts.
 # =============================================================================
 extract_write_targets() {
-    _extract_write_targets_scan "$1" "$2"
-    heredoc_subst_span_text "$1"
-    [[ -n "$_HD_SPAN_TEXT" ]] && _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2"
-    return 0
+    _extract_write_targets_scan "$1" "$2" || return $?
+    heredoc_subst_span_text "$1" || return $?
+    if [[ -n "$_HD_SPAN_TEXT" ]]; then
+        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2"
+    fi
 }
 
 _extract_write_targets_scan() {
@@ -8705,6 +8763,38 @@ _extract_write_targets_scan() {
         }
         return tail
     }
+    # Save only bindings written in the child. Inherited names remain
+    # readable until shadowed. The first literal assignment in a child may
+    # shadow its parent; conflicting assignments in one frame stay ambiguous.
+    function child_assign(word, certain,   eq, name, value, entry) {
+        eq = index(word, "=")
+        name = substr(word, 1, eq - 1)
+        value = substr(word, eq + 1)
+        child_name[name] = 1
+        entry = depth SUBSEP name
+        if (!(entry in saved_name)) {
+            saved_name[entry] = 1
+            names[depth, ++count[depth]] = name
+            if (name in varmap) saved_value[entry] = varmap[name]
+            delete varmap[name]
+        }
+        if (length(value) >= 2 && (substr(value, 1, 1) == DQ || substr(value, 1, 1) == SQ) &&
+            substr(value, length(value)) == substr(value, 1, 1)) value = substr(value, 2, length(value) - 2)
+        if (!certain || value !~ /^[-[:alnum:]_.\/ +]+$/) varmap[name] = AMBIG
+        else record_assign(word)
+    }
+    function leave_group(   j, name, entry) {
+        for (j = 1; j <= count[depth]; j++) {
+            name = names[depth, j]
+            entry = depth SUBSEP name
+            if (entry in saved_value) varmap[name] = saved_value[entry]
+            else delete varmap[name]
+            delete names[depth, j]; delete saved_name[entry]; delete saved_value[entry]
+        }
+        curcwd = saved_cwd[depth]
+        delete saved_cwd[depth]; delete count[depth]
+        depth--
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
@@ -8790,6 +8880,19 @@ _extract_write_targets_scan() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
+        # Scope records are private to this scan. Case patterns, heredocs and
+        # other opaque syntax can close outside this linear stream.
+        # Keep assignments uncertain if their frame cannot be identified.
+        marker = sprintf("%c", 29)
+        ENTER_GROUP = marker "("
+        LEAVE_GROUP = marker ")"
+        SUBST_GROUP = marker "s"
+        scope_marks = index(buf, "(") && index(buf, "=") && !index(buf, marker) &&
+            buf !~ /<<|[#`\\]|[<>]\(|(^|[^[:alnum:]_])case([[:space:]]|$)/
+        flow = buf
+        gsub(/&&/, "", flow)
+        async_flow = flow ~ /[|&]/
+        conditional_flow = buf ~ /&&|(^|[;[:space:]({])(if|while|until|for|elif)([[:space:]]|$)/
         qbuf = qsplit(buf, 1)
         hbuf = subst_heads(buf, HSEP)
 
@@ -8850,6 +8953,14 @@ _extract_write_targets_scan() {
         ng = split(gbuf, gsegs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
+            if (scope_marks && seg == ENTER_GROUP) { saved_cwd[++depth] = curcwd; continue }
+            if (scope_marks && seg == LEAVE_GROUP) { leave_group(); continue }
+            if (scope_marks && seg == SUBST_GROUP) {
+                # Substitution segments follow the outer stream in this
+                # tokenizer. Their original child frame is no longer known.
+                for (name in child_name) varmap[name] = AMBIG
+                continue
+            }
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
@@ -8874,32 +8985,16 @@ _extract_write_targets_scan() {
             # seg, which keeps `stripped` below -- hence wseg/mseg -- aligned
             # with it.
             #
-            # BINDING SCOPE. A subshell runs in a child shell: an assignment
-            # behind its opener is a binding the parent never keeps. This is a
-            # flat scan -- it has no notion of where the group ends -- so it
-            # does not record it (group_sub below), exactly as it did before
-            # the opener was peeled, and the parent binding stays what it
-            # really is:
-            #
-            #     D=/tmp/outer; ( D=/tmp/inner ); touch "$D/file"
-            #
-            # still resolves to /tmp/outer/file, and reassigning a name to a
-            # safe path inside a subshell cannot hide a parent binding that
-            # points at the main checkout. A write target spelled through a
-            # subshell-only name simply stays unresolved and fails closed. A
-            # brace group runs in the current shell, so an assignment behind
-            # ITS opener is recorded like one in any ungrouped segment. A cd
-            # behind either opener is not tracked at all -- see the cd branch
-            # further down.
-            #
-            # The closer of the group is grammar too and is removed after the
-            # split: group_closer_norm().
+            # qsplit emits scope boundaries around recognized subshells.
+            # A brace group shares the current binding map.
             group_open = 0
-            group_sub = 0
             while (substr(seg, 1, 1) == "(" || seg == "{" || \
                    (substr(seg, 1, 1) == "{" && (substr(seg, 2, 1) == " " || substr(seg, 2, 1) == "\t")) || \
                    match(seg, /^[ \t]+/) || match(seg, /^sudo[ \t]+/)) {
-                if (substr(seg, 1, 1) == "(") group_sub = 1
+                # qsplit handles arithmetic in the outer stream. A separately
+                # emitted substitution head can still begin with an expression.
+                if (substr(seg, 1, 2) == "((" && arithmetic_end(seg, 1)) break
+                if (substr(seg, 1, 1) == "(" && !depth) uncertain_group = 1
                 if (substr(seg, 1, 1) == "(" || substr(seg, 1, 1) == "{") {
                     group_open = 1
                     seg = substr(seg, 2)
@@ -8924,13 +9019,22 @@ _extract_write_targets_scan() {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
+            nassign = 0
             while ((_alen = match_assignword(seg)) > 0) {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
-                # repo#955: an assignment behind a subshell opener binds the
-                # CHILD shell only, so it is not recorded into the parent map.
-                if (!group_sub) record_assign(assignword)
+                assignments[++nassign] = assignword
+            }
+            for (j = 1; j <= nassign; j++) {
+                assignword = assignments[j]
+                if (depth) {
+                    certain = !uncertain_group && seg == "" && !async_flow &&
+                        (!conditional_flow || segs[i-1] == ENTER_GROUP)
+                    child_assign(assignword, certain)
+                } else if (uncertain_group) {
+                    varmap[substr(assignword, 1, index(assignword, "=") - 1)] = AMBIG
+                } else record_assign(assignword)
             }
             # A segment that was NOTHING but assignments writes nothing.
             # Anything left over keeps flowing into the command scan below
@@ -10284,7 +10388,11 @@ if worktree_isolation_guard_enabled && \
         fi
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    if ! WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD"); then
+        if _wt_isolation_in_play; then
+            deny "BLOCKED: Could not complete the write-target scan for this managed checkout. Check temporary storage and awk, then retry." "worktree-write-confinement-incomplete-scan"  # scan-reads: COMMAND_ASK_SCAN
+        fi
+    fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 

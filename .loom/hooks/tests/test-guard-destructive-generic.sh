@@ -602,18 +602,15 @@ assert_deny_reason_matches "repo#941: backtick head { cp <main>/evil.sh; } denie
 assert_allow "repo#941 control: backtick head (cp /tmp/src.txt /tmp/dst) allows" \
     "echo \`(cp /tmp/src.txt /tmp/dst)\`" "$WTC941_WT"
 
-# ---- Binding scope (2AMLogic/repo#961 review finding 1). A subshell runs in
-# ---- a child shell: an assignment behind its opener is a binding the parent
-# ---- never keeps, so this flat scan -- which cannot see where the group ends
-# ---- -- does not record it, and the parent binding stays what it really is.
-# ---- A brace group runs in the current shell, so its assignments ARE
-# ---- recorded. A cd behind either opener is left untracked.
-assert_allow "repo#941 scope: a subshell reassignment leaves the parent binding intact" \
-    "D=/tmp/outer; ( D=/tmp/inner ); touch \"\$D/file\"" "$WTC941_WT"
-assert_allow "repo#941 scope: nested subshells restore the enclosing binding" \
-    "( D=/tmp/outer; ( D=/tmp/inner ); touch \"\$D/file\" )" "$WTC941_WT"
+# ---- Binding scope. All rows use write idioms inspected by the hook.
+assert_allow "repo#941 scope: the child uses its own literal directory" \
+    "D=$WTC941_MAIN; ( D=/tmp/inner; cp /tmp/src.txt \"\$D/file\" )" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 scope: a child destination resolves to its own checkout path" \
+    "D=/tmp/outer; ( D=$WTC941_MAIN; cp /tmp/src.txt \"\$D/evil.sh\" )" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 scope: nested subshells restore the enclosing binding" \
+    "( D=$WTC941_MAIN; (D=/tmp/inner); cp /tmp/src.txt \"\$D/evil.sh\" )" "$_M941_EVIL" "$WTC941_WT"
 assert_allow "repo#941 scope: a brace group shares its shell binding" \
-    "{ D=/tmp/outer; }; touch \"\$D/file\"" "$WTC941_WT"
+    '{ D=/tmp/outer; }; mkdir "$D/file"' "$WTC941_WT"
 assert_allow "repo#941 scope: a subshell reassignment to the main checkout does not reach the parent" \
     "D=/tmp/safe; ( D=\"$WTC941_MAIN\" ); cp /tmp/src.txt \"\$D/ok.sh\"" "$WTC941_WT"
 assert_deny_reason_matches "repo#941 scope: a subshell reassignment cannot hide the parent main-checkout binding" \
@@ -622,11 +619,19 @@ assert_deny_reason_matches "repo#941 scope: a binding assigned in a brace group 
     "{ V=\"$WTC941_MAIN\"; cp /tmp/src.txt \"\$V/evil.sh\"; }" "$_M941_EVIL" "$WTC941_WT"
 assert_deny_reason_matches "repo#941 scope: a binding assigned in a brace group still resolves after it, naming the file" \
     "{ V=\"$WTC941_MAIN\"; }; cp /tmp/src.txt \"\$V/evil.sh\"" "$_M941_EVIL" "$WTC941_WT"
-# A subshell-only binding is never guessed: it fails closed as unresolved.
+# A child-only binding expires when the subshell closes.
 assert_deny_tag "repo#941 scope: a subshell-only binding is unresolved in the parent" \
     "(D=/tmp/inner); mkdir \"\$D/file\"" "$WTC941_WT" "worktree-write-confinement-unresolved-var"
-assert_deny_tag "repo#941 scope: a binding assigned in a subshell is unresolved for a later target inside it" \
-    "( V=/tmp/inner; cp /tmp/src.txt \"\$V/file\" )" "$WTC941_WT" "worktree-write-confinement-unresolved-var"
+assert_allow "repo#941 scope: a child-only literal resolves inside the group" \
+    '( V=/tmp/inner; cp /tmp/src.txt "$V/file" )' "$WTC941_WT"
+assert_deny_tag "repo#941 scope: an unknown child value shadows its known parent" \
+    'D=/tmp/outer; ( D=$UNKNOWN; mkdir "$D/file" )' "$WTC941_WT" "worktree-write-confinement-unresolved-var"
+assert_allow "repo#941 scope: closing a child with a computed value restores the literal parent" \
+    'D=/tmp/outer; ( D=$(pwd) ); mkdir "$D/file"' "$WTC941_WT"
+assert_deny_tag "repo#941 scope: a conditional child assignment remains unresolved" \
+    'D=/tmp/outer; ( false && D=/tmp/inner; mkdir "$D/file" )' "$WTC941_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_reason_matches "repo#941 scope: a group redirect expands in its parent" \
+    "D=$WTC941_MAIN; ( D=/tmp/inner ) > \"\$D/evil.sh\"" "$_M941_EVIL" "$WTC941_WT"
 # A conflicting value poisons the name inside a brace group as it does
 # outside (#4914): the flat scan cannot tell which binding the write sees.
 assert_deny_tag "repo#941 scope: conflicting assignments across a brace group leave the name unresolved" \
@@ -663,8 +668,16 @@ assert_deny_reason_matches "repo#941 closers: ( ( cp <main>/evil.sh )) names the
     "( ( cp /tmp/src.txt $WTC941_MAIN/evil.sh ))" "$_M941_EVIL" "$WTC941_WT"
 assert_deny_reason_matches "repo#941 closers: ( ( cp <main>/evil.sh ) ) names the file" \
     "( ( cp /tmp/src.txt $WTC941_MAIN/evil.sh ) )" "$_M941_EVIL" "$WTC941_WT"
-assert_deny_reason_matches "repo#941 closers: ((cp <main>/evil.sh)) -- everything glued -- names the file without the parens" \
-    "((cp /tmp/src.txt $WTC941_MAIN/evil.sh))" "$_M941_EVIL" "$WTC941_WT"
+assert_deny_reason_matches "repo#941 closers: adjacent openers with separate closers are real nested subshells" \
+    "((cp /tmp/src.txt $WTC941_MAIN/evil.sh) )" "$_M941_EVIL" "$WTC941_WT"
+assert_allow "repo#941 arithmetic: a variable named cp is an arithmetic operand" \
+    '(( cp + 1 ))' "$WTC941_MAIN"
+assert_allow "repo#941 arithmetic: logical operands stay in the arithmetic command" \
+    '(( count && cp + 1 ))' "$WTC941_MAIN"
+assert_allow "repo#941 arithmetic: an expansion with a command-like operand stays literal in the fixture" \
+    'echo "$(( cp + 1 ))" > /tmp/loom-941-log' "$WTC941_MAIN"
+assert_deny_reason_matches "repo#941 arithmetic: a redirect after the expression uses its own destination" \
+    "(( cp + 1 )) > $WTC941_MAIN/evil.sh" "$_M941_EVIL" "$WTC941_WT"
 
 # ---- Out-of-tree groups keep allowing, and a paren that is DATA is never
 # ---- taken for a closer. A false deny on any of these is a new regression.
@@ -686,7 +699,7 @@ assert_deny_reason_matches "repo#941 control: a quoted paren in a main-checkout 
     "( cp /tmp/src.txt \"$WTC941_MAIN/evil).sh\" )" \
     "write to '$_M941/evil\\)\\.sh' resolves to the main repository checkout" "$WTC941_WT"
 assert_allow "repo#941 control: arithmetic parens inside a group are not closers" \
-    "( echo $((1+2)) > /tmp/loom-941-log )" "$WTC941_WT"
+    '( echo $((1+2)) > /tmp/loom-941-log )' "$WTC941_WT"
 assert_deny_reason_matches "repo#941 control: ( cp /tmp/src.txt out.txt ) > <main>/log names the redirect target" \
     "( cp /tmp/src.txt out.txt ) > $WTC941_MAIN/log" \
     "write to '$_M941/log' resolves to the main repository checkout" "$WTC941_WT"
@@ -755,6 +768,37 @@ if [[ -z "$_R955_LEAKED" ]]; then
 else
     fail "Loom #16766 cleanup: temp files leaked: $_R955_LEAKED"
 fi
+# Fail just the scanner's private program file. A directory in place of the
+# file gives a portable write error without filling a filesystem.
+cat > "$_R955_ENV" <<'R955_EOF'
+mktemp() {
+    case "$1" in
+        */loom-guard-awk.XXXXXX)
+            if [[ "$FAIL_PASS" == 1 || -e "$TMPDIR/first-pass" ]]; then
+                case "$FAIL_STAGE" in
+                    create) return 1 ;;
+                    write) printf '%s\n' "$TMPDIR"; return 0 ;;
+                esac
+            fi
+            : > "$TMPDIR/first-pass"
+            ;;
+    esac
+    command mktemp "$@"
+}
+R955_EOF
+_R955_CMD='cat <<EOF
+$(mkdir example)
+EOF'
+for _r955_pass in 1 2; do
+    for _r955_stage in create write; do
+        rm -f "$_R955_TMP/first-pass"
+        BASH_ENV="$_R955_ENV" TMPDIR="$_R955_TMP" FAIL_PASS="$_r955_pass" FAIL_STAGE="$_r955_stage" \
+            assert_deny_tag "repo#955 scan pass $_r955_pass: $_r955_stage failure denies in a managed checkout" \
+            "$_R955_CMD" "$WTC955_WT" "worktree-write-confinement-incomplete-scan"
+    done
+done
+BASH_ENV="$_R955_ENV" TMPDIR="$_R955_TMP" FAIL_PASS=1 FAIL_STAGE=create \
+    assert_allow "repo#955 scan failure: an unmanaged checkout allows an ordinary write" 'mkdir example' "$TMPROOT"
 rm -rf "$_R955_DIR"
 git -C "$WTC955_MAIN" worktree remove --force "$WTC955_WT" >/dev/null 2>&1 || true
 rm -rf "$WTC955_MAIN"
