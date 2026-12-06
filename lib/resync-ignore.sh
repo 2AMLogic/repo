@@ -85,6 +85,12 @@ RESYNC_IGNORE_REPO_REL=".repo/resync-ignore"
 # /bin/bash that `#!/usr/bin/env bash` resolves to) has no associative arrays,
 # and both callers must run there. These are pure sets, so a linear membership
 # scan over the handful of lines in a pin list is exactly equivalent.
+# RESYNC_IGNORE_FILE is kept as part of the loader contract: callers such as
+# lib/codex-skill.sh test it to check whether resync_ignore_load() ran and strip
+# `/$RESYNC_IGNORE_REL` to recover the target root regardless of which pin-list
+# file(s) held the entries.
+# shellcheck disable=SC2034
+RESYNC_IGNORE_FILE=""
 RESYNC_IGNORE_ENTRIES=()
 # Index-aligned with RESYNC_IGNORE_ENTRIES: the target-relative pin-list file
 # each entry was read from, so a message can name the file, not just the path.
@@ -102,7 +108,10 @@ _resync_ignore_expand() { printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGN
 # `$RESYNC_IGNORE_REPO_REL`, in that order. Always returns 0 — an absent list is
 # the normal case, not an error.
 resync_ignore_load() {
-  local target="$1" file rel line
+  local target="${1%/}" file rel line
+  [[ -n "$target" ]] || target="/"
+  # shellcheck disable=SC2034
+  RESYNC_IGNORE_FILE="$target/$RESYNC_IGNORE_REL"
   RESYNC_IGNORE_ENTRIES=()
   RESYNC_IGNORE_SOURCES=()
   RESYNC_IGNORE_HIT=()
