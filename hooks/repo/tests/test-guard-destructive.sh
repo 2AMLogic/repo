@@ -5691,7 +5691,7 @@ make_input "git -C $CW_MAIN stash pop" "$CW_WT1" | \
     env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$CW_CTX_LOG" "$GUARD" >/dev/null 2>&1 || true
 CW_CTX_VAL="$(tail -1 "$CW_CTX_LOG" 2>/dev/null | jq -r '.context // empty' 2>/dev/null)"
 if [[ -n "$CW_CTX_VAL" && "$CW_CTX_VAL" == *"wtMainRoot=$CW_MAIN_PHYS"* ]] \
-   && [[ "$CW_CTX_VAL" == *"target=$CW_MAIN"* && "$CW_CTX_VAL" == *"gitOp=stash pop"* ]]; then
+   && [[ "$CW_CTX_VAL" == *"target=$CW_MAIN_PHYS"* && "$CW_CTX_VAL" == *"gitOp=stash pop"* ]]; then
     PASS=$((PASS + 1))
     echo -e "  ${GREEN}PASS${NC}: checkout-write (#963): deny decision log's context records wtMainRoot/target/gitOp"
 else
