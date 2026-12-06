@@ -9310,6 +9310,23 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
 # those forms slipped past the older first-token-only / unwrapped checks and
 # got their live bodies silently masked (i.e. ALLOWed).
 #
+# COMMAND POSITION (repo#996): the command word is the first word of a
+# segment that is neither a prefix nor punctuation, so the shell grammar that
+# puts the NEXT word in command position is stripped as well, in any order
+# and as often as it appears:
+#   * a reserved word followed by a command -- `!`, `{`, `if`, `then`, `elif`,
+#     `else`, `while`, `until`, `do` -- or a `case WORD in` header followed by
+#     a PATTERN label (`case x in x) bash`), or `function NAME`;
+#   * a subshell / `$( ... )` opener glued to the command word (`(bash`), and
+#     a reserved word glued to that opener (`then(bash`): `(` ends a word
+#     exactly like a blank does;
+#   * a closer glued to the END of the interpreter word (`| bash)`,
+#     `| /bin/bash)`). A `)` inside quotes stays literal -- a single-quoted
+#     `bash)` is a command named `bash)`, not `bash`.
+# Before this the command word had to be the first bare word of the segment,
+# so each of those openers read as an unknown sink and its quoted body was
+# masked as inert data. The steps are numbered (0a)-(5) in the function.
+#
 # FAIL-CLOSED TAIL (#5226): an interpreter allowlist is an unbounded tail --
 # there is always one more wrapper. The residual class no allowlist can ever
 # enumerate is a command word the guard cannot resolve to a NAME at all:
@@ -9346,65 +9363,141 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
-    # Split into command segments on ; & | (covers && and || too) so a piped
-    # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
-    # and `cat <<EOF | sudo bash`.
-    n = split(line, segs, /[;&|]+/)
-    for (i = 1; i <= n; i++) {
-        seg = segs[i]
+function interpreter_opener_kind(line,   rest, sep, nextsep, k, seg, m, toks, j, base, w, w2, hadclose, incase, kw, SQ, DQ, wc, qi, qc, qq, qesc) {
+    # Walk the command segments -- the text between ; & | (covers && and ||
+    # too) -- so a piped or chained interpreter is caught in ANY position,
+    # e.g. `cat <<EOF | bash` and `cat <<EOF | sudo bash`. sep is the
+    # separator in front of the segment being looked at ("" for the first).
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    rest = line
+    sep = ""
+    while (rest != "") {
+        k = match(rest, /[;&|]/)
+        if (k == 0) { seg = rest; rest = ""; nextsep = "" }
+        else { seg = substr(rest, 1, k - 1); nextsep = substr(rest, k, 1); rest = substr(rest, k + 1) }
         sub(/^[ \t]+/, "", seg)
         m = split(seg, toks, /[ \t]+/)
-        if (m == 0) continue
+        if (m == 0) { sep = nextsep; continue }
         j = 1
-        # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
-        # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
-        # most common prefix in practice; before #5226 it fell straight
-        # through, because assignments were only skipped AFTER an
-        # env/command/exec/builtin token had already been seen.
-        while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
-        # (2) Strip leading wrapper commands that do not change what runs,
-        # each followed by its own -flags, `VAR=value` assignments and
-        # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
-        # `nice -n 10`, `ionice -c 2`), then re-check for another wrapper.
-        # The wrapper word goes through _interp_basename() too, so
-        # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
+        incase = 0
+        # Each turn looks at the word in command position and either consumes
+        # it as a prefix -- advancing j, or shortening the word in place and
+        # looking at it again -- or classifies it.
         while (j <= m) {
-            base = _interp_basename(toks[j])
+            w = toks[j]
+            hadclose = 0
+            # (0a) A reserved word glued to a subshell opener (`then(bash`,
+            #     `do(bash`, `time(bash`): `(` is a shell metacharacter, so
+            #     the reserved word ends there. Keep the rest for (0b).
+            if (match(w, /^(if|then|elif|else|while|until|do|time|[{])\(/)) {
+                toks[j] = substr(w, RLENGTH)
+                continue
+            }
+            # (0b) A subshell / `$( ... )` opener glued to the command word
+            #     (`(bash`): drop the `(`. A lone `(` is the opener itself.
+            if (w ~ /^\(/) {
+                w2 = substr(w, 2)
+                if (w2 == "") { j++; continue }
+                toks[j] = w2
+                continue
+            }
+            # (0c) A closer glued to the END of the word (`| bash)`,
+            #     `| /bin/bash)`): the trailing `)` run ends the word, but
+            #     only when the text in front of it leaves every quote closed
+            #     and no backslash escape pending. A quoted or escaped `)` is
+            #     part of the command name (a single-quoted `bash)` runs a
+            #     command named `bash)`), so such a word is left alone.
+            wc = length(w)
+            while (wc >= 1 && substr(w, wc, 1) == ")") wc--
+            if (wc < length(w)) {
+                qq = ""
+                qesc = 0
+                for (qi = 1; qi <= wc; qi++) {
+                    qc = substr(w, qi, 1)
+                    if (qesc) { qesc = 0; continue }
+                    if (qc == "\\" && qq != SQ) { qesc = 1; continue }
+                    if (qq != "") { if (qc == qq) qq = ""; continue }
+                    if (qc == SQ || qc == DQ) qq = qc
+                }
+                if (qq == "" && !qesc) { hadclose = 1; w = substr(w, 1, wc); toks[j] = w }
+            }
+            base = _interp_basename(w)
+            # (1) Shell grammar whose NEXT word is the command. After
+            #     `case WORD in` every word up to and including the one
+            #     carrying the label `)` is a PATTERN, whatever it is
+            #     named -- `case $shell in bash) cat <<EOF` feeds `cat`.
+            if (incase) {
+                if (hadclose) incase = 0
+                j++
+                continue
+            }
+            if (w == "case") {
+                kw = j + 1
+                while (kw <= m && toks[kw] != "in") kw++
+                j = kw + 1
+                incase = 1
+                continue
+            }
+            # A segment that OPENS with `word)` and does not continue a
+            # pipeline is a `case` branch label too -- `;; sh) cat <<EOF`,
+            # or `sh) cat <<EOF` at the start of a line -- whatever the
+            # pattern is named. `| bash)` is different: there the `)`
+            # closes the `$( ... )` the pipeline sits in, so `bash` IS the
+            # command and is classified below.
+            if (hadclose && sep != "|") { j++; continue }
+            if (w == "function") { j += 2; continue }
+            if (w ~ /^(!|[{]|if|then|elif|else|while|until|do)$/) { j++; continue }
+            # (2) Strip a BARE `VAR=value` assignment prefix. This is ordinary
+            # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
+            # most common prefix in practice; before #5226 it fell straight
+            # through, because assignments were only skipped AFTER an
+            # env/command/exec/builtin token had already been seen.
+            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+            # (3) Strip leading wrapper commands that do not change what runs,
+            # each followed by its own -flags, `VAR=value` assignments and
+            # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
+            # `nice -n 10`, `ionice -c 2`), then re-check for another wrapper.
+            # The wrapper word goes through _interp_basename() too, so
+            # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
             if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
                 j++
                 while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
                 continue
             }
+            # (4) Fail CLOSED on a command word that resolves to no name at all --
+            # a variable / command substitution, or an empty word. See the
+            # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
+            # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
+            # same as "shell" (body stays fully visible, unmasked) since this
+            # guard cannot prove what the resolved interpreter actually is.
+            if (base == "" || base ~ /[$`]/)
+                return "unresolvable"
+            # SHELL-family interpreters treat a heredoc body as genuine SHELL
+            # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
+            # idioms extract_write_targets() looks for -- so this kind keeps the
+            # body scanned exactly as before (the original #5351 behavior, no
+            # change here).
+            if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
+                return "shell"
+            # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
+            # the body to a language with its OWN grammar, in which a bare `>` is
+            # routinely a comparison/generic operator, not a redirection (#331:
+            # `while depth > 0 and i < len(src):` inside a Python heredoc was
+            # misread by the extract_write_targets() shell-syntax `>` scan as a
+            # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
+            # below applies a dedicated write-marker scan for this kind instead of
+            # handing the raw body to the shell-syntax scanner.
+            if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/)
+                return "structured"
+            # (5) Any other word is the command word of this segment -- except
+            #     a `word)` with more words behind it, which in a pipeline
+            #     segment can only be a `case` alternative (`a|b) bash`), so
+            #     the command is the next word.
+            if (hadclose && j < m) { j++; continue }
             break
         }
-        if (j > m) continue
-        base = _interp_basename(toks[j])
-        # SHELL-family interpreters treat a heredoc body as genuine SHELL
-        # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
-        # idioms extract_write_targets() looks for -- so this kind keeps the
-        # body scanned exactly as before (the original #5351 behavior, no
-        # change here).
-        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
-            return "shell"
-        # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
-        # the body to a language with its OWN grammar, in which a bare `>` is
-        # routinely a comparison/generic operator, not a redirection (#331:
-        # `while depth > 0 and i < len(src):` inside a Python heredoc was
-        # misread by the extract_write_targets() shell-syntax `>` scan as a
-        # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
-        # below applies a dedicated write-marker scan for this kind instead of
-        # handing the raw body to the shell-syntax scanner.
-        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/)
-            return "structured"
-        # (3) Fail CLOSED on a command word that resolves to no name at all --
-        # a variable / command substitution, or an empty word. See the
-        # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
-        # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
-        # same as "shell" (body stays fully visible, unmasked) since this
-        # guard cannot prove what the resolved interpreter actually is.
-        if (base == "" || base ~ /[$`]/)
-            return "unresolvable"
+        sep = nextsep
     }
     return ""
 }
