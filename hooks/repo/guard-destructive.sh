@@ -10862,8 +10862,9 @@ fi
 #     are file targets. Exactly one non-flag argument is genuinely ambiguous
 #     (could be an -f scriptfile with no positional file yet) and is SKIPPED
 #     rather than guessed — allow on uncertainty, never deny on uncertainty.
-#   - `cp` / `mv ... <dest>`     — the LAST non-flag argument (the common
-#     `cp/mv src... dest` shape).
+#   - `cp` / `mv ... <dest>`     — `-t DIR` / `--target-directory[=]DIR` is
+#     the destination and every other operand a source (#936); otherwise the
+#     LAST non-flag argument (the common `cp/mv src... dest` shape).
 #
 # In the three idiom scans above (NOT the `>`/`>>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
@@ -11080,26 +11081,31 @@ extract_write_targets() {
     }
     # creator_targets() -- destination extraction for the directory/file
     # CREATORS mkdir, touch, ln and install (#693, owner ruling option 1 on
-    # the #692 case-E5 review). It reads the segment tokens (toks[]/m and the
-    # stdin_redir/stdout_redir marks) as globals, like the tee/sed/cp/mv
-    # branches, and prints one "cwd SEP target" line per CREATED path so the
-    # downstream containment loop is reused unchanged. Only the path being
-    # created is a write: ln referents, touch -r/-d/-t values, install
-    # sources and every option value (-m MODE, -o OWNER, -S SUFFIX, ...) are
-    # read-only data and are never printed.
+    # the #692 case-E5 review) and for cp / mv (#936). It reads the segment
+    # tokens (toks[]/m and the stdin_redir/stdout_redir marks) as globals,
+    # like the tee/sed branches, and prints one "cwd SEP target" line per
+    # CREATED path so the downstream containment loop is reused unchanged.
+    # Only the path being created is a write: ln referents, touch -r/-d/-t
+    # values, install and cp/mv sources and every option value (-m MODE,
+    # -o OWNER, -S SUFFIX, ...) are read-only data and are never printed.
     #   mkdir   every operand.
     #   touch   every operand.
     #   ln      -t DIR / --target-directory DIR, else the LAST operand (the
     #           link, or the directory that receives the links); a lone
     #           operand creates a link in the cwd.
     #   install -d: every operand; else -t DIR, else the LAST operand.
+    #   cp, mv  -t DIR / --target-directory DIR, else the LAST operand. The
+    #           cp/mv-only loop this replaced (#936) skipped every
+    #           `-`-prefixed token, so a separate `-t DIR` was counted as a
+    #           source and the last SOURCE was emitted as the destination.
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution, brace expansion and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
     function creator_targets(cmd,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
-        shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
+        shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : \
+                 (cmd == "ln" || cmd == "cp" || cmd == "mv") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
-                (cmd == "ln") ? " target-directory suffix " : \
+                (cmd == "ln" || cmd == "cp" || cmd == "mv") ? " target-directory suffix " : \
                 " mode owner group suffix target-directory strip-program "
         nf = 0; tdir = ""; hasd = 0; dd = 0
         for (j = 2; j <= m; j++) {
@@ -11134,7 +11140,7 @@ extract_write_targets() {
                             val = (k <= m) ? toks[k] : ""
                             j = k
                         }
-                        if (c == "t" && (cmd == "ln" || cmd == "install")) tdir = val
+                        if (c == "t" && (cmd == "ln" || cmd == "cp" || cmd == "mv" || cmd == "install")) tdir = val
                         break
                     }
                     if (c == "d" && cmd == "install") hasd = 1
@@ -11753,18 +11759,8 @@ extract_write_targets() {
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
-                nf = 0
-                delete nfargs
-                for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir) continue
-                    if (toks[j] ~ /^-/) continue
-                    if (toks[j] == "") continue
-                    nf++
-                    nfargs[nf] = toks[j]
-                }
-                if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
+            } else if (toks[1] == "cp" || toks[1] == "mv" || toks[1] == "mkdir" || \
+                       toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
                 creator_targets(toks[1])
             }
 
