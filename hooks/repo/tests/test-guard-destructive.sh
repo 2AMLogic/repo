@@ -5188,6 +5188,138 @@ done
 rmdir "$WTC_WT/+1"
 unset _U626 _NL626 _P626 _c626 _w626 _p626 _sep _sn
 
+# repo#1048: qsplit() keeps the separators of a double-quoted span ACTIVE when
+# the span carries a command substitution (the #3679/#3755 floor), so the `;`
+# in `echo "$(date) ; x"` -- quoted data for bash -- still ended a segment.
+# The text after it (` x" `) arrived as its own segment and the cwd trackers
+# classified its first word: `x"` ends inside an open quote, so
+# cmdword_static() reported CMDW_UNKNOWN and the cwd became the unknown
+# sentinel for every LATER segment. A relative write into the acting worktree
+# then failed closed under unknown-cwd, a && chain carrying such a string
+# read as a list that had already ended, and a stash recovery asked. A
+# segment that begins INSIDE an open quote has no command position -- the
+# command position belongs to the segment that opened the quote -- so
+# qsplit() now reports that cut to its QS_MARK callers as separator kind Q
+# and the trackers that read qsplit() leave the cwd alone for it (the
+# force-op tracker segments with ml_segment() and is tracked in #1076). The
+# segment is still scanned for the write idioms that follow the closing
+# quote. Nothing below is executed -- each command only reaches the hook as
+# JSON against the disposable fixture.
+_U1048="worktree-write-confinement-unknown-cwd"
+_C1048="worktree-write-confinement"
+_NL1048=$'\n'
+# The five reported rows.
+assert_allow 'write-confinement (#1048): echo "$(date) ; x" ; relative write' \
+    'echo "$(date) ; x" ; echo y > out.log' "$WTC_WT"
+assert_allow 'write-confinement (#1048): echo "$(date) | x" ; relative write' \
+    'echo "$(date) | x" ; echo y > out.log' "$WTC_WT"
+assert_allow 'write-confinement (#1048): echo "$(date) && x" ; relative write' \
+    'echo "$(date) && x" ; echo y > out.log' "$WTC_WT"
+assert_allow 'write-confinement (#1048): echo "a $(date) ; b" ; relative write' \
+    'echo "a $(date) ; b" ; echo y > out.log' "$WTC_WT"
+assert_allow 'write-confinement (#1048): echo "$(echo "its") ; dont" ; relative write' \
+    'echo "$(echo "its") ; dont" ; echo x > out.log' "$WTC_WT"
+# The same shape with an apostrophe inside the nested quotes allows on main
+# for a different reason (#1028) and must keep allowing.
+assert_allow "write-confinement (#1048): nested quotes plus apostrophes ; relative write" \
+    "echo \"\$(echo \"it's\") ; don't\" ; echo x > out.log" "$WTC_WT"
+# Other first words the old classification could not resolve.
+assert_allow "write-confinement (#1048): an apostrophe in the quoted text" \
+    "echo \"\$(date) ; it's ; x\" ; echo y > out.log" "$WTC_WT"
+assert_allow 'write-confinement (#1048): an expansion in the quoted text' \
+    'echo "$(date) ; $HOME ; x" ; echo y > out.log' "$WTC_WT"
+assert_allow 'write-confinement (#1048): a redirection ampersand inside the quoted text' \
+    'echo "$(date) ; x 2>&1" ; echo y > out.log' "$WTC_WT"
+assert_allow 'write-confinement (#1048): two substitution-bearing strings' \
+    'echo "$(date) ; x" "$(date) ; y" ; echo z > out.log' "$WTC_WT"
+# A cd that is only quoted text is not a cd.
+assert_allow 'write-confinement (#1048): quoted cd into <main> is data' \
+    "echo \"\$(date) ; cd $WTC_MAIN\" ; echo y > out.log" "$WTC_WT"
+assert_allow 'write-confinement (#1048): quoted cd into <main>/sub is data' \
+    "echo \"\$(date) ; cd $WTC_MAIN/sub\" ; echo y > out.log" "$WTC_WT"
+# A quoted separator is not a list boundary, so the && chain stays one list
+# and the cd keeps gating the write.
+assert_allow 'write-confinement (#1048): cd /tmp && echo "… ; …" && relative write' \
+    'cd /tmp && echo "$(date) ; x" && echo y > out.log' "$WTC_WT"
+assert_allow 'write-confinement (#1048): cd <wt> && echo "… ; …" && relative write' \
+    "cd $WTC_WT && echo \"\$(date) ; x\" && echo y > out.log" "$WTC_MAIN"
+# The repo#597 single-cd proof reads the same command positions.
+assert_allow 'write-confinement (#1048): mktemp -d; cd $D; echo "… ; …"; relative write' \
+    'D=$(mktemp -d /tmp/p.XXXX); cd $D; echo "$(date) ; x"; echo hi > out.log' "$WTC_WT"
+# Controls from the report: the separator inside the substitution and a
+# string with no substitution.
+assert_allow 'write-confinement (#1048) control: separator inside the substitution' \
+    'echo "$(date ; x)" ; echo y > out.log' "$WTC_WT"
+assert_allow "write-confinement (#1048) control: quoted text with no substitution" \
+    "echo \"it's ; don't\" ; echo x > out.log" "$WTC_WT"
+
+# The tail of such a segment is still live syntax, and a real write anywhere
+# in the command still denies.
+assert_deny_tag 'write-confinement (#1048) control: cp into <main> after the string' \
+    "echo \"\$(date) ; x\" ; cp /tmp/src.txt $WTC_MAIN/e.sh" "$WTC_WT" "$_C1048"
+assert_deny_tag 'write-confinement (#1048) control: redirect into <main> after the string' \
+    "echo \"\$(date) ; x\" ; echo y > $WTC_MAIN/e.sh" "$WTC_WT" "$_C1048"
+assert_deny_tag 'write-confinement (#1048) control: redirect into <main> closing the string' \
+    "echo \"\$(date) ; x\" > $WTC_MAIN/e.sh" "$WTC_WT" "$_C1048"
+assert_deny_tag 'write-confinement (#1048) control: fd redirect into <main> closing the string' \
+    "echo \"\$(date) ; x\" 2> $WTC_MAIN/e.sh" "$WTC_WT" "$_C1048"
+assert_deny_tag 'write-confinement (#1048) control: tee into <main> after the string' \
+    "echo \"\$(date) ; x\" | tee $WTC_MAIN/e.sh" "$WTC_WT" "$_C1048"
+assert_deny_tag 'write-confinement (#1048) control: write inside the substitution' \
+    "echo \"\$(cp /tmp/src.txt $WTC_MAIN/e.sh) ; x\"" "$WTC_WT" "$_C1048"
+assert_deny_tag 'write-confinement (#1048) control: cd <main> after the string' \
+    "echo \"\$(date) ; x\" ; cd $WTC_MAIN; echo hi > out.log" "$WTC_WT" "$_C1048"
+# A command word that is genuinely unresolvable still fails closed.
+assert_deny_tag 'write-confinement (#1048) control: X=y; $X; relative write' \
+    'X=y; $X; echo x > out.log' "$WTC_WT" "$_U1048"
+assert_deny_tag 'write-confinement (#1048) control: disguised cd after the string' \
+    "cd /tmp; echo \"\$(date) ; x\"; c\$()d $WTC_MAIN; echo hi > out.log" "$WTC_WT" "$_U1048"
+assert_deny_tag 'write-confinement (#1048) control: variable command word after the string' \
+    "echo \"\$(date) ; x\"; \"\$EDITOR\" f; echo hi > out.log" "$WTC_WT" "$_U1048"
+assert_deny_tag 'write-confinement (#1048) control: cd - after the string' \
+    "echo \"\$(date) ; x\"; cd -; echo hi > out.log" "$WTC_WT" "$_U1048"
+assert_deny_tag 'write-confinement (#1048) control: subshell cd after the string' \
+    "echo \"\$(date) ; x\"; (cd /tmp); echo hi > out.log" "$WTC_WT" "$_U1048"
+# The masking pass is out of step with bash after a nested quote and an
+# apostrophe (#1028): it still reads single quotes at the cd below and at the
+# lines after it. A caller-side test on that pass would skip the cd -- and
+# every later segment -- so this write into <main> would be unopposed. The
+# report comes from qsplit() instead, and the unknown-cwd backstop still
+# fires (the out-of-step pass fuses `echo it's` into one word the recognizer
+# cannot resolve). Denied before #1048 as well.
+assert_deny "write-confinement (#1048) control: nested quote and apostrophe, then cd <main>" \
+    "echo \"\$(echo \"y'z\" ; x) q\"${_NL1048}cd $WTC_MAIN${_NL1048}echo it's${_NL1048}echo hi > out.log" "$WTC_WT"
+# From the main checkout the cwd is now known to be the main checkout, so the
+# same relative write denies under the ordinary containment tag.
+assert_deny_tag 'write-confinement (#1048, cwd=main): the reported row lands in <main>' \
+    'echo "$(date) ; x" ; echo y > out.log' "$WTC_MAIN" "$_C1048"
+
+# The Q report is only trusted where the open quote is known to be a real
+# one: never for a span that opened inside a shell comment, and only on the
+# line where the span opened. A quote inside a comment the comment stripper
+# retained (it stops at the first substitution or heredoc) or inside a
+# heredoc body is not a quote for bash, and the text after it is live code
+# whose cd must stay tracked. Each row denies before #1048 as well.
+assert_deny 'write-confinement (#1048) guard: quote in a retained comment; cd <main>' \
+    "X=\$(date); echo hi # \"a \$(date) ; b\" ; cd $WTC_MAIN ; echo y > out.log" "$WTC_WT"
+assert_deny 'write-confinement (#1048) guard: retained comment span crossing a line; cd <main>' \
+    "X=\$(date); echo hi # \"a \$(date)${_NL1048}true ; cd $WTC_MAIN ; echo \"\$(date)\"\" ; echo y > out.log" "$WTC_WT"
+assert_deny 'write-confinement (#1048) guard: interpreter-fed heredoc body; cd <main>' \
+    "bash <<'EOF'${_NL1048}echo \"a \$(date)${_NL1048}EOF${_NL1048}true ; cd $WTC_MAIN ; echo \"\$(date)\"\" ; echo y > out.log" "$WTC_WT"
+assert_deny 'write-confinement (#1048) guard: unquoted-delimiter heredoc body; cd <main>' \
+    "cat <<EOF${_NL1048}echo \"a \$(date)${_NL1048}EOF${_NL1048}true ; cd $WTC_MAIN ; echo \"\$(date)\"\" ; echo y > out.log" "$WTC_WT"
+
+# The stash-scope consumer reads the same command positions.
+assert_allow 'stash-scope (#1048): echo "$(date) ; x" ; stash recovery in the worktree' \
+    'echo "$(date) ; x" ; git stash pop' "$WTC_WT"
+assert_allow 'stash-scope (#1048): stash recovery in the worktree before cd <main>' \
+    "echo \"\$(date) ; x\" ; git stash pop${_NL1048}cd $WTC_MAIN" "$WTC_WT"
+assert_ask 'stash-scope (#1048) control: unresolvable command word still asks' \
+    'X=y; $X; git stash pop' "$WTC_WT"
+assert_ask 'stash-scope (#1048) control: cd <main> after the string still asks' \
+    "echo \"\$(date) ; x\" ; cd $WTC_MAIN; git stash pop" "$WTC_WT"
+unset _U1048 _C1048 _NL1048
+
 # ---- (d) Quoting subtleties: dequote_expandable() must refuse any token
 # ---- where bash would NOT expand the `$`, or where a backtick hides a
 # ---- component the guard cannot see. ----
@@ -9885,6 +10017,7 @@ for _c633 in 'env git reset --hard' 'command git push --force origin feature/wor
 done
 assert_fo612 allow - 'repo#633 control (cwd=worktree): detached recovery via env stays allowed' \
     "$P612" "$F612_WT" 'env git reset --hard origin/main'
+
 unset _w633 _c633
 rm -rf "$F612_BASE"
 echo ""

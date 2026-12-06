@@ -1929,6 +1929,55 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # legacy inline split; its consumers are the three command-word parsers, where
 # the split costs no token integrity this change needs to restore.
 #
+# SEPARATORS INSIDE AN ACTIVE SPAN (#1048)
+# ----------------------------------------
+# "Keep separators ACTIVE inside a substitution-bearing span" is a safety
+# floor for the scans that read the segments (a smuggled `; <destructive cmd>`
+# between two substitutions of one string must stay visible). It is NOT a
+# statement about where bash starts a command: in `echo "$(date) ; x"` the `;`
+# is quoted data, and the text qsplit() cuts off after it (` x" `) is the tail
+# of a word, not a command. The cwd trackers did read it as one. `x"` ends
+# inside an open quote, cmdword_static() reported CMDW_UNKNOWN, and every
+# LATER segment of the command was judged against an unknown cwd — a relative
+# write into the acting worktree failed closed with unknown-cwd, and the
+# `&&` chain `cd /tmp && echo "$(date) ; x" && echo y > f` read as a list that
+# had already ended.
+#
+# For QS_MARK callers the cut is therefore reported with its own kind letter:
+# Q instead of S / A / O / P / B / R. The segmentation is byte-for-byte what
+# it always was, and callers that leave QS_MARK unset see the old output. A Q
+# segment begins inside an open quote and has no command position, so the
+# cwd trackers skip the command-word classification for it and treat it as
+# transparent for the control-flow context. Everything else about the segment
+# is unchanged: the write idioms in its live tail (the redirection that
+# follows the closing quote) are still scanned.
+#
+# The report is only made where the open quote is known to be a real one, and
+# elsewhere the cut keeps its plain kind, which is exactly the pre-#1048
+# behaviour:
+#   - a span that opened inside a shell COMMENT is never trusted. The comment
+#     stripper keeps the rest of a command that already contains a
+#     substitution or a heredoc, so a stray quote in a trailing comment can
+#     open a span here that bash never opens; the text after the comment line
+#     is live code whose cd must stay tracked;
+#   - a span is trusted only on the line where it opened. The same stray quote
+#     inside a heredoc body (an interpreter-fed body stays visible to
+#     extract_write_targets(), #5351) opens a span whose later cuts sit on
+#     live lines.
+# Both conditions are evaluated in this walk alone (a `#` at a word start
+# outside any active span; a line break since the opener). They can only
+# WITHHOLD a Q report, never add one, so an input this lexer and bash disagree
+# about keeps the verdict it had before #1048.
+#
+# NOT COVERED: a segment that begins at an embedded newline INSIDE an open
+# span (`echo "$(date)` + newline + `rest" ; echo hi > f`, the tail of the
+# recommended `--body "$(cat <<'EOF' … EOF` + newline + `)"` idiom) is cut by
+# split(), not by qsplit(), and is still classified (#1097). The line-break
+# rule above is what keeps that case from being reportable: an open span that
+# has crossed a line cannot be told from the stray-quote shapes. ml_segment()
+# makes no such report yet, so parse_force_ops() still classifies these tails
+# (#1076).
+#
 # Shared as a single awk source string so the three parsers cannot drift.
 # =============================================================================
 _QSPLIT_AWK='
@@ -2095,13 +2144,21 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pc, aqk, anl, qk) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
     n = length(s)
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
+    # repo#1048 (QS_MARK callers only; the segmentation below is unchanged).
+    # cmt: a word-initial unquoted `#` has opened a shell comment on the
+    # current line. aqk: the OUTERMOST open active span may report its cuts as
+    # kind Q. anl: that span has crossed a line break since it opened. See the
+    # SEPARATORS INSIDE AN ACTIVE SPAN note in the header.
+    cmt = 0
+    aqk = 0
+    anl = 0
     subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
     while (i <= n) {
@@ -2117,6 +2174,19 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             acn--
             i++
             continue
+        }
+        # repo#1048: a line break ends a comment, and inside an active span it
+        # also ends the assurance that a later cut still sits on the opener
+        # line. A `#` at a word start (line start, or after a blank or shell
+        # metacharacter -- the set ml_segment() uses) opens a comment, but
+        # only outside an active span: inside a double-quoted string it is
+        # literal text.
+        if (c == "\n") {
+            cmt = 0
+            if (acn > 0) anl = 1
+        } else if (acn == 0 && c == "#" && !cmt) {
+            pc = (i > 1) ? substr(s, i - 1, 1) : "\n"
+            if (pc ~ /[ \t\n;&|()<>]/) cmt = 1
         }
         # A BACKSLASH-ESCAPED quote (`\"`) is literal text, not a span opener
         # (#113). Opening a span there let an escaped quote AFTER an active span
@@ -2175,6 +2245,10 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
                 # whose partner lies past that span-s close. Both are confined to
                 # odd-quote-count input the shell will not parse — see the KNOWN
                 # LIMIT block in ml_segment().
+                if (index(substr(s, i, ci - i + 1), "\n")) {
+                    cmt = 0
+                    if (acn > 0) anl = 1
+                }
                 out = out substr(s, i, ci - i + 1)
                 i = ci + 1
                 continue
@@ -2194,7 +2268,14 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             # therefore share the fix so they cannot drift.
             out = out c
             tc = trusted_close(s, n, ci, qc, DQ, sdep, sdep[i])
-            if (tc > 0) acs[++acn] = tc
+            if (tc > 0) {
+                # repo#1048: only the OUTERMOST active span can hold a cut of the
+                # outer stream (a nested one sits inside a substitution, whose
+                # separators are never emitted), and it is trusted to report
+                # kind Q only when no comment is open where it opened.
+                if (acn == 0) { aqk = !cmt; anl = 0 }
+                acs[++acn] = tc
+            }
             i++
             continue
         }
@@ -2218,20 +2299,35 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         # back, as a marker byte (ENQ) plus one kind letter at the start of
         # the segment the separator introduces: S ; A && O || P | B & R a
         # redirection ampersand (2>&1, &>f) that is not a separator at all.
-        # Every other caller leaves QS_MARK unset and sees the old output.
-        if (c == ";") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "S" : ""); i++; continue }
+        # Q (repo#1048) replaces all of those for a separator emitted INSIDE a
+        # trusted active quoted span: bash reads it as quoted data, so the
+        # segment it introduces begins inside an open quote and has no
+        # command position. aqk/anl are set where the outermost span opens
+        # and at each line break; both are 0 for a span that opened inside a
+        # comment or has already crossed a line, whose cuts keep their plain
+        # kind. Every other caller leaves QS_MARK unset and sees the old
+        # output.
+        qk = (QS_MARK && acn > 0 && aqk && !anl)
+        if (c == ";") { out = out "\n" qmark("S", qk); i++; continue }
         if (c == "&") {
-            if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "A" : ""); i += 2; continue }
-            out = out "\n" (QS_MARK ? sprintf("%c", 5) ((substr(s, i - 1, 1) ~ /[<>]/ || substr(s, i + 1, 1) == ">") ? "R" : "B") : ""); i++; continue
+            if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n" qmark("A", qk); i += 2; continue }
+            out = out "\n" qmark((substr(s, i - 1, 1) ~ /[<>]/ || substr(s, i + 1, 1) == ">") ? "R" : "B", qk); i++; continue
         }
         if (c == "|") {
-            if (i < n && substr(s, i + 1, 1) == "|") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "O" : ""); i += 2; continue }
-            out = out "\n" (QS_MARK ? sprintf("%c", 5) "P" : ""); i++; continue
+            if (i < n && substr(s, i + 1, 1) == "|") { out = out "\n" qmark("O", qk); i += 2; continue }
+            out = out "\n" qmark("P", qk); i++; continue
         }
         out = out c
         i++
     }
     return out subst_inner(s, sdep, sq)
+}
+# qmark(kind, qk) -- repo#1048. The bytes qsplit() puts in front of the segment
+# a separator introduces when QS_MARK is set: the marker byte plus the kind
+# letter, or Q instead of that letter while qk is set.
+function qmark(kind, qk) {
+    if (!QS_MARK) return ""
+    return sprintf("%c", 5) (qk ? "Q" : kind)
 }
 '
 
@@ -7839,7 +7935,9 @@ resolve_stash_cwd() {
             # cwd UNKNOWN -- the caller then asks rather than judging a stale
             # cwd. Relative cd / -C / --git-dir from UNKNOWN stay unknown
             # (they are prefixed with the sentinel, which the caller detects).
-            cdk = cd_seg_class(seg)
+            # repo#1048: a Q segment begins inside an open quoted span and has
+            # no command position to classify.
+            cdk = (SK[i] == "Q") ? "" : cd_seg_class(seg)
             if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK; continue }
             if (cdk == "cd") {
                 if (flow_cd(kb, flow_next_kind(SK, i, n))) { curcwd = UNK; continue }
@@ -8726,7 +8824,10 @@ function cmdw_unmask(s) {
 # Segment KINDS (what separator introduced a segment): N start/newline,
 # S semicolon, A and-and, O or-or, P pipe, B background ampersand, R a
 # redirection ampersand (2>&1 or &>f, not a separator), H a command
-# substitution head (runs in a subshell, never alters the cwd flow).
+# substitution head (runs in a subshell, never alters the cwd flow), Q a
+# separator inside an open quoted span (repo#1048: quoted data for bash, so
+# the segment is the tail of the command before it and not a boundary; only
+# qsplit() reports it -- ml_segment() has no such report yet, #1076).
 # qsplit() hands them over as an ENQ byte plus a letter when QS_MARK is set;
 # ml_segment() hands over separator offsets, see flow_ml_kinds().
 #
@@ -8763,7 +8864,7 @@ function flow_ml_kinds(buf, n, K,   k, p, ch, nx, pv) {
 # past redirection fragments. "" at the end of the command.
 function flow_next_kind(K, i, n,   j) {
     for (j = i + 1; j <= n; j++) {
-        if (K[j] == "R") continue
+        if (K[j] == "R" || K[j] == "Q") continue
         if (K[j] == "H") return ""
         return K[j]
     }
@@ -8776,10 +8877,12 @@ function flow_next_kind(K, i, n,   j) {
 # follows a list that changed directory (the branch runs only when that
 # change failed). `|| exit` is the one recovery whose cwd is proven: the
 # shell is gone before any later segment runs. FL_EFF is the effective kind.
+# A Q segment (repo#1048) is not a boundary at all: it changes nothing here
+# and the next segment sees the state the segment before it left.
 function flow_begin(kind, seg,   r) {
     r = 0
     FL_EFF = kind
-    if (kind == "H") return 0
+    if (kind == "H" || kind == "Q") return 0
     if (seg ~ /^[ \t]*$/) {
         if (kind == "A" || kind == "O" || kind == "P") FL_CARRY = kind
         return 0
@@ -8854,7 +8957,10 @@ cmd_has_unproven_cwd_change() {
     function scan_segments(text,   n, segs, i, seg, k) {
         n = split(text, segs, "\n")
         for (i = 1; i <= n; i++) {
-            seg = segs[i]
+            seg = flow_unmark(segs[i])
+            # repo#1048: a segment cut off inside an open quoted span has no
+            # command position (qsplit() reports the cut as kind Q).
+            if (FL_KIND == "Q") continue
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
@@ -8868,6 +8974,7 @@ cmd_has_unproven_cwd_change() {
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         HSEP = sprintf("%c", 30)
+        QS_MARK = 1
         bad = scan_segments(mask_ws(qsplit(buf)))
         nh = split(subst_heads(buf, HSEP), heads, HSEP)
         for (h = 2; h <= nh && !bad; h++) bad = scan_segments(mask_ws(heads[h]))
@@ -11694,7 +11801,12 @@ extract_write_targets() {
             # recognizer (see COMMAND-WORD RECOGNITION further down). The
             # naive `NAME=[^ \t]*` strip splits `X=$(basename $F) cmd` inside
             # the substitution; skip_assign_words() does not.
-            cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            # repo#1048: a Q segment begins inside an open quoted span, so it
+            # has no command position to classify -- its first word is the
+            # tail of a word the previous segment opened (` x" `), which the
+            # recognizer can only report as unknown. The write idioms of the
+            # segment are still scanned below.
+            cdk = (SK[i] == "Q") ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CDW_ARG : ""
 
