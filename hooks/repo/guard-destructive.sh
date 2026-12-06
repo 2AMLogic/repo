@@ -6217,21 +6217,28 @@ fi
 # because both are "<word> halt".
 #
 # So we segment-parse instead, mirroring extract_rm_targets(): split the command
-# on ; | & && || and newline, strip a leading sudo/env wrapper from each segment,
-# and deny only when a segment's *command word* (first token) is exactly a
-# lifecycle word — or is `az`/`gcloud` with a `delete` subcommand token. This
-# distinguishes `sudo halt` (command word = halt) from `will halt` (command word
-# = echo/other) and from `--instance-initiated-shutdown-behavior` (not a command
-# word at all). The scan runs against COMMAND_NO_COMMENT so a lifecycle/cloud
-# word sitting in a trailing comment is already gone. The catastrophic
-# ALWAYS_BLOCK scan above still reads the raw string for the symbolic patterns
-# (rm -rf /, the fork bomb, curl|sh) that are not prose-prone (#3584).
+# on ; | & && || and newline, peel the leading sudo/env wrappers from each
+# segment, and deny only when a segment's *command word* (first token) is
+# exactly a lifecycle word — or is `az`/`gcloud` with a `delete` subcommand
+# token. This distinguishes `sudo halt` (command word = halt) from `will halt`
+# (command word = echo/other) and from
+# `--instance-initiated-shutdown-behavior` (not a command word at all). The scan
+# runs against COMMAND_NO_COMMENT so a lifecycle/cloud word sitting in a
+# trailing comment is already gone. The catastrophic ALWAYS_BLOCK scan above
+# still reads the raw string for the symbolic patterns (rm -rf /, the fork
+# bomb, curl|sh) that are not prose-prone (#3584).
+#
+# A `<( … )` / `>( … )` process substitution is a shell of its own that the
+# outer command never sees, so each live body is segmented and judged like a
+# command line of its own; quoted, commented and heredoc-body text stays data
+# (issue #1045).
 # =============================================================================
 lifecycle_or_cloud_reason() {
     # Emit a deny reason (one per line) for every segment whose command word is a
-    # system-lifecycle command or an az/gcloud delete. Portable awk only.
+    # system-lifecycle command or an az/gcloud delete — in the command itself and
+    # in the body of every process substitution it carries. Portable awk only.
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK"'
-    BEGIN { buf = "" }
+    BEGIN { buf = ""; LC_MAX_DEPTH = 32 }
     # Slurp the whole (possibly multi-line) command, then segment ONCE with the
     # shared quote-aware lexer (#71) so a multi-line quoted DATA literal whose
     # interior line is a lifecycle/cloud word (e.g. `halt`) is no longer mis-read
@@ -6240,31 +6247,287 @@ lifecycle_or_cloud_reason() {
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         if (!index(buf, "\n") && buf !~ /halt|reboot|poweroff|shutdown|init|az|gcloud/) exit
-        n = ml_segment(buf, segs)
+        lc_scan(buf, 1)
+    }
+    # lc_scan(text, depth) — judge `text` as a command line, then the body of
+    # every live process substitution in it (issue #1045).
+    #
+    # The segments come from the shared lexer, exactly as before, so the outer
+    # command is judged on the segments it always was. ml_segment() treats
+    # `<( … )` as ordinary word bytes, though: the segment `cat <(halt)` starts
+    # with `cat`, and splitting a body at its own separators leaves the close
+    # glued to the last token (` halt)`), so no body command word ever matched.
+    # The body is parsed by its own shell from scratch, so it is segmented here
+    # exactly like a command line of its own: the same lexer, the same heredoc
+    # and single-quote rules, the same wrapper peel in lc_judge(). Nesting needs
+    # no extra rule — segmenting a body finds its own inner substitutions.
+    #
+    # SAFETY DIRECTION. Only segments are ADDED to the ones judged before; none
+    # is removed or altered, so no existing verdict can be widened. A depth cap
+    # keeps a pathologically nested buffer inside the hook time budget; past it
+    # the command is refused rather than waved through, since what remains
+    # cannot be judged.
+    function lc_scan(text, depth,   nsegs, segs, masked, cnt, opens, closes, k, body) {
+        nsegs = ml_segment(text, segs)
+        lc_judge(segs, nsegs)
+        if (index(text, "<(") == 0 && index(text, ">(") == 0) return
+        # Blank the regions ml_segment() skipped as heredoc DATA, so the scan
+        # below cannot read a `<( … )` that is a heredoc body line.
+        masked = lc_mask_heredocs(text, nsegs)
+        cnt = lc_ps_spans(masked, opens, closes)
+        for (k = 1; k <= cnt; k++) {
+            body = substr(masked, opens[k] + 2, closes[k] - opens[k] - 2)
+            # A body without any of the words the pre-check looks for cannot
+            # hold one, at any depth: the word itself would have to be in it.
+            if (body !~ /halt|reboot|poweroff|shutdown|init|az|gcloud/) continue
+            # A body this deep is not judged; refuse rather than skip it.
+            if (depth >= LC_MAX_DEPTH) {
+                print "system lifecycle command: unresolved (process substitution nested " LC_MAX_DEPTH " or more deep)"
+                return
+            }
+            lc_scan(body, depth + 1)
+        }
+    }
+    # lc_mask_heredocs(text, nsegs) — `text` with every byte ml_segment() did
+    # NOT hand to a segment (a skipped heredoc body and its terminator line)
+    # replaced by a blank. Newlines are kept, so buffer indexes are unchanged.
+    # Reads the ml_segbeg[] / ml_segsep[] side channel of the ml_segment() call
+    # that returned `nsegs`, so it must run before any nested ml_segment().
+    #
+    # A heredoc ml_segment() does NOT skip stays visible here — the #84 unsafe
+    # carve-out (a bare delimiter whose body carries a substitution, or an
+    # interpreter opener) — exactly as it stays visible to the segment scan, so
+    # a `<( … )` line in such a body is judged. That is the conservative
+    # direction: bash never process-substitutes inside a heredoc body.
+    #
+    # KNOWN LIMIT, same family as #130: a STRAY quote in such a body can pair
+    # with an unrelated later quote, and a live `<( … )` between the two then
+    # reads as quoted data. A stray quote with no partner advances one
+    # character instead (lc_ps_spans()), so only the paired shape is affected.
+    function lc_mask_heredocs(text, nsegs,   n, out, k, from, to, gap) {
+        n = length(text)
+        out = ""
+        from = 1
+        for (k = 1; k <= nsegs; k++) {
+            to = (ml_segsep[k] > n) ? n : ml_segsep[k]
+            if (ml_segbeg[k] > from) {
+                gap = substr(text, from, ml_segbeg[k] - from)
+                gsub(/[^ \t\n]/, " ", gap)
+                out = out gap
+            }
+            out = out substr(text, ml_segbeg[k], to - ml_segbeg[k] + 1)
+            from = to + 1
+        }
+        if (from <= n) {
+            gap = substr(text, from)
+            gsub(/[^ \t\n]/, " ", gap)
+            out = out gap
+        }
+        return out
+    }
+    # lc_ps_spans(s, opens, closes) — the OUTERMOST live `<(` / `>(` process
+    # substitutions in `s`: returns how many, with opens[k] the index of the
+    # `<` / `>` and closes[k] that of its `)` (length(s) + 1 when unclosed, so
+    # the caller judges whatever was captured). A nested one stays inside the
+    # body text and is found when the caller scans that body.
+    #
+    # Quoting rules follow bash, the ones the write scan applies in
+    # extract_proc_subst() (repo#944): `<(` / `>(` is live ONLY when unquoted
+    # at its own shell level — the top level, or an unquoted region of `$( … )`,
+    # backticks or an enclosing process substitution. Inside single quotes,
+    # ANSI-C strings or double quotes it is literal data. `$(` and a backtick
+    # still expand inside double quotes and open a fresh unquoted level of their
+    # own; a plain `(` nests only inside one, so a subshell at the top level
+    # keeps no state.
+    #
+    # ANSI-C is recognised only behind an UNPAIRED dollar (repo#1005, row 5):
+    # `$$` expands to the PID and what follows is a plain single-quoted string,
+    # in which a backslash is an ordinary byte. Reading `$$S a\S S` as ANSI-C
+    # (S = the single quote this string cannot contain) kept the span open past
+    # the quote that really closes it and hid a live `<( … )` further on.
+    #
+    # A word-initial unquoted `#` at the TOP LEVEL of the buffer opens a comment
+    # to the end of the line. A `#` glued to the close of `<( … )` is part of
+    # the word — `cat <(a)#<(b)` runs both — so `)` is deliberately not a word
+    # start. Inside a `$( … )` or backtick span a `#` is NOT taken for a
+    # comment: its reach there is subtle (a backtick still closes its span),
+    # and leaving the text scannable can only add a body to judge, never hide
+    # one. A process substitution body is scanned as a buffer of its own, so
+    # the top-level rule applies inside it.
+    #
+    # `<<`, `<<<` and `>>` are consumed as redirection operators, so the `<` or
+    # `>` before a `(` in `<<( … )`, `<<<( … )` and `>>( … )` opens nothing —
+    # bash rejects all three as syntax errors.
+    function lc_ps_spans(s, opens, closes,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_open, cnt, lastq, j, SQ, DQ, BQ) {
+        SQ = sprintf("%c", 39)   # single quote
+        DQ = sprintf("%c", 34)   # double quote
+        BQ = sprintf("%c", 96)   # backtick
+        split("", opens)
+        split("", closes)
+        split("", kind)          # kind[k] — P `$( … )`, B backtick, S process substitution, p plain `( … )`
+        split("", qs)            # qs[k]  — the open quote character at depth k
+        qs[0] = ""
+        dep = 0
+        ps_dep = 0               # depth of the outermost process substitution being walked
+        ps_open = 0
+        cnt = 0
+        n = split(s, C, "")
+        # Index of the last single / double quote, so an unterminated one is
+        # recognised without a forward scan.
+        split("", lastq)
+        for (j = n; j >= 1 && (lastq[SQ] == 0 || lastq[DQ] == 0); j--) {
+            if ((C[j] == SQ || C[j] == DQ) && lastq[C[j]] == 0) lastq[C[j]] = j
+        }
+        i = 1
+        while (i <= n) {
+            c = C[i]
+            inq = qs[dep]
+            # Plain single-quoted span: a backslash is an ordinary byte, so the next single quote closes it.
+            if (inq == SQ) {
+                if (c == SQ) qs[dep] = ""
+                i++
+                continue
+            }
+            # ANSI-C string: a backslash escapes the single quote, nothing expands.
+            if (inq == "A") {
+                if (c == SQ && !bs_escaped(s, i)) qs[dep] = ""
+                i++
+                continue
+            }
+            # A backtick span closes at the next unescaped backtick whatever the inner text quotes.
+            if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
+                qs[dep] = ""
+                dep--
+                i++
+                continue
+            }
+            # Double-quoted span: `<(` and `>(` are literal data; only `$(` and a backtick open a level.
+            if (inq == DQ) {
+                if (!bs_escaped(s, i)) {
+                    if (c == DQ) { qs[dep] = ""; i++; continue }
+                    if (c == "$" && i < n && C[i + 1] == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i += 2; continue }
+                    if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
+                }
+                i++
+                continue
+            }
+            # Unquoted at this depth. Only syntax characters consult the backslash run.
+            if (c == "#" || c == "$" || c == SQ || c == DQ || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") {
+                if (bs_escaped(s, i)) { i++; continue }
+                if (c == "#" && dep == 0 && lc_word_start(s, i)) {
+                    while (i <= n && C[i] != "\n") i++
+                    continue
+                }
+                if (c == "$" && i < n && C[i + 1] == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i += 2; continue }
+                if (c == "$" && i < n && C[i + 1] == SQ && lc_ansi_prefix(s, i + 1) && lc_quote_closed(s, n, i + 1, SQ, 1, lastq[SQ])) {
+                    qs[dep] = "A"
+                    i += 2
+                    continue
+                }
+                # A quote opens a span only when its close lies ahead. An UNTERMINATED
+                # one advances a single character with the walk still live (#113, the
+                # rule ml_segment() applies): swallowing the remainder would hide a
+                # live `<( … )` after a stray quote sitting in heredoc data.
+                if (c == SQ || c == DQ) {
+                    if (lc_quote_closed(s, n, i, c, (c == DQ) ? 1 : 0, lastq[c])) qs[dep] = c
+                    i++
+                    continue
+                }
+                if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
+                if ((c == "<" || c == ">") && i < n && C[i + 1] == c) {
+                    i += (c == "<" && i + 2 <= n && C[i + 2] == "<") ? 3 : 2
+                    continue
+                }
+                if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
+                    dep++
+                    kind[dep] = "S"
+                    qs[dep] = ""
+                    if (ps_dep == 0) { ps_dep = dep; ps_open = i }
+                    i += 2
+                    continue
+                }
+                if (c == "(" && dep > 0) { dep++; kind[dep] = "p"; qs[dep] = ""; i++; continue }
+                if (c == ")" && dep > 0 && kind[dep] != "B") {
+                    if (dep == ps_dep) { cnt++; opens[cnt] = ps_open; closes[cnt] = i; ps_dep = 0 }
+                    dep--
+                    i++
+                    continue
+                }
+            }
+            i++
+        }
+        # Unclosed `<(` or `>(`: fail closed — the caller judges what was captured.
+        if (ps_dep > 0) { cnt++; opens[cnt] = ps_open; closes[cnt] = n + 1 }
+        return cnt
+    }
+    # lc_word_start(s, i) — a `#` at index i begins a word: at the start of the
+    # buffer, or right after a blank, a newline or a list operator.
+    function lc_word_start(s, i,   pc) {
+        if (i == 1) return 1
+        pc = substr(s, i - 1, 1)
+        return (pc == " " || pc == "\t" || pc == "\n" || pc == ";" || pc == "&" || pc == "|")
+    }
+    # lc_quote_closed(s, n, i, q, esc, last) — 1 when the quote `q` at index i
+    # has a close ahead of it in `s`; `last` is the index of the last `q` in
+    # `s`. `esc` is 1 for a double quote or an ANSI-C open (a backslash-escaped
+    # quote is literal text there) and 0 for a plain single quote (a backslash
+    # is an ordinary byte, so the next one always closes).
+    function lc_quote_closed(s, n, i, q, esc, last,   j, r) {
+        # No such quote after i at all: unterminated.
+        if (last <= i) return 0
+        # The last one is a real close for this kind of quote: terminated.
+        if (!esc || !bs_escaped(s, last)) return 1
+        # Only escaped candidates remain past i: look for one that is not.
+        j = i
+        while ((r = index(substr(s, j + 1), q)) > 0) {
+            j = j + r
+            if (!bs_escaped(s, j)) return 1
+        }
+        return 0
+    }
+    # lc_ansi_prefix(s, i) — 1 when the single quote at index i opens an ANSI-C
+    # string, i.e. an odd number of unescaped dollars sits right before it.
+    function lc_ansi_prefix(s, i,   p) {
+        for (p = i - 1; p > 0 && substr(s, p, 1) == "$" && !bs_escaped(s, p); p--) {}
+        return (i - 1 - p) % 2
+    }
+    # lc_judge(segs, n) — one line per segment whose command word is a
+    # system-lifecycle command or an az/gcloud delete.
+    function lc_judge(segs, n,    i, seg, stripped, m, toks, cmd, j) {
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
-            # Strip a leading `env` wrapper, then loop-strip the env flags and
-            # NAME=value assignments a shell resolves past before the command
-            # word, so `env FOO=bar halt` resolves to command word `halt` (not
-            # `FOO=bar`) and still denies. `env -i FOO=bar halt` and `env -u
-            # NAME halt` likewise resolve to `halt`. A bare `env halt` (no
-            # assignment) is unaffected — the loop matches nothing and leaves
-            # `halt` as the command word. Portable awk only (no GNU/BSD-specific
-            # escapes), consistent with extract_rm_targets(). (#3586)
-            if (sub(/^env([ \t]+|$)/, "", seg)) {
-                sub(/^[ \t]+/, "", seg)
-                stripped = 1
-                while (stripped) {
-                    stripped = 0
-                    if (sub(/^-u[ \t]+[^ \t]+([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                    if (sub(/^-i([ \t]+|$)/, "", seg))              { stripped = 1; continue }
-                    if (sub(/^--([ \t]+|$)/, "", seg))              { break }
-                    if (sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/, "", seg)) { stripped = 1; continue }
+            # Peel the `sudo` and `env` wrappers until none is left (issue
+            # #1045). Each used to be stripped exactly once, `sudo` before the
+            # env prelude, so `env FOO=1 sudo halt` resolved to the command word
+            # `sudo` once the assignments were gone. Both are plain exec
+            # wrappers — whatever they run is the next command word — so the
+            # peel repeats, and `sudo env FOO=1 sudo halt` resolves to `halt`.
+            stripped = 1
+            while (stripped) {
+                stripped = 0
+                if (sub(/^sudo[ \t]+/, "", seg)) stripped = 1
+                # Strip a leading `env` wrapper, then loop-strip the env flags and
+                # NAME=value assignments a shell resolves past before the command
+                # word, so `env FOO=bar halt` resolves to command word `halt` (not
+                # `FOO=bar`) and still denies. `env -i FOO=bar halt` and `env -u
+                # NAME halt` likewise resolve to `halt`. A bare `env halt` (no
+                # assignment) is unaffected — the loop matches nothing and leaves
+                # `halt` as the command word. Portable awk only (no GNU/BSD-specific
+                # escapes), consistent with extract_rm_targets(). (#3586)
+                if (sub(/^env([ \t]+|$)/, "", seg)) {
+                    sub(/^[ \t]+/, "", seg)
+                    stripped = 1
+                    while (1) {
+                        if (sub(/^-u[ \t]+[^ \t]+([ \t]+|$)/, "", seg)) continue
+                        if (sub(/^-i([ \t]+|$)/, "", seg)) continue
+                        if (sub(/^--([ \t]+|$)/, "", seg)) break
+                        if (sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/, "", seg)) continue
+                        break
+                    }
                 }
+                sub(/^[ \t]+/, "", seg)
             }
-            sub(/^[ \t]+/, "", seg)
             m = split(seg, toks, /[ \t]+/)
             if (m == 0) continue
             cmd = toks[1]

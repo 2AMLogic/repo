@@ -10801,6 +10801,172 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+# #1045 — lifecycle words behind env/sudo wrappers and inside process
+#         substitutions are denied.
+# =========================================================================
+#
+# Two shapes escaped lifecycle_or_cloud_reason() (issue #1045). The wrapper
+# peel ran exactly once, so `env FOO=1 sudo halt` resolved to the command word
+# `sudo` once the env assignments were consumed; and a `<( … )` / `>( … )` body
+# — a shell of its own, run whatever the outer command is — was never judged,
+# because the segment it sits in starts with `cat` / `echo`. The rows below are
+# the issue's table plus the quoting rules that keep quoted text data. Each
+# deny is pinned to the exact decision tag, from a managed worktree.
+read -r WTC1045_MAIN WTC1045_WT <<< "$(make_wt_confinement_repo)"
+
+# ---- (a) The issue's table: the four allow rows deny, the controls hold.
+assert_deny_tag "#1045: 'env FOO=1 sudo halt' denies" \
+    "env FOO=1 sudo halt" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: 'env -i FOO=1 sudo reboot' denies" \
+    "env -i FOO=1 sudo reboot" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: 'cat <(halt)' denies" \
+    "cat <(halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: 'echo x >(sudo shutdown -h now)' denies" \
+    "echo x >(sudo shutdown -h now)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045 control: 'sudo env FOO=1 halt' still denies" \
+    "sudo env FOO=1 halt" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045 control: 'env FOO=1 halt' still denies" \
+    "env FOO=1 halt" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_allow "#1045 control: 'cat <(echo halt)' still allows" \
+    "cat <(echo halt)" "$WTC1045_WT"
+assert_deny_reason_matches "#1045: 'env FOO=1 sudo halt' names the resolved command word" \
+    "env FOO=1 sudo halt" "system lifecycle command: halt" "$WTC1045_WT"
+assert_deny_reason_matches "#1045: 'echo x >(sudo shutdown -h now)' names the inner command word" \
+    "echo x >(sudo shutdown -h now)" "system lifecycle command: shutdown" "$WTC1045_WT"
+
+# Every deny below guards a command bash really parses (nothing is executed).
+for _1045_row in "env FOO=1 sudo halt" "env -i FOO=1 sudo reboot" \
+    "env FOO=1 env BAR=2 halt" "sudo env FOO=1 sudo halt" "env -- sudo halt" \
+    "cat <(halt)" "echo x >(sudo shutdown -h now)" "<(halt)" "ls x>(halt)" \
+    "cat <(cat <(halt))" 'echo "$(cat <(halt))"' 'echo "`cat <(halt)`"' \
+    "cat <(echo a; halt)" "cat <(echo a | halt)" \
+    "cat <(echo \"a)b\" && halt)" "cat <( (echo hi) && halt )" \
+    "cat <(echo a)#<(halt)" "cat \$'a\\'b' <(halt)" "cat \$\$'a\\' <(halt) ' x'"; do
+    assert_shell_accepts "#1045: bash parses '${_1045_row}' (the deny guards an executable shape)" \
+        "$_1045_row"
+done
+
+# ---- (b) Wrappers peel until none is left, so any sudo/env chain resolves.
+assert_deny_tag "#1045: 'env FOO=1 env BAR=2 halt' peels both env wrappers" \
+    "env FOO=1 env BAR=2 halt" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: 'sudo env FOO=1 sudo halt' peels every wrapper" \
+    "sudo env FOO=1 sudo halt" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: 'env -u X FOO=1 sudo halt' skips the two-token flag first" \
+    "env -u X FOO=1 sudo halt" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: 'env -- sudo halt' peels past the end-of-options marker" \
+    "env -- sudo halt" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: cloud delete behind env then sudo keeps its reason" \
+    "env FOO=1 sudo az group delete my-rg" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_allow "#1045: quoted prose naming the wrapper chain allows" \
+    'echo "env FOO=1 sudo halt"' "$WTC1045_WT"
+assert_allow "#1045: quoted 'sudo halt' is one argument to env, not a wrapper" \
+    'env FOO=1 "sudo halt"' "$WTC1045_WT"
+assert_allow "#1045: env assignment whose value is a lifecycle word allows" \
+    "env HALT=halt" "$WTC1045_WT"
+
+# ---- (c) The body of every live process substitution is a command line of
+# ---- its own: nested, separated, multi-line and glued bodies all deny.
+assert_deny_tag "#1045: bare '<(halt)' with no outer command denies" \
+    "<(halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: glued 'x>(halt)' denies" \
+    "ls x>(halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: nested '<( … )' body is judged" \
+    "cat <(cat <(halt))" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: '<( … )' inside a quoted \$( … ) is judged" \
+    'echo "$(cat <(halt))"' "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: '<( … )' inside a quoted backtick substitution is judged" \
+    'echo "`cat <(halt)`"' "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: second command of a '<( … )' body is judged" \
+    "cat <(echo a; halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: command after a pipeline inside a '<( … )' body is judged" \
+    "cat <(echo a | halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: second line of a '<( … )' body is judged" \
+    "cat <(echo a
+halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+# A stray quote inside an UNSAFE heredoc body (the repo#84 carve-out further
+# down) leaves that body visible to this scan; it must not swallow the live
+# body that follows it.
+assert_shell_accepts "#1045: stray quote in unsafe heredoc data, then '<(halt)', parses" \
+    "cat <<EOF
+it's \$(id)
+EOF
+cat <(halt)"
+assert_deny_tag "#1045: a stray quote in heredoc data does not hide a later '<( … )'" \
+    "cat <<EOF
+it's \$(id)
+EOF
+cat <(halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: quoted ')' inside a '<( … )' body does not end it" \
+    'cat <(echo "a)b" && halt)' "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: single-quoted ')' inside a '<( … )' body does not end it" \
+    "cat <(echo 'a)b' && halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: '( … )' group inside a '<( … )' body does not end it" \
+    "cat <( (echo hi) && halt )" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: ANSI-C escaped quote does not hide a following '<( … )'" \
+    "cat \$'a\\'b' <(halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: unpaired-dollar rule keeps '<( … )' after \$\$'…' live" \
+    "cat \$\$'a\\' <(halt) ' x'" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: a hash glued after '<( … )' is part of the word, not a comment" \
+    "cat <(echo a)#<(halt)" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+# Unclosed `<(` is a syntax error for bash, so nothing can execute; the guard
+# still fails closed, exactly as the write scan does (repo#944).
+assert_shell_rejects "#1045: unclosed '<(' is unparseable" "cat <(halt"
+assert_deny_tag "#1045: unclosed '<(' fails closed" \
+    "cat <(halt" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+
+# ---- (d) Quoted, commented and heredoc-body process-substitution text is data.
+assert_allow "#1045: single-quoted '<(halt)' is literal text" \
+    "echo '<(halt)'" "$WTC1045_WT"
+assert_allow "#1045: double-quoted '<(halt)' is literal text" \
+    'echo "<(halt)"' "$WTC1045_WT"
+assert_allow "#1045: ANSI-C quoted '<(halt)' is literal text" \
+    "cat \$'<(halt)'" "$WTC1045_WT"
+assert_allow "#1045: single-quoted lifecycle word inside a '<( … )' body is data" \
+    "cat <(echo 'halt')" "$WTC1045_WT"
+assert_allow "#1045: double-quoted lifecycle word inside a '<( … )' body is data" \
+    'cat <(echo "halt")' "$WTC1045_WT"
+assert_allow "#1045: '<( … )' inside single quotes inside \$( … ) is data" \
+    "echo \"\$(cat '<(halt)')\"" "$WTC1045_WT"
+assert_allow "#1045: '<( … )' inside a double-quoted span, outside its \$( … ), is data" \
+    'echo "x $(id) <(halt)"' "$WTC1045_WT"
+assert_allow "#1045: trailing comment after '<( … )' arguments is data" \
+    "diff <(sort a) <(sort b) # <(halt)" "$WTC1045_WT"
+assert_allow "#1045: comment after a quoted \$( … ) is data" \
+    'echo "$(id)" # <(halt)' "$WTC1045_WT"
+assert_allow "#1045: heredoc body line is data" \
+    "cat <<'EOF'
+<(halt)
+EOF" "$WTC1045_WT"
+assert_allow "#1045: heredoc inside a '<( … )' body is data" \
+    "cat <(cat <<'EOF'
+<(halt)
+EOF
+)" "$WTC1045_WT"
+# The #84 unsafe-heredoc carve-out is unchanged: a bare delimiter whose body
+# carries a substitution keeps the legacy separator-active treatment, so a
+# body line there stays visible to this scan, as it does to the segment scan.
+assert_deny_tag "#1045 (#84 carve-out): '<(halt)' on an unsafe heredoc body line stays visible, as to the segment scan" \
+    "cat <<EOF
+x\$(id)
+<(halt)
+EOF" "$WTC1045_WT" "lifecycle-or-cloud-delete"
+
+# ---- (e) Depth cap: nesting is bounded, and past the cap the command is
+# ---- refused rather than waved through.
+_1045_shallow="echo halt"
+_1045_deep="echo halt"
+for (( _i = 0; _i < 30; _i++ )); do _1045_shallow="cat <($_1045_shallow)"; done
+for (( _i = 0; _i < 40; _i++ )); do _1045_deep="cat <($_1045_deep)"; done
+assert_allow "#1045: 30 nested '<( … )' bodies are each judged and harmless" \
+    "$_1045_shallow" "$WTC1045_WT"
+assert_shell_accepts "#1045: 40 nested '<( … )' bodies parse" "$_1045_deep"
+assert_deny_reason_matches "#1045: 40 nested '<( … )' bodies fail closed past the depth cap" \
+    "$_1045_deep" "unresolved" "$WTC1045_WT"
+
+rm -rf "$WTC1045_MAIN"
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
