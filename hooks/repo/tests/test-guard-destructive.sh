@@ -5680,6 +5680,68 @@ assert_deny_tag "issue #935: echo 'a \`b' 'c\`' \"\$(echo x><main>/evil.sh)\" de
 assert_deny_tag "issue #935 control: echo 'a' 'b' \$(cp /tmp/src.txt <main>>out) denies" \
     "echo 'a' 'b' \$(cp /tmp/src.txt $WTC_MAIN>out)" "$WTC_WT" "worktree-write-confinement"
 
+# ---- Issue #935 review round 3: process-substitution integration (#944),
+# ---- glued IO_NUMBER after subshell parens, and phantom-depth / quoted-paren
+# ---- state-machine regressions.
+# 1. Glued `>` inside `<(...)` / `>(...)` process-substitution bodies (#944 merge).
+assert_deny_tag "issue #935: cat <(echo hi><main>/evil.sh) (glued > inside proc subst) denies" \
+    "cat <(echo hi>$WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: cat <(cp /tmp/src.txt <main>>out) (glued > inside proc subst) denies" \
+    "cat <(cp /tmp/src.txt $WTC_MAIN>out)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: ls /tmp/x>(tee <main>/evil.sh) denies" \
+    "ls /tmp/x>(tee $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+# 2. Single-`>` `>(` is a word expansion, not a redirect, and `<(...)`/`>(...)` keep the word open.
+assert_deny_tag "issue #935: cp /tmp/src.txt <main>/x>(true) (word-attached proc subst) denies" \
+    "cp /tmp/src.txt $WTC_MAIN/x>(true)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: mv /tmp/src.txt <main>/x>(true) (word-attached proc subst) denies" \
+    "mv /tmp/src.txt $WTC_MAIN/x>(true)" "$WTC_WT" "worktree-write-confinement"
+assert_allow "issue #935 benign: cp /tmp/src.txt /tmp/dst>(true) from main cwd allows" \
+    "cp /tmp/src.txt /tmp/dst>(true)" "$WTC_MAIN"
+assert_deny_tag "issue #935: echo <(true)2><main>/evil.sh (digits after proc subst are not IO_NUMBER) denies" \
+    "echo <(true)2>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo >(true)2><main>/evil.sh (digits after proc subst are not IO_NUMBER) denies" \
+    "echo >(true)2>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo 2>(true)><main>/evil.sh (digits before proc subst are not IO_NUMBER) denies" \
+    "echo 2>(true)>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo 2<(true)><main>/evil.sh (digits before proc subst are not IO_NUMBER) denies" \
+    "echo 2<(true)>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: <(true) [[ a><main>/evil.sh ]] (proc subst leaves command position) denies" \
+    "<(true) [[ a>$WTC_MAIN/evil.sh ]]" "$WTC_WT" "worktree-write-confinement"
+# 3. IO_NUMBER glued directly after subshell `(` or `)`, and digit redirect filename before `>`.
+assert_deny_tag "issue #935: (2><main>/evil.sh) (IO_NUMBER glued to subshell opener) denies" \
+    "(2>$WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: (2>><main>/evil.sh) (append IO_NUMBER glued to subshell opener) denies" \
+    "(2>>$WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: (echo err >&2)2><main>/evil.sh (IO_NUMBER glued to subshell closer) denies" \
+    "(echo err >&2)2>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: ((echo err >&2))2><main>/evil.sh (IO_NUMBER glued after ))) denies" \
+    "((echo err >&2))2>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: ((1+1))2><main>/evil.sh (IO_NUMBER glued after arith closer) denies" \
+    "((1+1))2>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_allow "issue #935 benign: ((2>1)) stays arithmetic comparison from main cwd" \
+    "((2>1))" "$WTC_MAIN"
+assert_deny_tag "issue #935: echo x>2><main>/evil.sh (digit redirect filename is not IO_NUMBER) denies" \
+    "echo x>2>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo x>>2><main>/evil.sh (digit append filename is not IO_NUMBER) denies" \
+    "echo x>>2>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+# 4. Phantom subst_depth baseline across single quotes and quoted/escaped parens in gt_arith_close().
+assert_deny_tag "issue #935: echo '\$( ' \"\$(echo \"a'b\" \$(echo x><main>/evil.sh))\" denies" \
+    "echo '\$( ' \"\$(echo \"a'b\" \$(echo x>$WTC_MAIN/evil.sh))\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo '\$( ' \"\$(echo \"a'b\" \$(cp /etc/hostname <main>>/dev/null))\" denies" \
+    "echo '\$( ' \"\$(echo \"a'b\" \$(cp /etc/hostname $WTC_MAIN>/dev/null))\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo 'a \$(b' \"'\" \")\" && echo x><main>/evil.sh denies" \
+    "echo 'a \$(b' \"'\" \")\" && echo x>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: true 'a \$(b' \"'\" \")\" && cp /etc/hostname <main>>/dev/null denies" \
+    "true 'a \$(b' \"'\" \")\" && cp /etc/hostname $WTC_MAIN>/dev/null" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: ((echo '))'; echo x><main>/evil.sh); true) denies" \
+    "((echo '))'; echo x>$WTC_MAIN/evil.sh); true)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: ((echo \"))\" x><main>/evil.sh); true) denies" \
+    "((echo \"))\" x>$WTC_MAIN/evil.sh); true)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: ((echo \\)\\); echo x><main>/evil.sh); true) denies" \
+    "((echo \\)\\); echo x>$WTC_MAIN/evil.sh); true)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: ((echo \${x:-))}; echo x><main>/evil.sh); true) denies" \
+    "((echo \${x:-))}; echo x>$WTC_MAIN/evil.sh); true)" "$WTC_WT" "worktree-write-confinement"
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)
