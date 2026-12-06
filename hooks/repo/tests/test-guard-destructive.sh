@@ -10928,6 +10928,238 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: unrecognized heredoc openers (#1023) ---${NC}"
+# =========================================================================
+#
+# `cat <<3`, `cat <<EOF.x` and `cat <<\EOF` are real heredoc openers, but
+# heredoc_delim_at() read the delimiter as a bare `[A-Za-z0-9_]+` word: a bare
+# digit word was refused as a likely arithmetic shift, `EOF.x` was truncated to
+# `EOF` (no line equals that, so the block read as unterminated), and `\EOF`
+# yielded no word at all. No body was masked, so a double quote in the body
+# opened a span that swallowed the real write after the terminator:
+#
+#     cat <<3
+#     x "
+#     3
+#     cp /tmp/src.txt <main>/e.sh; echo '"'
+#
+# bash runs the cp, and the guard ALLOWed it, while the same command with a
+# plain `<<EOF` opener denied. The delimiter is now read as one complete shell
+# word (quote removal, punctuation and a leading digit included), and a `<<`
+# inside arithmetic context is a left shift, never an opener.
+#
+# Every command is issued from the managed worktree's cwd. <main> is the
+# primary checkout and <wt> the worktree itself; only the destination changes
+# between an allow row and its deny twin.
+read -r WTC1023_MAIN WTC1023_WT <<< "$(make_wt_confinement_repo)"
+WTC1023_MAIN_PHYS="$(cd "$WTC1023_MAIN" && pwd -P)"
+
+# The reported shape: the heredoc, then the write and the quote that balances
+# the one in the body.
+_WTC1023_CLOSE="echo \"'\""   # -> echo '"'
+_wtc1023_cmd() { # OPENER BODY TERMINATOR DEST -> command text
+    printf '%s\n%s\n%s\ncp /tmp/src.txt %s; %s' "$1" "$2" "$3" "$4" "$_WTC1023_CLOSE"
+}
+
+# _wtc1023_check DESCRIPTION CMD deny|allow [TARGET] -- run from the worktree
+# cwd. A deny must be the plain containment decision: the decision-log tag is
+# `worktree-write-confinement` and the reason names TARGET (as written, or its
+# symlink-resolved form, which macOS reports). An allow must be no decision.
+_wtc1023_check() {
+    local description="$1" cmd="$2" want="$3" target="${4:-}"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$WTC1023_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$logdir"
+    if [[ "$want" == "allow" ]]; then
+        if [[ -z "$decision" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $description"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: $description"
+            echo -e "       Command: $cmd"
+            echo -e "       Expected: allow (no decision)"
+            echo -e "       Got: $decision / tag '$tag' / $reason"
+        fi
+        return 0
+    fi
+    local target_phys="${target/#$WTC1023_MAIN/$WTC1023_MAIN_PHYS}"
+    if [[ "$decision" == "deny" && "$tag" == "worktree-write-confinement" ]] && \
+       { [[ "$reason" == *"write to '$target'"* ]] || [[ "$reason" == *"write to '$target_phys'"* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny / tag 'worktree-write-confinement' / reason naming '$target'"
+        echo -e "       Got: '$decision' / tag '$tag' / $reason"
+    fi
+}
+
+# ---- The reported shape, per delimiter spelling: the write after the body
+# ---- denies naming its target, and the same heredoc with a worktree-local
+# ---- write allows. bash parses every one of these, so each deny guards a
+# ---- write that really executes.
+_WTC1023_OPENERS=(
+    "digit delimiter|cat <<3|3"
+    "punctuation delimiter|cat <<EOF.x|EOF.x"
+    "backslash-quoted delimiter|cat <<\\EOF|EOF"
+    "partly quoted delimiter|cat <<E\"O\"F|EOF"
+    "slash in the delimiter|cat <<x/y|x/y"
+    "dash form with a digit delimiter|cat <<-3|3"
+    "spaced digit delimiter|cat << 3|3"
+    "bare word delimiter (control)|cat <<EOF|EOF"
+)
+for _wtc1023_row in "${_WTC1023_OPENERS[@]}"; do
+    _wtc1023_label="${_wtc1023_row%%|*}"
+    _wtc1023_rest="${_wtc1023_row#*|}"
+    _wtc1023_opener="${_wtc1023_rest%%|*}"
+    _wtc1023_term="${_wtc1023_rest##*|}"
+    _wtc1023_cmd="$(_wtc1023_cmd "$_wtc1023_opener" 'x "' "$_wtc1023_term" "$WTC1023_MAIN/e.sh")"
+    assert_shell_accepts "#1023: bash parses the reported shape with a $_wtc1023_label, so the deny guards a real write" \
+        "$_wtc1023_cmd"
+    _wtc1023_check "#1023: a quote in the body of a $_wtc1023_label heredoc no longer hides the write after it" \
+        "$_wtc1023_cmd" deny "$WTC1023_MAIN/e.sh"
+    _wtc1023_check "#1023: the same $_wtc1023_label heredoc with a worktree-local write allows" \
+        "$(_wtc1023_cmd "$_wtc1023_opener" 'x "' "$_wtc1023_term" "$WTC1023_WT/f")" allow
+done
+
+# ---- Recognizing the opener also removes a false deny: a write idiom on a
+# ---- BODY line is data for `cat`, and bash never runs it.
+for _wtc1023_row in "digit delimiter|cat <<3|3" \
+                    "punctuation delimiter|cat <<EOF.x|EOF.x" \
+                    "backslash-quoted delimiter|cat <<\\EOF|EOF" \
+                    "bare word delimiter (control)|cat <<EOF|EOF"; do
+    _wtc1023_label="${_wtc1023_row%%|*}"
+    _wtc1023_rest="${_wtc1023_row#*|}"
+    _wtc1023_opener="${_wtc1023_rest%%|*}"
+    _wtc1023_term="${_wtc1023_rest##*|}"
+    _wtc1023_check "#1023: a write on a body line of a $_wtc1023_label heredoc is inert data and allows" \
+        "$(printf '%s\ncp /tmp/src.txt %s/e.sh\n%s' "$_wtc1023_opener" "$WTC1023_MAIN" "$_wtc1023_term")" allow
+    # Without the quote nothing swallows the write; this denied before the fix
+    # and must keep denying.
+    _wtc1023_check "#1023: a $_wtc1023_label heredoc whose body carries no quote never hid the write" \
+        "$(_wtc1023_cmd "$_wtc1023_opener" 'x' "$_wtc1023_term" "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+done
+
+# ---- A `<<` inside arithmetic context is a left shift, never an opener. The
+# ---- digit rule used to be a guess (any bare digit word was refused); the
+# ---- context now decides, and the destination alone decides the verdict.
+for _wtc1023_shift in 'n=$(( 1 << 3 ))' '(( n = 1 << 3 ))' 'echo $[ 1 << 3 ]'; do
+    _wtc1023_check "#1023: '$_wtc1023_shift' then cp into the worktree allows" \
+        "$_wtc1023_shift; cp /tmp/src.txt $WTC1023_WT/f" allow
+    _wtc1023_check "#1023: '$_wtc1023_shift' then cp into the main checkout denies" \
+        "$_wtc1023_shift; cp /tmp/src.txt $WTC1023_MAIN/f" deny "$WTC1023_MAIN/f"
+done
+
+# SAFETY FLOOR (#5087, the reason the digit rule existed): the write sits
+# between the shift and a line equal to its operand. Reading the shift as an
+# opener would mask the write -- a line bash really executes.
+for _wtc1023_row in 'n=$(( 1 << 3 ))|3' \
+                    '(( n = 1 << 3 ))|3' \
+                    'echo $[ 1 << 3 ]|3' \
+                    'echo $(( x << n ))|n' \
+                    'echo $(( x << EOF ))|EOF'; do
+    _wtc1023_shift="${_wtc1023_row%%|*}"
+    _wtc1023_operand="${_wtc1023_row##*|}"
+    _wtc1023_check "#1023 safety: '$_wtc1023_shift' is not an opener, so a '$_wtc1023_operand' line does not mask the write before it" \
+        "$(printf '%s\ncp /tmp/src.txt %s/e.sh\n%s' "$_wtc1023_shift" "$WTC1023_MAIN" "$_wtc1023_operand")" \
+        deny "$WTC1023_MAIN/e.sh"
+done
+
+# The arithmetic expression closes on the opener line, so a `<<` after it is a
+# real heredoc again.
+_wtc1023_check "#1023: a digit heredoc after a closed arithmetic expression is still an opener" \
+    "$(_wtc1023_cmd 'echo $(( 1 << 3 )); cat <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a digit heredoc operand after a closed arithmetic expression is still an opener" \
+    "$(_wtc1023_cmd 'echo $(( 1 << 3 )) <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+
+# ---- The delimiter's quoted status reaches the body classifier. A line that
+# ---- carries a command substitution is live in an expanded body and inert in
+# ---- an unexpanded one, so it is masked only when the delimiter was quoted.
+_WTC1023_LIVE="X=\$(true); cp /tmp/src.txt $WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a backslash-quoted delimiter makes a live-looking body line inert" \
+    "$(printf 'cat <<\\EOF\n%s\nEOF' "$_WTC1023_LIVE")" allow
+_wtc1023_check "#1023: a quoted digit delimiter (<<'3') makes a live-looking body line inert" \
+    "$(printf "cat <<'3'\n%s\n3" "$_WTC1023_LIVE")" allow
+_wtc1023_check "#1023: a bare digit delimiter (<<3) keeps a live body line visible to the scan" \
+    "$(printf 'cat <<3\n%s\n3' "$_WTC1023_LIVE")" deny "$WTC1023_MAIN/e.sh"
+
+# ---- Masking still needs a CLOSED block: an opener whose terminator never
+# ---- appears masks nothing, and the write stays visible (fail safe).
+_wtc1023_check "#1023: an opener whose own terminator never appears masks nothing" \
+    "$(_wtc1023_cmd 'cat <<EOF.x' 'x' EOF "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+
+# ---- Arithmetic and quote context is carried from one line to the next
+# ---- (_hd_walk). Text on an EARLIER line that merely looks like arithmetic
+# ---- -- a `((` inside quotes or a comment -- must not stop a real digit
+# ---- heredoc on a later line from being masked. Every command here is that
+# ---- earlier line followed by the reported four lines.
+_WTC1023_SQ="'"
+for _wtc1023_prefix in \
+    'echo "$(( 1 << 3 ))"' \
+    'echo "(( not arithmetic"' \
+    "echo '(( in single quotes'" \
+    'echo hi # (( note' \
+    '(( n = 1 ))' \
+    'for (( i = 0; i < 3; i++ )); do echo "$i"; done' \
+    'echo $((echo hi); echo there)' \
+    "$(printf 'X=$(echo one;\necho two)')" \
+    "$(printf 'gh issue create --title t --body "$(cat <<%sEOF%s\ntext\nEOF\n)"' "$_WTC1023_SQ" "$_WTC1023_SQ")"; do
+    _wtc1023_check "#1023: a digit heredoc still masks after the line: ${_wtc1023_prefix//$'\n'/ ; }" \
+        "$(printf '%s\n%s' "$_wtc1023_prefix" "$(_wtc1023_cmd 'cat <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")")" \
+        deny "$WTC1023_MAIN/e.sh"
+done
+
+# A shift on a CONTINUATION line of an arithmetic expression is still a
+# shift, so the write before the operand line stays visible.
+_wtc1023_check "#1023 safety: a digit shift on a continuation line is not an opener" \
+    "$(printf 'echo $(( 1 +\n(2 << 3) ))\ncp /tmp/src.txt %s/e.sh\n3' "$WTC1023_MAIN")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023 safety: a word shift on a continuation line is not an opener" \
+    "$(printf 'echo $(( 1 +\n(2 << EOF) ))\ncp /tmp/src.txt %s/e.sh\nEOF' "$WTC1023_MAIN")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023 safety: a digit shift after a backslash continuation is not an opener" \
+    "$(printf 'echo $(( 1 \\\n<< 3 ))\ncp /tmp/src.txt %s/e.sh\n3' "$WTC1023_MAIN")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a shift on a continuation line then cp into the worktree allows" \
+    "$(printf 'echo $(( 1 +\n(2 << 3) ))\ncp /tmp/src.txt %s/f' "$WTC1023_WT")" allow
+
+# ---- A bare digit word inside a quote is not an operator: it opens nothing,
+# ---- so it cannot mask the write before a later line that equals it.
+_wtc1023_check "#1023: a digit shift inside a quoted program is not an opener and masks nothing" \
+    "$(printf 'python3 -c "print(1 << 3)" <<%sPY%s\nx "\nPY\ncp /tmp/src.txt %s/e.sh\n3' \
+        "$_WTC1023_SQ" "$_WTC1023_SQ" "$WTC1023_MAIN")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a digit shift in a quoted let argument is not an opener and masks nothing" \
+    "$(printf 'let "x = 1 << 3"\ncp /tmp/src.txt %s/e.sh\n3' "$WTC1023_MAIN")" deny "$WTC1023_MAIN/e.sh"
+
+# ---- A command substitution or a backquote span is a context of its own,
+# ---- so the openers inside one are read there exactly as at top level.
+_wtc1023_check "#1023: a digit heredoc inside a quoted command substitution no longer hides the write" \
+    "$(printf 'X="$(cat <<3\nx "\n3\n)"; cp /tmp/src.txt %s/e.sh; %s' "$WTC1023_MAIN" "$_WTC1023_CLOSE")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a backslash-quoted heredoc inside an unquoted command substitution no longer hides the write" \
+    "$(printf 'X=$(cat <<\\EOF\nx "\nEOF\n); cp /tmp/src.txt %s/e.sh; %s' "$WTC1023_MAIN" "$_WTC1023_CLOSE")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a quoted (( inside a substitution on the opener line does not stop the masking" \
+    "$(_wtc1023_cmd 'echo "$(x "((" y)" <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+
+# Clean up this section's temp repo/worktree.
+git -C "$WTC1023_MAIN" worktree remove --force "$WTC1023_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; then
+    rm -rf "$WTC1023_MAIN"
+fi
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
