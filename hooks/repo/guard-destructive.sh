@@ -2035,15 +2035,28 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # one caller passes a byte that cannot be a real segment boundary so it can
 # tell one head from the next even when a head carries an embedded newline,
 # and quote-mask every head in isolation (see extract_write_targets()).
-function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
+#
+# `K` (optional, issue #935) — when an array is passed, K[j] receives the
+# OPENER kind of the j-th head emitted: "P" for `$( )`, "B" for a backtick
+# substitution, "A" for the arithmetic form `$(( ))` (the head is then an
+# expression, not a command), or "S" for an opener sitting inside a top-level
+# SINGLE-quoted span of the outer command, which the real shell never
+# expands. The annotation never changes which heads are emitted or their
+# text, so a caller that omits K sees exactly the previous behaviour.
+function subst_heads(s, sep, K,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ, SQ, DQ, nh, kd, in_s, in_d, esc, in_real, j) {
     BQ = sprintf("%c", 96)   # backtick
+    SQ = sprintf("%c", 39)   # single quote
+    DQ = sprintf("%c", 34)   # double quote
     if (sep == "") sep = "\n"
     subst_depth(s, d, q)
     n = length(s)
     split("", cseg)          # cseg[k] — text captured for the head at depth k
     split("", con)           # con[k]  — that capture is still open
+    split("", kd)            # kd[k]   — opener kind of that capture
     res = ""
+    nh = 0
     top = 0                  # deepest capture slot currently in play
+    in_s = 0; in_d = 0; esc = 0
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -2051,8 +2064,28 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
         # A byte SHALLOWER than an open capture is that substitution-s own
         # closing `)`/backtick: the head ends there.
         while (top > dep) {
-            if (con[top]) { res = res sep cseg[top]; con[top] = 0; cseg[top] = "" }
+            if (con[top]) { K[++nh] = kd[top]; res = res sep cseg[top]; con[top] = 0; cseg[top] = "" }
+            kd[top] = ""
             top--
+        }
+        # Quoting of the OUTER command, for the opener annotation only.
+        # subst_depth() is quote-blind at depth 0, so an unclosed `$(` or
+        # backtick inside single quotes raises dep > 0 and can suppress
+        # subst_depth() on a later real `$(`. Track outer quotes whenever no
+        # real (P/B/A) capture is currently open: quotes inside a real
+        # substitution belong to the inner shell and never corrupt outer state.
+        # esc: the byte after a backslash is literal.
+        in_real = 0
+        for (k = 1; k <= top; k++) {
+            if (kd[k] == "P" || kd[k] == "B" || kd[k] == "A") { in_real = 1; break }
+        }
+        if (esc) esc = 0
+        else if (in_s) { if (c == SQ) in_s = 0 }
+        else if (!in_real) {
+            if (in_d) { if (c == "\\") esc = 1; else if (c == DQ) in_d = 0 }
+            else if (c == "\\") esc = 1
+            else if (c == SQ) in_s = 1
+            else if (c == DQ) in_d = 1
         }
         # `$(` opener. Both bytes belong to the ENCLOSING heads (verbatim
         # nesting), never to the head they open.
@@ -2061,6 +2094,14 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
             top = d[i]       # the inner depth subst_depth() recorded
             con[top] = 1
             cseg[top] = ""
+            kd[top] = in_s ? "S" : "P"
+            # `$((` is arithmetic only when the paren matching the second `(`
+            # is immediately followed by the closing `)` of the expansion;
+            # `$((cmd1); cmd2)` is a substitution around nested subshells.
+            if (!in_s && i + 2 <= n && substr(s, i + 2, 1) == "(") {
+                for (j = i + 3; j <= n && d[j] > d[i]; j++) ;
+                if (j < n && substr(s, j, 1) == ")" && substr(s, j + 1, 1) == ")" && d[j + 1] == d[i] - 1) kd[top] = "A"
+            }
             i += 2
             continue
         }
@@ -2071,12 +2112,14 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
             top = dep
             con[top] = 1
             cseg[top] = ""
+            kd[top] = in_s ? "S" : "B"
             i++
             continue
         }
         # A separator at the capture-s OWN depth (outside inner quotes) ends the
         # head; whatever it starts is subst_inner()-s segment, not this function-s.
         if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+            K[++nh] = kd[dep]
             res = res sep cseg[dep]
             con[dep] = 0
             cseg[dep] = ""
@@ -2090,7 +2133,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     # Unclosed `$(`/backtick: emit what was captured rather than dropping it —
     # the same fail-closed direction subst_inner() takes for unbalanced input.
     while (top > 0) {
-        if (con[top]) { res = res sep cseg[top]; con[top] = 0 }
+        if (con[top]) { K[++nh] = kd[top]; res = res sep cseg[top]; con[top] = 0 }
         top--
     }
     return res
@@ -10869,8 +10912,10 @@ fi
 # Emits one "<cwd>\t<target>" line (TAB-separated, US separator 0x1f — mirrors
 # parse_force_ops' SEP convention) per recognized write idiom found in $1:
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
-#     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
-#     recognized and EXCLUDED — it never writes a file.
+#     (`>file`) or spaced (`> file`), and GLUED to the operand in front of it
+#     (`cp /tmp/src.txt <main>>out` is `cp` with the destination `<main>` and
+#     stdout to `out`; issue #935, see glued_gt_space() below). A dup-to-fd
+#     form (`>&1`, `2>&1`) is recognized and EXCLUDED — it never writes a file.
 #   - `tee <file>...`            — every non-flag argument is a target.
 #   - `sed -i ... <script> <file>...` — only when an -i/-i* flag is present;
 #     the FIRST non-flag argument is assumed to be the sed script, the rest
@@ -11290,6 +11335,312 @@ extract_write_targets() {
         }
         varmap[vname] = vval
     }
+    # =================================================================
+    # GLUED `>` / `>>` OPERATOR (issue #935)
+    # =================================================================
+    # In bash an unquoted `>` is a control operator wherever it appears, not
+    # only after whitespace: `cp /tmp/src.txt <main>>out` is `cp` with the
+    # destination `<main>` and stdout sent to `out`, and
+    # `cp /tmp/src.txt /tmp/dst><main>/log` writes `<main>/log`. Every
+    # `>` test below is anchored at the START of a whitespace-split token
+    # (`/^[0-9]*>>?$/`, `/^[0-9]*>>?[^ \t&(>]/`), so a `>` in the middle of a
+    # token was never an operator to them: `<main>>out` stayed one word, the
+    # cp/mv loop took that whole word as the destination (a string that does
+    # not lie inside the checkout, so allowed), and the real write was never
+    # judged.
+    #
+    # glued_gt_space() closes that by handing the whitespace tokenizer the
+    # boundary bash sees. It walks the three byte-aligned views of the
+    # command (raw / mask_ws() / mask_gt()-masked) and inserts one space in
+    # all three before every live `>` glued to the word in front of it.
+    # `<main>>out` therefore reaches the existing scans as `<main>` `>out`:
+    # the cp/mv loop judges the destination, the attached-form test judges
+    # the redirect target -- no second scanner. An operator that ends a word
+    # (`cp /tmp/src.txt /tmp/dst><main>/log`) likewise becomes `/tmp/dst` `>`
+    # `<main>/log`, which the bare-operator branch already owns.
+    #
+    # A `>` is NOT cut where bash does not read one as an operator either:
+    #   - quoted or backslash-escaped (`"<main>/a>b"`, `/tmp/dst\>x`): already
+    #     SOH in the masked view, or consumed together with its backslash;
+    #   - inside a `$( )` / backtick substitution (subst_depth() > 0): the
+    #     substitution is re-emitted as its own head segment and judged there;
+    #   - inside a `${ }` expansion (`${x#*>}`, `${x:-a>b}`): bash reads the
+    #     whole expansion as one word;
+    #   - inside an arithmetic `(( ... ))` command, where `>` compares, or a
+    #     `[[ ... ]]` conditional, where it is an argument or the string
+    #     comparison operator. `((` is arithmetic wherever bash accepts it at
+    #     all (`x ((a>b))` is a syntax error), so it is tracked by paren
+    #     nesting; `[[` is a reserved word, so it opens a conditional only in
+    #     command position. The walk covers the WHOLE stream rather than one
+    #     segment at a time because qsplit() cuts `for ((i=0; i>n; i++))` and
+    #     `[[ a>b && c>d ]]` at their `;` / `&&`;
+    #   - directly after a bare digit run: `2>out` is an IO_NUMBER and stays
+    #     one redirection word (`a2>out` is the word `a2` plus `>out`).
+    # A single-paren subshell DOES redirect (`( echo hi>x )` writes x), so a
+    # `>` inside one is still cut.
+    #
+    # The same byte goes in at the same offset in all three views, so they
+    # stay the same length and the split below still yields identical token
+    # boundaries in toks[] and mtoks[].
+    # =================================================================
+    # gt_wadd() -- one raw byte joins the word being collected. S["wkind"]:
+    # 0 empty, 1 digits so far, 2 anything else. Only a word that is exactly
+    # a digit run is an IO_NUMBER; a word holding a substitution is 2 even
+    # when its literal bytes are all digits (`2$(x)>f` redirects).
+    function gt_wadd(S, rc) {
+        if (S["wkind"] == 0) S["wkind"] = (rc ~ /^[0-9]$/) ? 1 : 2
+        else if (S["wkind"] == 1 && rc !~ /^[0-9]$/) S["wkind"] = 2
+        S["word"] = S["word"] rc
+    }
+    # gt_endword() -- the word being collected is complete. Only the words
+    # that decide whether a later `>` may be an operator are classified:
+    # `[[` in command position opens a conditional and `]]` closes it, a
+    # command-position reserved word (GT_KW) leaves the next word in command
+    # position too, and the target word of a redirection changes nothing.
+    # Any other word, and any word carrying a substitution, means argument
+    # position from here on.
+    function gt_endword(S) {
+        if (S["wkind"] == 0) return
+        if (S["cond"]) {
+            if (!S["wsubst"] && S["word"] == "]]") { S["cond"] = 0; S["redir"] = 0; S["cmdpos"] = 1 }
+        } else if (S["redir"]) {
+            S["redir"] = 0
+        } else if (!S["wsubst"] && S["cmdpos"] && (S["word"] in GT_KW)) {
+            if (S["word"] == "[[") S["cond"] = 1
+        } else {
+            S["cmdpos"] = 0
+        }
+        S["word"] = ""; S["wkind"] = 0; S["wsubst"] = 0
+    }
+    # gt_arith_close(g, d, p, s_dep) -- the `(` at p follows another `(`. True
+    # when the paren matching the SECOND one is immediately followed by `)`,
+    # i.e. `((` really is an arithmetic command. `((cmd1); cmd2)` is two nested
+    # subshells (the inner `(` closes with a single `)`), and a redirection
+    # in them is real. Quotes, backslash escapes, `${ ... }`, and real
+    # substitutions are skipped so double-quoted, single-quoted, or escaped
+    # parens inside a nested subshell cannot masquerade as `))`. An
+    # unterminated `((` is not proven arithmetic.
+    function gt_arith_close(g, d, p, s_dep,   n, j, dp, c, sd, in_sub, in_s, in_d, bd, SQ, DQ) {
+        n = length(g); dp = 1
+        sd = s_dep; in_sub = 0; in_s = 0; in_d = 0; bd = 0
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        for (j = p + 1; j <= n; j++) {
+            c = substr(g, j, 1)
+            if (in_s) {
+                sd = d[j]
+                if (c == SQ) in_s = 0
+                continue
+            }
+            if (d[j] > sd) { in_sub = 1; continue }
+            if (in_sub) { in_sub = 0; if (d[j] < sd) sd = d[j]; continue }
+            if (d[j] < sd) sd = d[j]
+            if (in_d) {
+                if (c == "\\") { j++; continue }
+                if (c == DQ) in_d = 0
+                continue
+            }
+            if (c == "\\") { j++; continue }
+            if (c == SQ) { in_s = 1; sd = d[j]; continue }
+            if (c == DQ) { in_d = 1; continue }
+            if (bd > 0) {
+                if (c == "{") bd++
+                else if (c == "}") bd--
+                continue
+            }
+            if (c == "$" && j < n && substr(g, j + 1, 1) == "{") { bd = 1; j++; continue }
+            if (c == "(") dp++
+            else if (c == ")") {
+                if (--dp == 0) return (j < n && substr(g, j + 1, 1) == ")" && d[j + 1] <= sd)
+            }
+        }
+        return 0
+    }
+    # glued_gt_space(g, w, r, O) -- issue #935. g / w / r are the byte-aligned
+    # masked / whitespace-masked / raw views of one text; the spaced views
+    # come back in O["g"], O["w"], O["r"]. One space is inserted before each
+    # live `>` that is glued to the preceding byte (a word, a closing quote,
+    # `)`, `}`). Only the `>>` operator is left joined: bash reads `>>>` as
+    # `>>` followed by a second operator, so the third `>` starts a new word
+    # too (`>>x` stays one attached token; `>>>x` becomes `>>` `>x`).
+    #
+    # pgt counts the live `>` bytes directly in front of the current one
+    # (0, 1 or 2+), ppar says the previous byte was an unquoted `(`.
+    #
+    # Quote tracking follows mask_gt() exactly (#548): an escaped quote opens
+    # nothing, `\"` does not close a double-quoted span, a single-quoted span
+    # ends at its next quote. Substitution depth is subst_depth(), the same
+    # precompute qsplit() uses; s_dep tracks any phantom depth left open by an
+    # unclosed `$(` or backtick inside single quotes, so real substitutions are
+    # `d[i] > s_dep` (plus their closer). At depth 0 bash never forms a WORD
+    # containing an unquoted paren, so parens are tracked as structure: `((`
+    # (two adjacent whose matching close is `))`) opens an arithmetic command
+    # and suppresses cuts until it closes; a lone `(` is a subshell or group
+    # whose redirections are real. A single-`>` `>(` or `<(` process
+    # substitution is a word expansion, not a redirection or group, so it
+    # neither cuts before `>(` nor resets the surrounding word state.
+    #
+    # ENQ is the repo#601 segment-kind marker qsplit() emits after a
+    # separator; it and its letter are stepped over so the letter is never
+    # read as the word in front of a `>` (the `&>` form arrives as a marker
+    # segment that starts with the operator).
+    function glued_gt_space(g, w, r, O,   n, d, q, S, PS, i, c, rc, in_s, in_d, s_dep, in_subst, pd, aat, bd, go, wo, ro, adv, pgt, plt, ppsop, ppar, pns, io_pos, isgt, islt, ispsop, ispar, cut, ionum, ws, SQ, DQ, ENQ) {
+        n = length(g)
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        ENQ = sprintf("%c", 5)
+        split("", S); split("", PS); split("", d); split("", q)
+        S["word"] = ""; S["wkind"] = 0; S["wsubst"] = 0
+        S["cond"] = 0; S["cmdpos"] = 1; S["redir"] = 0
+        subst_depth(g, d, q)
+        in_s = 0; in_d = 0; s_dep = 0; in_subst = 0
+        pd = 0; aat = 0; bd = 0
+        go = ""; wo = ""; ro = ""
+        pgt = 0; plt = 0; ppsop = 0; ppar = 0; pns = 0; io_pos = -1
+        for (i = 1; i <= n; i++) {
+            c = substr(g, i, 1)
+            rc = substr(r, i, 1)
+            adv = 1; cut = 0; ws = 0; isgt = 0; islt = 0; ispsop = 0; ispar = 0; ionum = 0
+            if (in_s) {
+                s_dep = d[i]
+                if (c == SQ) in_s = 0
+                gt_wadd(S, rc)
+            } else if (d[i] > s_dep) {
+                # Inside a real substitution: its own head segment judges this.
+                in_subst = 1
+                S["wkind"] = 2; S["wsubst"] = 1
+            } else if (in_subst) {
+                # subst_depth() stores the depth AFTER a closer, so the
+                # outermost closing `)` / backtick has d[i] <= s_dep while the
+                # byte before it was still inside: it belongs to the
+                # substitution too, not to the outer paren structure.
+                in_subst = 0
+                if (d[i] < s_dep) s_dep = d[i]
+                S["wkind"] = 2; S["wsubst"] = 1
+            } else {
+                if (d[i] < s_dep) s_dep = d[i]
+                if (in_d) {
+                    if (c == "\\") adv = 2
+                    else if (c == DQ) in_d = 0
+                    gt_wadd(S, rc)
+                } else if (c == "\\") {
+                    adv = 2
+                    gt_wadd(S, rc)
+                } else if (c == SQ) {
+                    in_s = 1
+                    s_dep = d[i]
+                    gt_wadd(S, rc)
+                } else if (c == DQ) {
+                    in_d = 1
+                    gt_wadd(S, rc)
+                } else if (bd > 0) {
+                    if (c == "{") bd++
+                    else if (c == "}") bd--
+                } else if (c == "$" && i < n && substr(g, i + 1, 1) == "{") {
+                    bd = 1; adv = 2
+                    S["wkind"] = 2; S["wsubst"] = 1
+                } else if (c == "(") {
+                    if (ppsop) {
+                        # Process substitution `<(...)` / `>(...)` is a word
+                        # expansion, not a subshell: keep the word open so
+                        # `<(cmd)2>f` and `x>(cmd)` stay one word.
+                        pd++
+                        PS[pd] = 1
+                        S["wkind"] = 2; S["wsubst"] = 1
+                    } else {
+                        gt_endword(S)
+                        pd++
+                        if (ppar && aat == 0 && gt_arith_close(g, d, i, s_dep)) aat = pd - 1
+                        PS[pd] = 0
+                        S["cmdpos"] = 1; S["redir"] = 0
+                        ispar = 1
+                    }
+                } else if (c == ")") {
+                    if (pd > 0 && PS[pd]) {
+                        PS[pd] = 0
+                        pd--
+                        S["wkind"] = 2; S["wsubst"] = 1
+                    } else {
+                        gt_endword(S)
+                        if (pd > 0) {
+                            pd--
+                            if (aat > 0 && pd < aat) aat = 0
+                        }
+                        S["cmdpos"] = 1
+                        S["redir"] = 0
+                    }
+                } else if (c == "<") {
+                    if (!plt && (aat == 0 || pd < aat) && i < n && substr(g, i + 1, 1) == "(") {
+                        S["wkind"] = 2; S["wsubst"] = 1
+                        ispsop = 1
+                    } else {
+                        gt_wadd(S, rc)
+                    }
+                    islt = 1
+                } else if (c == ">") {
+                    if (pgt == 0 && (aat == 0 || pd < aat) && i < n && substr(g, i + 1, 1) == "(") {
+                        # Single-`>` `>(` is a process-substitution word
+                        # expansion, not a redirection operator (`>>(` is `>>`
+                        # followed by `(`).
+                        S["wkind"] = 2; S["wsubst"] = 1
+                        ispsop = 1
+                    } else {
+                        # The word in front of the operator ends here, and is
+                        # classified first: `[[ a>b ]] >f` leaves the
+                        # conditional at `]]`, so this `>` -- unlike the one
+                        # inside -- is live. A digit run that is itself the
+                        # target word of a preceding `>` (`echo x>2>f`) is a
+                        # filename, not an IO_NUMBER.
+                        ionum = (S["wkind"] == 1 && !S["redir"])
+                        if (ionum) {
+                            # `2>out`: the digits are the IO_NUMBER of this
+                            # operator, not a word -- they put nothing into
+                            # argument position. When glued directly after a
+                            # subshell `(` or `)` (`(2>f)` / `(cmd)2>f`),
+                            # splice a space before the digits so `2>f` starts
+                            # at a token boundary.
+                            if (io_pos >= 0 && !S["cond"] && (aat == 0 || pd < aat)) {
+                                go = substr(go, 1, io_pos) " " substr(go, io_pos + 1)
+                                wo = substr(wo, 1, io_pos) " " substr(wo, io_pos + 1)
+                                ro = substr(ro, 1, io_pos) " " substr(ro, io_pos + 1)
+                            }
+                            S["word"] = ""; S["wkind"] = 0; S["wsubst"] = 0
+                        } else {
+                            gt_endword(S)
+                        }
+                        if (pns && pgt != 1 && !ionum && !S["cond"] && (aat == 0 || pd < aat)) cut = 1
+                        S["redir"] = 1
+                        isgt = 1
+                    }
+                } else if (c == " " || c == "\t" || c == "\n") {
+                    gt_endword(S)
+                    # A segment boundary is a command boundary: the next word
+                    # is in command position whatever ended the previous command.
+                    if (c == "\n") { S["cmdpos"] = 1; S["redir"] = 0 }
+                    ws = 1
+                } else if (c == ENQ) {
+                    adv = 2
+                    ws = 1
+                } else {
+                    if (S["wkind"] == 0) io_pos = (pns && !S["redir"] && rc ~ /^[0-9]$/) ? length(go) : -1
+                    gt_wadd(S, rc)
+                }
+            }
+            if (S["wkind"] != 1) io_pos = -1
+            if (cut) { go = go " "; wo = wo " "; ro = ro " " }
+            go = go c; wo = wo substr(w, i, 1); ro = ro rc
+            if (adv == 2 && i < n) {
+                i++
+                go = go substr(g, i, 1); wo = wo substr(w, i, 1); ro = ro substr(r, i, 1)
+            }
+            pgt = isgt ? (pgt < 2 ? pgt + 1 : 2) : 0
+            plt = islt ? (plt < 2 ? plt + 1 : 2) : 0
+            ppsop = ispsop
+            ppar = ispar
+            pns = ws ? 0 : 1
+        }
+        O["g"] = go; O["w"] = wo; O["r"] = ro
+    }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
     # (and recording `ps_owned[id] = 1`) while replacing its span in the
@@ -11454,6 +11805,12 @@ extract_write_targets() {
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
+        # glued_gt_space() (#935): the command-position reserved words after
+        # which the NEXT word is in command position too, plus `[[`, which
+        # opens a conditional only there.
+        GT_KW["!"] = 1; GT_KW["time"] = 1; GT_KW["if"] = 1; GT_KW["then"] = 1
+        GT_KW["elif"] = 1; GT_KW["else"] = 1; GT_KW["do"] = 1; GT_KW["while"] = 1
+        GT_KW["until"] = 1; GT_KW["{"] = 1; GT_KW["function"] = 1; GT_KW["[["] = 1
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -11510,7 +11867,9 @@ extract_write_targets() {
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
         qbuf = qsplit(out_buf)
-        hbuf = subst_heads(out_buf, HSEP)
+        # HK[j] — opener kind of the j-th head (issue #935; see subst_heads()).
+        split("", HK)
+        hbuf = subst_heads(out_buf, HSEP, HK)
 
         delete seg_ps
         if (has_ps) {
@@ -11570,16 +11929,38 @@ extract_write_targets() {
         # the view the shell has of it (the substitution-s body is parsed by
         # its own shell, from scratch). A head is never threaded INTO the outer
         # stream either, because the outer stream is masked before any head.
+        #
+        # The glued-`>` pass (issue #935, glued_gt_space()) follows the same
+        # two rules: once over the WHOLE outer stream -- so the arithmetic /
+        # conditional / quote state a qsplit() boundary cuts through (`for
+        # ((i=0; i>n; i++))`, `[[ a>b && c>d ]]`, a multi-line quoted string)
+        # is kept across it -- and then once per head, from an unquoted start
+        # of its own, never threaded from the outer stream.
+        #
+        # Two head kinds get no pass at all, because bash reads no operator
+        # in them: an arithmetic body (`$((a>b))`, kind "A") and an opener
+        # inside single quotes (kind "S"), which the real shell never runs.
+        # The text of such a head is still tokenized like any other.
         wbuf = mask_ws(qbuf)
         gbuf = mask_gt(wbuf)
         $0 = qbuf
+        glued_gt_space(gbuf, wbuf, $0, GT)
+        gbuf = GT["g"]; wbuf = GT["w"]; $0 = GT["r"]
         nh = split(hbuf, heads, HSEP)
         for (k = 2; k <= nh; k++) {
             hw = mask_ws(heads[k])
+            if (HK[k-1] != "A" && HK[k-1] != "S") {
+                glued_gt_space(mask_gt(hw), hw, heads[k], GT)
+                hw = GT["w"]
+                heads[k] = GT["r"]
+                hg = GT["g"]
+            } else {
+                hg = mask_gt(hw)
+            }
             HM = sprintf("%c", 5) "H"   # substitution head: own subshell
             $0 = $0 "\n" HM heads[k]
             wbuf = wbuf "\n" HM hw
-            gbuf = gbuf "\n" HM mask_gt(hw)
+            gbuf = gbuf "\n" HM hg
         }
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
@@ -11991,7 +12372,12 @@ extract_write_targets() {
             # >/>>  redirection — token-boundary detection only (never a
             # mid-token char scan), so scanning stays anchored to whitespace
             # boundaries rather than manufacturing a target out of a `>`
-            # sitting inside an already-multi-char token. The MATCH test reads
+            # sitting inside an already-multi-char token. A `>` that bash
+            # reads as an operator although it is GLUED to the word in front
+            # of it (`cp /tmp/src.txt <main>>out`, issue #935) no longer sits
+            # mid-token: glued_gt_space() inserted the whitespace boundary
+            # before this split, so it arrives here as its own token and this
+            # scan needs no second, mid-token test. The MATCH test reads
             # mtoks[] (quote-masked, #4245) so a `>` that is only quoted DATA
             # can never match as an operator; the actual target text is still
             # read from the ORIGINAL toks[] (unmasked) once a real operator is
