@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The worktree write-confinement guard now judges zsh's `>!` and `>>!` clobber-override redirections as writes (#1002).** `>!` is the clobber-override output redirection of zsh (the Bash tool's shell on macOS, repo#626); bash has no such operator and reads the same bytes as `>` plus a target that begins with `!`. The hook cannot know which shell will run the command, and the scan only knew the bash reading: its attached-form test took the `!` for the first byte of the filename, so it saw a phantom in-worktree `!` and lost the real target. `echo x >! <main-checkout>/evil.sh` — separated, attached as `>!evil.sh`, fd-prefixed as `2>!`, appended as `>>!`, with a quoted target, or inside a command substitution — was allowed from a Loom-managed worktree while the `>` control was denied, and zsh writes the file. The same misreading lost the destination wherever a following word changes role between the shells: `cp /tmp/src <main>/evil.sh >! /tmp/log` (zsh copies into the main checkout; the bash reading left `/tmp/log` as cp's last operand) and `>! /tmp/log cd <main>; echo x > evil.sh` (zsh changes directory; the cd recognizer never saw it). `extract_write_targets()` now scans such a command twice — once as written, which is how bash runs it, and once with the `!` replaced by a space, which is how zsh runs it — and confines the union of the writes. The existing quote-aware token scan, path resolver and cd tracking run unchanged over each reading, and the first scan keeps its place at the head of the output, so no verdict moves from deny to allow. `strip_datasink_literals()` keeps a quoted word after `>!` as a redirection target instead of blanking it as echo data. The second scan runs only when the command text contains `>!`. 71 new cases in `test-guard-destructive.sh`; 33 of them failed against the unmodified guard, each because it allowed the write. The vendored Loom copy of the guard is out of scope.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
