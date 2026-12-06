@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.27.17 (2026-12-06)
+
 - **The primary-checkout guard no longer trusts a `cd` that carries a redirection (#1061).** bash opens a simple command's redirections before the builtin runs, and a failed open skips the builtin, so `cd <worktree> </missing; git commit -m x` issued from the primary checkout committed on `main` while the guard, having adopted the worktree directory, allowed it. The guard now treats the directory after any redirected `cd` — before or after the operand, glued to it, an fd duplication, a heredoc, even one to `/dev/null` — as unknown and fails closed, as the worktree write-confinement scan already does. Only the `&&` list joined to the cd still relies on that directory, because a failed open fails the list; a commit after that list is denied again. The `&&` form and an unredirected `cd` into a worktree keep their allow.
 
 ## 0.27.16 (2026-12-06)
