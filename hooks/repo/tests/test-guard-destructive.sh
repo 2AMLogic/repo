@@ -5866,6 +5866,162 @@ assert_allow "#722: heredoc with write marker from the issue worktree cwd allows
 assert_deny "#722: heredoc with explicit '> src/file' redirect from primary checkout still denies" \
     "$WTC722_REDIR_CMD" "$WTC_MAIN"
 
+# ---- repo#974: a heredoc opened INSIDE a command substitution is fed to the
+# ---- substitution's own command word, so an interpreter there keeps its body
+# ---- visible to the write scan.
+#
+# `V=$(bash <<'EOF'` tokenizes as [`V=$(bash`, `<<'EOF'`]: step (1) of
+# interpreter_opener_kind() consumed `V=$(bash` as a bare assignment and then
+# read `<<'EOF'` as the command word, so the kind came back "" and the quoted
+# body was masked as inert data -- although bash runs it as a script. The
+# interpreter_opener_kind(line, p) form now also classifies the text that
+# follows a `$(` / backtick still open at the opener, so the body stays
+# visible. `V=$(cat <<'EOF' | bash` denied before too, but only because the
+# `[;&|]` split made `bash` a segment command word of its own.
+#
+# Nothing here executes: each command is a STRING handed to the guard. The
+# body writes into the main checkout by ABSOLUTE path, so a visible body denies
+# from both cwds and a masked one allows from both.
+_wc974_live="echo a > $WTC331_MAIN/b"
+wc974() {  # <allow|deny> <description> <opener> <body> [<terminator>]
+    local want="$1" desc="$2" opener="$3" body="$4" term="${5:-EOF}"
+    local cmd="$opener"$'\n'"$body"$'\n'"$term"
+    if [[ "$want" == "deny" ]]; then
+        assert_deny "$desc (main-checkout cwd)" "$cmd" "$WTC331_MAIN"
+        assert_deny "$desc (worktree cwd)" "$cmd" "$WTC331_WT"
+    else
+        assert_allow "$desc (main-checkout cwd)" "$cmd" "$WTC331_MAIN"
+        assert_allow "$desc (worktree cwd)" "$cmd" "$WTC331_WT"
+    fi
+}
+
+# (a) The reported spellings: the interpreter is a command word inside the
+# substitution, so the body stays visible and its write denies from both cwds.
+wc974 deny "#974: V=\$(bash <<'EOF'" "V=\$(bash <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\$(sh <<'EOF'" "V=\$(sh <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\"\$(bash <<'EOF'" "V=\"\$(bash <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\`bash <<'EOF'" "V=\`bash <<'EOF'" "$_wc974_live"
+wc974 deny "#974: echo \"\$(bash <<'EOF'" "echo \"\$(bash <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\$(bash -s <<'EOF'" "V=\$(bash -s <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\$(bash <<'EOF' ) (closer on the opener line)" "V=\$(bash <<'EOF' )" "$_wc974_live"
+wc974 deny "#974: V=\$(bash \"(\" <<'EOF' (a quoted paren does not close the substitution)" "V=\$(bash \"(\" <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\$(bash <(ls) <<'EOF' (the ) of <(ls) does not close the substitution)" "V=\$(bash <(ls) <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\$(sudo -n bash <<'EOF'" "V=\$(sudo -n bash <<'EOF'" "$_wc974_live"
+# Already denied before this fix, pinned as unchanged: an inner assignment
+# splits the token in front of the interpreter, the pipe makes it a segment
+# command word, and a nested `$(` leaves an unresolvable word in the seat.
+wc974 deny "#974: V=\$(LC_ALL=C bash <<'EOF'" "V=\$(LC_ALL=C bash <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\$(cat <<'EOF' | bash" "V=\$(cat <<'EOF' | bash" "$_wc974_live"
+wc974 deny "#974: V=\$(eval \"\$(bash <<'EOF'" "V=\$(eval \"\$(bash <<'EOF'" "$_wc974_live"
+wc974 deny "#974: V=\$(cat \"\$(bash <<'EOF'" "V=\$(cat \"\$(bash <<'EOF'" "$_wc974_live"
+
+# (b) A STRUCTURED interpreter inside the substitution gets the repo#331
+# marker scan instead of the raw shell one: a write marker denies from the
+# primary checkout with the repo#722 opaque-heredoc diagnosis, a body without
+# one allows, and a bare '>' comparison is still not a redirection.
+wtc722_check "#974: V=\$(python3 - <<'PY' write marker denies as opaque-heredoc" \
+    "V=\$(python3 - <<'PY'"$'\n''open("x", "w").write("y")'$'\n'"PY" \
+    "$WTC_MAIN" worktree-write-confinement-opaque-heredoc "cannot determine" "redirection/tee"
+wtc722_check "#974: V=\$(perl <<'EOF' write marker denies as opaque-heredoc" \
+    "V=\$(perl <<'EOF'"$'\n''unlink("evil.txt");'$'\n'"EOF" \
+    "$WTC_MAIN" worktree-write-confinement-opaque-heredoc "cannot determine" "redirection/tee"
+assert_allow "#974: V=\$(python3 - <<'PY' without a write marker allows from the primary checkout" \
+    "V=\$(python3 - <<'PY'"$'\n'"print(1)"$'\n'"PY" "$WTC331_MAIN"
+assert_allow "#974: bare '>' comparison inside a V=\$(python3 heredoc is not a redirection" \
+    "V=\$(python3 - <<'PY'"$'\n'"while depth > 0 and i < 10:"$'\n'"    i += 1"$'\n'"PY" "$WTC331_MAIN"
+assert_allow "#974: V=\$(python3 - <<'PY' write marker from the issue worktree cwd allows" \
+    "V=\$(python3 - <<'PY'"$'\n''open("x", "w").write("y")'$'\n'"PY" "$WTC331_WT"
+
+# (c) A captured sink keeps its verdicts: the body stays data unless a shell is
+# later handed the capture (loom#8156 re-parse), and a substitution CLOSED
+# before the opener is not the opener's command context.
+wc974 allow "#974: V=\$(cat <<'EOF' stays an inert sink" "V=\$(cat <<'EOF'" "$_wc974_live"
+wc974 allow "#974: V=\"\$(cat <<'EOF' stays an inert sink" "V=\"\$(cat <<'EOF'" "$_wc974_live"
+wc974 allow "#974: echo \"\$(cat <<'EOF' stays an inert sink" "echo \"\$(cat <<'EOF'" "$_wc974_live"
+wc974 allow "#974: V=\$(cat <<'EOF' | wc -l stays an inert sink" "V=\$(cat <<'EOF' | wc -l" "$_wc974_live"
+wc974 allow "#974: true \"\$(bash --version)\" <<'EOF' (closed substitution)" "true \"\$(bash --version)\" <<'EOF'" "$_wc974_live"
+wc974 allow "#974: cat \"\$(bash --version)\" <<'EOF' (closed substitution)" "cat \"\$(bash --version)\" <<'EOF'" "$_wc974_live"
+assert_deny "#974: X=\$(cat <<'EOF' fed to bash -c still denies" \
+    "X=\$(cat <<'EOF'"$'\n'"$_wc974_live"$'\n'"EOF"$'\n'"bash -c \"\$X\"" "$WTC331_WT"
+
+# (d) The fail-closed tail (loom#5226), the bare assignment prefix and the
+# wrapper forms keep their verdicts: an unresolvable command word and an
+# interpreter behind a bare assignment both keep the body visible, and an
+# assignment-prefixed sink keeps masking it.
+wc974 deny "#974: \$SHELL <<'EOF'" "\$SHELL <<'EOF'" "$_wc974_live"
+wc974 deny "#974: \$(which bash) <<'EOF'" "\$(which bash) <<'EOF'" "$_wc974_live"
+wc974 deny "#974: \${INTERP} <<'EOF'" "\${INTERP} <<'EOF'" "$_wc974_live"
+wc974 deny "#974: LC_ALL=C bash <<'EOF'" "LC_ALL=C bash <<'EOF'" "$_wc974_live"
+wc974 deny "#974: sudo -n bash <<'EOF'" "sudo -n bash <<'EOF'" "$_wc974_live"
+wc974 allow "#974: X=1 cat > /tmp/f.txt <<'EOF' (assignment-prefixed sink)" "X=1 cat > /tmp/f.txt <<'EOF'" "$_wc974_live"
+
+# (e) The classifier itself on the opener lines: interpreter_opener_kind() and
+# its helper are extracted from the hook by name (as the apply_scan_mask block
+# above is), which pins the KIND and not only the verdict. Each row is
+# `<expected kind | none> => <opener line>`. These are whole-line calls with
+# no opener offset, so a substitution closed later on the line is not a
+# context there; the two offset-form checks after the rows pin that it is one
+# when the `<<` sits inside it.
+_c974_fns=$(mktemp 2>/dev/null)
+_c974_rows=$(mktemp 2>/dev/null)
+sed -n -e '/^function _interp_basename(/,/^}/p' -e '/^function interpreter_opener_kind(/,/^}/p' "$GUARD" > "$_c974_fns"
+cat > "$_c974_rows" <<'_c974_openers'
+shell => V=$(bash <<'EOF'
+shell => V="$(bash <<'EOF'
+shell => V=`bash <<'EOF'
+shell => echo "$(bash <<'EOF'
+shell => V=$(bash -s <<'EOF'
+shell => V=$(bash <(ls) <<'EOF'
+shell => V=$(cat <<'EOF' | bash
+shell => V=`cat <<'EOF' | bash
+structured => V=$(python3 - <<'PY'
+structured => V=$(perl <<'EOF'
+unresolvable => V=$(eval "$(bash <<'EOF'
+none => V=$(cat <<'EOF'
+none => echo "$(cat <<'EOF'
+none => true "$(bash --version)" <<'EOF'
+none => cat > /tmp/f.txt <<'EOF'
+unresolvable => $SHELL <<'EOF'
+unresolvable => $(which bash) <<'EOF'
+unresolvable => ${INTERP} <<'EOF'
+_c974_openers
+TOTAL=$((TOTAL + 1))
+_c974_bad="interpreter_opener_kind() not found in the hook"
+if grep -q '^function interpreter_opener_kind(' "$_c974_fns" && grep -q '^function _interp_basename(' "$_c974_fns"; then
+    _c974_bad=$(awk "$(cat "$_c974_fns")"'
+        {
+            p = index($0, " => ")
+            if (p == 0) { print "  row without the \" => \" separator: " $0; next }
+            want = substr($0, 1, p - 1)
+            if (want == "none") want = ""
+            got = interpreter_opener_kind(substr($0, p + 4))
+            if (got != want) printf "  want=[%s] got=[%s] <- %s\n", want, got, substr($0, p + 4)
+        }
+        END {
+            if (NR == 0) { print "  no opener rows read"; exit 1 }
+            # With the opener offset, a substitution that closes later on the
+            # same line is still the context of the heredoc inside it.
+            s = "V=$(bash <<\"EOF\" )"
+            got = interpreter_opener_kind(s, index(s, "<<"))
+            if (got != "shell") printf "  want=[shell] got=[%s] <- %s (opener offset)\n", got, s
+            # ...and one closed BEFORE the opener is not, even with an
+            # interpreter as its command word.
+            s = "true \"$(bash --version)\" <<\"EOF\""
+            got = interpreter_opener_kind(s, index(s, "<<"))
+            if (got != "") printf "  want=[] got=[%s] <- %s (opener offset)\n", got, s
+        }' "$_c974_rows" 2>&1) \
+        || _c974_bad="$_c974_bad"$'\n'"  (awk exited non-zero)"
+fi
+rm -f "$_c974_fns" "$_c974_rows"
+if [[ -z "$_c974_bad" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #974: interpreter_opener_kind() classifies a heredoc opened inside a command substitution"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #974: interpreter_opener_kind() classifies a heredoc opened inside a command substitution"
+    echo "$_c974_bad"
+fi
+
 
 WTC331_PERL_UNLINK_CMD=$(cat <<'WTC331_OUTER_EOF'
 perl - <<'PYEOF'
