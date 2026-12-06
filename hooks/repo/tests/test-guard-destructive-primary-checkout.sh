@@ -688,6 +688,55 @@ assert_allow_env "gh issue comment --body quotes the command word" "$AGENT" "$qc
 assert_allow_env "gh pr create --body quotes the command word" "$AGENT" "$qpr_doc" "$PC_REPO"
 assert_allow_env "a body whose text carries literal apostrophes around git is inert" "$AGENT" "$qcomment_lit_doc" "$PC_REPO"
 assert_allow_env "create-issue.sh stdin quotes the command word" "$AGENT" "$qci_doc" "$PC_REPO"
+for example in '"git" commit -m z' '"git" switch other' '"git" checkout other' '"gh" pr checkout 7'; do
+    assert_allow_env "printf prints a multiline example of $example" "$AGENT" \
+        "printf '%s\n' 'Example:
+$example
+'" "$PC_REPO"
+    assert_allow_env "gh pr comment posts a multiline example of $example" "$AGENT" \
+        "gh pr comment 7 --body 'Example:
+$example
+'" "$PC_REPO"
+    assert_allow_env "post-comment reads a literal example of $example from stdin" "$AGENT" \
+        "./.loom/scripts/post-comment.sh 7 --pr --body-file - <<'EOF'
+$example
+EOF" "$PC_REPO"
+    assert_allow_env "cat prints a quoted heredoc containing $example" "$AGENT" \
+        "cat <<'EOF'
+$example
+EOF" "$PC_REPO"
+done
+for print_text in "echo" "printf" 'printf "%s\n"' 'printf -- %s'; do
+    assert_allow_env "$print_text writes a literal multiline example" "$AGENT" \
+        "$print_text 'Example:
+\"git\" commit -m z
+'" "$PC_REPO"
+done
+for commenter in "gh pr comment 7" "gh issue comment 7" ".loom/scripts/post-comment.sh 7"; do
+    assert_allow_env "$commenter reads quoted examples from stdin" "$AGENT" \
+        "$commenter --body-file - <<-'EXAMPLE'
+'git' checkout other
+EXAMPLE" "$PC_REPO"
+    assert_allow_env "$commenter posts an apostrophe in a literal multiline body" "$AGENT" \
+        "$commenter --body 'It'\"'\"'s an example:
+\"git\" commit -m z
+'" "$PC_REPO"
+done
+assert_deny_env "a live commit after a multiline printf argument is denied" "$AGENT" \
+    "printf '%s\n' 'Example:
+text'; \"git\" commit -m x" "$PC_REPO"
+assert_deny_env "a checkout after a gh pr comment body is denied" "$AGENT" \
+    "gh pr comment 7 --body 'Example:
+text' && \"git\" checkout other" "$PC_REPO"
+assert_deny_env "a commit after the comment stdin terminator is denied" "$AGENT" \
+    "./.loom/scripts/post-comment.sh 7 --body-file - <<'EOF'
+text
+EOF
+\"git\" commit -m x" "$PC_REPO"
+assert_deny_env "cat piping a quoted example to a shell keeps the executable scan" "$AGENT" \
+    "cat <<'EOF' | sh
+\"git\" commit -m x
+EOF" "$PC_REPO"
 assert_deny_env "quoted heredoc fed to bash executes the quoted command word" "$AGENT" \
     "bash <<'EOF'
 \"git\" checkout nosuchref

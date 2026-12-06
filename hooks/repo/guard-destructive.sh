@@ -5639,9 +5639,8 @@ command_has_shell_segment() {
 # Emit one record per closed block: opener line, terminator line, literal
 # destination (empty for a stdin-fed consumer). Discard all records on error.
 heredoc_filesink_blocks() {
-    # The PCM caller also knows the sanctioned stdin-fed writers read their
-    # text from stdin (#15487 verdict, #15504 issue filing). Keep those
-    # additional sinks local to PCM and require each one's whole invocation.
+    # PCM also accepts literal stdin for comment writers and cat on stdout.
+    # Keep these openers local to PCM and require the whole invocation.
     printf '%s' "$1" | awk -v consumer="${2:-}" '
     BEGIN {
         SQ = sprintf("%c", 39)
@@ -5653,9 +5652,8 @@ heredoc_filesink_blocks() {
         HD = "<<-?" WS DLM
         OPENER = "^" WS "cat[ \t]+(" RED WS HD "|" HD WS RED ")" WS "$"
         SP = "[ \t]+"
-        # A stdin-fed sink opener is a WHOLE line ending in `--body-file -` and
-        # one quoted heredoc, so stdin is the body and nothing else spans
-        # lines. Its option words are LITERAL -- the `--body` arm grammar of
+        # A stdin-fed writer matches a whole line ending in `--body-file -`
+        # and one quoted heredoc. Its option words are LITERAL -- the `--body` arm grammar of
         # primary_checkout_document_only(): an unquoted word, a whole
         # single-quoted word or a restricted double-quoted word, never `$`,
         # backtick, backslash, `;`, `&`, `|`, `(`, `)` or a newline, so nothing
@@ -5694,7 +5692,7 @@ heredoc_filesink_blocks() {
                "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
                "|" DQVAR "))"
         # DQVAR is admitted in the four value positions of THIS opener only:
-        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
+        # LIT, ISSUE, COMMENT, the cat openers and the #9870 catastrophic consumer take
         # literal words as before. post-verdict.sh validates each value itself
         # and hands the flags on as quoted data, never through eval.
         VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
@@ -5703,6 +5701,10 @@ heredoc_filesink_blocks() {
         ISSUE = "^" WS "(gh" SP "issue" SP "create" \
                 "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
                 "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+        COMMENT = "^" WS "(gh" SP "(issue|pr)" SP "comment" \
+                  "|([.]/)?[.]loom/scripts/post-comment[.]sh" SP "[0-9]+)" \
+                  "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+        CAT_STDOUT = "^" WS "cat" WS HD WS "$"
     }
     delim != "" {
         line = $0
@@ -5722,8 +5724,9 @@ heredoc_filesink_blocks() {
             if (!match(tgt, "^" TGT)) exit 1
             tgt = substr(tgt, 1, RLENGTH)
             if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
-        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
-            # A stdin-fed writer must come first: an earlier block could replace it.
+        } else if (consumer != "primary-checkout" || opener ||
+                   !($0 ~ VERDICT || $0 ~ ISSUE || $0 ~ COMMENT || $0 ~ CAT_STDOUT)) {
+            # A stdin-fed command must come first: an earlier block could replace it.
             exit 1
         }
         opener = NR
@@ -16056,8 +16059,20 @@ function unmask_ws(s) {
 # commands using the original text: comment stripping can change the apparent
 # end of a heredoc. Mixed commands and shell inputs keep the normal scan.
 primary_checkout_document_only() {
-    local cmd="$1" masked word body_command newline=$'\n'
+    local cmd="$1" masked word body_word body_command format print_command newline=$'\n'
     [[ "$cmd" == *"$newline"* ]] || return 1
+    # A single-quoted word can contain physical newlines and the '"'"' idiom
+    # for a literal apostrophe. Neither ends the argument.
+    body_word="'[^']*('\"'\"'[^']*)*'"
+    word="[[:alnum:]_./:@%+=,-]+|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
+    if [[ "$cmd" == *printf* || "$cmd" == *echo* ]]; then
+        # Only ordinary string output. The format cannot be an option and
+        # accepts literal text, %% and %s. Every operand is a literal word.
+        format="'([^'%-]|%[%s])([^'%]|%[%s])*'|\"%s(\\\\n)?\"|%s"
+        print_command="^[[:blank:]]*(echo|printf[[:blank:]]+(--[[:blank:]]+)?($format))"
+        print_command+="([[:blank:]]+($body_word|$word))*[[:blank:]]*$"
+        [[ "$cmd" =~ $print_command ]] && return 0
+    fi
     if [[ "$cmd" == *"--body"* ]]; then
         # One invocation with literal option words and a single-quoted body.
         # Only the body can span lines. Match the entire input so an executable
@@ -16065,11 +16080,11 @@ primary_checkout_document_only() {
         # The command is one of the sanctioned issue/PR/comment writers
         # (#15504): create-issue.sh is the mandated way to file (CLAUDE.md,
         # #5047), with or without the leading `./`.
-        word="[[:alnum:]_./:@%+=,-]+|'[^'${newline}]*'|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
-        body_command="^[[:blank:]]*(gh[[:blank:]]+issue[[:blank:]]+(create|comment)"
-        body_command+="|gh[[:blank:]]+pr[[:blank:]]+create"
-        body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh)"
-        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+'[^']*'"
+        word+="|'[^'${newline}]*'"
+        body_command="^[[:blank:]]*(gh[[:blank:]]+(issue|pr)[[:blank:]]+(create|comment)"
+        body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh"
+        body_command+="|([.]/)?[.]loom/scripts/post-comment[.]sh[[:blank:]]+[0-9]+)"
+        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+$body_word"
         body_command+="([[:blank:]]+($word))*[[:blank:]]*$"
         [[ "$cmd" =~ $body_command ]] && return 0
     fi
@@ -16183,11 +16198,11 @@ primary_checkout_document_only() {
 #      of everything scanned after it (false allow from the primary with a
 #      worktree named, false deny the other way round).
 #   6. Unchanged, out of scope here: (#14973) git/gh inside a child script or
-#      an interpreter argument (`bash -c '...'`); a heredoc body still has its
-#      lines scanned as commands (#15487), so prose in it that begins with
-#      `git commit` -- quoted or not (#916) -- denies; a command word that is
-#      neither a keyword nor a known launcher still hides what follows it in
-#      the same segment --
+#      an interpreter argument (`bash -c '...'`); outside the recognized
+#      document-only commands a heredoc body is scanned line by line (#15487),
+#      so prose beginning with `git commit` -- quoted or not (#916) -- denies;
+#      a command word that is neither a keyword nor a known launcher still
+#      hides what follows it in the same segment --
 #      `for f in a; do git commit` is seen because `do` is a keyword, the arm
 #      of a `case` and the body of a shell function are not; and the string
 #      operand of `env -S` is not split into the command it names.
