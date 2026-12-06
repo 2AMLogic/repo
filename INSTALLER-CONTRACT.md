@@ -610,8 +610,16 @@ exits 0, but it also builds `loom-daemon`, installs user-level binaries under
 `~/.local/bin` and re-wires `~/.claude/settings.json`, which is why C3 reads ❌
 rather than ✅. C10 reads ❌ because `install.sh --quick --confirm-reinstall`
 rewrites a pinned payload file with the upstream copy while the resync and the
-uninstaller honor the same pin. Loom's non-dry resync also exits 3 (a blocked
-local fix) and 75 (a check that could not run), outside C7's 0/2/1 convention.
+uninstaller honor the same pin. C6 reads ❌ because loom's
+sidecar holds only the absolute source path: C6 also requires the install
+timestamp there, and loom writes its `install_date` to tracked metadata
+instead. C7 reads ❌ because loom's non-dry resync exits 3 (a blocked local
+fix) and 75 (a check that could not run), neither of which a driver using C7's
+0/2/1 convention has a branch for; its dry runs returned only 0 and 2 and
+preserved the target. C9 reads ❌ on the missing sweep for ignored payload
+files; its runtime-log half stays unobserved, because the quick reinstall
+removes `.loom/logs/` with the log, so no run retained the ignored log through
+the check.
 Commands, exit statuses and decisive output for each cell are recorded on
 repo#816. The `repo` column is verified on every test run.
 
@@ -622,15 +630,15 @@ repo#816. The `repo` column is verified on every test run.
 | C3 `-y` | ❌ exits 0, but `-y` alone also writes `~/.claude/settings.json` and `~/.local/bin` | ✅ | ✅ | ✅ |
 | C4 `--dry-run` | ✅ | ✅ | ✅ | ✅ after pnpm install + build |
 | C5 tracked metadata | ❌ `loom_version`/`loom_commit`, not `version`/`commit`; no `layout_version` | ❌ `anvil_version`, not `version` | ✅ | ✅ |
-| C6 gitignored sidecar | ✅ `.loom/loom-source-path` | ✅ | ✅ | ✅ |
-| C7 consumer resync | ✅ | ✅ | ✅ | ❌ none shipped |
+| C6 gitignored sidecar | ❌ `.loom/loom-source-path` holds the path only; no install timestamp (`install_date` goes to tracked metadata) | ✅ | ✅ | ✅ |
+| C7 consumer resync | ❌ dry runs exit 0/2, but a real resync also exits 3 (blocked local fix) and 75 (check could not run), outside the 0/2/1 convention | ✅ | ✅ | ❌ none shipped |
 | C8 honest `VERSION` | ✅ | ✅ | ✅ | ✅ |
-| C9 gitignore sweep | ❌ no warning | ❌ no warning | ✅ | ❌ no warning |
+| C9 gitignore sweep | ❌ no warning for ignored payload files; runtime-log half unobserved | ❌ no warning | ✅ | ❌ no warning |
 | C10 repo-owned pins | ❌ reinstall rewrites a pinned file; resync and uninstall honor it | ❌ | ✅ | ❌ |
 
 Conformance work is tracked per tool: Loom
 [2AMLogic/loom#16917](https://github.com/2AMLogic/loom/issues/16917) for C3,
-C5, C9 and C10 and
+C5, C6, C7, C9 and C10 and
 [rjwalters/loom#5517](https://github.com/rjwalters/loom/issues/5517) for C4 and
 C8, Anvil
 [rjwalters/anvil#894](https://github.com/rjwalters/anvil/issues/894), squad
