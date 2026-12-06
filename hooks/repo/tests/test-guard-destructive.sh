@@ -11214,7 +11214,33 @@ for _943_cwd in "$WTC943_MAIN" "$WTC943_WT"; do
         'printf "%s" "$(FD=1; printf a >&"$FD"; printf b >&"$FD")"' "$_943_cwd"
     assert_allow "#943: a readonly descriptor survives an external command" \
         'printf "%s" "$(readonly FD=1; /bin/true; printf ok >&"$FD")"' "$_943_cwd"
+    for _943_format in %d %f; do
+        assert_allow "#943: numeric format $_943_format with a literal preserves the descriptor" \
+            'printf "%s" "$(FD=1; printf '"$_943_format"' 7 >&"$FD"; printf ok >&"$FD")"' "$_943_cwd"
+    done
+    assert_allow "#943: a readonly descriptor survives an external command found via PATH" \
+        'printf "%s" "$(readonly FD=1; basename /dev/null; printf ok >&"$FD")"' "$_943_cwd"
 done
+assert_allow "#943: mixed string and numeric formats consume their respective arguments on reuse" \
+    'printf "%s" "$(FD=1; printf "%s=%+.2f " "$text" 2.5 units 3; printf ok >&"$FD")"' "$WTC943_MAIN"
+assert_allow "#943: numeric width and precision consume literal arguments" \
+    'printf "%s" "$(FD=1; printf "%*.*f %s" 6 2 3.5 "$text"; printf ok >&"$FD")"' "$WTC943_MAIN"
+assert_allow "#943: a separate readonly declaration preserves a known descriptor" \
+    'printf "%s" "$(FD=1; readonly -- FD; basename /dev/null; printf ok >&"$FD")"' "$WTC943_WT"
+assert_allow "#943: nested substitution inherits a readonly descriptor" \
+    'printf "%s" "$(readonly FD=1; printf "%s" "$(basename /dev/null; printf ok >&"$FD")")"' "$WTC943_WT"
+assert_deny_tag_target "#943: a readonly file remains the destination after a PATH lookup" \
+    'printf "%s" "$(readonly OUT=notes.txt; basename /dev/null; printf ok >&"$OUT")"' "$WTC943_MAIN" \
+    "worktree-write-confinement" "$WTC943_MAIN/notes.txt"
+assert_deny_tag_target "#943: a skipped readonly declaration cannot protect a mutable descriptor" \
+    'printf "%s" "$(FD=1; false && readonly FD=1; read FD; printf ok >&"$FD")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+assert_deny_tag_target "#943: a numeric argument of unknown value keeps the conservative decision" \
+    'printf "%s" "$(FD=1; printf "%d" "$value"; printf ok >&"$FD")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+assert_deny_tag_target "#943: printf with a count destination can rebind the descriptor" \
+    'printf "%s" "$(FD=1; printf "%d%n" 7 FD; printf ok >&"$FD")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
 assert_allow "#943: printing a variable through a braced descriptor preserves it for reuse" \
     'printf "%s" "$(FD=1; printf "%s" "$text" >&${FD}; printf b >&"$FD")"' "$WTC943_MAIN"
 assert_deny_tag_target "#943: a printf destination after a redirection takes effect on the next command" \

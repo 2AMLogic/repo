@@ -11372,9 +11372,31 @@ extract_write_targets() {
         if (!CMDW_UNKNOWN && (v == "" || v ~ /^([0-9]+-?|-)$/)) return
         print curcwd SEP w
     }
-    # Account for simple commands whose effects on shell variables are known.
-    # Return false for an unknown command, expansion, or destination. The
-    # caller then drops all bindings, including ones inherited by this shell.
+    # printf reuses the format for surplus arguments. String conversions
+    # consume data; numeric conversions can evaluate arithmetic in zsh, so
+    # require a literal number in each numeric argument position.
+    function amp_printf_output(argv, first, argc,   fmt, slots, spec, j, arg) {
+        if (first > argc || argv[first] == AMBIG) return 0
+        fmt = argv[first]
+        while (fmt != "") {
+            if (sub(/^([^%\\]|\\[abefnrtv\\]|%%)+/, "", fmt)) continue
+            if (!match(fmt, /^%[-+ #0]*(\*|[0-9]+)?(\.(\*|[0-9]*))?[bcsqdiouxXfFeEgGaA]/)) return 0
+            spec = substr(fmt, 1, RLENGTH)
+            fmt = substr(fmt, RLENGTH + 1)
+            # Each * consumes a numeric width or precision argument.
+            for (j = 1; j <= length(spec); j++)
+                if (substr(spec, j, 1) == "*") slots = slots "N"
+            slots = slots (spec ~ /[bcsq]$/ ? "S" : "N")
+        }
+        if (!index(slots, "N")) return 1
+        for (j = first + 1; j <= argc; j++) {
+            if (substr(slots, 1 + (j - first - 1) % length(slots), 1) == "S") continue
+            arg = argv[j]
+            if (arg !~ /^[+-]?(([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?|0[xX][[:xdigit:]]+)$/) return 0
+        }
+        return 1
+    }
+    # Return false if a command could have changed any mutable binding.
     function amp_command_effects(seg,   raw, typ, argv, n, argc, j, redirect, w, value, cmd, dest) {
         # The lexer omits the fd prefix. A {name} redirect itself binds name.
         if (!amp_linear || seg ~ /\}[<>]/) return 0
@@ -11419,30 +11441,46 @@ extract_write_targets() {
         }
         if (argv[j] == "--") j++
         else if (argv[j] ~ /^-/) return 0
-        # Only prove ordinary output formats. In particular %n binds a name.
-        return j <= argc && argv[j] != AMBIG && argv[j] ~ /^([^%\\]|\\[abefnrtv\\]|%%|%[-0-9.]*[bsq])*$/
+        return amp_printf_output(argv, j, argc)
     }
     # Only a completed assignment command establishes a binding for a later
     # redirect in this subshell. An environment prefix belongs to its command,
     # and a conditional or non-static value cannot prove a descriptor.
-    function amp_assign(seg, before, after,   words, count, first, j, name, eq, rhs, uncertain) {
+    function amp_assign(seg, before, after,   words, count, first, j, name, eq, rhs, uncertain, ro) {
         count = shell_words(seg, words)
         first = (words[1] ~ /^(export|readonly|declare|typeset|local)$/) ? 2 : 1
+        ro = (words[1] == "readonly" && !(words[1] in FN))
+        if (ro && words[first] == "--") first++
+        if (!amp_linear) delete amp_readonly
         for (j = first; j <= count; j++) {
-            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/ || redir_pos(words[j])) {
+            if (ro && words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*$/) continue
+            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/ || redir_pos(words[j]) || (words[1] in FN)) {
                 if (!amp_command_effects(seg)) delete varmap
+                # A command can invalidate a local or inherited variable.
+                # A readonly scalar in this shell keeps its declared value.
+                for (name in amp_readonly) varmap[name] = amp_readonly[name]
                 return
             }
         }
         uncertain = (!amp_linear || before ~ /^[AOPB]$/ || after ~ /^[PB]$/)
         for (j = first; j <= count; j++) {
             eq = index(words[j], "=")
+            if (!eq) {
+                name = words[j]
+                if (!uncertain) {
+                    if (!(name in varmap)) varmap[name] = AMBIG
+                    amp_readonly[name] = varmap[name]
+                }
+                continue
+            }
             name = substr(words[j], 1, eq - 1)
+            if (name in amp_readonly) continue
             rhs = cmdword_static(substr(words[j], eq + 1))
             # The downstream path classifier receives shell spelling. A value
             # containing literal syntax bytes cannot be reparsed as a word.
             if (uncertain || CMDW_UNKNOWN || rhs ~ /[\\\047\042\140$]/) varmap[name] = AMBIG
             else varmap[name] = rhs
+            if (ro && !uncertain) amp_readonly[name] = varmap[name]
         }
     }
     function amp_candidate(s) {
@@ -11605,9 +11643,11 @@ extract_write_targets() {
         amp_command = ""
         curcwd = q_cwd[q_head]
         delete varmap
+        delete amp_readonly
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
+            if (q_vm_ro[q_head, vk]) amp_readonly[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
         }
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
         q_head++
@@ -11750,6 +11790,7 @@ extract_write_targets() {
                         vm_n++
                         q_vm_k[pid, vm_n] = vk
                         q_vm_v[pid, vm_n] = varmap[vk]
+                        q_vm_ro[pid, vm_n] = (vk in amp_readonly)
                     }
                     q_vm_n[pid] = vm_n
                 }
