@@ -12948,7 +12948,22 @@ if worktree_isolation_guard_enabled && \
     # an ask nobody can answer stalls a headless session, and the remedy needs
     # no human.
     _WT_MAX_JUDGED_TARGETS=500
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD")
+    # Keep the scanner's own exit status before it can reach the hook-wide ERR
+    # trap (repo#988, repo#1017). Without the old `| head -20` pipe, a nonzero
+    # exit from extract_write_targets() would otherwise fire the ERR trap and
+    # exit 0 early, skipping both confinement and independent guards later in
+    # the hook. When confinement is active (managed worktree or valid pin), an
+    # incomplete scan fails closed with an explicit deny and any partial output
+    # is discarded. When confinement is inactive, WRITE_TARGETS is cleared so
+    # the loop is skipped and the remaining guard checks still run.
+    _wt_scan_status=0
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _wt_scan_status=$?
+    if [[ "$_wt_scan_status" -ne 0 ]]; then
+        WRITE_TARGETS=""
+        if _wt_isolation_in_play || _wt_pin_valid; then
+            deny "BLOCKED: the guard's write-target scan failed (exit status ${_wt_scan_status}), so this guard cannot tell where this command's Bash write lands — it may target the main repository checkout ('${_WT_MAIN_ROOT}') or another session's worktree, and worktree confinement is active here (a Loom-managed worktree exists in this repository, or this session has an assigned worktree). A scan that did not finish is not a scan that found nothing to confine: it fails closed like every case this check cannot resolve (#4921, repo#988). The command itself was not judged. If this repeats, awk is missing or broken for the hook on this host — report it with the exit status above instead of retrying the write through another spelling. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-scan-failed" "$(_wt_confinement_context) scanExitStatus=${_wt_scan_status}"
+        fi
+    fi
     _wt_judged=0
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue

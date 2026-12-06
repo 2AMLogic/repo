@@ -5523,6 +5523,134 @@ assert_allow "write-confinement: no managed worktree exists anywhere -> fail ope
 assert_allow "write-confinement (repo#1017): no managed worktree exists anywhere -> 501 records fail open" \
     "$(_wtc_pad 501 'echo x > /dev/null')echo x > $WTC_NOWT/evil.sh" "$WTC_NOWT"
 
+# ---- Scanner error handling before the hook-wide ERR trap (repo#988, repo#1017). ----
+# Removing `| head -20` exposed extract_write_targets()'s own exit status to
+# the assignment. Without explicit status handling, a scanner error fires the
+# hook-wide ERR trap and exits 0 early, skipping both confinement and later
+# independent guard checks. With confinement active (managed worktree or valid
+# pin), an incomplete scan must fail closed with an explicit deny and discard
+# any partial records. With confinement inactive, the loop is skipped and the
+# remaining guard checks in the hook must still run.
+WTC1017_SCAN_TAG="worktree-write-confinement-scan-failed"
+WTC1017_REAL_AWK=$(command -v awk)
+WTC1017_SHIM_DIR=$(mktemp -d 2>/dev/null)
+cat > "$WTC1017_SHIM_DIR/awk" <<'WTC1017_SHIM_EOF'
+#!/bin/sh
+_prev=""
+_has_startcwd=0
+_has_maskgt=0
+for _arg in "$@"; do
+    if [ "$_prev" = -v ]; then
+        case "$_arg" in
+            startcwd=*) _has_startcwd=1 ;;
+        esac
+    fi
+    case "$_arg" in
+        *mask_gt*) _has_maskgt=1 ;;
+    esac
+    _prev="$_arg"
+done
+if [ "${WTC1017_AWK_SHIM:-}" = all ] || \
+   { [ "${WTC1017_AWK_SHIM:-}" = scan ] && [ "$_has_startcwd" = 1 ] && [ "$_has_maskgt" = 1 ]; }; then
+    [ -z "${WTC1017_AWK_SHIM_RECORD:-}" ] || printf '%s\n' "$WTC1017_AWK_SHIM_RECORD"
+    exit "${WTC1017_AWK_SHIM_STATUS:-1}"
+fi
+exec "$WTC1017_AWK_SHIM_REAL" "$@"
+WTC1017_SHIM_EOF
+chmod +x "$WTC1017_SHIM_DIR/awk"
+
+_wtc1017_scan_run() {
+    local mode="$1" record="$2" status="$3" cmd="$4" cwd="$5"
+    shift 5
+    make_input "$cmd" "$cwd" | env PATH="$WTC1017_SHIM_DIR:$PATH" \
+        WTC1017_AWK_SHIM="$mode" WTC1017_AWK_SHIM_REAL="$WTC1017_REAL_AWK" \
+        WTC1017_AWK_SHIM_RECORD="$record" WTC1017_AWK_SHIM_STATUS="$status" \
+        "$@" "$GUARD" 2>/dev/null
+}
+
+_wtc1017_scan_deny() {
+    local desc="$1" expected_tag="$2" pattern="$3" mode="$4" record="$5" status="$6" cmd="$7" cwd="$8"
+    shift 8
+    TOTAL=$((TOTAL + 1))
+    local log out decision reason tag ctx
+    log=$(mktemp -d 2>/dev/null)/decisions.log
+    out=$(_wtc1017_scan_run "$mode" "$record" "$status" "$cmd" "$cwd" \
+        REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$@") || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null) || true
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null) || true
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || tag=""
+    ctx=$(tail -1 "$log" 2>/dev/null | jq -r '.context // ""' 2>/dev/null) || ctx=""
+    rm -rf "$(dirname "$log")"
+    if [[ "$decision" == "deny" && "$tag" == "$expected_tag" ]] && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Command: $cmd (cwd: $cwd, awk shim: $mode, status: $status)"
+        echo -e "       Expected: deny / tag '$expected_tag' / reason matching /$pattern/"
+        echo -e "       Got: '$decision' / tag '$tag' / ctx '$ctx'"
+        echo -e "       Reason: ${reason:-<none>}"
+    fi
+}
+
+_wtc1017_scan_allow() {
+    local desc="$1" mode="$2" status="$3" cmd="$4" cwd="$5"
+    shift 5
+    TOTAL=$((TOTAL + 1))
+    local out rc=0
+    out=$(_wtc1017_scan_run "$mode" "" "$status" "$cmd" "$cwd" "$@") || rc=$?
+    if [[ "$rc" -eq 0 ]] && \
+       ! echo "$out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Command: $cmd (cwd: $cwd, awk shim: $mode, status: $status)"
+        echo -e "       Expected: allow (exit 0, no decision)"
+        echo -e "       Exit code: $rc"
+        echo -e "       Got: $out"
+    fi
+}
+
+WTC1017_BENIGN_REC=$(printf '%s\037%s' "$WTC_WT" /tmp/wtc-1017-benign.txt)
+WTC1017_PROT_REC=$(printf '%s\037%s' "$WTC_WT" "$WTC_MAIN/evil.sh")
+
+_wtc1017_scan_deny "write-confinement (repo#1017): scanner error (exit 7) under active confinement denies explicitly" \
+    "$WTC1017_SCAN_TAG" "write-target scan failed \(exit status 7\)" \
+    scan "" 7 "echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+_wtc1017_scan_deny "write-confinement (repo#1017): broken awk (exit 127) under active confinement denies explicitly" \
+    "$WTC1017_SCAN_TAG" "write-target scan failed \(exit status 127\)" \
+    all "" 127 "echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+_wtc1017_scan_deny "write-confinement (repo#1017): benign partial record emitted before scanner error is discarded" \
+    "$WTC1017_SCAN_TAG" "write-target scan failed \(exit status 1\)" \
+    scan "$WTC1017_BENIGN_REC" 1 "echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+_wtc1017_scan_deny "write-confinement (repo#1017): protected partial record emitted before scanner error denies as scan failure" \
+    "$WTC1017_SCAN_TAG" "write-target scan failed \(exit status 1\)" \
+    scan "$WTC1017_PROT_REC" 1 "echo x > $WTC_MAIN/evil.sh" "$WTC_WT"
+
+# Valid LOOM_WORKTREE_PATH pin with NO .loom-managed sentinel: confinement is
+# active via _wt_pin_valid, so a scanner error must also fail closed.
+WTC1017_PIN_MAIN=$(mktemp -d 2>/dev/null)
+git -C "$WTC1017_PIN_MAIN" init -q >/dev/null 2>&1
+git -C "$WTC1017_PIN_MAIN" -c user.email=test@example.com -c user.name=test commit -q --allow-empty -m init >/dev/null 2>&1
+WTC1017_PIN_WT=$(mktemp -d 2>/dev/null)
+rm -rf "$WTC1017_PIN_WT"
+git -C "$WTC1017_PIN_MAIN" worktree add -q -b "wtc1017-pin-$(basename "$WTC1017_PIN_MAIN")" "$WTC1017_PIN_WT" >/dev/null 2>&1
+_wtc1017_scan_deny "write-confinement (repo#1017): scanner error under valid pin without managed sentinel denies explicitly" \
+    "$WTC1017_SCAN_TAG" "write-target scan failed \(exit status 7\)" \
+    scan "" 7 "echo x > /tmp/wtc-1017-ok.txt" "$WTC1017_PIN_WT" \
+    "LOOM_WORKTREE_PATH=$WTC1017_PIN_WT"
+rm -rf "$WTC1017_PIN_MAIN" "$WTC1017_PIN_WT"
+
+# Confinement inactive (no managed worktree, no pin): a scanner error does not
+# trigger the ERR trap or invent a confinement deny, and independent checks
+# later in the hook (such as sql-delete-no-where) still run.
+_wtc1017_scan_allow "write-confinement (repo#1017): scanner error with confinement inactive fails open on harmless write" \
+    scan 7 "echo x > $WTC_NOWT/evil.sh" "$WTC_NOWT"
+_wtc1017_scan_deny "write-confinement (repo#1017): scanner error with confinement inactive still runs later guard checks" \
+    "sql-delete-no-where" "DELETE FROM without WHERE" \
+    scan "" 7 "echo x > /tmp/wtc-1017-ok.txt; sqlite3 app.db \"DELETE FROM users;\"" "$WTC_NOWT"
+rm -rf "$WTC1017_SHIM_DIR"
+
 # ---- Toggle: guards.worktreeIsolation:false / REPO_GUARD_WORKTREE_ISOLATION=0
 # ---- / legacy LOOM_GUARD_WORKTREE_ISOLATION=0 disable the category even
 # ---- though a managed worktree genuinely exists. ----
