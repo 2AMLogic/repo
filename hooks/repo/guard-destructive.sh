@@ -11711,7 +11711,8 @@ extract_write_targets() {
             # word in command position so ordinary arguments following the
             # redirect do not become command heads. Leave a glued operator
             # (e.g. >&2>file) for the ordinary redirection scan.
-            if (amp_gt_before(i)) {
+            has_amp_redirect = amp_gt_before(i)
+            if (has_amp_redirect) {
                 wl = scan_substs(seg, "word")
                 if (wl) {
                     amp_emit(substr(seg, 1, wl))
@@ -11749,6 +11750,9 @@ extract_write_targets() {
             cdview = substr(wsegs[i], origlen - length(seg) + 1)
             if (amp_gt_before(i + 1)) cdview = cdview "1"
             cdk = cd_seg_class(cdview)
+            # The operand scan consumed a leading >& before this cd. If the
+            # redirection fails, the shell skips cd and keeps its old cwd.
+            if (cdk == "cd" && has_amp_redirect) cdk = "unknown"
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CDW_ARG : ""
 
