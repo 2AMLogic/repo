@@ -8592,13 +8592,22 @@ function shell_words(s, W, first_seg, kinds, group_at,   nesting, escaped_at, n,
             continue
         }
         if (group_at && q == "") {
+            # A here-string takes one word. Consume the whole operator so its
+            # last two bytes cannot be mistaken for a heredoc introducer.
+            if (c == "<" && nx == "<" && substr(s, i + 2, 1) == "<") { i += 2; continue }
             # Here-doc bodies and case patterns can contain unmatched parens.
             if ((c == "<" && nx == "<") ||
                 (c == "c" && substr(s, i, 4) == "case" && substr(s, i + 4, 1) ~ /[ \t\n<>]/ &&
                  substr(s, i - 1, 1) ~ /[ \t\n;&|()]/)) return 0
-            if (c == "#" && !lvl && substr(s, i - 1, 1) ~ /[ \t\n;&|()]/ && escaped_at != i - 1) {
-                while (i <= n && substr(s, i, 1) != "\n") i++
-                continue
+            if (c == "#" && kind[lvl] != "{" &&
+                (substr(s, i - 1, 1) ~ /[ \t\n;&|()<>]/ || (lvl && substr(s, i - 1, 1) == BQ))) {
+                # A comment in a substitution or after a line continuation
+                # can hide a delimiter that belongs to another shell level.
+                if (lvl || (escaped_at == i - 1 && substr(s, i - 1, 1) == "\n")) return 0
+                if (escaped_at != i - 1) {
+                    while (i <= n && substr(s, i, 1) != "\n") i++
+                    continue
+                }
             }
             if (c == "$" && nx == SQ) { qs[lvl] = "ansi"; i++; continue }
             if (!lvl && c == "(") nesting++
@@ -11372,13 +11381,13 @@ extract_write_targets() {
         }
         return tail
     }
-    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
+    function record_assign(word, unisolated,   eqpos, vname, vval, vlen, c1, c2) {
         eqpos = index(word, "=")
         if (eqpos < 2) return
         vname = substr(word, 1, eqpos - 1)
         vval = substr(word, eqpos + 1)
         # An uncertain scope or a non-static RHS cannot prove a binding.
-        if (uncertain_group || index(vval, BQ) > 0 || index(vval, "$") > 0) {
+        if (uncertain_group || unisolated || index(vval, BQ) > 0 || index(vval, "$") > 0) {
             varmap[vname] = AMBIG
             return
         }
@@ -11506,7 +11515,15 @@ extract_write_targets() {
                     }
                     i += 2; continue
                 }
-                if (c == "(" && !dep && i > comment_end && C[i + 1] != "(" && group_position(s, i)) {
+                if (c == "(" && !dep && i > comment_end && group_position(s, i)) {
+                    # Two adjacent openers can introduce arithmetic or nested
+                    # commands. A list separator or blank after the inner
+                    # close rules out the arithmetic closing token.
+                    if (C[i + 1] == "(") {
+                        endpos = shell_words(s, words, 0, kinds, i + 1)
+                        if (!endpos) uncertain_group = 1
+                        if (!endpos || C[endpos + 1] !~ /[ \t\n;&|]/) { i++; continue }
+                    }
                     endpos = shell_words(s, words, 0, kinds, i)
                     if (endpos) {
                         id = ++q_tail
@@ -11514,7 +11531,8 @@ extract_write_targets() {
                         q_cwd[id] = curcwd
                         q_group[id] = 1
                         ps_owned[id] = 1
-                        out = out substr(s, out_start, i - out_start) ":" PSMARK id PSMARK
+                        # The removed close was a token boundary for any following redirect.
+                        out = out substr(s, out_start, i - out_start) ":" PSMARK id PSMARK " "
                         out_start = endpos + 1
                         i = out_start
                         continue
@@ -11793,9 +11811,19 @@ extract_write_targets() {
             # the group still governs a relative write inside it. The closer
             # of the group is grammar too and is removed after the split:
             # group_closer_norm().
+            # Only the synthetic opener of a queued child has a private varmap.
+            if (i == 1 && q_group[q_head - 1]) seg = substr(seg, 2)
+            unisolated = 0
             while (substr(seg, 1, 1) == "(" || seg == "{" || \
                    (substr(seg, 1, 1) == "{" && (substr(seg, 2, 1) == " " || substr(seg, 2, 1) == "\t")) || \
                    match(seg, /^[ \t]+/) || match(seg, /^sudo[ \t]+/)) {
+                if (!unisolated && substr(seg, 1, 1) == "(") {
+                    unisolated = 1
+                    # If the group extends past this segment, later assignments
+                    # may be inside it too. A complete arithmetic command, for
+                    # example, leaves the following segment in the outer scope.
+                    if (!uncertain_group && !shell_words(seg, group_words, 0, group_kinds, 1)) uncertain_group = 1
+                }
                 if (substr(seg, 1, 1) == "(" || substr(seg, 1, 1) == "{") seg = substr(seg, 2)
                 else seg = substr(seg, RLENGTH + 1)
             }
@@ -11821,7 +11849,7 @@ extract_write_targets() {
                 assignword = substr(seg, 1, RLENGTH)
                 seg = substr(seg, RLENGTH + 1)
                 sub(/[ \t]+$/, "", assignword)
-                record_assign(assignword)
+                record_assign(assignword, unisolated)
                 segprefix = 1
             }
             # A segment that was NOTHING but assignments writes nothing.

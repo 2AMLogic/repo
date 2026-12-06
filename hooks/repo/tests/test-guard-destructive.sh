@@ -5398,6 +5398,37 @@ assert_allow 'issue #941: adjacent closing parentheses leave the copy destinatio
 assert_allow 'issue #941: adjacent closing parentheses can touch the destination and redirect' \
     '( ( cp /tmp/src.txt /tmp/dst))>/tmp/log' "$WTC_MAIN"
 
+# The guard inspects these command strings as data. An unbound log name
+# makes a missed redirect distinguishable from an allowed scratch path.
+for _redir941 in '>' '> ' '>>' '>> ' '2>' '2> '; do
+    assert_deny_tag "issue #941: the group redirect ($_redir941) requires a known target" \
+        "( : )${_redir941}\"\$LOG941\"" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+done
+unset _redir941
+assert_deny_tag 'issue #941: a nested group redirect checks the enclosing binding' \
+    '( ( : ))>"$LOG941"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'issue #941: the attached redirect cannot use a child-only binding' \
+    '( LOG941=/dev/null )>"$LOG941"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'issue #941: adjacent group openers keep a child-only binding private' \
+    '(( LOG941=/dev/null ); :); : > "$LOG941"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'issue #941: a group in a command substitution keeps its binding private' \
+    'echo $( :; ( LOG941=/dev/null ); : > "$LOG941" )' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'issue #941: later assignments in an unisolated group stay private' \
+    'echo $( :; ( :; LOG941=/dev/null ); : > "$LOG941" )' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'issue #941: a group in backticks keeps its binding private' \
+    'echo `:; ( LOG941=/dev/null ); : > "$LOG941"`' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'issue #941: a comment inside a substitution cannot end the outer group' \
+    '( echo $( # )
+); LOG941=/dev/null ); : > "$LOG941"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow 'issue #941: a here-string preserves a preceding outer binding' \
+    'LOG941=/dev/null; ( cat <<< hi ); : > "$LOG941"' "$WTC_WT"
+assert_allow 'issue #941: a here-string preserves a subsequent outer binding' \
+    '( cat <<< hi ); LOG941=/dev/null; : > "$LOG941"' "$WTC_WT"
+assert_allow 'issue #941: adjacent group openers preserve the enclosing binding' \
+    'LOG941=/dev/null; (( LOG941=/tmp/inner ); :); : > "$LOG941"' "$WTC_WT"
+assert_allow 'issue #941: arithmetic does not invalidate a subsequent outer binding' \
+    '(( 1 )); LOG941=/dev/null; : > "$LOG941"' "$WTC_WT"
+
 # ---- Out-of-tree groups keep allowing. Nothing here writes near the
 # ---- checkout, so a false deny on any of them would be a new regression. ----
 assert_allow "issue #941: ( cp /tmp/src.txt /tmp/dst ) allows" \
