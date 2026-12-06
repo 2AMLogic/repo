@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
+- **A flag spelled inside a quoted argument no longer hides a write into the main checkout (#992).** `strip_literal_text()` found its text-carrying flag with a regex over the whole command and never asked where bash would have read that text, so a flag spelled inside a quoted argument still anchored the quoted-value redaction, and its close was the next quote of that kind anywhere later — one belonging to a later command. From a managed worktree, `echo "a --body " ; cp /tmp/src.txt <main>/e.sh; echo '"'` blanked the `cp` out of the copy the write-confinement scan reads and was allowed, although bash performs the write. A flag is now redacted only where bash reads a word, as decided by a new `shell_quote_map()` walk that models quotes, ANSI-C strings, comments, heredoc bodies, `${…}` and arithmetic contexts. The sibling anchors were measured the same way: `mask_ask_positional_args()` and `mask_catastrophic_forloop_wordlist()` shared the blindness (a decoy `./.loom/scripts/check-duplicate.sh` or `for x in` inside a quoted argument hid a `cp` or a catastrophic payload) and take the same rule; `mask_catastrophic_var_assignment()` is anchored at the first assignment of the buffer and was not affected.
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.14 (2026-12-06)
