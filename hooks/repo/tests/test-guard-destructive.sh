@@ -10344,8 +10344,9 @@ else
 fi
 
 # --- #1040: the ")" after a case pattern does not end a $( ) span -------------
-# bash runs the arm inside the substitution, so its command is judged. Each row
-# is first pinned as text bash really parses.
+# Check the outer command with bash -n, then check both guard policies. Bash
+# 3.2 can end an unquoted substitution at a bare pattern terminator, so use
+# the optional opening parenthesis in the unquoted syntax fixture.
 for _rt_cmd in 'echo "$(case $x in *) git read-tree HEAD ;; esac)"' \
                'x="$(case $x in *) git read-tree HEAD ;; esac)"' \
                'git commit -m "$(case $x in *) git read-tree HEAD ;; esac)"' \
@@ -10369,7 +10370,7 @@ for _rt_cmd in 'echo "$(case $x in *) git read-tree HEAD ;; esac)"' \
                'echo "$(case x in esac)"; git read-tree HEAD' \
                'echo "$(case x in a) ;; esac)"; git read-tree HEAD' \
                'echo "$(case $x in *) y ;; esac)" ; git read-tree HEAD' \
-               'x=$(case x in *) y ;; esac) ; git read-tree HEAD' \
+               'x=$(case x in (*) : ;; esac) ; git read-tree HEAD' \
                "echo \"\$(case \$x in *) y 2>&1 ;; esac)\"; git read-tree HEAD" \
                "cat > /tmp/f <<EOF"$'\n'"\$(case \$x in *) git read-tree HEAD ;; esac)"$'\n'"EOF" \
                "echo \"\$(case \$x in"$'\n'"  *) git read-tree HEAD ;;"$'\n'"esac)\"" \
@@ -10380,6 +10381,13 @@ for _rt_cmd in 'echo "$(case $x in *) git read-tree HEAD ;; esac)"' \
     assert_deny_env "gitReadTree #1040: a case arm inside double quotes denies under REPO_GUARD_GIT_READ_TREE=deny: $_rt_cmd" \
         "REPO_GUARD_GIT_READ_TREE=deny" "$_rt_cmd" "$RT_DEFAULT_REPO"
 done
+
+# Modern Bash also accepts the bare pattern in the unquoted substitution.
+_rt_cmd='x=$(case x in *) y ;; esac) ; git read-tree HEAD'
+assert_ask "gitReadTree #1040: a command after an unquoted bare-pattern case asks" \
+    "$_rt_cmd" "$RT_DEFAULT_REPO"
+assert_deny_env "gitReadTree #1040: a command after an unquoted bare-pattern case honors deny" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "$_rt_cmd" "$RT_DEFAULT_REPO"
 unset _rt_cmd
 
 # Controls keep today's verdicts.
@@ -10400,14 +10408,16 @@ assert_allow "gitReadTree #1040: case and esac as arguments are inert text" \
 assert_allow "gitReadTree #1040: a quoted-delimiter heredoc keeps the span inert" \
     "cat > /tmp/f <<'EOF'"$'\n'"\$(case \$x in *) git read-tree HEAD ;; esac)"$'\n'"EOF" "$RT_LOOM_DENY_REPO"
 
-# What bash rejects is left verbatim, as before: an unterminated case cannot
-# swallow the end of a span a shell would read.
-assert_shell_rejects "gitReadTree #1040: bash rejects a case left open inside double quotes" \
-    'echo "$(case $x in *) git read-tree HEAD"'
-assert_allow "gitReadTree #1040: the unterminated span is left verbatim" \
+# Bash 3.2 defers parsing a quoted substitution body. Balance the pattern
+# parentheses so its outer parser also sees the missing substitution close.
+_rt_cmd='echo "$(case $x in (*) git read-tree HEAD"'
+assert_shell_rejects "gitReadTree #1040: bash rejects a case left open inside double quotes" "$_rt_cmd"
+assert_allow "gitReadTree #1040: the unterminated span is left verbatim" "$_rt_cmd" "$RT_LOOM_DENY_REPO"
+unset _rt_cmd
+assert_allow "gitReadTree #1040: the bare-pattern unterminated span is left verbatim" \
     'echo "$(case $x in *) git read-tree HEAD"' "$RT_LOOM_DENY_REPO"
 assert_shell_rejects "gitReadTree #1040: bash rejects a case without esac" \
-    'echo "$(case x in a)"'
+    'echo "$(case x in (a)"'
 assert_deny "gitReadTree #1040: an unterminated unquoted span keeps its text visible" \
     'x=$(case $x in *) git read-tree HEAD' "$RT_LOOM_DENY_REPO"
 
