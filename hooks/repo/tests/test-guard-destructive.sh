@@ -10801,6 +10801,215 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- repo#949: an assignment before a separator keeps an inert heredoc body masked ---${NC}"
+# =========================================================================
+#
+# `V=/x && cat > /tmp/f.txt <<'EOF'` + body `echo a > b` was denied with
+# worktree-write-confinement from the main checkout, although the body is inert
+# data for `cat` and the unprefixed `cat > /tmp/f.txt <<'EOF'` masks it. Cause:
+# The old classifier split the entire opener on separators. Trailing whitespace
+# in an assignment-only segment created an empty command word. A preceding
+# interpreter could also supply the scan mode for an unrelated receiver.
+#
+# Nothing here executes: every command is a STRING handed to the guard, and each
+# delimiter is quoted unless stated. `echo a > b` in a MASKED body is not a
+# write at all (allow from both cwds). The same line in a VISIBLE body -- a real
+# interpreter -- is a relative write, so those rows target the main checkout by
+# ABSOLUTE path, which must deny from both cwds.
+read -r WTC949_MAIN WTC949_WT <<< "$(make_wt_confinement_repo)"
+
+# wc949 <allow|deny> <opener line> <body line> [<terminator line, default EOF>]:
+# the heredoc command `<opener>\n<body>\n<terminator>`, asserted from BOTH the
+# main checkout and the managed worktree.
+wc949() {
+    local want="$1" opener="$2" body="$3" term="${4:-EOF}" cmd _cwd _from
+    cmd="$opener"$'\n'"$body"$'\n'"$term"
+    for _cwd in "$WTC949_MAIN" "$WTC949_WT"; do
+        if [[ "$_cwd" == "$WTC949_WT" ]]; then _from="worktree cwd"; else _from="main-checkout cwd"; fi
+        assert_wc "$want" "#949 ($_from): [$opener] + [${body//$WTC949_MAIN/<main>}]" "$_cwd" "" "$cmd"
+    done
+}
+_wc949_data='echo a > b'
+_wc949_live="echo a > $WTC949_MAIN/b"
+
+# ---- (a) The reported rows: an inert quoted-delimiter body behind an
+# ---- assignment-prefixed sink allows from both cwds.
+wc949 allow "V=/x && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "V=/x; cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "FOO=bar && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "FOO=bar BAZ=qux && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "VAR=/x && true && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "V=/x && wc -l <<'EOF'" "$_wc949_data"
+wc949 allow "V=/x && tee /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "V=/x && cat > /tmp/f.txt <<EOF" "$_wc949_data"
+wc949 allow "V=/x && cat > /tmp/f.txt <<'EOF'" 'echo value > "$HOME/out.txt"'
+
+# ---- (b) The trigger is the whitespace before the separator, not `&&` itself
+# ---- (`V=/x; cat` carries none, which is why that spelling already allowed).
+wc949 allow "V=/x ; cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "V=/x | cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "V=/x & cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "V=/x || cat <<'EOF'" "$_wc949_data"
+
+# ---- (c) The wrapper strip (step 2) had the same exposure: a wrapper whose
+# ---- flags, assignments or operands reach the separator.
+wc949 allow "sudo && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "sudo -n && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "timeout 60 && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "env FOO=bar && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+
+# ---- (d) Controls that masked before the fix and must keep masking.
+wc949 allow "cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "X=1 cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "V=\"a b\" cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "export V=/x && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "true && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+wc949 allow "cd /tmp && cat > /tmp/f.txt <<'EOF'" "$_wc949_data"
+
+# ---- (e) Only the BODY is masked: a write in the opener line is still judged,
+# ---- and an unquoted delimiter keeps a line carrying a live substitution
+# ---- visible.
+wc949 deny "V=/x && cat > $WTC949_MAIN/x.txt <<'EOF'" "data"
+wc949 deny "V=/x && cat > /tmp/f.txt <<EOF" 'echo a > "$(pwd)/b"'
+
+# ---- (f) An interpreter after the prefix keeps its body visible, so a write
+# ---- inside it denies. (Before the fix `V=/x && bash` denied as well, but only
+# ---- because the empty token tripped the fail-closed tail -- see (h).)
+wc949 deny "V=/x && bash <<'EOF'" "$_wc949_live"
+wc949 deny "V=/x && cat <<'EOF' | bash" "$_wc949_live"
+# A STRUCTURED interpreter is now classified by name too, so its body gets the
+# repo#331 marker scan instead of the raw shell-syntax one.
+assert_wc allow "#949 (main-checkout cwd): bare '>' comparison inside a 'V=/x && python3' heredoc is not a redirection" \
+    "$WTC949_MAIN" "" "V=/x && python3 - <<'PY'"$'\n'"while depth > 0 and i < 10:"$'\n'"    i += 1"$'\n'"PY"
+assert_deny_tag "#949: write marker inside a 'V=/x && python3' heredoc denies as opaque-heredoc from the main checkout" \
+    "V=/x && python3 - <<'PY'"$'\n'"open(\"x\", \"w\").write(\"y\")"$'\n'"PY" \
+    "$WTC949_MAIN" "worktree-write-confinement-opaque-heredoc"
+
+# The receiver selects the write scan even when a separate command uses the
+# other language. This read-only Python comparison is safe from either cwd.
+wc949 allow "bash --version && python3 - <<'EOF'" "print(2 > 1)"
+wc949 allow "printf '%s' '<<UNUSED' && python3 - <<'EOF'" "print(2 > 1)"
+wc949 allow "python3 - <<'EOF' # compare \`scores\`" 'print(2 > 1)'
+wc949 allow "printf '%s' '\`scores\`' && cat <<'EOF'" 'level > threshold'
+wc949 allow "cat <<'EOF'; stamp=\$(date +%F)" 'level > threshold'
+wc949 allow "<<'EOF'" 'level > threshold'
+wc949 allow "V=/x <<'EOF'" 'level > threshold'
+wc949 allow ": <<'EOF'" 'level > threshold'
+# ---- (g) The fail-closed tail (loom#5226) still holds where it was meant to:
+# ---- a command word that resolves to no name keeps its body visible.
+wc949 deny "\$SHELL <<'EOF'" "$_wc949_live"
+wc949 deny "\$(which bash) <<'EOF'" "$_wc949_live"
+wc949 deny "\${INTERP} <<'EOF'" "$_wc949_live"
+
+# ---- (h) Check the scan mode independently of the guard verdict. Only the
+# ---- receiver and its downstream pipeline can determine how the body is read.
+_c949_fns=$(mktemp 2>/dev/null)
+_c949_rows=$(mktemp 2>/dev/null)
+awk '/^_(MASKHEREDOC|SHELL_LEX|CMDWORD)_AWK=\047$/ { emit = 1; next }
+     /^\047$/ { emit = 0 }
+     emit' "$GUARD" > "$_c949_fns"
+cat > "$_c949_rows" <<'_c949_openers'
+none => V=/x && cat > /tmp/f.txt <<'EOF'
+none => V=/x ; cat > /tmp/f.txt <<'EOF'
+none => V=/x; cat > /tmp/f.txt <<'EOF'
+none => FOO=bar BAZ=qux && cat > /tmp/f.txt <<'EOF'
+none => VAR=/x && true && cat > /tmp/f.txt <<'EOF'
+none => V=/x | cat > /tmp/f.txt <<'EOF'
+none => V=/x & cat > /tmp/f.txt <<'EOF'
+none => V=/x || cat > /tmp/f.txt <<'EOF'
+none => sudo && cat > /tmp/f.txt <<'EOF'
+none => sudo -n && cat > /tmp/f.txt <<'EOF'
+none => timeout 60 && cat > /tmp/f.txt <<'EOF'
+none => env FOO=bar && cat > /tmp/f.txt <<'EOF'
+none => X=1 cat > /tmp/f.txt <<'EOF'
+none => export V=/x && cat > /tmp/f.txt <<'EOF'
+none => true && cat > /tmp/f.txt <<'EOF'
+none => cat > /tmp/f.txt <<'EOF'
+shell => V=/x && bash <<'EOF'
+shell => V=/x; bash <<'EOF'
+shell => V=/x && cat <<'EOF' | bash
+shell => sudo -n && bash <<'EOF'
+shell => timeout 60 && bash <<'EOF'
+shell => LC_ALL=C bash <<'EOF'
+shell => cat <<'EOF' | sudo bash
+structured => V=/x && python3 - <<'PY'
+structured => V=/x && perl <<'EOF'
+structured => /usr/bin/python3 <<'PY'
+shell => V=/x && python3 --version && bash <<'EOF'
+structured => V=/x && bash --version && python3 <<'EOF'
+none => python3 --version && cat <<'EOF'
+structured => python3 <<'EOF' && bash --version
+none => cat <<'EOF' || python3 --version
+shell => python3 --version | bash <<'EOF'
+shell => cat <<'EOF' | python3 | env bash
+shell => python3 <<'EOF' |& bash
+structured => cat <<'EOF' | python3
+structured => printf '%s; bash |' && <<'EOF' python3
+shell => <<'EOF' bash 'an argument; python3'
+shell => bash 2>&1 <<'EOF'
+unresolvable => { printf fixture; } <<'EOF'
+unresolvable => python3 --version && "$INTERP" <<'EOF'
+unresolvable => python3 <<'EOF' | "$INTERP"
+none => V=$(pwd) && cat <<'EOF'
+none => stamp=$(printf '%s' "$(date +%F)") && cat <<'EOF'
+none => printf '%s' $'it\'s a `score`' && cat <<'EOF'
+structured => python3 - <<'EOF' # compare `scores` with $(
+shell => cat <<'EOF' | bash # compare `scores`
+unresolvable => `command -v bash` <<'EOF'
+unresolvable => cat <<'EOF' | "$(command -v bash)"
+none => <<'EOF'
+none => V=/x <<'EOF'
+none => : <<'EOF'
+shell => <<'EOF' | bash
+unresolvable => cat <<'EOF' |
+none => gh pr comment 1 --body "$(cat <<'EOF'
+none => gh pr comment 1 --body "$(cat <<'EOF' # prose
+shell => eval "$(cat <<'EOF'
+shell => eval "$(cat <<'EOF' # script
+shell => cat <<'EOF' | sudo -u nobody bash
+unresolvable => $SHELL <<'EOF'
+unresolvable => $(which bash) <<'EOF'
+unresolvable => ${INTERP} <<'EOF'
+unresolvable => "" <<'EOF'
+unresolvable => / <<'EOF'
+_c949_openers
+TOTAL=$((TOTAL + 1))
+_c949_bad="interpreter_opener_kind() not found in the hook"
+if grep -q '^function interpreter_opener_kind(' "$_c949_fns" && grep -q '^function _interp_basename(' "$_c949_fns"; then
+    _c949_bad=$(awk "$(cat "$_c949_fns")"'
+        {
+            p = index($0, " => ")
+            if (p == 0) { print "  row without the \" => \" separator: " $0; next }
+            want = substr($0, 1, p - 1)
+            if (want == "none") want = ""
+            line = substr($0, p + 4)
+            got = interpreter_opener_kind(line, index(line, "<<"))
+            if (got != want) printf "  want=[%s] got=[%s] <- %s\n", want, got, substr($0, p + 4)
+            delim = heredoc_delim_at(line, index(line, "<<"))
+            input = line "\nfixture\n" delim
+            masked = mask_heredoc_bodies_selective(input, 1, input)
+            visible = index(masked, "\nfixture\n") > 0
+            if (visible != (want == "shell" || want == "unresolvable"))
+                print "  unexpected write-scan visibility for: " line
+        }
+        END { if (NR == 0) { print "  no opener rows read"; exit 1 } }' "$_c949_rows" 2>&1) \
+        || _c949_bad="$_c949_bad"$'\n'"  (awk exited non-zero)"
+fi
+rm -f "$_c949_fns" "$_c949_rows"
+if [[ -z "$_c949_bad" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #949: heredoc scan mode and body visibility follow the receiver"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #949: heredoc scan mode and body visibility follow the receiver"
+    echo "$_c949_bad"
+fi
+
+git -C "$WTC949_MAIN" worktree remove --force "$WTC949_WT" >/dev/null 2>&1 || true
+rm -rf "$WTC949_MAIN"
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
