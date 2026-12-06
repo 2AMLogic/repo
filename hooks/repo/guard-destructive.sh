@@ -4932,6 +4932,65 @@ strip_datasink_literals() {
         }
         return out
     }
+    # End index (EXCLUSIVE) of the complete shell word starting at `start` —
+    # the byte the caller resumes from: a separator, a blank, or n+1
+    # (repo#1075).
+    #
+    # A shell word is NOT "a run of bytes up to the next blank". bash builds it
+    # out of bare bytes AND whole quoted spans AND whole `$( )`/backtick
+    # substitutions, and any of those may contain blanks and separators that
+    # are LITERAL inside the word:
+    #
+    #     "$(echo true)"    x" ; echo "    $(true)" ; echo "    `echo true`"
+    #
+    # The reader this replaces stopped at the first blank with no notion of
+    # quoting, so for
+    #
+    #     "$(echo true)" " ; echo " && cp /tmp/src.txt "<main>/evil.sh"
+    #
+    # it consumed `"$(echo` and handed the orphaned closing quote to the
+    # mid-command walk below. That quote became a phantom OPENER, every later
+    # span shifted by one, the text inside `" ; echo "` was read as live shell
+    # syntax, and ITS closing quote opened a phantom echo span that blanked
+    # ` && cp /tmp/src.txt ` before extract_write_targets() ran. From a managed
+    # worktree the write into the main checkout was ALLOWED, where bash really
+    # performs it. The report-s two controls (`"true" " ; echo "`, `'"'"'a'"'"' " ;
+    # echo "`) denied only because their first word holds no blank, so the old
+    # reader happened to stop at the true word boundary.
+    #
+    # The rules are the ones the mid-command walk already applies, so both
+    # halves of this lexer pair every quote the same way:
+    #   - an ESCAPED quote opens nothing (`\"` is a literal byte of the word);
+    #   - a DOUBLE-quoted span closes only on a `"` at its OWN substitution
+    #     depth (#453) — one a `$(` level deeper belongs to the inner shell;
+    #   - a SINGLE-quoted span closes at its next quote: no escape, no nesting;
+    #   - at depth > 0 (inside `$(`…`)` or a backtick span, per subst_depth())
+    #     a blank or separator is part of the word, not a boundary.
+    #
+    # An unterminated span runs the word to the end of the buffer: the whole
+    # remainder is emitted as the command word, verbatim, so nothing after it
+    # is redacted — the safe direction, same as the unterminated branch below.
+    #
+    # Reading a LONGER word can only ever LOWER the sink classification. The
+    # old byte-run is always a prefix of this word, so a word equal to `echo`
+    # was `echo` before too; what changes is that a truncated NON-sink word
+    # (`"$(echo`) no longer drags a stray quote into the argument walk. No new
+    # data sink is admitted, and no argument is redacted that was not already.
+    function word_end(s, start, n, sdep,    j, c, q, qo) {
+        q = ""
+        for (j = start; j <= n; j++) {
+            c = substr(s, j, 1)
+            if (q != "") {
+                if (c == q && !(q == DQ && bs_escaped(s, j)) && \
+                    (q != DQ || sdep[j] == sdep[qo])) q = ""
+                continue
+            }
+            if ((c == SQ || c == DQ) && !bs_escaped(s, j)) { q = c; qo = j; continue }
+            if (sdep[j] > 0) continue
+            if (c == " " || c == "\t" || c == ";" || c == "&" || c == "|" || c == "\n") break
+        }
+        return j
+    }
     # Is `tok` a query-sink command word at all? (The veto is separate.)
     function is_query_sink(tok) {
         return (tok == "jq" || tok == "grep" || tok == "egrep" || \
@@ -5010,17 +5069,15 @@ strip_datasink_literals() {
             # cp, mv and sed -i confine quoted targets correctly because they
             # are not data sinks.
             if (c == ">") { out = out c; i++; redir = 1; continue }
-            # Command-word position: read the first token and classify it.
+            # Command-word position: read the WHOLE first word (quoted spans
+            # and substitutions included — see word_end(), repo#1075) and
+            # classify it. Its original text is emitted byte-for-byte and the
+            # walk resumes at the real boundary that follows, so a quote that
+            # belongs to this word is never left behind as a phantom opener.
             if (atcmd) {
                 atcmd = 0
-                tok = ""
-                j = i
-                while (j <= n) {
-                    cc = C[j]
-                    if (cc == " " || cc == "\t" || cc == ";" || cc == "&" || cc == "|" || cc == "\n") break
-                    tok = tok cc
-                    j++
-                }
+                j = word_end(s, i, n, sdep)
+                tok = substr(s, i, j - i)
                 # A bare sudo/env wrapper: emit it and stay in command-word
                 # position so the NEXT token is classified as the command word.
                 if (tok == "sudo" || tok == "env") {
