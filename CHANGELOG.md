@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.27.16 (2026-12-06)
+
 - **The worktree write-confinement guard judges a process substitution in the directory where it appears even when later command text imitates the guard's internal placeholder (#1088).** While `extract_write_targets()` scans the outer command it replaces each `<(…)` / `>(…)` with an internal tag -- an EOT byte, the substitution's queue id and another EOT byte -- and reads that tag back to learn which segment the substitution sits in, and therefore which working directory it runs in. The tag was a fixed byte and nothing checked that the command text was free of it. A literal `0x04 0x32 0x04` (EOT, `2`, EOT; written `<EOT>2<EOT>` below) in a later segment matched the tag of an earlier substitution and retied it to that segment's directory: `cat <(echo pwned > evil_ps.sh); cd /tmp; echo <EOT>2<EOT>` issued from the main checkout was allowed, although bash creates `<main-checkout>/evil_ps.sh`. The same held for `>(…)`, for a nested substitution, for the second of two substitutions and for a run of several EOT bytes around the digit. The tag is now chosen per command as a run of EOT bytes one longer than the longest run in the command text, so no byte of the command can spell it. Tag-shaped text stays in the command as data: a quoted redirect target containing it (`"$main/e<EOT>2<EOT>vil.sh"`) is now scanned as written instead of losing those bytes. A command with no EOT byte keeps the one-byte tag and is analyzed exactly as before. 9 new cases in `test-guard-destructive.sh`; 5 failed against the unmodified guard (4 with a false allow, 1 with a deny that named a target with the bytes removed) and 4 are controls that allow against both.
 
 ## 0.27.15 (2026-12-06)
