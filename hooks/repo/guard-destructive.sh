@@ -10878,6 +10878,14 @@ fi
 # otherwise reached these loops as an operand -- both the false DENY and,
 # for every last-operand idiom (cp/mv, ln/install), the false ALLOW.
 #
+# The opener and closer of a `( … )` subshell or `{ … }` brace group are
+# grammar too, never operands (repo#941): qsplit() leaves them in the
+# segments of the first and the last command inside the group, so `{ cp a
+# <main>/b; }` began a segment whose first token was `{` and no idiom loop
+# above fired. The opener is peeled off the head of the segment before the
+# assignment scan and the closer off the token stream before the idiom
+# loops (GROUP OPENERS / group_closer_norm() in the END block).
+#
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
 # relative target against the worktree, not the hook's cwd) — global awk
@@ -11251,6 +11259,87 @@ extract_write_targets() {
             }
         }
     }
+    # =================================================================
+    # GROUP CLOSERS (repo#941) -- the other half of GROUP OPENERS in the
+    # END block.
+    # =================================================================
+    # A `( … )` subshell ends with a `)` that qsplit() leaves in the segment
+    # of the last command inside the group: `( cp a b )`, `(cp a b)`,
+    # `( cp a b ) > log`. An unquoted `)` is never an operand in bash, but
+    # the idiom loops do not know that. The last-operand idioms (cp/mv, and
+    # ln/install through creator_targets()) took it for the destination: in
+    # `( cd /tmp && cp /tmp/src.txt /tmp/dst )` the opener sits in an earlier
+    # segment, the `cp` segment was seen, and its destination was judged to
+    # be the phantom `)` -- denied (unknown cwd) instead of allowed.
+    #
+    # group_closer_norm() rewrites toks[]/mtoks[] in place, once per segment:
+    #   - a bare unquoted `)` is dropped wherever it sits (only redirections
+    #     may follow the closer inside the same segment); one glued to the
+    #     redirection of the group (`( … )>log`, `)2>err`) is split off that
+    #     redirection first, since the operator is then a word of its own;
+    #   - a `)` glued to the END of a word is the closer when it closes no
+    #     bracket opened inside that word (group_close_tail()), and is taken
+    #     off: `(cp a b)` reaches the loops as `cp a b`.
+    # A `)` that bash reads as data is never touched: quoted or escaped, it
+    # begins its token with the quote or backslash byte, or it is the closer
+    # of a `$( … )` / `<( … )` / `>( … )` span opened in the same word. A
+    # `}` is never removed -- bash reads `x}` as one word, and a bare `}`
+    # only ever follows a `;`, which already ended the segment, so `cp a }`
+    # keeps its literal operand.
+    #
+    # DIRECTION. Only a closer is ever removed. A loop either gains the
+    # command word it was missing, or judges the real destination instead of
+    # `)`; the one deny that lifts is the phantom `)` target of
+    # `( cd /tmp && cp /tmp/src.txt /tmp/dst )`.
+    function group_closer_norm(   k, j, t, mt) {
+        k = 0
+        for (j = 1; j <= m; j++) {
+            t = toks[j]
+            mt = mtoks[j]
+            # The redirection of the group glued to its closer (`( … )>log`,
+            # `)2>err`, `){fd}>f`): the operator is a word of its own.
+            if (substr(t, 1, 1) == ")" && substr(t, 2, 1) ~ /[<>{}&0-9]/) { t = substr(t, 2); mt = substr(mt, 2) }
+            if (t == ")") continue
+            if (group_close_tail(t)) { t = substr(t, 1, length(t) - 1); mt = substr(mt, 1, length(mt) - 1) }
+            k++
+            toks[k] = t
+            mtoks[k] = mt
+        }
+        for (j = m; j > k; j--) { delete toks[j]; delete mtoks[j] }
+        return k
+    }
+    # group_close_tail(tok) -- 1 when tok ends with a `)` that is neither
+    # quoted nor backslash-escaped and closes no bracket opened inside tok.
+    # Walks the word once with the quote rules mask_gt() uses (#548): an
+    # escaped quote opens nothing, `\"` does not close a double-quoted span,
+    # a single-quoted span ends at its next quote. Outside single quotes a
+    # `(` opens a bracket level -- plain, `$(`, `$((`, `<(`, `>(`, extglob --
+    # and a `)` closes one; inside double quotes only `$( … )` still nests.
+    # The last byte is the candidate and is not walked. A word left open at
+    # the end (an unterminated quote, an unclosed bracket) is not provable
+    # and returns 0.
+    function group_close_tail(tok,   n, i, c, q, dep) {
+        n = length(tok)
+        if (n < 1 || substr(tok, n, 1) != ")") return 0
+        if (bs_escaped(tok, n)) return 0
+        q = ""; dep = 0
+        for (i = 1; i < n; i++) {
+            c = substr(tok, i, 1)
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (q == DQ) {
+                if (c == "\\") { i++; continue }
+                if (c == DQ) { q = ""; continue }
+                if (c == "(" && i > 1 && substr(tok, i - 1, 1) == "$" && !bs_escaped(tok, i - 1)) dep++
+                else if (c == ")" && dep > 0) dep--
+                continue
+            }
+            if (c == "\\") { i++; continue }
+            if (c == SQ || c == DQ) { q = c; continue }
+            if (c == "(") dep++
+            else if (c == ")" && dep > 0) dep--
+        }
+        return (q == "" && dep == 0)
+    }
     function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
         eqpos = index(word, "=")
         if (eqpos < 2) return
@@ -11611,6 +11700,39 @@ extract_write_targets() {
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CDW_ARG : ""
 
+            # GROUP OPENERS (repo#941). qsplit() splits on `; | &` only, so
+            # the command that opens a `( … )` subshell or a `{ … }` brace
+            # group begins its segment with the opener of the group instead
+            # of its own command word, and the idiom loops further down,
+            # which all match on toks[1], saw no idiom at all: `{ cp
+            # /tmp/src.txt <main>/evil.sh; }` was allowed from a worktree
+            # cwd while bash performed the copy. The opener is neither an
+            # operand nor a command, so it is taken off the head of the
+            # segment here, BEFORE the assignment scan and the tokenizer: the
+            # rest of the segment is then processed exactly as the same
+            # command without the group (an assignment prefix inside the
+            # group is recorded, and a sudo behind the opener is stepped over
+            # like the leading one). A `(` opens a subshell bare or glued to
+            # the command word (`(cp`); `{` is a reserved word, so only a
+            # bare `{` opens a group (`{cp` is a command named `{cp`). Only
+            # LEADING bytes leave seg, which keeps `stripped` below -- hence
+            # wseg/mseg -- aligned with it.
+            #
+            # This sits AFTER the cd classification on purpose. cd_seg_class()
+            # still reads the un-normalized segment, so a cd behind a group
+            # opener remains the UNPROVEN cwd change repo#600 made it (it may
+            # not outlive the group) and a relative write after it still
+            # fails closed, while the cwd a literal `cd` established BEFORE
+            # the group still governs a relative write inside it. The closer
+            # of the group is grammar too and is removed after the split:
+            # group_closer_norm().
+            while (substr(seg, 1, 1) == "(" || seg == "{" || \
+                   (substr(seg, 1, 1) == "{" && (substr(seg, 2, 1) == " " || substr(seg, 2, 1) == "\t")) || \
+                   match(seg, /^[ \t]+/) || match(seg, /^sudo[ \t]+/)) {
+                if (substr(seg, 1, 1) == "(" || substr(seg, 1, 1) == "{") seg = substr(seg, 2)
+                else seg = substr(seg, RLENGTH + 1)
+            }
+
             # `NAME=value` assignments in any ordinary shell assignment
             # position (#4881; keyword/multi-assignment shapes added by the
             # #4914 review). Recorded into varmap for LATER write targets in
@@ -11676,6 +11798,14 @@ extract_write_targets() {
             # ORIGINAL toks[] (unmasked) once a real operator is confirmed.
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
+
+            # GROUP CLOSERS (repo#941): the `)` that ends a subshell is
+            # grammar, never an operand, but it sits in the segment of the
+            # last command inside the group -- displacing the destination of
+            # every last-operand idiom (`cp a b )` took `)` for its target).
+            # Removed before any scan below reads the tokens.
+            m = group_closer_norm()
+            mm = m
 
             # COMMAND-WORD RECOGNITION (repo#600): the shared static
             # recognizer (_CDWORD_AWK) replaces the old literal

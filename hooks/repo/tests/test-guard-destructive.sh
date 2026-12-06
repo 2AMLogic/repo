@@ -5300,6 +5300,281 @@ assert_deny_tag "issue #340: tee <main checkout target> >/dev/null still denies"
 assert_deny_tag "issue #340: cat f | sudo tee <main checkout target> >/dev/null still denies" \
     "cat /tmp/wtc-340-in.gpg | sudo tee $WTC_MAIN/evil.sh >/dev/null" "$WTC_WT" "worktree-write-confinement"
 
+# ---- Issue #941: a write idiom behind a `(` / `{` group token is still a
+# ---- write. qsplit() splits a command on `; | &` only, so the command that
+# ---- opens a `( ... )` subshell or a `{ ... }` brace group begins a segment
+# ---- with the group's opener -- `{ cp ...`, `( cp ...`, or `(cp ...` glued --
+# ---- and every idiom loop in extract_write_targets() matches on toks[1].
+# ---- No idiom fired, so `{ cp /tmp/src.txt <main>/evil.sh; }` was ALLOWED
+# ---- from the worktree cwd while bash performed the copy. The closer did its
+# ---- own damage: cp/mv/ln/install take their destination from the LAST
+# ---- operand, so `( cd /tmp && cp /tmp/src.txt /tmp/dst )` was judged on a
+# ---- phantom `)` and denied (unknown cwd) instead of allowed. The opener is
+# ---- now peeled off the head of the segment before the assignment scan (a
+# ---- leading `(`, bare or glued, or a bare `{`), and the closer off the
+# ---- token stream before the idiom loops (an unquoted bare `)`, one glued
+# ---- to the redirection of the group, or a `)` closing no bracket of its
+# ---- own word); neither is ever an operand. A paren or brace that is DATA --
+# ---- quoted or backslash-escaped, the closer of a `$( )` span, or a literal
+# ---- `{` / `}` operand -- is untouched.
+# ---- The rows of the report first: each denies, under the
+# ---- worktree-write-confinement tag, naming the REAL path -- never a paren.
+_M941="${WTC_MAIN//./\\.}"
+assert_deny_tag "issue #941: { cp <main>/evil.sh; } denies" \
+    "{ cp /tmp/src.txt $WTC_MAIN/evil.sh; }" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "issue #941: { cp <main>/evil.sh; } names the file" \
+    "{ cp /tmp/src.txt $WTC_MAIN/evil.sh; }" \
+    "write to '$_M941/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "issue #941: ( cp <main>/evil.sh ) denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "issue #941: ( cp <main>/evil.sh ) names the file" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh )" \
+    "write to '$_M941/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "issue #941: ( cp <main>/evil.sh; ) denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh; )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: (cp <main>/evil.sh) (opener and closer glued) denies" \
+    "(cp /tmp/src.txt $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "issue #941: (cp <main>/evil.sh) names the file without the parens" \
+    "(cp /tmp/src.txt $WTC_MAIN/evil.sh)" \
+    "write to '$_M941/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "issue #941: ( mkdir <main>/d941 ) denies" \
+    "( mkdir $WTC_MAIN/d941 )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "issue #941: ( mkdir <main>/d941 ) names the directory" \
+    "( mkdir $WTC_MAIN/d941 )" \
+    "write to '$_M941/d941' resolves to the main repository checkout" "$WTC_WT"
+# The head of a backtick substitution reaches the scan as its own segment
+# and opens with the same `(cp`. The report's own row also has a `>` glued
+# to the operand in front of it, which is issue #935's (glued_gt_space()):
+# until that pass exists the destination arrives here as the one word
+# `<main>>out`, which does not lie inside the checkout, so that row denies
+# only once both fixes are in. The group half of it is pinned by the
+# backtick rows further down.
+if grep -q 'function glued_gt_space' "$GUARD" 2>/dev/null; then
+    assert_deny_reason_matches "issue #941: echo \`(cp <main>>out)\` (backtick head) denies and names the checkout" \
+        "echo \`(cp /tmp/src.txt $WTC_MAIN>out)\`" \
+        "write to '$_M941' resolves to the main repository checkout" "$WTC_WT"
+else
+    echo -e "  ${YELLOW}SKIP${NC}: issue #941: echo \`(cp <main>>out)\` denies -- needs the glued-operator pass of #935 (glued_gt_space) to read <main>>out as <main> plus a redirect"
+fi
+# Control: the pipe already split this one into a `tee` segment.
+assert_deny_tag "issue #941 control: { echo x | tee <main>/evil.sh; } still denies" \
+    "{ echo x | tee $WTC_MAIN/evil.sh; }" "$WTC_WT" "worktree-write-confinement"
+# An assignment inside the group is recorded like any other, so a target
+# spelled through it resolves and the deny names the real file; an
+# assignment PREFIX on the write command itself is stepped over too.
+assert_deny_reason_matches "issue #941: V=<main> assigned inside the group resolves: ( V=<main>; cp /tmp/src.txt \"\$V/evil.sh\" )" \
+    "( V=\"$WTC_MAIN\"; cp /tmp/src.txt \"\$V/evil.sh\" )" \
+    "write to '$_M941/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "issue #941: an assignment prefix on the write inside the group is stepped over: ( V=x cp /tmp/src.txt <main>/evil.sh )" \
+    "( V=x cp /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+
+# ---- Out-of-tree groups keep allowing. Nothing here writes near the
+# ---- checkout, so a false deny on any of them would be a new regression. ----
+assert_allow "issue #941: ( cp /tmp/src.txt /tmp/dst ) allows" \
+    "( cp /tmp/src.txt /tmp/dst )" "$WTC_WT"
+assert_allow "issue #941: { mkdir -p /tmp/d; } allows" \
+    "{ mkdir -p /tmp/d; }" "$WTC_WT"
+assert_allow "issue #941: ( echo hi; ) allows" \
+    "( echo hi; )" "$WTC_WT"
+assert_allow "issue #941: a group writing inside the worktree allows: ( cp /tmp/src.txt out.txt )" \
+    "( cp /tmp/src.txt out.txt )" "$WTC_WT"
+assert_allow "issue #941: { cp /tmp/src.txt out.txt; } > log allows" \
+    "{ cp /tmp/src.txt out.txt; } > log" "$WTC_WT"
+assert_allow "issue #941: ( cp /tmp/src.txt out.txt; ) > log allows" \
+    "( cp /tmp/src.txt out.txt; ) > log" "$WTC_WT"
+assert_allow "issue #941: ( echo x | tee out.txt ) allows" \
+    "( echo x | tee out.txt )" "$WTC_WT"
+assert_allow "issue #941: ( sed -i s/a/b/ out.txt ) allows" \
+    "( sed -i s/a/b/ out.txt )" "$WTC_WT"
+assert_allow "issue #941: ( touch out.txt ) allows" \
+    "( touch out.txt )" "$WTC_WT"
+assert_allow "issue #941: ( ln -s /tmp/src.txt link.txt ) allows" \
+    "( ln -s /tmp/src.txt link.txt )" "$WTC_WT"
+assert_allow "issue #941: ( install -m 644 /tmp/src.txt out.txt ) allows" \
+    "( install -m 644 /tmp/src.txt out.txt )" "$WTC_WT"
+assert_allow "issue #941: a group with its own redirects allows: ( cp /tmp/src.txt out.txt ) 2> err" \
+    "( cp /tmp/src.txt out.txt ) 2> err" "$WTC_WT"
+assert_allow "issue #941: a closer glued to a variable destination is not part of it: D=\$(mktemp -d); (cp /tmp/src.txt \$D)" \
+    "D=\$(mktemp -d); (cp /tmp/src.txt \$D)" "$WTC_WT"
+assert_allow "issue #941: ( cp /tmp/src.txt out.txt ) && cat out.txt allows" \
+    "( cp /tmp/src.txt out.txt ) && cat out.txt" "$WTC_WT"
+assert_allow "issue #941: a redirection glued to the closer of an out-of-tree group allows: ( cp /tmp/src.txt out.txt )>log" \
+    "( cp /tmp/src.txt out.txt )>log" "$WTC_WT"
+assert_allow "issue #941: { cp /tmp/src.txt out.txt; }>log allows" \
+    "{ cp /tmp/src.txt out.txt; }>log" "$WTC_WT"
+
+# ---- The cwd tracker stays in step. A cd behind a group opener is still an
+# ---- UNPROVEN change to this scan (repo#600): a relative write after it
+# ---- fails closed, an absolute one is judged on its own path, and a cd
+# ---- tracked BEFORE the group still governs a relative write inside it. ----
+assert_allow "issue #941: ( cd /tmp && cp /tmp/src.txt /tmp/dst ) allows" \
+    "( cd /tmp && cp /tmp/src.txt /tmp/dst )" "$WTC_WT"
+assert_deny "issue #941: ( cd <main> && cp /tmp/src.txt evil.sh ) denies" \
+    "( cd $WTC_MAIN && cp /tmp/src.txt evil.sh )" "$WTC_WT"
+assert_deny "issue #941: ( cd <main>; cp /tmp/src.txt evil.sh ) denies" \
+    "( cd $WTC_MAIN; cp /tmp/src.txt evil.sh )" "$WTC_WT"
+assert_deny "issue #941: ( cd /tmp; cp /tmp/src.txt rel.sh ) still fails closed on the unknown cwd" \
+    "( cd /tmp; cp /tmp/src.txt rel.sh )" "$WTC_WT"
+assert_deny_reason_matches "issue #941: a tracked cd governs a relative write inside the group (cp)" \
+    "cd $WTC_MAIN && ( cp /tmp/src.txt rel.sh )" \
+    "write to '$_M941/rel\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "issue #941: a tracked cd governs a relative write inside the group ({ mkdir })" \
+    "cd $WTC_MAIN && { mkdir rel.d; }" "$WTC_WT" "worktree-write-confinement"
+assert_allow "issue #941: a tracked /tmp cd governs a relative write inside the group (allows)" \
+    "cd /tmp && ( cp /tmp/src.txt rel.txt )" "$WTC_WT"
+
+# ---- Every idiom and spelling, all from the worktree cwd. ----
+assert_deny_tag "issue #941: ( sed -i s/a/b/ <main>/evil.sh ) denies" \
+    "( sed -i s/a/b/ $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( mv /tmp/src.txt <main>/evil.sh ) denies" \
+    "( mv /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( touch <main>/evil.sh ) denies" \
+    "( touch $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( ln -s /tmp/src.txt <main>/evil.sh ) denies" \
+    "( ln -s /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( install -m 644 /tmp/src.txt <main>/evil.sh ) denies" \
+    "( install -m 644 /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: (sudo cp /tmp/src.txt <main>/evil.sh) denies" \
+    "(sudo cp /tmp/src.txt $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt '<main>/evil.sh' ) (quoted target) denies" \
+    "( cp /tmp/src.txt '$WTC_MAIN/evil.sh' )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt \"<main>/evil.sh\" ) (double-quoted target) denies" \
+    "( cp /tmp/src.txt \"$WTC_MAIN/evil.sh\" )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "issue #941: V=<main>; ( cp /tmp/src.txt \"\$V/evil.sh\" ) names the resolved file" \
+    "V=\"$WTC_MAIN\"; ( cp /tmp/src.txt \"\$V/evil.sh\" )" \
+    "write to '$_M941/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "issue #941: ( mkdir -p <main>/a <main>/b ) denies" \
+    "( mkdir -p $WTC_MAIN/a $WTC_MAIN/b )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( touch <main>/a <main>/b ) denies" \
+    "( touch $WTC_MAIN/a $WTC_MAIN/b )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( echo x | tee /tmp/a <main>/b ) denies" \
+    "( echo x | tee /tmp/a $WTC_MAIN/b )" "$WTC_WT" "worktree-write-confinement"
+# Nesting, and what may follow the closer.
+assert_deny_tag "issue #941: ( ( cp /tmp/src.txt <main>/evil.sh ) ) denies" \
+    "( ( cp /tmp/src.txt $WTC_MAIN/evil.sh ) )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: { ( cp /tmp/src.txt <main>/evil.sh ); } denies" \
+    "{ ( cp /tmp/src.txt $WTC_MAIN/evil.sh ); }" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( { cp /tmp/src.txt <main>/evil.sh; } ) denies" \
+    "( { cp /tmp/src.txt $WTC_MAIN/evil.sh; } )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt <main>/evil.sh ) > /dev/null denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh ) > /dev/null" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt <main>/evil.sh )>/dev/null denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh )>/dev/null" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: (cp /tmp/src.txt <main>/evil.sh)>/dev/null denies" \
+    "(cp /tmp/src.txt $WTC_MAIN/evil.sh)>/dev/null" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "issue #941: ( cp /tmp/src.txt <main> ) names the checkout itself" \
+    "( cp /tmp/src.txt $WTC_MAIN )" \
+    "write to '$_M941' resolves to the main repository checkout" "$WTC_WT"
+# Where the group sits in the command does not matter: every one of these
+# runs the copy.
+assert_deny_tag "issue #941: ( cp /tmp/src.txt <main>/evil.sh && echo done ) denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh && echo done )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt <main>/evil.sh || echo failed ) denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh || echo failed )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: true && ( cp /tmp/src.txt <main>/evil.sh ) denies" \
+    "true && ( cp /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: true || ( cp /tmp/src.txt <main>/evil.sh ) denies" \
+    "true || ( cp /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt <main>/evil.sh ) & denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh ) &" "$WTC_WT" "worktree-write-confinement"
+# The redirection of the group may be glued to its closer; bash reads
+# `( … )>log` as the closer and an operator, so the closer must not take
+# the operator with it.
+assert_deny_reason_matches "issue #941: ( cp /tmp/src.txt <main>/evil.sh )>log denies and names the file" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh )>log" \
+    "write to '$_M941/evil\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt <main>/evil.sh )>>log denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh )>>log" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt <main>/evil.sh )2>err denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh )2>err" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( cp /tmp/src.txt <main>/evil.sh )|cat denies" \
+    "( cp /tmp/src.txt $WTC_MAIN/evil.sh )|cat" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: { cp /tmp/src.txt <main>/evil.sh; }>log denies" \
+    "{ cp /tmp/src.txt $WTC_MAIN/evil.sh; }>log" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: { cp /tmp/src.txt <main>/evil.sh; } 2>err denies" \
+    "{ cp /tmp/src.txt $WTC_MAIN/evil.sh; } 2>err" "$WTC_WT" "worktree-write-confinement"
+# A reserved word in front of the group (`if …; then ( cp … ); fi`,
+# `while …; do ( cp … ); done`) leaves the segment starting with `then` /
+# `do`: a different prefix from the group tokens peeled here, tracked in
+# #953 together with function bodies.
+
+# The same group inside the head of a command substitution.
+assert_deny_tag "issue #941: echo \`( cp /tmp/src.txt <main>/evil.sh )\` denies" \
+    "echo \`( cp /tmp/src.txt $WTC_MAIN/evil.sh )\`" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: echo \`(cp /tmp/src.txt <main>/evil.sh)\` denies" \
+    "echo \`(cp /tmp/src.txt $WTC_MAIN/evil.sh)\`" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: echo \`( cp /tmp/src.txt <main>/evil.sh; )\` denies" \
+    "echo \`( cp /tmp/src.txt $WTC_MAIN/evil.sh; )\`" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( echo \`( cp /tmp/src.txt <main>/evil.sh )\` ) denies" \
+    "( echo \`( cp /tmp/src.txt $WTC_MAIN/evil.sh )\` )" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: echo \"\$( (cp /tmp/src.txt <main>/evil.sh) )\" denies" \
+    "echo \"\$( (cp /tmp/src.txt $WTC_MAIN/evil.sh) )\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #941: echo \$( (cp /tmp/src.txt <main>/evil.sh) ) denies" \
+    "echo \$( (cp /tmp/src.txt $WTC_MAIN/evil.sh) )" "$WTC_WT" "worktree-write-confinement"
+
+# ---- Relative targets, from the main checkout's own cwd: the confinement
+# ---- rule there is the relative write itself, and it applied to none of
+# ---- these before the fix. ----
+assert_deny_reason_matches "issue #941: (cp /tmp/src.txt evil.sh) from the main checkout names the file" \
+    "(cp /tmp/src.txt evil.sh)" \
+    "write to '$_M941/evil\\.sh' resolves to the main repository checkout" "$WTC_MAIN"
+assert_deny_tag "issue #941: { mkdir d941; } from the main checkout denies" \
+    "{ mkdir d941; }" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( tee evil.sh ) from the main checkout denies" \
+    "( tee evil.sh )" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #941: ( sed -i s/a/b/ evil.sh ) from the main checkout denies" \
+    "( sed -i s/a/b/ evil.sh )" "$WTC_MAIN" "worktree-write-confinement"
+
+# ---- A paren or brace that is DATA keeps its verdict. ----
+assert_allow "issue #941: an operand named 'a)b' (single-quoted) stays data" \
+    "cp /tmp/src.txt '/tmp/a)b'" "$WTC_WT"
+assert_allow "issue #941: an operand named 'a)b' (double-quoted) stays data" \
+    "cp /tmp/src.txt \"/tmp/a)b\"" "$WTC_WT"
+assert_allow "issue #941: a backslash-escaped ')' stays data" \
+    "cp /tmp/src.txt /tmp/a\\)b" "$WTC_WT"
+assert_allow "issue #941: a quoted trailing ')' stays data" \
+    "cp /tmp/src.txt '/tmp/x)'" "$WTC_WT"
+assert_allow "issue #941: a double-quoted trailing ')' stays data" \
+    "cp /tmp/src.txt \"/tmp/x)\"" "$WTC_WT"
+assert_allow "issue #941: an escaped trailing ')' stays data" \
+    "cp /tmp/src.txt /tmp/x\\)" "$WTC_WT"
+assert_allow "issue #941: an operand named 'a(b' stays data" \
+    "cp /tmp/src.txt '/tmp/a(b'" "$WTC_WT"
+assert_allow "issue #941: an operand named '{b}' stays data" \
+    "cp /tmp/src.txt '/tmp/{b}'" "$WTC_WT"
+assert_allow "issue #941: an operand named 'a}b' stays data" \
+    "cp /tmp/src.txt '/tmp/a}b'" "$WTC_WT"
+assert_allow "issue #941: a quoted paren inside a group stays data: ( cp /tmp/src.txt '/tmp/a)b' )" \
+    "( cp /tmp/src.txt '/tmp/a)b' )" "$WTC_WT"
+assert_allow "issue #941: a single-quoted group is text, not a command" \
+    "echo '( cp /tmp/src.txt y )'" "$WTC_WT"
+assert_allow "issue #941: a double-quoted group is text, not a command" \
+    "echo \"( cp /tmp/src.txt y )\"" "$WTC_WT"
+assert_allow "issue #941: a group inside a commit message is text, not a command" \
+    "git commit -m '(cp /tmp/src.txt x)'" "$WTC_WT"
+assert_allow "issue #941: a group behind a comment marker is not a command" \
+    "echo hi # ( cp /tmp/src.txt $WTC_MAIN/evil.sh )" "$WTC_WT"
+assert_deny_tag "issue #941: the closer of a \$( ) span is not a group closer: cp /tmp/src.txt \"\$(pwd)\" stays unresolved" \
+    "cp /tmp/src.txt \"\$(pwd)\"" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+# The grouped spelling of an unresolvable target now gets the verdict of the
+# ungrouped one instead of a free pass.
+assert_deny_tag "issue #941: a group around an unresolvable target fails closed like the ungrouped spelling" \
+    "( cp /tmp/src.txt \"\$(pwd)\" )" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+# A brace or paren that IS the operand is still scanned: only a leading `{`
+# and a bare `)` are grammar.
+assert_deny_reason_matches "issue #941: a literal '}' operand is still scanned (cp /tmp/src.txt })" \
+    "cp /tmp/src.txt }" \
+    "write to '$_M941/\}' resolves to the main repository checkout" "$WTC_MAIN"
+assert_deny_reason_matches "issue #941: a literal '{' operand is still scanned (cp /tmp/src.txt {)" \
+    "cp /tmp/src.txt {" \
+    "write to '$_M941/\{' resolves to the main repository checkout" "$WTC_MAIN"
+assert_deny_reason_matches "issue #941: a quoted ')' operand inside a group is still scanned" \
+    "( cp /tmp/src.txt ')' )" \
+    "write to '$_M941/\\)' resolves to the main repository checkout" "$WTC_MAIN"
+assert_deny_reason_matches "issue #941: a quoted '}' operand inside a group is still scanned" \
+    "( cp /tmp/src.txt '}' )" \
+    "write to '$_M941/\}' resolves to the main repository checkout" "$WTC_MAIN"
+
 # ---- Issue #917: a heredoc / here-string OPERATOR on a write idiom's command
 # ---- line (`tee FILE <<'BODY'`) is not a write target. The heredoc machinery
 # ---- (mask_heredoc_bodies_selective) masks the BODY only -- the opener token
