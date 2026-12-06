@@ -10928,6 +10928,163 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #982: an active quoted span closed after an escaped backslash no longer hides what follows ---${NC}"
+# =========================================================================
+#
+# `"$(id)\\"` is a double-quoted command substitution whose real close follows
+# an escaped backslash. trusted_close() used to record NO close for a candidate
+# that directly follows a backslash run (the #113 "ambiguous pairing" rule), so
+# the walk fell back to the legacy pairing, whose opener test accepts any
+# unescaped quote. The REAL close then opened a bogus span, that span paired
+# with a later quote (the one in a trailing `echo "z"`), and the inert branch
+# copied everything between the two verbatim: `&& cp /tmp/src.txt
+# <main>/e.sh; echo ` never split, `cp` was never a command word, and the
+# write into the main checkout that bash performs was ALLOWED.
+#
+# The loop in trusted_close() has since (#453) established that a candidate is
+# unescaped AND sits at the opener's own depth, so only an EVEN run can reach
+# the old refusal and the quote is the real close: `\\` is an escaped
+# backslash (one literal backslash inside the span) and the quote after it is
+# live. An ODD run (`\"`) is an escaped quote and was never a candidate. The
+# close is now recorded like any other, and both lexers (qsplit() for the write
+# tier, ml_segment() for the lifecycle tier) resume ordinary walking after it.
+read -r WTC982_MAIN WTC982_WT <<< "$(make_wt_confinement_repo)"
+
+# ---- (a) The reported rows: six write spellings deny with
+# ---- worktree-write-confinement and name the exact main-checkout path.
+assert_deny_tag_target "#982: \"\$(id)\\\\\\\\\" then && cp into main denies naming the path" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement" "$WTC982_MAIN/e.sh"
+assert_deny_tag_target "#982: \"\$(id)\\\\\\\\\" then && a piped tee into main denies naming the path" \
+    "echo \"\$(id)\\\\\" && echo x | tee $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement" "$WTC982_MAIN/e.sh"
+assert_deny_tag_target "#982: the backtick spelling of the same shape denies naming the path" \
+    "echo \"\`id\`\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement" "$WTC982_MAIN/e.sh"
+assert_deny_tag_target "#982: the shape in an assignment RHS denies naming the path" \
+    "x=\"\$(id)\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement" "$WTC982_MAIN/e.sh"
+assert_deny_tag_target "#982: two escaped backslashes before the close deny naming the path" \
+    "echo \"\$(id)\\\\\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement" "$WTC982_MAIN/e.sh"
+assert_deny_tag_target "#982: the ANSI-C spelling of the same shape denies naming the path" \
+    "\$'\$(id)\\\\' ; cp /tmp/src.txt $WTC982_MAIN/e.sh; echo 'z'" "$WTC982_WT" \
+    "worktree-write-confinement" "$WTC982_MAIN/e.sh"
+# Every row is a shape bash really parses and executes -- these denies guard
+# executable commands, not syntax errors.
+assert_shell_accepts "#982: the escaped-backslash shape is real bash" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt /dev/null; echo \"z\""
+assert_shell_accepts "#982: the ANSI-C spelling is real bash" \
+    "\$'\$(id)\\\\' ; cp /tmp/src.txt /dev/null; echo 'z'"
+
+# ---- (b) The lifecycle tier reads the same close through ml_segment().
+assert_deny_tag "#982: a lifecycle command after the shape denies on the lifecycle tier" \
+    "echo \"\$(id)\\\\\" ; halt; echo \"z\"" "$WTC982_WT" \
+    "lifecycle-or-cloud-delete"
+assert_deny_tag "#982: a lifecycle command behind && after the shape denies" \
+    "echo \"\$(id)\\\\\" && reboot; echo \"z\"" "$WTC982_WT" \
+    "lifecycle-or-cloud-delete"
+assert_deny_tag "#982: a cloud delete after the shape denies on the lifecycle tier" \
+    "echo \"\$(id)\\\\\" && az group delete --name x; echo \"z\"" "$WTC982_WT" \
+    "lifecycle-or-cloud-delete"
+
+# ---- (c) The five controls keep denying.
+assert_deny_tag "#982 control: ACTIVE span with no backslash before its close still denies" \
+    "echo \"\$(id)x\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982 control: inert span with a plain escaped backslash still denies" \
+    "echo \"a\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982 control: the shape with no later quote still denies" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982 control: an escaped quote after the substitution still denies (#548)" \
+    "echo \"\$(id)\\\\\\\"\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982 control: the > spelling after the shape still denies" \
+    "echo \"\$(id)\\\\\" && echo x > $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+
+# ---- (d) The same shape behind every other write idiom and placement. Each
+# ---- of these really writes into the main checkout and ALLOWED before.
+assert_deny_tag "#982: mv after the shape denies" \
+    "echo \"\$(id)\\\\\" ; mv /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: sed -i after the shape denies" \
+    "echo \"\$(id)\\\\\" && sed -i s/a/b/ $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: tee after the shape denies" \
+    "echo \"\$(id)\\\\\" && tee $WTC982_MAIN/e.sh </dev/null; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: touch after the shape denies" \
+    "echo \"\$(id)\\\\\" && touch $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: mkdir after the shape denies" \
+    "echo \"\$(id)\\\\\" && mkdir $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: ln after the shape denies" \
+    "echo \"\$(id)\\\\\" && ln -s /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: a cd into main then a relative write after the shape denies" \
+    "echo \"\$(id)\\\\\" && cd $WTC982_MAIN && touch e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: a later quoted word supplies the pairing quote" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"y \"z\" w\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: a quote in a trailing comment supplies the pairing quote" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; # \"c\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: the shape behind an earlier segment denies" \
+    "echo \"x\" && echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#982: two such spans in a row deny" \
+    "echo \"\$(id)\\\\\" \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT" \
+    "worktree-write-confinement"
+assert_shell_accepts "#982: the later-quoted-word shape is real bash" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt /dev/null; echo \"y \"z\" w\""
+
+# ---- (e) No new false positive: the benign shapes keep today's verdicts.
+assert_allow "#982: a plain escaped backslash in an inert span is allowed" \
+    'echo "a\\"' "$WTC982_WT"
+assert_allow "#982: an ACTIVE span with no backslash before its close is allowed" \
+    'echo "$(id)x"' "$WTC982_WT"
+assert_allow "#982: the inert-span control with no write idiom is allowed" \
+    'echo "a\\" && echo "z"' "$WTC982_WT"
+assert_allow "#982: the shape with no write idiom at all is allowed" \
+    "echo \"\$(id)\\\\\" && echo \"z\"" "$WTC982_WT"
+assert_allow "#982: the shape with a ; separator and no write idiom is allowed" \
+    "echo \"\$(id)\\\\\"; echo \"z\"" "$WTC982_WT"
+assert_allow "#982: the shape cp-ing INSIDE the acting worktree is allowed" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt $WTC982_WT/ok.sh; echo \"z\"" "$WTC982_WT"
+assert_allow "#982: the shape writing to /tmp scratch is allowed" \
+    "echo \"\$(id)\\\\\" && cp /tmp/src.txt /tmp/loom-982-scratch.txt; echo \"z\"" "$WTC982_WT"
+assert_allow "#982: cp mentioned only as echo data after the shape is allowed" \
+    "echo \"\$(id)\\\\\" && echo cp /tmp/src.txt $WTC982_MAIN/e.sh; echo \"z\"" "$WTC982_WT"
+
+# ---- (f) The one verdict the fix moves from deny to ALLOW, and why it is
+# ---- safe: the KNOWN LIMIT #113 already documents. Correcting the pairing
+# ---- frees a STRAY unmatched quote after the span to pair with a later one,
+# ---- and the inert branch then swallows the text between them. Every member
+# ---- of that family has an ODD quote count, so bash rejects the command and
+# ---- nothing executes; assert_shell_rejects pins that mechanically. The same
+# ---- command WITHOUT the backslash already allows on main for the same
+# ---- reason, so the backslash no longer buys a different verdict.
+assert_shell_rejects "#982 KNOWN LIMIT: bash rejects the stray-quote shape (odd quote count)" \
+    "echo \"\$(id)\\\\\" \" ; halt ; echo \"trailing\""
+assert_allow "#982 KNOWN LIMIT (#130): a stray quote after the shape pairs with a later one" \
+    "echo \"\$(id)\\\\\" \" ; halt ; echo \"trailing\"" "$WTC982_WT"
+assert_shell_rejects "#982 KNOWN LIMIT control: bash rejects the no-backslash stray-quote shape too" \
+    "echo \"\$(id)\" \" ; halt ; echo \"trailing\""
+assert_allow "#982 KNOWN LIMIT control: the no-backslash stray-quote shape allows the same way" \
+    "echo \"\$(id)\" \" ; halt ; echo \"trailing\"" "$WTC982_WT"
+
+git -C "$WTC982_MAIN" worktree remove --force "$WTC982_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC982_MAIN" && "$WTC982_MAIN" != "/" && -d "$WTC982_MAIN" ]]; then
+    rm -rf "$WTC982_MAIN"
+fi
+
+echo ""
+# =========================================================================
 # Summary
 # =========================================================================
 
