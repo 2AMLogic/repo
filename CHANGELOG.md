@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`install.sh` rewrites an absolute spelling of its own `guard-destructive.sh` entry instead of deferring to it (#1025).** When a harness or an agent had already expanded `${CLAUDE_PROJECT_DIR}` in `.claude/settings.json`, the installer took the absolute path for another tool's guard: it copied nothing, recorded `guardHookInstalled: false`, and left an entry the shell cannot run on a checkout path holding a space or a `$`, so the session ran unguarded and `uninstall.sh` left the entry behind. The guard's ownership tests now accept the absolute spelling, bare or quoted. When Repo Skills owns the guard, the entry is rewritten in place to the quoted variable spelling and the script is installed; when a foreign guard is wired, the absolute entry and its stale payload are removed like any owned entry and the deferral stands.
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.14 (2026-12-06)

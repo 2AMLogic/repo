@@ -272,6 +272,12 @@ SESSIONSTART_SOURCES=(startup resume)
 
 SETTINGS_JSON="$TARGET/.claude/settings.json"
 
+# The guard command with ${CLAUDE_PROJECT_DIR} already expanded — what a
+# harness or an agent saves when it writes the hook itself. Same script as
+# HOOK_CMD, so every guard ownership test below accepts either spelling, bare
+# or double-quoted ($TARGET is absolute by this point).
+GUARD_HOOK_ABS="$TARGET/$HOOK_INSTALL_REL"
+
 # Resolve the destructive-guard POLICY (repo#557) before the --dry-run
 # enumeration below and before GUARD_HOOK_INSTALLED is computed, so both the
 # preview and the real run gate on the same answer. Precedence:
@@ -302,13 +308,16 @@ saved_guard_policy() {  # -> the saved guardHook string, or empty
 # quoted form some consumers' settings.json carries). Exact match only, never a
 # substring, so a foreign guard that merely mentions our path is not ours.
 # Prepended to every jq program that needs it; used by existing_guard_wired,
-# merge_settings_hook and unwire_own_guard so they cannot drift apart.
+# merge_settings_hook, rewrite_absolute_guard_entry and unwire_own_guard so
+# they cannot drift apart.
 GUARD_IS_OURS_JQ='def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\""))); '
 
-# existing_guard_wired <settings-file> <our-cmd>
+# existing_guard_wired <settings-file> <our-cmd> <our-abs>
 # True (0) when a destructive-command guard matching guard-destructive.sh is
 # ALREADY wired under a PreToolUse/Bash hook in <settings-file>, under some
-# command OTHER than our own <our-cmd>. Two call sites need this exact test
+# command OTHER than our own: <our-cmd> (the ${CLAUDE_PROJECT_DIR} spelling)
+# or <our-abs> (the same command with the variable already expanded,
+# repo#1025), each bare or double-quoted. Two call sites need this exact test
 # kept in lock-step (repo#490), or the decisions they make can silently
 # disagree with each other:
 #   1. further down, ahead of copying hooks/repo/guard-destructive.sh into the target
@@ -318,17 +327,17 @@ GUARD_IS_OURS_JQ='def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + 
 # A single implementation is what makes that guarantee possible. (Defined here,
 # ahead of the --dry-run enumeration, so the preview can use it too.)
 #
-# The `is_ours($c) | not` filter matters on a REPEAT install: by the second run
-# our own hook IS already wired, and without excluding it here every reinstall
-# would misdetect its own prior wiring as "another" guard and quietly stop
-# copying/maintaining its own file.
+# The `(is_ours($c) or is_ours($abs)) | not` filter matters on a REPEAT
+# install: by the second run our own hook IS already wired, and without
+# excluding it here every reinstall would misdetect its own prior wiring as
+# "another" guard and quietly stop copying/maintaining its own file.
 existing_guard_wired() {
-  local settings="$1" cmd="$2"
+  local settings="$1" cmd="$2" abs="$3"
   [[ -f "$settings" ]] || return 1
-  jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
+  jq -e --arg c "$cmd" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
         (.hooks.PreToolUse // []) | any(.[]?;
           (.matcher == "Bash") and ((.hooks // []) | any(.[]?;
-            ((.command // "") | test("guard-destructive\\.sh")) and (is_ours($c) | not))))
+            ((.command // "") | test("guard-destructive\\.sh")) and ((is_ours($c) or is_ours($abs)) | not))))
       ' "$settings" >/dev/null 2>&1
 }
 
@@ -392,7 +401,7 @@ if [[ "$DRY_RUN" == true ]]; then
   if [[ "$GUARD_POLICY" == disabled ]]; then
     echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
     echo "   install-metadata.json would record \"guardHook\": \"disabled\")"
-  elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
+  elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD" "$GUARD_HOOK_ABS"; then
     echo "  (guard policy: auto — another destructive-command guard is already wired; guard-destructive.sh skipped)"
   else
     echo "  $TARGET/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -524,6 +533,38 @@ success_installed() {  # <dest-rel>
   [[ "$INSTALL_FILE_SKIPPED" == true ]] || success "Installed $1"
 }
 
+# rewrite_absolute_guard_entry <settings-file>
+# Our guard entry is sometimes saved as an ABSOLUTE path: a harness or an
+# agent expanded ${CLAUDE_PROJECT_DIR} before writing settings.json. That is
+# still our entry, but a broken one — on a checkout path holding a space or a
+# `$` the shell cannot run it (word-splitting, parameter expansion), so the
+# session is unguarded while the entry reads as wired (repo#1025). Rewrite
+# just that command field, in place, to the quoted $HOOK_CMD spelling; its
+# position, sibling hooks and every other field are kept. Returns 1 without
+# writing when no absolute spelling is present, so an already-canonical file
+# is never reformatted.
+rewrite_absolute_guard_entry() {
+  local settings="$1" tmp
+  jq -e --arg abs "$GUARD_HOOK_ABS" "$GUARD_IS_OURS_JQ"'
+        (.hooks.PreToolUse // []) | any(.[]?;
+          (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($abs))))
+      ' "$settings" >/dev/null 2>&1 || return 1
+  tmp="$(mktemp)"
+  if jq --arg c "$HOOK_CMD" --arg abs "$GUARD_HOOK_ABS" "$GUARD_IS_OURS_JQ"'
+        .hooks.PreToolUse |= map(
+          if (.matcher == "Bash") and ((.hooks | type) == "array")
+          then .hooks |= map(if is_ours($abs) then .command = ("\"" + $c + "\"") else . end)
+          else . end)
+      ' "$settings" >"$tmp"; then
+    mv "$tmp" "$settings"
+    success "Rewrote the guard entry in .claude/settings.json from an absolute path to the quoted \${CLAUDE_PROJECT_DIR} form"
+    return 0
+  fi
+  rm -f "$tmp"
+  warning "Failed to update $settings — left unchanged"
+  return 1
+}
+
 # Idempotently wire the guard-destructive.sh PreToolUse/Bash hook into the
 # target's .claude/settings.json WITHOUT clobbering anything else in the file.
 # Unlike Loom (which owns and wholesale-copies its settings.json), Repo Skills
@@ -531,7 +572,7 @@ success_installed() {  # <dest-rel>
 # JSON-merge with jq via a temp-file-and-mv write (never redirect jq straight
 # onto the file: a mid-read jq failure would truncate it).
 merge_settings_hook() {
-  local settings="$SETTINGS_JSON" cmd="$HOOK_CMD" tmp
+  local settings="$SETTINGS_JSON" cmd="$HOOK_CMD" abs="$GUARD_HOOK_ABS" tmp
   [[ -f "$settings" ]] || echo '{}' >"$settings"
 
   # Refuse to touch a malformed file rather than risk corrupting it.
@@ -540,12 +581,15 @@ merge_settings_hook() {
     return
   fi
 
-  # Idempotent re-install: our exact command is already present.
-  if jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
+  # Idempotent re-install: our exact command is already present, in the
+  # variable spelling or as an absolute path. The absolute one is rewritten to
+  # the quoted variable spelling before returning (repo#1025).
+  if jq -e --arg c "$cmd" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
         (.hooks.PreToolUse // []) | any(.[]?;
-          (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c))))
+          (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))))
       ' "$settings" >/dev/null 2>&1; then
-    info "PreToolUse guard already wired in .claude/settings.json (no change)"
+    rewrite_absolute_guard_entry "$settings" \
+      || info "PreToolUse guard already wired in .claude/settings.json (no change)"
     return
   fi
 
@@ -555,7 +599,7 @@ merge_settings_hook() {
   # predicate the pre-copy gate above used to decide whether to even ship our
   # own hooks/repo/guard-destructive.sh (repo#490) — one implementation, so the
   # two decisions can never drift apart.
-  if existing_guard_wired "$settings" "$cmd"; then
+  if existing_guard_wired "$settings" "$cmd" "$abs"; then
     info "A destructive-command guard is already wired in .claude/settings.json — deferring to it (not adding a duplicate)"
     return
   fi
@@ -583,26 +627,27 @@ merge_settings_hook() {
 # Deferral heal (repo#733). When another guard-destructive.sh is wired and we
 # defer to it (GUARD_HOOK_INSTALLED=false), our OWN entry from an earlier
 # install must not stay behind: it would keep running a copy this run no longer
-# refreshes, and doubles the guard. Remove only our $HOOK_CMD entry, bare or double-quoted (repo#798) (other
+# refreshes, and doubles the guard. Remove only our own entry — $HOOK_CMD or
+# its absolute spelling, each bare or double-quoted (repo#798, repo#1025) (other
 # hooks sharing the Bash matcher are kept; a matcher block is dropped only if
 # our removal emptied it) and delete the script/symlink, so the recorded
 # guardHookInstalled:false matches the tree. No-op when neither is present, so
 # a second run changes nothing. (The --no-guard branch deliberately does NOT
 # call this: opt-out leftovers stay an explicit operator action, repo#557.)
 unwire_own_guard() {
-  local settings="$SETTINGS_JSON" cmd="$HOOK_CMD" script="$TARGET/$HOOK_INSTALL_REL" tmp
+  local settings="$SETTINGS_JSON" cmd="$HOOK_CMD" abs="$GUARD_HOOK_ABS" script="$TARGET/$HOOK_INSTALL_REL" tmp
   if [[ -f "$settings" ]]; then
     if ! jq -e . "$settings" >/dev/null 2>&1; then
       warning "Skipping guard unwiring: $settings is not valid JSON (remove the Repo Skills guard entry by hand)"
-    elif jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
+    elif jq -e --arg c "$cmd" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
           (.hooks.PreToolUse // []) | any(.[]?;
-            (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c))))
+            (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))))
         ' "$settings" >/dev/null 2>&1; then
       tmp="$(mktemp)"
-      if jq --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
+      if jq --arg c "$cmd" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
             .hooks.PreToolUse |= [.[]
-              | if (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c)))
-                then (.hooks |= map(select(is_ours($c) | not)))
+              | if (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
+                then (.hooks |= map(select((is_ours($c) or is_ours($abs)) | not)))
                      | if (.hooks | length) == 0 then empty else . end
                 else . end]
           ' "$settings" >"$tmp"; then
@@ -695,7 +740,7 @@ merge_settings_sessionstart_hook() {
 # false before the coexistence check is even consulted.
 if [[ "$GUARD_POLICY" == disabled ]]; then
   GUARD_HOOK_INSTALLED=false
-elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
+elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD" "$GUARD_HOOK_ABS"; then
   GUARD_HOOK_INSTALLED=false
 else
   GUARD_HOOK_INSTALLED=true

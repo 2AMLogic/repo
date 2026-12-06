@@ -25,6 +25,9 @@
 #     wired, and install-metadata.json records guardHookInstalled:true
 #   - a REPEAT install of an already-fully-wired target does not mistake its own
 #     prior wiring for "another" guard and stop maintaining itself
+#   - our OWN entry stored as an absolute path (repo#1025) is still ours: it is
+#     rewritten in place to the quoted variable spelling when Repo Skills owns
+#     the guard, and unwired like any owned entry when a foreign guard wins
 #   - resync-installed.sh respects the recorded decision: it does not re-add a
 #     hand-deleted (or never-installed) guard-destructive.sh once
 #     guardHookInstalled is false, but keeps refreshing one recorded as true
@@ -34,6 +37,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 INSTALL_SH="$REPO_ROOT/install.sh"
+UNINSTALL_SH="$REPO_ROOT/uninstall.sh"
 RESYNC_SH="$REPO_ROOT/scripts/repo/resync-installed.sh"
 GUARD_DEST=".claude/skills/repo/hooks/guard-destructive.sh"
 META=".claude/skills/repo/install-metadata.json"
@@ -403,6 +407,152 @@ FP7="$(fp7)"
 OUT7B="$(bash "$INSTALL_SH" -y "$T7" 2>&1)"
 assert_eq "a second run is a no-op" "$FP7" "$(fp7)"
 assert_not_contains "a second run removes nothing" "$OUT7B" "Removed"
+
+# ---------------------------------------------------------------------------
+# repo#1025: our OWN guard entry stored as an ABSOLUTE path — a harness or an
+# agent expanded ${CLAUDE_PROJECT_DIR} before saving it. It used to fail the
+# ownership test, so the install deferred to it as if it were another tool's
+# guard: no script copied, and an entry left behind that a shell splits at the
+# first space of the checkout path and never re-expands.
+echo ""
+echo "-- our own guard entry spelled as an absolute path is rewritten, not deferred to (repo#1025) --"
+
+GUARD_CMD="\${CLAUDE_PROJECT_DIR}/$GUARD_DEST"
+QUOTED_GUARD_CMD="\"$GUARD_CMD\""
+FAKE_HOME="$SCRATCH/home"
+mkdir -p "$FAKE_HOME"
+
+# A Bash matcher whose MIDDLE hook is our guard under an absolute spelling,
+# between two unrelated hooks, behind an unrelated matcher block.
+seed_absolute_guard() {  # <target> <bare|quoted>
+    local cmd="$1/$GUARD_DEST"
+    [[ "$2" == quoted ]] && cmd="\"$cmd\""
+    mkdir -p "$1/.claude"
+    jq -n --arg c "$cmd" '{
+        permissions: {allow: ["Bash(ls:*)"]},
+        hooks: {PreToolUse: [
+            {matcher: "Edit", hooks: [{type: "command", command: "/opt/tools/edit-check.sh"}]},
+            {matcher: "Bash", hooks: [
+                {type: "command", command: "/opt/tools/before.sh"},
+                {type: "command", command: $c},
+                {type: "command", command: "/opt/tools/after.sh"}]}
+        ]}
+    }' >"$1/$SETTINGS"
+}
+
+# One line per hook of every Bash matcher, in file order.
+bash_hook_commands() {
+    jq -r '[.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[]?.command] | join("\n")' "$1"
+}
+
+# Same scope as fp7 above: the files the deferral touches, not the whole tree.
+fp_target() { cksum <"$1/$SETTINGS"; cksum <"$1/$META"; ls "$1/.claude/skills/repo/hooks"; }
+
+for spelling in bare quoted; do
+    for kind in plain dollar; do
+        case "$kind" in
+            plain)  TA="$(new_target "abs-$spelling-plain")" ;;
+            dollar) TA="$(new_target "Budget \$5-$spelling")" ;;
+        esac
+        L="($spelling absolute spelling, $kind checkout)"
+        seed_absolute_guard "$TA" "$spelling"
+        OUTA="$(bash "$INSTALL_SH" -y --no-codex "$TA" 2>&1)"; RCA=$?
+        SA="$(cat "$TA/$SETTINGS")"
+
+        assert_eq "install exits 0 $L" "0" "$RCA"
+        assert_eq "the entry is rewritten in place, position and sibling hooks kept $L" \
+            "/opt/tools/before.sh
+$QUOTED_GUARD_CMD
+/opt/tools/after.sh" "$(bash_hook_commands "$TA/$SETTINGS")"
+        assert_eq "the matcher blocks keep their order $L" "Edit,Bash" \
+            "$(jq -r '[.hooks.PreToolUse[].matcher] | join(",")' "$TA/$SETTINGS")"
+        assert_contains "unrelated hooks are kept $L" "$SA" '/opt/tools/edit-check.sh'
+        assert_contains "permissions are kept $L" "$SA" 'Bash(ls:*)'
+        assert_eq "exactly one guard entry, none duplicated $L" "1" \
+            "$(printf '%s' "$SA" | grep -c 'guard-destructive\.sh')"
+        assert_not_contains "the absolute spelling is gone $L" "$SA" "$TA/$GUARD_DEST"
+        if [[ -x "$TA/$GUARD_DEST" ]]; then
+            ok "guard-destructive.sh is copied and executable $L"
+        else
+            no "guard-destructive.sh is copied and executable $L" "$TA/$GUARD_DEST"
+        fi
+        assert_eq "install-metadata.json records guardHookInstalled:true $L" "true" \
+            "$(jq -r '.guardHookInstalled' "$TA/$META" 2>/dev/null)"
+        assert_not_contains "install does not report a deferral $L" "$OUTA" "deferring to it"
+        assert_contains "install reports the rewrite $L" "$OUTA" "Rewrote"
+
+        # Claude Code runs the saved command through a shell with
+        # CLAUDE_PROJECT_DIR exported: the only expansion the quoted variable
+        # spelling needs, and the one the absolute spelling cannot survive.
+        SAVED_CMDA="$(jq -r '[.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[]?.command
+            | select(test("guard-destructive\\.sh"))] | first' "$TA/$SETTINGS")"
+        EVENT_A="$SCRATCH/event-$spelling-$kind.json"
+        jq -nc --arg w "$TA" '{tool_name:"Bash",tool_input:{command:"echo hello"},cwd:$w}' >"$EVENT_A"
+        DECA="$(CLAUDE_PROJECT_DIR="$TA" bash -c "$SAVED_CMDA" <"$EVENT_A" 2>/dev/null)"; RCDA=$?
+        DECISION_A="$(printf '%s' "$DECA" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)"
+        assert_eq "the saved command runs through a shell and allows a harmless Bash event $L" \
+            "0/allow" "$RCDA/${DECISION_A:-allow}"
+
+        FPA="$(cksum <"$TA/$SETTINGS")"
+        bash "$INSTALL_SH" -y --no-codex "$TA" >/dev/null 2>&1
+        assert_eq "a second install leaves settings.json byte-identical $L" "$FPA" "$(cksum <"$TA/$SETTINGS")"
+
+        OUTUA="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$TA" 2>&1)"
+        assert_contains "uninstall lists the rewritten entry $L" "$OUTUA" "PreToolUse guard entry"
+        SUA="$(cat "$TA/$SETTINGS")"
+        assert_not_contains "uninstall removes the rewritten entry $L" "$SUA" 'guard-destructive.sh'
+        assert_contains "uninstall keeps the unrelated Bash hook $L" "$SUA" '/opt/tools/before.sh'
+        assert_contains "uninstall keeps the unrelated matcher $L" "$SUA" '/opt/tools/edit-check.sh'
+    done
+done
+
+# ---------------------------------------------------------------------------
+# repo#1025, coexistence side: a foreign guard AND our absolute entry. The
+# foreign guard still wins, and the same ownership test must recognise the
+# absolute spelling there, or the stale entry would outlive the decision again.
+echo ""
+echo "-- foreign guard + our ABSOLUTE entry: deferral unwires the absolute one too (repo#1025) --"
+
+T9="$(new_target both-wired-abs)"
+mkdir -p "$T9/.claude/skills/repo/hooks"
+printf '#!/bin/sh\n' >"$T9/$GUARD_DEST"
+# Ours twice over — bare in the shared Bash matcher, quoted in a matcher of
+# its own — so one fixture covers both absolute spellings.
+jq -n --arg abs "$T9/$GUARD_DEST" --arg loom '${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh' '{
+    permissions: {allow: ["Bash(ls:*)"]},
+    hooks: {PreToolUse: [
+        {matcher: "Bash", hooks: [
+            {type: "command", command: $loom},
+            {type: "command", command: $abs},
+            {type: "command", command: "/opt/third-party/audit.sh"}]},
+        {matcher: "Bash", hooks: [{type: "command", command: ("\"" + $abs + "\"")}]},
+        {matcher: "Edit", hooks: [{type: "command", command: "/opt/x.sh"}]}
+    ]}
+}' >"$T9/$SETTINGS"
+OUT9="$(bash "$INSTALL_SH" -y --no-codex "$T9" 2>&1)"; RC9=$?
+assert_eq "install exits 0" "0" "$RC9"
+S9="$(cat "$T9/$SETTINGS")"
+assert_eq "exactly one guard-destructive.sh entry remains" "1" \
+    "$(printf '%s' "$S9" | grep -c 'guard-destructive\.sh')"
+assert_contains "the foreign (Loom) guard is kept" "$S9" '.loom/hooks/guard-destructive.sh'
+assert_not_contains "our absolute entry is removed, bare and quoted" "$S9" "$T9/$GUARD_DEST"
+assert_contains "third-party hook sharing the matcher is kept" "$S9" '/opt/third-party/audit.sh'
+assert_contains "unrelated hooks are kept" "$S9" '/opt/x.sh'
+assert_contains "permissions are kept" "$S9" 'Bash(ls:*)'
+assert_eq "the matcher block our removal emptied is dropped" "2" \
+    "$(printf '%s' "$S9" | jq '.hooks.PreToolUse | length')"
+if [[ ! -e "$T9/$GUARD_DEST" ]]; then
+    ok "stale guard-destructive.sh copy is deleted"
+else
+    no "stale guard-destructive.sh copy is deleted" "file still exists"
+fi
+assert_eq "metadata records guardHookInstalled:false" "false" "$(jq -r '.guardHookInstalled' "$T9/$META")"
+assert_contains "install still reports the deferral" "$OUT9" "deferring to it"
+
+FP9="$(fp_target "$T9")"
+OUT9B="$(bash "$INSTALL_SH" -y --no-codex "$T9" 2>&1)"
+assert_eq "a second run is a no-op" "$FP9" "$(fp_target "$T9")"
+assert_not_contains "a second run removes nothing" "$OUT9B" "Removed"
 
 # ---------------------------------------------------------------------------
 echo ""
