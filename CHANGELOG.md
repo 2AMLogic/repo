@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
+
+- **The worktree write-confinement guard no longer lets `echo`/`printf` hide a quoted write target inside a command or process substitution (#956).** From a Loom-managed worktree, `echo <(cp /tmp/src.txt "<main>/evil.sh")` and its `$(...)`, backtick and `>(...)` spellings allowed the write into the main checkout, where the identical unquoted target denies: the data-sink redaction blanked the inner command's quoted target as echo text before write confinement looked. The sink flag is now scoped to its own substitution level in both directions, so `cp $(x; echo y) "<main>/evil.sh"` denies as well. A quoted span inside a substitution is judged by its own command instead of inheriting the outer command's, and an inner `echo`'s text is still treated as data only while every enclosing command is a sink. `echo $(rm -rf "/")`, which allowed for the same reason, now denies. Some inert shapes that only allowed because of the leak now deny or ask, among them `echo $(x "rm -rf /")` and `echo $(grep "DROP TABLE" file)`. Loom's vendored guard copy still carries the process-substitution half of the defect; the guard-equivalence corpus now records that divergence by name.
 
 ## 0.27.14 (2026-12-06)
 
