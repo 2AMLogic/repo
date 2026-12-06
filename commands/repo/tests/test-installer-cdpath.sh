@@ -60,7 +60,8 @@ for script in "$INSTALL_SH" "$UNINSTALL_SH" "$RESYNC_SH" "$VERSION_SH"; do
     fi
 done
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(mktemp -d)" || exit 1
+SCRATCH="$(CDPATH= cd -- "$SCRATCH" && pwd -P)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 FAKE_HOME="$SCRATCH/home"
