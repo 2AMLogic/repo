@@ -9107,7 +9107,7 @@ function flow_group_scan(i0, n, segs, SK, kind,   i, e, dep, bdep, t) {
             t = segs[i]
             sub(/^[ \t]+/, "", t)
             sub(/[ \t\n]+$/, "", t)
-            if (t !~ /^\}[ \t]*\)?$/) return 0
+            if (t !~ /^[}][ \t]*[)]?$/) return 0
         }
         FL_GC = i
         FL_GK = flow_next_kind(SK, i, n)
