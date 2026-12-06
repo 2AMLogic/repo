@@ -128,18 +128,22 @@ resolve_commit_mode() {
 # their release and scripts/check-changelog-version.sh stays green (#769).
 # No-op without CHANGELOG.md, without an Unreleased heading, or when <new>
 # already has a heading (a re-run, or a heading cut by hand).
-cut_changelog_heading() {
-  local new="$1" f="$ROOT/CHANGELOG.md" re tmp
+cut_changelog_heading() (
+  local new="$1" f="$ROOT/CHANGELOG.md" re tmp mode
   [ -f "$f" ] || return 0
   re="$(printf '%s' "$new" | sed 's/\./\\./g')"
   if grep -Eq "^##[[:space:]]+v?\[?${re}\]?([[:space:]]|\$)" "$f"; then return 0; fi
   grep -Eq '^##[[:space:]]+Unreleased[[:space:]]*$' "$f" || return 0
-  tmp="$(mktemp "${TMPDIR:-/tmp}/changelog.XXXXXX")"
+  # Read the original mode with GNU or BSD stat before replacing the file.
+  mode="$(stat -L -c '%a' "$f" 2>/dev/null || stat -L -f '%Lp' "$f")"
+  tmp="$(mktemp "$ROOT/.CHANGELOG.md.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
   awk -v hdr="## $new ($(date +%F))" '
     !done && /^##[[:space:]]+Unreleased[[:space:]]*$/ { print; print ""; print hdr; done=1; next }
     { print }' "$f" > "$tmp"
+  chmod "$mode" "$tmp"
   mv "$tmp" "$f"
-}
+)
 
 # apply_version <new> <commit-message>: write + stage the version files, then
 # commit them unless resolve_commit_mode said not to. Shared by bump and set,

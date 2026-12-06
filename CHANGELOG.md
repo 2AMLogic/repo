@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.13` by the first tag containing each entry. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
+- **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.13` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
 
 ## 0.27.13 (2026-12-06)
 
@@ -48,23 +48,11 @@
 
 ## 0.27.3 (2026-11-29)
 
-- **The `2amlogic` owner policy names its current policy source (#871).** `policies/organizations/2amlogic.json`'s `dependencies.policySource` now points at `2AMLogic/.loom` (renamed from `2AMLogic/fleet-gitops`, which only resolved through GitHub's redirect) and the renamed `scripts/fleet-dependabot-policy.py`. Redeploy with `/repo:org-policy` to carry the corrected string into `2AMLogic/.github`'s `repo-policy.json`.
-
-- **Shell and awk snippets in command Markdown survive argument substitution (#858).** Claude Code rewrites bare `$0`–`$9` and `$ARGUMENTS` tokens in a command body when the command is invoked with arguments, so `/repo:release minor — …` rendered its release-notes extractor as broken awk. Literal positionals in `release.md`, `gitignore.md`, `tidy.md` and `update-tools.md` are now spelled `"${1}"` / `$(0)` / `$(1)`, and `/repo:release`'s Usage says it takes no arguments (the bump level is chosen at the Phase 4 prompt). New lint `test-no-positional-params.sh` fails on any bare positional in first-party command or skill Markdown; `test-release-notes-extraction.sh` now runs the extractor lifted verbatim from `release.md`.
-
-- **Quoted SessionStart handoff paths are recognized (#837).** `install.sh` and the `/repo:handoff` preflight recognize the hook's absolute path and its literal `${CLAUDE_PROJECT_DIR}` path, each bare or enclosed in double quotes. `uninstall.sh` lists and removes only the bare and double-quoted `${CLAUDE_PROJECT_DIR}` forms.
-
-- **The installer and uninstaller match a quoted `guard-destructive.sh` hook entry (#798).** The settings.json entry was matched by exact string, so a quoted command path was never matched: after the script was deleted the entry stayed behind and denied every `Bash` call. A shared `is_ours` jq predicate (exact match, bare or wrapped in one pair of double quotes, never a substring) now backs the deferral heal, the idempotency check, the existing-guard check, and the uninstaller's removal and listing.
-
-- **The installed-surface version gate requires `VERSION` to increase (#835).** `scripts/check-installed-surface-version-bump.sh` accepted any diff that touched `VERSION`, so a branch trailing below its base passed. It now compares the parsed values: a downgrade fails with a message naming both versions, an equal-value rewrite fails with the existing text, a newly added `VERSION` passes, and the `<!-- loom:no-surface-change -->` marker still short-circuits every failure.
-
-- **Nine rarely-dispatched commands are hidden from the model-visible listing (#832).** `sudo`, `browser`, `host-optimize`, `org-policy`, `readme`, `orphans`, `links`, `gitignore` and `branches` now carry `disable-model-invocation: true`, so they no longer take space in every session's skill listing; each stays runnable when typed as `/repo:<verb>` (`user-invocable: true` is unchanged). The Codex surface is unaffected. New suite `test-model-invocation-flags.sh`.
-
 - **Shipped command docs no longer cite the retired `/repo:remote`.** `all.md`, `browser.md`, `deps.md`, `followups.md` and the `repo` skill still named it (including two `[[remote]]` cross-references with no target) after #765 removed it, and `install.sh --help` no longer gives `--skills=clean,remote` as an example (neither command exists); it now shows `--skills=reset,tidy`.
 
 ## 0.27.2 (2026-11-23)
 
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
+- **The `2amlogic` owner policy names its current policy source (#871).** `policies/organizations/2amlogic.json`'s `dependencies.policySource` now points at `2AMLogic/.loom` (renamed from `2AMLogic/fleet-gitops`, which only resolved through GitHub's redirect) and the renamed `scripts/fleet-dependabot-policy.py`. Redeploy with `/repo:org-policy` to carry the corrected string into `2AMLogic/.github`'s `repo-policy.json`.
 
 ## 0.27.1 (2026-11-23)
 
@@ -76,19 +64,23 @@
 
 ## 0.26.12 (2026-11-19)
 
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
+- **Shell and awk snippets in command Markdown survive argument substitution (#858).** Claude Code rewrites bare `$0`–`$9` and `$ARGUMENTS` tokens in a command body when the command is invoked with arguments, so `/repo:release minor — …` rendered its release-notes extractor as broken awk. Literal positionals in `release.md`, `gitignore.md`, `tidy.md` and `update-tools.md` are now spelled `"${1}"` / `$(0)` / `$(1)`, and `/repo:release`'s Usage says it takes no arguments (the bump level is chosen at the Phase 4 prompt). New lint `test-no-positional-params.sh` fails on any bare positional in first-party command or skill Markdown; `test-release-notes-extraction.sh` now runs the extractor lifted verbatim from `release.md`.
 
 ## 0.26.11 (2026-11-18)
 
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
+- **Quoted SessionStart handoff paths are recognized (#837).** `install.sh` and the `/repo:handoff` preflight recognize the hook's absolute path and its literal `${CLAUDE_PROJECT_DIR}` path, each bare or enclosed in double quotes. `uninstall.sh` lists and removes only the bare and double-quoted `${CLAUDE_PROJECT_DIR}` forms.
+
+- **The installer and uninstaller match a quoted `guard-destructive.sh` hook entry (#798).** The settings.json entry was matched by exact string, so a quoted command path was never matched: after the script was deleted the entry stayed behind and denied every `Bash` call. A shared `is_ours` jq predicate (exact match, bare or wrapped in one pair of double quotes, never a substring) now backs the deferral heal, the idempotency check, the existing-guard check, and the uninstaller's removal and listing.
 
 ## 0.26.10 (2026-11-18)
+
+- **The installed-surface version gate requires `VERSION` to increase (#835).** `scripts/check-installed-surface-version-bump.sh` accepted any diff that touched `VERSION`, so a branch trailing below its base passed. It now compares the parsed values: a downgrade fails with a message naming both versions, an equal-value rewrite fails with the existing text, a newly added `VERSION` passes, and the `<!-- loom:no-surface-change -->` marker still short-circuits every failure.
 
 - **Shipped self-references name `2AMLogic/repo` after the owner move (#844).** Repo Skills moved from `rjwalters/repo` to `2AMLogic/repo` on 2026-11-17; the old path only redirects, and the installed surface still wrote the old slug into every consumer. Re-pointed: the `CLAUDE.md` install block (`install.sh` and `scripts/repo/resync-installed.sh`), the shell-wrapper banners, the guard and SessionStart hook headers, the installer-contract links in SKILL.md and the command docs, `org-policy`'s functional `SOURCE_REPO` constant and its messages, `/repo:followups`' self-target short-circuit fallback (and its stale `install.sh:786` line citations, now dropped), `/repo:sudo`/`/repo:scrub` headers, and the `policies/` README. Sibling-tool slugs in `/repo:update-tools` and `/repo:followups` (`loom`, `squad`, `anvil`, `kicad-tools`, example tables included) name the current owners; the npm scope `@rjwalters/squad` is untouched, and the release-path slug inference no longer assumes the npm scope equals the GitHub owner — it resolves from a recorded repository URL, else a known-package map (`@rjwalters/squad` → `2AMLogic/squad`), still labelled inferred. `/repo:update-tools` step 2 now asks the API for `full_name` after reading a slug off a source clone's `origin` and, when the answer differs, uses the returned slug and reports `source clone remote is stale — git remote set-url` (report only). History prose, `CHANGELOG.md`, `docs/`, `.loom/`, and `rjwalters/*#NN` issue references are deliberately unchanged. New suite `test-no-stale-owner-slug.sh` fails on any shipped non-history `rjwalters/repo` occurrence; updated the install/resync/contract/org-policy/sudo suites that pinned the old string.
 
 ## 0.26.9 (2026-11-17)
 
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
+- **Nine rarely-dispatched commands are hidden from the model-visible listing (#832).** `sudo`, `browser`, `host-optimize`, `org-policy`, `readme`, `orphans`, `links`, `gitignore` and `branches` now carry `disable-model-invocation: true`, so they no longer take space in every session's skill listing; each stays runnable when typed as `/repo:<verb>` (`user-invocable: true` is unchanged). The Codex surface is unaffected. New suite `test-model-invocation-flags.sh`.
 
 ## 0.26.8 (2026-11-16)
 
@@ -126,21 +118,15 @@
 
 - **`$repo` is now a thin router; the `references/` copies are gone (#676, part 2).** The umbrella Codex skill no longer installs `.agents/skills/repo/references/<verb>.md`; its "Command skills" section lists the `$repo-<verb>` skills instead, and each per-command skill points at `../repo/SKILL.md` (skill-relative) for the shared safety rules. **Migration:** `install.sh` and `resync-installed.sh` delete a legacy `references/` directory once, only when `repo/SKILL.md` carries the ownership marker; an unmarked `repo/` is untouched and re-runs are idempotent. `uninstall.sh` and drift reporting no longer expect `references/`. Pins on `references/` paths must move to `.agents/skills/repo-<verb>/SKILL.md`. New `--dev` and migration tests.
 
-## 0.25.11 (2026-11-09)
+## 0.25.11 (2026-11-10)
 
-- **`/repo:update-tools` and `/repo:followups` recognize squad release installs (#744).** squad installs from a release (`<SQUAD_HOME>/current`), so its sidecar `source` has no git remote. When `install-metadata.json` names `package: @rjwalters/squad`, update-tools resolves the GitHub slug (from the metadata, or inferred from the package name and labelled inferred), takes the version-file fallback instead of reporting UNKNOWN, and reports commit drift as unknown: `current (commit drift unknown — source is a release install, not a source clone)`. It lists squad's update commands (`release-install.sh`, then the release's `install.sh`), notes squad ships no C7 resync, and names the adoption signature for a legacy pre-receipt install. `/repo:followups` applies the same slug rule when routing an issue upstream. New doc-contract suite `test-update-tools-squad.sh`.
-
-- **In a Loom-managed repo, `/repo:docs` treats the default branch as PR-only (#748).** `default_branch_requires_pr()` now reports the branch as protected, with a Loom-managed `PROTECTION_SOURCE`, even when the forge reports no protection rules, because Loom lands work only through `loom:pr` and `merge-pr.sh`. The ladder therefore takes arm 2 (a `chore/repo-hygiene-<date>` branch plus a PR) instead of arm 3 committing work on `main` that cannot be landed. `/repo:gitignore` and `/repo:links` share the ladder. Gitea, no-`gh`, `FORCE_BRANCH` and API-failure behaviour are unchanged.
-
-- **The worktree-confinement guard names opaque interpreter-heredoc writes accurately (#722).** A `python`/`perl`/`ruby`/`node` heredoc containing a write marker is still judged to write to the cwd and denied (fail-closed, unchanged), but the deny now says so under the new tag `worktree-write-confinement-opaque-heredoc` instead of blaming a redirection. New cases in `test-guard-destructive.sh`.
-
-- **`repo-remote` keeps recently-authorized SSH ingress rules when the egress IP alternates (#703).** A tool-owned `tcp/22` rule for another address is revoked only when its Description date is older than the new `REPO_REMOTE_SSH_STALE_DAYS` (default 7; `0` revokes immediately). The date is refreshed when the current address's rule already exists, and a failed SSH-readiness check logs the security group's `tcp/22` ingress and the authorized address.
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
 
 ## 0.25.10 (2026-11-06)
 
 - Maintenance release; no user-facing changelog entries were recorded for this tag.
 
-## 0.25.9 (2026-11-04)
+## 0.25.9 (2026-11-05)
 
 - **New `guards.rmAllowDirs` lets a repo allow `rm` in chosen directories outside it (#747).** Under the default `guards.rmScope=repo`, an `rm` target equal to or under a listed absolute directory is now admitted (path-boundary, lexical match), so a consumer can allow its clone/scratch dir without `rmScope:"off"`. Config-only, no env var. Entries that are non-strings, relative, `/`, `$HOME`, single-segment, or contain `..` or `$` are ignored; a non-array value reads as empty. The catastrophic floor and the `rmScope` default are unchanged, and the `rm-scope-outside-repo` deny now names the option. `guard_cfg_array` now yields nothing for a non-array value instead of an object's values.
 
@@ -150,19 +136,19 @@
 
 ## 0.25.7 (2026-11-04)
 
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
+- **`/repo:update-tools` and `/repo:followups` recognize squad release installs (#744).** squad installs from a release (`<SQUAD_HOME>/current`), so its sidecar `source` has no git remote. When `install-metadata.json` names `package: @rjwalters/squad`, update-tools resolves the GitHub slug (from the metadata, or inferred from the package name and labelled inferred), takes the version-file fallback instead of reporting UNKNOWN, and reports commit drift as unknown: `current (commit drift unknown — source is a release install, not a source clone)`. It lists squad's update commands (`release-install.sh`, then the release's `install.sh`), notes squad ships no C7 resync, and names the adoption signature for a legacy pre-receipt install. `/repo:followups` applies the same slug rule when routing an issue upstream. New doc-contract suite `test-update-tools-squad.sh`.
 
 ## 0.25.6 (2026-11-04)
 
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
+- **In a Loom-managed repo, `/repo:docs` treats the default branch as PR-only (#748).** `default_branch_requires_pr()` now reports the branch as protected, with a Loom-managed `PROTECTION_SOURCE`, even when the forge reports no protection rules, because Loom lands work only through `loom:pr` and `merge-pr.sh`. The ladder therefore takes arm 2 (a `chore/repo-hygiene-<date>` branch plus a PR) instead of arm 3 committing work on `main` that cannot be landed. `/repo:gitignore` and `/repo:links` share the ladder. Gitea, no-`gh`, `FORCE_BRANCH` and API-failure behaviour are unchanged.
 
 ## 0.25.5 (2026-11-04)
 
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
+- **The worktree-confinement guard names opaque interpreter-heredoc writes accurately (#722).** A `python`/`perl`/`ruby`/`node` heredoc containing a write marker is still judged to write to the cwd and denied (fail-closed, unchanged), but the deny now says so under the new tag `worktree-write-confinement-opaque-heredoc` instead of blaming a redirection. New cases in `test-guard-destructive.sh`.
 
 ## 0.25.4 (2026-11-02)
 
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
+- **`repo-remote` keeps recently-authorized SSH ingress rules when the egress IP alternates (#703).** A tool-owned `tcp/22` rule for another address is revoked only when its Description date is older than the new `REPO_REMOTE_SSH_STALE_DAYS` (default 7; `0` revokes immediately). The date is refreshed when the current address's rule already exists, and a failed SSH-readiness check logs the security group's `tcp/22` ingress and the authorized address.
 
 ## 0.25.3 (2026-11-01)
 
@@ -180,13 +166,35 @@
 
 - **Each command is also its own Codex skill, `$repo-<verb>` (#676, part 1).** `install.sh` now writes `.agents/skills/repo-<verb>/SKILL.md` for every selected command (name equals directory, the command's own description, ownership marker, `/repo:<verb>` cross-references rewritten to `$repo-<verb>`), `uninstall.sh` removes only marked `repo-*` directories, and `resync-installed.sh` repairs them and drops marked ones whose verb left the install. Unmarked `repo-*` directories are never overwritten or removed. Dev-mode installs gitignore `.agents/skills/repo-*/`. 18 new test cases.
 
+## 0.24.9 (2026-10-23)
+
 - **The installer warns about a legacy `.agents/` mirror and ignores its sidecar (#670).** Re-running `install.sh` over a repo that still has `.agents/commands/repo/` or `.agents/skills/repo/hooks/` now prints a warning naming those paths and the remedy; nothing under `.agents/` is migrated or deleted. With the Codex surface enabled (and not foreign), the installer also adds a gitignore entry for `.agents/skills/repo/.install-local.json`, once, so a leftover sidecar cannot be committed. `INSTALLER-CONTRACT.md` C6 notes that this path is ignored but never written.
+
+## 0.24.8 (2026-10-21)
 
 - **`repo-remote` can install a Rust toolchain on AWS boxes, opt-in (#708).** New setting `REPO_REMOTE_RUST=1` adds a user-data fragment that installs rustup to `/opt/rust` (plus `build-essential` when there is no `cc`), symlinks `cargo`/`rustc`/`rustup` into `/usr/local/bin`, and touches `/var/lib/repo-remote/rust-ready` once both binaries run. The fragment runs last and is non-fatal. Off by default, user-data is unchanged. Existing boxes must be recreated to pick it up.
 
+## 0.24.7 (2026-10-20)
+
+- Maintenance release; no user-facing changelog entries were recorded for this tag.
+
+## 0.24.6 (2026-10-20)
+
+- **The worktree write-confinement guard now covers `mkdir`, `touch`, `ln` and `install` (#693).** Owner ruling on the #692 case-E5 review: when worktree isolation applies, creating a path in the main checkout from a managed worktree session is denied with the existing `worktree-write-confinement` tag, e.g. `mkdir -p <main>/.loom/sweep-checkpoint-inert`. Only the path being created counts: `mkdir`/`touch` operands, the `ln` link (or `-t DIR`, or the last operand), and the `install` destination (`-t DIR`, the last operand, or every operand under `-d`). Read-only operands and option values (`ln` referents, `touch -r/-d/-t`, `install` sources, `-m/-o/-g/-S`) are never targets, so `ln -s <main>/f ./link` and `install <main>/src ./dest` stay allowed, as do cwd-relative creation in the worktree and `/tmp` scratch. Activation and the `guards.worktreeIsolation` / `REPO_GUARD_WORKTREE_ISOLATION` toggles are unchanged. Not parsed: abbreviated long options, command substitution, brace expansion and globs (an unresolved `$VAR` operand fails closed as before); this is a bounded guard, not a shell sandbox. #694 (cross-agent worktrees) is untouched. One existing #601 case used `mkdir -p d` as its failing-first command and now uses `test -d d`. 41 new cases in `test-guard-destructive.sh`.
+
+## 0.24.5 (2026-10-20)
+
 - **`/repo:remote` records which code the box was given (#697).** Step 5 resolves the local `HEAD` SHA and a tracked-files dirty flag before syncing, writes them to `~/<repo-name>/.repo-remote-sha` after the rsync (so `--delete` cannot remove it), and reports both. On an explicit clean-run request, a dirty tracked tree stops step 5 before any rsync; the default is unchanged. Follow-up A of `docs/remote-exec-provenance.md` (#681).
 
+## 0.24.4 (2026-10-19)
+
+- **The DELETE-without-WHERE guard no longer denies inert `git log -S` and `jq --arg` text (#688).** The check scanned the raw command, so a history search or a jq string variable whose text was a `DELETE FROM` statement was denied as if it were executed SQL. A new `mask_inert_search_args()` blanks the quoted value of git `-S`/`-G`/`--grep`/`-e` and `jq --arg|--argjson NAME` before the scan, and only when the whole command is one top-level segment (`ml_segment()`) whose command word is statically `git log|diff|show|grep` or `jq` with no live `$(`/backtick. It does not read the echo/printf-redacted ask copy, so `echo '…' | sqlite3 db` still denies, as do `sqlite3`/`psql -c` arguments, substitutions, `sh -c`/`eval` payloads, chains and pipelines, and sudo/env-wrapped forms. `REPO_GUARD_SQL=0` is unchanged. Fourteen regression cases in `test-guard-destructive.sh`; the equivalence corpus gains six rows, two declared weaker than the vendored copy, which still denies them. Loom's vendored `guard-destructive-generic.sh` is not edited here; it picks this up through the normal upstream-to-Loom resync.
+
+## 0.24.3 (2026-10-16)
+
 - **The installer rewrites a symlinked `CLAUDE.md` through the link, not over it (#667).** `claude_md_block_rewrite()` `mv`'d its temp file onto the `CLAUDE.md` path, so a `CLAUDE.md -> AGENTS.md` link became a regular file and `AGENTS.md` kept the stale REPO-SKILLS block. The rewrite now follows the symlink chain to the real file before reading or writing, for both `install.sh` call sites and `uninstall.sh`. A dangling link fails validation as before; a chain deeper than 8 hops, or a loop, is refused with `CLAUDE_MD_BLOCK_ERROR`.
+
+## 0.24.2 (2026-10-15)
 
 - **Every `VERSION` bump on `main` is tagged and released, and install metadata records the tag (#669).** New workflow `.github/workflows/tag-version.yml` creates an annotated `vX.Y.Z` tag and a GitHub Release when a push to `main` changes `VERSION` to an untagged version (otherwise a no-op). `install.sh` and `resync-installed.sh` write a `"tag"` field to `install-metadata.json` (Claude and Codex) when the install source HEAD sits exactly on a tag; installs from an untagged HEAD are byte-identical to before. Consumers can pin a release and map a version to a commit.
 
@@ -201,36 +209,6 @@
 - **The guard looks through `command`/`env`/`nohup` and similar wrappers for force ops (#633).** Only a leading `sudo` was stripped, so `command git reset --hard`, `env git reset --hard`, `nohup …` (and `exec`, `nice`, `time`, `builtin`, `noglob`) were allowed on the protected checkout. A new `fo_unwrap()` walks the wrapper chain to the word it runs. `env` assignments feed the `GIT_DIR`/`GIT_WORK_TREE` selectors, `-i`/`-u` clear or unset them, and `env -C dir` moves the cwd like `git -C`.
 
 - **The guard judges a force-op `reset` by the `--work-tree` it rewrites (#632).** When a `reset` carries a work tree inside the repo family (`--work-tree`, its `=` form, or `GIT_WORK_TREE`), that work tree's branch decides: protected branch asks `force-op:protected`, an unresolvable one asks `force-op:detached`. Work trees outside the family and the acting worktree keep their verdicts. `git --work-tree <main> reset --hard` from a worktree now asks.
-
-## 0.24.9 (2026-10-23)
-
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
-
-## 0.24.8 (2026-10-21)
-
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
-
-## 0.24.7 (2026-10-20)
-
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
-
-## 0.24.6 (2026-10-20)
-
-- **The worktree write-confinement guard now covers `mkdir`, `touch`, `ln` and `install` (#693).** Owner ruling on the #692 case-E5 review: when worktree isolation applies, creating a path in the main checkout from a managed worktree session is denied with the existing `worktree-write-confinement` tag, e.g. `mkdir -p <main>/.loom/sweep-checkpoint-inert`. Only the path being created counts: `mkdir`/`touch` operands, the `ln` link (or `-t DIR`, or the last operand), and the `install` destination (`-t DIR`, the last operand, or every operand under `-d`). Read-only operands and option values (`ln` referents, `touch -r/-d/-t`, `install` sources, `-m/-o/-g/-S`) are never targets, so `ln -s <main>/f ./link` and `install <main>/src ./dest` stay allowed, as do cwd-relative creation in the worktree and `/tmp` scratch. Activation and the `guards.worktreeIsolation` / `REPO_GUARD_WORKTREE_ISOLATION` toggles are unchanged. Not parsed: abbreviated long options, command substitution, brace expansion and globs (an unresolved `$VAR` operand fails closed as before); this is a bounded guard, not a shell sandbox. #694 (cross-agent worktrees) is untouched. One existing #601 case used `mkdir -p d` as its failing-first command and now uses `test -d d`. 41 new cases in `test-guard-destructive.sh`.
-
-## 0.24.5 (2026-10-20)
-
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
-
-## 0.24.4 (2026-10-19)
-
-- **The DELETE-without-WHERE guard no longer denies inert `git log -S` and `jq --arg` text (#688).** The check scanned the raw command, so a history search or a jq string variable whose text was a `DELETE FROM` statement was denied as if it were executed SQL. A new `mask_inert_search_args()` blanks the quoted value of git `-S`/`-G`/`--grep`/`-e` and `jq --arg|--argjson NAME` before the scan, and only when the whole command is one top-level segment (`ml_segment()`) whose command word is statically `git log|diff|show|grep` or `jq` with no live `$(`/backtick. It does not read the echo/printf-redacted ask copy, so `echo '…' | sqlite3 db` still denies, as do `sqlite3`/`psql -c` arguments, substitutions, `sh -c`/`eval` payloads, chains and pipelines, and sudo/env-wrapped forms. `REPO_GUARD_SQL=0` is unchanged. Fourteen regression cases in `test-guard-destructive.sh`; the equivalence corpus gains six rows, two declared weaker than the vendored copy, which still denies them. Loom's vendored `guard-destructive-generic.sh` is not edited here; it picks this up through the normal upstream-to-Loom resync.
-
-## 0.24.3 (2026-10-16)
-
-- Maintenance release; no user-facing changelog entries were recorded for this tag.
-
-## 0.24.2 (2026-10-15)
 
 - **The rjwalters account moves to Dependabot.** New owner override `policies/organizations/rjwalters.json`: `provider: dependabot`, security updates on, `renovate: null`. `/repo:org-policy --install` for an rjwalters client now removes `rjwalters/.github`'s `renovate-config.json` and records Dependabot in `repo-policy.json`. Other owners keep the Renovate default.
 

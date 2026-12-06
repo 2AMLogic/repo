@@ -80,8 +80,10 @@ assert_eq "no CHANGELOG.md exits 0" "0" "$RC"
 
 echo "-- version.sh bump cuts the heading --"
 build b1 1.2.3 $'# Changelog\n\n## Unreleased\n\n- **thing (#1).** done\n\n## 1.2.3 (2026-01-01)\n\n- old\n'
+chmod 0664 "$REPO/CHANGELOG.md"
 run_vs bump patch; RC=$?
 assert_eq "bump exits 0" "0" "$RC"
+assert_eq "bump preserves the changelog's 0664 mode" "$REPO/CHANGELOG.md" "$(find "$REPO/CHANGELOG.md" -perm 0664)"
 assert_matches "new heading cut with a date" "$(cat "$REPO/CHANGELOG.md")" '^## 1\.2\.4 \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$'
 FIRST_H2="$(grep -m1 '^## ' "$REPO/CHANGELOG.md")"
 assert_eq "Unreleased stays the first heading" "## Unreleased" "$FIRST_H2"
