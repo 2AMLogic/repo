@@ -5663,6 +5663,15 @@ CW_NOREPO=$(mktemp -d 2>/dev/null)
 _CWT963="worktree-write-confinement"
 _CWU963="worktree-write-confinement-unknown-cwd"
 
+# Git operands remain visible even when a repository configures positional masking.
+mkdir -p "$CW_WT1/.claude/skills/repo"
+printf '%s' '{"guards":{"positionalMaskAllowlist":["git"]}}' > "$CW_WT1/.claude/skills/repo/config.json"
+assert_deny_tag "checkout-write (#963): positional masking preserves the quoted checkout selector" \
+    "git -C '$CW_MAIN' pull" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): positional masking preserves the quoted Git operation" \
+    "cd '$CW_MAIN' && git 'checkout' topic" "$CW_WT1" "$_CWT963"
+rm "$CW_WT1/.claude/skills/repo/config.json"
+
 # ---- The six operations, each aimed at the primary checkout from the acting
 # ---- worktree, deny under the confinement tag. ----
 assert_deny_tag "checkout-write (#963): git -C <main> pull denies" \
@@ -5807,6 +5816,30 @@ for _cw_args in '--check --build-fake-ancestor temp.index' '--build-fake-ancesto
 done
 assert_allow "checkout-write (#963): cancelling fake-ancestor generation leaves ordinary patch inspection" \
     "git -C $CW_MAIN apply --build-fake-ancestor=temp.index --no-build-fake-ancestor --check $CW_PATCH" "$CW_WT1"
+# The index is relative to Git's process directory, independently of the
+# selected work tree. --build-fake-ancestor alone also suppresses application.
+CW_INDEX="$CW_NOREPO/scratch index"
+for _cw_args in "--check --build-fake-ancestor '$CW_INDEX'" "--build-fake-ancestor='$CW_INDEX'" \
+                "--build-fake-ancestor index --build-fake-ancestor='$CW_INDEX' --stat"; do
+    assert_allow "checkout-write (#963): apply writes only the external index with $_cw_args" \
+        "git -C '$CW_MAIN' apply $_cw_args '$CW_PATCH'" "$CW_WT1"
+done
+assert_deny_tag "checkout-write (#963): applying the patch still confines the primary checkout" \
+    "git -C '$CW_MAIN' apply --stat --build-fake-ancestor='$CW_INDEX' --apply '$CW_PATCH'" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): inspection from a linked checkout confines a primary-owned index" \
+    "git apply --check --build-fake-ancestor '$CW_SUB/scratch index' '$CW_PATCH'" "$CW_WT1" "$_CWT963"
+assert_deny_tag "checkout-write (#963): the index follows the process cwd with an explicit work tree" \
+    "git -C '$CW_SUB' --work-tree='$CW_WT1' apply --stat --build-fake-ancestor=index '$CW_PATCH'" "$CW_WT1" "$_CWT963"
+assert_allow "checkout-write (#963): a relative index can land in scratch with the primary selected" \
+    "git -C '$CW_NOREPO' --git-dir='$CW_MAIN/.git' --work-tree='$CW_MAIN' apply --stat --build-fake-ancestor=index '$CW_PATCH'" "$CW_WT1"
+ln -s "$CW_SUB/new-index" "$CW_NOREPO/index-link"
+assert_deny_tag "checkout-write (#963): an index symlink is owned by its physical destination" \
+    "git apply --stat --build-fake-ancestor '$CW_NOREPO/index-link' '$CW_PATCH'" "$CW_WT1" "$_CWT963"
+# shellcheck disable=SC2016 # The hook receives the literal, unresolved variable.
+for _cw_args in '--build-fake-ancestor "$INDEX_PATH"' '--build-fake-ancestor="$INDEX_PATH"'; do
+    assert_deny_tag "checkout-write (#963): inspection with an unresolved index destination fails closed" \
+        "git apply --stat $_cw_args '$CW_PATCH'" "$CW_WT1" "$_CWU963"
+done
 assert_deny_tag "checkout-write (#963): an empty attached include value leaves the following apply flag active" \
     "git -C $CW_MAIN apply --stat --include= --apply $CW_PATCH" "$CW_WT1" "$_CWT963"
 
@@ -5862,6 +5895,27 @@ assert_ask "checkout-write (#963): --work-tree override aimed at a sibling workt
 assert_allow "checkout-write (#963): apply restoring a patch inside the acting worktree allows" \
     "git apply $CW_PATCH" "$CW_WT1"
 
+# The primary checkout and the shared metadata can live in unrelated directories.
+CW_SEPARATE=$(mktemp -d)
+CW_PRIMARY="$CW_SEPARATE/primary"
+CW_LINKED="$CW_SEPARATE/linked"
+git init -q -b main --separate-git-dir="$CW_SEPARATE/metadata" "$CW_PRIMARY"
+git -C "$CW_PRIMARY" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m init
+git -C "$CW_PRIMARY" worktree add -q --detach "$CW_LINKED"
+touch "$CW_LINKED/.loom-managed"
+mkdir "$CW_PRIMARY/sub"
+assert_deny_tag "checkout-write (#963): separate metadata identifies the discovered primary" \
+    "git -C '$CW_PRIMARY/sub' pull" "$CW_LINKED" "$_CWT963"
+assert_deny_tag "checkout-write (#963): an explicit work tree in the separate primary is confined" \
+    "git --work-tree='$CW_PRIMARY/sub' checkout -- file" "$CW_LINKED" "$_CWT963"
+assert_allow "checkout-write (#963): separate metadata preserves writes in the linked checkout" \
+    "git pull" "$CW_LINKED"
+assert_allow "checkout-write (#963): separate metadata preserves an independent checkout" \
+    "git -C '$CW_OTHER' pull" "$CW_LINKED"
+assert_allow "checkout-write (#963): separate metadata preserves primary-origin maintenance" \
+    "git pull" "$CW_PRIMARY"
+rm -rf "$CW_SEPARATE"
+
 # ---- Left to their existing guards: operator maintenance originating in the
 # ---- primary checkout itself, or in an unmanaged linked worktree. ----
 assert_allow "checkout-write (#963): 'git pull' typed in the primary checkout allows" \
@@ -5907,6 +5961,19 @@ assert_allow "checkout-write (#963): 'git -C <main> pull --help' prints help" \
     "git -C $CW_MAIN pull --help" "$CW_WT1"
 assert_allow "checkout-write (#963): 'git -C <main> merge -h' prints help" \
     "git -C $CW_MAIN merge -h" "$CW_WT1"
+for _cw_args in 'checkout --help-all' 'apply --help-all' 'stash --help-all'; do
+    assert_allow "checkout-write (#963): $_cw_args prints usage" "git -C '$CW_MAIN' $_cw_args" "$CW_WT1"
+done
+for _cw_args in 'reset --hard -h' 'reset --hard --help-all' 'stash pop -h' 'stash pop --index --help-all'; do
+    assert_ask "checkout-write (#963): $_cw_args retains the force or stash decision" \
+        "git -C '$CW_MAIN' $_cw_args" "$CW_WT1"
+done
+for _cw_args in 'checkout -- --help-all' 'apply -- --help-all' 'reset --hard -- --help-all' \
+                'stash pop -- --help-all' 'checkout --orphan --help-all' 'apply --include --help-all' \
+                'reset --hard --pathspec-from-file --help-all' 'stash pop < --help-all'; do
+    assert_deny_tag "checkout-write (#963): $_cw_args uses the help spelling as data" \
+        "git -C '$CW_MAIN' $_cw_args" "$CW_WT1" "$_CWT963"
+done
 assert_allow "checkout-write (#963): 'git -C <main> stash list' is read-only" \
     "git -C $CW_MAIN stash list" "$CW_WT1"
 assert_allow "checkout-write (#963): 'git -C <main> push' without a force flag allows" \

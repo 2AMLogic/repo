@@ -753,8 +753,8 @@ guard_cfg_array() {
 #
 # MANDATORY EXCLUSION SET (_POSITIONAL_MASK_NEVER) — these command names are
 # UNCONDITIONALLY dropped here, even if a repo configures them, because
-# COMMAND_ASK_SCAN feeds two DENY-tier consumers as well as the ask-tier ones
-# (audit table below). Masking a command that either deny-tier scan treats as
+# COMMAND_ASK_SCAN feeds DENY-tier consumers as well as the ask-tier ones
+# (audit table below). Masking a command that a deny-tier scan treats as
 # its SUBJECT would silently downgrade a hard deny to an allow, which no
 # operator config may ever do. See mask_ask_positional_args()'s header comment
 # (below, near strip_datasink_literals()) for the per-consumer reasoning.
@@ -777,6 +777,8 @@ guard_cfg_array() {
 #   worktree-write-confinement)                 target PATH from this scan;
 #                                               masking that argument blinds the
 #                                               confinement deny. => cp|mv|tee|sed
+#   parse_force_ops (checkout-write)     DENY   NO — Git operands select the checkout and
+#                                               any auxiliary index output. => git
 #   tmpfs_scratch_assignments            DENY   yes — no exclusion needed. It
 #   (tmpfs-scratch-dir, shapes 1-3,             reads a leading `VAR=` run and a
 #   #454/#461)                                  `--target-dir` flag value, neither
@@ -801,7 +803,7 @@ guard_cfg_array() {
 # spelling (`/bin/cp`, `./tee`) cannot smuggle an excluded name past the set.
 #
 # GENERAL OPERATOR RULE (the invariant this set enforces mechanically for the
-# two known deny-tier subjects): only allowlist a command whose positional
+# known deny-tier subjects): only allowlist a command whose positional
 # arguments are INERT TEXT it merely reads. A command that ACTS on its
 # positional arguments — writes them as paths (cp/mv/tee/sed) or executes them
 # as statements (`psql "DROP TABLE …"`, `sh -c "…"`) — must never be
@@ -809,7 +811,7 @@ guard_cfg_array() {
 # exists to read. Extend _POSITIONAL_MASK_NEVER whenever a new deny-tier
 # consumer of COMMAND_ASK_SCAN is added with a recognizable command word.
 # =============================================================================
-_POSITIONAL_MASK_NEVER='grep egrep fgrep rg cp mv tee sed mkdir touch ln install'
+_POSITIONAL_MASK_NEVER='grep egrep fgrep rg cp mv tee sed mkdir touch ln install git'
 _POSITIONAL_MASK_CMDRE_CACHE=""
 _POSITIONAL_MASK_CMDRE_DONE=""
 positional_mask_cmdre() {
@@ -3026,10 +3028,11 @@ force_strip_verified_comments() {
 # `checkout-write`: the same segmenter, wrapper walk, cd-tracking and git
 # global-option walk run, but only the six work-tree-writing forms classified
 # by fo_checkout_write() are reported, each as its own record class:
-#     <cpath><US><gdir><US><wtree><US><op>
+#     <cpath><US><gdir><US><wtree><US><op>[<US><index output>]
 # where <cpath> / <gdir> / <wtree> are the same resolved selectors the force
 # records carry (the unknown-cwd sentinel when any of them cannot be resolved
-# statically) and <op> is the form's label. The force consumer never calls it
+# statically). An apply index gets a separate record carrying its filename.
+# <op> is the form's label. The force consumer never calls it
 # this way, so it still receives force operations only. Omitted (the default),
 # the output is exactly the force-op record set it always was.
 parse_force_ops() {
@@ -3116,7 +3119,7 @@ parse_force_ops() {
     # stash pop is the one stash form in scope. checkout writes unless it
     # names no operand and no state-changing flag. apply writes unless git is
     # only asked to inspect (--check / --stat / --numstat / --summary with no
-    # --apply or --build-fake-ancestor). A help flag must be an option.
+    # --apply). An auxiliary index is judged separately. A help flag must be an option.
     # FAIL CLOSED: a word needing runtime expansion before --, an option
     # outside the tables here (abbreviated long options included), a
     # redirection whose extent is unprovable and any stash option ahead of the
@@ -3133,29 +3136,46 @@ parse_force_ops() {
         if (index(CW_NAME, "--no-") == 1) { CW_NAME = "--" substr(CW_NAME, 6); return 1 }
         return 0
     }
-    # fo_cw_reset(T, from, to) -- 1 when a decoded --hard follows `reset`.
-    function fo_cw_reset(T, from, to,   j, t) {
+    function fo_cw_help(o) { return o == "-h" || o == "--help" || o == "--help-all" }
+    function fo_cw_end(o) { return o == "--" || o == "--end-of-options" }
+    # Keep looking after --hard or pop: a subsequent option may request help.
+    function fo_cw_reset(T, from, to,   j, nj, o, hard, need_value, uncertain) {
         for (j = from; j <= to; j++) {
-            t = cmdword_static(T[j])
-            if (!CMDW_UNKNOWN && t == "--hard") return 1
+            nj = cd_redir_skip(T, j, to)
+            if (nj == -1) { uncertain = 1; continue }
+            if (nj != j) { j = nj - 1; continue }
+            if (need_value) { need_value = 0; continue }
+            o = cmdword_static(T[j])
+            if (CMDW_UNKNOWN) { uncertain = 1; continue }
+            if (fo_cw_end(o)) break
+            if (!uncertain && (fo_cw_help(o) || o ~ /^-[qpN]*h[qpN]*$/)) return 0
+            if (o == "--hard") hard = 1
+            else if (o == "--pathspec-from-file") need_value = 1
+            else if (o ~ /^-/ && o !~ /^--[^=]+=/ && o !~ /^-[qpN]+$/ &&
+                     o !~ /^--(no-)?(quiet|refresh|mixed|soft|merge|keep|recurse-submodules|patch|intent-to-add|pathspec-file-nul)$/)
+                uncertain = 1   # an unknown option might consume a following help word
         }
-        return 0
+        return hard
     }
-    # fo_cw_stash(T, m, from, to) -- 1 for `stash pop`. The first word after
-    # `stash` is the subcommand; an option ahead of it is unrecognized, so it
-    # fails closed.
-    function fo_cw_stash(T, m, from, to,   j, o, nj) {
+    function fo_cw_stash(T, from, to,   j, o, nj, pop) {
         for (j = from; j <= to; j++) {
-            nj = cd_redir_skip(T, j, m)
+            nj = cd_redir_skip(T, j, to)
             if (nj == -1) return 1
             if (nj != j) { j = nj - 1; continue }
             o = cmdword_static(T[j])
             if (CMDW_UNKNOWN) return 1
-            if (o == "-h" || o == "--help") return 0
-            if (o ~ /^-/) return 1
-            return (o == "pop")
+            if (fo_cw_help(o)) return 0
+            if (!pop) {
+                if (o ~ /^-/) return 1
+                if (o != "pop") return 0
+                pop = 1
+            } else {
+                if (fo_cw_end(o)) break
+                if (o ~ /^-q*hq*$/) return 0
+                if (o ~ /^-/ && o !~ /^(--(no-)?(index|quiet)|-q+)$/) return 1
+            }
         }
-        return 0
+        return pop
     }
     # fo_cw_checkout(T, m, from, to) -- 1 when checkout names an operand or
     # a state-changing flag. -b/-B take the rest of the cluster or the next
@@ -3173,8 +3193,8 @@ parse_force_ops() {
             o = cmdword_static(T[j])
             if (CMDW_UNKNOWN) { unk = 1; break }
             if (need_value) { need_value = 0; continue }
-            if (o == "--") { end = 1; continue }
-            if (o == "-h" || o == "--help") return 0
+            if (fo_cw_end(o)) { end = 1; continue }
+            if (fo_cw_help(o)) return 0
             if (o !~ /^-/) { pos++; continue }
             if (o ~ /^--/) {
                 neg = fo_cw_split(o)
@@ -3209,22 +3229,30 @@ parse_force_ops() {
     # patch is only inspected when one of --check / --stat / --numstat /
     # --summary is in effect and --apply is not; each flag is last-wins with
     # its --no- form, exactly as git reads it. --build-fake-ancestor writes an
-    # index file of its own, so it never counts as inspection. -p and -C take
+    # index file of its own and also suppresses patch application unless
+    # --apply is set. CW_INDEX carries that independent destination. -p and -C take
     # the rest of the cluster or the next word; --exclude, --include,
     # --whitespace, --directory and --build-fake-ancestor take a separate
     # value unless negated or glued. Words after -- are patch files.
-    function fo_cw_apply(T, m, from, to,    j, o, nj, chk, stt, nst, smy, ap, ancestor, unk, end, i, c, n, neg, need_value) {
+    function fo_cw_apply(T, m, from, to,    j, o, nj, chk, stt, nst, smy, ap, unk, end, i, c, n, neg, need_value) {
         chk = 0; stt = 0; nst = 0; smy = 0; ap = 0; unk = 0; end = 0
         for (j = from; j <= to; j++) {
             nj = cd_redir_skip(T, j, m)
             if (nj == -1) { unk = 1; break }
             if (nj != j) { j = nj - 1; continue }
             if (end) continue
+            if (need_value == "index") {
+                CW_INDEX = static_path_word(T[j], fo_home())
+                need_value = ""; continue
+            }
             o = cmdword_static(T[j])
-            if (CMDW_UNKNOWN) { unk = 1; break }
-            if (need_value) { need_value = 0; continue }
-            if (o == "--" || o == "--end-of-options") { end = 1; continue }
-            if (o == "-h" || o == "--help") return 0
+            if (CMDW_UNKNOWN) {
+                if (!need_value && T[j] ~ /^--build-fake-ancestor=/) { CW_INDEX = UNK; continue }
+                unk = 1; break
+            }
+            if (need_value) { need_value = ""; continue }
+            if (fo_cw_end(o)) { end = 1; continue }
+            if (fo_cw_help(o)) { CW_INDEX = ""; return 0 }
             if (o !~ /^-/) continue
             if (o ~ /^--/) {
                 neg = fo_cw_split(o)
@@ -3234,8 +3262,9 @@ parse_force_ops() {
                 else if (CW_NAME == "--summary") smy = !neg
                 else if (CW_NAME == "--apply") ap = !neg
                 else if (CW_NAME == "--build-fake-ancestor") {
-                    ancestor = !neg
-                    need_value = !neg && !CW_EQUALS
+                    if (neg) CW_INDEX = ""
+                    else if (CW_EQUALS) CW_INDEX = checked_path(substr(o, CW_EQUALS + 1))
+                    else { CW_INDEX = UNK; need_value = "index" }
                 } else if (CW_NAME ~ /^--(whitespace|directory|exclude|include)$/) need_value = !neg && !CW_EQUALS
                 else if (CW_NAME != "--add" && CW_NAME != "--index" && CW_NAME != "--intent-to-add" && \
                          CW_NAME != "--cached" && CW_NAME != "--unsafe-paths" && CW_NAME != "--3way" && \
@@ -3248,14 +3277,23 @@ parse_force_ops() {
             n = length(o)
             for (i = 2; i <= n; i++) {
                 c = substr(o, i, 1)
-                if (c == "h") return 0
+                if (c == "h") { CW_INDEX = ""; return 0 }
                 if (c == "p" || c == "C") { need_value = (i == n); break }
                 if (index("zN3Rvq", c) == 0) { unk = 1; break }
             }
             if (unk) break
         }
-        if (unk) return 1
-        return (ancestor || ap || !(chk || stt || nst || smy))
+        if (unk) {
+            # Unparsed options may select or replace the index filename.
+            for (; j <= to; j++) {
+                o = cmdword_static(T[j])
+                sub(/=.*/, "", o)
+                if ((o ~ /^--[a-z]/ && index("--build-fake-ancestor", o) == 1) ||
+                    T[j] ~ /^--build-fake-ancestor=/) CW_INDEX = UNK
+            }
+            return 1
+        }
+        return (ap || !(chk || stt || nst || smy || CW_INDEX != ""))
     }
     # Pull exits after fetching on an effective --dry-run. Its -n flag
     # suppresses diffstat. For both pull and merge, a help word is only
@@ -3268,8 +3306,8 @@ parse_force_ops() {
             o = cmdword_static(T[j])
             if (CMDW_UNKNOWN) return 1
             if (need_value) { need_value = 0; continue }
-            if (o == "--" || o == "--end-of-options") break
-            if (o == "-h" || o == "--help" || o == "--help-all") return 0
+            if (fo_cw_end(o)) break
+            if (fo_cw_help(o)) return 0
             if (o ~ /^--/) {
                 neg = fo_cw_split(o)
                 if (sc == "pull" && CW_NAME == "--dry-run") dry = !neg
@@ -3299,7 +3337,7 @@ parse_force_ops() {
     function fo_checkout_write(sc, T, k, m) {
         if (sc == "pull" || sc == "merge") return fo_cw_pull_merge(sc, T, k + 1, m) ? sc : ""
         if (sc == "reset") return fo_cw_reset(T, k + 1, m) ? "reset --hard" : ""
-        if (sc == "stash") return fo_cw_stash(T, m, k + 1, m) ? "stash pop" : ""
+        if (sc == "stash") return fo_cw_stash(T, k + 1, m) ? "stash pop" : ""
         if (sc == "checkout") return fo_cw_checkout(T, m, k + 1, m) ? "checkout" : ""
         if (sc == "apply") return fo_cw_apply(T, m, k + 1, m) ? "apply" : ""
         return ""
@@ -4635,8 +4673,9 @@ parse_force_ops() {
             # work-tree-writing forms, and a read-only form (git status, an
             # inspection-only apply) is not one of them.
             if (fo_cw) {
+                CW_INDEX = ""
                 cwname = fo_checkout_write(subcmd, T, k, m)
-                if (cwname == "") continue
+                if (cwname == "" && CW_INDEX == "") continue
             } else if (subcmd != "push" && subcmd != "reset") continue
             # Resolve the repository / work-tree selectors against the final
             # process cwd. Anything that cannot be resolved statically makes
@@ -4654,9 +4693,11 @@ parse_force_ops() {
             if (cpath == UNK || gdir == UNK || wtree == UNK) { cpath = UNK; gdir = ""; wtree = "" }
             if (gd_set && gdir == "" && cpath != UNK) cpath = UNK
             if (wt_set && wtree == "" && cpath != UNK) cpath = UNK
-            # repo#963: one checkout-write record, under its own class, and
-            # nothing else -- the force records below stay force-only.
-            if (fo_cw) { print cpath SEP gdir SEP wtree SEP cwname; continue }
+            if (fo_cw) {
+                if (cwname != "") print cpath SEP gdir SEP wtree SEP cwname
+                if (CW_INDEX != "") print cpath SEP gdir SEP wtree SEP "apply" SEP CW_INDEX
+                continue
+            }
             if (subcmd == "push") {
                 force = 0
                 np = 0
@@ -5431,7 +5472,7 @@ strip_datasink_literals() {
 # them even when configured), not by this function, which simply masks
 # whatever command-name alternation it is given. The reasons live with the
 # caller (see its full COMMAND_ASK_SCAN consumer audit table); in short, this
-# scan feeds TWO deny-tier consumers besides the ask-tier ones:
+# scan feeds the following deny-tier checks besides the ask-tier ones:
 #
 #   - the SQL DDL/DML check (SQL_DDL_PATTERN, below), which intentionally
 #     scans a `grep '<pattern>' file` invocation's own quoted positional
@@ -5446,7 +5487,8 @@ strip_datasink_literals() {
 #     that extractor recognizes as write idioms, and their target PATH is a
 #     positional argument — masking it made `cp "/tmp/src.txt"
 #     "<main-checkout>/evil.sh"` fall through from deny to ALLOW under
-#     `positionalMaskAllowlist: ["cp"]` (#195 review finding).
+#     `positionalMaskAllowlist: ["cp"]` (#195 review finding). The same block
+#     consumes Git operands for checkout-write confinement (#963).
 #
 # Extend the exclusion set only for another read-only positional-arg consumer
 # with NO competing raw-text consumer elsewhere in this file (mirrors the
@@ -6461,12 +6503,11 @@ fi
 #
 # It never feeds the catastrophic scan. Note that NOT feeding the catastrophic
 # scan is by itself NOT enough to guarantee "can only narrow an ask" (#195
-# review): COMMAND_ASK_SCAN also feeds two DENY-tier consumers — the SQL DDL
+# review): COMMAND_ASK_SCAN also feeds DENY-tier consumers — the SQL DDL
 # check below and the #4178 Bash-tool write-confinement block, which passes
-# this very variable to extract_write_targets(). What actually preserves both
-# denies is positional_mask_cmdre()'s mandatory _POSITIONAL_MASK_NEVER
-# exclusion set (grep/egrep/fgrep/rg + cp/mv/tee/sed), which no operator
-# config can override — see its consumer audit table.
+# it to extract_write_targets() and parse_force_ops() in checkout-write mode.
+# The mandatory _POSITIONAL_MASK_NEVER set preserves those operands in every
+# configuration. See its consumer audit table.
 if [[ "$COMMAND_NO_COMMENT" == *'"'* || "$COMMAND_NO_COMMENT" == *"'"* ]]; then
     _POSITIONAL_MASK_CMDRE="$(positional_mask_cmdre)"
     if [[ "$COMMAND_NO_COMMENT" == *"check-duplicate.sh"* ]]; then
@@ -12766,9 +12807,10 @@ if worktree_isolation_guard_enabled && \
     # `cd $MAIN && …`) Bash write into the main checkout issued from a builder's
     # own worktree — the exact "denied on Edit/Write → retry via Bash" escape
     # this block exists to close (#4178). Mirror the sibling guard
-    # guard-worktree-paths.sh: `--git-common-dir/..` is always the main checkout,
-    # from a worktree or not. `pwd -P` resolves symlinks so it matches the
-    # git-resolved forms consistently (and sidesteps the macOS
+    # guard-worktree-paths.sh for ordinary layouts: the common .git directory
+    # is under the main checkout. Git commands below use metadata identity
+    # directly, including when the common directory is stored separately.
+    # `pwd -P` matches git-resolved forms consistently (and sidesteps the macOS
     # /tmp -> /private/tmp mismatch vs. normalize_abs_path's lexical-only form).
     # Fail open to REPO_ROOT if the git resolution is unavailable.
     _WT_MAIN_ROOT=""
@@ -12814,7 +12856,7 @@ if worktree_isolation_guard_enabled && \
     # test judged, when the call site has one.
     _wt_confinement_context() {
         local _target="${1:-}" _target_physical="${2:-}"
-        local _ctx="wtMainRoot=${_WT_MAIN_ROOT} wtMainRootLogical=${_WT_MAIN_ROOT_LOGICAL} repoRoot=${REPO_ROOT} cwd=${CWD}"
+        local _ctx="wtMainRoot=${3:-$_WT_MAIN_ROOT} wtMainRootLogical=${3:-$_WT_MAIN_ROOT_LOGICAL} repoRoot=${REPO_ROOT} cwd=${CWD}"
         [[ -n "$_target" ]] && _ctx="${_ctx} target=${_target}"
         [[ -n "$_target_physical" ]] && _ctx="${_ctx} targetPhysical=${_target_physical}"
         printf '%s' "$_ctx"
@@ -13229,17 +13271,11 @@ if worktree_isolation_guard_enabled && \
     #     parse_force_ops()'s global-option walk supplies the command's own -C,
     #     cd, --git-dir, --work-tree and GIT_DIR/GIT_WORK_TREE selectors, and
     #     git itself answers for the work tree they select.
-    # Destination rules:
-    #   - with no repository selector git DISCOVERS the repository, so the
-    #     primary checkout is exactly the work tree whose toplevel IS the main
-    #     root. A linked worktree, a clone of another repository (nested or
-    #     not) and anything outside the main checkout keep their existing
-    #     guards.
-    #   - with a selector the named directory is the work tree: inside the
-    #     main checkout, a subdirectory belongs to the checkout that Git
-    #     discovers there independently of the selectors.
-    #   - both are judged on the PHYSICAL spelling, so a symlinked path to the
-    #     same checkout classifies identically.
+    # Discover the owner at the physical destination independently of any
+    # selectors that chose it. Only the primary checkout uses the origin's
+    # common directory as its per-worktree Git directory. This identity also
+    # holds when the primary's .git file points to metadata stored elsewhere.
+    # An apply index is a separate output relative to the Git process cwd.
     #   - an operand this guard cannot resolve statically (an expansion, a
     #     glob, an unbalanced quote, an untracked cd) leaves the destination
     #     unknown, and unknown working directories fail closed (repo#600).
@@ -13252,42 +13288,65 @@ if worktree_isolation_guard_enabled && \
     # the pre-check keeps the parser off `git status` / `git log`, and
     # fo_checkout_write() classifies only forms that write.
     # ---------------------------------------------------------------------
-    if checkout_write_candidate "$COMMAND_ASK_SCAN" && \
-       _in_any_managed_worktree "$CWD" && \
-       [[ -n "$REPO_ROOT" && "$REPO_ROOT" != "$_WT_MAIN_ROOT" && "$REPO_ROOT" != "$_WT_MAIN_ROOT_LOGICAL" ]]; then
-        while IFS=$'\037' read -r _cw_cwd _cw_gdir _cw_wtree _cw_op; do
+    _cw_discover() (
+        unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+        local dir="$1"
+        shift
+        git -C "$dir" rev-parse "$@" 2>/dev/null
+    )
+    # Git follows the leaf symlink when locking an auxiliary index. Resolve
+    # that link too, including links to prospective files. Physical cd mode
+    # makes symlink/.. in a directory operand agree with Git.
+    _cw_index_path() (
+        set -P
+        local path="$1" link hops=0
+        while [[ -L "$path" ]]; do
+            (( hops < 40 )) || return 1
+            link=$(readlink "$path" && printf .) || return 1
+            link=${link%$'\n.'}
+            [[ "$link" != *$'\n'* ]] || return 1
+            [[ "$link" == /* ]] || link="${path%/*}/$link"
+            path="$link"
+            hops=$((hops + 1))
+        done
+        _wt_physical_form "$path"
+    )
+    _cw_unknown_destination() {
+        deny "BLOCKED: 'git ${_cw_op}' issued from a Loom-managed worktree has a working directory, repository selector or index output that cannot be resolved statically. Spell the destination as a literal path. ${_WT_OPTOUT_HINT} (#963)" \
+            "worktree-write-confinement-unknown-cwd" "repoRoot=${REPO_ROOT} cwd=${CWD} gitCommonDir=${_cw_common} gitOp=${_cw_op}"
+    }
+    if checkout_write_candidate "$COMMAND_ASK_SCAN" && _in_any_managed_worktree "$CWD" && \
+       _cw_common=$(_cw_discover "$CWD" --path-format=absolute --git-common-dir) && \
+       _cw_origin=$(_cw_discover "$CWD" --absolute-git-dir) && [[ ! "$_cw_origin" -ef "$_cw_common" ]]; then
+        while IFS=$'\037' read -r _cw_cwd _cw_gdir _cw_wtree _cw_op _cw_index; do
             [[ -n "$_cw_op" ]] || continue
-            if [[ "$_cw_cwd" != /* || "$_cw_cwd" == "$_LOOM_UNKNOWN_CWD"* ]]; then
-                deny "BLOCKED: 'git ${_cw_op}' issued from a Loom-managed worktree names the directory Git runs in through an operand this guard cannot resolve statically (a -C, cd, --git-dir or --work-tree / GIT_DIR / GIT_WORK_TREE operand built from an expansion, glob or unbalanced quote, or a command word that may change the working directory), so it cannot tell whether Git would rewrite the main repository checkout ('${_WT_MAIN_ROOT}'). Unknown working directories fail closed (repo#600). Spell the operand as a literal absolute path -- inside your issue worktree ($(_wt_worktree_hint)) for repo files -- or run the command from that directory itself. ${_WT_OPTOUT_HINT} (#963)" \
-                    "worktree-write-confinement-unknown-cwd" "$(_wt_confinement_context) gitOp=${_cw_op}"
+            [[ "$_cw_cwd" == /* && "$_cw_index" != "$_LOOM_UNKNOWN_CWD" ]] || _cw_unknown_destination
+            if [[ -n "$_cw_index" ]]; then
+                [[ -d "$_cw_cwd" ]] || continue
+                _cw_dest="$_cw_index"
+                [[ "$_cw_dest" == /* ]] || _cw_dest="$_cw_cwd/$_cw_dest"
+                _cw_phys=$(_cw_index_path "$_cw_dest") || _cw_unknown_destination
+                [[ "$_cw_phys" == /* ]] || _cw_unknown_destination
+                _cw_dir=${_cw_phys%/*}
+                # A prospective filename can have missing parent directories.
+                while [[ -n "$_cw_dir" && ! -d "$_cw_dir" ]]; do _cw_dir=${_cw_dir%/*}; done
+                _cw_dir=${_cw_dir:-/}
+            else
+                _cw_select=()
+                [[ -z "$_cw_gdir" ]] || _cw_select+=("--git-dir=$_cw_gdir")
+                [[ -z "$_cw_wtree" ]] || _cw_select+=("--work-tree=$_cw_wtree")
+                # Pass only the repository selectors to this read-only query.
+                _cw_dest=$(git -C "$_cw_cwd" ${_cw_select[@]+"${_cw_select[@]}"} rev-parse --show-toplevel 2>/dev/null) || continue
+                [[ "$_cw_dest" == /* ]] || continue
+                _cw_phys=$(cd -P -- "$_cw_dest" && pwd -P) || continue
+                _cw_dir="$_cw_phys"
             fi
-            _cw_select=()
-            [[ -z "$_cw_gdir" ]] || _cw_select+=("--git-dir=$_cw_gdir")
-            [[ -z "$_cw_wtree" ]] || _cw_select+=("--work-tree=$_cw_wtree")
-            # Only the repository selectors are handed to git, never another
-            # option from the command. This reads metadata and writes nothing.
-            _cw_dest=$(git -C "$_cw_cwd" ${_cw_select[@]+"${_cw_select[@]}"} rev-parse --show-toplevel 2>/dev/null) || continue
-            [[ "$_cw_dest" == /* ]] || continue
-            _cw_phys=$(cd -P "$_cw_dest" 2>/dev/null && pwd -P) || _cw_phys="$_cw_dest"
-            case "$_cw_phys" in
-                "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT_LOGICAL") ;;  # primary checkout
-                "$_WT_MAIN_ROOT"/*|"$_WT_MAIN_ROOT_LOGICAL"/*)
-                    # Discovery already returned the root of a nested checkout.
-                    # An explicit selector can also name a primary-owned subdir.
-                    [[ ${#_cw_select[@]} -gt 0 ]] || continue
-                    _in_any_managed_worktree "$_cw_phys" && continue
-                    _wt_in_registered_worktree "$_cw_phys" && continue
-                    _cw_owner=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
-                        git -C "$_cw_phys" rev-parse --show-toplevel 2>/dev/null) || _cw_owner=""
-                    if [[ "$_cw_owner" == "$_WT_MAIN_ROOT"/* ]] &&
-                       [[ "$_cw_phys" == "$_cw_owner" || "$_cw_phys" == "$_cw_owner"/* ]]; then
-                        continue
-                    fi
-                    ;;
-                *) continue ;;
-            esac
-            deny "BLOCKED: 'git ${_cw_op}' issued from a Loom-managed worktree would rewrite the main repository checkout ('${_WT_MAIN_ROOT}'): Git's working directory resolves to '${_cw_dest}' through its -C / cd / --work-tree / GIT_WORK_TREE selectors, and that is the main checkout, not the worktree this request started in ('${REPO_ROOT}'). This is a worktree-isolation bypass via a work-tree-writing git subcommand (pull, merge, checkout, reset --hard, apply, stash pop) -- do NOT retry it through another selector spelling. Run the command inside your issue worktree ($(_wt_worktree_hint)) instead; maintenance of the main checkout belongs to the operator. ${_WT_OPTOUT_HINT} (#963)" \
-                "worktree-write-confinement" "$(_wt_confinement_context "$_cw_dest" "$_cw_phys") gitOp=${_cw_op}"
+            _cw_owner=$(_cw_discover "$_cw_dir" --absolute-git-dir) || continue
+            [[ "$_cw_owner" -ef "$_cw_common" ]] || continue
+            # Inside .git itself Git can report its identity but no toplevel.
+            _cw_root=$(_cw_discover "$_cw_dir" --show-toplevel) || _cw_root="$_cw_common"
+            deny "BLOCKED: 'git ${_cw_op}' issued from a Loom-managed worktree would rewrite the main repository checkout ('${_cw_root}'). Its write destination resolves to '${_cw_phys}'. Run the command inside your issue worktree ('${REPO_ROOT}') to avoid a worktree-isolation bypass. ${_WT_OPTOUT_HINT} (#963)" \
+                "worktree-write-confinement" "$(_wt_confinement_context "$_cw_dest" "$_cw_phys" "$_cw_root") gitOp=${_cw_op}"
         done <<< "$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD" checkout-write)"
     fi
 
