@@ -4403,6 +4403,121 @@ assert_deny "write-confinement: cp into main checkout denies" \
 assert_deny "write-confinement: mv into main checkout denies" \
     "mv /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
 
+# ---- Every write target is judged, not only the first 20 (repo#1017). ----
+# extract_write_targets() emits one record per recognized write idiom, harmless
+# ones included, and the confinement loop's caller piped those records through
+# `head -20`. A harmless redirect therefore pushes a later protected write down
+# the list: twenty `echo x > /dev/null` segments in front of a `cp` into the
+# main checkout made that cp the 21st record, the judging loop never saw it,
+# and the write was allowed from the worktree cwd with no decision at all.
+# Nothing denied or asked when records were dropped, so the truncation failed
+# open. Each row below is the issue's reproduction, fed to the guard as data.
+_wtc_pad() {  # <count> <idiom>: the idiom `;`-chained <count> times
+    local _n="$1" _idiom="$2" _s="" _i=0
+    while [[ $_i -lt $_n ]]; do _s+="${_idiom}; "; _i=$((_i + 1)); done
+    printf '%s' "$_s"
+}
+_wtc_dense() {  # <count>: `>a ` repeated -- the densest spelling, one record per 3 bytes
+    local _n="$1" _s="" _i=0
+    while [[ $_i -lt $_n ]]; do _s+=">a "; _i=$((_i + 1)); done
+    printf '%s' "$_s"
+}
+# Boundary: 20 records with the protected write LAST is the 20th record. It was
+# judged before repo#1017 and must keep its verdict.
+assert_deny_reason_matches "write-confinement (repo#1017): a main-checkout cp as the 20th target still denies (boundary)" \
+    "$(_wtc_pad 19 'echo x > /dev/null')cp /tmp/a $WTC_MAIN/evil.sh" \
+    "resolves to the main repository checkout" "$WTC_WT"
+# The issue's rows: the 21st record is the protected write.
+assert_deny_reason_matches "write-confinement (repo#1017): a main-checkout cp after 20 '>' redirects to /dev/null denies" \
+    "$(_wtc_pad 20 'echo x > /dev/null')cp /tmp/a $WTC_MAIN/evil.sh" \
+    "resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "write-confinement (repo#1017): a main-checkout cp after 20 '2>/dev/null' redirects denies" \
+    "$(_wtc_pad 20 'echo x 2>/dev/null')cp /tmp/a $WTC_MAIN/evil.sh" \
+    "resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "write-confinement (repo#1017): a main-checkout cp after 20 'tee /dev/null' segments denies" \
+    "$(_wtc_pad 20 'echo x | tee /dev/null')cp /tmp/a $WTC_MAIN/evil.sh" \
+    "resolves to the main repository checkout" "$WTC_WT"
+# The protected write does not have to be last, and the number of harmless
+# records in front of it is not bounded by the old cap.
+assert_deny "write-confinement (repo#1017): a main-checkout cp as the 21st target, with more redirects after it, denies" \
+    "$(_wtc_pad 20 'echo x > /dev/null')cp /tmp/a $WTC_MAIN/evil.sh; $(_wtc_pad 5 'echo x > /dev/null')echo done" "$WTC_WT"
+assert_deny "write-confinement (repo#1017): a main-checkout redirect after 200 '>' redirects to /dev/null denies" \
+    "$(_wtc_pad 200 'echo x > /dev/null')echo pwned > $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_deny "write-confinement (repo#1017): a 'tee' into the main checkout after 40 harmless 'tee' segments denies" \
+    "$(_wtc_pad 40 'echo x | tee /dev/null')echo x | tee $WTC_MAIN/evil.sh" "$WTC_WT"
+# The per-record rules apply past the old cap too, not only main-root
+# containment: an unresolvable `$VAR` target as the 21st record still fails
+# closed (#4921).
+assert_deny "write-confinement (repo#1017): an unexpanded \$VAR target as the 21st record still fails closed" \
+    "$(_wtc_pad 20 'echo x > /dev/null')echo x > \$DEST" "$WTC_WT"
+# Controls: harmless records alone never deny, and a worktree or scratch write
+# keeps allowing after more than 20 of them.
+assert_allow "write-confinement (repo#1017): 200 '>' redirects to /dev/null and no protected write allow" \
+    "$(_wtc_pad 200 'echo x > /dev/null')echo done" "$WTC_WT"
+assert_allow "write-confinement (repo#1017): a worktree cp after 25 '>' redirects to /dev/null allows" \
+    "$(_wtc_pad 25 'echo x > /dev/null')cp /tmp/a $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "write-confinement (repo#1017): a /tmp redirect after 25 'tee /dev/null' segments allows" \
+    "$(_wtc_pad 25 'echo x | tee /dev/null')echo x > /tmp/wtc-1017-scratch.txt" "$WTC_WT"
+assert_allow_env "write-confinement (repo#1017): the isolation toggle off still allows a padded main-checkout write" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" \
+    "$(_wtc_pad 20 'echo x > /dev/null')cp /tmp/a $WTC_MAIN/evil.sh" "$WTC_WT"
+# The one bound that remains is a ceiling, and it fails CLOSED: a command with
+# more records than the loop judges is denied outright, never partly judged.
+# Judging a record forks twice, so the ceiling is what keeps a huge command
+# from stalling the hook until the harness times it out (which is not a deny).
+assert_allow "write-confinement (repo#1017): 500 harmless records, exactly at the ceiling, allow" \
+    "$(_wtc_pad 500 'echo x > /dev/null')echo done" "$WTC_WT"
+assert_deny_reason_matches "write-confinement (repo#1017): 501 harmless records, one past the ceiling, deny (fail closed)" \
+    "$(_wtc_pad 501 'echo x > /dev/null')echo done" \
+    "more than 500 Bash-tool write targets" "$WTC_WT"
+assert_deny "write-confinement (repo#1017): 500 harmless records and then a worktree cp, 501 records, deny at the ceiling" \
+    "$(_wtc_pad 500 'echo x > /dev/null')cp /tmp/a $WTC_WT/ok.sh" "$WTC_WT"
+# The densest spelling, so 20000 records fit in a 60 KB command: past the
+# ceiling the verdict is a prompt deny, not a walk of all 20000 records.
+assert_deny "write-confinement (repo#1017): 20000 dense records deny at the ceiling instead of stalling" \
+    "echo x $(_wtc_dense 20000)" "$WTC_WT"
+assert_deny "write-confinement (repo#1017): a main-checkout cp as the 401st dense record denies" \
+    "echo x $(_wtc_dense 400); cp /tmp/a $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow_env "write-confinement (repo#1017): the isolation toggle off still allows 501 records (fail-open contract)" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" \
+    "$(_wtc_pad 501 'echo x > /dev/null')echo done" "$WTC_WT"
+# The deny comes from the confinement check and names the cp's own target:
+# the decision log's tag and `context` prove the 21st record -- not a padding
+# record -- was the one judged.
+TOTAL=$((TOTAL + 1))
+WTC_1017_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+make_input "$(_wtc_pad 20 'echo x > /dev/null')cp /tmp/a $WTC_MAIN/evil.sh" "$WTC_WT" | \
+    env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_1017_LOG" "$GUARD" >/dev/null 2>&1 || true
+if [[ -f "$WTC_1017_LOG" ]] \
+   && [[ "$(tail -1 "$WTC_1017_LOG" | jq -r '.pattern' 2>/dev/null)" == "worktree-write-confinement" ]] \
+   && [[ "$(tail -1 "$WTC_1017_LOG" | jq -r '.context // empty' 2>/dev/null)" == *"target=$WTC_MAIN/evil.sh"* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: write-confinement (repo#1017): the deny decision log names the 21st record's tag and target"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: write-confinement (repo#1017): the deny decision log names the 21st record's tag and target"
+    echo -e "       Got: $(tail -1 "$WTC_1017_LOG" 2>/dev/null)"
+fi
+rm -rf "$(dirname "$WTC_1017_LOG")"
+# The ceiling deny has its own tag, under the worktree-write-confinement family
+# so the opt-out hint and the log grouping keep working, and its context
+# records the ceiling that was reached.
+TOTAL=$((TOTAL + 1))
+WTC_1017_CEIL_LOG=$(mktemp -d 2>/dev/null)/decisions.log
+make_input "$(_wtc_pad 501 'echo x > /dev/null')echo done" "$WTC_WT" | \
+    env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$WTC_1017_CEIL_LOG" "$GUARD" >/dev/null 2>&1 || true
+if [[ -f "$WTC_1017_CEIL_LOG" ]] \
+   && [[ "$(tail -1 "$WTC_1017_CEIL_LOG" | jq -r '.pattern' 2>/dev/null)" == "worktree-write-confinement-too-many-targets" ]] \
+   && [[ "$(tail -1 "$WTC_1017_CEIL_LOG" | jq -r '.context // empty' 2>/dev/null)" == *"writeTargetCeiling=500"* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: write-confinement (repo#1017): the ceiling deny logs its own tag and the ceiling"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: write-confinement (repo#1017): the ceiling deny logs its own tag and the ceiling"
+    echo -e "       Got: $(tail -1 "$WTC_1017_CEIL_LOG" 2>/dev/null)"
+fi
+rm -rf "$(dirname "$WTC_1017_CEIL_LOG")"
+
 # ---- repo#785: process substitution `>(cmd)` / `<(cmd)` is not a redirect
 # ---- to a file named `(cmd)`; the inner command is still judged. ----
 assert_allow "write-confinement (#785): 'ls >(true)' allows" \
@@ -5403,6 +5518,10 @@ git -C "$WTC_NOWT" init -q >/dev/null 2>&1
 git -C "$WTC_NOWT" -c user.email=test@example.com -c user.name=test commit -q --allow-empty -m init >/dev/null 2>&1
 assert_allow "write-confinement: no managed worktree exists anywhere -> fail open" \
     "echo x > $WTC_NOWT/evil.sh" "$WTC_NOWT"
+# The record ceiling (repo#1017) follows the same contract: with nothing to
+# confine, a command past the ceiling is not denied for its record count.
+assert_allow "write-confinement (repo#1017): no managed worktree exists anywhere -> 501 records fail open" \
+    "$(_wtc_pad 501 'echo x > /dev/null')echo x > $WTC_NOWT/evil.sh" "$WTC_NOWT"
 
 # ---- Toggle: guards.worktreeIsolation:false / REPO_GUARD_WORKTREE_ISOLATION=0
 # ---- / legacy LOOM_GUARD_WORKTREE_ISOLATION=0 disable the category even
@@ -8678,6 +8797,8 @@ assert_wc allow "#694 pin: nested worktree INSIDE the pinned worktree allows" "$
 assert_wc deny "#694 pin: redirect into a peer worktree denies" "$WC_WT" "$P1" "echo x > $WC_WT2/verdict.md"
 assert_wc deny "#694 pin: cp into a peer worktree denies" "$WC_WT" "$P1" "cp /tmp/a $WC_WT2/src/f"
 assert_wc deny "#694 pin: tee into a peer worktree denies" "$WC_WT" "$P1" "echo x | tee $WC_WT2/f"
+assert_wc deny "#694 pin (repo#1017): a peer-worktree write as the 21st record denies" \
+    "$WC_WT" "$P1" "$(_wtc_pad 20 'echo x > /dev/null')echo x > $WC_WT2/verdict.md"
 assert_wc deny "#694 pin: sed -i in a peer worktree denies" "$WC_WT" "$P1" "sed -i s/a/b/ $WC_WT2/f"
 assert_wc deny "#694 pin: mv into a peer worktree denies" "$WC_WT" "$P1" "mv /tmp/a $WC_WT2/f"
 assert_wc deny "#694 pin: cd peer && redirect denies" "$WC_WT" "$P1" "cd $WC_WT2 && echo x > f"

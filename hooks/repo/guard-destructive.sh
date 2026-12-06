@@ -12923,9 +12923,48 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    # Write-target records: all of them are judged, and the one bound that
+    # remains fails CLOSED (repo#1017).
+    #
+    # extract_write_targets() emits one record per recognized write idiom,
+    # harmless ones included. This capture used to pipe those records through
+    # `head -20`, which kept the first 20 and silently dropped the rest --
+    # nothing denied or asked when records were discarded. Every harmless
+    # redirect pushed a later protected write further down the list, so
+    # `echo x > /dev/null;` x20 followed by `cp /tmp/a <main>/evil.sh` made the
+    # cp the 21st record: the loop below never saw it, and a write into the main
+    # checkout was allowed from a worktree cwd.
+    #
+    # A ceiling is still kept, but the loop counts what it judges and the
+    # record past the ceiling is a DENY, never a skip. Judging is not free --
+    # each record forks twice (normalize_abs_path in a command substitution,
+    # then _wt_physical_form's `cd && pwd -P`), 4-5 ms per record on a loaded
+    # Linux host -- so an unbounded loop would let a long enough command stall
+    # this hook until the harness killed it on timeout, and a hook that never
+    # answers is no deny. 500 is well out of the way of ordinary commands: it
+    # takes 500 redirects, or a `tee`/`sed -i` naming 500 files one by one, to
+    # reach it (a glob, `find -exec` or `xargs` is a single record), and it
+    # keeps the loop under about three seconds at worst. Deny rather than ask:
+    # an ask nobody can answer stalls a headless session, and the remedy needs
+    # no human.
+    _WT_MAX_JUDGED_TARGETS=500
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD")
+    _wt_judged=0
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
+
+        # The ceiling from the comment above. The gate is the union of the two
+        # gates the denies below use (main-checkout denies need isolation in
+        # play, the peer-worktree deny needs a valid pin): where neither holds,
+        # the loop could not deny anything, so it stays fail open -- and stops
+        # walking, which is the point of the ceiling.
+        _wt_judged=$((_wt_judged + 1))
+        if [[ "$_wt_judged" -gt "$_WT_MAX_JUDGED_TARGETS" ]]; then
+            if _wt_isolation_in_play || _wt_pin_valid; then
+                deny "BLOCKED: this command has more than ${_WT_MAX_JUDGED_TARGETS} Bash-tool write targets, more than this guard judges, so it cannot tell whether one of them lands in the main repository checkout ('${_WT_MAIN_ROOT}') or in another session's worktree, and worktree confinement is active here (a Loom-managed worktree exists in this repository, or this session has an assigned worktree). A check that did not finish is not a check that found nothing to confine: it fails closed (repo#1017). Split the command into smaller commands and run them one at a time; do NOT retry the whole thing through another spelling. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-too-many-targets" "$(_wt_confinement_context) writeTargetCeiling=${_WT_MAX_JUDGED_TARGETS}"
+            fi
+            break
+        fi
 
         # mask_heredoc_bodies_selective() (#331) stands in for the target of a
         # write-marker interpreter heredoc with a sentinel word. Judge it as
