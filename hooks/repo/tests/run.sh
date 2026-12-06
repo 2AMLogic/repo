@@ -23,7 +23,7 @@
 # loom#13589 / loom#16469),
 # test-session-start-handoff.sh, test-install-claude-md-markers.sh,
 # test-install-sidecar-untracking.sh, test-install-guard-coexistence.sh,
-# test-install-codex-skill.sh,
+# test-install-sessionstart-abs-spelling.sh, test-install-codex-skill.sh,
 # test-skill-parity.sh, test-shell-wrapper.sh,
 # commands/repo/tests/test-branches-loss-check.sh,
 # commands/repo/tests/test-verify-fix-persistence.sh,
@@ -593,6 +593,47 @@ else
     PASS=$((PASS + GC_PASS))
     FAIL=$((FAIL + GC_FAIL))
     record_suite "test-install-guard-coexistence.sh" "$GC_PASS" "$GC_FAIL" "guard-hook coexistence"
+fi
+
+# install.sh's absolute SessionStart handoff command (repo#971): an entry that
+# spells our command with the repo root already expanded — bare or in double
+# quotes, either of which a shell breaks apart when the checkout name holds
+# `$` or a space — is rewritten in place to the quoted variable spelling
+# instead of being counted as already wired. A different path is still
+# deferred to and a second install changes nothing. Same delegation shape as
+# the suite above — it drives install.sh / uninstall.sh against scratch git
+# repos (one named `Budget $5`) and executes the saved commands.
+echo
+echo "-- install.sh absolute SessionStart command (delegated suite) --"
+SA_TEST="$TESTS_DIR/test-install-sessionstart-abs-spelling.sh"
+if [[ ! -f "$SA_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-install-sessionstart-abs-spelling.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-install-sessionstart-abs-spelling.sh" "$SA_TEST"
+else
+    SA_OUT="$(bash "$SA_TEST" 2>&1)"
+    SA_STATUS=$?
+    SA_PASS="$(suite_count Passed "$SA_OUT")"
+    SA_FAIL="$(suite_count Failed "$SA_OUT")"
+    if ! [[ "$SA_PASS" =~ ^[0-9]+$ && "$SA_FAIL" =~ ^[0-9]+$ ]]; then
+        # Summary block missing or unparseable (e.g. the suite died early under
+        # its own `set -e`). Never let that fold in as zero failures.
+        SA_PASS=0
+        SA_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-install-sessionstart-abs-spelling.sh" "$SA_STATUS"
+        strip_ansi "$SA_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$SA_STATUS" -ne 0 || "$SA_FAIL" -ne 0 ]]; then
+        [[ "$SA_FAIL" -eq 0 ]] && SA_FAIL=1  # non-zero exit with no counted failure
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-install-sessionstart-abs-spelling.sh" "$SA_PASS" "$SA_FAIL" "$SA_STATUS"
+        print_failures "$SA_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-install-sessionstart-abs-spelling.sh" "$SA_PASS"
+    fi
+    PASS=$((PASS + SA_PASS))
+    FAIL=$((FAIL + SA_FAIL))
+    record_suite "test-install-sessionstart-abs-spelling.sh" "$SA_PASS" "$SA_FAIL" "absolute SessionStart command"
 fi
 
 # The Codex-side skill surface `.agents/skills/repo/` (repo#285): format

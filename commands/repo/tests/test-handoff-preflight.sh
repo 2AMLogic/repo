@@ -83,6 +83,9 @@
 #  4b  step 0 still points a reader at this file's header
 #  4c  ...and the header block it points at still exists and still states
 #      the split's contract (repo#503: the reverse direction of 4b)
+#  4d  ...and it names an absolute spelling of our command a failure too:
+#      the installer rewrites it instead of counting it as wired, and 2a
+#      fails on it so the operator is sent there (repo#971)
 #   5  it cross-references install.sh's merge_settings_sessionstart_hook AND
 #      the jq programs in the two files are literally equal after
 #      normalization -- enforced, not asserted in prose
@@ -530,16 +533,23 @@ assert_not_contains "the gitignore row is no longer a blocking repair row" \
     "$PRE_SECTION" "| \`.claude/handoff.md\` not gitignored |"
 
 # ---------------------------------------------------------------------------
-# 9b. Both spellings of the installed command (repo#789)
+# 9b. Both spellings of the installed command (repo#789, repo#971)
 # ---------------------------------------------------------------------------
 echo
 echo "-- 9b. variable vs absolute spelling --"
 # Behavioral: drive the real installer against a seeded settings.json.
+# repo#789 made the absolute spelling ours, so it is never "foreign".
+# repo#971 narrowed "wired" to the variable spelling: an absolute command is
+# shell text (a checkout named `Budget $5` loses the `$5`), so the installer
+# rewrites it instead of reporting it as already wired — and 2a, which must
+# stay identical to that predicate, fails on it so the operator is sent there.
 if command -v jq >/dev/null 2>&1; then
     T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
     T_REPO="$T/my repo"; mkdir -p "$T_REPO/.claude"; git_fixture_init "$T_REPO" -b main >/dev/null 2>&1
     T_REPO="$(cd "$T_REPO" && pwd)"
     REL=".claude/skills/repo/hooks/session-start-handoff.sh"
+    VAR_CMD="\${CLAUDE_PROJECT_DIR}/$REL"
+    CANON="\"$VAR_CMD\""  # what the installer rewrites an absolute entry to
     seed() {  # <startup-cmd> <resume-cmd>
         jq -n --arg a "$1" --arg b "$2" '{hooks:{SessionStart:[
           {matcher:"startup",hooks:[{type:"command",command:$a}]},
@@ -548,17 +558,52 @@ if command -v jq >/dev/null 2>&1; then
     S="$T_REPO/.claude/settings.json"
     ABS_CMD="$T_REPO/$REL"
 
-    seed "$ABS_CMD" "$ABS_CMD"; BEFORE="$(jq -c .hooks.SessionStart "$S")"
+    # The doc's own 2a program, as written in its fence. It inlines the matcher
+    # list, so it runs as is once the closing `' .claude/settings.json` is dropped.
+    DOC_2A="$(awk '/^jq -e --arg c "\$HOOK" '"'"'$/{f=1; next}
+                   f && /^    '"'"' \.claude\/settings\.json/{exit} f' "$HANDOFF")"
+    if [[ -n "$DOC_2A" ]]; then
+        ok "the doc's 2a program is extractable"
+    else
+        no "the doc's 2a program is extractable" "no fence block opens with jq -e --arg c \"\$HOOK\" '"
+    fi
+    wired_per_doc() { jq -e --arg c "$VAR_CMD" "$DOC_2A" "$S" >/dev/null 2>&1; }
+
+    seed "$ABS_CMD" "$ABS_CMD"
+    if wired_per_doc; then
+        no "2a fails on an absolute wiring, so the preflight sends the operator to install.sh" "2a matched"
+    else
+        ok "2a fails on an absolute wiring, so the preflight sends the operator to install.sh"
+    fi
     OUT="$(cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" 2>&1)"
-    assert_contains "absolute-spelling wiring is satisfied: install leaves settings.json unchanged (idempotent path, not foreign deferral)" "$OUT" "already wired in .claude/settings.json (no change)"
-    assert_eq "absolute-spelling wiring is satisfied: install leaves settings.json unchanged" \
+    assert_not_contains "absolute-spelling wiring is not deferred to as foreign" \
+        "$OUT" "A handoff SessionStart hook is already wired"
+    assert_not_contains "absolute-spelling wiring is not reported as already wired" \
+        "$OUT" "already wired in .claude/settings.json (no change)"
+    assert_eq "absolute-spelling wiring is rewritten to the quoted variable spelling on both matchers" \
+        "$(jq -nc --arg c "$CANON" '[$c, $c]')" \
+        "$(jq -c '[.hooks.SessionStart[] | select(.matcher == "startup" or .matcher == "resume") | .hooks[0].command]' "$S")"
+    if wired_per_doc; then
+        ok "2a passes once the installer has rewritten the absolute wiring"
+    else
+        no "2a passes once the installer has rewritten the absolute wiring" "2a did not match"
+    fi
+    BEFORE="$(jq -c .hooks.SessionStart "$S")"
+    OUT="$(cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" 2>&1)"
+    assert_contains "absolute-spelling wiring, once rewritten: install reports it as already wired" \
+        "$OUT" "already wired in .claude/settings.json (no change)"
+    assert_eq "absolute-spelling wiring, once rewritten: install leaves settings.json unchanged" \
         "$BEFORE" "$(jq -c .hooks.SessionStart "$S")"
 
-    seed "$ABS_CMD" "\${CLAUDE_PROJECT_DIR}/$REL"; BEFORE="$(jq -c .hooks.SessionStart "$S")"
+    seed "$ABS_CMD" "$VAR_CMD"
     OUT="$(cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" 2>&1)"
-    assert_contains "mixed spellings across the two matchers are both satisfied (idempotent path, not foreign deferral)" "$OUT" "already wired in .claude/settings.json (no change)"
-    assert_eq "mixed spellings across the two matchers are both satisfied" \
-        "$BEFORE" "$(jq -c .hooks.SessionStart "$S")"
+    assert_not_contains "mixed spellings: not deferred to as foreign" \
+        "$OUT" "A handoff SessionStart hook is already wired"
+    assert_not_contains "mixed spellings: not reported as already wired" \
+        "$OUT" "already wired in .claude/settings.json (no change)"
+    assert_eq "mixed spellings: the absolute matcher is rewritten, the variable one left as written" \
+        "$(jq -nc --arg q "$CANON" --arg v "$VAR_CMD" '[$q, $v]')" \
+        "$(jq -c '[.hooks.SessionStart[] | select(.matcher == "startup" or .matcher == "resume") | .hooks[0].command]' "$S")"
 
     seed "$ABS_CMD" "/elsewhere/$REL"
     (cd "$T_REPO" && "$INSTALL" --yes "$T_REPO" >/dev/null 2>&1)
@@ -568,14 +613,26 @@ if command -v jq >/dev/null 2>&1; then
         "/elsewhere/$REL" "$(jq -r '.hooks.SessionStart[1].hooks[0].command' "$S")"
 fi
 assert_contains "doc defines the absolute spelling" "$PRE_SECTION" 'ABS="$(git rev-parse --show-toplevel)'
-assert_contains "2a accepts either spelling" "$PRE_SECTION" 'is_ours($c) or is_ours($abs)'
+assert_contains "2a accepts only the variable spelling" "$PRE_SECTION" 'any(.[]?; is_ours($c))))))'
 assert_contains "2b excludes both spellings" "$PRE_SECTION" '((is_ours($c) or is_ours($abs)) | not)'
 assert_matches "check 3 expands CLAUDE_PROJECT_DIR before test -x" "$PRE_FLAT" \
     'Expand `\$\{CLAUDE_PROJECT_DIR\}`[[:space:]]*to the repo root'
-assert_contains "install.sh accepts either spelling in its idempotency test" \
-    "$(cat "$INSTALL")" 'is_ours($c) or is_ours($abs)'
+assert_contains "install.sh's idempotency test accepts only the variable spelling" \
+    "$(cat "$INSTALL")" 'any(.[]?; is_ours($c))))))'
 assert_contains "install.sh coexistence excludes both spellings" \
     "$(cat "$INSTALL")" '((is_ours($c) or is_ours($abs)) | not)'
+# The predicate both files share (asserted identical in case 5) must not count
+# the absolute spelling as wired; 2b still must, so it is never "foreign".
+assert_not_contains "the shared idempotency predicate no longer mentions the absolute spelling" \
+    "$IDEM_INS" 'abs'
+assert_contains "the shared coexistence predicate still excludes the absolute spelling" \
+    "$COEX_DOC" 'is_ours($c) or is_ours($abs)) | not'
+assert_matches "an absolute wiring is a failure, as the installer treats it as not wired" "$PRE_FLAT" \
+    '\*{0,2}absolute\*{0,2} wiring[^.]*is[[:space:]]*\*{0,2}a failure'
+assert_contains "the installer rewrites an expanded entry to the quoted variable spelling" "$PRE_SECTION" \
+    'rewrites an expanded entry to `"${CLAUDE_PROJECT_DIR}/<rel>"`'
+assert_matches "repair: install.sh rewrites an absolute wiring" "$PRE_FLAT" \
+    'Absolute spelling of our command[^|]*\| `install\.sh` rewrites it'
 
 # ---------------------------------------------------------------------------
 # 10. What handoff.md now depends on still exists and still says so
