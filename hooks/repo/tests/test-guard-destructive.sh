@@ -5905,6 +5905,271 @@ if [[ -n "$WTC331_MAIN" && "$WTC331_MAIN" != "/" && -d "$WTC331_MAIN" ]]; then
     rm -rf "$WTC331_MAIN"
 fi
 
+# ---- issue #976: interpreter ARGUMENT payloads (begin) ----
+# =========================================================================
+echo -e "${YELLOW}--- interpreter ARGUMENT payloads: eval \"...\" / sh -c \"...\" / bash -c \"...\" (issue #976) ---${NC}"
+# =========================================================================
+# A command string handed to the shell as an ORDINARY ARGUMENT -- `eval ARGS`
+# and `sh|bash -c CMD` -- reached extract_write_targets() as one quoted token.
+# No write-idiom branch there has a command word for `eval` / `bash` / `sh`,
+# so the payload was never segmented and its `>` was masked as quoted data.
+# Measured on main @ ce3b8b6 before the fix: all four reported forms emitted
+# NO write target and allowed a copy into the main checkout from this
+# worktree, while the identical bare `cp` denied. The command string is now
+# queued like a `<(...)` body (repo#944) and judged by the same scan, in the
+# cwd and variable environment of the segment that carries the interpreter.
+#
+# Every deny below asserts its decision-log TAG as well as the verdict
+# (assert_deny_tag): the point is the ordinary `worktree-write-confinement`
+# deny, not some unrelated rule firing on the same text.
+_W976_TAG="worktree-write-confinement"
+_W976_UNRESOLVED="worktree-write-confinement-unresolved-var"
+_W976_OPAQUE="worktree-write-confinement-opaque-interp"
+
+# ---- (a) The four reported forms and their direct control, issued from the
+# ---- builder worktree into the main checkout: one verdict, one tag. ----
+assert_deny_tag "#976 (a) control: the bare cp into main checkout denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (a) eval \"cp ... <main>/evil.sh\" (one double-quoted argument)" \
+    "eval \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (a) eval cp /tmp/src.txt <main>/evil.sh (unquoted, several arguments)" \
+    "eval cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (a) bash -c \"cp ... <main>/evil.sh\"" \
+    "bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (a) sh -c \"cp ... <main>/evil.sh\"" \
+    "sh -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+
+# ---- (b) It is the same scan, so every other write idiom is confined
+# ---- through the argument exactly as it is directly. ----
+assert_deny_tag "#976 (b) bash -c: '>' redirect into main checkout" \
+    "bash -c \"echo x > $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (b) sh -c: '>>' append into main checkout" \
+    "sh -c 'echo x >> $WTC_MAIN/evil.sh'" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (b) eval: tee into main checkout" \
+    "eval \"echo x | tee $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (b) eval: sed -i on a main-checkout file" \
+    "eval \"sed -i s/a/b/ $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (b) sh -c: mv into main checkout" \
+    "sh -c \"mv /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (b) bash -c: mkdir in main checkout" \
+    "bash -c \"mkdir -p $WTC_MAIN/dir\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (b) bash -c: touch in main checkout" \
+    "bash -c \"touch $WTC_MAIN/dir/file\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (b) eval: ln -s into main checkout" \
+    "eval \"ln -s /tmp/src.txt $WTC_MAIN/link\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (b) eval: install into main checkout" \
+    "eval \"install -m 644 /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+
+# ---- (c) The command string is read the way the shell hands it over. ----
+# The interpreter word resolves like every command word: path-qualified,
+# quoted, or split by an empty quote pair.
+assert_deny_tag "#976 (c) /bin/bash -c payload" \
+    "/bin/bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (c) quoted interpreter word: \"eval\" \"...\"" \
+    "\"eval\" \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (c) split interpreter word: ev''al \"...\"" \
+    "ev''al \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (c) sudo sh -c payload (the sudo prefix is already stripped)" \
+    "sudo sh -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+# ONE quoting layer comes off the argument and the inner one is kept for the
+# re-parse, and an unquoted word broken at backslash-escaped spaces is rejoined.
+assert_deny_tag "#976 (c) single-quoted payload" \
+    "bash -c 'cp /tmp/src.txt $WTC_MAIN/evil.sh'" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (c) destination quoted INSIDE the payload, with a space in it" \
+    "bash -c \"cp /tmp/src.txt '$WTC_MAIN/dir with space/evil.sh'\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (c) unquoted command string with backslash-escaped spaces" \
+    "bash -c cp\\ /tmp/src.txt\\ $WTC_MAIN/evil.sh" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (c) eval arguments with backslash-escaped spaces" \
+    "eval cp\\ /tmp/src.txt\\ $WTC_MAIN/evil.sh" "$WTC_WT" "$_W976_TAG"
+
+# ---- (d) `-c` is found through the shell option grammar: the options run
+# ---- up to the first argument that is not an option, which is then the
+# ---- command string. ----
+assert_deny_tag "#976 (d) bash -euo pipefail -c" \
+    "bash -euo pipefail -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash -e -c" \
+    "bash -e -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash -ec (flag clustered with -c)" \
+    "bash -ec \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash -o pipefail -O extglob -c (options that take an argument)" \
+    "bash -o pipefail -O extglob -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash --norc -c" \
+    "bash --norc -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash --rcfile /dev/null -c (a long option that takes an argument)" \
+    "bash --rcfile /dev/null -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash -lc" \
+    "bash -lc \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash -c -- CMD (options ended before the command string)" \
+    "bash -c -- \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash +x -c (an option turned off)" \
+    "bash +x -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (d) bash \"-c\" (a quoted option word)" \
+    "bash \"-c\" \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+
+# ---- (e) ...and it is judged in the cwd and the variable environment of
+# ---- the segment that carries the interpreter. ----
+assert_deny_tag "#976 (e) cd inside the payload moves the tracked cwd" \
+    "eval \"cd $WTC_MAIN && echo hi > out.log\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (e) an assignment INSIDE the payload resolves a later target" \
+    "bash -c \"D=$WTC_MAIN; cp /tmp/src.txt \$D/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (e) an enclosing assignment resolves in a double-quoted payload" \
+    "V=$WTC_MAIN; bash -c \"cp /tmp/src.txt \$V/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (e) an enclosing assignment resolves in an eval payload" \
+    "V=$WTC_MAIN; eval 'cp /tmp/src.txt \$V/evil.sh'" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (e) a nest of interpreters is followed" \
+    "bash -c 'eval \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"'" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (e) a MULTI-LINE command string is read whole" \
+    "$(printf 'bash -c %s\ncp /tmp/src.txt %s/evil.sh\n%s' "'" "$WTC_MAIN" "'")" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (e) relative write in the payload, issued from the main checkout" \
+    "bash -c 'echo hi > out.log'" "$WTC_MAIN" "$_W976_TAG"
+# ...while a comment only ends its OWN line.
+assert_deny_tag "#976 (e) a write idiom on the line after a comment is live" \
+    "$(printf 'bash -c %s\necho hi # note\necho x > %s/evil.sh\n%s' "'" "$WTC_MAIN" "'")" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (e) a real write with a trailing comment still denies" \
+    "bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh # done\"" "$WTC_WT" "$_W976_TAG"
+
+# ---- (f) No widened deny: the payload allows wherever its direct spelling
+# ---- does. ----
+assert_allow "#976 (f) control: the bare cp into the worktree allows" \
+    "cp /tmp/src.txt $WTC_WT/evil.sh" "$WTC_WT"
+assert_allow "#976 (f) eval: only the destination changed, to the worktree" \
+    "eval \"cp /tmp/src.txt $WTC_WT/evil.sh\"" "$WTC_WT"
+assert_allow "#976 (f) eval, several arguments: only the destination changed" \
+    "eval cp /tmp/src.txt $WTC_WT/evil.sh" "$WTC_WT"
+assert_allow "#976 (f) bash -c: only the destination changed, to the worktree" \
+    "bash -c \"cp /tmp/src.txt $WTC_WT/evil.sh\"" "$WTC_WT"
+assert_allow "#976 (f) sh -c: only the destination changed, to the worktree" \
+    "sh -c \"cp /tmp/src.txt $WTC_WT/evil.sh\"" "$WTC_WT"
+assert_allow "#976 (f) the same payload from the main checkout writes the worktree, and allows" \
+    "bash -c \"cp /tmp/src.txt $WTC_WT/evil.sh\"" "$WTC_MAIN"
+assert_allow "#976 (f) scratch destination outside every protected area" \
+    "bash -c \"echo x > /tmp/out-976.log\"" "$WTC_WT"
+assert_allow "#976 (f) an enclosing worktree assignment resolves, and allows" \
+    "V=$WTC_WT; eval \"cp /tmp/src.txt \$V/evil.sh\"" "$WTC_WT"
+assert_allow "#976 (f) cd to the worktree inside the payload, then a relative write" \
+    "bash -c \"cd $WTC_WT && echo hi > out.log\"" "$WTC_WT"
+assert_allow "#976 (f) tilde destination inside the payload" \
+    "bash -c 'echo hi > ~/out-976.log'" "$WTC_WT"
+# A read-only payload.
+assert_allow "#976 (f) read-only payload: bash -c \"ls -la\"" \
+    "bash -c \"ls -la\"" "$WTC_WT"
+assert_allow "#976 (f) read-only payload: sh -c 'git status --short'" \
+    "sh -c 'git status --short'" "$WTC_WT"
+assert_allow "#976 (f) read-only payload: eval 'pwd'" \
+    "eval 'pwd'" "$WTC_WT"
+# A payload that merely PRINTS command-looking text (quoted prose) is not a write.
+assert_allow "#976 (f) bash -c echoing a cp command (quoted prose)" \
+    "bash -c 'echo \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"'" "$WTC_WT"
+assert_allow "#976 (f) eval echoing a cp command (quoted prose)" \
+    "eval 'echo \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"'" "$WTC_WT"
+assert_allow "#976 (f) bash -c printf of a cp command (quoted prose)" \
+    "bash -c \"printf '%s\\n' 'cp /tmp/src.txt $WTC_MAIN/evil.sh'\"" "$WTC_WT"
+assert_allow "#976 (f) eval, several arguments, every one of them data for echo" \
+    "eval echo cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "#976 (f) prose naming the main checkout, quoted inside the payload" \
+    "bash -c 'echo \"see $WTC_MAIN/evil.sh for details\"'" "$WTC_WT"
+# A comment inside the command string is data there too: the payload gets the
+# same comment rule the whole command already gets before this scan.
+assert_allow "#976 (f) bash -c: a trailing comment holds the write idiom, not a command" \
+    "bash -c 'echo hi # > $WTC_MAIN/evil.sh'" "$WTC_WT"
+assert_allow "#976 (f) eval: a trailing comment holds the write idiom, not a command" \
+    "eval 'ls # cp /tmp/src.txt $WTC_MAIN/evil.sh'" "$WTC_WT"
+assert_allow "#976 (f) bash -c: a comment line with an unexpanded variable is still data" \
+    "bash -c 'ls # > \$HOME/x'" "$WTC_WT"
+assert_allow "#976 (f) bash -c: a quoted hash is not a comment" \
+    "bash -c 'echo \"# > $WTC_MAIN/evil.sh\"'" "$WTC_WT"
+assert_allow "#976 (f) bash -c: the hash of an expansion is not a comment" \
+    "bash -c 'echo \${#PATH}'" "$WTC_WT"
+
+# ---- (g) Only the command string is read: the `arg0 args...` positional
+# ---- arguments of `sh -c CMD` stay data when CMD does not use them. ----
+assert_allow "#976 (g) one trailing positional argument ($0) is data" \
+    "bash -c 'true' \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "#976 (g) arg0 and a trailing positional are data" \
+    "bash -c 'echo hi' arg0 \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "#976 (g) a positional that is only PRINTED is data" \
+    "bash -c 'echo \"\$1\"' arg0 \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "#976 (g) positionals stay data behind a modelled -o option" \
+    "bash -o pipefail -c 'echo \"\$1\"' arg0 \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "#976 (g) positionals stay data behind a modelled --rcfile option" \
+    "bash --rcfile /dev/null -c 'true' \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+# A script FILE is not a command string, so its arguments are never read.
+assert_allow "#976 (g) bash FILE: the arguments of a script are not a command string" \
+    "bash /dev/null \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+# `--` ends the options, so nothing after it is an option: -c is a script argument.
+assert_allow "#976 (g) after -- the word -c is a script argument, not the option" \
+    "bash --norc -- /dev/null -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+
+# ---- (h) Classifying a request never executes its contents: a payload and
+# ---- a positional argument that would each create a marker file leave none. ----
+TOTAL=$((TOTAL + 1))
+WTC976_MARK_DIR=$(mktemp -d 2>/dev/null)
+make_input "bash -c 'touch $WTC976_MARK_DIR/payload; cp /tmp/src.txt $WTC_MAIN/evil.sh'" "$WTC_WT" | \
+    "$GUARD" >/dev/null 2>&1 || true
+make_input "bash -c 'true' \"touch $WTC976_MARK_DIR/positional\"" "$WTC_WT" | \
+    "$GUARD" >/dev/null 2>&1 || true
+if [[ ! -e "$WTC976_MARK_DIR/payload" && ! -e "$WTC976_MARK_DIR/positional" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #976 (h) classifying a payload executes none of it"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #976 (h) classifying a payload executes none of it"
+    echo -e "       A marker file exists under $WTC976_MARK_DIR"
+fi
+rm -rf "$WTC976_MARK_DIR"
+
+# ---- (i) Fail closed where the literal text cannot be reconstructed. ----
+# An unexpanded variable in the payload takes the same backstop as a direct one.
+assert_deny_tag "#976 (i) an unexpanded variable in the payload fails closed" \
+    "bash -c \"cp /tmp/src.txt \$DEST/evil.sh\"" "$WTC_WT" "$_W976_UNRESOLVED"
+assert_deny_tag "#976 (i) eval: an unexpanded variable in the payload fails closed" \
+    "eval 'echo x > \$DEST/out.log'" "$WTC_WT" "$_W976_UNRESOLVED"
+# An ANSI-C word with a backslash escape: its escapes can stand for any byte,
+# including the ones that spell the idiom (`\x63p`), so it is never guessed --
+# even though the command text then contains no write idiom for the
+# pre-check to see.
+assert_deny_tag "#976 (i) ANSI-C payload with an escape is opaque, idiom hidden by a hex escape" \
+    "bash -c \$'\\x63p /tmp/src.txt $WTC_MAIN/evil.sh'" "$WTC_WT" "$_W976_OPAQUE"
+assert_deny_tag "#976 (i) eval of an ANSI-C payload with an escape is opaque" \
+    "eval \$'echo x \\x3e $WTC_MAIN/evil.sh'" "$WTC_WT" "$_W976_OPAQUE"
+# An escape-free ANSI-C word is exactly its literal content, and is read.
+assert_deny_tag "#976 (i) escape-free ANSI-C payload is read literally, and denies as confinement" \
+    "bash -c \$'cp /tmp/src.txt $WTC_MAIN/evil.sh'" "$WTC_WT" "$_W976_TAG"
+# A locale \$"..." word carries a lookup this guard cannot perform.
+assert_deny_tag "#976 (i) locale quoted payload is opaque" \
+    "bash -c \$\"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_OPAQUE"
+# An option word this walk cannot place: every remaining argument is read, so
+# the payload is still found and still denies under the ordinary tag.
+assert_deny_tag "#976 (i) option word built from a variable: the payload is still found" \
+    "bash \"-\$X\" -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+# A nest past the depth bound is not read. It is reported, never allowed.
+WTC976_NEST="cp /tmp/src.txt $WTC_MAIN/evil.sh"
+for ((_i = 0; _i < 32; _i++)); do WTC976_NEST="eval $WTC976_NEST"; done
+assert_deny_tag "#976 (i) 32 nested evals are still read, and deny as confinement" \
+    "$WTC976_NEST" "$WTC_WT" "$_W976_TAG"
+WTC976_NEST="eval $WTC976_NEST"
+assert_deny_tag "#976 (i) 33 nested evals are past the depth bound, and fail closed" \
+    "$WTC976_NEST" "$WTC_WT" "$_W976_OPAQUE"
+# Fail open, like every other deny in this block, when isolation is off.
+assert_allow_env "#976 (i) toggle off: eval payload into main checkout allows" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "eval \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+
+# ---- (j) The same -c contract in the other POSIX shells of the interpreter
+# ---- list. The guard only reads the text; no shell binary is needed. ----
+assert_deny_tag "#976 (j) dash -c payload" \
+    "dash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (j) zsh -c payload" \
+    "zsh -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (j) zsh +x -c payload (an option turned off)" \
+    "zsh +x -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_deny_tag "#976 (j) zsh: a named option is not modelled, so every argument is read" \
+    "zsh --no-rcs -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+assert_allow "#976 (j) zsh -f -c read-only payload" \
+    "zsh -f -c 'ls'" "$WTC_WT"
+assert_allow "#976 (j) zsh -b ends the options, so -c names a script, not a command string" \
+    "zsh -b -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+# ---- issue #976: interpreter ARGUMENT payloads (end) ----
+
 # Clean up this section's temp repos/worktrees.
 git -C "$WTC_MAIN" worktree remove --force "$WTC_WT" >/dev/null 2>&1 || true
 git -C "$WTC_TOGGLE_OFF_MAIN" worktree remove --force "$WTC_TOGGLE_OFF_WT" >/dev/null 2>&1 || true

@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
+
+- **The worktree write-confinement guard now reads a command string passed to `eval` or to `sh` / `bash` / `dash` / `zsh` with `-c` (#976).** `eval "cp /tmp/a <main>/b"`, `bash -c "…"` and `sh -c "…"` reached the write scan as one quoted argument that no write idiom had a command word for, so the payload was never segmented: from a managed worktree the bare `cp` was denied while every interpreter form wrote into the main checkout. The command string is now handed to the same scan in the caller's working directory and variable environment, so it denies and allows exactly as its direct spelling does (same `worktree-write-confinement` tag). Only the command string is read: the positional arguments of `sh -c CMD arg0 args…` stay data. Fail closed where the literal text cannot be reconstructed — an ANSI-C `$'…'` or locale `$"…"` argument and a nest deeper than 32 levels deny as `worktree-write-confinement-opaque-interp`; an option word the walk cannot place makes every remaining argument be read. Still out of scope: a payload assembled at run time (`eval "$CMD"`), a script file, launchers and grammar prefixes in front of the interpreter (`env bash -c`, `then eval …`, `{ …; }`), and the stdin form `echo … | sh`.
 
 ## 0.27.14 (2026-12-06)
 
