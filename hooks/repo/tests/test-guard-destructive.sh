@@ -6011,7 +6011,7 @@ assert_deny_tag "#976 (d) bash \"-c\" (a quoted option word)" \
 assert_deny_tag "#976 (e) cd inside the payload moves the tracked cwd" \
     "eval \"cd $WTC_MAIN && echo hi > out.log\"" "$WTC_WT" "$_W976_TAG"
 assert_deny_tag "#976 (e) an assignment INSIDE the payload resolves a later target" \
-    "bash -c \"D=$WTC_MAIN; cp /tmp/src.txt \$D/evil.sh\"" "$WTC_WT" "$_W976_TAG"
+    "bash -c 'D=$WTC_MAIN; cp /tmp/src.txt \$D/evil.sh'" "$WTC_WT" "$_W976_TAG"
 assert_deny_tag "#976 (e) an enclosing assignment resolves in a double-quoted payload" \
     "V=$WTC_MAIN; bash -c \"cp /tmp/src.txt \$V/evil.sh\"" "$WTC_WT" "$_W976_TAG"
 assert_deny_tag "#976 (e) an enclosing assignment resolves in an eval payload" \
@@ -6162,12 +6162,52 @@ assert_deny_tag "#976 (j) zsh -c payload" \
     "zsh -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
 assert_deny_tag "#976 (j) zsh +x -c payload (an option turned off)" \
     "zsh +x -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
-assert_deny_tag "#976 (j) zsh: a named option is not modelled, so every argument is read" \
+assert_deny_tag "#976 (j) zsh --no-rcs takes no option argument" \
     "zsh --no-rcs -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" "$_W976_TAG"
 assert_allow "#976 (j) zsh -f -c read-only payload" \
     "zsh -f -c 'ls'" "$WTC_WT"
 assert_allow "#976 (j) zsh -b ends the options, so -c names a script, not a command string" \
     "zsh -b -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+
+# A harmless nested printf makes the queued command observable via the depth
+# limit. Both spellings must reach the same innermost interpreter.
+WTC976_NEST='printf ok'
+for ((_i = 0; _i < 32; _i++)); do WTC976_NEST="eval $WTC976_NEST"; done
+for _w976_eval in 'eval' 'eval --'; do
+    assert_allow "#976 $_w976_eval with ordinary arguments" "$_w976_eval printf ok" "$WTC_WT"
+    assert_deny_tag "#976 $_w976_eval preserves interpreter depth" \
+        "$_w976_eval $WTC976_NEST" "$WTC_WT" "$_W976_OPAQUE"
+done
+assert_allow "#976 eval consumes only the first --" "eval -- -- $WTC976_NEST" "$WTC_WT"
+for _w976_interp in 'bash -c' 'eval'; do
+    assert_allow "#976 $_w976_interp keeps a regex end anchor" \
+        "$_w976_interp 'grep \"done\$\" /dev/null'" "$WTC_WT"
+    assert_allow "#976 $_w976_interp keeps the dollar before a closing double quote" \
+        "$_w976_interp \"echo \$\"" "$WTC_WT"
+    assert_allow "#976 $_w976_interp prints an escaped greater-than sign" \
+        "$_w976_interp \"echo \\> $WTC_MAIN/label\"" "$WTC_WT"
+    for _w976_op in ';' '|'; do
+        assert_allow "#976 $_w976_interp prints an escaped $_w976_op" \
+            "$_w976_interp \"echo \\$_w976_op touch $WTC_MAIN/label\"" "$WTC_WT"
+    done
+done
+assert_allow "#976 a literal dollar before a closing single quote" "sh -c 'echo \$'" "$WTC_WT"
+assert_allow "#976 a double-quoted outer reference expands before an inner assignment" \
+    "D=$WTC_WT; bash -c \"D=$WTC_MAIN; touch \$D/review-note\"" "$WTC_WT"
+assert_allow "#976 eval expands a braced reference from the calling shell" \
+    "D=$WTC_WT; eval \"D=$WTC_MAIN; touch \${D}/review-note\"" "$WTC_WT"
+assert_allow "#976 an interpreter prefix assignment does not participate in argv expansion" \
+    "D=$WTC_WT; D=$WTC_MAIN bash -c \"touch \$D/review-note\"" "$WTC_WT"
+assert_deny_tag "#976 an unknown outer path stays unresolved after an inner assignment" \
+    "bash -c \"D=$WTC_WT; touch \$D/review-note\"" "$WTC_WT" "$_W976_UNRESOLVED"
+assert_allow "#976 an unknown leaf under a known scratch directory keeps the direct verdict" \
+    "bash -c \"touch /tmp/note-\$STAMP\"" "$WTC_WT"
+assert_allow "#976 a backslash-newline inside double quotes is a line continuation" \
+    "bash -c \"echo \\"$'\n'"ok\"" "$WTC_WT"
+for _w976_opt in '--no-rcs' '--globalrcs' '--NO_GLOBAL_RCS' '--no-aliases' '--emulate sh'; do
+    assert_allow "#976 zsh $_w976_opt leaves the unused positional as data" \
+        "zsh $_w976_opt -c 'printf ok' 'touch $WTC_MAIN/label'" "$WTC_WT"
+done
 # ---- issue #976: interpreter ARGUMENT payloads (end) ----
 
 # Clean up this section's temp repos/worktrees.
