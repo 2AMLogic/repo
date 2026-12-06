@@ -16239,12 +16239,14 @@ primary_checkout_mask_data() {
         # Plain sort filters stdin. Keep options that name files or invoke
         # other programs on the ordinary command scan.
         sort_filter = "sort(" space "(-[bdfghinrRuV]+|--unique|--reverse|--numeric-sort|--))*"
-        stage = prefix "(" consumer "(" space arg ")*|" sort_filter ")" trailing
+        # A literal redirection of a data consumer leaves its arguments inert.
+        redirect = blank "[0-9]*(<|>>?)" blank word
+        stage = prefix "(" consumer "(" space arg "|" redirect ")*|" sort_filter "(" redirect ")*)" trailing
         # A different literal command can precede a data pipeline. Recognize
         # its boundary using the same word grammar, and copy it for the resolver.
-        redirect = blank "[0-9]*(<|>>?)" blank word
         ordinary = prefix word "(" space arg "|" redirect ")*" trailing
-        hd = "^<<-?" blank "(" sq "[A-Za-z0-9_]+" sq "|" dq "[A-Za-z0-9_]+" dq ")" trailing
+        hdword = "<<-?" blank "(" sq "[A-Za-z0-9_]+" sq "|" dq "[A-Za-z0-9_]+" dq ")"
+        hd = "^" hdword "(" redirect ")*" trailing
     }
     # Return the length up to, but excluding, the next list separator.
     function pipeline_length(input, stage_pattern,    rest, delim, opener, dash) {
@@ -16257,7 +16259,8 @@ primary_checkout_mask_data() {
                 opener = substr(rest, 1, RLENGTH)
                 rest = substr(rest, RLENGTH + 1)
                 dash = (substr(opener, 3, 1) == "-")
-                sub(/^<<-?[ \t]*/, "", opener); sub(/[ \t]+(#.*)?$/, "", opener)
+                match(opener, "^" hdword); opener = substr(opener, 1, RLENGTH)
+                sub(/^<<-?[ \t]*/, "", opener)
                 delim = substr(opener, 2, length(opener) - 2)
             }
             if (substr(rest, 1, 1) != "|" || substr(rest, 1, 2) == "||") break
@@ -16293,8 +16296,16 @@ primary_checkout_mask_data() {
             } else if (match(rest, bindings) && substr(rest, RLENGTH + 1) ~ /^(;|&&|\|\||\n|$)/) {
                 n = RLENGTH
                 part = substr(rest, 1, n)
+                # Literal value lines must not reach the line scanner. If
+                # nothing later can expand the value, keep only one line of it.
+                if (index(part, "\n") && substr(rest, n + 1) !~ /[$`]/) { gsub(/\n/, " ", part); changed = 1 }
             } else if ((n = pipeline_length(rest, ordinary))) {
                 part = substr(rest, 1, n)
+                # The same holds for the assignments prefixing the command.
+                if (match(part, "^" blank assignments space) && index(substr(part, 1, RLENGTH), "\n")) {
+                    head = substr(part, 1, RLENGTH); tail = substr(part, RLENGTH + 1)
+                    if (tail !~ /[$`]/ && substr(rest, n + 1) !~ /[$`]/) { gsub(/\n/, " ", head); part = head tail; changed = 1 }
+                }
                 # The whole pipeline stays visible, including any earlier
                 # assignments or cd commands it can depend on.
                 scan_end = length(out) + n

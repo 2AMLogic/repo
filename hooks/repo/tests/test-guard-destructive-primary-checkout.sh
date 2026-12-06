@@ -771,6 +771,30 @@ assert_deny_env "a hash attached to a heredoc delimiter is part of the word" "$A
     "cat <<'EOF'#tag${PC_NL}text${PC_NL}EOF#tag${PC_NL}git checkout other${PC_NL}EOF" "$PC_REPO"
 assert_deny_env "a shell still receives its input after a locale-prefixed data stage" "$AGENT" \
     "LC_ALL=C printf '%s\n' '$literal_example' | sh" "$PC_REPO"
+# Redirections on a data consumer keep its literal argument or heredoc inert.
+assert_allow_env "grep with stdin redirected from a file keeps its pattern literal" "$AGENT" \
+    "grep -F '$literal_example' < README.md" "$PC_REPO"
+assert_allow_env "grep with stderr discarded keeps its pattern literal" "$AGENT" \
+    "grep -F '$literal_example' README.md 2>/dev/null" "$PC_REPO"
+assert_allow_env "printf with stdout discarded keeps its text literal" "$AGENT" \
+    "printf '%s\n' '$literal_example' >/dev/null" "$PC_REPO"
+assert_allow_env "sort with stdout discarded reads a quoted heredoc" "$AGENT" \
+    "sort -u >/dev/null <<'EOF'${PC_NL}${literal_example}EOF" "$PC_REPO"
+assert_allow_env "wc reads a quoted heredoc and discards its output" "$AGENT" \
+    "wc -l <<'EOF' >/dev/null${PC_NL}${literal_example}EOF" "$PC_REPO"
+assert_deny_env "a redirected search still leaves a later checkout live" "$AGENT" \
+    "grep -F '$literal_example' < README.md; git checkout other" "$PC_REPO"
+assert_deny_env "a redirected shell stage still sees its input" "$AGENT" \
+    "printf '%s\n' '$literal_example' >/dev/null | sh" "$PC_REPO"
+# A literal assignment ahead of a read-only Git command stays inert.
+assert_allow_env "an assignment before git status keeps its value literal" "$AGENT" \
+    "note='$literal_example'; git status --short" "$PC_REPO"
+assert_allow_env "an assignment before git diff on the next line keeps its value literal" "$AGENT" \
+    "note='$literal_example'${PC_NL}git diff --stat" "$PC_REPO"
+assert_allow_env "an assignment prefix on git status keeps its value literal" "$AGENT" \
+    "note='$literal_example' git status --short" "$PC_REPO"
+assert_deny_env "a live commit after a literal assignment and git status still counts" "$AGENT" \
+    "note='$literal_example'; git status --short; git commit -m x" "$PC_REPO"
 assert_allow_env "wc counts a quoted heredoc" "$AGENT" \
     "wc -l <<'EOF'${PC_NL}${literal_example}EOF" "$PC_REPO"
 assert_allow_env "wc counts multiline printf output" "$AGENT" \
