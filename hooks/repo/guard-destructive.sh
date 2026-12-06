@@ -11341,7 +11341,7 @@ extract_write_targets() {
     function wt_undec_hit(T, from, m,   j, w) {
         if (split_arg != "") {
             w = cmdword_static(split_arg)
-            if (CMDW_UNKNOWN || w ~ /[^a-zA-Z0-9_./:+=@% \t-]/) return 1
+            if (CMDW_UNKNOWN || w ~ /[^a-zA-Z0-9_.\/:+=@% \t-]/) return 1
             sub(/^[ \t]+/, "", w)
             # env can reinterpret a leading option or assignment before
             # choosing a command, including another split-string option.
