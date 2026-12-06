@@ -11084,7 +11084,7 @@ assert_deny "#16468 (#4315): .claude/skills/repo/config.json still overrides .lo
     "echo x > out.txt" "$_WT16468_PROJ"
 rm -rf "$_WT16468_PROJ"
 
-# --- 3d. #5515 arithmetic/test > and >= comparisons ---
+# --- 3d. #5515 / #948 arithmetic/test > and >= comparisons ---
 assert_allow "#16468 (#5515): arithmetic '(( x > 0 ))' allows" \
     "if (( x > 0 )); then echo ok; fi" "$_WT16468_REPO"
 assert_allow "#16468 (#5515): arithmetic '(( x >= y ))' allows" \
@@ -11095,6 +11095,90 @@ assert_allow "#16468 (#5515): arithmetic expansion '\$(( x > 0 ))' allows" \
     'echo $(( x > 0 ))' "$_WT16468_REPO"
 assert_deny "#16468 (#5515 control): real '>' after closed arithmetic span still denies" \
     'echo $(( x > 0 )) > evil.sh' "$_WT16468_REPO"
+
+# Direct lexer regression (#891 / #948): brackets in argument position must NOT
+# enter conditional mode or alter token classification of a following command;
+# nested parens inside (( ... )) must stay in arithmetic mode until outer `))`.
+_assert_mask_lexer_16468() {
+    local description="$1" input="$2" expected="$3"
+    TOTAL=$((TOTAL + 1))
+    local got
+    got=$(awk -v inp="$input" -f <(
+        awk '/^_ESCAPE_AWK='\''$/{p=1;next} p && /^'\''$/{p=0;next} p' "$GUARD"
+        awk '/^_MASKGT_AWK='\''$/{p=1;next} p && /^'\''$/{p=0;next} p' "$GUARD"
+        printf '%s\n' 'BEGIN { delete bare_arm; print mask_gt(mask_expr_gt(inp, bare_arm)) }'
+    ) </dev/null)
+    if [[ "$got" == "$expected" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Input:    $input"
+        echo -e "       Expected: $(printf '%s' "$expected" | od -An -tx1 | tr '\n' ' ')"
+        echo -e "       Got:      $(printf '%s' "$got" | od -An -tx1 | tr '\n' ' ')"
+    fi
+}
+_SOH_16468=$'\x01'
+_assert_mask_lexer_16468 "#891 lexer: '[[' in argument position leaves following command '>' unmasked" \
+    "printf '%s' [[; echo hi > evil.sh" \
+    "printf '%s' [[; echo hi > evil.sh"
+_assert_mask_lexer_16468 "#891 lexer: bare argument 'printf %s [[' stays unchanged" \
+    "printf '%s' [[" \
+    "printf '%s' [["
+_assert_mask_lexer_16468 "#891 lexer: unclosed '[[' before ';' aborts fail-closed without masking" \
+    "[[ a > b ; echo hi > evil.sh" \
+    "[[ a > b ; echo hi > evil.sh"
+_assert_mask_lexer_16468 "#891 lexer: nested parens inside (( (2 + (3)) > 0 )) mask comparison '>'" \
+    "if (( (2 + (3)) > 0 )); then :; fi" \
+    "if (( (2 + (3)) ${_SOH_16468} 0 )); then :; fi"
+
+# End-to-end guard regressions for conditional command-position & unclosed failsafes
+_assert_deny_reason_16468 "#891 P1: '[[' argument before ';' preserves following '>' write check" \
+    "printf '%s' [[; echo hi > evil.sh" \
+    "Bash-tool write to '.*/evil\.sh'" "$_WT16468_REPO"
+assert_deny "#891 P1: '[[' argument before '&&' preserves following '>' write check" \
+    "printf '%s' [[ && echo hi > evil.sh" "$_WT16468_REPO"
+assert_deny "#891 P1: '[[' argument followed by redirect denies" \
+    "printf '%s' [[ > evil.sh" "$_WT16468_REPO"
+assert_deny "#891 P1: 'echo [[ a > evil.sh ]]' (non-command-position '[[') denies" \
+    'echo [[ a > evil.sh ]]' "$_WT16468_REPO"
+assert_deny "#891 P1: unclosed '[[ a > b ; echo hi > evil.sh' denies" \
+    '[[ a > b ; echo hi > evil.sh' "$_WT16468_REPO"
+assert_deny "#891 P1: single '[ a > evil.sh ]' still denies" \
+    '[ a > evil.sh ]' "$_WT16468_REPO"
+assert_deny "#891 P1: real '>' after closed '[[ ... ]]' still denies" \
+    '[[ "$a" > "$b" ]] > evil.sh' "$_WT16468_REPO"
+
+# End-to-end guard regressions for nested parens inside (( ... )) / $(( ... ))
+assert_allow "#891 P2: nested parens 'if (( (2 + (3)) > 0 )); then :; fi' allows" \
+    'if (( (2 + (3)) > 0 )); then :; fi' "$_WT16468_REPO"
+assert_allow "#891 P2: doubly nested parens 'if (( ((1 + 2) + (3)) > 0 )); then :; fi' allows" \
+    'if (( ((1 + 2) + (3)) > 0 )); then :; fi' "$_WT16468_REPO"
+assert_allow "#891 P2: arithmetic expansion with nested parens 'echo \$(( (2 + (3)) > 0 ))' allows" \
+    'echo $(( (2 + (3)) > 0 ))' "$_WT16468_REPO"
+assert_allow "#891 P2: for-loop arithmetic with nested parens allows" \
+    'for (( i=0; (i + (1)) > 0; i-- )); do :; done' "$_WT16468_REPO"
+assert_deny "#891 P2 control: real '>' after nested-paren arithmetic still denies" \
+    'if (( (2 + (3)) > 0 )); then echo hi > evil.sh; fi' "$_WT16468_REPO"
+assert_deny "#891 P2 control: subshell '((echo hi > evil.sh); echo ok)' denies" \
+    '((echo hi > evil.sh); echo ok)' "$_WT16468_REPO"
+assert_deny "#891 P2 control: nested subshell '(( (echo hi > evil.sh) ); echo ok)' denies" \
+    '(( (echo hi > evil.sh) ); echo ok)' "$_WT16468_REPO"
+assert_deny "#891 P2 control: real '>' inside nested \$(...) within \$(( )) denies" \
+    'echo $(( $(echo 1 > evil.sh) > 0 ))' "$_WT16468_REPO"
+for _case_pat_16468 in 'x)' '(x)'; do
+    assert_allow "#891/#948 case-arm (${_case_pat_16468}): read-only \$(case) inside [[ ]] allows" \
+        "[[ \$(case x in ${_case_pat_16468} echo 1;; esac) > 0 ]]" "$_WT16468_REPO"
+    assert_deny "#891/#948 case-arm (${_case_pat_16468}): real '>' in \$(case) inside [[ ]] denies" \
+        "[[ \$(case x in ${_case_pat_16468} echo 1 > evil.sh;; esac) > 0 ]]" "$_WT16468_REPO"
+    assert_deny "#891/#948 case-arm (${_case_pat_16468}): real '>' in double-quoted \$(case) inside [[ ]] denies" \
+        "[[ \"\$(case x in ${_case_pat_16468} echo 1 > evil.sh;; esac)\" > 0 ]]" "$_WT16468_REPO"
+    assert_allow "#891/#948 case-arm (${_case_pat_16468}): read-only \$(case) inside \$(( )) allows" \
+        "echo \$(( \$(case x in ${_case_pat_16468} echo 1;; esac) > 0 ))" "$_WT16468_REPO"
+    assert_deny "#891/#948 case-arm (${_case_pat_16468}): real '>' in \$(case) inside \$(( )) denies" \
+        "echo \$(( \$(case x in ${_case_pat_16468} echo 1 > evil.sh;; esac) > 0 ))" "$_WT16468_REPO"
+done
 
 # --- 3e. #6940/#6949 nested $(...) redirect with mktemp $VAR ---
 assert_allow "#16468 (#6940/#6949): mktemp -d \$VAR in nested \$(...) 2> redirect allows" \
