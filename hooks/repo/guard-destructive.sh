@@ -12618,6 +12618,171 @@ if worktree_isolation_guard_enabled && \
         _wt_in_protected_area_spelling "$_pp"
     }
 
+    # True if $1 (an absolute, normalized path) is a protected root itself or
+    # lies ABOVE one — an ancestor of the main checkout (either spelling) or
+    # of the worktree base (#993). The mirror image of
+    # _wt_in_protected_area(): that test asks whether a path is INSIDE the
+    # protected area, this one whether the protected area is inside the path.
+    # It matters for an unresolved path component: when the KNOWN prefix
+    # before that component is such an ancestor, the component can expand to
+    # the plain relative hop back down into the checkout (`cd <main>; echo x
+    # > ../$X/e.sh` with X=<basename of main> is the main checkout again,
+    # the same path the all-literal spelling denies), so the prefix alone
+    # cannot prove the write stays outside. Tested against the same three
+    # roots as _wt_in_protected_area_spelling() so the two cannot drift.
+    _wt_ancestor_of_protected_area_spelling() {
+        local _p="$1" _r
+        [[ -n "$_p" ]] || return 1
+        if [[ -z "$_WT_WRITE_BASE_DONE" ]]; then
+            _WT_WRITE_BASE=$(resolve_worktree_root "$_WT_MAIN_ROOT")
+            _WT_WRITE_BASE_DONE=1
+        fi
+        for _r in "$_WT_MAIN_ROOT" "$_WT_MAIN_ROOT_LOGICAL" "$_WT_WRITE_BASE"; do
+            [[ -n "$_r" ]] || continue
+            case "$_r" in
+                "$_p"|"$_p"/*) return 0 ;;
+            esac
+        done
+        return 1
+    }
+
+    # The ancestor test against BOTH spellings of the known prefix, its own
+    # and its physical one — same lazily-resolved shape as
+    # _wt_in_protected_area(), so a prefix reached through a symlinked
+    # ancestor is judged by where it really sits.
+    _wt_ancestor_of_protected_area() {
+        local _p="$1" _pp
+        [[ -n "$_p" ]] || return 1
+        _wt_ancestor_of_protected_area_spelling "$_p" && return 0
+        _pp=$(_wt_physical_form "$_p")
+        [[ -n "$_pp" && "$_pp" != "$_p" ]] || return 1
+        _wt_ancestor_of_protected_area_spelling "$_pp"
+    }
+
+    # _WT_CUT_AWK — does a RAW write-target token end inside an expansion that
+    # never closes in it? Such a token is a FRAGMENT (#993).
+    #
+    # qsplit() keeps a word intact across the SEPARATORS of a `$( … )` (#436),
+    # but the write-target tokenizer still splits a word at its first unquoted
+    # SPACE, and an unquoted expansion is the one place a word may legitimately
+    # contain one: `echo x > ../$(basename /p)/e.sh` reaches this block as the
+    # token `../$(basename`, the rest of the substitution trailing in later
+    # tokens. The `$` then sits in the token's LAST component, where the
+    # "variable only in the final component" carve-out assumes the directory
+    # is fully known — false for a fragment, whose real directory is whatever
+    # the rest of the word says. bash really writes `<parent>/$(basename
+    # /p)/e.sh`, i.e. back into the checkout.
+    #
+    # So: an opener that is live and never closed before the token ends proves
+    # the token was cut (or the command does not parse — nothing runs either
+    # way). Liveness follows the shell: nothing expands inside single quotes, a
+    # backslash outside them escapes the next character, and `$(…)`, `${…}` and
+    # a backtick span expand unquoted, inside double quotes and inside another
+    # expansion. The contents of `$( … )` / `${ … }` are parsed afresh, so each
+    # level carries its own quote state: a `)` / `}` between the inner shell's
+    # own quotes is literal text and does not close anything. A backtick span
+    # ends at the next unescaped backtick whatever its text quotes. Plain
+    # parens nest only inside an open `$(`.
+    #
+    # Not subst_depth(): that precompute is quote-BLIND at the top level (a
+    # single-quoted `$( ` opens a depth, the conservative direction for
+    # SEGMENTATION) and does not model `${ … }`. Here a top-level single-quoted
+    # span must stay literal, or a write to a file genuinely named `$(`-or-
+    # backtick text would be denied.
+    #
+    # Reads the token on stdin (a `-v` assignment would process its backslash
+    # escapes). Exit 0 = cut, 1 = every expansion closed.
+    _WT_CUT_AWK='
+    function open_exp(k) { dep++; kind[dep] = k; iq_s[dep] = 0; iq_d[dep] = 0 }
+    {
+        BQ = sprintf("%c", 96)
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        n = split($0, ch, "")
+        if (NR == 1) { dep = 0; tsq = 0; tdq = 0 }
+        for (i = 1; i <= n; i++) {
+            c = ch[i]
+            if (dep == 0) {
+                # Top level of the word, as the outer shell parses it.
+                if (tsq) { if (c == SQ) tsq = 0; continue }
+                if (c == "\\") { i++; continue }
+                if (c == SQ && !tdq) { tsq = 1; continue }
+                if (c == DQ) { tdq = 1 - tdq; continue }
+            } else if (kind[dep] == "T") {
+                # Old-style span: only an unescaped backtick ends it.
+                if (c == "\\") { i++; continue }
+                if (c == BQ) dep--
+                continue
+            } else {
+                # Inside $( … ) / ${ … }: parsed afresh, with its own quotes.
+                if (iq_s[dep]) { if (c == SQ) iq_s[dep] = 0; continue }
+                if (c == "\\") { i++; continue }
+                if (c == SQ && !iq_d[dep]) { iq_s[dep] = 1; continue }
+                if (c == DQ) { iq_d[dep] = 1 - iq_d[dep]; continue }
+                if (!iq_d[dep]) {
+                    if (c == "}" && kind[dep] == "B") { dep--; continue }
+                    if (c == ")" && kind[dep] != "B") { dep--; continue }
+                    if (c == "(" && kind[dep] != "B") { open_exp("p"); continue }
+                }
+            }
+            # An opener is live wherever the shell expands: unquoted, inside
+            # D…D, and inside ${ … } / $( … ).
+            if (c == "$" && i < n && (ch[i + 1] == "(" || ch[i + 1] == "{")) {
+                open_exp(ch[i + 1] == "(" ? "P" : "B")
+                i++
+                continue
+            }
+            if (c == BQ) { open_exp("T"); continue }
+        }
+    }
+    END { exit (dep > 0) ? 0 : 1 }
+    '
+
+    # True (exit 0) when the RAW write-target token $1 ends inside an
+    # expansion that never closes in it — see _WT_CUT_AWK above.
+    _wt_token_cut_in_expansion() {
+        printf '%s\n' "$1" | awk "$_WT_CUT_AWK"
+    }
+
+    # Judge a KNOWN prefix — the literal part of an unresolved write target,
+    # everything before its first unexpanded component, trimmed to its
+    # directory and normalized (computed by both passes below). It has to be
+    # absolute, must not be `/`, must not be INSIDE the protected area
+    # (#4921) and must not sit ABOVE it (#993): a prefix that is an ancestor
+    # of the checkout leaves the unresolved component one plain hop from the
+    # checkout itself (`cd <main>; echo x > ../$X/e.sh` with X=<basename of
+    # main> is the main checkout again, the path the all-literal spelling
+    # denies), so a prefix that merely lies outside proves nothing.
+    #
+    # Reads _wknown, _wtarget and _wfragnote (an optional extra sentence,
+    # empty in the first pass). Denies and exits on a bad prefix; simply
+    # returns when the prefix proves the write starts outside.
+    _wt_judge_known_prefix() {
+        if [[ "$_wknown" != /* || "$_wknown" == "/" ]]; then
+            # No usable known prefix — either it is relative (no
+            # cwd to join against) or it collapses to `/`, i.e.
+            # the first real path component IS the variable
+            # (`> /$A/evil`, `> /tmp/../$A/evil`), whose runtime
+            # value picks a top-level directory, the main
+            # checkout's own included. Same verdict as (1).
+            if _wt_isolation_in_play; then
+                deny "BLOCKED: Bash-tool write target '${_wtarget}' has an unexpanded shell variable as its first real path component, so this guard cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#4921). ${_WT_RESOLVE_HINT} Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unresolved-var" "$(_wt_confinement_context "$_wtarget")"
+            fi
+        elif _wt_in_protected_area "$_wknown"; then
+            if _wt_isolation_in_play; then
+                deny "BLOCKED: Bash-tool write target '${_wtarget}' contains an unexpanded shell variable in a directory component, and its known prefix ('${_wknown}') is inside this repository's worktree/checkout area — this guard cannot tell whether the expanded path stays in your worktree or lands in the main repository checkout ('${_WT_MAIN_ROOT}').${_wfragnote} Unresolvable write targets fail closed (#4921). ${_WT_RESOLVE_HINT} Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unresolved-var" "$(_wt_confinement_context "$_wknown")"
+            fi
+        elif _wt_ancestor_of_protected_area "$_wknown"; then
+            # #993: the known prefix sits ABOVE the protected area (`cd
+            # <main>; echo x > ../$X/e.sh` leaves the parent of the main
+            # checkout). The component that follows can expand straight back
+            # down into the checkout or a managed worktree.
+            if _wt_isolation_in_play; then
+                deny "BLOCKED: Bash-tool write target '${_wtarget}' contains an unexpanded shell variable in a directory component, and its known prefix ('${_wknown}') is a parent of this repository's main checkout ('${_WT_MAIN_ROOT}') or worktree area — the unresolved component can expand straight back into the main checkout or a managed worktree, so this guard cannot tell where the write lands.${_wfragnote} Unresolvable write targets fail closed (#4921, #993). ${_WT_RESOLVE_HINT} Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unresolved-var" "$(_wt_confinement_context "$_wknown")"
+            fi
+        fi
+    }
+
     # The worktree location to point a denied write at (Loom #7415): the
     # ACTUALLY configured worktree root (LOOM_WORKTREE_ROOT env > worktree.root
     # config, repo config over legacy .loom > in-repo default, i.e.
@@ -12924,6 +13089,8 @@ if worktree_isolation_guard_enabled && \
     }
 
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    # Empty in the first pass; the fragment pass below sets its own sentence.
+    _wfragnote=""
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
@@ -13018,21 +13185,28 @@ if worktree_isolation_guard_enabled && \
         #       resolved path (`> $A/evil`, `> ./$A/evil`, `cd $A && > f`)
         #       AND the known prefix — everything before the first `$`, i.e.
         #       the only part that is a real path — is inside the area this
-        #       guard protects, or there is no usable known prefix at all
+        #       guard protects, lies ABOVE it (#993: `cd <main>; echo x >
+        #       ../$X/e.sh` leaves the PARENT of the main checkout, and `$X`
+        #       can expand to its basename — the very path the all-literal
+        #       spelling denies), or there is no usable known prefix at all
         #       (it is relative, or it normalizes to `/` as in
-        #       `> /tmp/../$A/evil`). An unknown directory component under the
-        #       repo can resolve into the main checkout (directly, or via
-        #       `..`), and neither the sentinel walk-up nor the containment
-        #       test can see it.
+        #       `> /tmp/../$A/evil`). An unknown directory component under —
+        #       or one plain hop away from — the repo can resolve into the
+        #       main checkout (directly, or via `..`), and neither the
+        #       sentinel walk-up nor the containment test can see it.
         #
         # Deliberately NOT denied (no new false positives — these keep their
         # existing treatment):
         #   - a `$` only in the FINAL component (`> out-$STAMP.log`,
         #     `sed -i s/a/b/ src/$f`): the directory is fully known and really
         #     is cwd-relative, so the sentinel check (a) and the main-root
-        #     containment test below are meaningful again.
-        #   - a known prefix OUTSIDE the protected area (`> /tmp/$D/f.log`):
-        #     the write lands where this guard protects nothing.
+        #     containment test below are meaningful again. Except for a
+        #     cut-off fragment, where "final" only means "last before the
+        #     cut" — that is what the second pass below is for.
+        #   - a known prefix OUTSIDE the protected area and not an ancestor
+        #     of it (`> /tmp/$D/f.log` with the checkout under `$HOME`): the
+        #     write lands where this guard protects nothing, and reaching
+        #     back needs `..` inside the variable's value.
         #   - a LITERAL `$` the shell would never expand — inside a
         #     single-quoted span or backslash-escaped (`> '$A/evil'`) — which
         #     really is a relative path to a file named `$A` (mirrors the
@@ -13041,6 +13215,13 @@ if worktree_isolation_guard_enabled && \
         # Fail-open contract is preserved: like every other deny in this
         # block, it only fires when a managed worktree actually exists for
         # this repo (_wt_isolation_in_play).
+        #
+        # A FRAGMENT — a token cut off inside an expansion that never closes
+        # in it (`../$(basename` is all that arrives of `../$(basename
+        # /p)/e.sh`) — is not judged here: it takes the pre-#993 path in this
+        # pass, so every deny this pass already emits keeps its tag and its
+        # message, and is judged by its KNOWN prefix in the second pass
+        # below, which runs only for a command this pass allowed (#993).
         # -------------------------------------------------------------
         if [[ "$_wtarget" == *'$'* || "$_wcwd" == *'$'* ]]; then
             mark_expandable_dollars "$_wtarget"
@@ -13121,21 +13302,7 @@ if worktree_isolation_guard_enabled && \
                     # prefix (`> /tmp/../$A/evil`) otherwise hands the test a
                     # prefix that is not where the write actually starts.
                     [[ "$_wknown" == /* ]] && _wknown=$(normalize_abs_path "$_wknown")
-                    if [[ "$_wknown" != /* || "$_wknown" == "/" ]]; then
-                        # No usable known prefix — either it is relative (no
-                        # cwd to join against) or it collapses to `/`, i.e.
-                        # the first real path component IS the variable
-                        # (`> /$A/evil`, `> /tmp/../$A/evil`), whose runtime
-                        # value picks a top-level directory, the main
-                        # checkout's own included. Same verdict as (1).
-                        if _wt_isolation_in_play; then
-                            deny "BLOCKED: Bash-tool write target '${_wtarget}' has an unexpanded shell variable as its first real path component, so this guard cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#4921). ${_WT_RESOLVE_HINT} Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unresolved-var" "$(_wt_confinement_context "$_wtarget")"
-                        fi
-                    elif _wt_in_protected_area "$_wknown"; then
-                        if _wt_isolation_in_play; then
-                            deny "BLOCKED: Bash-tool write target '${_wtarget}' contains an unexpanded shell variable in a directory component, and its known prefix ('${_wknown}') is inside this repository's worktree/checkout area — this guard cannot tell whether the expanded path stays in your worktree or lands in the main repository checkout ('${_WT_MAIN_ROOT}'). Unresolvable write targets fail closed (#4921). ${_WT_RESOLVE_HINT} Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unresolved-var" "$(_wt_confinement_context "$_wknown")"
-                        fi
-                    fi
+                    _wt_judge_known_prefix
                     continue
                 fi
             fi
@@ -13304,6 +13471,60 @@ if worktree_isolation_guard_enabled && \
             fi
             deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir/touch/ln/install — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
         fi
+    done <<< "$WRITE_TARGETS"
+
+    # -------------------------------------------------------------
+    # Second pass — FRAGMENTS (#993). Reaching this point means the pass
+    # above allowed the whole command, so nothing below can shadow or
+    # re-tag a deny it already emitted: this pass only ever turns an allow
+    # into a deny.
+    #
+    # A fragment is a write-target token that ends inside an expansion which
+    # never closes in it (_WT_CUT_AWK). qsplit() keeps a word intact across
+    # the SEPARATORS of a `$( … )` (#436), but the write-target tokenizer
+    # still splits a word at its first unquoted SPACE, and an unquoted
+    # expansion is the one place a word may legitimately contain one:
+    # `echo x > ../$(basename /p)/e.sh` arrives above as the token
+    # `../$(basename`, the rest of the substitution trailing in later
+    # tokens. The `$` then sits in the token's LAST component, where the
+    # "variable only in the final component" carve-out assumes the directory
+    # is fully known — false for a fragment, whose real directory is
+    # whatever the rest of the word says (bash really writes
+    # `<parent>/$(basename /p)/e.sh`, i.e. back into the checkout).
+    #
+    # So a fragment is judged by its KNOWN prefix exactly like an unknown
+    # DIRECTORY component in (2) above: the literal part before the first
+    # unresolved expansion still decides where the write starts. A prefix
+    # outside the protected area and not above it allows, as it does for the
+    # complete `$X` spelling beside it; the hidden rest of the word needs
+    # `..` to climb back, the same trade every outside prefix already makes.
+    # -------------------------------------------------------------
+    _wfragnote=" The token is cut off inside an unfinished shell expansion, so the rest of the word is hidden from this guard (#993)."
+    while IFS=$'\037' read -r _wcwd _wtarget; do
+        [[ -z "$_wtarget" ]] && continue
+        # Cheap pre-filter: only these three can open an expansion.
+        [[ "$_wtarget" == *'$('* || "$_wtarget" == *'${'* || "$_wtarget" == *'`'* ]] || continue
+        _wt_token_cut_in_expansion "$_wtarget" || continue
+        _wtarget=$(expand_leading_tilde "$_wtarget")
+        mark_expandable_dollars "$_wtarget"
+        _wmarked="$_MARKED_TOKEN"
+        _wmarkedcwd=""
+        if [[ -n "$_wcwd" ]]; then
+            mark_expandable_dollars "$_wcwd"
+            _wmarkedcwd="$_MARKED_TOKEN"
+        fi
+        # Same join as (2): the effective path, then everything before the
+        # first unexpanded `$`, trimmed to its directory.
+        _weff=""
+        if [[ "$_wmarked" == /* ]]; then
+            _weff="$_wmarked"
+        elif [[ -n "$_wmarkedcwd" ]]; then
+            _weff="$_wmarkedcwd/$_wmarked"
+        fi
+        _wknown="${_weff%%$'\001'*}"
+        _wknown="${_wknown%/*}"
+        [[ "$_wknown" == /* ]] && _wknown=$(normalize_abs_path "$_wknown")
+        _wt_judge_known_prefix
     done <<< "$WRITE_TARGETS"
 fi
 
