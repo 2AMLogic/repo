@@ -1617,11 +1617,74 @@ function bs_escaped(s, i,   bs, p) {
 # At depth 0 an OPENER is recognised whatever quoting surrounds it, exactly like
 # the `index(inner, "$(")` probe the active-span branch already uses: a
 # `$( … )` inside single quotes is not expanded by the real shell, but treating
-# it as a substitution here takes the conservative direction (separators inside
-# stay capturable as inner segments). trusted_close() above compensates for this
-# at its one call site that matters (the DOUBLE-quote depth check): a
+# it as a substitution here takes the conservative direction for the DEPTH
+# consumers — separators inside stay capturable as inner segments, and the head
+# is still re-emitted by subst_heads(). trusted_close() above compensates for
+# this at its one call site that matters (the DOUBLE-quote depth check): a
 # single-quoted span never uses this depth at all, so the top-level
 # quote-blindness there is moot.
+#
+# That blindness is conservative for the depth. It was NOT conservative for
+# SEGMENTATION (issue #942). A quoted opener that bash never runs raised the
+# depth, nothing ever closed it, and every later byte of the command stayed at
+# depth > 0. qsplit() reads depth > 0 as "inert to the outer shell" and copied
+# each later `;`/`&&`/`|` literally instead of splitting, so from a managed
+# worktree
+#   echo S\$(xS ; cp /tmp/src.txt <main>/evil.sh              (S = single quote)
+# stayed ONE segment whose command word is `echo`: the cp loop in
+# extract_write_targets() never ran, a trailing `echo S<Payload>S | sh` never
+# reached the pipe-to-shell gate, and a write into the main checkout was
+# ALLOWED.
+#
+# UNCLOSED OPENER AT END OF INPUT (#942). When the walk ends with dep > 0, the
+# outermost still-open substitution never closed, so bash was handed one of
+# exactly three things — and in each, treating that opener as NO opener and the
+# tail as ordinary top-level text is safe:
+#   - a LIVE unclosed `$(`/backtick — bash rejects the whole command, so nothing
+#     executes and any verdict is harmless;
+#   - an opener that sat between single quotes — bash never ran it, the tail IS
+#     ordinary top-level text (with live substitutions of its own, which the
+#     re-walk now recognises);
+#   - a substitution bash CLOSED but this walk did not (the over-broad
+#     single-quote escape rule inside a substitution, below) — bash is running
+#     that stretch as the substitution-s own commands, so its separators are
+#     real separators of the inner shell, and splitting them re-creates exactly
+#     the legacy inline split.
+# subst_depth() therefore neutralises that opener and re-walks the rest from
+# an unquoted depth 0, repeating while yet another opener is left open (each
+# round shortens the remaining stretch, so it terminates). The result is the
+# depth array every consumer reads, so qsplit() splits the tail, and
+# subst_inner()/subst_heads()/trusted_close()/strip_datasink_literals() all see
+# the same bash-consistent model of it.
+#
+# NOTHING IS DROPPED. The first walk-s depth for that tail is kept in
+# SD_OD[]/SD_OQ[] (SD_OPEN_FROM = its first byte, 0 when nothing was left
+# open). qsplit() still appends the inner segments that original model yields
+# and subst_heads() still appends its heads, so nothing the pre-#942 lexer
+# segmented stops being segmented: a live unclosed `$(` keeps failing closed
+# exactly as before (its captured head is still re-emitted and judged), while
+# the real commands after an inert one are segmented as well. Relative to the
+# old lexer the change can only ADD segments.
+#
+# Why not make the top level quote-AWARE instead, reading an opener between
+# single quotes as literal? That was tried and it moves the problem rather than
+# removing it: whether an apostrophe OPENS a span then depends on every context
+# bash treats as inert, and the walk must know ALL of them, because each one it
+# misses becomes a phantom span that makes a later LIVE opener look inert —
+# fail-OPEN, the opposite of the blindness it replaces. Two such contexts are
+# enough to show it: an apostrophe in a shell COMMENT, and one in a heredoc
+# BODY, which strip_datasink_literals() sees (it runs before heredoc bodies are
+# masked). With top-level tracking on, this was ALLOWED from a worktree:
+#   cat <<SEOFS
+#   itSs
+#   EOFS
+#   echo "\$(echo "a" > <main>/e.sh)"
+# The body-s apostrophe opened a phantom span, the live `\$( … )` read as
+# inert, the #453 depth-matched close degenerated to the naive one, and the
+# write was redacted out of COMMAND_ASK_SCAN before extract_write_targets()
+# ran — while bash performs it. Closing that would mean teaching this walk
+# comment, heredoc and ANSI-C (`\$S…S`) quoting, and trusting the list is
+# complete. The unclosed-opener rule needs no such trust.
 #
 # Inside an OPEN substitution that same blindness was a WRITE-CONFINEMENT
 # BYPASS (issue #539). The inner shell re-parses quoting from scratch, so a `)`
@@ -1653,7 +1716,12 @@ function bs_escaped(s, i,   bs, p) {
 # quotes and over-broad for single ones (bash treats a backslash inside S…S as
 # literal, so `\S` really does close the span) — over-broad in the fail-closed
 # direction: the span stays open longer, the depth stays > 0 longer, and the
-# consumers keep re-emitting inner segments rather than dropping them.
+# consumers keep re-emitting inner segments rather than dropping them. When the
+# over-breadth is what leaves an opener open at end of input, the UNCLOSED
+# OPENER rule above additionally re-walks that stretch as top-level text, so
+# its separators split. Whether a write there is then SEEN still depends on
+# the other lexers- own view of the quoting (mask_ws()/mask_gt() pair quotes
+# naively), which this rule deliberately does not touch.
 #
 # SAFETY DIRECTION. Recognising an inner quoted `)` as literal only ever DELAYS
 # the close, so a byte-s depth can rise but never fall relative to the old
@@ -1662,18 +1730,21 @@ function bs_escaped(s, i,   bs, p) {
 # rather than masked — so a delayed close adds segment boundaries. Unbalanced
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
-# separator still starts an inner segment.
-function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+# separator still starts an inner segment. A LIVE unclosed opener at the top
+# level behaves the same (it raises the depth and nothing closes it); only the
+# segmentation of the tail changes, per the UNCLOSED OPENER paragraph above.
+# sd_walk(s, d, q, C, from, n) — the walk itself: fills d[]/q[] for bytes
+# from..n of s (C[] = split(s, C, "")), starting UNQUOTED at depth 0, and
+# returns the depth it ends at. subst_depth() below is this walk over the whole
+# string plus the UNCLOSED OPENER post-pass.
+function sd_walk(s, d, q, C, from, n,   i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
-    n = split(s, C, "")
-    split("", d)
-    split("", q)
     split("", kind)
     split("", qs)            # qs[k] — inner-shell open quote char at depth k
     dep = 0
-    i = 1
+    i = from
     while (i <= n) {
         c = C[i]
         # Only syntax characters consult the preceding backslash run.
@@ -1768,6 +1839,42 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
         d[i] = dep
         q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
         i++
+    }
+    return dep
+}
+# subst_depth(s, d, q, C) — the walk over the whole string, then the UNCLOSED
+# OPENER post-pass (see the header): while an opener is left open at end of
+# input, neutralise the outermost one and re-walk the rest from an unquoted
+# depth 0. The FIRST walk-s depth for the tail is preserved in SD_OD[]/SD_OQ[]
+# for the fail-closed union in qsplit()/subst_heads().
+function subst_depth(s, d, q, C,   n, i, dep, from, start, first) {
+    n = split(s, C, "")
+    split("", d)
+    split("", q)
+    split("", SD_OD)
+    split("", SD_OQ)
+    SD_OPEN_FROM = 0
+    dep = sd_walk(s, d, q, C, 1, n)
+    first = 1
+    while (dep > 0) {
+        # The outermost still-open opener: the first byte of the final stretch
+        # that never returns to depth 0.
+        for (i = n; i >= 1 && d[i] > 0; i--) ;
+        from = i + 1
+        if (first) {
+            first = 0
+            SD_OPEN_FROM = from
+            for (i = 1; i <= n; i++) {
+                SD_OD[i] = (i >= from) ? d[i] : 0
+                SD_OQ[i] = (i >= from) ? q[i] : 0
+            }
+        }
+        # Neutralise it: `$(` is two bytes, a backtick one.
+        start = (C[from] == "$") ? from + 2 : from + 1
+        d[from] = 0
+        q[from] = 0
+        if (start == from + 2) { d[from + 1] = 0; q[from + 1] = 0 }
+        dep = sd_walk(s, d, q, C, start, n)
     }
 }
 function trusted_close(s, n, ci, qc, dqc, d, dep0,   j) {
@@ -2018,20 +2125,35 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # Blind to a TOP-LEVEL quoted opener, exactly like subst_depth()/subst_inner()
 # and the `index(inner, "$(")` probe in qsplit(): a `$( … )` inside SINGLE
 # quotes is not expanded by the real shell, but treating it as a substitution
-# here is the conservative direction this lexer already takes everywhere else,
-# and consistency with subst_depth() matters more than recovering that one
-# allow. INSIDE an open substitution the depth this walks is quote-AWARE
-# (#539), so a `)` between the inner shell-s own quotes no longer ends a head
-# early.
+# here is the conservative direction for THIS function (it can only re-emit a
+# head that is then judged, never drop one), and consistency with subst_depth()
+# matters more than recovering that one allow. Being conservative here did not
+# make the lexer as a whole conservative, though: the same blind opener, left
+# UNCLOSED, raised the depth for the rest of the command and qsplit() stopped
+# splitting it (#942). So the fix is in how subst_depth() treats an opener
+# left open at end of input, not in dropping heads: the heads the old depth
+# captured are still emitted (see the body below), and the real commands after
+# the opener are the segments qsplit() now produces. INSIDE an open substitution
+# the depth this walks is quote-AWARE (#539), so a `)` between the inner
+# shell-s own quotes no longer ends a head early.
 #
 # `sep` (optional, default "\n") is the byte each head is PREFIXED with. The
 # one caller passes a byte that cannot be a real segment boundary so it can
 # tell one head from the next even when a head carries an embedded newline,
 # and quote-mask every head in isolation (see extract_write_targets()).
-function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
-    BQ = sprintf("%c", 96)   # backtick
+function subst_heads(s, sep,   d, q) {
     if (sep == "") sep = "\n"
     subst_depth(s, d, q)
+    # (#942) An opener left unclosed at end of input was neutralised and its
+    # tail re-walked as top-level text, so the walk below now also sees the
+    # tail-s own live substitutions. Keep what the FIRST walk-s model of the
+    # tail captures as well: for a LIVE unclosed `$(` that captured head is
+    # the whole reason a write inside it still fails closed.
+    return sd_heads(s, sep, d, q) \
+        (SD_OPEN_FROM ? sd_heads(s, sep, SD_OD, SD_OQ) : "")
+}
+function sd_heads(s, sep, d, q,   n, i, c, dep, k, res, cseg, con, top, BQ) {
+    BQ = sprintf("%c", 96)   # backtick
     n = length(s)
     split("", cseg)          # cseg[k] — text captured for the head at depth k
     split("", con)           # con[k]  — that capture is still open
@@ -2202,6 +2324,12 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         # quoted redirect target `"/tmp/out-$(echo $F|tr -d x).json"` — is not
         # torn in half. The command it really does start is re-emitted as its own
         # segment by subst_inner() below, so nothing stops being segmented.
+        # A substitution left UNCLOSED at end of input does not reach this
+        # branch (#942): subst_depth() has already neutralised that opener and
+        # re-walked the tail as top-level text, so its separators carry depth 0
+        # and split here like any other — `echo S\$(xS ; cp /tmp/src.txt
+        # <main>/evil.sh` used to stay ONE segment whose command word was
+        # `echo`, hiding the write (S = single quote).
         if ((c == ";" || c == "&" || c == "|") && sdep[i] > 0) {
             out = out c
             i++
@@ -2224,7 +2352,12 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         out = out c
         i++
     }
-    return out subst_inner(s, sdep, sq)
+    # (#942) When an opener was left unclosed at end of input, subst_depth()
+    # re-walked the tail as top-level text, so the stream above already splits
+    # it. Append the inner segments the FIRST walk-s model of that tail yields
+    # as well: nothing the pre-#942 lexer segmented stops being segmented.
+    return out subst_inner(s, sdep, sq) \
+        (SD_OPEN_FROM ? subst_inner(s, SD_OD, SD_OQ) : "")
 }
 '
 
@@ -5082,9 +5215,21 @@ strip_datasink_literals() {
                 # denying). bs_escaped() is the same parity helper
                 # trusted_close() uses, so `\\"` (escaped BACKSLASH, live
                 # quote) still closes.
+                # (#942) The FIRST walk-s depth of a tail left open at end of
+                # input must agree as well (SD_OD[]; it equals sdep[] wherever
+                # nothing was left open). subst_depth() re-walks such a tail as
+                # top-level text, which is what lets live substitutions inside
+                # it be seen — but for a LIVE unclosed opener that model pairs
+                # quotes bash never gets to parse, and accepting the pairing
+                # redacted the payload of
+                #   echo "\$( S )" ; echo S<payload>S | sh ; echo StrailingS
+                # as echo data. Requiring BOTH models to agree keeps this
+                # redaction a subset of the one the pre-#942 depth produced:
+                # less redaction can only surface text, never hide it.
                 for (j = i + 1; j <= n; j++) {
                     if (C[j] == qc && !(qc == DQ && bs_escaped(s, j)) && \
-                        (qc != DQ || sdep[j] == sdep[i])) { ci = j; break }
+                        (qc != DQ || (sdep[j] == sdep[i] && \
+                            (!SD_OPEN_FROM || SD_OD[j] == SD_OD[i])))) { ci = j; break }
                 }
                 # Redact only when the depth-matched close AGREES with the
                 # naive next-quote close. This landed for the case subst_depth()
