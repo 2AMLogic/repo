@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+## 0.27.15 (2026-12-06)
+
 - **`CHANGELOG.md` is cut into dated version sections again, and a CI check keeps it that way (#769).** `## Unreleased` had piled up releases since 0.16.2, so `/repo:release` Phase 1.5 reported every recent tag as MISSING. The backlog is regrouped under `## 0.24.2` … `## 0.27.14` by the first tag containing each change. `scripts/version.sh bump|set` now renames `## Unreleased` to `## <new> (date)` (leaving a fresh empty `## Unreleased`), and the new `scripts/check-changelog-version.sh` (run in the `version-bump-gate` CI job, using Phase 1.5's heading regex) fails when `VERSION` has no matching heading. VERSION 0.24.0 and 0.24.1 were bumped but never tagged, so their entries sit under 0.24.2.
+
+- **The worktree write-confinement guard sees `cp`/`mv -t DIR` and `--target-directory[=]DIR` as the write (#936).** `extract_write_targets()` took the destination of `cp` and `mv` from the last non-flag operand, so the value of `-t` / `--target-directory` was counted as a source and the last SOURCE was named as the write target. `cp -t <main-checkout> /tmp/src.sh`, issued from a worktree session while a Loom-managed worktree existed, was allowed in every spelling (`-t DIR`, glued `-tDIR`, `--target-directory DIR`, `--target-directory=DIR`), and so was a trailing `-S SUFFIX` / `--suffix SUFFIX`, whose value displaced the real destination the same way. The mirror image was a false deny: `cp -t /tmp <main-checkout>/src.txt` was denied on its last source, a file the command only reads. `cp` and `mv` now use the same destination parser as `ln` and `install`. The guard also checks every source of a move because moving a file removes its original directory entry. This applies to both positional and explicit destinations. An unresolved target directory fails closed. Abbreviated long options and `cp --sparse WHEN` are tracked in #938.
 
 ## 0.27.14 (2026-12-06)
 

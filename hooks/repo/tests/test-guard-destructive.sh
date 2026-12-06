@@ -5504,6 +5504,117 @@ assert_allow "creators (#693): E5 command allows when no managed worktree exists
 assert_allow "creators (#693): generic mkdir outside any repo still allows" \
     "mkdir -p src/new-dir" "$REPO_ROOT"
 
+# ---- cp / mv `-t DIR` / `--target-directory[=]DIR` (#936) ----
+# cp and mv took their destination from the LAST non-flag operand, so the value
+# of `-t` / `--target-directory` was counted as a source and the last SOURCE
+# was emitted as the write target: `cp -t <main> /tmp/src` copied into the main
+# checkout from a worktree session and was allowed. Both now go through
+# creator_targets(), the parser ln and install already used, which also keeps a
+# `-S` / `--suffix` value from displacing the destination. Nothing runs.
+assert_deny_tag "cp/mv -t (#936): cp -t main SRC denies" \
+    "cp -t $WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): cp --target-directory=main SRC denies" \
+    "cp --target-directory=$WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): cp --target-directory main SRC denies" \
+    "cp --target-directory $WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): mv -t main SRC denies" \
+    "mv -t $WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): mv --target-directory=main SRC denies" \
+    "mv --target-directory=$WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): mv --target-directory main SRC denies" \
+    "mv --target-directory $WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+# These sources are outside the checkout, so the deny names the -t directory.
+assert_deny_reason_matches "cp/mv -t (#936): the deny names the -t directory" \
+    "cp -t $WTC_MAIN /tmp/src.txt" \
+    "write to '$WTC_MAIN' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "cp/mv -t (#936): mv's deny names the --target-directory directory" \
+    "mv --target-directory $WTC_MAIN /tmp/src.txt" \
+    "write to '$WTC_MAIN' resolves to the main repository checkout" "$WTC_WT"
+
+# The spellings the shared short/long-option loop already covers for ln/install.
+assert_deny_tag "cp/mv -t (#936): glued -tDIR denies" \
+    "cp -t$WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): clustered -rt DIR denies" \
+    "cp -rt $WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): trailing slash on the -t directory denies" \
+    "cp -t $WTC_MAIN/ /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): quoted -t value denies" \
+    "cp -t \"$WTC_MAIN\" /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): a directory below main denies" \
+    "mv -t $WTC_MAIN/sub/dir /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): several sources deny" \
+    "cp -t $WTC_MAIN /tmp/a.txt /tmp/b.txt /tmp/c.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): relative -t after cd main denies" \
+    "cd $WTC_MAIN && cp -t ./sub /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): bare-dot -t after cd main denies" \
+    "cd $WTC_MAIN && cp -t . /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): reading the worktree into main denies" \
+    "cp -t $WTC_MAIN ./src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): sudo-prefixed cp -t main SRC denies" \
+    "sudo cp -t $WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): a trailing stdin redirect does not hide the -t directory" \
+    "cp -t $WTC_MAIN /tmp/src.txt < /tmp/in" "$WTC_WT" "worktree-write-confinement"
+
+# The -t value gets the same $VAR handling a plain destination gets.
+assert_deny_tag "cp/mv -t (#936): -t value resolved from a same-command assignment denies" \
+    "V=\"$WTC_MAIN\"; cp -t \"\$V\" /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): unresolvable -t value fails closed" \
+    "cp -t \"\$OTHER\" /tmp/src.txt" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "cp/mv -t (#936): command-substitution -t value fails closed" \
+    "V=\$(pwd); cp -t \"\$V\" /tmp/src.txt" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+
+# -S / --suffix take a value for cp and mv too. Counted as an operand, a
+# trailing suffix displaced the destination exactly as `-t`'s value did.
+assert_deny_tag "cp/mv -t (#936): a trailing -S SUFFIX does not hide the destination" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh -S .bak" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936): a trailing --suffix SUFFIX does not hide the destination" \
+    "mv /tmp/src.txt $WTC_MAIN/evil.sh --suffix .bak" "$WTC_WT" "worktree-write-confinement"
+
+# With -t every operand is a source. A copy reads it and a move removes it.
+assert_allow "cp/mv -t (#936): cp -t /tmp SRC allows" \
+    "cp -t /tmp/wtc-936-dst /tmp/src.txt" "$WTC_WT"
+assert_allow "cp/mv -t (#936): mv -t /tmp SRC allows" \
+    "mv -t /tmp/wtc-936-dst /tmp/src.txt" "$WTC_WT"
+assert_allow "cp/mv -t (#936): cp reading main into /tmp allows" \
+    "cp -t /tmp/wtc-936-dst $WTC_MAIN/src.txt" "$WTC_WT"
+assert_deny_tag "cp/mv -t (#936): moving a file out of main denies" \
+    "mv -t /tmp/wtc-936-dst $WTC_MAIN/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "cp/mv -t (#936): mv names the protected source among several" \
+    "mv --target-directory=/tmp/wtc-936-dst /tmp/a $WTC_MAIN/src.txt /tmp/b" \
+    "write to '$WTC_MAIN/src.txt' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "cp/mv -t (#936): a positional destination also checks every mv source" \
+    "mv -- /tmp/a $WTC_MAIN/src.txt /tmp/b /tmp/wtc-936-dst" "$WTC_WT" "worktree-write-confinement"
+assert_allow "cp/mv -t (#936): moving worktree files with a separate suffix value allows" \
+    "mv -S $WTC_MAIN/suffix -t /tmp/wtc-936-dst ./a ./b" "$WTC_WT"
+assert_allow "cp/mv -t (#936): -S value, -t /tmp and a main source allow together" \
+    "cp -rS .bak -t /tmp/wtc-936-dst $WTC_MAIN/src.txt" "$WTC_WT"
+assert_allow "cp/mv -t (#936): source after -- with -t /tmp allows" \
+    "cp -t /tmp/wtc-936-dst -- $WTC_MAIN/src.txt" "$WTC_WT"
+assert_allow "cp/mv -t (#936): cp reading main into the worktree allows" \
+    "cp -t $WTC_WT $WTC_MAIN/src.txt" "$WTC_WT"
+assert_allow "cp/mv -t (#936): cp -t worktree dir from the main checkout cwd allows" \
+    "cp -t $WTC_WT /tmp/src.txt" "$WTC_MAIN"
+assert_allow "cp/mv -t (#936): -S SUFFIX value is not a path" \
+    "cp -S $WTC_MAIN/not-a-path /tmp/src.txt /tmp/wtc-936-dst" "$WTC_WT"
+assert_allow "cp/mv -t (#936): --suffix=SUFFIX value is not a path" \
+    "cp --suffix=$WTC_MAIN/not-a-path /tmp/src.txt /tmp/wtc-936-dst" "$WTC_WT"
+
+# Controls: the shapes that already denied keep denying.
+assert_deny_tag "cp/mv -t (#936) control: plain cp into main still denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936) control: plain mv into main still denies" \
+    "mv /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936) control: destination after -- still denies" \
+    "cp -- /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936) control: -T takes no value, destination still denies" \
+    "cp -T /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936) control: glued -S.bak keeps the destination last" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh -S.bak" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936) control: install -t main SRC still denies" \
+    "install -t $WTC_MAIN /tmp/src.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "cp/mv -t (#936) control: ln -t main TARGET still denies" \
+    "ln -s /tmp/src.txt -t $WTC_MAIN" "$WTC_WT" "worktree-write-confinement"
+
 # ---- Symlinked main-checkout path (#4495): a repo reached through a
 # ---- symlinked ancestor (a /tmp checkout on macOS, a symlinked home, a
 # ---- bind-mounted workspace) must still deny under BOTH the physical and the
