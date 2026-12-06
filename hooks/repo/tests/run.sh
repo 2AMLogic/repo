@@ -19,6 +19,8 @@
 # the Loom guard, in its own file),
 # test-guard-destructive-filesink-heredoc.sh (file-write heredocs vs. the
 # catastrophic scan, loom#9870, and the floor's awk independence),
+# test-guard-destructive-primary-checkout.sh (primary-checkout mutation guard,
+# loom#13589 / loom#16469),
 # test-session-start-handoff.sh, test-install-claude-md-markers.sh,
 # test-install-sidecar-untracking.sh, test-install-guard-coexistence.sh,
 # test-install-codex-skill.sh,
@@ -87,6 +89,12 @@ fi
 
 PASS=0
 FAIL=0
+
+# Neutralize ambient Loom agent-step markers so inline smoke cases (e.g.
+# `git commit -m ...` in $WORK_REPO, a primary checkout) test the non-agent
+# default even when run inside a Loom-dispatched session (loom#15496).
+unset LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKSPACE \
+      REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION
 
 # A scratch git repo used as `cwd` so the hook's REPO_ROOT resolution and
 # config-file reads have somewhere to land.
@@ -201,7 +209,7 @@ expect deny  "rm -rf /etc (top-level)"        "$WORK_REPO" "rm -rf /etc"
 expect deny  "rm -rf /tmp/.. (traversal)"     "$WORK_REPO" "rm -rf /tmp/.."
 expect deny  "force-push main"                "$WORK_REPO" "git push --force origin main"
 expect deny  "force-push -f master"           "$WORK_REPO" "git push -f origin master"
-expect ask   "aws iam delete (retiered #4216)" "$WORK_REPO" "aws iam delete-role --role-name admin"
+expect deny  "aws iam delete"                 "$WORK_REPO" "aws iam delete-role --role-name admin"
 expect deny  "aws cloudformation delete-stack" "$WORK_REPO" "aws cloudformation delete-stack --stack-name prod"
 expect deny  "aws s3 rb"                       "$WORK_REPO" "aws s3 rb s3://my-bucket"
 expect deny  "fork bomb"                       "$WORK_REPO" ':(){ :|:& };:'
@@ -212,8 +220,8 @@ expect deny  "docker system prune"             "$WORK_REPO" "docker system prune
 expect deny  "sudo halt (lifecycle)"           "$WORK_REPO" "sudo halt"
 expect deny  "reboot (lifecycle)"              "$WORK_REPO" "reboot"
 expect deny  "env FOO=bar poweroff"            "$WORK_REPO" "env FOO=bar poweroff"
-expect ask   "az group delete (retiered #4216)" "$WORK_REPO" "az group delete --name rg1 --yes"
-expect ask   "gcloud ... delete (retiered #4216)" "$WORK_REPO" "gcloud compute instances delete vm1"
+expect deny  "az group delete"                 "$WORK_REPO" "az group delete --name rg1 --yes"
+expect deny  "gcloud ... delete"               "$WORK_REPO" "gcloud compute instances delete vm1"
 expect deny  "DROP TABLE"                      "$WORK_REPO" "psql -c 'DROP TABLE users'"
 expect deny  "TRUNCATE TABLE"                  "$WORK_REPO" "mysql -e 'TRUNCATE TABLE logs'"
 expect deny  "DELETE without WHERE"            "$WORK_REPO" "psql -c 'DELETE FROM users'"
@@ -262,7 +270,7 @@ expect deny  "REPO_GUARD_SQL=1 forces on"      "$WORK_REPO" REPO_GUARD_SQL=1 "ps
 echo "-- toggle: cloud guard off --"
 expect allow "REPO_GUARD_CLOUD=0 aws ec2 terminate" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws ec2 terminate-instances --instance-ids i-1"
 expect allow "REPO_GUARD_CLOUD=0 az group delete"   "$WORK_REPO" REPO_GUARD_CLOUD=0 "az group delete --name rg1 --yes"
-expect ask   "REPO_GUARD_CLOUD=0 keeps aws iam delete (ungated ask)" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
+expect deny  "REPO_GUARD_CLOUD=0 keeps aws iam delete" "$WORK_REPO" REPO_GUARD_CLOUD=0 "aws iam delete-role --role-name admin"
 
 echo "-- toggle via config file (.claude/skills/repo/config.json) --"
 CFG_REPO="$(mktemp -d)"
@@ -395,6 +403,42 @@ else
     PASS=$((PASS + FS_PASS))
     FAIL=$((FAIL + FS_FAIL))
     record_suite "test-guard-destructive-filesink-heredoc.sh" "$FS_PASS" "$FS_FAIL" "file-write heredocs"
+fi
+
+# Primary-checkout mutation guard (loom#13589, ported in 2AMLogic/loom#16469):
+# default-off outside Loom agent steps; active when LOOM_SWEEP_ID /
+# LOOM_WORKTREE_PATH / LOOM_WORKSPACE is exported.
+echo
+echo "-- test-guard-destructive-primary-checkout.sh (delegated suite) --"
+PCM_TEST="$TESTS_DIR/test-guard-destructive-primary-checkout.sh"
+if [[ ! -f "$PCM_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-guard-destructive-primary-checkout.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-guard-destructive-primary-checkout.sh" "$PCM_TEST"
+else
+    PCM_OUT="$(bash "$PCM_TEST" 2>&1)"
+    PCM_STATUS=$?
+    PCM_PASS="$(suite_count Passed "$PCM_OUT")"
+    PCM_FAIL="$(suite_count Failed "$PCM_OUT")"
+    if ! [[ "$PCM_PASS" =~ ^[0-9]+$ && "$PCM_FAIL" =~ ^[0-9]+$ ]]; then
+        PCM_PASS=0
+        PCM_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-destructive-primary-checkout.sh" "$PCM_STATUS"
+        strip_ansi "$PCM_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$PCM_STATUS" -ne 0 || "$PCM_FAIL" -ne 0 ]]; then
+        [[ "$PCM_FAIL" -eq 0 ]] && PCM_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-destructive-primary-checkout.sh" "$PCM_PASS" "$PCM_FAIL" "$PCM_STATUS"
+        print_failures "$PCM_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-destructive-primary-checkout.sh" "$PCM_PASS"
+        strip_ansi "$PCM_OUT" | sed -n '/100 KB single-line substitution body/p'
+    fi
+    strip_ansi "$PCM_OUT" | sed -n '/^ *PASS: primary-checkout substr byte-walk/p'
+    PASS=$((PASS + PCM_PASS))
+    FAIL=$((FAIL + PCM_FAIL))
+    record_suite "test-guard-destructive-primary-checkout.sh" "$PCM_PASS" "$PCM_FAIL" "primary-checkout mutation guard"
 fi
 
 # The SessionStart handoff hook ships its own suite rather than inline cases:

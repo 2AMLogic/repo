@@ -11,8 +11,27 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-06
+
+- **Issue #944** (closed): Check commands inside process substitutions for worktree confinement
+- **PR #951**: fix(guard): judge process substitution inner commands as segments
+
+### 2026-12-05
+
+- **PR #931**: fix(guard): exclude heredoc/here-string operators from write targets
+- **Issue #927** (closed): Refresh docs/ROADMAP.md: /repo:remote removal shipped (PR #766), 23 commands, guard port, linked install in flight
+- **PR #928**: docs: refresh ROADMAP to main @ e4c83b5 (VERSION 0.27.11)
+- **Issue #922** (closed): .loom/account-ranking.codex (loom-daemon state) is not gitignored, so check-main-clean.sh reports the main checkout as dirty (exit 3)
+- **PR #925**: chore: ignore .loom/account-ranking.* daemon state
+- **Issue #909** (closed): guard: #9885 worktree recovery asks when GIT_CONFIG_COUNT is exported, as every dispatched session does
+- **PR #920**: fix(guard): key-screen GIT_CONFIG env pairs in the plain-fetch proof
+- **Issue #907** (closed): Resolve the primary checkout consistently when CDPATH is inherited
+- **PR #912**: fix(guard): empty CDPATH when resolving the main-checkout root
+- **PR #900**: feat(guard): port primary-checkout mutation guard and behavioural suite
+
 ### 2026-12-03
 
+- **PR #887**: fix(guard): resolve proven managed-worktree paths in force-operation checks
 - **Issue #890** (closed): retire_installed_files deletes unowned local files and resync --dry-run disagrees with apply
 - **PR #892**: fix: verify ownership before retiring files and align resync preview
 - **PR #898**: feat(guard): add guards.gitReadTree tier toggle (default ask, opt-in deny)
@@ -339,11 +358,3 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #566** (closed): optimize-ci: cover push-only default-branch workflows, and measure default-branch overlap and scheduled batching of heavy main suites
 - **PR #567**: feat(remote): optional SSM Session Manager transport for AWS
 - **Issue #564** (closed): repo-remote: optional SSM Session Manager transport (instance profile at launch, no inbound :22)
-### 2026-10-06
-- **PR #563**: fix(repo-remote): pin IMDSv2 hop-limit-1 metadata options on AWS launch
-- **Issue #562** (closed): repo-remote: pass --metadata-options HttpTokens=required,HttpPutResponseHopLimit=1 on run-instances (launches IMDSv1 / hop 2 today)
-### 2026-10-05
-- **PR #561**: feat: launch AWS root volume as gp3 and warn on gp2 roots at reuse
-- **PR #558**: followups: attribute filed issues with a requested-by marker (#556)
-- **Issue #559** (closed): repo-remote (AWS): root volume launches as gp2 (default) — burst credits drain under sustained builds/tests and the box crawls; launch gp3 and expose REPO_REMOTE_VOLUME_TYPE/IOPS/THROUGHPUT
-- **Issue #556** (closed): /repo:followups: write a <!-- loom:requested-by login=… via=… --> marker naming who asked

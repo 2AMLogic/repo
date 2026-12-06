@@ -64,8 +64,9 @@ for _guard_env_var in \
     REPO_GUARD_MOUNTS_FILE LOOM_GUARD_MOUNTS_FILE \
     REPO_GUARD_SCRATCH_ROOT LOOM_GUARD_SCRATCH_ROOT \
     REPO_GUARD_WORKTREE_ISOLATION LOOM_GUARD_WORKTREE_ISOLATION \
+    REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION \
     REPO_GUARD_GIT_READ_TREE LOOM_GUARD_GIT_READ_TREE \
-    LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_ROLE; do
+    LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_WORKSPACE LOOM_SWEEP_ID LOOM_ROLE; do
     unset "$_guard_env_var"
 done
 unset _guard_env_var
@@ -381,7 +382,7 @@ assert_deny "Block aws s3 rb" \
 assert_ask "Ask (not deny) for aws ec2 terminate-instances (#3593)" \
     "aws ec2 terminate-instances --instance-ids i-1234"
 
-assert_ask "Ask (not deny) for gcloud delete (retiered Loom #4216)" \
+assert_deny "Block gcloud delete" \
     "gcloud compute instances delete my-instance"
 
 assert_deny "Block docker system prune" \
@@ -1111,7 +1112,7 @@ assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rb still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rm --recursive still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
-assert_ask_env "Cloud toggle off does NOT weaken: aws iam delete-user still ASKS (ungated Loom #4216)" \
+assert_deny_env "Cloud toggle off does NOT weaken: aws iam delete-user still denied" \
     "LOOM_GUARD_CLOUD=0" "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-stack still denied" \
     "LOOM_GUARD_CLOUD=0" "aws cloudformation delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
@@ -1914,11 +1915,10 @@ assert_allow "Allow 'hazard...delete' prose in a gh pr comment body (#3584)" \
 assert_ask "Ask (not deny) for 'shutdown' inside an aws ec2 flag name (#3584)" \
     "aws ec2 run-instances --instance-initiated-shutdown-behavior stop"
 
-# Regression: the lifecycle words as STANDALONE commands still DENY;
-# az/gcloud delete retiered to ask (Loom #4216).
-assert_ask "Retier (Loom #4216): 'az group delete' as command word now asks" \
+# Regression: the lifecycle/cloud words as STANDALONE commands still DENY.
+assert_deny "Regression (#3584): 'az group delete' as command word still denied" \
     "az group delete my-rg --yes"
-assert_ask "Retier (Loom #4216): 'gcloud ... delete' as command word now asks" \
+assert_deny "Regression (#3584): 'gcloud ... delete' as command word still denied" \
     "gcloud compute instances delete my-instance"
 assert_deny "Regression (#3584): standalone 'halt' still denied" \
     "halt"
@@ -1984,7 +1984,7 @@ assert_deny "#3755: 'env FOO=bar halt' still denied after quote-aware split" \
     "env FOO=bar halt"
 assert_deny "#3755: standalone 'halt' still denied" \
     "halt"
-assert_ask "#3755 (retiered Loom #4216): 'az group delete' command word still classified (now asks)" \
+assert_deny "#3755: 'az group delete' command word still denied" \
     "az group delete my-rg --yes"
 # Safety floor mirror of strip_literal_text() (#3679): a quoted span carrying a
 # command substitution keeps its separators ACTIVE, so a smuggled lifecycle word
@@ -3434,7 +3434,7 @@ assert_deny "#71 safety: genuine multi-line command with force-push-to-main on a
 assert_deny "#71 safety: genuine multi-line command with halt on a later line still denies" \
     "$(printf 'echo line-one\n%s\necho line-three' "$_ML71_HALT")"
 
-assert_ask "#71 safety (retiered Loom #4216): genuine multi-line command with az ... delete on a later line still asks" \
+assert_deny "#71 safety: genuine multi-line command with az ... delete on a later line still denies" \
     "$(printf 'echo line-one\n%s\necho line-three' "$_ML71_AZ")"
 
 # Command substitution / backtick smuggled inside the SAME multi-line quoted
@@ -5300,6 +5300,97 @@ assert_deny_tag "issue #340: tee <main checkout target> >/dev/null still denies"
     "tee $WTC_MAIN/evil.sh >/dev/null" "$WTC_WT" "worktree-write-confinement"
 assert_deny_tag "issue #340: cat f | sudo tee <main checkout target> >/dev/null still denies" \
     "cat /tmp/wtc-340-in.gpg | sudo tee $WTC_MAIN/evil.sh >/dev/null" "$WTC_WT" "worktree-write-confinement"
+
+# ---- Issue #917: a heredoc / here-string OPERATOR on a write idiom's command
+# ---- line (`tee FILE <<'BODY'`) is not a write target. The heredoc machinery
+# ---- (mask_heredoc_bodies_selective) masks the BODY only -- the opener token
+# ---- survives into the token stream, and the stdin-redirect exclusion in
+# ---- extract_write_targets() deliberately did not match `<<` (its `[^<]`
+# ---- guard). The tee/sed/cp/mv/mkdir/touch/ln/install loops therefore
+# ---- scanned the opener as one of their own operands:
+# ----   * false DENY from the main checkout's own cwd -- `<<BODY` was
+# ----     cwd-joined into a phantom `<checkout>/<<BODY` write target;
+# ----   * false ALLOW (the serious direction, same class as the `< in`
+# ----     destination displacement) from the worktree cwd -- cp/mv/ln/install
+# ----     take their destination from the LAST operand, which a trailing
+# ----     opener displaced, so `cp /tmp/src <main>/evil.sh <<'EOF'` was waved
+# ----     through on the strength of a phantom in-worktree target.
+# ---- Both directions are pinned here.
+_NL917=$'\n'
+_HD917="${_NL917}body text${_NL917}"
+assert_allow "issue #917: tee /tmp/x.md <<'BODY' (the issue's exact repro) allows" \
+    "tee /tmp/wtc-917-x.md <<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<BODY (bare delimiter) allows" \
+    "tee /tmp/wtc-917-x.md <<BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<\"BODY\" (double-quoted delimiter) allows" \
+    "tee /tmp/wtc-917-x.md <<\"BODY\"${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<-BODY (dash form) allows" \
+    "tee /tmp/wtc-917-x.md <<-BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md << BODY (spaced delimiter) allows" \
+    "tee /tmp/wtc-917-x.md << BODY${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md 0<<'BODY' (fd-prefixed) allows" \
+    "tee /tmp/wtc-917-x.md 0<<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: a command after the terminator (wc -c) still allows" \
+    "tee /tmp/wtc-917-x.md <<'BODY'${_HD917}BODY${_NL917}wc -c /tmp/wtc-917-x.md" "$WTC_MAIN"
+assert_allow "issue #917: piped tee with a heredoc and a trailing stderr redirect allows" \
+    "cat /etc/hosts | tee /tmp/wtc-917-x.md 2>/dev/null <<'BODY'${_HD917}BODY" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<< \"here string\" (bare here-string) allows" \
+    "tee /tmp/wtc-917-x.md <<< \"here string\"" "$WTC_MAIN"
+assert_allow "issue #917: tee /tmp/x.md <<<\"attached\" (attached here-string) allows" \
+    "tee /tmp/wtc-917-x.md <<<\"attached\"" "$WTC_MAIN"
+assert_allow "issue #917: cp with a trailing heredoc operator and out-of-tree operands allows" \
+    "cp /tmp/src.txt /tmp/wtc-917-dst.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: mv with a trailing heredoc operator and out-of-tree operands allows" \
+    "mv /tmp/wtc-917-dst.txt /tmp/wtc-917-dst2.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: sed -i with a trailing heredoc operator and an out-of-tree file allows" \
+    "sed -i s/a/b/ /tmp/wtc-917-sed.txt <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: mkdir with a trailing heredoc operator and an out-of-tree operand allows" \
+    "mkdir -p /tmp/wtc-917-dir <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: ln with a trailing heredoc operator and out-of-tree operands allows" \
+    "ln -s /tmp/src.txt /tmp/wtc-917-link <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: install with a trailing heredoc operator and out-of-tree operands allows" \
+    "install /tmp/src.txt /tmp/wtc-917-bin <<'EOF'${_HD917}EOF" "$WTC_MAIN"
+assert_allow "issue #917: cp reading main and writing the worktree with a trailing heredoc allows" \
+    "cp $WTC_MAIN/input.txt $WTC_WT/output.txt <<'EOF'${_HD917}EOF" "$WTC_WT"
+
+# ---- Safety floor: a REAL in-repo target is still denied, and the deny names
+# ---- that target -- never the opener. ----
+assert_deny_tag "issue #917 safety: tee <main checkout target> <<'BODY' still denies" \
+    "echo x | tee $WTC_MAIN/evil.sh <<'BODY'${_HD917}BODY" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: a heredoc operator never hides an earlier real tee operand" \
+    "echo x | tee /tmp/wtc-917-x.md $WTC_MAIN/evil.sh <<'BODY'${_HD917}BODY" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: sed -i on a main checkout file with a trailing <<'EOF' denies" \
+    "sed -i s/a/b/ $WTC_MAIN/note.txt <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: mkdir in the main checkout with a trailing <<'EOF' denies" \
+    "mkdir $WTC_MAIN/d917 <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: touch in the main checkout with a trailing <<'EOF' denies" \
+    "touch $WTC_MAIN/t917 <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+# cp/mv/ln/install take their destination from the LAST operand: before #917 a
+# trailing opener displaced it, so each of these was ALLOWED from the worktree
+# cwd (the phantom `<worktree>/<<'EOF'` target sat inside the acting worktree).
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing <<'EOF' denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing bare << EOF denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh << EOF${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: cp into main checkout with a trailing here-string denies" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh <<< data" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: mv into main checkout with a trailing <<'EOF' denies" \
+    "mv /tmp/src.txt $WTC_MAIN/evil.sh <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: ln link into main checkout with a trailing <<'EOF' denies" \
+    "ln -s /tmp/src.txt $WTC_MAIN/link <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #917 safety: install into main checkout with a trailing <<'EOF' denies" \
+    "install /tmp/src.txt $WTC_MAIN/prog <<'EOF'${_HD917}EOF" "$WTC_WT" "worktree-write-confinement"
+# The exclusion is anchored at the START of an UNQUOTED token: a quoted
+# literal operand that merely BEGINS with `<<` is a real path and stays a
+# scanned write target (the `<` exclusion's own quote contract -- a leading
+# quote byte can never match).
+assert_deny_tag "issue #917 safety: a double-quoted main-checkout operand named '<<BODY' still denies" \
+    "cp /tmp/src.txt \"$WTC_MAIN/<<BODY\"" "$WTC_WT" "worktree-write-confinement"
+# From the main checkout's own cwd the relative target is cwd-joined into the
+# checkout: the deny must name THAT file, not the heredoc opener.
+assert_deny_reason_matches "issue #917 safety: the deny names the file, not the heredoc opener" \
+    "tee ./f917.md <<'BODY'${_HD917}BODY" \
+    "write to '[^']*/f917\\.md' resolves to the main repository checkout" "$WTC_MAIN"
 
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
@@ -8441,6 +8532,8 @@ echo -e "${YELLOW}--- write confinement / managed worktree rules (#582) ---${NC}
 
 # Verdict helper: cwd + space-separated env assignments + command. Prints
 # deny / ask / allow (anything that is neither a deny nor an ask is an allow).
+# The assignments go to `env(1)` as written, so `-u NAME` (unset for that one
+# invocation, repo#907) is accepted in the same slot.
 _wc_verdict() {
     local cwd="$1" envs="$2" cmd="$3" out
     local -a ea=()
@@ -10425,13 +10518,293 @@ if [[ "$_FP_AMBIENT_ON" == "1" ]]; then
 fi
 
 # =========================================================================
-# Loom convergence slice (#16468): SQL DDL exec-gate, #4216 cloud-delete
-# retiering, mkdir mid-token $VAR, cargo-clean dual-env message, and
+# repo#907: an inherited CDPATH must not change a verdict
+# =========================================================================
+# From the main checkout `git rev-parse --git-common-dir` prints a RELATIVE
+# path (`.git`), and the guard turns it into the main-checkout root with
+# `cd "<common>/.."`. Bash consults CDPATH for a relative operand whose first
+# component is not `.` or `..` (`.git/..` qualifies) and, when an entry
+# locates it, echoes the directory it entered. With a CDPATH holding `.`
+# (`export CDPATH=.:~` is a common login-shell setting) each such root came
+# back as TWO newline-joined lines, no containment test matched, and three
+# verdicts failed OPEN:
+#
+#   _WT_MAIN_ROOT / _WT_MAIN_ROOT_LOGICAL   a Bash write into the main checkout was allowed
+#   _stash_common_parent                    the main-checkout stash-recovery ask was skipped
+#   force-op family root (detached reset)   the carve-out no longer saw that the cwd IS the main checkout
+#
+# Every case injects CDPATH per invocation -- the hook reads its own
+# environment -- so nothing here depends on an ambient value. `.` locates
+# the operand on bash 3.2.57 and 5.2; an empty entry (`:`) does not echo
+# there, so that case is a regression guard rather than a reproduction.
+echo -e "${YELLOW}--- inherited CDPATH (repo#907) ---${NC}"
+
+# Main checkout plus ONE managed linked worktree. With exactly two
+# `git worktree list` entries a stash recovery misfiled under "linked
+# worktree" falls through every ask (three entries would still ask, under
+# the wrong reason), which is the fail-open shape.
+CDP907_BASE=$(mktemp -d 2>/dev/null)
+CDP907_MAIN="$CDP907_BASE/main"
+mkdir -p "$CDP907_MAIN"
+git -C "$CDP907_MAIN" init -q >/dev/null 2>&1
+_wc_git -C "$CDP907_MAIN" commit -q --allow-empty -m init >/dev/null 2>&1
+git -C "$CDP907_MAIN" update-ref refs/remotes/origin/main HEAD >/dev/null 2>&1
+CDP907_WT="$CDP907_MAIN/.loom/worktrees/issue-1"
+_wc_git -C "$CDP907_MAIN" worktree add -q -b feature/issue-1 "$CDP907_WT" >/dev/null 2>&1
+printf '# Loom-managed worktree marker\n# Issue: 1\n# Branch: feature/issue-1\n' > "$CDP907_WT/.loom-managed"
+git -C "$CDP907_MAIN" update-ref refs/remotes/origin/feature/issue-1 HEAD >/dev/null 2>&1
+CDP907_PHYS="$(cd "$CDP907_MAIN" && pwd -P)"
+
+# -- write confinement, cwd = the main checkout (the relative-common-dir shape) --
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH=:" \
+    "$CDP907_MAIN" "CDPATH=:" 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH" 'echo hi > out.log'
+assert_wc deny "#907: 'echo hi > out.log' in the main checkout denies with an absolute CDPATH" \
+    "$CDP907_MAIN" "CDPATH=/tmp" 'echo hi > out.log'
+# Every write idiom the confinement block judges, relative or absolute: a
+# malformed root misses all of them alike.
+for _c907_cmd in 'echo x >> out.log' 'echo x | tee out.log' 'sed -i s/a/b/ out.log' \
+                 'cp /tmp/src.txt out.log' 'mv /tmp/src.txt out.log' 'mkdir -p new-dir' \
+                 'echo x > ./out.log' 'echo x > src/f' 'cp /tmp/a '"$CDP907_MAIN"'/src/f'; do
+    assert_wc deny "#907 ($_c907_cmd): a write into the main checkout denies with CDPATH=." \
+        "$CDP907_MAIN" "CDPATH=." "$_c907_cmd"
+done
+# From the linked worktree's cwd the common dir is already absolute; the
+# verdict must be the same either way.
+assert_wc deny "#907: an absolute write into the main checkout denies from the worktree cwd with CDPATH=." \
+    "$CDP907_WT" "CDPATH=." "echo x > $CDP907_MAIN/evil.sh"
+
+# -- no behaviour change outside the main checkout --
+assert_wc allow "#907: a relative write inside the worktree allows with CDPATH=." \
+    "$CDP907_WT" "CDPATH=." 'echo x > ./scratch.txt'
+assert_wc allow "#907: a write into the worktree from the main checkout allows with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." "echo x > $CDP907_WT/scratch.txt"
+assert_wc allow "#907: a /tmp write from the main checkout allows with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'echo x > /tmp/cdp907-scratch.txt'
+
+# -- the resolved roots are single-line: the deny decision log's context field
+# -- carries both spellings the containment test compares against. `|| true`
+# -- on the read: an allow writes no log, and under `set -euo pipefail` the
+# -- failed tail would abort the suite instead of recording this one FAIL.
+TOTAL=$((TOTAL + 1))
+_c907_log=$(mktemp -d 2>/dev/null)/decisions.log
+make_input 'echo hi > out.log' "$CDP907_MAIN" | \
+    env CDPATH=. REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$_c907_log" "$GUARD" >/dev/null 2>&1 || true
+_c907_ctx="$(tail -1 "$_c907_log" 2>/dev/null | jq -r '.context // empty' 2>/dev/null || true)"
+rm -rf "$(dirname "$_c907_log")"
+if [[ "$_c907_ctx" == "wtMainRoot=$CDP907_PHYS wtMainRootLogical="* && "$_c907_ctx" != *$'\n'* ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #907: wtMainRoot/wtMainRootLogical are single-line in the deny context under CDPATH=."
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #907: wtMainRoot/wtMainRootLogical are single-line in the deny context under CDPATH=."
+    echo -e "       Got context: ${_c907_ctx:-<empty>}"
+fi
+
+# -- stash scope: cwd is the main checkout, so the recovery ask is the
+# -- MAIN-checkout one --
+assert_wc ask "#907: 'git stash pop' in the main checkout asks with CDPATH=." \
+    "$CDP907_MAIN" "CDPATH=." 'git stash pop'
+assert_wc_reason "#907: the CDPATH=. stash ask names the MAIN checkout" \
+    "$CDP907_MAIN" "CDPATH=." 'git stash pop' "in the MAIN checkout"
+assert_wc ask "#907: 'git stash pop' in the main checkout asks with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH" 'git stash pop'
+
+# -- force-op family: a detached MAIN checkout carrying a sentinel at its own
+# -- toplevel is exactly what the managed-worktree carve-out must refuse --
+_c907_protected="LOOM_FORCE_SCOPE=protected"
+git -C "$CDP907_MAIN" checkout -q --detach >/dev/null 2>&1 || true
+: > "$CDP907_MAIN/.loom-managed"
+assert_wc ask "#907: a detached MAIN checkout's 'git reset --hard origin/main' asks with CDPATH=." \
+    "$CDP907_MAIN" "$_c907_protected CDPATH=." 'git reset --hard origin/main'
+assert_wc ask "#907: a detached MAIN checkout's 'git reset --hard origin/main' asks with CDPATH unset" \
+    "$CDP907_MAIN" "-u CDPATH $_c907_protected" 'git reset --hard origin/main'
+# The genuine carve-out -- a detached managed worktree resetting to its own
+# branch -- must keep allowing.
+git -C "$CDP907_WT" checkout -q --detach >/dev/null 2>&1 || true
+assert_wc allow "#907: a detached managed worktree's recovery reset still allows with CDPATH=." \
+    "$CDP907_WT" "$_c907_protected CDPATH=." 'git reset --hard origin/feature/issue-1'
+
+git -C "$CDP907_MAIN" worktree remove --force "$CDP907_WT" >/dev/null 2>&1 || true
+rm -rf "$CDP907_BASE"
+echo ""
+
+# =========================================================================
+echo -e "${YELLOW}--- repo#944: process substitution inner commands are judged as segments ---${NC}"
+# =========================================================================
+#
+# Process substitutions (`<(cmd)` and `>(cmd)`) are executed by the shell
+# regardless of the outer command that consumes them. Previously only the
+# special-case `>(tee ...)` form (whitespace-separated) was scanned; any
+# other inner write idiom (`cp`, `mv`, `sed -i`, `mkdir`, `touch`, `>`,
+# `<(tee ...)`, or glued `x>(...)`) escaped worktree confinement.
+read -r WTC944_MAIN WTC944_WT <<< "$(make_wt_confinement_repo)"
+
+assert_deny_tag_target() {
+    local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_target="$5"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision got_tag got_ctx
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || got_tag=""
+    got_ctx=$(tail -1 "$log" 2>/dev/null | jq -r '.context // ""' 2>/dev/null) || got_ctx=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]] \
+       && { [[ "$got_ctx" == *" target=${want_target}" ]] || [[ "$got_ctx" == *" target=${want_target} "* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected: deny / tag '$want_tag' / target '$want_target'"
+        echo -e "       Got: '$decision' / tag '$got_tag' / ctx '$got_ctx'"
+    fi
+}
+
+# ---- (a) The reported reproduction rows (issue #944): every inner write
+# ---- idiom denies with worktree-write-confinement naming the exact path.
+assert_deny_tag_target "#944: 'cat <(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cat <(tee <main>/evil.sh)' denies naming real path" \
+    "cat <(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x>(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "ls x>(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x >(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
+    "ls x >(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'ls x>(sed -i s/a/b/ <main>/note.txt)' denies naming real path" \
+    "ls x>(sed -i s/a/b/ $WTC944_MAIN/note.txt)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/note.txt"
+assert_deny_tag_target "#944: 'ls x>(mkdir <main>/d935)' denies naming real path" \
+    "ls x>(mkdir $WTC944_MAIN/d935)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/d935"
+assert_deny_tag_target "#944: 'ls x>(tee <main>/evil.sh)' denies naming real path" \
+    "ls x>(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944 control: 'cp /tmp/src.txt <main>/evil.sh' denies naming real path" \
+    "cp /tmp/src.txt $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+
+# ---- (b) Additional inner idioms, multi-command bodies, nesting, quotes, cwd.
+assert_deny_tag_target "#944: 'echo x >(tee <main>/evil.sh)' denies naming real path" \
+    "echo x >(tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: redirect inside '<(...)' denies naming real path (no trailing ')')" \
+    "cat <(echo x > $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: semicolon list inside '<(...)' denies naming real path" \
+    "cat <(echo x; cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: pipeline inside '<(...)' denies naming real path" \
+    "cat <(echo x | tee $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: touch inside '<(...)' denies naming real path" \
+    "cat <(touch $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: mv inside '<(...)' denies naming real path" \
+    "cat <(mv /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: nested process substitution denies naming real path" \
+    "cat <(cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh))" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution inside '\$(...)' denies naming real path" \
+    "echo \"\$(cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh))\"" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: '\$(...)' write inside '<(...)' denies naming real path" \
+    "cat <(echo \"\$(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\")" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution inside backticks denies naming real path" \
+    "echo \"\`cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\`\"" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: unclosed '<(' fails closed naming real path" \
+    "cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: inner '(...)' before ';' inside '<(...)' does not end body early" \
+    "cat <( (echo hi); cp /tmp/src.txt $WTC944_MAIN/evil.sh )" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: double-quoted ')' inside '<(...)' does not end body early" \
+    "cat <(echo \"a)b\" && cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: single-quoted ')' inside '<(...)' does not end body early" \
+    "cat <(echo 'a)b' && cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: ANSI-C quoted escaped quote does not swallow following '<(...)'" \
+    "cat \$'a\\'b' <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: '<(echo hi)' as first arg to cp still denies destination in main" \
+    "cp <(echo hi) $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: single-word '<(cat)' as first arg to cp still denies destination in main" \
+    "cp <(cat) $WTC944_MAIN/evil.sh" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: process substitution before 'cd /tmp' is judged in pre-cd cwd" \
+    "cat <(echo hi > evil.sh); cd /tmp" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cd /tmp' inside first '<(...)' does not leak to second '<(...)'" \
+    "diff <(cd /tmp; echo hi > ok.txt) <(echo hi > evil.sh)" "$WTC944_MAIN" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: 'cd <main>' inside '<(...)' denies inner relative write" \
+    "cat <(cd $WTC944_MAIN; echo hi > evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: outer variable assignment resolves inside '<(...)'" \
+    "V=\"$WTC944_MAIN\"; cat <(cp /tmp/src.txt \"\$V/evil.sh\")" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+assert_deny_tag_target "#944: literal backslash inside single quotes does not hide following '<(...)'" \
+    "echo 'a\\' <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
+    "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
+
+# ---- (c) repo#785 allow regressions + safe in-worktree / /tmp / quoted cases.
+assert_allow "#944 (#785 regression): 'ls >(true)' allows" \
+    "ls >(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls 2>(true)' allows" \
+    "ls 2>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'diff <(a) <(b)' allows" \
+    "diff <(a) <(b)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls >>(true)' allows" \
+    "ls >>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls &>(true)' allows" \
+    "ls &>(true)" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): 'ls >(true) >/dev/null' allows" \
+    "ls >(true) >/dev/null" "$WTC944_MAIN"
+assert_allow "#944 (#785 regression): '>(true) cd /tmp' allows" \
+    ">(true) cd /tmp" "$WTC944_MAIN"
+assert_allow "#944: process substitution writing inside acting worktree allows" \
+    "cat <(cp /tmp/src.txt $WTC944_WT/ok.sh)" "$WTC944_WT"
+assert_allow "#944: process substitution writing to /tmp allows" \
+    "cat <(echo hi > /tmp/loom-944-scratch.txt)" "$WTC944_MAIN"
+assert_allow "#944: process substitution after 'cd /tmp' inherits /tmp cwd and allows" \
+    "cd /tmp; cat <(echo hi > ok.txt)" "$WTC944_MAIN"
+assert_allow "#944: double-quoted '<(...)' is literal text and allows" \
+    "echo \"cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\"" "$WTC944_WT"
+assert_allow "#944: single-quoted '<(...)' is literal text and allows" \
+    "echo 'cat <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)'" "$WTC944_WT"
+assert_allow "#944: ANSI-C quoted '<(...)' is literal text and allows" \
+    "cat \$'<(cp /tmp/src.txt $WTC944_MAIN/evil.sh)'" "$WTC944_WT"
+assert_allow "#944: double-quoted '>(...)' is literal text and allows" \
+    "echo \"ls x>(cp /tmp/src.txt $WTC944_MAIN/evil.sh)\"" "$WTC944_WT"
+assert_allow "#944: '< <(cmd)' stdin redirection from process substitution allows" \
+    "tee /tmp/loom-944-ok.txt < <(echo hi)" "$WTC944_MAIN"
+
+rm -rf "$WTC944_MAIN"
+echo ""
+
+# =========================================================================
+# Loom convergence slice (#16468): SQL DDL exec-gate, mkdir mid-token $VAR, cargo-clean dual-env message, and
 # write-confinement fixes (#5232, .loom-project/, #5515, #6940/#6949,
 # #6953/#7356, #7247/#7421/#7425, #5674/#6968/#11074, #12285/#13608, #13180)
 # =========================================================================
 echo ""
-echo -e "${YELLOW}--- Loom convergence (#16468): SQL exec-gate, #4216, mkdir, cargo, write-confinement ---${NC}"
+echo -e "${YELLOW}--- Loom convergence (#16468): SQL exec-gate, mkdir, cargo, write-confinement ---${NC}"
 
 _assert_deny_reason_16468() {
     local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
@@ -10520,29 +10893,7 @@ assert_deny "#891: a wrapped client still receives the second heredoc" \
 assert_allow "#891: literal substitution notation in a quoted document stays data" \
     $'cat <<\\DOC\n'"Example: \$(sqlite3 :memory: '$_DDL16468 example')"$'\nDOC'
 
-# --- 2. #4216 cloud-delete retiering ---
-assert_ask "#16468 (#4216): aws iam delete-user asks (not hard-deny)" \
-    "aws iam delete-user --user-name bob"
-assert_ask_env "#16468 (#4216): REPO_GUARD_CLOUD=0 keeps aws iam delete ungated ask" \
-    "REPO_GUARD_CLOUD=0" "aws iam delete-user --user-name bob"
-assert_ask "#16468 (#4216): az group delete asks by default" \
-    "az group delete --name rg1 --yes"
-assert_ask "#16468 (#4216): gcloud instances delete asks by default" \
-    "gcloud compute instances delete vm1"
-assert_deny "#16468 (#4216): lifecycle deny outranks cloud-delete ask in compound cmd" \
-    "az group delete --name rg1 --yes && halt"
-assert_deny "#16468 (#4216): aws s3 rm --recursive stays hard-deny" \
-    "aws s3 rm s3://prod-bucket/data --recursive"
-
-# Help invocations are sent only as tool-event data to the guard.
-for _cloud_check in 'az group delete --help' 'gcloud compute instances delete --help'; do
-    REPO_GUARD_GIT_READ_TREE=deny _assert_deny_reason_16468 "#891: read-tree denial follows $_cloud_check" \
-        "$_cloud_check && git read-tree --help" "REAL staging index"
-    REPO_GUARD_GIT_READ_TREE=deny _assert_deny_reason_16468 "#891: read-tree denial precedes $_cloud_check" \
-        "git read-tree --help && $_cloud_check" "REAL staging index"
-done
-
-# --- 3. Cargo clean dual-env deny message (#7795) ---
+# --- 2. Cargo clean dual-env deny message (#7795) ---
 _CARGO16468_REPO=$(mktemp -d 2>/dev/null)
 _CARGO16468_TD=$(mktemp -d 2>/dev/null)
 git -C "$_CARGO16468_REPO" init -q >/dev/null 2>&1
@@ -10552,7 +10903,7 @@ _assert_deny_reason_16468 "#16468 (#7795): cargo clean deny names both REPO_ and
     "cargo clean" "guards\.cargoCleanScope:false.*REPO_GUARD_CARGO_CLEAN=0.*LOOM_GUARD_CARGO_CLEAN=0" "$_CARGO16468_REPO"
 rm -rf "$_CARGO16468_REPO" "$_CARGO16468_TD"
 
-# --- 4. Hermetic worktree fixture for write-confinement & mkdir cases ---
+# --- 3. Hermetic worktree fixture for write-confinement & mkdir cases ---
 _WT16468_REPO=$(mktemp -d 2>/dev/null)
 _WT16468_REPO=$(cd "$_WT16468_REPO" && pwd -P)
 git -C "$_WT16468_REPO" init -q >/dev/null 2>&1
@@ -10565,13 +10916,13 @@ _WT16468_WT="$_WT16468_REPO/.loom/worktrees/issue-1"
 mkdir -p "$_WT16468_WT"
 touch "$_WT16468_WT/.loom-managed"
 
-# --- 4a. mkdir mid-token $VAR resolution (Loom #7978) ---
+# --- 3a. mkdir mid-token $VAR resolution (Loom #7978) ---
 assert_allow "#16468 (#7978): mkdir mid-path \$REC after literal prefix inside worktree allows" \
     "cd $_WT16468_WT && REC=abc123 && mkdir -p \"artifacts/\$REC/sub\"" "$_WT16468_REPO"
 assert_deny "#16468 (#7978): mkdir unresolved mid-path \$VAR inside main checkout denies" \
     "mkdir -p \"artifacts/\$UNSET_16468/sub\"" "$_WT16468_REPO"
 
-# --- 4b. #5232 trailing heredoc / herestring exclusion ---
+# --- 3b. #5232 trailing heredoc / herestring exclusion ---
 assert_allow "#16468 (#5232): tee to /tmp with trailing <<'EOF' allows" \
     "tee /tmp/loom-16468-5232.txt <<'EOF'"$'\n'"hello"$'\n'"EOF" "$_WT16468_REPO"
 assert_allow "#16468 (#5232): tee to /tmp with space-separated '<< EOF' allows" \
@@ -10587,7 +10938,7 @@ assert_allow "#16468 (#5232): sed -i on /tmp with trailing '<<< word' allows" \
 assert_deny "#16468 (#5232 control): tee operand after '<<< word' still scanned and denies" \
     "tee /tmp/loom-16468-5232g.txt <<< hello evil.sh" "$_WT16468_REPO"
 
-# --- 4c. .loom-project/project.json config tier fallback (Loom #4315) ---
+# --- 3c. .loom-project/project.json config tier fallback (Loom #4315) ---
 _WT16468_PROJ=$(mktemp -d 2>/dev/null)
 git -C "$_WT16468_PROJ" init -q >/dev/null 2>&1
 mkdir -p "$_WT16468_PROJ/.loom/worktrees/issue-1" "$_WT16468_PROJ/.loom-project"
@@ -10601,7 +10952,7 @@ assert_deny "#16468 (#4315): .claude/skills/repo/config.json still overrides .lo
     "echo x > out.txt" "$_WT16468_PROJ"
 rm -rf "$_WT16468_PROJ"
 
-# --- 4d. #5515 arithmetic/test > and >= comparisons ---
+# --- 3d. #5515 arithmetic/test > and >= comparisons ---
 assert_allow "#16468 (#5515): arithmetic '(( x > 0 ))' allows" \
     "if (( x > 0 )); then echo ok; fi" "$_WT16468_REPO"
 assert_allow "#16468 (#5515): arithmetic '(( x >= y ))' allows" \
@@ -10613,13 +10964,13 @@ assert_allow "#16468 (#5515): arithmetic expansion '\$(( x > 0 ))' allows" \
 assert_deny "#16468 (#5515 control): real '>' after closed arithmetic span still denies" \
     'echo $(( x > 0 )) > evil.sh' "$_WT16468_REPO"
 
-# --- 4e. #6940/#6949 nested $(...) redirect with mktemp $VAR ---
+# --- 3e. #6940/#6949 nested $(...) redirect with mktemp $VAR ---
 assert_allow "#16468 (#6940/#6949): mktemp -d \$VAR in nested \$(...) 2> redirect allows" \
     'TMPD=$(mktemp -d)'$'\n''out=$(gh pr checks 1 2>"$TMPD/err.txt")' "$_WT16468_REPO"
 assert_deny "#16468 (#6940 control): dynamic \$(mktemp -d) target inside nested \$(...) still denies" \
     'out=$(gh pr checks 1 2>"$(mktemp -d)/err.txt")' "$_WT16468_REPO"
 
-# --- 4f. #6953/#7356 double-quoted-RHS $(...) assignment intact deny token ---
+# --- 3f. #6953/#7356 double-quoted-RHS $(...) assignment intact deny token ---
 _assert_deny_reason_16468 "#16468 (#6953): double-quoted-RHS non-mktemp \$(...) keeps intact target token" \
     'tmp="$(echo /tmp/foo)"; echo hi > "$tmp/out.txt"' \
     "write target '\\\$tmp/out\.txt'" "$_WT16468_REPO"
@@ -10627,7 +10978,7 @@ _assert_deny_reason_16468 "#16468 (#7356): \$((...))-preceded unresolvable \$VAR
     'NOW=$(date -u +%s) && F1=$(date -u -d "@$((NOW-120))" +"%Y-%m-%dT%H:%M:%SZ") && echo pwned > "$UNSET_7356/evil.sh"; echo done' \
     "write target '\\\$UNSET_7356/evil\.sh'" "$_WT16468_REPO"
 
-# --- 4g. #7247/#7421/#7425 unquoted heredoc live-span tracking ---
+# --- 3g. #7247/#7421/#7425 unquoted heredoc live-span tracking ---
 assert_allow "#891: quoted opening paren ends on the substitution line" \
     "cat <<EOF"$'\n'"status=\$(printf '%s' '(')"$'\nrelease >=3\nEOF' "$_WT16468_REPO"
 assert_allow "#891: nested double-quoted substitution restores outer quote state" \
@@ -10649,7 +11000,7 @@ assert_deny "#16468 (#7421 SAFETY): multi-line \$(...) write in unquoted heredoc
 assert_deny "#16468 (#7425 SAFETY): nested bare (x) inside multi-line \$(...) does not close span early" \
     "cat > /tmp/loom-16468-7425e.md <<EOF"$'\n'"\$(echo (x)"$'\n'"echo pwned > $_WT16468_REPO/evil4.sh)"$'\n'"EOF" "$_WT16468_REPO"
 
-# --- 4h. #5674/#6968/#11074 BSD sed -i '' + embedded apostrophe + -e/-f/-- ---
+# --- 3h. #5674/#6968/#11074 BSD sed -i '' + embedded apostrophe + -e/-f/-- ---
 assert_allow "#16468 (#5674): BSD sed -i '' on /tmp scratch file allows" \
     "sed -i '' 's/a/b/' /tmp/loom-16468-5674.txt" "$_WT16468_REPO"
 assert_deny "#16468 (#5674 control): BSD sed -i '' on main-checkout file denies" \
@@ -10665,7 +11016,7 @@ assert_deny "#16468 (#11074): BSD sed -i '' attached -es/a/b/ with main target d
 assert_deny "#16468 (#11074): sed -i -e ... -- -e README.md denies" \
     "sed -i -e 's/a/b/' -- -e README.md" "$_WT16468_REPO"
 
-# --- 4i. #12285/#13608 literal for-loop var under literal cd /tmp/<dir> ---
+# --- 3i. #12285/#13608 literal for-loop var under literal cd /tmp/<dir> ---
 assert_allow "#16468 (#12285): for-loop var write under cd /tmp/probe && allows" \
     'cd /tmp/probe && for name in a b; do echo x > "$name.gds"; done' "$_WT16468_REPO"
 assert_allow "#16468 (#13608): mkdir -p /tmp/klt_probe && cd /tmp/klt_probe && for ... allows" \
@@ -10677,7 +11028,7 @@ assert_deny "#16468 (#12285 control): ln -s in command stays denied" \
 assert_deny "#16468 (#13608 control): relative write AFTER done; in conditional chain stays denied" \
     'mkdir -p /tmp/klt_probe && cd /tmp/klt_probe && for name in a b; do echo x > "$name.gds"; done; echo z > evil.sh' "$_WT16468_REPO"
 
-# --- 4j. #13180 Champion state files directly under git-common-dir ---
+# --- 3j. #13180 Champion state files directly under git-common-dir ---
 _CD16468='$(git rev-parse --git-common-dir)'
 assert_allow "#16468 (#13180): pin write via \$(git rev-parse --git-common-dir) allows" \
     "printf 'sha 1\\n' > \"$_CD16468/loom-champion-pin-pr-42\"" "$_WT16468_REPO"
