@@ -9362,19 +9362,25 @@ function _interp_command_kind(words, n, has_redir,   i, j, base, opts, args, saw
     # Assignments and redirections alone supply no command to read the body.
     return (!saw_command && (n || has_redir)) ? "" : "unresolvable"
 }
-function interpreter_opener_kind(line, p,   before, tail, n, i, first, found, tok, typ, words, m, has_redir, kind, result) {
-    # A simple cat capture passes the body as an argument to the enclosing
-    # command. Keep eval/shell captures visible and ordinary text options inert.
-    before = substr(line, 1, p - 1)
-    tail = substr(line, p)
-    if (match(before, /"?([$][(]|`)[ \t]*cat[ \t]*$/)) {
-        before = substr(before, 1, RSTART - 1)
-        if (tail !~ /^<<-?[ \t]*[\047\042]?[A-Za-z0-9_]+[\047\042]?([ \t]+#.*)?[ \t]*$/) return "unresolvable"
-        before = before "$capture "
-        line = before tail
-        p = length(before) + 1
+function interpreter_opener_kind(line, p, orig, depth,   scope, inner, outer, pos, kind, result, n, i, first, found, tok, typ, words, m, has_redir) {
+    if (depth > 32) return "unresolvable"
+    n = shell_lex(line, tok, typ, 1, 0, 0, p, scope)
+    if (scope["body"]) {
+        # Classify the actual reader inside the parentheses. Its output can
+        # also reach an interpreter through the enclosing command or pipeline.
+        pos = scope["body"]
+        inner = substr(line, pos, scope["end"] - pos)
+        kind = interpreter_opener_kind(inner, p - pos + 1, orig, depth + 1)
+        if (kind == "shell" || kind == "unresolvable") return kind
+        if (scope["var"] && _heredoc_var_reparsed(orig, scope["var"])) return "shell"
+        # Attach the marked input to the enclosing command at a word boundary.
+        # A group acts as a pipeline stage. A substitution contributes to one
+        # dynamic word, retaining any assignment prefix and surrounding quotes.
+        pos = scope["word"]
+        outer = substr(line, 1, pos - 1) "<<_HD " scope["replacement"] substr(line, scope["end"] + 1)
+        result = interpreter_opener_kind(outer, pos, orig, depth + 1)
+        return result != "" ? result : kind
     }
-    n = shell_lex(line, tok, typ, 1, 0, 0, p)
     first = 1
     for (i = 1; i <= n; i++) {
         if (typ[i] == "h") { found = 1; break }
@@ -9623,7 +9629,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, opener, k) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -9654,10 +9660,18 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            kind = interpreter_opener_kind(line, p)
-            # A captured script is shell input when it is interpreted later,
-            # regardless of quoting or expansions at capture time.
-            if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
+            # The closing parentheses and their downstream pipeline may be on
+            # the physical line after the delimiter. Keep the body out of the
+            # lexer and require a proven close for each enclosing expression.
+            opener = line
+            if (index(line, "(") || index(line, "`")) {
+                for (k = closeat + 1; k <= nl; k++) {
+                    if (lines[k] ~ /^[ \t]*(#.*)?$/) continue
+                    if (lines[k] !~ /^[ \t]*[)`]/) break
+                    opener = opener "\n" lines[k]
+                }
+            }
+            kind = interpreter_opener_kind(opener, p, orig)
             if (kind == "" && delim_quoted) {
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
             } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
@@ -10040,7 +10054,9 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 # Keep raw words ("w") and command separators ("s") distinct. Argument
 # consumers can also request redirection operators ("r") to skip their operands.
 # A heredoc caller can mark one redirection at its source offset ("h") and
-# distinguish a stderr pipeline from a list boundary.
+# distinguish a stderr pipeline from a list boundary. If a substitution or
+# subshell encloses that redirection, the lexer returns -1 with its bounds in
+# scope so the caller can classify both the reader and the enclosing command.
 # The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
 _SHELL_LEX_AWK='
 # Position of the character that ENDS a substitution whose body starts at
@@ -10052,13 +10068,17 @@ _SHELL_LEX_AWK='
 # caller built with split(s, C, ""), passed by reference and never
 # rebuilt here: the recursive calls below run on the same s. Not
 # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
-function shell_subst_end(s, i, kind, C, heredoc_depth,    n, c, st, dep, j, SQ, DQ, next_depth) {
+function shell_subst_end(s, i, kind, C, heredoc_depth, heredoc_at,    n, c, st, dep, j, SQ, DQ, next_depth, boundary, comment) {
     if (heredoc_depth > 32) return 0
     next_depth = (heredoc_depth ? heredoc_depth + 1 : 0)
     SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
-    n = length(s); st = ""; dep = 0
+    n = length(s); st = ""; dep = 0; boundary = 1
     while (i <= n) {
         c = C[i]
+        if (heredoc_at) {
+            comment = boundary && c == "#"
+            boundary = (st == "" && c ~ /^[ \t\n;|&()]$/)
+        }
         if (st == SQ) { if (c == SQ) st = ""; i++; continue }
         if (c == "\\") { i += 2; continue }
         if (kind == "`") {
@@ -10068,12 +10088,16 @@ function shell_subst_end(s, i, kind, C, heredoc_depth,    n, c, st, dep, j, SQ, 
         }
         # A heredoc pipeline needs a proven word boundary. These constructs
         # require shell grammar beyond balancing quotes and parentheses.
-        if (heredoc_depth && st == "" && (c == "#" || (c == "<" && C[i+1] == "<") ||
+        if (heredoc_at && st == "" && comment) {
+            while (i <= n && C[i] != "\n") i++
+            continue
+        }
+        if (heredoc_depth && st == "" && (c == "#" || (c == "<" && C[i+1] == "<" && i != heredoc_at) ||
             (c == "$" && (C[i+1] == "{" || C[i+1] == SQ)) ||
             (c == "c" && substr(s, i, 4) == "case" && C[i+4] ~ /[ \t\n<>]/))) return 0
         if (c == "`" || (c == "$" && C[i+1] == "(")) {
-            if (c == "`") j = shell_subst_end(s, i + 1, "`", C, next_depth)
-            else j = shell_subst_end(s, i + 2, ")", C, next_depth)
+            if (c == "`") j = shell_subst_end(s, i + 1, "`", C, next_depth, heredoc_at)
+            else j = shell_subst_end(s, i + 2, ")", C, next_depth, heredoc_at)
             if (!j) return 0
             i = j + 1
             continue
@@ -10088,20 +10112,31 @@ function shell_subst_end(s, i, kind, C, heredoc_depth,    n, c, st, dep, j, SQ, 
     return 0
 }
 
-function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_at,   n, i, c, cur, q, cnt, op, C, SQ, DQ, endpos) {
+function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_at, scope,   n, i, c, cur, q, cnt, op, C, SQ, DQ, endpos, word_start, body_start, groups, level) {
     SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
     n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
     while (i <= n) {
         c = C[i]
+        if (heredoc_at && cur == "" && q == "") word_start = i
         if (heredoc_at && q == "" && c == "$" && C[i+1] == SQ) {
             q = "ansi"; cur = cur c SQ; i += 2; continue
         }
         if (heredoc_at && (q == "" || q == DQ) && (c == "`" || (c == "$" && C[i+1] == "("))) {
-            # Keep substitutions within their word. Only their position as a
-            # command word can make the receiver dynamic.
-            if (c == "`") endpos = shell_subst_end(s, i + 1, "`", C, 1)
-            else endpos = shell_subst_end(s, i + 2, ")", C, 1)
+            body_start = i + (c == "$" ? 2 : 1)
+            endpos = shell_subst_end(s, body_start, (c == "`" ? "`" : ")"), C, 1, heredoc_at)
             if (!endpos) return -1
+            if (i < heredoc_at && heredoc_at < endpos) {
+                if (c == "$" && C[body_start] == "(") return -1  # arithmetic expansion
+                scope["body"] = body_start
+                scope["end"] = endpos
+                scope["word"] = word_start
+                scope["replacement"] = substr(s, word_start, i - word_start) "$dynamic"
+                if (cur ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                    scope["var"] = cur
+                    sub(/=.*/, "", scope["var"])
+                }
+                return -1
+            }
             cur = cur "$dynamic"
             i = endpos + 1
             continue
@@ -10126,6 +10161,23 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_a
             i++; continue
         }
         if (heredoc_at && c == "#" && cur == "") break
+        if (heredoc_at && i <= heredoc_at) {
+            # Track only groups that still enclose the redirection. Parentheses
+            # in completed commands cannot affect this reader.
+            if (c == "(") {
+                level++
+                groups[level] = (cur == "" && (!cnt || typ[cnt] == "s") && C[i+1] != "(") ? i : 0
+            } else if (c == ")" && level) level--
+            else if (i == heredoc_at && level) {
+                endpos = shell_subst_end(s, i + 2, ")", C, 1, heredoc_at)
+                if (!groups[level] || !endpos) return -1
+                scope["word"] = groups[level]
+                scope["body"] = groups[level] + 1
+                scope["end"] = endpos
+                scope["replacement"] = ":"
+                return -1
+            }
+        }
         if (redirections && (c == "<" || c == ">" || (c == "&" && C[i+1] == ">"))) {
             if (cur != "" && (c == "&" || (cur !~ /^[0-9]+$/ && cur !~ /^\{[A-Za-z_][A-Za-z0-9_]*\}$/))) {
                 cnt++; tok[cnt] = cur; typ[cnt] = "w"

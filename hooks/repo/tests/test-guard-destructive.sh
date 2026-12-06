@@ -10895,6 +10895,13 @@ wc949 allow "cat <<'EOF'; stamp=\$(date +%F)" 'level > threshold'
 wc949 allow "<<'EOF'" 'level > threshold'
 wc949 allow "V=/x <<'EOF'" 'level > threshold'
 wc949 allow ": <<'EOF'" 'level > threshold'
+# The closing parenthesis may follow the terminator or finish the opener.
+wc949 allow "count=\$(wc -l <<'EOF'" 'level > threshold' $'EOF\n)\nprintf \'%s\\n\' "$count"'
+wc949 allow "lines=\$(cat -n <<'EOF'" 'level > threshold' $'EOF\n)\nprintf \'%s\\n\' "$lines"'
+wc949 allow "(cat <<'EOF'" 'level > threshold' $'EOF\n)'
+wc949 allow "(:; cat <<'EOF')" 'level > threshold'
+wc949 allow "(python3 - <<'EOF')" 'print(2 > 1)'
+wc949 allow "value=\$(python3 - <<'EOF'" 'print(2 > 1)' $'EOF\n)'
 # ---- (g) The fail-closed tail (loom#5226) still holds where it was meant to:
 # ---- a command word that resolves to no name keeps its body visible.
 wc949 deny "\$SHELL <<'EOF'" "$_wc949_live"
@@ -10962,10 +10969,25 @@ none => V=/x <<'EOF'
 none => : <<'EOF'
 shell => <<'EOF' | bash
 unresolvable => cat <<'EOF' |
-none => gh pr comment 1 --body "$(cat <<'EOF'
-none => gh pr comment 1 --body "$(cat <<'EOF' # prose
-shell => eval "$(cat <<'EOF'
-shell => eval "$(cat <<'EOF' # script
+none => gh pr comment 1 --body "$(cat <<'EOF'\n)"
+none => gh pr comment 1 --body "$(cat <<'EOF' # prose\n)"
+shell => eval "$(cat <<'EOF'\n)"
+shell => eval "$(cat <<'EOF' # script\n)"
+none => count=$(wc -l <<'EOF'\n)
+none => (cat <<'EOF'\n)
+none => (:; cat <<'EOF')
+none => (printf '%s' "${HOME}"); cat <<'EOF'
+none => (cat <<'EOF') | wc -l
+none => count=$(wc -l <<'EOF')
+structured => (python3 - <<'EOF')
+structured => result=$(python3 - <<'EOF'\n)
+shell => result=$(bash <<'EOF'\n)
+shell => (cat <<'EOF') | bash
+shell => (cat <<'EOF'\n) | bash
+shell => eval "$(cat -n <<'EOF'\n)"
+shell => data=$(cat -n <<'EOF'\n)\neval "$data"
+unresolvable => ("$INTERP" <<'EOF')
+unresolvable => (cat) <<'EOF'
 shell => cat <<'EOF' | sudo -u nobody bash
 unresolvable => $SHELL <<'EOF'
 unresolvable => $(which bash) <<'EOF'
@@ -10983,10 +11005,15 @@ if grep -q '^function interpreter_opener_kind(' "$_c949_fns" && grep -q '^functi
             want = substr($0, 1, p - 1)
             if (want == "none") want = ""
             line = substr($0, p + 4)
-            got = interpreter_opener_kind(line, index(line, "<<"))
-            if (got != want) printf "  want=[%s] got=[%s] <- %s\n", want, got, substr($0, p + 4)
-            delim = heredoc_delim_at(line, index(line, "<<"))
-            input = line "\nfixture\n" delim
+            # A literal \n separates the opener from lines after the delimiter.
+            nl = index(line, "\\n")
+            opener = nl ? substr(line, 1, nl-1) : line
+            rest = nl ? substr(line, nl) : ""
+            gsub(/\\n/, "\n", rest)
+            delim = heredoc_delim_at(opener, index(opener, "<<"))
+            input = opener "\nfixture\n" delim rest
+            got = interpreter_opener_kind(opener rest, index(opener, "<<"), input)
+            if (got != want) printf "  want=[%s] got=[%s] <- %s\n", want, got, line
             masked = mask_heredoc_bodies_selective(input, 1, input)
             visible = index(masked, "\nfixture\n") > 0
             if (visible != (want == "shell" || want == "unresolvable"))
