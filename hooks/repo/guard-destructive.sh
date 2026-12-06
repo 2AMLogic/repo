@@ -10003,16 +10003,24 @@ function shell_unquote(tok,   out, i, n, c, q) {
 # SINGLE quotes is skipped: bash performs no expansion there at all, the same
 # floor strip_literal_text() records for its own single-quote carve-out.
 # Unbalanced/unterminated spans are left verbatim (fail-closed).
-function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
-    out = ""; n = length(s); i = 1; q = ""
+# An ANSI-C string (#990) is skipped the same way: nothing expands inside one,
+# and a backslash escapes the next byte, so an escaped quote does not end it.
+function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner, ansi) {
+    out = ""; n = length(s); i = 1; q = ""; ansi = "ansi-c"
     while (i <= n) {
         c = substr(s, i, 1)
+        if (q == ansi) {
+            out = out c
+            if (c == "\\" && i < n) { i++; out = out substr(s, i, 1) }
+            else if (c == SQ) q = ""
+            i++; continue
+        }
         if (q == SQ) { out = out c; if (c == SQ) q = ""; i++; continue }
         if (q == DQ) {
             if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
             if (c == DQ) { out = out c; q = ""; i++; continue }
         } else {
-            if (c == SQ) { q = SQ; out = out c; i++; continue }
+            if (c == SQ) { q = shell_ansi_open(s, i) ? ansi : SQ; out = out c; i++; continue }
             if (c == DQ) { q = DQ; out = out c; i++; continue }
             if (c == "\\") { out = out c; i++; if (i <= n) { out = out substr(s, i, 1); i++ }; continue }
         }
@@ -10048,18 +10056,53 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 # Keep raw words ("w") and command separators ("s") distinct. Argument
 # consumers can also request redirection operators ("r") to skip their operands.
 # The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
+#
+# This string is also part of the awk program resolve_primary_mutations() runs,
+# so its shell_ansi_open() is the ONE opener rule every quote tracker of both
+# lexer families asks (shell_lex, shell_extract_subst, and the PCM qsplit,
+# mask_ws, pcm_close, pcm_bodies and pcm_parens).
 _SHELL_LEX_AWK='
-function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt, op, C) {
-    n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
+# At an unquoted single quote, an odd run of unescaped dollars opens an
+# ANSI-C string. Pairs of dollars are PID parameters. Unquoted backslash-
+# newline pairs disappear before Bash checks adjacency, including between
+# the last dollar and the quote. A longer backslash run before a newline
+# leaves a literal backslash or a real newline, both of which end the run.
+function shell_ansi_open(s, i,   j, c, dollars, bs) {
+    for (j = i - 1; j > 0;) {
+        c = substr(s, j, 1)
+        if (c == "$") { dollars++; j--; continue }
+        if (c == "\n" && j >= 2 && substr(s, j - 1, 1) == "\\" &&
+            (j == 2 || substr(s, j - 2, 1) != "\\")) { j -= 2; continue }
+        break
+    }
+    if (!dollars) return 0
+    # An odd backslash run escapes the first dollar, excluding it from the count.
+    for (; j > 0 && substr(s, j, 1) == "\\"; j--) bs++
+    return (dollars - bs % 2) % 2 == 1
+}
+function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt, op, ansi, C) {
+    n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0; ansi = "ansi-c"
     while (i <= n) {
         c = C[i]
+        if (q == ansi) {
+            # ANSI-C string (#990): a backslash escapes the next byte, even a
+            # quote, so only an unescaped single quote ends it. The bytes are
+            # kept raw; shell_ansi_open() above says which dollar opened it.
+            cur = cur c
+            if (c == "\\" && i < n) { i++; cur = cur C[i] }
+            else if (c == SQ) q = ""
+            i++; continue
+        }
         if (q != "") {
             cur = cur c
             if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
             if (c == q) q = ""
             i++; continue
         }
-        if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
+        if (c == SQ || c == DQ) {
+            q = (c == SQ && shell_ansi_open(s, i)) ? ansi : c
+            cur = cur c; i++; continue
+        }
         if (c == "\\") {
             # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
             # the word continues, so `git \<newline>  read-tree` is the same
@@ -15705,6 +15748,9 @@ index_mutation_unisolated() {
 # operator-recording qsplit(), #6968/#8025/#8211/#16267 mask_ws(), and cmd_is_prefix().
 # Kept scoped to PCM so Repo Skills' shared _QSPLIT_AWK / _MASKWS_AWK contracts
 # (subst_inner / QS_MARK) remain untouched.
+# Where an ANSI-C string ($'...') starts is the one question both quote trackers
+# share with the rest of that awk program (#990): they ask shell_ansi_open()
+# from _SHELL_LEX_AWK, which resolve_primary_mutations() prepends as well.
 _PCM_LEX_AWK='
 function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C) {
     SQ = sprintf("%c", 39)   # single quote
@@ -15716,6 +15762,28 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
     i = 1
     while (i <= n) {
         c = C[i]
+        if (c == SQ && shell_ansi_open(s, i)) {
+            # ANSI-C STRING (#990). A backslash escapes the next byte, even a
+            # quote, so an escaped quote is data: the string ends at the first
+            # quote the backslash parity leaves unescaped. Read with the
+            # ordinary single-quote rule the escaped quote ended the span, the
+            # real close opened a phantom one, and everything up to the next
+            # unrelated quote -- separators and a whole command included -- was
+            # copied as inert data. Nothing expands inside the string, so it is
+            # copied whole like any other inert span. Unterminated on this line
+            # (it may run on past a physical line): fall through exactly like an
+            # unterminated quote below, with the separators after it live.
+            j = i + 1
+            while (j <= n && C[j] != SQ) {
+                if (C[j] == "\\") j++
+                j++
+            }
+            if (j <= n) {
+                out = out substr(s, i, j - i + 1)
+                i = j + 1
+                continue
+            }
+        }
         if (c == DQ || c == SQ) {
             qc = c
             ci = 0
@@ -15956,8 +16024,8 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
     out = ""
     n = split(s, C, "")    # C[i] is character i of s (#16267)
     i = 1
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
-    esc = 0    # previous byte was an unescaped backslash (mode 0/2 only, #8025)
+    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C string
+    esc = 0    # previous byte was an unescaped backslash (mode 0/2/3 only, #8025)
     btick = 0  # inside an unquoted `...` command substitution (#8211)
     while (i <= n) {
         c = C[i]
@@ -15988,7 +16056,8 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
             # must stay a plain literal byte there and must never suppress
             # the next quote-close check -- nor disturb the #6968
             # embedded-apostrophe idiom detected in the mode==1 branch below.
-            # mask_gt() states and implements this identically.
+            # mask_gt() states and implements this identically. In an ANSI-C
+            # string (mode == 3) it does escape the next byte.
             esc = 1
             out = out c
             i++
@@ -15999,7 +16068,15 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
             # literal data (#8211 -- see the header above for the measured
             # fail-OPEN and for why the direction is not free).
             if (c == "`") { btick = 1 - btick; out = out c; i++; continue }
-            if (c == SQ && !btick) { mode = 1; out = out c; i++; continue }
+            # ANSI-C string (#990): mode 3 below ends it at its real close.
+            # Read the ordinary way the escaped quote ended the span, the real
+            # close opened a new one, and every space up to the next unrelated
+            # quote was masked -- the rest of the segment became ONE word with
+            # the string, and no command word was found in it.
+            if (c == SQ && !btick) {
+                mode = shell_ansi_open(s, i) ? 3 : 1
+                out = out c; i++; continue
+            }
             if (c == DQ && !btick) { mode = 2; out = out c; i++; continue }
             out = out c
             i++
@@ -16030,6 +16107,16 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
                 }
                 mode = 0; out = out c; i++; continue
             }
+            if (c == " ") { out = out SPMASK; i++; continue }
+            if (c == "\t") { out = out TABMASK; i++; continue }
+            out = out c
+            i++
+            continue
+        }
+        if (mode == 3) {
+            # ANSI-C string: the esc branch above took every backslash pair,
+            # escaped quotes included, so only an unescaped quote ends it.
+            if (c == SQ) { mode = 0; out = out c; i++; continue }
             if (c == " ") { out = out SPMASK; i++; continue }
             if (c == "\t") { out = out TABMASK; i++; continue }
             out = out c
@@ -16221,6 +16308,9 @@ resolve_primary_mutations() {
     # backquote closing an old-style span -- there the first unescaped
     # backquote ends it and quote characters inside carry no meaning.
     # 0 = unterminated in s.
+    # An ANSI-C string in the body is tracked too (#990): read as an ordinary
+    # quoted span, its escaped quote ended the span early and a paren the
+    # string holds passed for the closing delimiter.
     # s is walked by index into C, the per-character array of s that the
     # caller built with split(s, C, ""), passed by reference and never
     # rebuilt here: the recursive calls below run on the same s. Not
@@ -16230,6 +16320,13 @@ resolve_primary_mutations() {
         while (i <= n) {
             c = C[i]
             if (st == SQ) { if (c == SQ) st = ""; i++; continue }
+            if (st == "A") {
+                # ANSI-C quoting: a backslash escapes the next character, even a quote.
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) st = ""
+                i++
+                continue
+            }
             if (c == "\\") { i += 2; continue }
             if (kind == "`") {
                 if (c == "`") return i
@@ -16243,7 +16340,7 @@ resolve_primary_mutations() {
                 i++
                 continue
             }
-            if (c == SQ) { st = SQ; i++; continue }
+            if (c == SQ) { st = shell_ansi_open(s, i) ? "A" : SQ; i++; continue }
             if (c == DQ) { st = DQ; i++; continue }
             if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
             if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
@@ -16326,8 +16423,7 @@ resolve_primary_mutations() {
             }
             if (c == "\\") { i += 2; continue }
             if (mode == 1) {
-                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
-                if (st == "" && c == SQ) { st = SQ; i++; continue }
+                if (st == "" && c == SQ) { st = shell_ansi_open(s, i) ? "A" : SQ; i++; continue }
                 if (c == DQ) { st = (st == DQ) ? "" : DQ; i++; continue }
                 if (st == "" && c == "<" && i + 2 <= n && (C[i] C[i + 1] C[i + 2]) == "<<<") { i += 3; continue }
                 if (st == "" && c == "<" && i + 1 <= n && (C[i] C[i + 1]) == "<<") {
@@ -16447,20 +16543,18 @@ resolve_primary_mutations() {
             c = C[i]
             if (mode != 2 && st == SQ) { if (c == SQ) st = ""; continue }
             if (mode != 2 && st == "A") {
-                if (c == "\\") { i += 2; continue }
+                if (c == "\\") { i++; continue }
                 if (c == SQ) st = ""
-                i++
                 continue
             }
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { i++; continue }
             if (c == "`") { j = pcm_close(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
             if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = pcm_close(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
             if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (mode != 2) {
                 if (st == DQ) { if (c == DQ) st = ""; continue }
-                if (c == SQ) { st = SQ; continue }
+                if (c == SQ) { st = shell_ansi_open(t, i) ? "A" : SQ; continue }
                 if (c == DQ) { st = DQ; continue }
-                if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
             }
             if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (c == "(") PCM_PO++

@@ -10148,6 +10148,86 @@ assert_allow "gitReadTree: removing an unrelated export preserves the index for 
 assert_deny "gitReadTree: git uses the real index after export -n GIT_INDEX_FILE" \
     "export GIT_INDEX_FILE=/tmp/i; export -n GIT_INDEX_FILE; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
 
+# --- #990: an ANSI-C string ends at its real close, not at an escaped quote ---
+# `$'a\''` is one word holding a-quote. shell_lex() kept a bare quote state with
+# no escape rule inside a single-quoted span: the escaped quote closed the span,
+# the real close opened a new one, and the rest of the line -- the git
+# invocation included -- became part of that word. shell_extract_subst() read
+# the same span the same way, so a substitution behind it was not looked at.
+# These printf inputs have four words in Bash. In the ordinary-quote cases
+# the backslash is data and the next quote closes the word before "tail".
+# Pass the exact bytes through ENVIRON (awk -v would interpret the escapes).
+RT_LITERAL_DOLLAR='\$'
+RT_CONT=$'\\\n'
+rt_lexer=$(sed -n "/^_SHELL_LEX_AWK='$/,/^'$/p" "$GUARD" | sed '1d;$d')
+for rt_args in \
+    "\$\$'ab\\' tail" \
+    "\$$RT_CONT\$'ab\\' tail" \
+    "\$$RT_CONT$RT_CONT\$'ab\\' tail" \
+    "\$\\\\$RT_CONT\$'a\\'b' tail" \
+    "$RT_LITERAL_DOLLAR'ab\\' tail" \
+    "$RT_LITERAL_DOLLAR$RT_CONT\$'a\\'b' tail" \
+    "\$$RT_CONT'a\\'b' tail"; do
+    TOTAL=$((TOTAL + 1))
+    rt_count=$(LEX_INPUT="printf %s $rt_args" awk "$rt_lexer"'
+        BEGIN {
+            SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+            print shell_lex(ENVIRON["LEX_INPUT"], words, types)
+        }')
+    if [[ $rt_count == 4 ]]; then
+        PASS=$((PASS + 1)); printf '  %bPASS%b: lexer counts four words in printf %%s %q\n' "$GREEN" "$NC" "$rt_args"
+    else
+        FAIL=$((FAIL + 1)); printf '  %bFAIL%b: lexer counted %s words, expected four in printf %%s %q\n' "$RED" "$NC" "$rt_count" "$rt_args"
+    fi
+done
+RT_ANSI="\$'a\\''"   # the six bytes $ ' a \ ' '
+assert_ask "gitReadTree: an ANSI-C string with an escaped quote does not hide git (default ask)" \
+    "$RT_ANSI ; git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree: ... with a trailing quoted word" \
+    "$RT_ANSI ; git read-tree HEAD; echo 'y'" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree: ... an escaped quote in mid-string" \
+    "\$'a\\'b' ; git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree: ... a substitution behind the string is still scanned" \
+    "$RT_ANSI ; echo \"\$(git read-tree HEAD)\"" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree: ... a PID before the quote leaves an ordinary quoted word, so git runs" \
+    "\$\$'a\\' ; git read-tree HEAD; echo 'y'" "$RT_DEFAULT_REPO"
+assert_deny "gitReadTree deny: an ANSI-C string with an escaped quote does not hide git" \
+    "$RT_ANSI ; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: ... with a trailing quoted word" \
+    "$RT_ANSI ; git read-tree HEAD; echo 'y'" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: ... an escaped quote in mid-string" \
+    "\$'a\\'b' ; git read-tree HEAD" "$RT_LOOM_DENY_REPO"
+# The report names the environment override for the deny tier. It is the same
+# toggle as the config tier above and outranks it.
+assert_deny_env "gitReadTree REPO_GUARD_GIT_READ_TREE=deny: an ANSI-C string with an escaped quote does not hide git" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "$RT_ANSI ; git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_deny_env "gitReadTree REPO_GUARD_GIT_READ_TREE=deny: ... with a trailing quoted word" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "$RT_ANSI ; git read-tree HEAD; echo 'y'" "$RT_DEFAULT_REPO"
+assert_deny_env "gitReadTree REPO_GUARD_GIT_READ_TREE=deny: ... an escaped quote in mid-string" \
+    "REPO_GUARD_GIT_READ_TREE=deny" "\$'a\\'b' ; git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_deny "gitReadTree deny: ... a substitution behind the string is still scanned" \
+    "$RT_ANSI ; echo \"\$(git read-tree HEAD)\"" "$RT_LOOM_DENY_REPO"
+assert_deny "gitReadTree deny: ... a PID before the quote leaves an ordinary quoted word, so git runs" \
+    "\$\$'a\\' ; git read-tree HEAD; echo 'y'" "$RT_LOOM_DENY_REPO"
+
+# Controls: these verdicts predate #990 and must not move.
+assert_allow "gitReadTree control: an isolated index still allows an ANSI-C argument" \
+    "GIT_INDEX_FILE=/tmp/i git read-tree $RT_ANSI" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree control: a mention inside an ANSI-C string is inert" \
+    "echo \$'git read-tree HEAD'" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree control: inside double quotes the bytes are literal" \
+    "echo \"$RT_ANSI\"" "$RT_LOOM_DENY_REPO"
+assert_allow "gitReadTree control: a PID before the quote keeps the command inside the quoted word" \
+    "\$\$'a\\'' ; git read-tree HEAD; echo 'y" "$RT_LOOM_DENY_REPO"
+assert_ask "gitReadTree control: an ordinary quoted word before git" \
+    "'a\\' ; git read-tree HEAD; echo 'y'" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree control: a benign ANSI-C string before git" \
+    "\$'a\\\\' ; git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_ask "gitReadTree control: an escaped dollar is an ordinary quoted word before git" \
+    "$RT_LITERAL_DOLLAR'ab' ; git read-tree HEAD" "$RT_DEFAULT_REPO"
+assert_allow "gitReadTree control: an escaped dollar leaves the next quoted example inert" \
+    "printf %s $RT_LITERAL_DOLLAR'ab\\' '; git read-tree HEAD; '" "$RT_DEFAULT_REPO"
+
 # Default ask preserved when unconfigured, null, malformed, or given an off/allow value.
 assert_ask "gitReadTree default(ask): bare git read-tree asks" \
     "git read-tree" "$RT_DEFAULT_REPO"
