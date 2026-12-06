@@ -11703,12 +11703,157 @@ extract_write_targets() {
         }
         varmap[vname] = vval
     }
+    # repo#944: extract every outermost live `<(...)` / `>(...)` process
+    # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
+    # (and recording `ps_owned[id] = 1`) while replacing its span in the
+    # returned outer string with `<(PSMARK id PSMARK)` / `>(PSMARK id PSMARK)`.
+    # The enclosing segment stays intact (no trailing `)` glued to inner paths,
+    # no `;`/`|` inside `<(...)` tearing the outer segment), and each inner
+    # body is judged as its own segment stream in the enclosing segment-s cwd
+    # and variable environment. Nested process substitutions stay verbatim
+    # inside `q_text[id]` and are extracted in turn when `id` is popped.
+    #
+    # Quoting rules follow bash: `<(` / `>(` is live ONLY when unquoted at its
+    # own shell level (top level, or inside an unquoted region of `$(...)`,
+    # backticks, or an enclosing process substitution). Inside single quotes,
+    # ANSI-C `$SQ...SQ` quotes, or double quotes, `<(` and `>(` are literal
+    # data -- unlike `$(` and backticks, which still expand inside double
+    # quotes and open a fresh unquoted level of their own. Inside plain single
+    # quotes backslashes are literal, so the next SQ always closes the span.
+    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
+        if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
+        n = split(s, C, "")
+        split("", kind)
+        split("", qs)
+        qs[0] = ""
+        dep = 0
+        ps_dep = 0
+        ps_op = ""
+        ps_start = 0
+        out_start = 1
+        out = ""
+        i = 1
+        while (i <= n) {
+            c = C[i]
+            inq = qs[dep]
+            # Plain single-quoted span: backslash is literal; next SQ closes.
+            if (inq == SQ) {
+                if (c == SQ) qs[dep] = ""
+                i++
+                continue
+            }
+            # ANSI-C `$SQ...SQ` span: backslash escapes SQ; no substitutions expand.
+            if (inq == "A") {
+                if (c == SQ && !bs_escaped(s, i)) qs[dep] = ""
+                i++
+                continue
+            }
+            # Backtick span closes at the next unescaped backtick regardless of
+            # inner quoting (matching subst_depth()).
+            if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
+                qs[dep] = ""
+                dep--
+                i++
+                continue
+            }
+            # Double-quoted span: only `$(` and backticks open a nested level;
+            # `<(` and `>(` remain literal data.
+            if (inq == DQ) {
+                if (!bs_escaped(s, i)) {
+                    if (c == DQ) { qs[dep] = ""; i++; continue }
+                    if (c == "$" && i < n && C[i + 1] == "(") {
+                        dep++; kind[dep] = "P"; qs[dep] = ""
+                        i += 2; continue
+                    }
+                    if (c == BQ) {
+                        dep++; kind[dep] = "B"; qs[dep] = ""
+                        i++; continue
+                    }
+                }
+                i++
+                continue
+            }
+            # Unquoted at current depth.
+            if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
+                if (c == "$" && i < n && C[i + 1] == SQ) {
+                    qs[dep] = "A"; i += 2; continue
+                }
+                if (c == SQ || c == DQ) {
+                    qs[dep] = c; i++; continue
+                }
+                if (c == "$" && i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "P"; qs[dep] = ""
+                    i += 2; continue
+                }
+                if (c == BQ) {
+                    dep++; kind[dep] = "B"; qs[dep] = ""
+                    i++; continue
+                }
+                if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "S"; qs[dep] = ""
+                    if (ps_dep == 0) {
+                        out = out substr(s, out_start, i - out_start)
+                        ps_dep = dep
+                        ps_op = c
+                        ps_start = i + 2
+                    }
+                    i += 2; continue
+                }
+                if (c == "(" && dep > 0) {
+                    dep++; kind[dep] = "p"; qs[dep] = ""
+                    i++; continue
+                }
+                if (c == ")" && dep > 0 && kind[dep] != "B") {
+                    if (dep == ps_dep) {
+                        dep--
+                        ps_dep = 0
+                        ps_body = substr(s, ps_start, i - ps_start)
+                        if (ps_body !~ /^[ \t\n]*$/) {
+                            id = ++q_tail
+                            q_text[id] = ps_body
+                            q_cwd[id] = curcwd
+                            q_vm_n[id] = 0
+                            ps_owned[id] = 1
+                            out = out ps_op "(" PSMARK id PSMARK ")"
+                        } else {
+                            out = out ps_op "()"
+                        }
+                        out_start = i + 1
+                    } else {
+                        dep--
+                    }
+                    i++; continue
+                }
+            }
+            i++
+        }
+        # Unclosed `<(` or `>(`: fail closed by queuing whatever was captured.
+        if (ps_dep > 0) {
+            ps_body = substr(s, ps_start)
+            if (ps_body !~ /^[ \t\n]*$/) {
+                id = ++q_tail
+                q_text[id] = ps_body
+                q_cwd[id] = curcwd
+                q_vm_n[id] = 0
+                ps_owned[id] = 1
+                out = out ps_op "(" PSMARK id PSMARK ")"
+            } else {
+                out = out ps_op "()"
+            }
+        } else {
+            out = out substr(s, out_start)
+        }
+        return out
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
         # carries as a separator, so one head is told from the next even when
         # a head holds an embedded newline.
         HSEP = sprintf("%c", 30)
+        # Process-substitution placeholder tag (repo#944): EOT, stripped before
+        # masking so it never reaches tokens or emitted write targets.
+        PSMARK = sprintf("%c", 4)
         DQ = sprintf("%c", 34)
         SQ = sprintf("%c", 39)
         # Backtick — legacy command substitution. dequote_expandable()
@@ -11732,6 +11877,31 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
+        # repo#944: process the outer command buffer first, then each queued
+        # `<(...)` / `>(...)` process-substitution body in its own subshell
+        # (inheriting the enclosing segment-s cwd and varmap, with fresh
+        # control-flow state so changes inside one subshell never leak).
+        q_head = 1
+        q_tail = 1
+        q_text[1] = buf
+        q_cwd[1] = startcwd
+        q_vm_n[1] = 0
+        while (q_head <= q_tail) {
+        cur_buf = q_text[q_head]
+        curcwd = q_cwd[q_head]
+        delete varmap
+        vm_n = q_vm_n[q_head]
+        for (vk = 1; vk <= vm_n; vk++) {
+            varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
+        }
+        FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        q_head++
+
+        delete ps_owned
+        ps_before = q_tail
+        out_buf = extract_proc_subst(cur_buf, ps_owned)
+        has_ps = (q_tail > ps_before)
+
         # Quote-aware segmentation (#3755), plus the FIRST command of every
         # `$( … )`/backtick substitution as its own appended segment (repo#439).
         #
@@ -11752,18 +11922,41 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(buf)
-        hbuf = subst_heads(buf, HSEP)
+        qbuf = qsplit(out_buf)
+        hbuf = subst_heads(out_buf, HSEP)
+
         # repo#948: mask `>` inside verified closed `[[ ... ]]`, `(( ... ))`
         # and `$(( ... ))` expressions BEFORE qsplit()/subst_heads(), feeding
         # only the parallel `gbuf` view (exact same lengths and boundaries).
         expr_masked = 0
-        if (index(buf, ">") > 0 && (index(buf, "[[") > 0 || index(buf, "((") > 0)) {
-            abuf = mask_expr_gt(buf)
-            if (abuf != buf) {
+        if (index(out_buf, ">") > 0 && (index(out_buf, "[[") > 0 || index(out_buf, "((") > 0)) {
+            abuf = mask_expr_gt(out_buf)
+            if (abuf != out_buf) {
                 expr_masked = 1
                 aqbuf = qsplit(abuf)
                 ahbuf = subst_heads(abuf, HSEP)
+            }
+        }
+
+        delete seg_ps
+        if (has_ps) {
+            n_raw = split(qbuf, raw_segs, "\n")
+            for (ri = 1; ri <= n_raw; ri++) {
+                tmp = raw_segs[ri]
+                while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
+                    pid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
+                    if (pid in ps_owned) {
+                        seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
+                    }
+                    tmp = substr(tmp, RSTART + RLENGTH)
+                }
+            }
+            gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
+            gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
+            if (expr_masked) {
+                # Keep byte offsets aligned with qbuf and hbuf.
+                gsub(PSMARK "[0-9]+" PSMARK, "", aqbuf)
+                gsub(PSMARK "[0-9]+" PSMARK, "", ahbuf)
             }
         }
 
@@ -11839,6 +12032,20 @@ extract_write_targets() {
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) curcwd = UNK
+            if ((i in seg_ps) && seg_ps[i] != "") {
+                n_sp = split(seg_ps[i], sp_ids, " ")
+                for (sj = 1; sj <= n_sp; sj++) {
+                    pid = sp_ids[sj] + 0
+                    q_cwd[pid] = curcwd
+                    vm_n = 0
+                    for (vk in varmap) {
+                        vm_n++
+                        q_vm_k[pid, vm_n] = vk
+                        q_vm_v[pid, vm_n] = varmap[vk]
+                    }
+                    q_vm_n[pid] = vm_n
+                }
+            }
             kb = FL_EFF
             if (seg == "") continue
             flow_track(seg)
@@ -12110,7 +12317,11 @@ extract_write_targets() {
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (toks[j] ~ /^[0-9]*<[^<]/ || toks[j] ~ /^[0-9]*<<[^ \t]/) {
+                } else if (toks[j] ~ /^[0-9]*<[^<(]/ || toks[j] ~ /^[0-9]*<<[^ \t]/) {
+                    # repo#944: exclude `<(...)` (process substitution is a
+                    # filename operand like `/dev/fd/63`, not an attached stdin
+                    # redirection; `< <(...)` is still consumed by the bare `<`
+                    # branch above).
                     stdin_redir[j] = 1
                 }
             }
@@ -12236,26 +12447,19 @@ extract_write_targets() {
                     if (op != "") print curcwd SEP resolve_var(op)
                     continue
                 }
-                # repo#785: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is process
-                # substitution, not a redirect to a file named `(cmd)`, so the
-                # attached-form test above excludes it. The INNER command is
-                # still judged: `>(tee F)` writes F, so its operands are write
-                # targets. (A bare `>` followed by a separate `(x)` token is
-                # judged as written by the bare-operator branch above.)
-                if (mt ~ /^[0-9]*>>?\(tee$/) {
-                    for (k = j + 1; k <= m; k++) {
-                        if (toks[k] == "" || toks[k] ~ /^-/) continue
-                        op = toks[k]
-                        sub(/\)+$/, "", op)
-                        if (op != "") print curcwd SEP resolve_var(op)
-                        if (toks[k] ~ /\)$/) break
-                    }
-                }
+                # repo#785 / repo#944: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is
+                # process substitution, not a redirect to a file named `(cmd)`,
+                # so the attached-form test above excludes it. Its inner
+                # command (tee, cp, mv, sed -i, mkdir, >, ...) is judged as
+                # its own segment stream via extract_proc_subst() above. (A
+                # bare `>` followed by a separate `(x)` token is still judged
+                # as written by the bare-operator branch above.)
             }
             # repo#600: an unresolvable command word (or a cd behind a group /
             # conditional prefix) leaves every LATER segment with an unknown
             # cwd. Applied after this segment-s own writes were emitted.
             if (pend_unknown) curcwd = UNK
+        }
         }
     }'
 }
