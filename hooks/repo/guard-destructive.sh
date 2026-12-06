@@ -8974,6 +8974,74 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 '
 
 # =============================================================================
+# QUOTE-AWARE STDIN-OPERATOR MASKING (repo#932) -- the `<` twin of mask_gt().
+#
+# Bash recognizes input redirections even when glued to a preceding word.
+# For example, `cp /tmp/src.txt <main><<'EOF'` is
+# `cp /tmp/src.txt <main>` with a heredoc on stdin. extract_write_targets()
+# splits on whitespace only, so that command reached it as ONE token and the
+# operand in front of the opener was judged with the opener bytes appended
+# (repo#932). mask_lt() masks quoted and backslash-escaped `<` bytes.
+# The consumer can then distinguish a process substitution from a redirection
+# by inspecting the byte after each remaining `<`.
+#
+# ONE DELIBERATE DIFFERENCE from mask_gt(). A `\<` is literal filename data
+# (`cp /tmp/src.txt <main>/a\<\<b` names a file called `a<<b`), and the `>`
+# tests are anchored at the START of a token, so mask_gt() never needed to
+# look at an escaped `>`. The cut this mask feeds is a MID-token test, so an
+# escaped `<` must be masked here or `a\<\<b` would be cut at `a\`.
+#
+# Same byte-for-byte contract as mask_gt(): only a `<` is ever replaced, by
+# EOT (0x04), so the masked string keeps the input's length and whitespace
+# positions and splits into identically positioned tokens.
+# =============================================================================
+_MASKLT_AWK='
+function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    MASK = sprintf("%c", 4)   # EOT -- placeholder for a literal "<" (never a real char)
+    out = ""
+    n = length(s)
+    i = 1
+    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (mode == 0) {
+            if (c == "`" && !bs_escaped(s, i)) {
+                backtick = !backtick; inner_quote = ""; out = out c; i++; continue
+            }
+            if (backtick) {
+                if (c == inner_quote && (c == SQ || !bs_escaped(s, i))) inner_quote = ""
+                else if (inner_quote == "" && (c == SQ || c == DQ) && !bs_escaped(s, i)) inner_quote = c
+                out = out (c == "<" && (inner_quote != "" || bs_escaped(s, i)) ? MASK : c)
+                i++; continue
+            }
+            # An escaped quote is literal text, not an opener (#548).
+            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
+            if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
+            out = out (c == "<" && bs_escaped(s, i) ? MASK : c)
+            i++
+            continue
+        }
+        if (mode == 1) {
+            # Single-quoted: only the matching quote ends the span, escaped or
+            # not -- a backslash between S...S is an ordinary literal byte.
+            if (c == SQ) { mode = 0; out = out c; i++; continue }
+            out = out (c == "<" ? MASK : c)
+            i++
+            continue
+        }
+        # mode == 2 (double-quoted): the matching quote ends the span unless it
+        # is backslash-escaped (#548).
+        if (c == DQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
+        out = out (c == "<" ? MASK : c)
+        i++
+    }
+    return out
+}
+'
+
+# =============================================================================
 # QUOTE-AWARE WHITESPACE MASKING (#4934)
 #
 # extract_write_targets() (below) recognizes each write-idiom argument by
@@ -11028,7 +11096,7 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11760,6 +11828,7 @@ extract_write_targets() {
         # stream either, because the outer stream is masked before any head.
         wbuf = mask_ws(qbuf)
         gbuf = mask_gt(wbuf)
+        lbuf = mask_lt(wbuf)
         $0 = qbuf
         nh = split(hbuf, heads, HSEP)
         for (k = 2; k <= nh; k++) {
@@ -11768,16 +11837,19 @@ extract_write_targets() {
             $0 = $0 "\n" HM heads[k]
             wbuf = wbuf "\n" HM hw
             gbuf = gbuf "\n" HM mask_gt(hw)
+            lbuf = lbuf "\n" HM mask_lt(hw)
         }
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
-        # repo#601: peel the separator-kind markers off all three parallel
+        nlt = split(lbuf, lsegs, "\n")
+        # repo#601: peel the separator-kind markers off all four parallel
         # views (same length by construction, so they stay aligned).
         for (i = 1; i <= n; i++) {
             segs[i] = flow_unmark(segs[i]); SK[i] = FL_KIND
             wsegs[i] = flow_unmark(wsegs[i])
             gsegs[i] = flow_unmark(gsegs[i])
+            lsegs[i] = flow_unmark(lsegs[i])
         }
         for (i = 1; i <= n; i++) {
             seg = segs[i]
@@ -11879,6 +11951,11 @@ extract_write_targets() {
             # ORIGINAL toks[] (unmasked) once a real operator is confirmed.
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
+            # A fourth parallel view for the glued-opener split (repo#932,
+            # further down): ltoks[] masks quoted and escaped `<` bytes.
+            # Every remaining `<` has the same index in toks[j].
+            lseg = substr(lsegs[i], stripped + 1)
+            nltoks = split(lseg, ltoks, /[ \t]+/)
 
             # COMMAND-WORD RECOGNITION (repo#600): the shared static
             # recognizer (_CDWORD_AWK) replaces the old literal
@@ -12000,6 +12077,89 @@ extract_write_targets() {
                 continue
             }
 
+            # GLUED STDIN OPENER SPLIT (repo#932). The exclusion below tests
+            # the FIRST bytes of a token, which is right for an opener that
+            # stands apart from its operand (cp /tmp/src.txt MAIN <<EOF) and
+            # for one attached to its own delimiter (<<EOF, quoted or not).
+            # bash also accepts the opener glued to the END of a real
+            # operand, and that word reaches this scan whole (MAIN is the
+            # main checkout; the third line runs with cwd = MAIN):
+            #
+            #     cp /tmp/src.txt MAIN<<EOF      -> cp /tmp/src.txt MAIN
+            #     cp /tmp/src.txt MAIN<in        -> cp /tmp/src.txt MAIN
+            #     tee ./evil.sh<</../../../../../tmp/x
+            #
+            # Each was ALLOWED as a write into the main checkout. The first
+            # two were judged as MAIN<<EOF / MAIN<in, which sits neither at
+            # nor under the checkout root (the byte after the root is `<`,
+            # not `/`); the third normalized across the `<` to /tmp/x. The
+            # last-operand idioms (cp/mv/ln/install) were hit the same way,
+            # and so was every redirect target (echo x
+            # >f<</../../../../../tmp/x, judged from the checkout cwd).
+            # repo#917 pinned this spelling on the claim that it "costs at
+            # most a false deny and never hides the operand"; that claim was
+            # wrong, and this split replaces it.
+            #
+            # The token is cut at its first input redirection. Process
+            # substitutions already have their bodies queued for scanning.
+            # Their `<()` placeholders stay in the word. The leading bytes
+            # up to the redirection stay where they are as a scanned
+            # operand, and the rest is inserted AFTER them as its own token,
+            # where the exclusion below reads it exactly like an attached
+            # opener -- or, when it is only the bare operator (MAIN<< EOF),
+            # lets it consume the next token as its delimiter. Nothing is
+            # dropped, so a cut can only ever EXPOSE an operand:
+            #
+            #   - a `<` that is quoted or backslash-escaped is not in
+            #     ltoks[], so a `<<` in double quotes, in single quotes or
+            #     behind a backslash all stay one filename (MAIN/a<<b in
+            #     each of those spellings);
+            #   - a token that BEGINS with the opener, or with an all-digit
+            #     run before it (2<in -- bash reads the digits as the fd
+            #     number, an IO_NUMBER, not as a word: cp a 123<in has one
+            #     operand), is left whole for the exclusion below. Cutting
+            #     2<in into 2 + <in would hand cp/mv a phantom last operand
+            #     that displaces the real destination.
+            #
+            # toks[] and mtoks[] are rewritten together (a cut is the same
+            # byte offset in both, since every view is byte-for-byte the same
+            # length), and a token only ever maps to one or two entries, so
+            # the rewrite overwrites every old index and `m` grows.
+            gl_n = 0
+            for (j = 1; j <= m; j++) {
+                gl_p = match(ltoks[j], /<([^(]|$)/)
+                gl_off = 1
+                if (gl_p > 1 && substr(toks[j], 1, gl_p - 1) ~ /[^0-9]/) {
+                    gl_t[++gl_n] = substr(toks[j], 1, gl_p - 1)
+                    gl_m[gl_n] = substr(mtoks[j], 1, gl_p - 1)
+                    gl_off = gl_p
+                }
+                # A later input redirection glued behind the first one
+                # (tee<a.txt< b.txt: stdin from a.txt, then from b.txt) is
+                # cut the same way, so each opener reaches the exclusion
+                # below as its own token and consumes its own filename.
+                # The remainder is scanned after its leading fd digits and
+                # opener run (<, <<, <<-, <<<).
+                while (gl_p > 0) {
+                    gl_rl = substr(ltoks[j], gl_off)
+                    gl_s = 1
+                    while (substr(gl_rl, gl_s, 1) ~ /[0-9]/) gl_s++
+                    while (substr(gl_rl, gl_s, 1) == "<") gl_s++
+                    gl_q = match(substr(gl_rl, gl_s), /<([^(]|$)/)
+                    if (gl_q == 0) break
+                    gl_c = gl_s + gl_q - 1
+                    gl_t[++gl_n] = substr(toks[j], gl_off, gl_c - 1)
+                    gl_m[gl_n] = substr(mtoks[j], gl_off, gl_c - 1)
+                    gl_off += gl_c - 1
+                }
+                gl_t[++gl_n] = substr(toks[j], gl_off)
+                gl_m[gl_n] = substr(mtoks[j], gl_off)
+            }
+            if (gl_n != m) {
+                for (j = 1; j <= gl_n; j++) { toks[j] = gl_t[j]; mtoks[j] = gl_m[j] }
+                m = gl_n
+            }
+
             # STDIN-REDIRECTION EXCLUSION (#5369) -- `<` is a redirection
             # operator, never a write-target operand, so neither it nor the
             # file it reads FROM may be scanned as a write target by the
@@ -12055,13 +12215,10 @@ extract_write_targets() {
             # MID-token inside a quoted span; these patterns only ever look at
             # the first bytes of a token, so that case cannot arise.)
             #
-            # Deliberately NOT matched (repo#917): an opener glued to the END
-            # of a real operand (`tee x<<EOF`). The whole word stays a
-            # scanned target -- the operand plus the opener bytes, judged on
-            # the leading bytes of that operand -- so that spelling costs at
-            # most a false deny and never hides the operand; splitting it
-            # would need a quote-aware `<` mask, since a `<<` inside a quoted
-            # filename is literal data.
+            # An opener GLUED to the end of a real operand (`tee x<<EOF`) is
+            # not matched here: it was split off just above (GLUED STDIN
+            # OPENER SPLIT, repo#932), so the operand and the opener reach
+            # this loop as two tokens and the opener takes the attached form.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
