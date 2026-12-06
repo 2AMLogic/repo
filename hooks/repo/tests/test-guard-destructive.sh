@@ -4834,6 +4834,280 @@ assert_allow "write-confinement (#625, cwd=worktree): cd <missing> && relative w
 assert_allow "write-confinement (#625, cwd=main): cd <missing> && relative write keeps today's decision" \
     "cd /nonexistent-xyz && echo hi > out.log" "$WTC_MAIN"
 
+# repo#957: a literal cd that is the FIRST command of a plain subshell or
+# brace group is a straight-line cd whose scope is the group. Before, the
+# group opener alone made the cwd UNKNOWN and every relative write of the
+# command failed closed -- including `( cd "$D" && make > build.log )`, the
+# ordinary way to run a step in a scratch directory without touching the
+# session cwd. The write is now judged from the directory the group reached:
+#   - a subshell never changes the directory of the shell that started it:
+#     the state on entry is put back when it closes;
+#   - a brace group keeps what its body reached in the current shell, and
+#     when the next command needs the group to have succeeded (and the group
+#     status is the opening cd own status) only the successful directory can
+#     still be current;
+#   - after a `;`-joined opening cd the next command runs whether the cd
+#     succeeded or not, so the write is judged from the destination AND from
+#     the directory the group was entered from: allow only when both are
+#     permitted, deny when either is protected or cannot be classified;
+#   - containment is unchanged: a group that reaches the primary checkout
+#     denies by the ordinary rule.
+# Every shape the scan cannot scope stays UNKNOWN exactly as before: an
+# or-list on either side of the group, a reserved word or `!`, a disguised
+# cd spelling, a redirection on the cd, an unprovable operand, `case` in the
+# body, a redirection behind the closer. Commands only ever reach the hook as
+# JSON; nothing is executed.
+_NL957=$'\n'
+_U957="worktree-write-confinement-unknown-cwd"
+_C957="worktree-write-confinement"
+_V957="worktree-write-confinement-unresolved-var"
+for _c957 in "$WTC_MAIN" "$WTC_WT"; do
+    _w957="main"; [[ "$_c957" == "$WTC_WT" ]] && _w957="worktree"
+    # ---- the scratch examples from the issue, and their grouped controls.
+    assert_allow "write-confinement (#957, cwd=$_w957): ( cd /tmp && redirect )" \
+        '( cd /tmp && echo x > out.txt )' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): (cd /tmp && redirect), glued opener and closer" \
+        '(cd /tmp && echo hi > out.log)' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): mkdir && ( cd dir && redirect )" \
+        'mkdir -p /tmp/loom-957-x && ( cd /tmp/loom-957-x && echo x > out.txt )' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): { cd /tmp && redirect; }" \
+        '{ cd /tmp && echo x > out.txt; }' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): two writes inside the subshell" \
+        '( cd /tmp && echo x > out.txt && echo y > out2.txt )' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): every write idiom is judged from /tmp" \
+        '( cd /tmp && touch a.txt && mkdir -p d/e && cp /etc/hostname c.txt && sed -i s/a/b/ d/e && echo hi | tee t.log )' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): the subshell as a pipeline stage" \
+        '( cd /tmp && echo x > out.txt ) | cat' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): the subshell as a background job" \
+        '( cd /tmp && echo x > out.txt ) &' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): ( cd <wt> && redirect )" \
+        "( cd $WTC_WT && echo hi > out.log )" "$_c957"
+    # The repo#597 single-cd proof follows the cd into the subshell.
+    assert_allow "write-confinement (#957, cwd=$_w957): mktemp -d; ( cd \$D && redirect )" \
+        'D=$(mktemp -d); ( cd $D && echo hi > out.log )' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): mktemp -d && (cd \"\$D\" && redirect)" \
+        'D=$(mktemp -d) && (cd "$D" && echo hi > out.log)' "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): mktemp -d template; ( cd \$D && cp into \$D )" \
+        'D=$(mktemp -d /tmp/p.XXXX); ( cd $D && cp a $D/ )' "$_c957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): mktemp without -d makes a file, cd fails" \
+        'D=$(mktemp); ( cd $D && echo hi > out.log )' "$_c957" "$_V957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): cd \$D/sub can fail" \
+        'D=$(mktemp -d /tmp/p.XXXX); ( cd $D/sub && echo hi > out.log )' "$_c957" "$_V957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): \$D rebound afterwards stays unresolvable" \
+        'D=$(mktemp -d); D=/x; ( cd $D && echo hi > out.log )' "$_c957" "$_V957"
+    assert_deny "write-confinement (#957, cwd=$_w957): relative escape out of the temp dir is still evaluated" \
+        'D=$(mktemp -d /tmp/p.XXXX); ( cd $D && echo hi > ../escape )' "$_c957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): cd - after cd \$D is unprovable" \
+        'D=$(mktemp -d /tmp/p.XXXX); ( cd $D && cd - >/dev/null && echo hi > out.log )' "$_c957" "$_U957"
+    # ---- containment still applies: the group reaches the primary checkout.
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): ( cd <main> && redirect )" \
+        "( cd $WTC_MAIN && echo hi > out.log )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): (cd <main> && redirect), glued" \
+        "(cd $WTC_MAIN && echo hi > out.log)" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): { cd <main> && redirect; }" \
+        "{ cd $WTC_MAIN && echo hi > out.log; }" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): ( cd <main>; redirect )" \
+        "( cd $WTC_MAIN; echo hi > out.log )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): { cd <main>; redirect; }" \
+        "{ cd $WTC_MAIN; echo hi > out.log; }" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a relative destination inside <main>" \
+        "( cd $WTC_MAIN/sub && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a nested group stays inside the tracked directory" \
+        "cd $WTC_MAIN && ( cd sub && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): every write idiom into <main>" \
+        "( cd $WTC_MAIN && touch a.txt && mkdir -p d && cp /etc/hostname b.txt && sed -i s/a/b/ b.txt && echo hi | tee c.log )" \
+        "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an assignment between the opener and the cd" \
+        "( A=1 cd $WTC_MAIN && echo x > out.txt )" "$_c957" "$_C957"
+    assert_allow "write-confinement (#957, cwd=$_w957): an assignment between the opener and a scratch cd" \
+        "( A=1 cd /tmp && echo x > out.txt )" "$_c957"
+    assert_allow "write-confinement (#957, cwd=$_w957): an absolute scratch write inside a group that reached <main>" \
+        "( cd $WTC_MAIN && echo x > /tmp/ok.log )" "$_c957"
+    # ---- shapes the scan cannot scope stay UNKNOWN.
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an or-list before the group" \
+        "true || ( cd /tmp; echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an or-list after the group" \
+        "( cd /tmp && echo x > out.txt ) || true" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): ! before the group" \
+        "! ( cd /tmp && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a conditional prefix inside the group" \
+        "( if cd /tmp; then echo x > out.txt; fi )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a reserved word between the opener and the cd" \
+        "( ! cd /tmp && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): time before the cd" \
+        "( time cd /tmp && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): command before the cd" \
+        "( command cd /tmp && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): only the literal word cd opens a group" \
+        "( c''d /tmp && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a backslash spelling of cd opens nothing" \
+        '( c\d /tmp && echo x > out.txt )' "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a redirection on the cd" \
+        "( cd /tmp >/dev/null && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a redirection before the cd" \
+        "( >/dev/null cd /tmp && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an fd-dup on the cd" \
+        "( cd /tmp 2>&1 && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): cd -" \
+        "( cd - && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a bare cd names no directory" \
+        "( cd && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): cd +N" \
+        "( cd +1 && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): two operands" \
+        "( cd /tmp extra && echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): case in the body" \
+        "( cd /tmp && case \$x in a) echo x > out.txt;; esac )" "$_c957" "$_U957"
+    # The word `case` as data is refused too: its pattern terminators are
+    # indistinguishable from a closer without modelling the statement.
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): the word case as data in the body" \
+        "( cd /tmp && echo case ) ; echo x > out.txt" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a second ;-joined cd leaves four directories" \
+        "( cd /tmp; cd sub; echo x > out.txt )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a redirection behind the closer" \
+        "( cd /tmp && true ) > out.txt" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a brace group in a pipeline stage" \
+        "{ cd /tmp && echo x > out.txt; } | cat" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an or-list after a brace group" \
+        "{ cd /tmp; } || echo x > out.txt" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a brace group that closes with a redirection" \
+        "{ cd /tmp && true; } > out.txt" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): arithmetic double parens are not a subshell" \
+        "(( cd /tmp && echo x > f ))" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a doubly nested subshell" \
+        "( ( cd /tmp && echo x > f ) )" "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a write inside a substitution of the group" \
+        '( cd /tmp && echo "$(echo x > f)" )' "$_c957" "$_U957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an or-list right after a scratch group" \
+        'D=$(mktemp -d); ( cd $D && echo hi > out.log ) || echo failed' "$_c957" "$_U957"
+    # ---- a quoted, escaped, arithmetic or parameter-expansion paren is not
+    # ---- a closer: the group still ends where bash ends it.
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a quoted close paren does not end the group" \
+        "( cd $WTC_MAIN && echo \")\" && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a quoted open paren does not nest" \
+        "( cd $WTC_MAIN && echo \"(\" && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an arithmetic expansion" \
+        "( cd $WTC_MAIN && echo \$((1+2)) && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an arithmetic command" \
+        "( cd $WTC_MAIN && ((1)) && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an array assignment" \
+        "( cd $WTC_MAIN && a=(1 2) && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a lone paren in a parameter expansion" \
+        "( cd $WTC_MAIN && echo \${x:-)} && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): an escaped close paren" \
+        "( cd $WTC_MAIN && echo \\) && echo x > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a process substitution in the body" \
+        "( cd $WTC_MAIN && cat <(echo hi) > out.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a close paren in a comment" \
+        "( cd $WTC_MAIN && echo x > o1.txt # )${_NL957}echo y > o2.txt )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a close paren in a heredoc body" \
+        "( cd $WTC_MAIN && cat <<'EOF'${_NL957})${_NL957}EOF${_NL957}echo x > out.txt )" "$_c957" "$_C957"
+    # ---- a group inside the group keeps its own directory.
+    assert_allow "write-confinement (#957, cwd=$_w957): a nested subshell is judged from its own directory" \
+        "( cd $WTC_MAIN && ( cd /tmp && echo x > out.txt ) )" "$_c957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a nested subshell that reaches <main>" \
+        "( cd /tmp && ( cd $WTC_MAIN && echo x > out.txt ) )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a brace group inside the subshell that reaches <main>" \
+        "( echo hi; { cd $WTC_MAIN; echo x > out.txt; } )" "$_c957" "$_C957"
+    # ---- a process substitution in the group is judged from the directory
+    # ---- the group reached, from both of them after a `;`-joined cd.
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a process substitution inside the group" \
+        "( cd $WTC_MAIN && cat <(echo x > out.txt) )" "$_c957" "$_C957"
+    assert_deny_tag "write-confinement (#957, cwd=$_w957): a process substitution after a ;-joined cd" \
+        "( cd $WTC_MAIN; cat <(echo x > out.txt) )" "$_c957" "$_C957"
+    assert_allow "write-confinement (#957, cwd=$_w957): a process substitution inside a scratch subshell" \
+        "( cd /tmp && cat <(echo x > out.txt) )" "$_c957"
+done
+
+# `;`-joined: the next command runs whether the cd succeeded or not.
+assert_allow "write-confinement (#957, cwd=worktree): ( cd /tmp; redirect ), entry and destination both permitted" \
+    "( cd /tmp; echo x > out.txt )" "$WTC_WT"
+assert_allow "write-confinement (#957, cwd=worktree): (cd /tmp; redirect), glued" \
+    "(cd /tmp; echo hi > out.log)" "$WTC_WT"
+assert_allow "write-confinement (#957, cwd=worktree): { cd /tmp; redirect; }, entry and destination both permitted" \
+    "{ cd /tmp; echo x > out.txt; }" "$WTC_WT"
+assert_deny_tag "write-confinement (#957, cwd=main): ( cd /tmp; redirect ), the entry directory is protected" \
+    "( cd /tmp; echo x > out.txt )" "$WTC_MAIN" "$_C957"
+assert_deny_tag "write-confinement (#957, cwd=main): { cd /tmp; redirect; }, the entry directory is protected" \
+    "{ cd /tmp; echo x > out.txt; }" "$WTC_MAIN" "$_C957"
+# An unsuccessful cd leaves the shell in the entry directory.
+assert_deny_tag "write-confinement (#957, cwd=main): ( cd /dev/null; redirect ) stays in the protected entry directory" \
+    "( cd /dev/null; echo hi > out.log )" "$WTC_MAIN" "$_C957"
+assert_deny_tag "write-confinement (#957, cwd=main): ( cd <missing>; redirect ) stays in the protected entry directory" \
+    "( cd /nonexistent-xyz; echo hi > out.log )" "$WTC_MAIN" "$_C957"
+assert_deny_tag "write-confinement (#957, cwd=worktree): ( cd /dev/null; redirect ), the destination cannot be classified" \
+    "( cd /dev/null; echo hi > out.log )" "$WTC_WT" "$_U957"
+assert_deny_tag "write-confinement (#957, cwd=worktree): ( cd <missing>; redirect ), the destination cannot be classified" \
+    "( cd /nonexistent-xyz; echo hi > out.log )" "$WTC_WT" "$_U957"
+assert_allow "write-confinement (#957, cwd=worktree): mktemp -d; ( cd \$D; redirect )" \
+    'D=$(mktemp -d); ( cd $D; echo hi > out.log )' "$WTC_WT"
+assert_deny_tag "write-confinement (#957, cwd=main): mktemp -d; ( cd \$D; redirect ), the entry directory is protected" \
+    'D=$(mktemp -d); ( cd $D; echo hi > out.log )' "$WTC_MAIN" "$_C957"
+assert_allow "write-confinement (#957, cwd=worktree): the word esac as data does not end the group early" \
+    "( cd /tmp && echo esac ) ; echo x > out.txt" "$WTC_WT"
+assert_allow "write-confinement (#957, cwd=worktree): a brace group inside a scratch subshell, ;-joined cd" \
+    "( echo hi; { cd /tmp; echo x > out.txt; } )" "$WTC_WT"
+assert_deny_tag "write-confinement (#957, cwd=main): a brace group inside a scratch subshell, ;-joined cd" \
+    "( echo hi; { cd /tmp; echo x > out.txt; } )" "$WTC_MAIN" "$_C957"
+assert_allow "write-confinement (#957, cwd=worktree): a brace group inside a scratch subshell, &&-joined cd" \
+    "( echo hi; { cd /tmp && echo x > out.txt; } )" "$WTC_WT"
+assert_allow "write-confinement (#957, cwd=main): a brace group inside a scratch subshell, &&-joined cd" \
+    "( echo hi; { cd /tmp && echo x > out.txt; } )" "$WTC_MAIN"
+
+# Exit behavior. Entry = the primary checkout (protected), destination = the
+# worktree (permitted): the same relative filename is classified after a
+# SUCCESSFUL group, with the next command gated on the group status. A brace
+# group hands its directory on, a subshell does not -- so restoring both or
+# persisting both fails one of the two assertions.
+assert_allow "write-confinement (#957, cwd=main): { cd <wt>; } && redirect carries the reached directory" \
+    "{ cd $WTC_WT; } && echo x > out.txt" "$WTC_MAIN"
+assert_deny_tag "write-confinement (#957, cwd=main): ( cd <wt>; ) && redirect resolves from the parent entry directory" \
+    "( cd $WTC_WT; ) && echo x > out.txt" "$WTC_MAIN" "$_C957"
+# ...and the mirror image: entry = the worktree, destination = the primary
+# checkout.
+assert_deny_tag "write-confinement (#957, cwd=worktree): { cd <main>; } && redirect carries the reached directory" \
+    "{ cd $WTC_MAIN; } && echo x > out.txt" "$WTC_WT" "$_C957"
+assert_allow "write-confinement (#957, cwd=worktree): ( cd <main>; ) && redirect resolves from the parent entry directory" \
+    "( cd $WTC_MAIN; ) && echo x > out.txt" "$WTC_WT"
+assert_allow "write-confinement (#957, cwd=worktree): ( cd <main> ) && redirect, the cd alone" \
+    "( cd $WTC_MAIN ) && echo x > out.txt" "$WTC_WT"
+assert_allow "write-confinement (#957, cwd=worktree): ( cd <main> ) ; redirect" \
+    "( cd $WTC_MAIN ) ; echo x > out.txt" "$WTC_WT"
+assert_deny_tag "write-confinement (#957, cwd=main): ( cd <main> ) ; redirect resolves from the entry directory" \
+    "( cd $WTC_MAIN ) ; echo x > out.txt" "$WTC_MAIN" "$_C957"
+# Failure can reach the next command as well: the two-outcome rule.
+assert_allow "write-confinement (#957, cwd=worktree): { cd /tmp; } ; redirect, both directories permitted" \
+    "{ cd /tmp; } ; echo x > out.txt" "$WTC_WT"
+assert_deny_tag "write-confinement (#957, cwd=main): { cd /tmp; } ; redirect, the entry directory is protected" \
+    "{ cd /tmp; } ; echo x > out.txt" "$WTC_MAIN" "$_C957"
+assert_deny_tag "write-confinement (#957, cwd=main): { cd /tmp; true; } && redirect needs true, not the cd" \
+    "{ cd /tmp; true; } && echo x > out.txt" "$WTC_MAIN" "$_C957"
+assert_allow "write-confinement (#957, cwd=main): { cd /tmp && true; } && redirect ran its cd unconditionally" \
+    "{ cd /tmp && true; } && echo x > out.txt" "$WTC_MAIN"
+# A redirection on the group itself opens in the directory of the shell that
+# runs the group, before any cd.
+assert_allow "write-confinement (#957, cwd=worktree): ( cd <main> ) > out.txt opens in the worktree" \
+    "( cd $WTC_MAIN ) > out.txt" "$WTC_WT"
+assert_deny_tag "write-confinement (#957, cwd=main): ( cd /tmp ) > out.txt opens in the main checkout" \
+    "( cd /tmp ) > out.txt" "$WTC_MAIN" "$_C957"
+assert_deny_tag "write-confinement (#957, cwd=worktree): a redirection on a subshell is not split off the closer" \
+    "( cd $WTC_MAIN && true ) > out.txt" "$WTC_WT" "$_U957"
+# After the group the parent shell continues from its own directory; a brace
+# group hands its directory to what follows.
+assert_allow "write-confinement (#957, cwd=worktree): a relative cd after the subshell starts from the entry directory" \
+    "( cd /tmp && echo x > out.txt ) && cd sub && echo y > out2.txt" "$WTC_WT"
+assert_deny_tag "write-confinement (#957, cwd=main): a relative cd after the subshell starts from the entry directory" \
+    "( cd /tmp && echo x > out.txt ) && cd sub && echo y > out2.txt" "$WTC_MAIN" "$_C957"
+assert_allow "write-confinement (#957, cwd=worktree): a brace group hands its directory to a later relative cd" \
+    "{ cd /tmp && echo x > out.txt; } && cd sub && echo y > out2.txt" "$WTC_WT"
+assert_deny_tag "write-confinement (#957, cwd=worktree): an and-list cd before the group may have been skipped" \
+    "true && cd /tmp && ( cd /tmp && echo x > f ); echo y > out.txt" "$WTC_WT" "$_U957"
+assert_deny_tag "write-confinement (#957, cwd=worktree): an absolute write into <main> after a scratch subshell" \
+    "( cd /tmp && echo x > out.txt ) ; echo x > $WTC_MAIN/evil.sh" "$WTC_WT" "$_C957"
+assert_deny_tag "write-confinement (#957, cwd=worktree): a second group that reaches <main>" \
+    "( cd /tmp && echo x > out.txt ) ; ( cd $WTC_MAIN && echo y > out.txt )" "$WTC_WT" "$_C957"
+unset _NL957 _U957 _C957 _V957 _c957 _w957
+
 # repo#604: a cd behind a leading redirection (`>/dev/null cd X`) and cd
 # options (`cd -P X`, `cd -- X`) were not recognised, so a later RELATIVE write
 # was judged against the stale cwd. The shared recognizer now skips proven
@@ -4982,14 +5256,16 @@ assert_deny_tag 'write-confinement (#600): cd after an assignment holding a spac
     "X=\${A:-a b} c''d $WTC_MAIN; echo hi > out.log" "$WTC_WT" "$_C600"
 assert_deny_tag 'write-confinement (#600): command word from a variable makes the cwd unknown' \
     "\"\$EDITOR\" x; echo hi > out.log" "$WTC_WT" "$_U600"
-# A cd behind a group or conditional prefix runs in a scope (or only on a
-# branch) this control-flow-insensitive scan cannot follow: unknown.
+# A cd behind a conditional prefix runs only on a branch this
+# control-flow-insensitive scan cannot follow: unknown. A cd that OPENS a
+# plain group is scoped to the group since repo#957, so the write resolves
+# into the main checkout and denies by the ordinary containment rule.
 assert_deny_tag 'write-confinement (#600): if cd <main>; then redirect' \
     "if cd $WTC_MAIN; then echo hi > out.log; fi" "$WTC_WT" "$_U600"
 assert_deny_tag 'write-confinement (#600): { cd <main>; redirect; }' \
-    "{ cd $WTC_MAIN; echo hi > out.log; }" "$WTC_WT" "$_U600"
+    "{ cd $WTC_MAIN; echo hi > out.log; }" "$WTC_WT" "$_C600"
 assert_deny_tag 'write-confinement (#600): (cd <main> && redirect)' \
-    "(cd $WTC_MAIN && echo hi > out.log)" "$WTC_WT" "$_U600"
+    "(cd $WTC_MAIN && echo hi > out.log)" "$WTC_WT" "$_C600"
 
 # The other two cwd consumers fail closed on the same spellings: force ops
 # and stash recovery ask instead of judging the stale cwd.
@@ -5001,6 +5277,13 @@ assert_ask 'stash-scope (#600): cd <wt>; ${C:-c}d <main>; git stash pop asks' \
     "cd $WTC_WT; \${C:-c}d $WTC_MAIN; git stash pop" "$WTC_WT"
 assert_ask "stash-scope (#600): cd <wt>; c''d <main>; git stash pop resolves to the main checkout" \
     "cd $WTC_WT; c''d $WTC_MAIN; git stash pop" "$WTC_MAIN"
+# repo#957: the force-op and stash trackers do not scope a group. The cd that
+# opens one stays unknown for them, exactly as before, so both keep asking
+# instead of judging a directory they cannot prove.
+assert_ask_env 'force-op (#957): ( cd <main> && reset --hard ) asks (protected mode)' \
+    "LOOM_FORCE_SCOPE=protected" "( cd $WTC_MAIN && git reset --hard )" "$WTC_WT"
+assert_ask 'stash-scope (#957): ( cd <main> && git stash pop ) asks' \
+    "( cd $WTC_MAIN && git stash pop )" "$WTC_WT"
 unset _U600 _C600 _S600 _T600 _SEPN600 _c600 _w600 _i600 _sp _tg _sep _sn
 
 # repo#601: the cwd trackers also ignored control flow. The shapes below leave

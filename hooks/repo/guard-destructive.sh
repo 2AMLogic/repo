@@ -4075,6 +4075,10 @@ parse_force_ops() {
             fo_command_count++
             flow_track(seg)
             cdk = cd_word_class(toks, m, 1)
+            # repo#957: a cd opening a group is not scoped by this scan. It
+            # keeps the unknown-cwd treatment it had before the group class
+            # existed (fo_scoped above refuses it as well).
+            if (cdk == "cd" && CDW_GROUP != "") cdk = "unknown"
             # Carry preflight filesystem evidence only through plain cd,
             # proven single assignments and inert syntax. Other commands
             # can change which directory a subsequent lookup reaches.
@@ -7306,15 +7310,24 @@ wt_write_mktemp_same_command_safe() {
 #     around the steps before the cd; no `)`/`}` after it closing a group
 #     opened earlier; and none of trap/eval/source/`.`/exec/builtin/alias/
 #     function/enable (each can run a hidden cd before the write);
+#   - repo#957: the cd step may be the command that OPENS a plain subshell,
+#     `NAME=$(mktemp -d); ( cd $NAME && <write> )` -- the usual way to run a
+#     step in a scratch directory without touching the session cwd. The
+#     subshell inherits NAME, so `$NAME` is the same directory, and the
+#     opener is counted below so the matching `)` is its closer and not a
+#     group closed over the binding. A brace group (`{ cd $NAME; …; }`) and
+#     a group around the binding (`( NAME=$(mktemp -d) && …)`) are not
+#     admitted shapes;
 #   - anywhere in the command: no `cd -`, `pushd`, `popd`, `OLDPWD`, `CDPATH`,
 #     and (repo#600) no command position that cmd_has_unproven_cwd_change()
 #     flags -- a disguised cd spelling, an unresolvable command word, or a cd
-#     behind a group/conditional prefix.
+#     behind a group/conditional prefix (other than the opening cd of a plain
+#     subshell, repo#957).
 # Publishes _WT_CD_CHAIN_LOOSE=1 when a `;`/newline separator was involved.
 _WT_CD_CHAIN_LOOSE=0
 wt_write_mktemp_cd_chain_ok() {
     local varname="$1" cmd="$2" rest seg t w ncd=0 found=0 depth=0 bdepth=0
-    local i c loose=0 quoted=0 nsteps=0 ws=$' \t' nl=$'\n'
+    local i c loose=0 quoted=0 nsteps=0 ws=$' \t' nl=$'\n' grouped=0
     _WT_CD_CHAIN_LOOSE=0
     [[ "$varname" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
     [[ "$cmd" =~ (^|[^A-Za-z0-9_])(pushd|popd|OLDPWD|CDPATH)([^A-Za-z0-9_]|$) ]] && return 1
@@ -7368,6 +7381,11 @@ wt_write_mktemp_cd_chain_ok() {
                 found=1 ;;
             "cd \"\$$varname\""|"cd \"\${$varname}\"")
                 found=1; quoted=1 ;;
+            # repo#957: the same cd as the command that opens a subshell.
+            "( cd \$$varname"|"(cd \$$varname"|"( cd \${$varname}"|"(cd \${$varname}")
+                found=1; grouped=1 ;;
+            "( cd \"\$$varname\""|"(cd \"\$$varname\""|"( cd \"\${$varname}\""|"(cd \"\${$varname}\"")
+                found=1; quoted=1; grouped=1 ;;
             "$varname="*)
                 nsteps=$((nsteps + 1))
                 case "$seg" in *'|'*|*'{'*|*'}'*) return 1 ;; esac
@@ -7379,7 +7397,10 @@ wt_write_mktemp_cd_chain_ok() {
         [[ -n "$t" ]] || return 1
     done
     [[ "$found" -eq 1 ]] || return 1
-    # Nothing after the cd may close a group opened before the binding.
+    # Nothing after the cd may close a group opened before the binding. A
+    # subshell the cd itself opened (repo#957) is that opener, and must be
+    # closed by what follows; a `)` beyond it still refuses.
+    [[ "$grouped" -eq 1 ]] && depth=1
     for ((i = 0; i < ${#t}; i++)); do
         c="${t:i:1}"
         case "$c" in
@@ -7840,7 +7861,9 @@ resolve_stash_cwd() {
             # cwd. Relative cd / -C / --git-dir from UNKNOWN stay unknown
             # (they are prefixed with the sentinel, which the caller detects).
             cdk = cd_seg_class(seg)
-            if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK; continue }
+            # repo#957: a cd opening a group is not scoped here; it stays
+            # unknown, exactly as before the group class existed.
+            if (cdk == "unknown" || CDW_GROUP != "") { flow_cd(kb, ""); curcwd = UNK; continue }
             if (cdk == "cd") {
                 if (flow_cd(kb, flow_next_kind(SK, i, n))) { curcwd = UNK; continue }
                 cdtok = CDW_ARG
@@ -8205,6 +8228,17 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #                    only the post-segment cwd becomes unknown.
 #         ""         not a directory change.
 #
+# repo#957: CDW_GROUP is set (to "(" or "{") on a "cd" whose command word is
+#       the LITERAL word cd directly behind ONE plain group opener that is the
+#       first word of the command -- `( cd DIR && …`, `(cd DIR; …)`,
+#       `{ cd DIR && …; }`. Such a cd is a straight-line cd after all: the
+#       first command of a group runs exactly when the group runs. The opener
+#       is otherwise a prefix like the ones listed under "unknown" (it still
+#       is, for every other word behind it). What the group means for the
+#       directory -- a subshell never changes the parent directory, a brace
+#       group does -- is decided by the tracker that consumes the class; the
+#       consumers that do not model groups keep treating it as unknown.
+#
 # Callers turn "unknown" into the unknown_cwd() sentinel. It never starts with
 # `/`, so no consumer can mistake it for a real path, and it is STICKY: a
 # relative cd from it stays unknown, only an absolute (or fresh-root `$NAME`)
@@ -8416,16 +8450,71 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci,
     if (opts) CDW_LEAD = 1
     return 1
 }
-function cd_word_class(toks, m, start,   j, w, pre, cls) {
+# cd_glued_close(tok) -- repo#957. 1 when tok ends with an UNQUOTED `)`: the
+# closer of the group the cd opens (`(cd /tmp)`), which is syntax and not part
+# of the directory name. Same quote walk as redir_pos().
+function cd_glued_close(tok,   n, i, c, in_s, in_d, SQ, DQ) {
+    n = length(tok)
+    if (n < 2 || substr(tok, n, 1) != ")") return 0
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    in_s = 0
+    in_d = 0
+    for (i = 1; i < n; i++) {
+        c = substr(tok, i, 1)
+        if (in_s) { if (c == SQ) in_s = 0; continue }
+        if (in_d) {
+            if (c == "\\") i++
+            else if (c == DQ) in_d = 0
+            continue
+        }
+        if (c == "\\") { i++; continue }
+        if (c == SQ) in_s = 1
+        else if (c == DQ) in_d = 1
+    }
+    return (in_s || in_d) ? 0 : 1
+}
+function cd_word_class(toks, m, start,   j, w, pre, cls, gopen, gused, tj, lim, sv, ok, c) {
     CDW_IDX = 0
     CDW_ARG = ""
     CDW_LEAD = 0
     CDW_REDIR = 0
     CDW_PHYS = 0
+    CDW_GROUP = ""
     pre = 0
+    gopen = ""
+    gused = 0
     j = cd_skip_prefix(toks, start, m)
     if (j == -1) return "unknown"
-    while (j <= m) {
+    if (j == start && j <= m) {
+        # repo#957: ONE plain group opener as the very first word -- `( cd`,
+        # `(cd`, or the reserved word `{` -- is not a conditional prefix: the
+        # first command of the group runs exactly when the group runs. It is
+        # remembered in CDW_GROUP when that command is the literal word cd,
+        # so the trackers can scope the directory change to the group (a
+        # subshell leaves the parent directory alone, a brace group keeps
+        # it). Any other shape keeps its previous classification untouched:
+        # the loop below then runs from the opener exactly as before. bash
+        # only accepts the opener as the first word of the command, so the
+        # skip above must not have moved.
+        w = toks[j]
+        tj = j
+        if (substr(w, 1, 1) == "(" && substr(w, 2, 1) != "(") {
+            gopen = "("
+            w = substr(w, 2)
+            if (w == "") {
+                tj = cd_skip_prefix(toks, j + 1, m)
+                w = (tj == -1 || tj > m) ? "" : toks[tj]
+            }
+        } else if (w == "{") {
+            gopen = "{"
+            tj = cd_skip_prefix(toks, j + 1, m)
+            w = (tj == -1 || tj > m) ? "" : toks[tj]
+        }
+        if (gopen != "" && w == "cd") { gused = 1; j = tj }
+        else { CDW_LEAD = 0; CDW_REDIR = 0 }
+    }
+    while (!gused && j <= m) {
         w = toks[j]
         while (substr(w, 1, 1) == "(") { w = substr(w, 2); pre = 1 }
         if (w == "") { j++; continue }
@@ -8460,7 +8549,21 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     }
     if (pre) return "unknown"
     CDW_IDX = j
-    if (!cd_operand(toks, j, m)) return "unknown"
+    # repo#957: the closer of the group the cd opens is syntax, not an
+    # operand -- `(cd /tmp)` / `( cd /tmp )`. The words of the cd end at a
+    # standalone `)` and lose a `)` glued to the last word.
+    lim = m
+    sv = ""
+    if (gused) {
+        for (c = j + 1; c <= m; c++) if (toks[c] == ")") { lim = c - 1; break }
+        if (lim == m && m > j && cd_glued_close(toks[m])) {
+            sv = toks[m]
+            toks[m] = substr(sv, 1, length(sv) - 1)
+        }
+    }
+    ok = cd_operand(toks, j, lim)
+    if (sv != "") toks[m] = sv
+    if (!ok) return "unknown"
     # repo#611 review: bash opens redirections BEFORE the builtin runs, and a
     # failed open makes bash skip the cd entirely (`</missing cd /tmp` leaves
     # the cwd where it was, while this tracker would have adopted /tmp). No
@@ -8469,6 +8572,12 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     # unknown. The redirection targets themselves are still judged as writes
     # against the PRE-cd cwd by the callers.
     if (CDW_REDIR) return "unknown"
+    if (gused) {
+        # A bare cd names no directory (it goes to HOME), so it stays
+        # unprovable even as the opening command of a group.
+        if (CDW_ARG == "") return "unknown"
+        CDW_GROUP = gopen
+    }
     return "cd"
 }
 # skip_assign_words(s) -- byte offset of the first word of segment s that is
@@ -8806,10 +8915,15 @@ function flow_begin(kind, seg,   r) {
 # leading cd followed by && is treated like a plain cd (its failure is the
 # same accepted assumption as for `cd X; cmd`), except that an or-branch
 # after it is ambiguous (see flow_begin).
-function flow_cd(kb, ka) {
+#
+# gbrace (repo#957) is 1 for the cd that OPENS a brace group: flow_track()
+# has just raised FL_OPQ for that group own reserved word, and exactly that
+# one level is not opaque for the cd the group runs unconditionally. A brace
+# group nested in any other block is still refused.
+function flow_cd(kb, ka, gbrace) {
     if (kb == "H") return 0
     FL_LISTCD = 1
-    if (FL_OPQ > 0) return 1
+    if (FL_OPQ > (gbrace ? 1 : 0)) return 1
     if (kb == "O" || kb == "P" || ka == "P" || ka == "B") { FL_COND = 1; return 1 }
     if (kb == "A") FL_COND = 1
     return 0
@@ -8834,6 +8948,187 @@ function flow_track(seg,   w, nm) {
         FL_OPQ++
     } else if (w ~ /^(case|\{)([ \t]|$)/) FL_OPQ++
     else if (w ~ /^(esac|\})([ \t]|$)/) { if (FL_OPQ > 0) FL_OPQ-- }
+}
+# ---- group scoping for the cwd trackers (repo#957) ------------------------
+# grp_walk(s) -- the structural events of ONE already-segmented piece of shell
+# text, quote-aware and substitution-aware. Nothing is expanded or evaluated.
+#   GP_EV[1..GP_NE]  every unquoted TOP-LEVEL `(` and `)`, and the reserved
+#                    words `{` / `}` as whole words, in order;
+#   GP_CASE          the bare word `case` occurs: its pattern terminators are
+#                    `)` too, so the paren pairing cannot be trusted;
+#   GP_ENDCL         the segment ends with a `)` / `}` closer and only blanks
+#                    (or a comment) follow it;
+#   GP_FAIL          a `${` never closes: the text cannot be delimited.
+# Skipped: quoted spans, backslash escapes, a `#` that starts a word (the
+# comment runs to the end of the segment -- qsplit cuts at the newline),
+# `$( )` and backticks (subst_depth) and `${ }` (bash accepts `${x:-)}`).
+# GP_TQ carries the open TOP-LEVEL quote across segments: qsplit keeps the
+# separators of a live-substitution span active, so a segment can begin
+# inside a quote bash has not closed yet.
+function grp_word(word) {
+    if (word == "case") GP_CASE = 1
+    else if (word == "{" || word == "}") GP_EV[++GP_NE] = word
+}
+# grp_param_end(s, i, d) -- index of the `}` closing the `${` at s[i] (d from
+# subst_depth), or 0 when it cannot be delimited.
+function grp_param_end(s, i, d,   n, dep, c, qc, j, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = length(s)
+    dep = 1
+    qc = ""
+    for (j = i + 2; j <= n; j++) {
+        c = substr(s, j, 1)
+        if (d[j] > 0) continue
+        if (qc == SQ) { if (c == SQ) qc = ""; continue }
+        if (c == "\\") { j++; continue }
+        if (qc == DQ) {
+            if (c == DQ) { qc = ""; continue }
+            if (c == "$" && substr(s, j + 1, 1) == "{") { dep++; j++; continue }
+            continue
+        }
+        if (c == SQ || c == DQ) { qc = c; continue }
+        if (c == "$" && substr(s, j + 1, 1) == "{") { dep++; j++; continue }
+        if (c == "}") { dep--; if (dep == 0) return j }
+    }
+    return 0
+}
+function grp_walk(s,   n, i, e, c, d, q, inw, word, t, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = length(s)
+    split("", d)
+    split("", q)
+    subst_depth(s, d, q)
+    split("", GP_EV)
+    GP_NE = 0
+    GP_CASE = 0
+    GP_ENDCL = 0
+    GP_FAIL = 0
+    inw = 0
+    word = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (d[i] > 0) continue
+        # The closing byte of a substitution carries the OUTER depth.
+        if (c == ")" && i > 1 && d[i - 1] > 0) continue
+        if (GP_TQ == SQ) {
+            if (c == SQ) GP_TQ = ""
+            continue
+        }
+        if (c == "\\") { i++; inw = 1; continue }
+        if (GP_TQ == DQ) {
+            if (c == DQ) GP_TQ = ""
+            continue
+        }
+        if (c == SQ || c == DQ) { GP_TQ = c; inw = 1; continue }
+        if (c == " " || c == "\t" || c == "\n") {
+            if (inw) { grp_word(word); inw = 0; word = "" }
+            continue
+        }
+        if (c == "#" && !inw) break
+        if (c == "(" || c == ")") {
+            if (inw) { grp_word(word); inw = 0; word = "" }
+            GP_EV[++GP_NE] = c
+            continue
+        }
+        if (c == "$" && substr(s, i + 1, 1) == "{") {
+            e = grp_param_end(s, i, d)
+            if (e == 0) { GP_FAIL = 1; return }
+            i = e
+            inw = 1
+            continue
+        }
+        word = word c
+        inw = 1
+    }
+    if (inw) grp_word(word)
+    t = s
+    sub(/[ \t\n]+$/, "", t)
+    GP_ENDCL = (GP_NE > 0 && (GP_EV[GP_NE] == ")" || GP_EV[GP_NE] == "}") && \
+               substr(t, length(t), 1) == GP_EV[GP_NE]) ? 1 : 0
+}
+# flow_group_scan(i0, n, segs, SK, kind) -- repo#957. From the segment i0 that
+# opens a `(` / `{` group with a literal cd, find the segment where that group
+# closes and the separator kind AFTER it, refusing every shape whose directory
+# this scan cannot scope soundly. Returns 1 when the group is simple enough to
+# track and leaves the closer in FL_GC and the kind after it in FL_GK.
+# Refused:
+#   - anything but the opener itself as the first event;
+#   - a closer that does not end its segment, except for the closers of
+#     enclosing groups (a redirection or a word behind `)` is judged in the
+#     directory of the parent shell, which this scan cannot split off); for
+#     `{` the closer is the whole segment, as bash requires the reserved word
+#     to stand alone;
+#   - the word `case` before the closer and a `${` that never closes;
+#   - `||` after the group (the or-list forms stay UNKNOWN), and for `{` also
+#     a pipe or `&`: a brace group in a pipeline stage runs in a subshell
+#     unless lastpipe is on, so whether its cd reaches the parent is not
+#     statically known.
+# The appended substitution segments (kind H) are not refused here but never
+# benefit from the group: see the END loop, which keeps them on an unknown
+# cwd once a group was tracked.
+function flow_group_scan(i0, n, segs, SK, kind,   i, e, dep, bdep, t) {
+    FL_GC = 0
+    FL_GK = ""
+    GP_TQ = ""
+    dep = 0
+    bdep = 0
+    for (i = i0; i <= n; i++) {
+        # The outer stream ends where the appended segments begin.
+        if (SK[i] == "H") return 0
+        grp_walk(segs[i])
+        if (GP_FAIL || GP_CASE) return 0
+        for (e = 1; e <= GP_NE; e++) {
+            if (i == i0 && e == 1) {
+                if (GP_EV[1] != kind) return 0
+                if (kind == "(") dep = 1
+                else bdep = 1
+                continue
+            }
+            if (GP_EV[e] == "(") dep++
+            else if (GP_EV[e] == ")") dep--
+            else if (GP_EV[e] == "{") bdep++
+            else bdep--
+            if (dep < 0 || bdep < 0) return 0
+            if ((kind == "(" && dep == 0) || (kind == "{" && bdep == 0)) break
+        }
+        # Not closed by this segment.
+        if (e > GP_NE) continue
+        # The closer must end its segment: only the closers of enclosing
+        # groups may follow it (nothing is judged between them). Anything
+        # else behind it -- a redirection or a word -- runs in the directory
+        # of the parent shell, which this scan cannot split off.
+        for (e = e + 1; e <= GP_NE; e++) if (GP_EV[e] != ")") return 0
+        if (!GP_ENDCL) return 0
+        if (kind == "{") {
+            # The reserved word stands alone: `}` alone or before the `)` of
+            # an enclosing subshell.
+            t = segs[i]
+            sub(/^[ \t]+/, "", t)
+            sub(/[ \t\n]+$/, "", t)
+            if (t !~ /^\}[ \t]*\)?$/) return 0
+        }
+        FL_GC = i
+        FL_GK = flow_next_kind(SK, i, n)
+        if (FL_GK == "O") return 0
+        if (kind == "{" && (FL_GK == "P" || FL_GK == "B")) return 0
+        return 1
+    }
+    return 0
+}
+# flow_group_push(kind, cwd, alt, i) -- record a tracked group that opened at
+# segment i (flow_group_scan just ran): the directory state of the shell
+# ENTERING the group, the opener, the closer and the kind after it. A subshell
+# puts the entering state back when it closes (GS_N / GS_* are the stack).
+function flow_group_push(kind, cwd, alt, i) {
+    GS_N++
+    GS_KIND[GS_N] = kind
+    GS_CWD[GS_N] = cwd
+    GS_ALT[GS_N] = alt
+    GS_OPEN[GS_N] = i
+    GS_CLOSE[GS_N] = FL_GC
+    GS_TRAIL[GS_N] = FL_GK
 }
 '
 # Shell-side spelling of unknown_cwd() above -- the two MUST stay byte-equal.
@@ -8861,7 +9156,10 @@ cmd_has_unproven_cwd_change() {
             if (seg == "") continue
             k = cd_seg_class(seg)
             if (k == "unknown") return 1
-            if (k == "cd" && (CT[CDW_IDX] != "cd" || CDW_LEAD)) return 1
+            # repo#957: the literal cd opening a plain group is a
+            # straight-line cd too; the chain proof that calls this
+            # (wt_write_mktemp_cd_chain_ok) scopes the group itself.
+            if (k == "cd" && CDW_GROUP == "" && (CT[CDW_IDX] != "cd" || CDW_LEAD)) return 1
         }
         return 0
     }
@@ -11111,6 +11409,17 @@ extract_write_targets() {
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution, brace expansion and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
+    # emit(t) -- one write-target record for the directory the shell is
+    # tracked in, and (repo#957) a second one for altcwd when the next
+    # command may run in either of two directories: after a `;`-joined cd
+    # that opens a tracked group the command runs whether the cd succeeded
+    # or not. The shell layer judges every record and denies the command if
+    # ANY of them lands in a protected area or cannot be classified, so the
+    # extra record can only turn an allow into a deny.
+    function emit(t) {
+        if (altcwd != "") print altcwd SEP t
+        print curcwd SEP t
+    }
     function creator_targets(cmd,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
@@ -11160,13 +11469,13 @@ extract_write_targets() {
             ops[nf] = t
         }
         if (cmd == "mkdir" || cmd == "touch" || (cmd == "install" && hasd)) {
-            for (j = 1; j <= nf; j++) print curcwd SEP resolve_var(ops[j])
+            for (j = 1; j <= nf; j++) emit(resolve_var(ops[j]))
         } else if (tdir != "") {
-            print curcwd SEP resolve_var(tdir)
+            emit(resolve_var(tdir))
         } else if (nf >= 2) {
-            print curcwd SEP resolve_var(ops[nf])
+            emit(resolve_var(ops[nf]))
         } else if (nf == 1 && cmd == "ln") {
-            print curcwd SEP "."
+            emit(".")
         }
     }
     function resolve_var_core(tok,   vname, rest, vv) {
@@ -11255,14 +11564,14 @@ extract_write_targets() {
             if (mt == "") continue
             if (mt ~ /^[0-9]*>>?$/) {
                 if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                    print curcwd SEP resolve_var(toks[j+1])
+                    emit(resolve_var(toks[j+1]))
                 }
                 continue
             }
             if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
                 op = toks[j]
                 sub(/^[0-9]*>>?/, "", op)
-                if (op != "") print curcwd SEP resolve_var(op)
+                if (op != "") emit(resolve_var(op))
             }
         }
     }
@@ -11454,6 +11763,11 @@ extract_write_targets() {
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
+        # repo#957: a second directory the next command may run in (see the
+        # cd branch in END), and the stack of tracked groups.
+        altcwd = ""
+        GS_N = 0
+        GS_EVER = 0
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -11482,6 +11796,7 @@ extract_write_targets() {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
         }
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        altcwd = ""; GS_N = 0; GS_EVER = 0
         q_head++
 
         delete ps_owned
@@ -11592,25 +11907,55 @@ extract_write_targets() {
             gsegs[i] = flow_unmark(gsegs[i])
         }
         for (i = 1; i <= n; i++) {
+            # repo#957: a tracked group whose closer was the previous segment.
+            # A subshell never changes the directory of the shell that
+            # started it, so the state saved on entry is put back. A brace
+            # group keeps what its body reached -- except that when the next
+            # command needs the group to have SUCCEEDED and the group status
+            # is the opening cd own status (the closer follows the opener
+            # directly), only the directory of the successful cd can still be
+            # current, so the second candidate is dropped. This runs BEFORE
+            # flow_begin() of this segment, which may still make the cwd
+            # unknown (a cd that may have been skipped stays ambiguous).
+            while (GS_N > 0 && GS_CLOSE[GS_N] == i - 1) {
+                if (GS_KIND[GS_N] == "(") { curcwd = GS_CWD[GS_N]; altcwd = GS_ALT[GS_N] }
+                else if (GS_TRAIL[GS_N] == "A" && GS_CLOSE[GS_N] == GS_OPEN[GS_N] + 1) altcwd = ""
+                GS_N--
+            }
+            # repo#957: the appended substitution segments (kind H) are judged
+            # after the outer stream, with the directory the stream ENDS in
+            # rather than the one of the segment they were written in. A
+            # tracked subshell puts the parent state back when it closes, so
+            # that end state is no longer what those segments ran in. They
+            # therefore keep the unknown cwd every grouped cd gave them
+            # before: an unknown cwd fails closed for a relative write.
+            if (SK[i] == "H" && GS_EVER) { curcwd = UNK; altcwd = "" }
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
-            if (flow_begin(SK[i], seg)) curcwd = UNK
+            if (flow_begin(SK[i], seg)) { curcwd = UNK; altcwd = "" }
             if ((i in seg_ps) && seg_ps[i] != "") {
                 n_sp = split(seg_ps[i], sp_ids, " ")
                 for (sj = 1; sj <= n_sp; sj++) {
                     pid = sp_ids[sj] + 0
-                    q_cwd[pid] = curcwd
-                    vm_n = 0
-                    for (vk in varmap) {
-                        vm_n++
-                        q_vm_k[pid, vm_n] = vk
-                        q_vm_v[pid, vm_n] = varmap[vk]
+                    # repo#957: with two possible directories the inner
+                    # stream is queued once per candidate, so it is judged
+                    # from both.
+                    for (sc = 1; sc <= (altcwd != "" ? 2 : 1); sc++) {
+                        qid = pid
+                        if (sc == 2) { qid = ++q_tail; q_text[qid] = q_text[pid] }
+                        q_cwd[qid] = (sc == 2) ? altcwd : curcwd
+                        vm_n = 0
+                        for (vk in varmap) {
+                            vm_n++
+                            q_vm_k[qid, vm_n] = vk
+                            q_vm_v[qid, vm_n] = varmap[vk]
+                        }
+                        q_vm_n[qid] = vm_n
                     }
-                    q_vm_n[pid] = vm_n
                 }
             }
             kb = FL_EFF
@@ -11623,6 +11968,12 @@ extract_write_targets() {
             # naive `NAME=[^ \t]*` strip splits `X=$(basename $F) cmd` inside
             # the substitution; skip_assign_words() does not.
             cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            # repo#957: the literal cd that opens a plain group is tracked in
+            # its own scope only when the group is simple enough (see
+            # flow_group_scan); every refused shape is exactly the unknown cd
+            # it was before.
+            if (cdk == "cd" && CDW_GROUP != "" && !flow_group_scan(i, n, segs, SK, CDW_GROUP)) cdk = "unknown"
+            ggrp = (cdk == "cd") ? CDW_GROUP : ""
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CDW_ARG : ""
 
@@ -11707,9 +12058,14 @@ extract_write_targets() {
             # assignment strip.)
             if (cdk == "cd") cd_redir_targets()
             if (cdk != "") {
-                if (flow_cd(kb, flow_next_kind(SK, i, n)) && cdk == "cd") { curcwd = UNK; continue }
+                if (flow_cd(kb, flow_next_kind(SK, i, n), ggrp == "{") && cdk == "cd") { curcwd = UNK; altcwd = ""; continue }
             }
             if (cdk == "cd") {
+                # repo#957: the opening cd of a tracked group. What the
+                # shell was in on entry is saved for a subshell to put back
+                # when the group closes; flow_group_scan() above has already
+                # accepted the shape of the group.
+                if (ggrp != "") { flow_group_push(ggrp, curcwd, altcwd, i); GS_EVER = 1 }
                 if (cdtok != "" && cdtok != "-") {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
                     # SAME-COMMAND LITERAL RESOLUTION OF THE cd ARGUMENT
@@ -11801,13 +12157,34 @@ extract_write_targets() {
                         (cdclass ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}(\/.*)?$/ || \
                          cdclass ~ /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/)) cdfresh = 1
                     cdbase = curcwd
+                    ka = flow_next_kind(SK, i, n)
+                    # repo#957: two possible directories. After the opening
+                    # cd of a tracked group that is joined by `;` or a
+                    # newline, the next command runs whether the cd succeeded
+                    # or not, so a relative write is judged from the
+                    # destination AND from the directory the group was
+                    # entered from (altcwd; emit() below emits one record per
+                    # candidate). Another `;`-joined cd on top of an existing
+                    # second candidate would leave four directories: that is
+                    # not representable, so it fails closed. A `&&`-joined cd
+                    # moves both candidates alike.
+                    entcwd = curcwd
+                    entalt = altcwd
+                    two = (ggrp != "" && ka != "A")
+                    if (entalt != "" && ka != "A" && cdclass !~ /^\// && !cdfresh) { curcwd = UNK; altcwd = ""; continue }
                     if (cdclass ~ /^\// || cdfresh) {
                         curcwd = cdarg
                     } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
+                    if (entalt != "") {
+                        if (cdclass ~ /^\// || cdfresh) altcwd = cdarg
+                        else if (entalt != UNK) altcwd = entalt "/" cdarg
+                    }
                     # repo#625: a cd to a missing directory fails and stays put
-                    if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
+                    if (cd_unreached(cdarg, cdbase, ka, home)) curcwd = UNK
+                    if (two) altcwd = entcwd
+                    else if (altcwd == curcwd) altcwd = ""
                 }
                 continue
             }
@@ -11939,7 +12316,7 @@ extract_write_targets() {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
-                    print curcwd SEP resolve_var(toks[j])
+                    emit(resolve_var(toks[j]))
                 }
             } else if (toks[1] == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
@@ -11971,7 +12348,7 @@ extract_write_targets() {
                 }
                 if (has_i) {
                     # Without an explicit script option, the first operand is the script.
-                    for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
+                    for (j = (have_script ? 1 : 2); j <= nf; j++) emit(resolve_var(nfargs[j]))
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
@@ -11983,7 +12360,7 @@ extract_write_targets() {
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
+                if (nf >= 2) emit(resolve_var(nfargs[nf]))
             } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
                 creator_targets(toks[1])
             }
@@ -12003,7 +12380,7 @@ extract_write_targets() {
                     # Bare operator token. Dup-to-fd (`> &1`) is recognized by
                     # the NEXT token starting with `&` and excluded.
                     if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                        print curcwd SEP resolve_var(toks[j+1])
+                        emit(resolve_var(toks[j+1]))
                     }
                     continue
                 }
@@ -12011,7 +12388,7 @@ extract_write_targets() {
                     # Attached form (`>file`, `2>file`, `>>file`).
                     op = toks[j]
                     sub(/^[0-9]*>>?/, "", op)
-                    if (op != "") print curcwd SEP resolve_var(op)
+                    if (op != "") emit(resolve_var(op))
                     continue
                 }
                 # repo#785 / repo#944: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is
@@ -12025,7 +12402,7 @@ extract_write_targets() {
             # repo#600: an unresolvable command word (or a cd behind a group /
             # conditional prefix) leaves every LATER segment with an unknown
             # cwd. Applied after this segment-s own writes were emitted.
-            if (pend_unknown) curcwd = UNK
+            if (pend_unknown) { curcwd = UNK; altcwd = "" }
         }
         }
     }'
