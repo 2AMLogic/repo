@@ -11047,6 +11047,31 @@ assert_allow "#1022: control after a single-line \${…} expansion" \
     "echo \${value:-first second}${_1022_NL}${_1022_CTRL}"
 assert_allow "#1022: control after a multiline \${…} expansion" \
     "echo \${value:-first${_1022_NL}second}${_1022_NL}${_1022_CTRL}"
+for _1022_sep in ';' '&' '|'; do
+    assert_allow "#1022: control after an expansion containing $_1022_sep" \
+        "echo \${value:-first${_1022_sep}second}${_1022_NL}${_1022_CTRL}"
+    assert_deny "#1022: sed veto sees -i after an expansion containing $_1022_sep" \
+        "sed 's|gh repo delete|X|' \${value:-first${_1022_sep}second} -i f"
+done
+assert_allow "#1022: a nested command separator preserves the outer expansion and sink" \
+    "echo \${value:-\$(printf one; printf two)} # ${_1022_RM}"
+_1022_CONT="\\${_1022_NL}"
+assert_allow "#1022: a continued line starts with a comment after a blank" \
+    "echo a ${_1022_CONT}# ${_1022_RM}"
+assert_allow "#1022: a continued line starts with a blank then a comment" \
+    "echo a ${_1022_CONT} # ${_1022_RM}"
+assert_allow "#1022: consecutive continuations preserve the blank before a comment" \
+    "echo a ${_1022_CONT}${_1022_CONT}# ${_1022_RM}"
+assert_allow "#1022: a continuation directly after the command word preserves the sink" \
+    "echo${_1022_CONT} # ${_1022_RM}"
+assert_deny "#1022: a continued word keeps its hash and the following unquoted arguments" \
+    "echo a${_1022_CONT}# ${_1022_RM}"
+assert_deny "#1022: a literal backslash leaves the next physical line outside the sink" \
+    "echo a \\\\${_1022_NL}true # ${_1022_RM}"
+assert_allow "#1022: -i in a continued comment is inert for sed" \
+    "sed -n 's|gh repo delete|X|p' f ${_1022_CONT}# -i"
+assert_deny "#1022: sed veto sees a flag on a continued line" \
+    "sed 's|gh repo delete|X|' ${_1022_CONT}-i f"
 assert_allow "#1022: control after a plain comment on an earlier command" \
     "true # note${_1022_NL}${_1022_CTRL}"
 assert_allow "#1022: control after a comment carrying an opening \${ on a non-sink" \
