@@ -11491,15 +11491,17 @@ extract_write_targets() {
     #     same substitution depth, #453), and the whole span is skipped
     #     whatever substitutions it carries. An unterminated or ambiguous span
     #     ends the walk where it begins.
-    #   - a buffer holding `$SQ` ANYWHERE is returned untouched. That is the
-    #     ANSI-C opener, the one span where bash and the shared lexers
-    #     disagree: a backslash escapes inside it for bash but not for
-    #     mask_ws()/qsplit(), whose parity an escaped quote therefore flips
-    #     (repo#966, its own issue). Blanking there could delete the very quote a
-    #     comment lent that flipped parity by accident -- `echo $SQit\SSQsSQ #
-    #     donS` inside a `bash <<SQEOS` body, with `cp ... <main>/e.sh` on the
-    #     next line, denies on main today only because the comment apostrophe
-    #     closes the span the lexers opened one quote too early.
+    #   - an ANSI-C opener (`$SQ` in unquoted context, found by the walk
+    #     itself) ends the walk there and returns the rest untouched. In that
+    #     span bash and the shared lexers disagree: a backslash escapes inside
+    #     it for bash but not for mask_ws()/qsplit() (repo#966, its own issue).
+    #     A dollar sign inside quotes or after a backslash is not an opener.
+    #   - `${ ... }` with a plain body is skipped whole (a `#` after a blank in
+    #     its word is data, e.g. `${v:-a # b}`); a body holding a quote, `$`,
+    #     backtick, backslash, `{` or `(` ends the walk.
+    #   - a substitution opened INSIDE a comment and still open at its newline
+    #     is comment text to the shell: the comment line is blanked whole and
+    #     the depth of the rest is recomputed.
     #   - substitution depth 0 only (subst_depth(), #436). A `#` inside a
     #     `$( ... )`/backtick body belongs to the inner shell, whose own quote
     #     state this walk does not model, so it is left exactly as before.
@@ -11524,11 +11526,11 @@ extract_write_targets() {
         return (p == " " || p == "\t" || p == "\n" || p == ";" || p == "&" ||
                 p == "|" || p == "<" || p == ">")
     }
-    function blank_shell_comments(s,   out, n, i, c, j, tc, dep, incm, d, q, SQ, DQ) {
+    function blank_shell_comments(s,   out, n, i, c, j, tc, dep, incm, d, q, SQ, DQ, BQ, cstart, olen, rest, d2, q2, k, body, sp) {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
         if (index(s, "#") == 0) return s
-        if (index(s, "$" SQ) > 0) return s
+        BQ = sprintf("%c", 96)
         n = length(s)
         subst_depth(s, d, q)
         out = ""
@@ -11540,7 +11542,25 @@ extract_write_targets() {
             dep = d[i] + 0
             if (i > 1 && d[i - 1] + 0 > dep) dep = d[i - 1] + 0
             if (incm) {
-                if (c == "\n") { incm = 0; out = out c }
+                if (c == "\n") {
+                    incm = 0
+                    if (dep > 0) {
+                        # A `$(`/backtick opened inside the comment is still open at the
+                        # newline: to the shell that opener is comment text.
+                        # Blank the whole comment line and recompute the depth
+                        # of the rest, so punctuation in a comment cannot move
+                        # the substitution depth of later lines.
+                        sp = ""
+                        for (k = cstart; k < i; k++) sp = sp " "
+                        out = substr(out, 1, olen) sp
+                        rest = substr(s, i + 1)
+                        subst_depth(rest, d2, q2)
+                        delete d
+                        d[i] = 0
+                        for (k = 1; k <= length(rest); k++) d[i + k] = d2[k]
+                    }
+                    out = out c
+                }
                 else if (dep > 0) out = out c
                 else out = out " "
                 i++
@@ -11566,7 +11586,20 @@ extract_write_targets() {
                 i = tc + 1
                 continue
             }
-            if (c == "#" && comment_word_start(s, i)) { incm = 1; out = out " "; i++; continue }
+            if (c == "$" && substr(s, i + 1, 1) == SQ) return out substr(s, i)
+            if (c == "$" && substr(s, i + 1, 1) == "{") {
+                # Parameter expansion: a `#` in its word (`${v:-a # b}`) is not
+                # a comment. Skip a plain body; give up on anything complex.
+                j = index(substr(s, i + 2), "}")
+                body = (j > 0) ? substr(s, i + 2, j - 1) : ""
+                if (j == 0 || index(body, SQ) || index(body, DQ) || index(body, "$") ||
+                    index(body, BQ) || index(body, "\\") || index(body, "{") || index(body, "("))
+                    return out substr(s, i)
+                out = out substr(s, i, j + 2)
+                i += j + 2
+                continue
+            }
+            if (c == "#" && comment_word_start(s, i)) { incm = 1; cstart = i; olen = length(out); out = out " "; i++; continue }
             out = out c
             i++
         }

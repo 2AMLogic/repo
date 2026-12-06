@@ -10977,6 +10977,14 @@ wtc968_deny "#968: \"echo hi # don't\" then '>' into the main checkout denies na
 wtc968_deny "#968 control: a plain comment then cp keeps denying naming the path" \
     "echo hi # plain comment" "cp /tmp/src.txt $WTC968_E"
 
+# ---- (a2) Review findings on 1ae8d25: expansion words, `$` literals, backticks.
+wtc968_deny "#968: a hash inside \${v:-a # b} is data, so the cp after it on the line still denies" \
+    'echo ${value:-one # two}; cp /tmp/src.txt '"$WTC968_E"
+wtc968_deny "#968: a literal quoted dollar sign does not stop blanking of a later apostrophe comment" \
+    "printf '%s' '\$'" "echo hi # don't" "cp /tmp/src.txt $WTC968_E"
+wtc968_deny "#968: a lone backtick in a comment does not move the depth of the next line" \
+    'echo one # a ` b' "echo two # don't" "cp /tmp/src.txt $WTC968_E"
+
 # ---- (b) Every shell-fed heredoc consumer, and an unquoted delimiter.
 assert_deny_tag_target "#968: \"cat <<'EOF' | bash\" body comment apostrophe then cp denies" \
     "cat <<'EOF' | bash$NL968# it's fine${NL968}cp /tmp/src.txt $WTC968_E${NL968}EOF" "$WTC968_WT" \
