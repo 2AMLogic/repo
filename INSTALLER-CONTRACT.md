@@ -617,9 +617,12 @@ instead. C7 reads ❌ because loom's non-dry resync exits 3 (a blocked local
 fix) and 75 (a check that could not run), neither of which a driver using C7's
 0/2/1 convention has a branch for; its dry runs returned only 0 and 2 and
 preserved the target. C9 reads ❌ on the missing sweep for ignored payload
-files; its runtime-log half stays unobserved, because the quick reinstall
-removes `.loom/logs/` with the log, so no run retained the ignored log through
-the check.
+files: a `config.json`, a `*.md` and a `lib/` rule each hide installed files
+without a word. Its runtime-log half was observed in a later run: the
+installer's payload pass and the resync print nothing about an ignored
+`.loom/logs/` file they keep. `install.sh --quick --confirm-reinstall` cannot
+host that check, because the uninstall it chains removes `.loom/logs/` before
+the installer runs.
 Commands, exit statuses and decisive output for each cell are recorded on
 repo#816. The `repo` column is verified on every test run.
 
@@ -633,7 +636,7 @@ repo#816. The `repo` column is verified on every test run.
 | C6 gitignored sidecar | ❌ `.loom/loom-source-path` holds the path only; no install timestamp (`install_date` goes to tracked metadata) | ✅ | ✅ | ✅ |
 | C7 consumer resync | ❌ dry runs exit 0/2, but a real resync also exits 3 (blocked local fix) and 75 (check could not run), outside the 0/2/1 convention | ✅ | ✅ | ❌ none shipped |
 | C8 honest `VERSION` | ✅ | ✅ | ✅ | ✅ |
-| C9 gitignore sweep | ❌ no warning for ignored payload files; runtime-log half unobserved | ❌ no warning | ✅ | ❌ no warning |
+| C9 gitignore sweep | ❌ no warning for ignored payload files; silent on an ignored runtime log | ❌ no warning | ✅ | ❌ no warning |
 | C10 repo-owned pins | ❌ reinstall rewrites a pinned file; resync and uninstall honor it | ❌ | ✅ | ❌ |
 
 Conformance work is tracked per tool: Loom
