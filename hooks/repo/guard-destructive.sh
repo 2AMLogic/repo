@@ -1717,6 +1717,15 @@ function subst_depth(s, d, q, C, arm,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ,
                 }
                 continue
             }
+            # An unquoted backslash-newline is a line continuation: bash drops
+            # it before tokenizing, so it neither starts nor ends a word. Keep
+            # both bytes at this depth (offsets stay original) and move on.
+            if (c == "\\" && C[i + 1] == "\n" && !bs_escaped(s, i)) {
+                d[i] = dep; d[i + 1] = dep
+                q[i] = 0; q[i + 1] = 0
+                i += 2
+                continue
+            }
             # Remember word starts even for quoted/expanded words, so a quoted
             # subject counts as a word but quoted keywords are never syntax.
             if (c ~ /[ \t\n;&|<>()]/ && (C[i - 1] != "\\" || !bs_escaped(s, i))) {

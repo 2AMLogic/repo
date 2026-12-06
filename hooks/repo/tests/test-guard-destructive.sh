@@ -6406,7 +6406,9 @@ for case_text in \
     $'$(case x in\n # choose a default\n (x) printf ok;;\n esac)' \
     $'$(case x in # ignore esac ) " $(\n (x) printf ok;; esac)' \
     $'$(case x in (y) :;;# another arm\n (x) printf ok;; esac)' \
-    '$(case x in ("#"|\#|x#y) printf ok;; esac)'; do
+    '$(case x in ("#"|\#|x#y) printf ok;; esac)' \
+    $'$(case x in \\\n  (x) printf ok;; esac)' \
+    $'$(case x in (y) :;; \\\n  (x) printf ok;; esac)'; do
     TOTAL=$((TOTAL + 1))
     if CASE_TEXT="$case_text" awk "$_ESCAPE_AWK"'
         BEGIN {
