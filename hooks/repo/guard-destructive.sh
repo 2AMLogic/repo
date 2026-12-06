@@ -9410,7 +9410,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function _interp_command_kind(words, n, has_redir,   i, j, base, opts, args, saw_command) {
+function _interp_command_kind(words, n, has_redir, in_compound,   i, j, base, opts, args, saw_command) {
     for (i = 1; i <= n; i++) args[i] = cw_unq(words[i])
     for (i = 1; i <= n; i++) {
         if (cw_assignment(words[i])) continue
@@ -9419,8 +9419,18 @@ function _interp_command_kind(words, n, has_redir,   i, j, base, opts, args, saw
         base = _interp_basename(words[i])
         if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) return "shell"
         if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/) return "structured"
-        if (words[i] ~ /^(!|if|then|else|elif|while|until|do|\{)$/) continue
-        if (words[i] ~ /^(fi|done|esac|case|for|select|function|\})$/) return "unresolvable"
+        if (words[i] == "coproc") {
+            if (words[i+2] ~ /^(if|while|until|for|select|case|\{)$/) i++ # optional name
+            continue
+        }
+        if (words[i] ~ /^(!|if|then|else|elif|while|until|do|\{)$/) {
+            if (in_compound && i == n) return "" # body starts on the next line
+            continue
+        }
+        if (words[i] ~ /^(for|select)$/ && words[i+2] == "do") { i += 2; continue }
+        if (words[i] ~ /^(for|select|case|fi|done|esac|\})$/)
+            return in_compound ? "" : "unresolvable"
+        if (words[i] == "function") { i++; continue }
         if (base == "builtin" || base == "unbuffer") {
             if (args[i+1] ~ /^-/) return "unresolvable"
             continue
@@ -9433,7 +9443,33 @@ function _interp_command_kind(words, n, has_redir,   i, j, base, opts, args, saw
     # Assignments and redirections alone supply no command to read the body.
     return (!saw_command && (n || has_redir)) ? "" : "unresolvable"
 }
-function interpreter_opener_kind(line, p, orig, depth,   scope, inner, outer, pos, kind, result, n, i, first, found, tok, typ, words, m, has_redir) {
+# A redirection on a completed compound command supplies stdin to commands
+# inside it. Locate the matching opener before deciding which bodies to mask.
+function _interp_compound_start(tok, typ, last,   i, closer, w, nesting) {
+    closer = tok[last]
+    nesting = 1
+    for (i = last - 1; i >= 1; i--) {
+        w = tok[i]
+        # A substitution inside a compound command may inherit its stdin.
+        # The lexer has already replaced its contents with this placeholder.
+        if (index(w, "$dynamic")) return 0
+        if (closer == ")") {
+            if (typ[i] != "s") continue
+            if (w == ")") nesting++
+            if (w == "(" && --nesting == 0) return i
+        } else {
+            if (typ[i] != "w" || (i > 1 && typ[i-1] != "s")) continue
+            if (w == closer) nesting++
+            if ((closer == "}" && w == "{") || (closer == "fi" && w == "if") ||
+                (closer == "esac" && w == "case") ||
+                (closer == "done" && w ~ /^(while|until|for|select)$/)) {
+                if (--nesting == 0) return i
+            }
+        }
+    }
+    return 0
+}
+function interpreter_opener_kind(line, p, orig, depth,   compound_end, scope, inner, outer, pos, kind, result, n, i, first, found, tok, typ, words, m, has_redir) {
     if (depth > 32) return "unresolvable"
     n = shell_lex(line, tok, typ, 1, 0, 0, p, scope)
     if (scope["body"]) {
@@ -9457,7 +9493,19 @@ function interpreter_opener_kind(line, p, orig, depth,   scope, inner, outer, po
         if (typ[i] == "h") { found = 1; break }
         if (typ[i] == "s") first = i + 1
     }
-    if (!found || (first > 1 && tok[first-1] ~ /^[()]$/)) return "unresolvable"
+    if (!found) return "unresolvable"
+    if (tok[first] ~ /^(fi|done|esac|\})$/) compound_end = first
+    else if (first > 1 && tok[first-1] == ")") {
+        # A case arm may start with redirections before its command word.
+        # Only a redirection without a new command can attach to the group.
+        pos = first
+        while (typ[pos] ~ /^[rh]$/ && typ[pos+1] == "w") pos += 2
+        if (typ[pos] != "w") compound_end = first - 1
+    }
+    if (compound_end) {
+        first = _interp_compound_start(tok, typ, compound_end)
+        if (!first) return "unresolvable"
+    }
 
     for (i = first; i <= n+1; i++) {
         if (typ[i] == "w") { words[++m] = tok[i]; continue }
@@ -9466,11 +9514,15 @@ function interpreter_opener_kind(line, p, orig, depth,   scope, inner, outer, po
             has_redir = 1
             continue
         }
-        kind = _interp_command_kind(words, m, has_redir)
+        if (i <= compound_end && !m && !has_redir) continue # group punctuation
+        kind = _interp_command_kind(words, m, has_redir, first <= compound_end)
         if (kind == "shell" || kind == "unresolvable") return kind
         if (kind == "structured") result = kind
-        if (tok[i] ~ /^[()]$/) return "unresolvable"
-        if (tok[i] != "|" && tok[i] != "|&") break
+        if (i > compound_end) {
+            if (tok[i] ~ /^[()]$/) return "unresolvable" # unmatched enclosing stage
+            if (tok[i] != "|" && tok[i] != "|&") break
+        }
+        first = i + 1
         delete words
         m = 0
         has_redir = 0
@@ -9700,7 +9752,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, opener, k) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, opener, prefix, prev_close, k) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -9742,7 +9794,16 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                     opener = opener "\n" lines[k]
                 }
             }
+            # A terminator on its own line inherits stdin for the entire
+            # compound command. Recover earlier syntax up to the last heredoc.
+            if (i > 1 && line ~ /^[ \t]*(fi|done|esac|\}|\))([ \t<>]|$)/) {
+                prefix = ""
+                for (k = prev_close + 1; k < i; k++) prefix = prefix lines[k] "\n"
+                opener = prefix opener
+                p += length(prefix)
+            }
             kind = interpreter_opener_kind(opener, p, orig)
+            prev_close = closeat
             if (kind == "" && delim_quoted) {
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
             } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
@@ -10192,8 +10253,11 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_a
         if (heredoc_at && q == "" && c == "$" && C[i+1] == SQ) {
             q = "ansi"; cur = cur c SQ; i += 2; continue
         }
-        if (heredoc_at && (q == "" || q == DQ) && (c == "`" || (c == "$" && C[i+1] == "("))) {
-            body_start = i + (c == "$" ? 2 : 1)
+        # An input process substitution is one filename argument. Its inner
+        # reader matters only when the marked heredoc is inside that argument.
+        if (heredoc_at && ((q == "" && c == "<" && C[i+1] == "(") ||
+            ((q == "" || q == DQ) && (c == "`" || (c == "$" && C[i+1] == "("))))) {
+            body_start = i + (c == "`" ? 1 : 2)
             endpos = shell_subst_end(s, body_start, (c == "`" ? "`" : ")"), C, 1, heredoc_at)
             if (!endpos) return -1
             if (i < heredoc_at && heredoc_at < endpos) {
@@ -10231,7 +10295,11 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_a
             if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
             i++; continue
         }
-        if (heredoc_at && c == "#" && cur == "") break
+        if (heredoc_at && c == "#" && cur == "") {
+            if (i >= heredoc_at) break
+            while (i <= n && C[i] != "\n") i++
+            continue
+        }
         if (heredoc_at && i <= heredoc_at) {
             # Track only groups that still enclose the redirection. Parentheses
             # in completed commands cannot affect this reader.

@@ -11049,6 +11049,24 @@ wc949 allow "(cat <<'EOF'" 'level > threshold' $'EOF\n)'
 wc949 allow "(:; cat <<'EOF')" 'level > threshold'
 wc949 allow "(python3 - <<'EOF')" 'print(2 > 1)'
 wc949 allow "value=\$(python3 - <<'EOF'" 'print(2 > 1)' $'EOF\n)'
+# A compound command can inherit the heredoc as stdin. A case pattern or
+# function declaration can also precede the command that reads it directly.
+wc949 allow "while read -r l; do printf '%s' \"\$l\"; done <<'EOF'" 'level > threshold'
+wc949 allow "if true; then :; fi <<'EOF'" 'level > threshold'
+wc949 allow "case x in y) :;; esac <<'EOF'" 'level > threshold'
+wc949 allow $'case x in\n  y) cat'" <<'EOF'" 'level > threshold' $'EOF\n;;\nesac'
+wc949 allow "f() { cat <<'EOF'" 'level > threshold' $'EOF\n}'
+wc949 allow "diff <(cat <<'EOF'" 'level > threshold' $'EOF\n) /dev/null'
+wc949 allow "cat <(printf x) <<'EOF'" 'level > threshold'
+wc949 allow "awk -f <(echo '{print}') <<'EOF'" 'level > threshold'
+wc949 allow "coproc cat <<'EOF'" 'level > threshold'
+wc949 allow $'while read -r l; do\n  # Print each input line.\n  printf "%s" "$l"\ndone'" <<'EOF'" 'level > threshold'
+wc949 allow "cat <<'EOF' <(printf x)" 'level > threshold'
+wc949 allow "{ cat; } <<'EOF'" 'level > threshold'
+wc949 allow "(cat) <<'EOF'" 'level > threshold'
+wc949 deny $'if true; then\n  bash\nfi'" <<'EOF'" "$_wc949_live"
+wc949 deny "coproc bash <<'EOF'" "$_wc949_live"
+
 # ---- (g) The fail-closed tail (loom#5226) still holds where it was meant to:
 # ---- a command word that resolves to no name keeps its body visible.
 wc949 deny "\$SHELL <<'EOF'" "$_wc949_live"
@@ -11101,7 +11119,7 @@ structured => cat <<'EOF' | python3
 structured => printf '%s; bash |' && <<'EOF' python3
 shell => <<'EOF' bash 'an argument; python3'
 shell => bash 2>&1 <<'EOF'
-unresolvable => { printf fixture; } <<'EOF'
+none => { printf fixture; } <<'EOF'
 unresolvable => python3 --version && "$INTERP" <<'EOF'
 unresolvable => python3 <<'EOF' | "$INTERP"
 none => V=$(pwd) && cat <<'EOF'
@@ -11134,7 +11152,33 @@ shell => (cat <<'EOF'\n) | bash
 shell => eval "$(cat -n <<'EOF'\n)"
 shell => data=$(cat -n <<'EOF'\n)\neval "$data"
 unresolvable => ("$INTERP" <<'EOF')
-unresolvable => (cat) <<'EOF'
+none => (cat) <<'EOF'
+none => if true; then :; fi <<'EOF'
+none => while read -r l; do printf '%s' "$l"; done <<'EOF'
+none => case x in y) :;; esac <<'EOF'
+none => y) cat <<'EOF'
+none => y) <<'EOF' cat
+shell => y) <<'EOF' bash
+none => f() { cat <<'EOF'
+none => diff <(cat <<'EOF'\n) /dev/null
+none => cat <(printf x) <<'EOF'
+none => awk <<'EOF' -f <(echo '{print}')
+none => coproc cat <<'EOF'
+shell => coproc bash <<'EOF'
+structured => y) python3 <<'EOF'
+shell => f() { bash <<'EOF'
+structured => python3 <(printf x) <<'EOF'
+shell => cat <(bash <<'EOF'\n)
+shell => { bash; } <<'EOF'
+shell => (bash) <<'EOF'
+shell => if true; then bash; fi <<'EOF'
+shell => while read -r l; do bash; done <<'EOF'
+shell => case x in x) bash;; esac <<'EOF'
+shell => for x do bash; done <<'EOF'
+unresolvable => { cat "$(date)"; } <<'EOF'
+shell => (cat) <<'EOF' | bash
+structured => coproc JOB { python3 <<'EOF'
+unresolvable => coproc "$INTERP" <<'EOF'
 shell => cat <<'EOF' | sudo -u nobody bash
 unresolvable => $SHELL <<'EOF'
 unresolvable => $(which bash) <<'EOF'
