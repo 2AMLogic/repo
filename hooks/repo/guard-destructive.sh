@@ -9339,6 +9339,14 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
+        # Both ends (repo#949): a segment is the text BETWEEN separators, so
+        # `V=/x && cat > FILE <<EOF` hands us `V=/x `, and split() below would
+        # turn that trailing space into an EMPTY token. Once step (1) strips
+        # the assignment the empty token takes the command-word seat and reads
+        # as the fail-closed "empty word" of #5226, so the assignments-only
+        # segment never reaches the `j > m` skip and the `cat` sink behind it
+        # keeps its body visible to the write scan.
+        sub(/[ \t]+$/, "", seg)
         m = split(seg, toks, /[ \t]+/)
         if (m == 0) continue
         j = 1
