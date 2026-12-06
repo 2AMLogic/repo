@@ -5497,10 +5497,10 @@ assert_allow "issue #932: a real input redirect after attached process substitut
 assert_deny_reason_matches "issue #932: the guard still checks a write inside an attached process substitution" \
     "touch /var/tmp/wtc-932<(touch $WTC_MAIN/inner-932)" \
     "write to '[^']*/inner-932' resolves to the main repository checkout" "$WTC_MAIN"
-# Adjacent input redirections: tee reads nothing and writes only stdout, so
-# the second input file must be consumed by its own `<`, not read as an operand.
+# tee reads from the second input and writes only to stdout. In the main
+# checkout, the guard would deny this if it mistook second.txt for an output.
 assert_allow "issue #932: tee with adjacent input redirections writes only stdout" \
-    "tee<first.txt< $WTC_WT/second.txt" "$WTC_WT"
+    "tee<first.txt< second.txt" "$WTC_MAIN"
 assert_allow "issue #932: tee with an attached second input redirection allows" \
     "tee<first.txt<$WTC_WT/second.txt" "$WTC_WT"
 
