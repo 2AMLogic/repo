@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The destructive-command guard no longer lets a quote inside a shell comment hide the next command (#1022).** `strip_datasink_literals()` in `hooks/repo/guard-destructive.sh` read every quote byte as the start of an echo/printf argument. A quote inside a trailing comment (`echo a # "x`) therefore paired with a later one, and everything between — a command on its own line included — was blanked as inert echo data out of the catastrophic scan: `echo a # "x`, then `gh repo delete acme/widgets`, then `echo '"'` was allowed, although the middle line on its own is denied. bash ends a comment at its newline and runs that line. Inside an admitted data sink (echo, printf, and on the catastrophic tier the query sinks jq/grep/sed/awk as well), an unquoted `#` at the start of a word now ends the command: the comment is consumed to the end of its line and the next line is scanned on its own. A quoted, escaped or word-internal `#` — including one inside an unquoted `${…}` — is still argument text, and comments on other commands are unchanged. Because the same lexer builds the ask-tier copy, a comment placed behind a `$(`, backtick or heredoc (where comment-stripping keeps the rest of the command raw) no longer hides a write into the main checkout from worktree confinement. A trailing comment that only mentions a dangerous command, such as `echo a # rm -rf /`, is now inert.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
