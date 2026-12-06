@@ -1644,7 +1644,7 @@ function ansi_opener(s, i,   p, solo) {
     }
     return solo
 }
-function ansi_openers(s, A,   n, C, i, c, dep, kind, qs, BQ, SQ, DQ) {
+function ansi_openers(s, A,   n, C, i, c, dep, kind, qs, boundary, BQ, SQ, DQ) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1655,6 +1655,7 @@ function ansi_openers(s, A,   n, C, i, c, dep, kind, qs, BQ, SQ, DQ) {
     split("", qs)            # qs[k] — the quote open at shell level k
     qs[0] = ""
     dep = 0
+    boundary = 1
     n = split(s, C, "")
     i = 1
     while (i <= n) {
@@ -1676,28 +1677,47 @@ function ansi_openers(s, A,   n, C, i, c, dep, kind, qs, BQ, SQ, DQ) {
         if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
             qs[dep] = ""
             dep--
+            boundary = 0
             i++
             continue
         }
-        if (qs[dep] == DQ) {
-            # Inside double quotes only `$(` and a backtick still expand.
-            if (!bs_escaped(s, i)) {
-                if (c == DQ) { qs[dep] = ""; i++; continue }
-                if (c == "$" && i < n && C[i + 1] == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i += 2; continue }
-                if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
-            }
+        if (c == "\\") {
+            if (C[i + 1] != "\n") boundary = 0
+            i += 2
+            continue
+        }
+        if (qs[dep] == DQ && c != BQ && !(c == "$" && C[i + 1] == "(")) {
+            # Only substitutions start a new shell level inside double quotes.
+            if (c == DQ) { qs[dep] = ""; boundary = 0 }
             i++
             continue
         }
-        # Unquoted at this level.
+        # An unquoted hash starts a comment only at the start of a word.
+        # Skip its bytes in this position map, keeping all original offsets.
+        if (c == "#" && boundary) {
+            # A legacy backtick delimits its source before the inner shell
+            # parses that source, even when the final line is a comment.
+            while (i <= n && C[i] != "\n" &&
+                   !(kind[dep] == "B" && C[i] == BQ && !bs_escaped(s, i))) i++
+            continue
+        }
+        boundary = (c ~ /[ \t\n;&|()<>]/)
         if (c == SQ && ansi_opener(s, i)) { A[i] = 1; qs[dep] = "A"; i++; continue }
-        if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
-            if (c == SQ || c == DQ) { qs[dep] = c; i++; continue }
-            if (c == "$" && i < n && C[i + 1] == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i += 2; continue }
-            if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
-            if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") { dep++; kind[dep] = "S"; qs[dep] = ""; i += 2; continue }
-            if (c == "(" && dep > 0) { dep++; kind[dep] = "p"; qs[dep] = ""; i++; continue }
-            if (c == ")" && dep > 0 && kind[dep] != "B") { qs[dep] = ""; dep--; i++; continue }
+        if (c == SQ || c == DQ) { qs[dep] = c; i++; continue }
+        if ((c == "$" || c == "<" || c == ">") && C[i + 1] == "(") {
+            kind[++dep] = (c == "$" ? "P" : "S")
+            qs[dep] = ""
+            boundary = 1
+            i += 2
+            continue
+        }
+        if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; boundary = 1; i++; continue }
+        if (c == "(" && dep > 0) { dep++; kind[dep] = "p"; qs[dep] = ""; i++; continue }
+        if (c == ")" && dep > 0 && kind[dep] != "B") {
+            # A substitution contributes to the current word. A grouped
+            # command ends at a shell metacharacter.
+            boundary = (kind[dep] == "p")
+            qs[dep] = ""; dep--; i++; continue
         }
         i++
     }
@@ -11186,7 +11206,9 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    # With the interpreter and quote scanners together, the source exceeds
+    # Linux's per-argument limit. Give awk its program on a separate fd.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s\n' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -12196,7 +12218,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================

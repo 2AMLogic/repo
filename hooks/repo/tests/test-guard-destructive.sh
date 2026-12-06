@@ -10959,6 +10959,9 @@ assert_deny_tag_target "#966: ANSI-C escaped quote then ; cp into main denies na
 assert_deny_tag_target "#966: ANSI-C escaped quote then ; > into main denies naming the path" \
     "$_966 ; echo x > $WTC966_MAIN/e.sh" "$WTC966_WT" \
     "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: a shell command string still denies the protected write" \
+    "$_966 ; bash -c 'echo x > $WTC966_MAIN/e.sh'" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
 assert_deny_tag_target "#966: ANSI-C escaped quote then ; | tee into main denies naming the path" \
     "$_966 ; echo x | tee $WTC966_MAIN/e.sh" "$WTC966_WT" \
     "worktree-write-confinement" "$WTC966_MAIN/e.sh"
@@ -11072,6 +11075,13 @@ assert_allow "#966: a redirect inside a comment after the string is still a comm
     "$_966 ; echo hi # > $WTC966_MAIN/e.sh" "$WTC966_WT"
 assert_allow "#966: the string inside a comment leaves the rest of the line a comment" \
     "$_966 # it's ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT"
+for _966_comment in "# don't" "# info" "true # don't"; do
+    assert_allow "#966: a comment ($_966_comment) cannot change quoting on the next line" \
+        "$_966_comment"$'\n'"printf '%s\n' \$'it\\'s; okay' # checklist; reboot" "$WTC966_WT"
+done
+assert_deny_tag_target "#966: a real write after a comment with an apostrophe still denies" \
+    "# don't"$'\n'"printf '%s' $_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
 
 # ---- (g) No new false positive: a dollar-quote is ANSI-C only where bash
 # ---- opens one. Between double quotes it is literal text.
