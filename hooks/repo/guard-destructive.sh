@@ -11565,19 +11565,37 @@ extract_write_targets() {
         }
         return out substr(s, out_start)
     }
-    # cs_restore(tok) — repo#1015. Replace every `$(CSMARK id CSMARK)` in tok
-    # with the substitution it stands for. Original text holding a newline or a
-    # record separator byte is not restored (the placeholder shortens to
-    # `$(...)`, still an unresolvable `$`): it must never split an output
-    # record, the rule checked_path() applies to a decoded path.
-    function cs_restore(tok,   id, orig) {
-        while (match(tok, CSMARK "[0-9]+" CSMARK)) {
-            id = substr(tok, RSTART + 1, RLENGTH - 2) + 0
+    # Pick one namespace for the whole queue. Most commands have no FS byte.
+    # On collision, choose a delimited word absent even after punctuation or
+    # line continuations are removed. Queuing and masking never introduce X
+    # or underscore between two literal underscores.
+    function cs_tag(s,   fs, n, fields, used, i, word) {
+        fs = sprintf("%c", 28)
+        if (!index(s, fs)) return fs
+        gsub(/[^_X]/, "", s)
+        n = split(s, fields, "_")
+        for (i = 1; i <= n; i++) used[fields[i]] = 1
+        word = "X"
+        while (word in used) word = word "X"
+        return fs "_" word "_"
+    }
+    # Match the complete placeholder, including the shell delimiters.
+    function cs_id(s,   prefix) {
+        prefix = 2 + length(CSMARK)
+        return substr(s, RSTART + prefix, RLENGTH - prefix - length(CSMARK) - 1) + 0
+    }
+    # Consume each marker once. Restored source is data and never re-enters
+    # the matcher. Keep record separators out of the emitted target stream.
+    function cs_restore(tok,   out, id, orig) {
+        if (!has_cs) return tok
+        while (match(tok, CS_PATTERN)) {
+            id = cs_id(tok)
             orig = (id in cs_orig) ? cs_orig[id] : "..."
             if (index(orig, "\n") || index(orig, SEP) || index(orig, sprintf("%c", 14))) orig = "..."
-            tok = substr(tok, 1, RSTART - 1) orig substr(tok, RSTART + RLENGTH)
+            out = out substr(tok, 1, RSTART - 1) "$(" orig ")"
+            tok = substr(tok, RSTART + RLENGTH)
         }
-        return tok
+        return out tok
     }
     # snapshot_scope(id) — a queued subshell (a process substitution, repo#944,
     # or a command substitution, repo#1015) starts in the cwd of the segment
@@ -11597,9 +11615,6 @@ extract_write_targets() {
         # Process-substitution placeholder tag (repo#944): EOT, stripped before
         # masking so it never reaches tokens or emitted write targets.
         PSMARK = sprintf("%c", 4)
-        # Command-substitution placeholder tag (repo#1015): FS, swapped back
-        # for the original text inside each token by cs_restore().
-        CSMARK = sprintf("%c", 28)
         DQ = sprintf("%c", 34)
         SQ = sprintf("%c", 39)
         # Backtick — legacy command substitution. dequote_expandable()
@@ -11630,6 +11645,8 @@ extract_write_targets() {
         # repo#1015: a `$( … )`/backtick body (extract_cmd_subst()) is queued
         # and judged the same way, so its `cd`s are tracked in shell order
         # inside it and none of them reaches the caller.
+        CSMARK = cs_tag(buf)
+        CS_PATTERN = "[$][(]" CSMARK "[0-9]+" CSMARK "[)]"
         q_head = 1
         q_tail = 1
         q_text[1] = buf
@@ -11653,8 +11670,10 @@ extract_write_targets() {
         # repo#1015: every outermost `$( … )`/backtick body becomes its own
         # queued stream; only a `$(CSMARK id CSMARK)` marker stays behind.
         delete cs_owned
+        delete cs_orig
+        cs_before = q_tail
         out_buf = extract_cmd_subst(out_buf, cs_owned)
-        has_cs = (index(out_buf, CSMARK) > 0)
+        has_cs = (q_tail > cs_before)
 
         # Quote-aware segmentation (#3755) of the OUTER stream.
         #
@@ -11690,10 +11709,11 @@ extract_write_targets() {
                 # repo#1015: same mapping for the command-substitution markers,
                 # which stay in the stream until the token split (cs_restore()).
                 tmp = raw_segs[ri]
-                while (match(tmp, CSMARK "[0-9]+" CSMARK)) {
-                    cid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
+                while (has_cs && match(tmp, CS_PATTERN)) {
+                    cid = cs_id(tmp)
                     if (cid in cs_owned) {
                         seg_cs[ri] = (seg_cs[ri] == "" ? cid : seg_cs[ri] " " cid)
+                        delete cs_owned[cid]
                     }
                     tmp = substr(tmp, RSTART + RLENGTH)
                 }
@@ -12064,11 +12084,10 @@ extract_write_targets() {
             }
 
             # Keep substitution markers intact until the last split by offset.
-            # A restored body can have a different length and its own redirects.
+            # Restore operand text only. The masked view classifies operators.
             if (has_cs) {
                 for (j = 1; j <= m; j++) {
                     toks[j] = cs_restore(toks[j])
-                    mtoks[j] = cs_restore(mtoks[j])
                 }
             }
 

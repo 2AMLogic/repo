@@ -11184,6 +11184,58 @@ assert_deny_tag "#1015: a single-quoted \$( stays fail-closed (#439's quote-blin
 assert_allow "#1015: a body with no write idiom at all allows, wherever it cd's" \
     "echo \"\$(cd $WTC1015_MAIN && git status --short)\"" "$WTC1015_WT"
 
+# Check path identity in a disposable fixture. The guard only parses these
+# commands. All expected targets stay inside the same fixture directory.
+_1015_name=$'sample-\0342\034-_X_-_XX_-report'
+_1015_target="$WTC1015_MAIN/$_1015_name"
+for _1015_op in 'tee' 'cp input' 'sed -i s/a/b/' 'printf sample >'; do
+    assert_deny_tag_target "#1015: $_1015_op preserves literal filename bytes beside a substitution" \
+        "echo \$(printf label); $_1015_op '$_1015_name'" "$WTC1015_MAIN" \
+        "worktree-write-confinement" "$_1015_target"
+done
+mkdir "$_1015_target"
+assert_deny_tag_target "#1015: cd preserves the literal directory name" \
+    "echo \$(printf label); cd '$_1015_name' && touch report" "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$_1015_target/report"
+assert_deny_tag_target "#1015: a later literal argument preserves the earlier body cwd" \
+    "echo \$(touch first-report); cd '$_1015_name'; echo '$_1015_name'" "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$WTC1015_MAIN/first-report"
+# Multiple substitutions restore in source order, including literal data in
+# one body that resembles a reference to its sibling.
+_1015_body=$'sample-\0343\034'
+_1015_word="report-\$(printf $_1015_body)\$(printf end)"
+assert_deny_tag_target "#1015: restoration preserves both bodies and their literal bytes" \
+    "printf sample > \"$_1015_word\"" "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$WTC1015_MAIN/$_1015_word"
+
+# Exercise restoration directly with printable stand-ins for internal IDs.
+# Check the acyclic reference first so a recursive implementation fails
+# immediately, before the cyclic cases.
+_1015_restore=$(sed -n '/^    function cs_id(/,/^    }/p; /^    function cs_restore(/,/^    }/p' "$GUARD")
+TOTAL=$((TOTAL + 1))
+if awk "$_1015_restore"'
+    BEGIN {
+        CSMARK = "TAG"
+        CS_PATTERN = "[$][(]TAG[0-9]+TAG[)]"
+        SEP = sprintf("%c", 31)
+        has_cs = 1
+        a = "$(TAG17TAG)"
+        b = "$(TAG18TAG)"
+        cs_orig[17] = b
+        cs_orig[18] = "label"
+        if (cs_restore(a) != "$(" b ")") exit 1
+        cs_orig[18] = a
+        if (cs_restore(a b) != "$(" b ")$(" a ")") exit 1
+        cs_orig[17] = a
+        if (cs_restore(a) != "$(" a ")") exit 1
+    }' </dev/null; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1015: restoration treats references in saved text as literal data"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1015: restoration reinterpreted a reference in saved text"
+fi
+
 rm -rf "$WTC1015_MAIN"
 echo ""
 
