@@ -2036,7 +2036,7 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # SINGLE-quoted span of the outer command, which the real shell never
 # expands. The annotation never changes which heads are emitted or their
 # text, so a caller that omits K sees exactly the previous behaviour.
-function subst_heads(s, sep, K,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ, SQ, DQ, nh, kd, in_s, in_d, esc) {
+function subst_heads(s, sep, K,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ, SQ, DQ, nh, kd, in_s, in_d, esc, s_open, j) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -2049,7 +2049,7 @@ function subst_heads(s, sep, K,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ
     res = ""
     nh = 0
     top = 0                  # deepest capture slot currently in play
-    in_s = 0; in_d = 0; esc = 0
+    in_s = 0; in_d = 0; esc = 0; s_open = 0
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -2061,10 +2061,14 @@ function subst_heads(s, sep, K,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ
         # shell is unquoted or single-quoted -- inside such a span the blind
         # capture keeps dep > 0 right up to the closing quote -- and left
         # alone inside a real substitution (dep > 0), whose quotes belong to
-        # the inner shell. esc: the byte after a backslash is literal.
+        # the inner shell. A depth-1 opener seen WHILE in_s is no real inner
+        # shell (a literal backtick inside a single-quoted span): s_open
+        # keeps the outer quote state live across it, so later single
+        # quotes still pair up. esc: the byte after a backslash is literal.
+        if (dep == 0) s_open = 0
         if (esc) esc = 0
         else if (in_s) { if (c == SQ) in_s = 0 }
-        else if (dep == 0) {
+        else if (dep == 0 || s_open) {
             if (in_d) { if (c == "\\") esc = 1; else if (c == DQ) in_d = 0 }
             else if (c == "\\") esc = 1
             else if (c == SQ) in_s = 1
@@ -2083,7 +2087,15 @@ function subst_heads(s, sep, K,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ
             top = d[i]       # the inner depth subst_depth() recorded
             con[top] = 1
             cseg[top] = ""
-            kd[top] = in_s ? "S" : ((i + 2 <= n && substr(s, i + 2, 1) == "(") ? "A" : "P")
+            kd[top] = in_s ? "S" : "P"
+            if (in_s && top == 1) s_open = 1
+            # `$((` is arithmetic only when the paren matching the second `(`
+            # is immediately followed by the closing `)` of the expansion;
+            # `$((cmd1); cmd2)` is a substitution around nested subshells.
+            if (!in_s && i + 2 <= n && substr(s, i + 2, 1) == "(") {
+                for (j = i + 3; j <= n && d[j] > d[i]; j++) ;
+                if (j <= n && substr(s, j, 1) == ")" && substr(s, j + 1, 1) == ")" && d[j + 1] == d[i] - 1) kd[top] = "A"
+            }
             i += 2
             continue
         }
@@ -2095,6 +2107,7 @@ function subst_heads(s, sep, K,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ
             con[top] = 1
             cseg[top] = ""
             kd[top] = in_s ? "S" : "B"
+            if (in_s && top == 1) s_open = 1
             i++
             continue
         }
@@ -11386,6 +11399,23 @@ extract_write_targets() {
         }
         S["word"] = ""; S["wkind"] = 0; S["wsubst"] = 0
     }
+    # gt_arith_close(g, d, p) -- the `(` at p follows another `(`. True when
+    # the paren matching the SECOND one is immediately followed by `)`, i.e.
+    # `((` really is an arithmetic command. `((cmd1); cmd2)` is two nested
+    # subshells (the inner `(` closes with a single `)`), and a redirection
+    # in them is real. An unterminated `((` is not proven arithmetic.
+    function gt_arith_close(g, d, p,   n, j, dp, c) {
+        n = length(g); dp = 1
+        for (j = p + 1; j <= n; j++) {
+            if (d[j] > 0 || d[j - 1] > 0) continue   # inside a substitution, or its closer
+            c = substr(g, j, 1)
+            if (c == "(") dp++
+            else if (c == ")") {
+                if (--dp == 0) return (substr(g, j + 1, 1) == ")")
+            }
+        }
+        return 0
+    }
     # glued_gt_space(g, w, r, O) -- issue #935. g / w / r are the byte-aligned
     # masked / whitespace-masked / raw views of one text; the spaced views
     # come back in O["g"], O["w"], O["r"]. One space is inserted before each
@@ -11427,8 +11457,12 @@ extract_write_targets() {
             c = substr(g, i, 1)
             rc = substr(r, i, 1)
             adv = 1; cut = 0; ws = 0; isgt = 0; ispar = 0; ionum = 0
-            if (d[i] > 0) {
+            if (d[i] > 0 || (i > 1 && d[i - 1] > 0)) {
                 # Inside a substitution: its own head segment judges this.
+                # subst_depth() stores the depth AFTER a closer, so the
+                # outermost closing `)` / backtick has d[i] == 0 while the
+                # byte before it is still inside: it belongs to the
+                # substitution too, not to the outer paren structure.
                 S["wkind"] = 2; S["wsubst"] = 1
             } else if (in_s) {
                 if (c == SQ) in_s = 0
@@ -11451,10 +11485,11 @@ extract_write_targets() {
                 else if (c == "}") bd--
             } else if (c == "$" && i < n && substr(g, i + 1, 1) == "{") {
                 bd = 1; adv = 2
+                S["wkind"] = 2; S["wsubst"] = 1
             } else if (c == "(") {
                 gt_endword(S)
                 pd++
-                if (ppar && aat == 0) aat = pd - 1
+                if (ppar && aat == 0 && gt_arith_close(g, d, i)) aat = pd - 1
                 PS[pd] = (pgt || (i > 1 && substr(g, i - 1, 1) == "<")) ? 1 : 0
                 S["cmdpos"] = 1; S["redir"] = 0
                 ispar = 1

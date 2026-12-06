@@ -5641,6 +5641,40 @@ assert_allow "issue #935 benign: reading the checkout, writing an in-worktree fi
 assert_deny_tag "issue #935: tee /tmp/y><main>/in.txt -- stdout of the tee goes into the checkout" \
     "cat /tmp/in.txt | tee /tmp/y>$WTC_MAIN/in.txt" "$WTC_WT" "worktree-write-confinement"
 
+# ---- Issue #935 review round 2: state-machine regressions in
+# ---- glued_gt_space() / subst_heads(). Each deny below is a verified real
+# ---- write in bash 5.2 that the first cut let through.
+# 1. `${ }` marks the word as substitution-bearing: not an IO_NUMBER, not empty.
+assert_deny_tag "issue #935: 2\${x}><main>/evil.sh (word with an expansion is no IO_NUMBER) denies" \
+    "echo 2\${x}>$WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: \${CMD} [[ a><main>/evil.sh ]] (expansion leaves command position) denies" \
+    "CMD=echo; \${CMD} [[ a>$WTC_MAIN/evil.sh ]]" "$WTC_WT" "worktree-write-confinement"
+# 2. the closing paren of $( ) / $(( )) is part of the substitution.
+assert_deny_tag "issue #935: echo \$(true) [[ a><main>/evil.sh ]] denies" \
+    "echo \$(true) [[ a>$WTC_MAIN/evil.sh ]]" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo \$((1+1)) [[ a><main>/evil.sh ]] denies" \
+    "echo \$((1+1)) [[ a>$WTC_MAIN/evil.sh ]]" "$WTC_WT" "worktree-write-confinement"
+assert_allow "issue #935 benign: (( \$(echo 1)+\$(echo 2)>0 )) is arithmetic, not a write to ./0" \
+    "(( \$(echo 1)+\$(echo 2)>0 ))" "$WTC_MAIN"
+# 3. (( / $(( is arithmetic only when it closes as )).
+assert_deny_tag "issue #935: ((echo hi><main>/evil.sh); true) (nested subshells) denies" \
+    "((echo hi>$WTC_MAIN/evil.sh); true)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo \"\$((echo hi><main>/evil.sh); true)\" denies" \
+    "echo \"\$((echo hi>$WTC_MAIN/evil.sh); true)\"" "$WTC_WT" "worktree-write-confinement"
+assert_allow "issue #935 benign: ((a>b)) stays arithmetic" \
+    "((a>b))" "$WTC_WT"
+assert_allow "issue #935 benign: echo \$((1>0)) stays arithmetic" \
+    "echo \$((1>0))" "$WTC_WT"
+# 4. an unclosed backtick inside a single-quoted span does not flip quote parity.
+assert_deny_tag "issue #935: echo 'a \`b' 'c\`' \"\$(cp /tmp/src.txt <main>>out)\" denies" \
+    "echo 'a \`b' 'c\`' \"\$(cp /tmp/src.txt $WTC_MAIN>out)\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo 'a \`b' 'c\`' \$(cp /tmp/src.txt <main>>out) denies" \
+    "echo 'a \`b' 'c\`' \$(cp /tmp/src.txt $WTC_MAIN>out)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935: echo 'a \`b' 'c\`' \"\$(echo x><main>/evil.sh)\" denies" \
+    "echo 'a \`b' 'c\`' \"\$(echo x>$WTC_MAIN/evil.sh)\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #935 control: echo 'a' 'b' \$(cp /tmp/src.txt <main>>out) denies" \
+    "echo 'a' 'b' \$(cp /tmp/src.txt $WTC_MAIN>out)" "$WTC_WT" "worktree-write-confinement"
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)
