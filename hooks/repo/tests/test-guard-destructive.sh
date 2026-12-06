@@ -10928,6 +10928,318 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1022: a quote inside a shell comment no longer opens a data span ---${NC}"
+# =========================================================================
+#
+# strip_datasink_literals() was a comment-blind lexer. It never recognised the
+# `#` that starts a shell comment, so a quote INSIDE a comment paired with a
+# later quote, and everything in between — a whole command on its own line —
+# was redacted as inert echo/printf data:
+#
+#     echo a # "x
+#     gh repo delete acme/widgets
+#     echo '"'
+#
+# ALLOWED, while the middle line on its own denies. bash ends a comment at its
+# newline and runs that next line. The same span also fed the ASK-tier working
+# copy, whose comment-stripping pass gives up (and keeps the rest of the
+# command raw) at a `$(`/backtick/heredoc, so a comment behind one of those
+# hid a write into the main checkout from worktree confinement.
+#
+# The lexer now applies the rule bash applies, in its main walk and in qseg():
+# inside an admitted data sink, an UNQUOTED, UNESCAPED `#` at the start of a
+# word (after an unescaped blank, `;`, `&`, `|` or newline) opens a comment
+# that is consumed through the end of its physical line. The newline is kept,
+# so the next command is scanned on its own. A quoted, escaped or word-internal
+# hash is still argument text, outside a data sink nothing is consumed, and
+# inside an unquoted `${…}` the hash is argument text as well — the expansion
+# is one word however many blanks it holds, and it may span lines.
+_1022_NL=$'\n'
+_1022_TAB=$'\t'
+_1022_DELETE="gh repo delete acme/widgets"
+_1022_RM="rm -rf /"
+# The reported row in both quote characters. Line 3 supplies the quote the old
+# lexer paired with the one inside the comment.
+_1022_ROW_DQ="echo a # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+_1022_ROW_SQ="echo a # 'x${_1022_NL}${_1022_DELETE}${_1022_NL}echo \"'\""
+
+# _1022_assert_runs <description> <row>: with a harmless echo in the payload
+# position of <row>, bash EXECUTES that echo — the mechanical half of every
+# "this deny guards a real command" claim below. Output is captured before it
+# is inspected: `bash | grep -q` races under pipefail once grep exits on the
+# match and bash is still writing a later line. Rows are fed to bash on stdin,
+# never on a command line.
+_1022_assert_runs() {
+    local _t="$2" _out
+    _t="${_t//${_1022_DELETE}/echo CANARY-1022-RAN}"
+    _t="${_t//${_1022_RM}/echo CANARY-1022-RAN}"
+    _out=$(printf '%s\n' "$_t" | bash 2>&1 || true)
+    TOTAL=$((TOTAL + 1))
+    if grep -q CANARY-1022-RAN <<< "$_out"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Command: $_t"
+        echo -e "       Expected: bash executes the canary in the payload position"
+    fi
+}
+_1022_assert_runs "#1022: bash runs the line after a double-quoted comment" "$_1022_ROW_DQ"
+_1022_assert_runs "#1022: bash runs the line after a single-quoted comment" "$_1022_ROW_SQ"
+
+# ---- (a) The reported row, its standalone control, and the shapes the same
+# ---- defect allowed. Every deny row that is not marked "control" ALLOWED
+# ---- before the fix; the assert_shell_accepts rows only pin that bash parses
+# ---- the shape, so they passed before it too.
+assert_deny "#1022: a double quote in an echo comment then a catastrophic delete denies" \
+    "$_1022_ROW_DQ"
+assert_deny "#1022: a single quote in an echo comment then a catastrophic delete denies" \
+    "$_1022_ROW_SQ"
+assert_deny "#1022 control: the middle line on its own still denies" \
+    "$_1022_DELETE"
+assert_deny "#1022 control: the same three lines without the comment still deny" \
+    "echo a x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_shell_accepts "#1022: the reported row is real bash (the deny guards an executable shape)" \
+    "$_1022_ROW_DQ"
+assert_deny "#1022: a comment directly after the command word then a delete denies" \
+    "echo # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: a tab before the hash is still a comment opener" \
+    "echo a${_1022_TAB}# \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: a hash glued to the quote is still a comment opener" \
+    "echo a #\"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: a quoted argument before the comment changes nothing" \
+    "echo \"a\" # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: sudo echo is the same sink" \
+    "sudo echo a # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: printf is the same sink" \
+    "printf 'a\n' # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: a closed heredoc earlier in the command does not shield the sink" \
+    "cat <<'EOF' > /tmp/note${_1022_NL}text${_1022_NL}EOF${_1022_NL}echo a # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: an echo on its own line inside a loop body is a sink" \
+    "for f in a; do${_1022_NL}echo \"\$f\" # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo \"'\"${_1022_NL}done"
+assert_deny "#1022: the comment inside a \$( ) is still a comment" \
+    "echo \$(echo a # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"')"
+assert_deny "#1022: the comment inside a process substitution a query sink reads is still a comment" \
+    "grep x <( echo a # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"')"
+assert_shell_accepts "#1022: the process-substitution shape is real bash" \
+    "grep x <( echo a # \"x${_1022_NL}echo ok${_1022_NL}echo '\"')"
+# The query sinks share the lexer (catastrophic tier only).
+assert_deny "#1022: grep is the same sink on the catastrophic tier" \
+    "grep \"a\" f # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: an inert sed is the same sink" \
+    "sed -n 's|a|b|p' f # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: awk program text is the same sink" \
+    "awk '{print}' f # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022: jq is the same sink" \
+    "jq .x f # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+
+# ---- (b) Inline-comment controls. A genuine comment is inert, and inert
+# ---- only on its own line. Every row DENIED before the fix except the two
+# ---- whose dangerous text was ALREADY redacted as a quoted span (`"a # b"`,
+# ---- and the paired-quote row): the rest were false blocks on text bash
+# ---- never runs.
+assert_allow "#1022: a quoted hash is not a comment" \
+    'echo "a # b"'
+assert_allow "#1022: a trailing comment quoting a recursive-force delete is inert" \
+    'echo a # rm -rf /'
+assert_allow "#1022: ...with a single quote in the comment" \
+    "echo a # ' rm -rf /"
+assert_allow "#1022: ...with a double quote in the comment" \
+    'echo a # " rm -rf /'
+assert_allow "#1022: ...ending at end of input (double quote)" \
+    'echo a # "rm -rf /'
+assert_allow "#1022: ...ending at end of input (single quote)" \
+    "echo a # 'rm -rf /"
+assert_allow "#1022: ...ending at end of input (no quote)" \
+    'echo a # rm -rf /'
+assert_allow "#1022: a trailing comment quoting a catastrophic delete is inert" \
+    'echo ok # gh repo delete acme/widgets'
+assert_allow "#1022: separators inside the comment stay in the comment" \
+    'echo a # rm -rf / ; ls | cat && echo'
+assert_allow "#1022: a comment whose quotes pair on the same line is inert" \
+    "echo a # 'rm -rf /' then \"x\""
+assert_allow "#1022: a tab before the hash is still a comment" \
+    "echo a${_1022_TAB}# rm -rf /"
+assert_allow "#1022: a comment on printf is inert too" \
+    "printf 'a' # rm -rf /"
+assert_allow "#1022: a comment on a query sink is inert too (sed is off the read-only fast path)" \
+    "sed -n 's|a|b|p' f # rm -rf /"
+
+# qseg() reads a candidate simple command with the same boundary rule, so a
+# veto token that exists only in the comment no longer vetoes an inert query.
+# Both DENIED before the fix: the comment was read as command text.
+assert_allow "#1022: an inert sed whose comment mentions -i is still a query sink" \
+    "sed -n 's|gh repo delete|X|p' f # -i edits in place"
+assert_allow "#1022: an inert sed whose comment mentions a w command is still a query sink" \
+    "sed -n 's|gh repo delete|X|p' f # use w file"
+# ...but a REAL acting sub-form before the comment still vetoes.
+assert_deny "#1022: a real -i before the comment still vetoes the sed" \
+    "sed -n -i 's|gh repo delete|X|' f # comment"
+
+# ---- (c) A hash bash does NOT read as a comment opener stays argument text,
+# ---- so the command after it is still seen. All still deny, and the payload
+# ---- is the delete on purpose (as in the `${…}` rows further down): `rm -rf /`
+# ---- has a later scanner of its own, so only this phrase proves the
+# ---- catastrophic copy still carries the line. The two allow rows pin the
+# ---- other direction: the same hashes keep a multi-line quoted argument
+# ---- inert, which a naive "hash after a blank" rule would have exposed (bash
+# ---- prints the middle line there; it runs nothing).
+assert_deny "#1022: a word-internal hash is argument text" \
+    "echo a#b ; ${_1022_DELETE}"
+assert_deny "#1022: a hash after a closing double quote is argument text" \
+    "echo \"a\"#; ${_1022_DELETE}"
+assert_deny "#1022: a hash after a closing single quote is argument text" \
+    "echo 'a'#; ${_1022_DELETE}"
+assert_deny "#1022: an escaped hash is argument text" \
+    "echo a\\#x ; ${_1022_DELETE}"
+assert_deny "#1022: a hash after an escaped blank is argument text (its ; is live)" \
+    "echo a\\ #x; ${_1022_DELETE}"
+assert_deny "#1022: a hash after an escaped semicolon is argument text" \
+    "echo a\\;#x; ${_1022_DELETE}"
+assert_deny "#1022: a hash after a closed \$( ) is argument text" \
+    "echo \$(echo b)#; ${_1022_DELETE}"
+assert_deny "#1022: a hash after a closed backtick substitution is argument text" \
+    "echo \`echo b\`#; ${_1022_DELETE}"
+assert_deny "#1022: a hash after an = is argument text" \
+    "echo x=#; ${_1022_DELETE}"
+assert_deny "#1022: a hash after a closing brace is argument text" \
+    "echo }#; ${_1022_DELETE}"
+# bash really runs what follows two of them.
+_1022_assert_runs "#1022: bash runs the command after a hash glued to a closing quote" \
+    "echo \"a\"#; rm -rf /"
+_1022_assert_runs "#1022: bash runs the command after a hash glued to an escaped blank" \
+    "echo a\\ #x; rm -rf /"
+assert_allow "#1022: a hash after a closing quote then a multi-line quoted argument is inert" \
+    "echo \"a\"# \"x${_1022_NL}${_1022_RM}${_1022_NL}\""
+assert_allow "#1022: a hash after an escaped blank then a multi-line quoted argument is inert" \
+    "echo a\\ # \"x${_1022_NL}${_1022_RM}${_1022_NL}\""
+assert_shell_accepts "#1022: the word-internal-hash multi-line shape is real bash" \
+    "echo \"a\"# \"x${_1022_NL}${_1022_RM}${_1022_NL}\""
+
+# ...and the same inside an UNQUOTED `${…}`: the expansion is one word, so a
+# hash after a blank in it is argument text and the command after the closing
+# brace is live. Each of these still denies — a lexer that took the hash for a
+# comment would have masked the rest of the line. The payload is the delete
+# on purpose: `rm -rf /` in this position is caught by a later scanner anyway,
+# so only this phrase proves the catastrophic copy still carries the line.
+_1022_PEXP="echo \${x:-a # b}; ${_1022_DELETE}"
+assert_deny "#1022: a hash inside an unquoted \${…} is argument text" \
+    "$_1022_PEXP"
+_1022_assert_runs "#1022: bash runs the command after an unquoted \${…} holding a hash" \
+    "$_1022_PEXP"
+assert_deny "#1022: ...with a nested \$( ) carrying a brace" \
+    "echo \${x:-\$(echo }) # b}; ${_1022_DELETE}"
+assert_deny "#1022: ...with a nested backtick carrying a brace" \
+    "echo \${x:-\`echo }\` # b}; ${_1022_DELETE}"
+assert_deny "#1022: ...with a QUOTED brace before the hash" \
+    "echo \${x:-\"}\" # b}; ${_1022_DELETE}"
+assert_deny "#1022: ...with an ESCAPED brace before the hash" \
+    "echo \${x:-\\} # b}; ${_1022_DELETE}"
+_1022_PEXP_NL="echo \${x:-a${_1022_NL}echo b # c}; ${_1022_DELETE}"
+assert_deny "#1022: ...when the expansion spans a newline and an echo follows on its line" \
+    "$_1022_PEXP_NL"
+_1022_assert_runs "#1022: bash runs the command after a multi-line unquoted \${…}" \
+    "$_1022_PEXP_NL"
+# Once the expansion is CLOSED the next hash is a comment again.
+assert_allow "#1022: a hash after a closed \${…} is a comment" \
+    "echo \${x:-a} # ${_1022_DELETE}"
+assert_allow "#1022: ...also when the expansion itself held a hash" \
+    "echo \${x:-a # b} # ${_1022_DELETE}"
+assert_allow "#1022: ...also after nested expansions" \
+    "echo \${x:-\${y:-a # b}} # rm -rf /"
+# qseg() carries the same brace stack: a real flag after the expansion is
+# still vetoed, and a closed expansion does not keep a comment from being one.
+assert_deny "#1022: a real -i after an unquoted \${…} still vetoes the sed" \
+    "sed \${x:-a # b} -i 's|gh repo delete|X|' f"
+assert_allow "#1022: an inert sed with a closed \${…} before its comment is still a query sink" \
+    "sed -n 's|gh repo delete|X|p' f \${x} # -i edits in place"
+
+# ---- (d) Genuine multi-line quoted arguments are still redacted as one unit.
+assert_allow "#1022: a hash inside a multi-line quoted argument is not a comment" \
+    "echo \"line one # not a comment${_1022_NL}rm -rf / in prose${_1022_NL}end\""
+assert_allow "#1022: a multi-line single-quoted echo value quoting a delete phrase is inert" \
+    "echo 'context line one${_1022_NL}rm -rf / in prose${_1022_NL}trailing line'"
+
+# ---- (e) SAFETY FLOOR: a comment is consumed inside an admitted data sink
+# ---- and nowhere else. Each row puts the stray quote where bash does not
+# ---- read a comment, or keeps the sink out of reach, so the payload line
+# ---- stays visible. All still deny. The last row pins the scope itself: in a
+# ---- command that does run this lexer (a sink is present), a comment on a
+# ---- command that is NOT a sink is still scanned, unchanged — a guard-wide
+# ---- inline-comment policy is out of scope for #1022.
+_1022_STRAY="# \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022 floor: ls is not a data sink, so its comment is left alone" \
+    "ls a ${_1022_STRAY}"
+assert_deny "#1022 floor: the command word after the pipe is cat, not the echo" \
+    "echo a | cat ${_1022_STRAY}"
+assert_deny "#1022 floor: time is the command word, so the echo is not the sink" \
+    "time echo a ${_1022_STRAY}"
+assert_deny "#1022 floor: a hash in command position is a whole-line comment, not sink text" \
+    "echo a;${_1022_STRAY}"
+assert_deny "#1022 floor: a shell segment anywhere still skips the whole redaction" \
+    "echo a # \"x${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"' | sh"
+assert_deny "#1022 floor: bash -c is not a data sink" \
+    "bash -c 'echo a # \"x${_1022_NL}${_1022_DELETE}'"
+assert_deny "#1022 floor: an opener inside the comment is comment text, the next line still denies" \
+    "echo a # \"\$(${_1022_NL}${_1022_DELETE}${_1022_NL}echo '\"'"
+assert_deny "#1022 floor: a backslash at the end of a comment does not continue it" \
+    "echo a # x\\${_1022_NL}${_1022_DELETE}"
+assert_shell_accepts "#1022: the backslash-in-comment shape is real bash" \
+    "echo a # x\\${_1022_NL}echo ok"
+assert_deny "#1022 floor: a hash inside arithmetic ends that line too, the next line still denies" \
+    "echo \$(( 1 # 2 ))${_1022_NL}${_1022_DELETE}"
+assert_deny "#1022 scope: a comment on a command that is not a data sink is still scanned" \
+    "ls a # ${_1022_DELETE}${_1022_NL}echo ok"
+
+# ---- (f) The ask tier. Its working copy is comment-stripped BEFORE this
+# ---- lexer runs, so a phrase on the line after the comment always asked and
+# ---- still does, and a phrase inside the comment never asks.
+assert_ask "#1022: an ask phrase on the line after the comment still asks" \
+    "echo a # \"x${_1022_NL}kubectl delete deployment foo${_1022_NL}echo '\"'"
+assert_allow "#1022: an ask phrase inside the comment does not ask" \
+    'echo a # "run kubectl delete deployment foo"'
+
+# ---- (g) WORKTREE CONFINEMENT (a deny-tier consumer of the ASK-tier copy).
+# ---- COMMAND_NO_COMMENT keeps the rest of the command raw once it meets a
+# ---- `$(`/backtick/heredoc, so behind one of those the comment reached this
+# ---- lexer too, and the span it opened hid a write into the main checkout.
+# ---- All three ALLOWED before the fix; each really writes when run under
+# ---- bash from the worktree cwd.
+read -r WTC1022_MAIN WTC1022_WT <<< "$(make_wt_confinement_repo)"
+_1022_WC_HEAD="echo \$(true) a # \" x${_1022_NL}"
+_1022_WC_TAIL="${_1022_NL}echo \"'\""
+assert_deny_tag "#1022: a comment behind a \$( ) no longer hides a cp into main" \
+    "${_1022_WC_HEAD}cp /tmp/a $WTC1022_MAIN/f${_1022_WC_TAIL}" "$WTC1022_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1022: ...nor a redirect into main" \
+    "${_1022_WC_HEAD}echo hi > $WTC1022_MAIN/f${_1022_WC_TAIL}" "$WTC1022_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1022: ...nor a tee into main" \
+    "${_1022_WC_HEAD}tee $WTC1022_MAIN/f${_1022_WC_TAIL}" "$WTC1022_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1022 control: the bare cp into main denies" \
+    "cp /tmp/a $WTC1022_MAIN/f" "$WTC1022_WT" \
+    "worktree-write-confinement"
+assert_shell_accepts "#1022: the comment-behind-\$( ) shape is real bash" \
+    "echo \$(true) a # \" x${_1022_NL}cp /tmp/a /dev/null${_1022_WC_TAIL}"
+# ...and no widened deny: the same shapes aimed inside the acting worktree or
+# at /tmp scratch, and a write idiom that exists only inside the comment, are
+# still allowed.
+assert_allow "#1022: the same comment then a cp INSIDE the worktree is allowed" \
+    "${_1022_WC_HEAD}cp /tmp/a $WTC1022_WT/f${_1022_WC_TAIL}" "$WTC1022_WT"
+assert_allow "#1022: the same comment then a cp to /tmp scratch is allowed" \
+    "${_1022_WC_HEAD}cp /tmp/a /tmp/loom-1022-scratch.txt${_1022_WC_TAIL}" "$WTC1022_WT"
+assert_allow "#1022: a cp idiom inside the comment itself is inert" \
+    "echo \$(true) a # \" cp /tmp/a $WTC1022_MAIN/f\"" "$WTC1022_WT"
+
+git -C "$WTC1022_MAIN" worktree remove --force "$WTC1022_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1022_MAIN" && "$WTC1022_MAIN" != "/" && -d "$WTC1022_MAIN" ]]; then
+    rm -rf "$WTC1022_MAIN"
+fi
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 

@@ -4842,6 +4842,41 @@ strip_literal_text() {
 # result feeds only the NARROWING scans, so the worst case is a raw substring
 # surviving (a false block) — never a catastrophic block being skipped.
 #
+# COMMENTS (repo#1022). The lexer knows one more thing that makes a quote byte
+# not open a span: a shell comment. It used to be comment-blind, so a quote
+# INSIDE a trailing comment paired with a later quote and everything in between
+# — a whole command on its own line — was redacted as echo data:
+#
+#     echo a # "x
+#     gh repo delete acme/widgets        <- ALLOWED; denies on its own
+#     echo '"'
+#
+# bash ends a comment at its newline and runs the next line, so that was the
+# one shape in which this pass skipped a catastrophic block — the exact
+# outcome the paragraph above promises cannot happen. Inside an admitted data
+# sink, an UNQUOTED, UNESCAPED `#` at the start of a word (after an unescaped
+# blank, `;`, `&`, `|` or newline — comment_opener() below) now ends the
+# simple command: the comment is consumed through the end of its physical line
+# and the newline is KEPT, so the walk returns to command-word position and
+# the next line is scanned on its own. A backslash does not continue a comment.
+#
+# What stays argument text, by the same word-start rule bash applies: a quoted
+# hash (`"a # b"`, consumed whole as a span before this test is reached), an
+# escaped hash (`a\#b`), and a word-internal one — after a closing quote
+# (`"a"#b`), a closed `$( )`, `=`, `}`, or an ESCAPED blank (`a\ #b` is one
+# word, so the `;` after it is live). Each of those would otherwise let a
+# comment mask a separator bash really honours. So is a hash inside an unquoted
+# `${…}` (pexp_open/pexp_close below): the expansion is one word however many
+# blanks it holds (`echo ${x:-a # b}; <cmd>` really runs <cmd>), it may span
+# lines, and its closing brace is the first unquoted, unescaped `}` at the
+# substitution depth of its own opener. Outside a data sink nothing is
+# consumed at all: a non-sink command keeps today's behaviour (its comment
+# text stays visible to the scans — a false block, never a skipped one). The
+# rule is exact per physical line, so it needs no heredoc exemption: a body
+# fed to a SHELL never reaches it (command_has_shell_segment() skips this pass
+# for the whole command), and a heredoc body line that merely LOOKS like
+# `echo … # …` gets the same inert treatment the quoted args on it already got.
+#
 # ---------------------------------------------------------------------------
 # OPT-IN QUERY SINKS (repo#311) — $2 non-empty enables them
 # ---------------------------------------------------------------------------
@@ -4917,8 +4952,17 @@ strip_datasink_literals() {
     # make the NEXT separator a false command boundary, truncating the text the
     # vetoes read — so a `sed -i` whose `-i` fell past that boundary was never
     # vetoed and the command was admitted as an inert query sink.
-    function qseg(s, start, n,    i, c, q, out) {
+    #
+    # Comment-aware on the word-start rule the main walk applies (repo#1022):
+    # a comment ends the simple command here too, so the vetoes read command
+    # text only. Reading the comment as text could only ever ADD a veto (the
+    # quote a comment carries opened a span that ran on into later lines),
+    # which declined a genuinely inert query — a false block. The same brace
+    # stack guards both readers: a hash inside an unquoted `${…}` is not a
+    # comment, so it must not end the text a veto reads either.
+    function qseg(s, start, n,    i, c, q, out, bd) {
         out = ""; q = ""
+        split("", bd)
         for (i = start; i <= n; i++) {
             c = substr(s, i, 1)
             if (q != "") {
@@ -4927,10 +4971,56 @@ strip_datasink_literals() {
                 continue
             }
             if ((c == SQ || c == DQ) && !bs_escaped(s, i)) { q = c; out = out c; continue }
+            if (c == "#" && bd[0] == 0 && comment_opener(s, i)) break
+            if (c == "$" && substr(s, i + 1, 1) == "{" && !bs_escaped(s, i)) pexp_open(sdep[i], bd)
+            else if (c == "}" && !bs_escaped(s, i)) pexp_close(sdep[i], bd)
             if (c == ";" || c == "&" || c == "|" || c == "\n") break
             out = out c
         }
         return out
+    }
+    # comment_opener(s, i) — is the `#` at byte i the start of an unquoted shell
+    # comment? (repo#1022. Callers are outside any quoted span, and outside an
+    # unquoted `${…}` (pexp_open/pexp_close below), when they ask.)
+    #
+    # bash begins a comment at a `#` that starts a WORD: unescaped, and preceded
+    # by an unescaped blank or control operator (`;` `&` `|` newline) or by
+    # nothing at all. Everything else is word-internal and stays argument text:
+    #   - a CLOSING quote or a closed `$( )`/backtick: `"a"#b` and `$(x)#b` are
+    #     one word, so a `;` after the hash is a live separator;
+    #   - `=`, `{`, `}` and any other word character;
+    #   - an ESCAPED blank: `a\ #b` is one word (`a #b`) for the same reason.
+    # A redirect operator is deliberately not a boundary either. bash does read
+    # `>#x` as a comment (the redirect is then left without a target, which it
+    # rejects), but the guard gains nothing by trusting that and would mask the
+    # rest of the line on the strength of it — so the text is kept for the
+    # scans, the conservative direction.
+    function comment_opener(s, i,    p) {
+        if (substr(s, i, 1) != "#") return 0
+        if (bs_escaped(s, i)) return 0
+        if (i == 1) return 1
+        p = substr(s, i - 1, 1)
+        return (index(" \t\n;&|", p) > 0 && !bs_escaped(s, i - 1))
+    }
+    # pexp_open(d, stk) / pexp_close(d, stk) — the stack of OPEN unquoted
+    # `${…}` parameter expansions (repo#1022). Inside one, a `#` after a blank
+    # is NOT a comment: the expansion is a single word however many blanks it
+    # holds (`echo ${x:-a # b}; <cmd>` really runs <cmd>), and it may span
+    # lines, so the stack outlives the separators this lexer splits on.
+    #
+    # stk[0] is the depth; stk[1..stk[0]] hold, for each open `${`, the
+    # substitution depth (sdep[]) AT ITS OPENER. A `}` closes only when it is
+    # unescaped, outside quotes (callers see to that), and at the same
+    # substitution depth as the innermost open `${` — the rule bash follows to
+    # find the closing brace: a `}` inside a nested `$( )`/backtick belongs to
+    # the substitution, not to the expansion (`${x:-$(echo }) # b}` ends at the
+    # LAST brace). A `}` that does not match closes nothing, which only leaves
+    # the stack non-empty longer — the conservative direction, since a non-empty
+    # stack means "do not treat a hash as a comment".
+    function pexp_open(d, stk) { stk[++stk[0]] = d; return stk[0] }
+    function pexp_close(d, stk) {
+        if (stk[0] > 0 && stk[stk[0]] == d) stk[0]--
+        return stk[0]
     }
     # Is `tok` a query-sink command word at all? (The veto is separate.)
     function is_query_sink(tok) {
@@ -4991,6 +5081,7 @@ strip_datasink_literals() {
         atcmd = 1     # at the start of a simple command (command-word position)
         sink = 0      # inside an echo/printf data-sink command
         redir = 0     # the previous token was a redirection operator (repo#197)
+        split("", bd) # open unquoted `${…}` expansions (pexp_open/pexp_close)
         while (i <= n) {
             c = C[i]
             # A shell separator resets to command-word position.
@@ -5037,6 +5128,34 @@ strip_datasink_literals() {
                     if (is_query_sink(base) && query_sink_ok(base, qseg(s, j, n))) { sink = 1 }
                 }
                 out = out tok; i = j; continue
+            }
+            # Mid-command, inside a data sink: an unquoted comment ends the
+            # command (repo#1022 — see the COMMENTS paragraph in the header
+            # above this function). Its text is inert to the shell, and it is
+            # the one place a quote byte could open a span that swallowed the
+            # NEXT command: the old lexer paired a quote inside the comment
+            # with a later one and redacted everything between as echo data,
+            # so an `echo a`, a comment carrying a double quote, a payload line
+            # and a closing `echo` of that quote ALLOWED the payload.
+            #
+            # Consume through the end of the PHYSICAL line only. The newline is
+            # not consumed, so the separator branch above still fires and the
+            # walk returns to command-word position with the sink cleared —
+            # the next line is scanned on its own. A backslash-newline inside
+            # a comment does not continue it (a backslash has no meaning inside
+            # a comment), which is why this loop stops at the newline
+            # unconditionally.
+            #
+            # Gated on `sink`: outside a data sink nothing is consumed, so a
+            # stray quote in the comment of any OTHER command keeps its text
+            # visible to the scans (a false block, never a skipped one). Gated
+            # on an EMPTY brace stack: inside an unquoted `${…}` a hash is
+            # argument text, not a comment (pexp_open below). The comment
+            # needs no live-substitution floor — `$(` and a backtick inside it
+            # are comment text, not expansions.
+            if (c == "#" && sink && bd[0] == 0 && comment_opener(s, i)) {
+                while (i <= n && C[i] != "\n") { out = out "X"; i++ }
+                continue
             }
             # Mid-command: a quoted span is redacted only inside a data sink.
             #
@@ -5131,6 +5250,12 @@ strip_datasink_literals() {
                 }
                 out = out qc inner qc; i = ci + 1; redir = 0; continue
             }
+            # Plain byte. Track the open unquoted `${…}` expansions on the way
+            # past (repo#1022): only an unescaped, unquoted `${` opens one and
+            # only an unescaped, unquoted `}` can close it, so quoted and
+            # escaped braces never reach this branch and never count.
+            if (c == "$" && C[i + 1] == "{" && !bs_escaped(s, i)) pexp_open(sdep[i], bd)
+            else if (c == "}" && !bs_escaped(s, i)) pexp_close(sdep[i], bd)
             out = out c; i++; redir = 0
         }
         printf "%s", out
