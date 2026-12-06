@@ -6366,6 +6366,32 @@ assert_allow "#539: #436's quoted /tmp target with a piping \$( ) is still allow
 assert_allow "#539: #433's escaped backtick code span is still not a head" \
     "gh pr comment 1 --body \"see \\\`id > $WTC539_MAIN/e.sh\\\` here\"" "$WTC539_WT"
 
+# #959: Case arms inside a command substitution are command positions. Send
+# the same operation through the hook directly and inside each arm spelling.
+for target in "$WTC539_MAIN" "$WTC539_WT"; do
+    for operation in "echo 1 > $target/result" "cp /tmp/input $target/result"; do
+        for arm in direct 'x)' '(x)' 'y|x)' 'y) :;; x)'; do
+            command_text=$operation
+            if [[ $arm != direct ]]; then
+                command_text="echo \"\$(case x in $arm $operation;; esac)\""
+            fi
+            if [[ $target == "$WTC539_MAIN" ]]; then
+                assert_deny_tag "#959: protected ${operation%% *} ($arm)" "$command_text" "$WTC539_WT" "worktree-write-confinement"
+            else
+                assert_allow "#959: worktree ${operation%% *} ($arm)" "$command_text" "$WTC539_WT"
+            fi
+        done
+    done
+done
+assert_allow "#959: quoted arm text stays literal" \
+    "echo \"\$(case x in x) printf '%s' 'esac ) > $WTC539_MAIN/result';; esac)\"" "$WTC539_WT"
+
+assert_allow "#959: nested cases, an esac pattern, and a quoted subject stay read-only" \
+    'echo "$(case "$x" in (x) case "$y" in (esac) echo esac;; y|esac) echo ")";; esac;; esac)"' "$WTC539_WT"
+assert_deny_tag "#959: the command after a read-only case substitution remains visible" \
+    "echo \"\$(case x in x) printf '%s' \"esac )\";; esac)\" && cp /tmp/input $WTC539_MAIN/result" \
+    "$WTC539_WT" "worktree-write-confinement"
+
 git -C "$WTC539_MAIN" worktree remove --force "$WTC539_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC539_MAIN" && "$WTC539_MAIN" != "/" && -d "$WTC539_MAIN" ]]; then
     rm -rf "$WTC539_MAIN"

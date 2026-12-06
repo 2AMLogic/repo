@@ -1595,6 +1595,24 @@ function bs_escaped(s, i,   bs, p) {
     for (p = i - 1; p >= 1 && substr(s, p, 1) == "\\"; p--) bs++
     return (bs % 2)
 }
+# Consume an unquoted word boundary inside a substitution. Only raw, whole
+# reserved words count. Case statements may nest at the same paren depth.
+function subst_case_word(word, dep, nesting, phase, have_cmd,   level, state) {
+    level = nesting[dep] + 0
+    state = phase[dep, level]
+    if (state == "subject") phase[dep, level] = "in"
+    else if (state == "in" && word == "in") phase[dep, level] = "first"
+    else if (word == "esac" && (state == "first" || (state == "body" && !have_cmd[dep]))) {
+        delete phase[dep, level]
+        nesting[dep]--
+    } else if (state == "first" || state == "pattern") phase[dep, level] = "pattern"
+    else if (!have_cmd[dep] && word == "case") {
+        level++
+        nesting[dep] = level
+        phase[dep, level] = "subject"
+    } else if (!have_cmd[dep] && word ~ /^(if|then|elif|else|while|until|do|!|time|\{)$/) return
+    have_cmd[dep] = 1
+}
 # subst_depth(s, d) — fill d[i] with the number of `$( … )`/backtick command
 # substitutions enclosing byte i of s (#436).
 #
@@ -1663,7 +1681,10 @@ function bs_escaped(s, i,   bs, p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+function subst_depth(s, d, q, C, arm,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ,
+                     cases, start, have_cmd, nesting, phase, level, state, word) {
+    cases = index(s, "case")
+    split("", arm)
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1676,6 +1697,36 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     i = 1
     while (i <= n) {
         c = C[i]
+        if (cases && dep > 0 && qs[dep] == "") {
+            # Remember word starts even for quoted/expanded words, so a quoted
+            # subject counts as a word but quoted keywords are never syntax.
+            if (c ~ /[ \t\n;&|<>()]/ && (C[i - 1] != "\\" || !bs_escaped(s, i))) {
+                if (start[dep]) {
+                    # No reserved word of interest exceeds five characters.
+                    word = (i - start[dep] <= 5) ? substr(s, start[dep], i - start[dep]) : ""
+                    subst_case_word(word, dep, nesting, phase, have_cmd)
+                    start[dep] = 0
+                }
+                level = nesting[dep] + 0
+                state = phase[dep, level]
+                if (state == "body" && c == ";" && C[i + 1] ~ /^[;&]$/) {
+                    phase[dep, level] = "first"
+                } else if ((state == "first" && c == "(") ||
+                           ((state == "first" || state == "pattern") && c == ")")) {
+                    # Both spellings of an arm stay at the enclosing depth.
+                    # The closing paren also starts a fresh command segment.
+                    if (c == ")") {
+                        phase[dep, level] = "body"
+                        arm[i] = 1
+                        have_cmd[dep] = 0
+                    } else phase[dep, level] = "pattern"
+                    d[i] = dep
+                    q[i] = 0
+                    i++
+                    continue
+                } else if (c ~ /[;|&\n]/) have_cmd[dep] = 0
+            } else if (!start[dep]) start[dep] = i
+        }
         # Only syntax characters consult the preceding backslash run.
         if ((c == BQ || c == SQ || c == DQ || c == "$" || c == "(" || c == ")") && !bs_escaped(s, i)) {
             inq = (dep > 0) ? qs[dep] : ""
@@ -1684,6 +1735,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             # branch below (and abandons any inner span still open at its level).
             if (c == BQ && dep > 0 && kind[dep] == "B") {
                 qs[dep] = ""
+                if (cases) { delete start[dep]; delete have_cmd[dep]; delete nesting[dep] }
                 dep--
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
@@ -1758,6 +1810,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 continue
             }
             if (c == ")" && dep > 0 && kind[dep] != "B") {
+                if (cases) { delete start[dep]; delete have_cmd[dep]; delete nesting[dep] }
                 dep--
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
@@ -1940,7 +1993,7 @@ _QSPLIT_AWK='
 # inner separator is NOT emitted — it stayed part of the enclosing segment under
 # the legacy inline split too, so this function only ever reproduces boundaries
 # the old lexer already produced.
-function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
+function subst_inner(s, d, q, arm,   n, i, c, res, seg, cap, capd, act) {
     n = length(s)
     res = ""
     seg = ""
@@ -1963,7 +2016,7 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
             # above.
             continue
         }
-        if (d[i] > 0 && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        if ((i in arm) || (d[i] > 0 && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i))) {
             if (cap) { res = res (QS_MARK ? "\n" sprintf("%c", 5) "H" : "\n") seg }
             seg = ""
             cap = 1
@@ -2088,14 +2141,14 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, chars, arm) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
     n = length(s)
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
-    subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
+    subst_depth(s, sdep, sq, chars, arm) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -2224,7 +2277,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         out = out c
         i++
     }
-    return out subst_inner(s, sdep, sq)
+    return out subst_inner(s, sdep, sq, arm)
 }
 '
 
