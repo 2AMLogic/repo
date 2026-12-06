@@ -11080,6 +11080,48 @@ assert_allow "#1045: trailing comment after '<( … )' arguments is data" \
     "diff <(sort a) <(sort b) # <(halt)" "$WTC1045_WT"
 assert_allow "#1045: comment after a quoted \$( … ) is data" \
     'echo "$(id)" # <(halt)' "$WTC1045_WT"
+# Parameter defaults have their own quotes. An enclosing double quote still
+# quotes the default word when its own quoted portion ends.
+assert_allow "#1045: quoted parameter default containing literal input substitution" \
+    'printf "%s\n" "${unused:-"example <(halt)"}"' "$WTC1045_WT"
+assert_allow "#1045: quoted parameter default containing literal output substitution" \
+    'printf "%s\n" "${unused:-"example >(halt)"}"' "$WTC1045_WT"
+assert_allow "#1045: nested default restores the surrounding quote" \
+    'echo "${a:-"${b:-"example"}" <(halt)} >(halt)"' "$WTC1045_WT"
+assert_allow "#1045: an indexed parameter can have a quoted default word" \
+    'echo "${arr[1+1]:-"example" <(halt)}"' "$WTC1045_WT"
+assert_deny_tag "#1045: command substitution in a quoted default is live" \
+    'echo "${unused:-"$(cat <(halt))"}"' "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: unquoted default can run a process substitution" \
+    'echo ${unused:-<(halt)}' "$WTC1045_WT" "lifecycle-or-cloud-delete"
+
+# Both comparison operators take a parenthesized arithmetic operand.
+for _1045_expr in 'i<(halt)' 'i>(halt)'; do
+    assert_allow "#1045: quoted arithmetic comparison $_1045_expr" \
+        "printf '%d\n' \"\$((${_1045_expr}))\"" "$WTC1045_WT"
+    assert_allow "#1045: unquoted arithmetic comparison $_1045_expr" \
+        "printf '%d\n' \$((${_1045_expr}))" "$WTC1045_WT"
+done
+assert_allow "#1045: arithmetic grouping resumes after a command substitution" \
+    'echo "$(( ($(echo 1) <(halt)) + 1 ))"' "$WTC1045_WT"
+assert_deny_tag "#1045: a command substitution in arithmetic has its own shell syntax" \
+    'echo "$(( $(cat <(halt)) + 1 ))"' "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: a command substitution starting with a subshell is still a command" \
+    'echo "$((cat <(halt)); echo 1)"' "$WTC1045_WT" "lifecycle-or-cloud-delete"
+
+assert_allow "#1045: a closing parenthesis and substitution in a body comment are data" \
+    'cat <(printf ok # ) <(halt)
+)' "$WTC1045_WT"
+assert_allow "#1045: a nested backtick comment ends at its closing backtick" \
+    'cat <(echo `printf ok # ) <(halt)`)' "$WTC1045_WT"
+assert_allow "#1045: comment starts immediately inside a process substitution" \
+    'cat <(# ) >(halt)
+printf ok)' "$WTC1045_WT"
+assert_deny_tag "#1045: the body continues on the line after a comment" \
+    'cat <(printf ok # )
+halt)' "$WTC1045_WT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1045: an escaped space keeps a hash inside its word" \
+    'cat <(echo a\ #<(halt))' "$WTC1045_WT" "lifecycle-or-cloud-delete"
 assert_allow "#1045: heredoc body line is data" \
     "cat <<'EOF'
 <(halt)

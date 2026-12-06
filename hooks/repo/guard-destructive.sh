@@ -6270,14 +6270,18 @@ lifecycle_or_cloud_reason() {
     # keeps a pathologically nested buffer inside the hook time budget; past it
     # the command is refused rather than waved through, since what remains
     # cannot be judged.
-    function lc_scan(text, depth,   nsegs, segs, masked, cnt, opens, closes, k, body) {
+    function lc_scan(text, depth,   nsegs, segs, masked, cnt, opens, closes, arith, k, body) {
         nsegs = ml_segment(text, segs)
         lc_judge(segs, nsegs)
         if (index(text, "<(") == 0 && index(text, ">(") == 0) return
         # Blank the regions ml_segment() skipped as heredoc DATA, so the scan
         # below cannot read a `<( … )` that is a heredoc body line.
         masked = lc_mask_heredocs(text, nsegs)
-        cnt = lc_ps_spans(masked, opens, closes)
+        # Bash also accepts a command substitution starting with a subshell.
+        # Resolve which `$((` openers actually have a matching `))` before
+        # interpreting a comparison at that level as arithmetic.
+        if (index(masked, "$((")) lc_ps_spans(masked, opens, closes, arith)
+        cnt = lc_ps_spans(masked, opens, closes, arith)
         for (k = 1; k <= cnt; k++) {
             body = substr(masked, opens[k] + 2, closes[k] - opens[k] - 2)
             # A body without any of the words the pre-check looks for cannot
@@ -6349,25 +6353,25 @@ lifecycle_or_cloud_reason() {
     # (S = the single quote this string cannot contain) kept the span open past
     # the quote that really closes it and hid a live `<( … )` further on.
     #
-    # A word-initial unquoted `#` at the TOP LEVEL of the buffer opens a comment
-    # to the end of the line. A `#` glued to the close of `<( … )` is part of
-    # the word — `cat <(a)#<(b)` runs both — so `)` is deliberately not a word
-    # start. Inside a `$( … )` or backtick span a `#` is NOT taken for a
-    # comment: its reach there is subtle (a backtick still closes its span),
-    # and leaving the text scannable can only add a body to judge, never hide
-    # one. A process substitution body is scanned as a buffer of its own, so
-    # the top-level rule applies inside it.
+    # At a shell word boundary, a comment hides parentheses through the next
+    # newline. Backticks keep their own delimiter. A hash glued to the close
+    # of a substitution is part of its word.
+    # Each parameter expansion tracks its own quotes. Arithmetic parentheses
+    # group operands, while a nested command substitution starts fresh shell code.
     #
     # `<<`, `<<<` and `>>` are consumed as redirection operators, so the `<` or
     # `>` before a `(` in `<<( … )`, `<<<( … )` and `>>( … )` opens nothing —
     # bash rejects all three as syntax errors.
-    function lc_ps_spans(s, opens, closes,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_open, cnt, lastq, j, SQ, DQ, BQ) {
+    function lc_ps_spans(s, opens, closes, arith,   C, n, i, c, nx, dep, kind, qs, inq, frame, quoted,
+                         opener, brackets, backticks, ps_dep, ps_open, cnt, lastq, j, SQ, DQ, BQ) {
         SQ = sprintf("%c", 39)   # single quote
         DQ = sprintf("%c", 34)   # double quote
         BQ = sprintf("%c", 96)   # backtick
         split("", opens)
         split("", closes)
-        split("", kind)          # kind[k] — P `$( … )`, B backtick, S process substitution, p plain `( … )`
+        # Shell frames: P (command), B (backtick), S (process), p (group).
+        # Expansion frames: arithmetic, possibly arithmetic, and parameter words.
+        split("", kind)
         split("", qs)            # qs[k]  — the open quote character at depth k
         qs[0] = ""
         dep = 0
@@ -6384,78 +6388,108 @@ lifecycle_or_cloud_reason() {
         i = 1
         while (i <= n) {
             c = C[i]
+            nx = C[i + 1]
+            frame = kind[dep]
             inq = qs[dep]
-            # Plain single-quoted span: a backslash is an ordinary byte, so the next single quote closes it.
-            if (inq == SQ) {
+            # In arithmetic and inherited double-quoted default words, even
+            # single quotes around a command substitution do not suppress it.
+            quoted = (frame == "default" || frame == "arithmetic")
+            if (inq == SQ && !quoted) {
                 if (c == SQ) qs[dep] = ""
                 i++
                 continue
             }
-            # ANSI-C string: a backslash escapes the single quote, nothing expands.
             if (inq == "A") {
                 if (c == SQ && !bs_escaped(s, i)) qs[dep] = ""
                 i++
                 continue
             }
-            # A backtick span closes at the next unescaped backtick whatever the inner text quotes.
-            if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
+            if (c !~ /[#$()"{}`<>]/ && c != SQ && frame != "parameter-head") { i++; continue }
+            if (c == "\\" || bs_escaped(s, i)) { i++; continue }
+
+            if (c == BQ && frame == "B") { dep--; backticks--; i++; continue }
+            if (c == "$" && nx == "(") {
+                dep++
+                kind[dep] = "P"
                 qs[dep] = ""
-                dep--
-                i++
-                continue
-            }
-            # Double-quoted span: `<(` and `>(` are literal data; only `$(` and a backtick open a level.
-            if (inq == DQ) {
-                if (!bs_escaped(s, i)) {
-                    if (c == DQ) { qs[dep] = ""; i++; continue }
-                    if (c == "$" && i < n && C[i + 1] == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i += 2; continue }
-                    if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
-                }
-                i++
-                continue
-            }
-            # Unquoted at this depth. Only syntax characters consult the backslash run.
-            if (c == "#" || c == "$" || c == SQ || c == DQ || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") {
-                if (bs_escaped(s, i)) { i++; continue }
-                if (c == "#" && dep == 0 && lc_word_start(s, i)) {
-                    while (i <= n && C[i] != "\n") i++
-                    continue
-                }
-                if (c == "$" && i < n && C[i + 1] == "(") { dep++; kind[dep] = "P"; qs[dep] = ""; i += 2; continue }
-                if (c == "$" && i < n && C[i + 1] == SQ && lc_ansi_prefix(s, i + 1) && lc_quote_closed(s, n, i + 1, SQ, 1, lastq[SQ])) {
-                    qs[dep] = "A"
-                    i += 2
-                    continue
-                }
-                # A quote opens a span only when its close lies ahead. An UNTERMINATED
-                # one advances a single character with the walk still live (#113, the
-                # rule ml_segment() applies): swallowing the remainder would hide a
-                # live `<( … )` after a stray quote sitting in heredoc data.
-                if (c == SQ || c == DQ) {
-                    if (lc_quote_closed(s, n, i, c, (c == DQ) ? 1 : 0, lastq[c])) qs[dep] = c
-                    i++
-                    continue
-                }
-                if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
-                if ((c == "<" || c == ">") && i < n && C[i + 1] == c) {
-                    i += (c == "<" && i + 2 <= n && C[i + 2] == "<") ? 3 : 2
-                    continue
-                }
-                if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
+                if (C[i + 2] == "(") {
                     dep++
-                    kind[dep] = "S"
+                    kind[dep] = arith[i] ? "arithmetic" : "maybe-arithmetic"
+                    opener[dep] = i
                     qs[dep] = ""
-                    if (ps_dep == 0) { ps_dep = dep; ps_open = i }
-                    i += 2
-                    continue
-                }
-                if (c == "(" && dep > 0) { dep++; kind[dep] = "p"; qs[dep] = ""; i++; continue }
-                if (c == ")" && dep > 0 && kind[dep] != "B") {
-                    if (dep == ps_dep) { cnt++; opens[cnt] = ps_open; closes[cnt] = i; ps_dep = 0 }
-                    dep--
                     i++
-                    continue
                 }
+                i += 2
+                continue
+            }
+            if (c == "$" && nx == "{") {
+                dep++
+                kind[dep] = (inq == DQ || quoted) ? "parameter-head" : "parameter"
+                opener[dep] = i
+                brackets[dep] = 0
+                qs[dep] = ""
+                i += 2
+                continue
+            }
+            if (c == BQ) { dep++; backticks++; kind[dep] = "B"; qs[dep] = ""; i++; continue }
+            if (inq != "") {
+                if (c == inq) qs[dep] = ""
+                i++
+                continue
+            }
+            if (frame == "parameter-head") {
+                # Decide which quoting rules apply at the operator, after the
+                # name (possibly a special parameter) and any array subscript.
+                if (c == "[") brackets[dep]++
+                else if (c == "]" && brackets[dep]) brackets[dep]--
+                else if (!brackets[dep] && i > opener[dep] + 2 && c ~ /[-+=?:#%\/^,@]/) {
+                    kind[dep] = (c ~ /[-+=]/ || (c == ":" && nx ~ /[-+=]/)) ? "default" : "parameter"
+                }
+            }
+            if (c == "}" && (frame == "parameter" || frame == "parameter-head" || frame == "default")) {
+                dep--; i++; continue
+            }
+            if (c == "$" && nx == SQ && !quoted && lc_ansi_prefix(s, i + 1) && lc_quote_closed(s, n, i + 1, SQ, 1, lastq[SQ])) {
+                qs[dep] = "A"
+                i += 2
+                continue
+            }
+            # An unterminated quote advances one character (the shared lexer
+            # rule for a stray quote in visible heredoc data, #113).
+            if (c == SQ || c == DQ) {
+                if (lc_quote_closed(s, n, i, c, (c == DQ), lastq[c])) qs[dep] = c
+                i++
+                continue
+            }
+            if (frame == "default") { i++; continue }
+            if (c == "#" && frame != "arithmetic" && frame != "parameter-head" && frame != "parameter" && lc_word_start(s, i)) {
+                while (i <= n && C[i] != "\n" && !(backticks && C[i] == BQ && !bs_escaped(s, i))) i++
+                continue
+            }
+            if ((c == "<" || c == ">") && nx == c) {
+                i += (c == "<" && C[i + 2] == "<") ? 3 : 2
+                continue
+            }
+            if ((c == "<" || c == ">") && nx == "(" && frame != "arithmetic") {
+                dep++
+                kind[dep] = "S"
+                qs[dep] = ""
+                if (ps_dep == 0) { ps_dep = dep; ps_open = i }
+                i += 2
+                continue
+            }
+            if (frame == "parameter" || frame == "parameter-head") { i++; continue }
+            if (c == "(" && dep > 0) {
+                dep++
+                kind[dep] = (frame == "arithmetic") ? "arithmetic" : "p"
+                qs[dep] = ""
+                i++
+                continue
+            }
+            if (c == ")" && dep > 0 && frame != "B") {
+                if (frame == "maybe-arithmetic" && nx == ")") arith[opener[dep]] = 1
+                if (dep == ps_dep) { cnt++; opens[cnt] = ps_open; closes[cnt] = i; ps_dep = 0 }
+                dep--
             }
             i++
         }
@@ -6464,11 +6498,12 @@ lifecycle_or_cloud_reason() {
         return cnt
     }
     # lc_word_start(s, i) — a `#` at index i begins a word: at the start of the
-    # buffer, or right after a blank, a newline or a list operator.
+    # buffer, or after a shell separator. A line continuation joins its neighbors.
     function lc_word_start(s, i,   pc) {
+        while (i > 2 && substr(s, i - 1, 1) == "\n" && bs_escaped(s, i - 1)) i -= 2
         if (i == 1) return 1
         pc = substr(s, i - 1, 1)
-        return (pc == " " || pc == "\t" || pc == "\n" || pc == ";" || pc == "&" || pc == "|")
+        return (pc ~ /[ \t\n;&|(<>]/ && !bs_escaped(s, i - 1))
     }
     # lc_quote_closed(s, n, i, q, esc, last) — 1 when the quote `q` at index i
     # has a close ahead of it in `s`; `last` is the index of the last `q` in
