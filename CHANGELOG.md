@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The primary-checkout mutation guard reads `-L` / `-P` as options of `cd`, not as the directory (#1043).** `cd -L ab && git commit -m x` and `cd -P ab && git commit -m x`, run in a primary checkout that has a subdirectory `ab`, were allowed although `cd ab && git commit -m x` was denied, and so was `cd -P <primary> && git commit -m x` from a linked worktree. The primary-checkout scan joined the word after `cd` onto the cwd as the directory (`<cwd>/-L`), the directory probe of the record missed, and the record was dropped — the fail-open direction, on the literal probe path and on the fallback path alike (a later line, a `;`, a substitution body, a subshell). One option-to-operand rule now serves both paths (`pcm_cd_operand`, after the `cd_operand` rule the write-confinement scan has applied since #604): the portable `-L` / `-P` options, bundled too, and a terminating `--` are skipped and the directory after them gets the verdict of the bare form — denied in the primary checkout with `primary-checkout-mutation` from either starting checkout, allowed inside a linked worktree, with file restores and returns to `main` unchanged. A destination the rule cannot prove keeps the record and fails closed instead of dropping it: an option other than `-L` / `-P` (`-e`, `-@`, an unknown one), a quoted option word, an option or a `--` without an operand (HOME), a second operand, `-` (OLDPWD), a directory-stack operand (`+N`, `~+`), and `-P` with dot-dot, whose physical meaning the scan cannot prove. An unresolved cwd stays unresolved through a relative `cd` and is replaced by an absolute one. A bare `@` is a directory. The original 65 cases are in `hooks/repo/tests/test-guard-destructive-primary-checkout.sh`; 48 failed against the unmodified guard (each a false allow) and 17 are controls that give the same verdict against both. Ten further cases cover trailing options, separated redirection targets, and quoted parent paths.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
