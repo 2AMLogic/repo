@@ -263,11 +263,14 @@ _PENDING_IAM_DELETE_TAG=""
 
 # An unexpected error normally allows the command to avoid hook-error retry loops.
 # Fail closed if the scan stops before offering a pending IAM confirmation.
-trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"
-      if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
-          deny "BLOCKED: could not finish checking a command that needs confirmation (IAM credential deletion: aws iam delete)" "cloud-delete-incomplete-scan"
-      fi
-      exit 0' ERR
+handle_hook_error() {
+    log_hook_error "$1"
+    if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
+        deny "BLOCKED: could not finish checking a command that needs confirmation (IAM credential deletion: aws iam delete)" "cloud-delete-incomplete-scan"
+    fi
+    exit 0
+}
+trap 'handle_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"' ERR
 
 # Read the hook input even when the submitted shell's PATH omits cat.
 INPUT=$(command -p cat 2>/dev/null) || INPUT=""
@@ -1043,11 +1046,8 @@ primary_checkout_mutation_guard_enabled() {
 }
 
 # =============================================================================
-# Mirrors sql_guard_enabled() exactly: cached in _CLOUD_GUARD_CACHE, invoked
-# LAZILY only after a cloud pattern has already matched so the jq config read
-# never touches the hot path for non-cloud commands. The config read is
-# best-effort: any parse failure falls through to guard-ON. Resolution
-# mechanics shared via guard_toggle_enabled() above.
+# Cache the cloud toggle after a cloud pattern matches or the Docker scanner's
+# prefilter selects a candidate. A config parse failure defaults to guard-ON.
 # =============================================================================
 _CLOUD_GUARD_CACHE=""
 cloud_guard_enabled() {
@@ -2035,11 +2035,54 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # one caller passes a byte that cannot be a real segment boundary so it can
 # tell one head from the next even when a head carries an embedded newline,
 # and quote-mask every head in isolation (see extract_write_targets()).
+#
+# CAPTURE WORK BUDGET (repo#977). Every byte the walk below visits is appended
+# to EACH capture still open (`cseg[k] = cseg[k] c`), so one byte costs `top`
+# appends. Openers left OPEN at end of input never close their capture: N of
+# them make N captures that each copy the whole remaining text — ~N^2/2
+# appends here, and a head stream of ~N^2 bytes that extract_write_targets()
+# then masks, splits and walks again. Measured on main 5f236d0 (gawk 5.2.1):
+# 3.3 s for 2,000 openers in a 4 KB command and 23 s for 4,000 in 8 KB (up to
+# twice that on a loaded host), against 0.2 s for the same length with the
+# openers closed. A PreToolUse hook that slow can outlive a harness hook
+# timeout, and a verdict that never arrives is no verdict: Claude Code — the
+# runtime install.sh wires this hook into, with a `command` and no `timeout`
+# or `onFailure` — documents a 600 s default for a `command` hook, cancelled
+# with its output discarded when it is reached, and a timed-out PreToolUse
+# hook that does not block the tool call unless it sets onFailure: "block"
+# (hooks reference, code.claude.com/docs/en/hooks, as fetched 2026-12-06).
+#
+# So the walk charges itself `top` per byte visited (never fewer than the
+# appends that byte performs) and, once the charge passes HEAD_BUDGET, exits
+# the awk program with status 3 (_HEAD_BUDGET_RC below). It does that itself
+# rather than returning a flag because five awk programs reach this walk —
+# extract_write_targets(), cargo_clean_scope_match(),
+# cmd_has_unproven_cwd_change(), and gh_release_delete_ask() and
+# docker_rm_volumes_ask() through sh_split_segs() — and a head silently
+# dropped from any of them would turn a deny or an ask into an allow. Their
+# bash callers convert the status into an explicit DENY: an unfinished parse
+# is never allowed. The one exception is cmd_has_unproven_cwd_change(), a
+# proof helper whose contract already counts an awk failure as "unproven", so
+# it withholds its allowance. Below the budget nothing changes — the output
+# is byte-for-byte what it was. A command the shell can parse stays far below
+# it, because the charge is (bytes walked) x (open substitutions): 7,000 for
+# 1,000 closed `$( )`, and the whole budget only for ~100 KB inside ONE open
+# substitution or about 400 nested openers.
+#
+# `top` is the deepest capture slot in play — a superset of the slots still
+# capturing — so the charge over-counts at most the ended heads of a
+# substitution that is still open. The budget and the counter are program
+# globals, initialised lazily right here so that every program concatenating
+# this source gets the full budget without a BEGIN block of its own, and NOT
+# reset per call: a program that runs this walk more than once pays for every
+# walk.
 function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     if (sep == "") sep = "\n"
     subst_depth(s, d, q)
     n = length(s)
+    # repo#977: the capture budget (header above).
+    if (HEAD_BUDGET == "") { HEAD_BUDGET = 100000; HEAD_WORK = 0 }
     split("", cseg)          # cseg[k] — text captured for the head at depth k
     split("", con)           # con[k]  — that capture is still open
     res = ""
@@ -2048,6 +2091,11 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     while (i <= n) {
         c = substr(s, i, 1)
         dep = d[i]
+        # repo#977: the capture appends this byte is about to perform.
+        if (top > 0) {
+            HEAD_WORK += top
+            if (HEAD_WORK > HEAD_BUDGET) exit 3
+        }
         # A byte SHALLOWER than an open capture is that substitution-s own
         # closing `)`/backtick: the head ends there.
         while (top > dep) {
@@ -5823,6 +5871,22 @@ deny() {
     escaped_reason=$(echo "$reason" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\n/\\n/g')
     echo "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"${escaped_reason}\"}}"
     exit 0
+}
+
+# Exit status every awk program that runs subst_heads() uses for "the parser
+# spent its work budget" (repo#977; HEAD_BUDGET in subst_heads()). Deliberately
+# distinct from awk's own error exits (1, 2).
+_HEAD_BUDGET_RC=3
+
+# Deny for a scan that did not finish — the write-target scan, the cargo-clean
+# scope scan, or the gh-release / docker-rm confirmation scans. The guard has
+# just learned LESS about the command than that scan exists to establish, and
+# allowing on that ignorance would be fail-open. So an exhausted budget has
+# exactly one outcome: this explicit deny. Same fail-closed direction as the
+# ERR trap's pending-IAM-ask deny above; the trap's general fail-open stays
+# reserved for errors the guard cannot attribute to a command.
+deny_parse_budget_exhausted() {
+    deny "BLOCKED: could not finish checking this command — its shell text spends the guard's parser work budget (hundreds of command-substitution openers, \$( … or backticks, nested and left open at end of input, or that much text inside one), so the guard cannot determine where this command writes and denies it rather than allowing it unchecked (repo#977). A command the shell can parse never needs this much nesting: close or remove the openers, or write to an explicit literal path in a simpler command." "parse-budget-exhausted" "${1:-}"
 }
 
 # Helper: output an ask decision and exit
@@ -11508,7 +11572,9 @@ extract_write_targets() {
         # this issue did not measure.
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
-        # see the note at wbuf/gbuf below for why.
+        # see the note at wbuf/gbuf below for why. repo#977: subst_heads() exits
+        # this program with status 3 once its capture budget is spent; the bash
+        # caller turns that into an explicit deny.
         qbuf = qsplit(out_buf)
         hbuf = subst_heads(out_buf, HSEP)
 
@@ -12923,7 +12989,13 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    # Keep the first 20 targets but drain the stream so a later budget error
+    # reaches this caller through pipefail (repo#977).
+    _wt_head_budget_rc=0
+    WRITE_TARGETS=$(set -o pipefail; extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | sed -n '1,20p') || _wt_head_budget_rc=$?
+    if [[ "$_wt_head_budget_rc" -eq "$_HEAD_BUDGET_RC" ]]; then
+        deny_parse_budget_exhausted "$(_wt_confinement_context)"
+    fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
@@ -13990,7 +14062,14 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
         if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* ]] && \
            printf '%s' "$COMMAND_NO_COMMENT" | grep -qE '(\.cargo/config(\.toml)?|config\.toml)'; then
             _TMPFS_CARGO_CONFIG_WRITE=""
-            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | head -20)" || _TMPFS_WRITE_TARGETS=""
+            _tmpfs_head_budget_rc=0
+            # Drain past target 20 for the scanner's final status, as in the
+            # worktree-confinement check.
+            _TMPFS_WRITE_TARGETS="$(set -o pipefail; extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | sed -n '1,20p')" || _tmpfs_head_budget_rc=$?
+            if [[ "$_tmpfs_head_budget_rc" -eq "$_HEAD_BUDGET_RC" ]]; then
+                _TMPFS_WRITE_TARGETS=""
+                deny_parse_budget_exhausted "tmpfsBase=${_TMPFS_BASE} repoRoot=${REPO_ROOT} cwd=${CWD}"
+            fi
             while IFS=$'\037' read -r _wcwd _wtarget; do
                 [[ -n "$_wtarget" ]] || continue
                 # repo#600: an unknown cwd still ends in the target-s own
@@ -14447,7 +14526,14 @@ gh_release_delete_ask() {
     }'
 }
 if [[ ( "$COMMAND_ASK_SCAN" == *"gh"* && "$COMMAND_ASK_SCAN" == *"release"* ) || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
-    _GH_RELEASE_DEL_ASK=$(gh_release_delete_ask "$COMMAND_ASK_SCAN") || _GH_RELEASE_DEL_ASK=""
+    # repo#977: the scan exits with the parser budget status when it cannot
+    # finish; that is an explicit deny, not "nothing to confirm".
+    _gh_release_del_rc=0
+    _GH_RELEASE_DEL_ASK=$(gh_release_delete_ask "$COMMAND_ASK_SCAN") || _gh_release_del_rc=$?
+    if [[ "$_gh_release_del_rc" -eq "$_HEAD_BUDGET_RC" ]]; then
+        _GH_RELEASE_DEL_ASK=""
+        deny_parse_budget_exhausted "repoRoot=${REPO_ROOT} cwd=${CWD}"
+    fi
     if [[ -n "$_GH_RELEASE_DEL_ASK" ]]; then
         ask "Command requires confirmation: $COMMAND" "ask:$_GH_RELEASE_DEL_ASK"
     fi
@@ -14889,10 +14975,17 @@ cargo_clean_effective_target_dir() {
 # Prefilter allows any run of option-like words (`+stable`, `--quiet`,
 # `--color never`) between `cargo` and `clean`; the awk parser above makes the
 # exact decision.
-if [[ "$COMMAND_ASK_SCAN" == *cargo* && "$COMMAND_ASK_SCAN" == *clean* ]] && \
-   printf '%s' "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|(`[:space:]])cargo([[:space:]]+[^[:space:];&|]+)*[[:space:]]+clean'; then
-    _CARGO_CLEAN_MATCH=$(cargo_clean_scope_match "$COMMAND_ASK_SCAN")
-    if [[ -n "$_CARGO_CLEAN_MATCH" ]] && [[ -n "$REPO_ROOT" ]] && cargo_clean_guard_enabled; then
+if [[ -n "$REPO_ROOT" && "$COMMAND_ASK_SCAN" == *cargo* && "$COMMAND_ASK_SCAN" == *clean* ]] && \
+   printf '%s' "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|(`[:space:]])cargo([[:space:]]+[^[:space:];&|]+)*[[:space:]]+clean' && \
+   cargo_clean_guard_enabled; then
+    _cargo_clean_rc=0
+    _CARGO_CLEAN_MATCH=$(cargo_clean_scope_match "$COMMAND_ASK_SCAN") || _cargo_clean_rc=$?
+    if [[ "$_cargo_clean_rc" -eq "$_HEAD_BUDGET_RC" ]]; then
+        deny_parse_budget_exhausted "repoRoot=${REPO_ROOT} cwd=${CWD}"
+    elif [[ "$_cargo_clean_rc" -ne 0 ]]; then
+        handle_hook_error "cargo_clean_scope_match failed (exit=${_cargo_clean_rc})"
+    fi
+    if [[ -n "$_CARGO_CLEAN_MATCH" ]]; then
         while IFS=$'\t' read -r _cc_env _cc_cli; do
             [[ -n "$_cc_env$_cc_cli" ]] || continue
             _cc_env="${_cc_env#x}"; _cc_cli="${_cc_cli#x}"
@@ -17995,9 +18088,8 @@ fi
 # CLOUD CLI ASK patterns — gated by the cloud CLI guard toggle
 #
 # Kept separate from ASK_PATTERNS so cloud-dev repos can opt out
-# (guards.cloudCli:false / LOOM_GUARD_CLOUD=0). cloud_guard_enabled() is
-# consulted only AFTER a cloud pattern matches, so the config read stays off the
-# hot path for non-cloud commands (mirrors the SQL DDL block above).
+# (guards.cloudCli:false / LOOM_GUARD_CLOUD=0). The toggle gates both the
+# pattern-based asks and the parsed Docker volume check below.
 #
 # The aws entries are VERB-ANCHORED (case-sensitive ERE against the
 # comment-stripped command): only mutating subcommands match, never read-only
@@ -18163,14 +18255,21 @@ if [[ "$COMMAND_ASK_SCAN" == *"aws "* || "$COMMAND_ASK_SCAN" == *"docker "* ]]; 
         fi
     done
 fi
-if [[ "$COMMAND_ASK_SCAN" == *"docker"* || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
-    if ! _DOCKER_RM_ASK=$(docker_rm_volumes_ask "$COMMAND_ASK_SCAN"); then
+if [[ "$COMMAND_ASK_SCAN" == *"docker"* || "$COMMAND_ASK_SCAN" == *"\$'"* ]] && cloud_guard_enabled; then
+    # repo#977: the scan exits with the parser budget status when it cannot
+    # finish — an explicit deny, never the plain-grep fallback below.
+    _docker_rm_rc=0
+    _DOCKER_RM_ASK=$(docker_rm_volumes_ask "$COMMAND_ASK_SCAN") || _docker_rm_rc=$?
+    if [[ "$_docker_rm_rc" -eq "$_HEAD_BUDGET_RC" ]]; then
+        _DOCKER_RM_ASK=""
+        deny_parse_budget_exhausted "repoRoot=${REPO_ROOT} cwd=${CWD}"
+    elif [[ "$_docker_rm_rc" -ne 0 ]]; then
         _DOCKER_RM_ASK=""
         if echo "$COMMAND_ASK_SCAN" | grep -qE 'docker[[:blank:]]+rm([[:space:]]|$)'; then
             _DOCKER_RM_ASK="docker rm"
         fi
     fi
-    if [[ -n "$_DOCKER_RM_ASK" ]] && cloud_guard_enabled; then
+    if [[ -n "$_DOCKER_RM_ASK" ]]; then
         ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$_DOCKER_RM_ASK"
     fi
 fi

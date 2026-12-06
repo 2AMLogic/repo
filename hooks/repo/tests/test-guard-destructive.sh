@@ -10928,6 +10928,237 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- repo#977: the shell parser's work budget (repeated unclosed \$( ) ---${NC}"
+# =========================================================================
+#
+# subst_heads() re-emits the FIRST command of every `$( … )`/backtick
+# substitution as its own segment (#439) and builds each such head by appending
+# every byte to EVERY capture still open. N openers left OPEN at end of input
+# are N captures that never close, each a copy of the rest of the command:
+# ~N^2/2 appends, and a head stream of ~N^2 bytes that extract_write_targets()
+# then masks, splits and walks again. Measured on main 5f236d0 (gawk 5.2.1,
+# 8-vCPU Linux): 3.3 s for 2,000 openers in a 4 KB command and 23 s for 4,000
+# in 8 KB (up to twice that under load), against 0.2 s for the same length
+# with the openers CLOSED.
+#
+# The walk is therefore charged a deterministic WORK COUNT — the number of open
+# capture slots, per byte walked — and its awk program exits with a status once
+# the charge passes HEAD_BUDGET (100,000, in subst_heads()). The bash callers
+# turn that into an explicit DENY: a parse the guard did not finish is never
+# allowed. Nothing below the budget changes, so these rows pin:
+#   (a) the boundary by arithmetic — `echo '` + N openers + a T-byte tail
+#       charges N(N-1)/2 + N*T;
+#   (b) the verdict on BOTH sides of it: an allow at the boundary stays an
+#       allow, and a deny the finished parse raises keeps its OWN tag;
+#   (c) the ordinary control, and every OTHER scan that reaches the walk —
+#       each keeps its verdict below the budget and refuses on it.
+read -r WTC977_MAIN WTC977_WT <<< "$(make_wt_confinement_repo)"
+
+# <N> <opener> <tail> -> `echo '` + N openers + tail. Inert text: the command is
+# only ever passed to the guard as data, never executed.
+_977_openers() {
+    local n="$1" opener="$2" tail="$3" cmd="echo '" k
+    for ((k = 0; k < n; k++)); do cmd+="$opener"; done
+    printf '%s' "$cmd$tail"
+}
+# <d> -> d nested CLOSED `$( )` around one cp whose target is an unresolvable
+# variable, so the finished parse denies (#4921).
+_977_nested() {
+    local d="$1" cmd="" k
+    for ((k = 0; k < d; k++)); do cmd+='echo "$('; done
+    cmd+='cp /tmp/src.txt "$OTHER/evil.sh"'
+    for ((k = 0; k < d; k++)); do cmd+=')"'; done
+    printf '%s' "$cmd"
+}
+# <N> -> N live (unquoted) openers, then a `target-dir` line appended to a cargo
+# config — the tmpfs scratch guard's shape 4 (#454).
+_977_cargo_config() {
+    local n="$1" cmd="echo " k
+    for ((k = 0; k < n; k++)); do cmd+='$('; done
+    cmd+=" ; echo 'target-dir = \"/tmp/issue-977-td\"' >> .cargo/config.toml"
+    printf '%s' "$cmd"
+}
+# A 42-byte tail for _977_openers.
+_977_TAIL="' ; cp /tmp/src.txt /tmp/issue-977-dst.txt"
+
+# ---- (a) the boundary, and (b) the ALLOW side of it. The charge is
+# ---- N(N-1)/2 + 42N: 99,267 at N = 406, 99,715 at N = 407 (the largest N the
+# ---- budget admits) and 100,164 at N = 408 (the first it refuses).
+assert_allow "#977: 406 openers (just below the budget) still parse — allow unchanged" \
+    "$(_977_openers 406 '$(' "$_977_TAIL")" "$WTC977_WT"
+assert_allow "#977: 407 openers (exactly at the budget) still parse — allow unchanged" \
+    "$(_977_openers 407 '$(' "$_977_TAIL")" "$WTC977_WT"
+assert_deny_tag "#977: 408 openers (first charge past the budget) deny explicitly" \
+    "$(_977_openers 408 '$(' "$_977_TAIL")" "$WTC977_WT" "parse-budget-exhausted"
+assert_deny_reason_matches "#977: the deny names the spent work budget" \
+    "$(_977_openers 408 '$(' "$_977_TAIL")" "work budget" "$WTC977_WT"
+# ---- The backtick spelling is NOT the same shape: an opening backtick closes
+# ---- at the next backtick, so 2,000 of them are 1,000 CLOSED substitutions
+# ---- and never approach the budget. Unchanged, and still allowed.
+_977_btick="echo '"
+for ((k = 0; k < 2000; k++)); do _977_btick+='`'; done
+_977_btick+="$_977_TAIL"
+assert_allow "#977: 2,000 backticks pair into closed spans — linear, still allowed" \
+    "$_977_btick" "$WTC977_WT"
+
+# ---- The reported shape: openers left open, then a write into the main
+# ---- checkout. On main 5f236d0 this was ALLOWED (that allow is #942's, fixed
+# ---- separately) after a parse of 3.3 s at N = 2,000 and 23 s at N = 4,000.
+# ---- It is now refused as soon as the budget goes, whatever #942 does with
+# ---- the openers below it.
+assert_deny_tag "#977: 2,000 openers then cp into main deny on the budget, not after a 3 s parse" \
+    "$(_977_openers 2000 '$(' "' ; cp /tmp/src.txt $WTC977_MAIN/evil.sh")" "$WTC977_WT" \
+    "parse-budget-exhausted"
+assert_deny_tag "#977: 4,000 openers then cp into main deny on the budget (was 23 s)" \
+    "$(_977_openers 4000 '$(' "' ; cp /tmp/src.txt $WTC977_MAIN/evil.sh")" "$WTC977_WT" \
+    "parse-budget-exhausted"
+
+# ---- (b) the DENY side of the boundary: a parse the budget still admits keeps
+# ---- the verdict its write scan raised — not the budget's tag. d nested CLOSED
+# ---- substitutions charge (9d^2 + 57d)/2 — 7(k-1) per opener unit at level k,
+# ---- 32d for the cp, and 2k-1 per closing unit — so 98,745 at d = 145
+# ---- (admitted) and 100,083 at d = 146 (refused).
+assert_deny_tag "#977: 145 nested closed \$( ) (at the budget) keep their confinement deny" \
+    "$(_977_nested 145)" "$WTC977_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "#977: 146 nested closed \$( ) (charge 100,083) deny on the budget instead" \
+    "$(_977_nested 146)" "$WTC977_WT" "parse-budget-exhausted"
+
+# ---- (c) the ordinary control: 1,000 CLOSED substitutions (17 KB) charge
+# ---- 7,000 — one per byte of each 7-byte head — and are unaffected.
+_977_closed=""
+for ((k = 0; k < 1000; k++)); do _977_closed+='echo "$(echo x)" '; done
+assert_allow "#977: 1,000 closed \$( ) (17 KB, charge 7,000) are unaffected" \
+    "$_977_closed" "$WTC977_WT"
+
+# ---- (c) Every other scan that reaches the same walk refuses the same way.
+# ---- Each verdict below comes from a HEAD — the first command of a
+# ---- substitution — so a head dropped by an unfinished walk would have
+# ---- changed it. With the budget spent, each scan returns the explicit deny.
+# ---- "<decision> <pattern>" is read from the decision log, which records
+# ---- asks as well as denies; _977_env carries the row's extra environment.
+_977_live() {  # <N> <tail> -> `echo ` + N live (unquoted) openers + tail
+    local n="$1" tail="$2" cmd="echo " k
+    for ((k = 0; k < n; k++)); do cmd+='$('; done
+    printf '%s' "$cmd$tail"
+}
+_977_logged_decision() {  # <command> <cwd> -> "<decision> <pattern>"
+    local log got
+    log=$(mktemp)
+    make_input "$1" "$2" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" \
+        ${_977_env[@]+"${_977_env[@]}"} "$GUARD" >/dev/null 2>&1 || true
+    got=$(tail -1 "$log" 2>/dev/null | jq -r '"\(.decision) \(.pattern)"' 2>/dev/null) || got=""
+    rm -f "$log"
+    printf '%s' "$got"
+}
+_977_assert_logged() {  # <description> <command> <cwd> <want: "<decision> <pattern>">
+    local got
+    TOTAL=$((TOTAL + 1))
+    got="$(_977_logged_decision "$2" "$3")"
+    if [[ "$got" == "$4" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Command: $2 (cwd: $3)"
+        echo -e "       Expected: $4"
+        echo -e "       Got: ${got:-<no deny/ask decision>}"
+    fi
+}
+
+# The second extract_write_targets() call site — the tmpfs scratch guard's
+# cargo-config write. Worktree isolation is OFF for these rows so that site is
+# the only one running the write-target scan. This block builds its own mount
+# table and CARGO_HOME because the #454 family removes its fixtures at the end
+# of its own block. The charge is N(N-1)/2 + 64N: 99,910 at N = 388 and
+# 100,362 at N = 389.
+_977_mounts=$(mktemp)
+cat > "$_977_mounts" <<'EOF'
+/dev/sda1 / ext4 rw,relatime 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev,size=8G 0 0
+EOF
+_977_cargo_home=$(mktemp -d)
+_977_cwd="/home/u/repo"
+_977_env=(REPO_GUARD_MOUNTS_FILE="$_977_mounts" CARGO_HOME="$_977_cargo_home" REPO_GUARD_WORKTREE_ISOLATION=0)
+_977_assert_logged "#977: tmpfs call site: 388 live openers (at the budget) keep the scratch-dir deny" \
+    "$(_977_cargo_config 388)" "$_977_cwd" "deny tmpfs-scratch-dir:build.target-dir"
+_977_assert_logged "#977: tmpfs call site: 389 live openers (charge 100,362) deny on the budget instead" \
+    "$(_977_cargo_config 389)" "$_977_cwd" "deny parse-budget-exhausted"
+_977_assert_logged "#977: tmpfs call site: 2,000 live openers deny on the budget" \
+    "$(_977_cargo_config 2000)" "$_977_cwd" "deny parse-budget-exhausted"
+
+# The cargo-clean scope scan: the clean resolves to a shared target-dir from
+# the repo's .cargo/config.toml. The fixture mirrors the #583 block (a PATH
+# shim `cargo` that fails `config get`, an empty CARGO_HOME, an on-disk mount
+# table). The charge is N(N-1)/2 + 14N: 49,050 at N = 300.
+_977_cc_base=$(mktemp -d)
+_977_cc_repo="$_977_cc_base/repo"; _977_cc_shared="$_977_cc_base/shared-target"
+mkdir -p "$_977_cc_repo" "$_977_cc_shared" "$_977_cc_base/cargo-shim" "$_977_cc_base/emptyhome"
+git -C "$_977_cc_repo" init -q >/dev/null 2>&1
+printf '#!/bin/sh\nexit 1\n' > "$_977_cc_base/cargo-shim/cargo"; chmod +x "$_977_cc_base/cargo-shim/cargo"
+printf '/dev/sda1 / ext4 rw 0 0\n' > "$_977_cc_base/mounts"
+mkdir -p "$_977_cc_repo/.cargo"
+printf '[build]\ntarget-dir = "%s"\n' "$_977_cc_shared" > "$_977_cc_repo/.cargo/config.toml"
+_977_env=(PATH="$_977_cc_base/cargo-shim:$PATH" CARGO_HOME="$_977_cc_base/emptyhome" REPO_GUARD_MOUNTS_FILE="$_977_cc_base/mounts")
+_977_assert_logged "#977: cargo-clean scan: 300 live openers before an unscoped clean keep their deny" \
+    "$(_977_live 300 ' ; cargo clean')" "$_977_cc_repo" "deny cargo-clean-scope-outside-repo"
+_977_assert_logged "#977: cargo-clean scan: 2,000 live openers deny on the budget, not an allowed clean" \
+    "$(_977_live 2000 ' ; cargo clean')" "$_977_cc_repo" "deny parse-budget-exhausted"
+
+# The docker-rm and gh-release confirmation scans. The gh row uses the quoted
+# spelling only that scan recognises — the plain one is caught earlier by its
+# ASK_PATTERN.
+_977_env=()
+_977_assert_logged "#977: docker rm -v scan: 300 live openers keep their confirmation" \
+    "$(_977_live 300 ' ; docker rm -v vol1')" "$WTC977_WT" "ask cloud-cli:docker rm -v"
+_977_assert_logged "#977: docker rm -v scan: 2,000 live openers deny on the budget" \
+    "$(_977_live 2000 ' ; docker rm -v vol1')" "$WTC977_WT" "deny parse-budget-exhausted"
+_977_assert_logged "#977: gh release delete scan: 300 live openers keep their confirmation" \
+    "$(_977_live 300 ' ; gh release "delete" v1.0')" "$WTC977_WT" "ask ask:gh release delete"
+_977_assert_logged "#977: gh release delete scan: 2,000 live openers deny on the budget" \
+    "$(_977_live 2000 ' ; gh release "delete" v1.0')" "$WTC977_WT" "deny parse-budget-exhausted"
+
+# Inject scanner statuses at the awk boundary while the hook runs its normal
+# dispatch and error handlers. The write stream exceeds a pipe's capacity so
+# an early reader exit is visible.
+_977_scanner_stub="$_977_cc_base/scanner.bash"
+cat >"$_977_scanner_stub" <<'EOF'
+awk() {
+    case "${FUNCNAME[1]}" in
+        cargo_clean_scope_match|docker_rm_volumes_ask)
+            [[ "${TEST_CARGO_SCAN_ERROR_977:-}" == 1 ]] && return 2
+            echo "Unexpected call to ${FUNCNAME[1]}" >&2
+            return 3 ;;
+        extract_write_targets)
+            command awk 'BEGIN {
+                for (i = 1; i <= 65536; i++) printf "/tmp\037sample-target-%d\n", i
+                exit 3
+            }' ;;
+        *) command awk "$@" ;;
+    esac
+}
+EOF
+BASH_ENV="$_977_scanner_stub" TEST_CARGO_SCAN_ERROR_977=1 assert_deny_tag \
+    "#977: an unexpected Cargo scan error denies a pending IAM confirmation" \
+    "aws iam delete-user --generate-cli-skeleton input ; cargo clean --help" "$_977_cc_repo" \
+    "cloud-delete-incomplete-scan"
+BASH_ENV="$_977_scanner_stub" REPO_GUARD_CARGO_CLEAN=0 assert_allow_silent \
+    "#977: disabled Cargo scope rule skips its scanner" "cargo clean --help" "$_977_cc_repo"
+BASH_ENV="$_977_scanner_stub" GIT_CEILING_DIRECTORIES="$_977_cc_base" assert_allow_silent \
+    "#977: outside a repository Cargo scope scanning is inapplicable" "cargo clean --help" "$_977_cc_base/emptyhome"
+BASH_ENV="$_977_scanner_stub" REPO_GUARD_CLOUD=0 assert_allow_silent \
+    "#977: disabled Docker confirmation skips its scanner" "docker rm --help" "$_977_cc_repo"
+BASH_ENV="$_977_scanner_stub" assert_deny_tag "#977: confinement receives a late write-target budget error" \
+    "echo sample > sample.txt" "$WTC977_WT" "parse-budget-exhausted"
+_977_env=(BASH_ENV="$_977_scanner_stub" REPO_GUARD_MOUNTS_FILE="$_977_mounts" CARGO_HOME="$_977_cargo_home" REPO_GUARD_WORKTREE_ISOLATION=0)
+_977_assert_logged "#977: the tmpfs config check receives a late write-target budget error" \
+    "echo 'target-dir = \"/tmp/sample\"' >> .cargo/config.toml" "$_977_cc_repo" "deny parse-budget-exhausted"
+
+rm -rf "$_977_cc_base" "$_977_cargo_home"
+rm -f "$_977_mounts"
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
