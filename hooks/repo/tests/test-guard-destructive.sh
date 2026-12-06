@@ -5479,6 +5479,56 @@ assert_allow "issue #940 control: 'echo x > /tmp/out.txt' from the worktree allo
 assert_allow "issue #940 control: 'echo x > /tmp/out.txt' from the main checkout allows" \
     "echo x > /tmp/wtc-940-ctl.txt" "$WTC_MAIN"
 
+# ---- Issue #940 review: `>|` glued to or followed by a process substitution
+# ---- names no file (bash opens /dev/fd/N). The spaced spelling used to hand
+# ---- the substitution token to the bare-operator branch as a pathname
+# ---- (`<main>/>()`), and the attached `>|<(cmd)` matched the attached-filename
+# ---- test because `<` is a legal first filename byte. Each case runs from the
+# ---- MAIN checkout's own cwd, where a phantom relative target is cwd-joined
+# ---- into the checkout and denied, and each spaced form is paired with its
+# ---- attached spelling.
+assert_allow "issue #940 review: 'printf hi >|>(cat)' (attached output substitution) allows" \
+    "printf hi >|>(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: 'printf hi >| >(cat)' (spaced output substitution) allows" \
+    "printf hi >| >(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: 'printf hi >|<(cat)' (attached input substitution) allows" \
+    "printf hi >|<(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: 'printf hi >| <(cat)' (spaced input substitution) allows" \
+    "printf hi >| <(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: fd-prefixed '2>| >(cat)' allows" \
+    "printf hi 2>| >(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: fd-prefixed attached '2>|>(cat)' allows" \
+    "printf hi 2>|>(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: zsh append '>>| >(cat)' allows" \
+    "printf hi >>| >(cat)" "$WTC_MAIN"
+# The directory-change scan (cd_redir_targets(), repo#604) has its own copy.
+assert_allow "issue #940 review: 'cd . >|>(cat)' (attached, cd segment) allows" \
+    "cd . >|>(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: 'cd . >| >(cat)' (spaced, cd segment) allows" \
+    "cd . >| >(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: 'cd . >|<(cat)' (attached input, cd segment) allows" \
+    "cd . >|<(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: 'cd . >| <(cat)' (spaced input, cd segment) allows" \
+    "cd . >| <(cat)" "$WTC_MAIN"
+assert_allow "issue #940 review: cp with out-of-tree operands then '>| >(cat)' allows" \
+    "cp /tmp/src.txt /tmp/wtc-940-dst.txt >| >(cat)" "$WTC_MAIN"
+# The substitution is still judged as its own segment stream: consuming it as
+# the operand must not hide a write inside it.
+assert_deny_tag "issue #940 review: a write inside a spaced '>| >(...)' body still denies" \
+    "printf hi >| >(tee $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 review: a write inside an attached '>|>(...)' body still denies" \
+    "printf hi >|>(tee $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #940 review: a write inside a spaced '>| <(...)' body still denies" \
+    "printf hi >| <(tee $WTC_MAIN/evil.sh)" "$WTC_WT" "worktree-write-confinement"
+# A QUOTED token is a real filename in the cwd, not a substitution: it stays
+# eligible for the path check.
+assert_deny_tag "issue #940 review: a single-quoted '>(cat)' filename after '>|' is a file and denies from the main checkout" \
+    "printf hi >| '>(cat)'" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #940 review: a double-quoted '>(cat)' filename after '>|' is a file and denies from the main checkout" \
+    "printf hi >| \">(cat)\"" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "issue #940 review: a quoted '<(cat)' filename after '>|' is a file and denies from the main checkout" \
+    "printf hi >| '<(cat)'" "$WTC_MAIN" "worktree-write-confinement"
+
 # ---- Issue #917: a heredoc / here-string OPERATOR on a write idiom's command
 # ---- line (`tee FILE <<'BODY'`) is not a write target. The heredoc machinery
 # ---- (mask_heredoc_bodies_selective) masks the BODY only -- the opener token

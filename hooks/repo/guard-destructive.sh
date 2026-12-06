@@ -11286,17 +11286,28 @@ extract_write_targets() {
     # mtoks-based operator test as the general scan; called before curcwd moves.
     # The optional `|` is the clobber override (`>|`, repo#940): bare, it owns
     # the next token; attached, the filename starts after the bar.
+    # repo#940 review: a bare clobber operator (`>|`, `2>|`) whose NEXT token
+    # is an UNQUOTED process substitution (`>| >(cmd)`, `>| <(cmd)`) names no
+    # file -- bash opens /dev/fd/N -- so that token is the operator operand and
+    # not a pathname. The substitution body is judged as its own segment
+    # stream (extract_proc_subst()). Tested on BOTH token arrays: toks[] keeps
+    # a quote byte at the front of a quoted filename (`>| ">(cat)"` is a real
+    # file with that name and stays eligible for the path check), and mtoks[]
+    # is masked for quoted data. Plain `>` is deliberately not widened here.
+    function clobber_ps_operand(mt, k) {
+        return (mt ~ /[|]$/ && k <= m && toks[k] ~ /^[<>]\(/ && mtoks[k] ~ /^[<>]\(/)
+    }
     function cd_redir_targets(   j, mt, op) {
         for (j = 1; j <= m; j++) {
             mt = mtoks[j]
             if (mt == "") continue
             if (mt ~ /^[0-9]*>>?[|]?$/) {
-                if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
+                if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/ && !clobber_ps_operand(mt, j + 1)) {
                     print curcwd SEP resolve_var(toks[j+1])
                 }
                 continue
             }
-            if (mt ~ /^[0-9]*>>?[|]?[^ \t&(>|]/) {
+            if (mt ~ /^[0-9]*>>?([^ \t&(>|]|[|][^ \t&(<>|])/) {
                 op = toks[j]
                 sub(/^[0-9]*>>?[|]?/, "", op)
                 if (op != "") print curcwd SEP resolve_var(op)
@@ -12064,12 +12075,12 @@ extract_write_targets() {
                     # Bare operator token (`>`, `>>`, `>|`, `2>|`). Dup-to-fd
                     # (`> &1`) is recognized by the NEXT token starting with
                     # `&` and excluded.
-                    if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
+                    if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/ && !clobber_ps_operand(mt, j + 1)) {
                         print curcwd SEP resolve_var(toks[j+1])
                     }
                     continue
                 }
-                if (mt ~ /^[0-9]*>>?[|]?[^ \t&(>|]/) {
+                if (mt ~ /^[0-9]*>>?([^ \t&(>|]|[|][^ \t&(<>|])/) {
                     # Attached form (`>file`, `2>file`, `>>file`, `>|file`).
                     op = toks[j]
                     sub(/^[0-9]*>>?[|]?/, "", op)
