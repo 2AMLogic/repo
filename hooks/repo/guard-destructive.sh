@@ -17069,7 +17069,7 @@ resolve_primary_mutations() {
         raw = toks[at]
         gsub(/[\\\047\042]/, "", raw)
         if (raw == "-" || raw ~ /^[+-][0-9]+$/ || raw ~ /^~[+-]/) return 0
-        if (phys && raw ~ /\.\./) return 0
+        if (phys && raw ~ /(^|\/)\.\.(\/|$)/) return 0
         return at
     }
 

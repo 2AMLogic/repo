@@ -1095,7 +1095,7 @@ assert_allow_env "cd <worktree> && git commit from primary cwd is allowed" "$AGE
 # destination it cannot prove leaves the cwd unresolved and the record is kept
 # and denied. `sub` is a subdirectory of the primary checkout and of the
 # worktree; so is `@`, a directory and not the extended-attribute option -@.
-mkdir -p "$PC_REPO/sub" "$PC_WT/sub" "$PC_REPO/@" "$PC_WT/@"
+mkdir -p "$PC_REPO/sub" "$PC_WT/sub" "$PC_REPO/@" "$PC_WT/@" "$PC_WT/release..candidate"
 assert_deny_env "cd @ && git commit in the primary is denied (a bare @ is a directory)" "$AGENT" \
     "cd @ && git commit -m x" "$PC_REPO"
 assert_deny_env "cd -L @ && git commit in the primary is denied (a bare @ is a directory)" "$AGENT" \
@@ -1212,6 +1212,10 @@ assert_deny_env "cd -P .. && git commit from a subdirectory of a worktree fails 
     "cd -P .. && git commit -m x" "$PC_WT/sub"
 assert_deny_env "physical dot-dot split across quoted fragments stays unresolved" "$AGENT" \
     "cd -P '.'\".\" && git commit --dry-run" "$PC_WT/sub"
+assert_allow_env "cd -P allows consecutive dots in a worktree directory name" "$AGENT" \
+    "cd -P release..candidate && git commit --dry-run" "$PC_WT"
+assert_deny_env "cd -P with an interior parent component stays unresolved" "$AGENT" \
+    "cd -P sub/../release..candidate && git commit --dry-run" "$PC_WT"
 assert_allow_env "logical dot-dot split across quoted fragments stays in the worktree" "$AGENT" \
     "cd -L '.'\".\" && git commit --dry-run" "$PC_WT/sub"
 # An unresolved cwd is kept by a relative cd and replaced by an absolute one.
@@ -1219,7 +1223,7 @@ assert_deny_env "a relative cd after an unresolved cd stays unresolved" "$AGENT"
     "cd -e sub; cd -L sub && git commit -m x" "$PC_WT"
 assert_allow_env "an absolute cd after an unresolved cd resolves the cwd again" "$AGENT" \
     "cd -e sub; cd -L $PC_WT && git commit -m x" "$PC_REPO"
-rmdir "$PC_REPO/sub" "$PC_WT/sub" "$PC_REPO/@" "$PC_WT/@"
+rmdir "$PC_REPO/sub" "$PC_WT/sub" "$PC_REPO/@" "$PC_WT/@" "$PC_WT/release..candidate"
 
 # --- ALLOW: legitimate primary-clone shapes ---
 assert_allow_env "git checkout main (Auditor) in primary is allowed" "$AGENT" "git checkout main" "$PC_REPO"
