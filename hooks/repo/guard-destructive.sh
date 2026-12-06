@@ -1602,6 +1602,126 @@ function bs_escaped(s, i,   bs, p) {
     for (p = i - 1; p >= 1 && substr(s, p, 1) == "\\"; p--) bs++
     return (bs % 2)
 }
+# ANSI-C STRINGS (repo#966) — ansi_opener(s, i) and ansi_openers(s, A).
+#
+# Bash reads the opener of an ANSI-C string (a dollar-quote: dollar, then
+# S...S) differently from a plain S. Between the two quotes of S...S a backslash
+# is an ordinary byte and the span ends at the very next S. Between the quotes
+# of an ANSI-C string a backslash ESCAPES: BS S inside it is data, and the span
+# ends at the next UNESCAPED S. One escaped quote is enough to turn an even
+# quote count odd, so a tracker pairing by the plain rule closes the string
+# early, reads the real close as the OPENER of a second span, and then holds
+# the rest of the command inside single quotes. For
+#     dollar-quote a BS S quote ; cp /tmp/s <main>/e.sh
+# (from a managed worktree) that meant masked whitespace, a `>` read as data
+# and a `;` copied as text — and a write into the main checkout ALLOWED.
+#
+# ansi_opener(s, i) is the byte test for the single quote at byte i: it follows
+# an unescaped dollar that stands alone. Not so, matching bash, when
+#   - the dollar is backslash-escaped (BS dollar S...S is a plain span), or
+#   - the dollar is the second byte of `$$`, the PID ($$S...S is plain). The
+#     dollars of a run pair off left to right for this, and a dollar behind an
+#     odd backslash run is taken by that backslash: BS dollar dollar S and
+#     dollar dollar dollar S both OPEN, dollar dollar S does not.
+#
+# ansi_openers(s, A) is the position test: A[i] is 1 at a quote that really
+# opens a string. Bash recognizes a dollar-quote only at an UNQUOTED position
+# of its own shell level, so the walk tracks per `$( )`/backtick/process-
+# substitution level whether that level sits inside S...S, inside double
+# quotes or inside an ANSI-C string (the level walk extract_proc_subst() uses,
+# repo#944). Between double quotes a dollar-quote is LITERAL, and inside a
+# `$( )`/backtick body the inner shell parses from scratch, so there it IS an
+# opener. Only A[i] == 1 changes what a lexer does with a quote; everywhere
+# else the pairing it had is kept.
+function ansi_opener(s, i,   p, solo) {
+    if (i < 2 || substr(s, i - 1, 1) != "$") return 0
+    p = i - 1
+    while (p > 1 && substr(s, p - 1, 1) == "$") p--
+    solo = 0
+    for (; p < i; p++) {
+        if (bs_escaped(s, p) || solo) solo = 0
+        else solo = 1
+    }
+    return solo
+}
+function ansi_openers(s, A,   n, C, i, c, dep, kind, qs, boundary, BQ, SQ, DQ) {
+    BQ = sprintf("%c", 96)   # backtick
+    SQ = sprintf("%c", 39)   # single quote
+    DQ = sprintf("%c", 34)   # double quote
+    split("", A)
+    # No dollar-quote anywhere: nothing can open one, and the walk is skipped.
+    if (index(s, "$" SQ) == 0) return
+    split("", kind)
+    split("", qs)            # qs[k] — the quote open at shell level k
+    qs[0] = ""
+    dep = 0
+    boundary = 1
+    n = split(s, C, "")
+    i = 1
+    while (i <= n) {
+        c = C[i]
+        # Plain S...S: a backslash is literal, the next S closes.
+        if (qs[dep] == SQ) {
+            if (c == SQ) qs[dep] = ""
+            i++
+            continue
+        }
+        # ANSI-C: a backslash escapes, the next unescaped S closes.
+        if (qs[dep] == "A") {
+            if (c == SQ && !bs_escaped(s, i)) qs[dep] = ""
+            i++
+            continue
+        }
+        # A backtick span closes at the next unescaped backtick whatever the
+        # inner text quotes.
+        if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
+            qs[dep] = ""
+            dep--
+            boundary = 0
+            i++
+            continue
+        }
+        if (c == "\\") {
+            if (C[i + 1] != "\n") boundary = 0
+            i += 2
+            continue
+        }
+        if (qs[dep] == DQ && c != BQ && !(c == "$" && C[i + 1] == "(")) {
+            # Only substitutions start a new shell level inside double quotes.
+            if (c == DQ) { qs[dep] = ""; boundary = 0 }
+            i++
+            continue
+        }
+        # An unquoted hash starts a comment only at the start of a word.
+        # Skip its bytes in this position map, keeping all original offsets.
+        if (c == "#" && boundary) {
+            # A legacy backtick delimits its source before the inner shell
+            # parses that source, even when the final line is a comment.
+            while (i <= n && C[i] != "\n" &&
+                   !(kind[dep] == "B" && C[i] == BQ && !bs_escaped(s, i))) i++
+            continue
+        }
+        boundary = (c ~ /[ \t\n;&|()<>]/)
+        if (c == SQ && ansi_opener(s, i)) { A[i] = 1; qs[dep] = "A"; i++; continue }
+        if (c == SQ || c == DQ) { qs[dep] = c; i++; continue }
+        if ((c == "$" || c == "<" || c == ">") && C[i + 1] == "(") {
+            kind[++dep] = (c == "$" ? "P" : "S")
+            qs[dep] = ""
+            boundary = 1
+            i += 2
+            continue
+        }
+        if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; boundary = 1; i++; continue }
+        if (c == "(" && dep > 0) { dep++; kind[dep] = "p"; qs[dep] = ""; i++; continue }
+        if (c == ")" && dep > 0 && kind[dep] != "B") {
+            # A substitution contributes to the current word. A grouped
+            # command ends at a shell metacharacter.
+            boundary = (kind[dep] == "p")
+            qs[dep] = ""; dep--; i++; continue
+        }
+        i++
+    }
+}
 # subst_depth(s, d) — fill d[i] with the number of `$( … )`/backtick command
 # substitutions enclosing byte i of s (#436).
 #
@@ -2095,7 +2215,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, A) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2103,6 +2223,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
     subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
+    ansi_openers(s, A)       # byte -> opens an ANSI-C string (#966)
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -2126,7 +2247,11 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
-            ansi = ansi_marker != "" && qc == SQ && i > 1 && substr(s, i - 1, 1) == "$" && !bs_escaped(s, i - 1)
+            # ANSI-C only where bash opens one (ansi_openers(), repo#966): a
+            # dollar-quote between the double quotes of an active span is
+            # literal there and keeps the plain pairing. A caller that marks
+            # ANSI-C spans also takes the byte test alone.
+            ansi = qc == SQ && (A[i] == 1 || (ansi_marker != "" && ansi_opener(s, i)))
             # …and a backslash-escaped `"` is not a CLOSE either (#548). Inside
             # `"…"` bash reads `\"` as a literal quote and the span runs on, so
             # ending it there made the following REAL close open a bogus span:
@@ -2139,9 +2264,11 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             # outside the span is ever swallowed. SINGLE quotes are
             # deliberately NOT skipped: between `S…S` a backslash is an
             # ordinary literal byte, so the next `S` really is the close and
-            # skipping it would extend an inert span over live code. The
-            # ACTIVE-span branch is unaffected either way — trusted_close()
-            # below already resolved escaped candidates itself.
+            # skipping it would extend an inert span over live code. An ANSI-C
+            # string is the exception (#966): there a backslash is an escape,
+            # so its close is the next UNESCAPED quote. The ACTIVE-span branch
+            # is unaffected either way — trusted_close() below already resolved
+            # escaped candidates itself.
             for (j = i + 1; j <= n; j++) {
                 if (substr(s, j, 1) == qc && !((qc == DQ || ansi) && bs_escaped(s, j))) { ci = j; break }
             }
@@ -2153,7 +2280,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
-            if (ansi) {
+            if (ansi && ansi_marker != "") {
                 # ANSI-C spans have no substitutions. Preserve their boundary
                 # across the newline-delimited segment stream used by sh_words.
                 gsub(/\n/, ansi_marker, inner)
@@ -2481,7 +2608,7 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
 }
 function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
                     hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
-                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline) {
+                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline, ansi, A) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     split("", segs)          # clear the caller-supplied out-array
@@ -2498,6 +2625,7 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
     s = buf
     n = length(s)
     subst_depth(s, sdep)     # byte -> enclosing `$( … )`/backtick depth (#436, #453)
+    ansi_openers(s, A)       # byte -> opens an ANSI-C string (#966)
     seg = ""
     segc = 0
     hdc = 0                  # heredoc openers pending a body on the next line
@@ -2579,13 +2707,18 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
         # which makes `ci` the close bash itself pairs (exact for any parseable
         # input); SINGLE quotes keep the next-quote rule, which is likewise
         # exact for them since a backslash inside `S…S` is an ordinary byte.
+        # An ANSI-C string is the exception (#966): there a backslash is an
+        # escape, so its close is the next UNESCAPED quote, and it is so only
+        # where bash opens one (ansi_openers()) — between the double quotes of
+        # an active span a dollar-quote is literal and keeps the plain pairing.
         # The ACTIVE-span bookkeeping is unchanged — it resolves a real close
         # through trusted_close() (see below), which already skipped escapes.
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
+            ansi = (qc == SQ && A[i] == 1)
             for (j = i + 1; j <= n; j++) {
-                if (substr(s, j, 1) == qc && !(qc == DQ && bs_escaped(s, j))) { ci = j; break }
+                if (substr(s, j, 1) == qc && !((qc == DQ || ansi) && bs_escaped(s, j))) { ci = j; break }
             }
             if (ci == 0) {
                 # Unterminated quote: advance ONE character with separators still
@@ -4917,16 +5050,19 @@ strip_datasink_literals() {
     # make the NEXT separator a false command boundary, truncating the text the
     # vetoes read — so a `sed -i` whose `-i` fell past that boundary was never
     # vetoed and the command was admitted as an inert query sink.
-    function qseg(s, start, n,    i, c, q, out) {
+    # An ANSI-C string (#966) is one span too, closed at its next unescaped
+    # quote where bash opens one (ansi_openers()).
+    function qseg(s, start, n, A,    i, c, q, out) {
         out = ""; q = ""
         for (i = start; i <= n; i++) {
             c = substr(s, i, 1)
             if (q != "") {
                 out = out c
-                if (c == q && !(q == DQ && bs_escaped(s, i))) q = ""
+                if (q == "A") { if (c == SQ && !bs_escaped(s, i)) q = "" }
+                else if (c == q && !(q == DQ && bs_escaped(s, i))) q = ""
                 continue
             }
-            if ((c == SQ || c == DQ) && !bs_escaped(s, i)) { q = c; out = out c; continue }
+            if ((c == SQ || c == DQ) && !bs_escaped(s, i)) { q = (c == SQ && A[i] == 1) ? "A" : c; out = out c; continue }
             if (c == ";" || c == "&" || c == "|" || c == "\n") break
             out = out c
         }
@@ -4986,6 +5122,7 @@ strip_datasink_literals() {
         s = buf
         n = length(s)
         subst_depth(s, sdep, sdq, C)   # Populate depth, quote flags and characters in the same pass.
+        ansi_openers(s, A)             # Byte -> opens an ANSI-C string (#966).
         out = ""
         i = 1
         atcmd = 1     # at the start of a simple command (command-word position)
@@ -5034,7 +5171,7 @@ strip_datasink_literals() {
                 else if (qsinks != "") {
                     base = tok
                     sub(/.*\//, "", base)
-                    if (is_query_sink(base) && query_sink_ok(base, qseg(s, j, n))) { sink = 1 }
+                    if (is_query_sink(base) && query_sink_ok(base, qseg(s, j, n, A))) { sink = 1 }
                 }
                 out = out tok; i = j; continue
             }
@@ -5088,9 +5225,16 @@ strip_datasink_literals() {
                 # live write (`echo Sa\S && cp /tmp/a <main>/f` must keep
                 # denying). bs_escaped() is the same parity helper
                 # trusted_close() uses, so `\\"` (escaped BACKSLASH, live
-                # quote) still closes.
+                # quote) still closes. The same skip applies to an ANSI-C
+                # string (#966): its close is the next UNESCAPED quote, so
+                # ending it at the quote behind a backslash re-opened a bogus
+                # span and handed the rest of the command to the unterminated
+                # branch below, where `echo` of such a string lost its
+                # redirect into the main checkout. Only where bash opens one
+                # (ansi_openers()); elsewhere the plain rule.
+                ansi = (c == SQ && A[i] == 1)
                 for (j = i + 1; j <= n; j++) {
-                    if (C[j] == qc && !(qc == DQ && bs_escaped(s, j)) && \
+                    if (C[j] == qc && !((qc == DQ || ansi) && bs_escaped(s, j)) && \
                         (qc != DQ || sdep[j] == sdep[i])) { ci = j; break }
                 }
                 # Redact only when the depth-matched close AGREES with the
@@ -5116,7 +5260,7 @@ strip_datasink_literals() {
                 # source), while leaving BOTH escape-blind is the #548 bypass.
                 cn = 0
                 for (j = i + 1; j <= n; j++) {
-                    if (C[j] == qc && !(qc == DQ && bs_escaped(s, j))) { cn = j; break }
+                    if (C[j] == qc && !((qc == DQ || ansi) && bs_escaped(s, j))) { cn = j; break }
                 }
                 if (cn != ci) ci = 0
                 if (ci == 0) {
@@ -6109,10 +6253,15 @@ done
 if [[ "$COMMAND" == *"#"* ]]; then
     # A quoted hash belongs to its argument. Losing the rest of that line
     # can hide a subsequent write. Keep ambiguous nested shell input intact.
-    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk '
+    # An ANSI-C string (#966) is tracked as a third span kind: it ends at its
+    # next unescaped quote, so a `\'` inside it no longer leaves the rest of
+    # the line read as quoted, where a real comment after it was kept and a
+    # `>` or a write idiom inside that comment reached the write scan.
+    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk "$_ESCAPE_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
+            ansi_openers(buf, A)
             for (i = 1; i <= length(buf); i++) {
                 c = substr(buf, i, 1)
                 if (quote != sq && c == "\\") {
@@ -6121,12 +6270,16 @@ if [[ "$COMMAND" == *"#"* ]]; then
                     boundary = 0
                     continue
                 }
-                if (quote != sq && (c == "`" || substr(buf, i, 2) ~ /^(\$\(|<<|<\(|>\()$/)) {
+                if (quote != sq && quote != "A" && (c == "`" || substr(buf, i, 2) ~ /^(\$\(|<<|<\(|>\()$/)) {
                     printf "%s%s", out, substr(buf, i)
                     exit
                 }
-                if (quote != "") {
+                if (quote == "A") {
+                    if (c == sq && !bs_escaped(buf, i)) quote = ""
+                } else if (quote != "") {
                     if (c == quote) quote = ""
+                } else if (c == sq && A[i] == 1) {
+                    quote = "A"
                 } else if (c == sq || c == "\"") {
                     quote = c
                 } else if (c == "#" && (i == 1 || boundary)) {
@@ -8912,10 +9065,17 @@ cmd_has_unproven_cwd_change() {
 # Both really write into the main checkout under bash, and both ALLOWED.
 # A SINGLE-quoted span keeps the next-quote rule: between `S…S` a backslash is
 # an ordinary literal byte, so its next `S` genuinely is the close, and skipping
-# it would mask live code. With those two rules the span this scan sees is the
-# span bash sees for any parseable input, which is also what keeps it in parity
-# with qsplit()/ml_segment()/strip_datasink_literals() — all of which now apply
-# the same two rules — rather than merely in parity with their old blindness.
+# it would mask live code. An ANSI-C string is the third span kind (#966): bash
+# treats a backslash inside `$'…'` as an escape, so the string ends at its next
+# UNESCAPED quote. Reading its first `\'` as the close, as the plain rule does,
+# re-opened the span at the real close and masked the `>` of a write after it
+# (`echo $'a\'' > <main>/e.sh` allowed). The opener is honoured only where bash
+# opens one (ansi_openers() in _ESCAPE_AWK); between double quotes `$'` stays
+# the literal text this scan always read it as. With those rules the span this
+# scan sees is the span bash sees for any parseable input, which is also what
+# keeps it in parity with qsplit()/ml_segment()/strip_datasink_literals() — all
+# of which now apply the same rules — rather than merely in parity with their
+# old blindness.
 # Where an upstream redaction has already REMOVED a backslash (strip_literal_text()
 # blanking a `--body "…\"…"` value to `X`s) there is no escape left to see, so
 # the two passes still agree byte for byte. Same accepted risk direction as
@@ -8927,14 +9087,15 @@ cmd_has_unproven_cwd_change() {
 # mis-indexes.
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
+function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK, A) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted ">" (never a real char)
     out = ""
     n = length(s)
+    ansi_openers(s, A)        # byte -> opens an ANSI-C string (#966)
     i = 1
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -8942,13 +9103,17 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
                 backtick = !backtick; inner_quote = ""; out = out c; i++; continue
             }
             if (backtick) {
-                if (c == inner_quote && (c == SQ || !bs_escaped(s, i))) inner_quote = ""
+                if (inner_quote == "A") {
+                    if (c == SQ && !bs_escaped(s, i)) inner_quote = ""
+                } else if (c == inner_quote && (c == SQ || !bs_escaped(s, i))) inner_quote = ""
+                else if (inner_quote == "" && c == SQ && A[i] == 1) inner_quote = "A"
                 else if (inner_quote == "" && (c == SQ || c == DQ) && !bs_escaped(s, i)) inner_quote = c
                 out = out (inner_quote != "" && c == ">" ? MASK : c)
                 i++; continue
             }
-            # An escaped quote is literal text, not an opener (#548).
-            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
+            # An escaped quote is literal text, not an opener (#548). Where
+            # bash opens an ANSI-C string the span is mode 3 (#966).
+            if (c == SQ && !bs_escaped(s, i)) { mode = (A[i] == 1 ? 3 : 1); out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
             out = out c
             i++
@@ -8958,6 +9123,14 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
             # Single-quoted: only the matching quote ends the span, escaped or
             # not -- a backslash between S...S is an ordinary literal byte.
             if (c == SQ) { mode = 0; out = out c; i++; continue }
+            out = out (c == ">" ? MASK : c)
+            i++
+            continue
+        }
+        if (mode == 3) {
+            # ANSI-C: a backslash escapes here, so the matching quote ends the
+            # span only when it is not escaped (#966).
+            if (c == SQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
             out = out (c == ">" ? MASK : c)
             i++
             continue
@@ -9008,7 +9181,10 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 #
 # Models backslash-escaped quotes exactly as mask_gt() above does (#548 — an
 # escaped quote opens nothing, and a `\"` inside a DOUBLE-quoted span does not
-# close it, while a SINGLE-quoted span still ends at its next quote); see
+# close it, while a SINGLE-quoted span still ends at its next quote), and an
+# ANSI-C string the same way (#966 — it ends at its next unescaped quote, so a
+# `\'` inside `$'…'` no longer leaves the rest of the command masked as one
+# quoted token: `echo $'a\'' | tee <main>/e.sh` allowed); see
 # mask_gt()'s ESCAPE PARITY note for why that blindness was a write-confinement
 # bypass here rather than a safe simplification. It deliberately does NOT
 # attempt look-ahead for a terminating quote: an unterminated quote just runs to
@@ -9021,15 +9197,16 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # parse_force_ops()) is untouched.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
+function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, A) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
     TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
     out = ""
     n = length(s)
+    ansi_openers(s, A)        # byte -> opens an ANSI-C string (#966)
     i = 1
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -9040,8 +9217,9 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
                 out = out c
                 i++; continue
             }
-            # An escaped quote is literal text, not an opener (#548).
-            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
+            # An escaped quote is literal text, not an opener (#548). Where
+            # bash opens an ANSI-C string the span is mode 3 (#966).
+            if (c == SQ && !bs_escaped(s, i)) { mode = (A[i] == 1 ? 3 : 1); out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
             out = out c
             i++
@@ -9051,6 +9229,16 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
             # Single-quoted: only the matching quote ends the span, escaped or
             # not -- a backslash between S...S is an ordinary literal byte.
             if (c == SQ) { mode = 0; out = out c; i++; continue }
+            if (c == " ") { out = out SPMASK; i++; continue }
+            if (c == "\t") { out = out TABMASK; i++; continue }
+            out = out c
+            i++
+            continue
+        }
+        if (mode == 3) {
+            # ANSI-C: a backslash escapes here, so the matching quote ends the
+            # span only when it is not escaped (#966).
+            if (c == SQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
             if (c == " ") { out = out SPMASK; i++; continue }
             if (c == "\t") { out = out TABMASK; i++; continue }
             out = out c
@@ -11037,7 +11225,10 @@ extract_write_targets() {
     # quote walker, for the reason _interp_basename() records -- and alone
     # rather than as part of _SHELL_WORDS_AWK, for the mawk reason recorded at
     # its own definition.
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_SHELL_UNQUOTE_AWK"'
+    # With the interpreter and quote scanners together, the source exceeds
+    # Linux's per-argument limit. Give awk its program on a separate fd.
+    # shellcheck disable=SC2016 # Dollar expressions in the awk source are literal.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s\n' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_SHELL_UNQUOTE_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -12342,7 +12533,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================

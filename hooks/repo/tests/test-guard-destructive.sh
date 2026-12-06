@@ -11193,6 +11193,234 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #966: an escaped quote inside an ANSI-C string no longer hides what follows ---${NC}"
+# =========================================================================
+#
+# Bash ends `$'…'` only at an UNESCAPED quote: inside it a backslash escapes.
+# The guard's quote trackers paired by the plain single-quote rule, so for
+# `$'a\''` (the value `a'`) they closed the string at the `\'` and re-opened it
+# at the real close — and held the rest of the command inside single quotes.
+# Whitespace stayed masked, `>` was data, `;` was copied as text, an echo
+# argument ran on past its end, and a comment after it was never stripped.
+# From a managed worktree every write idiom below ALLOWED a write into the
+# main checkout behind that string, and so did a lifecycle command, an rm and
+# a force push. qsplit(), ml_segment(), mask_ws(), mask_gt(),
+# strip_datasink_literals() and the comment stripper now end an ANSI-C string
+# at its next unescaped quote, and only where bash opens one: between double
+# quotes `$'` is still literal, and `\$'` and `$$'` are plain spans.
+#
+# The deny rows are shapes bash parses (assert_shell_accepts pins the main
+# ones); the shapes bash rejects are pinned as allows next to
+# assert_shell_rejects, since nothing can execute there.
+read -r WTC966_MAIN WTC966_WT <<< "$(make_wt_confinement_repo)"
+_966="\$'a\\''"        # $'a\''
+_966_IT="\$'it\\'s'"   # $'it\'s'
+
+# ---- (a) The reported rows: each write idiom denies with
+# ---- worktree-write-confinement and names the exact main-checkout path.
+assert_deny_tag_target "#966: ANSI-C escaped quote then ; cp into main denies naming the path" \
+    "$_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: ANSI-C escaped quote then ; > into main denies naming the path" \
+    "$_966 ; echo x > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: a shell command string still denies the protected write" \
+    "$_966 ; bash -c 'echo x > $WTC966_MAIN/e.sh'" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: ANSI-C escaped quote then ; | tee into main denies naming the path" \
+    "$_966 ; echo x | tee $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: ANSI-C escaped quote then ; >> into main denies naming the path" \
+    "$_966 ; echo x >> $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: ANSI-C escaped quote then ; mv into main denies naming the path" \
+    "$_966 ; mv /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: ANSI-C escaped quote then ; sed -i on main denies naming the path" \
+    "$_966 ; sed -i s/a/b/ $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_shell_accepts "#966: the reported cp shape is real bash" \
+    "$_966 ; cp /tmp/src.txt /dev/null"
+assert_shell_accepts "#966: the reported redirect shape is real bash" \
+    "$_966 ; echo x > /dev/null"
+
+# ---- (b) The controls keep denying: no escaped quote, or a plain span.
+assert_deny_tag_target "#966 control: plain single quotes with a backslash still deny" \
+    "'a\\' ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966 control: an ANSI-C string without an escaped quote still denies" \
+    "\$'ab' ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966 control: an ANSI-C newline escape still denies" \
+    "\$'\n' ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966 control: a plain single-quoted string still denies" \
+    "'ab' ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+
+# ---- (c) Every separator, and a trailing quote the plain reading pairs with.
+for _966_sep in '&&' '||' '|'; do
+    assert_deny_tag "#966: $_966_sep after the string still exposes cp" \
+        "$_966 $_966_sep cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+        "worktree-write-confinement"
+done
+for _966_trail in "echo 'z'" 'echo "z"' "echo \$'z'" "echo ''" "# don't" "# it's"; do
+    assert_deny_tag "#966: a trailing quote that pairs in the plain reading ($_966_trail) still denies" \
+        "$_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh ; $_966_trail" "$WTC966_WT" \
+        "worktree-write-confinement"
+done
+assert_deny_tag "#966: the string as an echo argument then ; cp denies" \
+    "echo $_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#966: the string in an assignment then ; cp denies" \
+    "V=$_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#966: a newline after the string still exposes cp" \
+    "$_966"$'\n'"cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny "#966: inside a ( ) subshell the string still hides nothing" \
+    "( $_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh )" "$WTC966_WT"
+
+# ---- (d) The write idiom in the same simple command as the string.
+assert_deny_tag_target "#966: echo of the string redirected into main denies naming the path" \
+    "echo $_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: echo of the string appended into main denies naming the path" \
+    "echo $_966 >> $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: echo of the string piped to tee into main denies naming the path" \
+    "echo $_966 | tee $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: printf of the string redirected into main denies naming the path" \
+    "printf '%s' $_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny "#966: an escaped apostrophe in prose (it's) redirected into main denies" \
+    "echo $_966_IT > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: jq with the string redirected into main denies naming the path" \
+    "jq . $_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: grep with the string redirected into main denies naming the path" \
+    "grep x $_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_deny_tag_target "#966: sed -n with the string redirected into main denies naming the path" \
+    "sed -n 1p $_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_shell_accepts "#966: the echo-of-the-string shape is real bash" \
+    "echo $_966 > /dev/null"
+
+# ---- (e) After a backtick body the string is unquoted again.
+assert_deny_tag "#966: after a backtick substitution the string is unquoted and cp is exposed" \
+    "echo \`echo hi\` $_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#966: after a backtick body with its own quotes a redirect is exposed" \
+    "echo \`echo \"q\"\` $_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#966: after a variable captured from a backtick body cp is exposed" \
+    "X=\`echo \"q\"\` ; $_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#966: the string after a heredoc whose body holds an apostrophe" \
+    "cat <<'EOF'"$'\n'"it's"$'\n'"EOF"$'\n'"$_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#966: the string after an interpreter-fed heredoc" \
+    "bash <<'EOF'"$'\n'"echo hi"$'\n'"EOF"$'\n'"$_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#966: the string in a printf redirected into main before a heredoc" \
+    "printf '%s' $_966 > $WTC966_MAIN/e.sh <<'EOF'"$'\n'"x"$'\n'"EOF" "$WTC966_WT" \
+    "worktree-write-confinement"
+
+# ---- (f) Comments: stripped again after the string, and still comments.
+assert_deny_tag "#966: a comment after the write does not hide it" \
+    "$_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh # don't" "$WTC966_WT" \
+    "worktree-write-confinement"
+assert_deny_tag_target "#966: a quoted hash before the redirect denies naming the path" \
+    "$_966 ; echo 'x # ' > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+assert_allow "#966: a redirect inside a comment after the string is still a comment" \
+    "$_966 ; echo hi # > $WTC966_MAIN/e.sh" "$WTC966_WT"
+assert_allow "#966: the string inside a comment leaves the rest of the line a comment" \
+    "$_966 # it's ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT"
+for _966_comment in "# don't" "# info" "true # don't"; do
+    assert_allow "#966: a comment ($_966_comment) cannot change quoting on the next line" \
+        "$_966_comment"$'\n'"printf '%s\n' \$'it\\'s; okay' # checklist; reboot" "$WTC966_WT"
+done
+assert_deny_tag_target "#966: a real write after a comment with an apostrophe still denies" \
+    "# don't"$'\n'"printf '%s' $_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+
+# ---- (g) No new false positive: a dollar-quote is ANSI-C only where bash
+# ---- opens one. Between double quotes it is literal text.
+assert_allow "#966: between double quotes the string is literal data" \
+    "echo \"$_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh\"" "$WTC966_WT"
+assert_allow "#966: literal inside a double-quoted string that carries a substitution" \
+    "echo \"\$(echo hi) $_966 ; cp /tmp/src.txt $WTC966_MAIN/e.sh\"" "$WTC966_WT"
+assert_allow "#966: literal after an apostrophe in a nested double-quoted string" \
+    "echo \"\$(echo \"it's\") $_966 ; id > $WTC966_MAIN/e.sh ; echo '\"" "$WTC966_WT"
+assert_allow "#966: literal before a redirect that is inside the same double quotes" \
+    "echo \"$_966 ; id > $WTC966_MAIN/e.sh\"" "$WTC966_WT"
+assert_allow "#966: an in-worktree write after the string allows" \
+    "$_966 ; cp /tmp/src.txt $WTC966_WT/f" "$WTC966_WT"
+assert_allow "#966: a worktree redirect after the string allows" \
+    "$_966 ; echo x > $WTC966_WT/f" "$WTC966_WT"
+assert_allow "#966: the string alone allows" \
+    "$_966 ; echo hi" "$WTC966_WT"
+assert_shell_accepts "#966: the double-quoted literal shape is real bash" \
+    "echo \"\$(echo \"it's\") $_966 ; id > /dev/null ; echo '\""
+
+# ---- (h) An escaped dollar, and the second dollar of the PID, open nothing:
+# ---- to bash those are plain spans, and the guard reads them the same way.
+# ---- In each allow row the plain reading leaves the redirect inside the
+# ---- plain span (the first quote of `echo '''` closes it), so a guard that
+# ---- took the span for ANSI-C would deny the write.
+assert_allow "#966: an escaped dollar is a plain span, not an ANSI-C opener" \
+    "echo \\$_966 > $WTC966_MAIN/e.sh ; echo '''" "$WTC966_WT"
+assert_shell_accepts "#966: the escaped-dollar shape is real bash" \
+    "echo \\$_966 > /dev/null ; echo '''"
+assert_allow "#966: the second dollar of \$\$ opens no ANSI-C string" \
+    "echo \$$_966 > $WTC966_MAIN/e.sh ; echo '''" "$WTC966_WT"
+assert_shell_accepts "#966: the PID shape is real bash" \
+    "echo \$$_966 > /dev/null ; echo '''"
+assert_deny_tag_target "#966: a dollar after the PID still opens the string and the write denies" \
+    "echo \$\$$_966 > $WTC966_MAIN/e.sh" "$WTC966_WT" \
+    "worktree-write-confinement" "$WTC966_MAIN/e.sh"
+
+# ---- (i) Shapes bash rejects: an odd quote count leaves a span unterminated.
+# ---- Nothing can execute, and the guard follows bash's pairing rather than
+# ---- inventing a close.
+for _966_bad in "\$'a\\'''" "\$'a\\'" "\\$_966" "\$$_966"; do
+    assert_shell_rejects "#966: bash rejects the shape [$_966_bad] (unterminated quote)" \
+        "$_966_bad ; cp /tmp/src.txt $WTC966_MAIN/e.sh"
+    assert_allow "#966: bash-rejected shape [$_966_bad] allows; nothing can execute" \
+        "$_966_bad ; cp /tmp/src.txt $WTC966_MAIN/e.sh" "$WTC966_WT"
+done
+
+# ---- (j) The three command-word parsers share ml_segment(): a lifecycle
+# ---- command, an rm and a force op behind the string are seen again.
+assert_deny "#966: a lifecycle command behind the string denies" \
+    "$_966 ; halt ; echo 'z'" "$WTC966_WT"
+assert_deny "#966: shutdown behind the string denies" \
+    "$_966 ; shutdown -h now ; echo 'z'" "$WTC966_WT"
+assert_deny "#966: reboot behind the string denies" \
+    "$_966 ; reboot ; echo 'z'" "$WTC966_WT"
+assert_deny "#966: an az delete behind the string denies" \
+    "$_966 ; az group delete --name x --yes ; echo 'z'" "$WTC966_WT"
+assert_deny "#966: a gcloud delete behind the string denies" \
+    "$_966 ; gcloud projects delete x ; echo 'z'" "$WTC966_WT"
+assert_deny "#966: an rm of an out-of-repo path behind the string denies" \
+    "$_966 ; rm -rf /etc/wtc966-zzz ; echo 'z'" "$WTC966_WT"
+assert_deny "#966: an rm of a home path behind the string denies" \
+    "$_966 ; rm -rf ~/wtc966-zzz ; echo 'z'" "$WTC966_WT"
+assert_deny "#966: a -f push to main behind the string denies" \
+    "$_966 ; git push -f origin main ; echo 'z'" "$WTC966_WT"
+assert_ask "#966: a force push to a feature branch behind the string still asks" \
+    "$_966 ; git push --force origin feature/x ; echo 'z'" "$WTC966_WT"
+assert_ask "#966: a hard reset behind the string still asks" \
+    "$_966 ; git reset --hard ; echo 'z'" "$WTC966_WT"
+
+rm -rf "$WTC966_MAIN"
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
