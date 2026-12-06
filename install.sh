@@ -628,10 +628,16 @@ unwire_own_guard() {
 # truncate the consumer's settings. Existing SessionStart entries — hand-authored
 # or another tool's — are appended to, never replaced.
 merge_settings_sessionstart_hook() {
-  local settings="$SETTINGS_JSON" cmd="$SESSIONSTART_HOOK_CMD" tmp sources_json
+  local settings="$SETTINGS_JSON" cmd="$SESSIONSTART_HOOK_CMD" tmp sources_json flags rewrote complete
   # Absolute spelling of the same script (a harness or agent may have expanded
-  # ${CLAUDE_PROJECT_DIR}); equivalent to $cmd, so never wired twice or "foreign".
-  local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL"
+  # ${CLAUDE_PROJECT_DIR}): ours, so never "foreign" and never wired twice — but
+  # not "already wired" either. It is rewritten to $canon below, because a hook
+  # command is run by a shell and the absolute text is shell text the moment it
+  # is saved: a checkout named `Budget $5` loses the `$5` to parameter expansion
+  # even inside double quotes, and an unquoted ${CLAUDE_PROJECT_DIR} is split at
+  # a space in the checkout path. Only $canon — $cmd in double quotes —
+  # survives both (repo#971).
+  local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" canon="\"$cmd\""
   sources_json="$(jq -nc '$ARGS.positional' --args "${SESSIONSTART_SOURCES[@]}")"
   [[ -f "$settings" ]] || echo '{}' >"$settings"
 
@@ -640,13 +646,13 @@ merge_settings_sessionstart_hook() {
     return
   fi
 
-  # Idempotent re-install: our exact command is already present under EVERY
-  # source matcher we manage (a partial wiring falls through and is completed).
-  # is_ours accepts the bare and the double-quoted form of BOTH spellings.
+  # Each managed matcher needs a variable command across its groups, and
+  # every owned absolute command still needs migration, even beside a variable one.
   if jq -e --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
         (.hooks.SessionStart // []) as $ss |
-        ($sources | all(. as $m | $ss | any(.[]?;
-          (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))))))
+        ($sources | all(. as $m |
+          [$ss[]? | select(.matcher == $m) | .hooks[]?] |
+          any(.[]; is_ours($c)) and all(.[]; is_ours($abs) | not)))
       ' "$settings" >/dev/null 2>&1; then
     info "SessionStart handoff hook already wired in .claude/settings.json (no change)"
     return
@@ -663,21 +669,42 @@ merge_settings_sessionstart_hook() {
     return
   fi
 
+  # What this run changes, for the report below — [rewrote complete]: whether
+  # an absolute entry (bare or double-quoted) under a matcher we manage is
+  # rewritten, and whether every matcher we manage already carries our command
+  # in some spelling (so nothing is being added).
+  flags="$(jq -r --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+        (.hooks.SessionStart // []) as $ss |
+        [ ($ss | any(.[]?;
+             . as $e | (($sources | index($e.matcher)) != null)
+                      and ((.hooks // []) | any(.[]?; is_ours($abs))))),
+          ($sources | all(. as $m | $ss | any(.[]?;
+             (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))))) ]
+        | @tsv
+      ' "$settings" 2>/dev/null || printf 'false\tfalse')"
+  IFS=$'\t' read -r rewrote complete <<<"$flags"
+
   tmp="$(mktemp)"
-  if jq --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+  if jq --arg c "$cmd" --arg abs "$abs" --arg canon "$canon" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+        def groups($m): .[] | select(.matcher == $m);
+        {type: "command", command: $c} as $hook |
         .hooks //= {} |
         .hooks.SessionStart //= [] |
-        reduce ($sources[]) as $m (.;
-          if (.hooks.SessionStart | any(.[]?; .matcher == $m))
-          then .hooks.SessionStart |= map(
-            if (.matcher == $m) and (((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))) | not)
-            then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
-            else . end)
-          else .hooks.SessionStart += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
+        .hooks.SessionStart |= reduce $sources[] as $m (.;
+          (groups($m) | .hooks[]? | select(is_ours($abs)) | .command) = $canon |
+          if any(groups($m) | .hooks[]?; is_ours($c)) then .
+          elif any(groups($m); true) then
+            (first(groups($m)) | .hooks) |= ((. // []) + [$hook])
+          else . + [{matcher: $m, hooks: [$hook]}]
           end)
       ' "$settings" >"$tmp"; then
     mv "$tmp" "$settings"
-    success "Wired SessionStart handoff hook into .claude/settings.json"
+    if [[ "$complete" != true ]]; then
+      success "Wired SessionStart handoff hook into .claude/settings.json"
+    fi
+    if [[ "$rewrote" == true ]]; then
+      success "Replaced the absolute SessionStart handoff hook command with $canon in .claude/settings.json"
+    fi
   else
     rm -f "$tmp"
     warning "Failed to update $settings — left unchanged"
