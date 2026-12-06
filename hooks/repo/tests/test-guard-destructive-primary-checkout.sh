@@ -1086,6 +1086,124 @@ assert_allow_env "git switch inside a worktree is allowed" "$AGENT" "git switch 
 assert_allow_env "cd <worktree> && git commit from primary cwd is allowed" "$AGENT" \
     "cd $PC_WT && git commit -m x" "$PC_REPO"
 
+# --- cd options (repo#1043): -L / -P are options, not the directory ---
+# The primary-checkout scan read the word after `cd` as the directory, so
+# `cd -L sub && git commit` was tracked as a cd into `<cwd>/-L`: the directory
+# probe missed, the record was dropped, and the commit was allowed (fail-open).
+# One option-to-operand rule (pcm_cd_operand, after cd_operand of the
+# write-confinement scan) now serves the literal probe and the fallback; a
+# destination it cannot prove leaves the cwd unresolved and the record is kept
+# and denied. `sub` is a subdirectory of the primary checkout and of the
+# worktree; so is `@`, a directory and not the extended-attribute option -@.
+mkdir -p "$PC_REPO/sub" "$PC_WT/sub" "$PC_REPO/@" "$PC_WT/@"
+assert_deny_env "cd @ && git commit in the primary is denied (a bare @ is a directory)" "$AGENT" \
+    "cd @ && git commit -m x" "$PC_REPO"
+assert_deny_env "cd -L @ && git commit in the primary is denied (a bare @ is a directory)" "$AGENT" \
+    "cd -L @ && git commit -m x" "$PC_REPO"
+assert_allow_env "cd @ && git commit inside a worktree is allowed (a bare @ is a directory)" "$AGENT" \
+    "cd @ && git commit -m x" "$PC_WT"
+for _pcm_opt in -L -P -PL -LP; do
+    assert_deny_env "cd $_pcm_opt sub && git commit in the primary is denied" "$AGENT" \
+        "cd $_pcm_opt sub && git commit -m x" "$PC_REPO"
+    assert_deny_env "cd $_pcm_opt <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+        "cd $_pcm_opt $PC_REPO && git commit -m x" "$PC_WT"
+    assert_allow_env "cd $_pcm_opt sub && git commit inside a worktree is allowed" "$AGENT" \
+        "cd $_pcm_opt sub && git commit -m x" "$PC_WT"
+    assert_allow_env "cd $_pcm_opt <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+        "cd $_pcm_opt $PC_WT && git commit -m x" "$PC_REPO"
+done
+for _pcm_probe in "cd -L sub && git commit -m x:primary-checkout-mutation:commit" \
+                  "cd -P sub && git commit -m x:primary-checkout-mutation:commit"; do
+    _pcm_cmd="${_pcm_probe%%:*}"
+    _pcm_want="${_pcm_probe#*:}"
+    _pcm_dl="$(mktemp)"
+    pc_run "$_pcm_cmd" "$PC_REPO" "$AGENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_pcm_dl"
+    TOTAL=$((TOTAL + 1))
+    if pc_matches deny && [[ "$(tail -1 "$_pcm_dl" | jq -r '.pattern')" == "$_pcm_want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_pcm_cmd denies with tag $_pcm_want"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_pcm_cmd denies with tag $_pcm_want"
+        echo "       Record: $(cat "$_pcm_dl" 2>/dev/null)"
+    fi
+    rm -f "$_pcm_dl"
+done
+unset _pcm_opt _pcm_probe _pcm_cmd _pcm_want _pcm_dl
+# The cd is the builtin of this shell behind a keyword or builtin prefix.
+for _pcm_pre in "command" "builtin" "time"; do
+    assert_deny_env "$_pcm_pre cd -P <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+        "$_pcm_pre cd -P $PC_REPO && git commit -m x" "$PC_WT"
+done
+unset _pcm_pre
+# The literal probe still serves the ref and file checks after an option.
+assert_deny_env "cd -P <primary> && git checkout <branch> from a worktree cwd is denied" "$AGENT" \
+    "cd -P $PC_REPO && git checkout other" "$PC_WT"
+assert_deny_env "cd -L <primary> && gh pr checkout from a worktree cwd is denied" "$AGENT" \
+    "cd -L $PC_REPO && gh pr checkout 7" "$PC_WT"
+assert_allow_env "cd -L <primary> && git checkout -- <file> from a worktree cwd is allowed (file restore)" "$AGENT" \
+    "cd -L $PC_REPO && git checkout -- somefile" "$PC_WT"
+# The fallback path (no literal probe): a later line, a ; separator, a
+# substitution body, a subshell.
+assert_deny_env "cd -L sub on its own line, then git commit, is denied" "$AGENT" \
+    "cd -L sub${PC_NL}git commit -m x" "$PC_REPO"
+assert_deny_env "cd -P <primary>; git commit from a worktree cwd is denied" "$AGENT" \
+    "cd -P $PC_REPO; git commit -m x" "$PC_WT"
+assert_allow_env "cd -P <worktree>; git commit from the primary cwd is allowed" "$AGENT" \
+    "cd -P $PC_WT; git commit -m x" "$PC_REPO"
+assert_deny_env "cd -L <primary> && git commit inside a substitution, from a worktree cwd, is denied" "$AGENT" \
+    "echo \"\$(cd -L $PC_REPO && git commit -m z)\"" "$PC_WT"
+assert_deny_env "cd -P <primary> && git commit inside a subshell, from a worktree cwd, is denied" "$AGENT" \
+    "(cd -P $PC_REPO && git commit -m x)" "$PC_WT"
+# A redirection word is not the operand.
+assert_deny_env "cd -L sub 2>/dev/null && git commit in the primary is denied" "$AGENT" \
+    "cd -L sub 2>/dev/null && git commit -m x" "$PC_REPO"
+assert_allow_env "cd -L sub 2>/dev/null && git commit inside a worktree is allowed" "$AGENT" \
+    "cd -L sub 2>/dev/null && git commit -m x" "$PC_WT"
+# The physical mode still resolves through the filesystem: a symlink to the
+# primary checkout is the primary checkout.
+ln -s "$PC_REPO" "$PC_REGISTRY_DIR/pcm-sub-link"
+assert_deny_env "cd -P <symlink to the primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "cd -P $PC_REGISTRY_DIR/pcm-sub-link && git commit -m x" "$PC_WT"
+assert_deny_env "cd -L <symlink to the primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "cd -L $PC_REGISTRY_DIR/pcm-sub-link && git commit -m x" "$PC_WT"
+rm -f "$PC_REGISTRY_DIR/pcm-sub-link"
+# An option the rule cannot prove fails closed from either checkout, instead of
+# dropping the record: -e and -@ are rejected by some shells, an unknown one by
+# bash itself.
+for _pcm_opt in -e -@ -x -Pe -L@; do
+    assert_deny_env "cd $_pcm_opt sub && git commit in the primary is denied (unprovable option)" "$AGENT" \
+        "cd $_pcm_opt sub && git commit -m x" "$PC_REPO"
+    assert_deny_env "cd $_pcm_opt sub && git commit inside a worktree fails closed (unprovable option)" "$AGENT" \
+        "cd $_pcm_opt sub && git commit -m x" "$PC_WT"
+done
+unset _pcm_opt
+# Other destinations the rule cannot prove, all fail-closed from a worktree.
+for _pcm_cd in "cd -L" "cd -P" "cd --" "cd -" "cd -- -" "cd +1" "cd -1" "cd ~-" \
+               "cd -L sub extra" "cd '-L' sub" "cd -Lab sub"; do
+    assert_deny_env "$_pcm_cd && git commit inside a worktree fails closed (unprovable destination)" "$AGENT" \
+        "$_pcm_cd && git commit -m x" "$PC_WT"
+done
+unset _pcm_cd
+# -P with dot-dot has a physical meaning this scan cannot prove; -L and the
+# default logical mode keep the verdict of the bare form.
+assert_deny_env "cd .. && git commit from a subdirectory of the primary is denied" "$AGENT" \
+    "cd .. && git commit -m x" "$PC_REPO/sub"
+assert_deny_env "cd -L .. && git commit from a subdirectory of the primary is denied" "$AGENT" \
+    "cd -L .. && git commit -m x" "$PC_REPO/sub"
+assert_deny_env "cd -P .. && git commit from a subdirectory of the primary is denied" "$AGENT" \
+    "cd -P .. && git commit -m x" "$PC_REPO/sub"
+assert_allow_env "cd .. && git commit from a subdirectory of a worktree is allowed" "$AGENT" \
+    "cd .. && git commit -m x" "$PC_WT/sub"
+assert_allow_env "cd -L .. && git commit from a subdirectory of a worktree is allowed" "$AGENT" \
+    "cd -L .. && git commit -m x" "$PC_WT/sub"
+assert_deny_env "cd -P .. && git commit from a subdirectory of a worktree fails closed (physical dot-dot)" "$AGENT" \
+    "cd -P .. && git commit -m x" "$PC_WT/sub"
+# An unresolved cwd is kept by a relative cd and replaced by an absolute one.
+assert_deny_env "a relative cd after an unresolved cd stays unresolved" "$AGENT" \
+    "cd -e sub; cd -L sub && git commit -m x" "$PC_WT"
+assert_allow_env "an absolute cd after an unresolved cd resolves the cwd again" "$AGENT" \
+    "cd -e sub; cd -L $PC_WT && git commit -m x" "$PC_REPO"
+rmdir "$PC_REPO/sub" "$PC_WT/sub" "$PC_REPO/@" "$PC_WT/@"
+
 # --- ALLOW: legitimate primary-clone shapes ---
 assert_allow_env "git checkout main (Auditor) in primary is allowed" "$AGENT" "git checkout main" "$PC_REPO"
 assert_allow_env "git checkout -B main origin/main (Auditor) is allowed" "$AGENT" "git checkout -B main origin/main" "$PC_REPO"

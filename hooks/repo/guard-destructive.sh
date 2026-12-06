@@ -16856,21 +16856,80 @@ resolve_primary_mutations() {
         return 1
     }
 
+    # pcm_cd_operand(toks, m) -- the operand of the cd segment toks[1..m]
+    # (toks[1] is the cd word), by the rule cd_operand() applies to the
+    # write-confinement scan (repo#604): the portable -L / -P options, bundled
+    # too (-PL), the LAST of them selecting the mode; a terminating --; then
+    # ONE operand word. Returns the index of that word with its shell quoting
+    # intact. -1 for a bare cd: no destination, the cwd stays. 0 when the
+    # directory cannot be proven, and the caller must then keep the cwd
+    # UNRESOLVED instead of adopting any word of the segment (repo#1043: -L
+    # and -P were joined onto the cwd as if they were the directory, the -d
+    # probe of the bash side then missed, and the record of the mutation after
+    # them was dropped, so the mutation was allowed). Unprovable:
+    #   - an option other than -L/-P (-e, -@, an unknown one): a shell that
+    #     rejects it leaves the cwd where it was;
+    #   - a quoted or escaped option word, which the rule does not vouch for;
+    #   - an option or a -- without an operand (both go to HOME);
+    #   - a second operand (too many arguments in bash, the two-argument cd of
+    #     zsh);
+    #   - `-` (OLDPWD, also after --) and a directory-stack operand (+N, -N,
+    #     ~+, ~-: zsh reads them from the stack);
+    #   - -P with dot-dot, whose physical meaning differs from the logical one.
+    # A bare @ is a directory. Redirection words are not operands; they can
+    # only occur in the fallback word split of pcm_seg(), because the probe
+    # rejects a segment that has any.
+    function pcm_cd_operand(toks, m,    p, w, raw, ci, ch, at, nopd, opts, done, phys) {
+        at = 0; nopd = 0; opts = 0; done = 0; phys = 0
+        for (p = 2; p <= m; p++) {
+            w = toks[p]
+            if (w == "") continue
+            if (w ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(&>|[<>])/) continue
+            if (!done) {
+                if (w == "--") { done = 1; opts = 1; continue }
+                raw = w
+                gsub(/[\\\047\042]/, "", raw)
+                if (raw ~ /^-./) {
+                    if (w !~ /^-[LP]+$/) return 0
+                    for (ci = 2; ci <= length(w); ci++) {
+                        ch = substr(w, ci, 1)
+                        phys = (ch == "P")
+                    }
+                    opts = 1
+                    continue
+                }
+            }
+            if (++nopd > 1) return 0
+            at = p
+        }
+        if (!at) return (opts ? 0 : -1)
+        raw = toks[at]
+        gsub(/[\\\047\042]/, "", raw)
+        if (raw == "-" || raw ~ /^[+-][0-9]+$/ || raw ~ /^~[+-]/) return 0
+        if (phys && toks[at] ~ /\.\./) return 0
+        return at
+    }
+
     # A literal cd step connected by && establishes the next probe directory.
     # Reject CDPATH searches and parent traversal (logical vs physical cd).
-    function pcm_probe_cd(seg, cwd,    w, type, n, dir) {
+    # The directory is selected by pcm_cd_operand(), the rule the fallback in
+    # pcm_seg() applies (repo#1043): -L, -P and -- before it are options.
+    # Anything that rule cannot prove is no probe. The segment then goes
+    # through pcm_seg(), which leaves the cwd unresolved for it.
+    function pcm_probe_cd(seg, cwd,    w, type, n, dir, at, j) {
         if (seg !~ /^cd[ \t]/) return ""
         n = shell_lex(seg, w, type, 1)
-        if ((n != 2 && !(n == 3 && w[2] == "--")) ||
-            type[n] != "w" || pcm_word(w[n], "syntax") == UNKNOWN) return ""
-        dir = pcm_word(w[n], "literal")
+        for (j = 1; j <= n; j++) if (type[j] != "w") return ""
+        at = pcm_cd_operand(w, n)
+        if (at < 2 || pcm_word(w[at], "syntax") == UNKNOWN) return ""
+        dir = pcm_word(w[at], "literal")
         if (dir == "" || dir == UNKNOWN || dir ~ /^-/ || dir ~ /(^|\/)\.\.(\/|$)/ ||
             (ENVIRON["CDPATH"] != "" && dir !~ /^(\/|\.(\/|$))/)) return ""
-        return (dir ~ /^\// ? w[n] : cwd "/" w[n])
+        return (dir ~ /^\// ? w[at] : cwd "/" w[at])
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, cdat, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
         if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
@@ -16897,8 +16956,16 @@ resolve_primary_mutations() {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
-            if (m >= 2 && toks[2] != "" && toks[2] != "-") {
-                cdarg = expand_cd_arg(toks[2], home)
+            # One option-to-operand rule with the probe (repo#1043). An
+            # unprovable destination leaves the cwd UNRESOLVED, so the record
+            # of a mutation after it is kept and denied: the directory probe
+            # of the bash side used to drop it, because an option had been
+            # read as the directory. A relative cd from an unresolved cwd
+            # stays unresolved; an absolute one replaces it.
+            cdat = pcm_cd_operand(toks, m)
+            if (!cdat) return UNKNOWN
+            if (cdat > 0) {
+                cdarg = expand_cd_arg(toks[cdat], home)
                 cdclass = strip_cd_quoting(cdarg)
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
@@ -17384,6 +17451,15 @@ primary_checkout_is_protected() {
 # "$BR"`) is resolved — before the main/master, ref and path classification,
 # so a legitimate quoted restore or return-to-default is no longer misread as
 # the #14973 catch-all (a false deny).
+# cd options (repo#1043): `-L`, `-P` (bundled too) and a terminating `--`
+# before the directory are options, not the directory, on the literal probe
+# and on the fallback alike (pcm_cd_operand). They used to be joined onto the
+# cwd as `<cwd>/-L`, so the `-d` probe below missed and the record was
+# dropped: `cd -L ab && git commit -m x` was allowed where `cd ab && ...` was
+# denied. A destination the rule cannot prove (`-e`, `-@`, an unknown option,
+# a quoted option, no operand, a second operand, `-`, a directory-stack
+# operand, `-P` with dot-dot) now leaves the cwd UNRESOLVED: the record is
+# kept and denied instead of dropped.
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
 # =============================================================================
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
