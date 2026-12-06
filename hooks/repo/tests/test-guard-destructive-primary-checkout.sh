@@ -1158,6 +1158,19 @@ assert_deny_env "cd -L sub 2>/dev/null && git commit in the primary is denied" "
     "cd -L sub 2>/dev/null && git commit -m x" "$PC_REPO"
 assert_allow_env "cd -L sub 2>/dev/null && git commit inside a worktree is allowed" "$AGENT" \
     "cd -L sub 2>/dev/null && git commit -m x" "$PC_WT"
+for _pcm_cd in 'cd sub > /dev/null' 'cd -L 2> /dev/null sub' 'cd -P sub < /dev/null'; do
+    assert_allow_env "$_pcm_cd resolves the worktree subdirectory" "$AGENT" \
+        "$_pcm_cd && git commit --dry-run" "$PC_WT"
+done
+assert_deny_env "a spaced redirection target cannot supply a missing cd operand" "$AGENT" \
+    "cd -L 2> /dev/null && git commit --dry-run" "$PC_WT"
+assert_deny_env "a bare cd with redirected stdin retains the primary-checkout verdict" "$AGENT" \
+    "cd < /dev/null && git commit --dry-run" "$PC_REPO"
+for _pcm_cd in 'cd sub -L' 'cd -L sub -P' 'cd sub --'; do
+    assert_deny_env "$_pcm_cd has an extra argument after the directory" "$AGENT" \
+        "$_pcm_cd && git commit --dry-run" "$PC_WT"
+done
+unset _pcm_cd
 # The physical mode still resolves through the filesystem: a symlink to the
 # primary checkout is the primary checkout.
 ln -s "$PC_REPO" "$PC_REGISTRY_DIR/pcm-sub-link"
@@ -1197,6 +1210,10 @@ assert_allow_env "cd -L .. && git commit from a subdirectory of a worktree is al
     "cd -L .. && git commit -m x" "$PC_WT/sub"
 assert_deny_env "cd -P .. && git commit from a subdirectory of a worktree fails closed (physical dot-dot)" "$AGENT" \
     "cd -P .. && git commit -m x" "$PC_WT/sub"
+assert_deny_env "physical dot-dot split across quoted fragments stays unresolved" "$AGENT" \
+    "cd -P '.'\".\" && git commit --dry-run" "$PC_WT/sub"
+assert_allow_env "logical dot-dot split across quoted fragments stays in the worktree" "$AGENT" \
+    "cd -L '.'\".\" && git commit --dry-run" "$PC_WT/sub"
 # An unresolved cwd is kept by a relative cd and replaced by an absolute one.
 assert_deny_env "a relative cd after an unresolved cd stays unresolved" "$AGENT" \
     "cd -e sub; cd -L sub && git commit -m x" "$PC_WT"

@@ -8157,6 +8157,30 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 }
 '
 
+_CD_REDIR_AWK='
+# cd_redir_skip(toks, j, m) -- repo#604. When toks[j] is a redirection word
+# (`>f`, `2>f`, `&>f`, `<f`, `{fd}>f`, `>&2`, `<<EOF`), return the index of the
+# first word AFTER it, also skipping the separate target word of a bare
+# operator (`>` `f`, `2>>` `f`). Return j unchanged when toks[j] is not a
+# redirection and -1 when it is one whose extent this scan cannot prove (a
+# process substitution target). Only an UNQUOTED leading operator counts, so
+# quoted or escaped redirection-like data is never treated as syntax.
+# Callers decide separately whether the redirection can succeed.
+function cd_redir_skip(toks, j, m,   w, r) {
+    w = toks[j]
+    if (w !~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(&>|[<>])/) return j
+    r = w
+    sub(/^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?/, "", r)
+    sub(/^(&>>|&>|<<<|<<-|<<|<>|<&|>&|>>|>\||>|<)/, "", r)
+    if (r ~ /^\(/) return -1
+    if (r == "") {
+        if (j + 1 > m) return -1
+        return j + 2
+    }
+    return j + 1
+}
+'
+
 # =============================================================================
 # STATIC COMMAND-WORD RECOGNITION FOR cwd TRACKING (repo#600)
 #
@@ -8227,7 +8251,7 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
-_CDWORD_AWK='
+_CDWORD_AWK="$_CD_REDIR_AWK"'
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
 function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
@@ -8302,32 +8326,6 @@ function redir_pos(tok,   n, i, c, in_s, in_d, SQ, DQ) {
         if (c == "<" || c == ">") return i
     }
     return 0
-}
-# cd_redir_skip(toks, j, m) -- repo#604. When toks[j] is a redirection word
-# (`>f`, `2>f`, `&>f`, `<f`, `{fd}>f`, `>&2`, `<<EOF`), return the index of the
-# first word AFTER it, also skipping the separate target word of a bare
-# operator (`>` `f`, `2>>` `f`). Return j unchanged when toks[j] is not a
-# redirection and -1 when it is one whose extent this scan cannot prove (a
-# process substitution target). Only an UNQUOTED leading operator counts, so
-# quoted or escaped redirection-like data is never treated as syntax.
-# repo#611 review: a caller that merely STEPS OVER a redirection word still
-# cannot treat the cd as proven -- bash opens redirections before the builtin
-# runs and a failed open skips the cd (`</missing cd /tmp` leaves the cwd
-# alone). Every skip below therefore records CDW_REDIR = 1, which
-# cd_word_class turns into the "unknown" class. This function only measures
-# the EXTENT of a redirection word; it never vouches for the open succeeding.
-function cd_redir_skip(toks, j, m,   w, r) {
-    w = toks[j]
-    if (w !~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(&>|[<>])/) return j
-    r = w
-    sub(/^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?/, "", r)
-    sub(/^(&>>|&>|<<<|<<-|<<|<>|<&|>&|>>|>\||>|<)/, "", r)
-    if (r ~ /^\(/) return -1
-    if (r == "") {
-        if (j + 1 > m) return -1
-        return j + 2
-    }
-    return j + 1
 }
 # cd_skip_prefix(toks, j, m) -- skip any mix of NAME=value words and leading
 # redirections (repo#604). Returns the index of the first other word, or -1.
@@ -16205,7 +16203,7 @@ resolve_primary_mutations() {
     # Run the lexer in the byte locale so each byte is valid input to its regexes.
     printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" PCM_START_CWD="$2" \
         LC_ALL=C awk -v home="$HOME" \
-        "$_HASLIVESUBST_AWK""$_PCM_LEX_AWK""$_SHELL_LEX_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+        "$_HASLIVESUBST_AWK""$_PCM_LEX_AWK""$_SHELL_LEX_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CD_REDIR_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
     # mode of the text being scanned:
@@ -16879,12 +16877,15 @@ resolve_primary_mutations() {
     # A bare @ is a directory. Redirection words are not operands; they can
     # only occur in the fallback word split of pcm_seg(), because the probe
     # rejects a segment that has any.
-    function pcm_cd_operand(toks, m,    p, w, raw, ci, ch, at, nopd, opts, done, phys) {
-        at = 0; nopd = 0; opts = 0; done = 0; phys = 0
+    function pcm_cd_operand(toks, m,    p, w, raw, ci, ch, at, next_word, opts, done, phys) {
+        at = 0; opts = 0; done = 0; phys = 0
         for (p = 2; p <= m; p++) {
             w = toks[p]
             if (w == "") continue
-            if (w ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(&>|[<>])/) continue
+            next_word = cd_redir_skip(toks, p, m)
+            if (next_word < 0) return 0
+            if (next_word != p) { p = next_word - 1; continue }
+            if (at) return 0
             if (!done) {
                 if (w == "--") { done = 1; opts = 1; continue }
                 raw = w
@@ -16899,14 +16900,13 @@ resolve_primary_mutations() {
                     continue
                 }
             }
-            if (++nopd > 1) return 0
             at = p
         }
         if (!at) return (opts ? 0 : -1)
         raw = toks[at]
         gsub(/[\\\047\042]/, "", raw)
         if (raw == "-" || raw ~ /^[+-][0-9]+$/ || raw ~ /^~[+-]/) return 0
-        if (phys && toks[at] ~ /\.\./) return 0
+        if (phys && raw ~ /\.\./) return 0
         return at
     }
 
