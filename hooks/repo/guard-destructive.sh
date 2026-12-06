@@ -12554,14 +12554,17 @@ _wt_write_idiom_possible() {
         *'>'*|*'<<'*|*tee*|*sed*|*'cp '*|*'mv '*|*mkdir*|*touch*|*'ln '*|*install*)
             return 0 ;;
     esac
-    _s="${_s//\'/}"
-    _s="${_s//\"/}"
-    _s="${_s//\\/}"
-    _s="${_s//\$/}"
-    case "$_s" in
-        *tee*|*sed*|*'cp '*|*'mv '*|*mkdir*|*touch*|*'ln '*|*install*)
-            return 0 ;;
-    esac
+    # Bash global pattern substitution (${_s//.../}) is quadratic on quote-heavy
+    # input (under UTF-8 locales and Bash 3.2). Delete the four ASCII
+    # quoting/escape/$ bytes in one linear pass; if tr fails, admit the command
+    # so extract_write_targets() decides.
+    if [[ "$_s" == *[\"\'\\\$]* ]]; then
+        _s=$(printf '%s' "$_s" | LC_ALL=C tr -d '\042\047\134\044') || return 0
+        case "$_s" in
+            *tee*|*sed*|*'cp '*|*'mv '*|*mkdir*|*touch*|*'ln '*|*install*)
+                return 0 ;;
+        esac
+    fi
     return 1
 }
 
