@@ -10871,6 +10871,10 @@ fi
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
 #     recognized and EXCLUDED — it never writes a file.
+#   - `>&word` with any other word (`>&file`, `>& "$out"`, `exec>&file`) — the
+#     file bash sends standard output (and error) to; the operand is
+#     classified and sent through the same resolver as `> word`. Top level
+#     and inside a `$( )`/backtick body (issue #943).
 #   - `tee <file>...`            — every non-flag argument is a target.
 #   - `sed -i ... <script> <file>...` — only when an -i/-i* flag is present;
 #     the FIRST non-flag argument is assumed to be the sed script, the rest
@@ -11290,6 +11294,143 @@ extract_write_targets() {
         }
         varmap[vname] = vval
     }
+    # =================================================================
+    # `>&word` WITH A FILE WORD (issue #943)
+    # =================================================================
+    # Bash reads `>&word` as a descriptor operation only when `word` expands
+    # to a digit run, `digit-` or `-`. Any other word names the FILE standard
+    # output is sent to (`>&word` is `>word`; with no fd spelled out,
+    # standard error goes there too), and whitespace may follow the `&`.
+    # `echo hi>&<main>/evil.sh`, `exec>&<main>/evil.sh` and
+    # `cp /tmp/a /tmp/b>&<main>/evil.sh` each create that file.
+    #
+    # qsplit() cuts the command at the `&` and labels the boundary R, so the
+    # scans saw a segment ending in `>` and a separate segment holding only
+    # the file word -- an operand of nothing. The dup handling that is right
+    # for `2>&1` (the bare-operator test skips a next token starting with
+    # `&`, the attached-form test excludes `&`) therefore swallowed every
+    # other word too, and from a worktree cwd each row above was allowed.
+    #
+    # The operand is now classified where it is seen:
+    #   amp_gt_before(i)    the `&` that opened segment i is glued to a live
+    #                       `>` ending segment i-1 (top level). The word is
+    #                       the leading token of segment i.
+    #   amp_gt_collect(s)   every live `>&` INSIDE a `$( )`/backtick body of
+    #                       the whole buffer. qsplit() copies that `&`
+    #                       literally, so it never opens a kind-R segment;
+    #                       the heads/inner segments it is re-emitted as are
+    #                       split apart at the `&` and are operands of
+    #                       nothing either.
+    # amp_emit() resolves a file word exactly like an ordinary `>` target
+    # (resolve_var, then the shell layer) and keeps a descriptor on the
+    # dup/move/close path. Scoped to this function: the other consumers of
+    # qsplit() answer different questions.
+    #
+    # Fail-closed direction: an operand that makes BASH reject the command
+    # (`2>&file`, an explicit fd other than 1 before a file word, is
+    # "ambiguous redirect" there) is still named as a file, because zsh opens
+    # the file for every fd -- so the word is judged whatever fd is spelled
+    # out. A descriptor held in a variable (`2>&$fd`) cannot be told from a
+    # path held in one and fails closed like any unresolved target.
+    #
+    # amp_gt_before(i) -- 1 when segment i (kind R) is the operand of a `>&`
+    # whose `>` is the LAST byte of segment i-1: unquoted (it survives
+    # mask_gt() in gsegs[]) and not backslash-escaped in the raw segment.
+    # The `&>f` operator also arrives as kind R, but there the boundary
+    # lands BEFORE the `&` and segment i-1 never ends in `>`.
+    function amp_gt_before(i,   pl) {
+        if (SK[i] != "R" || i < 2) return 0
+        pl = length(gsegs[i-1])
+        if (pl == 0 || substr(gsegs[i-1], pl, 1) != ">") return 0
+        return !bs_escaped(segs[i-1], length(segs[i-1]))
+    }
+    # amp_word_len(tok) -- length of the shell WORD at the start of tok (the
+    # token that follows `>&`), i.e. up to the first byte that ends a
+    # redirection operand in bash: an unquoted `<` `>` `(` `)`. An operator
+    # glued behind the word stays for the ordinary scans (`>&2>file` is the
+    # descriptor 2, then `>file`; `(cmd 2>&1)` ends the word at the paren).
+    # Quote rules are those of mask_gt(): a backslash-escaped quote opens
+    # nothing, `\"` does not close a double-quoted span, a single-quoted span
+    # ends at its next quote; `$SQ...SQ` is ANSI-C. A `$( )`/backtick body is
+    # skipped whole by subst_depth() depth (whose closing byte carries the
+    # OUTER depth, so the byte that drops the depth is skipped as well).
+    # Returns length(tok) when the whole token is one word, 0 when an
+    # operator, not a word, starts the token.
+    function amp_word_len(tok,   n, d, q, p, c, in_s, in_d, in_a, esc) {
+        n = length(tok)
+        subst_depth(tok, d, q)
+        in_s = 0; in_d = 0; in_a = 0; esc = 0
+        for (p = 1; p <= n; p++) {
+            c = substr(tok, p, 1)
+            if (d[p] > 0 || (p > 1 && d[p-1] > d[p])) continue
+            if (in_s) { if (c == SQ) in_s = 0; continue }
+            if (in_a) { if (c == SQ && !bs_escaped(tok, p)) in_a = 0; continue }
+            if (esc) { esc = 0; continue }
+            if (c == "\\") { esc = 1; continue }
+            if (in_d) { if (c == DQ) in_d = 0; continue }
+            if (c == SQ) { in_s = 1; continue }
+            if (c == DQ) { in_d = 1; continue }
+            if (c == "$" && p < n && substr(tok, p + 1, 1) == SQ) { in_a = 1; p++; continue }
+            if (c == "<" || c == ">" || c == "(" || c == ")") return p - 1
+        }
+        return n
+    }
+    # amp_emit(word) -- one write-target line for a `>&` operand that names
+    # a file; nothing for a descriptor. resolve_var() first, so `FD=1;
+    # cmd 2>&$FD` resolves to the descriptor it is; cmdword_static() then
+    # gives the quoting-removed static value (`>&"1"` duplicates fd 1 exactly
+    # like `>&1`). A digit run, `digit-` or `-` is a dup/move/close and never
+    # a file; anything else -- including a value the guard cannot resolve --
+    # goes through the ordinary output-target path and fails closed there.
+    function amp_emit(word,   w, v) {
+        if (word == "" || substr(word, 1, 1) == "&") return
+        w = resolve_var(word)
+        v = cmdword_static(w)
+        if (!CMDW_UNKNOWN && (v == "" || v ~ /^([0-9]+-?|-)$/)) return
+        print curcwd SEP w
+    }
+    # amp_gt_collect(s) -- record in AW[k, j] (AW_N[k] of them) the operand
+    # word of every live `>&word` inside a `$( )`/backtick body of s, where k
+    # is the "\n"-delimited field of s the `&` sits in -- the same field the
+    # per-segment loop later visits as segment k, so the word is emitted
+    # there with the cwd and variable map of that command. subst_depth()
+    # supplies the nesting and the quote state inside the body (it is
+    # quote-aware inside an open substitution); the `>` is live when unquoted
+    # there and not backslash-escaped. A multi-line substitution is no
+    # exception: its continuation lines are later fields of the SAME buffer,
+    # and the depth computed here spans them.
+    function amp_gt_collect(s,   n, d, q, i, j, c, base, w, k) {
+        split("", AW); split("", AW_N)
+        if (index(s, ">&") == 0) return
+        if (index(s, "$(") == 0 && index(s, BQ) == 0) return
+        n = length(s)
+        subst_depth(s, d, q)
+        k = 1
+        for (i = 2; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == "\n") { k++; continue }
+            if (c != "&" || d[i] == 0 || q[i]) continue
+            if (substr(s, i - 1, 1) != ">" || q[i - 1] || bs_escaped(s, i - 1)) continue
+            if (substr(s, i + 1, 1) == "&") continue
+            base = d[i]
+            w = ""
+            for (j = i + 1; j <= n; j++) {
+                if (d[j] < base) break                       # the body closed
+                c = substr(s, j, 1)
+                if (!q[j]) {
+                    if (w == "" && (c == " " || c == "\t")) continue
+                    if (c == "\\") { w = w c substr(s, j + 1, 1); j++; continue }
+                    if (c == " " || c == "\t" || c == "\n") break
+                    # A plain `(` ends the word; the `(` of `$(` and of the
+                    # arithmetic `$((` does not.
+                    if (c == "(" && substr(s, j - 1, 1) != "$" && substr(s, j - 2, 2) != "$(") break
+                    if (d[j] == base && (c == "<" || c == ">" || c == ";" || c == "&" || c == "|")) break
+                }
+                w = w c
+            }
+            if (w != "") AW[k, ++AW_N[k]] = w
+        }
+    }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
     # (and recording `ps_owned[id] = 1`) while replacing its span in the
@@ -11529,6 +11670,12 @@ extract_write_targets() {
             gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
         }
 
+        # `>&word` inside a `$( )`/backtick body (issue #943; see
+        # amp_gt_collect()). Collected on the whole buffer AFTER the
+        # process-substitution placeholders are stripped, so the recorded
+        # field numbers are the segments the loop below visits.
+        amp_gt_collect(qbuf)
+
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
         #
         # mask_ws()/mask_gt() themselves track quote state one character at a
@@ -11691,6 +11838,32 @@ extract_write_targets() {
             # ORIGINAL toks[] (unmasked) once a real operator is confirmed.
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
+
+            # `>&word` (issue #943; see the block header above
+            # amp_gt_before()). Top level: the leading word of this kind-R
+            # segment is the operand of the `>` ending the previous segment.
+            # A descriptor is dropped here; a file word is emitted through the
+            # ordinary resolver, and what trails it inside the same token
+            # (`>&2>file`) is left for the scans below as its own operator.
+            if (amp_gt_before(i)) {
+                for (wj = 1; wj <= m; wj++) if (toks[wj] != "") break
+                if (wj <= m && substr(toks[wj], 1, 1) != "&") {
+                    wl = amp_word_len(toks[wj])
+                    # wl == 0: an operator, not a word, follows the `&`.
+                    # bash rejects the command; the token stays with the scans.
+                    if (wl > 0) {
+                        amp_emit(substr(toks[wj], 1, wl))
+                        if (wl < length(toks[wj])) {
+                            toks[wj] = substr(toks[wj], wl + 1)
+                            mtoks[wj] = substr(mtoks[wj], wl + 1)
+                        }
+                    }
+                }
+            }
+            # Inside a `$( )`/backtick body of this segment (amp_gt_collect()).
+            # Heads and inner segments carry kind H and were all collected
+            # through the outer segment they sit in, so they add nothing.
+            for (aj = 1; SK[i] != "H" && (i in AW_N) && aj <= AW_N[i]; aj++) amp_emit(AW[i, aj])
 
             # COMMAND-WORD RECOGNITION (repo#600): the shared static
             # recognizer (_CDWORD_AWK) replaces the old literal

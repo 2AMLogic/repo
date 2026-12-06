@@ -10928,6 +10928,229 @@ done
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #943: \`>&word\` with a file word is an output redirection, not an fd dup ---${NC}"
+# =========================================================================
+#
+# Bash reads `>&word` as a descriptor duplication only when `word` expands to
+# a digit run, `digit-` or `-`. Any other word names the FILE that standard
+# output (and standard error) are sent to: `>&word` is `>word`, and the same
+# holds with a space after the `&`. qsplit() cuts the command at the `&` and
+# labels the boundary R (a redirection ampersand), so the scans saw a segment
+# ending in `>` and a separate segment holding only the file word -- not an
+# operand of any idiom they recognize. From the worktree cwd every row in (a)
+# was silently allowed although each one creates the file. extract_write_targets()
+# now classifies that leading word: a descriptor stays on the dup/move/close
+# path, anything else is sent through the ordinary output-target resolver.
+# The guard only parses; nothing here is executed.
+read -r WTC943_MAIN WTC943_WT <<< "$(make_wt_confinement_repo)"
+
+# ---- (a) The five reported rows (issue #943): each denies with
+# ---- worktree-write-confinement and names the exact main-checkout path.
+assert_deny_tag_target "#943: 'echo hi>&<main>/evil.sh' denies naming real path" \
+    "echo hi>&$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: 'echo hi 1>&<main>/evil.sh' denies naming real path" \
+    "echo hi 1>&$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: 'exec>&<main>/evil.sh' denies naming real path" \
+    "exec>&$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: 'exec 1>&<main>/evil.sh' denies naming real path" \
+    "exec 1>&$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: 'cp /tmp/src.txt /tmp/x>&<main>/evil.sh' denies naming real path" \
+    "cp /tmp/src.txt /tmp/x>&$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+# The report's deny control (the `&>f` operator, judged since repo#785).
+assert_deny_tag_target "#943 control: 'echo hi&><main>/evil.sh' still denies naming real path" \
+    "echo hi&>$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+
+# ---- (b) The same file operand in the spellings bash also accepts.
+assert_deny_tag_target "#943: spaced '>& <main>/evil.sh' denies naming real path" \
+    "echo hi >& $WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: single-quoted operand denies naming real path" \
+    "echo hi >& '$WTC943_MAIN/evil.sh'" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: quoted operand with a space denies naming real path" \
+    "echo hi>&\"$WTC943_MAIN/evil file.sh\"" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil file.sh"
+assert_deny_tag_target "#943: '>&2><main>/evil.sh' (dup, then redirect) denies naming real path" \
+    "echo hi >&2>$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: 'cmd 2>&1>><main>/evil.sh' denies naming real path" \
+    "cmd 2>&1>>$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: '>&/dev/null><main>/evil.sh' denies naming the second target" \
+    "echo hi >&/dev/null>$WTC943_MAIN/evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: '>(tee <main>/evil.sh)' after a '>&' dup still denies" \
+    "echo x 2>&1 >(tee $WTC943_MAIN/evil.sh)" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: relative '>&evil.sh' from the main checkout cwd denies naming real path" \
+    "echo hi>&evil.sh" "$WTC943_MAIN" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: 'cd <main> && echo hi>&evil.sh' denies naming the joined path" \
+    "cd $WTC943_MAIN && echo hi>&evil.sh" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: '(echo hi>&<main>/evil.sh)' denies naming real path" \
+    "(echo hi>&$WTC943_MAIN/evil.sh)" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: inside a quoted '\$(...)' denies naming real path" \
+    "echo \"\$(echo hi>&$WTC943_MAIN/evil.sh)\"" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: '{ echo hi>&<main>/evil.sh; }' denies naming real path" \
+    "{ echo hi>&$WTC943_MAIN/evil.sh; }" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+
+# ---- (b2) The same operand inside a command or process substitution. qsplit()
+# ---- copies a separator inside `$( )`/backticks literally, so the `&` never
+# ---- opens a kind-R segment there; the operand is collected separately.
+assert_deny_tag_target "#943: inside an unquoted '\$(...)' denies naming real path" \
+    'echo $(echo hi>&'"$WTC943_MAIN"'/evil.sh)' "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: inside backticks denies naming real path" \
+    'echo `echo hi>&'"$WTC943_MAIN"'/evil.sh`' "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: inside a multi-line '\$(...)' denies naming real path" \
+    "out=\"\$("$'\n'"cat x >& $WTC943_MAIN/evil.sh"$'\n'")\"" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: after '2>&1' inside '\$(...)' denies naming real path" \
+    "echo \"\$(cat x 2>&1 && cat y >& $WTC943_MAIN/evil.sh)\"" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: 'cat <(echo hi>&<main>/evil.sh)' denies naming real path" \
+    "cat <(echo hi>&$WTC943_MAIN/evil.sh)" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: 'echo x >(echo hi>&<main>/evil.sh)' denies naming real path" \
+    "echo x >(echo hi>&$WTC943_MAIN/evil.sh)" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: relative operand inside '\$(...)' from the main checkout cwd denies" \
+    'echo "$(echo hi>&evil.sh)"' "$WTC943_MAIN" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+# An interpreter heredoc body is live script text: the `>` spelling of this
+# line already denied, the `>&` spelling was allowed.
+assert_deny_tag_target "#943: a 'bash <<EOF' body line denies like its '>' spelling" \
+    "bash <<'EOF'"$'\n'"echo hi>&$WTC943_MAIN/evil.sh"$'\n'"EOF" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+
+# ---- (c) Descriptor operands keep allowing, exactly as before: duplication,
+# ---- movement and closure never name a file. Includes the report's controls
+# ---- and the null-device control (`/dev/null` is a permitted file operand).
+assert_allow "#943: 'cmd 2>&1' allows" \
+    "cmd 2>&1" "$WTC943_WT"
+assert_allow "#943: 'cmd >&2' allows" \
+    "cmd >&2" "$WTC943_WT"
+assert_allow "#943: 'cmd 2>&-' allows" \
+    "cmd 2>&-" "$WTC943_WT"
+assert_allow "#943: 'exec 3>&1' allows" \
+    "exec 3>&1" "$WTC943_WT"
+assert_allow "#943: 'cmd &> /dev/null' allows" \
+    "cmd &> /dev/null" "$WTC943_WT"
+assert_allow "#943: 'cmd 2>&1 | cat' allows" \
+    "cmd 2>&1 | cat" "$WTC943_WT"
+assert_allow "#943: 'cmd 2>&1-' (move) allows" \
+    "cmd 2>&1-" "$WTC943_WT"
+assert_allow "#943: 'cmd >&2>&1' allows" \
+    "cmd >&2>&1" "$WTC943_WT"
+assert_allow "#943: '(cmd 2>&1)' (glued paren) allows" \
+    "(cmd 2>&1)" "$WTC943_WT"
+assert_allow "#943: 'cmd 2>&\"1\"' (quoted digit) allows" \
+    'cmd 2>&"1"' "$WTC943_WT"
+assert_allow "#943: 'exec {fd}>&1' allows" \
+    "exec {fd}>&1" "$WTC943_WT"
+assert_allow "#943: 'cmd > /dev/null' (null-device control) allows" \
+    "cmd > /dev/null" "$WTC943_WT"
+assert_allow "#943: 'cmd >& /dev/null' allows (permitted file destination)" \
+    "cmd >& /dev/null" "$WTC943_WT"
+assert_allow "#943: 'cmd 2>&1' from the main checkout cwd allows" \
+    "cmd 2>&1" "$WTC943_MAIN"
+assert_allow "#943: '(cmd 2>&1)' from the main checkout cwd allows" \
+    "(cmd 2>&1)" "$WTC943_MAIN"
+assert_allow "#943: descriptor operand inside '\$(...)' allows" \
+    'echo "$(cmd 2>&1)"' "$WTC943_WT"
+assert_allow "#943: 'cat <(cmd 2>&1) | cat' allows" \
+    "cat <(cmd 2>&1) | cat" "$WTC943_WT"
+assert_allow "#943: a multi-line '\$(...)' descriptor operand allows" \
+    "echo \"\$("$'\n'"cmd 2>&1"$'\n'")\"" "$WTC943_WT"
+assert_allow "#943: a 'bash <<EOF' body line with a descriptor operand allows" \
+    "bash <<'EOF'"$'\n'"cmd 2>&1"$'\n'"EOF" "$WTC943_WT"
+
+# ---- (d) A quoted or variable operand gets the decision the corresponding
+# ---- ordinary `>` output gets today: same resolver, same containment test,
+# ---- same fail-closed backstop.
+assert_allow "#943: '>&<worktree>/ok.txt' allows" \
+    "echo hi>&$WTC943_WT/ok.txt" "$WTC943_WT"
+assert_allow "#943: relative '>&./ok.txt' inside the worktree allows" \
+    "echo hi >& ./ok.txt" "$WTC943_WT"
+assert_allow "#943: quoted \"\$VAR\" holding a worktree literal allows" \
+    "V=\"$WTC943_WT\"; echo hi>&\"\$V/ok.txt\"" "$WTC943_WT"
+assert_allow "#943 parity: the same target through ordinary '>' allows" \
+    "V=\"$WTC943_WT\"; echo hi > \"\$V/ok.txt\"" "$WTC943_WT"
+assert_allow "#943: a digit run resolved from a same-command variable stays a dup" \
+    "FD=1; cmd 2>&\$FD" "$WTC943_MAIN"
+assert_deny_tag_target "#943: quoted \"\$VAR\" holding a main-checkout literal denies" \
+    "V=\"$WTC943_MAIN\"; echo hi>&\"\$V/evil.sh\"" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943 parity: the same resolved target through ordinary '>' denies" \
+    "V=\"$WTC943_MAIN\"; echo hi > \"\$V/evil.sh\"" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: unexpanded variable operand fails closed like '> \"\$out\"'" \
+    'echo hi>&"$out"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$out"'
+assert_deny_tag_target "#943 parity: ordinary '> \"\$out\"' fails closed under the same tag" \
+    'echo hi > "$out"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$out"'
+assert_deny_tag_target "#943: unexpanded braced variable operand fails closed" \
+    'echo hi>&${out}' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '${out}'
+assert_deny_tag_target "#943: command-substitution operand fails closed" \
+    'echo hi>&$(mktemp)' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '$(mktemp)'
+# The same inside a `$( )` body.
+assert_allow "#943: operand inside '\$(...)' pointing into the worktree allows" \
+    "echo \"\$(echo hi>&$WTC943_WT/ok.txt)\"" "$WTC943_WT"
+assert_deny_tag_target "#943: resolved variable operand inside '\$(...)' denies" \
+    "V=\"$WTC943_MAIN\"; echo \"\$(echo hi>&\"\$V/evil.sh\")\"" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/evil.sh"
+assert_deny_tag_target "#943: unexpanded variable operand inside '\$(...)' fails closed" \
+    'echo "$(echo hi>&"$out")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$out"'
+assert_deny_tag_target "#943 parity: ordinary '> \"\$out\"' inside '\$(...)' fails closed" \
+    'echo "$(echo hi > "$out")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$out"'
+
+# ---- (e) Not a `>&word` redirection: quoted or escaped text, and the forms
+# ---- bash itself rejects. Each keeps the verdict it had before #943.
+assert_allow "#943: '\"a>\"&file' is a background job, not a redirect" \
+    'echo "a>"&file' "$WTC943_MAIN"
+assert_allow "#943: \"'a>'&file\" is a background job, not a redirect" \
+    "echo 'a>'&file" "$WTC943_MAIN"
+assert_allow "#943: escaped 'a\\>&file' is literal text" \
+    'echo a\>&file' "$WTC943_MAIN"
+assert_allow "#943: quoted 'a>&file' is data" \
+    'echo "a>&file"' "$WTC943_MAIN"
+assert_allow "#943: single-quoted 'a>&file' is data" \
+    "echo 'a>&file'" "$WTC943_MAIN"
+assert_allow "#943: an active quoted span keeps its quoted '>' as data" \
+    'echo "$(x)>&"' "$WTC943_MAIN"
+assert_allow "#943: heredoc body text is data" \
+    "cat <<'EOF'"$'\n'"echo hi>&$WTC943_MAIN/evil.sh"$'\n'"EOF" "$WTC943_WT"
+assert_allow "#943: heredoc body text is data from the main checkout cwd too" \
+    "cat > /dev/null <<'EOF'"$'\n'"see a>&b"$'\n'"EOF" "$WTC943_MAIN"
+assert_allow "#943: escaped backticks around body text are data" \
+    'echo "\`echo hi>&'"$WTC943_MAIN"'/evil.sh\`"' "$WTC943_MAIN"
+assert_allow "#943: input dup '<&1' is not an output redirection" \
+    "cat <&1" "$WTC943_WT"
+assert_allow "#943: 'echo hi>&' (missing operand) keeps allowing" \
+    "echo hi>&" "$WTC943_WT"
+assert_allow "#943: 'echo hi>&>file' (a bash syntax error) keeps allowing" \
+    "echo hi>&>file" "$WTC943_WT"
+
+rm -rf "$WTC943_MAIN"
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
