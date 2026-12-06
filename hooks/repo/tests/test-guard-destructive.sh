@@ -5625,9 +5625,13 @@ assert_wtc_wrap_deny 'write-confinement (#945): a /tmp cp behind env still denie
 # missing child operand. The extractor only parses these sample strings.
 TOTAL=$((TOTAL + 1))
 if (
-    source <(sed -nE "/^_(ESCAPE|HASLIVESUBST|QSPLIT|CDEXPAND|CDQUOTE|CDWORD|FOWRAP|MASKGT|MASKWS)_AWK='/,/^'$/p
+    # Bash 3.2 needs a regular file to source the guard definitions.
+    guard_defs=$(mktemp) || exit 1
+    trap 'rm -f "$guard_defs"' EXIT
+    sed -nE "/^_(ESCAPE|HASLIVESUBST|QSPLIT|CDEXPAND|CDQUOTE|CDWORD|FOWRAP|MASKGT|MASKWS)_AWK='/,/^'$/p
         /^_LOOM_UNDECODABLE_WRAPPER_WRITE=/p
-        /^extract_write_targets\\(\\) \\{$/,/^\\}$/p" "$GUARD")
+        /^extract_write_targets\\(\\) \\{$/,/^\\}$/p" "$GUARD" > "$guard_defs" || exit 1
+    source "$guard_defs" || exit 1
     sep=$'\037'
     expected="/sample${sep}output"
     records=$(extract_write_targets 'env "c"p input output' /sample) &&
