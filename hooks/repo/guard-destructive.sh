@@ -1663,7 +1663,7 @@ function bs_escaped(s, i,   bs, p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+function subst_depth(s, d, q, C, bare_arm,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1757,7 +1757,9 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 i++
                 continue
             }
-            if (c == ")" && dep > 0 && kind[dep] != "B") {
+            # The comparison masker can supply verified bare case-arm ends
+            # when its write scan is segmented. These belong to the inner shell.
+            if (c == ")" && dep > 0 && kind[dep] != "B" && !(i in bare_arm)) {
                 dep--
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
@@ -2028,10 +2030,10 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # one caller passes a byte that cannot be a real segment boundary so it can
 # tell one head from the next even when a head carries an embedded newline,
 # and quote-mask every head in isolation (see extract_write_targets()).
-function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
+function subst_heads(s, sep, bare_arm,   C, d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     if (sep == "") sep = "\n"
-    subst_depth(s, d, q)
+    subst_depth(s, d, q, C, bare_arm)
     n = length(s)
     split("", cseg)          # cseg[k] — text captured for the head at depth k
     split("", con)           # con[k]  — that capture is still open
@@ -2088,14 +2090,14 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker, bare_arm,   C, out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
     n = length(s)
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
-    subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
+    subst_depth(s, sdep, sq, C, bare_arm) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -8956,6 +8958,477 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
     }
     return out
 }
+# =============================================================================
+# CONDITIONAL / ARITHMETIC `>` MASKING (repo#948)
+#
+# In bash, `>` inside `[[ ... ]]` is the string-comparison operator, and `>` /
+# `>>` inside `(( ... ))` or `$(( ... ))` are arithmetic comparison / shift
+# operators -- none of them opens a file. extract_write_targets() tokenizes on
+# whitespace and matches `/^[0-9]*>>?$/` on `mtoks[]`, so a spaced `>` inside
+# those constructs looked like a bare redirection operator (`[[ "$a" > "$b" ]]`,
+# `if (( a > b ))`, `echo $(( a > b ))`, `x=$(( a > b ))`,
+# `echo $(( $(echo 1) > 0 ))`).
+#
+# mask_expr_gt() runs on the raw buffer BEFORE qsplit()/subst_heads() and only
+# feeds the parallel operator-detection view (`gbuf`), replacing each eligible
+# `>` with the same SOH (0x01) placeholder mask_gt() uses. Length, newlines,
+# and token boundaries stay 100% identical to `qbuf`/`wbuf`. Running on the
+# whole raw buffer preserves context across:
+#   - `&&`/`||`/`;` splits inside `[[ a > b && c > d ]]`, `for (( ...; i > n; ))`
+#   - assignment-prefix stripping (`x=$(( a > b ))` strips `x=$((`)
+#   - subst_heads() re-emission (`$(( a > b ))` emits `( a > b )`)
+#
+# Fail-closed invariants:
+#   1. Only CLOSED blocks commit their marks: an unclosed `[[` / `((` / `$((`
+#      masks nothing.
+#   2. `[[` opens a conditional ONLY as a bare unquoted word in command
+#      position (`echo [[ a > f ]]` and `[ a > b ]` stay unmasked).
+#   3. `((` opens arithmetic ONLY in command position or right after `for`, and
+#      `((` / `$((` commit ONLY when closed by an ADJACENT `))` at inner paren
+#      depth 0 -- `((cmd > f); cmd)` and `$((cmd > f); cmd)` are nested
+#      subshells in bash and abort without masking.
+#   4. Nested `$(...)`, backticks, `<(...)`, and `>(...)` push a `"CMD"` frame
+#      so real redirections inside them (`echo $(( $(echo 1 > f) > 0 ))`) stay
+#      unmasked, while the outer comparison `> 0` is still masked.
+#   5. `#` shell comments outside arithmetic are skipped to `\n` so a commented
+#      `# $((` cannot pair with a later `# ))` across a live redirection.
+# =============================================================================
+function mask_expr_gt(s, bare_arm,   C, n, i, c, SQ, DQ, BQ, MASK, KW, sp, ftype, fend, fpar, fcmd, fq, fword, fwmeta, fdollar, case_phase, mpos, mfrm, nm, masked, any_masked, t, q, out, start) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    MASK = sprintf("%c", 1)
+    KW["if"] = 1; KW["elif"] = 1; KW["then"] = 1; KW["else"] = 1
+    KW["while"] = 1; KW["until"] = 1; KW["do"] = 1
+    KW["!"] = 1; KW["time"] = 1; KW["coproc"] = 1; KW["{"] = 1
+    n = split(s, C, "")
+    split("", ftype); split("", fend); split("", fpar)
+    split("", fcmd); split("", fq); split("", fword)
+    split("", fwmeta); split("", fdollar)
+    split("", mpos); split("", mfrm); split("", masked)
+    nm = 0; any_masked = 0
+    sp = 1
+    ftype[1] = "CMD"; fend[1] = ""; fpar[1] = 0; fcmd[1] = 1
+    fq[1] = 0; fword[1] = ""; fwmeta[1] = 0; fdollar[1] = 0
+    i = 1
+    while (i <= n) {
+        c = C[i]
+        t = ftype[sp]
+        q = fq[sp]
+        # --- Single-quoted span ---
+        if (q == 1) {
+            if (c == SQ) fq[sp] = 0
+            i++; continue
+        }
+        # --- ANSI-C single-quoted span ($...) ---
+        if (q == 3) {
+            if (c == "\\") { i += 2; continue }
+            if (c == SQ) fq[sp] = 0
+            i++; continue
+        }
+        # --- Double-quoted span (expansions still live inside) ---
+        if (q == 2) {
+            if (c == "\\") { i += 2; continue }
+            if (c == DQ) { fq[sp] = 0; i++; continue }
+            if (c == "$" && i + 2 <= n && C[i + 1] == "(" && C[i + 2] == "(") {
+                sp++
+                ftype[sp] = "ARITH"; fend[sp] = ""; fpar[sp] = 0; fcmd[sp] = 0
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 1
+                i += 3; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") {
+                sp++
+                ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 1
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i += 2; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "{") {
+                sp++
+                ftype[sp] = "BRACE"; fend[sp] = "}"; fpar[sp] = 0; fcmd[sp] = 0
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i += 2; continue
+            }
+            if (c == BQ) {
+                sp++
+                ftype[sp] = "CMD"; fend[sp] = BQ; fpar[sp] = 0; fcmd[sp] = 1
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i++; continue
+            }
+            i++; continue
+        }
+        # --- Unquoted ${ ... } parameter expansion ---
+        if (t == "BRACE") {
+            if (c == "\\") { i += 2; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { fq[sp] = 3; i += 2; continue }
+            if (c == SQ) { fq[sp] = 1; i++; continue }
+            if (c == DQ) { fq[sp] = 2; i++; continue }
+            if (c == "$" && i + 2 <= n && C[i + 1] == "(" && C[i + 2] == "(") {
+                sp++
+                ftype[sp] = "ARITH"; fend[sp] = ""; fpar[sp] = 0; fcmd[sp] = 0
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 1
+                i += 3; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") {
+                sp++
+                ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 1
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i += 2; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "{") {
+                sp++
+                ftype[sp] = "BRACE"; fend[sp] = "}"; fpar[sp] = 0; fcmd[sp] = 0
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i += 2; continue
+            }
+            if (c == BQ) {
+                sp++
+                ftype[sp] = "CMD"; fend[sp] = BQ; fpar[sp] = 0; fcmd[sp] = 1
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i++; continue
+            }
+            if (c == "}") { sp--; i++; continue }
+            i++; continue
+        }
+        # --- Unquoted (( ... )) / $(( ... )) arithmetic expression ---
+        if (t == "ARITH") {
+            if (c == "\\") { i += 2; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { fq[sp] = 3; i += 2; continue }
+            if (c == SQ) { fq[sp] = 1; i++; continue }
+            if (c == DQ) { fq[sp] = 2; i++; continue }
+            if (c == "$" && i + 2 <= n && C[i + 1] == "(" && C[i + 2] == "(") {
+                sp++
+                ftype[sp] = "ARITH"; fend[sp] = ""; fpar[sp] = 0; fcmd[sp] = 0
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 1
+                i += 3; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") {
+                sp++
+                ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 1
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i += 2; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "{") {
+                sp++
+                ftype[sp] = "BRACE"; fend[sp] = "}"; fpar[sp] = 0; fcmd[sp] = 0
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i += 2; continue
+            }
+            if (c == BQ) {
+                sp++
+                ftype[sp] = "CMD"; fend[sp] = BQ; fpar[sp] = 0; fcmd[sp] = 1
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i++; continue
+            }
+            if (c == "(") { fpar[sp]++; i++; continue }
+            if (c == ")") {
+                if (fpar[sp] > 0) { fpar[sp]--; i++; continue }
+                if (i + 1 <= n && C[i + 1] == ")") {
+                    while (nm > 0 && mfrm[nm] == sp) {
+                        masked[mpos[nm]] = 1
+                        any_masked = 1
+                        nm--
+                    }
+                    sp--
+                    i += 2; continue
+                }
+                # Not closed by adjacent `))` => subshell backtrack in bash.
+                while (nm > 0 && mfrm[nm] >= sp) nm--
+                if (fdollar[sp]) {
+                    ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 0
+                    fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                } else {
+                    sp--
+                }
+                i++; continue
+            }
+            if (c == ">") {
+                nm++; mpos[nm] = i; mfrm[nm] = sp
+                i++; continue
+            }
+            i++; continue
+        }
+        # --- Unquoted [[ ... ]] conditional expression ---
+        if (t == "COND") {
+            if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")" || c == "<" || c == ">" || (c == BQ && sp > 1 && fend[sp - 1] == BQ)) {
+                if (!fwmeta[sp] && fword[sp] == "]]") {
+                    while (nm > 0 && mfrm[nm] == sp) {
+                        masked[mpos[nm]] = 1
+                        any_masked = 1
+                        nm--
+                    }
+                    sp--
+                    continue
+                }
+                if (c == ";") {
+                    # Unquoted `;` is a syntax error inside [[ ... ]]: abort fail-closed.
+                    while (nm > 0 && mfrm[nm] >= sp) nm--
+                    sp--
+                    continue
+                }
+                if (c == ">") {
+                    if (i + 1 <= n && C[i + 1] == "(") {
+                        fword[sp] = ""; fwmeta[sp] = 1
+                        sp++
+                        ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 1
+                        fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                        i += 2; continue
+                    }
+                    nm++; mpos[nm] = i; mfrm[nm] = sp
+                    fwmeta[sp] = 1
+                    i++; continue
+                }
+                if (c == "<") {
+                    if (i + 1 <= n && C[i + 1] == "(") {
+                        fword[sp] = ""; fwmeta[sp] = 1
+                        sp++
+                        ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 1
+                        fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                        i += 2; continue
+                    }
+                    fwmeta[sp] = 1
+                    i++; continue
+                }
+                if (c == BQ) {
+                    # Unclosed [[ inside a backtick: abort COND so the parent
+                    # CMD frame sees its closing backtick.
+                    while (nm > 0 && mfrm[nm] >= sp) nm--
+                    sp--
+                    continue
+                }
+                if (c == "(") {
+                    fpar[sp]++
+                    fword[sp] = ""; fwmeta[sp] = 0
+                    i++; continue
+                }
+                if (c == ")") {
+                    if (fpar[sp] > 0) {
+                        fpar[sp]--
+                        fword[sp] = ""; fwmeta[sp] = 0
+                        i++; continue
+                    }
+                    # Unmatched `)` inside [[ ... ]]: abort fail-closed and let
+                    # the parent frame (e.g. `$(...)`) handle the `)`.
+                    while (nm > 0 && mfrm[nm] >= sp) nm--
+                    sp--
+                    continue
+                }
+                fword[sp] = ""; fwmeta[sp] = 0
+                i++; continue
+            }
+            if (c == "#" && fword[sp] == "" && !fwmeta[sp]) {
+                while (i <= n && C[i] != "\n") i++
+                continue
+            }
+            if (c == "\\") {
+                if (!(i + 1 <= n && C[i + 1] == "\n")) fwmeta[sp] = 1
+                i += 2; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { fwmeta[sp] = 1; fq[sp] = 3; i += 2; continue }
+            if (c == SQ) { fwmeta[sp] = 1; fq[sp] = 1; i++; continue }
+            if (c == DQ) { fwmeta[sp] = 1; fq[sp] = 2; i++; continue }
+            if (c == "$" && i + 2 <= n && C[i + 1] == "(" && C[i + 2] == "(") {
+                fwmeta[sp] = 1
+                sp++
+                ftype[sp] = "ARITH"; fend[sp] = ""; fpar[sp] = 0; fcmd[sp] = 0
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 1
+                i += 3; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") {
+                fwmeta[sp] = 1
+                sp++
+                ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 1
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i += 2; continue
+            }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "{") {
+                fwmeta[sp] = 1
+                sp++
+                ftype[sp] = "BRACE"; fend[sp] = "}"; fpar[sp] = 0; fcmd[sp] = 0
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i += 2; continue
+            }
+            if (c == BQ) {
+                fwmeta[sp] = 1
+                sp++
+                ftype[sp] = "CMD"; fend[sp] = BQ; fpar[sp] = 0; fcmd[sp] = 1
+                fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                i++; continue
+            }
+            if (length(fword[sp]) < 8) fword[sp] = fword[sp] c
+            else fwmeta[sp] = 1
+            i++; continue
+        }
+        # --- Unquoted CMD frame ---
+        if (fend[sp] == BQ && c == BQ) {
+            sp--; i++; continue
+        }
+        if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")" || c == "<" || c == ">") {
+            if (fword[sp] != "" || fwmeta[sp]) {
+                # A case compound owns its pattern terminators. Only an unquoted
+                # esac in reserved-word position returns to the enclosing CMD.
+                if (fend[sp] == "esac" && !fwmeta[sp] && fword[sp] == "esac" &&
+                    (case_phase[sp] == "first" || (case_phase[sp] == "body" && fcmd[sp] == 1))) {
+                    sp--
+                    continue
+                }
+                if (fend[sp] == "esac" && case_phase[sp] != "body") {
+                    if (case_phase[sp] == "subject") case_phase[sp] = "in"
+                    else if (case_phase[sp] == "in") {
+                        if (fwmeta[sp] || fword[sp] != "in") return s
+                        case_phase[sp] = "first"
+                    } else case_phase[sp] = "pattern"
+                } else if (!fwmeta[sp] && fword[sp] == "case" && c ~ /^[ \t\n]$/ &&
+                           (fend[sp] == ")" || fend[sp] == "esac")) {
+                    # A command prefix outside our grammar leaves the boundary
+                    # uncertain. Keep every operator visible in that buffer.
+                    if (fcmd[sp] != 1) return s
+                    fword[sp] = ""; fwmeta[sp] = 0; fcmd[sp] = 0
+                    sp++
+                    ftype[sp] = "CMD"; fend[sp] = "esac"; fpar[sp] = 0; fcmd[sp] = 0
+                    fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0
+                    case_phase[sp] = "subject"
+                    continue
+                } else if (!fwmeta[sp] && fcmd[sp] == 1) {
+                    if (fword[sp] == "[[") {
+                        fword[sp] = ""; fwmeta[sp] = 0; fcmd[sp] = 0
+                        sp++
+                        ftype[sp] = "COND"; fend[sp] = ""; fpar[sp] = 0; fcmd[sp] = 0
+                        fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                        continue
+                    } else if (fword[sp] == "for") {
+                        fcmd[sp] = 2
+                    } else if (fword[sp] in KW) {
+                        fcmd[sp] = 1
+                    } else {
+                        fcmd[sp] = 0
+                    }
+                } else {
+                    fcmd[sp] = 0
+                }
+                fword[sp] = ""; fwmeta[sp] = 0
+            }
+            if (fend[sp] == "esac") {
+                if (case_phase[sp] != "body") {
+                    if (case_phase[sp] == "first" && c == "(") {
+                        case_phase[sp] = "pattern"; fpar[sp] = 1
+                    } else if (case_phase[sp] == "pattern" && c == ")") {
+                        if (!fpar[sp]) bare_arm[i] = 1
+                        fpar[sp] = 0; case_phase[sp] = "body"; fcmd[sp] = 1
+                    } else if (c !~ /^[ \t\n]$/ && !(case_phase[sp] == "pattern" && c == "|")) {
+                        # Complex pattern syntax (e.g. extglob): do not guess.
+                        return s
+                    }
+                    i++; continue
+                }
+                if (c == ";" && (C[i + 1] == ";" || C[i + 1] == "&")) {
+                    case_phase[sp] = "first"; fcmd[sp] = 0
+                    i += (C[i + 1] == ";" && C[i + 2] == "&") ? 3 : 2
+                    continue
+                }
+            }
+            if (c == " " || c == "\t") { i++; continue }
+            if (c == "\n" || c == ";" || c == "|") { fcmd[sp] = 1; i++; continue }
+            if (c == "&") {
+                if (!(i > 1 && (C[i - 1] == ">" || C[i - 1] == "<")) && !(i < n && C[i + 1] == ">")) {
+                    fcmd[sp] = 1
+                } else {
+                    fcmd[sp] = 0
+                }
+                i++; continue
+            }
+            if (c == "(") {
+                if ((fcmd[sp] == 1 || fcmd[sp] == 2) && i + 1 <= n && C[i + 1] == "(") {
+                    fcmd[sp] = 0
+                    sp++
+                    ftype[sp] = "ARITH"; fend[sp] = ""; fpar[sp] = 0; fcmd[sp] = 0
+                    fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                    i += 2; continue
+                }
+                if (fend[sp] == ")") fpar[sp]++
+                fcmd[sp] = (fcmd[sp] == 1) ? 1 : 0
+                i++; continue
+            }
+            if (c == ")") {
+                if (fend[sp] == ")") {
+                    if (fpar[sp] > 0) { fpar[sp]--; fcmd[sp] = 0; i++; continue }
+                    sp--; i++; continue
+                }
+                fcmd[sp] = 0
+                i++; continue
+            }
+            if (c == "<" || c == ">") {
+                fcmd[sp] = 0
+                if (i + 1 <= n && C[i + 1] == "(") {
+                    sp++
+                    ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 1
+                    fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+                    i += 2; continue
+                }
+                i++; continue
+            }
+        }
+        if (c == "#" && fword[sp] == "" && !fwmeta[sp]) {
+            while (i <= n && C[i] != "\n") i++
+            continue
+        }
+        if (c == "\\") {
+            if (!(i + 1 <= n && C[i + 1] == "\n")) fwmeta[sp] = 1
+            i += 2; continue
+        }
+        if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { fwmeta[sp] = 1; fq[sp] = 3; i += 2; continue }
+        if (c == SQ) { fwmeta[sp] = 1; fq[sp] = 1; i++; continue }
+        if (c == DQ) { fwmeta[sp] = 1; fq[sp] = 2; i++; continue }
+        if (c == "$" && i + 2 <= n && C[i + 1] == "(" && C[i + 2] == "(") {
+            fwmeta[sp] = 1
+            sp++
+            ftype[sp] = "ARITH"; fend[sp] = ""; fpar[sp] = 0; fcmd[sp] = 0
+            fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 1
+            i += 3; continue
+        }
+        if (c == "$" && i + 1 <= n && C[i + 1] == "(") {
+            fwmeta[sp] = 1
+            sp++
+            ftype[sp] = "CMD"; fend[sp] = ")"; fpar[sp] = 0; fcmd[sp] = 1
+            fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+            i += 2; continue
+        }
+        if (c == "$" && i + 1 <= n && C[i + 1] == "{") {
+            fwmeta[sp] = 1
+            sp++
+            ftype[sp] = "BRACE"; fend[sp] = "}"; fpar[sp] = 0; fcmd[sp] = 0
+            fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+            i += 2; continue
+        }
+        if (c == BQ) {
+            fwmeta[sp] = 1
+            sp++
+            ftype[sp] = "CMD"; fend[sp] = BQ; fpar[sp] = 0; fcmd[sp] = 1
+            fq[sp] = 0; fword[sp] = ""; fwmeta[sp] = 0; fdollar[sp] = 0
+            i++; continue
+        }
+        if (length(fword[sp]) < 8) fword[sp] = fword[sp] c
+        else fwmeta[sp] = 1
+        i++
+    }
+    if (ftype[sp] == "COND" && fq[sp] == 0 && !fwmeta[sp] && fword[sp] == "]]") {
+        while (nm > 0 && mfrm[nm] == sp) {
+            masked[mpos[nm]] = 1
+            any_masked = 1
+            nm--
+        }
+    }
+    if (!any_masked) return s
+    out = ""
+    start = 1
+    for (i = 1; i <= n; i++) {
+        if (i in masked) {
+            out = out substr(s, start, i - start) MASK
+            start = i + 1
+        }
+    }
+    if (start <= n) out = out substr(s, start)
+    return out
+}
 '
 
 # =============================================================================
@@ -11003,7 +11476,9 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    # Stream the program separately from the command data. The combined awk
+    # source can exceed the OS limit for a single exec argument.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s\n' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11494,8 +11969,20 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(out_buf)
-        hbuf = subst_heads(out_buf, HSEP)
+        # All four views use the same bare case-arm boundaries. Each operator
+        # mask is one byte, so the offsets apply equally to both buffers.
+        delete bare_arm
+        abuf = out_buf
+        if (index(out_buf, ">") && (index(out_buf, "[[") || index(out_buf, "(("))) {
+            abuf = mask_expr_gt(out_buf, bare_arm)
+        }
+        qbuf = qsplit(out_buf, "", bare_arm)
+        hbuf = subst_heads(out_buf, HSEP, bare_arm)
+        expr_masked = (abuf != out_buf)
+        if (expr_masked) {
+            aqbuf = qsplit(abuf, "", bare_arm)
+            ahbuf = subst_heads(abuf, HSEP, bare_arm)
+        }
 
         delete seg_ps
         if (has_ps) {
@@ -11512,6 +11999,11 @@ extract_write_targets() {
             }
             gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
             gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
+            if (expr_masked) {
+                # Keep byte offsets aligned with qbuf and hbuf.
+                gsub(PSMARK "[0-9]+" PSMARK, "", aqbuf)
+                gsub(PSMARK "[0-9]+" PSMARK, "", ahbuf)
+            }
         }
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
@@ -11556,15 +12048,17 @@ extract_write_targets() {
         # its own shell, from scratch). A head is never threaded INTO the outer
         # stream either, because the outer stream is masked before any head.
         wbuf = mask_ws(qbuf)
-        gbuf = mask_gt(wbuf)
+        gbuf = expr_masked ? mask_gt(mask_ws(aqbuf)) : mask_gt(wbuf)
         $0 = qbuf
         nh = split(hbuf, heads, HSEP)
+        if (expr_masked) split(ahbuf, aheads, HSEP)
         for (k = 2; k <= nh; k++) {
             hw = mask_ws(heads[k])
+            ahw = expr_masked ? mask_ws(aheads[k]) : hw
             HM = sprintf("%c", 5) "H"   # substitution head: own subshell
             $0 = $0 "\n" HM heads[k]
             wbuf = wbuf "\n" HM hw
-            gbuf = gbuf "\n" HM mask_gt(hw)
+            gbuf = gbuf "\n" HM mask_gt(ahw)
         }
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
@@ -12013,7 +12507,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
