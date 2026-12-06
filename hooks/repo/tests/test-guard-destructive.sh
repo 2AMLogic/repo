@@ -5335,6 +5335,32 @@ assert_allow 'write-confinement (#993): variable only in the final component und
 # the hidden rest of the word can carry the write out of the worktree.
 assert_deny_tag 'write-confinement (#993): fragment relative to the worktree cwd fails closed' \
     "echo x > out-\$(echo a b)/f" "$WTC_WT" "$_U993"
+# A slash INSIDE a substitution belongs to its text, not to the path: with the
+# cwd an ancestor of the checkout, a quoted final component that holds one is
+# still a final component (no unresolved directory), as at the merge base.
+assert_allow 'write-confinement (#993): quoted final component with $(basename fixed) allows' \
+    "cd ${WTC_MAIN%/*} ; echo x > \"report-\$(basename fixed).log\"" "$WTC_WT"
+assert_allow 'write-confinement (#993): quoted final component with $(basename /scratch/fixed) allows' \
+    "cd ${WTC_MAIN%/*} ; echo x > \"report-\$(basename /scratch/fixed).log\"" "$WTC_WT"
+assert_allow 'write-confinement (#993): quoted final component with a backtick span holding a slash allows' \
+    "cd ${WTC_MAIN%/*} ; echo x > \"report-\`basename /scratch/fixed\`.log\"" "$WTC_WT"
+# ...but a separator of the OUTER word after the expansion is a directory.
+assert_deny_tag 'write-confinement (#993): quoted "report-$(basename /s/f)/x.log" (directory component) fails closed' \
+    "cd ${WTC_MAIN%/*} ; echo x > \"report-\$(basename /scratch/fixed)/x.log\"" "$WTC_WT" "$_U993"
+# The literal prefix of a cut token comes from the lexer for EVERY opener: each
+# fragment below holds a `/` inside the opener, and its known prefix is the
+# cwd (an ancestor of the checkout), so each fails closed — a backtick too.
+assert_deny_tag 'write-confinement (#993): fragment x-$(/bin/echo q)/f prefix is the cwd' \
+    "cd ${WTC_MAIN%/*} ; echo x > x-\$(/bin/echo q)/f" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): fragment x-${X:-/a b}/f prefix is the cwd' \
+    "cd ${WTC_MAIN%/*} ; echo x > x-\${X:-/a b}/f" "$WTC_WT" "$_U993"
+assert_deny_tag 'write-confinement (#993): fragment x-`/bin/echo q`/f prefix is the cwd' \
+    "cd ${WTC_MAIN%/*} ; echo x > x-\`/bin/echo q\`/f" "$WTC_WT" "$_U993"
+# `~` is outside #993: a home directory above the checkout keeps its verdict.
+HOME="${WTC_MAIN%/*}" assert_allow 'write-confinement (#993, scope): ~/monthly-$MONTH/report.txt allows with the checkout under $HOME' \
+    "echo x > ~/monthly-\$MONTH/report.txt" "$WTC_WT"
+HOME="${WTC_MAIN%/*}" assert_allow 'write-confinement (#993, scope): ~/m-$(echo a b)/report.txt fragment allows with the checkout under $HOME' \
+    "echo x > ~/m-\$(echo a b)/report.txt" "$WTC_WT"
 rm -rf "$_OUT993"
 unset _U993 _C993 _OUT993
 
@@ -6036,15 +6062,8 @@ _Q436_DANGER="rm -r""f /"
 # ---- (a) The reported false positive: the write lands in /tmp, never the repo.
 assert_allow "#436: quoted /tmp redirect target whose \$( ) body pipes is allowed" \
     'F=x; echo hi > "/tmp/out-$(echo $F|tr -d x).json"' "$WTC436_MAIN"
-# repo#993 moved the scratch directory of this one row a level down. Its
-# `$( )` holds a `/`, so the known-prefix test trims the prefix to the temp
-# directory itself — which, in a fixture checked out directly there, is an
-# ancestor of the main checkout and now fails closed like any other
-# `<ancestor>/<unresolved component>` target. The `;`-inside-the-substitution
-# split this row pins is unaffected; the rows above and below keep `/tmp/out`
-# because there the `$` sits in the final component alone.
 assert_allow "#436: same target with a ; inside the substitution is allowed" \
-    'echo hi > "/tmp/wtc436/out-$(cd /tmp; echo z).json"' "$WTC436_MAIN"
+    'echo hi > "/tmp/out-$(cd /tmp; echo z).json"' "$WTC436_MAIN"
 assert_allow "#436: same target with an && inside the substitution is allowed" \
     'echo hi > "/tmp/out-$(echo a && echo b).json"' "$WTC436_MAIN"
 assert_allow "#436: backtick substitution body that pipes is allowed" \

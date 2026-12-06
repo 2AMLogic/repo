@@ -12659,7 +12659,7 @@ if worktree_isolation_guard_enabled && \
         _wt_ancestor_of_protected_area_spelling "$_pp"
     }
 
-    # _WT_CUT_AWK — does a RAW write-target token end inside an expansion that
+    # _WT_EXPLEX_AWK — does a RAW write-target token end inside an expansion that
     # never closes in it? Such a token is a FRAGMENT (#993).
     #
     # qsplit() keeps a word intact across the SEPARATORS of a `$( … )` (#436),
@@ -12692,31 +12692,42 @@ if worktree_isolation_guard_enabled && \
     #
     # Reads the token on stdin (a `-v` assignment would process its backslash
     # escapes). Exit 0 = cut, 1 = every expansion closed.
-    _WT_CUT_AWK='
-    function open_exp(k) { dep++; kind[dep] = k; iq_s[dep] = 0; iq_d[dep] = 0 }
+    _WT_EXPLEX_AWK='
+    function open_exp(k) {
+        # The first opener at the top level fixes the literal-prefix boundary:
+        # everything before it is real path text (#993).
+        if (dep == 0 && !pre_set && k != "p") { first_pre = acc substr(line, 1, i - 1); pre_set = 1 }
+        dep++; kind[dep] = k; iq_s[dep] = 0; iq_d[dep] = 0; seen = 1
+    }
+    # Every `/` is a path separator at the top level and part of the
+    # expansion text inside one — whatever quoting or escaping surrounds it.
+    function slash() { if (!seen) return; any = 1; if (dep == 0) outer = 1 }
+    function esc() { i++; if (ch[i] == "/") slash() }
     {
         BQ = sprintf("%c", 96)
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
-        n = split($0, ch, "")
-        if (NR == 1) { dep = 0; tsq = 0; tdq = 0 }
+        line = $0
+        n = split(line, ch, "")
+        if (NR == 1) { dep = 0; tsq = 0; tdq = 0; seen = 0; any = 0; outer = 0; pre_set = 0; first_pre = ""; acc = "" }
         for (i = 1; i <= n; i++) {
             c = ch[i]
+            if (c == "/") slash()
             if (dep == 0) {
                 # Top level of the word, as the outer shell parses it.
                 if (tsq) { if (c == SQ) tsq = 0; continue }
-                if (c == "\\") { i++; continue }
+                if (c == "\\") { esc(); continue }
                 if (c == SQ && !tdq) { tsq = 1; continue }
                 if (c == DQ) { tdq = 1 - tdq; continue }
             } else if (kind[dep] == "T") {
                 # Old-style span: only an unescaped backtick ends it.
-                if (c == "\\") { i++; continue }
+                if (c == "\\") { esc(); continue }
                 if (c == BQ) dep--
                 continue
             } else {
                 # Inside $( … ) / ${ … }: parsed afresh, with its own quotes.
                 if (iq_s[dep]) { if (c == SQ) iq_s[dep] = 0; continue }
-                if (c == "\\") { i++; continue }
+                if (c == "\\") { esc(); continue }
                 if (c == SQ && !iq_d[dep]) { iq_s[dep] = 1; continue }
                 if (c == DQ) { iq_d[dep] = 1 - iq_d[dep]; continue }
                 if (!iq_d[dep]) {
@@ -12732,16 +12743,34 @@ if worktree_isolation_guard_enabled && \
                 i++
                 continue
             }
+            if (c == "$") { seen = 1; continue }
             if (c == BQ) { open_exp("T"); continue }
         }
+        acc = acc line "\n"
     }
-    END { exit (dep > 0) ? 0 : 1 }
     '
+    # Cut test: prints the literal prefix before the first opener on stdout.
+    _WT_CUT_END='END { if (dep > 0) { printf "%s", first_pre; exit 0 } exit 1 }'
+    # Directory test: a `/` the OUTER word has after an expansion (or, in a cut
+    # token, any `/` after one) puts an unresolved component in a DIRECTORY.
+    _WT_DIRUNK_END='END { exit (outer || (dep > 0 && any)) ? 0 : 1 }'
 
     # True (exit 0) when the RAW write-target token $1 ends inside an
-    # expansion that never closes in it — see _WT_CUT_AWK above.
+    # expansion that never closes in it — see _WT_EXPLEX_AWK above. Sets
+    # _WT_CUT_PREFIX to the RAW literal text before the token's first
+    # command-substitution / `${` / backtick opener, so the prefix boundary
+    # comes from the same lexer as the verdict for every opener it knows.
+    _WT_CUT_PREFIX=""
     _wt_token_cut_in_expansion() {
-        printf '%s\n' "$1" | awk "$_WT_CUT_AWK"
+        _WT_CUT_PREFIX=$(printf '%s\n' "$1" | awk "$_WT_EXPLEX_AWK$_WT_CUT_END")
+    }
+
+    # True (exit 0) when an expansion in RAW token $1 precedes a separator of
+    # the OUTER word — i.e. a DIRECTORY component is unresolved. A `/` inside
+    # the substitution (`report-$(basename /x/y).log`) belongs to its text, not
+    # to the path, so the final component stays final (#993).
+    _wt_dir_unknown_in_token() {
+        printf '%s\n' "$1" | awk "$_WT_EXPLEX_AWK$_WT_DIRUNK_END"
     }
 
     # Judge a KNOWN prefix — the literal part of an unresolved write target,
@@ -12754,8 +12783,9 @@ if worktree_isolation_guard_enabled && \
     # main> is the main checkout again, the path the all-literal spelling
     # denies), so a prefix that merely lies outside proves nothing.
     #
-    # Reads _wknown, _wtarget and _wfragnote (an optional extra sentence,
-    # empty in the first pass). Denies and exits on a bad prefix; simply
+    # Reads _wknown, _wtarget, _wtilde (non-empty when the token began with an
+    # expanded `~`: the ancestor test is skipped, #993 leaves `~` alone) and
+    # _wfragnote (an optional extra sentence, empty in the first pass). Denies and exits on a bad prefix; simply
     # returns when the prefix proves the write starts outside.
     _wt_judge_known_prefix() {
         if [[ "$_wknown" != /* || "$_wknown" == "/" ]]; then
@@ -12772,7 +12802,9 @@ if worktree_isolation_guard_enabled && \
             if _wt_isolation_in_play; then
                 deny "BLOCKED: Bash-tool write target '${_wtarget}' contains an unexpanded shell variable in a directory component, and its known prefix ('${_wknown}') is inside this repository's worktree/checkout area — this guard cannot tell whether the expanded path stays in your worktree or lands in the main repository checkout ('${_WT_MAIN_ROOT}').${_wfragnote} Unresolvable write targets fail closed (#4921). ${_WT_RESOLVE_HINT} Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unresolved-var" "$(_wt_confinement_context "$_wknown")"
             fi
-        elif _wt_ancestor_of_protected_area "$_wknown"; then
+        elif [[ -z "$_wtilde" ]] && _wt_ancestor_of_protected_area "$_wknown"; then
+            # (Not for a prefix that came from a leading `~`: that spelling
+            # is outside #993's scope and keeps its pre-#993 verdict.)
             # #993: the known prefix sits ABOVE the protected area (`cd
             # <main>; echo x > ../$X/e.sh` leaves the parent of the main
             # checkout). The component that follows can expand straight back
@@ -13123,7 +13155,10 @@ if worktree_isolation_guard_enabled && \
         # Quoted ('~/x') / escaped (\~/x) tildes are left untouched (see
         # expand_leading_tilde()'s doc comment) — no change to their
         # existing repo-relative treatment.
+        _wtilde=""
+        _wraw_target="$_wtarget"
         _wtarget=$(expand_leading_tilde "$_wtarget")
+        [[ "$_wtarget" != "$_wraw_target" ]] && _wtilde=1
 
         # -------------------------------------------------------------
         # Unknown cwd (repo#600). extract_write_targets() emits the
@@ -13267,9 +13302,19 @@ if worktree_isolation_guard_enabled && \
                 elif [[ -n "$_wmarkedcwd" ]]; then
                     _weff="$_wmarkedcwd/$_wmarked"
                 fi
-                _wdirpart=""
-                [[ "$_weff" == */* ]] && _wdirpart="${_weff%/*}"
-                if [[ "$_wdirpart" == *$'\001'* ]]; then
+                # Is a DIRECTORY component unresolved? An unknown cwd always
+                # is; in the target, only a `/` of the outer word after an
+                # expansion makes it so (#993) — not the slash of a
+                # `$(basename /x)` argument.
+                _wdirunk=0
+                if [[ -n "$_weff" ]]; then
+                    if [[ "$_wmarked" != /* && "$_wmarkedcwd" == *$'\001'* ]]; then
+                        _wdirunk=1
+                    elif _wt_dir_unknown_in_token "$_wtarget"; then
+                        _wdirunk=1
+                    fi
+                fi
+                if [[ "$_wdirunk" == 1 ]]; then
                     # repo#597: a RELATIVE target whose unknown directory is the
                     # tracked `cd $NAME` cwd, with NAME a proven same-command
                     # `mktemp -d` output. The tracked cwd must be EXACTLY
@@ -13480,7 +13525,7 @@ if worktree_isolation_guard_enabled && \
     # into a deny.
     #
     # A fragment is a write-target token that ends inside an expansion which
-    # never closes in it (_WT_CUT_AWK). qsplit() keeps a word intact across
+    # never closes in it (_WT_EXPLEX_AWK). qsplit() keeps a word intact across
     # the SEPARATORS of a `$( … )` (#436), but the write-target tokenizer
     # still splits a word at its first unquoted SPACE, and an unquoted
     # expansion is the one place a word may legitimately contain one:
@@ -13505,8 +13550,15 @@ if worktree_isolation_guard_enabled && \
         # Cheap pre-filter: only these three can open an expansion.
         [[ "$_wtarget" == *'$('* || "$_wtarget" == *'${'* || "$_wtarget" == *'`'* ]] || continue
         _wt_token_cut_in_expansion "$_wtarget" || continue
-        _wtarget=$(expand_leading_tilde "$_wtarget")
-        mark_expandable_dollars "$_wtarget"
+        # Judge the literal text BEFORE the first opener — the boundary the
+        # lexer itself found, for a command substitution, `${` and a backtick
+        # alike. (Marking the whole token only finds `$` openers: a backtick
+        # left the prefix to be cut at the last `/` of the whole fragment.)
+        _wfrag="$_WT_CUT_PREFIX"
+        _wtilde=""
+        _wfragx=$(expand_leading_tilde "$_wfrag")
+        [[ "$_wfragx" != "$_wfrag" ]] && _wtilde=1
+        mark_expandable_dollars "$_wfragx"
         _wmarked="$_MARKED_TOKEN"
         _wmarkedcwd=""
         if [[ -n "$_wcwd" ]]; then
