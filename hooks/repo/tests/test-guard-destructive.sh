@@ -5435,12 +5435,16 @@ for _group941 in '( echo case )' '(( n = 1 << 2 ))' '( case ok in ok) : ;; esac 
         'LOG941=/dev/null; : > "$LOG941"; '"$_group941" "$WTC_WT"
     assert_allow "issue #941: parent assignment after $_group941" \
         "$_group941"'; LOG941=/dev/null; : > "$LOG941"' "$WTC_WT"
+    assert_allow "issue #941: parent redirect between $_group941 and a sibling subshell" \
+        "$_group941"'; LOG941=/dev/null; : > "$LOG941"; ( : )' "$WTC_WT"
 done
 unset _group941
 assert_allow 'issue #941: a case arm preserves a known parent path across the group' \
     'LOG941=/dev/null; ( case ok in ok) : ;; esac ); : > "$LOG941"' "$WTC_WT"
 assert_deny_tag 'issue #941: an assignment in a case group cannot supply a parent path' \
     '( case ok in ok) : ;; esac; LOG941=/dev/null ); : > "$LOG941"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'issue #941: a case pattern close cannot expose a child binding between siblings' \
+    '( case ok in ok) : ;; esac; LOG941=/dev/null ); : > "$LOG941"; ( : )' "$WTC_WT" "worktree-write-confinement-unresolved-var"
 
 assert_allow 'issue #941: a command substitution leaves a sibling assignment in the parent' \
     'LOG941=/dev/null OTHER941=$( :; ( INNER941=x ); : ); : > "$LOG941"' "$WTC_WT"

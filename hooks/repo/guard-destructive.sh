@@ -11423,6 +11423,35 @@ extract_write_targets() {
         gsub(/=/, "=" SCOPEMARK, prefix)
         return prefix substr(s, start + count, size - count)
     }
+    # shell_words cannot match all Bash grammar (notably case patterns and
+    # heredocs). If a later close could change the scope of an assignment,
+    # ask Bash whether the prefix through a candidate close is complete.
+    # Only use the result to bound uncertainty. The ordinary scanner still
+    # visits every command and marks assignments within that bound.
+    function opaque_group_end(s, start, last_close,   i, first, parser) {
+        if (last_close < start) return length(s)
+        first = index(substr(s, start), ")") + start - 1
+        if (!index(substr(s, first + 1, last_close - first), "=")) return last_close
+
+        # Data goes to stdin of a fixed, non-interactive syntax check.
+        # Reject warnings too (e.g. EOF in a heredoc). Drain the pipe on
+        # early rejection so a long input cannot terminate awk via SIGPIPE.
+        parser = "{ msg=$(bash --noprofile --norc -pn 2>&1) && test -z \"$msg\"; } || { cat >/dev/null; exit 1; }"
+        if (!probe_checked) {
+            print "(" | parser
+            probe_supported = (close(parser) > 0)
+            probe_checked = 1
+        }
+        # Bound the cost on long or malformed input. If this awk cannot
+        # report the child status, or the budget runs out, stay conservative.
+        for (i = first; probe_supported && scope_probes < 16 && i < last_close; i++) {
+            if (substr(s, i, 1) != ")") continue
+            scope_probes++
+            print substr(s, start, i - start + 1) | parser
+            if (close(parser) == 0) return i
+        }
+        return last_close
+    }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
     # (and recording `ps_owned[id] = 1`) while replacing its span in the
@@ -11559,7 +11588,7 @@ extract_write_targets() {
                         # unisolated group. Mark its possible bindings only.
                         out = out outer_chunk(s, out_start, i - out_start, opaque_end)
                         out_start = i
-                        opaque_end = endpos ? endpos : (last_close >= i ? last_close : n)
+                        opaque_end = endpos ? endpos : opaque_group_end(s, i, last_close)
                     }
                 }
                 if (c == "(" && dep > 0) {
