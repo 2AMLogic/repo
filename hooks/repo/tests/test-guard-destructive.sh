@@ -5629,12 +5629,33 @@ done
 unset decl953
 # Inspecting a path or assigning another ordinary scalar leaves the path known.
 for stmt953 in 'declare -p V >/dev/null' 'typeset -p V' 'declare OTHER=ok' \
+               'declare -p V >/dev/null 2>&1' 'declare -p PATH >/dev/null 2>&1' 'declare -px V 2>&1' \
+               'typeset -xp PATH 2>&1 >/dev/null 3<&0' 'declare -x -p PATH' \
+               "declare OTHER='release (candidate)'" 'typeset OTHER="release (candidate)"' \
                'typeset OTHER=ok' 'readonly OTHER=ok' 'let OTHER=1' '(( OTHER=1 ))'; do
     assert_allow "repo#953: $stmt953 preserves an adopted path" \
         "V=/tmp export V; $stmt953; touch \"\$V/sample\"" "$WTC_WT"
     assert_allow "repo#953: $stmt953 permits later adoption of a scratch path" \
         "$stmt953; V=/tmp export V; touch \"\$V/sample\"" "$WTC_WT"
 done
+assert_allow "repo#953: inspecting a readonly path with a descriptor duplication preserves it" \
+    'V=/tmp readonly V; typeset -p V >/dev/null 2>&1; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: a completed if permits the next unconditional export" \
+    'if true; then :; fi; V=/tmp export V; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: completed nested branches permit the next unconditional export" \
+    'if false; then :; elif true; then if true; then :; fi; else :; fi; V=/tmp export V; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: a completed loop permits the next unconditional export" \
+    'while false; do :; done; V=/tmp export V; touch "$V/sample"' "$WTC_WT"
+assert_allow "repo#953: either branch preserves an unrelated adopted scalar" \
+    'V=/tmp export V; if true; then declare OTHER="(ok)"; else :; fi; touch "$V/sample"' "$WTC_WT"
+assert_deny_tag "repo#953: an export inside an open conditional cannot establish a path" \
+    'if false; then :; V=/tmp export V; fi; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: an earlier conditional readonly remains relevant after fi" \
+    'if true; then readonly V; fi; V=/tmp export V; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: a declaration operand after a descriptor duplication still has effects" \
+    'V=/tmp export V; declare OTHER=ok 2>&1 V=changed; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_deny_tag "repo#953: allocating a named descriptor can assign the adopted scalar" \
+    'V=/tmp export V; declare -px OTHER {V}>/dev/null; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
 assert_allow "repo#953: inspect multiple scalars with a separate redirection operand" \
     'V=/tmp export V; declare -p -- "V" OTHER > "/dev/null"; touch "$V/sample"' "$WTC_WT"
 assert_allow "repo#953: multiple literal declarations preserve an unrelated path" \
@@ -5656,6 +5677,8 @@ assert_allow "repo#953: an unrelated scalar also preserves a path adopted by rea
     'V=/tmp readonly V; let OTHER=1; touch "$V/sample"' "$WTC_WT"
 assert_wtc953_deny "repo#953: an inspected path still goes through destination containment" \
     "V=\"$WTC_MAIN\" export V; declare -p V >/dev/null; touch \"\$V/sample\"" "$WTC_MAIN/sample"
+assert_wtc953_deny "repo#953: resolving the path after a conditional and descriptor duplication checks containment" \
+    "if true; then :; fi; V=\"$WTC_MAIN\" export V; declare -px V >/dev/null 2>&1; touch \"\$V/sample\"" "$WTC_MAIN/sample"
 unset stmt953
 assert_deny_tag "repo#953: clearing an adopted name invalidates its scratch path" \
     'V=/tmp export V; unset V; touch "$V/sample"' "$WTC_WT" "worktree-write-confinement-unresolved-var"

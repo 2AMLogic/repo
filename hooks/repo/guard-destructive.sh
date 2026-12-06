@@ -10049,9 +10049,10 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 
 # Keep raw words ("w") and command separators ("s") distinct. Argument
 # consumers can also request redirection operators ("r") to skip their operands.
+# keep_fd_var retains the {name} prefix for callers checking variable effects.
 # The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
 _SHELL_LEX_AWK='
-function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt, op, C) {
+function shell_lex(s, tok, typ, redirections, start, case_terminators, keep_fd_var,   n, i, c, cur, q, cnt, op, fd_var, C) {
     n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
     while (i <= n) {
         c = C[i]
@@ -10075,13 +10076,16 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c
             i++; continue
         }
         if (redirections && (c == "<" || c == ">" || (c == "&" && C[i+1] == ">"))) {
+            fd_var = ""
             if (cur != "" && (c == "&" || (cur !~ /^[0-9]+$/ && cur !~ /^\{[A-Za-z_][A-Za-z0-9_]*\}$/))) {
                 cnt++; tok[cnt] = cur; typ[cnt] = "w"
+            } else if (keep_fd_var && cur ~ /^\{/) {
+                fd_var = cur
             }
             cur = ""
             op = c C[i+1] C[i+2]
             match(op, /^(&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
-            tok[++cnt] = substr(op, 1, RLENGTH)
+            tok[++cnt] = fd_var substr(op, 1, RLENGTH)
             typ[cnt] = "r"
             i += RLENGTH
             continue
@@ -11035,7 +11039,7 @@ extract_write_targets() {
     # this fail-open category would read as "no write target at all". stdin
     # still carries only the command text.
     printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" \
-        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MKTEMP_REBIND_AWK""$_SAMECMD_ORDER_AWK"'
+        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MKTEMP_REBIND_AWK""$_SAMECMD_ORDER_AWK""$_SHELL_LEX_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11441,7 +11445,7 @@ extract_write_targets() {
     }
     # Return read, write (with the scalar names it can affect), or empty
     # for unknown effects. Both sides of a prefix declaration use this proof.
-    function wt_scalar_effect(cmd, names,   words, m, j, op, w, pos, target, options, inspect, wrote) {
+    function wt_scalar_effect(cmd, names,   words, kinds, m, j, op, w, pos, target, options, flags, literal_cmd, wrote) {
         delete names
         cmd = samecmd_trim(cmd)
         if (cmd ~ /^\(\(/) {
@@ -11451,29 +11455,38 @@ extract_write_targets() {
             names[cmd] = 1
             return "write"
         }
-        # Array initializers and shell groups need more than scalar word parsing.
-        if (cmd ~ /[()]/) return ""
-        m = shell_words(cmd, words, 0)
+        # Token kinds distinguish quoted data from grouping and redirections.
+        m = shell_lex(cmd, words, kinds, 1, 0, 0, 1)
         op = words[1]
-        if (SW_OPEN || op !~ /^(declare|typeset|readonly|local|let)$/) return ""
+        literal_cmd = (op ~ /^(:|true|false|echo)$/)
+        if (!literal_cmd && op !~ /^(declare|typeset|readonly|local|let)$/) return ""
         options = 1
         for (j = 2; j <= m; j++) {
             w = words[j]
-            pos = redir_pos(w)
-            if (pos) {
-                # Only an ordinary file redirection with a literal target.
-                # An fd variable or an expansion can assign a shell variable.
-                target = substr(w, pos)
-                sub(/^(>>?|<)/, "", target)
-                if (target == "") target = words[++j]
-                if (target == "" || target ~ /^[&|]/ || wt_literal_rhs(target) == AMBIG) return ""
-                w = substr(w, 1, pos - 1)
-                if (w ~ /^[0-9]*$/) continue
+            if (kinds[j] == "r") {
+                if (kinds[++j] != "w") return ""
+                target = wt_literal_rhs(words[j])
+                if (target == AMBIG) return ""
+                if (w == ">&" || w == "<&") {
+                    if (target !~ /^([0-9]+-?|-)$/) return ""
+                } else if (w !~ /^(<|>|>>|&>|&>>)$/) return ""
+                continue
+            }
+            if (kinds[j] != "w") return ""
+            if (literal_cmd) {
+                if (wt_literal_rhs(w) == AMBIG) return ""
+                continue
             }
             if (options && w == "--") { options = 0; continue }
-            if (options && w == "-p" && op != "let") { inspect = 1; continue }
+            if (options && op ~ /^(declare|typeset|local)$/ && w ~ /^-[aAfFgiIlnprtux]+$/) {
+                flags = flags substr(w, 2)
+                continue
+            }
+            # readonly -p NAME still marks NAME readonly in Bash.
+            if (options && op == "readonly" && w == "-p") continue
             options = 0
-            if (inspect) {
+            if (flags != "") {
+                if (!index(flags, "p")) return ""
                 w = cmdword_static(w)
                 if (CMDW_UNKNOWN || w !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
                 continue
@@ -11495,36 +11508,62 @@ extract_write_targets() {
             names[w] = 1
             wrote = 1
         }
+        if (flags != "" && !index(flags, "p")) return ""
         return wrote ? "write" : "read"
+    }
+    # An R boundary is the ampersand of a redirection inside this command.
+    # Keep every following operand when reasoning about declaration effects.
+    function wt_join_redirs(text, k) {
+        while (k < n && SK[k + 1] == "R") text = text "&" segs[++k]
+        return text
     }
     # Check the history once per buffer. Unknown attributes can make an
     # ordinary assignment indirect. A known readonly affects just its names.
-    function wt_plain_declaration_context(name,   k, raw, prior, prefix, names, v, words, head) {
+    function wt_plain_declaration_context(name,   k, raw, prior, prefix, names, v, words, head, keyword) {
         while (!wt_context_unknown && wt_context_through < i - 1) {
             k = ++wt_context_through
-            raw = samecmd_trim(segs[k])
+            if (SK[k] == "H") { wt_context_unknown = 1; break }
+            if (SK[k] == "R") continue
+            raw = samecmd_trim(wt_join_redirs(segs[k], k))
+            # Inspect conditions and bodies. A conditional readonly may
+            # persist after the block. An export inside it can be skipped.
+            while (match(raw, /^(if|while|until|then|elif|else|do)([ \t]+|$)/)) {
+                keyword = substr(raw, 1, RLENGTH)
+                raw = substr(raw, RLENGTH + 1)
+                sub(/[ \t]+$/, "", keyword)
+                if (keyword == "if") wt_end[++wt_depth] = "fi"
+                else if (keyword == "while" || keyword == "until") wt_end[++wt_depth] = "done"
+                else if (!wt_depth || wt_end[wt_depth] != (keyword == "do" ? "done" : "fi")) {
+                    wt_context_unknown = 1
+                    break
+                }
+            }
+            if (wt_context_unknown) break
+            if (wt_depth && raw == wt_end[wt_depth]) { wt_depth--; continue }
+            if (wt_depth && raw == "") continue
             prior = _mktemp_strip_cmd_prefix(substr(raw, skip_assign_words(raw)))
             prefix = substr(raw, 1, length(raw) - length(prior))
             # A decorated command word can still name a declaration. Keep an
             # unknown command position opaque when proving ordinary scalars.
-            if (prior != "" && prior !~ /^\(\(/ && prior !~ /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/:+-]*([ \t]|$)/) {
+            if (prior != "" && prior !~ /^\(\(/ && prior !~ /^[A-Za-z0-9_.\/:][A-Za-z0-9_.\/:+-]*([ \t]|$)/ && \
+                prior !~ /^(declare|typeset|local|readonly|let)([<>]|&>)/) {
                 shell_words(prior, words, 0)
                 head = cmdword_static(words[1])
                 if (CMDW_UNKNOWN || head !~ /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/:+-]*$/) { wt_context_unknown = 1; break }
                 prior = head substr(prior, length(words[1]) + 1)
             }
-            if (SK[k] == "H") wt_context_unknown = 1
-            else if (prior ~ /^(declare|typeset|local|readonly|let)([ \t<>]|$)/ || prior ~ /^\(\(/) {
+            if (wt_depth || prior ~ /^(declare|typeset|local|readonly|let)([ \t<>]|&>|$)/ || prior ~ /^\(\(/) {
                 wt_context_unknown = (prefix !~ /^([A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.\/+:-]*[ \t]+)*$/ || \
-                                      SK[k + 1] == "R" || !wt_scalar_effect(prior, names))
-                if (!wt_context_unknown && prior ~ /^readonly([ \t]|$)/) {
+                                      !wt_scalar_effect(prior, names))
+                if (!wt_context_unknown && prior ~ /^readonly([ \t<>]|&>|$)/) {
                     for (v in names) wt_readonly[v] = 1
                 }
             } else if (samecmd_opens_compound(prior) || prior ~ /[()#`]/ || \
                        prior ~ /^(time|if|while|until|eval|source|\.|enable|alias|command|builtin|exec)([ \t<>]|$)/)
                 wt_context_unknown = 1
         }
-        return !wt_context_unknown && !(name in wt_readonly)
+        # Only the adoption of a new binding needs unconditional execution.
+        return !wt_context_unknown && (name == "" || !wt_depth) && !(name in wt_readonly)
     }
     # Ordinary assignment words and export/readonly operands have their own
     # value tracking. A literal assignment to a different name preserves the
@@ -11536,8 +11575,8 @@ extract_write_targets() {
         cmd = substr(cmd, prefix)
         if (cmd ~ /^(export|readonly)([ \t]|$)/) return 0
         if (cmd ~ /^\(\(/ || cmd ~ /^(declare|typeset|local|let)([ \t<>]|$)/) {
-            if (prefix != 1 || SK[i + 1] == "R") return 1
-            effect = wt_scalar_effect(cmd, names)
+            if (prefix != 1) return 1
+            effect = wt_scalar_effect(wt_join_redirs(cmd, i), names)
             if (effect == "read") return 0
             return (effect != "write" || (name in names) || !wt_plain_declaration_context(""))
         }
@@ -11590,7 +11629,7 @@ extract_write_targets() {
         for (last = nt; last >= j && T[last] == ""; last--) ;
         continued = (last >= j && T[last] ~ /^[0-9]*[<>]$/ && i < n && SK[i + 1] == "R")
         if (continued) sub(/[ \t]+$/, "", text)
-        for (k = i + 1; k <= n && SK[k] == "R"; k++) text = text "&" segs[k]
+        text = wt_join_redirs(text, i)
         m = shell_words(text, words, 0)
         plain = !SW_OPEN
         p = 1
@@ -11933,7 +11972,7 @@ extract_write_targets() {
         delete wt_on_success
         delete wt_binding_scope
         delete wt_readonly
-        wt_context_through = wt_context_unknown = 0
+        wt_context_through = wt_context_unknown = wt_depth = 0
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
