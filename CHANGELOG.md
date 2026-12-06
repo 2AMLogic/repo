@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **Worktree write confinement now checks unresolved directories below an ancestor of the main checkout or worktree root (#993).** The guard uses the literal prefix before the first shell expansion to judge both complete write targets and tokens cut short inside an expansion. A slash in a parameter default can put the expansion in a directory. A slash in a command argument can still be used to build a scratch filename. Leading tilde paths retain their previous treatment. The 44 cases for #993 cover ancestor and unrelated scratch directories, and the original #436 scratch-file assertion runs at its original path.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
