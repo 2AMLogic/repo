@@ -5757,6 +5757,25 @@ _wtc1017_scan_allow "write-confinement (repo#1017): scanner error with confineme
 _wtc1017_scan_deny "write-confinement (repo#1017): scanner error with confinement inactive still runs later guard checks" \
     "sql-delete-no-where" "DELETE FROM without WHERE" \
     scan "" 7 "echo x > /tmp/wtc-1017-ok.txt; sqlite3 app.db \"DELETE FROM users;\"" "$WTC_NOWT"
+# Interrupt delivery after the scanner has emitted a harmless record and
+# exited successfully. Reading part of the status line must count as failure.
+cat > "$WTC1017_SHIM_DIR/short-write.bash" <<'WTC1017_IO_EOF'
+printf() {
+    if [[ "${FUNCNAME[1]:-}" == _wt_stream_targets ]]; then
+        builtin printf 'status\0370'
+        return 1
+    fi
+    builtin printf "$@"
+}
+WTC1017_IO_EOF
+_wtc1017_scan_deny "write-confinement (repo#1017): incomplete delivery under active confinement denies" \
+    "$WTC1017_SCAN_TAG" "could not read the complete write-target list" \
+    scan "$WTC1017_BENIGN_REC" 0 "echo x > /dev/null" "$WTC_WT" \
+    "BASH_ENV=$WTC1017_SHIM_DIR/short-write.bash"
+_wtc1017_scan_deny "write-confinement (repo#1017): incomplete delivery with confinement inactive reaches the SQL guard" \
+    "sql-delete-no-where" "DELETE FROM without WHERE" \
+    scan "$WTC1017_BENIGN_REC" 0 'sqlite3 app.db "DELETE FROM users;" > /dev/null' "$WTC_NOWT" \
+    "BASH_ENV=$WTC1017_SHIM_DIR/short-write.bash"
 rm -rf "$WTC1017_SHIM_DIR"
 
 # ---- Toggle: guards.worktreeIsolation:false / REPO_GUARD_WORKTREE_ISOLATION=0

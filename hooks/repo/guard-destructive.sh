@@ -13105,33 +13105,64 @@ if worktree_isolation_guard_enabled && \
     # an ask nobody can answer stalls a headless session, and the remedy needs
     # no human.
     _WT_MAX_JUDGED_TARGETS=500
-    # Keep the scanner's own exit status before it can reach the hook-wide ERR
-    # trap (repo#988, repo#1017). Without the old `| head -20` pipe, a nonzero
-    # exit from extract_write_targets() would otherwise fire the ERR trap and
-    # exit 0 early, skipping both confinement and independent guards later in
-    # the hook. When confinement is active (managed worktree or valid pin), an
-    # incomplete scan fails closed with an explicit deny and any partial output
-    # is discarded. When confinement is inactive, WRITE_TARGETS is cleared so
-    # the loop is skipped and the remaining guard checks still run.
-    _wt_scan_status=0
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _wt_scan_status=$?
-    if [[ "$_wt_scan_status" -ne 0 ]]; then
-        WRITE_TARGETS=""
+    # Use a pipe because a large here-string can require a temporary file.
+    # Keep at most the ceiling plus its overflow record, but drain the scanner
+    # so its real exit status is available even if it fails after that point.
+    _wt_stream_targets() {
+        extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | LC_ALL=C sed $'s/^/target\037/'
+        # A path cannot supply the trailer because sed prefixes every data line.
+        # The trailer carries the scanner status followed by the sed status.
+        printf 'status\037%d\037%d\n' "${PIPESTATUS[@]}"
+    }
+
+    _wt_target_cwds=()
+    _wt_targets=()
+    _wt_scan_status=unknown
+    _wt_read_targets() {
+        local kind cwd target
+        while IFS=$'\037' read -r kind cwd target; do
+            case "$kind" in
+                target)
+                    if [[ -n "$target" && "${#_wt_targets[@]}" -le "$_WT_MAX_JUDGED_TARGETS" ]]; then
+                        _wt_target_cwds+=("$cwd")
+                        _wt_targets+=("$target")
+                    fi
+                    ;;
+                status)
+                    _wt_scan_status=$cwd
+                    [[ "$target" == 0 ]]
+                    return
+                    ;;
+                *) return 1 ;;
+            esac
+        done
+        return 1  # EOF or read error before the status trailer
+    }
+
+    # Keep redirection and pipeline errors out of the hook-wide ERR trap.
+    # Only judge records after both the scan and its delivery have completed.
+    _wt_delivery_ok=1
+    _wt_read_targets < <(_wt_stream_targets || :) || _wt_delivery_ok=0
+    if [[ "$_wt_scan_status" != 0 || "$_wt_delivery_ok" == 0 ]]; then
+        _wt_targets=()
         if _wt_isolation_in_play || _wt_pin_valid; then
+            if [[ "$_wt_delivery_ok" == 0 ]]; then
+                deny "BLOCKED: the guard could not read the complete write-target list. Worktree confinement is active, so the guard cannot allow this command. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-scan-failed" "$(_wt_confinement_context) scanExitStatus=${_wt_scan_status} deliveryFailed=1"
+            fi
             deny "BLOCKED: the guard's write-target scan failed (exit status ${_wt_scan_status}), so this guard cannot tell where this command's Bash write lands — it may target the main repository checkout ('${_WT_MAIN_ROOT}') or another session's worktree, and worktree confinement is active here (a Loom-managed worktree exists in this repository, or this session has an assigned worktree). A scan that did not finish is not a scan that found nothing to confine: it fails closed like every case this check cannot resolve (#4921, repo#988). The command itself was not judged. If this repeats, awk is missing or broken for the hook on this host — report it with the exit status above instead of retrying the write through another spelling. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-scan-failed" "$(_wt_confinement_context) scanExitStatus=${_wt_scan_status}"
         fi
     fi
-    _wt_judged=0
-    while IFS=$'\037' read -r _wcwd _wtarget; do
-        [[ -z "$_wtarget" ]] && continue
+
+    for _wt_index in "${!_wt_targets[@]}"; do
+        _wcwd=${_wt_target_cwds[_wt_index]}
+        _wtarget=${_wt_targets[_wt_index]}
 
         # The ceiling from the comment above. The gate is the union of the two
         # gates the denies below use (main-checkout denies need isolation in
         # play, the peer-worktree deny needs a valid pin): where neither holds,
         # the loop could not deny anything, so it stays fail open -- and stops
         # walking, which is the point of the ceiling.
-        _wt_judged=$((_wt_judged + 1))
-        if [[ "$_wt_judged" -gt "$_WT_MAX_JUDGED_TARGETS" ]]; then
+        if [[ "$_wt_index" -ge "$_WT_MAX_JUDGED_TARGETS" ]]; then
             if _wt_isolation_in_play || _wt_pin_valid; then
                 deny "BLOCKED: this command has more than ${_WT_MAX_JUDGED_TARGETS} Bash-tool write targets, more than this guard judges, so it cannot tell whether one of them lands in the main repository checkout ('${_WT_MAIN_ROOT}') or in another session's worktree, and worktree confinement is active here (a Loom-managed worktree exists in this repository, or this session has an assigned worktree). A check that did not finish is not a check that found nothing to confine: it fails closed (repo#1017). Split the command into smaller commands and run them one at a time; do NOT retry the whole thing through another spelling. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-too-many-targets" "$(_wt_confinement_context) writeTargetCeiling=${_WT_MAX_JUDGED_TARGETS}"
             fi
@@ -13515,7 +13546,7 @@ if worktree_isolation_guard_enabled && \
             fi
             deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir/touch/ln/install — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
         fi
-    done <<< "$WRITE_TARGETS"
+    done
 fi
 
 # =============================================================================
