@@ -7693,6 +7693,13 @@ mark_expandable_dollars() {
     _MARKED_TOKEN="$_SCANNED_TOKEN"
 }
 
+# Write targets retain the original command-substitution delimiters (#1015).
+# Mark live backticks as expansions in the classification copy too.
+mark_write_target_expansions() {
+    _scan_token_quoting "$1" $'\001' $'\001'
+    _MARKED_TOKEN="$_SCANNED_TOKEN"
+}
+
 # =============================================================================
 # strip_target_quoting() — shell-accurate quote removal + backslash
 # unescaping for the write-confinement absolute/relative classification
@@ -7981,6 +7988,7 @@ strip_target_quoting() {
 #
 #   $1  raw token (quote characters preserved verbatim, per qsplit's contract)
 #   $2  text substituted for each EXPANDABLE `$`; empty keeps the `$` literal
+#   $3  optional replacement for an expandable backtick
 #
 # Sets _SCANNED_TOKEN. Returns 0 when every quote was closed, 1 when the token
 # ended inside an unterminated quote (callers decide the fallback; no caller
@@ -7988,7 +7996,7 @@ strip_target_quoting() {
 # =============================================================================
 _SCANNED_TOKEN=""
 _scan_token_quoting() {
-    local tok="$1" dollar="$2"
+    local tok="$1" dollar="$2" backtick="${3:-}"
     # Named _stq_out (not "out") to avoid colliding, in shellcheck's
     # cross-function SC2178/SC2179 heuristic, with the unrelated `local -a
     # out=()` ARRAY in normalize_abs_path() elsewhere in this file — two
@@ -8015,7 +8023,9 @@ _scan_token_quoting() {
                 i=$((i + 1))
                 [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
             '$')
-                if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
+                _stq_out+="${dollar:-$c}" ;;
+            '`')
+                _stq_out+="${backtick:-$c}" ;;
             *)
                 _stq_out+="$c" ;;
         esac
@@ -11370,8 +11380,8 @@ extract_write_targets() {
     # The enclosing segment stays intact (no trailing `)` glued to inner paths,
     # no `;`/`|` inside `<(...)` tearing the outer segment), and each inner
     # body is judged as its own segment stream in the enclosing segment-s cwd
-    # and variable environment. Nested process substitutions stay verbatim
-    # inside `q_text[id]` and are extracted in turn when `id` is popped.
+    # and variable environment. A process substitution inside another process
+    # or command substitution is extracted when its parent body is processed.
     #
     # Quoting rules follow bash: `<(` / `>(` is live ONLY when unquoted at its
     # own shell level (top level, or inside an unquoted region of `$(...)`,
@@ -11451,7 +11461,7 @@ extract_write_targets() {
                 }
                 if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
                     dep++; kind[dep] = "S"; qs[dep] = ""
-                    if (ps_dep == 0) {
+                    if (dep == 1) {
                         out = out substr(s, out_start, i - out_start)
                         ps_dep = dep
                         ps_op = c
@@ -11553,9 +11563,9 @@ extract_write_targets() {
                 q_cwd[id] = UNK
                 q_vm_n[id] = 0
                 cs_owned[id] = 1
-                # What the marker-s inner bytes stand for. An unclosed body
-                # stays in the outer stream behind the marker, so it adds none.
-                cs_orig[id] = (j <= n) ? q_text[id] : ""
+                # Save exactly the source replaced by the marker, including
+                # its delimiters. For an unclosed span only the opener moves.
+                cs_orig[id] = substr(s, i, (j <= n) ? j - i + 1 : oplen)
                 out = out substr(s, out_start, i - out_start) "$(" CSMARK id CSMARK ")"
                 i = (j <= n) ? j + 1 : i + oplen
                 out_start = i
@@ -11590,9 +11600,9 @@ extract_write_targets() {
         if (!has_cs) return tok
         while (match(tok, CS_PATTERN)) {
             id = cs_id(tok)
-            orig = (id in cs_orig) ? cs_orig[id] : "..."
-            if (index(orig, "\n") || index(orig, SEP) || index(orig, sprintf("%c", 14))) orig = "..."
-            out = out substr(tok, 1, RSTART - 1) "$(" orig ")"
+            orig = (id in cs_orig) ? cs_orig[id] : "$(...)"
+            if (index(orig, "\n") || index(orig, SEP) || index(orig, sprintf("%c", 14))) orig = "$(...)"
+            out = out substr(tok, 1, RSTART - 1) orig
             tok = substr(tok, RSTART + RLENGTH)
         }
         return out tok
@@ -13247,7 +13257,7 @@ if worktree_isolation_guard_enabled && \
         # keep their existing treatment.
         # -------------------------------------------------------------
         if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
-            mark_expandable_dollars "$_wtarget"
+            mark_write_target_expansions "$_wtarget"
             if [[ "$_MARKED_TOKEN" != $'\001'* ]]; then
                 _wclassify="$_wtarget"
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
@@ -13318,8 +13328,8 @@ if worktree_isolation_guard_enabled && \
         # block, it only fires when a managed worktree actually exists for
         # this repo (_wt_isolation_in_play).
         # -------------------------------------------------------------
-        if [[ "$_wtarget" == *'$'* || "$_wcwd" == *'$'* ]]; then
-            mark_expandable_dollars "$_wtarget"
+        if [[ "$_wtarget$_wcwd" == *'$'* || "$_wtarget$_wcwd" == *'`'* ]]; then
+            mark_write_target_expansions "$_wtarget"
             _wmarked="$_MARKED_TOKEN"
             # The cwd itself can carry the unexpanded `$` instead of the
             # target (`cd $A && echo x > f.sh` — extract_write_targets threads
@@ -13328,7 +13338,7 @@ if worktree_isolation_guard_enabled && \
             # marks to itself, leaving every existing case byte-identical.
             _wmarkedcwd=""
             if [[ -n "$_wcwd" ]]; then
-                mark_expandable_dollars "$_wcwd"
+                mark_write_target_expansions "$_wcwd"
                 _wmarkedcwd="$_MARKED_TOKEN"
             fi
             if [[ "$_wmarked" == *$'\001'* || ( "$_wmarked" != /* && "$_wmarkedcwd" == *$'\001'* ) ]]; then

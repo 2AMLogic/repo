@@ -11083,6 +11083,10 @@ assert_deny_tag_target "#1015: a cd inside '<(...)' inside \$( ) denies naming t
     "worktree-write-confinement" "$_1015_EVIL"
 assert_allow "#1015: a nested body aimed at the worktree from the main cwd allows" \
     "echo \"\$(echo \"\$(cd $WTC1015_WT && echo x > ok.sh)\")\"" "$WTC1015_MAIN"
+assert_allow "#1015: a process substitution inherits the worktree cwd through its command substitution" \
+    "cd $WTC1015_WT && echo \"\$(cat <(touch report.txt))\"" "$WTC1015_MAIN"
+assert_allow "#1015: a nested output process substitution inherits its backtick caller's cd and variable" \
+    "echo \`cd $WTC1015_WT && name=report.txt; echo >(touch \"\$name\")\`" "$WTC1015_MAIN"
 
 # ---- (i) An unresolvable or conditional cd operand keeps failing closed: the
 # ---- body gets the same verdict the identical list gets at the top level.
@@ -11137,6 +11141,12 @@ assert_allow "#1015: an unterminated \$( before a /tmp write is left alone" \
 
 # ---- (k) The enclosing token is still judged whole: a quoted target that
 # ---- carries a substitution keeps its own text and its own verdict.
+_1015_literal='report-`label`.txt'
+assert_deny_tag_target "#1015: a single-quoted redirect filename keeps its literal backticks" \
+    "printf sample > '$_1015_literal'" "$WTC1015_MAIN" \
+    "worktree-write-confinement" "$WTC1015_MAIN/$_1015_literal"
+assert_deny_tag "#1015: a live backtick substitution used as the path root stays unresolved" \
+    'printf sample > "`pwd`/report.txt"' "$WTC1015_WT" "worktree-write-confinement-unresolved-var"
 assert_allow "#1015: a quoted /tmp target carrying an inner-cd substitution allows" \
     "echo hi > \"/tmp/out-\$(cd $WTC1015_MAIN && echo z).json\"" "$WTC1015_WT"
 assert_allow "#1015/#932: a glued input redirect after a command substitution consumes its input" \
@@ -11221,12 +11231,12 @@ if awk "$_1015_restore"'
         has_cs = 1
         a = "$(TAG17TAG)"
         b = "$(TAG18TAG)"
-        cs_orig[17] = b
-        cs_orig[18] = "label"
+        cs_orig[17] = "$(" b ")"
+        cs_orig[18] = "$(label)"
         if (cs_restore(a) != "$(" b ")") exit 1
-        cs_orig[18] = a
+        cs_orig[18] = "$(" a ")"
         if (cs_restore(a b) != "$(" b ")$(" a ")") exit 1
-        cs_orig[17] = a
+        cs_orig[17] = "$(" a ")"
         if (cs_restore(a) != "$(" a ")") exit 1
     }' </dev/null; then
     PASS=$((PASS + 1))
