@@ -10872,6 +10872,11 @@ fi
 # (phantom `<repo>/<` targets on `tee f < in`) and, for `cp`/`mv` — whose
 # destination is the LAST non-flag token — a false ALLOW where a trailing
 # `< in` displaced the real destination. See the inline comment at the scan.
+# A heredoc / here-string operator (`<<`, `<<-`, `<<<`; bare or attached to
+# its delimiter / word, optionally fd-prefixed) is excluded the same way
+# (repo#917): the heredoc machinery masks only the BODY, so the opener token
+# otherwise reached these loops as an operand -- both the false DENY and,
+# for every last-operand idiom (cp/mv, ln/install), the false ALLOW.
 #
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
@@ -11615,11 +11620,29 @@ extract_write_targets() {
             #   `</tmp/in`  (attached, optionally fd-prefixed) consumes only
             #               itself.
             #
+            # HEREDOC / HERE-STRING OPERATORS ARE EXCLUDED THE SAME WAY
+            # (repo#917). `<<` / `<<-` / `<<<` feed stdin too, so neither the
+            # operator nor its delimiter / word is ever a write-target
+            # operand. mask_heredoc_bodies_selective() masks only the BODY:
+            # the opener token survives into toks[], the `[^<]` guard below
+            # used to refuse it, and the loops read it as one of their own
+            # operands -- a false DENY (phantom `<checkout>/<<BODY` on
+            # `tee /tmp/f.md <<BODY`), and for the last-operand idioms
+            # (cp/mv, ln/install) a false ALLOW: a trailing opener displaced
+            # the REAL destination (`cp /tmp/a <main>/p.sh <<EOF`).
+            #   `<<` / `<<-` / `<<<` (bare, optionally fd-prefixed) consume the
+            #               NEXT non-empty token (the delimiter / word).
+            #   `<<WORD` / `<<-WORD` / `<<<word`, delimiter bare or quoted
+            #               (attached, optionally fd-prefixed), consume only
+            #               themselves.
+            # Bare forms are tested FIRST: a lone `<<<` would otherwise
+            # satisfy the attached pattern and leave its word to be scanned.
+            #
             # QUOTE AWARENESS COMES FREE, no mask_gt()-style parallel
             # tokenization needed: qsplit() preserves quote characters
             # VERBATIM in toks[] and mask_ws() guarantees a quoted span never
             # spans two tokens, so a quoted/escaped literal filename that
-            # merely BEGINS with `<` (single-quoted, double-quoted, or
+            # merely BEGINS with `<` or `<<` (single-quoted, double-quoted, or
             # backslash-escaped) starts its token with the quote/backslash
             # byte and can never match the anchored patterns here -- it stays
             # a scanned write target, opening no new escape vector, which is
@@ -11628,22 +11651,24 @@ extract_write_targets() {
             # MID-token inside a quoted span; these patterns only ever look at
             # the first bytes of a token, so that case cannot arise.)
             #
-            # Deliberately NOT matched: `<<`, `<<-`, `<<<`. Those are heredoc
-            # /herestring operators handled separately by the pre-tokenization
-            # heredoc machinery above (mask_heredoc_bodies_selective) and by
-            # #5232/#5233; the `[^<]` guard below keeps this fix strictly
-            # disjoint from that one.
+            # Deliberately NOT matched (repo#917): an opener glued to the END
+            # of a real operand (`tee x<<EOF`). The whole word stays a
+            # scanned target -- the operand plus the opener bytes, judged on
+            # the leading bytes of that operand -- so that spelling costs at
+            # most a false deny and never hides the operand; splitting it
+            # would need a quote-aware `<` mask, since a `<<` inside a quoted
+            # filename is literal data.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
-                if (toks[j] ~ /^[0-9]*<$/) {
+                if (toks[j] ~ /^[0-9]*(<|<<-?|<<<)$/) {
                     stdin_redir[j] = 1
                     for (k = j + 1; k <= m; k++) {
                         if (toks[k] == "") continue
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (toks[j] ~ /^[0-9]*<[^<]/) {
+                } else if (toks[j] ~ /^[0-9]*<[^<]/ || toks[j] ~ /^[0-9]*<<[^ \t]/) {
                     stdin_redir[j] = 1
                 }
             }
