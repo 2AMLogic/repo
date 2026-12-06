@@ -11118,6 +11118,42 @@ _977_assert_logged "#977: gh release delete scan: 300 live openers keep their co
 _977_assert_logged "#977: gh release delete scan: 2,000 live openers deny on the budget" \
     "$(_977_live 2000 ' ; gh release "delete" v1.0')" "$WTC977_WT" "deny parse-budget-exhausted"
 
+# Inject scanner statuses at the awk boundary while the hook runs its normal
+# dispatch and error handlers. The write stream exceeds a pipe's capacity so
+# an early reader exit is visible.
+_977_scanner_stub="$_977_cc_base/scanner.bash"
+cat >"$_977_scanner_stub" <<'EOF'
+awk() {
+    case "${FUNCNAME[1]}" in
+        cargo_clean_scope_match|docker_rm_volumes_ask)
+            [[ "${TEST_CARGO_SCAN_ERROR_977:-}" == 1 ]] && return 2
+            echo "Unexpected call to ${FUNCNAME[1]}" >&2
+            return 3 ;;
+        extract_write_targets)
+            command awk 'BEGIN {
+                for (i = 1; i <= 65536; i++) printf "/tmp\037sample-target-%d\n", i
+                exit 3
+            }' ;;
+        *) command awk "$@" ;;
+    esac
+}
+EOF
+BASH_ENV="$_977_scanner_stub" TEST_CARGO_SCAN_ERROR_977=1 assert_deny_tag \
+    "#977: an unexpected Cargo scan error denies a pending IAM confirmation" \
+    "aws iam delete-user --generate-cli-skeleton input ; cargo clean --help" "$_977_cc_repo" \
+    "cloud-delete-incomplete-scan"
+BASH_ENV="$_977_scanner_stub" REPO_GUARD_CARGO_CLEAN=0 assert_allow_silent \
+    "#977: disabled Cargo scope rule skips its scanner" "cargo clean --help" "$_977_cc_repo"
+BASH_ENV="$_977_scanner_stub" GIT_CEILING_DIRECTORIES="$_977_cc_base" assert_allow_silent \
+    "#977: outside a repository Cargo scope scanning is inapplicable" "cargo clean --help" "$_977_cc_base/emptyhome"
+BASH_ENV="$_977_scanner_stub" REPO_GUARD_CLOUD=0 assert_allow_silent \
+    "#977: disabled Docker confirmation skips its scanner" "docker rm --help" "$_977_cc_repo"
+BASH_ENV="$_977_scanner_stub" assert_deny_tag "#977: confinement receives a late write-target budget error" \
+    "echo sample > sample.txt" "$WTC977_WT" "parse-budget-exhausted"
+_977_env=(BASH_ENV="$_977_scanner_stub" REPO_GUARD_MOUNTS_FILE="$_977_mounts" CARGO_HOME="$_977_cargo_home" REPO_GUARD_WORKTREE_ISOLATION=0)
+_977_assert_logged "#977: the tmpfs config check receives a late write-target budget error" \
+    "echo 'target-dir = \"/tmp/sample\"' >> .cargo/config.toml" "$_977_cc_repo" "deny parse-budget-exhausted"
+
 rm -rf "$_977_cc_base" "$_977_cargo_home"
 rm -f "$_977_mounts"
 echo ""

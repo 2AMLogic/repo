@@ -263,11 +263,14 @@ _PENDING_IAM_DELETE_TAG=""
 
 # An unexpected error normally allows the command to avoid hook-error retry loops.
 # Fail closed if the scan stops before offering a pending IAM confirmation.
-trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"
-      if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
-          deny "BLOCKED: could not finish checking a command that needs confirmation (IAM credential deletion: aws iam delete)" "cloud-delete-incomplete-scan"
-      fi
-      exit 0' ERR
+handle_hook_error() {
+    log_hook_error "$1"
+    if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
+        deny "BLOCKED: could not finish checking a command that needs confirmation (IAM credential deletion: aws iam delete)" "cloud-delete-incomplete-scan"
+    fi
+    exit 0
+}
+trap 'handle_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"' ERR
 
 # Read the hook input even when the submitted shell's PATH omits cat.
 INPUT=$(command -p cat 2>/dev/null) || INPUT=""
@@ -1043,11 +1046,8 @@ primary_checkout_mutation_guard_enabled() {
 }
 
 # =============================================================================
-# Mirrors sql_guard_enabled() exactly: cached in _CLOUD_GUARD_CACHE, invoked
-# LAZILY only after a cloud pattern has already matched so the jq config read
-# never touches the hot path for non-cloud commands. The config read is
-# best-effort: any parse failure falls through to guard-ON. Resolution
-# mechanics shared via guard_toggle_enabled() above.
+# Cache the cloud toggle after a cloud pattern matches or the Docker scanner's
+# prefilter selects a candidate. A config parse failure defaults to guard-ON.
 # =============================================================================
 _CLOUD_GUARD_CACHE=""
 cloud_guard_enabled() {
@@ -5875,8 +5875,7 @@ deny() {
 
 # Exit status every awk program that runs subst_heads() uses for "the parser
 # spent its work budget" (repo#977; HEAD_BUDGET in subst_heads()). Deliberately
-# distinct from awk's own error exits (1, 2) and from a SIGPIPE death (141)
-# when `head` has stopped reading, neither of which is a budget report.
+# distinct from awk's own error exits (1, 2).
 _HEAD_BUDGET_RC=3
 
 # Deny for a scan that did not finish — the write-target scan, the cargo-clean
@@ -12990,10 +12989,10 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    # `set -o pipefail`, scoped to the substitution, lets the exit status of
-    # the awk inside extract_write_targets() be seen past `head` (repo#977).
+    # Keep the first 20 targets but drain the stream so a later budget error
+    # reaches this caller through pipefail (repo#977).
     _wt_head_budget_rc=0
-    WRITE_TARGETS=$(set -o pipefail; extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20) || _wt_head_budget_rc=$?
+    WRITE_TARGETS=$(set -o pipefail; extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | sed -n '1,20p') || _wt_head_budget_rc=$?
     if [[ "$_wt_head_budget_rc" -eq "$_HEAD_BUDGET_RC" ]]; then
         deny_parse_budget_exhausted "$(_wt_confinement_context)"
     fi
@@ -14064,14 +14063,9 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
            printf '%s' "$COMMAND_NO_COMMENT" | grep -qE '(\.cargo/config(\.toml)?|config\.toml)'; then
             _TMPFS_CARGO_CONFIG_WRITE=""
             _tmpfs_head_budget_rc=0
-            # `set -o pipefail`, scoped to the substitution, as at the
-            # worktree-confinement call site: the awk's own status must be
-            # visible past `head` (repo#977). The captured targets are NOT
-            # dropped on another non-zero status the way the bare `|| ""` used
-            # to: with pipefail that set now includes awk's SIGPIPE exit once
-            # `head` has taken its 20 lines, and those lines are the scan's
-            # real answer.
-            _TMPFS_WRITE_TARGETS="$(set -o pipefail; extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | head -20)" || _tmpfs_head_budget_rc=$?
+            # Drain past target 20 for the scanner's final status, as in the
+            # worktree-confinement check.
+            _TMPFS_WRITE_TARGETS="$(set -o pipefail; extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | sed -n '1,20p')" || _tmpfs_head_budget_rc=$?
             if [[ "$_tmpfs_head_budget_rc" -eq "$_HEAD_BUDGET_RC" ]]; then
                 _TMPFS_WRITE_TARGETS=""
                 deny_parse_budget_exhausted "tmpfsBase=${_TMPFS_BASE} repoRoot=${REPO_ROOT} cwd=${CWD}"
@@ -14981,22 +14975,17 @@ cargo_clean_effective_target_dir() {
 # Prefilter allows any run of option-like words (`+stable`, `--quiet`,
 # `--color never`) between `cargo` and `clean`; the awk parser above makes the
 # exact decision.
-if [[ "$COMMAND_ASK_SCAN" == *cargo* && "$COMMAND_ASK_SCAN" == *clean* ]] && \
-   printf '%s' "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|(`[:space:]])cargo([[:space:]]+[^[:space:];&|]+)*[[:space:]]+clean'; then
-    # repo#977: the scope scan exits with the parser budget status when it
-    # cannot finish. That is an explicit deny — an empty match here would
-    # allow the clean. Any other failure keeps the ERR trap's fail-open and
-    # its error-log entry.
+if [[ -n "$REPO_ROOT" && "$COMMAND_ASK_SCAN" == *cargo* && "$COMMAND_ASK_SCAN" == *clean* ]] && \
+   printf '%s' "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|(`[:space:]])cargo([[:space:]]+[^[:space:];&|]+)*[[:space:]]+clean' && \
+   cargo_clean_guard_enabled; then
     _cargo_clean_rc=0
     _CARGO_CLEAN_MATCH=$(cargo_clean_scope_match "$COMMAND_ASK_SCAN") || _cargo_clean_rc=$?
     if [[ "$_cargo_clean_rc" -eq "$_HEAD_BUDGET_RC" ]]; then
-        _CARGO_CLEAN_MATCH=""
         deny_parse_budget_exhausted "repoRoot=${REPO_ROOT} cwd=${CWD}"
     elif [[ "$_cargo_clean_rc" -ne 0 ]]; then
-        _CARGO_CLEAN_MATCH=""
-        log_hook_error "cargo_clean_scope_match failed (exit=${_cargo_clean_rc})"
+        handle_hook_error "cargo_clean_scope_match failed (exit=${_cargo_clean_rc})"
     fi
-    if [[ -n "$_CARGO_CLEAN_MATCH" ]] && [[ -n "$REPO_ROOT" ]] && cargo_clean_guard_enabled; then
+    if [[ -n "$_CARGO_CLEAN_MATCH" ]]; then
         while IFS=$'\t' read -r _cc_env _cc_cli; do
             [[ -n "$_cc_env$_cc_cli" ]] || continue
             _cc_env="${_cc_env#x}"; _cc_cli="${_cc_cli#x}"
@@ -18099,9 +18088,8 @@ fi
 # CLOUD CLI ASK patterns — gated by the cloud CLI guard toggle
 #
 # Kept separate from ASK_PATTERNS so cloud-dev repos can opt out
-# (guards.cloudCli:false / LOOM_GUARD_CLOUD=0). cloud_guard_enabled() is
-# consulted only AFTER a cloud pattern matches, so the config read stays off the
-# hot path for non-cloud commands (mirrors the SQL DDL block above).
+# (guards.cloudCli:false / LOOM_GUARD_CLOUD=0). The toggle gates both the
+# pattern-based asks and the parsed Docker volume check below.
 #
 # The aws entries are VERB-ANCHORED (case-sensitive ERE against the
 # comment-stripped command): only mutating subcommands match, never read-only
@@ -18267,7 +18255,7 @@ if [[ "$COMMAND_ASK_SCAN" == *"aws "* || "$COMMAND_ASK_SCAN" == *"docker "* ]]; 
         fi
     done
 fi
-if [[ "$COMMAND_ASK_SCAN" == *"docker"* || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; then
+if [[ "$COMMAND_ASK_SCAN" == *"docker"* || "$COMMAND_ASK_SCAN" == *"\$'"* ]] && cloud_guard_enabled; then
     # repo#977: the scan exits with the parser budget status when it cannot
     # finish — an explicit deny, never the plain-grep fallback below.
     _docker_rm_rc=0
@@ -18281,7 +18269,7 @@ if [[ "$COMMAND_ASK_SCAN" == *"docker"* || "$COMMAND_ASK_SCAN" == *"\$'"* ]]; th
             _DOCKER_RM_ASK="docker rm"
         fi
     fi
-    if [[ -n "$_DOCKER_RM_ASK" ]] && cloud_guard_enabled; then
+    if [[ -n "$_DOCKER_RM_ASK" ]]; then
         ask "Command requires confirmation: $COMMAND (set guards.cloudCli:false in .claude/skills/repo/config.json if this repo manages cloud infra as a first-class workflow)" "cloud-cli:$_DOCKER_RM_ASK"
     fi
 fi
