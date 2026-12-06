@@ -10801,6 +10801,209 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1028: an apostrophe in a nested double-quoted string of a closed \$( ) no longer hides the rest of the command ---${NC}"
+# =========================================================================
+#
+# mask_ws()/mask_gt() masked the segmented buffer as ONE flat quote sequence,
+# with no notion of a shell level. qsplit() had already cut
+#     echo "$(echo "it's")" ; cp /tmp/src.txt <main>/e.sh
+# into the right two segments, but the masking walk read the inner `"` as the
+# OUTER close and the apostrophe as the opener of a single-quoted run nothing
+# ever closes -- so every space from there to the end of the buffer was masked
+# as quoted data, `cp` never became a command word, and bash wrote into the
+# main checkout (ALLOW). mask_gt() walked the same way, so the `>` and `tee`
+# spellings allowed too. Both passes now read the quoting per shell level
+# (quote_modes()): a `$( )`/backtick substitution starts a fresh parse and its
+# close resumes the enclosing quote, and a substitution inside a quoted word
+# stays one opaque token. A buffer that ends unbalanced is intersected with
+# the old flat walk, so nothing the old walk exposed is lost (repo#436).
+read -r WTC1028_MAIN WTC1028_WT <<< "$(make_wt_confinement_repo)"
+
+# ---- (a) The reported rows: every write idiom after the closed substitution
+# ---- denies with worktree-write-confinement and names the exact path.
+assert_deny_tag_target "#1028: apostrophe in nested DQ of a closed \$( ), then ; cp into main denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: same shape, then ; echo x > into main denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; echo x > $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: same shape, then ; echo x | tee into main denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; echo x | tee $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: V=\"\$(echo \"a'b\")\" assignment, then ; cp into main denies naming the path" \
+    "V=\"\$(echo \"a'b\")\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: git commit -m \"\$(echo \"it's\")\", then ; cp into main denies naming the path" \
+    "git commit -m \"\$(echo \"it's\")\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: two apostrophes in the outer string, then ; cp into main denies naming the path" \
+    "echo \"\$(echo \"it's\") ; don't\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+# Every row is a shape bash really parses, so each deny guards an executable
+# write (contrast the unparseable #130 KNOWN LIMIT family).
+assert_shell_accepts "#1028: the nested-apostrophe \$( ) shape is real bash" \
+    "echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt /dev/null"
+assert_shell_accepts "#1028: the two-apostrophe variant is real bash" \
+    "echo \"\$(echo \"it's\") ; don't\" ; cp /tmp/src.txt /dev/null"
+
+# ---- (b) The four controls keep denying, exactly as before.
+assert_deny_tag_target "#1028 control: no apostrophe in the nested string still denies" \
+    "echo \"\$(echo \"its\")\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028 control: apostrophe without a \$( ) still denies" \
+    "echo \"it's\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028 control: apostrophe in an UNQUOTED \$( ) still denies" \
+    "X=\$(echo \"a'b\") ; echo x > $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028 control: bare cp into main still denies" \
+    "cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+
+# ---- (c) The same leak behind every other idiom, separator and placement:
+# ---- once the tail is tokenized, each write idiom is exposed the ordinary way.
+assert_deny_tag_target "#1028: >> after the shape denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; echo x >> $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: 2> after the shape denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; echo x 2> $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: sed -i after the shape denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; sed -i s/a/b/ $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: mv after the shape denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; mv /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: touch after the shape denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; touch $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: mkdir after the shape denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; mkdir $WTC1028_MAIN/d" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/d"
+assert_deny_tag_target "#1028: && instead of ; denies naming the path" \
+    "echo \"\$(echo \"it's\")\" && cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: || instead of ; denies naming the path" \
+    "echo \"\$(echo \"it's\")\" || cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: | into tee instead of ; denies naming the path" \
+    "echo \"\$(echo \"it's\")\" | tee $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: backtick substitution with the nested apostrophe denies naming the path" \
+    "echo \"\`echo \"it's\"\`\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: text on both sides of the substitution denies naming the path" \
+    "echo \"a \$(echo \"it's\") b\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: an assignment before the segment denies naming the path" \
+    "X=y; echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: a newline as the separator denies naming the path" \
+    "echo \"\$(echo \"it's\")\"
+cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_deny_tag_target "#1028: the shape nested twice still denies (parity realigned before; not a regression)" \
+    "echo \"\$(echo \"\$(echo \"it's\")\")\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+# The same leak with the OUTER substitution unquoted: its nested string still
+# left the flat walk inside a single-quoted run.
+assert_deny_tag_target "#1028: unquoted \$( ) wrapping the nested-apostrophe string denies naming the path" \
+    "X=\$(echo \"\$(echo \"it's\")\") ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+# A separator INSIDE the closed substitution does not bring the tail back.
+assert_deny_tag_target "#1028: a ; inside the closed substitution before the write denies naming the path" \
+    "echo \"\$(echo \"it's\" ; id)\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+# cd tracking still sees its argument and the later relative write.
+assert_deny_tag_target "#1028: relative write after cd <main> denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; cd $WTC1028_MAIN && cp /tmp/src.txt ./y" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/y"
+# Quoted targets keep their token integrity: the space inside the quotes is
+# still masked, so the target is one token and is named whole.
+assert_deny_tag_target "#1028: quoted main-checkout target with a space stays one token and denies naming it" \
+    "echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt \"$WTC1028_MAIN/a b\"" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/a b"
+assert_deny_tag_target "#1028: quoted redirect target after the shape denies naming the path" \
+    "echo \"\$(echo \"it's\")\" ; echo x > \"$WTC1028_MAIN/e.sh\"" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+
+# ---- (d) No new false positive: a write that stays inside the worktree or
+# ---- outside the repo still allows once the tail is seen for what it is.
+assert_allow "#1028: relative write in the worktree after the shape still allows" \
+    "echo \"\$(echo \"it's\")\" ; echo x > out.log" "$WTC1028_WT"
+assert_allow "#1028: relative cp in the worktree after the shape still allows" \
+    "echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt ./ok.sh" "$WTC1028_WT"
+assert_allow "#1028: /tmp write after the shape still allows" \
+    "echo \"\$(echo \"it's\")\" ; echo x > /tmp/loom-1028-ok.txt" "$WTC1028_WT"
+assert_allow "#1028: worktree target with a quoted space still allows" \
+    "echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt \"$WTC1028_WT/ok file\"" "$WTC1028_WT"
+assert_allow "#1028: /tmp target with a quoted space still allows" \
+    "echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt \"/tmp/loom-1028/ok file\"" "$WTC1028_WT"
+
+# ---- (e) No new false positive: quoted DATA after the shape is still data.
+# ---- The flat walk also mis-read live quoting in the other direction -- from
+# ---- the main checkout `echo 'a > b'` after the shape false-denied on a
+# ---- phantom redirect -- so these pin the corrected reading from both cwds.
+assert_allow "#1028: \"a > b\" after the shape is still quoted data (worktree cwd)" \
+    "echo \"\$(echo \"it's\")\" ; echo \"a > b\"" "$WTC1028_WT"
+assert_allow "#1028: \"a > b\" after the shape is still quoted data (main cwd)" \
+    "echo \"\$(echo \"it's\")\" ; echo \"a > b\"" "$WTC1028_MAIN"
+assert_allow "#1028: 'a > b' after the shape is still quoted data (main cwd; used to false-deny)" \
+    "echo \"\$(echo \"it's\")\" ; echo 'a > b'" "$WTC1028_MAIN"
+assert_allow "#1028: -m \"x > y\" after the shape is still quoted data" \
+    "git commit -m \"\$(echo \"it's\")\" ; echo \"x > y\"" "$WTC1028_MAIN"
+# A `$( )` between single quotes is literal text to bash: the quoted target
+# stays ONE token, as it was before this change.
+assert_allow "#1028: a single-quoted \$( ) is literal: '/tmp/a \$(b c)' stays one token" \
+    "echo x > '/tmp/a \$(b c)'" "$WTC1028_MAIN"
+# A substitution inside a double-quoted target is opaque to the outer shell:
+# the target stays ONE token (the #436 token-integrity property), so the
+# unexpanded `$( )` sits in a /tmp-prefixed path and still allows.
+assert_allow "#1028: a double-quoted target keeps its substitution in one token" \
+    "echo x > \"/tmp/a \$(echo b c) d\"" "$WTC1028_MAIN"
+assert_allow "#1028: #436 shape with spaces around the pipe stays one token" \
+    "git log > \"/tmp/out-\$(echo \$F | tr -d x).json\"" "$WTC1028_MAIN"
+# Substitution on an earlier line: later lines are segmented and tokenized.
+assert_allow "#1028: the shape on its own line, then an ordinary read-only command, allows" \
+    "echo \"\$(echo \"it's\")\"
+git status --short" "$WTC1028_WT"
+
+# ---- (f) The other mask_ws() consumers keep reading their operands whole:
+# ---- a cd / -C operand built from a substitution is unresolvable, so stash
+# ---- scope asks instead of judging the stash against the session cwd.
+assert_ask "#1028: cd \"\$(echo \"it's\")\" before a stash operation still asks (scope unresolved)" \
+    "cd \"\$(echo \"it's\")\" && git stash pop" "$WTC1028_WT"
+assert_ask "#1028: git -C \"\$(echo \"it's\")\" stash pop asks (operand seen whole; was a silent allow)" \
+    "git -C \"\$(echo \"it's\")\" stash pop" "$WTC1028_WT"
+
+# ---- (g) The per-level walk must not swing the other way. A quoted
+# ---- substitution that never closes -- or a `$(` between single quotes,
+# ---- which bash reads as literal text -- ends with its enclosing quote, so a
+# ---- LATER line is still live code and still denied. (An earlier cut of this
+# ---- fix held the rest of the buffer as data and allowed all three.)
+assert_deny_tag_target "#1028: a single-quoted \$(a is literal; the next line's touch into main denies naming it" \
+    "echo '\$(a'
+touch $WTC1028_MAIN/t" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/t"
+assert_deny_tag_target "#1028: a backslash-quote inside the \$( ) body; the next line's touch into main denies naming it" \
+    "echo \"\$(echo 'a\\' ; id)\"
+touch $WTC1028_MAIN/t" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/t"
+# A later construct the walk cannot balance (an ANSI-C string) must not hand
+# the whole buffer back to the flat walk: the earlier write stays exposed.
+assert_deny_tag_target "#1028: an unbalanced tail does not re-hide the write before it" \
+    "echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt $WTC1028_MAIN/e.sh ; echo \$'a\\''" "$WTC1028_WT" \
+    "worktree-write-confinement" "$WTC1028_MAIN/e.sh"
+assert_shell_accepts "#1028: the unclosed-body newline shape is real bash" \
+    "echo \"\$(echo 'a\\' ; id)\"
+touch /dev/null"
+assert_shell_accepts "#1028: the ANSI-C tail shape is real bash" \
+    "echo \"\$(echo \"it's\")\" ; cp /tmp/src.txt /dev/null ; echo \$'a\\''"
+
+rm -rf "$WTC1028_MAIN"
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
