@@ -4828,10 +4828,12 @@ strip_literal_text() {
 #   - A quoted span is redacted ONLY when it carries no command substitution /
 #     backtick opener (`$(` or a backtick), so a smuggled `echo "$(<payload>)"`
 #     keeps its payload intact and still hard-denies.
-#   - The `echo '<payload>' | sh` shape (data PIPED into a shell that WOULD
+#   - The `echo '<payload>' | sh` shape (data PIPED into a program that WOULD
 #     execute it) is handled by the command_has_shell_segment() gate at the call
-#     site, which skips this redaction entirely whenever any pipeline segment's
-#     command word is a shell — so the raw scan still sees and blocks the payload.
+#     site, which skips this redaction entirely whenever a segment could
+#     consume the data — a shell or xargs/parallel anywhere, or an unlisted
+#     command after a piped sink (#1069) — so the raw scan still sees and
+#     blocks the payload.
 #
 # Single-pass quote-aware lexer. It deliberately does NOT reuse qsplit(), whose
 # `\n`-per-separator contract would conflate a real newline inside a multi-line
@@ -5498,16 +5500,22 @@ mask_catastrophic_comment_lines() {
     }'
 }
 
-# Return 0 (success) if ANY quote-aware segment's command word is a shell binary
-# (sh/bash/dash/zsh/ksh/csh/tcsh/fish/pwsh, with or without a leading path) OR a
-# pipeline consumer that can itself spawn a shell over its input (`xargs`,
-# `parallel`). GATES strip_datasink_literals(): when a shell could consume the
+# Gate for strip_datasink_literals(). Emits "yes" when the redaction must be
+# SKIPPED for $1 — some segment could EXECUTE the text it would hide — and
+# "no" only when every such route is provably inert. Two rules answer it, and
+# EITHER is enough to skip the (narrowing) redaction. Conservative by
+# construction: the worst case is a preserved false BLOCK, never a skipped
+# one. (The name predates the second rule; the tests and CHANGELOG cite it.)
+#
+# RULE 1 — ANY segment (repo#53, repo#429). A quote-aware segment whose command
+# word is a shell binary (sh/bash/dash/zsh/ksh/csh/tcsh/fish/pwsh, with or
+# without a leading path) OR a pipeline consumer that can itself spawn a shell
+# over its input (`xargs`, `parallel`). When a shell could consume the
 # command's data (e.g. `echo '<payload>' | sh`, or the same payload reached
 # through `echo '<payload>' | xargs -I{} sh -c '{}'`), the data-sink redaction
 # is skipped so the raw catastrophic scan still sees — and blocks — the
-# payload. Conservative by construction: a shell-or-shell-spawner ANYWHERE in
-# the command disables the (narrowing) redaction, so the worst case is a
-# preserved false BLOCK, never a skipped one.
+# payload. It stays now that RULE 2 covers every piped shell because it also
+# covers the UNPIPED route `echo '<payload>' > f; bash f`.
 #
 # `xargs`/`parallel` are matched UNCONDITIONALLY — regardless of what command
 # they themselves invoke — because `xargs <anything>` handed attacker-shaped
@@ -5519,41 +5527,120 @@ mask_catastrophic_comment_lines() {
 # redaction — a false DENY only if `<text>` itself matches ALWAYS_BLOCK, never
 # a missed catastrophic block.
 #
-# `guard-destructive.sh` (basename is not a bare shell/xargs/parallel word) is
-# deliberately NOT matched, so the guard's own `echo '<json>' | guard-destructive.sh`
-# self-test still redacts and no longer false-blocks (#53). Emits "yes"/"no".
+# RULE 2 — AFTER A DATA SINK (issue #1069). RULE 1 names the executors, and
+# every program it forgot counted as a safe pipe target: `echo '<payload>' |
+# ssh host`, `| sudo -s`, `| docker run -i img sh`, `| su -`, `| script` and
+# `| rlwrap sh` were redacted and ALLOWED although each one runs its standard
+# input as shell commands. Naming more executors only re-runs repo#429, so
+# this rule inverts the question. Once a pipe appears after a segment led by a
+# data sink — echo/printf, or a query sink (jq/grep/egrep/fgrep/rg/sed/awk,
+# whose program text an `s/x/<payload>/` arm or a `print "<payload>"` can put
+# on the pipe) — every LATER segment must be led by a word on the inert list
+# in the awk below: programs that read standard input and only print, filter
+# or count it. The list mirrors the one #1059 uses for the vendored guard
+# (`.loom/hooks/guard-destructive-generic.sh`), so the two pipe rules agree.
+# Anything unlisted — ssh, `sudo -s`, a variable, a bare `sudo`, an unknown
+# script — is not inert and the test fails closed. sed/awk/rg are sinks
+# upstream but NOT inert targets: each has an execution form (`e`, `system()`,
+# `--pre`), so `echo '<payload>' | sed 's/a/b/'` now stays visible to the raw
+# scan. That is the measured precision cost, and it is a false DENY, never a
+# skipped block.
+#
+# Deliberately whole-command from the sink onward, not the sink's own
+# pipeline. qsplit() keeps separators ACTIVE inside a substitution-bearing
+# quoted span (the #3679/#3755 floor), so the `;` in `echo '<payload>'
+# "$(id);x" | ssh host` arrives as a statement separator although the shell
+# never sees one — a reset taken there would wave the ssh through. The cost is
+# again only a false DENY: a quoted catastrophic phrase in a data sink plus
+# any later pipe with an unlisted command in its tail (`echo 'never rm -rf /';
+# ls | sort`) reaches the raw scan unredacted. Two things are NOT boundaries:
+# separator kind R (the ampersand of `2>&1`/`&>file`, which continues the same
+# command) and a raw newline inside a segment (the statement after it cannot
+# read the pipe). A `#` comment is not stripped on this path either, so
+# `echo '<payload>' # | ssh host` denies exactly as `# | sh` already did.
+#
+# `guard-destructive.sh` and `guard-destructive-generic.sh` are on the inert
+# list, so the guard's own `echo '<json>' | guard-destructive.sh` self-test
+# still redacts and no longer false-blocks (#53). Emits "yes"/"no".
 command_has_shell_segment() {
     # Every shell basename below ends in sh. Keep continued lines on the
-    # parser path in case a continuation joins pieces of a command word.
+    # parser path in case a continuation joins pieces of a command word. A
+    # pipe byte (even a quoted one) keeps RULE 2 on the parser path. ENQ is
+    # qsplit()'s QS_MARK segment prefix: one in the input could forge a
+    # boundary, so it fails closed.
     case "$1" in
-        *sh*|*xargs*|*parallel*|*$'\n'*) ;;
+        *$'\005'*) echo yes; return ;;
+        *"|"*|*sh*|*xargs*|*parallel*|*$'\n'*) ;;
         *) echo no; return ;;
     esac
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK"'
+    # Command word of one segment: leading VAR=val assignments, then a
+    # sudo/env wrapper, stripped so the REAL command word is classified. The
+    # required trailing [ \t]+ in the assignment pattern guarantees the loop
+    # makes progress. This also composes with xargs/parallel below: `sudo
+    # xargs …` / `env parallel …` are stripped down to the same bare word.
+    function seg_word(seg,    m, toks) {
+        sub(/^[ \t\n]+/, "", seg)
+        while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/)) { seg = substr(seg, RLENGTH + 1) }
+        sub(/^sudo[ \t]+/, "", seg)
+        sub(/^env[ \t]+/, "", seg)
+        sub(/^[ \t]+/, "", seg)
+        m = split(seg, toks, /[ \t]+/)
+        if (m == 0) return ""
+        sub(/.*\//, "", toks[1])   # basename only
+        return toks[1]
+    }
+    BEGIN {
+        QS_MARK = 1   # repo#601: qsplit() names the separator before each segment
+        MK = sprintf("%c", 5)
+        n = split("sh bash dash zsh ksh csh tcsh fish pwsh xargs parallel", wl, " ")
+        for (i = 1; i <= n; i++) shelled[wl[i]] = 1
+        n = split("echo printf jq grep egrep fgrep rg sed awk gawk mawk", wl, " ")
+        for (i = 1; i <= n; i++) sink[wl[i]] = 1
+        n = split("echo printf cat head tail wc jq grep egrep fgrep tee guard-destructive.sh guard-destructive-generic.sh", wl, " ")
+        for (i = 1; i <= n; i++) inert[wl[i]] = 1
+    }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         found = 0
-        s = qsplit(buf)   # quote-aware segmentation (#3755); separators -> \n
+        s = qsplit(buf)   # quote-aware segmentation (#3755); separators -> \n + kind
+        # RULE 1. Same segmentation as before QS_MARK: every newline qsplit()
+        # emitted starts a segment, prefix included, so a multi-line quoted
+        # span keeps contributing its interior lines exactly as it used to.
         n = split(s, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
-            sub(/^[ \t]+/, "", seg)
-            # Strip any run of leading VAR=val assignments, then a sudo/env wrapper,
-            # so the REAL command word is classified. The required trailing [ \t]+
-            # in the assignment pattern guarantees the loop makes progress. This
-            # also composes with xargs/parallel below: `sudo xargs …` / `env
-            # parallel …` are stripped down to the same bare command word.
-            while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/)) { seg = substr(seg, RLENGTH + 1) }
-            sub(/^sudo[ \t]+/, "", seg)
-            sub(/^env[ \t]+/, "", seg)
-            sub(/^[ \t]+/, "", seg)
-            m = split(seg, toks, /[ \t]+/)
-            if (m == 0) continue
-            w = toks[1]
-            sub(/.*\//, "", w)   # basename only
-            if (w == "sh" || w == "bash" || w == "dash" || w == "zsh" || \
-                w == "ksh" || w == "csh" || w == "tcsh" || w == "fish" || w == "pwsh" || \
-                w == "xargs" || w == "parallel") { found = 1 }
+            sub("^" MK "[A-Z]", "", seg)
+            w = seg_word(seg)
+            if (w in shelled) { found = 1 }
+        }
+        # RULE 2. One entry per boundary qsplit() emitted, keeping the kind
+        # letter in front of it, so a pipe (`|`, and the `|&` spelling), a
+        # statement separator and a redirection ampersand are told apart
+        # without a second lexer.
+        n = split(s, parts, MK)
+        m = 0
+        for (i = 1; i <= n; i++) {
+            k = ""
+            if (i > 1) { k = substr(parts[i], 1, 1); parts[i] = substr(parts[i], 2) }
+            if (k == "R") continue   # 2>&1 / &>file: the same command goes on
+            seg = parts[i]
+            sub(/^[ \t\n]+/, "", seg)
+            j = index(seg, "\n")
+            if (j > 0) seg = substr(seg, 1, j - 1)
+            m++
+            kind[m] = k
+            live[m] = (seg != "")
+            word[m] = seg_word(seg)
+        }
+        first = 0
+        for (i = 1; i <= m; i++) if (word[i] in sink) { first = i; break }
+        if (first) {
+            piped = 0
+            for (i = first + 1; i <= m; i++) if (kind[i] == "P") piped = 1
+            if (piped) for (i = first + 1; i <= m; i++) {
+                if (live[i] && !(word[i] in inert)) found = 1
+            }
         }
         print (found ? "yes" : "no")
     }'
@@ -5981,9 +6068,10 @@ fi
 # a dangerous string handed to echo/printf as inert DATA no longer trips the raw
 # scan (#53) — the meta false-positive that blocked guard self-tests and filing
 # this issue's heredoc body. Gated on echo/printf being present (off the hot
-# path otherwise) AND on NO shell segment existing: when data is piped into a
-# shell that would execute it (`echo '<payload>' | sh`), the redaction is skipped
-# so the raw scan still blocks the payload. `-c` wrappers (bash -c/sh -c) are
+# path otherwise) AND on command_has_shell_segment() answering "no": when data
+# is piped into anything that would execute it (`echo '<payload>' | sh`,
+# `| ssh host`), the redaction is skipped so the raw scan still blocks the
+# payload. `-c` wrappers (bash -c/sh -c) are
 # never data sinks, and `$(`/backtick spans are never redacted, so smuggling
 # still hard-denies.
 #
@@ -5997,7 +6085,8 @@ fi
 # them, because it also feeds two DENY-tier consumers whose subject IS a
 # grep/sed command word (the SQL DDL scan and extract_write_targets()'s write
 # confinement — see the consumer audit table at _POSITIONAL_MASK_NEVER above).
-# Same gate, same floor: a shell segment anywhere, or `$(`/backtick inside the
+# Same gate, same floor: a shell or xargs/parallel segment anywhere, an
+# unlisted command after a piped sink (#1069), or `$(`/backtick inside the
 # span, and nothing is redacted.
 #
 # ORDER (repo#434): this pass reads $COMMAND_NO_LITERAL_TEXT BEFORE
@@ -6167,9 +6256,9 @@ if [[ "$COMMAND_NO_COMMENT" == *"--body"* || "$COMMAND_NO_COMMENT" == *"--messag
 fi
 # Mirror the catastrophic tier's data-sink redaction (#53): an ask-phrase quoted
 # as inert echo/printf data (e.g. `echo 'run gh issue close 5 to clean up'`)
-# should not false-ask. Same shell-segment gate keeps `echo '<phrase>' | sh`
-# reaching the raw ask scan. Never feeds the catastrophic scan, so it can only
-# NARROW an ask, never miss a hard deny.
+# should not false-ask. Same gate keeps `echo '<phrase>' | sh` and
+# `| ssh host` reaching the raw ask scan. Never feeds the catastrophic scan, so
+# it can only NARROW an ask, never miss a hard deny.
 if [[ "$COMMAND_NO_COMMENT" == *"echo"* || "$COMMAND_NO_COMMENT" == *"printf"* ]] && \
    [[ "$(command_has_shell_segment "$COMMAND_NO_COMMENT")" == "no" ]]; then
     apply_scan_mask COMMAND_ASK_SCAN strip_datasink_literals

@@ -3199,6 +3199,115 @@ assert_deny "#53 safety: sh -c '<danger>' still denies (not a data sink)" \
 assert_deny "#53 safety: echo 'ok' | tee f ; <danger> still denies (separate segment)" \
     "echo 'ok' | tee f ; $_DS_DANGER"
 
+# --- NON-SHELL EXECUTORS OF STANDARD INPUT (#1069) ---------------------------
+# command_has_shell_segment() used to NAME the programs that execute piped
+# data (the shells, then xargs/parallel in #429) and treated every other pipe
+# target as safe. Each program below runs its standard input as shell commands
+# without being a shell, so the quoted phrase was redacted as inert data and
+# the command allowed. The gate now requires every segment after a piped data
+# sink to be led by a program that only reads its input; anything unlisted
+# keeps the phrase visible to the raw catastrophic scan.
+_SI_DANGER="rm -r""f /"
+
+assert_deny "#1069: echo '<danger>' | ssh myhost denies (a login shell reads stdin)" \
+    "echo '$_SI_DANGER' | ssh myhost"
+
+assert_deny "#1069: echo '<danger>' | sudo -s denies (the root shell reads stdin)" \
+    "echo '$_SI_DANGER' | sudo -s"
+
+assert_deny "#1069: echo '<danger>' | docker run -i alpine sh denies" \
+    "echo '$_SI_DANGER' | docker run -i alpine sh"
+
+assert_deny "#1069: echo '<danger>' | su - denies" \
+    "echo '$_SI_DANGER' | su -"
+
+assert_deny "#1069: echo '<danger>' | script -q /dev/null denies (script starts a shell on stdin)" \
+    "echo '$_SI_DANGER' | script -q /dev/null"
+
+assert_deny "#1069: echo '<danger>' | rlwrap sh denies" \
+    "echo '$_SI_DANGER' | rlwrap sh"
+
+# The same executors behind an inert stage, behind the bash `|&` spelling,
+# behind a `2>&1`, or reached with no command word at all.
+assert_deny "#1069: echo '<danger>' | cat | ssh myhost still denies (inert stage in front)" \
+    "echo '$_SI_DANGER' | cat | ssh myhost"
+
+assert_deny "#1069: echo '<danger>' |& ssh myhost denies (|& is a pipe too)" \
+    "echo '$_SI_DANGER' |& ssh myhost"
+
+assert_deny "#1069: echo '<danger>' 2>&1 | ssh myhost denies (2>&1 does not end the command)" \
+    "echo '$_SI_DANGER' 2>&1 | ssh myhost"
+
+assert_deny "#1069: echo '<danger>' | sudo denies (a bare sudo starts a shell)" \
+    "echo '$_SI_DANGER' | sudo"
+
+assert_deny "#1069: printf '<danger>' | ssh myhost denies (printf is a data sink too)" \
+    "printf '%s' '$_SI_DANGER' | ssh myhost"
+
+assert_deny "#1069: multi-line quoted danger piped into ssh still denies" \
+    "$(printf "echo 'line one\n%s\nline three' | ssh myhost" "$_SI_DANGER")"
+
+# A query sink is a source as well: its program text can reach the pipe.
+assert_deny "#1069: sed replacement carrying '<danger>' piped into ssh denies" \
+    "sed 's|x|$_SI_DANGER|' f.txt | ssh myhost"
+
+assert_deny "#1069: awk printing '<danger>' piped into ssh denies" \
+    "awk '{print \"$_SI_DANGER\"}' | ssh myhost"
+
+# The scope is whole-command from the sink onward ON PURPOSE: qsplit() keeps
+# separators active inside a substitution-bearing quoted span, so the `;`
+# below reaches the gate as a statement separator. Resetting there would let
+# the ssh through.
+assert_deny "#1069: a separator inside a live quoted span does not reset the gate" \
+    "echo '$_SI_DANGER' \"\$(id);x\" | ssh myhost"
+
+# ENQ is the separator prefix qsplit() emits for this gate. A forged one in
+# the command text could pose as a redirection ampersand (kind R, which is
+# not a boundary) and hide the command behind it, so it fails closed.
+assert_deny "#1069: an ENQ byte in the command fails closed" \
+    "$(printf "echo '%s' | \005Rssh myhost" "$_SI_DANGER")"
+
+# --- Controls: the shells and xargs/parallel stay denied (#53 / #429) ---
+
+assert_deny "#1069 control: echo '<danger>' | sh still denies" \
+    "echo '$_SI_DANGER' | sh"
+
+assert_deny "#1069 control: echo '<danger>' | bash still denies" \
+    "echo '$_SI_DANGER' | bash"
+
+assert_deny "#1069 control: echo '<danger>' | xargs still denies" \
+    "echo '$_SI_DANGER' | xargs"
+
+assert_deny "#1069 control: echo '<danger>' | xargs sh still denies" \
+    "echo '$_SI_DANGER' | xargs sh"
+
+# --- Precision: a pipe into a program that only READS its input still
+# --- redacts, and segments BEFORE the sink are not constrained.
+
+assert_allow "#1069: echo '<danger>' | cat still allows (inert pipe target)" \
+    "echo '$_SI_DANGER' | cat"
+
+assert_allow "#1069: echo '<danger>' | tee still allows (inert pipe target)" \
+    "echo '$_SI_DANGER' | tee /tmp/loom-1069-inert.txt"
+
+assert_allow "#1069: echo '<danger>' | grep x | wc -l still allows (inert chain)" \
+    "echo '$_SI_DANGER' | grep x | wc -l"
+
+assert_allow "#1069: cd /tmp && echo '<danger>' | head still allows (segments before the sink are free)" \
+    "cd /tmp && echo '$_SI_DANGER' | head"
+
+assert_allow "#1069: echo '<danger>' | cat 2>&1 still allows (2>&1 rejoins its command)" \
+    "echo '$_SI_DANGER' | cat 2>&1"
+
+assert_allow "#1069: ls | grep '<danger>' still allows (the sink is the last pipeline stage)" \
+    "ls | grep '$_SI_DANGER'"
+
+assert_allow "#1069: echo '<danger>' ; ls still allows (no pipe, so the new rule is not engaged)" \
+    "echo '$_SI_DANGER' ; ls"
+
+assert_allow "#1069: ordinary non-shell pipeline with no danger text still allows" \
+    "echo hello | sort | uniq"
+
 echo ""
 
 # =========================================================================
