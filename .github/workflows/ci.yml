@@ -226,3 +226,8 @@ jobs:
             head="$GROUP_HEAD_SHA"
           fi
           ./scripts/check-installed-surface-version-bump.sh --base "$base" --head "$head"
+
+      # VERSION must have a matching CHANGELOG.md heading (#769) — the same
+      # shape /repo:release Phase 1.5 checks. scripts/version.sh bump cuts it.
+      - name: Check CHANGELOG heading for VERSION
+        run: ./scripts/check-changelog-version.sh
