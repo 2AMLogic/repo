@@ -4604,6 +4604,13 @@ assert_allow "write-confinement (#1009): an ANSI-C target resolving into the wor
     "cp /tmp/src.txt \$'$WTC_WT/scratch.txt'" "$WTC_WT"
 assert_deny_tag "write-confinement (#1009): an ANSI-C escape this guard cannot decode fails closed" \
     "cp /tmp/src.txt \$'\x2fmain\q/evil.sh'" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+# Review of #1044: \u / \U are literal text in bash 3.2 and decoded in 4.2+, and a
+# decoded newline would be truncated by the line-oriented path normalizer, so
+# every spelling is unresolved (fail closed), never a guessed byte.
+for _esc in '\u0041' '\U00000041' '\n' '\x0a' '\012'; do
+    assert_deny_tag "write-confinement (#1044): ANSI-C escape $_esc is unresolved" \
+        "cp /tmp/src.txt \$'$WTC_WT/a${_esc}b/e.sh'" "$WTC_WT" "worktree-write-confinement-unresolved-var"
+done
 
 # repo#785: the inner command of a `>(...)` process substitution is still judged.
 assert_deny_tag "write-confinement (#785): '>(tee main/x)' still denies" \

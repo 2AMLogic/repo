@@ -8045,7 +8045,7 @@ _stq_ansi_escape() {
         b) _STQ_DEC=$'\b' ;;
         e|E) _STQ_DEC=$'\033' ;;
         f) _STQ_DEC=$'\f' ;;
-        n) _STQ_DEC=$'\n' ;;
+        n) ;;   # a newline cannot survive the line-oriented path code: unresolved
         r) _STQ_DEC=$'\r' ;;
         t) _STQ_DEC=$'\t' ;;
         v) _STQ_DEC=$'\v' ;;
@@ -8057,10 +8057,14 @@ _stq_ansi_escape() {
             _STQ_LEN=$_STQ_N ;;
         u|U)
             if [[ "$c" == u ]]; then max=4; else max=8; fi
+            # bash 3.2 (macOS) keeps \u / \U as literal text, bash 4.2+
+            # decodes them: not a fixed byte, so consume and leave unresolved.
             _stq_digits "$tok" $((i + 1)) "$max" 16
-            _STQ_LEN=$((1 + _STQ_N)) ;;
+            _STQ_LEN=$((1 + _STQ_N))
+            _STQ_VAL=-1 ;;
     esac
-    if [[ $_STQ_VAL -ge 1 && $_STQ_VAL -le 127 ]]; then
+    # 10 (LF) is excluded: normalize_abs_path reads line-wise and would truncate.
+    if [[ $_STQ_VAL -ge 1 && $_STQ_VAL -le 127 && $_STQ_VAL -ne 10 ]]; then
         printf -v _STQ_DEC '%03o' "$_STQ_VAL"
         printf -v _STQ_DEC '%b' "\\$_STQ_DEC"
     fi
@@ -8268,7 +8272,7 @@ function cd_ansi_escape(tok, i,   c, v) {
     v = -1
     if (c == "\047" || c == "\"" || c == "\\" || c == "?") CDQ_VAL = c
     else if (c == "e" || c == "E") CDQ_VAL = sprintf("%c", 27)
-    else if (index("abefnrtv", c)) CDQ_VAL = substr("\007\010\033\014\012\015\011\013", index("abefnrtv", c), 1)
+    else if (c != "n" && index("abefrtv", c)) CDQ_VAL = substr("\007\010\033\014\015\011\013", index("abefrtv", c), 1)
     else if (c == "x") {
         v = cd_digits(tok, i + 1, "0123456789abcdef", 2)
         CDQ_LEN = 1 + CDQ_N
@@ -8276,12 +8280,13 @@ function cd_ansi_escape(tok, i,   c, v) {
         v = cd_digits(tok, i, "01234567", 3)
         CDQ_LEN = CDQ_N
     } else if (c == "u" || c == "U") {
-        v = cd_digits(tok, i + 1, "0123456789abcdef", (c == "u" ? 4 : 8))
+        # bash 3.2 keeps \u / \U literal, 4.2+ decodes: leave unresolved.
+        cd_digits(tok, i + 1, "0123456789abcdef", (c == "u" ? 4 : 8))
         CDQ_LEN = 1 + CDQ_N
     }
     # A NUL truncates the string in bash and a byte above ASCII is encoded
     # per locale: neither is a byte this guard can name.
-    if (v >= 1 && v <= 127) CDQ_VAL = sprintf("%c", v)
+    if (v >= 1 && v <= 127 && v != 10) CDQ_VAL = sprintf("%c", v)
 }
 function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, in_a, sq, dq) {
     sq = sprintf("%c", 39)
