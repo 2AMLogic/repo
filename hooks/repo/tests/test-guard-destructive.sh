@@ -11147,6 +11147,60 @@ assert_allow "#943: 'echo hi>&' (missing operand) keeps allowing" \
 assert_allow "#943: 'echo hi>&>file' (a bash syntax error) keeps allowing" \
     "echo hi>&>file" "$WTC943_WT"
 
+# A redirect destination can have the spelling of a shell prefix. The path
+# printed by printf is an argument, even when it names the primary checkout.
+for _943_word in color=blue sudo export readonly declare typeset local; do
+    assert_allow "#943: redirect to $_943_word keeps the next argument as data" \
+        "printf '%s' >&$_943_word $WTC943_MAIN/README.md" "$WTC943_WT"
+    assert_deny_tag_target "#943: redirect names $_943_word in the primary checkout" \
+        "printf '%s' >& $_943_word /dev/null" "$WTC943_MAIN" \
+        "worktree-write-confinement" "$WTC943_MAIN/$_943_word"
+done
+
+assert_allow "#943: a command name after the destination is a printf argument" \
+    "printf '%s' >&out.txt touch $WTC943_MAIN/README.md" "$WTC943_WT"
+assert_deny_tag_target "#943: a leading redirect leaves the actual command visible" \
+    ">&out.txt touch $WTC943_MAIN/README.md" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/README.md"
+assert_allow "#943: single-quoted command substitution is data" \
+    "printf '%s' '\$(printf ok >&notes.txt)'" "$WTC943_MAIN"
+assert_allow "#943: single-quoted backticks are data" \
+    "printf '%s' '\`printf ok >&notes.txt\`'" "$WTC943_MAIN"
+assert_allow "#943: comment in a live substitution is data" \
+    'printf "%s" "$(printf ok # >&notes.txt'$'\n'')"' "$WTC943_MAIN"
+assert_deny_tag_target "#943: a live redirect after a comment is still checked" \
+    'printf "%s" "$(printf ok # >&notes.txt'$'\n''printf ok >&out.txt)"' "$WTC943_MAIN" \
+    "worktree-write-confinement" "$WTC943_MAIN/out.txt"
+assert_allow "#943: substitution-local descriptor" \
+    'printf "%s" "$(FD=1; printf ok >&"$FD")"' "$WTC943_MAIN"
+assert_allow "#943: backtick-local descriptor" \
+    'printf "%s" "`FD=2; printf ok >&"$FD"`"' "$WTC943_MAIN"
+assert_allow "#943: nested substitution inherits the local descriptor" \
+    'printf "%s" "$(FD=1; printf "%s" "$(printf ok >&"$FD")")"' "$WTC943_MAIN"
+assert_allow "#943: unconditional inner assignment shadows an outer value" \
+    'FD=out.txt; printf "%s" "$(FD=1; printf ok >&"$FD")"' "$WTC943_MAIN"
+assert_deny_tag_target "#943: substitution-local file" \
+    "printf '%s' \"\$(out=$WTC943_MAIN/out.txt; printf ok >&\"\$out\")\"" "$WTC943_WT" \
+    "worktree-write-confinement" "$WTC943_MAIN/out.txt"
+assert_deny_tag_target "#943: a later assignment cannot resolve an earlier operand" \
+    'printf "%s" "$(printf ok >&"$FD"; FD=1)"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+assert_deny_tag_target "#943: sibling substitutions have separate bindings" \
+    'printf "%s" "$(FD=1; printf ok >&"$FD")" "$(printf ok >&"$FD")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+assert_deny_tag_target "#943: command prefix does not establish a local descriptor" \
+    'printf "%s" "$(FD=1 printf ok >&"$FD")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+assert_deny_tag_target "#943: dynamic local value stays unresolved" \
+    'printf "%s" "$(FD=$other; printf ok >&"$FD")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+assert_deny_tag_target "#943: reading a new value invalidates a local descriptor" \
+    'printf "%s" "$(FD=1; read FD; printf ok >&"$FD")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+assert_deny_tag_target "#943: conditional local assignment stays unresolved" \
+    'printf "%s" "$(false && FD=1; printf ok >&"$FD")"' "$WTC943_WT" \
+    "worktree-write-confinement-unresolved-var" '"$FD"'
+
 rm -rf "$WTC943_MAIN"
 echo ""
 

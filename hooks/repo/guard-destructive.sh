@@ -11315,12 +11315,8 @@ extract_write_targets() {
     #   amp_gt_before(i)    the `&` that opened segment i is glued to a live
     #                       `>` ending segment i-1 (top level). The word is
     #                       the leading token of segment i.
-    #   amp_gt_collect(s)   every live `>&` INSIDE a `$( )`/backtick body of
-    #                       the whole buffer. qsplit() copies that `&`
-    #                       literally, so it never opens a kind-R segment;
-    #                       the heads/inner segments it is re-emitted as are
-    #                       split apart at the `&` and are operands of
-    #                       nothing either.
+    #   Command substitutions containing >& are queued separately so their
+    #   redirects see the assignments in that shell, in source order.
     # amp_emit() resolves a file word exactly like an ordinary `>` target
     # (resolve_var, then the shell layer) and keeps a descriptor on the
     # dup/move/close path. Scoped to this function: the other consumers of
@@ -11344,36 +11340,23 @@ extract_write_targets() {
         if (pl == 0 || substr(gsegs[i-1], pl, 1) != ">") return 0
         return !bs_escaped(segs[i-1], length(segs[i-1]))
     }
-    # amp_word_len(tok) -- length of the shell WORD at the start of tok (the
-    # token that follows `>&`), i.e. up to the first byte that ends a
-    # redirection operand in bash: an unquoted `<` `>` `(` `)`. An operator
-    # glued behind the word stays for the ordinary scans (`>&2>file` is the
-    # descriptor 2, then `>file`; `(cmd 2>&1)` ends the word at the paren).
-    # Quote rules are those of mask_gt(): a backslash-escaped quote opens
-    # nothing, `\"` does not close a double-quoted span, a single-quoted span
-    # ends at its next quote; `$SQ...SQ` is ANSI-C. A `$( )`/backtick body is
-    # skipped whole by subst_depth() depth (whose closing byte carries the
-    # OUTER depth, so the byte that drops the depth is skipped as well).
-    # Returns length(tok) when the whole token is one word, 0 when an
-    # operator, not a word, starts the token.
-    function amp_word_len(tok,   n, d, q, p, c, in_s, in_d, in_a, esc) {
-        n = length(tok)
-        subst_depth(tok, d, q)
-        in_s = 0; in_d = 0; in_a = 0; esc = 0
-        for (p = 1; p <= n; p++) {
-            c = substr(tok, p, 1)
-            if (d[p] > 0 || (p > 1 && d[p-1] > d[p])) continue
-            if (in_s) { if (c == SQ) in_s = 0; continue }
-            if (in_a) { if (c == SQ && !bs_escaped(tok, p)) in_a = 0; continue }
-            if (esc) { esc = 0; continue }
-            if (c == "\\") { esc = 1; continue }
-            if (in_d) { if (c == DQ) in_d = 0; continue }
-            if (c == SQ) { in_s = 1; continue }
-            if (c == DQ) { in_d = 1; continue }
-            if (c == "$" && p < n && substr(tok, p + 1, 1) == SQ) { in_a = 1; p++; continue }
-            if (c == "<" || c == ">" || c == "(" || c == ")") return p - 1
+    # A leading redirect can precede the command itself. Look past earlier
+    # redirect operands and assignment prefixes before treating the rest of
+    # this segment as ordinary arguments. Supply the missing operand of the
+    # trailing > so cd_skip_prefix can consume that operator too.
+    function amp_after_command(i,   j, prev, words, count, head) {
+        for (j = i - 1; j > 0; j--) {
+            prev = segs[j]
+            if (amp_gt_before(j)) {
+                sub(/^[ \t]+/, "", prev)
+                prev = substr(prev, scan_substs(prev, "word") + 1)
+            }
+            count = shell_words(prev "1", words)
+            head = cd_skip_prefix(words, 1, count)
+            if (head > 0 && head <= count) return 1
+            if (SK[j] != "R") break
         }
-        return n
+        return 0
     }
     # amp_emit(word) -- one write-target line for a `>&` operand that names
     # a file; nothing for a descriptor. resolve_var() first, so `FD=1;
@@ -11389,189 +11372,147 @@ extract_write_targets() {
         if (!CMDW_UNKNOWN && (v == "" || v ~ /^([0-9]+-?|-)$/)) return
         print curcwd SEP w
     }
-    # amp_gt_collect(s) -- record in AW[k, j] (AW_N[k] of them) the operand
-    # word of every live `>&word` inside a `$( )`/backtick body of s, where k
-    # is the "\n"-delimited field of s the `&` sits in -- the same field the
-    # per-segment loop later visits as segment k, so the word is emitted
-    # there with the cwd and variable map of that command. subst_depth()
-    # supplies the nesting and the quote state inside the body (it is
-    # quote-aware inside an open substitution); the `>` is live when unquoted
-    # there and not backslash-escaped. A multi-line substitution is no
-    # exception: its continuation lines are later fields of the SAME buffer,
-    # and the depth computed here spans them.
-    function amp_gt_collect(s,   n, d, q, i, j, c, base, w, k) {
-        split("", AW); split("", AW_N)
-        if (index(s, ">&") == 0) return
-        if (index(s, "$(") == 0 && index(s, BQ) == 0) return
-        n = length(s)
-        subst_depth(s, d, q)
-        k = 1
-        for (i = 2; i <= n; i++) {
-            c = substr(s, i, 1)
-            if (c == "\n") { k++; continue }
-            if (c != "&" || d[i] == 0 || q[i]) continue
-            if (substr(s, i - 1, 1) != ">" || q[i - 1] || bs_escaped(s, i - 1)) continue
-            if (substr(s, i + 1, 1) == "&") continue
-            base = d[i]
-            w = ""
-            for (j = i + 1; j <= n; j++) {
-                if (d[j] < base) break                       # the body closed
-                c = substr(s, j, 1)
-                if (!q[j]) {
-                    if (w == "" && (c == " " || c == "\t")) continue
-                    if (c == "\\") { w = w c substr(s, j + 1, 1); j++; continue }
-                    if (c == " " || c == "\t" || c == "\n") break
-                    # A plain `(` ends the word; the `(` of `$(` and of the
-                    # arithmetic `$((` does not.
-                    if (c == "(" && substr(s, j - 1, 1) != "$" && substr(s, j - 2, 2) != "$(") break
-                    if (d[j] == base && (c == "<" || c == ">" || c == ";" || c == "&" || c == "|")) break
-                }
-                w = w c
+    # Only a completed assignment command establishes a binding for a later
+    # redirect in this subshell. An environment prefix belongs to its command,
+    # and a conditional or non-static value cannot prove a descriptor.
+    function amp_assign(seg, before, after,   words, count, first, j, name, eq, rhs, uncertain) {
+        count = shell_words(seg, words)
+        first = (words[1] ~ /^(export|readonly|declare|typeset|local)$/) ? 2 : 1
+        if (words[1] == "unset") {
+            for (j = 2; j <= count; j++) delete varmap[words[j]]
+            return
+        }
+        for (j = first; j <= count; j++) {
+            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                # An unmodeled command may rebind a local. Its own redirects
+                # use the prior bindings; forget local proofs once it finishes.
+                amp_forget = 1
+                return
             }
-            if (w != "") AW[k, ++AW_N[k]] = w
+        }
+        uncertain = (!amp_linear || before ~ /^[AOPB]$/ || after ~ /^[PB]$/)
+        for (j = first; j <= count; j++) {
+            eq = index(words[j], "=")
+            name = substr(words[j], 1, eq - 1)
+            amp_locals[name] = 1
+            rhs = cmdword_static(substr(words[j], eq + 1))
+            # The downstream path classifier receives shell spelling. A value
+            # containing literal syntax bytes cannot be reparsed as a word.
+            if (uncertain || CMDW_UNKNOWN || rhs ~ /[\\\047\042\140$]/) varmap[name] = AMBIG
+            else varmap[name] = rhs
         }
     }
-    # repo#944: extract every outermost live `<(...)` / `>(...)` process
-    # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
-    # (and recording `ps_owned[id] = 1`) while replacing its span in the
-    # returned outer string with `<(PSMARK id PSMARK)` / `>(PSMARK id PSMARK)`.
-    # The enclosing segment stays intact (no trailing `)` glued to inner paths,
-    # no `;`/`|` inside `<(...)` tearing the outer segment), and each inner
-    # body is judged as its own segment stream in the enclosing segment-s cwd
-    # and variable environment. Nested process substitutions stay verbatim
-    # inside `q_text[id]` and are extracted in turn when `id` is popped.
-    #
-    # Quoting rules follow bash: `<(` / `>(` is live ONLY when unquoted at its
-    # own shell level (top level, or inside an unquoted region of `$(...)`,
-    # backticks, or an enclosing process substitution). Inside single quotes,
-    # ANSI-C `$SQ...SQ` quotes, or double quotes, `<(` and `>(` are literal
-    # data -- unlike `$(` and backticks, which still expand inside double
-    # quotes and open a fresh unquoted level of their own. Inside plain single
-    # quotes backslashes are literal, so the next SQ always closes the span.
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
-        if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
+    function amp_candidate(s) {
+        if (index(s, ">&")) return 1
+        if (!index(s, "\\\n")) return 0
+        gsub(/\\\n/, "", s)
+        return index(s, ">&")
+    }
+    function queue_subst(body, mode, owned,   id) {
+        if (body ~ /^[ \t\n]*$/) return ""
+        id = ++q_tail
+        q_text[id] = body
+        q_cwd[id] = curcwd
+        q_amp[id] = (mode == "command")
+        owned[id] = 1
+        return PSMARK id PSMARK
+    }
+    # Both kinds of substitution run in a separate shell. A process body
+    # (#944) takes the place of the text between its parentheses in the queue.
+    # A command body containing >& (#943) gets a second, redirect-only scan:
+    # keep its original text in the outer word for all other write checks.
+    # The temporary marker associates the body with the enclosing segment so
+    # its scan starts with that segment-s cwd and prior variable bindings.
+    # In word mode, return the length of the redirect operand using the same
+    # quote, escape and nesting rules, without enqueuing anything.
+    function scan_substs(s, mode, owned,   C, n, i, c, dep, kind, qs, inq, start, open_at, op, body, out_start, out, marker, closing, comment_end, boundary) {
+        if (mode == "process" && index(s, "<(") == 0 && index(s, ">(") == 0) return s
+        if (mode == "command" && !amp_only && (!amp_candidate(s) || (index(s, "$(") == 0 && index(s, BQ) == 0))) return s
         n = split(s, C, "")
-        split("", kind)
-        split("", qs)
         qs[0] = ""
         dep = 0
-        ps_dep = 0
-        ps_op = ""
-        ps_start = 0
         out_start = 1
-        out = ""
-        i = 1
-        while (i <= n) {
+        boundary = 1
+        for (i = 1; i <= n; i++) {
             c = C[i]
             inq = qs[dep]
-            # Plain single-quoted span: backslash is literal; next SQ closes.
-            if (inq == SQ) {
-                if (c == SQ) qs[dep] = ""
+            if (inq == SQ || inq == "A") {
+                if (c == SQ && (inq == SQ || !bs_escaped(s, i))) qs[dep] = ""
+                continue
+            }
+            if (mode == "word" && !dep && inq == "" && c ~ /[ \t\n;<>&|()]/) return i - 1
+            # A comment starts only at a shell word boundary. Its bytes,
+            # including delimiters, cannot open or close a substitution.
+            if (mode == "command" && inq == "" && c == "#" && boundary) {
+                comment_end = i
+                while (comment_end <= n && C[comment_end] != "\n" &&
+                       !(kind[dep] == "B" && C[comment_end] == BQ && !bs_escaped(s, comment_end))) comment_end++
+                if (amp_only && !dep) {
+                    out = out substr(s, out_start, i - out_start)
+                    out_start = comment_end
+                }
+                i = comment_end - 1
+                continue
+            }
+            if (c == "\\") {
+                if (C[i+1] != "\n") boundary = 0
                 i++
                 continue
             }
-            # ANSI-C `$SQ...SQ` span: backslash escapes SQ; no substitutions expand.
-            if (inq == "A") {
-                if (c == SQ && !bs_escaped(s, i)) qs[dep] = ""
-                i++
-                continue
-            }
-            # Backtick span closes at the next unescaped backtick regardless of
-            # inner quoting (matching subst_depth()).
-            if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
-                qs[dep] = ""
-                dep--
-                i++
-                continue
-            }
-            # Double-quoted span: only `$(` and backticks open a nested level;
-            # `<(` and `>(` remain literal data.
-            if (inq == DQ) {
-                if (!bs_escaped(s, i)) {
-                    if (c == DQ) { qs[dep] = ""; i++; continue }
-                    if (c == "$" && i < n && C[i + 1] == "(") {
-                        dep++; kind[dep] = "P"; qs[dep] = ""
-                        i += 2; continue
-                    }
-                    if (c == BQ) {
-                        dep++; kind[dep] = "B"; qs[dep] = ""
-                        i++; continue
-                    }
-                }
-                i++
-                continue
-            }
-            # Unquoted at current depth.
-            if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
-                if (c == "$" && i < n && C[i + 1] == SQ) {
-                    qs[dep] = "A"; i += 2; continue
-                }
-                if (c == SQ || c == DQ) {
-                    qs[dep] = c; i++; continue
-                }
-                if (c == "$" && i < n && C[i + 1] == "(") {
-                    dep++; kind[dep] = "P"; qs[dep] = ""
-                    i += 2; continue
-                }
-                if (c == BQ) {
-                    dep++; kind[dep] = "B"; qs[dep] = ""
-                    i++; continue
-                }
-                if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
-                    dep++; kind[dep] = "S"; qs[dep] = ""
-                    if (ps_dep == 0) {
-                        out = out substr(s, out_start, i - out_start)
-                        ps_dep = dep
-                        ps_op = c
-                        ps_start = i + 2
-                    }
-                    i += 2; continue
-                }
-                if (c == "(" && dep > 0) {
-                    dep++; kind[dep] = "p"; qs[dep] = ""
-                    i++; continue
-                }
-                if (c == ")" && dep > 0 && kind[dep] != "B") {
-                    if (dep == ps_dep) {
-                        dep--
-                        ps_dep = 0
-                        ps_body = substr(s, ps_start, i - ps_start)
-                        if (ps_body !~ /^[ \t\n]*$/) {
-                            id = ++q_tail
-                            q_text[id] = ps_body
-                            q_cwd[id] = curcwd
-                            q_vm_n[id] = 0
-                            ps_owned[id] = 1
-                            out = out ps_op "(" PSMARK id PSMARK ")"
-                        } else {
-                            out = out ps_op "()"
-                        }
+            closing = (dep && ((c == BQ && kind[dep] == "B") ||
+                               (inq == "" && c == ")" && kind[dep] != "B")))
+            if (closing) {
+                if (dep == open_at) {
+                    body = substr(s, start, i - start)
+                    if (mode == "process" || amp_candidate(body)) {
+                        out = out substr(s, out_start, start - length(op) - out_start)
+                        marker = queue_subst(body, mode, owned)
+                        out = out (mode == "process" ? op marker c : marker op body c)
                         out_start = i + 1
-                    } else {
-                        dep--
                     }
-                    i++; continue
+                    open_at = 0
                 }
+                dep--
+                boundary = 0
+                continue
             }
-            i++
-        }
-        # Unclosed `<(` or `>(`: fail closed by queuing whatever was captured.
-        if (ps_dep > 0) {
-            ps_body = substr(s, ps_start)
-            if (ps_body !~ /^[ \t\n]*$/) {
-                id = ++q_tail
-                q_text[id] = ps_body
-                q_cwd[id] = curcwd
-                q_vm_n[id] = 0
-                ps_owned[id] = 1
-                out = out ps_op "(" PSMARK id PSMARK ")"
-            } else {
-                out = out ps_op "()"
+            if (c == DQ || (inq == "" && c == SQ)) {
+                qs[dep] = (inq == DQ ? "" : c)
+                boundary = 0
+                continue
             }
-        } else {
-            out = out substr(s, out_start)
+            if (inq == "" && c == "$" && C[i+1] == SQ) {
+                qs[dep] = "A"; boundary = 0; i++; continue
+            }
+            if ((c == "$" && C[i+1] == "(") || c == BQ ||
+                (inq == "" && (c == "<" || c == ">") && C[i+1] == "(")) {
+                dep++
+                kind[dep] = (c == BQ ? "B" : c == "$" ? "P" : "S")
+                qs[dep] = ""
+                if (!open_at && ((mode == "command" && kind[dep] != "S") ||
+                                 (mode == "process" && kind[dep] == "S"))) {
+                    open_at = dep
+                    op = (c == BQ ? c : c "(")
+                    start = i + length(op)
+                }
+                if (c != BQ) i++
+                boundary = 1
+                continue
+            }
+            if (inq == "" && c == "(" && dep) {
+                dep++; kind[dep] = "p"; qs[dep] = ""
+            }
+            boundary = (inq == "" && c ~ /[ \t\n;&|<>()]/)
         }
-        return out
+        if (mode == "word") return n
+        # An incomplete substitution still exposes the captured commands.
+        if (open_at && (mode == "process" || amp_candidate(substr(s, start)))) {
+            body = substr(s, start)
+            marker = queue_subst(body, mode, owned)
+            out = out substr(s, out_start, start - length(op) - out_start)
+            return out (mode == "process" ? op marker ")" : marker op body)
+        }
+        return out substr(s, out_start)
     }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -11616,19 +11557,25 @@ extract_write_targets() {
         q_vm_n[1] = 0
         while (q_head <= q_tail) {
         cur_buf = q_text[q_head]
+        amp_only = q_amp[q_head]
+        amp_linear = 1
+        amp_forget = 0
+        delete amp_locals
         curcwd = q_cwd[q_head]
         delete varmap
         vm_n = q_vm_n[q_head]
         for (vk = 1; vk <= vm_n; vk++) {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
+            if (q_vm_local[q_head, vk]) amp_locals[q_vm_k[q_head, vk]] = 1
         }
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
         q_head++
 
-        delete ps_owned
-        ps_before = q_tail
-        out_buf = extract_proc_subst(cur_buf, ps_owned)
-        has_ps = (q_tail > ps_before)
+        delete owned
+        prior_tail = q_tail
+        out_buf = amp_only ? cur_buf : scan_substs(cur_buf, "process", owned)
+        out_buf = scan_substs(out_buf, "command", owned)
+        has_children = (q_tail > prior_tail)
 
         # Quote-aware segmentation (#3755), plus the FIRST command of every
         # `$( … )`/backtick substitution as its own appended segment (repo#439).
@@ -11651,17 +11598,18 @@ extract_write_targets() {
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
         qbuf = qsplit(out_buf)
-        hbuf = subst_heads(out_buf, HSEP)
+        hbuf = amp_only ? "" : subst_heads(out_buf, HSEP)
 
-        delete seg_ps
-        if (has_ps) {
+        delete seg_children
+        if (has_children) {
             n_raw = split(qbuf, raw_segs, "\n")
             for (ri = 1; ri <= n_raw; ri++) {
                 tmp = raw_segs[ri]
                 while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
                     pid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
-                    if (pid in ps_owned) {
-                        seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
+                    if (pid in owned) {
+                        delete owned[pid]  # first occurrence is the owning segment
+                        seg_children[ri] = (seg_children[ri] == "" ? pid : seg_children[ri] " " pid)
                     }
                     tmp = substr(tmp, RSTART + RLENGTH)
                 }
@@ -11669,12 +11617,6 @@ extract_write_targets() {
             gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
             gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
         }
-
-        # `>&word` inside a `$( )`/backtick body (issue #943; see
-        # amp_gt_collect()). Collected on the whole buffer AFTER the
-        # process-substitution placeholders are stripped, so the recorded
-        # field numbers are the segments the loop below visits.
-        amp_gt_collect(qbuf)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
         #
@@ -11742,12 +11684,16 @@ extract_write_targets() {
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
-            sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i], seg)) curcwd = UNK
-            if ((i in seg_ps) && seg_ps[i] != "") {
-                n_sp = split(seg_ps[i], sp_ids, " ")
+            if (amp_only && SK[i] == "H") continue
+            if (amp_only && amp_forget && SK[i] != "R") {
+                for (name in amp_locals) varmap[name] = AMBIG
+                delete amp_locals
+                amp_forget = 0
+            }
+            if ((i in seg_children) && seg_children[i] != "") {
+                n_sp = split(seg_children[i], sp_ids, " ")
                 for (sj = 1; sj <= n_sp; sj++) {
                     pid = sp_ids[sj] + 0
                     q_cwd[pid] = curcwd
@@ -11756,10 +11702,38 @@ extract_write_targets() {
                         vm_n++
                         q_vm_k[pid, vm_n] = vk
                         q_vm_v[pid, vm_n] = varmap[vk]
+                        q_vm_local[pid, vm_n] = (vk in amp_locals)
                     }
                     q_vm_n[pid] = vm_n
                 }
             }
+            # Read the destination before any prefix handling. Keep an inert
+            # word in command position so ordinary arguments following the
+            # redirect do not become command heads. Leave a glued operator
+            # (e.g. >&2>file) for the ordinary redirection scan.
+            if (amp_gt_before(i)) {
+                wl = scan_substs(seg, "word")
+                if (wl) {
+                    amp_emit(substr(seg, 1, wl))
+                    seg = substr(seg, wl + 1)
+                    if (amp_only || seg == "") continue
+                    if (seg ~ /^[ \t]/ && amp_after_command(i)) {
+                        off = origlen - length(seg)
+                        seg = ":" seg
+                        origlen = length(seg)
+                        wsegs[i] = ":" substr(wsegs[i], off + 1)
+                        gsegs[i] = ":" substr(gsegs[i], off + 1)
+                    } else sub(/^[ \t]+/, "", seg)
+                }
+            }
+            if (amp_only) {
+                if (seg ~ /^([(){}]|(if|elif|while|until|for|case|function)([ \t]|$))/ ||
+                    seg ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)/) amp_linear = 0
+                amp_assign(seg, SK[i], flow_next_kind(SK, i, n))
+                continue
+            }
+            sub(/^sudo[ \t]+/, "", seg)
+            sub(/^[ \t]+/, "", seg)
             kb = FL_EFF
             if (seg == "") continue
             flow_track(seg)
@@ -11838,32 +11812,6 @@ extract_write_targets() {
             # ORIGINAL toks[] (unmasked) once a real operator is confirmed.
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
-
-            # `>&word` (issue #943; see the block header above
-            # amp_gt_before()). Top level: the leading word of this kind-R
-            # segment is the operand of the `>` ending the previous segment.
-            # A descriptor is dropped here; a file word is emitted through the
-            # ordinary resolver, and what trails it inside the same token
-            # (`>&2>file`) is left for the scans below as its own operator.
-            if (amp_gt_before(i)) {
-                for (wj = 1; wj <= m; wj++) if (toks[wj] != "") break
-                if (wj <= m && substr(toks[wj], 1, 1) != "&") {
-                    wl = amp_word_len(toks[wj])
-                    # wl == 0: an operator, not a word, follows the `&`.
-                    # bash rejects the command; the token stays with the scans.
-                    if (wl > 0) {
-                        amp_emit(substr(toks[wj], 1, wl))
-                        if (wl < length(toks[wj])) {
-                            toks[wj] = substr(toks[wj], wl + 1)
-                            mtoks[wj] = substr(mtoks[wj], wl + 1)
-                        }
-                    }
-                }
-            }
-            # Inside a `$( )`/backtick body of this segment (amp_gt_collect()).
-            # Heads and inner segments carry kind H and were all collected
-            # through the outer segment they sit in, so they add nothing.
-            for (aj = 1; SK[i] != "H" && (i in AW_N) && aj <= AW_N[i]; aj++) amp_emit(AW[i, aj])
 
             # COMMAND-WORD RECOGNITION (repo#600): the shared static
             # recognizer (_CDWORD_AWK) replaces the old literal
@@ -12191,7 +12139,7 @@ extract_write_targets() {
                 # process substitution, not a redirect to a file named `(cmd)`,
                 # so the attached-form test above excludes it. Its inner
                 # command (tee, cp, mv, sed -i, mkdir, >, ...) is judged as
-                # its own segment stream via extract_proc_subst() above. (A
+                # its own segment stream via scan_substs() above. (A
                 # bare `>` followed by a separate `(x)` token is still judged
                 # as written by the bare-operator branch above.)
             }
