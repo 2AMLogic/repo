@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.16 (2026-12-06)
+## 0.27.17 (2026-12-06)
 
 - **The guard classifies a quoted write target that carries a nested-quoted command substitution by its real path (#1049).** `echo x > "/tmp/a $(echo "it's") b"` issued from the main checkout's own cwd while a Loom-managed worktree existed elsewhere was denied as a worktree-isolation bypass. bash parses the body of `$( … )` with a quote state of its own, but `_scan_token_quoting()` — the one quote-removal pass behind `strip_target_quoting()` and `mark_expandable_dollars()` — walked the token flat: the inner `"` closed the outer span and the apostrophe opened a single-quoted run that never closed. The scan reported an unterminated quote, the classification fell back to the raw token, and because that token starts with `"` rather than `/` an absolute path was treated as relative and joined onto the cwd. From the main checkout that fabricated a location inside the checkout, so a `/tmp` scratch write through `>` or `cp` was denied. The same misclassification had a false-allow side the report did not mention: from a linked-worktree cwd, `echo x > "<main-checkout>/a $(echo "it's") b"` was allowed as a worktree-relative write. The scanner now tracks quoting per shell level: entering `$( … )` or `` ` … ` `` pushes the enclosing quote state, a paren inside the substitution's own quotes is data, and the enclosing state resumes when the substitution closes. A token that ends inside an open quote is still reported unterminated and keeps the raw-token fallback; a token the tokenizer cuts inside a substitution is classified by its quote-removed prefix. `${ … }` parameter expansions are not a level of their own yet (#1078). 27 new cases in `test-guard-destructive.sh`; 6 failed against the unmodified guard (four with a false deny from the main-checkout cwd, one with a false allow from a worktree cwd, one with the deny naming the quoted, cwd-joined path) and 21 keep their verdict against both.
+
+## 0.27.16 (2026-12-06)
+
+- The primary-checkout guard now accepts comments sent to `gh pr comment`, `gh issue comment`, or `post-comment.sh` through a quoted heredoc. It also accepts apostrophes in single-quoted `--body` text written with the shell’s `'"'"'` quoting idiom (#921).
 
 ## 0.27.15 (2026-12-06)
 
