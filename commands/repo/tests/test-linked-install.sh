@@ -1027,6 +1027,105 @@ assert_eq "nothing under the consumer's .repo is a link into the root" "" "$(fin
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- review regressions: uninstall safety, host serialization, flag validation, layout --"
+
+# (1) A linked uninstall removes links and wiring it owns; a real directory where
+# a link belongs is the consumer's own and is reported, never deleted.
+RD="$SCRATCH/consumer-realdirs"; new_target "$RD"
+link_install "$RD" --link --root "$ROOT" -y
+for rel in .claude/skills/repo .claude/commands/repo; do
+    rm -f "$RD/$rel"; mkdir -p "$RD/$rel"; echo mine >"$RD/$rel/team-notes.md"
+done
+UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
+assert_eq "linked uninstall over real Claude directories exits 0" "0" "$UN_RC"
+for rel in .claude/skills/repo .claude/commands/repo; do
+    if [[ -f "$RD/$rel/team-notes.md" ]]; then ok "linked uninstall keeps $rel/team-notes.md"; else no "linked uninstall keeps $rel/team-notes.md"; fi
+done
+assert_contains "the left-behind directory is reported with its contents" "$UN_OUT" "team-notes.md"
+
+RC2="$SCRATCH/consumer-realcodex"; new_target "$RC2"
+link_install "$RC2" --link --root "$ROOT" -y
+rm -f "$RC2/.agents/skills/repo"
+mkdir -p "$RC2/.agents/skills/repo" "$RC2/.agents/skills/repo-readme"
+cp "$ROOT/repo/stable/codex-skills/repo/SKILL.md" "$RC2/.agents/skills/repo/SKILL.md"
+cp "$ROOT/repo/stable/codex-skills/repo-readme/SKILL.md" "$RC2/.agents/skills/repo-readme/SKILL.md"
+echo mine >"$RC2/.agents/skills/repo/team-notes.md"
+echo mine >"$RC2/.agents/skills/repo-readme/team-notes.md"
+UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RC2" 2>&1)"; UN_RC=$?
+assert_eq "linked uninstall over copied marked Codex directories exits 0" "0" "$UN_RC"
+for rel in .agents/skills/repo .agents/skills/repo-readme; do
+    if [[ -f "$RC2/$rel/team-notes.md" ]]; then ok "linked uninstall keeps $rel/team-notes.md"; else no "linked uninstall keeps $rel/team-notes.md"; fi
+done
+
+# (2)+(3) Host mutations are serialized: while another host operation holds the
+# lock, install / activate / prune wait instead of racing it.
+HL="$SCRATCH/hostlock"; new_root "$HL"
+host_install "$HL" --channel stable
+assert_eq "host install for the lock scenario succeeds" "0" "$HOST_RC"
+sleep 300 & HOLDER=$!
+mkdir "$HL/repo/.host.lock"; echo "$HOLDER" >"$HL/repo/.host.lock/pid"
+SV="$SCRATCH/src-lock"; new_source_copy "$SV" "9.9.1"
+(HOME="$FAKE_HOME" bash "$SV/install.sh" --host --root "$HL" >"$SCRATCH/lock-install.out" 2>&1 </dev/null; echo $? >"$SCRATCH/lock-install.rc") & P1=$!
+(HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HL" --prune >"$SCRATCH/lock-prune.out" 2>&1 </dev/null; echo $? >"$SCRATCH/lock-prune.rc") & P2=$!
+sleep 1
+if [[ ! -d "$HL/repo/versions/9.9.1" && ! -e "$SCRATCH/lock-prune.rc" ]]; then ok "install and prune wait while the host lock is held"; else no "install and prune wait while the host lock is held"; fi
+rm -rf "$HL/repo/.host.lock"
+wait "$P1" "$P2"
+assert_eq "the waiting install then succeeds" "0" "$(cat "$SCRATCH/lock-install.rc")"
+assert_eq "the waiting prune then succeeds" "0" "$(cat "$SCRATCH/lock-prune.rc")"
+assert_eq "no staging directory is left behind or published inside a tree" "" "$(find "$HL/repo/versions" -name '.staging-*' 2>/dev/null)"
+assert_eq "the lock is released after each operation" "0" "$([[ ! -e "$HL/repo/.host.lock" ]] && echo 0 || echo 1)"
+# A lock whose holder died is reclaimed.
+kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+mkdir "$HL/repo/.host.lock"; echo "$HOLDER" >"$HL/repo/.host.lock/pid"
+host_install "$HL" --channel stable
+assert_eq "a dead holder's lock is reclaimed" "0" "$HOST_RC"
+# Two same-version installs racing for real both end with one intact tree.
+HR="$SCRATCH/hostrace"; new_root "$HR"
+for i in 1 2 3; do
+    (HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HR" >/dev/null 2>&1 </dev/null; echo $? >"$SCRATCH/race-a.rc") & RA=$!
+    (HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$HR" >/dev/null 2>&1 </dev/null; echo $? >"$SCRATCH/race-b.rc") & RB=$!
+    wait "$RA" "$RB"
+    assert_eq "racing same-version host installs both exit 0 (round $i)" "0 0" "$(cat "$SCRATCH/race-a.rc") $(cat "$SCRATCH/race-b.rc")"
+done
+host_install "$HR"
+assert_eq "an ordinary host install after the race reports the tree unchanged" "0" "$HOST_RC"
+assert_contains "...and says so" "$HOST_OUT" "unchanged"
+
+# (4) Host-only flags never fall through to a copy-mode install.
+FC="$SCRATCH/consumer-flags"; new_target "$FC"
+link_install "$FC" --link --root "$ROOT" -y
+FC_FP="$(tree_fingerprint "$FC")"
+for flags in "--prune -y" "--activate $VER --channel stable" "--channel stable" "--root $ROOT"; do
+    # shellcheck disable=SC2086
+    FOUT="$(cd "$FC" && HOME="$FAKE_HOME" bash "$INSTALL_SH" $flags "$FC" 2>&1 </dev/null)"; FRC=$?
+    if [[ "$FRC" -ne 0 ]]; then ok "'install.sh $flags <consumer>' is refused (exit $FRC)"; else no "'install.sh $flags <consumer>' is refused" "$FOUT"; fi
+    assert_eq "...and the linked consumer is untouched after '$flags'" "$FC_FP" "$(tree_fingerprint "$FC")"
+done
+host_install "$HL" --list --prune --dry-run
+if [[ "$HOST_RC" -ne 0 ]]; then ok "--host --list --prune is refused as conflicting actions"; else no "--host --list --prune is refused as conflicting actions" "$HOST_OUT"; fi
+host_install "$HL" --list --activate "$VER" --channel stable
+if [[ "$HOST_RC" -ne 0 ]]; then ok "--host --list --activate is refused as conflicting actions"; else no "--host --list --activate is refused as conflicting actions" "$HOST_OUT"; fi
+
+# (5) A channel at a layout this installer does not write is refused before the
+# consumer changes, and the resync repair command names the configured root.
+LR="$SCRATCH/layoutroot"; new_root "$LR"
+host_install "$LR" --channel stable
+LC1="$SCRATCH/consumer-layout"; new_target "$LC1"
+link_install "$LC1" --link --root "$LR" -y
+assert_eq "linking at the matching layout succeeds" "0" "$LINK_RC"
+printf '2\n' >"$LR/repo/stable/layout_version"
+RS_OUT="$(cd "$LC1" && bash "$LC1/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; RS_RC=$?
+assert_eq "resync against a newer channel layout exits 2" "2" "$RS_RC"
+assert_contains "the repair command carries the configured --root" "$RS_OUT" "--root $LR"
+LC2="$SCRATCH/consumer-layout-new"; new_target "$LC2"
+link_install "$LC2" --link --root "$LR" -y
+if [[ "$LINK_RC" -ne 0 ]]; then ok "--link against a layout-2 channel is refused"; else no "--link against a layout-2 channel is refused" "$LINK_OUT"; fi
+assert_eq "...before any link is written" "" "$(find "$LC2/.claude" "$LC2/.agents" "$LC2/.repo" 2>/dev/null)"
+assert_contains "...naming both layouts" "$LINK_OUT" "layout 2"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- the conformance table matches what was just derived --"
 # Columns are | # | loom | anvil | repo | squad |, so awk field 5 is `repo`.
 documented_repo_cell() {  # <L1..L8> -> "yes" | "no" | "" (row not found)

@@ -253,7 +253,7 @@ if [[ -f "$LINKED_METADATA" && "$(json_string "$LINKED_METADATA" mode)" == linke
   [[ -n "$LINK_CHANNEL_LAYOUT" ]] || LINK_CHANNEL_LAYOUT="(none)"
   if [[ "$LINK_LAYOUT" != "$LINK_CHANNEL_LAYOUT" ]]; then
     echo -e "${RED}✗ Linked consumer: layout_version differs — this repo was linked at $LINK_LAYOUT, channel '$LINK_CHANNEL' on this machine is $LINK_CHANNEL_LAYOUT. Nothing was written.
-  Re-link to adopt the channel's layout: <source>/install.sh --link=$(printf %q "$LINK_CHANNEL") $(printf %q "$TARGET")${NC}" >&2
+  Re-link to adopt the channel's layout: <source>/install.sh --link=$(printf %q "$LINK_CHANNEL") --root $(printf %q "$LINK_ROOT") $(printf %q "$TARGET")${NC}" >&2
     exit 2
   fi
   LINK_CHANNEL_VERSION="$(tr -d '[:space:]' <"$LINK_CHANNEL_HOME/VERSION" 2>/dev/null)"

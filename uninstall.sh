@@ -231,9 +231,12 @@ if [[ "$LINKED" == true ]]; then
     echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
   fi
 fi
-[[ -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
-[[ -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ]] && echo "  .claude/commands/repo/"
-if codex_dir_is_ours; then
+[[ "$LINKED" != true && -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
+[[ "$LINKED" != true && -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ]] && echo "  .claude/commands/repo/"
+if codex_dir_is_ours && [[ "$LINKED" == true ]]; then
+  echo "Will NOT remove (a real directory in a linked install; reported for manual cleanup):"
+  echo "  $CODEX_SKILL_REL/"
+elif codex_dir_is_ours; then
   echo "  $CODEX_SKILL_REL/ (the Codex skill: SKILL.md, install-metadata.json)"
 elif [[ -L "$CODEX_SKILL_DIR" ]]; then
   : # a linked Codex surface — already listed among the symlinks above
@@ -241,7 +244,10 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   echo "Will NOT remove (present but not marked as installed by Repo Skills):"
   echo "  $CODEX_SKILL_REL/"
 fi
-if [[ -n "$CODEX_CMD_OURS" ]]; then
+if [[ -n "$CODEX_CMD_OURS" && "$LINKED" == true ]]; then
+  echo "Will NOT remove (real directories in a linked install; reported for manual cleanup):"
+  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_OURS"
+elif [[ -n "$CODEX_CMD_OURS" ]]; then
   echo "  $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ ($(printf '%s\n' "$CODEX_CMD_OURS" | wc -l | tr -d ' ') per-command Codex skills)"
 fi
 if [[ -n "$CODEX_CMD_FOREIGN" ]]; then
@@ -290,9 +296,23 @@ fi
 # A link is removed AS A LINK (`rm -f` — never `rm -rf <dir>/`, which would
 # follow it into the link root and delete the shared version tree), a copied
 # directory as a tree, exactly as before (repo#880, L7).
+# In a linked install a real directory where a link belongs is the consumer's
+# own (a team replaced the link, or copied files in): this uninstaller removes
+# recognised links and the wiring it owns, and reports a real directory with
+# its contents for manual cleanup rather than deleting it (repo#880, L7).
+LEFT_REAL_DIRS=()
+leave_real_dir() {  # <target-relative-path> — reports; never deletes
+  local rel="$1" extra
+  LEFT_REAL_DIRS+=("$rel")
+  warning "Left $rel/ in place: this is a linked install, so only links are removed, and this is a real directory. Contents:"
+  while IFS= read -r extra; do warning "    ${extra#"$TARGET"/}"; done < <(find "$TARGET/$rel" -mindepth 1 2>/dev/null | LC_ALL=C sort)
+  warning "  Remove it by hand if you do want it gone."
+}
 remove_installed_path() {  # <target-relative-dir>
   if [[ -L "$TARGET/$1" ]]; then
     if linked_surface_channel "$TARGET" "$1" >/dev/null; then rm -f -- "$TARGET/$1"; fi
+  elif [[ "$LINKED" == true ]]; then
+    [[ -d "$TARGET/$1" ]] && leave_real_dir "$1"
   else
     rm -rf -- "${TARGET:?}/${1:?}"
   fi
@@ -300,7 +320,7 @@ remove_installed_path() {  # <target-relative-dir>
 remove_installed_path ".claude/skills/repo"
 remove_installed_path ".claude/commands/repo"
 if [[ "$LINKED" == true ]]; then
-  success "Removed skill and command symlinks"
+  success "Removed skill and command symlinks (real directories, if any, were left in place)"
 else
   success "Removed skill and command directories"
 fi
@@ -308,15 +328,22 @@ fi
 # The Codex surface. Only ever this package's own directory — never
 # `.agents/skills/` itself, which other tools' skills share — and only when the
 # marker proves it is ours. The parents are pruned with rmdir, not rm -rf, so a
-# sibling skill keeps its home. A linked surface is a symlink and goes as one.
+# sibling skill keeps its home. A linked surface is a symlink and goes as one;
+# in a linked install a copied (real) directory is left and reported.
 if [[ -n "$CODEX_CMD_OURS" ]]; then
-  while IFS= read -r _d; do rm -rf -- "$_d"; done <<<"$CODEX_CMD_OURS"
-  success "Removed per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)"
+  while IFS= read -r _d; do
+    if [[ "$LINKED" == true ]]; then leave_real_dir "${_d#"$TARGET"/}"; else rm -rf -- "$_d"; fi
+  done <<<"$CODEX_CMD_OURS"
+  if [[ "$LINKED" != true ]]; then
+    success "Removed per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)"
+  fi
 fi
 if linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null 2>&1; then
   rm -f -- "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL symlink"
   rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
+elif codex_dir_is_ours && [[ "$LINKED" == true ]]; then
+  leave_real_dir "$CODEX_SKILL_REL"
 elif codex_dir_is_ours; then
   rm -rf "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL/"
