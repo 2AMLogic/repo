@@ -13,11 +13,11 @@
 
 # The ONE place the loom-guard release is pinned. Bump it to adopt a release.
 #
-# No loom-guard release exists yet, so this is a placeholder and the installer
-# refuses it. Tests point REPO_LOOM_GUARD_RELEASE_BASE at a local stub release
-# (a directory of archives plus SHA256SUMS, read through file://), which is
-# also how an operator would test a release candidate.
-LOOM_GUARD_VERSION="0.0.0-unreleased"
+# Tests point REPO_LOOM_GUARD_RELEASE_BASE at a local stub release (a
+# directory of archives plus SHA256SUMS, read through file://), which is also
+# how an operator would test a release candidate. A version containing
+# "unreleased" is refused unless that override is set.
+LOOM_GUARD_VERSION="0.1.0"
 LOOM_GUARD_RELEASE_BASE="${REPO_LOOM_GUARD_RELEASE_BASE:-https://github.com/2AMLogic/loom-guard/releases/download/v$LOOM_GUARD_VERSION}"
 
 # Where the binary lands in the consumer, relative to its root. The guard looks
@@ -53,7 +53,7 @@ guard_engine_sha256() {
 GUARD_ENGINE_STAGED=""
 guard_engine_fetch() {
   if [[ "$LOOM_GUARD_VERSION" == *unreleased* && -z "${REPO_LOOM_GUARD_RELEASE_BASE:-}" ]]; then
-    error "--guard-engine=rust: no loom-guard release is pinned yet (LOOM_GUARD_VERSION in lib/guard-engine.sh is a placeholder)"
+    error "--guard-engine=rust: no loom-guard release is pinned yet (LOOM_GUARD_VERSION $LOOM_GUARD_VERSION in lib/guard-engine.sh names no release)"
   fi
   local target asset tmp expected actual
   target="$(guard_engine_target)" \

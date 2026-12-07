@@ -18,8 +18,8 @@
 #     disagreement holding the verdict pair and the command's sha256, never its
 #     text; no line when they agree
 #   - install.sh --guard-engine=rust installs a verified binary from a stub
-#     release, gitignores it, and refuses a checksum mismatch or the unreleased
-#     placeholder pin before writing anything
+#     release, gitignores it, and refuses a checksum mismatch, a missing or doubled SHA256SUMS line, or an
+#     unreleased pin before writing anything
 #
 # The loom-guard binary is a stub script: no loom-guard release exists yet.
 # Each stub prints a fixed decision whose reason names the stub, so a case can
@@ -207,8 +207,11 @@ else
         if [[ ! -e "$T5/.claude" ]]; then ok "SHA256SUMS $_case line: nothing written"; else no "SHA256SUMS $_case line: nothing written" "$(ls -R "$T5/.claude")"; fi
     done
 
+    # The refusal guards a pin that names no release; stub the pin to one.
     T3="$(new_repo install-placeholder)"
-    OUT3="$(bash "$INSTALL_SH" -y --no-codex --guard-engine=rust "$T3" 2>&1)"
+    OUT3="$( (error() { echo "$*"; exit 1; }; info() { :; }
+              source "$REPO_ROOT/lib/guard-engine.sh"
+              LOOM_GUARD_VERSION="0.0.0-unreleased"; guard_engine_fetch) 2>&1)"
     RC3=$?
     assert_eq "unreleased placeholder pin: install fails" "1" "$RC3"
     assert_contains "unreleased placeholder pin: says so" "$OUT3" "no loom-guard release is pinned yet"
