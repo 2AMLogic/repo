@@ -10064,7 +10064,7 @@ function cw_after_launcher(toks, m, j, b, opts, index_scan,   nj) {
 # inside the double quote, as inert data.
 #
 # `case` is read the way bash reads it: a bare word in command position (at
-# the start, after a blank or an operator, or after `!`, `time`, `if`, `then`,
+# the start, after a command separator, or after `!`, `time`, `if`, `then`,
 # `else`, `elif`, `while`, `until`, `do`, `{`, `function NAME`, `coproc NAME`),
 # then one word, then the bare word `in`. Inside the case a ")" at the case's
 # own paren depth ends a pattern; `;;`, `;&` and `;;&` return to pattern
@@ -10118,16 +10118,21 @@ function shell_close(s, i, kind, C,    n, c, q, res, dep, j, w, w0, bare, inw, c
         if (c == "`") { bare = 0; inw = 1; j = shell_close(s, i + 1, "`", C); if (j == 0) break; i = j + 1; continue }
         if (c == "$" && C[i + 1] == "(") { bare = 0; inw = 1; j = shell_close(s, i + 2, ")", C); if (j == 0) break; i = j + 1; continue }
         if (c == "#" && !inw) { while (i <= n && C[i] != "\n") i++; continue }
+        # Between tokens a blank cannot consume a pending name or operand.
+        if (!inw && (c == " " || c == "\t")) { i++; continue }
         if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")" || c == "<" || c == ">") {
             # A blank or an operator completes the word in front of it. Only a
             # BARE word -- no quoted or escaped part -- is a reserved word, and
-            # only in command position: at the start, after a blank or an
-            # operator, or after a reserved word that takes a command. A
+            # only in command position: at the start, after a command
+            # separator, or after a reserved word that takes a command. A
             # redirection operand and the name after function/coproc are neither.
             nf = 0
             if (inw && !redop) {
-                w = substr(s, w0, i - w0)
-                if (index(w, "\\\n")) gsub(/\\\n/, "", w)   # continuations inside the word
+                # A word starting with a quote, escape or substitution has no w0.
+                if (bare) {
+                    w = substr(s, w0, i - w0)
+                    if (index(w, "\\\n")) gsub(/\\\n/, "", w)
+                }
                 # An IO number in front of a redirection belongs to the operator.
                 if ((c == "<" || c == ">") && bare && (w ~ /^[0-9]+$/)) inw = 0
                 else {

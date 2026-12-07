@@ -10383,6 +10383,51 @@ else
 fi
 
 # --- #1040: the ")" after a case pattern does not end a $( ) span -------------
+# Check the closing offset directly for each spelling of the same blank.
+_rt_shell_close=$(sed -n '/^function shell_close(/,/^}/p' "$GUARD")
+TOTAL=$((TOTAL + 1))
+if awk "$_rt_shell_close"'
+    function check(body,    s, pos) {
+        s = "$(" body ")"
+        pos = shell_close(s, 3, ")")
+        if (pos != length(s)) {
+            print s ": expected closing offset " length(s) ", got " pos
+            failed = 1
+        }
+    }
+    BEGIN {
+        gap[1] = " "; gap[2] = "\t"; gap[3] = "  "; gap[4] = " \t"
+        for (i = 1; i <= 4; i++) {
+            check("function" gap[i] "f case x in x) : ;; esac")
+            check("coproc" gap[i] "worker case x in x) : ;; esac")
+            check("case x in x) <" gap[i] "esac : ;; y) : ;; esac")
+        }
+        exit failed
+    }'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: shell_close preserves pending names and operands across blanks"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: shell_close lost a pending name or operand across blanks"
+fi
+
+# Count the characters copied in the walk. A stale word-start offset makes
+# every quoted argument copy a longer prefix, even on hosts with a fast awk.
+TOTAL=$((TOTAL + 1))
+if awk "${_rt_shell_close//substr(/counted_substr(}"'
+    function counted_substr(s, start, n) { copied += n; return substr(s, start, n) }
+    BEGIN {
+        s = "$(printf"
+        for (i = 1; i <= 256; i++) s = s " \"x\""
+        s = s ")"
+        pos = shell_close(s, 3, ")")
+        printf "       %d characters requested for %d input characters\n", copied, length(s)
+        exit !(pos == length(s) && copied <= length(s))
+    }'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: shell_close scans many quoted arguments in linear work"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: shell_close scans many quoted arguments in linear work"
+fi
+unset _rt_shell_close
+
 # Check the outer command with bash -n, then check both guard policies. Bash
 # 3.2 can end an unquoted substitution at a bare pattern terminator, so use
 # the optional opening parenthesis in the unquoted syntax fixture.
