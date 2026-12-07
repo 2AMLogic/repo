@@ -17198,7 +17198,7 @@ resolve_primary_mutations() {
         if (seg == "") return cwd
         PCM_WRITES = ""
         PCM_REDIRECTED = 0
-        maybe_redirected_cd = (index(seg, "cd") && seg ~ /[<>]/)
+        maybe_redirected_cd = (seg ~ /(^|[^[:alnum:]_])cd([^[:alnum:]_]|$)/ && seg ~ /[<>]/)
         if ((maybe_redirected_cd || ((index(seg, "git") || index(seg, "gh")) && seg ~ /checkout|switch|commit/)) &&
             seg !~ /`|[$<>]\(|\$\047/)
             parsed = pcm_command_words(seg, toks)

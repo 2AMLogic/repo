@@ -787,6 +787,16 @@ pc_run "cd ./src </dev/null && git commit --dry-run" "$PC_WT" "$AGENT" CDPATH=/n
 pc_check allow "a ./-anchored redirected cd ignores CDPATH" "cd ./src </dev/null && commit (CDPATH set)"
 pc_run "cd src </dev/null && git commit --dry-run" "$PC_WT" "$AGENT" CDPATH=
 pc_check allow "a relative redirected cd is resolved when CDPATH is empty" "cd src </dev/null && commit (CDPATH empty)"
+# The redirected-cd pre-filter is load-bearing (a parse failure on it fails
+# closed), so it must match a `cd` WORD, not the letters inside another word: a
+# redirection plus a command substitution plus an unrelated `cd`-containing
+# word, with no cd in the line, leaves the worktree cwd known and allowed.
+assert_allow_env "no cd: a substitution and a redirect to a path containing cd" "$AGENT" \
+    "echo \$(date) >> /tmp/abcd.log; git commit -m z" "$PC_WT"
+assert_allow_env "no cd: a backtick substitution and a redirect to a cd-prefixed name" "$AGENT" \
+    "cat \`ls\` > /tmp/cdn.txt; git commit -m z" "$PC_WT"
+assert_allow_env "no cd: a process substitution and a redirect to a cd-containing name" "$AGENT" \
+    "diff <(echo a) <(echo b) > /tmp/cdiff; git commit -m z" "$PC_WT"
 
 # --- #16138: the cwd tracker blanks a substitution body exactly, and stays
 # linear on single-line bodies. Pinned through the guard's VERDICT rather than
