@@ -710,6 +710,69 @@ assert_eq "a clean merge across a rename and an old-name edit exits 0" "0" "$RC"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- case 33: a rename follows a file added on the topic --"
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/old.txt" "content" "feat: add lib/old.txt"
+git -C "$REPO" mv lib/old.txt lib/new.txt
+git -C "$REPO" commit -q -m "refactor: rename
+
+$MARKER"
+run_gate base topic ''
+assert_eq "unmarked addition renamed by a marked commit exits 1" "1" "$RC"
+assert_contains "the unmarked addition is named" "$OUT" "lib/new.txt"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 34: an unrelated conflict does not make the merge own a clean path --"
+make_fixture
+git -C "$REPO" checkout -q -b topic
+echo "topic" >> "$REPO/README.md"
+git -C "$REPO" commit -q -am "docs: topic readme"
+git -C "$REPO" checkout -q -b side base
+echo "side" >> "$REPO/README.md"
+git -C "$REPO" add README.md
+commit_line "lib/note.txt" "note" "feat: note" marked
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge --no-edit side >/dev/null 2>&1
+printf 'resolved\n' > "$REPO/README.md"
+git -C "$REPO" add README.md
+git -C "$REPO" commit -q --no-edit
+run_gate base topic ''
+assert_eq "a merge resolving only README.md exits 0" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 35: non-ASCII pathnames are compared literally --"
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/café.txt" "temp" "feat: temp" marked
+git -C "$REPO" revert --no-edit HEAD >/dev/null 2>&1
+git -C "$REPO" commit -q --amend -m "revert temp
+
+$MARKER"
+git -C "$REPO" checkout -q main
+commit_line "lib/café.txt" "main-only" "feat: main-only"
+git -C "$REPO" checkout -q topic
+run_gate main topic ''
+assert_eq "a UTF-8 path with a base-only change exits 1" "1" "$RC"
+assert_contains "it is reported as unattributed" "$OUT" "could not be attributed"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 36: a base change the topic already carries does not block coverage --"
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/note.txt" "same" "feat: note (topic)" marked
+git -C "$REPO" checkout -q main
+commit_line "lib/note.txt" "same" "feat: note (main)"
+git -C "$REPO" checkout -q topic
+commit_line "lib/note.txt" "more" "feat: more" marked
+run_gate main topic ''
+assert_eq "an incorporated base change plus a marked edit exits 0" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"

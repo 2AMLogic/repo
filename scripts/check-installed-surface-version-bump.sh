@@ -129,7 +129,10 @@ fi
 # VERSION") without requiring ancestry.
 # --no-renames: a rename is a delete plus an add, so the old name stays a path
 # of its own and the commit that edited it is still held to it (#1091).
-CHANGED_FILES="$(git diff --no-renames --name-only "$BASE" "$HEAD" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+# Pathnames are read NUL-delimited (-z) so Git never quotes them: a name with
+# non-ASCII bytes would otherwise arrive as a quoted display string that no
+# later tree lookup can find.
+CHANGED_FILES="$({ git diff --no-renames --name-only -z "$BASE" "$HEAD" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true; } | tr '\0' '\n')"
 
 if [[ -z "$CHANGED_FILES" ]]; then
   echo "check-installed-surface-version-bump: OK — no installed-surface changes in this diff."
@@ -181,7 +184,7 @@ list_has() {
 # has at <rev>, empty when absent. Comparing entries rather than file bytes is
 # what lets a mode-only change (an added executable bit) register as a change.
 path_entry() {
-  git ls-tree "$1" -- "$2" 2>/dev/null | cut -f1
+  git ls-tree "$1" -- "$2" 2>/dev/null | cut -f1 || true
 }
 
 # merge_own_paths <merge-sha> <parent> <parent>
@@ -199,15 +202,18 @@ path_entry() {
 # from its first parent on is reported: a marker or a bump is asked for rather
 # than the change waved through.
 merge_own_paths() {
-  local sha="$1" p1="$2" p2="$3" mtree
+  local sha="$1" p1="$2" p2="$3" out mtree
   # Exit 1 means conflicts; the tree id on the first line is still the
-  # conflicted merge, which the resolution then differs from.
-  mtree="$(git merge-tree --write-tree "$p1" "$p2" 2>/dev/null | head -n1)" || mtree=""
+  # conflicted merge, which the resolution then differs from. Capture the output
+  # before taking its first line: inside a pipeline, pipefail would turn the
+  # conflict status into a failure and discard a usable tree.
+  out="$(git merge-tree --write-tree "$p1" "$p2" 2>/dev/null)" || true
+  mtree="${out%%$'\n'*}"
   if [[ ! "$mtree" =~ ^[0-9a-f]{40,64}$ ]]; then
-    git diff-tree --no-renames -r --no-commit-id --name-only "$p1" "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true
+    { git diff-tree --no-renames -r --no-commit-id --name-only -z "$p1" "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true; } | tr '\0' '\n'
     return 0
   fi
-  git diff-tree --no-renames -r --no-commit-id --name-only "$mtree" "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true
+  { git diff-tree --no-renames -r --no-commit-id --name-only -z "$mtree" "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true; } | tr '\0' '\n'
 }
 
 if [[ -n "${PR_BODY:-}" ]] && grep -qF "$MARKER" <<<"$PR_BODY"; then
@@ -233,7 +239,7 @@ UNCOVERED=""        # one "<short sha>  <path>" line per unmarked watched change
 ATTRIBUTED=$'\n'    # changed watched files that some commit in base..head made
 COVERED_COMMITS=0
 
-if ! RANGE="$(git rev-list --parents --reverse "${BASE}..${HEAD}" 2>/dev/null)"; then
+if ! RANGE="$(git rev-list --parents "${BASE}..${HEAD}" 2>/dev/null)"; then
   # Nothing can be attributed: every changed file is reported below.
   RANGE=""
 fi
@@ -258,20 +264,51 @@ fi
 # A path the base branch moved on since the head forked is not attributable:
 # base..head shows that movement in reverse, which no commit of the head made,
 # and a topic that edited the path and undid it leaves the movement as the
-# whole difference. Merge the base into the head to settle it.
+# whole difference. Merge the base into the head to settle it. Movement the
+# topic already carries -- some commit of the head has the very entry the base
+# has -- is not base-only: the head made that change too.
 BASE_MOVED=$'\n'
 if [[ -n "$MERGE_BASE" ]]; then
+  TOPIC_COMMITS="$(git rev-list "${BASE}..${HEAD}" 2>/dev/null || true)"
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
-    if [[ "$(path_entry "$BASE" "$f")" != "$(path_entry "$MERGE_BASE" "$f")" ]]; then
-      BASE_MOVED+="$f"$'\n'
+    base_entry="$(path_entry "$BASE" "$f")"
+    if [[ "$base_entry" != "$(path_entry "$MERGE_BASE" "$f")" ]]; then
+      incorporated=""
+      if [[ -n "$base_entry" ]]; then
+        while IFS= read -r c; do
+          [[ -z "$c" ]] && continue
+          if [[ "$(path_entry "$c" "$f")" == "$base_entry" ]]; then
+            incorporated=1
+            break
+          fi
+        done <<<"$TOPIC_COMMITS"
+      fi
+      [[ -z "$incorporated" ]] && BASE_MOVED+="$f"$'\n'
     fi
   done <<<"$CHANGED_FILES"
 fi
 
+# Commits are walked newest first so that a rename can be followed back to the
+# names the file had earlier: RENAMES holds "<old name><TAB><later name>" lines,
+# and an earlier commit's edit of <old name> is also an edit of the file under
+# every later name (#1091). The final diff lists only the name the file ends
+# with, so without this an unmarked commit that added the file under its old
+# name would drop out of the attribution.
+RENAMES=""
+targets_of() {
+  local o t
+  printf '%s\n' "$1"
+  while IFS=$'\t' read -r o t; do
+    [[ -n "$o" && "$o" == "$1" ]] && printf '%s\n' "$t"
+  done <<<"$RENAMES"
+  return 0
+}
+
 while read -r sha parents; do
   [[ -z "$sha" ]] && continue
 
+  renames_here=""
   if [[ "$parents" == *' '* ]]; then
     p1="${parents%% *}"
     p2="${parents#* }"
@@ -280,35 +317,61 @@ while read -r sha parents; do
     else
       # An octopus merge has no single mechanical merge to compare against:
       # hold it to every watched path it changed relative to all parents.
-      touched="$(git diff-tree --cc --no-renames -r --no-commit-id --name-only "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+      touched="$({ git diff-tree --cc --no-renames -r --no-commit-id --name-only -z "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true; } | tr '\0' '\n')"
     fi
   else
-    # Ordinary commit: what it changed relative to its parent. A parentless
-    # commit (a shallow boundary, or a root) can vouch for nothing -- diff-tree
-    # lists no changes for it without --root -- so its files stay unattributed.
-    touched="$(git diff-tree --no-renames --no-commit-id --name-only -r "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+    # Ordinary commit: what it changed relative to its parent, with renames
+    # detected so the file can be followed across them. A parentless commit (a
+    # shallow boundary, or a root) can vouch for nothing -- diff-tree lists no
+    # changes for it without --root -- so its files stay unattributed.
+    touched=""
+    while IFS= read -r -d '' status && IFS= read -r -d '' fa; do
+      case "$status" in
+        R*)
+          IFS= read -r -d '' fb || true
+          touched+="$fa"$'\n'"$fb"$'\n'
+          renames_here+="$fa"$'\t'"$fb"$'\n'
+          ;;
+        *) touched+="$fa"$'\n' ;;
+      esac
+    done < <(git diff-tree -M -r --no-commit-id --name-status -z "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)
   fi
 
   # Only what is still changed between base and head counts: a watched edit
   # that a later commit reverted is not part of the diff this gate is about.
   touched_final=""
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
-    if list_has "$CHANGED_FILES" "$f" && ! list_has "$BASE_MOVED" "$f"; then
-      touched_final+="$f"$'\n'
-      ATTRIBUTED+="$f"$'\n'
-    fi
+  while IFS= read -r t; do
+    [[ -z "$t" ]] && continue
+    while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      if list_has "$CHANGED_FILES" "$f" && ! list_has "$BASE_MOVED" "$f" \
+         && ! list_has "$touched_final" "$f"; then
+        touched_final+="$f"$'\n'
+        ATTRIBUTED+="$f"$'\n'
+      fi
+    done < <(targets_of "$t")
   done <<<"$touched"
+
+  # Earlier commits see this commit's renames.
+  while IFS=$'\t' read -r o n; do
+    [[ -z "$o" ]] && continue
+    while IFS= read -r t; do
+      RENAMES+="$o"$'\t'"$t"$'\n'
+    done < <(targets_of "$n")
+  done <<<"$renames_here"
+
   [[ -z "$touched_final" ]] && continue
 
   if list_has "$MARKED_COMMITS" "$sha"; then
     COVERED_COMMITS=$((COVERED_COMMITS + 1))
   else
     short="$(git rev-parse --short "$sha")"
+    lines=""
     while IFS= read -r f; do
       [[ -z "$f" ]] && continue
-      UNCOVERED+="$short  $f"$'\n'
+      lines+="$short  $f"$'\n'
     done <<<"$touched_final"
+    UNCOVERED="$lines$UNCOVERED"   # newest walked first; keep oldest-first order
   fi
 done <<<"$RANGE"
 
