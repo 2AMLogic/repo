@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.27.18 (2026-12-07)
+## 0.28.1 (2026-12-07)
 
 - **The worktree write-confinement guard now reads a command string passed to `eval` or to `sh` / `bash` / `dash` / `zsh` with `-c` (#976).** `eval "cp /tmp/a <main>/b"`, `bash -c "…"` and `sh -c "…"` reached the write scan as one quoted argument that no write idiom had a command word for, so the payload was never segmented: from a managed worktree the bare `cp` was denied while every interpreter form wrote into the main checkout. The command string is now handed to the same scan in the caller's working directory and variable environment, so it denies and allows exactly as its direct spelling does (same `worktree-write-confinement` tag). Only the command string is read: the positional arguments of `sh -c CMD arg0 args…` stay data. Fail closed where the literal text cannot be reconstructed — an ANSI-C `$'…'` or locale `$"…"` argument and a nest deeper than 32 levels deny as `worktree-write-confinement-opaque-interp`; an option word the walk cannot place makes every remaining argument be read. Still out of scope: a payload assembled at run time (`eval "$CMD"`), a script file, launchers and grammar prefixes in front of the interpreter (`env bash -c`, `then eval …`, `{ …; }`), and the stdin form `echo … | sh`.
+
+## 0.28.0 (2026-12-07)
+
+- **Opt-in Rust guard engine (2AMLogic/loom#17177).** `guards.engine` / `REPO_GUARD_ENGINE` selects who answers the PreToolUse guard: `bash` (the default, unchanged), `rust` (the `loom-guard` binary's output is the answer) or `shadow` (bash answers in-process; a detached job runs the binary and appends each verdict disagreement to `logs/guard-shadow.log` as the verdict pair plus the command's sha256, never its text). The binary is the first executable of `REPO_GUARD_BIN`, `.claude/skills/repo/bin/loom-guard` and `loom-guard` on `PATH`. It runs under a time limit (`REPO_GUARD_BIN_TIMEOUT`, default 2 s; perl's alarm, or a watchdog where perl is absent, both bash 3.2 safe), and its output must be empty (allow) or decision JSON whose `permissionDecision` is `ask` or `deny`. A missing binary, a non-zero exit, a timeout or any other output falls back to bash and is logged to `hook-errors.log`; shadow records it as `rust: "error"`, and a hung binary never delays bash's answer. With the env unset, the config read is a builtin scan and runs jq only when a config mentions `engine`, so the default path adds no fork. `install.sh --guard-engine=rust` downloads the release pinned in `lib/guard-engine.sh`, checks it against the per-target sha256 pinned there and against the release's `SHA256SUMS`, installs it and gitignores it. `REPO_LOOM_GUARD_RELEASE_BASE` moves where the files come from but never relaxes the pinned digest. The pin is loom-guard 0.1.0; `test-guard-engine.sh` covers the switch and the installer against stub binaries and a stub release.
 
 ## 0.27.17 (2026-12-06)
 
