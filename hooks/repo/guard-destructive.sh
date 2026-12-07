@@ -4703,6 +4703,345 @@ dequote_inert_spans() {
 }
 
 # =============================================================================
+# SUBSTITUTION-OPENED COMMAND POSITIONS (#1103)
+#
+# The two GitHub repository-destruction entries in ALWAYS_BLOCK_PATTERNS are
+# anchored on `(^|[;&|[:space:]])`. A command-substitution opener is none of
+# those bytes, so a verb that was the FIRST word of a `$( … )`/backtick body —
+# a command position bash really runs — sat behind `(` or a backtick and was
+# allowed: `echo $(gh repo delete acme/widgets)`, its backtick spelling, the
+# bare `$(…)` form and the `true`/`ls` wrappers.
+#
+# subst_command_positions() lists the command positions the anchor cannot see:
+# for every LIVE `$(…)`/backtick opener it prints the rest of that line, so the
+# first word of each substitution body starts a line of its own and satisfies
+# the `^` alternative a top-level command does. The caller greps that list with
+# `^` and the anchored patterns, IN ADDITION to the raw and dequoted copies and
+# never instead of them. Only the text that directly follows a live opener is
+# printed, so a phrase the redaction passes blanked elsewhere in the command
+# cannot resurface here, and this can only ADD denies.
+#
+# LIVE means what bash would expand, decided from the quote state the other
+# lexers in this file deliberately ignore (#436/#439):
+#   - inside single quotes nothing expands, so a `$(`/backtick there is text;
+#   - a backslash-escaped `\$(` / backtick is text (even/odd parity);
+#   - inside double quotes `$(` and a backtick DO expand, so a flag value such
+#     as `--body "see $(gh repo delete o/r)"` is still executable;
+#   - `$'…'` is a string of its own in which `\'` does not close it.
+# The verb that opens a LIVE body is therefore denied, while the same verb in a
+# single-quoted or escaped literal is not listed at all.
+#
+# WHY NOT WIDEN THE ANCHOR. Adding `(` and a backtick to the anchor class was
+# measured first, on the same rows. It denies every executable shape, and it
+# also denies `echo '$(gh repo delete o/r)'` and `--body 'example: $(gh repo
+# delete o/r)'`, because the redaction passes keep any span carrying
+# `$(`/backtick visible to the raw scan (their own safety floor). Those spans
+# are literal text to bash, so that change trades a false allow for a false
+# deny.
+#
+# TEXT REGIONS. A quote character is an ordinary byte in a heredoc body and in
+# a `#` comment, so an apostrophe there must not open a quote for this walk.
+# Paired with a later quote it would otherwise hold a frame open across the
+# region and miss a substitution bash runs on the next line:
+#   # it's a note
+#   X='a' echo $(cmd) 'b'
+# Both regions are walked as plain text in which an unescaped opener is live
+# and nothing else is syntax, and any frame an opener opened inside one is
+# dropped when the region ends (neither can contain a construct that continues
+# past it). A heredoc body starts after the line that carries its `<<` operator
+# and ends at the delimiter line (`<<-` strips leading tabs); a comment ends
+# with its line.
+#
+# CONSERVATIVE WHERE THE WALK CANNOT FOLLOW BASH. Where the two could differ
+# the walk stays on the denying side:
+#   - a quote that never closes shields nothing (bash runs nothing past it);
+#   - a heredoc body and a trailing comment are read as code-like text: a
+#     substitution-shaped phrase in either is listed although bash keeps it as
+#     text, the side the raw scan already takes for the plain phrase there;
+#   - `$((` is walked as a possible subshell opener, so a verb right after it
+#     is listed although bash reads the content as arithmetic;
+#   - inside `${…}` opened in double quotes a quote shields nothing.
+# The one body kept inert is the `<flag> "$(cat <<'EOF' … EOF\n)"` value this
+# file already treats as text (#317).
+#
+# NOT OPENERS HERE: a top-level subshell `(` and a process substitution
+# `<(`/`>(` are the other half of the same anchor gap (#1134); a `case` pattern
+# terminator is not modelled.
+#
+# NOTE: the awk program below is SINGLE-QUOTED. An apostrophe anywhere inside
+# it, including in a comment, terminates the string and breaks the guard for
+# every command in the repo. Keep comments here apostrophe-free.
+# =============================================================================
+subst_command_positions() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK"'
+    # Mask the body of a <flag> "<quote>$(cat <<QUOTED_DELIM … DELIM\n)<quote>
+    # heredoc before the walk: the four structural conditions of
+    # mask_flag_cat_heredocs() in strip_literal_text() above, without its
+    # condition 5. That floor keeps a body carrying an opener visible to the RAW
+    # scan. For THIS walk it is not needed: a quoted delimiter means bash never
+    # expands the body, so no opener in it is live, and the raw scan keeps its
+    # own verdict on the same text.
+    function mask_flag_cat_bodies(s,   lines, nl, i, j, line, pre, oq, delim, dq, closeat, trimmed, body, dashform, qs, opener, flagre) {
+        if (index(s, "<<") == 0) return s
+        qs = sprintf("[%c%c]", 34, 39)
+        opener = "<<-?" qs "[A-Za-z0-9_]+" qs "[ \t]*$"
+        flagre = "(^|[ \t])(--message|--body|--notes|--title|--comment|-m)[ \t]*=?[ \t]*" qs "\\$\\([ \t]*cat[ \t]+$"
+        nl = split(s, lines, "\n")
+        for (i = 1; i <= nl; i++) {
+            line = lines[i]
+            if (match(line, opener) == 0) continue
+            dashform = (substr(line, RSTART + 2, 1) == "-")
+            delim = substr(line, RSTART, RLENGTH)
+            sub(/^<<-?/, "", delim)
+            sub(/[ \t]*$/, "", delim)
+            dq = substr(delim, 1, 1)
+            if (substr(delim, length(delim), 1) != dq) continue
+            delim = substr(delim, 2, length(delim) - 2)
+            if (delim == "") continue
+            pre = substr(line, 1, RSTART - 1)
+            if (pre !~ flagre) continue
+            oq = ""
+            for (j = length(pre); j >= 1; j--) {
+                if (substr(pre, j, 2) == "$(") { oq = substr(pre, j - 1, 1); break }
+            }
+            if (oq != DQ && oq != SQ) continue
+            closeat = 0
+            for (j = i + 1; j <= nl; j++) {
+                trimmed = lines[j]
+                if (dashform) sub(/^\t+/, "", trimmed)
+                if (trimmed == delim) { closeat = j; break }
+            }
+            if (closeat == 0) continue
+            if (closeat == nl) continue
+            if (substr(lines[closeat + 1], 1, 2) != ")" oq) continue
+            for (j = i + 1; j < closeat; j++) {
+                body = lines[j]
+                gsub(/./, "X", body)
+                lines[j] = body
+            }
+            i = closeat
+        }
+        s = lines[1]
+        for (i = 2; i <= nl; i++) s = s "\n" lines[i]
+        return s
+    }
+    # Does the quote opening at global byte g close later in the input?
+    # Consulted only to refuse SHIELDING: a quote bash never closes is a syntax
+    # error that runs nothing, so its text stays on the denying (unquoted)
+    # side. esc: a backslash escapes the close (double quotes, ANSI-C).
+    function quote_closes(g, qc, esc,   j, k) {
+        j = g + 1
+        while (j <= len) {
+            k = index(substr(buf, j), qc)
+            if (k == 0) return 0
+            j += k - 1
+            if (!esc || !bs_escaped(buf, j)) return 1
+            j++
+        }
+        return 0
+    }
+    # Read the delimiter token of the heredoc operator whose "<<" starts at
+    # s[p]. Returns the index of the token last byte, or 0 when the text is not
+    # an operator this walk can delimit (then the body is walked as ordinary
+    # text, which can only add denies). Sets hd_delim and hd_dash.
+    function heredoc_token(s, p, n,   j, q, k, e) {
+        hd_delim = ""; hd_dash = 0
+        j = p + 2
+        if (j > n) return 0
+        if (substr(s, j, 1) == "-") { hd_dash = 1; j++ }
+        while (j <= n && (substr(s, j, 1) == " " || substr(s, j, 1) == "\t")) j++
+        if (j > n) return 0
+        q = substr(s, j, 1)
+        if (q == SQ || q == DQ) {
+            k = index(substr(s, j + 1), q)
+            if (k == 0) return 0
+            hd_delim = substr(s, j + 1, k - 1)
+            e = j + k
+        } else if (q == "\\") {
+            if (j + 1 > n) return 0
+            hd_delim = substr(s, j + 1, 1)
+            e = j + 1
+            while (e < n && substr(s, e + 1, 1) ~ WORD) { e++; hd_delim = hd_delim substr(s, e, 1) }
+        } else if (q ~ STARTWORD) {
+            e = j
+            while (e < n && substr(s, e + 1, 1) ~ WORD) e++
+            hd_delim = substr(s, j, e - j + 1)
+        } else return 0
+        # The token must END at an operator or whitespace: a word byte or a
+        # quote glued to it means bash reads a longer delimiter (<<E"O"F,
+        # <<EOF.x) this walk cannot delimit.
+        if (e < n && substr(s, e + 1, 1) !~ TOKEND) return 0
+        return e
+    }
+    # The nearest backtick frame at or above top, inside the active text
+    # region if there is one. Bash delimits `… by scanning for the next
+    # unescaped backtick without honouring the quotes between, so a backtick
+    # closes that frame even from inside a single-quoted one above it.
+    function enclosing_backtick(   k, lim) {
+        lim = (region != "") ? floor_ + 1 : 1
+        for (k = top; k >= lim; k--) if (st[k] == "B") return k
+        return 0
+    }
+    # A live opener was met: g is the global byte where its body starts.
+    function open_at(g) { opens[++nopen] = g }
+    # `$(` at C[i] is a live opener. `$((` is arithmetic-or-subshell, so the
+    # text after the inner paren is a possible subshell body and is listed too.
+    function open_subst() {
+        if (C[i + 2] == "(") { open_at(base[b] + i + 2); st[++top] = "R"; i += 2 }
+        else { open_at(base[b] + i + 1); st[++top] = "P"; i++ }
+    }
+    BEGIN {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        BQ = sprintf("%c", 96)
+        WORD = "[A-Za-z0-9_]"
+        STARTWORD = "[A-Za-z_]"
+        TOKEND = "[ \t;&|)><]"
+        WORDSTART = " \t;&|()<>" BQ
+    }
+    { all = all (NR > 1 ? "\n" : "") $0 }
+    END {
+        buf = mask_flag_cat_bodies(all)
+        len = length(buf)
+        nl = split(buf, L, "\n")
+        base[1] = 1
+        for (b = 2; b <= nl; b++) base[b] = base[b - 1] + length(L[b - 1]) + 1
+        # Frame stack st[1..top]: S single-quoted, A ANSI-C, D double-quoted,
+        # P a $( … ) body, R arithmetic, B a backtick body, E/F the braces of a
+        # ${ … } expansion opened unquoted / inside double quotes. region is the
+        # text region in effect (H heredoc body, C trailing comment) and floor_
+        # the stack depth below it. opens[] collects, per line, the byte where
+        # each live opener body starts.
+        nseg = 0
+        top = 0; floor_ = 0; region = ""; np = 0; hq = 0; hcur = ""; hdash = 0
+        for (b = 1; b <= nl; b++) {
+            line = L[b]
+            if (region == "H") {
+                tl = line
+                if (hdash) sub(/^\t+/, "", tl)
+                if (tl == hcur) {
+                    top = floor_
+                    hq++
+                    if (hq > np) { region = ""; np = 0; hcur = "" }
+                    else { hcur = hd[hq]; hdash = hdp[hq] }
+                    continue
+                }
+            }
+            nopen = 0
+            n = split(line, C, "")
+            for (i = 1; i <= n; i++) {
+                c = C[i]
+                nx = (i < n) ? C[i + 1] : ""
+                m = (top > 0) ? st[top] : ""
+                if (region != "" && top <= floor_) m = region
+                # (1) Single-quoted text: nothing expands and a backslash is an
+                #     ordinary byte (an ANSI-C string keeps its escaped quote).
+                if (m == "S" || m == "A") {
+                    if (c == BQ) {
+                        k = enclosing_backtick()
+                        if (k > 0) top = k - 1
+                        continue
+                    }
+                    if (c == SQ && !(m == "A" && bs_escaped(line, i))) top--
+                    continue
+                }
+                # (2) An escaped syntax byte is literal everywhere else.
+                if ((c == DQ || c == BQ || c == "$" || c == "(" || c == ")") && bs_escaped(line, i)) continue
+                # (3) A backtick closes the nearest enclosing backtick frame or
+                #     opens one.
+                if (c == BQ) {
+                    k = enclosing_backtick()
+                    if (k > 0) { top = k - 1; continue }
+                    open_at(base[b] + i); st[++top] = "B"; continue
+                }
+                # (4) Inside double quotes `$(…)` and a backtick still expand.
+                if (m == "D") {
+                    if (c == DQ) { top--; continue }
+                    if (c == "$" && nx == "(") { open_subst(); continue }
+                    if (c == "$" && nx == "{") { st[++top] = "F"; i++; continue }
+                    continue
+                }
+                # (5) Inside ${…} a substitution still expands. Opened inside
+                #     double quotes, a quote is an ordinary byte there; opened
+                #     unquoted, bash applies the quote rules of that context.
+                if (m == "E" || m == "F") {
+                    if (c == "}") { top--; continue }
+                    if (c == "$" && nx == "(") { open_subst(); continue }
+                    if (c == "$" && nx == "{") { st[++top] = m; i++; continue }
+                    if (m == "E") {
+                        if ((c == SQ || c == DQ) && quote_closes(base[b] + i - 1, c, c == DQ)) {
+                            st[++top] = (c == SQ) ? "S" : "D"
+                            continue
+                        }
+                        if (c == "$" && nx == SQ && quote_closes(base[b] + i, SQ, 1)) {
+                            st[++top] = "A"; i++; continue
+                        }
+                    }
+                    continue
+                }
+                # (6) Substitution bodies are a fresh parse in which every
+                #     frame kind above applies; a plain paren nests (subshell,
+                #     process substitution, case pattern) and is a command
+                #     position too. Arithmetic is its own frame so a shift is
+                #     never read as a heredoc operator.
+                if (m == "P" || m == "B") {
+                    if (c == ")" && m == "P") { top--; continue }
+                    if (c == "(") { open_at(base[b] + i); st[++top] = "P"; continue }
+                    if (c == "$" && nx == "(") { open_subst(); continue }
+                    if (c == "$" && nx == "{") { st[++top] = "E"; i++; continue }
+                } else if (m == "R") {
+                    if (c == ")") { top--; continue }
+                    if (c == "(") { st[++top] = "R"; continue }
+                    if (c == "$" && nx == "(") { open_subst(); continue }
+                    continue
+                } else if (m == "H" || m == "C") {
+                    # Heredoc body / trailing comment: plain text, openers aside.
+                    if (c == "$" && nx == "(") { open_subst(); continue }
+                    continue
+                }
+                # (7) Unquoted: the top level or the body of a substitution.
+                # A run of three is a here-string, not a heredoc operator.
+                if (c == "<" && nx == "<" && C[i + 2] != "<" && (i == 1 || C[i - 1] != "<")) {
+                    e = heredoc_token(line, i, n)
+                    if (e > 0) {
+                        if (region == "") { np++; hd[np] = hd_delim; hdp[np] = hd_dash }
+                        i = e; continue
+                    }
+                }
+                if (c == "#" && region == "" && (i == 1 || index(WORDSTART, C[i - 1]) > 0)) {
+                    region = "C"; floor_ = top; continue
+                }
+                if (c == SQ || c == DQ) {
+                    if (quote_closes(base[b] + i - 1, c, c == DQ)) st[++top] = (c == SQ) ? "S" : "D"
+                    continue
+                }
+                if (c == "$" && nx == SQ) {
+                    if (quote_closes(base[b] + i, SQ, 1)) st[++top] = "A"
+                    i++; continue
+                }
+                if (c == "$" && nx == "(") { open_subst(); continue }
+                if (c == "$" && nx == "{") { st[++top] = "E"; i++; continue }
+            }
+            # Every body opened on this line is listed from its first byte to
+            # the end of the line: the first word of the body is what `^` sees.
+            if (nopen > 0) {
+                e = base[b] + n - 1
+                for (k = 1; k <= nopen; k++) {
+                    if (opens[k] <= e) segs[++nseg] = substr(buf, opens[k], e - opens[k] + 1)
+                }
+            }
+            # A comment, and every frame opened inside it, ends with its line.
+            if (region == "C") { top = floor_; region = "" }
+            # Heredocs opened on this line start their bodies on the next one.
+            if (region == "" && np > 0) { region = "H"; floor_ = top; hq = 1; hcur = hd[1]; hdash = hdp[1] }
+        }
+        out = ""
+        for (k = 1; k <= nseg; k++) out = out (k > 1 ? "\n" : "") segs[k]
+        printf "%s", out
+    }'
+}
+
+# =============================================================================
 # HEREDOC-WRAPPED FLAG VALUES (#317)
 #
 # The `$(`-floor above is exactly right for a general command substitution, but
@@ -5996,7 +6335,9 @@ ALWAYS_BLOCK_PATTERNS=(
     # value no longer trips. NOTE: the catastrophic scan still runs over the
     # full raw command, including quoted/heredoc text, so a `gh repo delete`
     # that a shell would actually execute (leading, sudo-prefixed, or after a
-    # separator) still denies (#3553).
+    # separator) still denies (#3553). A verb that OPENS a `$(…)`/backtick
+    # body is a command position too; the text after a live opener is grepped
+    # at a start of line as well (#1103, subst_command_positions()).
     '(^|[;&|[:space:]])gh repo delete'
     '(^|[;&|[:space:]])gh repo archive'
 
@@ -6110,6 +6451,11 @@ fi
 if [[ "$COMMAND" == *"for "* && "$COMMAND" == *" in "* && "$COMMAND" == *"done"* ]]; then
     apply_scan_mask COMMAND_NO_LITERAL_TEXT mask_catastrophic_forloop_wordlist
 fi
+# Snapshot for the substitution list (#1103): the command with the two masks
+# above applied and BEFORE any quote-redaction pass. The masks that run after
+# the redaction passes are re-applied to it on the same gates where it is
+# consumed (the SUBSTITUTION-OPENED COMMAND-POSITION LIST block below).
+COMMAND_PRE_LITERAL="$COMMAND_NO_LITERAL_TEXT"
 # PASS 1 — redact the quoted args of a data-sink command word (echo/printf), so
 # a dangerous string handed to echo/printf as inert DATA no longer trips the raw
 # scan (#53) — the meta false-positive that blocked guard self-tests and filing
@@ -6221,6 +6567,37 @@ if [[ "$COMMAND_NO_LITERAL_TEXT" == *'"'* || "$COMMAND_NO_LITERAL_TEXT" == *"'"*
     COMMAND_DEQUOTED=$(dequote_inert_spans "$COMMAND_NO_LITERAL_TEXT") || COMMAND_DEQUOTED="$COMMAND_NO_LITERAL_TEXT"
 fi
 
+# =============================================================================
+# SUBSTITUTION-OPENED COMMAND-POSITION LIST (#1103)
+#
+# Built from the snapshot taken before the quote-redaction passes (data sinks
+# and flag values), with the masks that run after them re-applied here:
+#   - only the text that directly follows a live opener is listed, so a literal
+#     those passes blank elsewhere cannot resurface through this list, and its
+#     own quote logic already leaves a single-quoted or escaped spelling out;
+#   - the redactions pair quotes without modelling `$'…'`, so a blanked ANSI-C
+#     string (`$'a\''` becomes `$'XX''`) shifts the pairing of the quotes after
+#     it, and a live substitution following it would read as quoted text.
+# The list is grepped with `^` and the command-position-anchored patterns only
+# (see subst_command_positions()). Off the hot path unless the text carries an
+# opener at all. An awk failure must not take the ALWAYS_BLOCK scan down with
+# it (same reasoning as the dequoted copy).
+# =============================================================================
+COMMAND_SUBST=""
+if [[ "$COMMAND_PRE_LITERAL" == *'$('* || "$COMMAND_PRE_LITERAL" == *'`'* ]]; then
+    COMMAND_SUBST_SRC="$COMMAND_PRE_LITERAL"
+    if [[ "$COMMAND" == *"check-duplicate.sh"* ]]; then
+        apply_scan_mask COMMAND_SUBST_SRC mask_ask_positional_args '(\./)?\.loom/scripts/check-duplicate\.sh'
+    fi
+    if [[ "$COMMAND" == *"="* && ( "$COMMAND" == *'"'* || "$COMMAND" == *"'"* ) ]]; then
+        apply_scan_mask COMMAND_SUBST_SRC mask_catastrophic_var_assignment "$COMMAND"
+    fi
+    if [[ "$COMMAND" == *"#"* ]]; then
+        apply_scan_mask COMMAND_SUBST_SRC mask_catastrophic_comment_lines
+    fi
+    COMMAND_SUBST=$(subst_command_positions "$COMMAND_SUBST_SRC") || COMMAND_SUBST=""
+fi
+
 for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
     if echo "$COMMAND_NO_LITERAL_TEXT" | grep -qiE "$pattern"; then
         deny "BLOCKED: Command matches dangerous pattern: $pattern" "catastrophic:$pattern"
@@ -6230,6 +6607,22 @@ for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
         deny "BLOCKED: Command matches dangerous pattern: $pattern (quoting an argument does not change what the shell runs)" "catastrophic-dequoted:$pattern"
     fi
 done
+
+# The command positions the anchor cannot see (#1103). Only a pattern anchored
+# on `(^|[;&|[:space:]])` can newly match at the start of a substitution body;
+# the other alternatives already match it in the raw copy. Dropping the anchor
+# for this grep keeps the match at the first word of the body, so a phrase that
+# follows later on the same line is left to the verdict the raw copy already
+# gives it.
+if [[ -n "$COMMAND_SUBST" ]]; then
+    for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
+        [[ "$pattern" == '(^|[;&|[:space:]])'* ]] || continue
+        subst_head_pattern="^${pattern#'(^|[;&|[:space:]])'}"
+        if printf '%s\n' "$COMMAND_SUBST" | grep -qiE -- "$subst_head_pattern"; then
+            deny "BLOCKED: Command matches dangerous pattern: $pattern (a command substitution runs its body, so the verb after \$( or a backtick is a command)" "catastrophic-subst:$pattern"
+        fi
+    done
+fi
 
 # =============================================================================
 # COMMENT-STRIPPED WORKING COPY - used ONLY for the ASK-word and SQL DDL/DML

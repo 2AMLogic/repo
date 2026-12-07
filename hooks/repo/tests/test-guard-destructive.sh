@@ -2985,6 +2985,342 @@ assert_deny "Regression: DROP TABLE (guard on) still denied" \
 assert_deny "Regression: DELETE FROM without WHERE (guard on) still denied" \
     "psql -c 'DELETE FROM users;'"
 
+# =========================================================================
+echo -e "${YELLOW}--- #1103: a verb that opens a command substitution DENIES; a literal stays data ---${NC}"
+# =========================================================================
+#
+# `gh repo delete` / `gh repo archive` are anchored on `(^|[;&|[:space:]])`, so
+# a verb that was the FIRST word of a `$( … )`/backtick body — a command
+# position bash really runs — sat behind `(` or a backtick and was ALLOWED
+# (#1103). subst_command_positions() now lists the text that follows every LIVE
+# substitution opener, and the catastrophic scan greps that list at a start of
+# line, in addition to the raw and dequoted copies. "Live" follows the quote
+# state: the same verb in a single-quoted or escaped literal is not listed,
+# while a double-quoted flag value carrying `$(…)` still denies.
+#
+# The verb text below is only ever handed to the guard as PreToolUse JSON. The
+# bash-oracle rows rewrite both verbs to an inert `touch` of one file in a
+# scratch directory and run ONLY the rewritten text, from that directory, so
+# "bash executes this segment" and "bash keeps it as text" are measured on the
+# host's own bash instead of asserted. A fixture whose outer command is `gh` or
+# `git` gets a guard row only: the oracle refuses to run anything that still
+# names `gh`.
+#
+# Fixture shapes are templates: `VERB` is replaced by the verb and nothing else
+# in a shape is interpreted (multi-line shapes are ANSI-C quoted).
+
+# Inert stand-in oracle. Exit 0 when the stand-in ran, 1 when it did not, 2
+# when a `gh` word survived the rewrite (nothing is run then).
+_1103_standin_runs() {
+    local f="$1"
+    f="${f//"$_1103_DEL"/touch $_1103_DIR/ran}"
+    f="${f//"$_1103_ARC"/touch $_1103_DIR/ran}"
+    if [[ "$f" == *gh* ]]; then return 2; fi
+    rm -f "$_1103_DIR/ran"
+    ( cd "$_1103_DIR" && bash -c "$f" ) >/dev/null 2>&1 || true
+    [[ -e "$_1103_DIR/ran" ]]
+}
+assert_standin_runs() {    # <description> <fixture>
+    local rc=0
+    TOTAL=$((TOTAL + 1))
+    _1103_standin_runs "$2" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Fixture: $2"
+        echo -e "       Expected: bash executes the inert stand-in (oracle rc=$rc)"
+    fi
+}
+assert_standin_literal() { # <description> <fixture>
+    local rc=0
+    TOTAL=$((TOTAL + 1))
+    _1103_standin_runs "$2" || rc=$?
+    if [[ $rc -eq 1 ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Fixture: $2"
+        echo -e "       Expected: bash keeps the stand-in as text (oracle rc=$rc)"
+    fi
+}
+
+_1103_DIR=$(scratch_dir)
+_1103_NL=$'\n'
+_1103_DEL="gh repo de""lete acme/widgets"
+_1103_ARC="gh repo ar""chive acme/widgets"
+
+# ---- 1. Executable segments: the verb opens a LIVE substitution body ------
+# Every wrapper context from the report, both substitution syntaxes, and the
+# quoted and nested spellings: a double quote does not make a substitution
+# literal. The `--body` rows stand in for a flag value whose double-quoted
+# value carries a live substitution.
+_1103_EXEC=(
+    'echo $(VERB)'
+    'echo `VERB`'
+    '$(VERB)'
+    'true $(VERB)'
+    'ls $(VERB)'
+    'X=$(VERB)'
+    'echo "$(VERB)"'
+    'echo "`VERB`"'
+    'echo "$(echo "x $(VERB)")"'
+    'echo $(VERB; true)'
+    'echo $(VERB || true)'
+    'echo $(VERB | cat)'
+    'echo $(cd /tmp && VERB)'
+    'echo $(if true; then VERB; fi)'
+    'for r in $(VERB); do echo "$r"; done'
+    'if [ "$(VERB)" = y ]; then echo ok; fi'
+    'OUT="$(VERB)"; printf "%s\n" "$OUT"'
+    'cat <<< "$(VERB)"'
+    'cat < <(echo "$(VERB)")'
+    'echo $( (VERB) )'
+    'echo $(( $(VERB) ))'
+    'echo "it'"'"'s $(VERB)"'
+    'echo "a \"quote\" and $(VERB)"'
+    'printf "%s\n" "see $(VERB)"'
+    'echo a\\b"$(VERB)"'
+    'echo "\\$(VERB)"'
+    'echo ${X:-$(VERB)}'
+    'echo "${X:-$(VERB)}"'
+    'echo --body "result: $(VERB)"'
+    'echo --body "result: `VERB`"'
+)
+# Multi-line executable shapes. They cover an opener on its own line, an
+# unquoted heredoc body (bash expands it; its quote characters are plain
+# text), a quoted body fed to an interpreter (code for the inner shell), an
+# ANSI-C string, and the text regions whose apostrophes must not open a quote
+# for the guard: a trailing comment, a quoted heredoc body, an unquoted heredoc
+# body and a stray backtick, each followed by a substitution bash really runs.
+_1103_EXEC_NL=(
+    $'echo $(\nVERB)'
+    $'VERB\necho next'
+    $'cat <<EOF\nit\'s $(VERB)\nEOF'
+    $'cat <<EOF\nsee \'$(VERB)\'\nEOF'
+    $'bash <<\'EOF\'\n$(VERB)\nEOF'
+    $'sh -s <<\'EOF\'\n`VERB`\nEOF'
+    $'bash -c "$(cat <<\'EOF\'\n$(VERB)\nEOF\n)"'
+    $'eval "$(cat <<\'EOF\'\n`VERB`\nEOF\n)"'
+    $'echo $\'a\\\'\'$(VERB)\'\''
+    $'# it\'s a note\nX=\'a\' echo $(VERB) \'b\''
+    $'echo hi # it\'s\nX=\'a\' echo $(VERB) \'b\''
+    $'cat <<\'EOF\'\nit\'s fine\nEOF\nX=\'a\' echo $(VERB) \'b\''
+    $'cat <<EOF\nit\'s fine\nEOF\nX=\'a\' echo $(VERB) \'b\''
+    $'cat <<\'EOF\'\nprose with one ` backtick\nEOF\necho `VERB`'
+    $'# see $(foo\necho `VERB`'
+    $'# a ` and an apostrophe\'s\necho \'x\' $(VERB) \'y\''
+)
+for _1103_verb in "$_1103_DEL" "$_1103_ARC"; do
+    _1103_name=${_1103_verb#gh repo }
+    _1103_name=${_1103_name%% *}
+    for _1103_shape in "${_1103_EXEC[@]}"; do
+        _1103_cmd=${_1103_shape//VERB/$_1103_verb}
+        assert_deny "#1103 ($_1103_name): a verb opening a substitution denies: $_1103_shape" \
+            "$_1103_cmd"
+        assert_standin_runs "#1103 ($_1103_name): bash executes that segment: $_1103_shape" \
+            "$_1103_cmd"
+    done
+    for _1103_shape in "${_1103_EXEC_NL[@]}"; do
+        _1103_cmd=${_1103_shape//VERB/$_1103_verb}
+        assert_deny "#1103 ($_1103_name): a verb in a multi-line executable shape denies: ${_1103_shape//$_1103_NL/⏎}" \
+            "$_1103_cmd"
+        assert_standin_runs "#1103 ($_1103_name): bash executes that segment: ${_1103_shape//$_1103_NL/⏎}" \
+            "$_1103_cmd"
+    done
+done
+# An ANSI-C string in front of the substitution. The data-sink redaction pairs
+# quotes without modelling `$'…'`, so the substitution list is built before
+# it: on the redacted text the walk would read `$'XX''$(…)'` as one string.
+_1103_shape=$'git commit -m $\'a\\\'\'$(VERB)\'\''
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_deny "#1103: a live substitution glued to an ANSI-C string denies (flag value)" "$_1103_cmd"
+# The deny is THIS scan's, not an incidental match elsewhere: the decision log
+# records the rule tag.
+assert_deny_tag "#1103: the deny is recorded under the substitution scan (delete)" \
+    "echo \$($_1103_DEL)" "$REPO_ROOT" \
+    "catastrophic-subst:(^|[;&|[:space:]])gh repo delete"
+assert_deny_tag "#1103: the deny is recorded under the substitution scan (archive, backticks)" \
+    "echo \`$_1103_ARC\`" "$REPO_ROOT" \
+    "catastrophic-subst:(^|[;&|[:space:]])gh repo archive"
+
+# ---- 2. Top-level deny controls (unchanged verdicts) ----------------------
+assert_deny "#1103 control: gh repo delete (leading) still denied" "$_1103_DEL --yes"
+assert_deny "#1103 control: gh repo archive after ; still denied" "echo ok; $_1103_ARC"
+assert_deny "#1103 control: gh repo delete after a newline still denied" "echo ok
+$_1103_DEL"
+assert_deny "#1103 control: gh repo archive after a pipe still denied" "true | $_1103_ARC"
+assert_deny "#1103 control: a space after the opener still denies (raw scan)" "echo \$( $_1103_DEL )"
+_1103_RM="rm -r""f /"
+assert_deny "#1103 control: echo \$($_1103_RM) still denied" "echo \$($_1103_RM)"
+# A verb on its own line INSIDE a flag-cat substitution is not in the heredoc
+# body: bash runs it after the heredoc ends, and the raw scan already denies it.
+_1103_shape=$'gh issue create --body "$(cat <<\'EOF\'\nharmless prose\nEOF\nVERB)"'
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_deny "#1103 control: a verb on its own line inside a flag-cat substitution still denies" \
+    "$_1103_cmd"
+# Only the text that directly follows a live opener is listed, so a literal the
+# redaction passes blank elsewhere in the command keeps its verdict when a live
+# substitution sits next to it. Each row was allowed before #1103 and must stay
+# allowed: the list is grepped with `^` only, never with the rest of the anchor.
+assert_allow "#1103: an echo literal next to a live substitution stays data" \
+    "echo \"$_1103_RM\" \"\$(date)\""
+assert_allow "#1103: a flag value next to a live substitution stays data" \
+    "gh pr comment 1 --body \"see $_1103_RM\" \"\$(date)\""
+assert_allow "#1103: the plain phrase in an echo literal next to a live substitution stays data" \
+    "echo \"see $_1103_DEL here\" \"\$(date)\""
+assert_allow "#1103: a flag value inside a live substitution stays data" \
+    "echo \"\$(git commit -m \"see $_1103_DEL here\")\""
+assert_allow "#1103: an echo literal of the verb next to a live substitution stays data" \
+    "echo \"$_1103_DEL\" \"\$(date)\""
+
+# ---- 3. Literal text: the same verb stays data ----------------------------
+# Single-quoted text, escaped substitution markers and a double-quoted value
+# without any expansion are literal to bash. The first two shapes are NOT
+# redacted upstream (their span carries `$(`/backtick, so the redaction passes
+# leave it visible to the scans): exactly the case a widened anchor gets wrong.
+_1103_LIT=(
+    "echo '\$(VERB)'"
+    'echo '"'"'`VERB`'"'"''
+    'echo "\$(VERB)"'
+    'echo "\`VERB\`"'
+    'echo '"'\\\\\$(VERB)'"
+    "echo \$'\\x24(VERB)'"
+    'echo ${X:-(VERB)}'
+    'echo \${X:-VERB}'
+)
+for _1103_verb in "$_1103_DEL" "$_1103_ARC"; do
+    _1103_name=${_1103_verb#gh repo }
+    _1103_name=${_1103_name%% *}
+    for _1103_shape in "${_1103_LIT[@]}"; do
+        _1103_cmd=${_1103_shape//VERB/$_1103_verb}
+        assert_allow "#1103 ($_1103_name): a literal mention stays data: $_1103_shape" \
+            "$_1103_cmd"
+        assert_standin_literal "#1103 ($_1103_name): bash keeps it as text: $_1103_shape" \
+            "$_1103_cmd"
+    done
+done
+# Flag values (#3553 regressions, retained): the plain phrase, the single-quoted
+# substitution spelling and the escaped markers are all inert text.
+_1103_FLAG=(
+    'gh pr comment 1 --body "see VERB here"'
+    "gh pr comment 1 --body 'see VERB here'"
+    "gh pr comment 1 --body 'example: \$(VERB)'"
+    "gh issue create --title 're: \$(VERB)' --body x"
+    "git commit -m 'never \`VERB\`'"
+    'gh pr comment 1 --body "escaped: \$(VERB) and \`VERB\`"'
+    "gh pr comment 1 --body 'use \`VERB\` to remove'"
+    'git commit -m "docs: VERB"'
+    "gh issue comment 5 --body 'run \`VERB\`'"
+    "gh pr comment 1 --body 'it'\"'\"'s \$(VERB)'"
+)
+for _1103_verb in "$_1103_DEL" "$_1103_ARC"; do
+    _1103_name=${_1103_verb#gh repo }
+    _1103_name=${_1103_name%% *}
+    for _1103_shape in "${_1103_FLAG[@]}"; do
+        _1103_cmd=${_1103_shape//VERB/$_1103_verb}
+        assert_allow "#1103 ($_1103_name): a flag value stays data: $_1103_shape" "$_1103_cmd"
+    done
+done
+# Data and query sinks that merely carry the phrase (no expansion at all).
+assert_allow "#1103: grep -F for the phrase stays data" "grep -F \"$_1103_DEL\" notes.md"
+assert_allow "#1103: git log --grep for the phrase stays data" "git log --grep \"$_1103_ARC\""
+assert_allow "#1103: jq --arg carrying the phrase stays data" "jq -n --arg cmd \"$_1103_DEL\" '{cmd:\$cmd}'"
+assert_allow "#1103: a variable holding the phrase stays data" "MSG=\"$_1103_ARC\"; printf '%s\n' \"\$MSG\""
+
+# ---- 4. The flag-cat heredoc idiom stays inert ----------------------------
+# `<flag> "$(cat <<'EOF' … EOF\n)"` is this repo's own prescribed body idiom
+# and is literal to bash (quoted delimiter). A body that carries no opener is
+# already masked for the raw scan (#317); the substitution list must not turn
+# the backtick / `$(…)` spelling of the verb into a deny either.
+_1103_shape=$'gh issue create --body "$(cat <<\'EOF\'\nNever run `VERB` in CI\nEOF\n)"'
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_allow "#1103: flag-cat heredoc body with a backtick code span stays data" "$_1103_cmd"
+_1103_shape=$'gh pr comment 7 --body "$(cat <<\'EOF\'\nResult: $(VERB)\nEOF\n)"'
+_1103_cmd=${_1103_shape//VERB/$_1103_ARC}
+assert_allow "#1103: flag-cat heredoc body with a substitution spelling stays data" "$_1103_cmd"
+_1103_shape=$'.loom/scripts/post-comment.sh 5 --body "$(cat <<\'EOF\'\nsee `VERB` and $(VERB)\nEOF\n)"'
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_allow "#1103: flag-cat heredoc body behind a script --body stays data" "$_1103_cmd"
+_1103_shape=$'git commit -m "$(cat <<-\'EOF\'\n\t`VERB`\n\tEOF\n)"'
+_1103_cmd=${_1103_shape//VERB/$_1103_ARC}
+assert_allow "#1103: flag-cat heredoc body in the dash form behind -m stays data" "$_1103_cmd"
+_1103_shape=$'gh issue create --title t --body "$(cat <<\'EOF\'\na `VERB`\nEOF\n)" extra'
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_allow "#1103: flag-cat heredoc body followed by more arguments stays data" "$_1103_cmd"
+_1103_shape=$'printf \'%s\\n\' "$(cat <<\'EOF\'\nsee `VERB`\nEOF\n)"'
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_standin_literal "#1103: bash keeps a flag-cat heredoc body as text" "$_1103_cmd"
+
+# ---- 5. Text regions whose quote characters are plain text ----------------
+# A heredoc body is walked as body text, so an apostrophe or a backtick in it
+# cannot leave the walk inside a quote it never opened. The literal on the line
+# AFTER the heredoc must therefore stay data, exactly as it does without the
+# heredoc. Same for an arithmetic shift, which is not a heredoc operator.
+_1103_REGION_LIT=(
+    $'cat <<\'EOF\'\na \'quote and `tick\nEOF\necho \'VERB\''
+    $'cat <<\'EOF\'\na "quote\nEOF\necho \'VERB\''
+    $'cat <<-\'EOF\'\n\tit\'s `x\n\tEOF\necho \'VERB\''
+    $'cat <<EOF <<EOF2\nit\'s\nEOF\nx\nEOF2\necho \'VERB\''
+    $'cat <<EOF\nEOF\necho \'VERB\''
+    $'cat <<\'EOF\' extra args > out.txt\nit\'s\nEOF\necho \'VERB\''
+    $'echo $((a<<b))\necho \'$(VERB)\''
+    $'cat <<EOF\nit\'s fine\nEOF\necho \'VERB\''
+)
+for _1103_verb in "$_1103_DEL" "$_1103_ARC"; do
+    _1103_name=${_1103_verb#gh repo }
+    _1103_name=${_1103_name%% *}
+    for _1103_shape in "${_1103_REGION_LIT[@]}"; do
+        _1103_cmd=${_1103_shape//VERB/$_1103_verb}
+        assert_allow "#1103 ($_1103_name): a literal after a text region stays data: ${_1103_shape//$_1103_NL/⏎}" \
+            "$_1103_cmd"
+        assert_standin_literal "#1103 ($_1103_name): bash keeps it as text: ${_1103_shape//$_1103_NL/⏎}" \
+            "$_1103_cmd"
+    done
+done
+# A quoted heredoc written to a file is literal, and its body is already
+# masked as a file sink (#9870): the opener spelling stays data there.
+_1103_shape=$'cat <<\'EOF\' > notes.md\nsee `VERB`\nEOF'
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_allow "#1103: a quoted heredoc body written to a file stays data" "$_1103_cmd"
+assert_standin_literal "#1103: bash keeps a quoted heredoc body written to a file as text" "$_1103_cmd"
+
+# ---- 6. KNOWN LIMITS (pinned): the walk stays on the denying side ---------
+# Each row is literal to bash — the oracle says so — but the region is read
+# as code-like text: the side the raw scan already takes for the plain phrase
+# in the same position (the two controls at the end).
+_1103_LIMIT=(
+    $'cat <<\'EOF\'\nit is $(VERB)\nEOF'
+    $'cat <<\'EOF\'\nit is `VERB`\nEOF'
+    $'echo hi # $(VERB)'
+    $'echo $((VERB))'
+    $'echo "unbalanced $(VERB)'
+)
+for _1103_verb in "$_1103_DEL" "$_1103_ARC"; do
+    _1103_name=${_1103_verb#gh repo }
+    _1103_name=${_1103_name%% *}
+    for _1103_shape in "${_1103_LIMIT[@]}"; do
+        _1103_cmd=${_1103_shape//VERB/$_1103_verb}
+        assert_deny "#1103 KNOWN LIMIT ($_1103_name): the guard still denies the substitution spelling there: ${_1103_shape//$_1103_NL/⏎}" \
+            "$_1103_cmd"
+        assert_standin_literal "#1103 KNOWN LIMIT ($_1103_name): bash keeps it as text: ${_1103_shape//$_1103_NL/⏎}" \
+            "$_1103_cmd"
+    done
+done
+_1103_shape=$'gh issue create --body-file - <<\'EOF\'\nsee `VERB`\nEOF'
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_deny "#1103 KNOWN LIMIT: the opener spelling in a stdin-fed --body-file heredoc denies" \
+    "$_1103_cmd"
+_1103_shape=$'cat <<\'EOF\'\nit is VERB\nEOF'
+_1103_cmd=${_1103_shape//VERB/$_1103_DEL}
+assert_deny "#1103 KNOWN LIMIT control: the plain phrase in a quoted heredoc body denies (raw scan)" \
+    "$_1103_cmd"
+assert_deny "#1103 KNOWN LIMIT control: the plain phrase in a trailing comment denies (raw scan)" \
+    "echo hi # $_1103_DEL"
+
+rm -rf "$_1103_DIR"
+unset _1103_DIR
+
 echo ""
 
 # =========================================================================
