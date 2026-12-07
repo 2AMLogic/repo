@@ -5272,6 +5272,197 @@ assert_allow 'write-confinement (#1087): single-quoted backticks are a literal f
 rm -rf "$WTC1087_OUT"
 unset WTC1087_OUT
 
+# ---- Issue #1098: the write scan must recognize shell COMMENT and HEREDOC
+# ---- boundaries. The ask-tier copy it reads is comment-stripped only up to
+# ---- the first `<<`, `<<<`, `$(`, backtick, `<(` or `>(` (COMMAND_NO_COMMENT
+# ---- retains the rest when a boundary is uncertain), and the lexers behind
+# ---- extract_write_targets() track quote state character by character with
+# ---- no notion of a comment or a heredoc terminator. So after any of those
+# ---- tokens a trailing comment's apostrophe (`# it's fine`) opened a quote
+# ---- that never closed, a backslash at the end of a comment joined the next
+# ---- line to the comment's, and a shell-fed heredoc BODY's unbalanced quote
+# ---- outlived its terminator -- in every case the later real write vanished
+# ---- from the scan and, issued from a managed worktree, a cp into the main
+# ---- checkout was allowed. The scanner now blanks verified comments before
+# ---- tokenizing (outside heredoc bodies, which are data) and lexes each
+# ---- heredoc body, and the outer shell text after its terminator, as
+# ---- separate quote contexts.
+# ----
+# ---- Two fixture families, both INERT: the command text is only ever passed
+# ---- to the guard as hook input or to extract_write_targets() as an
+# ---- argument, never executed.
+_NL1098=$'\n'
+_TAB1098=$'\t'
+_US1098=$'\037'
+_W1098_OUT="$WTC_MAIN/synthetic-outside.sh"
+# A relative destination is emitted as written (the scanner's cwd column
+# carries the directory it resolves against), so the in-worktree synthetic
+# destination is asserted in its relative spelling.
+_W1098_IN="synthetic-inside.sh"
+_HD1098="${_NL1098}data${_NL1098}EOF"
+_WT1098_FNS=""
+
+# write_scan_targets <inert command text> [<cwd>] -- call the write scanner
+# itself and print its resolved write targets, one per line. The scanner's
+# definitions are lifted out of the hook source into a temp file and sourced
+# in a child shell (bash 3.2 cannot `source <(...)`, so a file, as in the
+# #583 adapter contract above); nothing in the hook's top level runs.
+write_scan_targets() {
+    local cmd="$1" cwd="${2:-$WTC_WT}" fns _v
+    if [[ -z "$_WT1098_FNS" ]]; then
+        fns=$(mktemp) || return 1
+        {
+            for _v in _ESCAPE_AWK _HASLIVESUBST_AWK _QSPLIT_AWK _CDEXPAND_AWK \
+                      _CDQUOTE_AWK _CDWORD_AWK _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK \
+                      _MASKHEREDOC_AWK _MASKHEREDOC_UNQUOTED_AWK _MASKHEREDOC_WRITE_AWK; do
+                sed -n "/^${_v}='/,/^'\$/p" "$GUARD"
+            done
+            sed -n '/^apply_scan_mask() {/,/^}/p' "$GUARD"
+            sed -n '/^mask_scan_heredocs() {/,/^}/p' "$GUARD"
+            sed -n '/^extract_write_targets() {/,/^}/p' "$GUARD"
+        } > "$fns"
+        _WT1098_FNS="$fns"
+    fi
+    bash -c 'source "$1"; COMMAND="$2"; extract_write_targets "$2" "$3"' \
+        _ "$_WT1098_FNS" "$cmd" "$cwd" | cut -d "$_US1098" -f 2
+}
+
+# assert_scan_targets <description> <inert command text> <expected targets, one per line>
+assert_scan_targets() {
+    local description="$1" cmd="$2" want="$3" got
+    TOTAL=$((TOTAL + 1))
+    got=$(write_scan_targets "$cmd") || got="<scanner error>"
+    if [[ "$got" == "$want" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo "       Expected targets:"
+        printf '%s\n' "$want" | sed 's/^/         /'
+        echo "       Got targets:"
+        printf '%s\n' "$got" | sed 's/^/         /'
+    fi
+}
+
+# ---- Scanner fixtures: comment boundaries. Each comment below carries a
+# ---- quote (or a trailing backslash) that used to swallow the write after
+# ---- it; the scanner must report exactly the synthetic destinations.
+assert_scan_targets "issue #1098 scan: a comment after a heredoc terminator no longer hides the next write" \
+    "cat > synthetic-inside.sh <<'EOF'${_HD1098}${_NL1098}# it's only a comment${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a trailing comment on the heredoc opener line is not shell text" \
+    "cat > synthetic-inside.sh <<'EOF' # it's only a comment${_HD1098}${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a trailing comment after a closed command substitution is not shell text" \
+    "echo \"\$(pwd)\" > synthetic-inside.sh # it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a trailing comment after a backtick substitution is not shell text" \
+    "echo \`pwd\` > synthetic-inside.sh # it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a comment after a here-string no longer hides the next write" \
+    "cat <<< \"text\" > synthetic-inside.sh${_NL1098}# it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a comment ending in a backslash does not continue onto the next line" \
+    "cat > synthetic-inside.sh <<'EOF'${_HD1098}${_NL1098}echo done # c \\${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a comment quote does not pair with a quote on a later line" \
+    "cat > synthetic-inside.sh <<'EOF'${_HD1098}${_NL1098}# he said \"hello${_NL1098}cp /tmp/src.txt $_W1098_OUT${_NL1098}echo \"world\"" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a comment on the write's own line does not displace the destination" \
+    "cat > synthetic-inside.sh <<'EOF'${_HD1098}${_NL1098}cp /tmp/src.txt $_W1098_OUT # it's fine" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a \`<<'EOF'\` inside a comment opens no heredoc" \
+    "cat > synthetic-inside.sh <<'EOF'${_HD1098}${_NL1098}echo done # see <<'EOF'${_NL1098}cp /tmp/src.txt $_W1098_OUT${_NL1098}EOF" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+# Text used strictly as data contributes no destination.
+assert_scan_targets "issue #1098 scan: a write idiom inside a comment contributes no destination" \
+    "cat > notes.txt <<'EOF'${_HD1098}${_NL1098}# echo x > $_W1098_OUT${_NL1098}cp /tmp/src.txt synthetic-inside.sh" \
+    "notes.txt${_NL1098}$_W1098_IN"
+assert_scan_targets "issue #1098 scan: a write idiom inside a data heredoc contributes no destination" \
+    "cat > synthetic-inside.sh <<'EOF'${_NL1098}echo x > $_W1098_OUT${_NL1098}EOF" \
+    "$_W1098_IN"
+assert_scan_targets "issue #1098 scan: a \`#\` line inside a data heredoc is data, not a comment boundary" \
+    "cat > synthetic-inside.sh <<'EOF'${_NL1098}# it's \"data\"${_NL1098}EOF${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+# A `#` that is quoted is not a comment; genuine multi-line quoting is kept.
+assert_scan_targets "issue #1098 scan: a quoted # inside a multi-line single-quoted span is not a comment" \
+    "printf '%s' 'line # one${_NL1098}line two' > synthetic-inside.sh${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a genuine multi-line double-quoted span keeps its quote state" \
+    "printf '%s' \"line one${_NL1098}line two\" > synthetic-inside.sh${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: an ordinary worktree-relative destination still appears" \
+    "cp /tmp/src.txt synthetic-inside.sh" \
+    "$_W1098_IN"
+
+# ---- Scanner fixtures: heredoc boundaries. The outer shell resumes with its
+# ---- own quote state after a terminator; interpreter-fed content is still
+# ---- scanned for writes.
+assert_scan_targets "issue #1098 scan: a shell-fed body's unbalanced quote ends at the terminator" \
+    "bash <<EOF${_NL1098}echo \"unterminated${_NL1098}EOF${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a shell-fed body's apostrophe ends at the terminator" \
+    "bash <<'EOF'${_NL1098}echo it's me${_NL1098}EOF${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a live line of a bare-delimiter heredoc does not outlive its terminator" \
+    "cat <<EOF > synthetic-inside.sh${_NL1098}echo \$(echo it's)${_NL1098}EOF${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a tab-indented terminator of a <<- heredoc ends the body" \
+    "cat <<-EOF > synthetic-inside.sh${_NL1098}${_TAB1098}data${_NL1098}${_TAB1098}EOF${_NL1098}# it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a comment inside a shell-fed body does not hide a later in-body write" \
+    "bash <<'EOF'${_NL1098}echo hi # it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT${_NL1098}EOF" \
+    "$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: interpreter-fed content keeps its write scanning" \
+    "bash <<'EOF'${_NL1098}cp /tmp/src.txt $_W1098_OUT${_NL1098}EOF" \
+    "$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a write inside a shell-fed body and one after it are both reported" \
+    "bash <<'EOF'${_NL1098}cp /tmp/src.txt $_W1098_OUT${_NL1098}EOF${_NL1098}cp /tmp/src.txt synthetic-inside.sh" \
+    "$_W1098_OUT${_NL1098}$_W1098_IN"
+assert_scan_targets "issue #1098 scan: a live expansion on a # line of a bare-delimiter heredoc is still scanned" \
+    "cat <<EOF > synthetic-inside.sh${_NL1098}# \$(cp /tmp/src.txt $_W1098_OUT)${_NL1098}EOF" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+
+# ---- Policy fixtures: the same inert shapes through the hook, issued from a
+# ---- managed worktree. An outside-worktree destination denies and names the
+# ---- destination; an in-worktree destination stays allowed.
+assert_deny_tag "issue #1098: a comment after a heredoc terminator does not hide a cp into the main checkout" \
+    "cat > note-1098.txt <<'EOF'${_HD1098}${_NL1098}# it's fine${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_reason_matches "issue #1098: the deny names the destination hidden behind the comment" \
+    "cat > note-1098.txt <<'EOF'${_HD1098}${_NL1098}# it's fine${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh" \
+    "write to '[^']*/outside-1098\\.sh' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_tag "issue #1098: a comment on the opener line does not hide a cp into the main checkout" \
+    "cat > note-1098.txt <<'EOF' # it's fine${_HD1098}${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1098: a comment after a here-string does not hide a cp into the main checkout" \
+    "cat <<< \"text\" > note-1098.txt${_NL1098}# it's fine${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1098: a shell-fed body's unbalanced quote does not hide a cp into the main checkout" \
+    "bash <<EOF${_NL1098}echo \"unterminated${_NL1098}EOF${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1098: a write inside a shell-fed body still denies after an apostrophe comment" \
+    "bash <<'EOF'${_NL1098}echo hi # it's fine${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh${_NL1098}EOF" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_allow "issue #1098: the same comment after a heredoc with an in-worktree destination allows" \
+    "cat > note-1098.txt <<'EOF'${_HD1098}${_NL1098}# it's fine${_NL1098}cp /tmp/src.txt inside-1098.sh" \
+    "$WTC_WT"
+assert_allow "issue #1098: a harmless comment after a heredoc with an in-worktree destination allows" \
+    "cat > note-1098.txt <<'EOF'${_HD1098}${_NL1098}# just a note${_NL1098}cp /tmp/src.txt inside-1098.sh" \
+    "$WTC_WT"
+assert_allow "issue #1098: a write idiom inside a comment after a heredoc stays an allow" \
+    "cat > note-1098.txt <<'EOF'${_HD1098}${_NL1098}# echo x > $WTC_MAIN/not-written-1098.sh${_NL1098}cp /tmp/src.txt inside-1098.sh" \
+    "$WTC_WT"
+assert_allow "issue #1098: a data heredoc with prose and an in-worktree write allows" \
+    "cat > note-1098.txt <<'EOF'${_NL1098}It's prose with a > sign and \$(brackets).${_NL1098}EOF${_NL1098}cp /tmp/src.txt inside-1098.sh" \
+    "$WTC_WT"
+assert_allow "issue #1098: a quoted # is not a comment; the write stays in the worktree" \
+    "printf '%s' 'line # one${_NL1098}line two' > note-1098.txt${_NL1098}cp /tmp/src.txt inside-1098.sh" \
+    "$WTC_WT"
+rm -f "$_WT1098_FNS"
+unset _WT1098_FNS _NL1098 _TAB1098 _US1098 _W1098_OUT _W1098_IN _HD1098
+
 # ---- (d2) The same bar, enforced on the ASSIGNMENT RHS (repo#293 review).
 # ---- The cases above only put the command substitution in the WRITE-TARGET
 # ---- token, which dequote_expandable() refuses. The RHS is the other half:

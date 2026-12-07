@@ -9784,6 +9784,23 @@ function _mask_heredoc_body_lines(lines, from, to, MASKC,   j, body) {
 # primitive (identical minus the interpreter carve-out) but now has no
 # runtime caller.
 #
+# WRITE-SCAN EXTRAS (#1098), applied only when shell_only is set (the write
+# scan is the one caller that passes it):
+#   * a body that stays VISIBLE -- shell-fed, or a live line of a
+#     bare-delimiter heredoc -- is fenced off with a region mark line after
+#     the opener line and after the terminator line. extract_write_targets()
+#     lexes each fenced region as its own quote context, so a quote opened in
+#     the body ends at its terminator and the outer shell resumes with the
+#     quote state it had on the opener line;
+#   * a shell-fed body behind a QUOTED delimiter (never expanded by the outer
+#     shell, so a `#` in it is a comment of the inner shell alone) is recorded
+#     in _HD_CMT_REGION[] for the caller to blank.
+# The comment blanking itself -- of the outer text before this pass runs, and
+# of those recorded bodies after it -- lives in _MASKHEREDOC_WRITE_AWK below,
+# because it needs _ESCAPE_AWK and this snippet must stay loadable on its own.
+# The region mark is FS (0x1c) on a line of its own; extract_write_targets()
+# splits on it before anything else reads the buffer.
+#
 # #331 refinement: a "structured" (non-shell) interpreter-fed body -- python/
 # perl/ruby/node, per interpreter_opener_kind() -- is no longer handed
 # UNCONDITIONALLY visible to the extract_write_targets() shell-syntax scanner
@@ -9854,13 +9871,85 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
+# mask_heredoc_block() -- mask, or leave visible, the body lines of ONE closed
+# heredoc block: lines[i] is the opener line, p the offset of its `<<` within
+# it, lines[closeat] the terminator line. The per-kind policy is the one
+# mask_heredoc_bodies_selective() applied inline before #1098 split it out:
+#   kind ""          + QUOTED delimiter              -> body masked (inert data)
+#   kind ""          + BARE delimiter (write / gh)  -> only expansion-free lines
+#                                                      masked; a line carrying
+#                                                      $( or a backtick stays
+#                                                      visible
+#   kind "structured" (write)                        -> write-marker scan: a
+#                                                      marker stands in for the
+#                                                      body, otherwise masked
+#   kind "shell" / "unresolvable"                    -> body left fully visible
+#                                                      (original #5351 behavior)
+# Returns 1 when any body line was left VISIBLE (carries a byte other than the
+# mask placeholder), 0 for a fully masked body; HB_KIND and HB_DELIM_QUOTED
+# report the classification to the caller.
+function mask_heredoc_block(lines, i, closeat, line, p, orig, shell_only, gh_body, delim_quoted,   MASKC, kind, j, body, bodytext, hasmarker, first, vis) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
+    kind = interpreter_opener_kind(line)
+    # A captured script is shell input when it is interpreted later,
+    # regardless of quoting or expansions at capture time.
+    if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
+    HB_KIND = kind
+    HB_DELIM_QUOTED = delim_quoted
+    if (kind == "" && delim_quoted) {
+        _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
+    } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
+        delete _HBEF_LIVE
+        _HBEF_DEPTH = 0
+        _HBEF_BTOPEN = 0
+        _heredoc_mark_live_lines(lines, i + 1, closeat)
+        for (j = i + 1; j < closeat; j++) {
+            if (_HBEF_LIVE[j]) continue
+            body = lines[j]
+            gsub(/./, MASKC, body)
+            lines[j] = body
+        }
+    } else if (shell_only && kind == "structured") {
+        bodytext = ""
+        for (j = i + 1; j < closeat; j++)
+            bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
+        hasmarker = structured_body_has_write_marker(bodytext)
+        if (hasmarker) {
+            first = 1
+            for (j = i + 1; j < closeat; j++) {
+                if (first) {
+                    lines[j] = "> __loom_opaque_heredoc_write__"
+                    first = 0
+                } else {
+                    body = lines[j]
+                    gsub(/./, MASKC, body)
+                    lines[j] = body
+                }
+            }
+        } else {
+            _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
+        }
+    }
+    # kind == "shell" or "unresolvable" -- leave the body fully
+    # visible, byte-for-byte unchanged (original #5351 behavior).
+    vis = 0
+    for (j = i + 1; j < closeat; j++) {
+        body = lines[j]
+        gsub(MASKC, "", body)
+        if (body != "") { vis = 1; break }
+    }
+    return vis
+}
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, delim, delim_quoted, closeat, p, off, start, vis, HD_MARK) {
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     if (gh_body) {
         for (i = 2; i <= nl; i++) start[i] = start[i-1] + length(lines[i-1]) + 1
     }
+    delete _HD_MARK_AFTER
+    _HD_VIS_N = 0
+    _HD_CMT_N = 0
+    delete _HD_CMT_REGION
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
@@ -9885,52 +9974,35 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            kind = interpreter_opener_kind(line)
-            # A captured script is shell input when it is interpreted later,
-            # regardless of quoting or expansions at capture time.
-            if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
-            if (kind == "" && delim_quoted) {
-                _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
-            } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
-                delete _HBEF_LIVE
-                _HBEF_DEPTH = 0
-                _HBEF_BTOPEN = 0
-                _heredoc_mark_live_lines(lines, i + 1, closeat)
-                for (j = i + 1; j < closeat; j++) {
-                    if (_HBEF_LIVE[j]) continue
-                    body = lines[j]
-                    gsub(/./, MASKC, body)
-                    lines[j] = body
-                }
-            } else if (shell_only && kind == "structured") {
-                bodytext = ""
-                for (j = i + 1; j < closeat; j++)
-                    bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
-                hasmarker = structured_body_has_write_marker(bodytext)
-                if (hasmarker) {
-                    first = 1
-                    for (j = i + 1; j < closeat; j++) {
-                        if (first) {
-                            lines[j] = "> __loom_opaque_heredoc_write__"
-                            first = 0
-                        } else {
-                            body = lines[j]
-                            gsub(/./, MASKC, body)
-                            lines[j] = body
-                        }
-                    }
-                } else {
-                    _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
-                }
+            vis = mask_heredoc_block(lines, i, closeat, line, p, orig, shell_only, gh_body, delim_quoted)
+            if (shell_only && vis) {
+                # #1098: the body stays visible, so fence it off (see the
+                # header above). A shell-fed body behind a QUOTED delimiter is
+                # never expanded by the outer shell, so a `#` in it is a
+                # comment of the inner shell alone; its region is recorded for
+                # blank_marked_heredoc_bodies() (in _MASKHEREDOC_WRITE_AWK,
+                # which needs _ESCAPE_AWK and so is kept out of this snippet).
+                # A BARE delimiter leaves the body open to expansion, where a
+                # `$( )` after a `#` still runs, so that body is passed through.
+                # The k-th visible body is the even region 2k of the marked
+                # output: mark, body, mark, outer text, mark, body, mark.
+                _HD_VIS_N++
+                if (HB_DELIM_QUOTED && (HB_KIND == "shell" || HB_KIND == "unresolvable"))
+                    _HD_CMT_REGION[++_HD_CMT_N] = 2 * _HD_VIS_N
+                _HD_MARK_AFTER[i] = 1
+                _HD_MARK_AFTER[closeat] = 1
             }
-            # kind == "shell" or "unresolvable" -- leave the body fully
-            # visible, byte-for-byte unchanged (original #5351 behavior).
             i = closeat            # resume scanning after the delimiter line
             break
         }
     }
+    HD_MARK = sprintf("%c", 28)
     out = lines[1]
-    for (i = 2; i <= nl; i++) out = out "\n" lines[i]
+    if (_HD_MARK_AFTER[1]) out = out "\n" HD_MARK
+    for (i = 2; i <= nl; i++) {
+        out = out "\n" lines[i]
+        if (_HD_MARK_AFTER[i]) out = out "\n" HD_MARK
+    }
     return out
 }
 '
@@ -10012,14 +10084,196 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 }
 '
 
+# =============================================================================
+# WRITE-SCAN HEREDOC / COMMENT PASS (#1098) -- blank_shell_comments() and its
+# helpers. Held as its OWN awk snippet rather than folded into
+# _MASKHEREDOC_AWK above, for the same reason _MASKHEREDOC_UNQUOTED_AWK is:
+# _MASKHEREDOC_AWK is also run on its own (mktemp_scan_text_ensure()), and it
+# must stay loadable by every awk: mawk refuses at load time a program that
+# calls a function defined nowhere in it, so a call into _ESCAPE_AWK from
+# inside _MASKHEREDOC_AWK would silently break that standalone caller (its
+# output is optional and falls back to empty). Concatenate this snippet
+# AFTER both: it needs heredoc_delim_at() (_MASKHEREDOC_AWK) and
+# subst_depth()/bs_escaped() (_ESCAPE_AWK). Only mask_scan_heredocs() in write
+# mode includes it.
+# =============================================================================
+_MASKHEREDOC_WRITE_AWK='
+# heredoc_body_line_set(lines, nl, set) -- set[j] = 1 for every line that lies
+# strictly INSIDE a closed heredoc body, found with the same line-based
+# opener/terminator scan as mask_heredoc_bodies() above (a `<<` carrying a
+# heredoc_delim_at() delimiter anywhere on the line, closed by a later line
+# equal to the delimiter). Detection only; nothing is masked. blank_shell_comments()
+# skips these lines, because a `#` there is heredoc DATA, never an
+# outer-shell comment (#1098). Over-detection is harmless here: a line
+# skipped is a line left exactly as it was.
+function heredoc_body_line_set(lines, nl, set,   i, j, line, off, p, delim, trimmed, closeat) {
+    delete set
+    for (i = 1; i <= nl; i++) {
+        line = lines[i]
+        off = 1
+        while (1) {
+            p = index(substr(line, off), "<<")
+            if (p == 0) break
+            p = off + p - 1
+            off = p + 2
+            delim = heredoc_delim_at(line, p)
+            if (delim == "") continue
+            closeat = 0
+            for (j = i + 1; j <= nl; j++) {
+                trimmed = lines[j]
+                sub(/^\t+/, "", trimmed)
+                if (trimmed == delim) { closeat = j; break }
+            }
+            if (closeat == 0) continue
+            for (j = i + 1; j < closeat; j++) set[j] = 1
+            i = closeat
+            break
+        }
+    }
+}
+# blank_shell_comments(s, skip_bodies) -- return s with every VERIFIED shell
+# comment (a word-initial, unquoted `#` through the end of its physical line)
+# replaced by spaces. Newlines are kept, so line boundaries survive (#1098).
+#
+# Why the write scan needs it. COMMAND_NO_COMMENT stops at the first `<<`,
+# `<<<`, `$(`, backtick, `<(` or `>(` and keeps the rest of the command
+# verbatim, and the lexers behind extract_write_targets() (qsplit, mask_ws,
+# mask_gt, mask_lt) track quotes character by character with no notion of a
+# comment. After any of those tokens a trailing comment was read as shell
+# text: its apostrophe opened a quote that never closed, a backslash at its
+# end joined the next line onto it, and a `>` or a `<<` inside it was scanned
+# as a redirection or a heredoc opener. Every later real write then vanished
+# from the scan -- issued from a managed worktree, a cp into the main checkout
+# was allowed.
+#
+# A `#` is blanked only when the shell would say it is a comment:
+#   - it begins a word: start of the line, or right after an unquoted blank;
+#   - it is not inside a quoted span. At substitution depth 0 the open quote
+#     is tracked here; inside a `$( )`/backtick body the shared subst_depth()
+#     walk already tracks the quotes of the INNER shell (its q[]), so a `#`
+#     that is unquoted THERE is a comment of that inner shell and is blanked
+#     too;
+#   - when skip_bodies is set, it is not on a line inside a heredoc body.
+#     There a `#` is data -- and in a BARE-delimiter body a `$( )` after it
+#     still expands -- so those lines are passed through untouched.
+# Blanking removes only text bash does not parse and keeps the newline, so
+# no real write idiom can be lost. The walk is repeated (at most three passes,
+# stopping once nothing changes) only when a comment it removed could change
+# what the next pass sees: one carrying a `$(` or a backtick (subst_depth() is
+# computed over the text, so such a comment raises the substitution depth of
+# everything after it until it is gone), a `<<` (the body-line scan would
+# fence off the lines up to a later delimiter line), or -- inside a
+# substitution -- a quote (the same depth walk tracks the inner quotes).
+function blank_shell_comments(s, skip_bodies,   SQ, DQ, BQ, n, C, d, q, lines, nl, body, lstart, cur_line, i, c, k, body_cmt, out, tq, boundary, changed, rewalk, pass, inbody) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    for (pass = 1; pass <= 3; pass++) {
+        changed = 0
+        rewalk = 0
+        cur_line = 1
+        if (skip_bodies) {
+            nl = split(s, lines, "\n")
+            heredoc_body_line_set(lines, nl, body)
+            lstart[1] = 1
+            for (i = 1; i <= nl; i++) lstart[i + 1] = lstart[i] + length(lines[i]) + 1
+        }
+        subst_depth(s, d, q)
+        n = split(s, C, "")
+        out = ""
+        tq = ""            # open quote at substitution depth 0
+        boundary = 1       # the next byte would start a word
+        for (i = 1; i <= n; i++) {
+            c = C[i]
+            if (c == "\n") { out = out c; boundary = 1; continue }
+            inbody = 0
+            if (skip_bodies) {
+                while (cur_line < nl && i >= lstart[cur_line + 1]) cur_line++
+                inbody = (cur_line in body)
+            }
+            if (inbody) { out = out c; continue }
+            if (d[i] == 0) {
+                if (c == "\\" && tq != SQ) { out = out substr(s, i, 2); i++; boundary = 0; continue }
+                if (tq != "") {
+                    if (c == tq) tq = ""
+                    out = out c; boundary = 0; continue
+                }
+                if (c == SQ || c == DQ) { tq = c; out = out c; boundary = 0; continue }
+            } else if (c == "\\" && q[i] == 0) {
+                out = out substr(s, i, 2); i++; boundary = 0; continue
+            }
+            if (c == "#" && boundary && (d[i] == 0 ? tq == "" : q[i] == 0)) {
+                k = i
+                while (k <= n && C[k] != "\n") k++
+                # One space per byte of the comment (the gsub idiom the heredoc
+                # masks use), never a width-argument sprintf: busybox awk
+                # rejects `%*s`.
+                body_cmt = substr(s, i, k - i)
+                if (index(body_cmt, "$(") > 0 || index(body_cmt, BQ) > 0 || index(body_cmt, "<<") > 0 || \
+                    (d[i] > 0 && (index(body_cmt, SQ) > 0 || index(body_cmt, DQ) > 0))) rewalk = 1
+                gsub(/./, " ", body_cmt)
+                out = out body_cmt
+                i = k - 1
+                changed = 1
+                continue
+            }
+            boundary = (c == " " || c == "\t")
+            out = out c
+        }
+        s = out
+        if (!changed || !rewalk) break
+    }
+    return s
+}
+# blank_marked_heredoc_bodies(s) -- s is the marked output of
+# mask_heredoc_bodies_selective(..., shell_only = 1, ...). For every region it
+# recorded in _HD_CMT_REGION[] (a shell-fed body behind a quoted delimiter; see
+# the write-scan notes above that function), replace that region with
+# blank_shell_comments(text, 0): the body is parsed by the inner shell from
+# scratch, so the walk starts unquoted there, and nothing in it is expanded by
+# the outer shell. Blanking keeps every newline, so the marks stay put.
+function blank_marked_heredoc_bodies(s,   HD_MARK, nb, BL, RG, PT, nreg, i, k, r, from, to, text, np, out) {
+    if (_HD_CMT_N == 0) return s
+    HD_MARK = sprintf("%c", 28)
+    nb = split(s, BL, "\n")
+    nreg = 1
+    for (i = 1; i <= nb; i++) {
+        if (BL[i] == HD_MARK) { RG[i] = 0; nreg++; continue }
+        RG[i] = nreg
+    }
+    for (k = 1; k <= _HD_CMT_N; k++) {
+        r = _HD_CMT_REGION[k]
+        from = 0; to = 0
+        for (i = 1; i <= nb; i++) {
+            if (RG[i] != r) continue
+            if (from == 0) from = i
+            to = i
+        }
+        if (from == 0) continue
+        text = BL[from]
+        for (i = from + 1; i <= to; i++) text = text "\n" BL[i]
+        np = split(blank_shell_comments(text, 0), PT, "\n")
+        for (i = 1; i <= np; i++) BL[from + i - 1] = PT[i]
+    }
+    out = BL[1]
+    for (i = 2; i <= nb; i++) out = out "\n" BL[i]
+    return out
+}
+'
+
 # Read the original command separately so prior redactions cannot hide a
 # later interpreter. Streaming both inputs also avoids argv/env size limits.
+# The write scan additionally prepends the shared escape/substitution helpers
+# (_ESCAPE_AWK) and appends _MASKHEREDOC_WRITE_AWK: together they carry the
+# comment blanking and the body fencing of #1098 (see that snippet's header).
 mask_scan_heredocs() {
-    printf '%s' "$1" | awk -v mode="$3" "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
+    printf '%s' "$1" | awk -v mode="$3" "$_ESCAPE_AWK$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK$_MASKHEREDOC_WRITE_AWK"'
         FILENAME != "-" { orig = orig (FNR > 1 ? "\n" : "") $0; next }
         { buf = buf (FNR > 1 ? "\n" : "") $0 }
         END {
+            if (mode == "write") buf = blank_shell_comments(buf, 1)
             buf = mask_heredoc_bodies_selective(buf, mode == "write", orig)
+            if (mode == "write") buf = blank_marked_heredoc_bodies(buf)
             if (mode == "ask") buf = mask_unquoted_cat_heredoc_bodies(buf, orig)
             printf "%s", buf
         }' /dev/fd/3 - 3<<< "$2"
@@ -11238,7 +11492,17 @@ extract_write_targets() {
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
     local write_scan="$1"
-    if [[ "$write_scan" == *"<<"* ]]; then
+    # The write-scan pre-pass (mask_scan_heredocs, write mode) blanks verified
+    # shell comments and masks / fences heredoc bodies (#1098). It runs when a
+    # heredoc or here-string operator is present, and also when a `#` follows
+    # one of the other tokens COMMAND_NO_COMMENT stops at -- `$(`, a backtick,
+    # `<(`, `>(`: everything after the first of those is kept verbatim, so a
+    # trailing comment can reach this scan with no `<<` in sight. With neither,
+    # every comment was already stripped upstream and the pass has nothing to
+    # do, so it is skipped.
+    if [[ "$write_scan" == *"<<"* ]] || \
+       [[ "$write_scan" == *"#"* && ( "$write_scan" == *'$('* || "$write_scan" == *'`'* || \
+                                     "$write_scan" == *'<('* || "$write_scan" == *'>('* ) ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
     printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
@@ -11655,6 +11919,22 @@ extract_write_targets() {
         }
         return out
     }
+    # split_hd_regions(s, HD_REG) -- cut s at its HD_MARK lines (#1098; see the
+    # region note in END below). HD_REG[k] is the text of the k-th region with
+    # the marks removed; returns the region count. A mark on the last line
+    # leaves a final empty region, which the caller skips.
+    function split_hd_regions(s, HD_REG,   hd_nb, hd_bl, hd_k, hd_nk, hd_b) {
+        delete HD_REG
+        hd_nb = split(s, hd_bl, "\n")
+        hd_k = 1; hd_nk = 0
+        HD_REG[1] = ""
+        for (hd_b = 1; hd_b <= hd_nb; hd_b++) {
+            if (hd_bl[hd_b] == HD_MARK) { hd_k++; hd_nk = 0; HD_REG[hd_k] = ""; continue }
+            hd_nk++
+            HD_REG[hd_k] = (hd_nk == 1 ? hd_bl[hd_b] : HD_REG[hd_k] "\n" hd_bl[hd_b])
+        }
+        return hd_k
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
@@ -11674,6 +11954,11 @@ extract_write_targets() {
         # (see record_assign). The leading "$" is load-bearing: it routes into
         # the existing unresolved-chain refusal inside resolve_var().
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
+        # Heredoc region mark (#1098): a line holding just FS, placed by
+        # mask_scan_heredocs() (write mode) after the opener line and after
+        # the terminator line of every heredoc body it leaves visible. The
+        # regions between marks are lexed as independent quote contexts.
+        HD_MARK = sprintf("%c", 28)
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
@@ -11709,48 +11994,76 @@ extract_write_targets() {
 
         delete ps_owned
         ps_before = q_tail
-        out_buf = extract_proc_subst(cur_buf, ps_owned)
-        has_ps = (q_tail > ps_before)
-
         # Quote-aware segmentation (#3755), plus the FIRST command of every
-        # `$( … )`/backtick substitution as its own appended segment (repo#439).
-        #
+        # `$( … )`/backtick substitution as its own appended segment (repo#439):
         # qsplit() alone surfaces only what a separator INSIDE a substitution
-        # starts (subst_inner(), #436) — so a substitution holding a SINGLE
-        # simple command stayed one quoted token of the outer segment, and
-        # mask_gt()/mask_ws() below then masked its `>` and its spaces as
-        # quoted data. The shell EXECUTES a substitution whatever quoting wraps
-        # it, so `echo "$(id > <main>/e.sh)"` really did write into the main
-        # checkout from a worktree cwd and this scan saw nothing (repo#439).
-        # subst_heads() re-emits that head with its tokens intact; the outer
-        # stream is untouched, so the #436 token-integrity fix still holds.
+        # starts (subst_inner(), #436), so `echo "$(id > <main>/e.sh)"` stayed
+        # one quoted token and its `>` was masked as data. subst_heads()
+        # re-emits that head with its tokens intact; the outer stream is
+        # untouched, so the #436 token-integrity fix still holds. Scoped HERE
+        # rather than inside qsplit() on purpose: qsplit()-s other consumers
+        # (command_has_shell_segment(), resolve_stash_cwd()) answer different
+        # questions. The heads are kept in their OWN buffer (hbuf) until
+        # masking is done; see the note at wbuf/gbuf below for why.
         #
-        # Scoped HERE rather than inside qsplit() on purpose: qsplit()-s other
-        # consumers (command_has_shell_segment(), resolve_stash_cwd()) answer
-        # different questions, and handing them new segments would widen denies
-        # this issue did not measure.
-        #
-        # The heads are kept in their OWN buffer (hbuf) until masking is done;
-        # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(out_buf)
-        hbuf = subst_heads(out_buf, HSEP)
-
+        # #1098: lex each heredoc-fenced region as its own quote context.
+        # mask_scan_heredocs() (write mode) fences off every heredoc body it
+        # leaves visible -- a shell-fed body, or a live line of a
+        # bare-delimiter heredoc -- with an HD_MARK line after the opener line
+        # and after the terminator line. qsplit(), subst_heads(), mask_ws(),
+        # mask_gt() and mask_lt() each track quote state across the whole
+        # buffer they are handed, so a quote that the shell reads as ending at
+        # the terminator (or as opening only inside the body) used to outlive
+        # the heredoc and hide every later real write. Each region therefore
+        # goes through those steps on its own and the results are concatenated
+        # in the original order, so the segment stream -- and with it the
+        # cd/varmap threading of the per-segment loop below -- is unchanged.
+        # Without a mark this is exactly the former single-buffer pass.
+        qbuf = ""; hbuf = ""
+        wbuf = ""; gbuf = ""; lbuf = ""
         delete seg_ps
-        if (has_ps) {
-            n_raw = split(qbuf, raw_segs, "\n")
-            for (ri = 1; ri <= n_raw; ri++) {
-                tmp = raw_segs[ri]
-                while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
-                    pid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
-                    if (pid in ps_owned) {
-                        seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
+        hd_nseg = 0; hd_used = 0
+        hd_nreg = split_hd_regions(cur_buf, HD_REG)
+        for (hd_r = 1; hd_r <= hd_nreg; hd_r++) {
+            hd_text = HD_REG[hd_r]
+            if (hd_text == "") continue
+            hd_psb = q_tail
+            out_buf = extract_proc_subst(hd_text, ps_owned)
+            hd_q = qsplit(out_buf)
+            hd_h = subst_heads(out_buf, HSEP)
+            hd_n = split(hd_q, hd_raw, "\n")
+            if (q_tail > hd_psb) {
+                for (ri = 1; ri <= hd_n; ri++) {
+                    tmp = hd_raw[ri]
+                    while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
+                        pid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
+                        if (pid in ps_owned) {
+                            seg_ps[hd_nseg + ri] = (seg_ps[hd_nseg + ri] == "" ? pid : seg_ps[hd_nseg + ri] " " pid)
+                        }
+                        tmp = substr(tmp, RSTART + RLENGTH)
                     }
-                    tmp = substr(tmp, RSTART + RLENGTH)
                 }
+                gsub(PSMARK "[0-9]+" PSMARK, "", hd_q)
+                gsub(PSMARK "[0-9]+" PSMARK, "", hd_h)
             }
-            gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
-            gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
+            hd_nseg += hd_n
+            hbuf = hbuf hd_h
+            # Joining with a newline keeps `split(joined, x, "\n")` equal to
+            # the concatenation of the per-region splits, so the seg_ps[]
+            # indices computed per region stay aligned with the segs[] of the
+            # joined stream.
+            hd_w = mask_ws(hd_q)
+            hd_g = mask_gt(hd_w)
+            hd_l = mask_lt(hd_w)
+            if (hd_used == 0) {
+                qbuf = hd_q; wbuf = hd_w; gbuf = hd_g; lbuf = hd_l
+            } else {
+                qbuf = qbuf "\n" hd_q; wbuf = wbuf "\n" hd_w
+                gbuf = gbuf "\n" hd_g; lbuf = lbuf "\n" hd_l
+            }
+            hd_used++
         }
+        has_ps = (q_tail > ps_before)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
         #
@@ -11793,9 +12106,14 @@ extract_write_targets() {
         # the view the shell has of it (the substitution-s body is parsed by
         # its own shell, from scratch). A head is never threaded INTO the outer
         # stream either, because the outer stream is masked before any head.
-        wbuf = mask_ws(qbuf)
-        gbuf = mask_gt(wbuf)
-        lbuf = mask_lt(wbuf)
+        #
+        # Heredoc regions (#1098) are the second exception: each region is
+        # masked whole, from an unquoted start, exactly as a head is, and the
+        # masked regions are then joined. A region is the text the shell
+        # really does parse as one context -- the outer text up to a heredoc
+        # opener line, that heredoc body, and the outer text after its
+        # terminator -- so the threading above still holds everywhere the
+        # shell itself threads a quote, and stops only where the shell stops.
         $0 = qbuf
         nh = split(hbuf, heads, HSEP)
         for (k = 2; k <= nh; k++) {
