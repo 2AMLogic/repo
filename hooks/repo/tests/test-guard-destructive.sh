@@ -3216,6 +3216,156 @@ assert_deny "#53 safety: echo 'ok' | tee f ; <danger> still denies (separate seg
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- Data-sink output reaching an executor without a pipe (#1094) ---${NC}"
+# =========================================================================
+#
+# The data-sink redaction above asks command_has_shell_segment() whether a
+# shell could consume the text it is about to hide. Its answers were a shell
+# word in some segment and (after #1069) an unlisted command after a piped
+# sink. Four shapes deliver the same quoted phrase to the same kind of
+# executor with NO pipe between the data sink and the executor, so the phrase
+# was redacted as inert data and the command allowed:
+#
+#   echo '<danger>' > >(ssh myhost)
+#   echo '<danger>' > /tmp/f.sh; ssh myhost /tmp/f.sh
+#   echo '<danger>' > /tmp/f.sh; source /tmp/f.sh
+#   echo '<danger>' > /tmp/f.sh; . /tmp/f.sh
+#
+# `>(cmd)` hands echo's standard output to cmd. The other rows write the
+# phrase to a file and then run it: ssh executes a script named as a remote
+# argument, and the shell builtins `source` and `.` execute a file as shell
+# commands. The gate now answers "yes" when a live process substitution runs
+# a program that is not on the inert list, and when a file a data sink wrote
+# is later named by ssh/source/. or run as a command in the same command
+# string. Every command below only reaches the hook as JSON; nothing is
+# executed, no SSH connection is made. The ssh file case is a conservative
+# verdict: the path is resolved on the remote host, so a local write alone
+# does not prove shared contents.
+
+# Assert a deny recorded under a catastrophic-tier tag (the decision log's
+# `pattern` field, the same telemetry assert_deny_tag reads further down).
+assert_catastrophic_deny() {
+    local description="$1" cmd="$2" cwd="${3:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$tag" == catastrophic:* ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny / catastrophic:* tag"
+        echo -e "       Got: '$decision' / tag '$tag'"
+    fi
+}
+
+# --- The four reported rows, each with the catastrophic verdict it lacked ---
+assert_catastrophic_deny "#1094: echo '<danger>' > >(ssh myhost) denies (process substitution)" \
+    "echo '$_DS_DANGER' > >(ssh myhost)"
+assert_catastrophic_deny "#1094: echo '<danger>' > /tmp/f.sh; ssh myhost /tmp/f.sh denies (file run remotely)" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; ssh myhost /tmp/f.sh"
+assert_catastrophic_deny "#1094: echo '<danger>' > /tmp/f.sh; source /tmp/f.sh denies (file sourced)" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; source /tmp/f.sh"
+assert_catastrophic_deny "#1094: echo '<danger>' > /tmp/f.sh; . /tmp/f.sh denies (dot spelling)" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; . /tmp/f.sh"
+
+# --- The same two routes in neighbouring spellings ---
+# A shell inside the process substitution: the segment's command word is
+# echo, so the shell-word rule alone never saw it.
+assert_catastrophic_deny "#1094: echo '<danger>' > >(bash) denies (shell inside process substitution)" \
+    "echo '$_DS_DANGER' > >(bash)"
+assert_catastrophic_deny "#1094: echo '<danger>' | tee >(ssh myhost) denies" \
+    "echo '$_DS_DANGER' | tee >(ssh myhost)"
+assert_catastrophic_deny "#1094: echo '<danger>' > >(sudo -s) denies (a shell over standard input)" \
+    "echo '$_DS_DANGER' > >(sudo -s)"
+# tee writes the sink's output to a file that is then executed.
+assert_catastrophic_deny "#1094: echo '<danger>' | tee /tmp/f.sh; ssh myhost /tmp/f.sh denies" \
+    "echo '$_DS_DANGER' | tee /tmp/f.sh; ssh myhost /tmp/f.sh"
+# Other data sinks write the file too.
+assert_catastrophic_deny "#1094: printf '<danger>' > /tmp/f.sh; . /tmp/f.sh denies" \
+    "printf '%s' '$_DS_DANGER' > /tmp/f.sh; . /tmp/f.sh"
+assert_catastrophic_deny "#1094: grep pattern text written to a file then sourced denies" \
+    "grep '$_DS_DANGER' in.txt > /tmp/f.sh; source /tmp/f.sh"
+# Spelling variations of the write and of the executor's argument.
+assert_catastrophic_deny "#1094: quoted redirect target then sourced denies" \
+    "echo '$_DS_DANGER' > \"/tmp/f.sh\"; source /tmp/f.sh"
+assert_catastrophic_deny "#1094: appended redirect target then sourced denies" \
+    "echo '$_DS_DANGER' >>/tmp/f.sh; . /tmp/f.sh"
+assert_catastrophic_deny "#1094: &> redirect target then run remotely denies" \
+    "echo '$_DS_DANGER' &> /tmp/f.sh; ssh myhost /tmp/f.sh"
+assert_catastrophic_deny "#1094: ssh remote command naming the file in one quoted argument denies" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; ssh myhost \"cat /tmp/f.sh\""
+assert_catastrophic_deny "#1094: executor behind wrappers still denies (time source)" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; time source /tmp/f.sh"
+assert_catastrophic_deny "#1094: executor inside a subshell still denies" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; ( ssh myhost /tmp/f.sh )"
+assert_catastrophic_deny "#1094: executor inside a brace group still denies" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; { . /tmp/f.sh; }"
+assert_catastrophic_deny "#1094: negated executor still denies" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; ! ssh myhost /tmp/f.sh"
+assert_catastrophic_deny "#1094: executor behind a wrapper with options denies" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; sudo -u user ssh myhost /tmp/f.sh"
+assert_catastrophic_deny "#1094: executor behind a wrapper inside a subshell denies ((time . …))" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; (time . /tmp/f.sh)"
+assert_catastrophic_deny "#1094: executor in a case arm denies" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; case x in x) . /tmp/f.sh;; esac"
+# A file a data sink wrote, run as a command: without a shebang bash falls
+# back to running it as a shell script.
+assert_catastrophic_deny "#1094: echo '<danger>' > /tmp/f.sh; /tmp/f.sh denies (file run as a command)" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; /tmp/f.sh"
+assert_catastrophic_deny "#1094: echo '<danger>' > f.sh; ./f.sh denies (relative spellings)" \
+    "echo '$_DS_DANGER' > f.sh; ./f.sh"
+
+# --- Existing controls keep their verdicts ---
+assert_deny "#1094 control: echo '<danger>' > /tmp/f.sh; bash /tmp/f.sh still denies (shell-word rule)" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; bash /tmp/f.sh"
+
+# --- Benign controls: documentation and ordinary files still pass ---
+assert_allow "#1094: echo '<danger>' > /tmp/f.sh with no executor allows" \
+    "echo '$_DS_DANGER' > /tmp/f.sh"
+assert_allow "#1094: sink file read by a non-executor allows" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; cat /tmp/f.sh"
+assert_allow "#1094: sink file searched by a non-executor allows" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; grep -c x /tmp/f.sh"
+assert_allow "#1094: ssh naming a different path than the one the sink wrote allows" \
+    "echo '$_DS_DANGER' > /tmp/notes.md; ssh myhost /tmp/other.md"
+assert_allow "#1094: ssh with no file argument allows" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; ssh myhost"
+assert_allow "#1094: execution before the write does not read the sink's text allows" \
+    "ssh myhost /tmp/f.sh; echo '$_DS_DANGER' > /tmp/f.sh"
+# Text that merely mentions an executor, or holds the route's punctuation, is
+# quoted data and stays inert.
+assert_allow "#1094: documentation quoting ssh and source allows" \
+    "echo 'docs about ssh myhost and source /tmp/f.sh' > /tmp/notes.md"
+assert_allow "#1094: documentation quoting the process substitution shape allows" \
+    "echo 'run: echo x > >(ssh myhost)'"
+assert_allow "#1094: double-quoted process substitution text is data" \
+    "echo \"send it to >(bash) when done\""
+assert_allow "#1094: executor named only as a quoted echo argument allows" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; echo \"source /tmp/f.sh\""
+# A process substitution that only prints, filters or counts is inert.
+assert_allow "#1094: echo '<danger>' > >(grep -v x) allows (inert process substitution)" \
+    "echo '$_DS_DANGER' > >(grep -v x)"
+assert_allow "#1094: echo '<danger>' | tee >(wc -l) allows (inert process substitution)" \
+    "echo '$_DS_DANGER' | tee >(wc -l)"
+assert_allow "#1094: echo '<danger>' > >(tee /tmp/f.sh) with no executor allows" \
+    "echo '$_DS_DANGER' > >(tee /tmp/f.sh)"
+assert_allow "#1094: an empty process substitution body allows" \
+    "echo '$_DS_DANGER' > >( )"
+assert_allow "#1094: a wrapper with options naming no written file allows" \
+    "echo '$_DS_DANGER' > /tmp/f.sh; sudo -u user cat /tmp/notes.md"
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- command_has_shell_segment(): a shell reached through xargs/parallel (#429) ---${NC}"
 # =========================================================================
 #

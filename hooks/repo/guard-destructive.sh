@@ -5522,38 +5522,311 @@ mask_catastrophic_comment_lines() {
 # `guard-destructive.sh` (basename is not a bare shell/xargs/parallel word) is
 # deliberately NOT matched, so the guard's own `echo '<json>' | guard-destructive.sh`
 # self-test still redacts and no longer false-blocks (#53). Emits "yes"/"no".
+#
+# WITHOUT A PIPE (issue #1094). The shell-word rule above reads a SEGMENT's
+# command word, and qsplit() splits on `; | &` only. Two routes deliver a data
+# sink's quoted text to a program that executes it, with no pipe and no shell
+# word anywhere, so each was redacted as inert data and allowed:
+#
+#   echo '<payload>' > >(ssh myhost)
+#   echo '<payload>' > /tmp/f.sh; ssh myhost /tmp/f.sh
+#   echo '<payload>' > /tmp/f.sh; source /tmp/f.sh
+#   echo '<payload>' > /tmp/f.sh; . /tmp/f.sh
+#
+# `>(cmd)` hands the sink's standard output to cmd, but `>(` opens no segment.
+# The other rows write the phrase to a file and then run it: ssh executes a
+# script named as a remote argument, and `source`/`.` execute a file as shell
+# commands. The gate therefore also answers "yes" for:
+#
+#   a. a LIVE `<(` / `>(` body — live = unquoted at its own shell level, so
+#      the bytes inside single quotes, ANSI-C quotes or double quotes stay the
+#      data they are — whose command word is not on the inert list below. The
+#      list is the one #1069 (PR #1095) uses for pipe targets, so the two
+#      rules agree once integrated, and it is inverted for the same reason:
+#      naming executors forgot `>(sudo -s)` and `>(bash)` alike. Anything
+#      unlisted, sed/awk/rg included, fails closed.
+#   b. a FILE A DATA SINK WROTE — a stdout redirect on echo/printf/a query
+#      sink, or an operand of tee — that a LATER segment names as an argument
+#      of ssh, source or `.`, or runs as a path-qualified command (`./f.sh`,
+#      `/tmp/f.sh`: without a shebang bash runs the file as a shell script).
+#      The ssh case is a conservative verdict: the path is resolved on the
+#      remote host, so a local write does not prove shared contents.
+#
+# Both only ever SKIP the narrowing redaction, so the worst case is a
+# preserved false BLOCK, never a skipped one — the same contract as the
+# shell-word rule. Text that merely mentions an executor, or holds the
+# `>(` punctuation, is quoted data and is not live.
+#
+# Known limits, each of which keeps today's verdict or adds a deny: a target
+# or argument built from a variable (`> $F`, `ssh h $F`) is not resolved; a
+# relative and an absolute spelling of one file are compared as written; a
+# heredoc body is not masked on this path, so `>(` inside one reads as live.
+# A wrapper seen with options may have hidden its command word (`sudo -u
+# user ssh`), so every word of that command is judged instead, which can
+# only add a deny.
 command_has_shell_segment() {
     # Every shell basename below ends in sh. Keep continued lines on the
-    # parser path in case a continuation joins pieces of a command word.
+    # parser path in case a continuation joins pieces of a command word. A
+    # redirect byte (`>`, also the `>(` of a process substitution), `<(` or
+    # the word tee keeps the no-pipe rule on that path too.
     case "$1" in
-        *sh*|*xargs*|*parallel*|*$'\n'*) ;;
+        *">"*|*"<("*|*tee*|*sh*|*xargs*|*parallel*|*$'\n'*) ;;
         *) echo no; return ;;
     esac
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK"'
+    # Command word of one segment: leading VAR=val assignments, then a
+    # sudo/env wrapper, stripped so the REAL command word is classified. The
+    # required trailing [ \t]+ in the assignment pattern guarantees the loop
+    # makes progress. This also composes with xargs/parallel below: `sudo
+    # xargs …` / `env parallel …` are stripped down to the same bare word.
+    function seg_word(seg,    m, toks) {
+        sub(/^[ \t\n]+/, "", seg)
+        while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/)) { seg = substr(seg, RLENGTH + 1) }
+        sub(/^sudo[ \t]+/, "", seg)
+        sub(/^env[ \t]+/, "", seg)
+        sub(/^[ \t]+/, "", seg)
+        m = split(seg, toks, /[ \t]+/)
+        if (m == 0) return ""
+        sub(/.*\//, "", toks[1])   # basename only
+        return toks[1]
+    }
+    # ---- the no-pipe rule (issue #1094) ----
+    # Quote-aware whitespace split of one segment into T[1..], quotes kept in
+    # the words: a blank inside single or double quotes, or behind a
+    # backslash, does not end a word. The same rule mask_ws() applies; that
+    # block is assigned further down the file, after this function is first
+    # called, so it cannot be concatenated here.
+    function split_q(seg, T,    n, p, c, q, w, k, inw) {
+        n = length(seg); q = ""; w = ""; k = 0; inw = 0
+        for (p = 1; p <= n; p++) {
+            c = substr(seg, p, 1)
+            if (q != "") {
+                w = w c
+                if (c == q && !(q == DQ && bs_escaped(seg, p))) q = ""
+                continue
+            }
+            if (c == "\\" && p < n) { w = w c substr(seg, p + 1, 1); p++; inw = 1; continue }
+            if (c == SQ || c == DQ) { q = c; w = w c; inw = 1; continue }
+            if (c == " " || c == "\t") {
+                if (inw) { T[++k] = w; w = ""; inw = 0 }
+                continue
+            }
+            w = w c
+            inw = 1
+        }
+        if (inw) T[++k] = w
+        return k
+    }
+    # Words of one simple command behind its wrappers: W[1] is the command
+    # word as written (a leading subshell paren taken off), W[2..] its
+    # arguments. Leading VAR=val assignments and the wrappers sudo/env/
+    # builtin/command/time step aside together with their -options, a
+    # grouping or conditional keyword ({ ( ! if then elif else while until
+    # do) is stepped over, and a `case` header is skipped up to the `)` of
+    # its first pattern, so `{ ssh …`, `( ssh …`, `! ssh …`, `(time ssh …)`
+    # and `time source …` resolve to the command they wrap. A quoted
+    # argument holding a space stays one word. Returns the count. A wrapper
+    # seen with options sets R3_WRAP: the option may have consumed the real
+    # command word (`sudo -u user ssh`), so the caller judges every word.
+    function r3_words(seg, W,    m, T, i, j, k, tw) {
+        m = split_q(seg, T)
+        i = 1
+        R3_WRAP = 0
+        while (i <= m) {
+            if (T[i] == "(") { i++; continue }   # a bare subshell paren: the command follows
+            tw = T[i]
+            sub(/^\(+/, "", tw)
+            if (tw ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { i++; continue }
+            if (tw == "sudo" || tw == "env" || tw == "builtin" || tw == "command" || tw == "time") {
+                i++
+                if (i <= m && substr(T[i], 1, 1) == "-") R3_WRAP = 1
+                while (i <= m && substr(T[i], 1, 1) == "-") i++
+                continue
+            }
+            if (tw == "case") {
+                while (i <= m && substr(T[i], length(T[i]), 1) != ")") i++
+                i++
+                continue
+            }
+            if (tw ~ /\)$/) { i++; continue }   # a case pattern at the head of an arm
+            if (tw == "{" || tw == "!" || tw == "if" || tw == "then" || tw == "elif" || \
+                tw == "else" || tw == "while" || tw == "until" || tw == "do") { i++; continue }
+            break
+        }
+        k = 0
+        for (j = i; j <= m; j++) W[++k] = T[j]
+        if (k > 0) sub(/^\(+/, "", W[1])
+        return k
+    }
+    # A path token as the hand-off comparison reads it: quotes removed, the
+    # grouping characters qsplit() leaves glued to a word taken off, and a
+    # leading ./ dropped so `> f` and `./f` name the same file.
+    function path_tok(t) {
+        gsub(/[\047\042]/, "", t)
+        gsub(/^[({]+/, "", t)
+        gsub(/[)}]+$/, "", t)
+        sub(/^\.\//, "", t)
+        return t
+    }
+    function wt_add(t, i,    p) {
+        p = path_tok(t)
+        if (p != "" && (!(p in WT) || WT[p] > i)) WT[p] = i
+    }
+    # Does any whitespace-separated piece of argument t name a file a data
+    # sink wrote before segment i? (A quoted remote command is one word:
+    # `ssh host "cat /tmp/f.sh"`.)
+    function names_written(t, i,    m, P, j, p) {
+        m = split(t, P, /[ \t]+/)
+        for (j = 1; j <= m; j++) {
+            p = path_tok(P[j])
+            if (p != "" && (p in WT) && WT[p] < i) return 1
+        }
+        return 0
+    }
+    # Record the files segment i writes, scanning W[from..k]: a stdout
+    # redirect on a data sink (bare or attached operator; `2>` is stderr and
+    # `>(` a process substitution, neither is a file), or an operand of tee.
+    # from is 2 for a command (W[1] is its word) and 1 for a kind R fragment,
+    # whose first word is already the operator.
+    function record_writer(w, k, W, i, from,    j, t, op) {
+        for (j = from; j <= k; j++) {
+            t = W[j]
+            if (t !~ /^(&[<>]|[0-9]*[<>])/) {
+                if (w == "tee" && substr(t, 1, 1) != "-") wt_add(t, i)
+                continue
+            }
+            if (t ~ /^(&|1)?>>?$/) {
+                if (j < k && W[j+1] !~ /^[&(|<>]/) wt_add(W[j+1], i)
+                j++
+            } else if (t ~ /^(&|1)?>>?[^&>(|<]/) {
+                op = t
+                sub(/^(&|1)?>>?/, "", op)
+                wt_add(op, i)
+            } else if (t ~ /^[0-9]*[<>]$/) {
+                j++   # another bare operator (2>, <, <<): its operand is not a tee file
+            }
+        }
+    }
+    # Judge the body of a process substitution as its own simple command. An
+    # empty body (or one holding only a comment) runs a subshell that does
+    # nothing; a body of wrappers only (`sudo -s`) resolves to no command
+    # word and is not inert.
+    function ps_judge(body, i,    k, W, w) {
+        sub(/^[ \t]*#.*$/, "", body)
+        if (body ~ /^[ \t]*$/) return
+        k = r3_words(body, W)
+        w = (k > 0) ? W[1] : ""
+        sub(/.*\//, "", w)
+        if (!(w in inert)) found = 1
+        if (w in sink || w == "tee") record_writer(w, k, W, i, 2)
+    }
+    # ps_scan(seg, i): every live <( … ) / >( … ) process substitution in seg
+    # is judged by ps_judge(). Quote and nesting state walks the way bash
+    # reads it and is carried from segment to segment, because qsplit() splits
+    # a multi-line quoted span into several segments. `<(`/`>(` is live only
+    # in an unquoted region at the current level: at the top level, or inside
+    # $( ), a backtick span or an enclosing process substitution; in double
+    # quotes only $( ) and backticks open a level of their own. `((` is
+    # arithmetic and never a body; a plain ( nests only inside a level. A
+    # `#` at a word boundary ends the segment. qsplit() cuts a body at its
+    # `; | &`, so each portion is judged on its own, which can only add
+    # judgements: an unclosed portion is judged with what was captured.
+    function ps_scan(seg, i,    n, p, c, nx, d) {
+        n = length(seg)
+        for (p = 1; p <= n; p++) {
+            c = substr(seg, p, 1)
+            nx = (p < n) ? substr(seg, p + 1, 1) : ""
+            if (PS_Q[PS_D] == SQ) { if (c == SQ) PS_Q[PS_D] = ""; continue }
+            if (PS_Q[PS_D] == "A") { if (c == SQ && !bs_escaped(seg, p)) PS_Q[PS_D] = ""; continue }
+            if (c == BQ && !bs_escaped(seg, p) && PS_D > 0 && PS_K[PS_D] == "B") { PS_Q[PS_D] = ""; PS_D--; continue }
+            if (PS_Q[PS_D] == DQ) {
+                if (!bs_escaped(seg, p)) {
+                    if (c == DQ) { PS_Q[PS_D] = ""; continue }
+                    if (c == "$" && nx == "(") { PS_D++; PS_K[PS_D] = "P"; PS_Q[PS_D] = ""; p++; continue }
+                    if (c == BQ) { PS_D++; PS_K[PS_D] = "B"; PS_Q[PS_D] = ""; continue }
+                }
+                continue
+            }
+            if (bs_escaped(seg, p)) continue
+            if (c == "#" && (p == 1 || substr(seg, p - 1, 1) ~ /[ \t;&|]/)) break
+            if (c == "$" && nx == SQ) { PS_Q[PS_D] = "A"; p++; continue }
+            if (c == SQ || c == DQ) { PS_Q[PS_D] = c; continue }
+            if (c == "$" && nx == "(") { PS_D++; PS_K[PS_D] = "P"; PS_Q[PS_D] = ""; p++; continue }
+            if (c == BQ) { PS_D++; PS_K[PS_D] = "B"; PS_Q[PS_D] = ""; continue }
+            if ((c == "<" || c == ">") && nx == "(") {
+                PS_D++; PS_K[PS_D] = "S"; PS_Q[PS_D] = ""; PS_S[PS_D] = p + 2
+                p++
+                continue
+            }
+            if (c == "(" && PS_D > 0) { PS_D++; PS_K[PS_D] = "p"; PS_Q[PS_D] = ""; continue }
+            if (c == ")" && PS_D > 0 && PS_K[PS_D] != "B") {
+                if (PS_K[PS_D] == "S") {
+                    ps_judge(substr(seg, PS_S[PS_D], p - PS_S[PS_D]), i)
+                    PS_S[PS_D] = 1
+                }
+                PS_D--
+                continue
+            }
+        }
+        for (d = 1; d <= PS_D; d++) if (PS_K[d] == "S") { ps_judge(substr(seg, PS_S[d]), i); PS_S[d] = 1 }
+    }
+    BEGIN {
+        QS_MARK = 1   # repo#601: qsplit() names the separator before each segment
+        MK = sprintf("%c", 5)
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        BQ = sprintf("%c", 96)
+        n = split("sh bash dash zsh ksh csh tcsh fish pwsh xargs parallel", wl, " ")
+        for (i = 1; i <= n; i++) shelled[wl[i]] = 1
+        n = split("echo printf jq grep egrep fgrep rg sed awk gawk mawk", wl, " ")
+        for (i = 1; i <= n; i++) sink[wl[i]] = 1
+        n = split("echo printf cat head tail wc jq grep egrep fgrep tee guard-destructive.sh guard-destructive-generic.sh", wl, " ")
+        for (i = 1; i <= n; i++) inert[wl[i]] = 1
+        PS_D = 0
+        PS_Q[0] = ""
+    }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         found = 0
-        s = qsplit(buf)   # quote-aware segmentation (#3755); separators -> \n
+        s = qsplit(buf)   # quote-aware segmentation (#3755); separators -> \n + kind
+        # The shell-word rule. Same segmentation as before QS_MARK: every
+        # newline qsplit() emitted starts a segment, prefix included, so a
+        # multi-line quoted span keeps contributing its interior lines exactly
+        # as it used to.
         n = split(s, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
-            sub(/^[ \t]+/, "", seg)
-            # Strip any run of leading VAR=val assignments, then a sudo/env wrapper,
-            # so the REAL command word is classified. The required trailing [ \t]+
-            # in the assignment pattern guarantees the loop makes progress. This
-            # also composes with xargs/parallel below: `sudo xargs …` / `env
-            # parallel …` are stripped down to the same bare command word.
-            while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/)) { seg = substr(seg, RLENGTH + 1) }
-            sub(/^sudo[ \t]+/, "", seg)
-            sub(/^env[ \t]+/, "", seg)
-            sub(/^[ \t]+/, "", seg)
-            m = split(seg, toks, /[ \t]+/)
-            if (m == 0) continue
-            w = toks[1]
-            sub(/.*\//, "", w)   # basename only
-            if (w == "sh" || w == "bash" || w == "dash" || w == "zsh" || \
-                w == "ksh" || w == "csh" || w == "tcsh" || w == "fish" || w == "pwsh" || \
-                w == "xargs" || w == "parallel") { found = 1 }
+            sub("^" MK "[A-Z]", "", seg)
+            w = seg_word(seg)
+            if (w in shelled) { found = 1 }
+        }
+        # The no-pipe rule. Same boundaries read once more with the kind
+        # letter qsplit() put in front of each segment: kind R is the
+        # ampersand of 2>&1 or &>file, which qsplit() cuts into a fragment of
+        # its own although the command goes on, so the fragment is judged as
+        # part of the command before it.
+        prev_w = ""
+        for (i = 1; i <= n; i++) {
+            seg = segs[i]
+            kind = "N"
+            if (substr(seg, 1, 1) == MK) { kind = substr(seg, 2, 1); seg = substr(seg, 3) }
+            ps_scan(seg, i)
+            k = r3_words(seg, W)
+            if (k == 0) continue
+            if (kind == "R") {
+                if (prev_w in sink || prev_w == "tee") record_writer(prev_w, k, W, i, 1)
+                continue
+            }
+            w = W[1]
+            sub(/.*\//, "", w)
+            prev_w = w
+            if (w in sink || w == "tee") record_writer(w, k, W, i, 2)
+            if (w == "ssh" || w == "source" || w == ".") {
+                for (j = 2; j <= k; j++) if (names_written(W[j], i)) found = 1
+            } else if (index(W[1], "/") > 0 && names_written(W[1], i)) found = 1
+            # A wrapper took options, so the command word may be hidden
+            # behind one of them: any word naming the file counts.
+            if (R3_WRAP) for (j = 1; j <= k; j++) if (names_written(W[j], i)) found = 1
         }
         print (found ? "yes" : "no")
     }'
