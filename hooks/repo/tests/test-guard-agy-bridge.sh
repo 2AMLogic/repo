@@ -150,6 +150,15 @@ if [[ -x "$BRIDGE" ]]; then
     RC_BAD=$?
     assert_eq "malformed stdin exits 0" "0" "$RC_BAD"
     assert_eq "malformed stdin emits {}" "{}" "$(printf '%s' "$OUT_BAD" | jq -c .)"
+
+    # Snake_case wire payloads (hook_event_name / tool_call) -> handled identically
+    OUT_SNAKE_DENY="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversation_id: "conv-snake-1",
+        hook_event_name: "PreToolUse",
+        tool_call: { id: "tc-s1", name: "run_command", args: { CommandLine: "rm -rf /" } }
+    }' | bash "$BRIDGE" 2>/dev/null)"
+    assert_eq "PreToolUse snake_case wire payload emits decision=deny" "deny" "$(printf '%s' "$OUT_SNAKE_DENY" | jq -r '.decision // empty')"
 fi
 
 # ---------------------------------------------------------------------------

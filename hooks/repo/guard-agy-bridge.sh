@@ -21,9 +21,9 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 0
 fi
 
-EVENT="$(printf '%s' "$INPUT" | jq -r '.hookEventName // empty' 2>/dev/null)" || EVENT=""
+EVENT="$(printf '%s' "$INPUT" | jq -r '.hookEventName // .hook_event_name // empty' 2>/dev/null)" || EVENT=""
 CWD="$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)" || CWD=""
-TOOL_NAME="$(printf '%s' "$INPUT" | jq -r '.toolCall.name // empty' 2>/dev/null)" || TOOL_NAME=""
+TOOL_NAME="$(printf '%s' "$INPUT" | jq -r '.toolCall.name // .tool_call.name // empty' 2>/dev/null)" || TOOL_NAME=""
 
 if [[ "$EVENT" == "SessionStart" ]]; then
   if [[ ! -x "$SCRIPT_DIR/session-start-handoff.sh" ]]; then
@@ -47,7 +47,7 @@ if [[ "$EVENT" == "PreToolUse" ]] || [[ -z "$EVENT" && -n "$TOOL_NAME" ]]; then
     printf '{}\n'
     exit 0
   fi
-  CMD="$(printf '%s' "$INPUT" | jq -r '.toolCall.args.CommandLine // empty' 2>/dev/null)" || CMD=""
+  CMD="$(printf '%s' "$INPUT" | jq -r '.toolCall.args.CommandLine // .tool_call.args.CommandLine // empty' 2>/dev/null)" || CMD=""
   if [[ -z "$CMD" || ! -x "$SCRIPT_DIR/guard-destructive.sh" ]]; then
     printf '{}\n'
     exit 0
