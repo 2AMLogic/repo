@@ -52,6 +52,8 @@
 #   guards.forceScope            REPO_FORCE_SCOPE               LOOM_FORCE_SCOPE               all
 #   guards.primaryCheckoutMutation REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION on (Loom step only; inert outside Loom)
 #   guards.gitReadTree           REPO_GUARD_GIT_READ_TREE       LOOM_GUARD_GIT_READ_TREE       ask
+#   guards.engine                REPO_GUARD_ENGINE              —                              bash (rust|shadow: see ENGINE SWITCH)
+#   (loom-guard binary path)     REPO_GUARD_BIN                 —                              <skill>/bin/loom-guard, then PATH
 #   (default-branch seam)        REPO_DEFAULT_BRANCH            LOOM_DEFAULT_BRANCH            resolved from git
 #   worktree.root (config key)   —                              LOOM_WORKTREE_ROOT             <repo>/.loom/worktrees
 #
@@ -423,6 +425,75 @@ _fastpath_tiered_get_array() {
     done
     return 0
 }
+
+# =============================================================================
+# ENGINE SWITCH (2AMLogic/loom#17177) — which implementation answers this call.
+#
+#   guards.engine / REPO_GUARD_ENGINE   bash (default) | rust | shadow
+#     rust    the loom-guard binary's output is the answer.
+#     shadow  this bash guard answers; the binary runs too, and a verdict
+#             disagreement is appended to guard-shadow.log beside the decision
+#             log: the verdict pair and the sha256 of the command, never its
+#             text. Off-by-default decision logging does not gate it.
+#   Binary: the first executable of REPO_GUARD_BIN, <skill>/bin/loom-guard
+#   (install.sh --guard-engine=rust) and loom-guard on PATH.
+#
+# No binary, or a binary that exits non-zero, means this bash guard answers:
+# bash stays authoritative until the Rust guard passes shadow mode. With the
+# env unset, the config read is a builtin scan of the same tiers the fast path
+# reads; jq runs only when a tier mentions "engine", so the default path forks
+# nothing new.
+# =============================================================================
+GUARD_ENGINE="${REPO_GUARD_ENGINE:-}"
+if [[ -z "$GUARD_ENGINE" ]]; then
+    fastpath_config_root >/dev/null
+    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
+        [[ -n "$_FASTPATH_CFG_ROOT" && -f "$_ge_cfg" ]] || continue
+        _ge_text=""
+        { IFS= read -r -d '' _ge_text <"$_ge_cfg"; } 2>/dev/null || true
+        if [[ "$_ge_text" == *'"engine"'* ]]; then
+            GUARD_ENGINE=$(_fastpath_tiered_get engine) || GUARD_ENGINE=""
+            break
+        fi
+    done
+fi
+if [[ "$GUARD_ENGINE" == rust || "$GUARD_ENGINE" == shadow ]]; then
+    _ge_bin=""
+    for _ge_try in "${REPO_GUARD_BIN:-}" "$SCRIPT_DIR/../bin/loom-guard" "$(command -v loom-guard 2>/dev/null || true)"; do
+        if [[ -n "$_ge_try" && -f "$_ge_try" && -x "$_ge_try" ]]; then _ge_bin="$_ge_try"; break; fi
+    done
+    if [[ -n "$_ge_bin" ]]; then
+        if _ge_rust=$("$_ge_bin" <<<"$INPUT" 2>/dev/null); then _ge_rc=0; else _ge_rc=$?; fi
+        if [[ "$GUARD_ENGINE" == rust && "$_ge_rc" -eq 0 ]]; then
+            if [[ -n "$_ge_rust" ]]; then printf '%s\n' "$_ge_rust"; fi
+            exit 0
+        fi
+        [[ "$_ge_rc" -eq 0 ]] || log_hook_error "loom-guard ($_ge_bin) exited $_ge_rc; the bash guard answered"
+        if [[ "$GUARD_ENGINE" == shadow ]]; then
+            _ge_bash=$(REPO_GUARD_ENGINE=bash "${BASH:-bash}" "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" <<<"$INPUT" 2>/dev/null) || _ge_bash=""
+            _ge_vb=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$_ge_bash" 2>/dev/null) || _ge_vb=""
+            _ge_vr=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$_ge_rust" 2>/dev/null) || _ge_vr=""
+            [[ "$_ge_rc" -eq 0 ]] || _ge_vr="error"
+            if [[ "${_ge_vb:-allow}" != "${_ge_vr:-allow}" ]]; then
+                if command -v sha256sum >/dev/null 2>&1; then
+                    _ge_sha=$(printf '%s' "$COMMAND" | sha256sum 2>/dev/null) || _ge_sha=""
+                else
+                    _ge_sha=$(printf '%s' "$COMMAND" | shasum -a 256 2>/dev/null) || _ge_sha=""
+                fi
+                _ge_log="${DECISION_LOG%/*}/guard-shadow.log"
+                _ge_line=$(jq -cn --arg ts "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)" \
+                    --arg bash "${_ge_vb:-allow}" --arg rust "${_ge_vr:-allow}" --arg sha "${_ge_sha%% *}" \
+                    '{ts:$ts, bash:$bash, rust:$rust, command_sha256:$sha}' 2>/dev/null) || _ge_line=""
+                if [[ -n "$_ge_line" ]]; then
+                    ensure_log_dir "$_ge_log"
+                    { printf '%s\n' "$_ge_line" >>"$_ge_log"; } 2>/dev/null || true
+                fi
+            fi
+            if [[ -n "$_ge_bash" ]]; then printf '%s\n' "$_ge_bash"; fi
+            exit 0
+        fi
+    fi
+fi
 
 # Resolve the fast-path toggle (config + env), cached. Default true. Only ever
 # called after structural admission has already passed, so the jq read stays off
