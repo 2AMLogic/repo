@@ -10912,12 +10912,9 @@ assert_deny_tag_target "#944: literal backslash inside single quotes does not hi
     "echo 'a\\' <(cp /tmp/src.txt $WTC944_MAIN/evil.sh)" "$WTC944_WT" \
     "worktree-write-confinement" "$WTC944_MAIN/evil.sh"
 
-# ---- repo#1088: the guard tags each extracted process substitution with an
-# ---- internal EOT<id>EOT placeholder while it scans the outer command.
-# ---- Command text carrying the same bytes is DATA. It must not tie an
-# ---- earlier '<(...)' / '>(...)' to the directory of a later segment, and
-# ---- it must reach the write-target scan unchanged. The 0x04 (EOT) bytes
-# ---- here are literal; make_input passes them to the hook as JSON data.
+# ---- repo#1088: literal 0x04 (EOT) bytes must reach the write-target scan
+# ---- unchanged and must never affect an extracted substitution's directory.
+# ---- make_input passes these commands to the hook as JSON data.
 WTC944_EOT=$'\x04'
 assert_deny_tag_target "#1088: literal EOT2EOT after 'cd /tmp' cannot move an earlier '<(...)' to /tmp" \
     "cat <(echo pwned > evil_ps.sh); cd /tmp; echo ${WTC944_EOT}2${WTC944_EOT}" "$WTC944_MAIN" \
@@ -10942,6 +10939,41 @@ assert_allow "#1088: '<(...)' after 'cd /tmp' still inherits /tmp despite a late
     "cd /tmp; cat <(echo hi > ok.txt); echo ${WTC944_EOT}2${WTC944_EOT}" "$WTC944_MAIN"
 assert_allow "#1088: an EOT2EOT before 'cd /tmp' does not pin a later '<(...)' to the old directory" \
     "echo ${WTC944_EOT}2${WTC944_EOT}; cd /tmp; cat <(echo hi > ok.txt)" "$WTC944_MAIN"
+
+# Measure the extractor's buffer directly so the bound is independent of
+# wall-clock timing, machine memory, and the downstream guard verdict.
+WTC944_PS_AWK=$(awk '
+    /^function bs_escaped\(/ { escaping = 1 }
+    /^    function ps_queue\(/ { extracting = 1 }
+    /^    BEGIN \{/ { extracting = 0 }
+    escaping || extracting { print }
+    /^}/ { escaping = 0 }
+' "$GUARD")
+TOTAL=$((TOTAL + 1))
+if WTC944_PS_SIZE=$(awk "$WTC944_PS_AWK"'
+    BEGIN {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        BQ = sprintf("%c", 96)
+        eot = sprintf("%c", 4)
+        PS_TAG = eot "P"
+        command = "echo "
+        for (i = 1; i <= 128; i++) command = command eot
+        for (i = 1; i <= 128; i++) command = command " <(true)"
+        encoded = command
+        gsub(eot, eot "L", encoded)
+        q_tail = 1
+        size = length(extract_proc_subst(encoded))
+        printf "%d input bytes, %d buffer bytes, %d queued bodies", length(command), size, q_tail - 1
+        if (q_tail != 129 || size > 4 * length(command)) exit 1
+    }
+'); then
+    PASS=$((PASS + 1))
+    echo -e "${GREEN}PASS${NC} #1088: process-substitution buffer growth stays bounded ($WTC944_PS_SIZE)"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "${RED}FAIL${NC} #1088: process-substitution buffer growth stays bounded ($WTC944_PS_SIZE)"
+fi
 
 # ---- (c) repo#785 allow regressions + safe in-worktree / /tmp / quoted cases.
 assert_allow "#944 (#785 regression): 'ls >(true)' allows" \

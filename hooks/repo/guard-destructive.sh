@@ -11363,13 +11363,12 @@ extract_write_targets() {
     }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
     # substitution from `s`, queuing each non-empty inner body in `q_text[id]`
-    # (and recording `ps_owned[id] = 1`) while replacing its span in the
-    # returned outer string with `<(PSMARK id PSMARK)` / `>(PSMARK id PSMARK)`.
+    # while replacing its span with a tagged `<()` or `>()` in the outer string.
     # The enclosing segment stays intact (no trailing `)` glued to inner paths,
     # no `;`/`|` inside `<(...)` tearing the outer segment), and each inner
     # body is judged as its own segment stream in the enclosing segment-s cwd
-    # and variable environment. Nested process substitutions stay verbatim
-    # inside `q_text[id]` and are extracted in turn when `id` is popped.
+    # and variable environment. Nested substitutions are extracted in turn
+    # when their enclosing body is popped.
     #
     # Quoting rules follow bash: `<(` / `>(` is live ONLY when unquoted at its
     # own shell level (top level, or inside an unquoted region of `$(...)`,
@@ -11379,40 +11378,20 @@ extract_write_targets() {
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
     #
-    # repo#1088: PSMARK is not a fixed byte. The END block sets it from
-    # ps_sentinel() for the whole command, and every occurrence of it in the
-    # returned string is a placeholder this function wrote -- never a byte
-    # copied from the command text.
-    #
-    # ps_sentinel(s): the placeholder sentinel for command buffer s -- a run
-    # of EOT bytes one longer than the longest EOT run in s, so the sentinel
-    # cannot occur in any byte the command text supplies. With a fixed
-    # one-byte tag, later command text carrying a literal EOT<id>EOT (data to
-    # bash) matched the same `PSMARK "[0-9]+" PSMARK` scan as the placeholder
-    # of an EARLIER process substitution and re-tied that substitution to the
-    # later segment-s cwd: `cat <(echo x > evil.sh); cd /tmp; echo <EOT>2<EOT>`
-    # issued from the main checkout was judged in /tmp and allowed. The
-    # marker-shaped text is left in place as data, so the strip below no
-    # longer deletes it out of a quoted write target either.
-    #
-    # The sentinel is chosen once, from the outermost buffer: every queued
-    # body is a substring of it, so it holds for nested rounds as well. A
-    # command with no EOT byte keeps the one-byte sentinel.
-    function ps_sentinel(s,   eot, C, n, i, run, best, mark) {
-        eot = sprintf("%c", 4)
-        if (index(s, eot) == 0) return eot
-        n = split(s, C, "")
-        run = 0
-        best = 0
-        for (i = 1; i <= n; i++) {
-            if (C[i] == eot) { run++; if (run > best) best = run }
-            else run = 0
-        }
-        mark = eot
-        for (i = 0; i < best; i++) mark = mark eot
-        return mark
+    # repo#1088: literal EOT is encoded as EOT L before anything is queued.
+    # Generated tags start with EOT P. The lexer treats the tag and escape
+    # characters as ordinary text, so segmentation keeps both encodings intact.
+    # A literal EOT adds one byte and each tag is 19 bytes, keeping the
+    # intermediate buffer bounded by a constant multiple of the input length.
+    function ps_queue(op, body,   id) {
+        if (body ~ /^[ \t\n]*$/) return op "()"
+        id = ++q_tail
+        q_text[id] = body
+        q_cwd[id] = curcwd
+        q_vm_n[id] = 0
+        return op "(" PS_TAG sprintf("%016.0f", id) "X)"
     }
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
+    function extract_proc_subst(s,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, out_start, out) {
         if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
         n = split(s, C, "")
         split("", kind)
@@ -11499,17 +11478,7 @@ extract_write_targets() {
                     if (dep == ps_dep) {
                         dep--
                         ps_dep = 0
-                        ps_body = substr(s, ps_start, i - ps_start)
-                        if (ps_body !~ /^[ \t\n]*$/) {
-                            id = ++q_tail
-                            q_text[id] = ps_body
-                            q_cwd[id] = curcwd
-                            q_vm_n[id] = 0
-                            ps_owned[id] = 1
-                            out = out ps_op "(" PSMARK id PSMARK ")"
-                        } else {
-                            out = out ps_op "()"
-                        }
+                        out = out ps_queue(ps_op, substr(s, ps_start, i - ps_start))
                         out_start = i + 1
                     } else {
                         dep--
@@ -11521,17 +11490,7 @@ extract_write_targets() {
         }
         # Unclosed `<(` or `>(`: fail closed by queuing whatever was captured.
         if (ps_dep > 0) {
-            ps_body = substr(s, ps_start)
-            if (ps_body !~ /^[ \t\n]*$/) {
-                id = ++q_tail
-                q_text[id] = ps_body
-                q_cwd[id] = curcwd
-                q_vm_n[id] = 0
-                ps_owned[id] = 1
-                out = out ps_op "(" PSMARK id PSMARK ")"
-            } else {
-                out = out ps_op "()"
-            }
+            out = out ps_queue(ps_op, substr(s, ps_start))
         } else {
             out = out substr(s, out_start)
         }
@@ -11543,11 +11502,12 @@ extract_write_targets() {
         # carries as a separator, so one head is told from the next even when
         # a head holds an embedded newline.
         HSEP = sprintf("%c", 30)
-        # Process-substitution placeholder tag (repo#944): a run of EOT bytes,
-        # stripped before masking so it never reaches tokens or emitted write
-        # targets. One byte here; the END block lengthens it per command so
-        # the command text itself can never contain it (repo#1088).
-        PSMARK = sprintf("%c", 4)
+        # Process-substitution tags are stripped before masking so they never
+        # reach tokens or emitted write targets.
+        PS_ESCAPE = sprintf("%c", 4)
+        PS_LITERAL = PS_ESCAPE "L"
+        PS_TAG = PS_ESCAPE "P"
+        PS_PATTERN = PS_TAG "[0-9]+X"
         DQ = sprintf("%c", 34)
         SQ = sprintf("%c", 39)
         # Backtick — legacy command substitution. dequote_expandable()
@@ -11571,12 +11531,6 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        # repo#1088: pick the placeholder sentinel for THIS command before the
-        # first extraction, so no byte of the command text can match it (see
-        # ps_sentinel). PSLEN is the byte count the seg_ps scan below strips
-        # from each side of a match.
-        PSMARK = ps_sentinel(buf)
-        PSLEN = length(PSMARK)
         # repo#944: process the outer command buffer first, then each queued
         # `<(...)` / `>(...)` process-substitution body in its own subshell
         # (inheriting the enclosing segment-s cwd and varmap, with fresh
@@ -11584,6 +11538,7 @@ extract_write_targets() {
         q_head = 1
         q_tail = 1
         q_text[1] = buf
+        ps_has_literals = gsub(PS_ESCAPE, PS_LITERAL, q_text[1])
         q_cwd[1] = startcwd
         q_vm_n[1] = 0
         while (q_head <= q_tail) {
@@ -11597,9 +11552,8 @@ extract_write_targets() {
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
         q_head++
 
-        delete ps_owned
         ps_before = q_tail
-        out_buf = extract_proc_subst(cur_buf, ps_owned)
+        out_buf = extract_proc_subst(cur_buf)
         has_ps = (q_tail > ps_before)
 
         # Quote-aware segmentation (#3755), plus the FIRST command of every
@@ -11627,24 +11581,23 @@ extract_write_targets() {
 
         delete seg_ps
         if (has_ps) {
-            # Associate each placeholder with the segment it sits in. Every
-            # PSMARK here was written by extract_proc_subst(): the sentinel is
-            # longer than any EOT run the command text carries, so a literal
-            # EOT<id>EOT in a later segment stays data and cannot re-tie an
-            # earlier process substitution to that segment-s cwd (#1088).
+            # Only generated tags can match PS_PATTERN. Literal EOT bytes
+            # remain escaped until association and tag removal are complete.
             n_raw = split(qbuf, raw_segs, "\n")
             for (ri = 1; ri <= n_raw; ri++) {
                 tmp = raw_segs[ri]
-                while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
-                    pid = substr(tmp, RSTART + PSLEN, RLENGTH - 2 * PSLEN) + 0
-                    if (pid in ps_owned) {
-                        seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
-                    }
+                while (match(tmp, PS_PATTERN)) {
+                    pid = substr(tmp, RSTART + length(PS_TAG), RLENGTH - length(PS_TAG) - 1) + 0
+                    seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
                     tmp = substr(tmp, RSTART + RLENGTH)
                 }
             }
-            gsub(PSMARK "[0-9]+" PSMARK, "", qbuf)
-            gsub(PSMARK "[0-9]+" PSMARK, "", hbuf)
+            gsub(PS_PATTERN, "", qbuf)
+            gsub(PS_PATTERN, "", hbuf)
+        }
+        if (ps_has_literals) {
+            gsub(PS_LITERAL, PS_ESCAPE, qbuf)
+            gsub(PS_LITERAL, PS_ESCAPE, hbuf)
         }
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
