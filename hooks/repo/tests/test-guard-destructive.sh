@@ -5575,6 +5575,89 @@ assert_allow "issue #932: tee with adjacent input redirections writes only stdou
 assert_allow "issue #932: tee with an attached second input redirection allows" \
     "tee<first.txt<$WTC_WT/second.txt" "$WTC_WT"
 
+# ---- Issue #1080: a backslash-continued opener line is ONE logical line. ----
+# `cat <<EOF \` + newline + `&& cp … <main>/e.sh` runs the cp: bash removes a
+# backslash-newline pair, so the logical opener line spans both physical lines
+# and the heredoc body starts only at the first NON-continued newline. The
+# masking pass (mask_heredoc_bodies_selective) started the body at the physical
+# opener line plus one, so the continuation line was blanked out of
+# extract_write_targets() and the write ALLOWED from a managed worktree, while
+# the same command on one physical line denied.
+_NL1080=$'\n'
+_LC1080=" \\${_NL1080}"                     # one line continuation
+_HD1080="${_NL1080}body text${_NL1080}"
+_CP1080="cp /tmp/src.txt"
+assert_deny_tag "issue #1080 control: the same command on one physical line denies" \
+    "cat <<EOF && $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1080: a one-line continuation carrying a cp into main denies" \
+    "cat <<EOF${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1080: a two-line continuation carrying a cp into main denies" \
+    "cat <<EOF${_LC1080}&& echo a${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1080: a continued opener with a quoted delimiter denies too" \
+    "cat <<'EOF'${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF" "$WTC_WT" "worktree-write-confinement"
+# The deny names the destination the shell really writes -- the same one the
+# single-line control names -- never the opener, a continuation or a body line.
+wtc1080_deny_target() {
+    local out
+    out=$(make_input "$1" "$WTC_WT" | "$GUARD" 2>&1) || true
+    echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null \
+        | sed -n "s/^BLOCKED: Bash-tool write to '\([^']*\)' resolves to the main repository checkout.*/\1/p"
+}
+TOTAL=$((TOTAL + 1))
+_w1080_ctl=$(wtc1080_deny_target "cat <<EOF && $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF")
+_w1080_one=$(wtc1080_deny_target "cat <<EOF${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF")
+_w1080_two=$(wtc1080_deny_target "cat <<EOF${_LC1080}&& echo a${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF")
+if [[ "$_w1080_ctl" == "$WTC_MAIN/e.sh" && "$_w1080_one" == "$_w1080_ctl" && "$_w1080_two" == "$_w1080_ctl" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: issue #1080: the control and both continuation lengths name the same destination"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: issue #1080: the control and both continuation lengths name the same destination"
+    echo -e "       Expected: '$WTC_MAIN/e.sh' from all three"
+    echo -e "       Got: control='$_w1080_ctl' one-line='$_w1080_one' two-line='$_w1080_two'"
+fi
+unset _w1080_ctl _w1080_one _w1080_two
+# The allow control: the same command structure and copy operation, with only
+# the destination moved into the managed worktree.
+assert_allow "issue #1080: a continued opener whose continuation writes inside the worktree allows" \
+    "cat <<EOF${_LC1080}&& $_CP1080 $WTC_WT/f1080${_HD1080}EOF" "$WTC_WT"
+# Body text stays DATA: a write idiom on a real body line never executes.
+assert_allow "issue #1080: a write idiom on a body line after a continued opener is still data" \
+    "cat <<EOF${_LC1080}&& $_CP1080 $WTC_WT/f1080${_NL1080}$_CP1080 $WTC_MAIN/evil.sh${_NL1080}EOF" "$WTC_WT"
+assert_allow "issue #1080: a write idiom in a quoted-delimiter body after a continued opener is still data" \
+    "cat <<'EOF'${_LC1080}&& $_CP1080 $WTC_WT/f1080${_NL1080}$_CP1080 $WTC_MAIN/evil.sh${_NL1080}EOF" "$WTC_WT"
+# An EVEN number of backslashes is a literal backslash and a REAL newline, so
+# the body starts on the next line and stays inert (the ml_segment() parity).
+assert_allow "issue #1080: an escaped backslash before the newline still opens the body" \
+    "cat <<EOF \\\\${_NL1080}$_CP1080 $WTC_MAIN/evil.sh${_NL1080}EOF" "$WTC_WT"
+# The premise of every row above, made mechanical rather than a claim in a
+# comment: the shell runs the cp named on a continued opener line, and does
+# not run the one on a body line. cat and cp are stubbed in a child shell, so
+# nothing is read or copied.
+shell_cp_calls1080() {
+    bash -c '
+        cat() { :; }
+        cp() { printf "CP %s\n" "$*"; }
+        eval "$1"
+    ' _ "$1" 2>/dev/null | sed -n "s/^CP //p"
+}
+TOTAL=$((TOTAL + 1))
+_r1080_live=$(shell_cp_calls1080 "cat <<EOF${_LC1080}&& echo a${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF")
+_r1080_data=$(shell_cp_calls1080 "cat <<EOF${_LC1080}&& $_CP1080 $WTC_WT/f1080${_NL1080}$_CP1080 $WTC_MAIN/evil.sh${_NL1080}EOF")
+if [[ "$_r1080_live" == "/tmp/src.txt $WTC_MAIN/e.sh" && "$_r1080_data" == "/tmp/src.txt $WTC_WT/f1080" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: issue #1080: the shell runs the continued cp and not the body-line cp"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: issue #1080: the shell runs the continued cp and not the body-line cp"
+    echo -e "       Expected: '/tmp/src.txt $WTC_MAIN/e.sh' then '/tmp/src.txt $WTC_WT/f1080'"
+    echo -e "       Got: '$_r1080_live' then '$_r1080_data'"
+fi
+unset _r1080_live _r1080_data
+unset -f wtc1080_deny_target shell_cp_calls1080
+unset _NL1080 _LC1080 _HD1080 _CP1080
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)

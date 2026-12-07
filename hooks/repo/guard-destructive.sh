@@ -9234,6 +9234,29 @@ function unmask_ws(s) {
 # in turn (not just the first), so one rejected candidate never hides a real
 # terminated heredoc later on the same line.
 #
+# THE BODY STARTS AFTER THE LOGICAL OPENER LINE (#1080). "Every line strictly
+# between the opener line and the delimiter line" is measured from the end of
+# the opener's LOGICAL line, not from its first physical line. A physical line
+# ending in a LINE CONTINUATION -- a newline preceded by an ODD number of
+# backslashes -- has not ended the command: bash removes the pair and reads
+# on, so `cat <<EOF \` + newline + `&& cp … <main>/e.sh` is ONE command whose
+# cp really runs and the heredoc body starts only at the next NON-continued
+# newline. Starting the masked range at the physical opener line plus one
+# blanked that continuation line out of extract_write_targets() and ALLOWED,
+# from a managed worktree, a write into the main checkout that the same
+# command on one physical line denied. _hd_logical_line_end() below applies
+# the rule the shared ml_segment() lexer already applies
+# (`c == "\n" && hdc > 0 && !bs_escaped(s, i)`) and reuses its bs_escaped()
+# parity helper rather than a second hand-copied count. The terminator search
+# starts at the same boundary: a line the shell still parses as part of the
+# opener command can never be the delimiter line. Physical lines, their
+# newlines and the gh_body start[] offsets are untouched -- only the range
+# that gets masked moves, so every offset-based caller is unaffected. An
+# unterminated QUOTE spanning lines also continues the logical line; this
+# pass tracks backslash continuations only (#1115 tracks the quote case,
+# #1113 an interpreter named on a continuation line, and #1114 the same
+# physical-line body start in _sql_scan_mask_heredocs()).
+#
 # Deliberately narrow / best-effort, consistent with every other quote-
 # tracking scan in this file: an exotic delimiter (not a bare identifier, or
 # using shell metacharacters) is simply not recognized as a heredoc opener --
@@ -9724,7 +9747,19 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
+function _hd_logical_line_end(lines, i, nl,   j) {
+    # Index of the last physical line of the LOGICAL line beginning at
+    # lines[i] (never past nl). A physical line whose newline is escaped --
+    # an ODD number of trailing backslashes, the same parity question
+    # ml_segment() asks at the newline byte (`!bs_escaped(s, i)`) -- continues
+    # the logical line; bs_escaped(line, length(line) + 1) asks it of the
+    # position the newline occupies. An EVEN run is a literal backslash
+    # followed by a real newline, so the logical line ends there.
+    j = i
+    while (j < nl && bs_escaped(lines[j], length(lines[j]) + 1)) j++
+    return j
+}
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, bodystart) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -9748,8 +9783,13 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 delim_quoted = HEREDOC_DELIM_QUOTED
             }
             if (delim == "") continue
+            # The body begins after the LOGICAL opener line (#1080): a
+            # backslash-continued physical line is still the opener command,
+            # never heredoc data, so nothing on it is masked and no such line
+            # can close the block.
+            bodystart = _hd_logical_line_end(lines, i, nl) + 1
             closeat = 0
-            for (j = i + 1; j <= nl; j++) {
+            for (j = bodystart; j <= nl; j++) {
                 trimmed = lines[j]
                 sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
@@ -9760,13 +9800,13 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             # regardless of quoting or expansions at capture time.
             if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
             if (kind == "" && delim_quoted) {
-                _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
+                _mask_heredoc_body_lines(lines, bodystart, closeat, MASKC)
             } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
                 delete _HBEF_LIVE
                 _HBEF_DEPTH = 0
                 _HBEF_BTOPEN = 0
-                _heredoc_mark_live_lines(lines, i + 1, closeat)
-                for (j = i + 1; j < closeat; j++) {
+                _heredoc_mark_live_lines(lines, bodystart, closeat)
+                for (j = bodystart; j < closeat; j++) {
                     if (_HBEF_LIVE[j]) continue
                     body = lines[j]
                     gsub(/./, MASKC, body)
@@ -9774,12 +9814,12 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 }
             } else if (shell_only && kind == "structured") {
                 bodytext = ""
-                for (j = i + 1; j < closeat; j++)
+                for (j = bodystart; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
                 hasmarker = structured_body_has_write_marker(bodytext)
                 if (hasmarker) {
                     first = 1
-                    for (j = i + 1; j < closeat; j++) {
+                    for (j = bodystart; j < closeat; j++) {
                         if (first) {
                             lines[j] = "> __loom_opaque_heredoc_write__"
                             first = 0
@@ -9790,7 +9830,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                         }
                     }
                 } else {
-                    _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
+                    _mask_heredoc_body_lines(lines, bodystart, closeat, MASKC)
                 }
             }
             # kind == "shell" or "unresolvable" -- leave the body fully
@@ -9884,8 +9924,10 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 
 # Read the original command separately so prior redactions cannot hide a
 # later interpreter. Streaming both inputs also avoids argv/env size limits.
+# _ESCAPE_AWK is prepended for bs_escaped() (_hd_logical_line_end(), #1080),
+# the same shared parity helper mask_gh_body_heredocs() below already loads.
 mask_scan_heredocs() {
-    printf '%s' "$1" | awk -v mode="$3" "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
+    printf '%s' "$1" | awk -v mode="$3" "$_ESCAPE_AWK$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
         FILENAME != "-" { orig = orig (FNR > 1 ? "\n" : "") $0; next }
         { buf = buf (FNR > 1 ? "\n" : "") $0 }
         END {
