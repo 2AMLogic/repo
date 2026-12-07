@@ -17215,6 +17215,16 @@ resolve_primary_mutations() {
             if (m >= 2 && toks[2] != "" && toks[2] != "-") {
                 cdarg = expand_cd_arg(toks[2], home)
                 cdclass = strip_cd_quoting(cdarg)
+                # An operand whose value this scan cannot read names no
+                # directory it can establish (repo#1090). `cd "$UNSET"` is
+                # `cd ""`: bash succeeds and moves nothing, so the next command
+                # runs wherever the cd stood, and `&&` proves no move either.
+                # The literal text <cwd>/"$UNSET" is no directory, and a record
+                # carrying it was dropped -- an allow. UNKNOWN fails closed.
+                # Readable: a parameter bound by a literal assignment earlier in
+                # this command, a quoted or escaped dollar, and the home forms
+                # expand_cd_arg() has already replaced.
+                if (index(pcm_word(cdarg, "argument"), UNKNOWN)) return UNKNOWN
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
             }
@@ -17699,6 +17709,17 @@ primary_checkout_is_protected() {
 # "$BR"`) is resolved — before the main/master, ref and path classification,
 # so a legitimate quoted restore or return-to-default is no longer misread as
 # the #14973 catch-all (a false deny).
+# Also denied (repo#1090): the same mutation after `cd <operand>` when the scan
+# cannot read the operand -- a parameter nobody assigned a literal to in this
+# command (`cd "$UNSET"`), a special parameter, or a command substitution.
+# bash runs `cd ""` successfully and moves nothing, so the next command runs
+# right where the cd stood; the scan used to thread the literal text
+# <cwd>/"$UNSET" instead, which is no directory, and dropped the record. The
+# directory is now the fail-closed UNKNOWN marker, whatever joins the next
+# command: `;`, a newline, `||` and `&&` alike (the cd succeeds, so `&&`
+# proves no move). A parameter bound by a literal assignment earlier in the
+# command, a single-quoted or backslash-escaped dollar, and the home forms
+# expand_cd_arg() expands keep today's handling.
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
 # =============================================================================
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \

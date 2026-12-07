@@ -1079,6 +1079,110 @@ assert_allow_env "a later literal export can establish the default target" "$AGE
 assert_deny_env "unset invalidates a previous assignment" "$AGENT" \
     'BR=main; unset BR; git checkout "$BR"' "$PC_REPO"
 
+# --- repo#1090: a cd operand the scan cannot resolve ---
+# `cd "$UNBOUND"` is `cd ""`: bash succeeds and moves nothing, so the next
+# command runs right where the cd stood. The scanner used to thread the literal
+# text <cwd>/"$UNBOUND" as the directory. Nothing of that name exists, so the
+# consumer dropped the record, and a commit landed on the primary checkout's
+# default branch. The operand now resolves to the UNKNOWN marker -- the
+# fail-closed path an unresolvable `git -C` already takes -- whatever operator
+# joins the next command: `&&` as well, because this cd succeeds.
+PC_1090_OPS=('git commit -m x' 'git switch other' 'git checkout -b x' 'gh pr checkout 7')
+for _pcm1090_op in "${PC_1090_OPS[@]}"; do
+    assert_deny_env "repo#1090: cd \"\$UNBOUND\"; $_pcm1090_op from the primary cwd is denied" "$AGENT" \
+        "cd \"\$UNBOUND\"; $_pcm1090_op" "$PC_REPO"
+    assert_deny_env "repo#1090: newline form: cd \"\$UNBOUND\" then $_pcm1090_op is denied" "$AGENT" \
+        "cd \"\$UNBOUND\"${PC_NL}$_pcm1090_op" "$PC_REPO"
+    assert_deny_env "repo#1090: cd \"\$UNBOUND\" || $_pcm1090_op is denied (a failed cd runs it from the primary)" "$AGENT" \
+        "cd \"\$UNBOUND\" || $_pcm1090_op" "$PC_REPO"
+    assert_deny_env "repo#1090: cd \"\$UNBOUND\" && $_pcm1090_op is denied (an empty cd succeeds and moves nothing)" "$AGENT" \
+        "cd \"\$UNBOUND\" && $_pcm1090_op" "$PC_REPO"
+done
+unset _pcm1090_op PC_1090_OPS
+assert_deny_env "repo#1090: an unquoted cd \$UNBOUND names no directory either" "$AGENT" \
+    'cd $UNBOUND; git commit -m x' "$PC_REPO"
+assert_deny_env "repo#1090: a braced cd \"\${UNBOUND}\" names no directory" "$AGENT" \
+    'cd "${UNBOUND}"; git commit -m x' "$PC_REPO"
+assert_deny_env "repo#1090: a special parameter cd \"\$1\" names no directory" "$AGENT" \
+    'cd "$1"; git commit -m x' "$PC_REPO"
+assert_deny_env "repo#1090: cd <worktree>/\"\$UNBOUND\" names no directory" "$AGENT" \
+    "cd $PC_WT/\"\$UNBOUND\"; git commit -m x" "$PC_REPO"
+assert_deny_env "repo#1090: a commit later in the && list of the unresolved cd is denied" "$AGENT" \
+    'cd "$UNBOUND" && echo hi && git commit -m x' "$PC_REPO"
+assert_deny_env "repo#1090: a relative cd from the unresolved directory is denied" "$AGENT" \
+    'cd "$UNBOUND"; cd sub; git commit -m x' "$PC_REPO"
+# An operand read from a command is just as unknown. `cd `pwd`` and `cd "$(pwd)"`
+# are no-ops that commit in the directory the cd stood in.
+assert_deny_env "repo#1090: a backtick cd operand names no directory" "$AGENT" \
+    'cd `pwd`; git commit -m x' "$PC_REPO"
+assert_deny_env "repo#1090: a quoted \"\$(...)\" cd operand names no directory" "$AGENT" \
+    'cd "$(pwd)"; git commit -m x' "$PC_REPO"
+# The verdict is this rule's own: the decision-log tag of each operation, and
+# the deny text of the unresolved-target path.
+for _pcm1090_probe in 'cd "$UNBOUND"; git commit -m x:primary-checkout-mutation:commit' \
+                      'cd "$UNBOUND"; git switch other:primary-checkout-mutation:switch' \
+                      'cd "$UNBOUND"; git checkout -b x:primary-checkout-mutation:checkout' \
+                      'cd "$UNBOUND"; gh pr checkout 7:primary-checkout-mutation:gh-pr-checkout'; do
+    _pcm1090_cmd="${_pcm1090_probe%%:*}"
+    _pcm1090_want="${_pcm1090_probe#*:}"
+    _pcm1090_dl="$(mktemp)"
+    pc_run "$_pcm1090_cmd" "$PC_REPO" "$AGENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_pcm1090_dl"
+    TOTAL=$((TOTAL + 1))
+    if pc_matches deny && [[ "$(tail -1 "$_pcm1090_dl" | jq -r '.pattern')" == "$_pcm1090_want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_pcm1090_cmd denies with tag $_pcm1090_want"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_pcm1090_cmd denies with tag $_pcm1090_want"
+        echo "       Record: $(cat "$_pcm1090_dl" 2>/dev/null)"
+    fi
+    rm -f "$_pcm1090_dl"
+done
+unset _pcm1090_probe _pcm1090_cmd _pcm1090_want _pcm1090_dl
+pc_run 'cd "$UNBOUND"; git commit -m x' "$PC_REPO" "$AGENT"
+pc_check deny "repo#1090: the deny names the commit and its unresolved target" 'cd "$UNBOUND"; git commit -m x' \
+    'git commit with an unresolved repository selector that may target the PRIMARY checkout during an agent step'
+
+# Controls: an operand the scan can read keeps today's verdict.
+assert_allow_env "repo#1090 control: cd <worktree>; commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT; git commit -m x" "$PC_REPO"
+assert_allow_env "repo#1090 control: cd \"<worktree>\"; commit from the primary cwd is allowed" "$AGENT" \
+    "cd \"$PC_WT\"; git commit -m x" "$PC_REPO"
+assert_deny_env "repo#1090 control: cd ''; commit from the primary cwd is denied" "$AGENT" \
+    "cd ''; git commit -m x" "$PC_REPO"
+assert_allow_env "repo#1090 control: cd ''; commit from a worktree cwd is allowed" "$AGENT" \
+    "cd ''; git commit -m x" "$PC_WT"
+assert_allow_env "repo#1090 control: a parameter bound to <worktree> by a literal assignment keeps its allow" "$AGENT" \
+    "W=$PC_WT; cd \"\$W\"; git commit -m x" "$PC_REPO"
+assert_allow_env "repo#1090 control: a later cd <worktree> re-establishes the directory" "$AGENT" \
+    "cd \"\$UNBOUND\"; cd $PC_WT; git commit -m x" "$PC_REPO"
+# Supported home expansion (expand_cd_arg) is not read as an unresolved operand.
+pc_verdict allow "repo#1090 control: cd ~ then commit is judged in the home directory" \
+    "cd ~; git commit -m x" "$PC_REPO" "$AGENT" "HOME=$PC_WT"
+mkdir -p "$PC_WT/home-sub"
+pc_verdict allow "repo#1090 control: cd ~/x then commit is judged in the home directory" \
+    "cd ~/home-sub; git commit -m x" "$PC_REPO" "$AGENT" "HOME=$PC_WT"
+pc_verdict allow "repo#1090 control: cd \$HOME then commit is judged in the home directory" \
+    'cd $HOME; git commit -m x' "$PC_REPO" "$AGENT" "HOME=$PC_WT"
+pc_verdict deny "repo#1090 control: cd ~ then commit is denied when the home directory is the primary" \
+    "cd ~; git commit -m x" "$PC_REPO" "$AGENT" "HOME=$PC_REPO"
+# A dollar that the shell does not expand names a directory of that literal name.
+mkdir -p "$PC_WT/\$dir" "$PC_REPO/\$dir"
+assert_allow_env "repo#1090 control: a single-quoted dollar in a worktree directory name stays allowed" "$AGENT" \
+    "cd '$PC_WT/\$dir'; git commit -m x" "$PC_REPO"
+assert_allow_env "repo#1090 control: an escaped dollar in a worktree directory name stays allowed" "$AGENT" \
+    "cd $PC_WT/\\\$dir; git commit -m x" "$PC_REPO"
+assert_deny_env "repo#1090 control: a dollar in a primary directory name is still the primary" "$AGENT" \
+    "cd '$PC_REPO/\$dir'; git commit -m x" "$PC_REPO"
+assert_deny_env "repo#1090: an expandable dollar in double quotes stays unresolved" "$AGENT" \
+    "cd \"$PC_WT/\$UNBOUND\"; git commit -m x" "$PC_REPO"
+# The unknown directory fails closed from a worktree cwd too; the shapes the
+# consumer allows from an unresolved target are unchanged.
+assert_deny_env "repo#1090: the unresolved cd fails closed from a worktree cwd" "$AGENT" \
+    'cd "$UNBOUND"; git commit -m x' "$PC_WT"
+assert_allow_env "repo#1090: a file restore after the unresolved cd stays allowed" "$AGENT" \
+    'cd "$UNBOUND"; git checkout -- somefile' "$PC_REPO"
+assert_allow_env "repo#1090: a switch to the default branch after the unresolved cd stays allowed" "$AGENT" \
+    'cd "$UNBOUND"; git switch main' "$PC_REPO"
+
 # --- ALLOW: worktrees unaffected ---
 assert_allow_env "git commit inside a worktree is allowed" "$AGENT" "git commit -m x" "$PC_WT"
 assert_allow_env "git checkout -b inside a worktree is allowed" "$AGENT" "git checkout -b y" "$PC_WT"
