@@ -10094,7 +10094,13 @@ function shell_close(s, i, kind, C,    n, c, q, res, dep, j, w, w0, bare, inw, c
     while (i <= n) {
         c = C[i]
         if (q == SQ) { if (c == SQ) q = ""; i++; continue }
-        if (c == "\\") { bare = 0; inw = 1; i += 2; continue }
+        if (c == "\\") {
+            # Backslash-newline is a line continuation: bash removes it before
+            # tokenizing, so it changes no word or pattern state. Offsets stay
+            # into the original s; only the word text is normalized below.
+            if (C[i + 1] == "\n") { i += 2; continue }
+            bare = 0; inw = 1; i += 2; continue
+        }
         if (kind == "`") {
             if (c == "`") { res = i; break }
             i++
@@ -10121,6 +10127,7 @@ function shell_close(s, i, kind, C,    n, c, q, res, dep, j, w, w0, bare, inw, c
             nf = 0
             if (inw && !redop) {
                 w = substr(s, w0, i - w0)
+                if (index(w, "\\\n")) gsub(/\\\n/, "", w)   # continuations inside the word
                 # An IO number in front of a redirection belongs to the operator.
                 if ((c == "<" || c == ">") && bare && (w ~ /^[0-9]+$/)) inw = 0
                 else {

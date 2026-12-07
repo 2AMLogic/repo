@@ -10413,7 +10413,10 @@ for _rt_cmd in 'echo "$(case $x in *) git read-tree HEAD ;; esac)"' \
                "echo \"\$(case \$x in *) y 2>&1 ;; esac)\"; git read-tree HEAD" \
                "cat > /tmp/f <<EOF"$'\n'"\$(case \$x in *) git read-tree HEAD ;; esac)"$'\n'"EOF" \
                "echo \"\$(case \$x in"$'\n'"  *) git read-tree HEAD ;;"$'\n'"esac)\"" \
-               "echo \"\$(case \$x in"$'\n'"  # a comment"$'\n'"  *) git read-tree HEAD ;; # another) comment"$'\n'"esac)\""; do
+               "echo \"\$(case \$x in"$'\n'"  # a comment"$'\n'"  *) git read-tree HEAD ;; # another) comment"$'\n'"esac)\"" \
+               "echo \"\$(case \$x in \\"$'\n'"(a) git read-tree HEAD ;; esac)\"" \
+               "echo \"\$(case \$x in a) y ;; \\"$'\n'"(b) git read-tree HEAD ;; esac)\"" \
+               "echo \"\$(case \$x in a) git read-tree HEAD ;; es\\"$'\n'"ac)\""; do
     assert_shell_accepts "gitReadTree #1040: bash parses the case-shaped body: $_rt_cmd" "$_rt_cmd"
     assert_ask "gitReadTree #1040: a case arm inside double quotes asks: $_rt_cmd" \
         "$_rt_cmd" "$RT_DEFAULT_REPO"
