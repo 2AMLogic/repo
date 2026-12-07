@@ -5278,6 +5278,38 @@ assert_deny_tag 'write-confinement (#293): a backtick in the token refuses resol
     "V=\"$WTC_MAIN\"; cp /tmp/src.txt \"\$V/\`whoami\`/evil.sh\"" "$WTC_WT" \
     "worktree-write-confinement-unresolved-var"
 
+WTC1087_OUT="$(scratch_dir)"
+assert_deny_tag 'write-confinement (#1087): unquoted `echo <main>`/e.sh after cd to unrelated scratch denies as root-unknown' \
+    "cd $WTC1087_OUT ; echo x > \`echo $WTC_MAIN\`/e.sh" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): ""`echo <main>`/e.sh after cd to unrelated scratch denies as root-unknown' \
+    "cd $WTC1087_OUT ; echo x > \"\"\`echo $WTC_MAIN\`/e.sh" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): unquoted `echo <main>`/e.sh from the worktree cwd denies as root-unknown' \
+    "echo x > \`echo $WTC_MAIN\`/e.sh" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): "`echo <main>`/e.sh" as a cp destination denies as root-unknown' \
+    "cd $WTC1087_OUT ; cp /tmp/src.txt \"\`echo $WTC_MAIN\`/e.sh\"" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): quoted "`echo <main>`/e.sh" denies as root-unknown' \
+    "cd $WTC1087_OUT ; echo x > \"\`echo $WTC_MAIN\`/e.sh\"" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): single-word `pwd` redirect target denies as root-unknown' \
+    "cd $WTC1087_OUT ; echo x > \`pwd\`" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_allow 'write-confinement (#1087): explicit literal write in the managed worktree after cd to unrelated scratch allows' \
+    "cd $WTC1087_OUT ; echo x > $WTC_WT/lit-1087.txt" "$WTC_WT"
+assert_allow 'write-confinement (#1087): explicit literal write in unrelated scratch allows' \
+    "cd $WTC1087_OUT ; echo x > $WTC1087_OUT/lit-1087.txt" "$WTC_WT"
+assert_deny_tag 'write-confinement (#1087): explicit literal write in the main checkout gets the worktree-confinement denial' \
+    "cd $WTC1087_OUT ; echo x > $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_allow 'write-confinement (#1087): backtick only in the final component keeps its known directory' \
+    "cd $WTC1087_OUT ; echo x > \"out-\`echo stamp\`.log\"" "$WTC_WT"
+assert_allow 'write-confinement (#1087): single-quoted backticks are a literal filename' \
+    "cd $WTC1087_OUT ; echo x > '\`echo x\`.log'" "$WTC_WT"
+rm -rf "$WTC1087_OUT"
+unset WTC1087_OUT
+
 # ---- (d2) The same bar, enforced on the ASSIGNMENT RHS (repo#293 review).
 # ---- The cases above only put the command substitution in the WRITE-TARGET
 # ---- token, which dequote_expandable() refuses. The RHS is the other half:
