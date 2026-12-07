@@ -773,6 +773,20 @@ assert_allow_env "a quoted > in the cd operand is data (&& form)" "$AGENT" \
 assert_allow_env "an escaped > in the cd operand is data, not a redirection" "$AGENT" \
     "cd $PC_WT/redirect\\>dir; git commit -m z" "$PC_REPO"
 rmdir "$PC_WT/redirect>dir"
+# `!` inverts the status the && list tests: a skipped (redirect-failed) cd then
+# lets the commit run where the line started, so the proof does not hold.
+pc_run "! cd $PC_WT </nonexistent-input && git commit --dry-run" "$PC_REPO" "$AGENT"
+pc_check deny "a negated redirected cd does not prove the directory for &&" "! cd <wt> </missing && commit"
+pc_run "! cd </nonexistent-input $PC_WT && git commit --dry-run" "$PC_REPO" "$AGENT"
+pc_check deny "a negated cd with a leading redirection does not prove the directory" "! cd </missing <wt> && commit"
+# CDPATH makes a bare relative destination a search, so cwd/dest is not where
+# the cd lands. Checked with the variable set and empty.
+pc_run "cd src </dev/null && git commit --dry-run" "$PC_WT" "$AGENT" CDPATH=/nonexistent-search
+pc_check deny "a relative redirected cd is unknown when CDPATH is set" "cd src </dev/null && commit (CDPATH set)"
+pc_run "cd ./src </dev/null && git commit --dry-run" "$PC_WT" "$AGENT" CDPATH=/nonexistent-search
+pc_check allow "a ./-anchored redirected cd ignores CDPATH" "cd ./src </dev/null && commit (CDPATH set)"
+pc_run "cd src </dev/null && git commit --dry-run" "$PC_WT" "$AGENT" CDPATH=
+pc_check allow "a relative redirected cd is resolved when CDPATH is empty" "cd src </dev/null && commit (CDPATH empty)"
 
 # --- #16138: the cwd tracker blanks a substitution body exactly, and stays
 # linear on single-line bodies. Pinned through the guard's VERDICT rather than

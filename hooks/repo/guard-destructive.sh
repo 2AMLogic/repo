@@ -17022,6 +17022,12 @@ resolve_primary_mutations() {
         return 1
     }
 
+    # With CDPATH set, a relative cd destination that is not ./ or ../-anchored
+    # is searched along CDPATH, so the directory it reaches is not cwd/dest.
+    function pcm_cdpath_search(dir) {
+        return (ENVIRON["CDPATH"] != "" && dir !~ /^(\/|\.(\/|$))/)
+    }
+
     # A literal cd step connected by && establishes the next probe directory.
     # Reject CDPATH searches and parent traversal (logical vs physical cd).
     function pcm_probe_cd(seg, cwd,    w, type, n, dir) {
@@ -17031,12 +17037,12 @@ resolve_primary_mutations() {
             type[n] != "w" || pcm_word(w[n], "syntax") == UNKNOWN) return ""
         dir = pcm_word(w[n], "literal")
         if (dir == "" || dir == UNKNOWN || dir ~ /^-/ || dir ~ /(^|\/)\.\.(\/|$)/ ||
-            (ENVIRON["CDPATH"] != "" && dir !~ /^(\/|\.(\/|$))/)) return ""
+            pcm_cdpath_search(dir)) return ""
         return (dir ~ /^\// ? w[n] : cwd "/" w[n])
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name, maybe_redirected_cd) {
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name, maybe_redirected_cd, negated) {
         if (seg == "") return cwd
         PCM_WRITES = ""
         PCM_REDIRECTED = 0
@@ -17060,6 +17066,8 @@ resolve_primary_mutations() {
         if (ci == 0) return (maybe_redirected_cd && !parsed ? UNKNOWN : cwd)
         can_probe = can_probe && parsed && ci == 1
         if (!can_probe) PCM_WRITES = UNKNOWN
+        negated = 0
+        for (j = 1; j < ci; j++) if (toks[j] == "!") negated = 1
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
         if (toks[1] == "cd") {
@@ -17069,11 +17077,15 @@ resolve_primary_mutations() {
             j = (toks[2] == "--" ? 3 : 2)
             if (maybe_redirected_cd && !parsed) return UNKNOWN
             if (PCM_REDIRECTED && (m != j || toks[j] == "-")) return PCM_COND UNKNOWN
+            # `! cd d <missing` inverts the status the && list tests: the skipped
+            # cd then lets the list run in the starting directory.
+            if (PCM_REDIRECTED && negated) return PCM_COND UNKNOWN
             if (m >= j && toks[j] != "" && toks[j] != "-") {
                 cdarg = expand_cd_arg(toks[j], home)
                 cdclass = strip_cd_quoting(cdarg)
                 if (PCM_REDIRECTED && (cdclass == "" || cdclass ~ /^-/ ||
-                    pcm_word(cdarg, "syntax") == UNKNOWN || pcm_word(cdarg, "literal") == UNKNOWN))
+                    pcm_word(cdarg, "syntax") == UNKNOWN || pcm_word(cdarg, "literal") == UNKNOWN ||
+                    pcm_cdpath_search(cdclass)))
                     return PCM_COND UNKNOWN
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
