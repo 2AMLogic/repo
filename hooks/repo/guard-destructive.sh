@@ -11875,8 +11875,7 @@ extract_write_targets() {
     # is ever executed.
     #
     # FAIL CLOSED where the literal text cannot be reconstructed: an ANSI-C
-    # `$SQ...SQ` or locale `$DQ...$DQ` word is reported opaque (a backslash
-    # escape there can stand for ANY byte, so a near miss would be an allow),
+    # word containing an escape or a locale-quoted word is reported opaque,
     # an option word whose place this walk cannot prove makes EVERY remaining
     # argument read as a command string, and a nest deeper than
     # INTERP_DEPTH_MAX is reported opaque instead of being read. A payload
@@ -12018,27 +12017,33 @@ extract_write_targets() {
     # kept untouched. Without it `bash -c <SQ>echo hi # > <main>/f<SQ>` denied
     # on a comment bash never runs, where the identical bare command allows.
     # The two walks must stay in step.
-    function interp_strip_comments(text,   len, k, c, quote, boundary, out) {
+    function interp_strip_comments(text,   len, k, c, quote, ansi, boundary, out) {
         len = length(text)
         quote = ""
         boundary = 0
         out = ""
         for (k = 1; k <= len; k++) {
             c = substr(text, k, 1)
+            if (ansi && c == "\\") return OPAQUE
             if (quote != SQ && c == "\\") {
                 out = out substr(text, k, 2)
                 k++
                 boundary = 0
                 continue
             }
-            # A real dollar-quote opener can also appear in the reconstructed
-            # source, after the calling shell has removed its quoting layer.
-            if (quote == "" && c == "$" && (substr(text, k+1, 1) == SQ || substr(text, k+1, 1) == DQ))
-                return OPAQUE
+            if (quote == "" && c == "$") {
+                if (substr(text, k+1, 1) == DQ) return OPAQUE
+                if (substr(text, k+1, 1) == SQ) {
+                    # Without escapes, ANSI-C quoting is single quoting.
+                    # Drop the dollar and let the normal walk keep both quotes.
+                    ansi = 1
+                    continue
+                }
+            }
             if (quote != SQ && (c == BQ || substr(text, k, 2) ~ /^(\$\(|<<|<\(|>\()$/))
                 return out substr(text, k)
             if (quote != "") {
-                if (c == quote) quote = ""
+                if (c == quote) { quote = ""; ansi = 0 }
             } else if (c == SQ || c == DQ) {
                 quote = c
             } else if (c == "#" && (k == 1 || boundary)) {
@@ -12050,7 +12055,7 @@ extract_write_targets() {
             boundary = (quote == "" && c ~ /[ \t\n]/)
             out = out c
         }
-        return out
+        return ansi ? OPAQUE : out
     }
     # queue_interp(text) -- hand a command string to this same scan. It is
     # queued exactly like a `<(...)` body (repo#944): judged as its own
@@ -12097,7 +12102,7 @@ extract_write_targets() {
     # command word is the shared static spelling (cmdword_static): `/bin/bash`,
     # `"sh"` and `b<SQ><SQ>ash` are that shell; a word with an expansion is
     # not resolvable and is left alone.
-    function interp_targets(   base, j, k, len, ch, c1, raw, w, want_c, endopts, oarg, payload, argc, opt) {
+    function interp_targets(   base, j, k, len, ch, c1, raw, w, want_c, endopts, oarg, payload, argc) {
         base = toks[1]
         # (A single quote cannot be spelled in this program: SQ is its byte.)
         if (index(base, SQ) > 0 || index(base, DQ) > 0 || index(base, "\\") > 0 || \
@@ -12129,8 +12134,7 @@ extract_write_targets() {
         # shell does not have makes it exit before running anything, so
         # guessing there costs nothing -- EXCEPT that `o` (bash: also `O`) and
         # the bash `--rcfile` / `--init-file` take the NEXT argument, a quoted
-        # option word is the same option, zsh `-b` ends the options, and the
-        # remaining unknown zsh options need the conservative fallback.
+        # option word is the same option, and zsh `-b` ends the options.
         want_c = 0; endopts = 0; oarg = 0
         for (j = 2; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
@@ -12148,13 +12152,10 @@ extract_write_targets() {
             if (w ~ /[$`]/ || index(w, FROZEN_DOLLAR)) { interp_superset(j); return }
             if (substr(w, 1, 2) == "--" || substr(w, 1, 2) == "+-") {
                 if (base == "zsh") {
-                    # These zsh options are boolean, including their negations.
-                    # zsh ignores case, hyphens and underscores in option names.
-                    opt = tolower(substr(w, 3))
-                    gsub(/[-_]/, "", opt)
-                    sub(/^no/, "", opt)
+                    # --emulate takes a mode. Normal --NAME and +-NAME set
+                    # or unset one boolean option. An invalid name exits zsh.
                     if (w == "--emulate") oarg = 1
-                    else if (opt !~ /^(rcs|globalrcs|aliases|errexit|exec|interactive|login|pipefail|unset|verbose|xtrace)$/) {
+                    else if (substr(w, 3) !~ /^[A-Za-z_][A-Za-z_-]*$/) {
                         interp_superset(j); return
                     }
                 } else if (w == "--rcfile" || w == "--init-file") oarg = 1
@@ -12779,13 +12780,16 @@ extract_write_targets() {
                 }
             }
 
-            if (toks[1] == "tee") {
+            # The reconstructed source keeps literal words quoted. Compare
+            # the decoded command name while leaving its operands intact.
+            write_cmd = qdep ? cmdword_static(toks[1]) : toks[1]
+            if (write_cmd == "tee") {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
                     print curcwd SEP resolve_var(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (write_cmd == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
@@ -12817,7 +12821,7 @@ extract_write_targets() {
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (write_cmd == "cp" || write_cmd == "mv") {
                 nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
@@ -12828,8 +12832,8 @@ extract_write_targets() {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
-                creator_targets(toks[1])
+            } else if (write_cmd == "mkdir" || write_cmd == "touch" || write_cmd == "ln" || write_cmd == "install") {
+                creator_targets(write_cmd)
             }
 
             # issue #976: a command string handed to eval / sh -c as an
