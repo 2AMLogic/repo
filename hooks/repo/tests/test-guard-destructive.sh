@@ -3116,6 +3116,39 @@ assert_deny "#317 safety: unquoted heredoc delimiter (\$(cat <<EOF ... EOF)) sti
 assert_deny "#317 safety: a real command chained after the heredoc inside \$(...) still denies" \
     "$(printf 'gh pr comment 315 --body "$(cat <<'"'"'EOF'"'"'\nharmless prose\nEOF\n%s\n)"' "$_HD_DANGER")"
 
+# --- Issue #1021: the pre-pass above proves the body is inert AS A FLAG VALUE.
+# It must not run when a shell consumes the command's OUTPUT: `echo --body
+# "$(cat <<'EOF' … EOF)" | sh` prints `--body` (which sh fails to find) and then
+# runs the body as a script, so the body is live code. strip_literal_text_scan()
+# skips the pre-pass whenever a shell segment exists — the same gate the
+# strip_datasink_literals() pass below applies to `echo '<payload>' | sh`.
+assert_deny "#1021: echo --body heredoc piped to sh denies" \
+    "$(printf 'echo --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)" | sh' "$_HD_DANGER")"
+
+assert_deny "#1021: echo --body heredoc piped to bash denies" \
+    "$(printf 'echo --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)" | bash' "$_HD_DANGER")"
+
+assert_deny "#1021: printf --body heredoc piped to sh denies" \
+    "$(printf 'printf '"'"'%%s\\n'"'"' --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)" | sh' "$_HD_DANGER")"
+
+# Same flag shape with NO shell consumer: echo only prints the body, so it stays
+# inert text and the pre-pass keeps masking it (the #317 rows above).
+assert_allow "#1021: echo --body heredoc with no pipe still allows" \
+    "$(printf 'echo --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)"' "$_HD_DANGER")"
+
+# DECISION (the issue's third criterion): here the body reaches gh and only gh's
+# OUTPUT reaches sh — but the guard cannot tell what gh prints, so a shell
+# anywhere keeps the heredoc masking off and a catastrophic body denies. The
+# conservative direction: a preserved false DENY, never a skipped block.
+assert_deny "#1021: gh pr comment --body heredoc piped to sh denies (only gh's output reaches sh; the guard cannot tell what gh prints)" \
+    "$(printf 'gh pr comment 1 --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)" | sh' "$_HD_DANGER")"
+
+# The gate is "a shell ANYWHERE", so a shell that never sees the body still
+# disables the pre-pass. Accepted cost, same as the strip_datasink_literals()
+# gate: a false DENY, never a skipped block.
+assert_deny "#1021: an unrelated sh elsewhere in the command keeps the heredoc masking off (false deny, conservative)" \
+    "$(printf 'sh --version && echo --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)"' "$_HD_FORCE")"
+
 echo ""
 
 # =========================================================================
@@ -4038,6 +4071,23 @@ if [[ "$_dl_rc" -eq 0 ]] && \
     dl_assert "fail-open: unwritable decision log still denies and exits 0" 0
 else
     dl_assert "fail-open: unwritable decision log still denies and exits 0" 1 "rc=$_dl_rc out=$_dl_out"
+fi
+
+# (k) Issue #1021: the decision log keeps the UNgated strip_literal_text(), so a
+# --body heredoc body is still blanked in the record even when a shell segment
+# kept the scan copies unmasked (and made the command deny). The log copy is
+# redacted for privacy; it is never scanned.
+rm -f "$DL_LOG"
+make_input "$(printf 'echo --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)" | sh' "$_HD_DANGER")" "$REPO_ROOT" | \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$GUARD" >/dev/null 2>&1 || true
+_dl_rec="$(tail -1 "$DL_LOG" 2>/dev/null)"
+_dl_cmd="$(printf '%s' "$_dl_rec" | jq -r '.command' 2>/dev/null)"
+if [[ "$(printf '%s' "$_dl_rec" | jq -r '.decision' 2>/dev/null)" == "deny" ]] && \
+   [[ "$_dl_cmd" == *"XXXXXXXX"* ]] && \
+   [[ "$_dl_cmd" != *"$_HD_DANGER"* ]]; then
+    dl_assert "#1021: decision log still blanks a --body heredoc body when a shell segment is present" 0
+else
+    dl_assert "#1021: decision log still blanks a --body heredoc body when a shell segment is present" 1 "record: ${_dl_rec:-<none>}"
 fi
 
 # Clean up the decision-telemetry temp dir.

@@ -4641,9 +4641,21 @@ dequote_inert_spans() {
 # #5216, which independently closed conditions 1-4 of this same gap) — this
 # port additionally carries condition 5 (#317's AC #3 nested-smuggling floor);
 # keep the two files' behavior in sync.
+#
+# The five conditions establish that the body is inert AS A FLAG VALUE; none of
+# them looks at what consumes the command's OUTPUT. `echo --body "$(cat <<'EOF'
+# … EOF)" | sh` therefore matched too, and `sh` ran the masked body as a script
+# (issue #1021). The pre-pass is consequently NOT unconditional at the scan
+# sites: strip_literal_text_scan() (below command_has_shell_segment()) skips it
+# whenever a shell segment exists. Only the decision log calls this function
+# directly — its copy is redacted for privacy, never scanned.
 # =============================================================================
+# Args: <text> [keep-heredoc-bodies]. The optional second argument skips the
+# mask_flag_cat_heredocs() pre-pass (issue #1021); everything else is unchanged.
 strip_literal_text() {
-    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
+    local mask_heredocs=1
+    if [[ "${2:-}" == "keep-heredoc-bodies" ]]; then mask_heredocs=0; fi
+    printf '%s' "$1" | awk -v mask_heredocs="$mask_heredocs" "$_ESCAPE_AWK$_HASLIVESUBST_AWK"'
     # Mask the body of a `<flag> "$(cat <<QUOTED_DELIM … DELIM\n)"` heredoc.
     # See the header comment above for the four conditions and why each is
     # load-bearing. Body bytes are replaced 1:1 with "X" so the buffer keeps
@@ -4749,7 +4761,11 @@ strip_literal_text() {
         # means the `$(`-floor below needs no exception: by the time the loop
         # reads this span, the only text left inside it is `$(cat <<QDELIMQ`,
         # the delimiter, and `)`.
-        s = mask_flag_cat_heredocs(buf)
+        # Skipped when mask_heredocs is 0 (issue #1021): the body then keeps
+        # its command substitution and the floor below leaves the whole span
+        # visible to the scan.
+        s = buf
+        if (mask_heredocs) s = mask_flag_cat_heredocs(buf)
         out = ""
         while (match(s, re)) {
             pre     = substr(s, 1, RSTART - 1)
@@ -5559,6 +5575,31 @@ command_has_shell_segment() {
     }'
 }
 
+# strip_literal_text() for the PATTERN-SCANNING copies (issue #1021).
+#
+# strip_literal_text()'s mask_flag_cat_heredocs() pre-pass blanks the body of a
+# `<flag> "$(cat <<QUOTED_DELIM … DELIM)"` heredoc on the strength of the body
+# being inert AS A FLAG VALUE. It never asked what consumes the command's
+# OUTPUT, so `echo --body "$(cat <<'EOF' … EOF)" | sh` — the flag belongs to
+# `echo`, and `sh` runs the body as a script — had its payload masked out of the
+# catastrophic scan and was allowed. Gated here on the very test that gates
+# strip_datasink_literals(): with a shell (or xargs/parallel) ANYWHERE in the
+# command the pre-pass is skipped and the body stays visible to the scan.
+# Conservative by construction, same as that gate: a preserved false DENY is the
+# worst case, never a skipped block. So `gh pr comment 1 --body "$(cat <<'EOF'
+# … EOF)" | sh` denies too when the body is catastrophic — only gh's output
+# reaches sh there, but the guard cannot tell what gh prints. Only the decision
+# log keeps calling strip_literal_text() directly: its copy is redacted for
+# privacy, never scanned, and a body piped to a shell is exactly the one it
+# must keep blanking.
+strip_literal_text_scan() {
+    if [[ "$(command_has_shell_segment "$1")" == "yes" ]]; then
+        strip_literal_text "$1" keep-heredoc-bodies
+    else
+        strip_literal_text "$1"
+    fi
+}
+
 # Mask the bodies of direct file-write heredocs (`cat > file <<'EOF' ... EOF`)
 # for the catastrophic scan (#9870) and the primary-checkout guard (#15487).
 # A fixture or note written with a QUOTED-delimiter heredoc used to deny when its body
@@ -6048,7 +6089,7 @@ if [[ "$COMMAND" == *"--body"* || "$COMMAND" == *"--message"* || \
       "$COMMAND" == *"--title"* || "$COMMAND" == *"--notes"* || \
       "$COMMAND" == *"--comment"* || "$COMMAND" == *"-m"* || \
       "$COMMAND" == *"--search"* || "$COMMAND" == *"--arg"* ]]; then
-    apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_literal_text
+    apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_literal_text_scan
 fi
 # Whole-line `#`-prefixed comments (loom#6394), quote-aware and heredoc-safe.
 if [[ "$COMMAND" == *"#"* ]]; then
@@ -6166,7 +6207,7 @@ if [[ "$COMMAND_NO_COMMENT" == *"--body"* || "$COMMAND_NO_COMMENT" == *"--messag
       "$COMMAND_NO_COMMENT" == *"--title"* || "$COMMAND_NO_COMMENT" == *"--notes"* || \
       "$COMMAND_NO_COMMENT" == *"--comment"* || "$COMMAND_NO_COMMENT" == *"-m"* || \
       "$COMMAND_NO_COMMENT" == *"--search"* || "$COMMAND_NO_COMMENT" == *"--arg"* ]]; then
-    apply_scan_mask COMMAND_ASK_SCAN strip_literal_text
+    apply_scan_mask COMMAND_ASK_SCAN strip_literal_text_scan
 fi
 # Mirror the catastrophic tier's data-sink redaction (#53): an ask-phrase quoted
 # as inert echo/printf data (e.g. `echo 'run gh issue close 5 to clean up'`)
@@ -18327,7 +18368,7 @@ if [[ "$COMMAND_ASK_SCAN" == *"aws "* || "$COMMAND_ASK_SCAN" == *"docker "* ]]; 
           "$COMMAND_CLOUD_ASK_SCAN" == *"--title"* || "$COMMAND_CLOUD_ASK_SCAN" == *"--notes"* || \
           "$COMMAND_CLOUD_ASK_SCAN" == *"--comment"* || "$COMMAND_CLOUD_ASK_SCAN" == *"-m"* || \
           "$COMMAND_CLOUD_ASK_SCAN" == *"--search"* || "$COMMAND_CLOUD_ASK_SCAN" == *"--arg"* ]]; then
-        apply_scan_mask COMMAND_CLOUD_ASK_SCAN strip_literal_text
+        apply_scan_mask COMMAND_CLOUD_ASK_SCAN strip_literal_text_scan
     fi
     if [[ "$COMMAND_CLOUD_ASK_SCAN" == *'"'* || "$COMMAND_CLOUD_ASK_SCAN" == *"'"* ]]; then
         if [[ -n "${_POSITIONAL_MASK_CMDRE:-}" ]]; then
