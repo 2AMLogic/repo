@@ -24,7 +24,7 @@
 # test-session-start-handoff.sh, test-install-claude-md-markers.sh,
 # test-install-sidecar-untracking.sh, test-install-guard-coexistence.sh,
 # test-install-codex-skill.sh,
-# test-skill-parity.sh, test-shell-wrapper.sh,
+# test-skill-parity.sh, test-shell-wrapper.sh, test-guard-engine.sh,
 # commands/repo/tests/test-branches-loss-check.sh,
 # commands/repo/tests/test-verify-fix-persistence.sh,
 # commands/repo/tests/test-gitignore-anchoring.sh,
@@ -703,6 +703,40 @@ else
     PASS=$((PASS + SW_PASS))
     FAIL=$((FAIL + SW_FAIL))
     record_suite "test-shell-wrapper.sh" "$SW_PASS" "$SW_FAIL" "claude shell wrapper"
+fi
+
+# The guard's engine switch (bash | rust | shadow) and install.sh
+# --guard-engine=rust, against stub loom-guard binaries and a stub release
+# (2AMLogic/loom#17177). Same delegation shape as the suite above.
+echo
+echo "-- guard engine switch (delegated suite) --"
+GE_TEST="$TESTS_DIR/test-guard-engine.sh"
+if [[ ! -f "$GE_TEST" ]]; then
+    FAIL=$((FAIL + 1))
+    record_suite "test-guard-engine.sh" 0 1 "not found"
+    printf '  FAIL %-52s -> not found at %s\n' "test-guard-engine.sh" "$GE_TEST"
+else
+    GE_OUT="$(bash "$GE_TEST" 2>&1)"
+    GE_STATUS=$?
+    GE_PASS="$(suite_count Passed "$GE_OUT")"
+    GE_FAIL="$(suite_count Failed "$GE_OUT")"
+    if ! [[ "$GE_PASS" =~ ^[0-9]+$ && "$GE_FAIL" =~ ^[0-9]+$ ]]; then
+        GE_PASS=0
+        GE_FAIL=1
+        printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
+            "test-guard-engine.sh" "$GE_STATUS"
+        strip_ansi "$GE_OUT" | tail -30 | sed 's/^/    /'
+    elif [[ "$GE_STATUS" -ne 0 || "$GE_FAIL" -ne 0 ]]; then
+        [[ "$GE_FAIL" -eq 0 ]] && GE_FAIL=1
+        printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \
+            "test-guard-engine.sh" "$GE_PASS" "$GE_FAIL" "$GE_STATUS"
+        print_failures "$GE_OUT"
+    else
+        printf '  ok   %-52s -> %s cases pass\n' "test-guard-engine.sh" "$GE_PASS"
+    fi
+    PASS=$((PASS + GE_PASS))
+    FAIL=$((FAIL + GE_FAIL))
+    record_suite "test-guard-engine.sh" "$GE_PASS" "$GE_FAIL" "guard engine switch"
 fi
 
 # The command files under commands/repo/ are prose, not scripts, so they have no
