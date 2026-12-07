@@ -5694,15 +5694,18 @@ heredoc_filesink_blocks() {
                "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
                "|" DQVAR "))"
         # DQVAR is admitted in the four value positions of THIS opener only:
-        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
-        # literal words as before. post-verdict.sh validates each value itself
-        # and hands the flags on as quoted data, never through eval.
+        # LIT, ISSUE, COMMENT, the cat OPENER and the #9870 catastrophic
+        # consumer take literal words as before. post-verdict.sh validates each
+        # value itself and hands the flags on as quoted data, never through eval.
         VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
                   "(approved|changes-requested)" SP "([[:xdigit:]]+|" DQVAR ")" SP \
                   "(" FLAG SP ")*" "--body-file" SP "-" WS HD WS "$"
         ISSUE = "^" WS "(gh" SP "issue" SP "create" \
                 "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
                 "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+        COMMENT = "^" WS "(gh" SP "(issue|pr)" SP "comment" \
+                  "|([.]/)?[.]loom/scripts/post-comment[.]sh" SP "[0-9]+)" \
+                  "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
     }
     delim != "" {
         line = $0
@@ -5722,7 +5725,7 @@ heredoc_filesink_blocks() {
             if (!match(tgt, "^" TGT)) exit 1
             tgt = substr(tgt, 1, RLENGTH)
             if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
-        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
+        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE || $0 ~ COMMENT) || opener) {
             # A stdin-fed writer must come first: an earlier block could replace it.
             exit 1
         }
@@ -12913,6 +12916,10 @@ _wt_dist_scratch_path() {
 # the idiom as its first word, and no pattern here can see a name the braces
 # split. Quoted and escaped braces are admitted too; like every other match
 # here, that only costs one run of a scan that decides nothing by itself.
+# The quoted '<' inside the bracket expressions below is required: an unquoted
+# `[[:blank:]<]` is a bash syntax error in [[ ]]. SC2101 loses the bracket
+# context at that quote, so it is a false positive here.
+# shellcheck disable=SC2101
 if worktree_isolation_guard_enabled && \
    { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *cp[[:blank:]'<']* ]] || \
@@ -16512,7 +16519,7 @@ function unmask_ws(s) {
 # commands using the original text: comment stripping can change the apparent
 # end of a heredoc. Mixed commands and shell inputs keep the normal scan.
 primary_checkout_document_only() {
-    local cmd="$1" masked word body_command newline=$'\n'
+    local cmd="$1" masked word body_word body_command newline=$'\n'
     [[ "$cmd" == *"$newline"* ]] || return 1
     if [[ "$cmd" == *"--body"* ]]; then
         # One invocation with literal option words and a single-quoted body.
@@ -16520,12 +16527,15 @@ primary_checkout_document_only() {
         # suffix or an interpreter wrapper still goes through the resolver.
         # The command is one of the sanctioned issue/PR/comment writers
         # (#15504): create-issue.sh is the mandated way to file (CLAUDE.md,
-        # #5047), with or without the leading `./`.
+        # #5047), with or without the leading `./`. Inside the single-quoted
+        # body, also admit the `'"'"'` close-escape-reopen contraction idiom
+        # (repo#921) and nothing else, so it stays one inert shell word.
         word="[[:alnum:]_./:@%+=,-]+|'[^'${newline}]*'|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
+        body_word="'[^']*('\"'\"'[^']*)*'"
         body_command="^[[:blank:]]*(gh[[:blank:]]+issue[[:blank:]]+(create|comment)"
         body_command+="|gh[[:blank:]]+pr[[:blank:]]+create"
         body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh)"
-        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+'[^']*'"
+        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+$body_word"
         body_command+="([[:blank:]]+($word))*[[:blank:]]*$"
         [[ "$cmd" =~ $body_command ]] && return 0
     fi
