@@ -4606,6 +4606,39 @@ assert_deny "sed attached expression still checks its first file operand" \
     "sed -i -nes/a/b/p $WTC_MAIN/note.txt" "$WTC_WT"
 assert_deny "sed long script option still checks files following --" \
     "sed -i --file=change.sed -- $WTC_MAIN/note.txt" "$WTC_WT"
+# repo#1109: after a bare `-i`, an empty operand (`""` / `''`) is the BSD
+# backup-suffix spelling -- but GNU sed takes no separate suffix, reads it as
+# an empty script and edits the NEXT operand in place. The handler consumed it
+# as the suffix alone, so the file landed in the script slot and no target was
+# emitted. Both readings must end with the file as a target.
+assert_deny_tag "repo#1109: sed -i \"\" into main checkout denies (worktree cwd)" \
+    "sed -i \"\" \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i '' into main checkout denies (worktree cwd)" \
+    "sed -i '' \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i \"\" with an unquoted main target denies (worktree cwd)" \
+    "sed -i \"\" $WTC_MAIN/plain.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i \"\" into main checkout denies (main cwd)" \
+    "sed -i \"\" \"$WTC_MAIN/plain.txt\"" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i '' into main checkout denies (main cwd)" \
+    "sed -i '' \"$WTC_MAIN/plain.txt\"" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i \"\" with an unquoted main target denies (main cwd)" \
+    "sed -i \"\" $WTC_MAIN/plain.txt" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i \"\" -- into main checkout denies" \
+    "sed -i \"\" -- \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+# Controls: the non-empty operand, the long flag and the three-operand shape
+# were never affected and must keep denying.
+assert_deny_tag "repo#1109 control: non-empty operand after -i still denies" \
+    "sed -i x \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109 control: --in-place \"\" still denies" \
+    "sed --in-place \"\" \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109 control: three operands after -i \"\" still deny" \
+    "sed -i \"\" s/a/b/ \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_allow "repo#1109: sed -i \"\" on a worktree file still allows" \
+    "sed -i \"\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1109: BSD empty suffix with -e on a worktree file allows from the main checkout" \
+    "sed -i '' -e s/a/b/ \"$WTC_WT/note.txt\"" "$WTC_MAIN"
+assert_allow "repo#1109: BSD empty suffix without -e on a worktree file allows from the worktree" \
+    "sed -i '' s/a/b/ \"$WTC_WT/note.txt\"" "$WTC_WT"
 assert_allow "continued cp reads main and writes the worktree" \
     "cp $WTC_MAIN/input.txt "$'\\\n'" $WTC_WT/output.txt" "$WTC_WT"
 assert_deny "write-confinement: cp into main checkout denies" \
