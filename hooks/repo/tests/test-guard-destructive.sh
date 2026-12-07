@@ -11308,6 +11308,167 @@ for _914_row in "${_914_log_expect[@]}"; do
 done
 echo ""
 
+# =========================================================================
+echo -e "${YELLOW}--- #1113: an interpreter named on a backslash-continued heredoc opener line is not seen ---${NC}"
+# =========================================================================
+#
+# A physical line ending in a LINE CONTINUATION (a newline preceded by an ODD
+# number of backslashes) has not ended the opener command: bash removes the
+# pair and reads on, and the heredoc body starts at the next NON-continued
+# newline. Two passes each classified such an opener from ONE physical line,
+# so a continued shape ALLOWED where its single-line control denied:
+#   - mask_heredoc_bodies_selective() classified the FIRST physical line only
+#     (the first line of 'cat <<EOF \' + '| bash' reads as plain cat) and
+#     masked a body that the pipe on the continuation line makes shell input,
+#     hiding a write into the main checkout from worktree confinement;
+#   - ml_segment() built the opener line backwards from the first non-continued
+#     newline, so it covered only the LAST physical line ('> /dev/null'), and
+#     an interpreter named on the first line ('bash <<EOF \') lost its body to
+#     the inert-data skip, hiding lifecycle / rm / force-op words from the
+#     parsers that read the raw command.
+# The SQL DDL heredoc pass blanks bodies from its own first-physical-line rule;
+# that is tracked separately (#1114), as is the body START after a continued
+# opener (#1080). Here only the interpreter classification is under test.
+read -r WTC1113_MAIN WTC1113_WT <<< "$(make_wt_confinement_repo)"
+_1113_E="$WTC1113_MAIN/e.sh"
+_1113_j() { local IFS=$'\n'; printf '%s' "$*"; }
+_1113_verdict() {  # <command> <cwd> -> "<decision>|<tag>|<reason>"
+    local logdir log out decision tag reason
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$1" "$2" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    rm -rf "$logdir"
+    printf '%s|%s|%s' "${decision:-}" "${tag:-}" "${reason:-}"
+}
+assert_1113_like_control() {  # <description> <continued command> <single-line control> <cwd> <wanted decision> [reason]
+    # The continued shape must reach the same decision AND tag as its
+    # single-line control. A sixth argument of "reason" also requires the
+    # identical reason text, for the verdicts whose reason names only the
+    # target or command word (a force-op ask reason quotes the command text
+    # itself, so it legitimately differs between the two spellings).
+    local description="$1" continued="$2" control="$3" cwd="$4" want="$5" cmp_reason="${6:-}" got_cont got_ctrl
+    TOTAL=$((TOTAL + 1))
+    got_cont=$(_1113_verdict "$continued" "$cwd")
+    got_ctrl=$(_1113_verdict "$control" "$cwd")
+    if [[ "$cmp_reason" != "reason" ]]; then
+        got_cont=$(printf '%s\n' "$got_cont" | head -1 | cut -d'|' -f1,2)
+        got_ctrl=$(printf '%s\n' "$got_ctrl" | head -1 | cut -d'|' -f1,2)
+    fi
+    if [[ "${got_cont%%|*}" == "$want" && "$got_cont" == "$got_ctrl" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Continued: ${got_cont}"
+        echo -e "       Control  : ${got_ctrl}"
+        echo -e "       Expected: '$want' for both, with identical tag$( [[ "$cmp_reason" == "reason" ]] && printf ' and reason')"
+    fi
+}
+
+# Every continued shape below is a real, parseable command.
+assert_shell_accepts "#1113: bash parses 'cat <<EOF \\ / | bash / body / EOF'" \
+    "$(_1113_j 'cat <<EOF \' '| bash' "echo x > $_1113_E" 'EOF')"
+assert_shell_accepts "#1113: bash parses 'bash <<EOF \\ / > /dev/null / body / EOF'" \
+    "$(_1113_j 'bash <<EOF \' '> /dev/null' 'shutdown now' 'EOF')"
+assert_shell_accepts "#1113: bash parses 'bash \\ / <<'EOF'' / body / EOF'" \
+    "$(_1113_j 'bash \' $'<<\'EOF\'' 'shutdown now' 'EOF')"
+assert_shell_accepts "#1113: bash parses 'ba\\ / sh <<'EOF'' / body / EOF'" \
+    "$(_1113_j 'ba\' $'sh <<\'EOF\'' 'shutdown now' 'EOF')"
+assert_shell_accepts "#1113: bash parses 'cat <<'EOF' \\\\ (even run) / | bash / body / EOF'" \
+    "$(_1113_j $'cat <<\'EOF\' \\\\' '| bash' "echo x > $_1113_E" 'EOF')"
+assert_shell_accepts "#1113: bash parses 'cat <<'EOF' \\\\\\ (odd run) / | bash / body / EOF'" \
+    "$(_1113_j $'cat <<\'EOF\' \\\\\\' '| bash' "echo x > $_1113_E" 'EOF')"
+
+# ---- (a) The three reported rows deny with the tag and reason of their
+# ----     single-line controls.
+assert_deny_tag_target "#1113: 'cat <<EOF \\ / | bash' body write into <main> denies naming the path" \
+    "$(_1113_j 'cat <<EOF \' '| bash' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT" \
+    "worktree-write-confinement" "$_1113_E"
+assert_1113_like_control "#1113: 'cat <<EOF \\ / | bash' has its control's tag and reason" \
+    "$(_1113_j 'cat <<EOF \' '| bash' "echo x > $_1113_E" 'EOF')" \
+    "$(_1113_j 'cat <<EOF | bash' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT" deny reason
+assert_1113_like_control "#1113: 'cat <<EOF \\ / > /dev/null | sh' has its control's tag and reason" \
+    "$(_1113_j 'cat <<EOF \' '> /dev/null | sh' "echo x > $_1113_E" 'EOF')" \
+    "$(_1113_j 'cat <<EOF > /dev/null | sh' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT" deny reason
+assert_deny_tag "#1113: 'bash <<EOF \\ / > /dev/null' lifecycle body denies" \
+    "$(_1113_j 'bash <<EOF \' '> /dev/null' 'shutdown now' 'EOF')" "$WTC1113_WT" "lifecycle-or-cloud-delete"
+assert_deny_reason_matches "#1113: 'bash <<EOF \\ / > /dev/null' lifecycle body names the command" \
+    "$(_1113_j 'bash <<EOF \' '> /dev/null' 'shutdown now' 'EOF')" \
+    "system lifecycle command: shutdown" "$WTC1113_WT"
+assert_1113_like_control "#1113: 'bash <<EOF \\ / > /dev/null' has its control's tag and reason" \
+    "$(_1113_j 'bash <<EOF \' '> /dev/null' 'shutdown now' 'EOF')" \
+    "$(_1113_j 'bash <<EOF > /dev/null' 'shutdown now' 'EOF')" "$WTC1113_WT" deny reason
+assert_deny_tag_target "#1113: 'cat <<EOF \\ / > /dev/null | sh' body write into <main> denies naming the path" \
+    "$(_1113_j 'cat <<EOF \' '> /dev/null | sh' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT" \
+    "worktree-write-confinement" "$_1113_E"
+
+# ---- (b) An interpreter on the first line, continued by a backslash, keeps
+# ----     its body visible to the lifecycle, removal and force-op parsers.
+assert_deny_tag "#1113: 'bash <<EOF \\ / > /dev/null' body rm -rf /tmp denies as a protected path" \
+    "$(_1113_j 'bash <<EOF \' '> /dev/null' 'rm -rf /tmp' 'EOF')" "$WTC1113_WT" "rm-protected-path"
+assert_1113_like_control "#1113: 'bash <<EOF \\ / > /dev/null' body rm has its control's tag and reason" \
+    "$(_1113_j 'bash <<EOF \' '> /dev/null' 'rm -rf /tmp' 'EOF')" \
+    "$(_1113_j 'bash <<EOF > /dev/null' 'rm -rf /tmp' 'EOF')" "$WTC1113_WT" deny reason
+assert_ask "#1113: 'bash <<'EOF' \\ / > /dev/null' body git reset --hard still asks" \
+    "$(_1113_j $'bash <<\'EOF\' \\' '> /dev/null' "${_P_RESET}" 'EOF')" "$REPO_ROOT"
+assert_ask "#1113 control: 'bash <<'EOF' > /dev/null' body git reset --hard asks" \
+    "$(_1113_j $'bash <<\'EOF\' > /dev/null' "${_P_RESET}" 'EOF')" "$REPO_ROOT"
+assert_1113_like_control "#1113: 'bash <<'EOF' \\ / > /dev/null' body reset has its control's ask tag" \
+    "$(_1113_j $'bash <<\'EOF\' \\' '> /dev/null' "${_P_RESET}" 'EOF')" \
+    "$(_1113_j $'bash <<\'EOF\' > /dev/null' "${_P_RESET}" 'EOF')" "$REPO_ROOT" ask
+assert_deny_reason_matches "#1113: 'sh <<EOF \\ / > /dev/null' lifecycle body names the command" \
+    "$(_1113_j 'sh <<EOF \' '> /dev/null' 'shutdown now' 'EOF')" \
+    "system lifecycle command: shutdown" "$WTC1113_WT"
+assert_deny_reason_matches "#1113: 'sudo bash <<'EOF' \\ / > /dev/null' lifecycle body names the command" \
+    "$(_1113_j $'sudo bash <<\'EOF\' \\' '> /dev/null' 'shutdown now' 'EOF')" \
+    "system lifecycle command: shutdown" "$WTC1113_WT"
+assert_deny_reason_matches "#1113: interpreter on the first line, opener on the continuation ('bash \\ / <<'EOF'') denies" \
+    "$(_1113_j 'bash \' $'<<\'EOF\'' 'shutdown now' 'EOF')" \
+    "system lifecycle command: shutdown" "$WTC1113_WT"
+assert_deny_tag_target "#1113: 'bash \\ / <<'EOF'' body write into <main> denies naming the path" \
+    "$(_1113_j 'bash \' $'<<\'EOF\'' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT" \
+    "worktree-write-confinement" "$_1113_E"
+assert_deny_tag "#1113: 'bash \\ / <<'EOF'' body rm -rf /tmp denies as a protected path" \
+    "$(_1113_j 'bash \' $'<<\'EOF\'' 'rm -rf /tmp' 'EOF')" "$WTC1113_WT" "rm-protected-path"
+# A command word split by the continuation joins as bash joins it; the last
+# physical line alone reads 'sh <<EOF', so this pins that the walk back does
+# not hand the classifier the unjoined 'ba\<newline>sh' token instead.
+assert_deny_reason_matches "#1113: interpreter word split across the continuation still denies" \
+    "$(_1113_j 'ba\' $'sh <<\'EOF\'' 'shutdown now' 'EOF')" \
+    "system lifecycle command: shutdown" "$WTC1113_WT"
+
+# ---- (c) A continued opener whose continuation names no interpreter still
+# ----     masks its body: the body is data for the cat on the first line.
+assert_allow "#1113: 'cat <<'EOF' \\ / --flag' body write stays masked" \
+    "$(_1113_j $'cat <<\'EOF\' \\' '--flag' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT"
+assert_allow "#1113: 'cat <<'EOF' \\ / --flag' lifecycle body stays masked" \
+    "$(_1113_j $'cat <<\'EOF\' \\' '--flag' 'shutdown now' 'EOF')" "$WTC1113_WT"
+assert_allow "#1113: 'cat <<'EOF' \\ / --flag' rm body stays masked" \
+    "$(_1113_j $'cat <<\'EOF\' \\' '--flag' 'rm -rf /tmp' 'EOF')" "$WTC1113_WT"
+assert_allow "#1113: 'cat <<'EOF' \\ / --flag' reset body stays masked" \
+    "$(_1113_j $'cat <<\'EOF\' \\' '--flag' "${_P_RESET}" 'EOF')" "$REPO_ROOT"
+assert_allow "#1113 control: 'cat <<'EOF' --flag' body write stays masked" \
+    "$(_1113_j $'cat <<\'EOF\' --flag' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT"
+# An EVEN run of trailing backslashes is a literal backslash followed by a
+# real newline: the logical opener ends there and '| bash' is heredoc DATA.
+# An ODD run of three continues the line exactly like a single backslash.
+assert_allow "#1113: even backslash run does not continue: '| bash' is body text" \
+    "$(_1113_j $'cat <<\'EOF\' \\\\' '| bash' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT"
+assert_deny_tag_target "#1113: odd backslash run of three continues: '| bash' feeds bash" \
+    "$(_1113_j $'cat <<\'EOF\' \\\\\\' '| bash' "echo x > $_1113_E" 'EOF')" "$WTC1113_WT" \
+    "worktree-write-confinement" "$_1113_E"
+assert_allow "#1113: two inert heredocs opened across a continuation stay masked" \
+    "$(_1113_j 'cat <<A \' '<<B' 'shutdown now' 'A' 'rm -rf /tmp' 'B')" "$WTC1113_WT"
+assert_ask "#1113: unquoted cat-heredoc continued into '| bash' with a live reset still asks" \
+    "$(_1113_j 'cat <<EOF \' '| bash' "${_P_RESET}" 'EOF')" "$REPO_ROOT"
+
+rm -rf "$WTC1113_MAIN"
+echo ""
+
 }
 
 case "$GD_PART" in

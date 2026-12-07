@@ -2471,6 +2471,11 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
 #     newline falls through to the legacy separator handling, so the continued
 #     line is segmented as the real commands it is; the bodies then start at the
 #     first NON-continued newline, matching the shell.
+#   - The opener line the interpreter classification reads spans every physical
+#     line joined by those continuations, with each `\<newline>` pair removed
+#     (#1113). Classifying one physical line let `cat <<EOF \` + newline +
+#     `| bash` read as plain `cat`, and `bash <<EOF \` + newline + `> /dev/null`
+#     as a bare redirection, so a body the shell executes was skipped as inert.
 #   - A `<<` whose leading `<` is itself preceded by an ODD number of backslashes
 #     (`\<<WORD`) is NOT an operator — `\<` is a literal `<` inside a word — so it
 #     is not probed at all (#108). Without this the phantom opener's terminator
@@ -2928,13 +2933,31 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
             # smuggled payload is never hidden behind a heredoc opener.
             k = i + 1
             unsafe = 0
-            # Locate the physical opener line ending at i so shell-interpreter
+            # Locate the LOGICAL opener line ending at i so shell-interpreter
             # heredocs (`bash <<'EOF'`, `cat <<EOF | bash`, `eval "$(cat <<EOF)"`)
             # and variable captures later re-parsed (`R=$(cat <<...); eval "$R"`)
             # stay visible to segment parsers (loom#5779/#6056/#7970/#8156).
             lstart = i
             while (lstart > 1 && substr(s, lstart - 1, 1) != "\n") lstart--
+            # A physical line is one piece of that logical line while the
+            # newline BEFORE it is a LINE CONTINUATION (#1113). Stopping at the
+            # first newline handed the classifier only the LAST physical line:
+            # for `bash <<EOF \` + newline + `> /dev/null` that is `> /dev/null`,
+            # the interpreter on the first line went unseen, and the body the
+            # shell really executes was skipped as inert data -- so a lifecycle
+            # word, an rm or a force op inside it never reached the parsers. The
+            # parity question is the one the heredoc branch above asks of the
+            # newline byte (`!bs_escaped(s, i)`), via the same shared helper.
+            while (lstart > 1 && bs_escaped(s, lstart - 1)) {
+                lstart--
+                while (lstart > 1 && substr(s, lstart - 1, 1) != "\n") lstart--
+            }
             opline = substr(s, lstart, i - lstart)
+            # bash removes each `\<newline>` pair, so a word the continuation
+            # splits (`ba\` + newline + `sh <<EOF`) is ONE word, `bash`. Drop
+            # the pairs so the classifier reads the words the shell reads;
+            # leaving them in would hand it the token `ba\<newline>sh`.
+            gsub(/\\\n/, "", opline)
             if (_ml_heredoc_unsafe_opener(opline, s)) unsafe = 1
             for (h = 1; h <= hdc; h++) {
                 while (k <= n) {
@@ -9838,6 +9861,43 @@ function _heredoc_capture_reparsed(line, p, orig,   pre, before_cat, namere, nam
     sub(/=.*/, "", name)
     return _heredoc_var_reparsed(orig, name)
 }
+# _hd_logical_opener(lines, i, nl, p, out) -- the LOGICAL opener line that the
+# `<<` at lines[i][p] belongs to (#1113), with out["p"] set to the index of
+# that operator in the returned text.
+#
+# A physical line whose newline is escaped -- an ODD number of trailing
+# backslashes, the parity question bs_escaped() answers -- has not ended the
+# opener command: bash removes the `\<newline>` pair and reads on, and the
+# heredoc body starts only after the last continued physical line. The opener
+# is therefore every physical line of that logical line, in BOTH directions:
+# forward from lines[i] while the line still continues, and backward while the
+# newline before it is itself a continuation (the interpreter can sit on the
+# first line with the `<<` on a later one: `bash \` + newline + `<<EOF`).
+# Each continued pair is dropped exactly as bash drops it, so the text reads
+# as the single physical line the same command could have been written on.
+#
+# interpreter_opener_kind() reads command WORDS, so it must see this text and
+# not lines[i] alone. From one physical line, `cat <<EOF \` + newline + `| bash`
+# is plain `cat` and the body was masked as inert data although the pipe makes
+# it shell input -- a write into the main checkout inside that body escaped
+# worktree confinement while the single-line form denied (#1113). Treating a
+# continued opener as interpreter-fed only ever LEAVES a body visible to the
+# scanners, so an over-approximation here narrows, never widens. (No
+# apostrophes in this block: it lives inside a single-quoted awk source.)
+function _hd_logical_opener(lines, i, nl, p, out,   text, j, k) {
+    k = i
+    while (k > 1 && bs_escaped(lines[k - 1], length(lines[k - 1]) + 1)) k--
+    text = ""
+    for (j = k; j < i; j++) text = text substr(lines[j], 1, length(lines[j]) - 1)
+    out["p"] = length(text) + p
+    text = text lines[i]
+    j = i
+    while (j < nl && bs_escaped(lines[j], length(lines[j]) + 1)) {
+        text = substr(text, 1, length(text) - 1) lines[j + 1]
+        j++
+    }
+    return text
+}
 function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
     BTC = sprintf("%c", 96)
     for (j = from; j < to; j++) {
@@ -9854,7 +9914,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, opener) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -9885,10 +9945,15 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            kind = interpreter_opener_kind(line)
+            # Classify the LOGICAL opener line, not the one physical line the
+            # `<<` sits on (#1113, _hd_logical_opener() above): an interpreter
+            # named on a continuation line (`cat <<EOF \` + newline + `| bash`)
+            # or on the line continued INTO the `<<` feeds the body to a shell.
+            opener = _hd_logical_opener(lines, i, nl, p, HD_OPENER)
+            kind = interpreter_opener_kind(opener)
             # A captured script is shell input when it is interpreted later,
             # regardless of quoting or expansions at capture time.
-            if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
+            if (kind == "" && _heredoc_capture_reparsed(opener, HD_OPENER["p"], orig)) kind = "shell"
             if (kind == "" && delim_quoted) {
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
             } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
@@ -10015,7 +10080,7 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 # Read the original command separately so prior redactions cannot hide a
 # later interpreter. Streaming both inputs also avoids argv/env size limits.
 mask_scan_heredocs() {
-    printf '%s' "$1" | awk -v mode="$3" "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
+    printf '%s' "$1" | awk -v mode="$3" "$_ESCAPE_AWK$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
         FILENAME != "-" { orig = orig (FNR > 1 ? "\n" : "") $0; next }
         { buf = buf (FNR > 1 ? "\n" : "") $0 }
         END {
