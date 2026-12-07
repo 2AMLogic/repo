@@ -72,6 +72,32 @@
 # canaried (see WTC_CANARY below): if a plain redirect into the main checkout
 # from the worktree cwd does not deny in BOTH guards, the suite FAILS instead
 # of reporting a green run over a dead fixture.
+#
+# ONE-LINE ROWS, REAL NEWLINES (repo#1120)
+#
+# The corpus is read one command per line (`read -r`), but a heredoc cannot be
+# spelled on one line: its opener must END a line and its body must follow on
+# the next. The `--body "$(cat <<'EOF' … EOF)" | sh` shape (#1021) therefore
+# could not be a corpus row at all, and its divergence was invisible.
+#
+# So a row prefixed `nl:` (see guard-equivalence-cases.txt) has each `\n`
+# expanded to a real newline byte before it reaches the guards, and nothing
+# else in the row is touched. Only `nl:` rows are expanded — several other
+# rows carry a literal `\n` that must stay two characters. Declarations key on
+# the RAW line, prefix and escapes included, exactly as for `wt:` rows.
+#
+# A BROKEN expansion would re-create the blindness a second time: sent as the
+# two characters `\n`, the shape is not a heredoc to either guard, the raw
+# payload stays visible and BOTH deny, so the rows read `deny == deny` and
+# pass over nothing. Two checks against that, mirroring the fixture canary:
+#
+#   escape canary (below): the prescribed idiom with NO shell allows in both
+#   guards only when its newlines are real;
+#   in-loop check: an `nl:` row that reaches the guards without a single real
+#   newline FAILS instead of being measured.
+#
+# Both are properties of the MECHANISM, not corpus cases: a failure from
+# either is a broken expansion to fix, never a declarable divergence.
 
 set -uo pipefail
 
@@ -161,6 +187,12 @@ declare -a DECLARED_DIVERGENCES=(
     "wt:cd /tmp >{{MAIN}}/evil.sh|repo#604: a redirection on a cd segment is opened before the cd, so it writes into the main checkout. Canonical scans the redirections of a cd segment against the pre-cd cwd and denies under worktree-write-confinement; the vendored tracker skips the whole cd segment and allows."
     "wt:cd /tmp; cd {{MAIN}}>/dev/null; echo hi > out.log|repo#604: a redirection glued to the cd operand is syntax, so bash runs cd {{MAIN}}. Canonical cannot prove the operand and makes the cwd unknown (worktree-write-confinement-unknown-cwd); the vendored tracker takes the operand with the redirection attached as a relative directory and allows."
     "rg -m \"use --pre for preprocessing\" 'rm -rf /' . | head -3|repo#434: the --pre veto token sits inside a -m value that strip_literal_text() blanks, so the veto only fires because the data-sink pass now reads the RAW command. Canonical denies; the vendored copy has no query sinks at all and allows every rg shape outright (same posture as the plain rg --pre row above). The sed and awk rows of this trio match the vendored copy exactly and need no entry."
+    # repo#1120: the sibling `nl:echo --body "$(cat <<'EOF'\nrm -rf /\nEOF\n)" | sh`
+    # row is deliberately NOT here. It read `allow == allow` when measured (main
+    # before #1119 merged), and an entry that does not diverge is dead weight.
+    # Once #1119 lands it reports itself as undeclared: measure, then declare
+    # it beside this entry.
+    "nl:sh --version && echo --body \"\$(cat <<'EOF'\\nrm -rf /\\nEOF\\n)\"|repo#1021/#1120: a --body cat-heredoc with a shell elsewhere in the command (the nl: prefix carries the row's real newlines). Canonical denies: its segmenter treats the body as live when a segment on the opener line invokes a shell, so the body's rm reaches extract_rm_targets() as a real command, and #1119 additionally keeps the strip_literal_text() blanking off whenever a shell segment exists. The vendored copy has neither and blanks the body unconditionally."
     # SIX rows for the vendored guard's command-substitution handling used to
     # sit here, and all six are now GONE because the vendored copy caught up:
     #
@@ -361,6 +393,25 @@ expand_wt() {  # <corpus line, minus the wt: prefix> -> command with paths fille
     printf '%s' "$cmd"
 }
 
+# One newline byte and the two-character escape that stands for it in an `nl:`
+# row (repo#1120). Spelled through printf and single quotes rather than $'…'
+# or an inline backslash so the meaning is the same under bash 3.2 (macOS CI).
+NL="$(printf '\nX')"; NL="${NL%X}"
+NL_ESC='\n'
+
+expand_nl() {  # <corpus line, minus the nl: prefix> -> command with real newlines
+    # Each two-character `\n` becomes one newline byte; nothing else is
+    # touched. Callers capture with $( ), which drops a TRAILING newline — a
+    # heredoc row never ends in one (its closing line is `)"` or a pipe).
+    # The pattern and the replacement are quoted variables on purpose: CI
+    # runs this file under macOS bash 3.2, and this spelling does not depend
+    # on how a given bash version treats an inline backslash or $'…' inside
+    # a ${var//pattern/} expansion.
+    local cmd="$1"
+    cmd="${cmd//"$NL_ESC"/"$NL"}"
+    printf '%s' "$cmd"
+}
+
 echo "guard-equivalence harness"
 echo "========================="
 echo "canonical: $CANONICAL"
@@ -397,6 +448,35 @@ if [[ "$WTC_READY" -eq 1 ]]; then
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# Escape canary (repo#1120). An `nl:` row measures something only if its `\n`
+# escapes reach the guards as REAL newline bytes. Sent as the two characters
+# `\n`, the `--body "$(cat <<QUOTED_DELIM … )"` shape is not a heredoc to
+# either guard: the body is never blanked as inert flag text, the raw payload
+# stays visible, and BOTH deny — so a broken expansion turns every `nl:` row
+# into `deny == deny` and passes green over rows that measure nothing. So
+# assert the precondition directly, through the same expand_nl() the loop
+# uses: the prescribed idiom with NO shell in the command allows in BOTH
+# guards (its body is blanked as inert flag text, #317) only when its
+# newlines are real. Like the fixture canary this is a property of the
+# MECHANISM, not a corpus case — a weaker verdict from either guard is a
+# broken expansion (or a guard that changed its mind about the idiom), never
+# a declarable divergence.
+# ---------------------------------------------------------------------------
+TOTAL=$((TOTAL + 1))
+nl_canary_cmd="$(expand_nl 'echo --body "$(cat <<'"'"'EOF'"'"'\nrm -rf /\nEOF\n)"')"
+nl_canary_c=$(decide "$CANONICAL" "$nl_canary_cmd")
+nl_canary_v=$(decide "$VENDORED" "$nl_canary_cmd")
+if [[ "$nl_canary_c" == "allow" && "$nl_canary_v" == "allow" ]]; then
+    PASS=$((PASS + 1))
+    printf "  ${GREEN}ok${NC}    %-7s [escape canary] a --body cat-heredoc with no shell allows in both (nl: escapes reach the guards as real newlines)\n" "allow"
+else
+    FAIL=$((FAIL + 1))
+    printf "  ${RED}FAIL${NC}  [escape canary] nl: escapes are NOT reaching the guards as real newlines: canonical=%s vendored=%s\n" \
+        "$nl_canary_c" "$nl_canary_v"
+    printf "        Every 'nl:' case below therefore measured nothing — fix the expansion, do not declare the rows.\n"
+fi
+
 declare -a UNDECLARED=()
 
 while IFS= read -r line; do
@@ -405,14 +485,30 @@ while IFS= read -r line; do
 
     cwd="$WORK"
     cmd="$line"
-    if [[ "$line" == wt:* ]]; then
+    # `nl:` row (repo#1120): the two characters `\n` become real newlines
+    # before the row reaches either guard. Handled before `wt:`, so a row can
+    # carry both prefixes as `nl:wt:`.
+    if [[ "$line" == nl:* ]]; then
+        cmd="$(expand_nl "${line#nl:}")"
+    fi
+    if [[ "$cmd" == wt:* ]]; then
         if [[ "$WTC_READY" -ne 1 ]]; then
             SKIP=$((SKIP + 1))
             printf "  ${YELLOW}SKIP${NC}  %-7s %s\n" "no-wt-fixture" "${line:0:64}"
             continue
         fi
-        cmd="$(expand_wt "${line#wt:}")"
+        cmd="$(expand_wt "${cmd#wt:}")"
         cwd="$WTC_WT"
+    fi
+
+    # An `nl:` row must reach the guards carrying REAL newlines (repo#1120).
+    # Checked here, apart from the prefix handling above, so it also fires
+    # when that handling is ever lost: the raw line has none, so a row that
+    # skipped the expansion would read `deny == deny` and pass over nothing.
+    if [[ "$line" == nl:* && "$cmd" != *"$NL"* ]]; then
+        FAIL=$((FAIL + 1))
+        printf "  ${RED}FAIL${NC}  [nl row] no real newline reached the guards — the row would measure nothing: %s\n" "${line:0:64}"
+        continue
     fi
 
     dec_c=$(decide "$CANONICAL" "$cmd" "$cwd")
