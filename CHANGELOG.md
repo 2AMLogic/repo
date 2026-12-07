@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A `<!-- loom:no-surface-change -->` marker in a commit message now exempts only the paths that commit changes (#1091).** `scripts/check-installed-surface-version-bump.sh` treated the marker as a whole-PR exemption, so one marked test-only commit let an unmarked installed change through without a bump; once `main` reached the same `VERSION`, that change landed inside an already-released version number. The gate now walks every commit in the range and holds each one to the watched changes it made; a clean merge carries already-marked changes without a marker, a conflict resolution that changes a watched path needs one, and a watched change no commit on the branch made is reported for a bump. Attribution follows renames (an edit under the old name stays held to it), compares Git tree entries so a merge that only changes a file mode is the merge's own change while a clean merge across a rename is not (`git merge-tree --write-tree`), credits no path the base branch moved on since the head forked (net-zero edits cannot vouch for it), and credits nothing over a shallow or unrelated history. The marker in the PR body still declares the whole PR on `pull_request` runs. The marker lookup is also `git log --grep` now instead of `git log | grep -q`: under `pipefail` the old pipeline dropped a present marker whenever `grep -q` closed the pipe first, failing a covered PR at random (about one run in five on the host where it was measured).
+
 ## 0.28.2 (2026-12-07)
 
 - The Bash worktree write-confinement guard checks each process substitution in the directory where it appears. Fixed-width internal tags keep the parser buffer proportional to the input, and literal control bytes are preserved in filenames (#1088).
