@@ -444,9 +444,18 @@ if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   plan "hooks/repo/guard-destructive.sh"      ".claude/skills/repo/hooks/guard-destructive.sh"  1
 fi
 plan "hooks/repo/session-start-handoff.sh"  ".claude/skills/repo/hooks/session-start-handoff.sh" 1
+plan "hooks/repo/guard-agy-bridge.sh"       ".claude/skills/repo/hooks/guard-agy-bridge.sh"      1
 plan "scripts/repo/repo-scrub-forks.sh"     ".claude/skills/repo/scripts/repo-scrub-forks.sh" 1
 plan "scripts/repo/repo-org-policy.py"      ".claude/skills/repo/scripts/repo-org-policy.py" 1
 plan "scripts/repo/repo-optimize-ci.py"     ".claude/skills/repo/scripts/repo-optimize-ci.py" 1
+
+if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
+  for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    [[ -f "$_ref" ]] || continue
+    _ref_name="$(basename "$_ref")"
+    plan "skills/repo/references/$_ref_name" ".claude/skills/repo/references/$_ref_name" 0
+  done
+fi
 
 # Which commands belong to this install. A `--skills=` install is a deliberate
 # subset, so widening it here would install commands the operator declined; an
@@ -495,6 +504,13 @@ if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKIL
     die "The source cannot safely migrate local Codex references. Update the source clone and retry."
   fi
   plan "skills/repo/SKILL.md" "$CODEX_SKILL_REL/SKILL.md" 0 codex-skill
+  if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
+    for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+      [[ -f "$_ref" ]] || continue
+      _ref_name="$(basename "$_ref")"
+      plan "skills/repo/references/$_ref_name" "$CODEX_REFERENCES_REL/$_ref_name" 0
+    done
+  fi
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
     # Per-command skills (repo#676). A repo-<verb> dir someone else authored
@@ -630,13 +646,12 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
 # A present-but-unresolvable marker layout (repo#38's failure mode: another
 # tool's block glued onto this one with no intervening newline) is reported as
 # a FAILURE, exactly like install.sh's own refusal-and-warn — never guessed at.
-sync_claude_md_block() {
-  local dst="$TARGET/CLAUDE.md" rel="CLAUDE.md" block_file scratch dstdir
+# _sync_md_block <target-file> <rel> <dest-gitignored> <block-writer-fn>
+# Shared marker-block restamp helper for CLAUDE.md and AGENTS.md.
+_sync_md_block() {
+  local dst="$1" rel="$2" dest_gitignored="$3" writer_fn="$4" block_file scratch dstdir
 
-  [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true ]] || return
-  [[ -f "$dst" ]] && grep -qF "$MARKER_BEGIN" "$dst" 2>/dev/null || return
-
-  if [[ "$CLAUDE_MD_DEST_GITIGNORED" == true ]]; then
+  if [[ "$dest_gitignored" == true ]]; then
     N_SKIPPED=$((N_SKIPPED + 1))
     report "skipped" "$YELLOW" "$rel" "commands destination is gitignored"
     return
@@ -646,26 +661,14 @@ sync_claude_md_block() {
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (staging failed)")
     report "FAILED" "$RED" "$rel" "cannot stage block content"; return
   fi
-  # Mirrors install.sh's BLOCK_FILE verbatim (install.sh:806-816) so a resynced
-  # block is byte-identical to a freshly-installed one, boilerplate included —
-  # only $VERSION is expected to actually differ run to run.
-  {
-    echo "$MARKER_BEGIN"
-    echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
-    echo "general repository hygiene and environment commands invoked as \`/repo:<command>\`. Run"
-    echo "\`/repo:help\` for the command list, or see \`.claude/skills/repo/SKILL.md\` for the full"
-    echo "guide. Hygiene commands apply safe, reversible fixes by default and report each"
-    echo "change; run with \`--ask\` to review first, and \`--prune\` to allow irreversible"
-    echo "removals. Managed by \`install.sh\` — edit outside the markers only."
-    echo "$MARKER_END"
-  } >"$block_file"
+  "$writer_fn" >"$block_file"
 
   if [[ "$DRY_RUN" == true ]]; then
     # Candidate lands in the shared off-to-the-side $SCRATCH dir, same as
     # sync_one()'s dry-run candidates — never inside $TARGET, so "--dry-run
     # writes nothing" holds for this surface too.
     [[ -n "$SCRATCH" ]] || SCRATCH="$(mktemp -d)"
-    scratch="$SCRATCH/CLAUDE.md.candidate"
+    scratch="$SCRATCH/${rel}.candidate"
     cp "$dst" "$scratch"
     if ! claude_md_block_rewrite "$scratch" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
       N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved})")
@@ -714,6 +717,48 @@ sync_claude_md_block() {
   N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$rel"
 }
 
+_write_claude_md_block() {
+  echo "$MARKER_BEGIN"
+  echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
+  echo "general repository hygiene and environment commands invoked as \`/repo:<command>\`. Run"
+  echo "\`/repo:help\` for the command list, or see \`.claude/skills/repo/SKILL.md\` for the full"
+  echo "guide. Hygiene commands apply safe, reversible fixes by default and report each"
+  echo "change; run with \`--ask\` to review first, and \`--prune\` to allow irreversible"
+  echo "removals. Managed by \`install.sh\` — edit outside the markers only."
+  echo "$MARKER_END"
+}
+
+_write_agents_md_block() {
+  echo "$MARKER_BEGIN"
+  echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
+  echo "general repository hygiene and environment workflows invoked as \`/repo-<command>\` in"
+  echo "Antigravity CLI (\`agy\`) or \`\$repo-<command>\` in Codex CLI. Run \`/repo-help\` (\`\$repo-help\`"
+  echo "in Codex) for the command list, or see \`.agents/skills/repo/SKILL.md\` for the full guide."
+  echo "Hygiene commands apply safe, reversible fixes by default and report each change; run with"
+  echo "\`--ask\` to review first, and \`--prune\` to allow irreversible removals. Managed by"
+  echo "\`install.sh\` — edit outside the markers only."
+  echo "$MARKER_END"
+}
+
+sync_claude_md_block() {
+  local dst="$TARGET/CLAUDE.md"
+  [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true ]] || return
+  [[ -f "$dst" ]] && grep -qF "$MARKER_BEGIN" "$dst" 2>/dev/null || return
+  _sync_md_block "$dst" "CLAUDE.md" "$CLAUDE_MD_DEST_GITIGNORED" _write_claude_md_block
+}
+
+sync_agents_md_block() {
+  local dst="$TARGET/AGENTS.md" dest_ignored=false
+  [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true ]] || return
+  [[ -f "$dst" && ! -L "$dst" && ! "$TARGET/CLAUDE.md" -ef "$dst" ]] \
+    && grep -qF "$MARKER_BEGIN" "$dst" 2>/dev/null || return
+  if [[ "$CODEX_EMITTER" == true ]] \
+    && git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+    dest_ignored=true
+  fi
+  _sync_md_block "$dst" "AGENTS.md" "$dest_ignored" _write_agents_md_block
+}
+
 info "Repo Skills resync: $SOURCE_ROOT ($VERSION @ $COMMIT) → $TARGET"
 say "  installed: ${INSTALLED_VERSION:-unknown}   source resolved from: $SOURCE_ORIGIN"
 [[ "$DRY_RUN" == true ]] && info "Dry run — nothing in $TARGET will be written."
@@ -730,6 +775,7 @@ say ""
 # "the last line synced is the plan's last entry" is not surprised by a report
 # line for a file that was never part of PLAN_SRC/PLAN_DST in the first place.
 sync_claude_md_block
+sync_agents_md_block
 
 i=0
 while [[ $i -lt ${#PLAN_SRC[@]} ]]; do
@@ -847,7 +893,15 @@ fi
 # ---------------------------------------------------------------------------
 ORPHANS=()
 ORPHAN_DIRS=("$TARGET/.claude/commands/repo" "$SKILL_ROOT" "$SKILL_ROOT/hooks" "$SKILL_ROOT/scripts")
-[[ -n "$CODEX_ROOT" ]] && ORPHAN_DIRS+=("$CODEX_ROOT")
+if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
+  [[ -d "$SKILL_ROOT/references" ]] && ORPHAN_DIRS+=("$SKILL_ROOT/references")
+fi
+if [[ -n "$CODEX_ROOT" ]]; then
+  ORPHAN_DIRS+=("$CODEX_ROOT")
+  if [[ -d "$SOURCE_ROOT/skills/repo/references" && -d "$CODEX_ROOT/references" ]]; then
+    ORPHAN_DIRS+=("$CODEX_ROOT/references")
+  fi
+fi
 for d in "${ORPHAN_DIRS[@]}"; do
   [[ -d "$d" ]] || continue
   for f in "$d"/*; do

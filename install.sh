@@ -285,6 +285,13 @@ SESSIONSTART_HOOK_INSTALL_REL=".claude/skills/repo/hooks/session-start-handoff.s
 SESSIONSTART_HOOK_CMD="\${CLAUDE_PROJECT_DIR}/${SESSIONSTART_HOOK_INSTALL_REL}"
 SESSIONSTART_SOURCES=(startup resume)
 
+# Antigravity CLI (agy) protocol adapter for guard-destructive.sh and
+# session-start-handoff.sh. Wired into .agents/hooks.json, whose commands run
+# with working directory `.agents/`, so the command path is relative to `.agents/`.
+AGY_BRIDGE_INSTALL_REL=".claude/skills/repo/hooks/guard-agy-bridge.sh"
+AGY_HOOK_CMD="../${AGY_BRIDGE_INSTALL_REL}"
+AGENTS_HOOKS_JSON="$TARGET/.agents/hooks.json"
+
 SETTINGS_JSON="$TARGET/.claude/settings.json"
 
 # Resolve the destructive-guard POLICY (repo#557) before the --dry-run
@@ -415,6 +422,13 @@ if [[ "$DRY_RUN" == true ]]; then
       && echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
   fi
   echo "  $TARGET/.claude/skills/repo/hooks/session-start-handoff.sh"
+  echo "  $TARGET/.claude/skills/repo/hooks/guard-agy-bridge.sh"
+  if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
+    for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+      [[ -f "$_ref" ]] || continue
+      echo "  $TARGET/.claude/skills/repo/references/$(basename "$_ref")"
+    done
+  fi
   echo "  $TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-org-policy.py"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py"
@@ -433,6 +447,13 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  $TARGET/$CODEX_SKILL_REL/SKILL.md (Codex skill: canonical body, Codex-native frontmatter)"
     echo "  $TARGET/$CODEX_SKILL_REL/install-metadata.json"
     echo "  $TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX<verb>/SKILL.md (one Codex skill per command)"
+    if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
+      for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+        [[ -f "$_ref" ]] || continue
+        echo "  $TARGET/$CODEX_REFERENCES_REL/$(basename "$_ref")"
+      done
+    fi
+    echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$GUARD_HOOK_INSTALLED" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
     codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
   fi
   if [[ "$DEV" == true ]]; then
@@ -450,6 +471,10 @@ if [[ "$DRY_RUN" == true ]]; then
   else
     echo "  $TARGET/.gitignore (.claude/skills/repo/.install-local.json entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/.install-local.json entry"))"
     echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block)"
+    if [[ "$CODEX_MANAGED" == true && -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] \
+      && ! git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+      echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block)"
+    fi
   fi
   _dry_run_retired="$(retire_installed_files "$TARGET" true "$CODEX_MANAGED" "$SOURCE_ROOT")"
   if [[ -n "$_dry_run_retired" ]]; then
@@ -701,6 +726,51 @@ merge_settings_sessionstart_hook() {
   fi
 }
 
+# Idempotently wire repo-skills-handoff (SessionStart) and, when our guard is
+# installed, repo-skills-guard (PreToolUse) into <target>/.agents/hooks.json
+# for Antigravity CLI (agy). Preserves all unrelated keys; removes
+# repo-skills-guard when deferred or --no-guard. Commands execute with cwd
+# `.agents/`, so paths resolve relative to `.agents/`.
+merge_agents_hooks_json() {
+  local hooks_json="$AGENTS_HOOKS_JSON" cmd="$AGY_HOOK_CMD" tmp want_guard
+  if ! command -v jq >/dev/null 2>&1; then
+    warning "Skipping .agents/hooks.json wiring: jq not found"
+    return
+  fi
+  if [[ -f "$hooks_json" ]] && ! jq -e . "$hooks_json" >/dev/null 2>&1; then
+    warning "Skipping .agents/hooks.json wiring: $hooks_json is not valid JSON (wire it by hand)"
+    return
+  fi
+  want_guard=false
+  [[ "$GUARD_HOOK_INSTALLED" == true ]] && want_guard=true
+  mkdir -p "$TARGET/.agents"
+  tmp="$(mktemp)"
+  if { if [[ -f "$hooks_json" ]]; then cat "$hooks_json"; else printf '{}\n'; fi; } \
+    | jq --arg cmd "$cmd" --argjson want_guard "$want_guard" '
+      .["repo-skills-handoff"] = {
+        "SessionStart": [{"type": "command", "command": $cmd}]
+      } |
+      if $want_guard then
+        .["repo-skills-guard"] = {
+          "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": $cmd}]}]
+        }
+      else
+        del(.["repo-skills-guard"])
+      end
+    ' >"$tmp"; then
+    if [[ -f "$hooks_json" ]] && cmp -s "$tmp" "$hooks_json"; then
+      rm -f "$tmp"
+      info ".agents/hooks.json already up to date (no change)"
+    else
+      mv "$tmp" "$hooks_json"
+      success "Wired Repo Skills hooks into .agents/hooks.json"
+    fi
+  else
+    rm -f "$tmp"
+    warning "Failed to update $hooks_json — left unchanged"
+  fi
+}
+
 # Decide, up front, whether hooks/repo/guard-destructive.sh is even going to be
 # copied. Computed here — ahead of both the metadata write (step 3) and the
 # actual copy (step 3b) — so the SAME boolean lands in install-metadata.json
@@ -734,6 +804,20 @@ fi
 mkdir -p "$TARGET/.claude/skills/repo"
 install_file "$SOURCE_ROOT/skills/repo/SKILL.md" "$TARGET/.claude/skills/repo/SKILL.md" ".claude/skills/repo/SKILL.md"
 success_installed ".claude/skills/repo/SKILL.md"
+
+if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
+  shopt -s nullglob
+  REF_FILES=("$SOURCE_ROOT"/skills/repo/references/*.md)
+  shopt -u nullglob
+  if [[ ${#REF_FILES[@]} -gt 0 ]]; then
+    mkdir -p "$TARGET/.claude/skills/repo/references"
+    for ref_src in "${REF_FILES[@]}"; do
+      ref_name="$(basename "$ref_src")"
+      install_file "$ref_src" "$TARGET/.claude/skills/repo/references/$ref_name" ".claude/skills/repo/references/$ref_name"
+      success_installed ".claude/skills/repo/references/$ref_name"
+    done
+  fi
+fi
 
 # 2. Command files
 # The count reported below is what was actually WRITTEN, not what was selected:
@@ -916,6 +1000,11 @@ chmod +x "$TARGET/.claude/skills/repo/hooks/session-start-handoff.sh" 2>/dev/nul
 success_installed ".claude/skills/repo/hooks/session-start-handoff.sh"
 merge_settings_sessionstart_hook
 
+install_file "$SOURCE_ROOT/hooks/repo/guard-agy-bridge.sh" \
+  "$TARGET/$AGY_BRIDGE_INSTALL_REL" "hooks/repo/guard-agy-bridge.sh"
+chmod +x "$TARGET/$AGY_BRIDGE_INSTALL_REL" 2>/dev/null || true
+success_installed "$AGY_BRIDGE_INSTALL_REL"
+
 mkdir -p "$TARGET/.claude/skills/repo/scripts"
 
 # 3d-2. Fork-network sweep script for /repo:scrub --forks. Same colocation +
@@ -1054,7 +1143,23 @@ else
     "$GUARD_POLICY" "$TAG" \
     >"$CODEX_SKILL_DIR/install-metadata.json"
   success "Wrote $CODEX_SKILL_REL/install-metadata.json"
-  CODEX_HINT=" In Codex CLI the same workflows are the \`$CODEX_SKILL_SLUG\` skill (\`/skills\`, or type \`\$$CODEX_SKILL_SLUG\`)."
+
+  if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
+    shopt -s nullglob
+    CODEX_REF_FILES=("$SOURCE_ROOT"/skills/repo/references/*.md)
+    shopt -u nullglob
+    if [[ ${#CODEX_REF_FILES[@]} -gt 0 ]]; then
+      mkdir -p "$TARGET/$CODEX_REFERENCES_REL"
+      for ref_src in "${CODEX_REF_FILES[@]}"; do
+        ref_name="$(basename "$ref_src")"
+        install_file "$ref_src" "$TARGET/$CODEX_REFERENCES_REL/$ref_name" "$CODEX_REFERENCES_REL/$ref_name"
+        success_installed "$CODEX_REFERENCES_REL/$ref_name"
+      done
+    fi
+  fi
+
+  merge_agents_hooks_json
+  CODEX_HINT=" In Antigravity CLI (\`agy\`) invoke \`/repo-help\`; in Codex CLI use \`\$repo-help\` (or \`/skills\`)."
 fi
 
 # Every payload destination has now been offered to the C10 pin list, so any
@@ -1216,11 +1321,55 @@ run_gitignore_sweep() {
   warn_gitignored_payload "$TARGET" "${payload_dirs[@]}"
 }
 
+write_markdown_marker_block() {  # <md-file> <label> <block-file>
+  local md_file="$1" label="$2" block_file="$3"
+  if [[ -f "$md_file" ]] && grep -qF "$MARKER_BEGIN" "$md_file"; then
+    if claude_md_block_rewrite "$md_file" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
+      info "Backed up $label to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
+      success "Updated REPO-SKILLS block in $label"
+    else
+      rm -f "$block_file"
+      warning "Refusing to update the REPO-SKILLS block in $md_file: $CLAUDE_MD_BLOCK_ERROR"
+      warning "The marker layout cannot be resolved unambiguously, and guessing risks"
+      warning "deleting content this installer does not own. $label is untouched."
+      error "Could not safely update the REPO-SKILLS block; fix the markers in $md_file by hand (skills and commands were installed)."
+    fi
+  else
+    { [[ -s "$md_file" ]] && echo ""; cat "$block_file"; } >>"$md_file"
+    success "Appended REPO-SKILLS block to $label"
+  fi
+}
+
+manage_agents_md_block() {
+  local agents_md="$TARGET/AGENTS.md" block_file
+  [[ "$CODEX_INSTALLED" == true ]] || return 0
+  [[ -f "$agents_md" && ! -L "$agents_md" ]] || return 0
+  [[ ! "$CLAUDE_MD" -ef "$agents_md" ]] || return 0
+  if git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+    return 0
+  fi
+  block_file="$(mktemp)"
+  {
+    echo "$MARKER_BEGIN"
+    echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
+    echo "general repository hygiene and environment workflows invoked as \`/repo-<command>\` in"
+    echo "Antigravity CLI (\`agy\`) or \`\$repo-<command>\` in Codex CLI. Run \`/repo-help\` (\`\$repo-help\`"
+    echo "in Codex) for the command list, or see \`.agents/skills/repo/SKILL.md\` for the full guide."
+    echo "Hygiene commands apply safe, reversible fixes by default and report each change; run with"
+    echo "\`--ask\` to review first, and \`--prune\` to allow irreversible removals. Managed by"
+    echo "\`install.sh\` — edit outside the markers only."
+    echo "$MARKER_END"
+  } >"$block_file"
+  write_markdown_marker_block "$agents_md" "AGENTS.md" "$block_file"
+  rm -f "$block_file"
+}
+
 if dest_is_gitignored; then
   warning "Install destination (.claude/commands) is gitignored in $TARGET;"
   warning "skipping the CLAUDE.md pointer block (a committed pointer to uncommitted command"
   warning "files is not what you want). The /repo:* commands still work in-session."
   reconcile_orphaned_block
+  manage_agents_md_block
   run_gitignore_sweep
   echo ""
   success "Repo Skills v$VERSION installed. Try /repo:help in Claude Code.$CODEX_HINT"
@@ -1242,22 +1391,10 @@ BLOCK_FILE="$(mktemp)"
   echo "$MARKER_END"
 } >"$BLOCK_FILE"
 
-if [[ -f "$CLAUDE_MD" ]] && grep -qF "$MARKER_BEGIN" "$CLAUDE_MD"; then
-  if claude_md_block_rewrite "$CLAUDE_MD" "$MARKER_BEGIN" "$MARKER_END" "$BLOCK_FILE"; then
-    info "Backed up CLAUDE.md to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
-    success "Updated REPO-SKILLS block in CLAUDE.md"
-  else
-    rm -f "$BLOCK_FILE"
-    warning "Refusing to update the REPO-SKILLS block in $CLAUDE_MD: $CLAUDE_MD_BLOCK_ERROR"
-    warning "The marker layout cannot be resolved unambiguously, and guessing risks"
-    warning "deleting content this installer does not own. CLAUDE.md is untouched."
-    error "Could not safely update the REPO-SKILLS block; fix the markers in $CLAUDE_MD by hand (skills and commands were installed)."
-  fi
-else
-  { [[ -s "$CLAUDE_MD" ]] && echo ""; cat "$BLOCK_FILE"; } >>"$CLAUDE_MD"
-  success "Appended REPO-SKILLS block to CLAUDE.md"
-fi
+write_markdown_marker_block "$CLAUDE_MD" "CLAUDE.md" "$BLOCK_FILE"
 rm -f "$BLOCK_FILE"
+
+manage_agents_md_block
 
 run_gitignore_sweep
 

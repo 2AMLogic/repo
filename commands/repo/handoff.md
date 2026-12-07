@@ -8,7 +8,7 @@ user-invocable: true
 
 # /repo:handoff — Roll the Session Safely
 
-Rolling a Claude Code session — quitting the CLI and starting fresh — is the
+Rolling a CLI session — quitting the CLI and starting fresh — is the
 moment a session's most valuable output is most likely to be lost, because what
 is worth carrying forward is exactly what exists *only* in the session's
 context: in-flight state, settled decisions, and empirically-discovered traps.
@@ -18,6 +18,12 @@ It **composes** the existing commands rather than reimplementing them —
 [[followups]] to capture deferred work, [[reset]] to reach a clean git baseline
 — and adds only what does not exist yet: the CLI version check, the handoff
 note, and exact restart instructions.
+
+**Runtime detection:** determine which CLI is hosting this session so preflight,
+version check, and restart instructions match the active runtime:
+- **Antigravity CLI (`agy`)**: `ANTIGRAVITY_AGENT=1` is set in the environment.
+- **Codex CLI (`codex`)**: `CODEX_CI` or `CODEX_HOME` is set (and not `ANTIGRAVITY_AGENT=1`).
+- **Claude Code (`claude`)**: default when neither of the above is set.
 
 **Relationship to `/compact`:** compaction handles the *soft* boundary —
 context pressure within a continuous session. `/repo:handoff` handles the
@@ -42,11 +48,39 @@ ones having actually happened.
 ### 0. Preflight — confirm something will actually read the note
 
 Run before followups and reset, and stop on a blocking failure. Everything
-below produces a note; this step proves the note has a reader first. That
-reader is a `session-start-handoff.sh` **SessionStart hook** in two halves — a
-script, and its wiring in `.claude/settings.json` — which `install.sh` writes
-to paths with different git dispositions, so neither check substitutes for the
-other.
+below produces a note; this step proves the note has a reader first. Branch by
+the detected runtime:
+
+- **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):** check `.agents/hooks.json` for
+  `"repo-skills-handoff"` (`SessionStart` invoking `guard-agy-bridge.sh`), verify
+  both `.claude/skills/repo/hooks/guard-agy-bridge.sh` and
+  `.claude/skills/repo/hooks/session-start-handoff.sh` are present and
+  executable, and check `.claude/handoff.md` is gitignored:
+
+  ```bash
+  test -f .agents/hooks.json && jq -e . .agents/hooks.json >/dev/null
+  jq -e '
+    (.["repo-skills-handoff"].SessionStart // []) | any(.[]?;
+      ((.command // "") | test("guard-agy-bridge\\.sh")))
+  ' .agents/hooks.json
+  test -x .claude/skills/repo/hooks/guard-agy-bridge.sh
+  test -x .claude/skills/repo/hooks/session-start-handoff.sh
+  git check-ignore -q .claude/handoff.md
+  ```
+
+  If `.agents/hooks.json` is absent or missing `"repo-skills-handoff"`, or
+  either script is missing/not executable, re-run `./install.sh <repo>` (without
+  `--no-codex`). If `.agents/hooks.json` is invalid JSON, fix it by hand.
+
+- **Codex CLI:** Codex does not run a `SessionStart` hook for this repo, so no
+  hook preflight can succeed automatically. Check `git check-ignore -q .claude/handoff.md`
+  (auto-fix if missing, except under `--dry-run`) and note in step 5 that the
+  operator should read `.claude/handoff.md` manually after restarting.
+
+- **Claude Code (default):** the reader is a `session-start-handoff.sh`
+  **SessionStart hook** in two halves — a script, and its wiring in
+  `.claude/settings.json` — which `install.sh` writes to paths with different
+  git dispositions, so neither check substitutes for the other.
 
 Why each rule is shaped the way it is lives in the header of
 `commands/repo/tests/test-handoff-preflight.sh` — **read it before changing
@@ -195,12 +229,26 @@ Under `--dry-run`, report what reset *would* do without acting.
 
 ### 3. Check the CLI version — before recommending a restart
 
-Best-effort, never blocking:
+Best-effort, never blocking — run the check for the active runtime:
 
-```bash
-claude --version                 # what this session is running
-npm view @anthropic-ai/claude-code version 2>/dev/null   # latest, if npm is available
-```
+- **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):**
+  ```bash
+  agy --version                    # what this session is running
+  ```
+  Report the running version and note that `agy update` applies any available
+  CLI upgrade (or **unknown** if no upstream check is available).
+
+- **Codex CLI:**
+  ```bash
+  codex --version                  # what this session is running
+  npm view @openai/codex version 2>/dev/null   # latest, if npm is available
+  ```
+
+- **Claude Code (default):**
+  ```bash
+  claude --version                 # what this session is running
+  npm view @anthropic-ai/claude-code version 2>/dev/null   # latest, if npm is available
+  ```
 
 Report one of: **update available** (restart is worth it — note both versions),
 **current** (a restart gains nothing; if the motive was context pressure,
@@ -216,18 +264,21 @@ reset actually did — any earlier and it is speculative.
 1. `.claude/handoff.md` in this repo — repo-scoped and discoverable. Ensure
    it is gitignored (step 0 already checked this; add a `.claude/handoff.md`
    entry if not already covered) — the note is session state, never a commit.
-2. A pointer in the agent's auto-memory index (`MEMORY.md` in the memory
-   directory, when one exists): a single line —
+2. **Claude Code auto-memory only:** a pointer in Claude Code's auto-memory
+   index (`MEMORY.md` in the memory directory, when one exists): a single line —
    `- Handoff note at .claude/handoff.md — READ FIRST, then delete note + this line.`
-   The memory index is read automatically at session start, but it arrives as
-   passive background context, not an instruction — so the pointer is a
-   *best-effort backup*, not a guarantee the note is read (a live handoff has
-   been observed to slip past it). The mechanism that actively announces the
+   The memory index is read automatically at session start in Claude Code, but
+   it arrives as passive background context, not an instruction — so the
+   pointer is a *best-effort backup*, not a guarantee the note is read (a live
+   handoff has been observed to slip past it). In both Claude Code (via
+   `.claude/settings.json`) and Antigravity CLI (via `.agents/hooks.json`
+   invoking `guard-agy-bridge.sh`), the mechanism that actively announces the
    note is the `session-start-handoff.sh` **SessionStart hook** — whose
    presence and wiring step 0 has already verified rather than assumed —
    which surfaces the note as session context on startup and resume — the
    full body inlined when the note is small, a header outline plus an
-   oversize warning when it is large.
+   oversize warning when it is large. (`MEMORY.md` does not apply in `agy` or
+   Codex.)
 
 **Both halves are repo-scoped, and that is the point** — a note belongs to the
 repo it was written in, and is invisible from any other one. The cost is that
@@ -257,8 +308,8 @@ scan is read-only, single-level, and capped at 64 directories.
 - **The precise next action** — one concrete step, not a roadmap.
 
 Deliberately **exclude** anything readable from git history, the issue
-tracker, or `CLAUDE.md` — the exclusion discipline is what keeps the note
-short enough to be read.
+tracker, `CLAUDE.md`, or `AGENTS.md` — the exclusion discipline is what keeps the
+note short enough to be read.
 
 **Honesty constraint:** every item carries a verification status —
 `[verified]` (done and checked), `[believed-done]` (done, not re-checked), or
@@ -275,20 +326,44 @@ Under `--dry-run`, print the note to the conversation instead of writing it.
 ### 5. Emit the restart block — and stop
 
 The agent cannot quit, upgrade, or relaunch its own process. Do not pretend
-to. End by printing an exact, copy-pasteable block for the human, e.g.:
+to. End by printing an exact, copy-pasteable block for the active runtime:
 
-```
-# In this terminal:
-#   1. Quit this session (Ctrl+C or /exit)
-#   2. If an update was available:
-claude update
-#   3. Relaunch in this repo:
-cd <repo-root> && claude
-# The SessionStart hook announces the handoff note to the new session
-# (the memory-index pointer is a best-effort backup).
-```
+- **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):**
+  ```
+  # In this terminal:
+  #   1. Quit this session (Ctrl+D Ctrl+D or /exit)
+  #   2. If an update was available:
+  agy update
+  #   3. Relaunch in this repo (or `agy -c` to resume):
+  cd <repo-root> && agy
+  # The .agents/hooks.json SessionStart hook (guard-agy-bridge.sh) announces
+  # the handoff note to the new session.
+  ```
 
-Under `--force` past a failed step-0 preflight, replace those last two
+- **Codex CLI:**
+  ```
+  # In this terminal:
+  #   1. Quit this session (Ctrl+C or /exit)
+  #   2. If an update was available:
+  npm update -g @openai/codex
+  #   3. Relaunch in this repo and read the note:
+  cd <repo-root> && codex
+  # After relaunching, read it yourself:  cat .claude/handoff.md
+  ```
+
+- **Claude Code (default):**
+  ```
+  # In this terminal:
+  #   1. Quit this session (Ctrl+C or /exit)
+  #   2. If an update was available:
+  claude update
+  #   3. Relaunch in this repo:
+  cd <repo-root> && claude
+  # The SessionStart hook announces the handoff note to the new session
+  # (the memory-index pointer is a best-effort backup).
+  ```
+
+Under `--force` past a failed step-0 preflight, replace the announcement
 comment lines with the truth — the note will not be announced, and the
 operator has to open it by hand:
 
