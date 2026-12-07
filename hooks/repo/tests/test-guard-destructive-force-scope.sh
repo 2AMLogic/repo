@@ -1739,8 +1739,98 @@ else
     rm -f "$FORCE_16496_MARK"
 fi
 
+# repo#1076: parse_force_ops() segments with ml_segment(), which keeps the
+# separators of a double-quoted span ACTIVE when the span carries a command
+# substitution (the #3679/#3755 floor). The quoted `;` in `echo "$(date) ; x"`
+# -- data for bash -- therefore still ended a segment, and the text after it
+# (` x" `) arrived as its own segment whose first word ends inside an open
+# quote: the recognizer reported it unknown and the tracked cwd became the
+# unknown sentinel for every LATER segment, so a reset the plain
+# `echo "$(date) x"` form allowed asked with force-op:unknown-cwd. A literal
+# newline in an unused assignment value asked the same way through a second
+# path: the value is no path, so the assignment dropped the directory
+# evidence the following literal cd needs. Hook cwd = the linked worktree;
+# <outside> = a standalone repository (out of tree, so a hard reset there is
+# exempt). Both controls return to the primary checkout and must keep asking.
+# Nothing below is executed -- each command only reaches the hook as JSON
+# against the disposable fixture.
+FORCE_1076_PRIMARY=$(make_wt_repo_linked)
+git -C "$FORCE_1076_PRIMARY" branch -m main 2>/dev/null || true
+FORCE_1076_WT="$FORCE_1076_PRIMARY/.loom/worktrees/issue-1"
+FORCE_1076_OUTSIDE=$(make_standalone_repo)
+git -C "$FORCE_1076_OUTSIDE" checkout -q -b main >/dev/null 2>&1 || true
+git -C "$FORCE_1076_OUTSIDE" -c user.email=loom@test -c user.name=loom \
+    commit -q --allow-empty -m init >/dev/null 2>&1
+# Each pair: the baseline (no separator inside the quoted string) already
+# allowed; the variant with one must allow too -- the quoted text is data.
+assert_allow_env "repo#1076: semicolon pair -- echo \"\$(date) x\" then reset --hard in <outside> allows (baseline)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "cd \"$FORCE_1076_OUTSIDE\"; echo \"\$(date) x\" ; git reset --hard" "$FORCE_1076_WT"
+assert_allow_env "repo#1076: semicolon pair -- echo \"\$(date) ; x\" then reset --hard in <outside> allows (quoted separator)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "cd \"$FORCE_1076_OUTSIDE\"; echo \"\$(date) ; x\" ; git reset --hard" "$FORCE_1076_WT"
+assert_allow_env "repo#1076: && pair -- echo \"\$(date) x\" then reset --hard in <outside> allows (baseline)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "cd \"$FORCE_1076_OUTSIDE\" && echo \"\$(date) x\" && git reset --hard" "$FORCE_1076_WT"
+assert_allow_env "repo#1076: && pair -- echo \"\$(date) ; x\" then reset --hard in <outside> allows (quoted separator)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "cd \"$FORCE_1076_OUTSIDE\" && echo \"\$(date) ; x\" && git reset --hard" "$FORCE_1076_WT"
+assert_allow_env "repo#1076: semicolon pair -- echo \"\$(date) x\" then push --force in <outside> allows (baseline)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "cd \"$FORCE_1076_OUTSIDE\"; echo \"\$(date) x\" ; git push --force origin HEAD" "$FORCE_1076_WT"
+assert_allow_env "repo#1076: semicolon pair -- echo \"\$(date) ; x\" then push --force in <outside> allows (quoted separator)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "cd \"$FORCE_1076_OUTSIDE\"; echo \"\$(date) ; x\" ; git push --force origin HEAD" "$FORCE_1076_WT"
+assert_allow_env "repo#1076: assignment pair -- V=\"a b\" then cd <outside> and reset --hard allows (baseline)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "V=\"a b\"; cd \"$FORCE_1076_OUTSIDE\"; git reset --hard" "$FORCE_1076_WT"
+assert_allow_env "repo#1076: assignment pair -- V=\"a<LF>b\" then cd <outside> and reset --hard allows (literal newline in the value)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "V=\"a
+b\"; cd \"$FORCE_1076_OUTSIDE\"; git reset --hard" "$FORCE_1076_WT"
+# Protected-directory controls: a real cd back into the primary checkout,
+# literal and unresolvable, must still be tracked after the quoted text.
+assert_ask_env "repo#1076: control -- literal cd <primary> after the quoted separator still asks" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "cd \"$FORCE_1076_OUTSIDE\"; echo \"\$(date) ; x\" ; cd \"$FORCE_1076_PRIMARY\"; git reset --hard" "$FORCE_1076_WT"
+assert_ask_env "repo#1076: control -- c\$()d <primary> after the quoted separator still asks" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "cd \"$FORCE_1076_OUTSIDE\"; echo \"\$(date) ; x\" ; c\$()d \"$FORCE_1076_PRIMARY\"; git reset --hard" "$FORCE_1076_WT"
+# The report is withheld where the open quote may not be a real one: a quote
+# inside a kept comment, and one inside an interpreter-fed heredoc body. The
+# cd on the later line is real and must stay tracked.
+assert_ask_env "repo#1076: a quote opened inside a comment does not hide the next line's cd <primary>" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "X=\$(date); echo hi # \"a \$(date)
+true ; cd \"$FORCE_1076_PRIMARY\" ; echo \"\$(date)\"\" ; git reset --hard" "$FORCE_1076_WT"
+assert_ask_env "repo#1076: a quote opened inside an interpreter-fed heredoc body does not hide the next line's cd <primary>" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "bash <<'EOF'
+echo \"a \$(date)
+EOF
+X=\$(date); echo hi # \"a \$(date)
+true ; cd \"$FORCE_1076_PRIMARY\" ; echo \"\$(date)\"\" ; git reset --hard" "$FORCE_1076_WT"
+# An unresolvable command word is still an unknown cwd, quoted text or not.
+assert_ask_env "repo#1076: X=y; \$X before a reset --hard still asks (unresolvable command word)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "X=y; \$X; git reset --hard" "$FORCE_1076_WT"
+# The newline assignment keeps only the directory evidence. The value itself
+# is still no path, and an RHS that runs something still drops the evidence.
+assert_ask_env "repo#1076: a value with a literal newline used as the cd operand still asks" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "V=\"a
+b\"; cd \"\$V\"; git reset --hard" "$FORCE_1076_WT"
+assert_ask_env "repo#1076: a value with a literal newline then cd <primary> still asks (protected)" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "V=\"a
+b\"; cd \"$FORCE_1076_PRIMARY\"; git reset --hard" "$FORCE_1076_WT"
+assert_ask_env "repo#1076: an assignment RHS that runs a command still drops the cd evidence" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "V=\$(touch \"$FORCE_1076_OUTSIDE/zz\"); cd \"$FORCE_1076_OUTSIDE\"; git reset --hard" "$FORCE_1076_WT"
+
 # Clean up force-scope temp repos.
 rm -rf "$FORCE_DETACHED_WT_REPO"
+rm -rf "$FORCE_1076_PRIMARY" "$FORCE_1076_OUTSIDE"
 for _force_dir in "$FORCE_ALL_REPO" "$FORCE_PROT_DEFAULT" "$FORCE_PROT_FEATURE" \
     "$FORCE_PROT_DETACHED" "$FORCE_OFF_REPO" "$FORCE_BAD_REPO" "$FORCE_BOGUS_REPO"; do
     [[ -n "$_force_dir" && "$_force_dir" != "/" && -d "$_force_dir/.loom" ]] && rm -rf "$_force_dir"

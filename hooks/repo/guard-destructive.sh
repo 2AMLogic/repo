@@ -2481,7 +2481,8 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
 }
 function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
                     hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
-                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline) {
+                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline,
+                    aqk, anl) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     split("", segs)          # clear the caller-supplied out-array
@@ -2492,9 +2493,25 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
     # sits (unconditional, top level) relative to the separators around it.
     split("", ml_segbeg)
     split("", ml_segsep)
+    # Second side channel (repo#1076): ml_segq[k] is 1 when the separator that
+    # ended segment k sits INSIDE an open double-quoted span at substitution
+    # depth 0, so the segment after it is quoted DATA with no command position
+    # (` x" ` after `echo "$(date) ; x"`). Only flow_ml_kinds() reads it, for
+    # parse_force_ops(); the segmentation itself is unchanged. The report is
+    # withheld wherever the open quote may not be a real one for bash:
+    #   aqk -- the OUTERMOST open active span did not open inside a comment
+    #          (the comment stripper keeps a comment that follows a
+    #          substitution, so `"a $(date)` in `# "a $(date)` is text);
+    #   anl -- that span has crossed a line break since it opened (an
+    #          interpreter-fed heredoc body stays visible to this walk, and a
+    #          quote inside it opens nothing for the shell).
+    # Either way a real `cd <primary>` on a later line must stay tracked.
+    split("", ml_segq)
     segbeg = 1
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
+    aqk = 0
+    anl = 0
     s = buf
     n = length(s)
     subst_depth(s, sdep)     # byte -> enclosing `$( … )`/backtick depth (#436, #453)
@@ -2675,6 +2692,9 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
             # backslash-escaped, ordinary prose with zero execution risk.
             if ((qc == SQ && acn == 0) || !has_live_subst(inner)) {
                 seg = seg substr(s, i, ci - i + 1)   # inert span: verbatim (newlines stay literal)
+                # repo#1076: a line break inside it is still a line break the
+                # outer active span crossed (see ml_segq above).
+                if (acn > 0 && index(inner, "\n")) anl = 1
                 # KNOWN LIMIT (#130): the only branch that can LOSE a boundary —
                 # it consumes whatever the forward scan paired with, which for a
                 # STRAY unmatched opener may be an unrelated later quote. That
@@ -2721,7 +2741,12 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
             # comment in _ESCAPE_AWK) since a single quote-s close is always the
             # very next single-quote byte, nesting depth notwithstanding.
             tc = trusted_close(s, n, ci, qc, DQ, sdep, sdep[i])
-            if (tc > 0) acs[++acn] = tc
+            if (tc > 0) {
+                # repo#1076: only the OUTERMOST span decides whether its cuts
+                # may report kind Q; a nested one inherits that decision.
+                if (acn == 0) { aqk = !incmt; anl = 0 }
+                acs[++acn] = tc
+            }
             i++
             continue
         }
@@ -2825,25 +2850,31 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
                 # its terminator, or through end-of-buffer when unterminated) is
                 # inert DATA and contributes no segment at all.
                 segs[++segc] = seg
-                ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = k
+                ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; ml_segq[segc] = 0; segbeg = k
                 seg = ""
                 incmt = 0
+                if (acn > 0) anl = 1   # repo#1076: the body crossed a line break
                 i = k
                 continue
             }
             # else: fall through to the ordinary separator handling below.
         }
         if (c == ";" || c == "&" || c == "|" || c == "\n") {
-            if (c == "\n") incmt = 0   # a comment ends at the physical newline
+            if (c == "\n") { incmt = 0; if (acn > 0) anl = 1 }   # a comment ends at the physical newline
             segs[++segc] = seg
             ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = i + 1
+            # repo#1076 (see ml_segq above): a separator inside an open quoted
+            # span cut quoted data, not a command. Depth 0 only -- one inside a
+            # `$( … )` body is split inline and its real kind is read by the
+            # NAME=$(cd <path> && pwd) capture (#9312 / #9405).
+            ml_segq[segc] = (c != "\n" && acn > 0 && aqk && !anl && sdep[i] == 0) ? 1 : 0
             seg = ""; i++; continue
         }
         seg = seg c
         i++
     }
     segs[++segc] = seg
-    ml_segbeg[segc] = segbeg; ml_segsep[segc] = n + 1
+    ml_segbeg[segc] = segbeg; ml_segsep[segc] = n + 1; ml_segq[segc] = 0
     return segc
 }
 '
@@ -3538,6 +3569,20 @@ parse_force_ops() {
         if (nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return ""
         return nm
     }
+    # fo_literal_value(val) -- repo#1076: 1 when an assignment RHS runs
+    # nothing and touches no file: it decodes to a literal (cmdword_static --
+    # any expansion, glob, brace or unbalanced quote fails that) and carries
+    # no unquoted redirection. Whether that literal can serve as a PATH is a
+    # separate question -- static_path_word() also rejects a value holding a
+    # newline or a record byte -- and that question does not change the
+    # filesystem. `V="a<LF>b"; cd <dir>; git reset --hard` is the case: the
+    # value stays AMBIG (cd "$V" is still unprovable), but the cd that
+    # follows keeps its preflight directory evidence.
+    function fo_literal_value(val) {
+        if (redir_pos(val)) return 0
+        cmdword_static(val)
+        return !CMDW_UNKNOWN
+    }
     # fo_record_assign_words(A, from, to, forget_only, poison_attr) -- record
     # the assignment words A[from..to] into varmap, each through the carve-outs
     # above. A bare name with no `=` (e.g. `local NAME`, `declare -a NAME`), a
@@ -3637,7 +3682,10 @@ parse_force_ops() {
                     ((nm in varmap) && varmap[nm] != rd)) rd = AMBIG
                 varmap[nm] = rd
             }
-            if (fo_capture_ok && pending_cdpwd_name == "" && varmap[nm] != AMBIG) fo_fs_stable = 1
+            # repo#1076: a literal that only failed as a PATH (a newline in
+            # the value) still ran nothing, so it keeps the directory
+            # evidence a proven value keeps; the value itself stays AMBIG.
+            if (fo_capture_ok && pending_cdpwd_name == "" && (varmap[nm] != AMBIG || fo_literal_value(val))) fo_fs_stable = 1
             if (poison_attr) fo_attr_poison[nm] = 1
         }
     }
@@ -4074,7 +4122,14 @@ parse_force_ops() {
             # A stripped comment can leave an empty segment between commands.
             fo_command_count++
             flow_track(seg)
-            cdk = cd_word_class(toks, m, 1)
+            # repo#1076: a Q segment begins inside an open quoted span
+            # (` x" ` after `echo "$(date) ; x"`), so it has no command
+            # position to classify -- its first word ends inside an open
+            # quote, which the recognizer can only report as unknown, and the
+            # cwd became the unknown sentinel for every LATER segment. The
+            # rest of the loop still runs: the segment is still scanned for
+            # force ops and rebinding below.
+            cdk = (SK[i] == "Q") ? "" : cd_word_class(toks, m, 1)
             # Carry preflight filesystem evidence only through plain cd,
             # proven single assignments and inert syntax. Other commands
             # can change which directory a subsequent lookup reaches.
@@ -8751,7 +8806,11 @@ function cmdw_unmask(s) {
 # Segment KINDS (what separator introduced a segment): N start/newline,
 # S semicolon, A and-and, O or-or, P pipe, B background ampersand, R a
 # redirection ampersand (2>&1 or &>f, not a separator), H a command
-# substitution head (runs in a subshell, never alters the cwd flow).
+# substitution head (runs in a subshell, never alters the cwd flow), Q a
+# separator inside an open quoted span (repo#1076: quoted data for bash, so
+# the segment is the tail of the command before it and not a boundary; only
+# flow_ml_kinds() reports it, from the ml_segq[] side channel ml_segment()
+# fills -- qsplit() has no such report, #1048).
 # qsplit() hands them over as an ENQ byte plus a letter when QS_MARK is set;
 # ml_segment() hands over separator offsets, see flow_ml_kinds().
 #
@@ -8770,6 +8829,9 @@ function flow_ml_kinds(buf, n, K,   k, p, ch, nx, pv) {
     K[1] = "N"
     for (k = 2; k <= n; k++) {
         p = ml_segsep[k - 1]
+        # repo#1076: the separator sits inside an open quoted span (see
+        # ml_segq in ml_segment()), so both bytes of a && / || report Q too.
+        if (ml_segq[k - 1]) { K[k] = "Q"; continue }
         ch = substr(buf, p, 1)
         nx = substr(buf, p + 1, 1)
         pv = substr(buf, p - 1, 1)
@@ -8788,7 +8850,7 @@ function flow_ml_kinds(buf, n, K,   k, p, ch, nx, pv) {
 # past redirection fragments. "" at the end of the command.
 function flow_next_kind(K, i, n,   j) {
     for (j = i + 1; j <= n; j++) {
-        if (K[j] == "R") continue
+        if (K[j] == "R" || K[j] == "Q") continue
         if (K[j] == "H") return ""
         return K[j]
     }
@@ -8801,10 +8863,12 @@ function flow_next_kind(K, i, n,   j) {
 # follows a list that changed directory (the branch runs only when that
 # change failed). `|| exit` is the one recovery whose cwd is proven: the
 # shell is gone before any later segment runs. FL_EFF is the effective kind.
+# A Q segment (repo#1076) is not a boundary at all: it changes nothing here
+# and the next segment sees the state the segment before it left.
 function flow_begin(kind, seg,   r) {
     r = 0
     FL_EFF = kind
-    if (kind == "H") return 0
+    if (kind == "H" || kind == "Q") return 0
     if (seg ~ /^[ \t]*$/) {
         if (kind == "A" || kind == "O" || kind == "P") FL_CARRY = kind
         return 0
