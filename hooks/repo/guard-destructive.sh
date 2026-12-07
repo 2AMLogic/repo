@@ -11498,16 +11498,13 @@ extract_write_targets() {
     # is the more advanced of the two (rjwalters/repo#188).
     local write_scan="$1"
     # The write-scan pre-pass (mask_scan_heredocs, write mode) blanks verified
-    # shell comments and masks / fences heredoc bodies (#1098). It runs when a
-    # heredoc or here-string operator is present, and also when a `#` follows
-    # one of the other tokens COMMAND_NO_COMMENT stops at -- `$(`, a backtick,
-    # `<(`, `>(`: everything after the first of those is kept verbatim, so a
-    # trailing comment can reach this scan with no `<<` in sight. With neither,
-    # every comment was already stripped upstream and the pass has nothing to
-    # do, so it is skipped.
-    if [[ "$write_scan" == *"<<"* ]] || \
-       [[ "$write_scan" == *"#"* && ( "$write_scan" == *'$('* || "$write_scan" == *'`'* || \
-                                     "$write_scan" == *'<('* || "$write_scan" == *'>('* ) ]]; then
+    # shell comments and masks / fences heredoc bodies (#1098). It runs whenever
+    # a heredoc operator or a `#` is present. COMMAND_NO_COMMENT only strips a
+    # comment that follows a blank, so a `#` glued to `;`, `&` or `|` (e.g.
+    # `echo hi;# it's fine`) survives to this scan with no `<<`, `$(` or
+    # backtick in sight; blank_shell_comments() is the single authority on
+    # where a comment may start, so the pass must see every `#`.
+    if [[ "$write_scan" == *"<<"* || "$write_scan" == *"#"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
     printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
