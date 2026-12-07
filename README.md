@@ -152,6 +152,9 @@ The installer copies the skill files into a target repository's `.claude/` (Clau
 # Skip the destructive-command guard (persisted — see "Opting out of the guard")
 ./install.sh --no-guard ~/projects/my-app
 
+# Also install the Rust guard engine binary (opt-in; see "Rust guard engine")
+./install.sh --guard-engine=rust ~/projects/my-app
+
 # Opt into the shell `claude` wrapper (see "Optional: surface the note to the
 # human too" above) — off by default, edits your shell rc
 ./install.sh --shell-wrapper ~/projects/my-app
@@ -179,6 +182,33 @@ that `PreToolUse` entry and `.claude/skills/repo/hooks/guard-destructive.sh` by
 hand if wanted. **To re-enable**, delete the `"guardHook": "disabled"` line from
 `.claude/skills/repo/install-metadata.json` and re-run `./install.sh <target>`
 without `--no-guard`; the default (coexistence-aware) behavior returns.
+
+### Rust guard engine (opt-in)
+
+The bash guard is being replaced by [`loom-guard`](https://github.com/2AMLogic/loom-guard),
+a Rust guard shared with Loom ([loom#17177](https://github.com/2AMLogic/loom/issues/17177)).
+Until it passes shadow mode, bash stays the default and the authority.
+
+`./install.sh --guard-engine=rust <target>` downloads the `loom-guard` release
+pinned in `lib/guard-engine.sh` for the host (Linux x86_64/arm64, macOS arm64),
+checks it against the sha256 pinned there for that target and against the
+release's `SHA256SUMS`, installs it at
+`.claude/skills/repo/bin/loom-guard` and gitignores it. Installing it changes
+nothing on its own; select it with `guards.engine` in
+`.claude/skills/repo/config.json` or `REPO_GUARD_ENGINE`:
+
+- `rust`: the binary answers each call.
+- `shadow`: the bash guard answers without waiting on the binary; a detached
+  job runs the binary and appends each disagreement to
+  `.claude/skills/repo/logs/guard-shadow.log` as the two verdicts and the
+  command's sha256 (never its text).
+
+The binary gets `REPO_GUARD_BIN_TIMEOUT` seconds (default 2), and must print
+nothing (allow) or decision JSON whose `permissionDecision` is `ask` or `deny`.
+If it is missing, exits non-zero, runs past the limit or prints anything else,
+the bash guard answers and the failure goes to `hook-errors.log`. The flag is
+not persisted: the binary is machine-local, so each clone that wants it runs the
+installer with the flag.
 
 ### Updating an existing install
 
@@ -247,7 +277,7 @@ The installer is designed to coexist with whatever already lives in the consumer
 - `.claude/skills/repo/scripts/repo-org-policy.py` — the `/repo:org-policy` plan/apply engine (writes only through an explicitly applied plan, to the organization's `.github` repo — never to the consumer repo). Same colocation, removed with the skill dir on uninstall
 - `.claude/commands/repo/` — one file per command, namespaced under `repo/` so nothing else is touched
 - `.claude/settings.json` — a single `PreToolUse` → `Bash` hook entry is **merged in** (never wholesale-copied): existing hooks, permissions, and unrelated entries are preserved, re-installs don't duplicate, and if another guard is already wired the installer defers instead. `uninstall.sh` removes only the entry it owns and prunes empty containers
-- `.claude/settings.json` — two `SessionStart` entries (`startup` and `resume`) are merged the same way for the handoff-note hook. A pre-existing `SessionStart` hook from another tool is preserved rather than clobbered, and uninstall removes only the two entries it owns
+- `.claude/settings.json` — two `SessionStart` entries (`startup` and `resume`) are merged the same way for the handoff-note hook. A pre-existing `SessionStart` hook from another tool is preserved rather than clobbered, and uninstall removes only the two entries it owns. On reinstall, an entry of ours that spells the script with its absolute path is rewritten to the `"${CLAUDE_PROJECT_DIR}/…"` form, which survives a checkout name containing `$` or a space
 - `.agents/skills/repo/` — the Codex skill: `SKILL.md` (the `$repo` router) and its own `install-metadata.json`; the per-command skills are the sibling `.agents/skills/repo-<verb>/` directories. Written by default, skipped with `--no-codex`; only this directory and the per-command `repo-<verb>` skills below are touched, never a sibling skill under the shared `.agents/skills/` namespace, and never a same-named skill this installer did not write. See "Codex packaging" above
 - `.agents/skills/repo-<verb>/SKILL.md` — one Codex skill per selected command (`$repo-<verb>`), each carrying the ownership marker. Written with the umbrella skill, skipped with `--no-codex`, limited by `--skills=`; `uninstall.sh` removes only marked `repo-*` directories and `resync-installed.sh` repairs them
 - `CLAUDE.md` — one lightweight marker-bounded block (`<!-- BEGIN REPO-SKILLS --> … <!-- END REPO-SKILLS -->`) appended after your existing content; re-installs replace it in place. The block is deliberately just a pointer to `/repo:help` and `.claude/skills/repo/SKILL.md` — it does not inline the command list, so it never goes stale

@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Comprehensive test suite for hooks/repo/guard-destructive.sh
 #
-# Usage: ./hooks/repo/tests/test-guard-destructive.sh
+# Usage: ./hooks/repo/tests/test-guard-destructive.sh [--part 1|2|3|4]
+#
+# Optional --part K runs one of four balanced, independent partitions of the
+# suite (used by hooks/repo/tests/run.sh to parallelize across CPU cores).
+# With no --part flag, all four partitions run sequentially in order.
 #
 # Tests the PreToolUse guard hook against various command patterns.
 # Exit code 0 = all tests pass, 1 = failures detected.
@@ -18,6 +22,31 @@
 # regression suite.
 
 set -euo pipefail
+
+GD_PART="all"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --part)
+            GD_PART="${2:-}"
+            shift 2
+            ;;
+        --part=*)
+            GD_PART="${1#--part=}"
+            shift
+            ;;
+        *)
+            echo "Unknown argument: $1 (expected --part 1|2|3|4)" >&2
+            exit 2
+            ;;
+    esac
+done
+case "$GD_PART" in
+    all|1|2|3|4) ;;
+    *)
+        echo "Invalid --part value '$GD_PART' (expected 1, 2, 3, or 4)" >&2
+        exit 2
+        ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -337,11 +366,175 @@ assert_allow() {
     fi
 }
 
+# --- Shared read-only constants and helpers used across multiple partitions ---
+_PB=main
+_MB=master
+_FP_MAIN="git push --force origin $_PB"       # direct force-push to protected main
+_FP_MASTER="git push --force origin $_MB"     # …to protected master
+_FP_MAIN_F="git push -f origin $_PB"           # short -f form
+_FP_AMBIENT_ON=1
+case "${LOOM_GUARD_READONLY_FASTPATH:-}" in 0|false|no) _FP_AMBIENT_ON=0 ;; esac
+_FP_DDL="DR""OP TA""BLE"
+_FP_ROOT="/"
+
+assert_shell_rejects() {
+    local description="$1"
+    local cmd="$2"
+    TOTAL=$((TOTAL + 1))
+    if bash -n <<<"$cmd" 2>/dev/null; then
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: bash rejects it (syntax error)"
+        echo -e "       Got: bash PARSED it — the allow below is now executable"
+    else
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    fi
+}
+
+assert_shell_accepts() {
+    local description="$1"
+    local cmd="$2"
+    TOTAL=$((TOTAL + 1))
+    if bash -n <<<"$cmd" 2>/dev/null; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: bash parses it (the deny below guards a real, executable shape)"
+        echo -e "       Got: bash REJECTED it (syntax error)"
+    fi
+}
+
+assert_allow_silent() {
+    local description="$1"; local cmd="$2"; local cwd="${3:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+    local output; local exit_code=0
+    output=$(run_guard "$cmd" "$cwd") || exit_code=$?
+    if [[ $exit_code -eq 0 && -z "$output" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: allow with EMPTY output (exit 0, 0 bytes)"
+        echo -e "       Exit code: $exit_code  Output bytes: ${#output}"
+        echo -e "       Got: $output"
+    fi
+}
+
+dl_assert() {
+    TOTAL=$((TOTAL + 1))
+    if [[ "$2" -eq 0 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        [[ -n "${3:-}" ]] && echo -e "       ${3}"
+    fi
+}
+
+make_wt_confinement_repo() {
+    local main wt branch
+    main=$(mktemp -d 2>/dev/null)
+    git -C "$main" init -q >/dev/null 2>&1
+    git -C "$main" -c user.email=test@example.com -c user.name=test commit -q --allow-empty -m init >/dev/null 2>&1
+    mkdir -p "$main/.loom/worktrees"
+    wt="$main/.loom/worktrees/issue-1"
+    branch="wtc-$(basename "$main")"
+    git -C "$main" worktree add -q -b "$branch" "$wt" >/dev/null 2>&1
+    touch "$wt/.loom-managed"
+    printf '%s %s' "$main" "$wt"
+}
+
+make_wt_confinement_repo_spaced() {
+    local base main wt branch
+    base=$(mktemp -d 2>/dev/null)
+    main="$base/main dir"
+    mkdir -p "$main"
+    git -C "$main" init -q >/dev/null 2>&1
+    git -C "$main" -c user.email=test@example.com -c user.name=test \
+        commit -q --allow-empty -m init >/dev/null 2>&1
+    mkdir -p "$main/.loom/worktrees"
+    wt="$main/.loom/worktrees/issue-1"
+    branch="wtcs-$(basename "$base")"
+    git -C "$main" worktree add -q -b "$branch" "$wt" >/dev/null 2>&1
+    touch "$wt/.loom-managed"
+    printf '%s\t%s' "$main" "$wt"
+}
+
+assert_deny_tag() {
+    local description="$1" cmd="$2" cwd="$3" want_tag="$4"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision got_tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || got_tag=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected: deny / tag '$want_tag'"
+        echo -e "       Got: '$decision' / tag '$got_tag'"
+    fi
+}
+
+_wc_verdict() {
+    local cwd="$1" envs="$2" cmd="$3" out
+    local -a ea=()
+    [[ -n "$envs" ]] && read -r -a ea <<< "$envs"
+    out=$(make_input "$cmd" "$cwd" | env ${ea[@]+"${ea[@]}"} "$GUARD" 2>&1) || true
+    case "$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)" in
+        deny) echo deny ;;
+        ask) echo ask ;;
+        *) echo allow ;;
+    esac
+}
+assert_wc() {  # <allow|deny|ask> <description> <cwd> <env-assignments> <command>
+    local want="$1" desc="$2" cwd="$3" envs="$4" cmd="$5" got
+    TOTAL=$((TOTAL + 1))
+    got=$(_wc_verdict "$cwd" "$envs" "$cmd")
+    if [[ "$got" == "$want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Command: $cmd (cwd: $cwd, env: ${envs:-none})"
+        echo -e "       Expected: $want, got: $got"
+    fi
+}
+assert_wc_reason() {  # <description> <cwd> <env-assignments> <command> <needle>
+    local desc="$1" cwd="$2" envs="$3" cmd="$4" needle="$5" out reason
+    local -a ea=()
+    [[ -n "$envs" ]] && read -r -a ea <<< "$envs"
+    TOTAL=$((TOTAL + 1))
+    out=$(make_input "$cmd" "$cwd" | env ${ea[@]+"${ea[@]}"} "$GUARD" 2>&1) || true
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    if [[ "$reason" == *"$needle"* ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Wanted: $needle"
+        echo -e "       Reason: ${reason:-<none>}"
+    fi
+}
+_wc_git() { git -c user.email=test@example.com -c user.name=test "$@"; }
+
 # =========================================================================
 echo ""
 echo -e "${YELLOW}=== Testing guard-destructive.sh ===${NC}"
 echo ""
 
+run_part_1() {
 # =========================================================================
 echo -e "${YELLOW}--- ALWAYS BLOCK patterns ---${NC}"
 # =========================================================================
@@ -4336,6 +4529,9 @@ for _rs_dir in "$REPOENV_FEATURE" "$REPOCFG_SQL_OFF" "$REPOCFG_RM_OFF" "$REPOCFG
     [[ -n "$_rs_dir" && "$_rs_dir" != "/" && ( -d "$_rs_dir/.claude" || -d "$_rs_dir/.loom" ) ]] && rm -rf "$_rs_dir"
 done
 
+}
+
+run_part_2() {
 # =========================================================================
 echo -e "${YELLOW}--- BASH-TOOL WRITE CONFINEMENT (rjwalters/repo#188, #168, Loom #4178/#4495) ---${NC}"
 # =========================================================================
@@ -5240,6 +5436,38 @@ assert_deny_tag 'write-confinement (#293): a backtick in the token refuses resol
     "V=\"$WTC_MAIN\"; cp /tmp/src.txt \"\$V/\`whoami\`/evil.sh\"" "$WTC_WT" \
     "worktree-write-confinement-unresolved-var"
 
+WTC1087_OUT="$(scratch_dir)"
+assert_deny_tag 'write-confinement (#1087): unquoted `echo <main>`/e.sh after cd to unrelated scratch denies as root-unknown' \
+    "cd $WTC1087_OUT ; echo x > \`echo $WTC_MAIN\`/e.sh" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): ""`echo <main>`/e.sh after cd to unrelated scratch denies as root-unknown' \
+    "cd $WTC1087_OUT ; echo x > \"\"\`echo $WTC_MAIN\`/e.sh" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): unquoted `echo <main>`/e.sh from the worktree cwd denies as root-unknown' \
+    "echo x > \`echo $WTC_MAIN\`/e.sh" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): "`echo <main>`/e.sh" as a cp destination denies as root-unknown' \
+    "cd $WTC1087_OUT ; cp /tmp/src.txt \"\`echo $WTC_MAIN\`/e.sh\"" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): quoted "`echo <main>`/e.sh" denies as root-unknown' \
+    "cd $WTC1087_OUT ; echo x > \"\`echo $WTC_MAIN\`/e.sh\"" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1087): single-word `pwd` redirect target denies as root-unknown' \
+    "cd $WTC1087_OUT ; echo x > \`pwd\`" "$WTC_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_allow 'write-confinement (#1087): explicit literal write in the managed worktree after cd to unrelated scratch allows' \
+    "cd $WTC1087_OUT ; echo x > $WTC_WT/lit-1087.txt" "$WTC_WT"
+assert_allow 'write-confinement (#1087): explicit literal write in unrelated scratch allows' \
+    "cd $WTC1087_OUT ; echo x > $WTC1087_OUT/lit-1087.txt" "$WTC_WT"
+assert_deny_tag 'write-confinement (#1087): explicit literal write in the main checkout gets the worktree-confinement denial' \
+    "cd $WTC1087_OUT ; echo x > $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_allow 'write-confinement (#1087): backtick only in the final component keeps its known directory' \
+    "cd $WTC1087_OUT ; echo x > \"out-\`echo stamp\`.log\"" "$WTC_WT"
+assert_allow 'write-confinement (#1087): single-quoted backticks are a literal filename' \
+    "cd $WTC1087_OUT ; echo x > '\`echo x\`.log'" "$WTC_WT"
+rm -rf "$WTC1087_OUT"
+unset WTC1087_OUT
+
 # ---- (d2) The same bar, enforced on the ASSIGNMENT RHS (repo#293 review).
 # ---- The cases above only put the command substitution in the WRITE-TARGET
 # ---- token, which dequote_expandable() refuses. The RHS is the other half:
@@ -6062,6 +6290,9 @@ done
 
 echo ""
 
+}
+
+run_part_3() {
 # =========================================================================
 echo -e "${YELLOW}--- #436: a separator INSIDE \$( ) is not a top-level split ---${NC}"
 # =========================================================================
@@ -9010,6 +9241,9 @@ fi
 
 echo ""
 
+}
+
+run_part_4() {
 # =========================================================================
 # repo#583: cargo clean scope guard (port of the cargo-clean family from
 # rjwalters/loom tests/hooks/test-guard-destructive-cargo-and-perf.sh @
@@ -11232,6 +11466,20 @@ done
 # ---- (d) The three controls keep their verdict.
 assert_deny_tag_target "#1012 control: literal cp into <main> denies naming real path" \
     "cp /tmp/src.txt $WTC1012_MAIN/e.sh" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/e.sh"
+# Keep exercising file delivery even if the production awk program shrinks.
+# Add 128 KiB of harmless comments to the write scanner in a fixture copy.
+_large_guard1012="$WTC1012_OUT/guard-destructive.sh"
+awk '
+    /^    function wt_cmd_words\(/ {
+        for (i = 0; i < 2048; i++) printf "#%62s\n", ""
+        padded = 1
+    }
+    { print }
+    END { if (!padded) exit 1 }
+' "$GUARD" > "$_large_guard1012"
+chmod +x "$_large_guard1012"
+GUARD="$_large_guard1012" assert_deny_tag_target "#1012: deny the control with over 128 KiB of awk source" \
+    "cp /tmp/src.txt $WTC1012_MAIN/e.sh" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/e.sh"
 assert_deny_tag_target "#1012 control: LC_ALL=C cp into <main> denies naming real path" \
     "LC_ALL=C cp /tmp/src.txt $WTC1012_MAIN/e.sh" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/e.sh"
 assert_deny_tag_target "#1012 control: ln -s with a tab before the link path into <main> denies naming real path" \
@@ -11307,6 +11555,16 @@ assert_allow "#1012: tab-separated quoted prose that mentions cp reaches the sca
 
 rm -rf "$WTC1012_MAIN" "$WTC1012_OUT"
 echo ""
+
+}
+
+case "$GD_PART" in
+    all) run_part_1; run_part_2; run_part_3; run_part_4 ;;
+    1)   run_part_1 ;;
+    2)   run_part_2 ;;
+    3)   run_part_3 ;;
+    4)   run_part_4 ;;
+esac
 
 # =========================================================================
 # Summary
