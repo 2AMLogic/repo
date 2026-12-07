@@ -5736,15 +5736,18 @@ heredoc_filesink_blocks() {
                "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
                "|" DQVAR "))"
         # DQVAR is admitted in the four value positions of THIS opener only:
-        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
-        # literal words as before. post-verdict.sh validates each value itself
-        # and hands the flags on as quoted data, never through eval.
+        # LIT, ISSUE, COMMENT, the cat OPENER and the #9870 catastrophic
+        # consumer take literal words as before. post-verdict.sh validates each
+        # value itself and hands the flags on as quoted data, never through eval.
         VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
                   "(approved|changes-requested)" SP "([[:xdigit:]]+|" DQVAR ")" SP \
                   "(" FLAG SP ")*" "--body-file" SP "-" WS HD WS "$"
         ISSUE = "^" WS "(gh" SP "issue" SP "create" \
                 "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
                 "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+        COMMENT = "^" WS "(gh" SP "(issue|pr)" SP "comment" \
+                  "|([.]/)?[.]loom/scripts/post-comment[.]sh" SP "[0-9]+)" \
+                  "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
     }
     delim != "" {
         line = $0
@@ -5764,7 +5767,7 @@ heredoc_filesink_blocks() {
             if (!match(tgt, "^" TGT)) exit 1
             tgt = substr(tgt, 1, RLENGTH)
             if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
-        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
+        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE || $0 ~ COMMENT) || opener) {
             # A stdin-fed writer must come first: an earlier block could replace it.
             exit 1
         }
@@ -7735,6 +7738,22 @@ mark_expandable_dollars() {
 }
 
 # =============================================================================
+# mark_shell_expansions() — mark_expandable_dollars() plus the EXPANDABLE
+# BACKTICK (#1087). A legacy `` `…` `` command substitution is an expansion
+# like any `$…` reference — its output can BE the whole path, an absolute one
+# into the main checkout included — but carries no `$` for the write-
+# confinement block to key on, so a target rooted at one reached the
+# relative-path resolution below as if it were a literal. Same SOH marker,
+# same single scanner, so backticks and `$` get one definition of "what the
+# shell would expand". Used only by the write-confinement block; every other
+# consumer of the marked shape keeps mark_expandable_dollars().
+# =============================================================================
+mark_shell_expansions() {
+    _scan_token_quoting "$1" $'\001' $'\001'
+    _MARKED_TOKEN="$_SCANNED_TOKEN"
+}
+
+# =============================================================================
 # strip_target_quoting() — shell-accurate quote removal + backslash
 # unescaping for the write-confinement absolute/relative classification
 # (#4926).
@@ -8018,10 +8037,14 @@ strip_target_quoting() {
 
 # =============================================================================
 # _scan_token_quoting() — the single shell-accurate quote-removal /
-# backslash-unescaping pass shared by the two helpers above.
+# backslash-unescaping pass shared by the helpers above.
 #
 #   $1  raw token (quote characters preserved verbatim, per qsplit's contract)
 #   $2  text substituted for each EXPANDABLE `$`; empty keeps the `$` literal
+#   $3  text substituted for each EXPANDABLE backtick (a command substitution
+#       opens or closes wherever the shell expands one: unquoted or inside
+#       double quotes, never single-quoted or backslash-escaped); empty keeps
+#       the backtick literal
 #
 # Sets _SCANNED_TOKEN. Returns 0 when every quote was closed, 1 when the token
 # ended inside an unterminated quote (callers decide the fallback; no caller
@@ -8029,7 +8052,7 @@ strip_target_quoting() {
 # =============================================================================
 _SCANNED_TOKEN=""
 _scan_token_quoting() {
-    local tok="$1" dollar="$2"
+    local tok="$1" dollar="$2" btick="${3:-}"
     # Named _stq_out (not "out") to avoid colliding, in shellcheck's
     # cross-function SC2178/SC2179 heuristic, with the unrelated `local -a
     # out=()` ARRAY in normalize_abs_path() elsewhere in this file — two
@@ -8057,6 +8080,8 @@ _scan_token_quoting() {
                 [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
             '$')
                 if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
+            '`')
+                if [[ -n "$btick" ]]; then _stq_out+="$btick"; else _stq_out+="$c"; fi ;;
             *)
                 _stq_out+="$c" ;;
         esac
@@ -13210,7 +13235,7 @@ if worktree_isolation_guard_enabled && \
         # keep their existing treatment.
         # -------------------------------------------------------------
         if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
-            mark_expandable_dollars "$_wtarget"
+            mark_shell_expansions "$_wtarget"
             if [[ "$_MARKED_TOKEN" != $'\001'* ]]; then
                 _wclassify="$_wtarget"
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
@@ -13281,8 +13306,8 @@ if worktree_isolation_guard_enabled && \
         # block, it only fires when a managed worktree actually exists for
         # this repo (_wt_isolation_in_play).
         # -------------------------------------------------------------
-        if [[ "$_wtarget" == *'$'* || "$_wcwd" == *'$'* ]]; then
-            mark_expandable_dollars "$_wtarget"
+        if [[ "$_wtarget$_wcwd" == *'$'* || "$_wtarget$_wcwd" == *'`'* ]]; then
+            mark_shell_expansions "$_wtarget"
             _wmarked="$_MARKED_TOKEN"
             # The cwd itself can carry the unexpanded `$` instead of the
             # target (`cd $A && echo x > f.sh` — extract_write_targets threads
@@ -13291,7 +13316,7 @@ if worktree_isolation_guard_enabled && \
             # marks to itself, leaving every existing case byte-identical.
             _wmarkedcwd=""
             if [[ -n "$_wcwd" ]]; then
-                mark_expandable_dollars "$_wcwd"
+                mark_shell_expansions "$_wcwd"
                 _wmarkedcwd="$_MARKED_TOKEN"
             fi
             if [[ "$_wmarked" == *$'\001'* || ( "$_wmarked" != /* && "$_wmarkedcwd" == *$'\001'* ) ]]; then
@@ -16296,7 +16321,7 @@ function unmask_ws(s) {
 # commands using the original text: comment stripping can change the apparent
 # end of a heredoc. Mixed commands and shell inputs keep the normal scan.
 primary_checkout_document_only() {
-    local cmd="$1" masked word body_command newline=$'\n'
+    local cmd="$1" masked word body_word body_command newline=$'\n'
     [[ "$cmd" == *"$newline"* ]] || return 1
     if [[ "$cmd" == *"--body"* ]]; then
         # One invocation with literal option words and a single-quoted body.
@@ -16304,12 +16329,15 @@ primary_checkout_document_only() {
         # suffix or an interpreter wrapper still goes through the resolver.
         # The command is one of the sanctioned issue/PR/comment writers
         # (#15504): create-issue.sh is the mandated way to file (CLAUDE.md,
-        # #5047), with or without the leading `./`.
+        # #5047), with or without the leading `./`. Inside the single-quoted
+        # body, also admit the `'"'"'` close-escape-reopen contraction idiom
+        # (repo#921) and nothing else, so it stays one inert shell word.
         word="[[:alnum:]_./:@%+=,-]+|'[^'${newline}]*'|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
+        body_word="'[^']*('\"'\"'[^']*)*'"
         body_command="^[[:blank:]]*(gh[[:blank:]]+issue[[:blank:]]+(create|comment)"
         body_command+="|gh[[:blank:]]+pr[[:blank:]]+create"
         body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh)"
-        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+'[^']*'"
+        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+$body_word"
         body_command+="([[:blank:]]+($word))*[[:blank:]]*$"
         [[ "$cmd" =~ $body_command ]] && return 0
     fi
