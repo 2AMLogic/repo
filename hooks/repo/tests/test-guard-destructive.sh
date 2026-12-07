@@ -11308,16 +11308,6 @@ for _914_row in "${_914_log_expect[@]}"; do
 done
 echo ""
 
-}
-
-case "$GD_PART" in
-    all) run_part_1; run_part_2; run_part_3; run_part_4 ;;
-    1)   run_part_1 ;;
-    2)   run_part_2 ;;
-    3)   run_part_3 ;;
-    4)   run_part_4 ;;
-esac
-
 # =========================================================================
 echo -e "${YELLOW}--- issue #1005: a trailing comment, a quoted substitution, an ANSI-C string ---${NC}"
 # =========================================================================
@@ -11547,6 +11537,17 @@ for dollars in '$' '$$$' '\$$'; do
         "$sample" "echo $dollars'XXX' && printf z; echo 'X'"
 done
 echo ""
+
+}
+
+case "$GD_PART" in
+    all) run_part_1; run_part_2; run_part_3; run_part_4 ;;
+    1)   run_part_1 ;;
+    2)   run_part_2 ;;
+    3)   run_part_3 ;;
+    4)   run_part_4 ;;
+esac
+
 
 # =========================================================================
 # Summary
