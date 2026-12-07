@@ -8186,7 +8186,7 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # This is the ONE shared recognizer all of them use. It is static on purpose:
 # it never evaluates, expands or executes anything. Two results matter:
 #
-#   cmdword_static(tok)  -- the word bash would execute, derived by
+#   cmdword_static(tok, assignment_rhs)  -- decode a literal shell word using
 #       shell-correct quote removal ONLY: single quotes, double quotes (with
 #       the backslash escapes bash honours inside them) and unquoted backslash
 #       escapes. Anything whose result depends on runtime state -- any `$`
@@ -8195,7 +8195,8 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #       -- sets CMDW_UNKNOWN=1. Deleting the "harmless-looking" pieces instead
 #       (the normalisation first suggested in the issue) is NOT sound: an
 #       unset `${C:-c}` and a bound `${C}` expand differently, and a pattern
-#       can glob to a file literally named cd.
+#       can glob to a file literally named cd. Set assignment_rhs for scalar
+#       assignments, where Bash takes glob and brace characters literally.
 #
 #   cd_word_class(toks, m, start) -- classifies the COMMAND POSITION of one
 #       segment, starting at toks[start] (leading NAME=value words skipped):
@@ -8243,7 +8244,7 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
-function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
+function cmdword_static(tok, assignment_rhs,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -8284,7 +8285,7 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
             out = out nc
             continue
         }
-        if (c == "$" || c == BQ || c == "*" || c == "?" || c == "[" || c == "{") {
+        if (c == "$" || c == BQ || (!assignment_rhs && index("*?[{", c))) {
             CMDW_UNKNOWN = 1
             return ""
         }
@@ -11134,10 +11135,10 @@ extract_write_targets() {
     # allowed). resolve_var() is now the quote-aware entry point and
     # resolve_var_core() is the unchanged resolution itself.
     function resolve_var(tok,   cand, res) {
-        if (substr(tok, 1, 1) == "$") return resolve_var_core(tok)
+        if (substr(tok, 1, 1) == "$") return resolve_var_core(tok, tok)
         cand = dequote_expandable(tok)
         if (cand == "" || substr(cand, 1, 1) != "$") return tok
-        res = resolve_var_core(cand)
+        res = resolve_var_core(cand, tok)
         # Nothing proved => return the ORIGINAL, quote-preserved token, i.e.
         # byte-identical to the pre-repo#293 verdict for every shape this
         # cannot resolve.
@@ -11160,10 +11161,8 @@ extract_write_targets() {
     #   - a backtick      -> legacy command substitution in a later component
     #   - unbalanced `"`  -> bash would not even accept the word
     # With NONE of those present, every `$` in the token is expanded by bash
-    # whether it sits inside or outside the double-quoted spans, and the
-    # quote characters contribute nothing to the resulting word -- so
-    # `"$V/x"`, `"$V"/x` and `$V"/x"` all denote the same path, and deleting
-    # the quotes is exact rather than approximate.
+    # whether it sits inside or outside the double-quoted spans. The caller
+    # preserves whether the leading variable is quoted for pathname expansion.
     #
     # Returns "" for "not eligible / nothing to strip", which callers must
     # treat as "keep the verdict this guard already produces". A resolved
@@ -11265,7 +11264,7 @@ extract_write_targets() {
             print curcwd SEP "."
         }
     }
-    function resolve_var_core(tok,   vname, rest, vv) {
+    function resolve_var_core(tok, raw,   vname, rest, vv) {
         if (substr(tok, 1, 1) != "$") return tok
         if (match(tok, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
             vname = substr(tok, RSTART + 2, RLENGTH - 3)
@@ -11279,6 +11278,9 @@ extract_write_targets() {
         }
         if (!(vname in varmap)) return tok
         vv = varmap[vname]
+        # At the use site a glob in the value is literal only if the variable
+        # reference matched above is double-quoted in the original word.
+        if (vv ~ /[*?]|\[/ && index(raw, DQ substr(tok, 1, RLENGTH)) != 1) return tok
         # A value that itself still starts with an unresolved "$" (chained
         # assignment this single-pass resolver does not follow) stays
         # unresolved rather than being guessed.
@@ -11382,7 +11384,7 @@ extract_write_targets() {
             # inherit a value we can decode literally, including its spaces.
             if (vval ~ /(^|:)~|[<>]\(/) vval = AMBIG
             else {
-                vval = cmdword_static(vval)
+                vval = cmdword_static(vval, 1)
                 if (CMDW_UNKNOWN || checked_path(vval) == UNK) vval = AMBIG
             }
         } else if (vlen >= 2) {

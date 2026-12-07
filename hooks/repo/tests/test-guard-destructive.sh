@@ -11111,6 +11111,22 @@ assert_allow '#1015: a backtick RHS sees a binding between two substitutions' \
     'FIRST=$(printf label) REPORT_DIR=/tmp SECOND=`touch "$REPORT_DIR/report.txt"`' "$WTC1015_WT"
 assert_allow '#1015: a quoted directory with spaces survives an assignment prefix' \
     'REPORT_DIR="/tmp/report dir" RESULT=$(touch "$REPORT_DIR/report.txt") true' "$WTC1015_WT"
+for _1015_dir in 'reports[2026]' 'report?' 'report*' 'reports{draft,ready}'; do
+    mkdir -p "$WTC1015_WT/$_1015_dir"
+    assert_allow "#1015: a scalar assignment preserves $_1015_dir for a later \$()" \
+        "REPORT_DIR=$WTC1015_WT/$_1015_dir "'RESULT=$(touch "$REPORT_DIR/report.txt")' "$WTC1015_WT"
+    assert_allow "#1015: a scalar assignment preserves $_1015_dir for a later backtick" \
+        "REPORT_DIR=$WTC1015_WT/$_1015_dir "'RESULT=`touch "$REPORT_DIR/report.txt"`' "$WTC1015_WT"
+done
+assert_deny_tag_target '#1015: a bracketed directory in the main checkout resolves literally' \
+    "REPORT_DIR=$WTC1015_MAIN/reports[2026] "'RESULT=$(touch "$REPORT_DIR/report.txt")' "$WTC1015_WT" \
+    "worktree-write-confinement" "$WTC1015_MAIN/reports[2026]/report.txt"
+assert_deny_tag '#1015: a parameter expansion in a bracketed directory assignment stays unresolved' \
+    'REPORT_DIR=$UNKNOWN/reports[2026] RESULT=$(touch "$REPORT_DIR/report.txt")' "$WTC1015_WT" \
+    "worktree-write-confinement-unresolved-var"
+assert_deny_tag '#1015: an unquoted use of a scalar containing a glob stays unresolved' \
+    "REPORT_DIR=$WTC1015_WT/report? "'RESULT=$(touch $REPORT_DIR/report.txt)' "$WTC1015_WT" \
+    "worktree-write-confinement-unresolved-var"
 assert_allow '#1015: a redirection between assignments preserves RHS order' \
     'REPORT_DIR=/tmp </dev/null RESULT=$(touch "$REPORT_DIR/report.txt")' "$WTC1015_WT"
 assert_deny_tag_target '#1015: a glued redirect is outside the value inherited by an append RHS' \
