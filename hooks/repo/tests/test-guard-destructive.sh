@@ -10364,6 +10364,40 @@ assert_deny "#721: wrangler d1 execute --command DDL is denied" \
 assert_deny "#721: heredoc DDL on a non-masked line outside body is denied" \
     "cat > /tmp/b.md <<'EOF'"$'\n'"ok"$'\n'"EOF"$'\n'"psql -c '$_H_DDL users'"
 
+# --- #1114: a backslash-continued opener line is still the opener COMMAND ---
+# `cat <<EOF \` + newline + `| psql` is ONE command: bash removes the escaped
+# newline, so the client named on the continuation really runs / is really
+# piped into, and the heredoc body starts one line later. The SQL mask must
+# judge the LOGICAL opener line and blank only the body, never the
+# continuation. The one-line controls pin the verdict the continued rows
+# must match (tag included).
+assert_deny_tag "#1114 control: cat <<EOF && mysql -e DDL (one line) denies sql-ddl" \
+    "cat <<EOF && mysql -e '$_H_DDL users'"$'\n'"body text"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1114 control: cat <<EOF | psql with DDL body (one line) denies sql-ddl" \
+    "cat <<EOF | psql"$'\n'"$_H_DDL users;"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1114: cat <<EOF \\ continued onto && mysql -e DDL denies sql-ddl" \
+    "cat <<EOF \\"$'\n'"&& mysql -e '$_H_DDL users'"$'\n'"body text"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1114: cat <<EOF \\ continued onto && psql -c DDL denies sql-ddl" \
+    "cat <<EOF \\"$'\n'"&& psql -c '$_H_DDL users'"$'\n'"body text"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1114: cat <<EOF \\ continued onto | psql with DDL body denies sql-ddl" \
+    "cat <<EOF \\"$'\n'"| psql"$'\n'"$_H_DDL users;"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# SAFETY FLOOR: joining the opener line widens no allow past its one-line
+# spelling. An unquoted cat <<EOF with no continuation still masks its body
+# (#721), and so does a continued opener whose LOGICAL line is still clean.
+assert_allow "#1114: unquoted cat <<EOF with no continuation still masks its body" \
+    "cat <<EOF"$'\n'"$_H_DDL users"$'\n'"EOF"
+assert_allow "#1114: clean continued opener (cat <<EOF \\ then > file) still masks its body" \
+    "cat <<EOF \\"$'\n'"> /tmp/b1114.md"$'\n'"$_H_DDL users"$'\n'"EOF"
+# An EVEN backslash run is a literal backslash before a real newline: nothing
+# is continued, the next line is heredoc body and no client runs.
+assert_allow "#1114: even backslash run (cat <<EOF \\\\) is not a continuation; body still masks" \
+    "cat <<EOF \\\\"$'\n'"&& mysql -e '$_H_DDL users'"$'\n'"EOF"
+
 # =========================================================================
 # gitReadTree tier toggle (2AMLogic/loom#16469): default ask, opt-in deny
 # =========================================================================

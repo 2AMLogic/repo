@@ -6459,9 +6459,18 @@ SQL_DDL_PATTERN='DROP DATABASE|DROP TABLE|DROP SCHEMA|TRUNCATE TABLE'
 
 # Heredoc bodies fed to an inert text consumer (cat/tee/gh/git) are prose, not
 # SQL (#721) — `cat > body.md <<'EOF' ... EOF`, `gh ... --body-file - <<EOF`.
-# Self-contained awk (the shared heredoc lexer, _MASKHEREDOC_AWK, is defined
-# further down this file, after this straight-line check runs). A body is
+# Inline awk (the shared heredoc lexer, _MASKHEREDOC_AWK, is defined further
+# down this file, after this straight-line check runs), with _ESCAPE_AWK
+# prepended for its bs_escaped() escape-parity helper (#1114). A body is
 # blanked ONLY when ALL hold, so this can only narrow a deny in the clear case:
+#   - the opener is ONE LOGICAL line (#1114): a physical line whose newline is
+#     escaped (an odd run of trailing backslashes) is continued by the next
+#     one — bash removes the pair — so the text there is command, never
+#     heredoc data. `cat <<EOF \` + newline + `| psql` is the same command as
+#     `cat <<EOF | psql`, so every check below reads the joined line and the
+#     body range starts AFTER the last continued physical line. Blanking from
+#     the opener's own line plus one masked that continuation out of the scan
+#     and allowed a client named on it, and the body fed to it;
 #   - nothing is chained after the heredoc marker on the opener line: no `|`,
 #     `;`, `&&`, `||` or `&` (fd dups like `2>&1` excepted) — `cat <<EOF | duckdb`
 #     pipes the body into an arbitrary, unlisted client, so any onward command
@@ -6478,7 +6487,7 @@ SQL_DDL_PATTERN='DROP DATABASE|DROP TABLE|DROP SCHEMA|TRUNCATE TABLE'
 # (`cat > x.sql <<EOF ... EOF` followed by `psql -f x.sql`) is allowed; this
 # mask must not be read as covering that case.
 _sql_scan_mask_heredocs() {
-    printf '%s' "$1" | awk '
+    printf '%s' "$1" | awk "$_ESCAPE_AWK"'
     { lines[NR] = $0 }
     END {
         nl = NR
@@ -6486,6 +6495,17 @@ _sql_scan_mask_heredocs() {
             line = lines[i]
             p = index(line, "<<")
             if (p == 0 || substr(line, p + 2, 1) == "<") continue
+            # Join the continued opener (#1114). bs_escaped(line, len + 1)
+            # asks the escape-parity question at the newline byte, the same
+            # rule ml_segment() applies there; only the ONE escaped backslash
+            # bash removes is dropped per join, so an even run stays literal
+            # and ends the logical line.
+            e = i
+            while (e < nl && bs_escaped(lines[e], length(lines[e]) + 1)) {
+                sub(/\\$/, "", line)
+                e++
+                line = line lines[e]
+            }
             rest = substr(line, p + 2)
             sub(/^-/, "", rest); sub(/^[ \t]+/, "", rest)
             sub(/^["\047]/, "", rest)
@@ -6500,16 +6520,16 @@ _sql_scan_mask_heredocs() {
             if (before !~ /^[ \t]*(cat|tee|gh|git)([ \t]|$)/) continue
             if (line ~ /(^|[^A-Za-z0-9_.-])(psql|mysql|sqlite3|wrangler|turso|bash|zsh|sh|dash|ksh|python[0-9.]*|perl|ruby|node|xargs|eval|source)([ \t;&|)]|$)/) continue
             closeat = 0
-            for (j = i + 1; j <= nl; j++) {
+            for (j = e + 1; j <= nl; j++) {
                 t = lines[j]; sub(/^\t+/, "", t)
                 if (t == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
             live = 0
-            for (j = i + 1; j < closeat; j++)
+            for (j = e + 1; j < closeat; j++)
                 if (index(lines[j], "$(") || index(lines[j], "`")) live = 1
             if (live) continue
-            for (j = i + 1; j < closeat; j++) lines[j] = ""
+            for (j = e + 1; j < closeat; j++) lines[j] = ""
             i = closeat
         }
         out = lines[1]
