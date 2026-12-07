@@ -127,7 +127,9 @@ fi
 # direct diff answers the question this check actually cares about ("does
 # applying head's changes touch the installed surface without touching
 # VERSION") without requiring ancestry.
-CHANGED_FILES="$(git diff --name-only "$BASE" "$HEAD" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+# --no-renames: a rename is a delete plus an add, so the old name stays a path
+# of its own and the commit that edited it is still held to it (#1091).
+CHANGED_FILES="$(git diff --no-renames --name-only "$BASE" "$HEAD" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
 
 if [[ -z "$CHANGED_FILES" ]]; then
   echo "check-installed-surface-version-bump: OK — no installed-surface changes in this diff."
@@ -175,55 +177,37 @@ list_has() {
   [[ "$nl$1$nl" == *"$nl$2$nl"* ]]
 }
 
-# merge_own_paths <merge-sha> <parent> <parent>
-#
-# Prints the watched paths a two-parent merge changed itself: its version of
-# the path differs from both parents AND from what mechanically re-merging the
-# parents gives. A clean merge -- even one that interleaves both sides' edits
-# in the same file, which is what a merge queue does to neighbouring PRs --
-# reproduces itself and prints nothing; so does a resolution that takes one
-# parent's whole file. Anything else (new lines, a dropped region, an edit on
-# a path the parents agreed on) is a change the merge commit authored, and it
-# is held to the marker like any other commit. Comparing the trees is what
-# makes this exact: the combined diff (`--cc`) reports a hunk for a clean
-# merge of two nearby edits too, so it cannot tell the two apart.
-merge_own_paths() {
-  local sha="$1" p1="$2" p2="$3"
-  local candidates base f
-  candidates="$(git diff-tree --cc -r --no-commit-id --name-only "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
-  if [[ -z "$candidates" ]]; then
-    return 0
-  fi
-  base="$(git merge-base "$p1" "$p2" 2>/dev/null)" || base=""
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
-    if [[ -z "$base" ]] || ! merge_reproduces "$sha" "$f" "$base" "$p1" "$p2"; then
-      printf '%s\n' "$f"
-    fi
-  done <<<"$candidates"
+# path_entry <rev> <path>: the Git tree entry (mode, type, object id) the path
+# has at <rev>, empty when absent. Comparing entries rather than file bytes is
+# what lets a mode-only change (an added executable bit) register as a change.
+path_entry() {
+  git ls-tree "$1" -- "$2" 2>/dev/null | cut -f1
 }
 
-# merge_reproduces <merge> <path> <merge-base> <parent> <parent>: succeeds when
-# `git merge-file` over the three versions yields exactly the merge's own.
-# A file missing at a revision is taken as empty; a merge git cannot do at all
-# (binary data) fails, and the path is reported as the merge's own change.
+# merge_own_paths <merge-sha> <parent> <parent>
 #
-# This merges text, not trees. A clean merge git only performs through rename
-# detection -- the file renamed on one side and edited on the other -- is not
-# reproduced, so the renamed path is reported as the merge's own change: it
-# asks for a marker or a bump rather than waving the change through.
-merge_reproduces() {
-  local sha="$1" f="$2" base="$3" p1="$4" p2="$5" d same=1
-  d="$(mktemp -d "${TMPDIR:-/tmp}/installed-surface-merge.XXXXXX")" || return 1
-  git show "$p1:$f" >"$d/ours" 2>/dev/null || : >"$d/ours"
-  git show "$base:$f" >"$d/base" 2>/dev/null || : >"$d/base"
-  git show "$p2:$f" >"$d/theirs" 2>/dev/null || : >"$d/theirs"
-  git show "$sha:$f" >"$d/actual" 2>/dev/null || : >"$d/actual"
-  # The exit status only counts conflicts; what matters is the merged text.
-  git merge-file -p -q "$d/ours" "$d/base" "$d/theirs" >"$d/merged" 2>/dev/null || true
-  cmp -s "$d/merged" "$d/actual" && same=0
-  rm -rf "$d"
-  return "$same"
+# Prints the watched paths a two-parent merge changed itself: its tree entry
+# differs from the tree Git's own merge of the two parents produces
+# (`git merge-tree --write-tree`). A clean merge -- including one that
+# interleaves both sides' edits in one file, which is what a merge queue does
+# to neighbouring PRs, or one that follows a rename through rename detection --
+# reproduces itself and prints nothing. Anything else (new lines, a dropped
+# region, a changed mode, a resolved conflict, an edit on a path the parents
+# agreed on) is a change the merge commit authored, and it is held to the
+# marker like any other commit. A Git too old to write the merge tree cannot
+# say what a clean merge would be, so every watched path the merge differs
+# from its first parent on is reported: a marker or a bump is asked for rather
+# than the change waved through.
+merge_own_paths() {
+  local sha="$1" p1="$2" p2="$3" mtree
+  # Exit 1 means conflicts; the tree id on the first line is still the
+  # conflicted merge, which the resolution then differs from.
+  mtree="$(git merge-tree --write-tree "$p1" "$p2" 2>/dev/null | head -n1)" || mtree=""
+  if [[ ! "$mtree" =~ ^[0-9a-f]{40,64}$ ]]; then
+    git diff-tree --no-renames -r --no-commit-id --name-only "$p1" "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true
+    return 0
+  fi
+  git diff-tree --no-renames -r --no-commit-id --name-only "$mtree" "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true
 }
 
 if [[ -n "${PR_BODY:-}" ]] && grep -qF "$MARKER" <<<"$PR_BODY"; then
@@ -254,6 +238,37 @@ if ! RANGE="$(git rev-list --parents --reverse "${BASE}..${HEAD}" 2>/dev/null)";
   RANGE=""
 fi
 
+# Coverage is only established over a complete history. A parentless commit in
+# the range is a shallow boundary (or an unrelated root): the commits before it
+# are unknown, so a later marked commit must not be taken as vouching for the
+# file when an unseen one edited it. No merge base between the two refs says
+# the same. Either way nothing is attributed, and every change is reported.
+MERGE_BASE="$(git merge-base "$BASE" "$HEAD" 2>/dev/null || true)"
+if [[ -z "$MERGE_BASE" ]]; then
+  RANGE=""
+elif [[ -n "$RANGE" ]]; then
+  while read -r sha parents; do
+    if [[ -z "$parents" ]]; then
+      RANGE=""
+      break
+    fi
+  done <<<"$RANGE"
+fi
+
+# A path the base branch moved on since the head forked is not attributable:
+# base..head shows that movement in reverse, which no commit of the head made,
+# and a topic that edited the path and undid it leaves the movement as the
+# whole difference. Merge the base into the head to settle it.
+BASE_MOVED=$'\n'
+if [[ -n "$MERGE_BASE" ]]; then
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    if [[ "$(path_entry "$BASE" "$f")" != "$(path_entry "$MERGE_BASE" "$f")" ]]; then
+      BASE_MOVED+="$f"$'\n'
+    fi
+  done <<<"$CHANGED_FILES"
+fi
+
 while read -r sha parents; do
   [[ -z "$sha" ]] && continue
 
@@ -265,13 +280,13 @@ while read -r sha parents; do
     else
       # An octopus merge has no single mechanical merge to compare against:
       # hold it to every watched path it changed relative to all parents.
-      touched="$(git diff-tree --cc -r --no-commit-id --name-only "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+      touched="$(git diff-tree --cc --no-renames -r --no-commit-id --name-only "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
     fi
   else
     # Ordinary commit: what it changed relative to its parent. A parentless
     # commit (a shallow boundary, or a root) can vouch for nothing -- diff-tree
     # lists no changes for it without --root -- so its files stay unattributed.
-    touched="$(git diff-tree --no-commit-id --name-only -r "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
+    touched="$(git diff-tree --no-renames --no-commit-id --name-only -r "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true)"
   fi
 
   # Only what is still changed between base and head counts: a watched edit
@@ -279,7 +294,7 @@ while read -r sha parents; do
   touched_final=""
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
-    if list_has "$CHANGED_FILES" "$f"; then
+    if list_has "$CHANGED_FILES" "$f" && ! list_has "$BASE_MOVED" "$f"; then
       touched_final+="$f"$'\n'
       ATTRIBUTED+="$f"$'\n'
     fi

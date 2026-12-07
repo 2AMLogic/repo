@@ -607,6 +607,109 @@ assert_contains "netted-out pass counts only the commit that made a kept change"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- case 28: a rename keeps the history of the name it replaced --"
+# ---------------------------------------------------------------------------
+# An unmarked commit edits lib/old.txt; a marked commit renames it, edit intact.
+make_fixture
+mkdir -p "$REPO/lib"
+printf 'orig line one\norig line two\norig line three\n' > "$REPO/lib/old.txt"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "add lib/old.txt"
+git -C "$REPO" tag -f base >/dev/null
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/old.txt" "unmarked installed edit" "fix: edit old.txt"
+git -C "$REPO" mv lib/old.txt lib/new.txt
+git -C "$REPO" commit -q -m "refactor: rename
+
+$MARKER"
+run_gate base topic ''
+assert_eq "an unmarked edit to a renamed file is not hidden by the marked rename" "1" "$RC"
+assert_contains "rename failure names the old path" "$OUT" "lib/old.txt"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 29: a mode change in a merge is the merge's own change --"
+# ---------------------------------------------------------------------------
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "marked edit" "doc: marked edit" marked
+git -C "$REPO" checkout -q main
+commit_line "README.md" "main side" "docs: readme"
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge -q --no-ff --no-commit main >/dev/null 2>&1
+chmod +x "$REPO/commands/repo/foo.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "Merge main into topic"
+run_gate main topic ''
+assert_eq "an unmarked merge that adds the executable bit exits 1" "1" "$RC"
+assert_contains "mode failure names the merge commit" "$OUT" "$(short_sha topic)"
+assert_contains "mode failure names the file" "$OUT" "commands/repo/foo.md"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 30: edits that net to zero do not vouch for the base's own change --"
+# ---------------------------------------------------------------------------
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "temporary" "doc: temporary" marked
+git -C "$REPO" revert --no-edit HEAD >/dev/null 2>&1
+git -C "$REPO" commit -q --amend -m "revert temporary
+
+$MARKER"
+git -C "$REPO" checkout -q main
+commit_line "commands/repo/foo.md" "main-only line" "doc: main-only line"
+git -C "$REPO" checkout -q topic
+run_gate main topic ''
+assert_eq "a net-zero topic over a base-side edit exits 1" "1" "$RC"
+assert_contains "net-zero failure reports the path as unattributed" "$OUT" "could not be attributed"
+assert_contains "net-zero failure names the file" "$OUT" "commands/repo/foo.md"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 31: shallow history cannot establish coverage --"
+# ---------------------------------------------------------------------------
+# An unmarked edit, then a marked edit to the same file. In a depth-2 clone
+# the unmarked commit is the shallow boundary, so the marked one must not be taken as
+# covering the whole change.
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "unmarked" "fix: unmarked edit"
+commit_line "commands/repo/foo.md" "marked" "doc: marked edit" marked
+run_gate base topic ''
+assert_eq "full history: unmarked then marked edit to one file exits 1" "1" "$RC"
+SHALLOW="$WORKDIR/shallow"
+rm -rf "$SHALLOW"
+git clone -q --depth 2 "file://$REPO" -b topic "$SHALLOW" 2>/dev/null
+git -C "$SHALLOW" fetch -q --depth 1 origin "refs/tags/base:refs/tags/base" 2>/dev/null
+RC=0
+OUT="$(cd "$SHALLOW" && PR_BODY="" "$SCRIPT" --base base --head HEAD 2>&1)" || RC=$?
+assert_eq "shallow history with the same edits exits 1" "1" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 32: a clean merge that follows a rename is not the merge's own change --"
+# ---------------------------------------------------------------------------
+make_fixture
+mkdir -p "$REPO/lib"
+printf 'l1\nl2\nl3\n' > "$REPO/lib/old.txt"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "add lib/old.txt"
+git -C "$REPO" tag -f base >/dev/null
+git -C "$REPO" checkout -q -b topic
+git -C "$REPO" mv lib/old.txt lib/new.txt
+git -C "$REPO" commit -q -m "refactor: rename
+
+$MARKER"
+git -C "$REPO" checkout -q main
+printf 'l1\nl2\nl3\nmain\n' > "$REPO/lib/old.txt"
+git -C "$REPO" commit -q -am "fix: main edits the old name"
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge -q --no-edit main >/dev/null 2>&1
+run_gate main topic ''
+assert_eq "a clean merge across a rename and an old-name edit exits 0" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
