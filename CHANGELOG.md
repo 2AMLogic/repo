@@ -4,7 +4,7 @@
 
 ## 0.27.17 (2026-12-06)
 
-- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes indexed-array shifts from heredocs inside command substitutions. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes indexed-array shifts from heredocs inside command substitutions. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner. A quoted operator, a substitution that starts with a subshell, and an escaped apostrophe in an earlier ANSI-C quoted argument are read as the shell reads them (#1023).
 
 ## 0.27.16 (2026-12-06)
 

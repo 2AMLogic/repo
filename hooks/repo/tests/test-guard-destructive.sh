@@ -11346,6 +11346,16 @@ _wtc1023_read 'process substitution in a delimiter' 'cat <<pre<(printf tag)' 'pr
 _wtc1023_read 'complex substitution in a delimiter' "cat <<pre\$(printf 'a b')" '' 0
 _wtc1023_read 'backslash before a backquote in double quotes' 'cat <<"E\`"' 'E`' 1
 
+# Review round 3: quote state of the operator, subshell-first substitutions,
+# and an escaped apostrophe in an earlier ANSI-C quoted argument.
+_wtc1023_read 'backslash spelling inside single quotes is text' "echo '<<\\EOF'" '' 0
+_wtc1023_read 'quoted spelling inside double quotes is text' 'echo "<<'"'"'EOF'"'"'"' '' 0
+_wtc1023_read 'backslash opener inside a quoted substitution is real' 'echo "$(cat <<\EOF' EOF 1
+_wtc1023_read 'quoted opener inside a quoted substitution is real' "echo \"\$(cat <<'EOF'" EOF 1
+_wtc1023_read 'substitution starting with a subshell keeps its heredoc' 'echo $((echo first); cat <<EOF' EOF 0
+_wtc1023_read 'arithmetic with grouping stays arithmetic' 'echo $(( (1+2) << 3 ))' '' 0
+_wtc1023_read 'ANSI-C escaped apostrophe keeps quote state' "$(printf 'echo $%sit\\%ss%s\ncat <<3' "'" "'" "'")" 3 0
+
 # On a whole input, mask just the line read by cat. Bash evaluates the
 # surrounding shift to 8. The line containing 3 must not terminate a heredoc.
 _wtc1023_expr=$'n=$(( $(cat <<EOF\n1\nEOF\n) << 3 ))\nprintf "%s\\n" "$n"\nexit 0\n3'

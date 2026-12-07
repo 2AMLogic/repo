@@ -9370,6 +9370,29 @@ function _hd_line_end(line) {
 function _hd_assignment_name(prefix) {
     return prefix ~ /^[ \t]*((if|then|elif|else|while|until|do|!|[{]|[a-zA-Z_][a-zA-Z_0-9]*=[^ \t;&|()]*)[ \t]+)*[a-zA-Z_][a-zA-Z_0-9]*$/
 }
+# After `((` (or `$((`), is this arithmetic? Bash tries arithmetic first and
+# falls back to a command substitution or subshell when the closer is not an
+# adjacent `))`. Scan to the first unmatched `)`: arithmetic when another `)`
+# follows it directly. A line that ends first is undecided and stays arithmetic,
+# which masks nothing.
+function _hd_arith_open(line, k,   n, depth, c, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = length(line)
+    for (depth = 0; k <= n; k++) {
+        c = substr(line, k, 1)
+        if (c == "\\") k++
+        else if (c == SQ || c == DQ) {
+            for (k++; k <= n && substr(line, k, 1) != c; k++)
+                if (c == DQ && substr(line, k, 1) == "\\") k++
+        } else if (c == "(") depth++
+        else if (c == ")") {
+            if (depth > 0) depth--
+            else return substr(line, k + 1, 1) == ")"
+        }
+    }
+    return 1
+}
 function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -9386,7 +9409,12 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
         nc = substr(line, j + 1, 1)
         top = substr(stk, length(stk), 1)
         t = tolower(top)
-        if (q == SQ) {
+        if (q == "A") {
+            # ANSI-C quoting ($'...'): a backslash escapes the next byte,
+            # including an apostrophe, which therefore does not close it.
+            if (c == "\\") j++
+            else if (c == SQ) q = ""
+        } else if (q == SQ) {
             if (c == SQ) q = ""
         } else if (c == "\\") {
             # Backslash-newline joins words and preserves command position.
@@ -9401,11 +9429,14 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             }
             prev = "x"
             continue
+        } else if (c == SQ && q == "" && prev == "$") {
+            q = "A"
         } else if (c == DQ || (c == SQ && q == "")) {
             q = (q == "") ? c : ""
         } else if (c == "$" && nc == "(") {
             if (substr(line, j + 2, 1) == "(") {
-                stk = stk (q == DQ ? "Aa" : "aa")
+                if (_hd_arith_open(line, j + 3)) stk = stk (q == DQ ? "Aa" : "aa")
+                else stk = stk (q == DQ ? "Pg" : "pg")
                 j += 2
             } else {
                 stk = stk (q == DQ ? "P" : "p")
@@ -9439,7 +9470,7 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             }
             if (c == "(") {
                 if (t == "a" || t == "b") stk = stk "a"
-                else if (nc == "(" && _hd_wordstart(prev)) { stk = stk "aa"; j++ }
+                else if (nc == "(" && _hd_wordstart(prev)) { stk = stk (_hd_arith_open(line, j + 2) ? "aa" : "gg"); j++ }
                 else if (prev == "=" && _hd_assignment_name(prefix substr(line, start, j - 1 - start))) stk = stk "v"
                 else stk = stk "g"
                 prefix = ""; start = j + 1
@@ -9536,7 +9567,9 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
         }
         j++
     }
-    if (w == "" || (!quoted && w ~ /^[0-9]/ && HD_QUOTE != "")) return ""
+    # Inside quoted text a quoted or numeric word is not a spelling this reader
+    # may trust (it stays a plain word only, as before #1023).
+    if (w == "" || ((quoted || w ~ /^[0-9]/) && HD_QUOTE != "")) return ""
     HEREDOC_DELIM_QUOTED = quoted + 0
     return w
 }
