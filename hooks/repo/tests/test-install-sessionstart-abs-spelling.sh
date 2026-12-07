@@ -190,37 +190,28 @@ echo "-- the rewrite changes our command and nothing else --"
 
 T="$(new_target "preserve")"
 ABS="$T/$REL"
+# Seed a recognized foreign guard so PreToolUse already needs no install-time edit.
 jq -n --arg a "$ABS" --arg q "\"$ABS\"" --arg mine "/usr/local/bin/mine.sh" --arg also "/usr/local/bin/also-mine.sh" '{
     "$schema": "https://example.com/settings.schema.json",
     permissions: {allow: ["Bash(git status:*)"]},
     hooks: {
-      PreToolUse: [{matcher: "Bash", hooks: [{type: "command", command: "/usr/local/bin/guard.sh"}]}],
+      PreToolUse: [{matcher: "Bash", hooks: [{type: "command", command: "/usr/local/bin/guard-destructive.sh"}]}],
       SessionStart: [
         {matcher: "clear",    hooks: [{type: "command", command: $mine}]},
         {matcher: "startup",  hooks: [{type: "command", command: "/usr/local/bin/before.sh"},
                                       {type: "command", command: $a},
                                       {type: "command", command: "/usr/local/bin/after.sh"}]},
         {matcher: "resume",   hooks: [{type: "command", command: $q},
-                                      {type: "command", command: $also}]},
-      ],
-    }}' >"$T/$SETTINGS"
-run_install "$T"
+                                      {type: "command", command: $also}]}
+      ]
+    }}' >"$T/$SETTINGS" || exit 1
 # The whole file, as one compact document: only the two owned commands differ
 # from the seeded one.
-EXPECTED="$(jq -nc --arg canon "$CANON" --arg mine "/usr/local/bin/mine.sh" --arg also "/usr/local/bin/also-mine.sh" '{
-    "$schema": "https://example.com/settings.schema.json",
-    permissions: {allow: ["Bash(git status:*)"]},
-    hooks: {
-      PreToolUse: [{matcher: "Bash", hooks: [{type: "command", command: "/usr/local/bin/guard.sh"}]}],
-      SessionStart: [
-        {matcher: "clear",    hooks: [{type: "command", command: $mine}]},
-        {matcher: "startup",  hooks: [{type: "command", command: "/usr/local/bin/before.sh"},
-                                      {type: "command", command: $canon},
-                                      {type: "command", command: "/usr/local/bin/after.sh"}]},
-        {matcher: "resume",   hooks: [{type: "command", command: $canon},
-                                      {type: "command", command: $also}]},
-      ],
-    }}')"
+EXPECTED="$(jq -ce --arg canon "$CANON" '
+    .hooks.SessionStart[1].hooks[1].command = $canon |
+    .hooks.SessionStart[2].hooks[0].command = $canon
+' "$T/$SETTINGS")" || exit 1
+run_install "$T"
 assert_eq "preserve: entry order, sibling hooks, other events and other keys are intact" \
     "$EXPECTED" "$(jq -c . "$T/$SETTINGS")"
 
