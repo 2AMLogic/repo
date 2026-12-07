@@ -5663,6 +5663,154 @@ assert_deny_reason_matches "issue #917 safety: the deny names the file, not the 
     "tee ./f917.md <<'BODY'${_HD917}BODY" \
     "write to '[^']*/f917\\.md' resolves to the main repository checkout" "$WTC_MAIN"
 
+# ---- Issue #1115: a quote left open at the end of the opener line continues
+# ---- the LOGICAL opener line. Bash reads on until the quote closes and the
+# ---- heredoc body starts only after that, so a write idiom after the closing
+# ---- quote is live code. mask_heredoc_bodies_selective() used to start the
+# ---- masked body on the physical line after the opener and blanked it, so
+# ---- every multiline shape below was ALLOWED from the worktree while the
+# ---- single-line control denied. The body now starts after the logical opener
+# ---- line (_hd_logical_line_end(): bash quote and escape rules, including a
+# ---- backslash-continued opener, #1080).
+_NL1115=$'\n'
+_BODY1115="${_NL1115}body text${_NL1115}EOF"
+_CP1115="cp /tmp/src.txt"
+assert_deny_tag "issue #1115 control: the same command on one physical line denies" \
+    "cat <<EOF \"arg\"; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a double-quoted argument spanning lines, then a redirect into main denies" \
+    "cat <<EOF \"arg${_NL1115}\"; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a single-quoted argument spanning lines, then a redirect into main denies" \
+    "cat <<'EOF' 'arg${_NL1115}'; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a three-line single-quoted argument with a literal backslash denies" \
+    "cat <<'EOF' 'arg${_NL1115}x\\${_NL1115}y'; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1115: a three-line double-quoted argument denies" \
+    "cat <<EOF \"arg${_NL1115}more${_NL1115}\"; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1115: the write idiom after the closing quote may follow && instead of ;" \
+    "cat <<EOF \"arg${_NL1115}more\" && echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a redirect attached after the closing quote denies" \
+    "cat <<EOF \"arg${_NL1115}\" > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: an unquoted-delimiter opener spanning lines is masked no earlier" \
+    "cat <<EOF 'arg${_NL1115}'; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a single quote inside the spanning double-quoted argument is not a close" \
+    "cat <<EOF \"it's${_NL1115}fine\"; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: an escaped double quote inside the spanning argument is not a close" \
+    "cat <<EOF \"a\\\"b${_NL1115}c\"; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a backslash-newline inside the open double quote keeps the opener going" \
+    "cat <<EOF \"arg\\${_NL1115}more\"; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a quoted argument opened on a backslash-continued opener line" \
+    "cat <<EOF 'a'\\${_NL1115}\"b\"; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a cp after the closing quote denies" \
+    "cat <<EOF \"arg${_NL1115}\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+# The backslash-continued opener (#1080) goes through the same boundary.
+assert_deny_tag "issue #1080 shape: a backslash-continued opener carrying a cp into main denies" \
+    "cat <<EOF \\${_NL1115}&& $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1080 shape: a backslash-continued opener carrying a redirect into main denies" \
+    "cat <<EOF \\${_NL1115}&& echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1080 shape: a two-line continuation carrying a cp into main denies" \
+    "cat <<EOF \\${_NL1115}&& echo a\\${_NL1115}&& $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" \
+    "worktree-write-confinement"
+# Each deny names the destination the shell really writes -- the one the
+# single-line control names -- never the opener, a continuation or a body line.
+wtc1115_deny_target() {
+    local out
+    out=$(make_input "$1" "$WTC_WT" | "$GUARD" 2>&1) || true
+    echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null \
+        | sed -n "s/^BLOCKED: Bash-tool write to '\([^']*\)' resolves to the main repository checkout.*/\1/p"
+}
+_w1115_rows=(
+    "cat <<EOF \"arg\"; echo x > $WTC_MAIN/e.sh${_BODY1115}"
+    "cat <<EOF \"arg${_NL1115}\"; echo x > $WTC_MAIN/e.sh${_BODY1115}"
+    "cat <<'EOF' 'arg${_NL1115}'; echo x > $WTC_MAIN/e.sh${_BODY1115}"
+    "cat <<'EOF' 'arg${_NL1115}x\\${_NL1115}y'; echo x > $WTC_MAIN/e.sh${_BODY1115}"
+    "cat <<EOF \\${_NL1115}&& echo a\\${_NL1115}&& $_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+)
+_w1115_got=""
+for _c1115 in "${_w1115_rows[@]}"; do
+    _w1115_got+="$(wtc1115_deny_target "$_c1115")${_NL1115}"
+done
+_w1115_want=""
+for _c1115 in "${_w1115_rows[@]}"; do
+    _w1115_want+="$WTC_MAIN/e.sh${_NL1115}"
+done
+TOTAL=$((TOTAL + 1))
+if [[ "$_w1115_got" == "$_w1115_want" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: issue #1115: the control and every continued opener name the same destination"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: issue #1115: the control and every continued opener name the same destination"
+    echo -e "       Expected: '$WTC_MAIN/e.sh' from all ${#_w1115_rows[@]} commands"
+    echo -e "       Got: $(printf '%s' "$_w1115_got" | tr '\n' '~')"
+fi
+# Data stays data. A write idiom INSIDE the spanning argument is quoted text;
+# the body still begins right after the logical opener ends; and a write that
+# stays inside the worktree allows.
+assert_allow "issue #1115: a write idiom inside the spanning double-quoted argument is data" \
+    "cat <<EOF \"arg${_NL1115}echo x > $WTC_MAIN/e.sh${_NL1115}\"${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: a write idiom inside the spanning single-quoted argument is data" \
+    "cat <<'EOF' 'arg${_NL1115}echo x > $WTC_MAIN/e.sh${_NL1115}'${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: a write idiom on the first body line after the logical opener ends is data" \
+    "cat <<EOF \"arg${_NL1115}more\"${_NL1115}echo x > $WTC_MAIN/e.sh${_NL1115}EOF" "$WTC_WT"
+assert_allow "issue #1115: a write idiom on the first body line after a quoted-delimiter opener ends is data" \
+    "cat <<'EOF' 'arg${_NL1115}more'${_NL1115}echo x > $WTC_MAIN/e.sh${_NL1115}EOF" "$WTC_WT"
+assert_allow "issue #1115: a write idiom on a body line after a backslash-continued opener is data" \
+    "cat <<EOF \\${_NL1115}&& $_CP1115 $WTC_WT/f1115${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}EOF" "$WTC_WT"
+assert_allow "issue #1115: a write confined to the worktree after the closing quote allows" \
+    "cat <<EOF \"arg${_NL1115}\"; echo x > $WTC_WT/f1115.sh${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: a continued opener whose continuation writes inside the worktree allows" \
+    "cat <<EOF \\${_NL1115}&& $_CP1115 $WTC_WT/f1115${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: an escaped backslash before the newline does not continue the opener" \
+    "cat <<EOF \\\\${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}EOF" "$WTC_WT"
+# Bash quote rules, in the direction that would otherwise DENY: a backslash
+# inside single quotes is an ordinary byte, so the quote right after it closes
+# and the body starts on the next line. A comment runs to the physical newline,
+# so neither a backslash nor a quote inside it continues the opener.
+assert_allow "issue #1115: a literal backslash inside single quotes does not keep the quote open" \
+    "cat <<EOF 'a\\'${_NL1115}'; echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: a comment ending in a backslash does not continue the opener" \
+    "cat <<EOF # note \\${_NL1115}echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: a quote opened inside a comment does not continue the opener" \
+    "cat <<EOF # \"note${_NL1115}echo x > $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT"
+# The premise of every row above, made mechanical rather than a claim in a
+# comment: real bash runs the cp named after the closing quote of a spanning
+# argument (and the one on a backslash-continued opener line), and does not
+# run one inside the argument, on the line after a single quote closed by a
+# literal backslash, on a body line -- even in the same command as a live cp
+# -- or after a comment. cat and cp are stubbed in a child shell, so nothing
+# is read or copied.
+shell_cp_calls1115() {
+    bash -c '
+        cat() { :; }
+        cp() { printf "CP %s\n" "$*"; }
+        eval "$1"
+    ' _ "$1" 2>/dev/null | sed -n "s/^CP //p"
+}
+_w1115_live="/tmp/src.txt $WTC_MAIN/e.sh"
+_w1115_got="$(
+    shell_cp_calls1115 "cat <<EOF \"arg${_NL1115}\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+    shell_cp_calls1115 "cat <<'EOF' 'arg${_NL1115}x\\${_NL1115}y'; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+    shell_cp_calls1115 "cat <<EOF \\${_NL1115}&& echo a\\${_NL1115}&& $_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+    shell_cp_calls1115 "cat <<EOF \"arg${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}\"${_NL1115}$_CP1115 $WTC_WT/f1115${_NL1115}EOF"
+    shell_cp_calls1115 "cat <<EOF \"arg${_NL1115}\"; $_CP1115 $WTC_WT/f1115${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}EOF"
+    shell_cp_calls1115 "cat <<EOF 'a\\'${_NL1115}'; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+    shell_cp_calls1115 "cat <<EOF # note \\${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+)"
+_w1115_want="$_w1115_live${_NL1115}$_w1115_live${_NL1115}$_w1115_live${_NL1115}/tmp/src.txt $WTC_WT/f1115"
+TOTAL=$((TOTAL + 1))
+if [[ "$_w1115_got" == "$_w1115_want" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: issue #1115: the shell runs the cp after the closing quote and none of the data ones"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: issue #1115: the shell runs the cp after the closing quote and none of the data ones"
+    echo -e "       Expected: $(printf '%s' "$_w1115_want" | tr '\n' '~')"
+    echo -e "       Got: $(printf '%s' "$_w1115_got" | tr '\n' '~')"
+fi
+unset -f wtc1115_deny_target shell_cp_calls1115
+unset _NL1115 _BODY1115 _CP1115 _w1115_rows _c1115 _w1115_got _w1115_want _w1115_live
+
 # ---- Issue #932: an opener GLUED to the end of a real operand
 # ---- (`cp /tmp/src.txt <main><<'EOF'`) hid that operand. Bash runs that as
 # ---- `cp /tmp/src.txt <main>` with a heredoc on stdin -- a write into the
