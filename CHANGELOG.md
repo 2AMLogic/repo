@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.28.1 (2026-12-07)
+## 0.28.2 (2026-12-07)
 
 - **The guard no longer denies an inert heredoc body behind an assignment-prefixed sink (#949).** The guard selects the scan mode from the command receiving the heredoc and follows its output pipeline. Separate commands on the same line can use another interpreter without changing that choice. A shell or ambiguous receiver keeps the body visible to the shell scan.
+
+## 0.28.1 (2026-12-07)
+
+- **The Rust guard engine pin moves to loom-guard 0.1.1 (2AMLogic/loom#17177).** `install.sh --guard-engine=rust` now downloads loom-guard 0.1.1, whose fix judges a command that follows a block nested past the parser's 200-level cap (2AMLogic/loom-guard#5); 0.1.0 judged only the text before the too-deep construct and allowed everything after it. `lib/guard-engine.sh` pins the version and the three per-target archive digests, copied from the release's `SHA256SUMS` and checked against GitHub's asset digests and a local hash of each archive. A consumer that installed 0.1.0 gets 0.1.1 by re-running `install.sh --guard-engine=rust`.
 
 ## 0.28.0 (2026-12-07)
 
