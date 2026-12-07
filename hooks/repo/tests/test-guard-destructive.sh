@@ -10456,26 +10456,30 @@ _rt_words=$(awk '
     /^    function pcm_parens\(/,/^    }$/ { print }
 ' "$GUARD")
 _rt_visit() {
-    awk "$_rt_words"'
+    TOTAL=$((TOTAL + 1))
+    if RT_BODY="$1" RT_SUBSHELL="${2:-($1)}" awk "$_rt_words"'
         function shell_substitution(inner, depth) { visits++; body = inner; return "VISITED" }
-        BEGIN { SQ = sprintf("%c", 39); DQ = sprintf("%c", 34) }
-        {
-            result = shell_extract_subst("printf %s " DQ "$(" $0 ")" DQ, 0)
-            if (visits != 1 || body != $0 || result != "printf %s " DQ "VISITED" DQ) exit 1
-            pcm_parens("(" $0 ")", 1)
+        BEGIN {
+            SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+            expected = ENVIRON["RT_BODY"]
+            result = shell_extract_subst("printf %s " DQ "$(" expected ")" DQ, 0)
+            if (visits != 1 || body != expected || result != "printf %s " DQ "VISITED" DQ) {
+                print "       callback visits:", visits + 0, "body:", body
+                exit 1
+            }
+            pcm_parens(ENVIRON["RT_SUBSHELL"], 1)
             if (PCM_PO != 1 || PCM_PC != 1) {
                 print "       structural parentheses counted:", PCM_PO + 0, PCM_PC + 0
                 exit 1
             }
-        }' <<< "$1"
+        }'; then
+        PASS=$((PASS + 1)); printf '  PASS: scanned the complete body of %s\n' "$1"
+    else
+        FAIL=$((FAIL + 1)); printf '  FAIL: substitution or subshell boundary in %s\n' "$1"
+    fi
 }
 while IFS= read -r _rt_body; do
-    TOTAL=$((TOTAL + 1))
-    if _rt_visit "$_rt_body"; then
-        PASS=$((PASS + 1)); printf '  PASS: scanned the complete body of %s\n' "$_rt_body"
-    else
-        FAIL=$((FAIL + 1)); printf '  FAIL: substitution or subshell boundary in %s\n' "$_rt_body"
-    fi
+    _rt_visit "$_rt_body"
 done <<'BRACE_BODIES'
 printf %s '${'
 printf %s $${
@@ -10488,7 +10492,30 @@ printf %s "${x:-$(printf %s $${)}"
 printf %s "${x:-$(printf %s '${')}"
 if false; then printf %s "$${"; fi; printf %s ok
 if false; then printf %s ${x:-$${}; fi; printf %s ok
+printf %s hello#world \#hello " #hello" ''#hello word\ #hello
+printf %s ${x:-hello #world} ${#x} ${x#hello}
+printf %s $(printf %s hello)#world
+printf %s <(printf %s hello)#world
 BRACE_BODIES
+
+# Keep physical newlines in the expected callback text. The structural scan
+# sees a subshell containing the complete substitution.
+for _rt_body in \
+    "printf %s \${greeting:-hello} # user's greeting
+printf %s world" \
+    "# a ) before the first command
+printf %s hello" \
+    "printf %s before; (printf %s hello)# user's greeting
+printf %s world" \
+    'printf %s hello;# a quote " after an operator
+printf %s world' \
+    'printf %s \
+# a continued word boundary with a )
+printf %s world' \
+    'printf %s hello\
+#world'; do
+    _rt_visit "$_rt_body" "(\$( $_rt_body))"
+done
 unset -f _rt_visit
 unset _rt_body _rt_words
 

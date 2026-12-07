@@ -10221,16 +10221,15 @@ function shell_unquote(tok,   out, i, n, c, q) {
 }
 
 # Keep the existing paren count for ordinary bodies (#1007). On the first
-# possible braced expansion, re-read this body with its own quoting context:
-# a literal ${ takes no matching brace. Reuse the character array across
-# substitutions in this input.
+# possible braced expansion or comment, re-read this body with its own quote
+# and word boundaries. Reuse the character array across substitutions.
 function shell_body_end(s, i, C,   n, j, c, dep) {
     n = length(s); dep = 1
     for (j = i; j <= n; j++) {
         c = substr(s, j, 1)
         if (c == "(") dep++
         else if (c == ")") { if (--dep == 0) return j }
-        else if (c == "$" && substr(s, j + 1, 1) == "{") {
+        else if (c == "#" || (c == "$" && substr(s, j + 1, 1) == "{")) {
             if (!(1 in C)) split(s, C, "")
             return shell_span_end(C, n, i, ")")
         }
@@ -10347,8 +10346,8 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c
 # A bare opening brace is ordinary data. Only a live dollar can open a nested
 # expansion. Return 0 if the span never closes. C is shared with nested walks
 # so every index is in the original input and character lookup is constant time.
-function shell_span_end(C, n, i, end_char,   c, q, depth, nested, j) {
-    q = ""; depth = 1
+function shell_span_end(C, n, i, end_char,   c, q, depth, nested, j, word_start, word_close) {
+    q = ""; depth = 1; word_start = i
     while (i <= n) {
         c = C[i]
         if (end_char == "`") {
@@ -10360,7 +10359,16 @@ function shell_span_end(C, n, i, end_char,   c, q, depth, nested, j) {
             if (c == SQ) q = ""
             i++; continue
         }
-        if (c == "\\") { i += 2; continue }
+        if (c == "\\") {
+            if (i == word_start && C[i + 1] == "\n") word_start = i + 2
+            i += 2; continue
+        }
+        # Only a command body has comments. Leave their bytes in the body
+        # passed to the caller but ignore all delimiters through the newline.
+        if (end_char == ")" && q == "" && c == "#" && i == word_start) {
+            while (i <= n && C[i] != "\n") i++
+            continue
+        }
         if (c == DQ) { q = (q == DQ ? "" : DQ); i++; continue }
         if (q == "" && c == SQ) { q = SQ; i++; continue }
         if (q == "" && c == "$" && C[i + 1] == SQ) { q = "A"; i += 2; continue }
@@ -10371,13 +10379,25 @@ function shell_span_end(C, n, i, end_char,   c, q, depth, nested, j) {
         if (c == "`") { nested = "`"; i++ }
         else if (c == "$" && C[i + 1] == "{") { nested = "}"; i += 2 }
         else if (c == "$" && C[i + 1] == "(") { nested = ")"; i += 2 }
+        else if (end_char == ")" && q == "" && (c == "<" || c == ">") && C[i + 1] == "(") {
+            nested = ")"; i += 2
+        }
         else {
-            if (q == "" && end_char == ")" && c == "(") depth++
+            if (q == "" && end_char == ")" && c ~ /[ \t\n;&|()<>]/) {
+                if (c == "(") depth++
+                # A group ends at an operator; a substitution ends in a word.
+                if (c != ")" || !(depth in word_close)) word_start = i + 1
+                else delete word_close[depth]
+            }
             if (q == "" && c == end_char && --depth == 0) return i
             i++; continue
         }
 
-        if (q == "" && nested == end_char) { depth++; continue }
+        if (q == "" && nested == end_char) {
+            depth++
+            if (nested == ")") { word_close[depth] = 1; word_start = i }
+            continue
+        }
         j = shell_span_end(C, n, i, nested)
         if (j == 0) return 0
         i = j + 1
