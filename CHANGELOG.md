@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.28.1 (2026-12-07)
+## 0.28.2 (2026-12-07)
 
 - **The worktree write-confinement guard now reads a command string passed to `eval` or to `sh` / `bash` / `dash` / `zsh` with `-c` (#976).** `eval "cp /tmp/a <main>/b"`, `bash -c "…"` and `sh -c "…"` reached the write scan as one quoted argument that no write idiom had a command word for, so the payload was never segmented: from a managed worktree the bare `cp` was denied while every interpreter form wrote into the main checkout. The command string is now handed to the same scan in the caller's working directory and variable environment, so it denies and allows exactly as its direct spelling does (same `worktree-write-confinement` tag). Only the command string is read: the positional arguments of `sh -c CMD arg0 args…` stay data. Fail closed where the literal text cannot be reconstructed — an ANSI-C `$'…'` or locale `$"…"` argument and a nest deeper than 32 levels deny as `worktree-write-confinement-opaque-interp`; an option word the walk cannot place makes every remaining argument be read. Still out of scope: a payload assembled at run time (`eval "$CMD"`), a script file, launchers and grammar prefixes in front of the interpreter (`env bash -c`, `then eval …`, `{ …; }`), and the stdin form `echo … | sh`.
+
+## 0.28.1 (2026-12-07)
+
+- **The Rust guard engine pin moves to loom-guard 0.1.1 (2AMLogic/loom#17177).** `install.sh --guard-engine=rust` now downloads loom-guard 0.1.1, whose fix judges a command that follows a block nested past the parser's 200-level cap (2AMLogic/loom-guard#5); 0.1.0 judged only the text before the too-deep construct and allowed everything after it. `lib/guard-engine.sh` pins the version and the three per-target archive digests, copied from the release's `SHA256SUMS` and checked against GitHub's asset digests and a local hash of each archive. A consumer that installed 0.1.0 gets 0.1.1 by re-running `install.sh --guard-engine=rust`.
 
 ## 0.28.0 (2026-12-07)
 
