@@ -54,6 +54,7 @@
 #   guards.gitReadTree           REPO_GUARD_GIT_READ_TREE       LOOM_GUARD_GIT_READ_TREE       ask
 #   guards.engine                REPO_GUARD_ENGINE              —                              bash (rust|shadow: see ENGINE SWITCH)
 #   (loom-guard binary path)     REPO_GUARD_BIN                 —                              <skill>/bin/loom-guard, then PATH
+#   (loom-guard time limit, s)   REPO_GUARD_BIN_TIMEOUT         —                              2
 #   (default-branch seam)        REPO_DEFAULT_BRANCH            LOOM_DEFAULT_BRANCH            resolved from git
 #   worktree.root (config key)   —                              LOOM_WORKTREE_ROOT             <repo>/.loom/worktrees
 #
@@ -430,19 +431,24 @@ _fastpath_tiered_get_array() {
 # ENGINE SWITCH (2AMLogic/loom#17177) — which implementation answers this call.
 #
 #   guards.engine / REPO_GUARD_ENGINE   bash (default) | rust | shadow
-#     rust    the loom-guard binary's output is the answer.
-#     shadow  this bash guard answers; the binary runs too, and a verdict
-#             disagreement is appended to guard-shadow.log beside the decision
-#             log: the verdict pair and the sha256 of the command, never its
-#             text. Off-by-default decision logging does not gate it.
+#     rust    the loom-guard binary's answer is the answer.
+#     shadow  this bash guard answers, in-process, with nothing waiting on the
+#             binary. A detached job runs the binary and a second copy of this
+#             guard, and appends each verdict disagreement to guard-shadow.log
+#             beside the decision log: the verdict pair and the sha256 of the
+#             command, never its text. Off-by-default decision logging does
+#             not gate it.
 #   Binary: the first executable of REPO_GUARD_BIN, <skill>/bin/loom-guard
 #   (install.sh --guard-engine=rust) and loom-guard on PATH.
+#   Time limit: REPO_GUARD_BIN_TIMEOUT seconds (whole number, default 2).
 #
-# No binary, or a binary that exits non-zero, means this bash guard answers:
-# bash stays authoritative until the Rust guard passes shadow mode. With the
-# env unset, the config read is a builtin scan of the same tiers the fast path
-# reads; jq runs only when a tier mentions "engine", so the default path forks
-# nothing new.
+# The binary fails when it exits non-zero, runs past the limit, or prints
+# anything but nothing (allow) or decision JSON whose permissionDecision is
+# ask or deny. A failure is logged to hook-errors.log and this bash guard
+# answers (shadow records it as rust "error"): bash stays authoritative until
+# the Rust guard passes shadow mode. With the env unset, the config read is a
+# builtin scan of the same tiers the fast path reads; jq runs only when a tier
+# mentions "engine", so the default path forks nothing new.
 # =============================================================================
 GUARD_ENGINE="${REPO_GUARD_ENGINE:-}"
 if [[ -z "$GUARD_ENGINE" ]]; then
@@ -457,41 +463,94 @@ if [[ -z "$GUARD_ENGINE" ]]; then
         fi
     done
 fi
+
+# _ge_run <bin> — run the binary on $INPUT under the time limit. Sets _ge_out
+# to its validated output and _ge_err to "" on success, else to why it failed.
+# The limit is perl's alarm, which survives the exec (perl ships with macOS and
+# is essential on Ubuntu), else a background watchdog; both work on bash 3.2.
+# Output goes to a temp file, not a pipe, so a child the binary leaves behind
+# cannot hold this hook open past the limit.
+_ge_run() {
+    local bin="$1" limit="${REPO_GUARD_BIN_TIMEOUT:-2}" rc=0 tmp pid wd
+    _ge_out=""; _ge_err=""
+    [[ "$limit" =~ ^[1-9][0-9]*$ ]] || limit=2
+    tmp=$(mktemp "${TMPDIR:-/tmp}/loom-guard.XXXXXX" 2>/dev/null) || tmp=""
+    if [[ -z "$tmp" ]]; then
+        _ge_err="could not create a temp file"
+    elif command -v perl >/dev/null 2>&1; then
+        # The group's stderr also swallows bash's own "Alarm clock" notice.
+        { perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' "$limit" "$bin" <<<"$INPUT" >"$tmp"; } 2>/dev/null || rc=$?
+    else
+        "$bin" <<<"$INPUT" >"$tmp" 2>/dev/null &
+        pid=$!
+        ( sleep "$limit"; kill -ALRM "$pid" ) </dev/null >/dev/null 2>&1 &
+        wd=$!
+        { wait "$pid"; } 2>/dev/null || rc=$?
+        kill "$wd" 2>/dev/null || true
+    fi
+    if [[ -n "$tmp" ]]; then
+        _ge_out=$(cat "$tmp" 2>/dev/null) || _ge_out=""
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    if [[ -n "$_ge_err" ]]; then
+        :
+    elif [[ "$rc" -eq 142 ]]; then
+        _ge_err="timed out after ${limit}s"
+    elif [[ "$rc" -ne 0 ]]; then
+        _ge_err="exited $rc"
+    elif [[ -n "$_ge_out" ]] && ! jq -e '.hookSpecificOutput.permissionDecision | (. == "ask" or . == "deny")' <<<"$_ge_out" >/dev/null 2>&1; then
+        _ge_err="printed output that is not ask/deny decision JSON"
+    fi
+    if [[ -n "$_ge_err" ]]; then
+        _ge_out=""
+        log_hook_error "loom-guard ($bin) $_ge_err; the bash guard answered"
+    fi
+    return 0
+}
+
+# _ge_shadow <bin> — the detached shadow comparison (see the header above).
+_ge_shadow() {
+    local bash_out vb vr sha line log
+    _ge_run "$1"
+    bash_out=$(REPO_GUARD_ENGINE=bash "${BASH:-bash}" "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" <<<"$INPUT" 2>/dev/null) || bash_out=""
+    vb=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$bash_out" 2>/dev/null) || vb=""
+    vr=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$_ge_out" 2>/dev/null) || vr=""
+    [[ -z "$_ge_err" ]] || vr="error"
+    [[ "${vb:-allow}" != "${vr:-allow}" ]] || return 0
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha=$(printf '%s' "$COMMAND" | sha256sum 2>/dev/null) || sha=""
+    else
+        sha=$(printf '%s' "$COMMAND" | shasum -a 256 2>/dev/null) || sha=""
+    fi
+    log="${DECISION_LOG%/*}/guard-shadow.log"
+    line=$(jq -cn --arg ts "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)" \
+        --arg bash "${vb:-allow}" --arg rust "${vr:-allow}" --arg sha "${sha%% *}" \
+        '{ts:$ts, bash:$bash, rust:$rust, command_sha256:$sha}' 2>/dev/null) || line=""
+    [[ -n "$line" ]] || return 0
+    ensure_log_dir "$log"
+    { printf '%s\n' "$line" >>"$log"; } 2>/dev/null || true
+    return 0
+}
+
 if [[ "$GUARD_ENGINE" == rust || "$GUARD_ENGINE" == shadow ]]; then
     _ge_bin=""
-    for _ge_try in "${REPO_GUARD_BIN:-}" "$SCRIPT_DIR/../bin/loom-guard" "$(command -v loom-guard 2>/dev/null || true)"; do
+    for _ge_try in "${REPO_GUARD_BIN:-}" "$SCRIPT_DIR/../bin/loom-guard"; do
         if [[ -n "$_ge_try" && -f "$_ge_try" && -x "$_ge_try" ]]; then _ge_bin="$_ge_try"; break; fi
     done
-    if [[ -n "$_ge_bin" ]]; then
-        if _ge_rust=$("$_ge_bin" <<<"$INPUT" 2>/dev/null); then _ge_rc=0; else _ge_rc=$?; fi
-        if [[ "$GUARD_ENGINE" == rust && "$_ge_rc" -eq 0 ]]; then
-            if [[ -n "$_ge_rust" ]]; then printf '%s\n' "$_ge_rust"; fi
+    if [[ -z "$_ge_bin" ]]; then
+        _ge_try=$(command -v loom-guard 2>/dev/null) || _ge_try=""
+        if [[ -n "$_ge_try" && -f "$_ge_try" && -x "$_ge_try" ]]; then _ge_bin="$_ge_try"; fi
+    fi
+    if [[ -n "$_ge_bin" && "$GUARD_ENGINE" == rust ]]; then
+        _ge_run "$_ge_bin"
+        if [[ -z "$_ge_err" ]]; then
+            if [[ -n "$_ge_out" ]]; then printf '%s\n' "$_ge_out"; fi
             exit 0
         fi
-        [[ "$_ge_rc" -eq 0 ]] || log_hook_error "loom-guard ($_ge_bin) exited $_ge_rc; the bash guard answered"
-        if [[ "$GUARD_ENGINE" == shadow ]]; then
-            _ge_bash=$(REPO_GUARD_ENGINE=bash "${BASH:-bash}" "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" <<<"$INPUT" 2>/dev/null) || _ge_bash=""
-            _ge_vb=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$_ge_bash" 2>/dev/null) || _ge_vb=""
-            _ge_vr=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$_ge_rust" 2>/dev/null) || _ge_vr=""
-            [[ "$_ge_rc" -eq 0 ]] || _ge_vr="error"
-            if [[ "${_ge_vb:-allow}" != "${_ge_vr:-allow}" ]]; then
-                if command -v sha256sum >/dev/null 2>&1; then
-                    _ge_sha=$(printf '%s' "$COMMAND" | sha256sum 2>/dev/null) || _ge_sha=""
-                else
-                    _ge_sha=$(printf '%s' "$COMMAND" | shasum -a 256 2>/dev/null) || _ge_sha=""
-                fi
-                _ge_log="${DECISION_LOG%/*}/guard-shadow.log"
-                _ge_line=$(jq -cn --arg ts "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)" \
-                    --arg bash "${_ge_vb:-allow}" --arg rust "${_ge_vr:-allow}" --arg sha "${_ge_sha%% *}" \
-                    '{ts:$ts, bash:$bash, rust:$rust, command_sha256:$sha}' 2>/dev/null) || _ge_line=""
-                if [[ -n "$_ge_line" ]]; then
-                    ensure_log_dir "$_ge_log"
-                    { printf '%s\n' "$_ge_line" >>"$_ge_log"; } 2>/dev/null || true
-                fi
-            fi
-            if [[ -n "$_ge_bash" ]]; then printf '%s\n' "$_ge_bash"; fi
-            exit 0
-        fi
+    elif [[ -n "$_ge_bin" ]]; then
+        # Detached, with every stream off the hook's pipes, so the bash answer
+        # below never waits on it.
+        ( trap - ERR; _ge_shadow "$_ge_bin" ) </dev/null >/dev/null 2>&1 &
     fi
 fi
 

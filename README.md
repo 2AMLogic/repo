@@ -191,17 +191,22 @@ Until it passes shadow mode, bash stays the default and the authority.
 
 `./install.sh --guard-engine=rust <target>` downloads the `loom-guard` release
 pinned in `lib/guard-engine.sh` for the host (Linux x86_64/arm64, macOS arm64),
-verifies it against the release's `SHA256SUMS`, installs it at
+checks it against the sha256 pinned there for that target and against the
+release's `SHA256SUMS`, installs it at
 `.claude/skills/repo/bin/loom-guard` and gitignores it. Installing it changes
 nothing on its own; select it with `guards.engine` in
 `.claude/skills/repo/config.json` or `REPO_GUARD_ENGINE`:
 
 - `rust`: the binary answers each call.
-- `shadow`: the bash guard answers; the binary runs too, and each disagreement
-  is appended to `.claude/skills/repo/logs/guard-shadow.log` as the two
-  verdicts and the command's sha256 (never its text).
+- `shadow`: the bash guard answers without waiting on the binary; a detached
+  job runs the binary and appends each disagreement to
+  `.claude/skills/repo/logs/guard-shadow.log` as the two verdicts and the
+  command's sha256 (never its text).
 
-If the binary is missing or exits non-zero, the bash guard answers. The flag is
+The binary gets `REPO_GUARD_BIN_TIMEOUT` seconds (default 2), and must print
+nothing (allow) or decision JSON whose `permissionDecision` is `ask` or `deny`.
+If it is missing, exits non-zero, runs past the limit or prints anything else,
+the bash guard answers and the failure goes to `hook-errors.log`. The flag is
 not persisted: the binary is machine-local, so each clone that wants it runs the
 installer with the flag.
 
