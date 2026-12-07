@@ -152,6 +152,9 @@ The installer copies the skill files into a target repository's `.claude/` (Clau
 # Skip the destructive-command guard (persisted — see "Opting out of the guard")
 ./install.sh --no-guard ~/projects/my-app
 
+# Also install the Rust guard engine binary (opt-in; see "Rust guard engine")
+./install.sh --guard-engine=rust ~/projects/my-app
+
 # Opt into the shell `claude` wrapper (see "Optional: surface the note to the
 # human too" above) — off by default, edits your shell rc
 ./install.sh --shell-wrapper ~/projects/my-app
@@ -179,6 +182,33 @@ that `PreToolUse` entry and `.claude/skills/repo/hooks/guard-destructive.sh` by
 hand if wanted. **To re-enable**, delete the `"guardHook": "disabled"` line from
 `.claude/skills/repo/install-metadata.json` and re-run `./install.sh <target>`
 without `--no-guard`; the default (coexistence-aware) behavior returns.
+
+### Rust guard engine (opt-in)
+
+The bash guard is being replaced by [`loom-guard`](https://github.com/2AMLogic/loom-guard),
+a Rust guard shared with Loom ([loom#17177](https://github.com/2AMLogic/loom/issues/17177)).
+Until it passes shadow mode, bash stays the default and the authority.
+
+`./install.sh --guard-engine=rust <target>` downloads the `loom-guard` release
+pinned in `lib/guard-engine.sh` for the host (Linux x86_64/arm64, macOS arm64),
+checks it against the sha256 pinned there for that target and against the
+release's `SHA256SUMS`, installs it at
+`.claude/skills/repo/bin/loom-guard` and gitignores it. Installing it changes
+nothing on its own; select it with `guards.engine` in
+`.claude/skills/repo/config.json` or `REPO_GUARD_ENGINE`:
+
+- `rust`: the binary answers each call.
+- `shadow`: the bash guard answers without waiting on the binary; a detached
+  job runs the binary and appends each disagreement to
+  `.claude/skills/repo/logs/guard-shadow.log` as the two verdicts and the
+  command's sha256 (never its text).
+
+The binary gets `REPO_GUARD_BIN_TIMEOUT` seconds (default 2), and must print
+nothing (allow) or decision JSON whose `permissionDecision` is `ask` or `deny`.
+If it is missing, exits non-zero, runs past the limit or prints anything else,
+the bash guard answers and the failure goes to `hook-errors.log`. The flag is
+not persisted: the binary is machine-local, so each clone that wants it runs the
+installer with the flag.
 
 ### Updating an existing install
 

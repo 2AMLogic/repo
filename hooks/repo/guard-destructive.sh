@@ -56,6 +56,9 @@
 #   guards.forceScope            REPO_FORCE_SCOPE               LOOM_FORCE_SCOPE               all
 #   guards.primaryCheckoutMutation REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION on (Loom step only; inert outside Loom)
 #   guards.gitReadTree           REPO_GUARD_GIT_READ_TREE       LOOM_GUARD_GIT_READ_TREE       ask
+#   guards.engine                REPO_GUARD_ENGINE              —                              bash (rust|shadow: see ENGINE SWITCH)
+#   (loom-guard binary path)     REPO_GUARD_BIN                 —                              <skill>/bin/loom-guard, then PATH
+#   (loom-guard time limit, s)   REPO_GUARD_BIN_TIMEOUT         —                              2
 #   (default-branch seam)        REPO_DEFAULT_BRANCH            LOOM_DEFAULT_BRANCH            resolved from git
 #   worktree.root (config key)   —                              LOOM_WORKTREE_ROOT             <repo>/.loom/worktrees
 #
@@ -535,6 +538,133 @@ _fastpath_tiered_get_array() {
     done
     return 0
 }
+
+# =============================================================================
+# ENGINE SWITCH (2AMLogic/loom#17177) — which implementation answers this call.
+#
+#   guards.engine / REPO_GUARD_ENGINE   bash (default) | rust | shadow
+#     rust    the loom-guard binary's answer is the answer.
+#     shadow  this bash guard answers, in-process, with nothing waiting on the
+#             binary. A detached job runs the binary and a second copy of this
+#             guard, and appends each verdict disagreement to guard-shadow.log
+#             beside the decision log: the verdict pair and the sha256 of the
+#             command, never its text. Off-by-default decision logging does
+#             not gate it.
+#   Binary: the first executable of REPO_GUARD_BIN, <skill>/bin/loom-guard
+#   (install.sh --guard-engine=rust) and loom-guard on PATH.
+#   Time limit: REPO_GUARD_BIN_TIMEOUT seconds (whole number, default 2).
+#
+# The binary fails when it exits non-zero, runs past the limit, or prints
+# anything but nothing (allow) or decision JSON whose permissionDecision is
+# ask or deny. A failure is logged to hook-errors.log and this bash guard
+# answers (shadow records it as rust "error"): bash stays authoritative until
+# the Rust guard passes shadow mode. With the env unset, the config read is a
+# builtin scan of the same tiers the fast path reads; jq runs only when a tier
+# mentions "engine", so the default path forks nothing new.
+# =============================================================================
+GUARD_ENGINE="${REPO_GUARD_ENGINE:-}"
+if [[ -z "$GUARD_ENGINE" ]]; then
+    fastpath_config_root >/dev/null
+    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
+        [[ -n "$_FASTPATH_CFG_ROOT" && -f "$_ge_cfg" ]] || continue
+        _ge_text=""
+        { IFS= read -r -d '' _ge_text <"$_ge_cfg"; } 2>/dev/null || true
+        if [[ "$_ge_text" == *'"engine"'* ]]; then
+            GUARD_ENGINE=$(_fastpath_tiered_get engine) || GUARD_ENGINE=""
+            break
+        fi
+    done
+fi
+
+# _ge_run <bin> — run the binary on $INPUT under the time limit. Sets _ge_out
+# to its validated output and _ge_err to "" on success, else to why it failed.
+# The limit is perl's alarm, which survives the exec (perl ships with macOS and
+# is essential on Ubuntu), else a background watchdog; both work on bash 3.2.
+# Output goes to a temp file, not a pipe, so a child the binary leaves behind
+# cannot hold this hook open past the limit.
+_ge_run() {
+    local bin="$1" limit="${REPO_GUARD_BIN_TIMEOUT:-2}" rc=0 tmp pid wd
+    _ge_out=""; _ge_err=""
+    [[ "$limit" =~ ^[1-9][0-9]*$ ]] || limit=2
+    tmp=$(mktemp "${TMPDIR:-/tmp}/loom-guard.XXXXXX" 2>/dev/null) || tmp=""
+    if [[ -z "$tmp" ]]; then
+        _ge_err="could not create a temp file"
+    elif command -v perl >/dev/null 2>&1; then
+        # The group's stderr also swallows bash's own "Alarm clock" notice.
+        { perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' "$limit" "$bin" <<<"$INPUT" >"$tmp"; } 2>/dev/null || rc=$?
+    else
+        "$bin" <<<"$INPUT" >"$tmp" 2>/dev/null &
+        pid=$!
+        ( sleep "$limit"; kill -ALRM "$pid" ) </dev/null >/dev/null 2>&1 &
+        wd=$!
+        { wait "$pid"; } 2>/dev/null || rc=$?
+        kill "$wd" 2>/dev/null || true
+    fi
+    if [[ -n "$tmp" ]]; then
+        _ge_out=$(cat "$tmp" 2>/dev/null) || _ge_out=""
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    if [[ -n "$_ge_err" ]]; then
+        :
+    elif [[ "$rc" -eq 142 ]]; then
+        _ge_err="timed out after ${limit}s"
+    elif [[ "$rc" -ne 0 ]]; then
+        _ge_err="exited $rc"
+    elif [[ -n "$_ge_out" ]] && ! jq -e '.hookSpecificOutput.permissionDecision | (. == "ask" or . == "deny")' <<<"$_ge_out" >/dev/null 2>&1; then
+        _ge_err="printed output that is not ask/deny decision JSON"
+    fi
+    if [[ -n "$_ge_err" ]]; then
+        _ge_out=""
+        log_hook_error "loom-guard ($bin) $_ge_err; the bash guard answered"
+    fi
+    return 0
+}
+
+# _ge_shadow <bin> — the detached shadow comparison (see the header above).
+_ge_shadow() {
+    local bash_out vb vr sha line log
+    _ge_run "$1"
+    bash_out=$(REPO_GUARD_ENGINE=bash "${BASH:-bash}" "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" <<<"$INPUT" 2>/dev/null) || bash_out=""
+    vb=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$bash_out" 2>/dev/null) || vb=""
+    vr=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$_ge_out" 2>/dev/null) || vr=""
+    [[ -z "$_ge_err" ]] || vr="error"
+    [[ "${vb:-allow}" != "${vr:-allow}" ]] || return 0
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha=$(printf '%s' "$COMMAND" | sha256sum 2>/dev/null) || sha=""
+    else
+        sha=$(printf '%s' "$COMMAND" | shasum -a 256 2>/dev/null) || sha=""
+    fi
+    log="${DECISION_LOG%/*}/guard-shadow.log"
+    line=$(jq -cn --arg ts "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)" \
+        --arg bash "${vb:-allow}" --arg rust "${vr:-allow}" --arg sha "${sha%% *}" \
+        '{ts:$ts, bash:$bash, rust:$rust, command_sha256:$sha}' 2>/dev/null) || line=""
+    [[ -n "$line" ]] || return 0
+    ensure_log_dir "$log"
+    { printf '%s\n' "$line" >>"$log"; } 2>/dev/null || true
+    return 0
+}
+
+if [[ "$GUARD_ENGINE" == rust || "$GUARD_ENGINE" == shadow ]]; then
+    _ge_bin=""
+    for _ge_try in "${REPO_GUARD_BIN:-}" "$SCRIPT_DIR/../bin/loom-guard"; do
+        if [[ -n "$_ge_try" && -f "$_ge_try" && -x "$_ge_try" ]]; then _ge_bin="$_ge_try"; break; fi
+    done
+    if [[ -z "$_ge_bin" ]]; then
+        _ge_try=$(command -v loom-guard 2>/dev/null) || _ge_try=""
+        if [[ -n "$_ge_try" && -f "$_ge_try" && -x "$_ge_try" ]]; then _ge_bin="$_ge_try"; fi
+    fi
+    if [[ -n "$_ge_bin" && "$GUARD_ENGINE" == rust ]]; then
+        _ge_run "$_ge_bin"
+        if [[ -z "$_ge_err" ]]; then
+            if [[ -n "$_ge_out" ]]; then printf '%s\n' "$_ge_out"; fi
+            exit 0
+        fi
+    elif [[ -n "$_ge_bin" ]]; then
+        # Detached, with every stream off the hook's pipes, so the bash answer
+        # below never waits on it.
+        ( trap - ERR; _ge_shadow "$_ge_bin" ) </dev/null >/dev/null 2>&1 &
+    fi
+fi
 
 # Resolve the fast-path toggle (config + env), cached. Default true. Only ever
 # called after structural admission has already passed, so the jq read stays off
@@ -5813,15 +5943,18 @@ heredoc_filesink_blocks() {
                "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
                "|" DQVAR "))"
         # DQVAR is admitted in the four value positions of THIS opener only:
-        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
-        # literal words as before. post-verdict.sh validates each value itself
-        # and hands the flags on as quoted data, never through eval.
+        # LIT, ISSUE, COMMENT, the cat OPENER and the #9870 catastrophic
+        # consumer take literal words as before. post-verdict.sh validates each
+        # value itself and hands the flags on as quoted data, never through eval.
         VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
                   "(approved|changes-requested)" SP "([[:xdigit:]]+|" DQVAR ")" SP \
                   "(" FLAG SP ")*" "--body-file" SP "-" WS HD WS "$"
         ISSUE = "^" WS "(gh" SP "issue" SP "create" \
                 "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
                 "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
+        COMMENT = "^" WS "(gh" SP "(issue|pr)" SP "comment" \
+                  "|([.]/)?[.]loom/scripts/post-comment[.]sh" SP "[0-9]+)" \
+                  "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
     }
     delim != "" {
         line = $0
@@ -5841,7 +5974,7 @@ heredoc_filesink_blocks() {
             if (!match(tgt, "^" TGT)) exit 1
             tgt = substr(tgt, 1, RLENGTH)
             if (tolower(tgt) ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) exit 1
-        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE) || opener) {
+        } else if (consumer != "primary-checkout" || !($0 ~ VERDICT || $0 ~ ISSUE || $0 ~ COMMENT) || opener) {
             # A stdin-fed writer must come first: an earlier block could replace it.
             exit 1
         }
@@ -7812,6 +7945,22 @@ mark_expandable_dollars() {
 }
 
 # =============================================================================
+# mark_shell_expansions() — mark_expandable_dollars() plus the EXPANDABLE
+# BACKTICK (#1087). A legacy `` `…` `` command substitution is an expansion
+# like any `$…` reference — its output can BE the whole path, an absolute one
+# into the main checkout included — but carries no `$` for the write-
+# confinement block to key on, so a target rooted at one reached the
+# relative-path resolution below as if it were a literal. Same SOH marker,
+# same single scanner, so backticks and `$` get one definition of "what the
+# shell would expand". Used only by the write-confinement block; every other
+# consumer of the marked shape keeps mark_expandable_dollars().
+# =============================================================================
+mark_shell_expansions() {
+    _scan_token_quoting "$1" $'\001' $'\001'
+    _MARKED_TOKEN="$_SCANNED_TOKEN"
+}
+
+# =============================================================================
 # strip_target_quoting() — shell-accurate quote removal + backslash
 # unescaping for the write-confinement absolute/relative classification
 # (#4926).
@@ -8095,10 +8244,14 @@ strip_target_quoting() {
 
 # =============================================================================
 # _scan_token_quoting() — the single shell-accurate quote-removal /
-# backslash-unescaping pass shared by the two helpers above.
+# backslash-unescaping pass shared by the helpers above.
 #
 #   $1  raw token (quote characters preserved verbatim, per qsplit's contract)
 #   $2  text substituted for each EXPANDABLE `$`; empty keeps the `$` literal
+#   $3  text substituted for each EXPANDABLE backtick (a command substitution
+#       opens or closes wherever the shell expands one: unquoted or inside
+#       double quotes, never single-quoted or backslash-escaped); empty keeps
+#       the backtick literal
 #
 # Sets _SCANNED_TOKEN. Returns 0 when every quote was closed, 1 when the token
 # ended inside an unterminated quote (callers decide the fallback; no caller
@@ -8106,7 +8259,7 @@ strip_target_quoting() {
 # =============================================================================
 _SCANNED_TOKEN=""
 _scan_token_quoting() {
-    local tok="$1" dollar="$2"
+    local tok="$1" dollar="$2" btick="${3:-}"
     # Named _stq_out (not "out") to avoid colliding, in shellcheck's
     # cross-function SC2178/SC2179 heuristic, with the unrelated `local -a
     # out=()` ARRAY in normalize_abs_path() elsewhere in this file — two
@@ -8134,6 +8287,8 @@ _scan_token_quoting() {
                 [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
             '$')
                 if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
+            '`')
+                if [[ -n "$btick" ]]; then _stq_out+="$btick"; else _stq_out+="$c"; fi ;;
             *)
                 _stq_out+="$c" ;;
         esac
@@ -9086,6 +9241,74 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
         # the span runs on (#548).
         if (c == DQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
         out = out (c == ">" ? MASK : c)
+        i++
+    }
+    return out
+}
+'
+
+# =============================================================================
+# QUOTE-AWARE STDIN-OPERATOR MASKING (repo#932) -- the `<` twin of mask_gt().
+#
+# Bash recognizes input redirections even when glued to a preceding word.
+# For example, `cp /tmp/src.txt <main><<'EOF'` is
+# `cp /tmp/src.txt <main>` with a heredoc on stdin. extract_write_targets()
+# splits on whitespace only, so that command reached it as ONE token and the
+# operand in front of the opener was judged with the opener bytes appended
+# (repo#932). mask_lt() masks quoted and backslash-escaped `<` bytes.
+# The consumer can then distinguish a process substitution from a redirection
+# by inspecting the byte after each remaining `<`.
+#
+# ONE DELIBERATE DIFFERENCE from mask_gt(). A `\<` is literal filename data
+# (`cp /tmp/src.txt <main>/a\<\<b` names a file called `a<<b`), and the `>`
+# tests are anchored at the START of a token, so mask_gt() never needed to
+# look at an escaped `>`. The cut this mask feeds is a MID-token test, so an
+# escaped `<` must be masked here or `a\<\<b` would be cut at `a\`.
+#
+# Same byte-for-byte contract as mask_gt(): only a `<` is ever replaced, by
+# EOT (0x04), so the masked string keeps the input's length and whitespace
+# positions and splits into identically positioned tokens.
+# =============================================================================
+_MASKLT_AWK='
+function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    MASK = sprintf("%c", 4)   # EOT -- placeholder for a literal "<" (never a real char)
+    out = ""
+    n = length(s)
+    i = 1
+    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (mode == 0) {
+            if (c == "`" && !bs_escaped(s, i)) {
+                backtick = !backtick; inner_quote = ""; out = out c; i++; continue
+            }
+            if (backtick) {
+                if (c == inner_quote && (c == SQ || !bs_escaped(s, i))) inner_quote = ""
+                else if (inner_quote == "" && (c == SQ || c == DQ) && !bs_escaped(s, i)) inner_quote = c
+                out = out (c == "<" && (inner_quote != "" || bs_escaped(s, i)) ? MASK : c)
+                i++; continue
+            }
+            # An escaped quote is literal text, not an opener (#548).
+            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
+            if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
+            out = out (c == "<" && bs_escaped(s, i) ? MASK : c)
+            i++
+            continue
+        }
+        if (mode == 1) {
+            # Single-quoted: only the matching quote ends the span, escaped or
+            # not -- a backslash between S...S is an ordinary literal byte.
+            if (c == SQ) { mode = 0; out = out c; i++; continue }
+            out = out (c == "<" ? MASK : c)
+            i++
+            continue
+        }
+        # mode == 2 (double-quoted): the matching quote ends the span unless it
+        # is backslash-escaped (#548).
+        if (c == DQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
+        out = out (c == "<" ? MASK : c)
         i++
     }
     return out
@@ -11137,7 +11360,7 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKWS_AWK"'
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11691,6 +11914,7 @@ extract_write_targets() {
         # stream either, because the outer stream is masked before any head.
         wbuf = mask_ws(qbuf)
         gbuf = mask_gt(wbuf)
+        lbuf = mask_lt(wbuf)
         $0 = qbuf
         nh = split(hbuf, heads, HSEP)
         for (k = 2; k <= nh; k++) {
@@ -11699,16 +11923,19 @@ extract_write_targets() {
             $0 = $0 "\n" HM heads[k]
             wbuf = wbuf "\n" HM hw
             gbuf = gbuf "\n" HM mask_gt(hw)
+            lbuf = lbuf "\n" HM mask_lt(hw)
         }
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
-        # repo#601: peel the separator-kind markers off all three parallel
+        nlt = split(lbuf, lsegs, "\n")
+        # repo#601: peel the separator-kind markers off all four parallel
         # views (same length by construction, so they stay aligned).
         for (i = 1; i <= n; i++) {
             segs[i] = flow_unmark(segs[i]); SK[i] = FL_KIND
             wsegs[i] = flow_unmark(wsegs[i])
             gsegs[i] = flow_unmark(gsegs[i])
+            lsegs[i] = flow_unmark(lsegs[i])
         }
         for (i = 1; i <= n; i++) {
             seg = segs[i]
@@ -11810,6 +12037,11 @@ extract_write_targets() {
             # ORIGINAL toks[] (unmasked) once a real operator is confirmed.
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
+            # A fourth parallel view for the glued-opener split (repo#932,
+            # further down): ltoks[] masks quoted and escaped `<` bytes.
+            # Every remaining `<` has the same index in toks[j].
+            lseg = substr(lsegs[i], stripped + 1)
+            nltoks = split(lseg, ltoks, /[ \t]+/)
 
             # COMMAND-WORD RECOGNITION (repo#600): the shared static
             # recognizer (_CDWORD_AWK) replaces the old literal
@@ -11931,6 +12163,89 @@ extract_write_targets() {
                 continue
             }
 
+            # GLUED STDIN OPENER SPLIT (repo#932). The exclusion below tests
+            # the FIRST bytes of a token, which is right for an opener that
+            # stands apart from its operand (cp /tmp/src.txt MAIN <<EOF) and
+            # for one attached to its own delimiter (<<EOF, quoted or not).
+            # bash also accepts the opener glued to the END of a real
+            # operand, and that word reaches this scan whole (MAIN is the
+            # main checkout; the third line runs with cwd = MAIN):
+            #
+            #     cp /tmp/src.txt MAIN<<EOF      -> cp /tmp/src.txt MAIN
+            #     cp /tmp/src.txt MAIN<in        -> cp /tmp/src.txt MAIN
+            #     tee ./evil.sh<</../../../../../tmp/x
+            #
+            # Each was ALLOWED as a write into the main checkout. The first
+            # two were judged as MAIN<<EOF / MAIN<in, which sits neither at
+            # nor under the checkout root (the byte after the root is `<`,
+            # not `/`); the third normalized across the `<` to /tmp/x. The
+            # last-operand idioms (cp/mv/ln/install) were hit the same way,
+            # and so was every redirect target (echo x
+            # >f<</../../../../../tmp/x, judged from the checkout cwd).
+            # repo#917 pinned this spelling on the claim that it "costs at
+            # most a false deny and never hides the operand"; that claim was
+            # wrong, and this split replaces it.
+            #
+            # The token is cut at its first input redirection. Process
+            # substitutions already have their bodies queued for scanning.
+            # Their `<()` placeholders stay in the word. The leading bytes
+            # up to the redirection stay where they are as a scanned
+            # operand, and the rest is inserted AFTER them as its own token,
+            # where the exclusion below reads it exactly like an attached
+            # opener -- or, when it is only the bare operator (MAIN<< EOF),
+            # lets it consume the next token as its delimiter. Nothing is
+            # dropped, so a cut can only ever EXPOSE an operand:
+            #
+            #   - a `<` that is quoted or backslash-escaped is not in
+            #     ltoks[], so a `<<` in double quotes, in single quotes or
+            #     behind a backslash all stay one filename (MAIN/a<<b in
+            #     each of those spellings);
+            #   - a token that BEGINS with the opener, or with an all-digit
+            #     run before it (2<in -- bash reads the digits as the fd
+            #     number, an IO_NUMBER, not as a word: cp a 123<in has one
+            #     operand), is left whole for the exclusion below. Cutting
+            #     2<in into 2 + <in would hand cp/mv a phantom last operand
+            #     that displaces the real destination.
+            #
+            # toks[] and mtoks[] are rewritten together (a cut is the same
+            # byte offset in both, since every view is byte-for-byte the same
+            # length), and a token only ever maps to one or two entries, so
+            # the rewrite overwrites every old index and `m` grows.
+            gl_n = 0
+            for (j = 1; j <= m; j++) {
+                gl_p = match(ltoks[j], /<([^(]|$)/)
+                gl_off = 1
+                if (gl_p > 1 && substr(toks[j], 1, gl_p - 1) ~ /[^0-9]/) {
+                    gl_t[++gl_n] = substr(toks[j], 1, gl_p - 1)
+                    gl_m[gl_n] = substr(mtoks[j], 1, gl_p - 1)
+                    gl_off = gl_p
+                }
+                # A later input redirection glued behind the first one
+                # (tee<a.txt< b.txt: stdin from a.txt, then from b.txt) is
+                # cut the same way, so each opener reaches the exclusion
+                # below as its own token and consumes its own filename.
+                # The remainder is scanned after its leading fd digits and
+                # opener run (<, <<, <<-, <<<).
+                while (gl_p > 0) {
+                    gl_rl = substr(ltoks[j], gl_off)
+                    gl_s = 1
+                    while (substr(gl_rl, gl_s, 1) ~ /[0-9]/) gl_s++
+                    while (substr(gl_rl, gl_s, 1) == "<") gl_s++
+                    gl_q = match(substr(gl_rl, gl_s), /<([^(]|$)/)
+                    if (gl_q == 0) break
+                    gl_c = gl_s + gl_q - 1
+                    gl_t[++gl_n] = substr(toks[j], gl_off, gl_c - 1)
+                    gl_m[gl_n] = substr(mtoks[j], gl_off, gl_c - 1)
+                    gl_off += gl_c - 1
+                }
+                gl_t[++gl_n] = substr(toks[j], gl_off)
+                gl_m[gl_n] = substr(mtoks[j], gl_off)
+            }
+            if (gl_n != m) {
+                for (j = 1; j <= gl_n; j++) { toks[j] = gl_t[j]; mtoks[j] = gl_m[j] }
+                m = gl_n
+            }
+
             # STDIN-REDIRECTION EXCLUSION (#5369) -- `<` is a redirection
             # operator, never a write-target operand, so neither it nor the
             # file it reads FROM may be scanned as a write target by the
@@ -11986,13 +12301,10 @@ extract_write_targets() {
             # MID-token inside a quoted span; these patterns only ever look at
             # the first bytes of a token, so that case cannot arise.)
             #
-            # Deliberately NOT matched (repo#917): an opener glued to the END
-            # of a real operand (`tee x<<EOF`). The whole word stays a
-            # scanned target -- the operand plus the opener bytes, judged on
-            # the leading bytes of that operand -- so that spelling costs at
-            # most a false deny and never hides the operand; splitting it
-            # would need a quote-aware `<` mask, since a `<<` inside a quoted
-            # filename is literal data.
+            # An opener GLUED to the end of a real operand (`tee x<<EOF`) is
+            # not matched here: it was split off just above (GLUED STDIN
+            # OPENER SPLIT, repo#932), so the operand and the opener reach
+            # this loop as two tokens and the opener takes the attached form.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -13090,7 +13402,7 @@ if worktree_isolation_guard_enabled && \
         # keep their existing treatment.
         # -------------------------------------------------------------
         if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
-            mark_expandable_dollars "$_wtarget"
+            mark_shell_expansions "$_wtarget"
             if [[ "$_MARKED_TOKEN" != $'\001'* ]]; then
                 _wclassify="$_wtarget"
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
@@ -13161,8 +13473,8 @@ if worktree_isolation_guard_enabled && \
         # block, it only fires when a managed worktree actually exists for
         # this repo (_wt_isolation_in_play).
         # -------------------------------------------------------------
-        if [[ "$_wtarget" == *'$'* || "$_wcwd" == *'$'* ]]; then
-            mark_expandable_dollars "$_wtarget"
+        if [[ "$_wtarget$_wcwd" == *'$'* || "$_wtarget$_wcwd" == *'`'* ]]; then
+            mark_shell_expansions "$_wtarget"
             _wmarked="$_MARKED_TOKEN"
             # The cwd itself can carry the unexpanded `$` instead of the
             # target (`cd $A && echo x > f.sh` — extract_write_targets threads
@@ -13171,7 +13483,7 @@ if worktree_isolation_guard_enabled && \
             # marks to itself, leaving every existing case byte-identical.
             _wmarkedcwd=""
             if [[ -n "$_wcwd" ]]; then
-                mark_expandable_dollars "$_wcwd"
+                mark_shell_expansions "$_wcwd"
                 _wmarkedcwd="$_MARKED_TOKEN"
             fi
             if [[ "$_wmarked" == *$'\001'* || ( "$_wmarked" != /* && "$_wmarkedcwd" == *$'\001'* ) ]]; then
@@ -16175,7 +16487,7 @@ function unmask_ws(s) {
 # commands using the original text: comment stripping can change the apparent
 # end of a heredoc. Mixed commands and shell inputs keep the normal scan.
 primary_checkout_document_only() {
-    local cmd="$1" masked word body_command newline=$'\n'
+    local cmd="$1" masked word body_word body_command newline=$'\n'
     [[ "$cmd" == *"$newline"* ]] || return 1
     if [[ "$cmd" == *"--body"* ]]; then
         # One invocation with literal option words and a single-quoted body.
@@ -16183,12 +16495,15 @@ primary_checkout_document_only() {
         # suffix or an interpreter wrapper still goes through the resolver.
         # The command is one of the sanctioned issue/PR/comment writers
         # (#15504): create-issue.sh is the mandated way to file (CLAUDE.md,
-        # #5047), with or without the leading `./`.
+        # #5047), with or without the leading `./`. Inside the single-quoted
+        # body, also admit the `'"'"'` close-escape-reopen contraction idiom
+        # (repo#921) and nothing else, so it stays one inert shell word.
         word="[[:alnum:]_./:@%+=,-]+|'[^'${newline}]*'|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
+        body_word="'[^']*('\"'\"'[^']*)*'"
         body_command="^[[:blank:]]*(gh[[:blank:]]+issue[[:blank:]]+(create|comment)"
         body_command+="|gh[[:blank:]]+pr[[:blank:]]+create"
         body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh)"
-        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+'[^']*'"
+        body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+$body_word"
         body_command+="([[:blank:]]+($word))*[[:blank:]]*$"
         [[ "$cmd" =~ $body_command ]] && return 0
     fi
