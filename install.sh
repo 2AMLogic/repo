@@ -1172,7 +1172,7 @@ while [[ $# -gt 0 ]]; do
     --no-codex)      CODEX=false ;;
     --no-guard)      NO_GUARD=true ;;
     --guard-engine=rust) GUARD_ENGINE_BIN=true ;;
-    --guard-engine=*) error "Unknown --guard-engine value '${arg#--guard-engine=}' (only 'rust' installs a binary)" ;;
+    --guard-engine=*) error "Unknown --guard-engine value '${1#--guard-engine=}' (only 'rust' installs a binary)" ;;
     --dev)           DEV=true ;;
     --list)          LIST_REQUESTED=true ;;
     --dry-run)       DRY_RUN=true ;;
