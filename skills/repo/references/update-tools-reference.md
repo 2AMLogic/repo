@@ -134,8 +134,22 @@ commit is a subject mismatch with `RESYNC_COMMIT_SUBJECT_RE` (use Step 5's
 Historical `.loom/roles/guide.md` note: prior to Loom 0.18.130 (`loom#6627`),
 this repo patched `preflight_refresh_docs_pr_exclude()`; upstream now ships
 `refresh_docs_pr_exclude_from_origin()`. Do not re-apply the old historical
-patch; any new divergence in `roles/guide.md` should be investigated fresh (see
-`git log --oneline -- .loom/roles/guide.md`).
+patch; any new divergence in `roles/guide.md` should be investigated fresh.
+Shape for re-applying a genuine local patch after resync:
+
+```bash
+git log --oneline -- .loom/roles/guide.md          # find <last-restoring-commit>
+git show <last-restoring-commit> -- .loom/roles/guide.md | git apply
+bash commands/repo/tests/test-work-log-docs-pr-self-loop.sh   # must pass again
+```
+
+For **Loom specifically**, `--confirm-reinstall` is the destructive
+uninstall-then-reinstall fallback (confirm separately; inventory and back up
+project-owned Loom hooks, scripts, and agent configuration first):
+
+```bash
+<source>/install.sh --quick -y --confirm-reinstall <this-repo>
+```
 
 Two blind spots remain: files touched by *both* upstream and a local patch
 (caught by Step 5's net-negative-lines cross-check), and `would remove` lines
@@ -188,15 +202,53 @@ default_branch_requires_pr() {
 ### Three landing paths
 
 1. **Unprotected default branch (`$CUR = $DEFAULT && ! default_branch_requires_pr`)**:
-   commit on a short-lived `tooling/update-<tool>-<new>` branch, fast-forward
-   merge into `$DEFAULT`, and delete the temp branch.
-2. **Already on a feature branch (`$CUR != $DEFAULT`)**: commit on `$CUR` and
-   report it (do not switch branches).
-3. **Protected default branch (`$CUR = $DEFAULT && default_branch_requires_pr`,
-   or `--branch`)**: create a worktree off `origin/$DEFAULT` — using
-   `<this-repo>/.loom/scripts/worktree.sh "$ISSUE_NUMBER" "$WANT_BRANCH"` when
-   an `ISSUE_NUMBER` is in scope (remembering `worktree.sh` prefixes custom
-   branches to `feature/tooling/update-...`), otherwise
-   `git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT"` —
-   re-run the installer inside `$WT`, re-derive `BRANCH=$(git -C "$WT" symbolic-ref --short HEAD)`,
-   commit there, and offer explicit confirmation to push `$BRANCH` and open a PR.
+
+   ```bash
+   if [ "$CUR" = "$DEFAULT" ] && ! default_branch_requires_pr; then
+     tmp="tooling/update-<tool>-<new>"
+     git -C <this-repo> checkout -b "$tmp"
+     git -C <this-repo> commit -m "$MSG"
+     git -C <this-repo> checkout "$DEFAULT"
+     git -C <this-repo> merge --ff-only "$tmp"
+     git -C <this-repo> branch -d "$tmp"
+   fi
+   ```
+
+2. **Already on a feature branch (`$CUR != $DEFAULT`)**:
+
+   ```bash
+   if [ "$CUR" != "$DEFAULT" ]; then
+     git -C <this-repo> commit -m "$MSG"
+     echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
+   fi
+   ```
+
+3. **Protected default branch (`$CUR = $DEFAULT && default_branch_requires_pr`, or `--branch`)**:
+
+   ```bash
+   if [ "$CUR" = "$DEFAULT" ] && default_branch_requires_pr; then
+     WANT_BRANCH="tooling/update-<tool>-<new>"
+     git -C <this-repo> fetch origin "$DEFAULT" --quiet
+     if [ -x <this-repo>/.loom/scripts/worktree.sh ] && [ -n "${ISSUE_NUMBER:-}" ]; then
+       # worktree.sh prefixes custom branch names to feature/<arg>
+       <this-repo>/.loom/scripts/worktree.sh "$ISSUE_NUMBER" "$WANT_BRANCH"
+       WT="<this-repo>/.loom/worktrees/issue-$ISSUE_NUMBER"
+     else
+       WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
+       WT="$WT_ROOT/tooling-update-<tool>-<new>"
+       git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT"
+     fi
+     BRANCH="$(git -C "$WT" symbolic-ref --short HEAD)"
+     # Re-run step 4's installer/updater inside $WT (cwd-based), isolate footprint, cross-check, then:
+     git -C "$WT" commit -m "$MSG"
+     echo "$DEFAULT is protected — landed on '$BRANCH' in $WT instead of local $DEFAULT."
+   fi
+   ```
+
+   Only on explicit operator confirmation, push `$BRANCH` (never `$DEFAULT`) and open the PR:
+
+   ```bash
+   git -C "$WT" push -u origin "$BRANCH"
+   gh pr create --head "$BRANCH" --base "$DEFAULT" --title "$MSG" \
+     --body "Automated tool bump via /repo:update-tools (Safety Rule 5 carve-out)."
+   ```

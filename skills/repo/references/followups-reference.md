@@ -97,3 +97,22 @@ Two reasons `jq --rawfile` + `gh api --method POST` is used instead of
 The payload's `labels` array is left `[]` (applied atomically at creation if a
 variant ever needed labels, avoiding a create-then-label round trip; filed
 issues are triaged like any other afterward).
+
+## Source-firewall block mode output shape (Step 3c / Step 4)
+
+When `.repo/scrub.toml` sets `source_confidential = "block"` (`source-block-mode = true`), replace the advisory warning above the proposal table with the explicit hold banner and `Hold` column:
+
+```
+🔒 SOURCE FIREWALL ACTIVE — this repo's .repo/scrub.toml sets
+    source_confidential = "block". Every row below marked HOLD — source
+    firewall is held by default; approving the set below does NOT file
+    it. To file a held row anyway, say so explicitly for that row number
+    after this warning — a plain "yes" to the table is not an override.
+
+FOLLOW-UPS FROM THIS SESSION
+============================
+| # | Target repo        | Vis     | Title                              | Dedup                   | Hold                    |
+|---|--------------------|---------|------------------------------------|-------------------------|-------------------------|
+| 1 | 2AMLogic/repo      | public  | orphans check misses nested dirs   | NEW                     | HOLD — source firewall  |
+| 2 | 2AMLogic/repo      | private | internal note about this repo      | NEW                     | —                       |
+```
