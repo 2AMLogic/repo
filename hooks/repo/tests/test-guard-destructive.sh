@@ -6555,6 +6555,18 @@ for _w976_eval in 'eval' 'eval --'; do
 done
 assert_allow "#976 eval consumes only the first --" "eval -- -- $WTC976_NEST" "$WTC_WT"
 for _w976_interp in 'bash -c' 'eval'; do
+    assert_allow "#976 $_w976_interp prints an escape-free ANSI-C word" \
+        "$_w976_interp \"printf %s \$'ready'\"" "$WTC_WT"
+    assert_allow "#976 $_w976_interp keeps ANSI-C spaces, separators and comment text quoted" \
+        "$_w976_interp \"printf %s \$'ready # ; > $WTC_MAIN/label'\"" "$WTC_WT"
+    assert_deny_tag "#976 $_w976_interp still checks the redirection after an ANSI-C word" \
+        "$_w976_interp \"printf %s \$'ready' > $WTC_MAIN/label\"" "$WTC_WT" "$_W976_TAG"
+    assert_deny_tag "#976 $_w976_interp recognizes an ANSI-C quoted command name" \
+        "$_w976_interp \"\$'touch' $WTC_MAIN/label\"" "$WTC_WT" "$_W976_TAG"
+    assert_deny_tag "#976 $_w976_interp keeps an ANSI-C backslash escape opaque" \
+        "$_w976_interp \"printf %s \$'line\\n'\"" "$WTC_WT" "$_W976_OPAQUE"
+    assert_deny_tag "#976 $_w976_interp keeps a locale-quoted word opaque" \
+        "$_w976_interp 'printf %s \$\"ready\"'" "$WTC_WT" "$_W976_OPAQUE"
     assert_allow "#976 $_w976_interp keeps a regex end anchor" \
         "$_w976_interp 'grep \"done\$\" /dev/null'" "$WTC_WT"
     assert_allow "#976 $_w976_interp keeps the dollar before a closing double quote" \
@@ -6579,10 +6591,13 @@ assert_allow "#976 an unknown leaf under a known scratch directory keeps the dir
     "bash -c \"touch /tmp/note-\$STAMP\"" "$WTC_WT"
 assert_allow "#976 a backslash-newline inside double quotes is a line continuation" \
     "bash -c \"echo \\"$'\n'"ok\"" "$WTC_WT"
-for _w976_opt in '--no-rcs' '--globalrcs' '--NO_GLOBAL_RCS' '--no-aliases' '--emulate sh'; do
+for _w976_opt in '--no-rcs' '--globalrcs' '--NO_GLOBAL_RCS' '--no-aliases' '--emulate sh' \
+                 '--extendedglob' '--nullglob' '+-NULL_GLOB' '--no-extended-glob --multios'; do
     assert_allow "#976 zsh $_w976_opt leaves the unused positional as data" \
         "zsh $_w976_opt -c 'printf ok' 'touch $WTC_MAIN/label'" "$WTC_WT"
 done
+assert_deny_tag "#976 zsh still checks the command after named boolean options" \
+    "zsh --extendedglob --nullglob -c 'touch $WTC_MAIN/label' 'printf ok'" "$WTC_WT" "$_W976_TAG"
 # ---- issue #976: interpreter ARGUMENT payloads (end) ----
 
 # Clean up this section's temp repos/worktrees.
