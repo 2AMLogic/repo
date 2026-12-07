@@ -5620,6 +5620,22 @@ assert_scan_targets "issue #1098 scan: a live expansion on a # line of a bare-de
     "cat <<EOF > synthetic-inside.sh${_NL1098}# \$(cp /tmp/src.txt $_W1098_OUT)${_NL1098}EOF" \
     "$_W1098_IN${_NL1098}$_W1098_OUT"
 
+assert_scan_targets "issue #1098 scan: a comment glued after a semicolon is not shell text" \
+    "echo \"\$(pwd)\" > synthetic-inside.sh;# it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a comment glued after && is not shell text" \
+    "echo \"\$(pwd)\" > synthetic-inside.sh&&# it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a comment glued after a pipe is not shell text" \
+    "echo \"\$(pwd)\" > synthetic-inside.sh|# it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a comment glued after a single ampersand is not shell text" \
+    "echo \"\$(pwd)\" > synthetic-inside.sh&# it's fine${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+assert_scan_targets "issue #1098 scan: a # after a closed command substitution is text, not a comment" \
+    "echo \$(echo a)#tag > synthetic-inside.sh${_NL1098}cp /tmp/src.txt $_W1098_OUT" \
+    "$_W1098_IN${_NL1098}$_W1098_OUT"
+
 # ---- Policy fixtures: the same inert shapes through the hook, issued from a
 # ---- managed worktree. An outside-worktree destination denies and names the
 # ---- destination; an in-worktree destination stays allowed.
@@ -5656,6 +5672,15 @@ assert_allow "issue #1098: a data heredoc with prose and an in-worktree write al
 assert_allow "issue #1098: a quoted # is not a comment; the write stays in the worktree" \
     "printf '%s' 'line # one${_NL1098}line two' > note-1098.txt${_NL1098}cp /tmp/src.txt inside-1098.sh" \
     "$WTC_WT"
+assert_deny_tag "issue #1098: a comment glued after a semicolon does not hide a cp into the main checkout" \
+    "echo \"\$(pwd)\" > note-1098.txt;# it's fine${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1098: a comment glued after a && does not hide a cp into the main checkout" \
+    "echo \"\$(pwd)\" > note-1098.txt&&# it's fine${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1098: a comment glued after a pipe does not hide a cp into the main checkout" \
+    "echo \"\$(pwd)\" > note-1098.txt|# it's fine${_NL1098}cp /tmp/src.txt $WTC_MAIN/outside-1098.sh" \
+    "$WTC_WT" "worktree-write-confinement"
 rm -f "$_WT1098_FNS"
 unset _WT1098_FNS _NL1098 _TAB1098 _US1098 _W1098_OUT _W1098_IN _HD1098
 

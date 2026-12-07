@@ -10147,7 +10147,8 @@ function heredoc_body_line_set(lines, nl, set,   i, j, line, off, p, delim, trim
 # was allowed.
 #
 # A `#` is blanked only when the shell would say it is a comment:
-#   - it begins a word: start of the line, or right after an unquoted blank;
+#   - it begins a word: start of the line, or right after an unquoted blank
+#     or one of the unambiguous word delimiters `;`, `&`, `|` (not `(` / `)`);
 #   - it is not inside a quoted span. At substitution depth 0 the open quote
 #     is tracked here; inside a `$( )`/backtick body the shared subst_depth()
 #     walk already tracks the quotes of the INNER shell (its q[]), so a `#`
@@ -10217,7 +10218,11 @@ function blank_shell_comments(s, skip_bodies,   SQ, DQ, BQ, n, C, d, q, lines, n
                 changed = 1
                 continue
             }
-            boundary = (c == " " || c == "\t")
+            # `;`, `&` and `|` end a word too (bash: `echo a;#c`, `a&&#c`, `a|#c`,
+            # `a&#c` are comments). `(` / `)` are deliberately not here: a `)` is a
+            # word boundary after a subshell but not after a `$( )` (`$(echo a)#tag`
+            # is the text `a#tag`), so blanking there could delete real text.
+            boundary = (c == " " || c == "\t" || c == ";" || c == "&" || c == "|")
             out = out c
         }
         s = out
