@@ -13,6 +13,13 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-06
 
+- **Issue #1001** (closed): Closed as not planned after Bash argument checks showed the reported command did not write to the named destination.
+- **PR #770**: Backfill CHANGELOG version headings, generate a dated heading on version bumps, and check the current heading in CI.
+- **Issue #908** (closed): Verified the #910 guard-suite fix on macOS with a temporary home directory and the dispatched session’s Git settings.
+- **Issue #676** (closed): Verified that Codex CLI discovers and invokes the installed per-command Repo skills.
+- **Issue #914** (closed): Recorded unattended confirmation behavior and the operator’s decision on AWS IAM deletion.
+- **PR #919**: Require confirmation for AWS IAM deletion.
+- **Issue #773** (closed): Recent Champion merges resolved the concern that workers could no longer merge PRs.
 - **Issue #944** (closed): Check commands inside process substitutions for worktree confinement
 - **PR #951**: fix(guard): judge process substitution inner commands as segments
 
