@@ -63,11 +63,13 @@ skills, auth, and optional cloud credits, asking before local installs or upgrad
 
 ## Destructive-command guard (PreToolUse hook)
 
-Installing Repo Skills wires `.claude/skills/repo/hooks/guard-destructive.sh` into `.claude/settings.json` as the canonical PreToolUse `Bash` guard (rjwalters/repo#30). Loom's dispatcher defers to it (`0.9.0+`). It:
+Installing Repo Skills wires `.claude/skills/repo/hooks/guard-destructive.sh` into `.claude/settings.json` as the canonical PreToolUse `Bash` guard (rjwalters/repo#30). It:
 
 - **Blocks** catastrophic operations: `rm -rf` on `/`/`$HOME`/system dirs (lexically normalized), out-of-repo `rm` targets (`rmScope`), force-push to `main`/`master`, fork bombs, `curl … | sh`, `gh repo delete`/`archive`, `docker system prune`, cloud destruction (`aws s3 rb`, `aws cloudformation delete-stack`, `az … delete`, `gcloud … delete`), lifecycle commands (`halt`/`reboot`/`poweroff`/`shutdown`/`init 0|6`), SQL DDL/DML (`DROP`/`TRUNCATE`/`DELETE` without `WHERE`), and build/scratch dirs pointing onto `tmpfs`/`ramfs` (`tmpfsScratch`, explicit and ambient).
 - **Asks** on risky-but-legitimate ops: `git push --force` / `git reset --hard` (`forceScope`), `git clean -fd`, `git stash pop|drop|clear` (`stashScope`), un-isolated `git read-tree`, mutating cloud verbs (`aws ec2 run|terminate|stop-…`, `aws s3 cp|rm|sync`, `docker rm|stop|…`), `aws iam delete`, `kubectl delete`, `gh release delete`, credential reads (`cat ~/.ssh/…`).
 - **Allows** scoped deletes (`rm -rf node_modules`, `/tmp` subpaths) and read-only commands (`git status`, `ls`, `grep`, …) via fast path.
+
+**Deferral by other tooling is conditional, and as of 0.9.0 it holds** (rjwalters/repo#168, #188): Loom's `.loom/hooks/guard-destructive.sh` dispatcher `exec`s this canonical guard when it passes both the version probe and the `worktree-write-confinement` capability probe — a **single marker that switches which guard runs entirely**. For bare `aws iam delete-role`, both copies now ask (#914). This guard denies `az … delete` and `gcloud … delete` by default; the vendored guard asks.
 
 ### Configuring per repo
 
@@ -94,11 +96,11 @@ Only an explicit `false` disables on-by-default guards; opt-in guards are the in
 { "guards": { "sqlDdl": false, "cloudCli": true, "forceScope": "protected" } }
 ```
 
-For Loom deferral parity, `positionalMaskAllowlist` exclusions, `tmpfsScratch` mount/ambient rules, and `rmScope` unresolved-variable policy, see `skills/repo/references/guard-config.md` (`.claude/skills/repo/references/guard-config.md` when installed).
+For Loom deferral parity, `positionalMaskAllowlist` exclusions, `tmpfsScratch` mount/ambient rules, and `rmScope` unresolved-variable policy, see `.claude/skills/repo/references/guard-config.md` (or `.agents/skills/repo/references/guard-config.md`).
 
 ## Handoff-note hook (SessionStart)
 
-`session-start-handoff.sh` runs on `SessionStart` (`startup`, `resume`) and injects `.claude/handoff.md` via `hookSpecificOutput.additionalContext` (full body up to `MAX_BODY_BYTES` 10 KB, outline above; staleness warning past 7 days). It is read-only, silent when absent, fails open (exit 0), and skips `/clear`. Export `REPO_HANDOFF_SIBLING_ROOT=<dir>` to list sibling repos with handoff notes when the current repo has none (see `skills/repo/references/guard-config.md`).
+`session-start-handoff.sh` runs on `SessionStart` (`startup`, `resume`) and injects `.claude/handoff.md` via `hookSpecificOutput.additionalContext` (full body up to `MAX_BODY_BYTES` 10 KB, outline above; staleness warning past 7 days). It is read-only, silent when absent, fails open (exit 0), and skips `/clear`. Export `REPO_HANDOFF_SIBLING_ROOT=<dir>` to list sibling repos with handoff notes when the current repo has none (see `.claude/skills/repo/references/guard-config.md` or `.agents/skills/repo/references/guard-config.md`).
 
 ## Refreshing this install (`resync-installed.sh`)
 

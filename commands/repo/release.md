@@ -8,7 +8,7 @@ user-invocable: true
 
 # /repo:release — Cut a Release
 
-Guide a careful, interactive release. Every phase requires confirmation — **do not rush, and never push or tag without an explicit yes.** Version-bearing files and bump tools are discovered at release time. Deep seam tables, `pyproject` regex notes, and migration details live in `skills/repo/references/release-reference.md`.
+Guide a careful, interactive release. Every phase requires confirmation — **do not rush, and never push or tag without an explicit yes.** Version-bearing files and bump tools are discovered at release time. Deep seam tables, `pyproject` regex notes, and migration details live in `.claude/skills/repo/references/release-reference.md` (or `.agents/skills/repo/references/release-reference.md`).
 
 ## Usage
 
@@ -20,7 +20,7 @@ Guide a careful, interactive release. Every phase requires confirmation — **do
 
 ## Phase 0 — Load project release policy
 
-Load `.repo/release-policy.md` if present and validate all `## seam: <name>` headers and `## version-source` data (`read:` + `bump:`). Full seam table and migration notes: `skills/repo/references/release-reference.md`.
+Load `.repo/release-policy.md` if present and validate all `## seam: <name>` headers and `## version-source` data (`read:` + `bump:`). Full seam table and migration notes: `release-reference.md`.
 
 ```bash
 POLICY_FILE=".repo/release-policy.md"
@@ -178,7 +178,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    ```
 
    For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged.
-3. **Show version-bearing files**, then bump (stage bumped files + `CHANGELOG.md` and `git tag -a "v$NEW" -m "v$NEW"` for non-self-committing tools; see `skills/repo/references/release-reference.md` for `pyproject`/`declared-policy` details):
+3. **Show version-bearing files**, then bump (stage bumped files + `CHANGELOG.md` and `git tag -a "v$NEW" -m "v$NEW"` for non-self-committing tools; see `release-reference.md` for `pyproject`/`declared-policy` details):
 
    ```bash
    case "$VERSION_TOOL" in

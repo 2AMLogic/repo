@@ -24,7 +24,7 @@ Optional path argument scopes scanning stages ([[audit]]); global stages ([[tidy
 
 ## Stages
 
-Run in order. If the user declines a stage, note it and continue. Deep rationale and edge-case notes live in `skills/repo/references/all-reference.md`.
+Run in order. If the user declines a stage, note it and continue. Deep rationale and edge-case notes live in `.claude/skills/repo/references/all-reference.md` (or `.agents/skills/repo/references/all-reference.md`).
 
 ### 1. Audit (see [[audit]])
 

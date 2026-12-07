@@ -8,7 +8,7 @@ user-invocable: true
 
 # /repo:deps — Third-Party Dependency Currency
 
-Keep **third-party dependencies** current (npm, pip, uv, cargo, Go, GitHub Actions): (1) resolve org policy and verify the updater (Dependabot default; Renovate opt-in), and (2) triage dependency PRs. Writes/merges require authorization (`--check` is report-only). Deep `--all-repos`, Renovate, and ecosystem/rebase details live in `skills/repo/references/deps-reference.md` and `skills/repo/references/deps-ecosystems.md`.
+Keep **third-party dependencies** current (npm, pip, uv, cargo, Go, GitHub Actions): (1) resolve org policy and verify the updater (Dependabot default; Renovate opt-in), and (2) triage dependency PRs. Writes/merges require authorization (`--check` is report-only). Deep `--all-repos`, Renovate, and ecosystem/rebase details live in `.claude/skills/repo/references/deps-reference.md` and `.claude/skills/repo/references/deps-ecosystems.md` (or `.agents/skills/repo/references/deps-reference.md` and `.agents/skills/repo/references/deps-ecosystems.md`).
 
 ## Usage
 
@@ -28,8 +28,8 @@ Confirm GitHub origin (`git config --get remote.origin.url` and `gh auth status`
 Read `repo-policy.json` from `OWNER/.github` (records **2AMLogic/repo/policies/** source, provider, and `dependencies.renovatePreset`; use [[org-policy]] to reconcile). Never silently fall back across absent/403/invalid policy errors. Detect existing Renovate configs (`renovate.json`, `renovate.json5`, `.github/renovate.json[5]`, `.renovaterc[.json]`, `.renovaterc.json5`, `.gitlab/renovate.json[5]`, `package.json` `renovate` key) alongside `.github/dependabot.yml`. Without policy/provider, **Dependabot is the default** (`cooldown: default-days: 14`; Renovate opt-in only, Mend-hosted and silent-by-default `#636`).
 
 - When org provider is `dependabot`, never propose Renovate; defer to `dependencies.policySource` if set. For Renovate→Dependabot migration, add `dependabot.yml` in PR 1 and remove Renovate config in PR 2.
-- **`--all-repos`:** Fan-out org migration survey (`skills/repo/references/deps-reference.md`). Open-alert counts are deliberately not a survey column; a survey row is not evidence that a repo has no open vulnerabilities.
-- **Renovate setup path (opt-in):** Replaces steps 1 and 4–6 (`skills/repo/references/deps-reference.md`), **including the open-alert read** (`dependabot/alerts?state=open`) and confirm-first Deferred Dependabot shutdown tracking.
+- **`--all-repos`:** Fan-out org migration survey (`deps-reference.md`). Open-alert counts are deliberately not a survey column; a survey row is not evidence that a repo has no open vulnerabilities.
+- **Renovate setup path (opt-in):** Replaces steps 1 and 4–6 (`deps-reference.md`), **including the open-alert read** (`dependabot/alerts?state=open`) and confirm-first Deferred Dependabot shutdown tracking.
 
 ## Steps — Dependabot install / verify
 
@@ -116,7 +116,7 @@ git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml' '.github/actio
   '*uv.lock' '*Pipfile' '*Gemfile' '*composer.json' '.gitmodules' '*Dockerfile' '*docker-compose.yml'
 ```
 
-A `pyproject.toml` with a `uv.lock` next to it is one `uv` directory, not a `pip` entry plus a `uv` entry; a `pyproject.toml` with no `uv.lock` beside it stays `pip`. Use `directories:` when one ecosystem spans multiple directories with shared policy (`skills/repo/references/deps-ecosystems.md`).
+A `pyproject.toml` with a `uv.lock` next to it is one `uv` directory, not a `pip` entry plus a `uv` entry; a `pyproject.toml` with no `uv.lock` beside it stays `pip`. Use `directories:` when one ecosystem spans multiple directories with shared policy (`deps-ecosystems.md`).
 
 #### 2a. Classify each manifest as repo-owned or installer-owned
 
@@ -206,7 +206,7 @@ Include `app/renovate` or configured self-hosted bots when present.
 
 ### 8. Classify each PR
 
-Report **ecosystem**, **update type** (confirm against diff), **CI status** (one of `green`, `red`, `pending`, or `none`), **stale** (base manifest + lockfile already satisfy), and **superseded by a sibling** (`skills/repo/references/deps-ecosystems.md`). Check `.github/workflows/*.yml` to verify green CI actually builds/tests the artifact.
+Report **ecosystem**, **update type** (confirm against diff), **CI status** (one of `green`, `red`, `pending`, or `none`), **stale** (base manifest + lockfile already satisfy), and **superseded by a sibling** (`deps-ecosystems.md`). Check `.github/workflows/*.yml` to verify green CI actually builds/tests the artifact.
 
 #### CI `none` — the repo has no workflows at all
 
@@ -264,7 +264,7 @@ fi
 
 > **Antigravity CLI async note:** Between sequential lockfile merges, GitHub reports `mergeStateStatus: UNKNOWN` for ~20s. Because Antigravity's `run_command` caps synchronous foreground execution at 10s (`WaitMsBeforeAsync`), run the `UNKNOWN` poll or `gh pr checks --watch` with `NotificationTimeoutSeconds` and wait for reactive background task wakeup instead of multi-turn `sleep` polling.
 
-State Loom routing impact whenever `.loom/` is present (`skills/repo/references/deps-reference.md`).
+State Loom routing impact whenever `.loom/` is present (`deps-reference.md`).
 
 ## Safety Rules
 

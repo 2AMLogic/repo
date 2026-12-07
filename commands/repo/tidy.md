@@ -8,7 +8,7 @@ user-invocable: true
 
 # /repo:tidy — Tidy Up
 
-Sweep the working tree for clutter: inventory candidates, categorize by confidence, delete **SAFE** junk by default, keep **CACHE** unless `--caches` is passed, and always present **ASK** items for human approval. Deep cost tables and rationale live in `skills/repo/references/tidy-reference.md`.
+Sweep the working tree for clutter: inventory candidates, categorize by confidence, delete **SAFE** junk by default, keep **CACHE** unless `--caches` is passed, and always present **ASK** items for human approval. Deep cost tables and rationale live in `.claude/skills/repo/references/tidy-reference.md` (or `.agents/skills/repo/references/tidy-reference.md`).
 
 ## Usage
 
@@ -88,6 +88,7 @@ A denylist match routes to **ASK** — not KEEP, which is reserved for tracked f
   5. Best-effort: any installed tool's tracked `install-metadata.json` naming a path under the candidate dir
   This is a **path-prefix** match, not an exact one (`mcp-loom/dist/` demotes on a hit for `mcp-loom/dist/index.js`) → **ASK** (`← live MCP bundle (referenced by <config-path>)`). Note this is purely a **demotion** — it never promotes denylisted items, and a CACHE entry with no reference hit stays CACHE exactly as before. (`--fast` routes unscanned CACHE items to ASK as `reference scan skipped (--fast)` so under `--fast`, `--caches` clears strictly less than it would by default, never more.)
 - **ASK** (never auto-deleted): untracked non-ignored files, large files, old `tmp/`, denylisted files/empty dirs (`.loom/`, `.anvil/`, `.wrangler/`, `.agents/`), reference-demoted empty dirs, **Any CACHE-tier directory demoted by the MCP-config reference scan** (so `--caches` must not reach it), **Any candidate whose reference scan was skipped because `--fast` was passed** (`reference scan skipped (--fast)`), worktree roots (`worktree:` lines), unrecognized gitignored files, and an orphaned-environment prune offer (`pnpm prune` / `npm prune`).
+  - **Orphaned-environment prune (`pnpm prune` / `npm prune`)**: removes only packages unreferenced by the lockfile, landing in **ASK, not CACHE** (`--caches` deliberately does not reach it). This **adds a tier and relaxes nothing** — `node_modules/` full-tree deletion stays denylisted and ASK exactly as before. **pnpm is the real case; npm is usually a near-no-op** (add `-r` in a pnpm workspace). **A pre-run size estimate is optional.**
 - **KEEP** (informational, tracked files — never deleted): reported as two sub-cases whose remedies are **opposite** (Print each sub-header **only when it has entries**):
   - **KEEP (generated)** — inert tracked build output (`assets/build.min.js`); stop tracking and ignore going forward, which is [[gitignore]]'s job — point there.
   - **KEEP (name collision)** — tracked file with live extension parsed as source, where [[gitignore]] is the **wrong** pointer for it because it is already tracked, already on disk, and already being parsed. The only remedy is a deliberate `git rm`. Detection is a **naming heuristic, not a content check**. It runs over **tracked files only**:
@@ -148,7 +149,7 @@ The two KEEP sub-blocks are formatted differently on purpose; omit empty sub-blo
 
 - Default: delete SAFE immediately, keep CACHE, present ASK. Never auto-delete anything in ASK, no matter the flags. With `--caches`: delete SAFE + CACHE. With `--ask`: confirm every item. With `--fast`: `--fast` can only ever delete less, never more or something different.
 - **KEEP is never part of the apply step, under any flag.**
-- Accepted prune runs `pnpm prune` (`-r` in workspaces) or `npm prune` only. Delete SAFE/CACHE paths explicitly via `git clean -fdX -- <paths>` and `rm` for listed junk, then re-run inventory to report bytes freed.
+- **The prune offer, if accepted, runs the package manager's own verb and nothing else** (`pnpm prune`, with `-r` in workspaces, or `npm prune` — never `rm` or `git clean` inside `node_modules/`). Delete SAFE/CACHE paths explicitly via `git clean -fdX -- <paths>` and `rm` for listed junk, then re-run inventory to report bytes freed.
 
 ## Safety Rules
 
