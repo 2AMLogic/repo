@@ -102,7 +102,7 @@ Being ahead of the *default branch* is **not** disqualifying as long as everythi
 
 ### 3. Scrub (see [[scrub]])
 
-Run the **default form only** (never `--deep`, `--owner`, or `--forks`). Report credentials and live-at-HEAD findings; collapse history-only/topology counts (`Scrub: 1 finding at HEAD (…); 63 history-only, 18 topology — /repo:scrub --deep`). Findings never fail the run; carry them as deferred items. If exit `2` (`gh` missing/unauthenticated), report incomplete and continue.
+Run the **default form only** (never `--deep`, `--owner`, or `--forks`). Report credentials and live-at-HEAD findings; collapse history-only/topology counts (`Scrub: 1 finding at HEAD (…); 63 history-only, 18 topology — /repo:scrub --deep`). **Findings never fail the run.** Carry them as deferred items. If exit `2` (`gh` missing/unauthenticated), report it as inconclusive, not clean, and continue.
 
 ### 4. Docs (see [[docs]])
 
