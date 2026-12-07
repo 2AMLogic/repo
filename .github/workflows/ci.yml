@@ -141,8 +141,12 @@ jobs:
   # also skip the Linux jobs), so this job runs on every PR/push; macOS minutes
   # are free on a public repo.
   test-macos:
-    name: hooks/repo/tests/run.sh (macOS, bash 3.2, BSD userland)
+    name: hooks/repo/tests/run.sh (macOS, bash 3.2, BSD userland, shard ${{ matrix.shard }}/2)
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -158,17 +162,20 @@ jobs:
           echo "sed on PATH: $(command -v sed)"
           ls -l /usr/bin/sed
           /bin/bash --version | head -1
+          echo "CPU count: $(sysctl -n hw.ncpu)"
           git --version
 
       # Surface this deadline regression before the full macOS suite runs.
       - name: Verify the 100 KB primary-checkout guard returns deny within 10 seconds
+        if: matrix.shard == 1
         run: PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" /bin/bash hooks/repo/tests/test-guard-destructive-primary-checkout.sh --timing-only
 
       - name: Run hooks/repo/tests/run.sh with system bash, awk and sed
         run: |
           # Put /usr/bin first so awk/sed resolve to the BSD ones even if
-          # Homebrew gawk/gnu-sed are on the image.
-          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" /bin/bash hooks/repo/tests/run.sh
+          # Homebrew gawk/gnu-sed are on the image. Each shard also runs its
+          # delegated suites in parallel across the runner's CPU cores.
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" /bin/bash hooks/repo/tests/run.sh --shard "${{ matrix.shard }}/2"
 
   # Adopts loom's "VERSION on main is the release" CI gate (#387, mirroring
   # loom#5874): any PR that changes this repo's installed surface (commands/,
