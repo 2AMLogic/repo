@@ -1128,6 +1128,20 @@ for _pcm_probe in "cd -L sub && git commit -m x:primary-checkout-mutation:commit
     rm -f "$_pcm_dl"
 done
 unset _pcm_opt _pcm_probe _pcm_cmd _pcm_want _pcm_dl
+# CDPATH (repo#1043 review): bash searches CDPATH for a relative operand that
+# does not start with ./ or ../, so `cd docs` may enter <CDPATH entry>/docs and
+# not <cwd>/docs. The fallback scan must keep that cwd unresolved, as the
+# literal probe does, instead of joining it onto the starting directory.
+mkdir -p "$PC_REPO/docs" "$PC_WT/docs"
+for _pcm_opt in -L -P; do
+    pc_verdict deny "cd $_pcm_opt docs with CDPATH set keeps the destination uncertain in a worktree cwd" \
+        "cd $_pcm_opt docs && git commit -m x" "$PC_WT" "$AGENT" "CDPATH=$PC_REPO"
+    pc_verdict allow "cd $_pcm_opt ./docs with CDPATH set still resolves locally (control)" \
+        "cd $_pcm_opt ./docs && git commit -m x" "$PC_WT" "$AGENT" "CDPATH=$PC_REPO"
+done
+pc_verdict allow "cd docs without CDPATH still resolves locally (control)" \
+    "cd docs && git commit -m x" "$PC_WT" "$AGENT"
+unset _pcm_opt
 # The cd is the builtin of this shell behind a keyword or builtin prefix.
 for _pcm_pre in "command" "builtin" "time"; do
     assert_deny_env "$_pcm_pre cd -P <primary> && git commit from a worktree cwd is denied" "$AGENT" \

@@ -17282,6 +17282,10 @@ resolve_primary_mutations() {
             if (cdat > 0) {
                 cdarg = expand_cd_arg(toks[cdat], home)
                 cdclass = strip_cd_quoting(cdarg)
+                # Bash searches CDPATH for a relative operand that does not
+                # start with ./ or ../, so the directory it enters is not
+                # cwd/operand: keep the cwd unresolved, as the probe does.
+                if (cdclass !~ /^\// && ENVIRON["CDPATH"] != "" && cdclass !~ /^\.\.?(\/|$)/) return UNKNOWN
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
             }
