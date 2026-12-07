@@ -488,11 +488,22 @@ git -C "<WORKTREE_ABS>" status        # your changes should appear HERE
 ./.loom/scripts/check-main-clean.sh   # exits 3 if you contaminated main (#3513)
 ```
 
-**If it exits 3, clean up ALL-OR-NOTHING — never file by file (#4380).** Do not
-walk the offending paths with `git checkout -- <path>` / `rm <path>`; a
-half-restored main checkout is worse than either extreme. Re-run the check with
-`--quarantine` to move every offending path (tracked *and* untracked) into a
-stash rescue ref in one operation, then replay that diff inside your worktree:
+**If it exits 3, read the `Offending changes:` list FIRST — then clean up
+ALL-OR-NOTHING, never file by file (#4380).** A current check leaves
+Git-registered linked worktrees out of that list on its own and prints them as
+`informational: registered worktree <path> (branch <b>)` (repo#1141), so what
+it lists is main's own dirt. An installed copy predating that fix lists
+worktrees too, so check each path: one that `git worktree list` shows as a
+registered worktree on a branch you do not own is **not yours to quarantine,
+restore, or remove** — it is a peer sweep's live work, not your contamination,
+and `--quarantine` cannot clear it (it stashes the real strays beside it and
+still exits 3). Leave it and say so in your PR; an exit 3 whose remaining
+offending paths are only such worktrees is not yours to fix. For main's own
+dirt, do not walk the offending paths with `git checkout -- <path>` / `rm
+<path>`; a half-restored main checkout is worse than either extreme. Re-run
+the check with `--quarantine` to move every offending path (tracked *and*
+untracked) into a stash rescue ref in one operation, then replay that diff
+inside your worktree:
 
 ```bash
 ./.loom/scripts/check-main-clean.sh --quarantine --allow-no-baseline --label "issue=<N>"   # exit 4 ⇒ quarantined (--allow-no-baseline can also sweep up operator-owned untracked files)
