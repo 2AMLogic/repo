@@ -33,6 +33,12 @@
 #     at install time never had this file, and a resync must not start adding it
 #     — and never when the operator opted out with `install.sh --no-guard`,
 #     recorded as "guardHook": "disabled" and preserved on every re-stamp, repo#557)
+#   .claude/skills/repo/bin/loom-guard                  <- the release pinned in the
+#     source's lib/guard-engine.sh — a download, the one thing here that is not
+#     a copy; fetched only when install-metadata.json records the opt-in
+#     ("guardEngineBinary": "rust", repo#1118), our guard is installed, and the
+#     binary is missing or is not the pinned one. Nothing is downloaded while it
+#     is current, and a failed fetch stops the run before anything is written.
 #   .claude/skills/repo/scripts/repo-scrub-forks.sh     <- scripts/repo/repo-scrub-forks.sh
 #   .claude/skills/repo/scripts/resync-installed.sh     <- scripts/repo/resync-installed.sh
 #   .claude/commands/repo/<cmd>.md                      <- commands/repo/<cmd>.md
@@ -412,6 +418,39 @@ else
   GUARD_POLICY=""
 fi
 
+# guardEngineBinary (repo#1118): the operator's opt-in to the loom-guard binary
+# (install.sh --guard-engine=rust, or an earlier run's saved field) — a policy
+# of the same kind as guardHook. Honored here (the binary is fetched when it is
+# missing or is not the one the source pins, so a fresh clone and a pin bump
+# both reach a consumer that opted in) and carried through both metadata
+# re-stamps below so a resync can never silently drop it. Absent — every
+# install without the opt-in — means no download, ever. Only "rust" is
+# meaningful; any other value is ignored.
+GUARD_ENGINE_WANT=false
+GUARD_ENGINE_RECORD=""
+if [[ "$(json_string "$METADATA" guardEngineBinary)" == rust ]]; then
+  GUARD_ENGINE_WANT=true
+  GUARD_ENGINE_RECORD=rust
+fi
+
+# The loom-guard binary fetch and its pin, shared with install.sh for the same
+# one-implementation reason as the emitters above. Soft-sourced like the Codex
+# emitter: a source clone that predates it — or that has the fetch but not the
+# guard_engine_is_current predicate the opt-in relies on — can still refresh
+# everything else it knows about; the binary is then reported and left as is.
+GUARD_ENGINE_AVAILABLE=false
+if [[ -f "$SOURCE_ROOT/lib/guard-engine.sh" ]]; then
+  # shellcheck source=../../lib/guard-engine.sh
+  source "$SOURCE_ROOT/lib/guard-engine.sh"
+  if declare -F guard_engine_fetch >/dev/null && declare -F guard_engine_is_current >/dev/null; then
+    # The lib fails through install.sh's error(); here that is die(), so a
+    # failed fetch ends the run before anything is written, like every other error.
+    guard_engine_error() { die "loom-guard binary (\"guardEngineBinary\": \"rust\" in install-metadata.json): $*"; }
+    GUARD_ENGINE_AVAILABLE=true
+  fi
+fi
+GUARD_ENGINE_BIN_REL="${GUARD_ENGINE_BIN_REL:-.claude/skills/repo/bin/loom-guard}"
+
 # A layout bump means destinations moved or a metadata field changed meaning —
 # things a pure file refresh cannot fix. Warn loudly and keep going (the refresh
 # is still an improvement over stale files) rather than refusing outright.
@@ -517,7 +556,14 @@ plan "scripts/repo/resync-installed.sh" ".claude/skills/repo/scripts/resync-inst
 N_CREATED=0; N_UPDATED=0; N_UNCHANGED=0; N_SKIPPED=0; N_PINNED=0; N_FAILED=0
 FAILED_PATHS=()
 SCRATCH=""
-cleanup() { [[ -n "$SCRATCH" && -d "$SCRATCH" ]] && rm -rf "$SCRATCH"; }
+# Also removes the loom-guard download's temp dir (GUARD_ENGINE_TMP, set by
+# guard_engine_fetch), which installs its own EXIT trap that this re-arming
+# keeps folded in.
+cleanup() {
+  [[ -n "$SCRATCH" && -d "$SCRATCH" ]] && rm -rf "$SCRATCH"
+  [[ -n "${GUARD_ENGINE_TMP:-}" && -d "$GUARD_ENGINE_TMP" ]] && rm -rf "$GUARD_ENGINE_TMP"
+  return 0
+}
 trap cleanup EXIT
 
 report() {  # <verb> <colour> <dest-rel> [detail]
@@ -720,10 +766,47 @@ say "  installed: ${INSTALLED_VERSION:-unknown}   source resolved from: $SOURCE_
 if [[ "$GUARD_POLICY" == disabled ]]; then
   info "Destructive-command guard disabled (\"guardHook\": \"disabled\" in install-metadata.json) — guard-destructive.sh is not refreshed."
 fi
+if [[ "$GUARD_ENGINE_WANT" == true ]]; then
+  info "loom-guard binary opted in (\"guardEngineBinary\": \"rust\") — fetched when it is missing or is not the release the source pins."
+fi
 if [[ "$DEV_INSTALL" == "true" ]]; then
   info "This is a --dev install: the surfaces are symlinks into the source clone, so edits are already live."
 fi
 say ""
+
+# The loom-guard binary (repo#1118): decided — and on an apply run, fetched —
+# before anything is written, so a failed fetch leaves the target untouched
+# exactly as it does in install.sh. Whether the installed binary is current is
+# a hash of the local file, so --dry-run reports it without downloading.
+# Honored only when our guard is installed (repo#490/#557): with the guard
+# disabled or deferred nothing would ever run the binary.
+GUARD_ENGINE_HAD=false
+[[ -f "$TARGET/$GUARD_ENGINE_BIN_REL" ]] && GUARD_ENGINE_HAD=true
+if [[ "$GUARD_ENGINE_WANT" == true ]]; then
+  if [[ "$GUARD_ENGINE_AVAILABLE" != true ]]; then
+    N_SKIPPED=$((N_SKIPPED + 1))
+    report "skipped" "$YELLOW" "$GUARD_ENGINE_BIN_REL" "this source clone predates the binary refresh"
+    warn "$SOURCE_ROOT/lib/guard-engine.sh cannot tell the installed loom-guard from the pinned one, so the binary"
+    warn "install-metadata.json opts into is left as is. Pull that source clone (or pass --source /path/to/a/current/repo-skills) and resync again."
+  elif [[ "$GUARD_HOOK_INSTALLED" != true ]]; then
+    N_SKIPPED=$((N_SKIPPED + 1))
+    report "skipped" "$YELLOW" "$GUARD_ENGINE_BIN_REL" "the Repo Skills guard is not installed here, so nothing would run it"
+  elif guard_engine_is_current "$TARGET"; then
+    N_UNCHANGED=$((N_UNCHANGED + 1))
+    report "unchanged" "" "$GUARD_ENGINE_BIN_REL" "already the pinned loom-guard $LOOM_GUARD_VERSION"
+  elif [[ "$DRY_RUN" == true ]]; then
+    if [[ "$GUARD_ENGINE_HAD" == true ]]; then
+      N_UPDATED=$((N_UPDATED + 1))
+      report "would sync" "$GREEN" "$GUARD_ENGINE_BIN_REL" "not the pinned loom-guard $LOOM_GUARD_VERSION"
+    else
+      N_CREATED=$((N_CREATED + 1))
+      report "would add" "$GREEN" "$GUARD_ENGINE_BIN_REL" "loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS"
+    fi
+  else
+    guard_engine_fetch
+    trap cleanup EXIT
+  fi
+fi
 
 # CLAUDE.md's version-token restamp runs before the copy plan below (which ends
 # with this script's own deferred self-update) so a test — or a human — reading
@@ -736,6 +819,30 @@ while [[ $i -lt ${#PLAN_SRC[@]} ]]; do
   sync_one "${PLAN_SRC[$i]}" "${PLAN_DST[$i]}" "${PLAN_EXEC[$i]}" "${PLAN_XFORM[$i]}"
   i=$((i + 1))
 done
+
+# Place the loom-guard binary fetched above (repo#1118). It was verified against
+# the pin before anything was written; the move is the one install.sh makes.
+if [[ -n "$GUARD_ENGINE_STAGED" ]]; then
+  _ge_dest="$TARGET/$GUARD_ENGINE_BIN_REL"
+  if mkdir -p "${_ge_dest%/*}" 2>/dev/null && mv -f "$GUARD_ENGINE_STAGED" "$_ge_dest" 2>/dev/null; then
+    rm -rf "$GUARD_ENGINE_TMP"
+    GUARD_ENGINE_STAGED=""
+    if [[ "$GUARD_ENGINE_HAD" == true ]]; then
+      N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$GUARD_ENGINE_BIN_REL" "loom-guard $LOOM_GUARD_VERSION"
+    else
+      N_CREATED=$((N_CREATED + 1)); report "added" "$GREEN" "$GUARD_ENGINE_BIN_REL" "loom-guard $LOOM_GUARD_VERSION"
+    fi
+    # A download, never a commit. install.sh writes the ignore entry; a consumer
+    # that lost it is told — .gitignore stays install.sh's to edit (see above).
+    if ! git -C "$TARGET" check-ignore -q "$GUARD_ENGINE_BIN_REL" 2>/dev/null; then
+      warn "$GUARD_ENGINE_BIN_REL is not gitignored here. It is a downloaded binary, never to be committed:"
+      warn "re-run '$SOURCE_ROOT/install.sh $TARGET' to add the entry, or add '${GUARD_ENGINE_BIN_REL%/*}/' to .gitignore."
+    fi
+  else
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$GUARD_ENGINE_BIN_REL (cannot place the binary)")
+    report "FAILED" "$RED" "$GUARD_ENGINE_BIN_REL" "cannot place the binary"
+  fi
+fi
 
 # Retired files (repo#765, repo#890): paths this tool installed under fixed
 # names and no longer ships (lib/retired-files.sh). Removed only after proving
@@ -913,23 +1020,27 @@ fi
 # sidecar — putting it in the tracked file is exactly the C5 violation this
 # contract exists to prevent.
 # ---------------------------------------------------------------------------
-# policy_kept <staged-file> — false when the operator's guard opt-out (repo#557)
-# would be lost by this re-stamp. Only possible with a source clone whose
-# lib/metadata.sh predates the `guardHook` field and silently ignores the extra
-# argument; keeping the old metadata is strictly better than quietly turning a
-# deliberate opt-out back into the default on the next install.sh run.
+# policy_kept <staged-file> — false when a recorded policy (repo#557's guard
+# opt-out "guardHook": "disabled", repo#1118's loom-guard opt-in
+# "guardEngineBinary": "rust") would be lost by this re-stamp. Only possible
+# with a source clone whose lib/metadata.sh predates the field and silently
+# ignores the extra argument; keeping the old metadata is strictly better than
+# quietly turning a deliberate opt-out back into the default, or dropping the
+# opt-in so the binary is never fetched again.
 policy_kept() {
-  [[ "$GUARD_POLICY" != disabled ]] || grep -q '"guardHook"' "$1"
+  if [[ "$GUARD_POLICY" == disabled ]] && ! grep -q '"guardHook"' "$1"; then return 1; fi
+  if [[ "$GUARD_ENGINE_WANT" == true ]] && ! grep -q '"guardEngineBinary"' "$1"; then return 1; fi
+  return 0
 }
 
 stamp_metadata() {
   local tmp
   tmp="$(mktemp "$SKILL_ROOT/.install-metadata.XXXXXX")" || { warn "Could not stage install-metadata.json — version stamp skipped"; return; }
-  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"
+  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" "$GUARD_ENGINE_RECORD" >"$tmp"
   if ! policy_kept "$tmp"; then
     rm -f "$tmp"
-    warn "$SOURCE_ROOT/lib/metadata.sh cannot record \"guardHook\": \"disabled\" — metadata left as is so the"
-    warn "guard opt-out is not lost. Pull that source clone and resync again."
+    warn "$SOURCE_ROOT/lib/metadata.sh cannot record a policy recorded in install-metadata.json (\"guardHook\": \"disabled\""
+    warn "and/or \"guardEngineBinary\": \"rust\") — metadata left as is so none of it is lost. Pull that source clone and resync again."
     return
   fi
   mv -f "$tmp" "$METADATA" 2>/dev/null || { rm -f "$tmp"; warn "Could not update install-metadata.json — version stamp skipped"; }
@@ -939,7 +1050,7 @@ stamp_metadata() {
   # keep claiming the version it was installed at.
   [[ -n "$CODEX_ROOT" && -f "$CODEX_ROOT/install-metadata.json" ]] || return 0
   tmp="$(mktemp "$CODEX_ROOT/.install-metadata.XXXXXX")" || { warn "Could not stage $CODEX_SKILL_REL/install-metadata.json — version stamp skipped"; return; }
-  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"
+  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" "$GUARD_ENGINE_RECORD" >"$tmp"
   policy_kept "$tmp" || { rm -f "$tmp"; return 0; }
   mv -f "$tmp" "$CODEX_ROOT/install-metadata.json" 2>/dev/null \
     || { rm -f "$tmp"; warn "Could not update $CODEX_SKILL_REL/install-metadata.json — version stamp skipped"; }

@@ -24,6 +24,12 @@
 #                     guard uses it only when guards.engine (or
 #                     REPO_GUARD_ENGINE) is "rust" or "shadow"; otherwise the
 #                     bash guard runs as before. Pin: lib/guard-engine.sh.
+#                     The opt-in is PERSISTED as "guardEngineBinary": "rust" in
+#                     .claude/skills/repo/install-metadata.json (repo#1118), so
+#                     later plain reinstalls and resyncs fetch the binary again
+#                     when it is missing or the pin has moved, and download
+#                     nothing while it is current. Opt out: delete that line,
+#                     then re-run install.sh.
 #   --dev             Symlink source files instead of copying (for dogfooding);
 #                     allows installing into the source repo itself
 #   --list            List available commands and exit
@@ -194,7 +200,9 @@ CODEX=true
 # --no-guard given on THIS invocation (repo#557). The effective policy, which
 # also honors a saved opt-out, is resolved into GUARD_POLICY further down.
 NO_GUARD=false
-# --guard-engine=rust: also install the loom-guard binary (lib/guard-engine.sh).
+# --guard-engine=rust given on THIS invocation. The effective opt-in, which
+# also honors a saved "guardEngineBinary": "rust", is resolved into
+# GUARD_ENGINE_WANT further down (repo#1118).
 GUARD_ENGINE_BIN=false
 # Appended to the closing success line once the Codex surface is actually written.
 CODEX_HINT=""
@@ -302,15 +310,20 @@ SETTINGS_JSON="$TARGET/.claude/settings.json"
 # to edit to re-enable, and both metadata copies are rewritten from the
 # resolved policy on every install.
 INSTALLED_METADATA="$TARGET/.claude/skills/repo/install-metadata.json"
-saved_guard_policy() {  # -> the saved guardHook string, or empty
+saved_metadata_string() {  # <key> -> the saved string value, or empty
   [[ -f "$INSTALLED_METADATA" ]] || return 0
   if command -v jq >/dev/null 2>&1; then
-    jq -r 'if (.guardHook? | type) == "string" then .guardHook else empty end' \
+    jq -r --arg k "$1" 'if (.[$k]? | type) == "string" then .[$k] else empty end' \
       "$INSTALLED_METADATA" 2>/dev/null || true
   else
-    sed -n 's/.*"guardHook"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$INSTALLED_METADATA" | head -n1
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$INSTALLED_METADATA" | head -n1
   fi
 }
+saved_guard_policy() { saved_metadata_string guardHook; }
+# The loom-guard binary opt-in (repo#1118): the same recorded-policy treatment
+# as guardHook above, from the same file for the same reasons. Only "rust" is
+# meaningful; any other value is ignored.
+saved_guard_engine_binary() { saved_metadata_string guardEngineBinary; }
 
 # jq predicate (repo#798): true when a hook command IS our guard entry — the
 # bare command, or the same command wrapped in ONE pair of double quotes (the
@@ -355,6 +368,22 @@ if [[ "$NO_GUARD" == true ]]; then
 elif [[ "$(saved_guard_policy)" == disabled ]]; then
   GUARD_POLICY=disabled
   GUARD_POLICY_REASON="saved in .claude/skills/repo/install-metadata.json"
+fi
+
+# The loom-guard binary opt-in (repo#1118), resolved the same way: the flag on
+# THIS invocation, or "guardEngineBinary": "rust" saved by an earlier install.
+# The binary is gitignored, so the saved field is what lets a plain reinstall
+# fetch it on a fresh clone or after the pin in lib/guard-engine.sh moves.
+# GUARD_ENGINE_BIN stays "the flag was given"; GUARD_ENGINE_WANT is the
+# effective opt-in, which is what gets recorded and acted on.
+GUARD_ENGINE_WANT=false
+GUARD_ENGINE_WHY=""
+if [[ "$GUARD_ENGINE_BIN" == true ]]; then
+  GUARD_ENGINE_WANT=true
+  GUARD_ENGINE_WHY="--guard-engine=rust"
+elif [[ "$(saved_guard_engine_binary)" == rust ]]; then
+  GUARD_ENGINE_WANT=true
+  GUARD_ENGINE_WHY='saved "guardEngineBinary": "rust" in .claude/skills/repo/install-metadata.json'
 fi
 
 # Codex-side destinations. Declared here, next to the Claude-side constants and
@@ -407,12 +436,21 @@ if [[ "$DRY_RUN" == true ]]; then
   if [[ "$GUARD_POLICY" == disabled ]]; then
     echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
     echo "   install-metadata.json would record \"guardHook\": \"disabled\")"
+    [[ "$GUARD_ENGINE_WANT" == true ]] \
+      && echo "  (loom-guard binary NOT downloaded: nothing would run it; install-metadata.json would record \"guardEngineBinary\": \"rust\")"
   elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
     echo "  (guard policy: auto — another destructive-command guard is already wired; guard-destructive.sh skipped)"
+    [[ "$GUARD_ENGINE_WANT" == true ]] \
+      && echo "  (loom-guard binary NOT downloaded: nothing would run it; install-metadata.json would record \"guardEngineBinary\": \"rust\")"
   else
     echo "  $TARGET/.claude/skills/repo/hooks/guard-destructive.sh"
-    [[ "$GUARD_ENGINE_BIN" == true ]] \
-      && echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
+    if [[ "$GUARD_ENGINE_WANT" == true ]]; then
+      if guard_engine_is_current "$TARGET"; then
+        echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, already the pinned binary — no download)"
+      else
+        echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
+      fi
+    fi
   fi
   echo "  $TARGET/.claude/skills/repo/hooks/session-start-handoff.sh"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh"
@@ -718,15 +756,19 @@ else
   GUARD_HOOK_INSTALLED=true
 fi
 
-# --guard-engine=rust: download and verify the binary now, before anything is
-# written, so a failed fetch leaves the target untouched. Only when our guard
-# is installed: with the guard disabled or deferred, nothing would run it.
-if [[ "$GUARD_ENGINE_BIN" == true ]]; then
-  if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
-    guard_engine_fetch
+# The loom-guard binary (--guard-engine=rust, or the saved opt-in; repo#1118):
+# download and verify it now, before anything is written, so a failed fetch
+# leaves the target untouched. Only when our guard is installed: with the guard
+# disabled or deferred, nothing would run it. An installed binary that already
+# IS the pinned one is left alone — no download.
+if [[ "$GUARD_ENGINE_WANT" == true ]]; then
+  if [[ "$GUARD_HOOK_INSTALLED" != true ]]; then
+    warning "$GUARD_ENGINE_WHY ignored for now: the Repo Skills guard is not installed here, so nothing would run loom-guard"
+    warning "(\"guardEngineBinary\": \"rust\" is recorded all the same; an install that does install the guard fetches the binary)"
+  elif guard_engine_is_current "$TARGET"; then
+    info "loom-guard $LOOM_GUARD_VERSION is already installed at $GUARD_ENGINE_BIN_REL (the pinned binary) — no download"
   else
-    warning "--guard-engine=rust ignored: the Repo Skills guard is not installed here, so nothing would run loom-guard"
-    GUARD_ENGINE_BIN=false
+    guard_engine_fetch
   fi
 fi
 
@@ -774,11 +816,17 @@ success "Installed $CMD_WRITTEN commands into .claude/commands/repo/$([[ "$CMD_P
 # that outcome: it is written only as "disabled" (from --no-guard or a saved
 # opt-out), and is what makes a later plain reinstall keep the guard out.
 #
+# `guardEngineBinary` (repo#1118) is a policy of the same kind: "rust" once
+# the operator opted into the loom-guard binary, kept across reinstalls so the
+# binary is fetched again whenever it is missing or the pin has moved.
+#
 # The field list itself lives in lib/metadata.sh so the resync writes the same
 # shape — see that file for why one emitter matters here.
+GUARD_ENGINE_RECORD=""
+[[ "$GUARD_ENGINE_WANT" == true ]] && GUARD_ENGINE_RECORD=rust
 metadata_tracked_json "$VERSION" "$COMMIT" "$DEV" \
   "$([[ -n "$SKILLS_FILTER" ]] && echo true || echo false)" "$COMMANDS" "$GUARD_HOOK_INSTALLED" \
-  "$GUARD_POLICY" "$TAG" \
+  "$GUARD_POLICY" "$TAG" "$GUARD_ENGINE_RECORD" \
   >"$TARGET/.claude/skills/repo/install-metadata.json"
 success "Wrote install-metadata.json"
 
@@ -876,7 +924,9 @@ if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   chmod +x "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null || true
   success_installed ".claude/skills/repo/hooks/guard-destructive.sh"
   merge_settings_hook
-  if [[ "$GUARD_ENGINE_BIN" == true ]]; then
+  # A verified binary fetched above (new opt-in, or the saved one with the
+  # binary missing or stale); nothing is staged when it is already current.
+  if [[ -n "$GUARD_ENGINE_STAGED" ]]; then
     guard_engine_place "$TARGET"
     # A machine-local binary, never committed. Dev mode already ignores .claude/.
     if [[ "$DEV" != true ]] && ! git -C "$TARGET" check-ignore -q "$GUARD_ENGINE_BIN_REL" 2>/dev/null; then
@@ -1051,7 +1101,7 @@ else
   # information.
   metadata_tracked_json "$VERSION" "$COMMIT" "$DEV" \
     "$([[ -n "$SKILLS_FILTER" ]] && echo true || echo false)" "$COMMANDS" "$GUARD_HOOK_INSTALLED" \
-    "$GUARD_POLICY" "$TAG" \
+    "$GUARD_POLICY" "$TAG" "$GUARD_ENGINE_RECORD" \
     >"$CODEX_SKILL_DIR/install-metadata.json"
   success "Wrote $CODEX_SKILL_REL/install-metadata.json"
   CODEX_HINT=" In Codex CLI the same workflows are the \`$CODEX_SKILL_SLUG\` skill (\`/skills\`, or type \`\$$CODEX_SKILL_SLUG\`)."

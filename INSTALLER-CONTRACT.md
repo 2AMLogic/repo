@@ -112,7 +112,8 @@ timestamp — those go in the sidecar (C6).
 
 Additional fields are permitted as long as they preserve that property (Repo
 Skills also records `dev`, `filtered`, `guardHookInstalled`, the selected
-`commands`, and — only when the operator opted out — `guardHook`).
+`commands` — only when the operator opted out — `guardHook`, and — only when
+the operator opted into the loom-guard binary — `guardEngineBinary`).
 
 **Recorded policy vs. recorded outcome.** A tracked field may record an
 operator *policy* that later runs must honor, as distinct from the *outcome* of
@@ -126,6 +127,11 @@ Codex copies), so a plain reinstall or refresh never silently reverts it. An
 outcome field alone **MUST NOT** be read as a policy. Re-enabling is an explicit
 operator action: delete the `guardHook` line from
 `.claude/skills/repo/install-metadata.json` and re-run `install.sh`.
+`"guardEngineBinary": "rust"` (repo#1118) is a second such policy — written
+only by `install.sh --guard-engine=rust` — for a payload that is machine-local
+(the downloaded loom-guard binary): every later installer run and the resync
+fetch the pinned binary when it is missing or is not the pinned one, and opting
+out is again deleting the line.
 
 > Spot-check: `jq -e '.version and .commit and .layout_version' <tool-root>/install-metadata.json`
 > and `jq -e 'has("source") or has("installed_at") | not' <tool-root>/install-metadata.json`

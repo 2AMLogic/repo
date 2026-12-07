@@ -241,11 +241,13 @@ assert_not_contains "config.json is not reported as an orphan" "$RS_OUT" "config
 # $block_file/$scratch/$CLAUDE_MD_BLOCK_BACKUP (repo#407) are sync_claude_md_block()'s
 # own mktemp-created staging files for the CLAUDE.md version-token restamp —
 # same category as $tmp/$SCRATCH, just named differently since that function
-# juggles more than one temp file at once.
+# juggles more than one temp file at once. $GUARD_ENGINE_TMP (repo#1118) is
+# guard_engine_fetch()'s mktemp -d download dir, removed by cleanup() on every
+# exit and once the staged binary has been moved out of it.
 RESYNC_BODY="$(grep -nE '(^|[^[:alnum:]_])(rm|unlink)[[:space:]]' "$RESYNC_SRC" \
     | grep -v '^[0-9]*:#' | grep -v 'rm -f "\$tmp"' | grep -v 'rm -rf "\$SCRATCH"' \
     | grep -v 'rm -f "\$block_file"' | grep -v 'rm -f "\$CLAUDE_MD_BLOCK_BACKUP"' \
-    | grep -v 'rm -rf -- "\$_d"')"
+    | grep -v 'rm -rf "\$GUARD_ENGINE_TMP"' | grep -v 'rm -rf -- "\$_d"')"
 assert_eq "no rm/unlink targets anything but this script's own temp files" "" "$RESYNC_BODY"
 
 # The one deliberate exception (repo#676): the stale per-command Codex skill
@@ -432,6 +434,216 @@ run_resync "$LTGT"
 assert_file "legacy metadata (no policy field) still gets the guard refreshed" \
     "$LTGT/.claude/skills/repo/hooks/guard-destructive.sh"
 assert_not_contains "legacy re-stamp does not invent a guardHook policy" "$(cat "$LMETA")" '"guardHook"'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- the loom-guard binary opt-in (guardEngineBinary:rust) survives resync and follows the pin (repo#1118) --"
+unset REPO_LOOM_GUARD_RELEASE_BASE
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1" | cut -d' ' -f1
+    else shasum -a 256 <"$1" | cut -d' ' -f1; fi
+}
+# A stub loom-guard: prints a fixed decision whose reason names it.
+make_guard_stub() {  # <path> <allow|deny>
+    mkdir -p "${1%/*}"
+    printf '#!/bin/sh\ncat >/dev/null\necho %s\n' \
+        "'{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$2\",\"permissionDecisionReason\":\"stub-$2\"}}'" >"$1"
+    chmod +x "$1"
+}
+GTARGET_TRIPLE="$(source "$REPO_ROOT/lib/guard-engine.sh" && guard_engine_target)" || GTARGET_TRIPLE=""
+if [[ -z "$GTARGET_TRIPLE" ]]; then
+    skip "resync of the loom-guard binary" "no loom-guard target for $(uname -s) $(uname -m)"
+else
+    # Its own source fixture, so the stub pin never reaches the $SRC that the
+    # sections below use.
+    GSRC="$SCRATCH/src-guard"
+    new_source "$GSRC"
+    GREL="$SCRATCH/guard-release"
+    mkdir -p "$GREL/stage"
+    # guard_repin <allow|deny> <version> — rebuild the stub release and point
+    # the source fixture's pin at it, as a pin bump moves both digests.
+    guard_repin() {
+        make_guard_stub "$GREL/stage/loom-guard" "$1"
+        rm -f "$GREL"/loom-guard-*.tar.gz
+        tar -czf "$GREL/loom-guard-$GTARGET_TRIPLE.tar.gz" -C "$GREL/stage" loom-guard
+        local a b
+        a="$(sha256_of "$GREL/loom-guard-$GTARGET_TRIPLE.tar.gz")"
+        b="$(sha256_of "$GREL/stage/loom-guard")"
+        printf '%s  loom-guard-%s.tar.gz\n' "$a" "$GTARGET_TRIPLE" >"$GREL/SHA256SUMS"
+        awk -v t="$GTARGET_TRIPLE" -v a="$a" -v b="$b" -v v="$2" '
+            /^guard_engine_pinned_sha256\(\)/ { which = "a" }
+            /^guard_engine_pinned_binary_sha256\(\)/ { which = "b" }
+            v != "" && /^LOOM_GUARD_VERSION=/ { sub(/"[^"]*"/, "\"" v "\"") }
+            index($0, "    " t ")") == 1 { sub(/echo [0-9a-f]+/, "echo " (which == "a" ? a : b)) }
+            { print }
+        ' "$REPO_ROOT/lib/guard-engine.sh" >"$GSRC/lib/guard-engine.sh"
+    }
+    # An unreachable release base proves a run did not download.
+    GNOREL="file://$SCRATCH/no-such-release"
+    do_install_at() {  # <release-base> <source> <target> [install.sh args...]
+        local base="$1" src="$2" tgt="$3"; shift 3
+        ( cd "$tgt" && HOME="$FAKE_HOME" REPO_LOOM_GUARD_RELEASE_BASE="$base" bash "$src/install.sh" -y "$@" "$tgt" ) >/dev/null 2>&1
+    }
+    run_resync_at() {  # <release-base> <target> [resync args...]
+        local base="$1" tgt="$2"; shift 2
+        RS_OUT="$( cd "$tgt" && HOME="$FAKE_HOME" REPO_LOOM_GUARD_RELEASE_BASE="$base" bash "$RESYNC_SRC" "$@" 2>&1 )"
+        RS_RC=$?
+    }
+    guard_repin deny 0.1.1
+
+    GBIN_REL=".claude/skills/repo/bin/loom-guard"
+    GTGT="$SCRATCH/tgt-guard-engine"
+    GMETA="$GTGT/.claude/skills/repo/install-metadata.json"
+    GCMETA="$GTGT/.agents/skills/repo/install-metadata.json"
+    new_target "$GTGT"
+    do_install_at "file://$GREL" "$GSRC" "$GTGT" --guard-engine=rust
+    assert_contains "--guard-engine=rust records guardEngineBinary" "$(cat "$GMETA")" '"guardEngineBinary": "rust"'
+    assert_contains "the Codex metadata records guardEngineBinary too" "$(cat "$GCMETA")" '"guardEngineBinary": "rust"'
+    assert_file "the opted-in install has the binary" "$GTGT/$GBIN_REL"
+
+    run_resync_at "$GNOREL" "$GTGT" --dry-run
+    assert_eq "a fresh opted-in install is in sync, with no release to fetch from" "0" "$RS_RC"
+    assert_matches "the current binary is reported unchanged" "$RS_OUT" "unchanged +$GBIN_REL"
+    GCK="$(cksum <"$GTGT/$GBIN_REL")"
+    run_resync_at "$GNOREL" "$GTGT"
+    assert_eq "an apply run on a current binary does not download" "0" "$RS_RC"
+    assert_eq "an apply run on a current binary leaves it as is" "$GCK" "$(cksum <"$GTGT/$GBIN_REL")"
+    assert_contains "an apply run on a current binary reports no write" "$RS_OUT" "Already in sync"
+
+    # The re-stamp keeps the field, in both copies.
+    echo "96.0.0" >"$GSRC/VERSION"
+    run_resync_at "$GNOREL" "$GTGT"
+    assert_eq "resync from a bumped source exits 0" "0" "$RS_RC"
+    assert_contains "the re-stamped Claude metadata keeps guardEngineBinary" "$(cat "$GMETA")" '"guardEngineBinary": "rust"'
+    assert_contains "the re-stamped Claude metadata carries the new version" "$(cat "$GMETA")" '"version": "96.0.0"'
+    assert_contains "the re-stamped Codex metadata keeps guardEngineBinary" "$(cat "$GCMETA")" '"guardEngineBinary": "rust"'
+
+    # Missing binary: dry-run reports it without downloading; apply fetches it.
+    rm -f "$GTGT/$GBIN_REL"
+    FP_G="$(tree_fingerprint "$GTGT")"
+    run_resync_at "$GNOREL" "$GTGT" --dry-run
+    assert_eq "dry-run on a missing binary reports drift" "2" "$RS_RC"
+    assert_matches "dry-run reports the binary as would add" "$RS_OUT" "would add +$GBIN_REL"
+    assert_eq "dry-run on a missing binary writes nothing" "$FP_G" "$(tree_fingerprint "$GTGT")"
+    run_resync_at "file://$GREL" "$GTGT"
+    assert_eq "apply resync on a missing binary exits 0" "0" "$RS_RC"
+    assert_matches "apply resync reports the binary as added" "$RS_OUT" "added +$GBIN_REL"
+    if cmp -s "$GTGT/$GBIN_REL" "$GREL/stage/loom-guard"; then
+        ok "apply resync installs the verified binary"
+    else
+        no "apply resync installs the verified binary" "$(ls -l "$GTGT/$GBIN_REL" 2>&1)"
+    fi
+    run_resync_at "$GNOREL" "$GTGT"
+    assert_eq "a second resync is in sync" "0" "$RS_RC"
+
+    # A pin bump in the source reaches the consumer.
+    guard_repin allow 0.1.2
+    echo "97.0.0" >"$GSRC/VERSION"
+    run_resync_at "$GNOREL" "$GTGT" --dry-run
+    assert_eq "dry-run on a stale binary reports drift" "2" "$RS_RC"
+    assert_matches "dry-run reports the binary as would sync" "$RS_OUT" "would sync +$GBIN_REL"
+    run_resync_at "file://$GREL" "$GTGT"
+    assert_eq "apply resync after a pin bump exits 0" "0" "$RS_RC"
+    assert_matches "apply resync reports the binary as synced" "$RS_OUT" "synced +$GBIN_REL"
+    if cmp -s "$GTGT/$GBIN_REL" "$GREL/stage/loom-guard"; then
+        ok "apply resync installs the newly pinned binary"
+    else
+        no "apply resync installs the newly pinned binary" "$(ls -l "$GTGT/$GBIN_REL" 2>&1)"
+    fi
+    assert_contains "the re-stamp after the pin bump keeps guardEngineBinary" "$(cat "$GMETA")" '"guardEngineBinary": "rust"'
+
+    # A failed fetch leaves the target untouched.
+    rm -f "$GTGT/$GBIN_REL"
+    FP_G="$(tree_fingerprint "$GTGT")"
+    cp "$GREL/SHA256SUMS" "$SCRATCH/GSHA256SUMS.cur"
+    awk '{ $1 = "0000000000000000000000000000000000000000000000000000000000000000"; print $1 "  " $2 }' \
+        "$SCRATCH/GSHA256SUMS.cur" >"$GREL/SHA256SUMS"
+    run_resync_at "file://$GREL" "$GTGT"
+    GRC="$RS_RC"; GOUT="$RS_OUT"
+    cp "$SCRATCH/GSHA256SUMS.cur" "$GREL/SHA256SUMS"
+    assert_eq "a failed fetch exits 1" "1" "$GRC"
+    assert_contains "a failed fetch says so" "$GOUT" "checksum mismatch"
+    assert_eq "a failed fetch writes nothing" "$FP_G" "$(tree_fingerprint "$GTGT")"
+    run_resync_at "file://$GREL" "$GTGT"
+    assert_eq "the next resync fetches it" "0" "$RS_RC"
+    assert_file "the binary is back" "$GTGT/$GBIN_REL"
+
+    # No field, no download — even with a release at hand.
+    GPLAIN="$SCRATCH/tgt-guard-plain"
+    new_target "$GPLAIN"
+    do_install_at "file://$GREL" "$GSRC" "$GPLAIN"
+    run_resync_at "file://$GREL" "$GPLAIN"
+    assert_eq "resync of an install without the opt-in exits 0" "0" "$RS_RC"
+    if [[ ! -e "$GPLAIN/$GBIN_REL" ]]; then
+        ok "resync of an install without the opt-in downloads nothing"
+    else
+        no "resync of an install without the opt-in downloads nothing"
+    fi
+
+    # The guard disabled: the field is honored only once something would run
+    # the binary.
+    GNOGUARD="$SCRATCH/tgt-guard-engine-noguard"
+    new_target "$GNOGUARD"
+    do_install_at "file://$GREL" "$GSRC" "$GNOGUARD" --no-guard --guard-engine=rust
+    run_resync_at "file://$GREL" "$GNOGUARD"
+    assert_eq "resync with the guard disabled exits 0" "0" "$RS_RC"
+    if [[ ! -e "$GNOGUARD/$GBIN_REL" ]]; then
+        ok "resync with the guard disabled does not fetch the binary"
+    else
+        no "resync with the guard disabled does not fetch the binary"
+    fi
+    assert_contains "resync with the guard disabled keeps guardEngineBinary" \
+        "$(cat "$GNOGUARD/.claude/skills/repo/install-metadata.json")" '"guardEngineBinary": "rust"'
+
+    # A source clone that predates the refresh (lib/guard-engine.sh without
+    # guard_engine_is_current): warn, keep the field, download nothing.
+    OSRC="$SCRATCH/src-guard-old"
+    new_source "$OSRC"
+    cp "$GSRC/lib/guard-engine.sh" "$OSRC/lib/guard-engine.sh"
+    awk '/^guard_engine_is_current\(\)/ { skip = 1 } skip && /^}/ { skip = 0; next } !skip { print }' \
+        "$OSRC/lib/guard-engine.sh" >"$OSRC/lib/guard-engine.sh.new" && mv "$OSRC/lib/guard-engine.sh.new" "$OSRC/lib/guard-engine.sh"
+    rm -f "$GTGT/$GBIN_REL"
+    run_resync_at "$GNOREL" "$GTGT" --source "$OSRC"
+    assert_eq "resync from a source that predates the refresh exits 0" "0" "$RS_RC"
+    assert_contains "a source that predates the refresh is named" "$RS_OUT" "predates"
+    assert_contains "a source that predates the refresh leaves the field in place" "$(cat "$GMETA")" '"guardEngineBinary": "rust"'
+    if [[ ! -e "$GTGT/$GBIN_REL" ]]; then
+        ok "a source that predates the refresh downloads nothing"
+    else
+        no "a source that predates the refresh downloads nothing"
+    fi
+    # (A --source run re-points the sidecar at that source, so name GSRC.)
+    run_resync_at "file://$GREL" "$GTGT" --source "$GSRC"
+    assert_eq "the current source still fetches it afterwards" "0" "$RS_RC"
+    assert_file "the binary is back" "$GTGT/$GBIN_REL"
+
+    # An emitter that cannot write the field must not re-stamp over it: the
+    # metadata is left as is, as it is for "guardHook": "disabled".
+    ESRC="$SCRATCH/src-guard-old-emitter"
+    new_source "$ESRC"
+    cp "$GSRC/lib/guard-engine.sh" "$ESRC/lib/guard-engine.sh"
+    grep -v 'guardEngineBinary' "$ESRC/lib/metadata.sh" >"$ESRC/lib/metadata.sh.new" && mv "$ESRC/lib/metadata.sh.new" "$ESRC/lib/metadata.sh"
+    cp "$GMETA" "$SCRATCH/GMETA.before"
+    run_resync_at "$GNOREL" "$GTGT" --source "$ESRC"
+    assert_eq "resync from an old emitter exits 0" "0" "$RS_RC"
+    assert_contains "an old emitter is reported" "$RS_OUT" "cannot record"
+    assert_eq "an old emitter leaves the metadata as is" "$(cat "$SCRATCH/GMETA.before")" "$(cat "$GMETA")"
+
+    # Opting out is deleting the field (as it is for guardHook): the binary is
+    # then neither fetched nor reported.
+    rm -f "$GTGT/$GBIN_REL"
+    grep -v '"guardEngineBinary"' "$GMETA" >"$GMETA.new" && mv "$GMETA.new" "$GMETA"
+    run_resync_at "file://$GREL" "$GTGT" --source "$GSRC"
+    assert_eq "resync after the opt-out exits 0" "0" "$RS_RC"
+    if [[ ! -e "$GTGT/$GBIN_REL" ]]; then
+        ok "resync after the opt-out does not fetch the binary"
+    else
+        no "resync after the opt-out does not fetch the binary"
+    fi
+    assert_not_contains "the opt-out is not reported" "$RS_OUT" "$GBIN_REL"
+    assert_not_contains "the re-stamp drops guardEngineBinary" "$(cat "$GMETA")" "guardEngineBinary"
+    assert_not_contains "the Codex re-stamp drops guardEngineBinary" "$(cat "$GCMETA")" "guardEngineBinary"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

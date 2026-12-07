@@ -28,7 +28,7 @@
 # exactly what the mismatch warning tells the operator.
 REPO_SKILLS_LAYOUT_VERSION=2
 
-# metadata_tracked_json <version> <commit> <dev> <filtered> <commands-newline-list> [guard_hook_installed] [guard_hook_policy] [tag]
+# metadata_tracked_json <version> <commit> <dev> <filtered> <commands-newline-list> [guard_hook_installed] [guard_hook_policy] [tag] [guard_engine_binary]
 #
 # The TRACKED file. Every field here is a property of the release + the selected
 # command set (or, for `filtered`/`guardHookInstalled`, a deliberate decision
@@ -62,9 +62,22 @@ REPO_SKILLS_LAYOUT_VERSION=2
 # commit stays byte-identical to what this emitter produced before the field
 # existed. It is a function of the commit alone, so the C5 machine-independence
 # guarantee holds.
+#
+# `guardEngineBinary` (repo#1118): the operator's opt-in to the loom-guard
+# binary, written only as "rust" (`install.sh --guard-engine=rust`, or an
+# earlier run's saved field). A policy like `guardHook`, and additive the same
+# way: an install without the opt-in emits nothing. It is what makes a plain
+# reinstall and the resync fetch the binary pinned in lib/guard-engine.sh
+# whenever it is missing or is not the pinned one — the binary is gitignored,
+# so a clone that has to remember the flag never gets a pin bump. The binary
+# itself is machine-local and never recorded here; only the intent is.
+# Opting out is deleting this line and re-running install.sh.
+#
+# The ninth argument is that opt-in ("rust", or empty).
 metadata_tracked_json() {
   local version="$1" commit="$2" dev="$3" filtered="$4" commands="$5" \
         guard_hook_installed="${6:-true}" guard_hook_policy="${7:-}" tag="${8:-}" commands_json
+  guard_engine_binary="${9:-}"
   commands_json="$(printf '%s\n' "$commands" | sed '/^$/d; s/.*/"&"/' | paste -sd, -)"
   echo "{"
   echo "  \"version\": \"$version\","
@@ -75,6 +88,7 @@ metadata_tracked_json() {
   echo "  \"filtered\": $filtered,"
   echo "  \"guardHookInstalled\": $guard_hook_installed,"
   [[ "$guard_hook_policy" == disabled ]] && echo "  \"guardHook\": \"disabled\","
+  [[ "$guard_engine_binary" == rust ]] && echo "  \"guardEngineBinary\": \"rust\","
   echo "  \"commands\": [$commands_json]"
   echo "}"
 }

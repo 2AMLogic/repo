@@ -206,9 +206,17 @@ nothing on its own; select it with `guards.engine` in
 The binary gets `REPO_GUARD_BIN_TIMEOUT` seconds (default 2), and must print
 nothing (allow) or decision JSON whose `permissionDecision` is `ask` or `deny`.
 If it is missing, exits non-zero, runs past the limit or prints anything else,
-the bash guard answers and the failure goes to `hook-errors.log`. The flag is
-not persisted: the binary is machine-local, so each clone that wants it runs the
-installer with the flag.
+the bash guard answers and the failure goes to `hook-errors.log`.
+
+The opt-in is persisted as `"guardEngineBinary": "rust"` in the tracked
+`.claude/skills/repo/install-metadata.json`, while the binary itself stays
+machine-local and gitignored. A plain re-run of `install.sh` and
+`scripts/repo/resync-installed.sh` therefore fetch, verify and install the
+pinned binary whenever it is missing or is not the pinned one — on a fresh
+clone, or after the pin moves to a new release — and download nothing while it
+is current. A failed download stops the run before anything is written. Opt
+out by deleting that line from `install-metadata.json` and re-running
+`install.sh`.
 
 ### Updating an existing install
 
