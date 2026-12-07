@@ -1,0 +1,202 @@
+# /repo:update-tools — Reference Notes
+
+Extended per-tool discovery edge cases, three-axis drift details, resync
+migration notes, and default-branch protection implementation for
+[[update-tools]] (`commands/repo/update-tools.md`).
+
+## Tool discovery and metadata edge cases (Step 1)
+
+### Mirror deduplication (`.claude/skills/<tool>/` vs `.agents/skills/<tool>/`)
+
+Dual-surface installers write C5 `install-metadata.json` under both
+`.claude/skills/<tool>/install-metadata.json` and
+`.agents/skills/<tool>/install-metadata.json`, while Antigravity/Codex-only
+installs write only `.agents/skills/<tool>/install-metadata.json`.
+
+- When `find . -maxdepth 4 -name "install-metadata.json"` returns both for the
+  same `<tool>`, deduplicate by `<tool>` and evaluate
+  `.claude/skills/<tool>/install-metadata.json` as primary.
+- When only `.agents/skills/<tool>/install-metadata.json` exists, recognize it
+  as a C5 tracked mirror that intentionally omits `.install-local.json` rather
+  than firing a false `repo#96` `"sidecar missing — re-run installer?"` warning.
+  Check `.claude/skills/<tool>/.install-local.json` if `.claude/skills/<tool>/`
+  exists before emitting `sidecar missing`.
+
+### Tool-specific resolution rules
+
+- **kicad-tools** (`.kct/install-metadata.json`): does not conform to C5/C6.
+  Carries `kct_version` / `kct_commit` and records `source_mode` (`"path"` or
+  `"git"`) and `source_ref` inline without a sidecar. `"path"` uses `source_ref`
+  as `<source>` directly; `"git"` (the default) has no local clone — treat like
+  "source unknown" and skip straight to Step 2's GitHub check (never report as
+  missing/broken source repo).
+- **Loom** (`.loom/`): conforms to C6's ladder, using the plain-text
+  `.loom/loom-source-path` (a single path, not JSON) as its sidecar instead of
+  `.install-local.json`. Treat `.loom/loom-source-path`'s presence as a resolved
+  sidecar for Step 3's `sidecar missing` check.
+- **Anvil** (`.anvil/install-metadata.json`): `install-anvil.sh` skips
+  overwriting consumer-modified skill bodies while stamping `anvil_version`
+  (`anvil#1320`). Read `skipped_overrides`, `skill_versions` (`anvil#633` —
+  pre-#633 manifests without `skill_versions` mark frozen skills as `unknown`),
+  and `skill_hashes` directly from the tracked manifest. Optional fast path
+  (only when present, `anvil#1324+`):
+
+  ```bash
+  if [[ -x "<source>/scripts/check-install-staleness.sh" ]]; then
+    <source>/scripts/check-install-staleness.sh <this-repo>          # human report
+    <source>/scripts/check-install-staleness.sh <this-repo> --json   # machine-readable
+    # exit 0 = uniformly current, 1 = N skill(s) frozen behind, 2 = could not evaluate
+  fi
+  ```
+
+- **Dev installs (`install.sh --dev .`)**: symlink files directly into
+  `.claude/` (or `.agents/`), so stamped-version comparison is meaningless.
+  Detect via either `dev: true` in metadata OR structural symlink check
+  `[[ -L <path> ]]` on a primary installed file (same check
+  `scripts/repo/resync-installed.sh:317` uses).
+
+## Three-axis drift and GitHub fallback rationale (Step 2)
+
+### Why three drift dimensions matter
+
+1. **Version drift**: installed `version` vs `VERSION` / `package.json` /
+   `pyproject.toml` at `origin/HEAD`.
+2. **Commit drift**: `git -C <source> log --oneline <installed-commit>..origin/HEAD | wc -l`.
+   Upstream routinely merges work without bumping `VERSION` (observed: 24 and 7
+   commits behind while `VERSION` matched, `repo#291`). Verify resolvability
+   first with `git -C <source> cat-file -e <installed-commit>^{commit} 2>/dev/null`;
+   if `<source>` is missing, commit is absent, or upstream rebased it away,
+   record `unknown` — never `0 commits behind`.
+3. **Frozen-component drift**: Anvil's `skipped_overrides` + `skill_versions`
+   (0 by construction for Loom, Repo Skills, kicad-tools, squad). Computable
+   without a source clone or remote fetch.
+
+### GitHub API version check order
+
+Tags routinely lag `VERSION` (observed on `2AMLogic/loom`: tag `v0.18.0` vs
+`VERSION` `0.18.121`), so read `VERSION`, `package.json`, or `pyproject.toml`
+at `origin/HEAD` via `gh api repos/<owner>/<repo>/contents/<file>` before
+falling back to `/tags` or latest release. If a fallback tag is older than the
+installed version, report `UNKNOWN` — never `STALE`.
+
+### Repo move / stale remote check
+
+After reading `<owner>/<repo>` from `<source>`'s `origin` remote, verify via
+`gh api repos/<owner>/<repo> --jq .full_name`. If `full_name` differs, use
+`full_name` for checks/followups and add a report row suggesting
+`git -C <source> remote set-url origin <new-url>` (do not rewrite the remote).
+
+## Resync, `layout_version`, and local-modification details (Step 4)
+
+### C7 resync vs. installer re-run
+
+- **Loom**: resolves target via `git rev-parse --git-common-dir` (points at
+  primary checkout even from a linked worktree). Prefer `--output <dir>` in
+  Loom-managed repos or mid-sweep so resync stages into a disposable detached
+  worktree without touching the primary checkout (`--allow-worktree` is the
+  primary-writing fallback). Never run `<source>/install.sh --quick -y <this-repo>`
+  on an existing `.loom/` (it refuses non-interactive reinstall). Only
+  `--confirm-reinstall` is Loom's destructive uninstall-then-reinstall path
+  (confirm separately; inventory project-owned hooks/scripts/config first).
+- **Repo Skills**: resolves target via `git rev-parse --show-toplevel` (writes
+  to current worktree). Re-stamps `version`/`commit` into tracked
+  `install-metadata.json` and `last_resync` into `.install-local.json`. On a
+  `layout_version` bump (e.g. 1 → 2 adding `.agents/skills/repo/`), re-running
+  `install.sh` is safe and idempotent.
+- **Anvil and kicad-tools (`issue #135`)**: verified idempotent on re-run
+  (`install-anvil.sh` sets `UPGRADE=true` in Stage 3; `install-kct.sh` no-ops
+  existing dependencies in Stage 5).
+- **`resync-installed.sh` self-sync caveat**: because `resync-installed.sh`
+  overwrites itself mid-run, an older copy can fail partway through after
+  writing the newer script (observed 0.16.0 → 0.18.0: `verb_past: unbound
+  variable`). Retry once before escalating.
+
+### Flagging repo-local modifications between dry-run and apply
+
+```bash
+# 1. Capture dry-run 'would update' paths
+<this-repo>/.loom/scripts/resync-installed.sh --dry-run \
+  | sed -n 's/^[[:space:]]*would update[[:space:]]*//p' \
+  > /tmp/update-tools-would-update.txt
+
+# 2. Map <rel> to source path (Loom: defaults/<rel>; Repo Skills: see scripts/repo/resync-installed.sh header)
+# 3. Check if upstream changed that file since <installed-commit>
+git -C <source> diff --name-only <installed-commit>..origin/HEAD -- <source-path>
+```
+
+Empty output means **LOCAL MODIFICATION** (upstream untouched; installed copy
+diverged). Show `git diff --no-index -- <source>/<source-path> <this-repo>/<installed-path>`
+and offer three choices: **apply and re-patch**, **skip this tool**, or
+**abort**. Note: a large `blocked` count after a `chore(tooling): update loom …`
+commit is a subject mismatch with `RESYNC_COMMIT_SUBJECT_RE` (use Step 5's
+`chore(loom): resync installed Loom to v<new>`).
+
+Historical `.loom/roles/guide.md` note: prior to Loom 0.18.130 (`loom#6627`),
+this repo patched `preflight_refresh_docs_pr_exclude()`; upstream now ships
+`refresh_docs_pr_exclude_from_origin()`. Do not re-apply the old historical
+patch; any new divergence in `roles/guide.md` should be investigated fresh (see
+`git log --oneline -- .loom/roles/guide.md`).
+
+Two blind spots remain: files touched by *both* upstream and a local patch
+(caught by Step 5's net-negative-lines cross-check), and `would remove` lines
+for retired upstream files (save local content before applying).
+
+## Default-branch protection detector and landing paths (Step 5)
+
+Mirrors `.loom/scripts/land-resync-commit.sh`'s `default_branch_requires_pr()`
+(lines 598–625 at `082176e`) — reuse the pattern without sourcing the script:
+
+```bash
+DEFAULT=$(git -C <this-repo> symbolic-ref --quiet --short refs/remotes/origin/HEAD | sed 's#^origin/##')
+DEFAULT=${DEFAULT:-main}
+CUR=$(git -C <this-repo> symbolic-ref --short HEAD)
+
+PROTECTION_SOURCE=""
+default_branch_requires_pr() {
+  if [ "$FORCE_BRANCH" = "1" ]; then
+    PROTECTION_SOURCE="--branch forced the branch + PR path (detection skipped)"
+    return 0
+  fi
+  case "$(printf '%s' "${LOOM_FORGE_TYPE:-}" | tr '[:upper:]' '[:lower:]')" in
+    gitea) return 1 ;;
+  esac
+  command -v gh >/dev/null 2>&1 || return 1
+  local rule_types
+  if ! rule_types="$(cd <this-repo> && gh api "repos/{owner}/{repo}/rules/branches/$DEFAULT" --jq '.[].type' 2>/dev/null)"; then
+    PROTECTION_SOURCE="rules API call failed — assumed protected (fail closed)"
+    return 0
+  fi
+  if grep -qvE '^[A-Za-z0-9_]*$' <<< "$rule_types"; then
+    PROTECTION_SOURCE="rules API answer unparseable — assumed protected (fail closed)"
+    return 0
+  fi
+  if grep -qxE 'pull_request|required_status_checks' <<< "$rule_types"; then
+    PROTECTION_SOURCE="ruleset rule(s): $(grep -xE 'pull_request|required_status_checks' <<< "$rule_types" | tr '\n' ' ' | sed 's/ $//')"
+    return 0
+  fi
+  local legacy
+  legacy="$(cd <this-repo> && gh api "repos/{owner}/{repo}/branches/$DEFAULT/protection" \
+    --jq '[.required_pull_request_reviews, .required_status_checks] | map(select(. != null)) | length' 2>/dev/null || true)"
+  if [[ "$legacy" =~ ^[0-9]+$ && "$legacy" -gt 0 ]]; then
+    PROTECTION_SOURCE="legacy branch protection (PR reviews / status checks required)"
+    return 0
+  fi
+  return 1
+}
+```
+
+### Three landing paths
+
+1. **Unprotected default branch (`$CUR = $DEFAULT && ! default_branch_requires_pr`)**:
+   commit on a short-lived `tooling/update-<tool>-<new>` branch, fast-forward
+   merge into `$DEFAULT`, and delete the temp branch.
+2. **Already on a feature branch (`$CUR != $DEFAULT`)**: commit on `$CUR` and
+   report it (do not switch branches).
+3. **Protected default branch (`$CUR = $DEFAULT && default_branch_requires_pr`,
+   or `--branch`)**: create a worktree off `origin/$DEFAULT` — using
+   `<this-repo>/.loom/scripts/worktree.sh "$ISSUE_NUMBER" "$WANT_BRANCH"` when
+   an `ISSUE_NUMBER` is in scope (remembering `worktree.sh` prefixes custom
+   branches to `feature/tooling/update-...`), otherwise
+   `git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT"` —
+   re-run the installer inside `$WT`, re-derive `BRANCH=$(git -C "$WT" symbolic-ref --short HEAD)`,
+   commit there, and offer explicit confirmation to push `$BRANCH` and open a PR.

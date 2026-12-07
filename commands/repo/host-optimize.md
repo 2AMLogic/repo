@@ -130,13 +130,14 @@ Backup and indexing agents love churning build dirs (Backblaze ran a
 ls /Library/Backblaze.bzpkg 2>/dev/null && echo 'backblaze present'
 pgrep -l bztransmit 2>/dev/null || true
 # Time Machine exclusions already covering build dirs?
-tmutil isexcluded ./target 2>/dev/null || true
+tmutil isexcluded ./target ~/.gemini/antigravity-cli/worktrees 2>/dev/null || true
 # Spotlight indexing status for this volume
 mdutil -s . 2>/dev/null || true
 ```
 
-- **warn**: a backup/indexing agent is present and the repo's `target/` /
-  `.loom/worktrees/` dirs are **not** excluded — they will be re-walked.
+- **warn**: a backup/indexing agent is present and the repo's `target/`,
+  `.loom/worktrees/`, or `~/.gemini/antigravity-cli/worktrees/` dirs are **not**
+  excluded — they will be re-walked.
 - **info**: agents present but build dirs already excluded.
 
 #### 2.4 sudo posture — portable
@@ -167,9 +168,9 @@ to be scanned), independent of the build-tree-bloat question this check is
 answering:
 
 ```bash
-# target/ sizes across the current repo and every loom worktree
+# target/ sizes across the current repo, loom worktrees, and Antigravity CLI worktrees
 du -sh target 2>/dev/null || true
-for wt in .loom/worktrees/*/; do du -sh "$wt/target" 2>/dev/null || true; done
+for wt in .loom/worktrees/*/ ~/.gemini/antigravity-cli/worktrees/*/; do du -sh "$wt/target" 2>/dev/null || true; done
 # Dead worktrees whose branch/issue is gone but whose target/ lingers
 git worktree list --porcelain
 
@@ -189,10 +190,11 @@ done
 echo "cross-repo target/ total: $((TOTAL_BYTES / 1024 / 1024)) MiB"
 ```
 
-- **warn**: multi-GB of `target/` under `.loom/worktrees/` belonging to worktrees
-  git no longer lists (dead artifacts), a very large main `target/`, or a
-  cross-repo total in the tens-of-GB range even when no single repo's figure
-  looks alarming on its own.
+- **warn**: multi-GB of `target/` under `.loom/worktrees/` or
+  `~/.gemini/antigravity-cli/worktrees/` belonging to worktrees git no longer
+  lists (dead artifacts), a very large main `target/`, or a cross-repo total in
+  the tens-of-GB range even when no single repo's figure looks alarming on its
+  own.
 - **info**: only live-worktree build trees present, and the cross-repo total is
   small.
 
@@ -271,8 +273,8 @@ then list what the apply phase *will* do per tier before doing it.
 | info     | remote access    | SSH on, Screen Sharing on, sleep disabled |
 
 ### Will apply now (safe / default-on)
-- Remove target/ of 4 dead loom worktrees (frees ~9.7 GB)
-- tmutil addexclusion ./target and .loom/worktrees/*/target
+- Remove target/ of 4 dead worktrees under .loom/worktrees/ and ~/.gemini/antigravity-cli/worktrees/ (frees ~9.7 GB)
+- tmutil addexclusion ./target, .loom/worktrees/*/target, and ~/.gemini/antigravity-cli/worktrees/*/target
 - Spotlight: drop .metadata_never_index into those dirs
 - Print Backblaze exclusion instructions (manual — GUI-gated)
 
@@ -329,19 +331,24 @@ Never run either command from this skill.
 Apply immediately (unless `--ask` or `--audit`), each reported as applied. All
 must be idempotent — re-running skips anything already done.
 
-- **Dead loom-worktree `target/` cleanup.** For each `target/` under
-  `.loom/worktrees/` whose worktree git no longer lists, `rm -rf` it (these are
-  regenerable build artifacts of a gone worktree; the [[tidy]] safety posture
-  applies — never touch a live worktree's tree). Re-report bytes freed.
-- **Time Machine exclusion** (macOS): `tmutil addexclusion` for `./target` and
-  each `.loom/worktrees/*/target`. `tmutil isexcluded` first so a second run is a
-  no-op.
+- **Dead worktree `target/` cleanup.** For each `target/` under
+  `.loom/worktrees/` and `~/.gemini/antigravity-cli/worktrees/` whose worktree
+  git no longer lists, `rm -rf` it (these are regenerable build artifacts of a
+  gone worktree; the [[tidy]] safety posture applies — never touch a live
+  worktree's tree). Re-report bytes freed.
+- **Time Machine exclusion** (macOS): `tmutil addexclusion` for `./target`,
+  each `.loom/worktrees/*/target`, and each
+  `~/.gemini/antigravity-cli/worktrees/*/target`. `tmutil isexcluded` first so a
+  second run is a no-op.
 - **Spotlight exclusion** (macOS): drop a `.metadata_never_index` marker into
-  `target/` and the worktree build dirs (idempotent — skip if present); mention
-  `mdutil -i off <volume>` as the volume-wide alternative for a dedicated box.
+  `target/`, `.loom/worktrees/` build dirs, and
+  `~/.gemini/antigravity-cli/worktrees/` build dirs (idempotent — skip if
+  present); mention `mdutil -i off <volume>` as the volume-wide alternative for a
+  dedicated box.
 - **Backblaze exclusion instructions** (macOS): Backblaze's exclusions are
   GUI-gated, so **print** the steps (Backblaze Settings → Exclusions → add the
-  repo `target/` and `.loom/worktrees/` paths) rather than editing its config.
+  repo `target/`, `.loom/worktrees/`, and
+  `~/.gemini/antigravity-cli/worktrees/` paths) rather than editing its config.
 
 ### 6. Apply — confirm-first (explicit prompt before acting)
 
