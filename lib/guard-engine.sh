@@ -66,6 +66,9 @@ guard_engine_fetch() {
   curl -fsSL "$LOOM_GUARD_RELEASE_BASE/SHA256SUMS" -o "$tmp/SHA256SUMS" \
     || error "--guard-engine=rust: download failed: $LOOM_GUARD_RELEASE_BASE/SHA256SUMS"
   # sha256sum format: "<hex>  <name>" (or "<hex> *<name>" in binary mode).
+  # Compare digests ourselves rather than piping the asset's line into
+  # `sha256sum -c`: macOS's BSD sha256sum exits 0 on empty input, so a missing
+  # line would pass. Exactly one 64-hex match is required.
   expected="$(awk -v f="$asset" '$2 == f || $2 == "*" f { print tolower($1) }' "$tmp/SHA256SUMS")"
   [[ "$expected" =~ ^[0-9a-f]{64}$ ]] \
     || error "--guard-engine=rust: SHA256SUMS has no single entry for $asset"

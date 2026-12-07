@@ -189,6 +189,24 @@ else
     assert_contains "checksum mismatch: says so" "$OUT2" "checksum mismatch"
     if [[ ! -e "$T2/.claude" ]]; then ok "checksum mismatch: nothing written"; else no "checksum mismatch: nothing written" "$(ls -R "$T2/.claude")"; fi
 
+    # A SHA256SUMS with no line for the asset must fail, not verify nothing:
+    # macOS's BSD sha256sum -c exits 0 on empty input, so a grep | sha256sum -c
+    # pipeline would pass here. A duplicated line is refused the same way.
+    for _case in missing duplicate; do
+        if [[ "$_case" == missing ]]; then
+            printf '%064d  loom-guard-some-other-target.tar.gz\n' 0 >"$REL/SHA256SUMS"
+        else
+            cat "$SCRATCH/SHA256SUMS.good" "$SCRATCH/SHA256SUMS.good" >"$REL/SHA256SUMS"
+        fi
+        T5="$(new_repo "install-$_case-line")"
+        OUT5="$(REPO_LOOM_GUARD_RELEASE_BASE="file://$REL" bash "$INSTALL_SH" -y --no-codex --guard-engine=rust "$T5" 2>&1)"
+        RC5=$?
+        cp "$SCRATCH/SHA256SUMS.good" "$REL/SHA256SUMS"
+        assert_eq "SHA256SUMS $_case line: install fails" "1" "$RC5"
+        assert_contains "SHA256SUMS $_case line: says so" "$OUT5" "has no single entry"
+        if [[ ! -e "$T5/.claude" ]]; then ok "SHA256SUMS $_case line: nothing written"; else no "SHA256SUMS $_case line: nothing written" "$(ls -R "$T5/.claude")"; fi
+    done
+
     T3="$(new_repo install-placeholder)"
     OUT3="$(bash "$INSTALL_SH" -y --no-codex --guard-engine=rust "$T3" 2>&1)"
     RC3=$?
