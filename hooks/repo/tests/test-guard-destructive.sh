@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Comprehensive test suite for hooks/repo/guard-destructive.sh
 #
-# Usage: ./hooks/repo/tests/test-guard-destructive.sh
+# Usage: ./hooks/repo/tests/test-guard-destructive.sh [--part 1|2|3|4]
+#
+# Optional --part K runs one of four balanced, independent partitions of the
+# suite (used by hooks/repo/tests/run.sh to parallelize across CPU cores).
+# With no --part flag, all four partitions run sequentially in order.
 #
 # Tests the PreToolUse guard hook against various command patterns.
 # Exit code 0 = all tests pass, 1 = failures detected.
@@ -18,6 +22,31 @@
 # regression suite.
 
 set -euo pipefail
+
+GD_PART="all"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --part)
+            GD_PART="${2:-}"
+            shift 2
+            ;;
+        --part=*)
+            GD_PART="${1#--part=}"
+            shift
+            ;;
+        *)
+            echo "Unknown argument: $1 (expected --part 1|2|3|4)" >&2
+            exit 2
+            ;;
+    esac
+done
+case "$GD_PART" in
+    all|1|2|3|4) ;;
+    *)
+        echo "Invalid --part value '$GD_PART' (expected 1, 2, 3, or 4)" >&2
+        exit 2
+        ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -337,11 +366,187 @@ assert_allow() {
     fi
 }
 
+gi_assert() {  # <description> <status: 0=pass> [detail-on-fail]
+    TOTAL=$((TOTAL + 1))
+    if [[ "$2" -eq 0 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        [[ -n "${3:-}" ]] && echo -e "       ${3}"
+    fi
+}
+
+# --- Shared read-only constants and helpers used across multiple partitions ---
+_PB=main
+_MB=master
+_FP_MAIN="git push --force origin $_PB"       # direct force-push to protected main
+_FP_MASTER="git push --force origin $_MB"     # …to protected master
+_FP_MAIN_F="git push -f origin $_PB"           # short -f form
+_FP_AMBIENT_ON=1
+case "${LOOM_GUARD_READONLY_FASTPATH:-}" in 0|false|no) _FP_AMBIENT_ON=0 ;; esac
+_FP_DDL="DR""OP TA""BLE"
+_FP_ROOT="/"
+
+assert_shell_rejects() {
+    local description="$1"
+    local cmd="$2"
+    TOTAL=$((TOTAL + 1))
+    if bash -n <<<"$cmd" 2>/dev/null; then
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: bash rejects it (syntax error)"
+        echo -e "       Got: bash PARSED it — the allow below is now executable"
+    else
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    fi
+}
+
+assert_shell_accepts() {
+    local description="$1"
+    local cmd="$2"
+    TOTAL=$((TOTAL + 1))
+    if bash -n <<<"$cmd" 2>/dev/null; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: bash parses it (the deny below guards a real, executable shape)"
+        echo -e "       Got: bash REJECTED it (syntax error)"
+    fi
+}
+
+assert_allow_silent() {
+    local description="$1"; local cmd="$2"; local cwd="${3:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+    local output; local exit_code=0
+    output=$(run_guard "$cmd" "$cwd") || exit_code=$?
+    if [[ $exit_code -eq 0 && -z "$output" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: allow with EMPTY output (exit 0, 0 bytes)"
+        echo -e "       Exit code: $exit_code  Output bytes: ${#output}"
+        echo -e "       Got: $output"
+    fi
+}
+
+dl_assert() {
+    TOTAL=$((TOTAL + 1))
+    if [[ "$2" -eq 0 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        [[ -n "${3:-}" ]] && echo -e "       ${3}"
+    fi
+}
+
+make_wt_confinement_repo() {
+    local main wt branch
+    main=$(mktemp -d 2>/dev/null)
+    git -C "$main" init -q >/dev/null 2>&1
+    git -C "$main" -c user.email=test@example.com -c user.name=test commit -q --allow-empty -m init >/dev/null 2>&1
+    mkdir -p "$main/.loom/worktrees"
+    wt="$main/.loom/worktrees/issue-1"
+    branch="wtc-$(basename "$main")"
+    git -C "$main" worktree add -q -b "$branch" "$wt" >/dev/null 2>&1
+    touch "$wt/.loom-managed"
+    printf '%s %s' "$main" "$wt"
+}
+
+make_wt_confinement_repo_spaced() {
+    local base main wt branch
+    base=$(mktemp -d 2>/dev/null)
+    main="$base/main dir"
+    mkdir -p "$main"
+    git -C "$main" init -q >/dev/null 2>&1
+    git -C "$main" -c user.email=test@example.com -c user.name=test \
+        commit -q --allow-empty -m init >/dev/null 2>&1
+    mkdir -p "$main/.loom/worktrees"
+    wt="$main/.loom/worktrees/issue-1"
+    branch="wtcs-$(basename "$base")"
+    git -C "$main" worktree add -q -b "$branch" "$wt" >/dev/null 2>&1
+    touch "$wt/.loom-managed"
+    printf '%s\t%s' "$main" "$wt"
+}
+
+assert_deny_tag() {
+    local description="$1" cmd="$2" cwd="$3" want_tag="$4"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision got_tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || got_tag=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected: deny / tag '$want_tag'"
+        echo -e "       Got: '$decision' / tag '$got_tag'"
+    fi
+}
+
+_wc_verdict() {
+    local cwd="$1" envs="$2" cmd="$3" out
+    local -a ea=()
+    [[ -n "$envs" ]] && read -r -a ea <<< "$envs"
+    out=$(make_input "$cmd" "$cwd" | env ${ea[@]+"${ea[@]}"} "$GUARD" 2>&1) || true
+    case "$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)" in
+        deny) echo deny ;;
+        ask) echo ask ;;
+        *) echo allow ;;
+    esac
+}
+assert_wc() {  # <allow|deny|ask> <description> <cwd> <env-assignments> <command>
+    local want="$1" desc="$2" cwd="$3" envs="$4" cmd="$5" got
+    TOTAL=$((TOTAL + 1))
+    got=$(_wc_verdict "$cwd" "$envs" "$cmd")
+    if [[ "$got" == "$want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Command: $cmd (cwd: $cwd, env: ${envs:-none})"
+        echo -e "       Expected: $want, got: $got"
+    fi
+}
+assert_wc_reason() {  # <description> <cwd> <env-assignments> <command> <needle>
+    local desc="$1" cwd="$2" envs="$3" cmd="$4" needle="$5" out reason
+    local -a ea=()
+    [[ -n "$envs" ]] && read -r -a ea <<< "$envs"
+    TOTAL=$((TOTAL + 1))
+    out=$(make_input "$cmd" "$cwd" | env ${ea[@]+"${ea[@]}"} "$GUARD" 2>&1) || true
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    if [[ "$reason" == *"$needle"* ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Wanted: $needle"
+        echo -e "       Reason: ${reason:-<none>}"
+    fi
+}
+_wc_git() { git -c user.email=test@example.com -c user.name=test "$@"; }
+
 # =========================================================================
 echo ""
 echo -e "${YELLOW}=== Testing guard-destructive.sh ===${NC}"
 echo ""
 
+run_part_1() {
 # =========================================================================
 echo -e "${YELLOW}--- ALWAYS BLOCK patterns ---${NC}"
 # =========================================================================
@@ -4336,6 +4541,9 @@ for _rs_dir in "$REPOENV_FEATURE" "$REPOCFG_SQL_OFF" "$REPOCFG_RM_OFF" "$REPOCFG
     [[ -n "$_rs_dir" && "$_rs_dir" != "/" && ( -d "$_rs_dir/.claude" || -d "$_rs_dir/.loom" ) ]] && rm -rf "$_rs_dir"
 done
 
+}
+
+run_part_2() {
 # =========================================================================
 echo -e "${YELLOW}--- BASH-TOOL WRITE CONFINEMENT (rjwalters/repo#188, #168, Loom #4178/#4495) ---${NC}"
 # =========================================================================
@@ -6094,6 +6302,9 @@ done
 
 echo ""
 
+}
+
+run_part_3() {
 # =========================================================================
 echo -e "${YELLOW}--- #436: a separator INSIDE \$( ) is not a top-level split ---${NC}"
 # =========================================================================
@@ -8091,18 +8302,6 @@ echo -e "${YELLOW}--- repo#482: the logs directory ignores its own contents ---$
 # directory, so the directory ignores its own contents — that .gitignore
 # included — and no consumer rule is needed.
 
-gi_assert() {  # <description> <status: 0=pass> [detail-on-fail]
-    TOTAL=$((TOTAL + 1))
-    if [[ "$2" -eq 0 ]]; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $1"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $1"
-        [[ -n "${3:-}" ]] && echo -e "       ${3}"
-    fi
-}
-
 GI_DIR="$(mktemp -d)"
 
 # (a) Creating the decision log creates a .gitignore beside it whose only rule
@@ -9042,6 +9241,9 @@ fi
 
 echo ""
 
+}
+
+run_part_4() {
 # =========================================================================
 # repo#583: cargo clean scope guard (port of the cargo-clean family from
 # rjwalters/loom tests/hooks/test-guard-destructive-cargo-and-perf.sh @
@@ -11442,6 +11644,16 @@ if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; the
     rm -rf "$WTC1023_MAIN"
 fi
 echo ""
+
+}
+
+case "$GD_PART" in
+    all) run_part_1; run_part_2; run_part_3; run_part_4 ;;
+    1)   run_part_1 ;;
+    2)   run_part_2 ;;
+    3)   run_part_3 ;;
+    4)   run_part_4 ;;
+esac
 
 # =========================================================================
 # Summary
