@@ -2488,6 +2488,28 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
     }
     return 0
 }
+# Return the position after all pending heredoc bodies, or zero when their
+# contents must stay visible to the segment parser.
+function _ml_heredoc_end(s, n, i, hdc, hddelim, hdstrip, hdquoted,   start, k, h, eol, nexti, line) {
+    start = i
+    while (start > 1 && substr(s, start - 1, 1) != "\n") start--
+    if (_ml_heredoc_unsafe_opener(substr(s, start, i - start), s)) return 0
+
+    k = i + 1
+    for (h = 1; h <= hdc; h++) {
+        while (k <= n) {
+            eol = index(substr(s, k), "\n")
+            nexti = (eol == 0) ? n + 1 : k + eol
+            line = substr(s, k, nexti - k)
+            sub(/\n$/, "", line)
+            if (hdstrip[h]) sub(/^\t+/, "", line)
+            k = nexti
+            if (line == hddelim[h]) break
+            if (!hdquoted[h] && (index(line, "$(") || index(line, "`"))) return 0
+        }
+    }
+    return k
+}
 # SUBSTITUTION SPANS (issue #1005, row 2). The fourth argument is optional,
 # exactly like `heredocs`: a caller that passes an array gets every
 # `$( )`/backtick substitution this walk reaches OUTSIDE an inert span
@@ -2525,8 +2547,8 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
 # SAFETY DIRECTION. Recording adds bodies for the caller to judge; it never
 # removes or alters a segment, so no existing verdict can be widened.
 function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
-                    hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
-                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, match_info, quoted_through, sdep, segbeg, lstart, opline,
+                    hdc, hddelim, hdstrip, hdquoted, hdo, hdnext,
+                    arO, arC, t, incmt, pc, acs, acn, match_info, quoted_through, sdep, segbeg,
                     cmt, ostart, odep, pd) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -2872,47 +2894,18 @@ function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i,
             }
         }
         if (c == "\n" && hdc > 0 && !bs_escaped(s, i)) {
-            # End of the opener line: the pending heredoc BODIES follow. Look
-            # ahead across every pending body, in opener order, to find where the
-            # last one ends — and whether any EXPANSION-CAPABLE body (bare
-            # delimiter) carries a command substitution, which a real shell WOULD
-            # execute. That case keeps the legacy separator-active treatment
-            # (same #3679 floor the quoted-span branch above applies), so a
-            # smuggled payload is never hidden behind a heredoc opener.
-            k = i + 1
-            unsafe = 0
-            # Locate the physical opener line ending at i so shell-interpreter
-            # heredocs (`bash <<'EOF'`, `cat <<EOF | bash`, `eval "$(cat <<EOF)"`)
-            # and variable captures later re-parsed (`R=$(cat <<...); eval "$R"`)
-            # stay visible to segment parsers (loom#5779/#6056/#7970/#8156).
-            lstart = i
-            while (lstart > 1 && substr(s, lstart - 1, 1) != "\n") lstart--
-            opline = substr(s, lstart, i - lstart)
-            if (_ml_heredoc_unsafe_opener(opline, s)) unsafe = 1
-            for (h = 1; h <= hdc; h++) {
-                while (k <= n) {
-                    eol = index(substr(s, k), "\n")
-                    nexti = (eol == 0) ? n + 1 : k + eol
-                    line = substr(s, k, nexti - k)
-                    t = line
-                    sub(/\n$/, "", t)
-                    if (hdstrip[h]) sub(/^\t+/, "", t)
-                    k = nexti
-                    if (t == hddelim[h]) break        # terminator line, body done
-                    if (!hdquoted[h] && (index(line, "$(") > 0 || index(line, "`") > 0)) unsafe = 1
-                }
-            }
+            hdnext = _ml_heredoc_end(s, n, i, hdc, hddelim, hdstrip, hdquoted)
             hdc = 0
-            if (!unsafe) {
+            if (hdnext) {
                 # The opener line is a complete simple command; the body (through
                 # its terminator, or through end-of-buffer when unterminated) is
                 # inert DATA and contributes no segment at all.
                 segs[++segc] = seg
-                ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = k
+                ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = hdnext
                 seg = ""
                 incmt = 0
                 cmt = 0
-                i = k
+                i = hdnext
                 continue
             }
             # else: fall through to the ordinary separator handling below.

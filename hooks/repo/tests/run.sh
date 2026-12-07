@@ -88,6 +88,30 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
+# macOS awk counts both declared names (including locals) and supplied
+# arguments against its 50-slot call limit. Leave room for the callers.
+awk '
+    /^[[:space:]]*function[[:space:]]+[[:alnum:]_]+[[:space:]]*\(/ {
+        start = FNR
+        name = $2
+        sub(/\(.*/, "", name)
+        sub(/^[^(]*\(/, "")
+        params = ""
+    }
+    name {
+        sub(/#.*/, "")
+        params = params $0
+        if (!sub(/\).*/, "", params)) next
+        count = split(params, names, ",")
+        if (count > 45) {
+            printf "%s:%d: %s declares %d awk parameters (maximum 45)\n", FILENAME, start, name, count
+            failed = 1
+        }
+        name = ""
+    }
+    END { exit failed }
+' "$HOOK" >&2 || exit 1
+
 PASS=0
 FAIL=0
 
