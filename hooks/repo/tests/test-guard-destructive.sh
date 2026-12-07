@@ -11348,13 +11348,50 @@ _wtc1023_read 'backslash before a backquote in double quotes' 'cat <<"E\`"' 'E`'
 
 # Review round 3: quote state of the operator, subshell-first substitutions,
 # and an escaped apostrophe in an earlier ANSI-C quoted argument.
-_wtc1023_read 'backslash spelling inside single quotes is text' "echo '<<\\EOF'" '' 0
-_wtc1023_read 'quoted spelling inside double quotes is text' 'echo "<<'"'"'EOF'"'"'"' '' 0
+_wtc1023_read 'backslash spelling inside single quotes is text' "echo '<<\\EOF text'" '' 0
+_wtc1023_read 'quoted spelling inside double quotes is text' 'echo "<<'"'"'EOF'"'"' text"' '' 0
 _wtc1023_read 'backslash opener inside a quoted substitution is real' 'echo "$(cat <<\EOF' EOF 1
 _wtc1023_read 'quoted opener inside a quoted substitution is real' "echo \"\$(cat <<'EOF'" EOF 1
 _wtc1023_read 'substitution starting with a subshell keeps its heredoc' 'echo $((echo first); cat <<EOF' EOF 0
 _wtc1023_read 'arithmetic with grouping stays arithmetic' 'echo $(( (1+2) << 3 ))' '' 0
 _wtc1023_read 'ANSI-C escaped apostrophe keeps quote state' "$(printf 'echo $%sit\\%ss%s\ncat <<3' "'" "'" "'")" 3 0
+
+_wtc1023_read 'multiline subshell first in a command substitution' $'printf %s "$((printf hello\n); cat <<END' END 0
+_wtc1023_read 'multiline subshell first in a standalone group' $'((printf hello\n); cat <<END' END 0
+_wtc1023_read 'punctuation-led word in quoted text' 'echo "literal <<.tag text"' '' 0
+_wtc1023_read 'punctuation inside a word in quoted text' "echo 'literal <<END.tag text'" '' 0
+_wtc1023_read 'punctuated delimiter inside a quoted substitution' 'echo "$(cat <<.tag' .tag 0
+
+# Compare the full text from both maskers, including the opener and terminator.
+_wtc1023_masks() { # description, input, expected masked input
+    local status=0
+    printf '%s\n' "$2" | WTC_EXPECTED="$3" awk "$_wtc1023_reader"'
+        { s = s (NR > 1 ? "\n" : "") $0 }
+        END {
+            generic = mask_heredoc_bodies(s)
+            selective = mask_heredoc_bodies_selective(s, 1, s)
+            exit !(generic == ENVIRON["WTC_EXPECTED"] && selective == ENVIRON["WTC_EXPECTED"])
+        }' || status=$?
+    gi_assert "#1023 masking: $1" "$status" "Expected both maskers to produce [$3]"
+}
+_wtc1023_input=$'printf %s "$((printf hello\n); cat <<END\nthere\nEND\n)"'
+_wtc1023_masks 'heredoc in a multiline command substitution' "$_wtc1023_input" \
+    "${_wtc1023_input/there/$'\027\027\027\027\027'}"
+_wtc1023_input=$'((printf hello\n); cat <<END\nthere\nEND\n)'
+_wtc1023_masks 'heredoc in a multiline standalone group' "$_wtc1023_input" \
+    "${_wtc1023_input/there/$'\027\027\027\027\027'}"
+_wtc1023_input=$'((cat <<END\nhello\nEND\n); printf there)'
+_wtc1023_masks 'heredoc before the inner subshell closes' "$_wtc1023_input" \
+    "${_wtc1023_input/hello/$'\027\027\027\027\027'}"
+_wtc1023_input=$'echo $((\n(1 << 3) + 2\n))\nprintf three\n3'
+_wtc1023_masks 'shift before a multiline arithmetic closer' "$_wtc1023_input" "$_wtc1023_input"
+_wtc1023_input=$'printf %s "$((1 << 3 )\\\n)"\nprintf three\n3'
+_wtc1023_masks 'backslash-newline joins arithmetic closers' "$_wtc1023_input" "$_wtc1023_input"
+_wtc1023_input=$'printf hi\n((printf "%s" "a\n))"; printf b\n); cat <<END\nthere\nEND\n)'
+_wtc1023_masks 'quoted parentheses on a continuation line are literal' "$_wtc1023_input" \
+    "${_wtc1023_input/there/$'\027\027\027\027\027'}"
+_wtc1023_input=$'echo "literal <<.tag text"\nprintf visible\n.tag'
+_wtc1023_masks 'punctuation in quoted text leaves the next lines visible' "$_wtc1023_input" "$_wtc1023_input"
 
 # On a whole input, mask just the line read by cat. Bash evaluates the
 # surrounding shift to 8. The line containing 3 must not terminate a heredoc.

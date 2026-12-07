@@ -9266,33 +9266,14 @@ function unmask_ws(s) {
 #      materially larger, separate piece of work than the heredoc masking pass
 #      and is deliberately out of scope for #5351.
 #
-#   2. Crafted false opener whose delimiter later appears. Opener detection
-#      (heredoc_delim_at()) runs on a single physical line, before qsplit()
-#      -- it does not gate a `<<TOKEN` substring on the quote state of its
-#      line, so one that sits inside a quoted string is still read as an
-#      opener (`python3 -c "print(1 << n)"`, then a later line reading `n`).
-#      PASS 1 then finds that line and PASS 2 masks every line in between --
-#      even though real bash treats the whole `<<n` substring as quoted text
-#      (no heredoc at all) and executes the write immediately.
-#      `origin/main` denies this; this masking pass ALLOWs it. #1023 narrowed
-#      it without closing it: the delimiter is now read as one word, so a
-#      word that runs into the closing quote of its string (`echo "test
-#      <<EOF"`) is no longer a candidate, and a bare digit word inside a quote
-#      is refused -- refusing that word can only keep the pre-#1023 verdict.
-#      A word opener is deliberately NOT gated on the quote state _hd_walk()
-#      now tracks: that would settle this limitation here, and the walk
-#      models only what arithmetic needs (`${...}` bodies, a `case` pattern
-#      inside a substitution), so a wrong "quoted" verdict would unmask a
-#      real heredoc -- the #1023 failure -- where today it is masked. This is
-#      explicitly NOT fixed here: doing so would require teaching
-#      heredoc_delim_at() the same quote state qsplit() tracks, and
-#      qsplit()/mask_gt()/mask_ws() are SHARED with extract_rm_targets()/
-#      parse_force_ops()/lifecycle_or_cloud_reason() -- exactly the
-#      cross-function coupling #5000 deliberately avoided by giving
-#      mask_heredoc_bodies() its own single, whole-buffer pre-pass instead of
-#      threading state through the shared per-line scanners. A structural
-#      fix belongs in its own issue, scoped against that coupling risk, not
-#      folded in here.
+#   2. Quoted text can still resemble a legacy bare-word opener (a letter or
+#      underscore followed by letters, digits or underscores). If the word
+#      ends before the closing quote and a later line matches it, the masker
+#      can mistake the intervening lines for a body. The walker models shell
+#      substitutions for arithmetic disambiguation only. Applying its quote
+#      state to legacy words also needs to account for parameter expansions
+#      and case patterns inside substitutions. Extended delimiter spellings
+#      already require an unquoted operator (#1023).
 # =============================================================================
 _MASKHEREDOC_AWK='
 # Return the heredoc delimiter opened by the `<<` at byte offset p in line, or
@@ -9324,19 +9305,10 @@ _MASKHEREDOC_AWK='
 # which refused every bare digit word as a probable shift (#5087) and so left
 # every real digit-delimited heredoc unmasked. The same test covers shift
 # operands that are not digits (`$(( x << n ))`), which were read as openers
-# before. A bare digit word is held to one further condition: the `<<` itself
-# must sit outside quotes. A digit word in quoted text (`let "x = 1 << 3"`,
-# `python3 -c "print(1 << 3)"`) is therefore still refused, as it was before
-# #1023, while one inside a command substitution (`"$(cat <<3`) is not, since
-# a substitution is a context of its own. No real opener is lost. In every
-# doubtful case this returns "", which masks nothing and leaves the text to
-# the per-line scan.
-#
-# A shift inside quoted program text (`python3 -c "print(1 << n)"`) is not
-# arithmetic context this reader can see. There the `<<` is quoted text --
-# KNOWN LIMITATION 2, an opener that is not one -- for every word that does
-# not run into the closing quote of its string, and it still masks only when
-# a later line equals the word.
+# before. Numeric, punctuated and quoted delimiter words require an unquoted
+# operator. A command substitution inside double quotes starts its own shell
+# context, so it can contain a real heredoc with any of those spellings.
+# For the legacy bare-word exception in quoted text, see KNOWN LIMITATION 2.
 #
 # Also not recognized: `<<<` (a here-string), an empty delimiter, an
 # unterminated or continued word, locale or backquote expansion, ANSI-C
@@ -9349,12 +9321,23 @@ function _hd_wordstart(prev) {
     return prev == "" || prev == " " || prev == "\t" || prev == ";" ||
            prev == "&" || prev == "|" || prev == "(" || prev == ")" || prev == "<" || prev == ">"
 }
+# Keep the original input for parenthesis lookahead. Body masking rewrites
+# lines in place, so their later contents cannot supply shell syntax.
+function _hd_split(s, lines, offsets,   n, i) {
+    n = split(s, lines, "\n")
+    offsets[1] = 0
+    for (i = 2; i <= n; i++) offsets[i] = offsets[i-1] + length(lines[i-1]) + 1
+    HD_INPUT = s
+    HD_Q_CARRY = HD_STK_CARRY = HD_PREFIX_CARRY = HD_PREV_CARRY = ""
+    return n
+}
 # The stack has one byte per opening delimiter. a/b are arithmetic
 # parentheses/brackets, p/t are command substitutions/backquotes, g is a shell
 # group, and v is a compound array assignment. Capitals resume double quotes
 # on exit. Looking only at the innermost frame suspends the outer arithmetic
 # while a substitution is open, including across physical lines.
-function _hd_line_begin() {
+function _hd_line_begin(offset) {
+    HD_OFFSET = offset
     HD_Q_BASE = HD_Q_CARRY
     HD_STK_BASE = HD_STK_CARRY
 }
@@ -9373,25 +9356,40 @@ function _hd_assignment_name(prefix) {
 # After `((` (or `$((`), is this arithmetic? Bash tries arithmetic first and
 # falls back to a command substitution or subshell when the closer is not an
 # adjacent `))`. Scan to the first unmatched `)`: arithmetic when another `)`
-# follows it directly. A line that ends first is undecided and stays arithmetic,
-# which masks nothing.
-function _hd_arith_open(line, k,   n, depth, c, SQ, DQ) {
+# follows it directly. Quotes and nested parentheses can span physical lines.
+# outer is the frame for the command interpretation (p, P or g). With only
+# a prefix available, suppress shifts inside the undecided inner frame. Once
+# its first parenthesis closes, the outer command frame resumes. In a real
+# arithmetic pair the second parenthesis closes that outer frame immediately.
+function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
-    n = length(line)
-    for (depth = 0; k <= n; k++) {
-        c = substr(line, k, 1)
-        if (c == "\\") k++
-        else if (c == SQ || c == DQ) {
-            for (k++; k <= n && substr(line, k, 1) != c; k++)
-                if (c == DQ && substr(line, k, 1) == "\\") k++
-        } else if (c == "(") depth++
+    BT = sprintf("%c", 96)
+    if (HD_INPUT != "") {
+        input = HD_INPUT
+        k += HD_OFFSET
+    }
+    n = length(input)
+    for (; k <= n; k++) {
+        c = substr(input, k, 1)
+        if (c == "\\" && q != SQ) k++
+        else if (q != "") {
+            if ((q == "A" ? SQ : q) == c) q = ""
+        } else if (c == "$" && substr(input, k + 1, 1) == SQ) {
+            q = "A"; k++
+        } else if (c == SQ || c == DQ || c == BT) q = c
+        else if (c == "(") depth++
         else if (c == ")") {
             if (depth > 0) depth--
-            else return substr(line, k + 1, 1) == ")"
+            else {
+                # Bash removes backslash-newline even between the closers.
+                while (substr(input, k + 1, 2) == "\\\n") k += 2
+                if (substr(input, k + 1, 1) == ")") return outer == "P" ? "Aa" : "aa"
+                return outer "g"
+            }
         }
     }
-    return 1
+    return outer "a"
 }
 function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
@@ -9435,8 +9433,7 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             q = (q == "") ? c : ""
         } else if (c == "$" && nc == "(") {
             if (substr(line, j + 2, 1) == "(") {
-                if (_hd_arith_open(line, j + 3)) stk = stk (q == DQ ? "Aa" : "aa")
-                else stk = stk (q == DQ ? "Pg" : "pg")
+                stk = stk _hd_pair_frames(line, j + 3, q == DQ ? "P" : "p")
                 j += 2
             } else {
                 stk = stk (q == DQ ? "P" : "p")
@@ -9470,7 +9467,10 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             }
             if (c == "(") {
                 if (t == "a" || t == "b") stk = stk "a"
-                else if (nc == "(" && _hd_wordstart(prev)) { stk = stk (_hd_arith_open(line, j + 2) ? "aa" : "gg"); j++ }
+                else if (nc == "(" && _hd_wordstart(prev)) {
+                    stk = stk _hd_pair_frames(line, j + 2, "g")
+                    j++
+                }
                 else if (prev == "=" && _hd_assignment_name(prefix substr(line, start, j - 1 - start))) stk = stk "v"
                 else stk = stk "g"
                 prefix = ""; start = j + 1
@@ -9567,22 +9567,20 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
         }
         j++
     }
-    # Inside quoted text a quoted or numeric word is not a spelling this reader
-    # may trust (it stays a plain word only, as before #1023).
-    if (w == "" || ((quoted || w ~ /^[0-9]/) && HD_QUOTE != "")) return ""
+    # The legacy plain-word case is documented in KNOWN LIMITATION 2. Every
+    # extended spelling requires an unquoted operator, even when its first
+    # byte is a letter and the punctuation comes later.
+    if (w == "" || (HD_QUOTE != "" && (quoted || w !~ /^[A-Za-z_][A-Za-z_0-9]*$/))) return ""
     HEREDOC_DELIM_QUOTED = quoted + 0
     return w
 }
-function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC) {
+function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
-    nl = split(s, lines, "\n")
+    nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
-    HD_Q_CARRY = ""
-    HD_STK_CARRY = ""
-    HD_PREFIX_CARRY = HD_PREV_CARRY = ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
-        _hd_line_begin()
+        _hd_line_begin(start[i])
         off = 1
         # Consider every `<<` on this line, left to right, until one is
         # confirmed to open a CLOSED heredoc block.
@@ -9974,17 +9972,11 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
 }
 function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
-    nl = split(s, lines, "\n")
+    nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
-    if (gh_body) {
-        for (i = 2; i <= nl; i++) start[i] = start[i-1] + length(lines[i-1]) + 1
-    }
-    HD_Q_CARRY = ""
-    HD_STK_CARRY = ""
-    HD_PREFIX_CARRY = HD_PREV_CARRY = ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
-        _hd_line_begin()
+        _hd_line_begin(start[i])
         off = 1
         while (1) {
             p = index(substr(line, off), "<<")
