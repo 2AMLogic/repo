@@ -398,6 +398,11 @@ add_suite "test-install-guard-coexistence.sh" \
     "bash" 32 "guard-hook coexistence" \
     "-- install.sh guard-hook coexistence (delegated suite) --"
 
+add_suite "test-install-sessionstart-abs-spelling.sh" \
+    "$TESTS_DIR/test-install-sessionstart-abs-spelling.sh" \
+    "bash" 20 "absolute SessionStart command" \
+    "-- install.sh absolute SessionStart command (delegated suite) --"
+
 add_suite "test-install-codex-skill.sh" \
     "$TESTS_DIR/test-install-codex-skill.sh" \
     "bash" 91 "Codex skill surface" \
