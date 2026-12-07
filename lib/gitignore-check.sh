@@ -75,6 +75,9 @@ warn_gitignored_payload() {
       case "$rel" in
         */.install-local.json | .install-local.json) continue ;;
         */logs/* | logs/*) continue ;;
+        # The --guard-engine=rust binary (lib/guard-engine.sh): a download the
+        # installer gitignores on purpose, like the sidecar above.
+        */bin/loom-guard) continue ;;
       esac
       files+=("$rel")
     done < <(find "$d" -type f 2>/dev/null)
