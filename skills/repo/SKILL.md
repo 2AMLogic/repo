@@ -198,6 +198,7 @@ All toggles resolve: `REPO_*` env var (wins) → legacy `LOOM_*` env var →
 | Force-op branch scope (`all` / `protected` / `off`) | `REPO_FORCE_SCOPE` | `LOOM_FORCE_SCOPE` | `guards.forceScope` | `all` |
 | tmpfs build/scratch dir (deny a build dir that resolves onto a RAM-backed mount) | `REPO_GUARD_TMPFS_SCRATCH` | `LOOM_GUARD_TMPFS_SCRATCH` | `guards.tmpfsScratch` | on |
 | Decision telemetry log | `REPO_GUARD_DECISION_LOG` (path: `REPO_GUARD_DECISION_LOG_FILE`) | `LOOM_GUARD_DECISION_LOG` (`…_FILE`) | `guards.decisionLog` | **off** (opt-in) |
+| Engine (`bash`; `rust` hands the call to the `loom-guard` binary; `shadow` keeps bash's answer and, detached, logs each disagreement, as the verdict pair and the command's sha256, to `logs/guard-shadow.log`). The binary gets `REPO_GUARD_BIN_TIMEOUT` seconds (default 2) and must print nothing or ask/deny decision JSON; no binary, or a failing, slow or garbled one, means bash answers. Binary: `REPO_GUARD_BIN`, then `.claude/skills/repo/bin/loom-guard` (`install.sh --guard-engine=rust`), then `PATH` | `REPO_GUARD_ENGINE` | — | `guards.engine` | `bash` |
 
 For the on-by-default guards only an explicit `false` disables — a missing key
 or malformed config keeps the guard on; the opt-in toggles are the inverse.
