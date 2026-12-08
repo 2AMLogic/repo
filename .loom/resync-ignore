@@ -200,3 +200,61 @@
 # ---------------------------------------------------------------------------
 hooks/guard-destructive-generic.sh
 hooks/tests/test-guard-destructive-generic.sh
+
+# ---------------------------------------------------------------------------
+# scripts/check-main-clean.sh
+# scripts/tests/test-check-main-clean-linked-worktree.sh
+# roles/builder.md
+# roles/builder-worktree.md
+#   — repo#1141
+#
+# WHY THIS IS PINNED
+#
+# A REGISTERED linked worktree created inside the primary checkout but outside
+# the gitignored `.loom/worktrees/` (`.loom-wt-929/`, branch feature/issue-926,
+# observed 2026-12-07) shows up in the primary's `git status --porcelain` as an
+# untracked directory. The vendored check-main-clean.sh keyed "contamination"
+# on that status alone, so it exited 3 on a peer sweep's LIVE worktree and
+# `--quarantine` could never clear it: it rescued the real stray files beside
+# it and STILL exited 3, while builder.md told the builder that exit 3 means
+# "you contaminated main".
+#
+# The fix detects linked worktrees by Git's own registration
+# (`git worktree list --porcelain`), never by name — an unregistered
+# `.loom-wt-*` directory is still ordinary dirt. It reports a registered one
+# as `informational: registered worktree <path> (branch <b>)`, keeps it out of
+# the offending set and out of every `--quarantine` pathspec, and the two role
+# files carry the matching "read the offending paths first" guidance for a
+# builder running against an older installed copy.
+#
+# The sibling suite is NEW here — the parent test-check-main-clean.sh is
+# frozen by Loom's file-size ratchet — so it has no upstream counterpart yet.
+#
+# COST OF THIS PIN, STATED PLAINLY
+#
+# These four files are now repo-owned: `resync-installed.sh` and the
+# installer's clean sweep will never refresh them from upstream again, so
+# upstream fixes to the contamination backstop and to the builder role prompts
+# stop arriving here automatically.
+#
+# HOW TO RETIRE IT
+#
+# Upstreaming is not reachable from this repo's automation (installation-token
+# credential — see the guard-destructive-generic.sh stanza above), so the pin
+# is the only disposition a Builder can complete. A human retires it with one
+# upstream PR against `rjwalters/loom` carrying:
+#  1. `defaults/scripts/check-main-clean.sh` — search this repo's copy for
+#     `repo#1141`.
+#  2. `defaults/scripts/tests/test-check-main-clean-linked-worktree.sh` — the
+#     new suite, registered in the ci-wired / ci-excluded partition (its
+#     --quarantine case needs a built loom-daemon, like its build-trees
+#     sibling).
+#  3. `defaults/roles/builder.md` + `defaults/roles/builder-worktree.md` — the
+#     "If it exits 3" guidance.
+# Once those merge and a `chore: resync installed Loom surfaces` commit lands
+# copies carrying the fix, DELETE this stanza and let the four files resync
+# normally again.
+scripts/check-main-clean.sh
+scripts/tests/test-check-main-clean-linked-worktree.sh
+roles/builder.md
+roles/builder-worktree.md

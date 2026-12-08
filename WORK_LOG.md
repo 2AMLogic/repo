@@ -11,8 +11,33 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-07
+
+- **PR #1130**: Parallelize the test runner and shard macOS CI.
+- **PR #1121**: Pin the optional Rust guard engine to `loom-guard` 0.1.1.
+- **PR #1117**: Add opt-in Rust and shadow guard modes and the installer flag.
+- **PR #1102**: Deny write targets rooted at a backtick substitution.
+- **Issue #1087** (closed): Resolve the guard's backtick-substitution write-target gap.
+
 ### 2026-12-06
 
+- **PR #1067**: Record the Loom C9 runtime-log observation.
+- **Issue #816** (closed): Re-observe Loom's installer-contract cells.
+- **PR #1068**: Report failed scratch allocations in guard test fixtures.
+- **Issue #1027** (closed): Improve diagnostics for guard test fixture allocation failures.
+- **PR #1010**: Select the system Git in plain-fetch force-scope test fixtures.
+- **Issue #978** (closed): Isolate plain-fetch fixtures from the active Git binary.
+- **PR #937**: Preserve write targets adjacent to input redirections.
+- **Issue #932** (closed): Preserve write targets adjacent to input redirections.
+- **PR #924**: Support stdin comment writers and apostrophes in comment bodies.
+- **Issue #921** (closed): Allow supported comment writers in the primary-checkout guard.
+
+- **Issue #1001** (closed): Closed as not planned after Bash argument checks showed the reported command did not write to the named destination.
+- **PR #770**: Backfill CHANGELOG version headings, generate a dated heading on version bumps, and check the current heading in CI.
+- **Issue #908** (closed): Verified the #910 guard-suite fix on macOS with a temporary home directory and the dispatched session’s Git settings.
+- **Issue #676** (closed): Verified that Codex CLI discovers and invokes the installed per-command Repo skills.
+- **Issue #914** (closed): Recorded unattended confirmation behavior and the operator’s decision on AWS IAM deletion.
+- **PR #919**: Require confirmation for AWS IAM deletion.
 - **Issue #773** (closed): Recent Champion merges resolved the concern that workers could no longer merge PRs.
 - **Issue #944** (closed): Check commands inside process substitutions for worktree confinement
 - **PR #951**: fix(guard): judge process substitution inner commands as segments

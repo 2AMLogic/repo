@@ -16,6 +16,14 @@
 #                     resyncs keep it. Already-wired entries are not removed.
 #                     Re-enable: delete that "guardHook" line, then re-run
 #                     install.sh without --no-guard.
+#   --guard-engine=rust
+#                     Also install the loom-guard binary (the Rust guard engine,
+#                     2AMLogic/loom#17177) at .claude/skills/repo/bin/loom-guard:
+#                     download the pinned release for this host, verify it
+#                     against the release's SHA256SUMS, and gitignore it. The
+#                     guard uses it only when guards.engine (or
+#                     REPO_GUARD_ENGINE) is "rust" or "shadow"; otherwise the
+#                     bash guard runs as before. Pin: lib/guard-engine.sh.
 #   --dev             Symlink source files instead of copying (for dogfooding);
 #                     allows installing into the source repo itself
 #   --list            List available commands and exit
@@ -163,6 +171,9 @@ source "$SOURCE_ROOT/lib/gitignore-check.sh"
 source "$SOURCE_ROOT/lib/resync-ignore.sh"
 # shellcheck source=lib/retired-files.sh
 source "$SOURCE_ROOT/lib/retired-files.sh"
+# The opt-in Rust guard engine binary (--guard-engine=rust) and its pin.
+# shellcheck source=lib/guard-engine.sh
+source "$SOURCE_ROOT/lib/guard-engine.sh"
 
 INSTALL_DATE="$(date -u +%Y-%m-%d)"
 REPO_OWNER="OWNER"
@@ -183,6 +194,8 @@ CODEX=true
 # --no-guard given on THIS invocation (repo#557). The effective policy, which
 # also honors a saved opt-out, is resolved into GUARD_POLICY further down.
 NO_GUARD=false
+# --guard-engine=rust: also install the loom-guard binary (lib/guard-engine.sh).
+GUARD_ENGINE_BIN=false
 # Appended to the closing success line once the Codex surface is actually written.
 CODEX_HINT=""
 # Set true once the Codex surface is actually written this run, so the C9
@@ -202,6 +215,8 @@ for arg in "$@"; do
     --skills=*)      SKILLS_FILTER="${arg#--skills=}" ;;
     --no-codex)      CODEX=false ;;
     --no-guard)      NO_GUARD=true ;;
+    --guard-engine=rust) GUARD_ENGINE_BIN=true ;;
+    --guard-engine=*) error "Unknown --guard-engine value '${arg#--guard-engine=}' (only 'rust' installs a binary)" ;;
     --dev)           DEV=true ;;
     --list)          list_commands; exit 0 ;;
     --dry-run)       DRY_RUN=true ;;
@@ -396,6 +411,8 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  (guard policy: auto — another destructive-command guard is already wired; guard-destructive.sh skipped)"
   else
     echo "  $TARGET/.claude/skills/repo/hooks/guard-destructive.sh"
+    [[ "$GUARD_ENGINE_BIN" == true ]] \
+      && echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
   fi
   echo "  $TARGET/.claude/skills/repo/hooks/session-start-handoff.sh"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh"
@@ -628,10 +645,16 @@ unwire_own_guard() {
 # truncate the consumer's settings. Existing SessionStart entries — hand-authored
 # or another tool's — are appended to, never replaced.
 merge_settings_sessionstart_hook() {
-  local settings="$SETTINGS_JSON" cmd="$SESSIONSTART_HOOK_CMD" tmp sources_json
+  local settings="$SETTINGS_JSON" cmd="$SESSIONSTART_HOOK_CMD" tmp sources_json flags rewrote complete
   # Absolute spelling of the same script (a harness or agent may have expanded
-  # ${CLAUDE_PROJECT_DIR}); equivalent to $cmd, so never wired twice or "foreign".
-  local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL"
+  # ${CLAUDE_PROJECT_DIR}): ours, so never "foreign" and never wired twice — but
+  # not "already wired" either. It is rewritten to $canon below, because a hook
+  # command is run by a shell and the absolute text is shell text the moment it
+  # is saved: a checkout named `Budget $5` loses the `$5` to parameter expansion
+  # even inside double quotes, and an unquoted ${CLAUDE_PROJECT_DIR} is split at
+  # a space in the checkout path. Only $canon — $cmd in double quotes —
+  # survives both (repo#971).
+  local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" canon="\"$cmd\""
   sources_json="$(jq -nc '$ARGS.positional' --args "${SESSIONSTART_SOURCES[@]}")"
   [[ -f "$settings" ]] || echo '{}' >"$settings"
 
@@ -640,13 +663,13 @@ merge_settings_sessionstart_hook() {
     return
   fi
 
-  # Idempotent re-install: our exact command is already present under EVERY
-  # source matcher we manage (a partial wiring falls through and is completed).
-  # is_ours accepts the bare and the double-quoted form of BOTH spellings.
+  # Each managed matcher needs a variable command across its groups, and
+  # every owned absolute command still needs migration, even beside a variable one.
   if jq -e --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
         (.hooks.SessionStart // []) as $ss |
-        ($sources | all(. as $m | $ss | any(.[]?;
-          (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))))))
+        ($sources | all(. as $m |
+          [$ss[]? | select(.matcher == $m) | .hooks[]?] |
+          any(.[]; is_ours($c)) and all(.[]; is_ours($abs) | not)))
       ' "$settings" >/dev/null 2>&1; then
     info "SessionStart handoff hook already wired in .claude/settings.json (no change)"
     return
@@ -663,21 +686,42 @@ merge_settings_sessionstart_hook() {
     return
   fi
 
+  # What this run changes, for the report below — [rewrote complete]: whether
+  # an absolute entry (bare or double-quoted) under a matcher we manage is
+  # rewritten, and whether every matcher we manage already carries our command
+  # in some spelling (so nothing is being added).
+  flags="$(jq -r --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+        (.hooks.SessionStart // []) as $ss |
+        [ ($ss | any(.[]?;
+             . as $e | (($sources | index($e.matcher)) != null)
+                      and ((.hooks // []) | any(.[]?; is_ours($abs))))),
+          ($sources | all(. as $m | $ss | any(.[]?;
+             (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))))) ]
+        | @tsv
+      ' "$settings" 2>/dev/null || printf 'false\tfalse')"
+  IFS=$'\t' read -r rewrote complete <<<"$flags"
+
   tmp="$(mktemp)"
-  if jq --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+  if jq --arg c "$cmd" --arg abs "$abs" --arg canon "$canon" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+        def groups($m): .[] | select(.matcher == $m);
+        {type: "command", command: $c} as $hook |
         .hooks //= {} |
         .hooks.SessionStart //= [] |
-        reduce ($sources[]) as $m (.;
-          if (.hooks.SessionStart | any(.[]?; .matcher == $m))
-          then .hooks.SessionStart |= map(
-            if (.matcher == $m) and (((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))) | not)
-            then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
-            else . end)
-          else .hooks.SessionStart += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
+        .hooks.SessionStart |= reduce $sources[] as $m (.;
+          (groups($m) | .hooks[]? | select(is_ours($abs)) | .command) = $canon |
+          if any(groups($m) | .hooks[]?; is_ours($c)) then .
+          elif any(groups($m); true) then
+            (first(groups($m)) | .hooks) |= ((. // []) + [$hook])
+          else . + [{matcher: $m, hooks: [$hook]}]
           end)
       ' "$settings" >"$tmp"; then
     mv "$tmp" "$settings"
-    success "Wired SessionStart handoff hook into .claude/settings.json"
+    if [[ "$complete" != true ]]; then
+      success "Wired SessionStart handoff hook into .claude/settings.json"
+    fi
+    if [[ "$rewrote" == true ]]; then
+      success "Replaced the absolute SessionStart handoff hook command with $canon in .claude/settings.json"
+    fi
   else
     rm -f "$tmp"
     warning "Failed to update $settings — left unchanged"
@@ -699,6 +743,18 @@ elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
   GUARD_HOOK_INSTALLED=false
 else
   GUARD_HOOK_INSTALLED=true
+fi
+
+# --guard-engine=rust: download and verify the binary now, before anything is
+# written, so a failed fetch leaves the target untouched. Only when our guard
+# is installed: with the guard disabled or deferred, nothing would run it.
+if [[ "$GUARD_ENGINE_BIN" == true ]]; then
+  if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
+    guard_engine_fetch
+  else
+    warning "--guard-engine=rust ignored: the Repo Skills guard is not installed here, so nothing would run loom-guard"
+    GUARD_ENGINE_BIN=false
+  fi
 fi
 
 # 1. Skill file
@@ -847,6 +903,20 @@ if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   chmod +x "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null || true
   success_installed ".claude/skills/repo/hooks/guard-destructive.sh"
   merge_settings_hook
+  if [[ "$GUARD_ENGINE_BIN" == true ]]; then
+    guard_engine_place "$TARGET"
+    # A machine-local binary, never committed. Dev mode already ignores .claude/.
+    if [[ "$DEV" != true ]] && ! git -C "$TARGET" check-ignore -q "$GUARD_ENGINE_BIN_REL" 2>/dev/null; then
+      GITIGNORE="$TARGET/.gitignore"
+      BIN_IGNORE="${GUARD_ENGINE_BIN_REL%/*}/"
+      if [[ ! -f "$GITIGNORE" ]] || ! grep -qxF "$BIN_IGNORE" "$GITIGNORE"; then
+        { [[ -f "$GITIGNORE" && -s "$GITIGNORE" ]] && echo ""
+          echo "# Repo Skills loom-guard binary (--guard-engine=rust; downloaded, never committed)"
+          echo "$BIN_IGNORE"; } >>"$GITIGNORE"
+        success "Added $BIN_IGNORE to .gitignore"
+      fi
+    fi
+  fi
 elif [[ "$GUARD_POLICY" == disabled ]]; then
   # Explicit opt-out (repo#557): neither the payload (copy OR --dev symlink)
   # nor the settings.json entry. An entry or script left over from an earlier
