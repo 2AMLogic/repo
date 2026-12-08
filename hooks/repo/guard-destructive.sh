@@ -8045,7 +8045,9 @@ mark_shell_expansions() {
 # exactly as today (#4382 / #4921 contracts preserved).
 #
 # Returns 0 when every quote in the token is balanced (the caller may use
-# _UNQUOTED_TARGET). Returns 1 on an unterminated quote — the caller MUST
+# _UNQUOTED_TARGET) — a token CUT inside a `"…${…}…"` expansion counts as
+# balanced and yields its quote-removed prefix (repo#1078). Returns 1 on an
+# unterminated quote — the caller MUST
 # then fall back to the raw, quote-preserved token, so an unbalanced quote
 # can only ever keep today's verdict, never widen a deny into an allow.
 # =============================================================================
@@ -8312,7 +8314,63 @@ strip_target_quoting() {
 #
 # Sets _SCANNED_TOKEN. Returns 0 when every quote was closed, 1 when the token
 # ended inside an unterminated quote (callers decide the fallback; no caller
-# may treat an unterminated quote as license to widen an allow).
+# may treat an unterminated quote as license to widen an allow). A token CUT
+# inside a `${ … }` is reported closed -- see below.
+#
+# A `${ … }` OPENED INSIDE DOUBLE QUOTES IS A LEVEL OF ITS OWN (repo#1078).
+# bash parses the default word of `"…${X:-word}…"` with a quote state of its
+# own, and the enclosing quotes resume at the matching `}`:
+#
+#   "/tmp/a ${X:-"it's"} b"    ONE balanced double-quoted word; bash writes
+#                              /tmp/a it's b -- the apostrophe is data inside
+#                              the default's own "…"
+#   "x${X:-"a}b"}y"            -> xa}by    a `}` inside the default's own
+#                                          "… does not end the expansion
+#   "x${X:-'it"s'}y"           -> x'its'y  single quotes stay literal inside
+#                                          the outer "; the " is still removed
+#   "x${X:-it's}y"             syntax error -- the apostrophe opens a run of
+#                              the default's own that never closes
+#
+# A flat walk read the inner `"` as closing the enclosing quote and the
+# apostrophe as opening an unterminated run, exactly the #1049 defect for a
+# command substitution: strip_target_quoting() kept the RAW token, a leading
+# `"` made an absolute path look relative, and the cwd join fabricated a
+# location the write never has.
+#
+# So a `${` met inside a `"…` -- the enclosing one or a default's own --
+# pushes the enclosing level's double-quote flag (bd counts the open
+# expansions, _stq_q keeps the saved in_d of each) and the default starts
+# UNQUOTED. From there in_d is the DEFAULT's own "… flag, the per-level rule:
+#   - a `"` toggles the default's own quotes and is dropped. It cannot close
+#     the enclosing quote, which is restored untouched when the expansion
+#     ends;
+#   - a `'` outside the default's own quotes opens a run of the default's
+#     own. Everything up to the closing `'` is copied VERBATIM, apostrophes
+#     included (they are literal in bash's result), except that a `"` is
+#     dropped and an expandable `$`/backtick is still marked: bash expands
+#     them there ("${X:-'$V'}" expands $V) and removes the `"`
+#     ("${X:-'it"s'}" is 'its');
+#   - a `}` outside the default's own quotes and runs ends the innermost
+#     expansion and pops the enclosing level's flag;
+#   - a `${` nests.
+# A `${` met outside every `"…` follows the ordinary flat rules below, which
+# is how bash parses it there (`${X:-"a}b"}` unquoted treats the `"` as an
+# ordinary quote), so nothing is pushed for it.
+#
+# An expansion still open at the END of the token (bd > 0) is not reported as
+# an unterminated quote. extract_write_targets() can CUT a complete word
+# inside the default -- it hands over just `"/tmp/a ${X:-"` for
+# `"/tmp/a ${X:-"b c"} d"` -- and _SCANNED_TOKEN is then a quote-removed
+# PREFIX of the real word, which classifies the word's literal root more
+# truly than the raw token a leading quote makes look relative. An open
+# quote with NO expansion open is still reported (return 1), so genuinely
+# incomplete input keeps the caller's raw-token fallback.
+#
+# Still static, and fail-closed where static is not enough: the expansion is
+# never evaluated, so an expandable `$` it carries stays a marked `$` and the
+# callers' unresolved-`$` rules judge it as before. A `$( … )` inside the
+# default is scanned with the default's own state, not a state of its own
+# (#1049).
 # =============================================================================
 _SCANNED_TOKEN=""
 _scan_token_quoting() {
@@ -8324,26 +8382,67 @@ _scan_token_quoting() {
     # does not scope-isolate that particular check across sibling functions.
     local _stq_out="" c
     local n=${#tok}
-    local i=0 in_s=0 in_d=0
+    # bd: expansions opened inside double quotes that are still open.
+    # _stq_q: the in_d each of them saved, one digit per open expansion.
+    # With bd > 0, in_d is the innermost expansion's own "… flag.
+    local i=0 in_s=0 in_d=0 bd=0 _stq_q=""
     while [[ $i -lt $n ]]; do
         c="${tok:i:1}"
         if [[ $in_s -eq 1 ]]; then
             # Inside '…': nothing expands; only the closing quote is special.
-            if [[ "$c" == "'" ]]; then in_s=0; else _stq_out+="$c"; fi
+            # Inside an expansion the apostrophes are literal data and `$`
+            # and a backtick still expand (see the header).
+            if [[ "$c" == "'" ]]; then
+                in_s=0
+                [[ $bd -gt 0 ]] && _stq_out+="$c"
+            elif [[ $bd -gt 0 && "$c" == '"' ]]; then
+                :
+            elif [[ $bd -gt 0 && "$c" == '$' && -n "$dollar" ]]; then
+                _stq_out+="$dollar"
+            elif [[ $bd -gt 0 && "$c" == '`' && -n "$btick" ]]; then
+                _stq_out+="$btick"
+            else
+                _stq_out+="$c"
+            fi
             i=$((i + 1))
             continue
         fi
         case "$c" in
             "'")
-                if [[ $in_d -eq 1 ]]; then _stq_out+="$c"; else in_s=1; fi ;;
+                if [[ $in_d -eq 1 ]]; then
+                    # Literal inside a "…: the enclosing one, or a default's own.
+                    _stq_out+="$c"
+                else
+                    in_s=1
+                    # In an expansion's default the apostrophes stay in bash's result.
+                    [[ $bd -gt 0 ]] && _stq_out+="$c"
+                fi ;;
             '"')
+                # Toggles the innermost "…: the enclosing one, or a default's own.
                 if [[ $in_d -eq 1 ]]; then in_d=0; else in_d=1; fi ;;
             '\')
                 # Escapes the NEXT character (a trailing backslash is dropped).
                 i=$((i + 1))
                 [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
             '$')
-                if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
+                if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi
+                # `${` inside a "…: a level of its own, starting unquoted.
+                if [[ "${tok:i+1:1}" == '{' && ( $bd -gt 0 || $in_d -eq 1 ) ]]; then
+                    _stq_out+='{'
+                    i=$((i + 1))
+                    _stq_q+="$in_d"
+                    bd=$((bd + 1))
+                    in_d=0
+                fi ;;
+            '}')
+                _stq_out+="$c"
+                # Ends the innermost expansion unless it is data in the
+                # default's own quotes; the enclosing level then resumes.
+                if [[ $bd -gt 0 && $in_d -eq 0 ]]; then
+                    bd=$((bd - 1))
+                    in_d="${_stq_q: -1}"
+                    _stq_q="${_stq_q%?}"
+                fi ;;
             '`')
                 if [[ -n "$btick" ]]; then _stq_out+="$btick"; else _stq_out+="$c"; fi ;;
             *)
@@ -8352,6 +8451,9 @@ _scan_token_quoting() {
         i=$((i + 1))
     done
     _SCANNED_TOKEN="$_stq_out"
+    # An expansion still open means the token was CUT inside it (see the
+    # header): whatever quote is open there belongs to a complete word.
+    [[ $bd -gt 0 ]] && return 0
     [[ $in_s -eq 0 && $in_d -eq 0 ]]
 }
 

@@ -5574,6 +5574,142 @@ assert_allow "write-confinement: relative write inside the worktree itself allow
 assert_allow "write-confinement: write to unrelated /tmp scratch allows" \
     "echo x > /tmp/wtc-scratch-$$.txt" "$WTC_WT"
 
+# ---- (h) repo#1078: a quoted target whose parameter expansion carries a
+# ---- nested-quoted default. `"/tmp/a ${X:-"it's"} b"` is ONE balanced
+# ---- double-quoted word: inside `"…${X:-word}…"` bash parses the default
+# ---- with a quote state of its own -- an inner `"` opens and closes there,
+# ---- an apostrophe inside that inner `"…"` is data, and a `}` inside the
+# ---- default's own quotes does not end the expansion -- and the enclosing
+# ---- quotes resume at the matching `}`. The shared scanner behind
+# ---- strip_target_quoting() / mark_expandable_dollars() had no notion of
+# ---- the expansion, so the inner `"` closed the outer span and the
+# ---- apostrophe opened a single-quoted run that never closed. It reported
+# ---- an unterminated quote, the classification fell back to the RAW token,
+# ---- and because that token starts with `"` rather than `/` an ABSOLUTE
+# ---- path was classed RELATIVE and cwd-joined. Same two halves as #1049's
+# ---- command-substitution spelling: from the MAIN checkout a /tmp scratch
+# ---- write was DENIED; from a worktree cwd a target whose literal root IS
+# ---- the main checkout was ALLOWED.
+assert_shell_accepts "write-confinement (#1078): the nested-quoted default is parseable (so the allow below matters)" \
+    'echo x > "/tmp/wtc-1078/a ${X:-"it'"'"'s"} b"'
+assert_shell_accepts "write-confinement (#1078): a closing brace inside the default's own double quotes is parseable" \
+    'echo x > "/tmp/wtc-1078/a ${X:-"a}b"} c"'
+assert_shell_accepts "write-confinement (#1078): single quotes inside the outer double quotes stay literal, still parseable" \
+    'echo x > "/tmp/wtc-1078/x${X:-'"'"'it"s'"'"'}y"'
+assert_shell_accepts "write-confinement (#1078): a space and an apostrophe inside the nested default are parseable" \
+    'echo x > "/tmp/wtc-1078/a ${X:-"it'"'"'s b"} c"'
+assert_shell_accepts "write-confinement (#1078): a token cut inside the nested default belongs to a parseable command" \
+    'echo x > "/tmp/wtc-1078/a ${X:-"b c"} d"'
+assert_shell_rejects "write-confinement (#1078): a bare apostrophe in the default is not parseable" \
+    'echo x > "/tmp/wtc-1078/a ${X:-it'"'"'s} b"'
+assert_shell_rejects "write-confinement (#1078): the outer double quote left open is not parseable" \
+    'echo x > "/tmp/wtc-1078/a ${X:-"it'"'"'s"} b'
+# Dots in the mktemp path are ERE metacharacters; anchor the whole root.
+_re1078_main="${WTC_MAIN//./\\.}"
+for _c1078 in "$WTC_MAIN" "$WTC_WT"; do
+    _w1078="main"; [[ "$_c1078" == "$WTC_WT" ]] && _w1078="worktree"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): quoted /tmp target holding \${X:-\"it's\"} allows" \
+        'echo x > "/tmp/wtc-1078/a ${X:-"it'"'"'s"} b"' "$_c1078"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): cp destination holding \${X:-\"it's\"} allows" \
+        'cp /tmp/src.txt "/tmp/wtc-1078/a ${X:-"it'"'"'s"} b"' "$_c1078"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): tee target holding \${X:-\"it's\"} allows" \
+        'echo x | tee "/tmp/wtc-1078/a ${X:-"it'"'"'s"} b"' "$_c1078"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): single quotes inside the outer double quotes stay literal" \
+        'echo x > "/tmp/wtc-1078/x${X:-'"'"'it"s'"'"'}y"' "$_c1078"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): a main-checkout target with the nested-quoted default denies" \
+        "echo x > \"$WTC_MAIN/a \${X:-\"it's\"} b\"" "$_c1078" "worktree-write-confinement"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): cp into the main checkout with the nested-quoted default denies" \
+        "cp /tmp/src.txt \"$WTC_MAIN/a \${X:-\"it's\"} b\"" "$_c1078" "worktree-write-confinement"
+    # The control: an expansion the guard cannot resolve still fails closed,
+    # under its own tag and from the path root down.
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): an unassigned expansion from the path root still fails closed" \
+        'cp /tmp/src.txt "${V:-x}/evil.sh"' "$_c1078" "worktree-write-confinement-unresolved-var"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): an unassigned expansion with a nested-quoted default from the root fails closed" \
+        'cp /tmp/src.txt "${V:-"it'"'"'s"}/evil.sh"' "$_c1078" "worktree-write-confinement-unresolved-var"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): an expansion in a directory component under the main checkout fails closed" \
+        "cp /tmp/src.txt \"$WTC_MAIN/a\${V:-x}/evil.sh\"" "$_c1078" "worktree-write-confinement-unresolved-var"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): an expandable \$ inside the default's apostrophes is not hidden" \
+        'cp /tmp/src.txt "${X:-'"'"'$V'"'"'}/evil.sh"' "$_c1078" "worktree-write-confinement-unresolved-var"
+    # The end of `${ … }`: a `}` inside the default's own quotes is data.
+    assert_allow "write-confinement (#1078, cwd=$_w1078): a closing brace inside the default's own double quotes does not end the expansion" \
+        'echo x > "/tmp/wtc-1078/a ${X:-"a}b"} c"' "$_c1078"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): a closing brace inside the default's own single quotes does not end the expansion" \
+        'echo x > "/tmp/wtc-1078/a ${X:-'"'"'a}b'"'"'} c"' "$_c1078"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): a main-checkout target whose default holds a closing brace denies" \
+        "echo x > \"$WTC_MAIN/a \${X:-\"a}b\"} c\"" "$_c1078" "worktree-write-confinement"
+    # The enclosing quotes resume at the matching brace: text after it is
+    # ordinary double-quoted text again.
+    assert_allow "write-confinement (#1078, cwd=$_w1078): the enclosing quotes resume at the matching brace (an apostrophe after it is literal)" \
+        'echo x > "/tmp/wtc-1078/a ${X:-b} it'"'"'s c"' "$_c1078"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): a main-checkout target with an apostrophe after the expansion denies" \
+        "echo x > \"$WTC_MAIN/a \${X:-b} it's c\"" "$_c1078" "worktree-write-confinement"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): a nested expansion with its own double quotes allows" \
+        'echo x > "/tmp/wtc-1078/a ${X:-${Y:-"q r"} s} t"' "$_c1078"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): a command substitution inside the default with a nested string allows" \
+        'echo x > "/tmp/wtc-1078/a ${X:-$(echo "it'"'"'s")} s"' "$_c1078"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): a backtick substitution inside the default with a nested string allows" \
+        'echo x > "/tmp/wtc-1078/a ${X:-`echo "it'"'"'s"`} s"' "$_c1078"
+    assert_allow "write-confinement (#1078, cwd=$_w1078): a space and an apostrophe inside the nested default allows" \
+        'echo x > "/tmp/wtc-1078/a ${X:-"it'"'"'s b"} c"' "$_c1078"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): a main-checkout target with a spaced nested default denies" \
+        "echo x > \"$WTC_MAIN/a \${X:-\"it's b\"} c\"" "$_c1078" "worktree-write-confinement"
+    # A token extract_write_targets() CUTS inside the default (it splits at
+    # the space in `"b c"`, handing over just `"/tmp/a ${X:-"`): an expansion
+    # still open at the end of the token is a cut, not an unterminated
+    # quote -- the quote-removed prefix classifies the word's literal root,
+    # the same convention as a cut command substitution in #1049.
+    assert_allow "write-confinement (#1078, cwd=$_w1078): a token cut inside the nested default is classified by its prefix" \
+        'echo x > "/tmp/wtc-1078/a ${X:-"b c"} d"' "$_c1078"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): a main-checkout token cut inside the nested default denies" \
+        "echo x > \"$WTC_MAIN/a \${X:-\"b c\"} d\"" "$_c1078" "worktree-write-confinement"
+    # Outside double quotes an expansion's content follows the ordinary flat
+    # rules, as in bash: these keep their verdict.
+    assert_allow "write-confinement (#1078, cwd=$_w1078): an unquoted expansion with a nested-quoted default allows" \
+        'echo x > /tmp/wtc-1078/a${X:-"it'"'"'s"}b' "$_c1078"
+    assert_deny_tag "write-confinement (#1078, cwd=$_w1078): an unquoted expansion on a main-checkout target denies" \
+        "echo x > $WTC_MAIN/a\${X:-\"it's\"}b" "$_c1078" "worktree-write-confinement"
+done
+# Safety floor: genuinely INCOMPLETE input keeps today's verdict. A token
+# that ends inside an OPEN outer quote, with the expansion itself closed, is
+# still reported unterminated, the RAW token is kept, and the main-checkout
+# cwd denies the cwd-joined fallback. bash rejects the command anyway.
+assert_deny_tag "write-confinement (#1078): an open outer quote keeps the raw fallback (main cwd denies)" \
+    'echo x > "/tmp/wtc-1078/a ${X:-"it'"'"'s"} b' "$WTC_MAIN" "worktree-write-confinement"
+# The main-checkout deny is reached through the ABSOLUTE classification, not
+# the cwd-joined raw fallback: it names the target with its quotes removed,
+# <main>/a ${X:-it's} b -- no quote character between the main root and
+# `a`, and none around `it's`.
+assert_deny_reason_matches "write-confinement (#1078): the main-checkout deny names the unquoted absolute target" \
+    "echo x > \"$WTC_MAIN/a \${X:-\"it's\"} b\"" \
+    "write to '${_re1078_main}/a [$][{]X:-it's[}] b' resolves to the main repository checkout" "$WTC_WT"
+assert_wc_reason "write-confinement (#1078): the open outer quote keeps the RAW token in the deny" \
+    "$WTC_MAIN" "" 'echo x > "/tmp/wtc-1078/a ${X:-"it'"'"'s"} b' \
+    "/\"/tmp/wtc-1078/a \${X:-\"it's\"} b"
+# Where the expansion ENDS is pinned by the shape the deny names (a verdict
+# alone would pass on a mis-scan that happens to keep the root): the closing
+# `}` inside the default's own quotes stays in the name, the one that ends
+# the expansion does not close anything early, and the enclosing quotes
+# resume exactly there.
+assert_deny_reason_matches "write-confinement (#1078): a closing brace inside the default's own double quotes is data" \
+    "cp /tmp/src.txt \"$WTC_MAIN/a \${X:-\"a}b\"} c\"" \
+    "write to '${_re1078_main}/a [$][{]X:-a[}]b[}] c' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "write-confinement (#1078): a closing brace inside the default's own single quotes is data" \
+    "cp /tmp/src.txt \"$WTC_MAIN/a \${X:-'a}b'} c\"" \
+    "write to '${_re1078_main}/a [$][{]X:-'a[}]b'[}] c' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "write-confinement (#1078): single quotes inside the outer double quotes stay, the inner double quote goes" \
+    "cp /tmp/src.txt \"$WTC_MAIN/x\${X:-'it\"s'}y\"" \
+    "write to '${_re1078_main}/x[$][{]X:-'its'[}]y' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "write-confinement (#1078): a nested expansion inside the default's own double quotes ends where bash ends it" \
+    "cp /tmp/src.txt \"$WTC_MAIN/a \${X:-\${Y:-\"qr\"} s} t\"" \
+    "write to '${_re1078_main}/a [$][{]X:-[$][{]Y:-qr[}] s[}] t' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "write-confinement (#1078): the deny after the matching brace carries the enclosing quote's literal apostrophe" \
+    "cp /tmp/src.txt \"$WTC_MAIN/a \${X:-b} it's c\"" \
+    "write to '${_re1078_main}/a [$][{]X:-b[}] it's c' resolves to the main repository checkout" "$WTC_WT"
+assert_deny_reason_matches "write-confinement (#1078): a token cut inside the default is named by its quote-removed prefix" \
+    "echo x > \"$WTC_MAIN/a \${X:-\"b c\"} d\"" \
+    "write to '${_re1078_main}/a [$][{]X:-b' resolves to the main repository checkout" "$WTC_WT"
+unset _c1078 _w1078 _re1078_main
+
 # ---- Issue #340: `tee <target> >/dev/null` (and the equivalent spaced
 # ---- `> /dev/null`) must allow exactly like `tee <target>` alone, even
 # ---- though a sibling managed worktree exists elsewhere in the repo (the
