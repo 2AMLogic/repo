@@ -4923,6 +4923,25 @@ assert_deny_tag 'write-confinement (#1125): literal destination into the main ch
     "cd $_1125_OUT ; cp $_1125_OUT/src.txt $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
 assert_allow 'write-confinement (#1125): literal destination inside the worktree allows' \
     "cd $_1125_OUT ; cp $_1125_OUT/src.txt $WTC_WT/copy.txt" "$WTC_WT"
+# A destination INSIDE the braces: bash word-splits the unquoted expansion's
+# result again, so `cp` gets `<out>/src.txt` and `<main>/e.sh`. The token
+# fails closed instead of being judged by its benign literal prefix.
+assert_deny_tag 'write-confinement (#1125): a literal destination inside ${Y:-...} after a cd fails closed' \
+    "cd $_1125_OUT ; cp $_1125_OUT/\${Y:-src.txt $WTC_MAIN/e.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a literal destination inside ${Y:-...} from the worktree fails closed' \
+    "cp $_1125_OUT/\${Y:-src.txt $WTC_MAIN/e3.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): mv with a destination inside ${Y:-...} fails closed' \
+    "cd $_1125_OUT ; mv $_1125_OUT/\${Y:-src.txt $WTC_MAIN/e2.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): ln -s with a destination inside ${Y:-...} fails closed' \
+    "cd $_1125_OUT ; ln -s $_1125_OUT/\${Y:-src.txt $WTC_MAIN/l.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): install with a destination inside ${Y:-...} fails closed' \
+    "cd $_1125_OUT ; install $_1125_OUT/\${Y:-src.txt $WTC_MAIN/i.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a tab-separated destination inside ${Y:-...} fails closed' \
+    "cp $_1125_OUT/\${Y:-src.txt${_1125_TAB}$WTC_MAIN/t.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a destination glued to a braced span fails closed' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt $_1125_OUT/ok\${Y:-x $WTC_MAIN/e.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a ${A[0 + 0]:+...} word holding the destination fails closed' \
+    "cd $_1125_OUT ; cp $_1125_OUT/\${A[0 + 0]:+src.txt $WTC_MAIN/e4.sh}" "$WTC_WT" "$_1125_UV"
 # The span tracking ends at a quote or backtick, so it can never outlive the
 # word bash ended and merge the real destination into the braced operand.
 # bash hands cp two words in each: the expanded operand, then <main>/e.sh.
