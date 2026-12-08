@@ -13,6 +13,14 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-07
 
+- **Issue #1140** (closed): Closed as not planned after reviewing the missing CI-run signal.
+- **Issue #1138** (closed): Closed as not planned after reviewing PR lease reattachment.
+- **Issue #1132** (closed): Closed as not planned after reviewing the Git version required by the merge-attribution tests.
+- **Issue #1093** (closed): Closed as not planned after reviewing arithmetic expansion handling in the guard.
+- **Issue #1091** (closed): Resolved incorrect scope and collision handling in the installed-surface version-bump checks.
+- **PR #1105**: fix: scope a commit's no-surface-change marker to the paths that commit changes
+- **Issue #1131** (closed): Closed as not planned after reviewing duplicate PreToolUse entries.
+- **Issue #769** (closed): Restored version headings in the changelog.
 - **PR #1130**: Parallelize the test runner and shard macOS CI.
 - **PR #1121**: Pin the optional Rust guard engine to `loom-guard` 0.1.1.
 - **PR #1117**: Add opt-in Rust and shadow guard modes and the installer flag.
@@ -21,6 +29,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-06
 
+- **PR #984**: docs: re-observe loom's installer-contract cells at a819d3f
+- **Issue #917** (closed): Fixed guard handling for tee commands with heredocs.
 - **PR #1067**: Record the Loom C9 runtime-log observation.
 - **Issue #816** (closed): Re-observe Loom's installer-contract cells.
 - **PR #1068**: Report failed scratch allocations in guard test fixtures.
@@ -373,14 +383,3 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **PR #587**: Guard: port Loom --search/jq --arg masking and gh body @path denies (#580)
 - **Issue #581** (closed): Guard: reconcile Loom rm scope and session scratch allowances
 - **Issue #580** (closed): Guard: port Loom literal masking and gh body-file misuse checks
-
-### 2026-10-07
-- **PR #576**: fix(optimize-ci): cache false positives for version keys and shared matrix caches
-- **Issue #574** (closed): optimize-ci: false positives for version-keyed caches and matrix legs that share one cache
-- **PR #575**: optimize-ci: per-workflow run sampling with true totals and job spread
-- **Issue #573** (closed): optimize-ci: default run sample is far too small on busy repos, and bursty workflow_run workflows crowd it out
-- **PR #571**: feat(remote): per-session GitHub credentials via repo-remote attach (#565)
-- **PR #569**: optimize-ci: cover push-only default-branch workflows; measure overlap and heavy main suites
-- **Issue #566** (closed): optimize-ci: cover push-only default-branch workflows, and measure default-branch overlap and scheduled batching of heavy main suites
-- **PR #567**: feat(remote): optional SSM Session Manager transport for AWS
-- **Issue #564** (closed): repo-remote: optional SSM Session Manager transport (instance profile at launch, no inbound :22)
