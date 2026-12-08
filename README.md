@@ -277,7 +277,7 @@ The installer is designed to coexist with whatever already lives in the consumer
 - `.claude/skills/repo/scripts/repo-org-policy.py` — the `/repo:org-policy` plan/apply engine (writes only through an explicitly applied plan, to the organization's `.github` repo — never to the consumer repo). Same colocation, removed with the skill dir on uninstall
 - `.claude/commands/repo/` — one file per command, namespaced under `repo/` so nothing else is touched
 - `.claude/settings.json` — a single `PreToolUse` → `Bash` hook entry is **merged in** (never wholesale-copied): existing hooks, permissions, and unrelated entries are preserved, re-installs don't duplicate, and if another guard is already wired the installer defers instead. `uninstall.sh` removes only the entry it owns and prunes empty containers
-- `.claude/settings.json` — two `SessionStart` entries (`startup` and `resume`) are merged the same way for the handoff-note hook. A pre-existing `SessionStart` hook from another tool is preserved rather than clobbered, and uninstall removes only the two entries it owns
+- `.claude/settings.json` — two `SessionStart` entries (`startup` and `resume`) are merged the same way for the handoff-note hook. A pre-existing `SessionStart` hook from another tool is preserved rather than clobbered, and uninstall removes only the two entries it owns. On reinstall, an entry of ours that spells the script with its absolute path is rewritten to the `"${CLAUDE_PROJECT_DIR}/…"` form, which survives a checkout name containing `$` or a space
 - `.agents/skills/repo/` — the Codex skill: `SKILL.md` (the `$repo` router) and its own `install-metadata.json`; the per-command skills are the sibling `.agents/skills/repo-<verb>/` directories. Written by default, skipped with `--no-codex`; only this directory and the per-command `repo-<verb>` skills below are touched, never a sibling skill under the shared `.agents/skills/` namespace, and never a same-named skill this installer did not write. See "Codex packaging" above
 - `.agents/skills/repo-<verb>/SKILL.md` — one Codex skill per selected command (`$repo-<verb>`), each carrying the ownership marker. Written with the umbrella skill, skipped with `--no-codex`, limited by `--skills=`; `uninstall.sh` removes only marked `repo-*` directories and `resync-installed.sh` repairs them
 - `CLAUDE.md` — one lightweight marker-bounded block (`<!-- BEGIN REPO-SKILLS --> … <!-- END REPO-SKILLS -->`) appended after your existing content; re-installs replace it in place. The block is deliberately just a pointer to `/repo:help` and `.claude/skills/repo/SKILL.md` — it does not inline the command list, so it never goes stale
@@ -304,6 +304,8 @@ policies/                    Canonical organization preferences (Dependabot-firs
                              /repo:org-policy reads from GitHub — consumer-visible, not installed
 hooks/repo/guard-destructive.sh  PreToolUse guard hook installed to .claude/skills/repo/hooks/
 hooks/repo/session-start-handoff.sh  SessionStart handoff-note hook installed to the same place
+hooks/repo/dispatch.sh     Version-independent, fail-closed hook entry point for the linked install
+                             mode (install.sh --host / --link, INSTALLER-CONTRACT.md L1-L8)
 hooks/repo/tests/run.sh      Test entry point (bash, no framework needed): inline smoke cases
                              plus every delegated suite below. `pnpm test` runs it
 hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLAUDE.md
@@ -313,6 +315,7 @@ hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLA
 commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
+                             linked install (contract L1-L8),
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence
                              (its case table lives in guard-equivalence-cases.txt),

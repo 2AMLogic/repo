@@ -110,9 +110,23 @@ unset _guard_env_var
 # run_guard_tmpfs() instead, so a case can still point it at a fixture.
 unset CARGO_TARGET_DIR
 
+# Same argument, a leak that is not a guard toggle (repo#906): a dispatched
+# agent session carries git config overrides in its ENVIRONMENT —
+# spawn-claude.sh injects GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> /
+# GIT_CONFIG_VALUE_<n> — and every `git` call made here, by a fixture or by
+# the guard itself, inherits them. With such a pair set, the #9885 fetch
+# recovery cases in test-guard-destructive-force-scope.sh flip from allow to
+# ask (any key does it, even GIT_CONFIG_COUNT=0), so a run started from a
+# dispatched session reports failures a clean shell never shows. Drop the
+# pairs the same way the commands/repo/tests/ fixtures do (repo#518).
+# shellcheck source=../../../commands/repo/tests/lib/git-fixture.sh
+. "$REPO_ROOT/commands/repo/tests/lib/git-fixture.sh"
+git_fixture_scrub_env
+
 PASS=0
 FAIL=0
 TOTAL=0
+SKIPPED=0
 
 # Colors (if terminal supports them)
 RED='\033[0;31m'
@@ -172,6 +186,16 @@ make_sql_repo() {
     printf '%s' "$config_json" > "$dir/.loom/config.json"
     echo "$dir"
 }
+
+# A plain throwaway repo — no config file, no Loom-managed worktree anywhere
+# in it — for a case whose verdict must not depend on the state of the checkout
+# hosting this suite. The default cwd below is $REPO_ROOT, the real checkout:
+# once a .loom/worktrees/*/.loom-managed exists there, a relative write at its
+# root (`mkdir -p src/new-dir`, `cat > notes.md`) is a main-checkout write that
+# worktree confinement denies, and the case fails on an unmodified checkout
+# (repo#906).
+GUARD_PLAIN_REPO=$(mktemp -d 2>/dev/null)
+git -C "$GUARD_PLAIN_REPO" init -q >/dev/null 2>&1
 
 # Run the guard with an optional env assignment (e.g. "LOOM_GUARD_SQL=0").
 run_guard_env() {
@@ -1075,8 +1099,11 @@ assert_allow "Allow cat file" \
 assert_allow "Allow rm single file" \
     "rm foo.txt"
 
+# cwd is the plain fixture repo, not $REPO_ROOT: a relative mkdir at the real
+# checkout's root is a main-checkout write once that checkout holds a
+# Loom-managed worktree (repo#906).
 assert_allow "Allow mkdir" \
-    "mkdir -p src/new-dir"
+    "mkdir -p src/new-dir" "$GUARD_PLAIN_REPO"
 
 assert_allow "Allow systemctl status (read-only)" \
     "systemctl status nginx"
@@ -6024,8 +6051,11 @@ assert_allow_env "creators (#693): E5 command allows with REPO_GUARD_WORKTREE_IS
     "REPO_GUARD_WORKTREE_ISOLATION=0" "mkdir -p $WTC_MAIN/.loom/sweep-checkpoint-inert" "$WTC_WT"
 assert_allow "creators (#693): E5 command allows when no managed worktree exists" \
     "mkdir -p $WTC_NOWT/.loom/sweep-checkpoint-inert" "$WTC_NOWT"
+# cwd is the no-managed-worktree fixture, not $REPO_ROOT, for the same reason
+# as "Allow mkdir" above: this case pins the generic mkdir, not the state of
+# the checkout hosting the suite (repo#906).
 assert_allow "creators (#693): generic mkdir outside any repo still allows" \
-    "mkdir -p src/new-dir" "$REPO_ROOT"
+    "mkdir -p src/new-dir" "$WTC_NOWT"
 
 # ---- Symlinked main-checkout path (#4495): a repo reached through a
 # ---- symlinked ancestor (a /tmp checkout on macOS, a symlinked home, a
@@ -7120,6 +7150,165 @@ assert_allow "#548: #195's ordinary positional masking still narrows the ask tie
 git -C "$PM548_MAIN" worktree remove --force "$PM548_WT" >/dev/null 2>&1 || true
 if [[ -n "$PM548_MAIN" && "$PM548_MAIN" != "/" && -d "$PM548_MAIN" ]]; then
     rm -rf "$PM548_MAIN"
+fi
+
+# =========================================================================
+echo -e "${YELLOW}--- #1075: a quoted blank inside a command word no longer hides a write ---${NC}"
+# =========================================================================
+#
+# strip_datasink_literals() read the command word as "a run of bytes up to the
+# next blank", with no notion of quoting. A word that CONTAINS a quoted blank
+# (`"$(echo true)"`, `x" ; echo "`, `` "`echo true`" ``, `$(true)" ; echo "`)
+# was therefore cut in two: the opening quote went into the truncated token and
+# the orphaned closing quote was handed to the argument walk as a phantom
+# OPENER. Every later span shifted by one, so the text inside `" ; echo "` was
+# read as live shell syntax and ITS closing quote opened a phantom echo span
+# that blanked ` && cp /tmp/src.txt ` — the write target extract_write_targets()
+# should have judged. From a managed worktree, a cp into the main checkout
+# ALLOWED where bash really performs it.
+#
+# Sibling of #548/#539 but a DISTINCT site: those fixed the quote-pairing
+# SCANS (an escaped quote, a quoted `)`); this one is the command-word READER,
+# which had no quote state at all. The reader now consumes the whole shell word
+# (word_end()) before classifying it, so a quote that belongs to the command
+# word is never left behind.
+#
+# Every deny below is paired: the same prefix aimed INSIDE the acting worktree
+# allows (AC 2), and the decision tag is asserted alongside the decision so a
+# deny from an unrelated rule cannot satisfy the confinement criterion (AC 1).
+read -r WTC1075_MAIN WTC1075_WT <<< "$(make_wt_confinement_repo)"
+
+# ---- (a) The eight reported rows. ALL allowed before the fix.
+assert_deny_tag "#1075: a double-quoted \$( ) word with a blank, then a cp into main denies" \
+    "\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: ...with printf as the phantom sink word denies" \
+    "\"\$(echo true)\" \" ; printf \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: a double-quoted backtick word with a blank denies" \
+    "\"\`echo true\`\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: a bare byte glued onto the quoted word denies" \
+    "x\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the word after a leading \`true;\` denies" \
+    "true; \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the word behind a bare sudo wrapper denies" \
+    "sudo \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: a quoted span mid-word with NO substitution denies" \
+    "x\" ; echo \" ; cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: an unquoted \$( ) followed by a quoted span denies" \
+    "\$(true)\" ; echo \" ; cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+# A ninth shape of the same family: the truncated word glued to a redirect.
+assert_deny_tag "#1075: a glued redirect after the truncated word denies" \
+    "echo>x\" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+# The report's two controls denied BEFORE the fix too — their first word holds
+# no blank, so the old reader happened to stop at the true word boundary. They
+# must keep denying: the fix narrows nothing here.
+assert_deny_tag "#1075 (control): a double-quoted word with NO blank still denies" \
+    "\"true\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075 (control): a single-quoted word with NO blank still denies" \
+    "'a' \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+
+# Every row is a shape bash really parses (the guard then denies a real,
+# executable write; it is not passing on a syntax error).
+for _q1075_shape in \
+    "\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "\"\$(echo true)\" \" ; printf \" && cp /tmp/src.txt \"/dev/null\"" \
+    "\"\`echo true\`\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "x\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "true; \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "sudo \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "x\" ; echo \" ; cp /tmp/src.txt \"/dev/null\"" \
+    "\$(true)\" ; echo \" ; cp /tmp/src.txt \"/dev/null\"" \
+    "echo>x\" ; echo \" && cp /tmp/src.txt \"/dev/null\""; do
+    assert_shell_accepts "#1075: the shape is real bash: $_q1075_shape" "$_q1075_shape"
+done
+
+# ---- (b) Every write idiom behind the same prefix, not only cp.
+assert_deny_tag "#1075: the quoted-blank word then a > into main denies" \
+    "\"\$(echo true)\" \" ; echo \" && echo x > \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the quoted-blank word then tee into main denies" \
+    "\"\$(echo true)\" \" ; echo \" && tee \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the quoted-blank word then mv into main denies" \
+    "\"\$(echo true)\" \" ; echo \" && mv /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the quoted-blank word then sed -i on main denies" \
+    "\"\$(echo true)\" \" ; echo \" && sed -i s/a/b/ \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+
+# ---- (c) The ASK tier was blinded too: strip_datasink_literals() also builds
+# ---- the ask working copy (COMMAND_ASK_SCAN), so a force push behind the
+# ---- quoted-blank word ALLOWED where it must ask. The catastrophic tier was
+# ---- NOT blinded — it reads the raw command, not the data-sink copy — and the
+# ---- two deny rows pin that difference so the tiers stay distinguishable.
+assert_ask_env "#1075: a force push behind the quoted-blank word still asks" \
+    "LOOM_FORCE_SCOPE=all" \
+    "\"\$(echo true)\" \" ; echo \" && git push --force origin feature/x; echo \"z\"" "$WTC1075_WT"
+assert_deny "#1075: a catastrophic payload behind the quoted-blank word denies (raw-tier scan, unchanged)" \
+    "\"\$(echo true)\" \" ; echo \" && rm -rf /; echo \"z\"" "$WTC1075_WT"
+assert_deny "#1075: a lifecycle command behind the quoted-blank word denies (raw-tier scan, unchanged)" \
+    "\"\$(echo true)\" \" ; echo \" && halt; echo \"z\"" "$WTC1075_WT"
+
+# ---- (d) No widened deny: the permitted twin. The reported shapes, aimed
+# ---- INSIDE the acting worktree (or at /tmp scratch), are still ALLOWED.
+assert_allow "#1075: the quoted-blank word then a cp INSIDE the worktree is allowed" \
+    "\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the backtick word then a cp INSIDE the worktree is allowed" \
+    "\"\`echo true\`\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the mid-word quote then a cp INSIDE the worktree is allowed" \
+    "x\" ; echo \" ; cp /tmp/src.txt \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the word behind sudo then a cp INSIDE the worktree is allowed" \
+    "sudo \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the unquoted \$( ) word then a cp to /tmp scratch is allowed" \
+    "\$(true)\" ; echo \" ; cp /tmp/src.txt \"/tmp/loom-1075-scratch.txt\"" "$WTC1075_WT"
+assert_allow "#1075: the quoted-blank word then a > INSIDE the worktree is allowed" \
+    "\"\$(echo true)\" \" ; echo \" && echo x > \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the quoted-blank word with no write idiom at all is allowed" \
+    "\"\$(echo true)\" \" ; echo \"" "$WTC1075_WT"
+
+# ---- (e) No new false positive: a REAL data sink still has its quoted
+# ---- arguments redacted, shell punctuation and all. These are the rows the
+# ---- command-word change must leave untouched — the word is exactly `echo` /
+# ---- `printf`, so the whole quoted value is inert data, exactly as before.
+assert_allow "#1075: echo prose carrying ; | && > is still inert data" \
+    "echo \"a; b | c && d > e\"" "$WTC1075_WT"
+assert_allow "#1075: echo prose quoting a cp idiom is still inert data" \
+    "echo \"cp /tmp/a $WTC1075_MAIN/f; rm -rf /\"" "$WTC1075_WT"
+assert_allow "#1075: printf prose quoting a redirect into main is still inert data" \
+    "printf '%s\n' \"id > $WTC1075_MAIN/e.sh\"" "$WTC1075_WT"
+# ...and the redaction still stops at the value's real close, so a write
+# chained AFTER inert echo data is seen.
+assert_deny_tag "#1075: a real cp after an inert echo value still denies" \
+    "echo \"a b\" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+# The contrast row. A quoted blank inside an echo ARGUMENT is a different
+# thing from one inside the command WORD: the argument walk already reads that
+# span whole, so the redaction ends at its real close and the `&&` after it
+# stays live — bash runs this cp. It denied before the fix and must keep
+# denying (no over-long word may swallow the boundary that follows it).
+assert_deny_tag "#1075 (contrast): a quoted blank inside an echo ARGUMENT does not extend the redaction" \
+    "echo pre\"a ; echo \"post && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+# An OPT-IN query sink (repo#311) is classified by the same reader: its quoted
+# program, shell punctuation and all, is still admitted as inert data.
+assert_allow "#1075: a jq query carrying ; | is still inert data" \
+    "jq -r '.a, .b | select(.x > 1); .c' file.json" "$WTC1075_WT"
+assert_allow "#1075: a grep pattern carrying ; | && is still inert data" \
+    "grep \"a; b | c && d\" file.txt" "$WTC1075_WT"
+
+git -C "$WTC1075_MAIN" worktree remove --force "$WTC1075_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1075_MAIN" && "$WTC1075_MAIN" != "/" && -d "$WTC1075_MAIN" ]]; then
+    rm -rf "$WTC1075_MAIN"
 fi
 
 echo ""
@@ -8883,6 +9072,10 @@ _sc_verdict() {
 }
 assert_sc() {  # <allow|deny> <description> <sid> <env-assignments> <command>
     local want="$1" desc="$2" sid="$3" envs="$4" cmd="$5" got
+    if [[ -n "$SC_SKIP" ]] && sc_target_under_base "$cmd"; then
+        sc_skip "$desc"
+        return 0
+    fi
     TOTAL=$((TOTAL + 1))
     got=$(_sc_verdict "$sid" "$envs" "$cmd")
     if [[ "$got" == "$want" ]]; then
@@ -8894,8 +9087,75 @@ assert_sc() {  # <allow|deny> <description> <sid> <env-assignments> <command>
     fi
 }
 
-mkdir -p "$HOME/.cache" 2>/dev/null || true
-SC_BASE=$(mktemp -d "$HOME/.cache/guard-sc581.XXXXXX")
+# sc_skip <description> [reason] — a case this environment cannot exercise:
+# prints SKIP and counts it neither as pass nor as fail.
+sc_skip() {
+    SKIPPED=$((SKIPPED + 1))
+    echo -e "  ${YELLOW}SKIP${NC}: $1"
+    echo "       ${2:-$SC_SKIP}"
+}
+
+# The scratch root must live OUTSIDE the guard's built-in ephemeral
+# allowlist or the carve-out would be vacuous: _rm_scope_in_scope() admits
+# /tmp, /var/tmp, /var/folders and the Claude scratchpad BEFORE the
+# session-scratch logic runs. $HOME/.cache is such a location for an ordinary
+# HOME. A HOME under one of those roots — an agent session that points HOME
+# at a temp dir does exactly that — puts the fixture INSIDE the allowlist,
+# where every deny below is admitted and every allow passes without the
+# carve-out: 16 vacuous failures on an unmodified checkout (repo#906). No
+# location outside the allowlist is guaranteed to exist and be writable (with
+# a temp HOME only the temp tree is left), so such an environment cannot
+# exercise these cases at all. They skip, with the reason printed, rather than
+# report failures the guard did not cause. This list mirrors the guard's: the
+# control case below goes red if the two ever disagree.
+sc_ephemeral_path() {
+    case "$1" in
+        /tmp/*|/private/tmp/*|\
+        /var/tmp/*|/private/var/tmp/*|\
+        /var/folders/*|/private/var/folders/*|\
+        */claude-*/*/scratchpad/*)
+            return 0 ;;
+    esac
+    return 1
+}
+
+# True when an rm target in $1 sits where the fixture base lives: under
+# $SC_BASE itself, or somewhere below $HOME (never $HOME alone — its refusal
+# comes from the catastrophic floor, wherever HOME is).
+sc_target_under_base() {
+    [[ "$1" == *"$SC_BASE"* ]] && return 0
+    [[ -n "${HOME:-}" && "$1" == *"$HOME/"* ]] && return 0
+    return 1
+}
+
+SC_SKIP=""
+SC_BASE=""
+if [[ -n "${HOME:-}" ]]; then
+    mkdir -p "$HOME/.cache" 2>/dev/null || true
+    SC_BASE=$(mktemp -d "$HOME/.cache/guard-sc581.XXXXXX" 2>/dev/null) || SC_BASE=""
+fi
+if [[ -z "$SC_BASE" ]]; then
+    # No usable HOME: the temp tree is all that is left, and the allowlist
+    # admits it.
+    SC_BASE=$(mktemp -d)
+fi
+if sc_ephemeral_path "$SC_BASE"; then
+    SC_SKIP="the fixture scratch root is $SC_BASE, inside the guard's built-in ephemeral allowlist (HOME=${HOME:-unset} is a temp root); an rm there is admitted before the session-scratch logic runs, so this environment cannot exercise this case (repo#906)"
+
+    # Control for the skips below, against the real guard: with no session and
+    # no root override, a path under the fixture base must still be ADMITTED.
+    # If the guard's allowlist ever stops covering the base, this fails and
+    # the skips are no longer justified.
+    TOTAL=$((TOTAL + 1))
+    _sc_ctl=$(jq -n --arg cmd "rm -rf $SC_BASE/control-probe" --arg cwd "$REPO_ROOT" \
+        '{tool_name:"Bash",tool_input:{command:$cmd},cwd:$cwd}' | "$GUARD" 2>&1) || true
+    if ! echo "$_sc_ctl" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: #581 scratch control: the ephemeral allowlist admits the fixture base, so the skips here are justified"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: #581 scratch control: the ephemeral allowlist admits the fixture base"
+        echo "       Expected: no decision, got: $_sc_ctl"
+    fi
+fi
 SC_ROOT="$SC_BASE/root"
 SC_SID="sess-owned-0001"; SC_OTHER="sess-other-0002"; SC_NOMARK="sess-nomark-0003"; SC_WRONG="sess-wrong-0004"
 mkdir -p "$SC_ROOT/$SC_SID/work" "$SC_ROOT/$SC_OTHER/work" "$SC_ROOT/$SC_NOMARK/work" \
@@ -8929,21 +9189,29 @@ assert_sc deny "#581 scratch: unresolved variable under scratch denied" "$SC_SID
 assert_sc deny "#581 scratch: REPO_ env root wins over legacy LOOM_ root" "$SC_SID" "REPO_GUARD_SCRATCH_ROOT=$SC_BASE/elsewhere LOOM_GUARD_SCRATCH_ROOT=$SC_ROOT" "rm -rf $SC_ROOT/$SC_SID/work"
 assert_sc deny "#581 scratch: unsafe root '/' is inert; floor still denies" "$SC_SID" "REPO_GUARD_SCRATCH_ROOT=/" "rm -rf /$SC_SID"
 assert_sc deny "#581 scratch: one-segment root rejected as unsafe" "$SC_SID" "REPO_GUARD_SCRATCH_ROOT=/opt" "rm -rf /opt/$SC_SID/work"
-assert_sc deny "#581 scratch: \$HOME as root rejected as unsafe" "$SC_SID" "REPO_GUARD_SCRATCH_ROOT=$HOME" "rm -rf $HOME/$SC_SID/work"
+assert_sc deny "#581 scratch: \$HOME as root rejected as unsafe" "$SC_SID" "REPO_GUARD_SCRATCH_ROOT=${HOME:-}" "rm -rf ${HOME:-}/$SC_SID/work"
 assert_sc allow "#581 scratch: quoted literal text naming a scratch path is not an rm" "$SC_SID" "$SC_ENV" "echo 'rm -rf $SC_ROOT/$SC_OTHER'"
 assert_sc deny "#581 scratch: protected-path refusal intact under a session" "$SC_SID" "$SC_ENV" "rm -rf /usr"
-assert_sc deny "#581 scratch: HOME refusal intact under a session" "$SC_SID" "$SC_ENV" "rm -rf $HOME"
-# config-provided root (guards.scratchRoot)
-SC_CFG_REPO=$(make_sql_repo "{\"guards\":{\"scratchRoot\":\"$SC_ROOT\"}}")
-TOTAL=$((TOTAL + 1))
-_sc_cfg_out=$(jq -n --arg cmd "rm -rf $SC_ROOT/$SC_SID/work" --arg cwd "$SC_CFG_REPO" --arg sid "$SC_SID" \
-    '{tool_name:"Bash",tool_input:{command:$cmd},cwd:$cwd,session_id:$sid}' | "$GUARD" 2>&1) || true
-if ! echo "$_sc_cfg_out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: #581 scratch: guards.scratchRoot config honored"
+if [[ -n "${HOME:-}" ]]; then
+    assert_sc deny "#581 scratch: HOME refusal intact under a session" "$SC_SID" "$SC_ENV" "rm -rf $HOME"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: #581 scratch: guards.scratchRoot config honored"; echo "       Got: $_sc_cfg_out"
+    sc_skip "#581 scratch: HOME refusal intact under a session" "HOME is unset"
 fi
-rm -rf "$SC_CFG_REPO"
+# config-provided root (guards.scratchRoot)
+if [[ -n "$SC_SKIP" ]]; then
+    sc_skip "#581 scratch: guards.scratchRoot config honored"
+else
+    SC_CFG_REPO=$(make_sql_repo "{\"guards\":{\"scratchRoot\":\"$SC_ROOT\"}}")
+    TOTAL=$((TOTAL + 1))
+    _sc_cfg_out=$(jq -n --arg cmd "rm -rf $SC_ROOT/$SC_SID/work" --arg cwd "$SC_CFG_REPO" --arg sid "$SC_SID" \
+        '{tool_name:"Bash",tool_input:{command:$cmd},cwd:$cwd,session_id:$sid}' | "$GUARD" 2>&1) || true
+    if ! echo "$_sc_cfg_out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: #581 scratch: guards.scratchRoot config honored"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: #581 scratch: guards.scratchRoot config honored"; echo "       Got: $_sc_cfg_out"
+    fi
+    rm -rf "$SC_CFG_REPO"
+fi
 
 # -- quoted targets classify like their unquoted spelling (Loom #6814) --
 assert_sc deny "#581 quoted: single-quoted out-of-repo absolute target denied" "" "" "rm -rf '/opt/some-vendor/important'"
@@ -9920,7 +10188,7 @@ assert_allow "#585 read-tree: isolated inside bash -c payload" "bash -c 'GIT_IND
 assert_allow "#585 read-tree: quoted --body mention is inert text" "gh issue create --title t --body 'the guard blocks git read-tree HEAD in main'"
 assert_allow "#585 read-tree: literal heredoc body mention is inert text" "cat > notes.md <<'EOF'
 run git read-tree HEAD to reset
-EOF"
+EOF" "$GUARD_PLAIN_REPO"
 assert_allow "#585 read-tree: merge-tree preview (no index) allowed" "git merge-tree --write-tree main feature"
 
 # --- stash: create vs destructive operations
@@ -11474,6 +11742,7 @@ echo "========================================="
 echo -e "  Total:  $TOTAL"
 echo -e "  ${GREEN}Passed${NC}: $PASS"
 echo -e "  ${RED}Failed${NC}: $FAIL"
+[[ "$SKIPPED" -gt 0 ]] && echo -e "  ${YELLOW}Skipped${NC}: $SKIPPED (this environment cannot exercise them; see the SKIP lines)"
 echo "========================================="
 
 if [[ $FAIL -gt 0 ]]; then

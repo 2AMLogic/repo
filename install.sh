@@ -41,6 +41,26 @@
 #                     no-op unless this flag is also passed.
 #   -h, --help        Show this help
 #
+# Linked install mode (INSTALLER-CONTRACT.md L1-L8) — a second way to install,
+# opt-in per invocation; everything above is copy mode and stays the default:
+#   --host            Install the payload ONCE PER MACHINE into the link root
+#                     as an immutable version tree <root>/repo/versions/<v>/.
+#                     Takes no consumer. Never calls sudo; reports the exact
+#                     admin command when the root is missing or unwritable.
+#       --root <dir>      Link root. Default /opt/2amlogic
+#       --channel <name>  Also point <name> at the version just installed
+#       --activate <v>    With --channel <name>: re-point a channel at an
+#                         already-installed version (atomic; this is rollback)
+#       --list            List installed versions and which channels point at them
+#       --prune           Remove version trees no channel points at
+#   --link[=<name>]   Link a CONSUMER to a channel (default name: stable) with
+#                     three committed directory symlinks: .claude/commands/repo,
+#                     .claude/skills/repo and .agents/skills/repo. Refuses a
+#                     consumer with pins (C10) or foreign files in those
+#                     directories. Accepts --root, --no-codex, --no-guard,
+#                     --dry-run, -y. Switches a copy install to linked (and a
+#                     plain copy install switches back), leaving no mix.
+#
 # Examples:
 #   ./install.sh ~/projects/my-app
 #   ./install.sh --skills=reset,tidy .
@@ -48,6 +68,8 @@
 #   ./install.sh --dev .            # dogfood: live /repo:* here via symlinks
 #   ./install.sh -y --no-guard ~/projects/my-app   # install without the destructive guard (persisted)
 #   ./install.sh -y --shell-wrapper ~/projects/my-app   # opt into the shell wrapper non-interactively
+#   ./install.sh --host --root /opt/2amlogic --channel stable   # once per machine
+#   ./install.sh --link ~/projects/my-app   # once per repo: three committed symlinks
 
 set -euo pipefail
 
@@ -156,6 +178,7 @@ source "$SOURCE_ROOT/lib/metadata.sh"
 # documentation (repo#285).
 # shellcheck source=lib/codex-skill.sh
 source "$SOURCE_ROOT/lib/codex-skill.sh"
+source "$SOURCE_ROOT/lib/linked-install.sh"
 
 # The post-install gitignore sweep — requirement C9 of INSTALLER-CONTRACT.md,
 # shared with the resync (C7) for the same one-implementation reason. See
@@ -184,6 +207,922 @@ assert_no_placeholders() {  # <file> <label> — fail if a known placeholder lea
     || error "Unsubstituted template placeholder(s) in $2: ${RENDER_LEAKED[*]}"
 }
 
+# ============================================================================
+# LINKED INSTALL MODE — INSTALLER-CONTRACT.md L1-L8 (repo#880).
+#
+# Copy mode (the main flow below) renders a payload into every consumer repo.
+# Linked mode splits that in two: `--host` writes the payload ONCE PER MACHINE
+# as an immutable version tree under a link root (L1), with channels as atomic
+# pointers into it (L2); `--link` points ONE consumer at a channel through
+# three committed directory symlinks (L3). A release then moves one pointer
+# per machine and changes nothing in any repo.
+#
+# One enumeration of the payload (linked_payload_specs) drives the tree a host
+# writes and the "is this copied directory ours to replace" check, so they
+# cannot describe different trees.
+# ============================================================================
+DEFAULT_LINK_ROOT="/opt/2amlogic"
+LINKED_TOOL="repo"          # <link-root>/repo/versions/<v>, <link-root>/repo/<channel>
+LINKED_CHANNEL_HOME=""      # the channel directory a --link targets
+LINKED_MIN_VERSION=""       # its VERSION: the consumer's recorded floor (L5/L6)
+TARGET_IS_LINKED=false      # copy flow: the consumer is currently linked
+
+linked_version_dir() { printf '%s/%s/versions/%s' "$1" "$LINKED_TOOL" "$2"; }
+linked_channel_dir()  { printf '%s/%s/%s' "$1" "$LINKED_TOOL" "$2"; }
+
+# linked_payload_specs — the fixed payload of a version tree, one line per
+# file: <source-rel>TAB<tree-rel>TAB<exec:0|1>. Exactly what copy mode installs
+# under .claude/skills/repo/ and .claude/commands/repo/, plus the dispatcher,
+# and nothing that is not payload (commands/repo/tests/ never ships). The
+# command files are enumerated by the caller (one per commands/repo/*.md) and
+# the Codex surface is generated, so neither is listed here.
+linked_payload_specs() {
+  printf 'skills/repo/SKILL.md\tskills/repo/SKILL.md\t0\n'
+  printf 'hooks/repo/guard-destructive.sh\tskills/repo/hooks/guard-destructive.sh\t1\n'
+  printf 'hooks/repo/session-start-handoff.sh\tskills/repo/hooks/session-start-handoff.sh\t1\n'
+  printf 'hooks/repo/dispatch.sh\thooks/dispatch.sh\t1\n'
+  printf 'scripts/repo/repo-scrub-forks.sh\tskills/repo/scripts/repo-scrub-forks.sh\t1\n'
+  printf 'scripts/repo/repo-org-policy.py\tskills/repo/scripts/repo-org-policy.py\t1\n'
+  printf 'scripts/repo/repo-optimize-ci.py\tskills/repo/scripts/repo-optimize-ci.py\t1\n'
+  printf 'scripts/repo/resync-installed.sh\tskills/repo/scripts/resync-installed.sh\t1\n'
+}
+
+# --- host side (--host) ------------------------------------------------------
+
+# host_render_into <src-abs> <dest-abs> <exec:0|1> — render one payload file
+# into the tree with the same `render` copy mode uses (so the bytes agree), and
+# refuse a template placeholder outright (L4): a version tree is read by every
+# consumer on the machine, so nothing in it may be rendered for one of them.
+host_render_into() {
+  local src="$1" dest="$2" is_exec="$3" ph
+  for ph in "${RENDER_TEMPLATE_PLACEHOLDERS[@]}"; do
+    if grep -qF "$ph" "$src"; then
+      error "$src carries $ph: a version tree is shared by every consumer and cannot be rendered for one (INSTALLER-CONTRACT.md L4). Resolve the value at runtime instead."
+    fi
+  done
+  render <"$src" >"$dest" || error "could not render $src"
+  render_assert_no_placeholders "$dest" \
+    || error "Unsubstituted template placeholder(s) in $dest: ${RENDER_LEAKED[*]}"
+  if [[ "$is_exec" == 1 ]]; then chmod +x "$dest"; fi
+  return 0
+}
+
+# host_stage_tree <dest-dir> — lay out the whole version tree under <dest-dir>:
+# VERSION and layout_version at the top (L1), the payload, and the Codex
+# surface pre-rendered once per version because it is the same for every
+# consumer (L1/L4).
+host_stage_tree() {
+  local dest="$1" src_rel tree_rel is_exec cmd verb commands name
+  mkdir -p "$dest/commands/repo" "$dest/skills/repo/hooks" "$dest/skills/repo/scripts" \
+           "$dest/hooks" "$dest/codex-skills/$CODEX_SKILL_SLUG"
+  printf '%s\n' "$VERSION" >"$dest/VERSION"
+  printf '%s\n' "$REPO_SKILLS_LINKED_LAYOUT_VERSION" >"$dest/layout_version"
+  while IFS=$'\t' read -r src_rel tree_rel is_exec; do
+    [[ -n "$src_rel" ]] || continue
+    host_render_into "$SOURCE_ROOT/$src_rel" "$dest/$tree_rel" "$is_exec"
+  done < <(linked_payload_specs)
+  commands="$(list_commands | sort -u)"
+  while IFS= read -r cmd; do
+    [[ -n "$cmd" ]] || continue
+    host_render_into "$SOURCE_ROOT/commands/repo/$cmd.md" "$dest/commands/repo/$cmd.md" 0
+  done <<<"$commands"
+  if ! codex_skill_render "$SOURCE_ROOT/skills/repo/SKILL.md" "$commands" >"$dest/codex-skills/$CODEX_SKILL_SLUG/SKILL.md"; then
+    error "Could not render codex-skills/$CODEX_SKILL_SLUG/SKILL.md: skills/repo/SKILL.md has no 'description' in its frontmatter, which the Agent Skills format requires."
+  fi
+  render_assert_no_placeholders "$dest/codex-skills/$CODEX_SKILL_SLUG/SKILL.md" \
+    || error "Unsubstituted template placeholder(s) in codex-skills/$CODEX_SKILL_SLUG/SKILL.md: ${RENDER_LEAKED[*]}"
+  while IFS= read -r verb; do
+    [[ -n "$verb" ]] || continue
+    name="$(codex_command_skill_name "$verb")"
+    mkdir -p "$dest/codex-skills/$name"
+    if ! codex_command_skill_render "$SOURCE_ROOT/commands/repo/$verb.md" >"$dest/codex-skills/$name/SKILL.md"; then
+      error "Could not render codex-skills/$name/SKILL.md: commands/repo/$verb.md needs a 'description' in its frontmatter and a valid skill name."
+    fi
+    render_assert_no_placeholders "$dest/codex-skills/$name/SKILL.md" \
+      || error "Unsubstituted template placeholder(s) in codex-skills/$name/SKILL.md: ${RENDER_LEAKED[*]}"
+  done <<<"$commands"
+  return 0
+}
+
+# host_stage_or_die <dest-dir> — stage the tree, or remove the staging directory
+# and exit 1. host_stage_tree reports through `error`, which exits; run in a
+# subshell so that exit is caught here and a failed render never leaves a
+# half-written staging directory behind (under the link root or in $TMPDIR).
+host_stage_or_die() {
+  if ! ( host_stage_tree "$1" ); then
+    rm -rf -- "$1"
+    exit 1
+  fi
+}
+
+# Compare entry types, stored execute bits, link targets and regular file
+# contents without following links or consulting mount execution policy.
+host_trees_equal() {
+  python3 - "$1" "$2" <<'PY'
+import filecmp
+import os
+import stat
+import sys
+
+def equal(left, right):
+    a, b = os.lstat(left), os.lstat(right)
+    if stat.S_IFMT(a.st_mode) != stat.S_IFMT(b.st_mode) or (a.st_mode ^ b.st_mode) & 0o111:
+        return False
+    if stat.S_ISLNK(a.st_mode):
+        return os.readlink(left) == os.readlink(right)
+    if stat.S_ISDIR(a.st_mode):
+        return children_equal(left, right)
+    return stat.S_ISREG(a.st_mode) and filecmp.cmp(left, right, shallow=False)
+
+def children_equal(left, right):
+    names = set(os.listdir(left))
+    return names == set(os.listdir(right)) and all(
+        equal(os.path.join(left, name), os.path.join(right, name)) for name in names)
+
+sys.exit(0 if children_equal(sys.argv[1], sys.argv[2]) else 1)
+PY
+}
+
+host_validate_channel_name() {  # <name>
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$1" != versions ]] \
+    || error "'$1' is not a usable channel name (letters, digits, '.', '_' and '-' only; 'versions' is reserved)"
+}
+
+# Resolve the physical root. Only the host writer needs write access. The installer
+# never calls sudo (L1): creating the root with the right owner is whoever
+# administers the machine's step, and silently escalating would hide it.
+linked_resolve_root() {
+  if [[ -z "$LINK_ROOT" ]]; then
+    LINK_ROOT="$DEFAULT_LINK_ROOT"
+  fi
+  if [[ "$LINK" == true && ( ! -d "$LINK_ROOT" || ! -x "$LINK_ROOT" ) ]]; then
+    error "cannot access link root $LINK_ROOT; mount the hosted payload and grant traversal access"
+  fi
+  if [[ ! -d "$LINK_ROOT" ]]; then
+    error "link root $LINK_ROOT does not exist. Creating it is a one-time step for whoever administers this machine (this installer never calls sudo):
+    sudo mkdir -p $(printf %q "$LINK_ROOT") && sudo chown -R \"$(id -u):$(id -g)\" $(printf %q "$LINK_ROOT")
+  then re-run this command."
+  fi
+  LINK_ROOT="$(cd "$LINK_ROOT" && pwd -P)" || error "cannot enter link root $LINK_ROOT"
+  if [[ "$LINK" != true && ! -w "$LINK_ROOT" ]]; then
+    error "link root $LINK_ROOT is not writable by $(id -un) (this installer never calls sudo). Hand it to the installing user — a one-time step for whoever administers the machine:
+    sudo chown -R \"$(id -u):$(id -g)\" $(printf %q "$LINK_ROOT")
+  then re-run this command."
+  fi
+}
+
+# host_channels_pointing_at <version-dir-name> — the channel symlinks under
+# <root>/repo whose target is versions/<version>.
+host_channels_pointing_at() {
+  local v="$1" entry
+  for entry in "$LINK_ROOT/$LINKED_TOOL"/* "$LINK_ROOT/$LINKED_TOOL"/.[!.]*; do
+    [[ -L "$entry" ]] || continue
+    [[ "$entry" -ef "$LINK_ROOT/$LINKED_TOOL/versions/$v" ]] && printf '%s\n' "${entry##*/}"
+  done
+  return 0
+}
+
+# Lock the existing root directory itself. The Python child and this shell
+# share the open file description on fd 9, so the kernel keeps its flock
+# through the entire host operation and releases it when the holder exits.
+# No PID file to reclaim, and taking the lock leaves even an empty root intact.
+host_lock_acquire() {
+  exec 9<"$LINK_ROOT"
+  python3 - "$LINK_ROOT" <<'PY'
+import fcntl
+import signal
+import sys
+
+def timed_out(signum, frame):
+    sys.exit(f"Timed out waiting for another host operation on {sys.argv[1]}")
+
+signal.signal(signal.SIGALRM, timed_out)
+signal.alarm(60)
+fcntl.flock(9, fcntl.LOCK_EX)
+PY
+}
+
+# host_activate <version> <channel> — repoint a channel ATOMICALLY (L2): the
+# new symlink is created beside the old one and rename(2)d over it, so a
+# session always resolves a channel to a whole version tree. `ln -sfn` is not
+# atomic and `mv -T` is GNU-only, so the rename is python3's os.replace.
+# Activating a version with no tree fails and changes nothing; this same
+# command is the rollback.
+host_activate() {
+  local v="$1" channel="$2" vdir chan tmp
+  host_validate_channel_name "$channel"
+  [[ "$v" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || error "not a version: '$v'"
+  vdir="$(linked_version_dir "$LINK_ROOT" "$v")"
+  chan="$(linked_channel_dir "$LINK_ROOT" "$channel")"
+  if [[ ! -f "$vdir/VERSION" ]]; then
+    error "cannot activate $v: no version tree at $vdir (nothing changed). Install it first: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $channel"
+  fi
+  if [[ -e "$chan" && ! -L "$chan" ]]; then
+    error "$chan exists and is not a symlink — refusing to replace it (a channel is a symlink this installer creates; move that path aside first)"
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    info "Would point $channel -> versions/$v"
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    error "moving a channel pointer needs python3 (one atomic rename(2); ln -sfn is not atomic and mv -T is GNU-only). Install python3 and re-run."
+  fi
+  mkdir -p "$LINK_ROOT/$LINKED_TOOL"
+  tmp="$LINK_ROOT/$LINKED_TOOL/.channel-$channel.$$"
+  rm -f -- "$tmp"
+  ln -s "versions/$v" "$tmp" || error "could not stage the $channel pointer"
+  if ! python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp" "$chan"; then
+    rm -f -- "$tmp"
+    error "could not move the $channel pointer into place (left unchanged)"
+  fi
+  success "Channel $channel -> versions/$v"
+}
+
+# host_list — each installed version and which channels point at it (L2).
+host_list() {
+  local entry v channels link any=false
+  echo "Repo Skills host install: $LINK_ROOT/$LINKED_TOOL"
+  echo "  versions:"
+  if [[ -d "$LINK_ROOT/$LINKED_TOOL/versions" ]]; then
+    for entry in "$LINK_ROOT/$LINKED_TOOL/versions"/*/; do
+      entry="${entry%/}"
+      [[ -d "$entry" ]] || continue
+      if [[ ! -f "$entry/VERSION" ]]; then
+        printf '    %-14s (not a version tree — left alone)\n' "${entry##*/}"
+        continue
+      fi
+      v="$(tr -d '[:space:]' <"$entry/VERSION")"
+      channels="$(host_channels_pointing_at "${entry##*/}" | tr '\n' ' ' | sed 's/ $//')"
+      if [[ -n "$channels" ]]; then
+        printf '    %-14s %s\n' "$v" "$channels"
+      else
+        printf '    %-14s (no channel)\n' "$v"
+      fi
+    done
+    if [[ -z "$(ls "$LINK_ROOT/$LINKED_TOOL/versions" 2>/dev/null)" ]]; then
+      echo "    (none)"
+    fi
+  else
+    echo "    (none)"
+  fi
+  echo "  channels:"
+  for entry in "$LINK_ROOT/$LINKED_TOOL"/*; do
+    [[ -L "$entry" ]] || continue
+    any=true
+    link="$(readlink "$entry")"
+    if [[ -f "$entry/VERSION" ]]; then
+      printf '    %-14s -> %s (%s)\n' "${entry##*/}" "$link" "$(tr -d '[:space:]' <"$entry/VERSION")"
+    else
+      printf '    %-14s -> %s (dangling)\n' "${entry##*/}" "$link"
+    fi
+  done
+  if [[ "$any" != true ]]; then echo "    (none)"; fi
+  return 0
+}
+
+# host_prune — remove version trees no channel points at (L2). A tree a channel
+# points at is never removed; anything under versions/ that is not a tree this
+# installer wrote (no VERSION) is reported and left alone. --dry-run lists.
+host_prune() {
+  local entry v channels removed=0 kept=0
+  if [[ ! -d "$LINK_ROOT/$LINKED_TOOL/versions" ]]; then
+    info "Nothing to prune: no versions under $LINK_ROOT/$LINKED_TOOL"
+    return 0
+  fi
+  for entry in "$LINK_ROOT/$LINKED_TOOL/versions"/*/; do
+    entry="${entry%/}"
+    [[ -d "$entry" ]] || continue
+    v="${entry##*/}"
+    if [[ ! -f "$entry/VERSION" ]]; then
+      warning "left alone (not a version tree this installer wrote): $entry"
+      continue
+    fi
+    channels="$(host_channels_pointing_at "$v" | tr '\n' ' ' | sed 's/ $//')"
+    if [[ -n "$channels" ]]; then
+      info "kept $v (pointed at by: $channels)"
+      kept=$((kept + 1))
+      continue
+    fi
+    if [[ "$DRY_RUN" == true ]]; then
+      echo "Would remove version tree $v ($entry)"
+      removed=$((removed + 1))
+    else
+      rm -rf -- "$entry" || { warning "could not remove $entry"; continue; }
+      success "Removed version tree $v"
+      removed=$((removed + 1))
+    fi
+  done
+  if [[ "$DRY_RUN" == true ]]; then
+    info "Prune: would remove $removed, keep $kept (a tree a channel points at is never removed)"
+  else
+    success "Prune: removed $removed, kept $kept (a tree a channel points at is never removed)"
+  fi
+  return 0
+}
+
+# host_install — place this source's version tree (L1). Immutable: an existing
+# tree is compared byte-for-byte against a tree staged OUTSIDE the root (so a
+# no-op re-run does not touch so much as a directory mtime under it) and either
+# reported unchanged or refused — never rewritten, because a session may be
+# executing it. A new tree is staged as a sibling and rename(2)d into place, so
+# a reader sees no tree or the whole tree, never a partial one.
+host_install() {
+  local tree stage
+  tree="$(linked_version_dir "$LINK_ROOT" "$VERSION")"
+  if [[ -d "$tree" ]]; then
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-host.XXXXXX")"
+    host_stage_or_die "$stage"
+    if host_trees_equal "$stage" "$tree"; then
+      rm -rf -- "$stage"
+      success "Version tree $tree is unchanged (byte-identical; immutable — nothing written)"
+    else
+      rm -rf -- "$stage"
+      error "version tree $tree already exists and differs from this source, and a version tree is immutable: a session may be executing it, so it is never rewritten in place. Host the new release under its own VERSION, or remove the old tree once no channel points at it: install.sh --host --root $(printf %q "$LINK_ROOT") --prune"
+    fi
+  elif [[ "$DRY_RUN" == true ]]; then
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-host.XXXXXX")"
+    host_stage_or_die "$stage"
+    echo "Would write version tree: $tree/"
+    ( cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./|  |' )
+    rm -rf -- "$stage"
+    if [[ -n "$LINK_CHANNEL" ]]; then
+      # Printed here rather than via host_activate: the tree this dry run
+      # describes does not exist yet, which host_activate is right to refuse.
+      echo "Would point $LINK_CHANNEL -> versions/$VERSION"
+    fi
+    return 0
+  else
+    mkdir -p "$LINK_ROOT/$LINKED_TOOL/versions"
+    stage="$LINK_ROOT/$LINKED_TOOL/versions/.staging-$VERSION.$$"
+    rm -rf -- "$stage"
+    host_stage_or_die "$stage"
+    if [[ -e "$tree" ]] || ! mv -- "$stage" "$tree" 2>/dev/null || [[ -d "$stage" ]]; then
+      rm -rf -- "$stage"
+      error "could not move the staged tree into place at $tree (a concurrent install may have created it; re-run to verify it)"
+    fi
+    success "Wrote version tree $tree ($(cd "$tree" && find . -type f | wc -l | tr -d ' ') files; immutable)"
+  fi
+  if [[ -n "$LINK_CHANNEL" ]]; then
+    host_activate "$VERSION" "$LINK_CHANNEL"
+  fi
+  return 0
+}
+
+# host_mode — `install.sh --host ...`: never touches a consumer repo.
+host_mode() {
+  if [[ -n "$TARGET" ]]; then
+    error "--host takes no consumer argument (got '$TARGET'): it installs the payload into the link root for the whole machine. To link a consumer, run: install.sh --link '$TARGET'"
+  fi
+  if [[ "$DEV" == true ]]; then
+    error "--host cannot be combined with --dev (--dev symlinks one machine's source clone for live editing; the version tree is a rendered, immutable install)"
+  fi
+  if [[ -n "$SKILLS_FILTER" ]]; then
+    error "--host cannot be combined with --skills= (a version tree is always the whole payload)"
+  fi
+  if [[ "$LINK" == true ]]; then
+    error "--host and --link are separate invocations: --host once per machine, --link once per consumer repo"
+  fi
+  if [[ "$SHELL_WRAPPER" == true ]]; then
+    error "--host cannot be combined with --shell-wrapper (the shell wrapper is a per-user, copy-mode opt-in)"
+  fi
+  if [[ "$CODEX" != true ]]; then
+    error "--host cannot be combined with --no-codex (the version tree always carries every surface; --no-codex is a --link option)"
+  fi
+  if [[ "$NO_GUARD" == true ]]; then
+    error "--host cannot be combined with --no-guard (the guard opt-out is a per-consumer choice: install.sh --link --no-guard)"
+  fi
+  if [[ -n "$ACTIVATE" ]]; then
+    if [[ -z "$LINK_CHANNEL" ]]; then
+      error "--activate requires --channel: it moves ONE channel's pointer (example: --activate $VERSION --channel stable)"
+    fi
+    if [[ "$HOST_PRUNE" == true ]]; then
+      error "--activate and --prune are separate actions; run them separately"
+    fi
+  fi
+  if [[ -n "$LINK_CHANNEL" ]]; then host_validate_channel_name "$LINK_CHANNEL"; fi
+  linked_resolve_root
+  if [[ "$DRY_RUN" != true && "$LIST_REQUESTED" != true ]]; then
+    host_lock_acquire
+  fi
+  if [[ "$HOST_PRUNE" == true ]]; then host_prune; exit 0; fi
+  if [[ "$LIST_REQUESTED" == true && -z "$ACTIVATE" ]]; then host_list; exit 0; fi
+  if [[ -n "$ACTIVATE" ]]; then host_activate "$ACTIVATE" "$LINK_CHANNEL"; exit 0; fi
+  host_install
+  exit 0
+}
+
+# --- consumer side (--link) --------------------------------------------------
+
+# linked_metadata_field <file> <field> — a string field of a metadata file.
+linked_metadata_field() {
+  local f="$1" k="$2"
+  if [[ -f "$f" ]]; then
+    if command -v jq >/dev/null 2>&1; then
+      jq -r --arg k "$k" 'if (.[$k]? | type) == "string" then .[$k] else empty end' "$f" 2>/dev/null || true
+    else
+      sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$f" | head -n1
+    fi
+  fi
+  return 0
+}
+
+# linked_metadata_is_linked <file> — true when it records `"mode": "linked"`.
+linked_metadata_is_linked() {
+  [[ -f "$1" ]] && grep -q '"mode"[[:space:]]*:[[:space:]]*"linked"' "$1"
+}
+
+# linked_cmd <event> <what> — the version-independent, FAIL-CLOSED command wired
+# into settings.json (L6): it names the channel's dispatcher and an event, never
+# a shipped hook file, and when the dispatcher is missing or unexecutable it
+# prints a message naming the link root and the --host command and exits 2 —
+# the one status every harness treats as blocking. A bare missing path is exit
+# 127, which reads as a non-blocking hook error: it fails OPEN.
+linked_cmd() {
+  local quoted_path repair message
+  quoted_path="$(jq -nr --arg path "$LINKED_DISPATCH_PATH" '$path | @sh')"
+  printf -v repair 'install.sh --host --root %q --channel %q' "$LINK_ROOT" "$LINK_CHANNEL"
+  message="Repo Skills: $2 fails closed — the '$LINK_CHANNEL' channel is missing from link root $LINK_ROOT (no $LINKED_DISPATCH_PATH). Install the host payload on this machine: $repair"
+  printf 'd=%s; if [ -x "$d" ]; then exec "$d" %s; else printf "%%s\\n" %s >&2; exit 2; fi' \
+    "$quoted_path" "$1" "$(jq -nr --arg msg "$message" '$msg | @sh')"
+}
+
+# linked_hook_other_wired <settings> <hook-key> <regex> <matcher> — a DIFFERENT hook
+# matching <regex> is wired under that key (another tool's guard, a hand-wired
+# handoff hook): coexistence, so we defer rather than double up.
+linked_hook_other_wired() {
+  local settings="$1" key="$2" re="$3" matcher="$4"
+  [[ -f "$settings" ]] || return 1
+  jq -e --arg key "$key" --arg re "$re" --arg matcher "$matcher" '
+        (.hooks[$key] // []) | any(.[]?;
+          (.matcher // "") as $pattern |
+          ($pattern == "" or $pattern == "*" or ($matcher | try test("^(" + $pattern + ")$") catch false))
+          and ((.hooks // []) | any(.[]?; ((.command // "") | test($re)))))
+      ' "$settings" >/dev/null 2>&1
+}
+
+# linked_add_hook <settings> <hook-key> <matcher> <cmd> — the same
+# temp-file-and-mv JSON merge the copy-mode wiring uses: append to an existing
+# matcher block, else create one; never clobber anything else in the file.
+# Returns 1 (having warned) when the file could not be updated.
+linked_add_hook() {
+  local settings="$1" key="$2" matcher="$3" cmd="$4" tmp
+  tmp="$(mktemp)"
+  if jq --arg key "$key" --arg m "$matcher" --arg c "$cmd" '
+        .hooks //= {} | .hooks[$key] //= [] |
+        if (.hooks[$key] | any(.[]?; .matcher == $m))
+        then .hooks[$key] |= map(
+          if .matcher == $m
+          then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
+          else . end)
+        else .hooks[$key] += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
+        end
+      ' "$settings" >"$tmp"; then
+    mv "$tmp" "$settings" || return 1
+    return 0
+  fi
+  rm -f "$tmp"
+  warning "Failed to update $settings — left unchanged"
+  return 1
+}
+
+# linked_unwire_settings <settings> <dispatch-path> — remove every entry that
+# names the dispatcher (PreToolUse and SessionStart), pruning containers that
+# become empty. Also the linked -> copy switch's cleanup.
+linked_unwire_settings() {
+  local settings="$1" l="$2" tmp
+  [[ -n "$l" && -f "$settings" ]] || return 0
+  jq -se 'length == 1 and (.[0] | type == "object")' "$settings" >/dev/null || error "invalid settings in $settings"
+  if ! jq -e --arg l "$l" "$LINKED_HOOK_JQ"'
+        any( (.hooks.PreToolUse // [])[], (.hooks.SessionStart // [])[];
+             any((.hooks // [])[]?; linked_dispatch($l)))
+      ' "$settings" >/dev/null 2>&1; then
+    return 0
+  fi
+  tmp="$(mktemp)"
+  if jq --arg l "$l" "$LINKED_HOOK_JQ"'
+        def ours: linked_dispatch($l);
+        def strip: [ .[] | if ((.hooks // []) | any(.[]?; ours))
+            then (.hooks |= map(select(ours | not)))
+                 | if (.hooks | length) == 0 then empty else . end
+            else . end ];
+        if (.hooks.PreToolUse | type) == "array" then .hooks.PreToolUse |= strip else . end
+        | if (.hooks.SessionStart | type) == "array" then .hooks.SessionStart |= strip else . end
+        | if ((.hooks.PreToolUse // []) | length) == 0 then .hooks |= del(.PreToolUse) else . end
+        | if ((.hooks.SessionStart // []) | length) == 0 then .hooks |= del(.SessionStart) else . end
+        | if (.hooks | length) == 0 then del(.hooks) else . end
+      ' "$settings" >"$tmp"; then
+    mv "$tmp" "$settings" || return 1
+    success "Removed the linked Repo Skills dispatcher entries from .claude/settings.json"
+  else
+    rm -f "$tmp"
+    warning "Failed to update $settings — left unchanged"
+    return 1
+  fi
+  return 0
+}
+
+# settings_strip_copy_hook <settings> <hook-key> <cmd> <abs-spelling> <label> —
+# remove the COPY-MODE entry (bare, double-quoted, or absolute spelling) and
+# prune containers that become empty. The copy -> linked switch uses it so the
+# consumer never carries both wirings.
+settings_strip_copy_hook() {
+  local settings="$1" key="$2" c="$3" abs="$4" label="$5" tmp
+  if [[ ! -f "$settings" ]]; then return 0; fi
+  if ! jq -e --arg key "$key" --arg c "$c" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
+        (.hooks[$key] // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
+      ' "$settings" >/dev/null 2>&1; then
+    return 0
+  fi
+  tmp="$(mktemp)"
+  if jq --arg key "$key" --arg c "$c" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
+        .hooks[$key] |= [ .[]
+          | if ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
+            then (.hooks |= map(select((is_ours($c) or is_ours($abs)) | not)))
+                 | if (.hooks | length) == 0 then empty else . end
+            else . end ]
+        | if ((.hooks[$key] // []) | length) == 0 then .hooks |= del(.[$key]) else . end
+        | if (.hooks | length) == 0 then del(.hooks) else . end
+      ' "$settings" >"$tmp"; then
+    mv "$tmp" "$settings" || return 1
+    info "Removed the copy-mode $label from .claude/settings.json"
+  else
+    rm -f "$tmp"
+    warning "Failed to update $settings — left unchanged"
+    return 1
+  fi
+  return 0
+}
+
+# linked_foreign_files <abs-dir> <consumer-rel> — print every file under a
+# copied directory that Repo Skills did not ship (L3). Payload names come from
+# the same enumeration the host install stages, plus this tool's own
+# bookkeeping and runtime output; a consumer-local command, a hook, or any
+# other file is foreign: a link would hide it, so it must be moved out first.
+linked_foreign_files() {
+  local dir="$1" rel="$2" f
+  (cd "$dir" && find . -mindepth 1 -print0) | while IFS= read -r -d '' f; do
+    f="${f#./}"
+    if [[ -d "$dir/$f" && ! -L "$dir/$f" ]]; then
+      case "$rel/$f" in
+        .claude/skills/repo/hooks|.claude/skills/repo/scripts|.claude/skills/repo/logs|.claude/skills/repo/logs/*|"$CODEX_SKILL_REL/references") continue ;;
+      esac
+    elif [[ -f "$dir/$f" || -L "$dir/$f" ]]; then
+      if retired_historical_source_rel "$rel/$f" >/dev/null; then
+        if ! retired_file_is_owned "$TARGET" "$rel/$f" "$SOURCE_ROOT"; then printf '%s/%s\n' "$rel" "$f"; fi
+        continue
+      fi
+      case "$rel" in
+        .claude/commands/repo)
+          [[ "$f" != */* && "$f" == *.md && -f "$SOURCE_ROOT/commands/repo/$f" ]] && continue ;;
+        .claude/skills/repo)
+          case "$f" in
+            SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
+          esac ;;
+        "$CODEX_SKILL_REL")
+          case "$f" in
+            SKILL.md|install-metadata.json) continue ;;
+            references/*.md)
+              [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/commands/repo/${f#references/}" ]] && continue ;;
+          esac ;;
+        "$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*)
+          [[ "$f" == SKILL.md ]] && continue ;;
+      esac
+    fi
+    printf '%s/%s\n' "$rel" "$f"
+  done
+}
+
+# linked_scan_targets — classify each link destination before anything is
+# written: already a link of ours (re-link), a copied directory of ours (mode
+# switch), or a refusal — a symlink to somewhere that is not a channel, or a
+# directory holding files this tool did not ship (named, per L3).
+LINKED_SWITCH_FROM_COPY=false
+LINKED_COPY_DIRS=()
+linked_scan_targets() {
+  local rel sub p foreign dir unknown=""
+  while IFS=$'\t' read -r rel sub; do
+    p="$TARGET/$rel"
+    if [[ -L "$p" ]]; then
+      if linked_surface_channel "$TARGET" "$rel" >/dev/null; then continue; fi
+      if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
+      error "$rel is a symlink to '$(readlink "$p")', which is not a Repo Skills channel directory — refusing to replace it."
+    fi
+    if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]] && ! codex_skill_is_managed "$p/SKILL.md"; then continue; fi
+    if [[ -d "$p" ]]; then
+      if [[ "$rel" == "$CODEX_SKILL_REL" && -f "$p/SKILL.md" ]] && ! codex_skill_is_managed "$p/SKILL.md"; then
+        error "$rel/SKILL.md carries no Repo Skills marker. Move or rename that skill before linking the Codex surface, or pass --no-codex."
+      fi
+      LINKED_COPY_DIRS+=("$p")
+    elif [[ -e "$p" ]]; then
+      error "$rel exists and is not a directory; refusing to replace it"
+    fi
+  done < <(linked_link_specs)
+  for dir in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
+    dir="${dir%/}"
+    [[ -d "$dir" && ! -L "$dir" ]] || continue
+    if codex_skill_is_managed "$dir/SKILL.md"; then LINKED_COPY_DIRS+=("$dir"); fi
+  done
+  for dir in ${LINKED_COPY_DIRS[@]+"${LINKED_COPY_DIRS[@]}"}; do
+    LINKED_SWITCH_FROM_COPY=true
+    foreign="$(linked_foreign_files "$dir" "${dir#"$TARGET"/}")" || error "could not inventory $dir"
+    if [[ -n "$foreign" ]]; then
+      unknown+="${unknown:+$'\n'}$foreign"
+    fi
+  done
+  [[ -z "$unknown" ]] || error "The copied directories hold files Repo Skills did not ship. Move them before linking:
+$unknown"
+}
+
+# Logs are consumer data. The no-clobber merge below is lossless only if
+# duplicate paths are identical. Inspect both trees before moving any state.
+linked_check_log_merge() {
+  local source="$TARGET/.claude/skills/repo/logs" dest="$TARGET/.repo/logs" rel
+  [[ ! -L "$TARGET/.claude/skills/repo" && -d "$source" && ( -e "$dest" || -L "$dest" ) ]] || return 0
+  (cd "$source" && find . -print0) | while IFS= read -r -d '' rel; do
+    local a="$source/$rel" b="$dest/$rel"
+    [[ "$rel" != . ]] || b="$dest"
+    [[ -e "$b" || -L "$b" ]] || continue
+    if [[ -L "$a" || -L "$b" ]]; then
+      [[ -L "$a" && -L "$b" && "$(readlink "$a")" == "$(readlink "$b")" ]] && continue
+    elif [[ -d "$a" && -d "$b" ]] || { [[ -f "$a" && -f "$b" ]] && cmp -s "$a" "$b"; }; then
+      continue
+    fi
+    error "different consumer log entries at $a and $b; merge them before linking"
+  done
+}
+
+# linked_migrate_copy_state — the per-consumer files that lived inside
+# .claude/skills/repo/ move to the repo-owned .repo/ before that directory
+# becomes a link (L5/L8): the guard's config.json and the hooks' logs/. The
+# guard reads .repo/config.json first in every mode, so nothing is lost.
+linked_migrate_copy_state() {
+  local copy_cfg="$TARGET/.claude/skills/repo/config.json" repo_cfg="$TARGET/.repo/config.json"
+  local copy_logs="$TARGET/.claude/skills/repo/logs" repo_logs="$TARGET/.repo/logs"
+  [[ ! -L "$TARGET/.claude/skills/repo" ]] || return 0
+  if [[ -f "$copy_cfg" ]]; then
+    mkdir -p "$TARGET/.repo"
+    mv -- "$copy_cfg" "$repo_cfg" || error "could not move config.json to .repo/config.json"
+    info "Moved .claude/skills/repo/config.json -> .repo/config.json (consumer-owned; the guard reads it first in every mode)"
+  fi
+  if [[ -d "$copy_logs" ]]; then
+    mkdir -p "$TARGET/.repo"
+    if [[ ! -e "$repo_logs" ]]; then
+      mv -- "$copy_logs" "$repo_logs" || error "could not migrate $copy_logs"
+      info "Moved the hook logs to .repo/logs/"
+    else
+      cp -Rp -n -- "$copy_logs/." "$repo_logs/" || error "could not merge $copy_logs"
+      info "Merged the hook logs into .repo/logs/"
+    fi
+  fi
+  return 0
+}
+
+# linked_write_claude_md_block — the REPO-SKILLS pointer, stating NO version
+# (L8): the version in force is whatever the channel points at, so a version
+# here would go stale on the next --activate. Same marker surgery as copy mode.
+linked_write_claude_md_block() {
+  local claude_md="$TARGET/CLAUDE.md" block_file
+  block_file="$(mktemp)"
+  {
+    echo "$MARKER_BEGIN"
+    echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) installed in **linked"
+    echo "mode** — general repository hygiene and environment commands invoked as \`/repo:<command>\`."
+    echo "\`.claude/commands/repo\`, \`.claude/skills/repo\` and \`.agents/skills/repo\` are committed symlinks"
+    echo "into the \`$LINK_CHANNEL\` channel of this machine's link root, so the version in force is"
+    echo "whatever that channel points at and nothing here changes per release. Run \`/repo:help\` for"
+    echo "the command list. Managed by \`install.sh --link\` — edit outside the markers only."
+    echo "$MARKER_END"
+  } >"$block_file"
+  if [[ -f "$claude_md" ]] && grep -qF "$MARKER_BEGIN" "$claude_md"; then
+    if claude_md_block_rewrite "$claude_md" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
+      info "Backed up CLAUDE.md to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
+      success "Updated REPO-SKILLS block in CLAUDE.md (linked mode, no version)"
+    else
+      rm -f "$block_file"
+      warning "Refusing to update the REPO-SKILLS block in $claude_md: $CLAUDE_MD_BLOCK_ERROR"
+      error "Could not safely update the REPO-SKILLS block; fix the markers in $claude_md by hand (the links are in place)."
+    fi
+  else
+    if [[ -s "$claude_md" ]]; then echo "" >>"$claude_md"; fi
+    cat "$block_file" >>"$claude_md"
+    success "Appended REPO-SKILLS block to CLAUDE.md (linked mode, no version)"
+  fi
+  rm -f "$block_file"
+  return 0
+}
+
+# linked_warn_gitignored_links — C9 for a linked consumer: the links ARE the
+# payload and are meant to be committed; one hidden by .gitignore exists on
+# disk here and nowhere else. A warning, never a failure.
+linked_warn_gitignored_links() {
+  local rel sub rule
+  if ! git -C "$TARGET" rev-parse --git-dir >/dev/null 2>&1; then return 0; fi
+  while IFS=$'\t' read -r rel sub; do
+    if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
+    if git -C "$TARGET" check-ignore -q "$rel" 2>/dev/null; then
+      rule="$(git -C "$TARGET" check-ignore -v "$rel" 2>/dev/null | cut -f1)"
+      warning "$rel is hidden by this repo's .gitignore${rule:+ (rule: $rule)} — a linked install is meant to be COMMITTED."
+      warning "The link exists on disk but git will never track it, so no other checkout will have it."
+    fi
+  done < <(linked_link_specs)
+  return 0
+}
+
+# Prepare settings before replacing any payload. Publish them once the links exist.
+linked_apply() {
+  local previous_dispatch="$1" rel sub p d m guard_cmd handoff_cmd meta_tmp staged
+  mkdir -p "$TARGET/.claude"
+  staged="$(mktemp "$TARGET/.claude/.settings.XXXXXX")"
+  trap "rm -f -- $(printf '%q' "$staged")" EXIT
+  if [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]]; then
+    cp -p -- "$SETTINGS_JSON" "$staged"
+  else
+    echo '{}' >"$staged"
+  fi
+  jq -se 'length == 1 and (.[0] | type == "object")' "$staged" >/dev/null || error "invalid settings in $SETTINGS_JSON"
+  linked_unwire_settings "$staged" "$previous_dispatch"
+  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
+    settings_strip_copy_hook "$staged" PreToolUse "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "PreToolUse guard entry"
+    settings_strip_copy_hook "$staged" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry"
+  fi
+  guard_cmd="$(linked_cmd PreToolUse "the destructive-command guard")"
+  handoff_cmd="$(linked_cmd SessionStart "the session-start handoff hook")"
+  if [[ "$GUARD_POLICY" != disabled ]]; then
+    if linked_hook_other_wired "$staged" PreToolUse 'guard-destructive\.sh' Bash; then
+      info "A destructive-command guard is already wired — deferring to it"
+    else
+      linked_add_hook "$staged" PreToolUse Bash "$guard_cmd" || error "could not prepare the PreToolUse hook in $SETTINGS_JSON"
+    fi
+  fi
+  for m in "${SESSIONSTART_SOURCES[@]}"; do
+    if ! linked_hook_other_wired "$staged" SessionStart 'session-start-handoff\.sh' "$m"; then
+      linked_add_hook "$staged" SessionStart "$m" "$handoff_cmd" || error "could not prepare the SessionStart hook in $SETTINGS_JSON"
+    fi
+  done
+  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then linked_migrate_copy_state; fi
+  for d in ${LINKED_COPY_DIRS[@]+"${LINKED_COPY_DIRS[@]}"}; do
+    rm -rf -- "$d"
+    info "Removed copied ${d#"$TARGET"/}"
+  done
+  while IFS=$'\t' read -r rel sub; do
+    p="$TARGET/$rel"
+    if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then
+      if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then rm -f -- "$p"; info "Removed $rel (--no-codex)"; fi
+      continue
+    fi
+    if [[ -L "$p" ]]; then
+      rm -f -- "$p"
+    fi
+    mkdir -p "$(dirname "$p")"
+    ln -s "$LINKED_CHANNEL_HOME/$sub" "$p" || error "could not create the symlink $p"
+    success "Linked $rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
+  done < <(linked_link_specs)
+  if ! cmp -s "$staged" "$SETTINGS_JSON"; then mv -f -- "$staged" "$SETTINGS_JSON"; fi
+  rm -f -- "$staged"
+  trap - EXIT
+  mkdir -p "$TARGET/.repo"
+  meta_tmp="$(mktemp "$TARGET/.repo/.install-metadata.XXXXXX")"
+  metadata_linked_json "$LINK_ROOT" "$LINK_CHANNEL" "$LINKED_MIN_VERSION" "$GUARD_POLICY" >"$meta_tmp"
+  if [[ -f "$TARGET/.repo/install-metadata.json" ]] && cmp -s "$meta_tmp" "$TARGET/.repo/install-metadata.json"; then
+    rm -f "$meta_tmp"
+    info ".repo/install-metadata.json unchanged"
+  else
+    mv -f "$meta_tmp" "$TARGET/.repo/install-metadata.json"
+    success "Wrote .repo/install-metadata.json (mode: linked, channel: $LINK_CHANNEL, min_version: $LINKED_MIN_VERSION)"
+  fi
+
+  if git -C "$TARGET" check-ignore -q .claude/commands/repo/help.md 2>/dev/null; then
+    warning "Install destination (.claude/commands) is gitignored in $TARGET; skipping the CLAUDE.md"
+    warning "pointer block (a committed pointer to uncommitted links is not what you want). The"
+    warning "/repo:* commands still work in-session."
+  else
+    linked_write_claude_md_block
+  fi
+  linked_warn_gitignored_links
+  return 0
+}
+
+# link_mode — `install.sh --link[=<channel>] [consumer]` (L3, L5, L7, L8).
+link_mode() {
+  if [[ "$DEV" == true ]]; then
+    error "--link and --dev are different modes and are never combined: --dev symlinks one machine's source clone for live editing and is never committed; --link points at a channel of the link root and IS committed."
+  fi
+  if [[ -n "$SKILLS_FILTER" ]]; then
+    error "--link cannot be combined with --skills= (a linked directory carries the whole channel payload; a per-consumer command subset is a copy-mode option)"
+  fi
+  if [[ "$SHELL_WRAPPER" == true ]]; then
+    error "--link cannot be combined with --shell-wrapper (the shell wrapper is a per-user, copy-mode opt-in)"
+  fi
+  if [[ -n "$ACTIVATE" || "$HOST_PRUNE" == true ]]; then
+    error "--activate and --prune are --host options; --link only links a consumer"
+  fi
+  if [[ -z "$LINK_CHANNEL" ]]; then LINK_CHANNEL="stable"; fi
+  host_validate_channel_name "$LINK_CHANNEL"
+  linked_resolve_root
+  TARGET="$(cd "$TARGET" 2>/dev/null && pwd -P)" || error "Target directory does not exist"
+  LINKED_CHANNEL_HOME="$(linked_channel_dir "$LINK_ROOT" "$LINK_CHANNEL")"
+  if [[ ! -f "$LINKED_CHANNEL_HOME/VERSION" ]]; then
+    error "channel '$LINK_CHANNEL' is not installed in link root $LINK_ROOT (expected $LINKED_CHANNEL_HOME/VERSION).
+  Host-install it on this machine first: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
+  fi
+  LINKED_MIN_VERSION="$(tr -d '[:space:]' <"$LINKED_CHANNEL_HOME/VERSION")"
+  # The channel's layout must be one THIS installer writes (L7): linking against
+  # another layout would record this installer's layout and leave a consumer
+  # that resync then refuses. Checked before anything in the consumer changes.
+  local channel_layout layout_marker="$LINKED_CHANNEL_HOME/layout_version"
+  if [[ ! -f "$layout_marker" || ! -r "$layout_marker" ]] ||
+     ! channel_layout="$(cat "$layout_marker")" || [[ -z "$channel_layout" ]]; then
+    error "channel '$LINK_CHANNEL' needs a readable, nonempty $layout_marker (expected layout $REPO_SKILLS_LINKED_LAYOUT_VERSION). Re-host the channel from a complete release."
+  fi
+  if [[ "$channel_layout" != "$REPO_SKILLS_LINKED_LAYOUT_VERSION" ]]; then
+    error "channel '$LINK_CHANNEL' at $layout_marker is linked-layout $channel_layout, but this installer (v$VERSION) writes layout $REPO_SKILLS_LINKED_LAYOUT_VERSION; nothing was changed. Link with an installer release that writes layout $channel_layout (or re-host the channel from this source: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL)."
+  fi
+  local previous_dispatch="$LINKED_DISPATCH_PATH"
+  LINKED_DISPATCH_PATH="$LINKED_CHANNEL_HOME/hooks/dispatch.sh"
+  if [[ ! -x "$LINKED_DISPATCH_PATH" ]] \
+     || [[ ! -x "$LINKED_CHANNEL_HOME/skills/repo/hooks/guard-destructive.sh" ]] \
+     || [[ ! -x "$LINKED_CHANNEL_HOME/skills/repo/hooks/session-start-handoff.sh" ]]; then
+    error "channel '$LINK_CHANNEL' at $LINKED_CHANNEL_HOME predates linked mode (no executable hooks/dispatch.sh and hooks) — re-host it from a source that carries linked mode: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
+  fi
+
+  echo ""
+  info "Repo Skills v$VERSION linked mode → $TARGET"
+  info "Link root: $LINK_ROOT   channel: $LINK_CHANNEL (VERSION $LINKED_MIN_VERSION)"
+  if [[ "$CODEX" != true ]]; then info "Codex surface: skipped (--no-codex)"; fi
+  if [[ "$GUARD_POLICY" == disabled ]]; then
+    info "Destructive-command guard: disabled ($GUARD_POLICY_REASON) — dispatcher not wired for PreToolUse"
+  fi
+  echo ""
+
+  # Pins (C10 / L3): a pin is a fork of a shipped file, and under a link the
+  # file lives in the shared version tree — there is no place to hold one.
+  # Refuse, naming every pin and the file it came from.
+  if resync_ignore_active; then
+    error "this consumer declares repo-owned pins, and a linked directory has no place to hold one: a pin is a fork of a shipped file, and under a link the file lives in the shared version tree. Move the customization to a runtime extension point (.repo/config.json for the guard, .repo/scrub.toml for /repo:scrub, .repo/release-policy.md for /repo:release), delete the pin entries, and re-run — or keep copy mode.
+  Pins, from $(resync_ignore_pin_lists "$TARGET" | tr '\n' ' '):
+$(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
+  fi
+
+  linked_scan_targets
+  linked_check_log_merge
+  if [[ ! -L "$TARGET/.claude/skills/repo" && -f "$TARGET/.claude/skills/repo/config.json" &&
+        ( -e "$TARGET/.repo/config.json" || -L "$TARGET/.repo/config.json" ) ]]; then
+    error "both copy and linked config paths exist. Merge the two by hand at .repo/config.json before linking."
+  fi
+
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "Would write:"
+    while IFS=$'\t' read -r rel sub; do
+      if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
+      echo "  $TARGET/$rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
+    done < <(linked_link_specs)
+    echo "  $TARGET/.repo/install-metadata.json (mode: linked, channel: $LINK_CHANNEL, min_version: $LINKED_MIN_VERSION)"
+    if [[ "$GUARD_POLICY" == disabled ]]; then
+      echo "  (guard policy: disabled via $GUARD_POLICY_REASON — no PreToolUse dispatcher; install-metadata.json records \"guardHook\": \"disabled\")"
+    elif linked_hook_other_wired "$SETTINGS_JSON" PreToolUse 'guard-destructive\.sh' Bash; then
+      echo "  (guard policy: auto — another destructive-command guard is already wired; no linked dispatcher added)"
+    else
+      echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash fail-closed dispatcher; idempotent, coexistence-aware)"
+    fi
+    echo "  $TARGET/.claude/settings.json (merge SessionStart→${SESSIONSTART_SOURCES[*]} fail-closed dispatcher; idempotent, coexistence-aware)"
+    if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
+      echo "  (switching copy → linked: removes the copied .claude/commands/repo/, .claude/skills/repo/, $CODEX_SKILL_REL/ and the managed $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ directories and their copy-mode settings.json entries; moves config.json and logs/ to .repo/)"
+    fi
+    if git -C "$TARGET" check-ignore -q .claude/commands/repo/help.md 2>/dev/null; then
+      echo "  $TARGET/CLAUDE.md (pointer skipped — install destination is gitignored)"
+    else
+      echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block; states no version)"
+    fi
+    exit 0
+  fi
+
+  confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+  linked_apply "$previous_dispatch"
+  echo ""
+  success "Repo Skills linked: $TARGET -> $LINK_ROOT/repo/$LINK_CHANNEL (v$LINKED_MIN_VERSION). Commit the symlinks and .repo/install-metadata.json. Try /repo:help in Claude Code."
+  exit 0
+}
+
+# linked_to_copy_switch — a plain copy install over a LINKED consumer (L7): the
+# links, the linked metadata and the linked wiring go first, so the copy flow
+# that follows leaves no mix of copied and linked payload. The link root is
+# never touched — the links are removed as links.
+linked_to_copy_switch() {
+  local rel sub
+  linked_unwire_settings "$SETTINGS_JSON" "$LINKED_DISPATCH_PATH"
+  while IFS=$'\t' read -r rel sub; do
+    if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then
+      rm -f -- "$TARGET/$rel"
+      info "Removed the linked $rel (switching to copy mode)"
+    fi
+  done < <(linked_link_specs)
+  if linked_metadata_is_linked "$TARGET/.repo/install-metadata.json"; then
+    rm -f -- "$TARGET/.repo/install-metadata.json"
+    info "Removed .repo/install-metadata.json (linked-mode metadata)"
+  fi
+  return 0
+}
+
 TARGET=""
 SKILLS_FILTER=""
 DRY_RUN=false
@@ -201,6 +1140,17 @@ CODEX_HINT=""
 # Set true once the Codex surface is actually written this run, so the C9
 # gitignore sweep below knows whether to include it.
 CODEX_INSTALLED=false
+# Linked install mode (INSTALLER-CONTRACT.md L1-L8, repo#880). --host and --link
+# are two separate invocations — one per machine, one per consumer repo — and
+# neither is implied by any other flag; copy mode stays the default.
+HOST=false            # --host: write the payload into the link root
+LINK=false            # --link[=<channel>]: link a consumer to a channel
+LINK_ROOT=""          # --root <dir>; default DEFAULT_LINK_ROOT once parsed
+LINK_CHANNEL=""       # --channel <name> / --link=<name>
+ACTIVATE=""           # --activate <version>: move a channel pointer, nothing else
+HOST_PRUNE=false      # --prune: remove version trees no channel points at
+LIST_REQUESTED=false  # --list seen; acted on AFTER parsing so --host --list works
+LINKED_DISPATCH_PATH=""  # the channel's hooks/dispatch.sh a linked consumer wires
 
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed '/^$/d; s/^# \{0,1\}//'; }
 
@@ -210,24 +1160,72 @@ list_commands() {
   done
 }
 
-for arg in "$@"; do
-  case "$arg" in
-    --skills=*)      SKILLS_FILTER="${arg#--skills=}" ;;
+# Takes-value options accept both spellings (`--root <dir>` and `--root=<dir>`)
+# so a flag reads the same however an operator or a driver spells it.
+need_value() {  # <flag> <next-arg> <value-placeholder>
+  [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || error "$1 requires a value (example: $1 <$3>)"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skills=*)      SKILLS_FILTER="${1#--skills=}" ;;
     --no-codex)      CODEX=false ;;
     --no-guard)      NO_GUARD=true ;;
     --guard-engine=rust) GUARD_ENGINE_BIN=true ;;
-    --guard-engine=*) error "Unknown --guard-engine value '${arg#--guard-engine=}' (only 'rust' installs a binary)" ;;
+    --guard-engine=*) error "Unknown --guard-engine value '${1#--guard-engine=}' (only 'rust' installs a binary)" ;;
     --dev)           DEV=true ;;
-    --list)          list_commands; exit 0 ;;
+    --list)          LIST_REQUESTED=true ;;
     --dry-run)       DRY_RUN=true ;;
     -y|--yes)        YES=true ;;
     --shell-wrapper) SHELL_WRAPPER=true ;;
+    --host)          HOST=true ;;
+    --link)          LINK=true ;;
+    --link=*)        LINK=true; LINK_CHANNEL="${1#--link=}" ;;
+    --root)          need_value "$1" "${2:-}" dir; shift; LINK_ROOT="$1" ;;
+    --root=*)        LINK_ROOT="${1#--root=}" ;;
+    --channel)       need_value "$1" "${2:-}" name; shift; LINK_CHANNEL="$1" ;;
+    --channel=*)     LINK_CHANNEL="${1#--channel=}" ;;
+    --activate)      need_value "$1" "${2:-}" version; shift; ACTIVATE="$1" ;;
+    --activate=*)    ACTIVATE="${1#--activate=}" ;;
+    --prune)         HOST_PRUNE=true ;;
     -h|--help)       usage; exit 0 ;;
-    -*)         error "Unknown option: $arg (see --help)" ;;
-    *)          [[ -n "$TARGET" ]] && error "Multiple targets given: $TARGET and $arg"
-                TARGET="$arg" ;;
+    -*)         error "Unknown option: $1 (see --help)" ;;
+    *)          [[ -n "$TARGET" ]] && error "Multiple targets given: $TARGET and $1"
+                TARGET="$1" ;;
   esac
+  shift
 done
+
+# `--list` on its own keeps its copy-mode meaning — print the commands and
+# exit — but only now that parsing is complete, so it no longer short-circuits
+# inside the loop and `--host --list` can mean "list installed versions"
+# (repo#880). Everything after this line is unreachable for a plain --list,
+# exactly as before.
+if [[ "$LIST_REQUESTED" == true && "$HOST" != true ]]; then
+  list_commands; exit 0
+fi
+
+# Validate flag combinations BEFORE any dispatch writes anything (repo#880): the
+# host-only flags must never fall through to a copy-mode install, and two
+# host actions in one command must be refused rather than one silently winning.
+if [[ "$HOST" != true ]]; then
+  [[ "$HOST_PRUNE" != true ]] || error "--prune is a --host action (install.sh --host --prune); without --host it would fall through to a copy-mode install, so nothing was done"
+  [[ -z "$ACTIVATE" ]] || error "--activate is a --host action (install.sh --host --activate <version> --channel <name>); without --host it would fall through to a copy-mode install, so nothing was done"
+  if [[ "$LINK" != true ]]; then
+    [[ -z "$LINK_CHANNEL" ]] || error "--channel needs --host or --link; without either it would fall through to a copy-mode install, so nothing was done"
+    [[ -z "$LINK_ROOT" ]] || error "--root needs --host or --link; without either it would fall through to a copy-mode install, so nothing was done"
+  fi
+else
+  _host_actions=0
+  [[ "$HOST_PRUNE" == true ]] && _host_actions=$((_host_actions + 1))
+  [[ "$LIST_REQUESTED" == true ]] && _host_actions=$((_host_actions + 1))
+  [[ -n "$ACTIVATE" ]] && _host_actions=$((_host_actions + 1))
+  [[ "$_host_actions" -le 1 ]] || error "--list, --prune and --activate are separate --host actions; give one per command (nothing was changed)"
+fi
+
+if [[ "$HOST" == true ]]; then
+  host_mode
+fi
 
 [[ -n "$TARGET" ]] || TARGET="."
 TARGET="$(cd "$TARGET" 2>/dev/null && pwd)" || error "Target directory does not exist"
@@ -302,14 +1300,56 @@ SETTINGS_JSON="$TARGET/.claude/settings.json"
 # to edit to re-enable, and both metadata copies are rewritten from the
 # resolved policy on every install.
 INSTALLED_METADATA="$TARGET/.claude/skills/repo/install-metadata.json"
-saved_guard_policy() {  # -> the saved guardHook string, or empty
-  [[ -f "$INSTALLED_METADATA" ]] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    jq -r 'if (.guardHook? | type) == "string" then .guardHook else empty end' \
-      "$INSTALLED_METADATA" 2>/dev/null || true
-  else
-    sed -n 's/.*"guardHook"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$INSTALLED_METADATA" | head -n1
+# A linked consumer keeps its metadata at the repo-owned
+# .repo/install-metadata.json (L5) — every copy-mode location is a symlink
+# there. Known here, ahead of the policy resolution, so a plain copy install
+# over a linked consumer can carry the saved opt-out over (repo#880).
+LINKED_METADATA="$TARGET/.repo/install-metadata.json"
+_l_root=""
+_l_channel=""
+if linked_metadata_is_linked "$LINKED_METADATA"; then
+  TARGET_IS_LINKED=true
+  _l_root="$(linked_metadata_field "$LINKED_METADATA" link_root)"
+  _l_channel="$(linked_metadata_field "$LINKED_METADATA" channel)"
+fi
+# A linked consumer is one whose LINKS are present, metadata or not (the same
+# rule uninstall.sh applies): a consumer that commits the links but not .repo/
+# is in exactly this state on every fresh clone, and a copy install that did not
+# know it was linked would write through the symlinks into the shared,
+# immutable version tree. `-L`, not `-d`: a dangling link is still a link.
+# Recover the root and channel from the link target
+# (<root>/repo/<channel>/<sub>) when the metadata that named them is gone.
+while IFS=$'\t' read -r _rel _sub; do
+  _chan_dir="$(linked_surface_channel "$TARGET" "$_rel" 2>/dev/null)" || continue
+  TARGET_IS_LINKED=true
+  if [[ -z "$_l_root" || -z "$_l_channel" ]]; then
+    _l_channel="${_chan_dir##*/}"
+    _l_root="$(dirname "$(dirname "$_chan_dir")")"
   fi
+done < <(linked_link_specs)
+if [[ -n "$_l_root" && -n "$_l_channel" ]]; then
+  LINKED_DISPATCH_PATH="$(linked_channel_dir "$_l_root" "$_l_channel")/hooks/dispatch.sh"
+fi
+# saved_guard_policy — sets SAVED_GUARD_POLICY (the saved guardHook string, or
+# empty) and SAVED_GUARD_POLICY_FILE (the file it came from). Called directly,
+# never through $(...): a command substitution would drop both assignments.
+saved_guard_policy() {
+  local f
+  SAVED_GUARD_POLICY=""
+  SAVED_GUARD_POLICY_FILE=""
+  # The linked file first (it is the only one a linked consumer has), then the
+  # copy-mode file.
+  for f in "$LINKED_METADATA" "$INSTALLED_METADATA"; do
+    if [[ "$f" == "$LINKED_METADATA" ]] && ! linked_metadata_is_linked "$f"; then continue; fi
+    [[ -f "$f" ]] || continue
+    if command -v jq >/dev/null 2>&1; then
+      _s="$(jq -r 'if (.guardHook? | type) == "string" then .guardHook else empty end' "$f" 2>/dev/null || true)"
+    else
+      _s="$(sed -n 's/.*"guardHook"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n1)"
+    fi
+    if [[ -n "$_s" ]]; then SAVED_GUARD_POLICY_FILE="$f"; SAVED_GUARD_POLICY="$_s"; return 0; fi
+  done
+  return 0
 }
 
 # jq predicate (repo#798): true when a hook command IS our guard entry — the
@@ -318,7 +1358,13 @@ saved_guard_policy() {  # -> the saved guardHook string, or empty
 # substring, so a foreign guard that merely mentions our path is not ours.
 # Prepended to every jq program that needs it; used by existing_guard_wired,
 # merge_settings_hook and unwire_own_guard so they cannot drift apart.
-GUARD_IS_OURS_JQ='def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\""))); '
+#
+# The two-argument form (repo#880) ALSO recognizes a LINKED consumer's entry —
+# the fail-closed dispatcher command install.sh --link wires names the channel's
+# hooks/dispatch.sh — so a consumer being switched linked -> copy never mistakes
+# its own dispatcher for another tool's guard. Called with ONE argument it is
+# exactly the historical predicate.
+GUARD_IS_OURS_JQ="$LINKED_HOOK_JQ"
 
 # existing_guard_wired <settings-file> <our-cmd>
 # True (0) when a destructive-command guard matching guard-destructive.sh is
@@ -340,10 +1386,10 @@ GUARD_IS_OURS_JQ='def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + 
 existing_guard_wired() {
   local settings="$1" cmd="$2"
   [[ -f "$settings" ]] || return 1
-  jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
+  jq -e --arg c "$cmd" --arg l "$LINKED_DISPATCH_PATH" "$GUARD_IS_OURS_JQ"'
         (.hooks.PreToolUse // []) | any(.[]?;
           (.matcher == "Bash") and ((.hooks // []) | any(.[]?;
-            ((.command // "") | test("guard-destructive\\.sh")) and (is_ours($c) | not))))
+            ((.command // "") | test("guard-destructive\\.sh")) and (is_ours($c; $l) | not))))
       ' "$settings" >/dev/null 2>&1
 }
 
@@ -352,9 +1398,18 @@ GUARD_POLICY_REASON=""
 if [[ "$NO_GUARD" == true ]]; then
   GUARD_POLICY=disabled
   GUARD_POLICY_REASON="--no-guard"
-elif [[ "$(saved_guard_policy)" == disabled ]]; then
+elif saved_guard_policy; [[ "$SAVED_GUARD_POLICY" == disabled ]]; then
   GUARD_POLICY=disabled
-  GUARD_POLICY_REASON="saved in .claude/skills/repo/install-metadata.json"
+  _spf="${SAVED_GUARD_POLICY_FILE:-$TARGET/.claude/skills/repo/install-metadata.json}"
+  GUARD_POLICY_REASON="saved in ${_spf#"$TARGET"/}"
+fi
+
+# --link: the consumer-side half of linked mode (L3, L5, L7, L8). Dispatched
+# here, after the shared preamble (target resolved, pins loaded, guard policy
+# resolved from either metadata home) and before any copy-mode enumeration, so
+# nothing below can write a copied payload into a consumer being linked.
+if [[ "$LINK" == true ]]; then
+  link_mode
 fi
 
 # Codex-side destinations. Declared here, next to the Claude-side constants and
@@ -369,7 +1424,11 @@ CODEX_SKILL_MD="$CODEX_SKILL_DIR/SKILL.md"
 # same-named directory here may legitimately be someone else's hand-authored
 # skill. Prove ownership via the marker before writing over it.
 codex_target_is_foreign() {
-  [[ -f "$CODEX_SKILL_MD" ]] && ! codex_skill_is_managed "$CODEX_SKILL_MD"
+  if [[ -L "$CODEX_SKILL_DIR" ]]; then
+    ! linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null
+  else
+    [[ -f "$CODEX_SKILL_MD" ]] && ! codex_skill_is_managed "$CODEX_SKILL_MD"
+  fi
 }
 
 report_legacy_reference() {
@@ -401,6 +1460,9 @@ if [[ "$DRY_RUN" == true ]]; then
   [[ "$DEV" == true ]] && echo "Dev mode: files below are symlinks into $SOURCE_ROOT"
   echo "Template identity: {{REPO_OWNER}}=$REPO_OWNER {{REPO_NAME}}=$REPO_NAME"
   echo "Would write:"
+  if [[ "$TARGET_IS_LINKED" == true ]]; then
+    echo "  (switching linked → copy: removes the symlinks .claude/commands/repo, .claude/skills/repo, $CODEX_SKILL_REL, the .repo/install-metadata.json linked metadata and the linked settings.json entries)"
+  fi
   echo "  $TARGET/.claude/skills/repo/SKILL.md"
   echo "  $TARGET/.claude/skills/repo/install-metadata.json"
   echo "  $TARGET/.claude/skills/repo/.install-local.json (machine-local, gitignored)"
@@ -477,6 +1539,14 @@ fi
 
 confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
 
+# Linked -> copy switch (L7, repo#880): before anything is written, take out
+# the links (as links — the link root is never touched), the linked metadata
+# and the linked wiring, so the copy flow below leaves no mix of copied and
+# linked payload behind.
+if [[ "$TARGET_IS_LINKED" == true ]]; then
+  linked_to_copy_switch
+fi
+
 # Clear retired paths before replacing payload files or stamping the new version.
 for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
   retired_path_is_codex "$_retired_rel" && continue
@@ -513,8 +1583,17 @@ done <<<"$_retired_output"
 # on which writer ran is the bug this list exists to fix (repo#511).
 INSTALL_FILE_SKIPPED=false
 install_file() {  # <source-abs> <dest-abs> <label>
-  local rel="${2#"$TARGET"/}"
+  local rel="${2#"$TARGET"/}" _d
   INSTALL_FILE_SKIPPED=false
+  # Copy mode must never write THROUGH a link: a symlinked parent between the
+  # target and the destination leads into a shared version tree (L1, L4).
+  _d="$(dirname "$2")"
+  while [[ "$_d" != "$TARGET" && "$_d" == "$TARGET"/* ]]; do
+    if [[ -L "$_d" ]]; then
+      error "refusing to write $rel: ${_d#"$TARGET"/} is a symlink (a linked install?). Writing through it would modify the shared link-root tree. Remove the link or re-run so the linked-to-copy switch can."
+    fi
+    _d="$(dirname "$_d")"
+  done
   if resync_ignore_is_pinned "$rel"; then
     INSTALL_FILE_SKIPPED=true
     if [[ -e "$2" || -L "$2" ]]; then
@@ -645,10 +1724,16 @@ unwire_own_guard() {
 # truncate the consumer's settings. Existing SessionStart entries — hand-authored
 # or another tool's — are appended to, never replaced.
 merge_settings_sessionstart_hook() {
-  local settings="$SETTINGS_JSON" cmd="$SESSIONSTART_HOOK_CMD" tmp sources_json
+  local settings="$SETTINGS_JSON" cmd="$SESSIONSTART_HOOK_CMD" tmp sources_json flags rewrote complete
   # Absolute spelling of the same script (a harness or agent may have expanded
-  # ${CLAUDE_PROJECT_DIR}); equivalent to $cmd, so never wired twice or "foreign".
-  local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL"
+  # ${CLAUDE_PROJECT_DIR}): ours, so never "foreign" and never wired twice — but
+  # not "already wired" either. It is rewritten to $canon below, because a hook
+  # command is run by a shell and the absolute text is shell text the moment it
+  # is saved: a checkout named `Budget $5` loses the `$5` to parameter expansion
+  # even inside double quotes, and an unquoted ${CLAUDE_PROJECT_DIR} is split at
+  # a space in the checkout path. Only $canon — $cmd in double quotes —
+  # survives both (repo#971).
+  local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" canon="\"$cmd\""
   sources_json="$(jq -nc '$ARGS.positional' --args "${SESSIONSTART_SOURCES[@]}")"
   [[ -f "$settings" ]] || echo '{}' >"$settings"
 
@@ -657,13 +1742,13 @@ merge_settings_sessionstart_hook() {
     return
   fi
 
-  # Idempotent re-install: our exact command is already present under EVERY
-  # source matcher we manage (a partial wiring falls through and is completed).
-  # is_ours accepts the bare and the double-quoted form of BOTH spellings.
+  # Each managed matcher needs a variable command across its groups, and
+  # every owned absolute command still needs migration, even beside a variable one.
   if jq -e --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
         (.hooks.SessionStart // []) as $ss |
-        ($sources | all(. as $m | $ss | any(.[]?;
-          (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))))))
+        ($sources | all(. as $m |
+          [$ss[]? | select(.matcher == $m) | .hooks[]?] |
+          any(.[]; is_ours($c)) and all(.[]; is_ours($abs) | not)))
       ' "$settings" >/dev/null 2>&1; then
     info "SessionStart handoff hook already wired in .claude/settings.json (no change)"
     return
@@ -680,21 +1765,42 @@ merge_settings_sessionstart_hook() {
     return
   fi
 
+  # What this run changes, for the report below — [rewrote complete]: whether
+  # an absolute entry (bare or double-quoted) under a matcher we manage is
+  # rewritten, and whether every matcher we manage already carries our command
+  # in some spelling (so nothing is being added).
+  flags="$(jq -r --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+        (.hooks.SessionStart // []) as $ss |
+        [ ($ss | any(.[]?;
+             . as $e | (($sources | index($e.matcher)) != null)
+                      and ((.hooks // []) | any(.[]?; is_ours($abs))))),
+          ($sources | all(. as $m | $ss | any(.[]?;
+             (.matcher == $m) and ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))))) ]
+        | @tsv
+      ' "$settings" 2>/dev/null || printf 'false\tfalse')"
+  IFS=$'\t' read -r rewrote complete <<<"$flags"
+
   tmp="$(mktemp)"
-  if jq --arg c "$cmd" --arg abs "$abs" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+  if jq --arg c "$cmd" --arg abs "$abs" --arg canon "$canon" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+        def groups($m): .[] | select(.matcher == $m);
+        {type: "command", command: $c} as $hook |
         .hooks //= {} |
         .hooks.SessionStart //= [] |
-        reduce ($sources[]) as $m (.;
-          if (.hooks.SessionStart | any(.[]?; .matcher == $m))
-          then .hooks.SessionStart |= map(
-            if (.matcher == $m) and (((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs))) | not)
-            then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
-            else . end)
-          else .hooks.SessionStart += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
+        .hooks.SessionStart |= reduce $sources[] as $m (.;
+          (groups($m) | .hooks[]? | select(is_ours($abs)) | .command) = $canon |
+          if any(groups($m) | .hooks[]?; is_ours($c)) then .
+          elif any(groups($m); true) then
+            (first(groups($m)) | .hooks) |= ((. // []) + [$hook])
+          else . + [{matcher: $m, hooks: [$hook]}]
           end)
       ' "$settings" >"$tmp"; then
     mv "$tmp" "$settings"
-    success "Wired SessionStart handoff hook into .claude/settings.json"
+    if [[ "$complete" != true ]]; then
+      success "Wired SessionStart handoff hook into .claude/settings.json"
+    fi
+    if [[ "$rewrote" == true ]]; then
+      success "Replaced the absolute SessionStart handoff hook command with $canon in .claude/settings.json"
+    fi
   else
     rm -f "$tmp"
     warning "Failed to update $settings — left unchanged"
@@ -1125,6 +2231,12 @@ else
       fi
     fi
   fi
+fi
+
+# The copy payload is installed again. Its ordinary uninstall policy applies.
+if linked_uninstall_receipt_present "$TARGET"; then
+  rm -f -- "$TARGET/$LINKED_UNINSTALL_RECEIPT"
+  rmdir "$TARGET/.repo" 2>/dev/null || true
 fi
 
 # 4. CLAUDE.md block (replace existing block in place, else append).
