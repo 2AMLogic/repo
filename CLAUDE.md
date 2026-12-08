@@ -42,3 +42,11 @@ loom#5874), scoped to this repo's actual installed surface since it has no
 `defaults/` tree. This check is a visible, non-required status — see the
 comment above the `test` job in `.github/workflows/ci.yml` for why (issue
 #73) — so a red run is a strong signal to fix, not a hard merge block.
+
+## CI red with no job to name (`startup_failure`)
+
+When a Judge meets a red Actions run that created no job, or zero check-runs at
+a PR head, follow [`docs/ci-startup-failure.md`](docs/ci-startup-failure.md)
+before the generic CI-red or pending procedure. It holds the only sufficient
+confirmation of a startup failure, the one bounded whole-run rerun, and the
+operator handoff for a refusal.
