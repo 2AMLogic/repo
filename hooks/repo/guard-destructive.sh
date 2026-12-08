@@ -52,6 +52,9 @@
 #   guards.forceScope            REPO_FORCE_SCOPE               LOOM_FORCE_SCOPE               all
 #   guards.primaryCheckoutMutation REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION on (Loom step only; inert outside Loom)
 #   guards.gitReadTree           REPO_GUARD_GIT_READ_TREE       LOOM_GUARD_GIT_READ_TREE       ask
+#   guards.engine                REPO_GUARD_ENGINE              —                              bash (rust|shadow: see ENGINE SWITCH)
+#   (loom-guard binary path)     REPO_GUARD_BIN                 —                              <skill>/bin/loom-guard, then PATH
+#   (loom-guard time limit, s)   REPO_GUARD_BIN_TIMEOUT         —                              2
 #   (default-branch seam)        REPO_DEFAULT_BRANCH            LOOM_DEFAULT_BRANCH            resolved from git
 #   worktree.root (config key)   —                              LOOM_WORKTREE_ROOT             <repo>/.loom/worktrees
 #
@@ -423,6 +426,133 @@ _fastpath_tiered_get_array() {
     done
     return 0
 }
+
+# =============================================================================
+# ENGINE SWITCH (2AMLogic/loom#17177) — which implementation answers this call.
+#
+#   guards.engine / REPO_GUARD_ENGINE   bash (default) | rust | shadow
+#     rust    the loom-guard binary's answer is the answer.
+#     shadow  this bash guard answers, in-process, with nothing waiting on the
+#             binary. A detached job runs the binary and a second copy of this
+#             guard, and appends each verdict disagreement to guard-shadow.log
+#             beside the decision log: the verdict pair and the sha256 of the
+#             command, never its text. Off-by-default decision logging does
+#             not gate it.
+#   Binary: the first executable of REPO_GUARD_BIN, <skill>/bin/loom-guard
+#   (install.sh --guard-engine=rust) and loom-guard on PATH.
+#   Time limit: REPO_GUARD_BIN_TIMEOUT seconds (whole number, default 2).
+#
+# The binary fails when it exits non-zero, runs past the limit, or prints
+# anything but nothing (allow) or decision JSON whose permissionDecision is
+# ask or deny. A failure is logged to hook-errors.log and this bash guard
+# answers (shadow records it as rust "error"): bash stays authoritative until
+# the Rust guard passes shadow mode. With the env unset, the config read is a
+# builtin scan of the same tiers the fast path reads; jq runs only when a tier
+# mentions "engine", so the default path forks nothing new.
+# =============================================================================
+GUARD_ENGINE="${REPO_GUARD_ENGINE:-}"
+if [[ -z "$GUARD_ENGINE" ]]; then
+    fastpath_config_root >/dev/null
+    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
+        [[ -n "$_FASTPATH_CFG_ROOT" && -f "$_ge_cfg" ]] || continue
+        _ge_text=""
+        { IFS= read -r -d '' _ge_text <"$_ge_cfg"; } 2>/dev/null || true
+        if [[ "$_ge_text" == *'"engine"'* ]]; then
+            GUARD_ENGINE=$(_fastpath_tiered_get engine) || GUARD_ENGINE=""
+            break
+        fi
+    done
+fi
+
+# _ge_run <bin> — run the binary on $INPUT under the time limit. Sets _ge_out
+# to its validated output and _ge_err to "" on success, else to why it failed.
+# The limit is perl's alarm, which survives the exec (perl ships with macOS and
+# is essential on Ubuntu), else a background watchdog; both work on bash 3.2.
+# Output goes to a temp file, not a pipe, so a child the binary leaves behind
+# cannot hold this hook open past the limit.
+_ge_run() {
+    local bin="$1" limit="${REPO_GUARD_BIN_TIMEOUT:-2}" rc=0 tmp pid wd
+    _ge_out=""; _ge_err=""
+    [[ "$limit" =~ ^[1-9][0-9]*$ ]] || limit=2
+    tmp=$(mktemp "${TMPDIR:-/tmp}/loom-guard.XXXXXX" 2>/dev/null) || tmp=""
+    if [[ -z "$tmp" ]]; then
+        _ge_err="could not create a temp file"
+    elif command -v perl >/dev/null 2>&1; then
+        # The group's stderr also swallows bash's own "Alarm clock" notice.
+        { perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' "$limit" "$bin" <<<"$INPUT" >"$tmp"; } 2>/dev/null || rc=$?
+    else
+        "$bin" <<<"$INPUT" >"$tmp" 2>/dev/null &
+        pid=$!
+        ( sleep "$limit"; kill -ALRM "$pid" ) </dev/null >/dev/null 2>&1 &
+        wd=$!
+        { wait "$pid"; } 2>/dev/null || rc=$?
+        kill "$wd" 2>/dev/null || true
+    fi
+    if [[ -n "$tmp" ]]; then
+        _ge_out=$(cat "$tmp" 2>/dev/null) || _ge_out=""
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    if [[ -n "$_ge_err" ]]; then
+        :
+    elif [[ "$rc" -eq 142 ]]; then
+        _ge_err="timed out after ${limit}s"
+    elif [[ "$rc" -ne 0 ]]; then
+        _ge_err="exited $rc"
+    elif [[ -n "$_ge_out" ]] && ! jq -e '.hookSpecificOutput.permissionDecision | (. == "ask" or . == "deny")' <<<"$_ge_out" >/dev/null 2>&1; then
+        _ge_err="printed output that is not ask/deny decision JSON"
+    fi
+    if [[ -n "$_ge_err" ]]; then
+        _ge_out=""
+        log_hook_error "loom-guard ($bin) $_ge_err; the bash guard answered"
+    fi
+    return 0
+}
+
+# _ge_shadow <bin> — the detached shadow comparison (see the header above).
+_ge_shadow() {
+    local bash_out vb vr sha line log
+    _ge_run "$1"
+    bash_out=$(REPO_GUARD_ENGINE=bash "${BASH:-bash}" "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" <<<"$INPUT" 2>/dev/null) || bash_out=""
+    vb=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$bash_out" 2>/dev/null) || vb=""
+    vr=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$_ge_out" 2>/dev/null) || vr=""
+    [[ -z "$_ge_err" ]] || vr="error"
+    [[ "${vb:-allow}" != "${vr:-allow}" ]] || return 0
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha=$(printf '%s' "$COMMAND" | sha256sum 2>/dev/null) || sha=""
+    else
+        sha=$(printf '%s' "$COMMAND" | shasum -a 256 2>/dev/null) || sha=""
+    fi
+    log="${DECISION_LOG%/*}/guard-shadow.log"
+    line=$(jq -cn --arg ts "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)" \
+        --arg bash "${vb:-allow}" --arg rust "${vr:-allow}" --arg sha "${sha%% *}" \
+        '{ts:$ts, bash:$bash, rust:$rust, command_sha256:$sha}' 2>/dev/null) || line=""
+    [[ -n "$line" ]] || return 0
+    ensure_log_dir "$log"
+    { printf '%s\n' "$line" >>"$log"; } 2>/dev/null || true
+    return 0
+}
+
+if [[ "$GUARD_ENGINE" == rust || "$GUARD_ENGINE" == shadow ]]; then
+    _ge_bin=""
+    for _ge_try in "${REPO_GUARD_BIN:-}" "$SCRIPT_DIR/../bin/loom-guard"; do
+        if [[ -n "$_ge_try" && -f "$_ge_try" && -x "$_ge_try" ]]; then _ge_bin="$_ge_try"; break; fi
+    done
+    if [[ -z "$_ge_bin" ]]; then
+        _ge_try=$(command -v loom-guard 2>/dev/null) || _ge_try=""
+        if [[ -n "$_ge_try" && -f "$_ge_try" && -x "$_ge_try" ]]; then _ge_bin="$_ge_try"; fi
+    fi
+    if [[ -n "$_ge_bin" && "$GUARD_ENGINE" == rust ]]; then
+        _ge_run "$_ge_bin"
+        if [[ -z "$_ge_err" ]]; then
+            if [[ -n "$_ge_out" ]]; then printf '%s\n' "$_ge_out"; fi
+            exit 0
+        fi
+    elif [[ -n "$_ge_bin" ]]; then
+        # Detached, with every stream off the hook's pipes, so the bash answer
+        # below never waits on it.
+        ( trap - ERR; _ge_shadow "$_ge_bin" ) </dev/null >/dev/null 2>&1 &
+    fi
+fi
 
 # Resolve the fast-path toggle (config + env), cached. Default true. Only ever
 # called after structural admission has already passed, so the jq read stays off
@@ -7792,6 +7922,22 @@ mark_expandable_dollars() {
 }
 
 # =============================================================================
+# mark_shell_expansions() — mark_expandable_dollars() plus the EXPANDABLE
+# BACKTICK (#1087). A legacy `` `…` `` command substitution is an expansion
+# like any `$…` reference — its output can BE the whole path, an absolute one
+# into the main checkout included — but carries no `$` for the write-
+# confinement block to key on, so a target rooted at one reached the
+# relative-path resolution below as if it were a literal. Same SOH marker,
+# same single scanner, so backticks and `$` get one definition of "what the
+# shell would expand". Used only by the write-confinement block; every other
+# consumer of the marked shape keeps mark_expandable_dollars().
+# =============================================================================
+mark_shell_expansions() {
+    _scan_token_quoting "$1" $'\001' $'\001'
+    _MARKED_TOKEN="$_SCANNED_TOKEN"
+}
+
+# =============================================================================
 # strip_target_quoting() — shell-accurate quote removal + backslash
 # unescaping for the write-confinement absolute/relative classification
 # (#4926).
@@ -7901,7 +8047,9 @@ resolve_stash_cwd() {
             if (flow_begin(SK[i], seg)) curcwd = UNK
             kb = FL_EFF
             if (seg == "") continue
-            flow_track(seg)
+            # repo#1048 review: a Q fragment is the tail of a quoted word, so a
+            # `case`/`if`/`{` in it is text, not control flow.
+            if (SK[i] != "Q") flow_track(seg)
             # Mask whitespace INSIDE quoted spans before tokenizing (repo#194
             # review). Splitting on raw whitespace shreds a quoted path that
             # contains a space, so a -C or cd argument like "/main dir" became
@@ -7940,7 +8088,7 @@ resolve_stash_cwd() {
             # (they are prefixed with the sentinel, which the caller detects).
             # repo#1048: a Q segment begins inside an open quoted span and has
             # no command position to classify.
-            cdk = (SK[i] == "Q") ? "" : cd_seg_class(seg)
+            cdk = (SK[i] == "Q") ? q_seg_class(seg) : cd_seg_class(seg)
             if (cdk == "unknown") { flow_cd(kb, ""); curcwd = UNK; continue }
             if (cdk == "cd") {
                 if (flow_cd(kb, flow_next_kind(SK, i, n))) { curcwd = UNK; continue }
@@ -8077,10 +8225,14 @@ strip_target_quoting() {
 
 # =============================================================================
 # _scan_token_quoting() — the single shell-accurate quote-removal /
-# backslash-unescaping pass shared by the two helpers above.
+# backslash-unescaping pass shared by the helpers above.
 #
 #   $1  raw token (quote characters preserved verbatim, per qsplit's contract)
 #   $2  text substituted for each EXPANDABLE `$`; empty keeps the `$` literal
+#   $3  text substituted for each EXPANDABLE backtick (a command substitution
+#       opens or closes wherever the shell expands one: unquoted or inside
+#       double quotes, never single-quoted or backslash-escaped); empty keeps
+#       the backtick literal
 #
 # Sets _SCANNED_TOKEN. Returns 0 when every quote was closed, 1 when the token
 # ended inside an unterminated quote (callers decide the fallback; no caller
@@ -8088,7 +8240,7 @@ strip_target_quoting() {
 # =============================================================================
 _SCANNED_TOKEN=""
 _scan_token_quoting() {
-    local tok="$1" dollar="$2"
+    local tok="$1" dollar="$2" btick="${3:-}"
     # Named _stq_out (not "out") to avoid colliding, in shellcheck's
     # cross-function SC2178/SC2179 heuristic, with the unrelated `local -a
     # out=()` ARRAY in normalize_abs_path() elsewhere in this file — two
@@ -8116,6 +8268,8 @@ _scan_token_quoting() {
                 [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
             '$')
                 if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
+            '`')
+                if [[ -n "$btick" ]]; then _stq_out+="$btick"; else _stq_out+="$c"; fi ;;
             *)
                 _stq_out+="$c" ;;
         esac
@@ -8652,6 +8806,43 @@ function cd_seg_class(mseg,   off, cm, j) {
     for (j = 1; j <= cm; j++) CT[j] = cmdw_unmask(CT[j])
     return cd_word_class(CT, cm, 1)
 }
+# q_seg_class(mseg) -- repo#1048 review. A segment qsplit() reports as kind Q
+# begins INSIDE an open double-quoted span, so its first word is the tail of
+# a word, not a command word. But that word may be a leading assignment
+# (`A="$(d) ; x" cd dir`): after the closing quote bash still looks for the
+# command, so the words that follow the tail can hold a real `cd`. Skip the
+# tail (through the closing quote and the rest of that word) and classify
+# what follows. Nothing after it, or only a redirection, is no command word.
+# The tail cannot be told from an ARGUMENT (`echo "$(d) ; x" cd dir` runs no
+# cd), so any command word that is not provably harmless stays "unknown"
+# rather than "cd": the cwd is dropped, never guessed. "" = nothing to track.
+function q_seg_class(mseg,   i, n, c, rest, w, k) {
+    # The callers hand over a whitespace-MASKED segment, and mask_ws() reads the
+    # closing quote of this fragment as an opener: undo the mask first.
+    mseg = cmdw_unmask(mseg)
+    n = length(mseg)
+    for (i = 1; i <= n; i++) {
+        c = substr(mseg, i, 1)
+        if (c == "\\") { i++; continue }
+        if (c == sprintf("%c", 34)) break
+    }
+    if (i > n) return ""
+    for (i = i + 1; i <= n; i++) if (substr(mseg, i, 1) ~ /[ \t]/) break
+    rest = substr(mseg, i)
+    sub(/^[ \t]+/, "", rest)
+    if (rest == "" || rest ~ /^[0-9]*[<>&]/) return ""
+    if (rest ~ /^["\047]/) {
+        # A quoted word: most often the next argument (`echo "$(d) ; x" "$(d)
+        # ; y"`), whose own cut is the next Q fragment. Only a quoted spelling
+        # of a word that can move the cwd or run one stays unknown.
+        w = rest
+        sub(/[ \t].*$/, "", w)
+        gsub(/["\047\\]/, "", w)
+        return (w ~ /^(cd|pushd|popd|builtin|command|exec|eval|source|\.)$/) ? "unknown" : ""
+    }
+    k = cd_seg_class(rest)
+    return (k == "") ? "" : "unknown"
+}
 # ---- shell word splitting + static path decoding for git -C (repo#608) ----
 # shell_words(s, W) -- split one segment into shell WORDS the way bash
 # delimits them, keeping each word RAW (quotes and backslashes intact) in
@@ -8963,7 +9154,11 @@ cmd_has_unproven_cwd_change() {
             seg = flow_unmark(segs[i])
             # repo#1048: a segment cut off inside an open quoted span has no
             # command position (qsplit() reports the cut as kind Q).
-            if (FL_KIND == "Q") continue
+            if (FL_KIND == "Q") {
+                sub(/^[ \t]+/, "", seg)
+                if (q_seg_class(seg) == "unknown") return 1
+                continue
+            }
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
@@ -11797,7 +11992,9 @@ extract_write_targets() {
             }
             kb = FL_EFF
             if (seg == "") continue
-            flow_track(seg)
+            # repo#1048 review: a Q fragment is the tail of a quoted word, so a
+            # `case`/`if`/`{` in it is text, not control flow.
+            if (SK[i] != "Q") flow_track(seg)
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
@@ -11809,7 +12006,7 @@ extract_write_targets() {
             # tail of a word the previous segment opened (` x" `), which the
             # recognizer can only report as unknown. The write idioms of the
             # segment are still scanned below.
-            cdk = (SK[i] == "Q") ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            cdk = (SK[i] == "Q") ? q_seg_class(substr(wsegs[i], origlen - length(seg) + 1)) : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CDW_ARG : ""
 
@@ -13243,7 +13440,7 @@ if worktree_isolation_guard_enabled && \
         # keep their existing treatment.
         # -------------------------------------------------------------
         if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
-            mark_expandable_dollars "$_wtarget"
+            mark_shell_expansions "$_wtarget"
             if [[ "$_MARKED_TOKEN" != $'\001'* ]]; then
                 _wclassify="$_wtarget"
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
@@ -13314,8 +13511,8 @@ if worktree_isolation_guard_enabled && \
         # block, it only fires when a managed worktree actually exists for
         # this repo (_wt_isolation_in_play).
         # -------------------------------------------------------------
-        if [[ "$_wtarget" == *'$'* || "$_wcwd" == *'$'* ]]; then
-            mark_expandable_dollars "$_wtarget"
+        if [[ "$_wtarget$_wcwd" == *'$'* || "$_wtarget$_wcwd" == *'`'* ]]; then
+            mark_shell_expansions "$_wtarget"
             _wmarked="$_MARKED_TOKEN"
             # The cwd itself can carry the unexpanded `$` instead of the
             # target (`cd $A && echo x > f.sh` — extract_write_targets threads
@@ -13324,7 +13521,7 @@ if worktree_isolation_guard_enabled && \
             # marks to itself, leaving every existing case byte-identical.
             _wmarkedcwd=""
             if [[ -n "$_wcwd" ]]; then
-                mark_expandable_dollars "$_wcwd"
+                mark_shell_expansions "$_wcwd"
                 _wmarkedcwd="$_MARKED_TOKEN"
             fi
             if [[ "$_wmarked" == *$'\001'* || ( "$_wmarked" != /* && "$_wmarkedcwd" == *$'\001'* ) ]]; then
