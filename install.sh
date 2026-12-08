@@ -245,6 +245,13 @@ linked_payload_specs() {
   printf 'scripts/repo/repo-org-policy.py\tskills/repo/scripts/repo-org-policy.py\t1\n'
   printf 'scripts/repo/repo-optimize-ci.py\tskills/repo/scripts/repo-optimize-ci.py\t1\n'
   printf 'scripts/repo/resync-installed.sh\tskills/repo/scripts/resync-installed.sh\t1\n'
+  # The progressive-disclosure appendices the command files point at (#1144):
+  # copy mode installs skills/repo/references/*.md, so a version tree must too.
+  local ref
+  for ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    [[ -f "$ref" ]] || continue
+    printf 'skills/repo/references/%s\tskills/repo/references/%s\t0\n' "${ref##*/}" "${ref##*/}"
+  done
 }
 
 # --- host side (--host) ------------------------------------------------------
@@ -274,6 +281,7 @@ host_render_into() {
 host_stage_tree() {
   local dest="$1" src_rel tree_rel is_exec cmd verb commands name
   mkdir -p "$dest/commands/repo" "$dest/skills/repo/hooks" "$dest/skills/repo/scripts" \
+           "$dest/skills/repo/references" \
            "$dest/hooks" "$dest/codex-skills/$CODEX_SKILL_SLUG"
   printf '%s\n' "$VERSION" >"$dest/VERSION"
   printf '%s\n' "$REPO_SKILLS_LINKED_LAYOUT_VERSION" >"$dest/layout_version"
@@ -764,7 +772,7 @@ linked_foreign_files() {
     f="${f#./}"
     if [[ -d "$dir/$f" && ! -L "$dir/$f" ]]; then
       case "$rel/$f" in
-        .claude/skills/repo/hooks|.claude/skills/repo/scripts|.claude/skills/repo/logs|.claude/skills/repo/logs/*|"$CODEX_SKILL_REL/references") continue ;;
+        .claude/skills/repo/hooks|.claude/skills/repo/scripts|.claude/skills/repo/references|.claude/skills/repo/logs|.claude/skills/repo/logs/*|"$CODEX_SKILL_REL/references") continue ;;
       esac
     elif [[ -f "$dir/$f" || -L "$dir/$f" ]]; then
       if retired_historical_source_rel "$rel/$f" >/dev/null; then
@@ -777,6 +785,8 @@ linked_foreign_files() {
         .claude/skills/repo)
           case "$f" in
             SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
+            references/*.md)
+              [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/skills/repo/references/${f#references/}" ]] && continue ;;
           esac ;;
         "$CODEX_SKILL_REL")
           case "$f" in
