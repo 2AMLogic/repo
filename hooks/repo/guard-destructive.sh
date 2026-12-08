@@ -9242,9 +9242,52 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # This is scoped ONLY to extract_write_targets() -- qsplit() itself (and its
 # verbatim-quote-preservation contract depended on by extract_rm_targets() /
 # parse_force_ops()) is untouched.
+#
+# BRACED PARAMETER EXPANSIONS (repo#1125). Quotes are not the only place bash
+# keeps one word across whitespace. Inside an unquoted `${ … }` the whitespace
+# belongs to the expansion -- the subscript of `${A[0 + 0]}` is an arithmetic
+# expression -- so `cp /tmp/src.txt ${A[0 + 0]}/e.sh` hands `cp` the single
+# destination `<main>/e.sh`. With only quotes masked, that word reached the
+# cp/mv scan as `${A[0`, `+` and `0]}/e.sh`; the scan judges its LAST operand,
+# found a relative path in the cwd and allowed the write. In the UNQUOTED
+# state (mode 0, outside a backtick body) an unescaped `${` now opens a brace
+# span and the next unescaped `}` closes it, nesting counted; a space or tab
+# inside a span is masked exactly like quoted whitespace. Nothing is expanded:
+# the destination reaches the classifier as ONE token and is judged by the
+# unresolved-`$` rules, which deny it with the same
+# `worktree-write-confinement-unresolved-var` tag `${A[0]}` and
+# `"${A[0 + 0]}"` already received.
+#
+# Escape and quote parity with the rest of this function: `\${` is literal
+# (`\${A[0 + 0]}/e.sh` is three words to bash and stays three tokens), a
+# single-quoted `${` is data (mode 1), and a span opened inside double quotes
+# is not counted, because mode 2 already masks its whitespace. The counter
+# closes at the first unescaped `}` outside quotes and backticks, so where it
+# disagrees with bash it closes EARLY -- a `}` inside a nested `$( … )`, the
+# #1099 shape -- and the bytes after it stay split exactly as before.
+#
+# A QUOTE OR BACKTICK INSIDE A SPAN ENDS ITS TRACKING. This scan pairs those
+# two characters imperfectly: it does not see a backtick inside double quotes,
+# which bash does, so after one its quote and backtick state can disagree with
+# bash for the rest of the string. A span kept open across such a point
+# outlives the word bash ended, and masking from there merges the operand that
+# follows into the braced one. Measured on a first cut of this change without
+# the rule: `cd <out>; cp /tmp/src.txt x${Y:-"a`b" c` d"} <main>/e.sh`, which
+# bash runs as a copy to <main>/e.sh and the unmodified guard denies, was
+# ALLOWED once <out> lay outside the protected area, because the merged
+# destination had only <out> as its known prefix. Dropping the tracking at the
+# quote or backtick gives those bytes the split they always had, and nothing is
+# masked while the backtick flag is set. An UNCLOSED `${` (including one that
+# a segment separator qsplit() does not know sits inside the braces cut off)
+# masks to the end of the string; bash rejects the truly unclosed form, and a
+# merged tail still carries its `${` into the unresolved-`$` rules.
+# resolve_stash_cwd() and cmd_has_unproven_cwd_change() share this function for
+# cd / `git -C` arguments and command words: a braced operand that used to
+# shred those scans into fragments now reaches them as one token, which they
+# treat like any other `$`-bearing argument.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
+function mask_ws(s,   out, n, i, c, mode, backtick, braced, SQ, DQ, SPMASK, TABMASK) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
@@ -9253,19 +9296,35 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
     n = length(s)
     i = 1
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    braced = 0 # open ${ ... } parameter expansions (repo#1125)
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
             if (c == "`" && !bs_escaped(s, i)) {
-                backtick = !backtick; out = out c; i++; continue
+                backtick = !backtick; braced = 0; out = out c; i++; continue
             }
             if (backtick) {
                 out = out c
                 i++; continue
             }
             # An escaped quote is literal text, not an opener (#548).
-            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
-            if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
+            if (c == SQ && !bs_escaped(s, i)) { mode = 1; braced = 0; out = out c; i++; continue }
+            if (c == DQ && !bs_escaped(s, i)) { mode = 2; braced = 0; out = out c; i++; continue }
+            # repo#1125: an unescaped ${ opens a parameter expansion and the
+            # next unescaped } closes it. bash keeps one word across the
+            # whitespace inside, so it is masked like quoted whitespace.
+            # Nothing is evaluated; nesting counts. Tracking lasts only while
+            # the span stays plain: a quote or backtick (handled above, where
+            # it already changes the quote state) ends it, so a span can never
+            # stay open across a word break this scan has mis-paired.
+            if (c == "$" && i < n && substr(s, i + 1, 1) == "{" && !bs_escaped(s, i)) {
+                braced++; out = out c; i++; continue
+            }
+            if (c == "}" && braced > 0 && !bs_escaped(s, i)) {
+                braced--; out = out c; i++; continue
+            }
+            if (braced > 0 && c == " ") { out = out SPMASK; i++; continue }
+            if (braced > 0 && c == "\t") { out = out TABMASK; i++; continue }
             out = out c
             i++
             continue
@@ -11126,7 +11185,8 @@ fi
 # a segment into tokens starts from plain whitespace splitting. Unlike those
 # two, a QUOTED argument containing a literal space is NOT mis-split here: the
 # split runs against mask_ws()'s output (#4934), which replaces whitespace
-# INSIDE a quoted span with a non-whitespace placeholder before
+# INSIDE a quoted span -- or inside an unquoted braced parameter expansion
+# such as `${A[0 + 0]}` (repo#1125) -- with a non-whitespace placeholder before
 # `split(seg, toks, /[ \t]+/)` runs, so a quoted path with an embedded space
 # (e.g. `echo x > '/main/checkout/evil file.sh'`) yields exactly ONE token —
 # unmask_ws() restores the real whitespace bytes in that token afterward. The

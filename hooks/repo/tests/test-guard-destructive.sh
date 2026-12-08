@@ -4889,6 +4889,49 @@ assert_deny_tag 'write-confinement (#293/#582): $(mktemp -d) target rebound afte
 tmp=\$(mktemp -d); tmp=\"\$(pwd)\"; cp rtl/generated.v \"\$tmp/\"" "$WTC_WT" \
     "worktree-write-confinement-unresolved-var"
 
+# ---- repo#1125: a destination word cut by whitespace INSIDE a braced
+# ---- parameter expansion. bash keeps `${A[0 + 0]}/e.sh` ONE word (the spaces
+# ---- sit in the subscript expression, not between words), so `cp` receives
+# ---- `<main>/e.sh`. mask_ws() masked whitespace only inside quotes, so the
+# ---- tokenizer split the word into `${A[0`, `+` and `0]}/e.sh`; the cp/mv
+# ---- scan judges its LAST operand and allowed the write on the trailing
+# ---- fragment, a relative path in the cwd. The word now reaches the
+# ---- classifier whole and takes the unresolved-variable denial. ----
+_1125_OUT=$(scratch_dir)
+_1125_TAB=$'\t'
+_1125_UV="worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1125): cp destination cut by a space inside ${A[0 + 0]} denies after a cd' \
+    "A=($WTC_MAIN); cd $_1125_OUT ; cp $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): cp destination cut by a space inside ${A[0 + 0]} denies from the worktree' \
+    "A=($WTC_MAIN); cp $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): mv destination cut by a space inside ${A[0 + 0]} denies after a cd' \
+    "A=($WTC_MAIN); cd $_1125_OUT ; mv $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): mv destination cut by a space inside ${A[0 + 0]} denies from the worktree' \
+    "A=($WTC_MAIN); mv $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a tab inside the subscript cuts the destination the same way' \
+    "A=($WTC_MAIN); cp $_1125_OUT/src.txt \${A[0$_1125_TAB+${_1125_TAB}0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a nested braced expansion keeps the destination whole' \
+    "A=($WTC_MAIN); cp $_1125_OUT/src.txt \${B:-\${A[0 + 0]}}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_allow_env 'write-confinement (#1125): the cut destination allows with REPO_GUARD_WORKTREE_ISOLATION=0' \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "A=($WTC_MAIN); cp $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT"
+# Controls: the verdicts these spellings already had.
+assert_deny_tag 'write-confinement (#1125): quoted "${A[0 + 0]}"/e.sh keeps its denial' \
+    "A=($WTC_MAIN); cd $_1125_OUT ; cp $_1125_OUT/src.txt \"\${A[0 + 0]}\"/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): no-space ${A[0]}/e.sh keeps its denial' \
+    "A=($WTC_MAIN); cd $_1125_OUT ; cp $_1125_OUT/src.txt \${A[0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): literal destination into the main checkout keeps the plain tag' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_allow 'write-confinement (#1125): literal destination inside the worktree allows' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt $WTC_WT/copy.txt" "$WTC_WT"
+# The span tracking ends at a quote or backtick, so it can never outlive the
+# word bash ended and merge the real destination into the braced operand.
+# bash hands cp two words in each: the expanded operand, then <main>/e.sh.
+assert_deny_tag 'write-confinement (#1125): a quote inside the braces ends the span, the literal destination is still judged' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt x\${Y:-\"a b\"} $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag 'write-confinement (#1125): a backtick inside double quotes inside the braces does not merge the real destination' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt x\${Y:-\"a\`b\" c\` d\"} $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+rm -rf "$_1125_OUT"
+
 # repo#597: a same-command `NAME=$(mktemp -d /tmp/<prefix>.XXXX)` (and the
 # `-t` / literal $TMPDIR-prefix forms) is as proven /tmp-rooted as the plain form.
 _U597="worktree-write-confinement-unresolved-var"
