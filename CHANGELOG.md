@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.28.5 (2026-12-08)
+## 0.29.1 (2026-12-08)
 
 - **The guard scans the flag that a literal `echo` substitution assembles, so `rm $(echo "-rf") /` and `git push $(echo "--force") origin main` get their plain forms' verdicts (#1038).** Bash runs `rm $(echo "-rf") /` exactly like `rm -rf /`, but the flag is never a word of the command text: the catastrophic patterns need `rm` next to `-rf`, and the force-operation parser needs a decodable `--force` word, so both saw nothing and the command was allowed, as were `git push $(echo "--force") origin main` and `git push origin main $(echo "--force")`. #72 closed the same gap in the command-word position; this is it one position to the right, in an operand. For the scan copies only, the guard now replaces a standalone unquoted `$(echo W)`, `$(echo 'W')` or `$(echo "W")` operand of a literal `rm` or `git push` segment with `W`, where `W` is one word of ASCII letters, digits, `_`, `.`, `/` or `-` and not an `echo` control option (`-n`, `-e`, `-E`), and reads that copy in addition to the ones it already scanned, so a verdict the original text triggers is kept. `rm $(echo "-rf") /` denies on the catastrophic tier like the same rm with `-rf` written out, `git push $(echo "--force") origin main` denies on that tier like the plain force push to origin main, and `git push origin main $(echo "--force")` asks like the same push with `--force` written after the refspec, an order no catastrophic pattern covers. Under the same configuration and working directory each assembled form returns the same decision and tier as its plain form. Nothing is evaluated. Any other body keeps the text and the verdict: `git commit -m "$(cat msg.txt)"` and `rm $(cat list.txt)` stay allowed, a `printf` substitution is never resolved (`git push $(printf 'x%s' --force) origin main` emits `x--force`, not the flag), and an echo-like expression inside echo data, a `--body` value, a comment or a quoted-delimiter heredoc body stays inert. Not covered, each still with its previous verdict: a quoted `"$(echo "-rf")"`, a backtick or `printf` body, a wrapper or global option before the command word (`sudo rm …`, `git -C x push …`), `git reset`, and the rm protected-path tier (`rm $(echo "-rf") /etc` is allowed where `rm -rf /etc` denies). 36 new cases in `test-guard-destructive.sh`; 22 failed against the unmodified guard and 14 are controls that give the same verdict against both.
+
+## 0.29.0 (2026-12-07)
+
+- **Linked install mode (`install.sh --host` / `install.sh --link`, `INSTALLER-CONTRACT.md` L1–L8, #880).** Adds machine-level immutable version trees with atomic channel switching (`--host`, `--activate`, `--list`, `--prune`), consumer symlink wiring (`--link`, fail-closed `hooks/repo/dispatch.sh`, `.repo/install-metadata.json`, `.repo/resync-ignore`), mode switching (`--link` / plain copy / `uninstall.sh`), and linked-mode `resync-installed.sh` layout checks.
 
 ## 0.28.4 (2026-12-08)
 
