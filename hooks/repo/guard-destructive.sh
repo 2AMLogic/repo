@@ -9552,15 +9552,23 @@ function unmask_ws(s) {
 # beginning on the line AFTER that; starting the masked range at the physical
 # opener line plus one blanked the write out of extract_write_targets() and
 # ALLOWED, from a managed worktree, what the same command on one physical line
-# denied. _hd_logical_line_end() below walks the opener with bash quoting
-# rules to find that boundary, and the terminator search starts there too: a
-# line the shell still parses as part of the opener command can never be the
-# delimiter line. Physical lines, their newlines and the gh_body start[]
-# offsets are untouched -- only the range that gets masked moves (it can only
-# SHRINK, never widen), so every offset-based caller is unaffected. NOT
-# tracked here: an unclosed `$( )`/backtick substitution on the opener line
-# also continues the command (#1148), an interpreter named on a
-# continuation line (#1113), and the same physical-line body start in
+# denied. The same holds when the quote was opened on an EARLIER physical
+# line: `X="abc` + newline + `def"; cat <<EOF "a` + newline + `b"; cp /tmp/x
+# <main>/e.sh` is one logical line whose opener sits on its second line, so
+# the boundary is found from the FIRST physical line of the logical line --
+# walked from the opener line alone, `def"` reads as opening a quote and the
+# scan stops one line early. mask_heredoc_bodies_selective() therefore tracks
+# where each logical line begins (LL_START) and _hd_logical_line_end() walks
+# it from there with bash quoting rules. The terminator search starts at the
+# same boundary: a line the shell still parses as part of the opener command
+# can never be the delimiter line. Physical lines, their newlines and the
+# gh_body start[] offsets are untouched -- only the range that gets masked
+# moves (it can only SHRINK, never widen), so every offset-based caller is
+# unaffected. NOT tracked here: an unclosed `$( )`/backtick substitution on
+# the opener line also continues the command (#1148), a heredoc whose
+# delimiter this pass does not recognize (its body is read as code, so a
+# quote in it can misplace the next logical-line start), an interpreter named
+# on a continuation line (#1113), and the same physical-line body start in
 # _sql_scan_mask_heredocs() (#1114).
 #
 # Deliberately narrow / best-effort, consistent with every other quote-
@@ -10053,8 +10061,12 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-# Index of the last physical line of the LOGICAL line beginning at lines[i]
-# (never past nl). Byte-wise, with bash quoting rules, from the opener line:
+# Index of the last physical line of the LOGICAL line that begins at lines[s]
+# (never past nl): the first physical line from s whose newline really ends
+# the command. lines[s] must BEGIN a logical line -- nothing continues into it
+# from lines[s-1] -- which mask_heredoc_bodies_selective() tracks (LL_START);
+# started from a line that merely CLOSES an earlier quote, this reads that
+# quote as opening one. Byte-wise, with bash quoting rules:
 #   * outside quotes a backslash escapes the next byte, so an ODD number of
 #     trailing backslashes escapes the NEWLINE and the command continues
 #     (#1080); an EVEN run is a literal backslash before a real newline;
@@ -10068,17 +10080,26 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
 #     escapes the next byte, so an escaped DQ never closes; a trailing
 #     backslash splices the line but leaves the quote open, so the command
 #     continues on that ground alone (#1115);
+#   * `$( ` opens a command substitution whose content bash parses with a
+#     FRESH quote state, nested inside double quotes too: in `X="abc` /
+#     `Y=$(cat <<EOF "a` only the quote the opener opened is open. The
+#     state is pushed and restored at the matching `)`. Other parens are only
+#     counted, and a `)` inside a quote opened within the substitution
+#     (`"$(echo "a)b")"`) closes nothing. An open substitution never
+#     continues the opener by itself: the body starts once the INNER logical
+#     line ends (#1148 covers the rest);
 #   * a `#` opening a word outside quotes starts a comment that runs to the
 #     physical newline: neither a quote nor a backslash inside it counts.
-# The scan starts at the opener line, so a line that CLOSES a quote opened on
-# an earlier line reads as opening one -- the body then starts late and more
-# text stays visible to the scan, never less.
-function _hd_logical_line_end(lines, i, nl,   j, line, n, k, c, d, qc, esc, cont, SQ, DQ) {
+function _hd_logical_line_end(lines, s, nl,   j, line, n, k, c, d, qc, esc, qd, cont, SQ, DQ, psq, psd, pd, x) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     qc = ""            # byte that closes the open quote, or "" outside quotes
     esc = 0            # 1 when a backslash escapes the next byte inside it
-    for (j = i; j < nl; j++) {
+    qd = 0             # paren depth at which the open double quote was opened
+    pd = 0             # open parens, innermost last: psq[pd] is "(" for a
+                       # plain one, else the quote state the substitution
+                       # interrupted, with its depth in psd[pd]
+    for (j = s; j < nl; j++) {
         line = lines[j]
         n = length(line)
         cont = 0       # set when a trailing backslash escapes this newline
@@ -10091,14 +10112,40 @@ function _hd_logical_line_end(lines, i, nl,   j, line, n, k, c, d, qc, esc, cont
                 k += 2
                 continue
             }
-            if (qc != "") {
-                if (c == qc) { qc = ""; esc = 0 }
+            if (qc == SQ) {
+                if (c == SQ) { qc = ""; esc = 0 }
+                k++
+                continue
+            }
+            if (qc == DQ) {
+                if (c == DQ) { qc = ""; esc = 0; k++; continue }
+                if (c == "$" && d == "(") {
+                    pd++; psq[pd] = DQ; psd[pd] = qd
+                    qc = ""; esc = 0
+                    k += 2
+                    continue
+                }
+                if (c == ")" && pd > qd) {
+                    x = psq[pd]; qd = psd[pd]; pd--
+                    qc = x; esc = (x == DQ)
+                    k++
+                    continue
+                }
                 k++
                 continue
             }
             if (c == SQ) { qc = SQ; esc = 0; k++; continue }
-            if (c == DQ) { qc = DQ; esc = 1; k++; continue }
-            if (c == "$" && (d == SQ || d == DQ)) { qc = d; esc = 1; k += 2; continue }
+            if (c == DQ) { qc = DQ; esc = 1; qd = pd; k++; continue }
+            if (c == "$" && d == SQ) { qc = SQ; esc = 1; k += 2; continue }
+            if (c == "$" && d == DQ) { qc = DQ; esc = 1; qd = pd; k += 2; continue }
+            if (c == "$" && d == "(") { pd++; psq[pd] = ""; psd[pd] = 0; k += 2; continue }
+            if (c == "(") { pd++; psq[pd] = "("; psd[pd] = 0; k++; continue }
+            if (c == ")" && pd > 0) {
+                x = psq[pd]; qd = psd[pd]; pd--
+                if (x != "(") { qc = x; esc = (x == DQ) }
+                k++
+                continue
+            }
             if (c == "#" && (k == 1 || substr(line, k - 1, 1) ~ /[ \t;&|()]/)) break
             k++
         }
@@ -10106,7 +10153,7 @@ function _hd_logical_line_end(lines, i, nl,   j, line, n, k, c, d, qc, esc, cont
     }
     return nl
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, bodystart) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, bodystart, cur, firstln, endln, LL_START, LL_END) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -10114,6 +10161,15 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
         for (i = 2; i <= nl; i++) start[i] = start[i-1] + length(lines[i-1]) + 1
     }
     for (i = 1; i <= nl; i++) {
+        cur = i
+        # Where the LOGICAL line holding this physical line begins (#1115):
+        # the line itself, unless an open quote or escaped newline on an
+        # earlier line carried the command into it. Heredoc bodies never
+        # feed the tracking -- the i = closeat jump below steps over them.
+        if (!(i in LL_START)) LL_START[i] = i
+        firstln = LL_START[i]
+        if (!(firstln in LL_END)) LL_END[firstln] = _hd_logical_line_end(lines, firstln, nl)
+        endln = LL_END[firstln]
         line = lines[i]
         off = 1
         while (1) {
@@ -10130,11 +10186,13 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 delim_quoted = HEREDOC_DELIM_QUOTED
             }
             if (delim == "") continue
-            # The body begins after the LOGICAL opener line (#1115, #1080): a
-            # line the shell still reads as part of the opener command is
-            # never heredoc data, so nothing on it is masked and no such line
-            # can close the block.
-            bodystart = _hd_logical_line_end(lines, i, nl) + 1
+            # The body begins after the LOGICAL opener line (#1115, #1080),
+            # measured from where that line BEGINS: the opener may sit on a
+            # physical line an earlier open quote or escaped newline carried
+            # the command into. A line the shell still reads as part of the
+            # opener command is never heredoc data, so nothing on it is
+            # masked and no such line can close the block.
+            bodystart = endln + 1
             closeat = 0
             for (j = bodystart; j <= nl; j++) {
                 trimmed = lines[j]
@@ -10185,6 +10243,9 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             i = closeat            # resume scanning after the delimiter line
             break
         }
+        # The next physical line continues this logical line only when this
+        # one did not end it; the line after a delimiter always starts one.
+        if (i == cur && endln > i) LL_START[i + 1] = firstln
     }
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]

@@ -5752,6 +5752,8 @@ _w1115_rows=(
     "cat <<'EOF' 'arg${_NL1115}'; echo x > $WTC_MAIN/e.sh${_BODY1115}"
     "cat <<'EOF' 'arg${_NL1115}x\\${_NL1115}y'; echo x > $WTC_MAIN/e.sh${_BODY1115}"
     "cat <<EOF \\${_NL1115}&& echo a\\${_NL1115}&& $_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+    "X=\"abc${_NL1115}def\"; cat <<EOF \"a${_NL1115}b\"; echo x > $WTC_MAIN/e.sh${_BODY1115}"
+    "X=\"abc${_NL1115}Y=\$(cat <<EOF \"a${_NL1115}b\"; echo x > $WTC_MAIN/e.sh${_NL1115}body${_NL1115}EOF${_NL1115})\""
 )
 _w1115_got=""
 for _c1115 in "${_w1115_rows[@]}"; do
@@ -5835,8 +5837,96 @@ else
     echo -e "       Expected: $(printf '%s' "$_w1115_want" | tr '\n' '~')"
     echo -e "       Got: $(printf '%s' "$_w1115_got" | tr '\n' '~')"
 fi
+# ---- The logical line may BEGIN on an earlier physical line than the opener.
+# ---- A quote opened on one line and closed on the next leaves the shell
+# ---- mid-command there, so the opener sits on a continuation line and the
+# ---- quote open at ITS end still carries the command on. Walked from the
+# ---- opener line alone, `def"` reads as opening a quote, the scan stopped one
+# ---- line early, and `X="abc` / `def"; cat <<EOF "a` / `b"; cp /tmp/src.txt
+# ---- <main>/e.sh` was ALLOWED. The boundary is now found from the first
+# ---- physical line of the logical line (LL_START in
+# ---- mask_heredoc_bodies_selective()); heredoc bodies never feed that
+# ---- tracking.
+assert_deny_tag "issue #1115: a double quote opened one line before the opener, cp into main after the close denies" \
+    "X=\"abc${_NL1115}def\"; cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1115: a single quote opened one line before the opener denies" \
+    "X='abc${_NL1115}def'; cat <<'EOF' 'a${_NL1115}b'; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1115: a three-line spanning argument after an earlier open quote denies" \
+    "X=\"abc${_NL1115}def\"; cat <<EOF \"a${_NL1115}c${_NL1115}d\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1115: a backslash-continued line, then an open quote, then the opener denies" \
+    "echo pre \\${_NL1115}&& X=\"b${_NL1115}c\"; cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: an opener on a continuation line of an if header denies" \
+    "if true; then X=\"a${_NL1115}b\"; cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_NL1115}body${_NL1115}EOF${_NL1115}fi" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: a plain heredoc, then an opener on a quote-continued line, denies" \
+    "cat <<'EOF'${_NL1115}body${_NL1115}EOF${_NL1115}X=\"abc${_NL1115}def\"; cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" \
+    "$WTC_WT" "worktree-write-confinement"
+# $( opens a parse of its own: the quote state outside it does not apply
+# inside, the enclosing state resumes at the matching ), and other parens are
+# only counted. The body starts once the INNER logical line ends -- an open
+# substitution alone does not continue the opener.
+assert_deny_tag "issue #1115: an opener inside a substitution nested in an open double quote denies" \
+    "X=\"abc${_NL1115}Y=\$(cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_NL1115}body${_NL1115}EOF${_NL1115})\"" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1115: the issue shape inside a command substitution denies" \
+    "Y=\$(cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_NL1115}body${_NL1115}EOF${_NL1115})" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1115: a ) inside a quote opened within the substitution closes nothing, so the opener continues" \
+    "MSG=\"\$(echo \"a)\")\"; cat <<EOF \"q${_NL1115}z\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1115: plain parens before the opener are counted, not restored" \
+    "arr=( a b ); cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" "$WTC_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "issue #1115: arithmetic parens on an earlier continued line deny" \
+    "X=\$(( ( 1 << 2 ) )); Y=\"a${_NL1115}b\"; cat <<EOF \"q${_NL1115}z\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}" \
+    "$WTC_WT" "worktree-write-confinement"
+# Data stays data in the same shapes: the body after a quote-continued earlier
+# line, the body that starts right after an opener line that ends inside a
+# substitution, a write idiom inside the spanning argument, and a write that
+# stays inside the worktree.
+assert_allow "issue #1115: a quoted-delimiter body after an earlier open quote is still data" \
+    "X=\"abc${_NL1115}def\"; cat <<'EOF'${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}EOF" "$WTC_WT"
+assert_allow "issue #1115: the body starts right after the opener line inside a substitution" \
+    "X=\"abc${_NL1115}Y=\$(cat <<EOF${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_NL1115}body${_NL1115}EOF${_NL1115})\"" "$WTC_WT"
+assert_allow "issue #1115: a plain body after a ) in a quote opened within a substitution is data" \
+    "MSG=\"\$(echo \"a)\")\"; cat <<'EOF'${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}EOF" "$WTC_WT"
+assert_allow "issue #1115: a write idiom inside the spanning argument after an earlier open quote is data" \
+    "X=\"abc${_NL1115}def\"; cat <<EOF \"a${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}b\"${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: a write confined to the worktree after an earlier open quote allows" \
+    "X=\"abc${_NL1115}def\"; cat <<EOF \"a${_NL1115}b\"; echo x > $WTC_WT/f1115.sh${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: a ) inside a quoted string, then a write confined to the worktree allows" \
+    "MSG=\"\$(echo \"a)\")\"; cat <<EOF \"q${_NL1115}z\"; $_CP1115 $WTC_WT/f1115${_BODY1115}" "$WTC_WT"
+assert_allow "issue #1115: a comment on the continued opener line does not carry the quote state" \
+    "X=\"abc${_NL1115}def\"; cat <<EOF # don't${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}EOF" "$WTC_WT"
+# The premise of this half, on the same child-shell stubs: bash runs the cp
+# named after the closing quote when the quote opened one line earlier and
+# when the opener sits inside a substitution, and runs none of the data ones.
+# A cp inside a substitution writes into the captured value, so the third row
+# prints that value (the `Y=` prefix stripped for the CP filter).
+_w1115b_got="$(
+    shell_cp_calls1115 "X=\"abc${_NL1115}def\"; cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+    shell_cp_calls1115 "X=\"abc${_NL1115}def\"; cat <<'EOF'${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}EOF"
+    shell_cp_calls1115 "X=\"abc${_NL1115}Y=\$(cat <<EOF \"a${_NL1115}b\"; $_CP1115 $WTC_MAIN/e.sh${_NL1115}body${_NL1115}EOF${_NL1115})\"; printf '%s\\n' \"\$X\" | sed 's/^Y=//'"
+    shell_cp_calls1115 "MSG=\"\$(echo \"a)\")\"; cat <<EOF \"q${_NL1115}z\"; $_CP1115 $WTC_MAIN/e.sh${_BODY1115}"
+    shell_cp_calls1115 "MSG=\"\$(echo \"a)\")\"; cat <<'EOF'${_NL1115}$_CP1115 $WTC_MAIN/e.sh${_NL1115}EOF"
+)"
+_w1115b_want="$_w1115_live${_NL1115}$_w1115_live${_NL1115}$_w1115_live"
+TOTAL=$((TOTAL + 1))
+if [[ "$_w1115b_got" == "$_w1115b_want" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: issue #1115: the shell runs the cp after a quote opened one line earlier and none of the data ones"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: issue #1115: the shell runs the cp after a quote opened one line earlier and none of the data ones"
+    echo -e "       Expected: $(printf '%s' "$_w1115b_want" | tr '\n' '~')"
+    echo -e "       Got: $(printf '%s' "$_w1115b_got" | tr '\n' '~')"
+fi
 unset -f wtc1115_deny_target shell_cp_calls1115
-unset _NL1115 _BODY1115 _CP1115 _w1115_rows _c1115 _w1115_got _w1115_want _w1115_live
+unset _NL1115 _BODY1115 _CP1115 _w1115_rows _c1115 _w1115_got _w1115_want _w1115_live _w1115b_got _w1115b_want
 
 # ---- Issue #932: an opener GLUED to the end of a real operand
 # ---- (`cp /tmp/src.txt <main><<'EOF'`) hid that operand. Bash runs that as
