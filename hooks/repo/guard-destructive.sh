@@ -565,7 +565,7 @@ _fastpath_tiered_get_array() {
 GUARD_ENGINE="${REPO_GUARD_ENGINE:-}"
 if [[ -z "$GUARD_ENGINE" ]]; then
     fastpath_config_root >/dev/null
-    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
+    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.repo/config.json" "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
         [[ -n "$_FASTPATH_CFG_ROOT" && -f "$_ge_cfg" ]] || continue
         _ge_text=""
         { IFS= read -r -d '' _ge_text <"$_ge_cfg"; } 2>/dev/null || true

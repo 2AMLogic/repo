@@ -147,6 +147,22 @@ IGUARD="$INST/.claude/skills/repo/hooks/guard-destructive.sh"
 OUT="$(input "$ALLOW_CMD" "$INST" | "$IGUARD")"
 assert_eq "rust via guards.engine config + <skill>/bin/loom-guard" "stub-rust" "$(reason "$OUT")"
 
+# Linked layout (repo#880): .claude/skills/repo carries no config.json, so the
+# repo-owned .repo/config.json is the only home guards.engine has.
+LINKED="$(new_repo linked)"
+mkdir -p "$LINKED/.claude/skills/repo/hooks" "$LINKED/.repo"
+cp "$GUARD" "$LINKED/.claude/skills/repo/hooks/guard-destructive.sh"
+make_stub "$LINKED/.claude/skills/repo/bin/loom-guard" deny
+LGUARD="$LINKED/.claude/skills/repo/hooks/guard-destructive.sh"
+printf '%s\n' '{"guards":{"engine":"rust"}}' >"$LINKED/.repo/config.json"
+OUT="$(input "$ALLOW_CMD" "$LINKED" | "$LGUARD")"
+assert_eq "rust via guards.engine in .repo/config.json + <skill>/bin/loom-guard" "stub-rust" "$(reason "$OUT")"
+
+mkdir -p "$LINKED/.loom"
+printf '%s\n' '{"guards":{"readOnlyFastPath":false}}' >"$LINKED/.loom/config.json"
+OUT="$(input "$ALLOW_CMD" "$LINKED" | "$LGUARD")"
+assert_eq "rust via guards.engine in .repo/config.json beside a .loom/config.json without the key" "stub-rust" "$(reason "$OUT")"
+
 OUT="$(input "$ASK_CMD" "$INST" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SCRATCH/bin-fail/loom-guard" "$IGUARD")"
 assert_eq "rust, binary exits non-zero: the bash guard answers" "ask" "$(decision "$OUT")"
 assert_contains "rust, binary exits non-zero: logged to hook-errors.log" \
