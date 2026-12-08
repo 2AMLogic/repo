@@ -11624,6 +11624,285 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1108: a line continuation inside an output redirection ---${NC}"
+# =========================================================================
+#
+# bash removes `\`+newline before it tokenizes, so an output redirection can be
+# split across lines at any point of the operator:
+#
+#     echo hi>\            ->  echo hi><main>/evil.sh      (writes the file)
+#     <main>/evil.sh
+#     echo hi>\            ->  echo hi>&<main>/evil.sh      (writes the file)
+#     &<main>/evil.sh
+#     echo hi >\           ->  echo hi ><main>/evil.sh      (already denied)
+#     <main>/evil.sh
+#
+# qsplit() already joined the two lines, but the joined text is then an
+# operator glued to the word before it (`hi><main>/evil.sh`, #935) or an
+# `>&word` operator (#943), and the head of a `$( ... )` (subst_heads()) was
+# never joined at all — so no scan claimed the operand and a write into the
+# main checkout allowed. extract_write_targets() now rewrites each such
+# continuation to its same-line spelling in the raw buffer, before any of its
+# text paths (qsplit, subst_heads, subst_inner, a process substitution body)
+# reads it. Only extract_write_targets() asks for that: the other qsplit()
+# consumers and the ml_segment() parsers are unchanged.
+#
+# The deny rows are the two from the issue, for `>`, `>>` and `>&`, attached
+# (the operator glued to the word before it) and spaced, and each names the
+# real path. The controls at the end pin what must NOT change: descriptor
+# duplications and closes written across a continuation, the `2>&word`
+# redirect bash refuses at run time, the operator stacks bash refuses to
+# parse, a continuation inside quotes, a comment or a heredoc body, and a line
+# continuation elsewhere in the command.
+read -r WTC1108_MAIN WTC1108_WT <<< "$(make_wt_confinement_repo)"
+_C1108=$'\\\n'                  # a line continuation: a backslash, then a newline
+_TB1108=$'\t'                    # a TAB
+_NL1108=$'\n'                    # a plain newline (a real line break)
+_T1108="worktree-write-confinement"
+_E1108="$WTC1108_MAIN/evil.sh"
+_E2_1108="$WTC1108_MAIN/evil2.sh"
+
+# ---- (a) bash really parses and runs the rows: the denies below guard an
+# ---- executable shape, not text the shell rejects.
+assert_shell_accepts "#1108: bash parses 'echo hi>\' + newline + <main>/evil.sh" \
+    "echo hi>${_C1108}$_E1108"
+assert_shell_accepts "#1108: bash parses 'echo hi>\' + newline + '&' + <main>/evil.sh" \
+    "echo hi>${_C1108}&$_E1108"
+assert_shell_accepts "#1108: bash parses 'echo hi>\' + newline + '>' + <main>/evil.sh" \
+    "echo hi>${_C1108}>$_E1108"
+assert_shell_accepts "#1108: bash parses a quoted command substitution: 'echo hi>\' + newline + <main>/evil.sh" \
+    "echo \"\$(echo hi>${_C1108}$_E1108)\""
+
+# ---- (b) The two rows from the issue, and the operator split at every
+# ---- point: attached (glued to the word before it) and spaced.
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>\' + newline + '>' + <main>/evil.sh (>>) denies naming real path" \
+    "echo hi>${_C1108}>$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>\' + newline + '&' + <main>/evil.sh (>&) denies naming real path" \
+    "echo hi>${_C1108}&$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>>\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi>>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>&\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi>&${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a tab between '>' and the continuation denies naming real path" \
+    "echo hi>${_TB1108}${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a blank before the operand on the next line denies naming real path" \
+    "echo hi>${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>>\' + newline + blank + operand denies naming real path" \
+    "echo hi>>${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>&\' + newline + blank + operand denies naming real path" \
+    "echo hi>&${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>&\' + newline + blank + operand denies naming real path" \
+    "echo hi>&${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>' + continuation + '&' + blank + operand denies naming real path" \
+    "echo hi >${_C1108}& $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi >${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >\' + newline + '>' + <main>/evil.sh denies naming real path" \
+    "echo hi >${_C1108}>$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >\' + newline + '&' + <main>/evil.sh denies naming real path" \
+    "echo hi >${_C1108}&$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >>\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi >>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >&\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi >&${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a blank between '>' and the continuation denies naming real path" \
+    "echo hi > ${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a blank before the operand on the next line (spaced operator) denies naming real path" \
+    "echo hi >${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+
+# ---- (c) Every place a redirection operand can sit, written across the
+# ---- continuation: a quoted operand, a same-command variable, a word that
+# ---- merely ends in a digit (not an fd number), another command context.
+assert_deny_tag_target "write-confinement (#1108): quoted operand after the continuation denies naming real path" \
+    "echo hi>${_C1108}\"$_E1108\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): same-command variable as the operand denies naming real path" \
+    "F=\"$_E1108\"; echo hi>${_C1108}\"\$F\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a variable word glued to the operator denies naming real path" \
+    "E=hi; echo \$E>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a word ending in a digit glued to '>' is not an fd number and denies naming real path" \
+    "echo hi foo2>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a quoted word glued to '>' denies naming real path" \
+    "echo \"hi\">${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a subshell output redirected across the continuation denies naming real path" \
+    "(echo hi)>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a brace group output redirected across the continuation denies naming real path" \
+    "{ echo hi; }>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): the last stage of a pipeline redirected across the continuation denies naming real path" \
+    "echo hi | cat>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'sudo tee' output redirected across the continuation denies naming real path" \
+    "echo x | sudo tee>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): after 'cd /tmp' an absolute target across the continuation denies naming real path" \
+    "cd /tmp; echo hi>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): after 'cd <main>' a relative target across the continuation denies naming <main>/x" \
+    "cd $WTC1108_MAIN; echo hi>${_C1108}x" "$WTC1108_WT" "$_T1108" "$WTC1108_MAIN/x"
+assert_deny_tag_target "write-confinement (#1108): issued from the main checkout itself, a relative target across the continuation denies naming <main>/x" \
+    "echo hi>${_C1108}x" "$WTC1108_MAIN" "$_T1108" "$WTC1108_MAIN/x"
+assert_deny_tag_target "write-confinement (#1108): two continuations in a row before the operand deny naming real path" \
+    "echo hi>${_C1108}${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>' + continuation + '>' + continuation + operand (>>) denies naming real path" \
+    "echo hi>${_C1108}>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a second write later in the command does not hide the first naming <main>/evil.sh" \
+    "echo hi>${_C1108}$_E1108; echo hi >${_C1108}$_E2_1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a second redirection after the operand does not hide the first naming <main>/evil.sh" \
+    "echo hi>${_C1108}$_E1108 >${_C1108}$_E2_1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a worktree write followed by a redirected continuation names <main>/evil2.sh" \
+    "echo hi > $WTC1108_WT/ok.txt >${_C1108}$_E2_1108" "$WTC1108_WT" "$_T1108" "$_E2_1108"
+assert_deny_tag_target "write-confinement (#1108): '2>' + continuation + operand denies naming real path" \
+    "echo hi 2>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '&>' + continuation + operand denies naming real path" \
+    "echo hi &>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+
+# ---- (d) A command substitution is executed whatever quotes it: the same
+# ---- redirection inside one denies too. These reach the scan through
+# ---- subst_heads()/subst_inner(), which append raw text that a newline used
+# ---- to split.
+assert_deny_tag_target "write-confinement (#1108): a quoted command substitution, 'echo hi>\' + newline + <main>/evil.sh, denies naming real path" \
+    "echo \"\$(echo hi>${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a quoted command substitution, 'echo hi >\' + newline + <main>/evil.sh, denies naming real path" \
+    "echo \"\$(echo hi >${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): the command after ';' inside a quoted command substitution denies naming real path" \
+    "echo \"\$(x; echo hi>${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): the command after ';' inside a quoted command substitution, spaced operator, denies naming real path" \
+    "echo \"\$(x; echo hi >${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a backtick substitution with the redirection across the continuation denies naming real path" \
+    "echo \`echo hi>${_C1108}$_E1108 \`" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): an unquoted command substitution captured into a variable denies naming real path" \
+    "X=\$(cat /etc/hosts>${_C1108}$_E1108 ); echo \"\$X\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>' + continuation + '&' + operand inside a quoted command substitution denies naming real path" \
+    "echo \"\$(echo hi>${_C1108}&$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>&' + continuation + operand inside a quoted command substitution denies naming real path" \
+    "echo \"\$(echo hi>&${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): spaced '>' + continuation + '&' + operand inside a quoted command substitution denies naming real path" \
+    "echo \"\$(echo hi >${_C1108}&$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): an fd-prefixed redirection across the continuation inside a quoted command substitution denies naming real path" \
+    "echo \"\$(echo hi 2>${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): inside a process substitution body the redirection across the continuation denies naming real path" \
+    "echo hi > >(echo hi>${_C1108}$_E1108)" "$WTC1108_WT" "$_T1108" "$_E1108"
+
+# ---- (e) Controls: nothing here is a file write, and each keeps allowing.
+# ---- Descriptor duplications and closes written across a continuation.
+assert_shell_accepts "#1108: bash parses 'echo hi 2>\' + newline + '&1'" \
+    "echo hi 2>${_C1108}&1"
+assert_allow "write-confinement (#1108): '2>\' + newline + '&1' is a descriptor duplication and allows" \
+    "echo hi 2>${_C1108}&1" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '2>\' + newline + '&2' is a descriptor duplication and allows" \
+    "echo hi 2>${_C1108}&2" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>' + continuation + '&1' is a descriptor duplication and allows" \
+    "echo hi >${_C1108}&1" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>' + continuation + '&-' closes the descriptor and allows" \
+    "echo hi >${_C1108}&-" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '2>' + continuation + '&-' closes the descriptor and allows" \
+    "echo hi 2>${_C1108}&-" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>&' + continuation + '1' is a descriptor duplication and allows" \
+    "echo hi>&${_C1108}1" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>&' + continuation + '2-' moves a descriptor and allows" \
+    "echo hi>&${_C1108}2-" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>' + continuation + quoted '&\"1\"' is a descriptor duplication and allows" \
+    "echo hi >${_C1108}&\"1\"" "$WTC1108_WT"
+# `2>&word` with a word that is not a descriptor is refused by bash at run
+# time ("ambiguous redirect"), so it opens no file whichever way it is spelled.
+assert_shell_accepts "#1108: bash parses 'echo hi 2>\' + newline + '&<main>/evil.sh'" \
+    "echo hi 2>${_C1108}&$_E1108"
+assert_allow "write-confinement (#1108): '2>' + continuation + '&' + <main>/evil.sh is an ambiguous redirect and allows" \
+    "echo hi 2>${_C1108}&$_E1108" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '2>&' + continuation + <main>/evil.sh is an ambiguous redirect and allows" \
+    "echo hi 2>&${_C1108}$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '2>' + blank + continuation + '&' + <main>/evil.sh" \
+    "echo hi 2> ${_C1108}&$_E1108"
+assert_allow "write-confinement (#1108): '2>' + blank + continuation + '&' + <main>/evil.sh is a syntax error and allows" \
+    "echo hi 2> ${_C1108}&$_E1108" "$WTC1108_WT"
+# Operator stacks bash refuses to parse: nothing runs.
+assert_shell_rejects "#1108: bash rejects '>' + continuation + '>>' + operand" \
+    "echo hi >${_C1108}>>$_E1108"
+assert_allow "write-confinement (#1108): '>' + continuation + '>>' + operand is a syntax error and allows" \
+    "echo hi >${_C1108}>>$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>' + continuation + '>&' + operand" \
+    "echo hi >${_C1108}>&$_E1108"
+assert_allow "write-confinement (#1108): '>' + continuation + '>&' + operand is a syntax error and allows" \
+    "echo hi >${_C1108}>&$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>>&' + operand" \
+    "echo hi >>&${_C1108}$_E1108"
+assert_allow "write-confinement (#1108): '>>&' + continuation + operand is a syntax error and allows" \
+    "echo hi >>&${_C1108}$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>>' + continuation + '&' + operand" \
+    "echo hi >>${_C1108}&$_E1108"
+assert_allow "write-confinement (#1108): '>>' + continuation + '&' + operand is a syntax error and allows" \
+    "echo hi >>${_C1108}&$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>' + blank + continuation + '&' + operand" \
+    "echo hi > ${_C1108}&$_E1108"
+assert_allow "write-confinement (#1108): '>' + blank + continuation + '&' + operand is a syntax error and allows" \
+    "echo hi > ${_C1108}&$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>' + continuation + blank + '&' + operand" \
+    "echo hi >${_C1108} &$_E1108"
+assert_allow "write-confinement (#1108): '>' + continuation + blank + '&' + operand is a syntax error and allows" \
+    "echo hi >${_C1108} &$_E1108" "$WTC1108_WT"
+# A continuation inside quotes is literal text (inside double quotes bash keeps
+# both bytes), inside a comment the next line is its own command, and a heredoc
+# body is data.
+assert_allow "write-confinement (#1108): a continuation inside a double-quoted argument is literal and a worktree write allows" \
+    "echo \"a>${_C1108}b\" > $WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a continuation inside a double-quoted argument carrying a substitution is literal and allows" \
+    "echo \"a>${_C1108}&b \$(echo x)\" > $WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a quoted argument with a continuation does not turn the text after it into an operator" \
+    "echo \"a>${_C1108}b\"; cat $WTC1108_MAIN/input.txt > $WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): inert quoted text ending in '>' + continuation allows" \
+    "echo \"x>${_C1108}y\"" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a comment ending in '>' + continuation allows (the next line is its own command)" \
+    "echo A # >${_C1108}$_E1108" "$WTC1108_WT"
+# A substitution earlier in the command makes the comment stripper keep the
+# rest of the line, so the comment text does reach this scan: a `>` inside it
+# is not an operator and is not rewritten into one.
+assert_allow "write-confinement (#1108): a glued '>' + continuation inside a comment after a substitution allows" \
+    "echo \"\$(echo ok)\" # hi>${_C1108}$_E1108" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>&' + continuation inside a comment after a substitution allows" \
+    "echo \"\$(echo ok)\" # >&${_C1108}$_E1108" "$WTC1108_WT"
+# Two apostrophes in earlier comments pair across their newlines in qsplit()'s
+# view, so the comment state must not survive the span it copies verbatim.
+assert_deny_tag_target "write-confinement (#1108): apostrophes in two earlier comments do not keep a comment open: '>' + continuation still denies naming real path" \
+    ": \"\$(pwd)\" # it's${_NL1108}: # a's${_NL1108}echo hi>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a quoted hash is not a comment: '>' + continuation still denies naming real path" \
+    "echo \"a #b\">${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_allow "write-confinement (#1108): a heredoc body line ending in '>' + continuation is data and allows" \
+    "cat <<'EOF' > $WTC1108_WT/note.txt${_C1108}body >${_C1108}EOF" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): an escaped '>' before a continuation is a literal and allows" \
+    "echo x \\>${_C1108}$_E1108" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a continuation inside single quotes is literal and allows" \
+    "echo 'a>${_C1108}b'" "$WTC1108_WT"
+# A write that stays inside the acting worktree, or outside the repository.
+assert_allow "write-confinement (#1108): '>' + continuation + a worktree path allows" \
+    "echo hi>${_C1108}$WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): 'hi>' + continuation + '&' + a worktree path allows" \
+    "echo hi>${_C1108}&$WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>' + continuation + an absolute /tmp path allows" \
+    "echo hi>${_C1108}/tmp/loom-1108-scratch.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a process substitution after a continuation allows" \
+    "echo hi >${_C1108}>(cat)" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>>(cmd)' formed across a continuation is a process substitution and allows" \
+    "echo hi >${_C1108}>(cat)" "$WTC1108_WT"
+
+# ---- (f) A line continuation elsewhere in the command keeps its verdict.
+assert_deny_tag_target "write-confinement (#1108): a continuation before the command word keeps denying naming real path" \
+    "${_C1108}echo hi > $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a continuation between arguments keeps denying naming real path" \
+    "echo hi the${_C1108}re > $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a continuation inside a quoted argument keeps denying the real write naming real path" \
+    "echo \"a${_C1108}b\" > $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_allow "write-confinement (#1108): a continuation inside a quoted argument, worktree write, keeps allowing" \
+    "echo \"a${_C1108}b\" > $WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_deny_tag_target "write-confinement (#1108): a cp destination joined by a continuation into <main> keeps denying naming real path" \
+    "cp /tmp/src.txt $WTC1108_MAIN/${_C1108}evil.sh" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_allow "write-confinement (#1108): a cp destination joined by a continuation inside the worktree keeps allowing" \
+    "cp $WTC1108_MAIN/input.txt $WTC1108_WT/out${_C1108}put.txt" "$WTC1108_WT"
+assert_deny_tag_target "write-confinement (#1108): a trailing continuation after a real write keeps denying naming real path" \
+    "echo hi > $_E1108${_C1108}" "$WTC1108_WT" "$_T1108" "$_E1108"
+
+rm -rf "$WTC1108_MAIN"
+unset _C1108 _TB1108 _NL1108 _T1108 _E1108 _E2_1108 WTC1108_MAIN WTC1108_WT
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
