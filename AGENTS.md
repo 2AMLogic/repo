@@ -19,3 +19,11 @@ the branch's pending changelog entry back under `## Unreleased`, run
 commit, run both checks, then push through the normal role workflow. A red
 version-sync gate (`.loom/scripts/version-check-gate.sh`) alone is not a
 reason to bump.
+
+## CI red with no job to name (`startup_failure`)
+
+When a Judge meets a red Actions run that created no job, or zero check-runs at
+a PR head, follow [`docs/ci-startup-failure.md`](docs/ci-startup-failure.md)
+before the generic CI-red or pending procedure. It holds the only sufficient
+confirmation of a startup failure, the one bounded whole-run rerun, and the
+operator handoff for a refusal.

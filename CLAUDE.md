@@ -116,3 +116,11 @@ calls for a bump. Its passing says nothing about a bump being due or committed.
    `PR_BODY='' ./scripts/check-installed-surface-version-bump.sh --base origin/main --head HEAD`
    (CI diffs the PR's base and head the same way), which should print
    `VERSION was bumped`.
+
+## CI red with no job to name (`startup_failure`)
+
+When a Judge meets a red Actions run that created no job, or zero check-runs at
+a PR head, follow [`docs/ci-startup-failure.md`](docs/ci-startup-failure.md)
+before the generic CI-red or pending procedure. It holds the only sufficient
+confirmation of a startup failure, the one bounded whole-run rerun, and the
+operator handoff for a refusal.
