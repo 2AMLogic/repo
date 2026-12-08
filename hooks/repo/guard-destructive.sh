@@ -4703,6 +4703,180 @@ dequote_inert_spans() {
 }
 
 # =============================================================================
+# LITERAL-ECHO OPERAND RESOLUTION (repo#1038)
+#
+# `rm $(echo "-rf") /` and `git push $(echo "--force") origin main` run exactly
+# like `rm -rf /` and `git push --force origin main`, but the flag is never a
+# word of the command text. The ALWAYS_BLOCK_PATTERNS scan needs `rm` adjacent
+# to `-rf`, and parse_force_ops() needs a decodable `--force` word, so both saw
+# nothing and ALLOWED the command. #72 closed the neighbouring gap for a
+# substitution in the command-WORD position; this is the same gap one position
+# to the right, in an option or operand.
+#
+# resolve_literal_echo_operands() prints a copy of its input in which every
+# SUPPORTED operand is replaced by the word the shell really hands the command,
+# and prints nothing when there is none. Each consumer scans that copy IN
+# ADDITION to the copies it already reads (the COMMAND_DEQUOTED precedent), so
+# every decision the original text triggers is kept and a resolution can only
+# add a deny/ask, never remove one. The transformation lives in the scan copies
+# only: $COMMAND and every other consumer are untouched.
+#
+# Supported form -- ALL of the following must hold:
+#   1. the segment command word is a literal `rm`, or `git push` (no wrapper,
+#      assignment prefix or global option, so `sudo rm …`, `env rm …` and
+#      `git -C x push …` keep their verdict);
+#   2. the operand is a standalone UNQUOTED `$( … )` that is the whole word:
+#      preceded by a blank and followed by a blank, a redirection operator or
+#      the end of the segment. `"$(echo "-rf")"`, `$(echo "-r")f` and
+#      `x$(echo …)` are skipped;
+#   3. the body is one bare `echo` with exactly one nonempty literal argument,
+#      bare or wholly single- or double-quoted, and nothing else -- no
+#      redirection, second command, escape or nested expansion;
+#   4. the decoded word is ASCII letters, digits, `_`, `.`, `/` or `-`, and is
+#      not an `echo` control option (`-n` / `-e` / `-E`), which prints no word.
+# Any other substitution body leaves the text as it is, so its verdict does
+# not change. Nothing is evaluated: the word is read statically.
+#
+# Segmentation reuses the shared ml_segment() lexer, so an inert quoted span, a
+# heredoc body or a commented-out line is never read as an executable operand,
+# and a separator inside the substitution (a compound body) splits the segment
+# so the `$( … )` never closes and nothing is resolved.
+#
+# NOTE: the awk program below is SINGLE-QUOTED. An apostrophe anywhere inside
+# it, including in a comment, terminates the string and breaks the guard for
+# every command in the repo. Keep comments here apostrophe-free.
+# =============================================================================
+resolve_literal_echo_operands() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK"'
+    BEGIN {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        BQ = sprintf("%c", 96)
+        WORD = "[A-Za-z0-9_./-]+"
+    }
+    # echo_word(body) -- the one word a bare `echo` prints for body (the text
+    # between `$(` and its matching `)`), or "" when body is not the form.
+    function echo_word(body,   w) {
+        if (!match(body, /^[ \t]*echo[ \t]+[^ \t]+[ \t]*$/)) return ""
+        w = substr(body, RSTART, RLENGTH)
+        sub(/^[ \t]*echo[ \t]+/, "", w)
+        sub(/[ \t]+$/, "", w)
+        if (w ~ ("^" DQ WORD DQ "$") || w ~ ("^" SQ WORD SQ "$")) w = substr(w, 2, length(w) - 2)
+        else if (w !~ ("^" WORD "$")) return ""
+        if (w ~ /^-[neE]+$/) return ""
+        return w
+    }
+    # skip_span(s, i, closer) -- index just past the unescaped `closer` byte
+    # that ends the span opening at s[i], or 0 when it never closes.
+    function skip_span(s, i, closer,   k, n, res) {
+        n = length(s)
+        k = i + 1
+        while (k <= n && (substr(s, k, 1) != closer || bs_escaped(s, k))) k++
+        res = (k > n) ? 0 : k + 1
+        return res
+    }
+    # resolve(seg) -- seg with every supported operand replaced by its word.
+    function resolve(seg,   lead, n, d, q, rest, out, i, k, c, cc, qc, w, depth) {
+        lead = ""
+        if (match(seg, /^[ \t]+/)) { lead = substr(seg, 1, RLENGTH); seg = substr(seg, RLENGTH + 1) }
+        if (seg ~ /^rm[ \t]/) i = 3
+        else if (match(seg, /^git[ \t]+push[ \t]/)) i = RLENGTH + 1
+        else return lead seg
+        n = length(seg)
+        out = substr(seg, 1, i - 1)
+        qc = ""
+        while (i <= n) {
+            c = substr(seg, i, 1)
+            if (qc != SQ && c == "$" && substr(seg, i + 1, 1) == "(" && !bs_escaped(seg, i)) {
+                # A live `$( … )` -- it still expands inside double quotes. Its
+                # close comes from a depth walk that STARTS at the opener, so an
+                # earlier quote-blind `$(` byte inside a top-level single-quoted
+                # word cannot misalign the nesting.
+                rest = substr(seg, i)
+                subst_depth(rest, d, q)
+                k = 3
+                while (k <= length(rest) && d[k] > 0) k++
+                if (k > length(rest)) { out = out rest; break }
+                w = ""
+                if (qc == "" && substr(seg, i - 1, 1) ~ /[ \t]/ && \
+                    (i + k - 1 == n || substr(seg, i + k, 1) ~ /[ \t<>]/))
+                    w = echo_word(substr(rest, 3, k - 3))
+                out = out (w != "" ? w : substr(rest, 1, k))
+                i += k
+                continue
+            }
+            if (qc != SQ && c == "$" && substr(seg, i + 1, 1) == "{" && !bs_escaped(seg, i)) {
+                # A parameter expansion: stepped over by brace depth. Anything
+                # inside it (nested quotes, a nested `$(…)`) belongs to the
+                # expansion and is never a standalone operand.
+                depth = 1
+                k = i + 2
+                while (k <= n && depth > 0) {
+                    cc = substr(seg, k, 1)
+                    if (cc == "{") depth++
+                    else if (cc == "}") depth--
+                    k++
+                }
+                if (depth > 0) { out = out substr(seg, i); break }
+                out = out substr(seg, i, k - i)
+                i = k
+                continue
+            }
+            if (qc == SQ) {
+                if (c == SQ) qc = ""
+            } else if (c == "\\") {
+                out = out substr(seg, i, 2)
+                i += 2
+                continue
+            } else if (qc == DQ) {
+                if (c == DQ) qc = ""
+            } else if (c == SQ || c == DQ) {
+                qc = c
+            } else if (c == "$" && substr(seg, i + 1, 1) == SQ) {
+                # ANSI-C quoting: nothing expands, and a backslash escapes the
+                # closing quote.
+                k = skip_span(seg, i + 1, SQ)
+                if (!k) { out = out substr(seg, i); break }
+                out = out substr(seg, i, k - i)
+                i = k
+                continue
+            } else if (c == BQ) {
+                # A backtick span is not the supported form; step over it whole
+                # so its inner quotes cannot skew this walk.
+                k = skip_span(seg, i, BQ)
+                if (!k) { out = out substr(seg, i); break }
+                out = out substr(seg, i, k - i)
+                i = k
+                continue
+            }
+            out = out c
+            i++
+        }
+        return lead out
+    }
+    BEGIN { buf = "" }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        # Splice each resolved segment back into the ORIGINAL buffer between
+        # its recorded bounds, so separators, heredoc bodies and every other
+        # segment stay byte-for-byte as they were.
+        segc = ml_segment(buf, segs)
+        out = ""
+        pos = 1
+        changed = 0
+        for (k = 1; k <= segc; k++) {
+            out = out substr(buf, pos, ml_segbeg[k] - pos)
+            r = resolve(segs[k])
+            if (r != segs[k]) changed = 1
+            out = out r
+            pos = ml_segsep[k]
+        }
+        out = out substr(buf, pos)
+        if (changed) printf "%s", out
+    }'
+}
+
+# =============================================================================
 # HEREDOC-WRAPPED FLAG VALUES (#317)
 #
 # The `$(`-floor above is exactly right for a general command substitution, but
@@ -6221,6 +6395,29 @@ if [[ "$COMMAND_NO_LITERAL_TEXT" == *'"'* || "$COMMAND_NO_LITERAL_TEXT" == *"'"*
     COMMAND_DEQUOTED=$(dequote_inert_spans "$COMMAND_NO_LITERAL_TEXT") || COMMAND_DEQUOTED="$COMMAND_NO_LITERAL_TEXT"
 fi
 
+# THIRD COPY (repo#1038): a flag an unquoted `$(echo "-rf")` operand assembles
+# is never a word of the command text, so neither copy above can match
+# `rm -rf /` or `git push --force origin main` (all were ALLOWED; #72 fixed the
+# command-WORD position, this is the same gap one position to the right).
+# resolve_literal_echo_operands() replaces each SUPPORTED operand of an `rm` /
+# `git push` segment with the word the shell really passes. Scanned IN ADDITION
+# to the raw and dequoted copies, which stay exactly as they were -- a decision
+# either already triggers is kept, and this can only add a deny. Derived from
+# COMMAND_DEQUOTED so a plain-command verdict that needed the dequoted copy
+# (`git push --force origin "main"`) is reached here as well -- EXCEPT when a
+# heredoc opener is present: dequoting strips a QUOTED delimiter (`<<'EOF'`
+# becomes `<<EOF`), which the segment lexer must then read as an expansion-
+# capable body, so its inert body lines would arrive here as executable
+# segments. With a heredoc the raw copy is used instead, whose delimiter is
+# still quoted and whose body the lexer therefore skips.
+COMMAND_SUBST_RESOLVED=""
+if [[ "$COMMAND_DEQUOTED" == *'$('* && "$COMMAND_DEQUOTED" == *echo* && \
+      ( "$COMMAND_DEQUOTED" == *rm* || "$COMMAND_DEQUOTED" == *push* ) ]]; then
+    _SUBST_SRC="$COMMAND_DEQUOTED"
+    [[ "$_SUBST_SRC" == *"<<"* ]] && _SUBST_SRC="$COMMAND_NO_LITERAL_TEXT"
+    COMMAND_SUBST_RESOLVED=$(resolve_literal_echo_operands "$_SUBST_SRC") || COMMAND_SUBST_RESOLVED=""
+fi
+
 for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
     if echo "$COMMAND_NO_LITERAL_TEXT" | grep -qiE "$pattern"; then
         deny "BLOCKED: Command matches dangerous pattern: $pattern" "catastrophic:$pattern"
@@ -6228,6 +6425,10 @@ for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
     if [[ "$COMMAND_DEQUOTED" != "$COMMAND_NO_LITERAL_TEXT" ]] && \
        echo "$COMMAND_DEQUOTED" | grep -qiE "$pattern"; then
         deny "BLOCKED: Command matches dangerous pattern: $pattern (quoting an argument does not change what the shell runs)" "catastrophic-dequoted:$pattern"
+    fi
+    if [[ -n "$COMMAND_SUBST_RESOLVED" ]] && \
+       echo "$COMMAND_SUBST_RESOLVED" | grep -qiE "$pattern"; then
+        deny "BLOCKED: Command matches dangerous pattern: $pattern (a flag assembled by a command substitution does not change what the shell runs)" "catastrophic-substituted:$pattern"
     fi
 done
 
@@ -13721,10 +13922,34 @@ force_op_possible() {
         echo "$scan" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard|push[^;&|]*[[:space:]]\+[^[:space:]])'
 }
 
-if force_op_possible "$COMMAND_ASK_SCAN"; then
+# repo#1038: the ask-tier twin of the catastrophic scan's resolved copy (see
+# resolve_literal_echo_operands()). A force flag an unquoted `$(echo "--force")`
+# operand assembles is not a decodable word of COMMAND_ASK_SCAN, so the
+# pre-check below and parse_force_ops() both missed it -- `git push $(echo
+# "--force") origin feature/x` was ALLOWED where the plain form asks. The
+# resolved copy is built from the FINAL COMMAND_ASK_SCAN (heredoc bodies
+# masked, comments stripped, literal text redacted), so inert text stays
+# inert, and is read IN ADDITION to the original at both the pre-check and
+# the parser. Empty when nothing matched the supported form.
+_COMMAND_ASK_RESOLVED=""
+if [[ "$COMMAND_ASK_SCAN" == *'$('* && "$COMMAND_ASK_SCAN" == *echo* && "$COMMAND_ASK_SCAN" == *push* ]]; then
+    _COMMAND_ASK_RESOLVED=$(resolve_literal_echo_operands "$COMMAND_ASK_SCAN") || _COMMAND_ASK_RESOLVED=""
+fi
+
+if force_op_possible "$COMMAND_ASK_SCAN" || { [[ -n "$_COMMAND_ASK_RESOLVED" ]] && force_op_possible "$_COMMAND_ASK_RESOLVED"; }; then
     _FORCE_MODE=$(force_scope_mode)
     if [[ "$_FORCE_MODE" != "off" ]]; then
         _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD")
+        # repo#1038: parse the resolved copy too and keep every line of BOTH.
+        # `git push $(echo "--force") origin feature/x` is the plain force
+        # push, but the parser cannot decode the substitution word and emitted
+        # nothing for it. Appending (never replacing) preserves every line the
+        # original scan already produced, so no existing ask is lost.
+        if [[ -n "$_COMMAND_ASK_RESOLVED" ]]; then
+            _FO_RESOLVED=$(parse_force_ops "$_COMMAND_ASK_RESOLVED" "$CWD") || _FO_RESOLVED=""
+            [[ -n "$_FORCE_OPS" && -n "$_FO_RESOLVED" ]] && _FORCE_OPS+=$'\n'
+            _FORCE_OPS+="$_FO_RESOLVED"
+        fi
         if [[ -n "$_FORCE_OPS" ]]; then
             if [[ "$_FORCE_MODE" == "all" ]]; then
                 # Preserve pre-#3674 behaviour byte-for-byte: any force op asks.

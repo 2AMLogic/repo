@@ -3814,6 +3814,219 @@ assert_allow "#72: echo \$(pwd) (benign substitution, no rf/target shape) stays 
 assert_deny "#72 regression: \$(rm -rf /) smuggled inside a --body value still denies (#53/#60 floor)" \
     "gh issue comment 1 --body \"text \$($_S72_RM $_S72_RF /) more\""
 
+# =========================================================================
+echo -e "${YELLOW}--- Flag assembled by a literal-echo substitution (#1038) ---${NC}"
+# =========================================================================
+#
+# `rm $(echo "-rf") /` and `git push $(echo "--force") origin main` run exactly
+# like `rm -rf /` and `git push --force origin main`, but the flag is never a
+# word of the command text. The ALWAYS_BLOCK patterns need `rm` adjacent to
+# `-rf`, and parse_force_ops() needs a decodable `--force` word, so both
+# consumers saw nothing and ALLOWED the command. (#72 above is the same gap in
+# the command-WORD position; this is it one position to the right, in an
+# operand.)
+#
+# resolve_literal_echo_operands() now builds a further scan copy in which each
+# SUPPORTED operand -- a standalone, unquoted `$(echo W)` / `$(echo 'W')` /
+# `$(echo "W")` of a literal `rm` or `git push` segment, W limited to
+# [A-Za-z0-9_./-] and not an echo control option -- is replaced by W. The
+# catastrophic loop and the force-op parser each read it IN ADDITION to the
+# copies they already read, so a supported shape returns the decision AND tier
+# of its plain form while every verdict the original text already triggers is
+# kept.
+#
+# Danger fragments are assembled at runtime from split strings, exactly like
+# the #72 block above, so this file's own source never carries a raw
+# catastrophic literal; the `$(` text is built inside single quotes so the
+# harness's own shell never command-substitutes it.
+_S1038_RM='r''m'                                   # delete-binary name, split
+_S1038_RF='-r''f'                                  # recursive-force flag, split
+_S1038_F='-f'                                      # short force flag
+_S1038_PUSH='g''it push'                           # the push subcommand
+_S1038_FF='--f''orce'                              # long force flag, split
+_S1038_FWL='--force-with-lease'                    # lease form of the force flag
+_S1038_TIL='~'                                     # bare tilde home target (kept literal)
+_S1038_HOMEV='$''HOME'                             # literal $HOME token (split)
+_S1038_E='$''(echo '                               # literal `$(echo ` -- `$(` split from `echo `
+_S1038_RF_DQ="$_S1038_E\"$_S1038_RF\")"            # $(echo "-rf")
+_S1038_RF_BARE="$_S1038_E$_S1038_RF)"              # $(echo -rf)
+_S1038_RF_SQ="$_S1038_E'$_S1038_RF')"              # $(echo '-rf')
+_S1038_SLASH="$_S1038_E\"/\")"                     # $(echo "/")
+_S1038_FF_DQ="$_S1038_E\"$_S1038_FF\")"            # $(echo "--force")
+_S1038_FF_BARE="$_S1038_E$_S1038_FF)"              # $(echo --force)
+_S1038_F_BARE="$_S1038_E$_S1038_F)"                # $(echo -f)
+_S1038_FWL_BARE="$_S1038_E$_S1038_FWL)"            # $(echo --force-with-lease)
+
+# _verdict_of [env-assignments] <command> [cwd] -> "<decision> <tier>|<tag>"
+# from the decision log's last record (allow when none was written). The
+# derived-copy prefixes of the catastrophic tag (`catastrophic-dequoted:` /
+# `catastrophic-substituted:`) are folded back onto the plain form's
+# `catastrophic:` so a verdict reached through a derived copy compares equal.
+_verdict_of() {
+    local env_kv="$1" cmd="$2" cwd="${3:-$REPO_ROOT}"
+    local -a ea=()
+    [[ -n "$env_kv" ]] && read -r -a ea <<< "$env_kv"
+    local logdir log out d t
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | env ${ea[@]+"${ea[@]}"} REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    d=allow
+    [[ -n "$out" ]] && d=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || true)
+    t=$(tail -1 "$log" 2>/dev/null | jq -r '.tier "|" (.pattern | sub(/^catastrophic-(dequoted|substituted):/; "catastrophic:"))' 2>/dev/null) || t="none|none"
+    rm -rf "$logdir"
+    echo "$d $t"
+}
+
+# assert_verdict_parity <description> <plain command> <substituted command> [env] [cwd]
+# The substituted command must return the same decision AND the same policy
+# tier (decision-log `tier` plus rule tag) as the plain command it runs as.
+assert_verdict_parity() {
+    local description="$1" plain="$2" sub="$3" env_kv="${4:-}" cwd="${5:-$REPO_ROOT}" a b
+    TOTAL=$((TOTAL + 1))
+    a=$(_verdict_of "$env_kv" "$plain" "$cwd")
+    b=$(_verdict_of "$env_kv" "$sub" "$cwd")
+    if [[ -n "$a" && "$a" == "$b" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Plain: $plain -> ${a:-<no verdict>}"
+        echo -e "       Sub:   $sub -> ${b:-<no verdict>}"
+    fi
+}
+
+# Two throwaway forceScope=protected repos for the cwd-dependent (ask-tier)
+# parity rows: one on its default branch, one checked out on a working branch.
+_S1038_MAIN_REPO=$(make_sql_repo '{"guards":{"forceScope":"protected"}}')
+git -C "$_S1038_MAIN_REPO" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+_S1038_FEAT_REPO=$(make_sql_repo '{"guards":{"forceScope":"protected"}}')
+git -C "$_S1038_FEAT_REPO" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git -C "$_S1038_FEAT_REPO" checkout -q -b feature/s1038
+
+# --- The reported gap: every substituted row below was ALLOWED before #1038 ---
+
+# Catastrophic rm: the recursive/force flag assembled by the substitution, in
+# each supported spelling of the literal argument, plus the home targets that
+# ride the same ALWAYS_BLOCK patterns.
+assert_verdict_parity "#1038: rm \$(echo \"-rf\") / returns the verdict and tier of rm -rf /" \
+    "$_S1038_RM $_S1038_RF /" "$_S1038_RM $_S1038_RF_DQ /" "" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: rm \$(echo -rf) / (bare argument) returns the verdict and tier of rm -rf /" \
+    "$_S1038_RM $_S1038_RF /" "$_S1038_RM $_S1038_RF_BARE /" "" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: rm \$(echo '-rf') / (single-quoted argument) returns the verdict and tier of rm -rf /" \
+    "$_S1038_RM $_S1038_RF /" "$_S1038_RM $_S1038_RF_SQ /" "" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: rm \$(echo \"-rf\") ~ returns the verdict and tier of rm -rf ~" \
+    "$_S1038_RM $_S1038_RF $_S1038_TIL" "$_S1038_RM $_S1038_RF_DQ $_S1038_TIL" "" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: rm \$(echo \"-rf\") \$HOME returns the verdict and tier of rm -rf \$HOME" \
+    "$_S1038_RM $_S1038_RF $_S1038_HOMEV" "$_S1038_RM $_S1038_RF_DQ $_S1038_HOMEV" "" "$GUARD_PLAIN_REPO"
+# The parity is with a real deny, and that deny comes from the resolved copy.
+assert_deny "#1038: rm \$(echo \"-rf\") / (flag assembled by a literal-echo substitution) denied" \
+    "$_S1038_RM $_S1038_RF_DQ /" "$GUARD_PLAIN_REPO"
+assert_deny_reason_matches "#1038: the assembled-flag rm denies on the catastrophic tier via the resolved copy" \
+    "$_S1038_RM $_S1038_RF_DQ /" "a flag assembled by a command substitution does not change what the shell runs" "$GUARD_PLAIN_REPO"
+
+# The reported rm deny controls keep their verdicts.
+assert_deny "#1038 control: rm -rf / still denies" \
+    "$_S1038_RM $_S1038_RF /" "$GUARD_PLAIN_REPO"
+assert_deny "#1038 control: rm -rf \$(echo \"/\") still denies (target assembled by substitution)" \
+    "$_S1038_RM $_S1038_RF $_S1038_SLASH" "$GUARD_PLAIN_REPO"
+
+# Force push to main/master with the flag BEFORE the remote: the plain form is
+# an ALWAYS_BLOCK pattern, so the assembled one denies on the same tier.
+assert_verdict_parity "#1038: git push \$(echo \"--force\") origin main returns the verdict and tier of git push --force origin main" \
+    "$_S1038_PUSH $_S1038_FF origin main" "$_S1038_PUSH $_S1038_FF_DQ origin main" "" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: git push \$(echo -f) origin main returns the verdict and tier of git push -f origin main" \
+    "$_S1038_PUSH $_S1038_F origin main" "$_S1038_PUSH $_S1038_F_BARE origin main" "" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: git push \$(echo --force-with-lease) origin main matches its plain form" \
+    "$_S1038_PUSH $_S1038_FWL origin main" "$_S1038_PUSH $_S1038_FWL_BARE origin main" "" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: git push \$(echo \"--force\") origin master matches its plain form" \
+    "$_S1038_PUSH $_S1038_FF origin master" "$_S1038_PUSH $_S1038_FF_DQ origin master" "" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: git push \$(echo \"--force\") origin \"main\" matches its plain form (whose deny needs the dequoted copy)" \
+    "$_S1038_PUSH $_S1038_FF origin \"main\"" "$_S1038_PUSH $_S1038_FF_DQ origin \"main\"" "" "$GUARD_PLAIN_REPO"
+assert_deny_reason_matches "#1038: the assembled-flag force push to main denies on the catastrophic tier via the resolved copy" \
+    "$_S1038_PUSH $_S1038_FF_DQ origin main" "git push --force origin main \(a flag assembled by a command substitution" "$GUARD_PLAIN_REPO"
+
+# The second reported position: the flag AFTER the refspec. No ALWAYS_BLOCK
+# pattern covers that order, so the plain form is an ask-tier force op and the
+# assembled one is too (it was ALLOWED).
+assert_verdict_parity "#1038: git push origin main \$(echo \"--force\") returns the verdict and tier of git push origin main --force" \
+    "$_S1038_PUSH origin main $_S1038_FF" "$_S1038_PUSH origin main $_S1038_FF_DQ" "" "$GUARD_PLAIN_REPO"
+assert_ask "#1038: git push origin main \$(echo \"--force\") asks as a force op (was allowed)" \
+    "$_S1038_PUSH origin main $_S1038_FF_DQ" "$GUARD_PLAIN_REPO"
+
+# Ask-tier parity where the branch decides: forceScope=protected lets a push to
+# the branch checked out in the cwd through and asks for the default branch,
+# and forceScope=all asks for both. Plain and assembled forms agree throughout.
+assert_verdict_parity "#1038: git push \$(echo --force) origin feature/s1038 matches its plain form (protected, working branch)" \
+    "$_S1038_PUSH $_S1038_FF origin feature/s1038" "$_S1038_PUSH $_S1038_FF_BARE origin feature/s1038" "" "$_S1038_FEAT_REPO"
+assert_allow_env "#1038: git push \$(echo --force) origin feature/s1038 allows like its plain form (protected, working branch)" \
+    "" "$_S1038_PUSH $_S1038_FF_BARE origin feature/s1038" "$_S1038_FEAT_REPO"
+assert_verdict_parity "#1038: git push \$(echo --force) origin feature/s1038 matches its plain form (forceScope=all)" \
+    "$_S1038_PUSH $_S1038_FF origin feature/s1038" "$_S1038_PUSH $_S1038_FF_BARE origin feature/s1038" "LOOM_FORCE_SCOPE=all" "$_S1038_FEAT_REPO"
+assert_ask_env "#1038: git push \$(echo --force) origin feature/s1038 asks like its plain form (forceScope=all)" \
+    "LOOM_FORCE_SCOPE=all" "$_S1038_PUSH $_S1038_FF_BARE origin feature/s1038" "$_S1038_FEAT_REPO"
+assert_verdict_parity "#1038: git push \$(echo --force) origin HEAD matches its plain form (protected, default branch)" \
+    "$_S1038_PUSH $_S1038_FF origin HEAD" "$_S1038_PUSH $_S1038_FF_BARE origin HEAD" "" "$_S1038_MAIN_REPO"
+assert_ask_reason_matches "#1038: git push \$(echo --force) origin HEAD asks as a protected-branch force op, like its plain form" \
+    "$_S1038_PUSH $_S1038_FF_BARE origin HEAD" "protected branch" "$_S1038_MAIN_REPO"
+assert_verdict_parity "#1038: git push \$(echo --force) (bare push) matches its plain form (protected, default branch)" \
+    "$_S1038_PUSH $_S1038_FF" "$_S1038_PUSH $_S1038_FF_BARE" "" "$_S1038_MAIN_REPO"
+
+# --- Benign controls: a dynamic body is not the supported form, nothing is
+# --- resolved for it, and each keeps its verdict.
+
+assert_allow "#1038 control: git commit -m \"\$(cat msg.txt)\" keeps its verdict (allowed)" \
+    'git commit -m "$(cat msg.txt)"' "$GUARD_PLAIN_REPO"
+assert_allow "#1038 control: rm \$(cat list.txt) keeps its verdict (allowed)" \
+    "$_S1038_RM \$(cat list.txt)" "$GUARD_PLAIN_REPO"
+
+# printf is outside the recognized literal form: a printf argument list does not
+# describe its output, so a printf substitution is never resolved.
+assert_allow "#1038: git push \$(printf '%s%s' blue bird) origin main keeps its verdict (printf is not the literal form)" \
+    "$_S1038_PUSH \$(printf '%s%s' blue bird) origin main" "$GUARD_PLAIN_REPO"
+assert_allow "#1038: a harmless printf format keeps its verdict even when an argument looks like a flag" \
+    "$_S1038_PUSH \$(printf 'x%s' $_S1038_FF) origin main" "$GUARD_PLAIN_REPO"
+# An echo control option prints no word, so it is not a literal operand.
+assert_allow "#1038: git push \$(echo -n) origin feature/s1038 keeps its verdict (control option, no word)" \
+    "$_S1038_PUSH \$(echo -n) origin feature/s1038" "$GUARD_PLAIN_REPO"
+
+# --- Inert text and comments: an echo-like expression inside DATA is never an
+# --- executable operand, so nothing is resolved there.
+
+assert_allow "#1038: rm \$(echo \"-rf\") / quoted as echo data keeps its verdict" \
+    "echo 'run $_S1038_RM $_S1038_RF_DQ / at your peril'" "$GUARD_PLAIN_REPO"
+assert_allow "#1038: rm \$(echo -rf) / inside a --body value keeps its verdict" \
+    "gh issue comment 1 --body \"text $_S1038_RM $_S1038_RF_BARE / more\"" "$GUARD_PLAIN_REPO"
+assert_allow "#1038: rm \$(echo \"-rf\") / inside a trailing comment keeps its verdict" \
+    "echo hi # $_S1038_RM $_S1038_RF_DQ /" "$GUARD_PLAIN_REPO"
+assert_allow "#1038: rm \$(echo \"-rf\") / inside a quoted-delimiter heredoc body keeps its verdict" \
+    "cat <<'EOF'
+$_S1038_RM $_S1038_RF_DQ /
+EOF" "$GUARD_PLAIN_REPO"
+
+# A later REAL command in the same compound still resolves, and a heredoc body
+# the shell expands gets the verdict its plain line already has.
+assert_deny "#1038: echo list; rm \$(echo \"-rf\") / (second segment) denied" \
+    "echo list; $_S1038_RM $_S1038_RF_DQ /" "$GUARD_PLAIN_REPO"
+assert_verdict_parity "#1038: a shell-expanded heredoc body line assembling the flag gets its plain line's verdict" \
+    "cat <<EOF
+$_S1038_RM $_S1038_RF /
+EOF" "cat <<EOF
+$_S1038_RM $_S1038_RF_DQ /
+EOF" "" "$GUARD_PLAIN_REPO"
+
+# --- The resolved copy is read IN ADDITION to the original, never instead: a
+# --- decision the original text already triggers is preserved. A refspec this
+# --- guard cannot decode statically keeps its unresolved-target ask even though
+# --- the resolved copy alone would name a working branch.
+assert_ask_env "#1038: git push --force origin \$(echo \"feature/s1038\") keeps its unresolved-target ask (protected, working branch)" \
+    "LOOM_FORCE_SCOPE=protected" "$_S1038_PUSH $_S1038_FF origin \$(echo \"feature/s1038\")" "$_S1038_FEAT_REPO"
+
+# Clean up the #1038 temp repos.
+for _s1038_dir in "$_S1038_MAIN_REPO" "$_S1038_FEAT_REPO"; do
+    [[ -n "$_s1038_dir" && "$_s1038_dir" != "/" && -d "$_s1038_dir/.loom" ]] && rm -rf "$_s1038_dir"
+done
+
 echo ""
 
 # =========================================================================
