@@ -37,31 +37,43 @@ Plain `gh` reads, never a cached one: a verdict is gated on what they return.
 ```bash
 head="$(gh pr view <number> --json headRefOid --jq .headRefOid)"
 gh api "repos/{owner}/{repo}/actions/runs?head_sha=${head}&per_page=100" \
-  | jq -r --arg head "$head" '
-    .workflow_runs | map(select(.head_sha == $head))
+  | jq -r --arg head "$head" --argjson pr <number> '
+    .workflow_runs
+    | map(select(.head_sha == $head
+        and ((.pull_requests | map(.number) | index($pr) != null)
+             or ((.pull_requests | length) == 0
+                 and .head_branch == "refs/pull/\($pr)/head"))))
     | group_by([.path, .event]) | map(max_by([.created_at, .id]))
     | .[] | [.name, .path, .event, .status, (.conclusion // "-"),
              ("attempt " + (.run_attempt | tostring)), (.id | tostring), .html_url] | @tsv'
 ```
 
-One row per workflow and event: its latest run at that head. An older run at the
-same head (superseded, cancelled) is not read.
+One row per workflow and event: its latest run at that head **for this PR**. Two
+PRs can share a commit, so a run is kept only when its `pull_requests` lists this
+PR, or when that list is empty and `head_branch` is `refs/pull/<number>/head`
+(the dynamic CodeQL run: #923's has an empty list). Any other row, including one
+that lists only another PR, is ambiguous and is left out of automatic retries.
+An older run at the same head (superseded, cancelled) is not read.
 
 ## 2. Confirm each `startup_failure` row
 
 ```bash
 gh api "repos/{owner}/{repo}/actions/runs/<run_id>" \
   --jq '{status, conclusion, attempt: .run_attempt, head_sha, html_url}'
-gh api "repos/{owner}/{repo}/actions/runs/<run_id>/jobs?filter=latest&per_page=100" \
+gh api "repos/{owner}/{repo}/actions/runs/<run_id>/attempts/<attempt>/jobs?per_page=100" \
   --jq .total_count
 ```
+
+`<attempt>` is the `attempt` the first request printed. Do not use
+`jobs?filter=latest`: a retry that starts between the two reads would pair
+attempt 1's conclusion with attempt 2's job count.
 
 A run is a **confirmed startup failure** only when all three hold:
 
 1. `status` is `completed`;
 2. `conclusion` is `startup_failure`;
-3. the jobs request exits `0` and prints `0`: zero jobs for the attempt
-   `run_attempt` names (`filter=latest` is that attempt).
+3. the attempt-scoped jobs request exits `0` and prints `0`: zero jobs for the
+   recorded attempt.
 
 Missing checks, unreadable responses and unavailable logs are not evidence,
 alone or together:
@@ -78,8 +90,9 @@ environment-gap path, and no rerun request.
 ## 3. Decide
 
 A confirmed run **qualifies for the one retry** when it is on attempt `1` and
-the reviewed diff touches no file under `.github/workflows/`, because a workflow
-file the PR edits can stop its own workflow from starting:
+the reviewed diff touches no file under `.github/workflows/` (a workflow file the
+PR edits can stop its own workflow from starting). A diff that does edit one is
+bounded by the table below; an unrelated edit does not remove the retry:
 
 ```bash
 gh api "repos/{owner}/{repo}/pulls/<number>/files" --paginate --jq '.[].filename' \
@@ -92,7 +105,8 @@ gh api "repos/{owner}/{repo}/pulls/<number>/files" --paginate --jq '.[].filename
 | The latest run of a workflow is `queued` or `in_progress` | Not this case: ordinary pending. A queued run has not failed to start |
 | Jobs response unreadable, or only a missing check | Not this case: ordinary pending or environment gap; no rerun request |
 | Confirmed, attempt `1`, no workflow file in the diff | Qualifies: step 4 |
-| Confirmed, but the diff edits `.github/workflows/` | The red may be the PR's own: no retry. Ordinary CI-failing verdict naming the workflow file and the run URL |
+| Confirmed, but the diff edits `.github/workflows/` | No retry: the red may be the PR's own. Without a specific diagnostic or a diagnosed failed job or step, an edited filename alone is no finding and gives the author nothing to fix (a zero-job default-setup CodeQL run, path `dynamic/…`, is not the edited file's workflow): leave it unattributed and take step 6. With one, it is a workflow defect: CI-failing verdict naming the diagnostic, for the Doctor |
+| The changed-files lookup failed | Applicability unknown: no retry, no attribution; ordinary pending or environment gap |
 | Confirmed on attempt `2` or later | The retry is spent: step 6 |
 
 Every row ends the same way: approval needs the normal checks green on the
@@ -105,15 +119,22 @@ CI-failing verdict (`judge-ci-red.md` step 5) and does not wait on this runbook.
 
 For each qualifying run, in this order:
 
-1. **Recheck the head.** `gh pr view <number> --json headRefOid --jq .headRefOid`
+1. **Recheck the head and the run.** `gh pr view <number> --json headRefOid --jq .headRefOid`
    must still equal the head the runs were matched to. If it moved, stop: those
    runs belong to a head no longer under review, and the new head gets its own.
-2. **Record on the incident tracker, before the request.** The tracker is the
-   open issue for this failure class. Comment on it, or file it when none is
-   open (linking any closed one):
+   Re-read the run: it must still be `completed`, `startup_failure` and on the
+   recorded attempt. Otherwise a retry is already in flight: stop.
+2. **Read the run's recorded disposition, then record on the incident tracker,
+   before the request.** The tracker is #1135 while it exists; look it up by
+   number, since a title search misses it (it returned `[]` while #1135 was
+   `OPEN`). If it is closed, comment on its successor, linked from it. File a new
+   one only when the number resolves to nothing and no link leads on. Search by
+   title is not the lookup, and a second tracker splits the refusal history that
+   enforces the retry limit. Before any request, find this run id on the tracker:
+   a recorded request or refusal sets the budget (step 4.4).
 
    ```bash
-   gh issue list --state open --search '"ci startup failure" in:title' --limit 10
+   gh issue view 1135 --json number,state,comments
    ./.loom/scripts/post-comment.sh <tracker> --body-file -      # a comment on it
    ./.loom/scripts/create-issue.sh --label loom:triage --body-file <scratch file> \
      --title "ci startup failure: Actions runs end startup_failure before creating jobs"
@@ -186,6 +207,7 @@ a human removes it (`.loom/docs/label-state-machine.md`, "The three holds").
 
    - PR #<number>, head `<sha>`
    - Run: <run url> — attempt <N>, `completed / startup_failure`, jobs `total_count` 0
+   - Base branch: `<base>`; affected context: `<check context name>`; required: yes / no / unreadable
    - Retry: `loom-daemon forge rerun <run_id>` → <sentinel, verbatim>    (or: attempt <N>, again `startup_failure`, jobs 0)
    - Tracker: #<tracker>
 
@@ -217,6 +239,8 @@ gh api "repos/{owner}/{repo}/actions/runs?per_page=100&created=<start>..<end>" \
              (.run_attempt | tostring), .created_at, (.id | tostring)] | @tsv'
 gh api "repos/{owner}/{repo}/actions/workflows" --jq '.workflows[] | [.name, .path, .state] | @tsv'
 gh api "repos/{owner}/{repo}/rulesets" --jq '[.[] | {name, enforcement}]'
+gh api "repos/{owner}/{repo}/rules/branches/<base>" \
+  --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context]'
 gh api "repos/{owner}/{repo}/branches/<base>/protection/required_status_checks" --jq .contexts
 ```
 
@@ -226,7 +250,11 @@ gh api "repos/{owner}/{repo}/branches/<base>/protection/required_status_checks" 
   how many did not. The same workflow completing `success` on other heads inside
   or beside the window shows that it starts.
 - **Actions configuration:** whether each affected workflow is still `active`.
-- **Required contexts:** which contexts the base requires. The last read
+- **Required contexts:** which contexts the base requires. A context can differ
+  from the workflow's display name, so record the context itself. The ruleset
+  listing gives only a name and enforcement; the effective
+  `required_status_checks` rules for the base branch (second call above) are what
+  apply. The classic protection read
   answered `403 Resource not accessible by integration` on the fleet credential
   (2026-12-07). Record "unreadable", never "none required".
 
