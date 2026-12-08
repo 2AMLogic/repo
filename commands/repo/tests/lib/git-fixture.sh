@@ -50,9 +50,11 @@
 # Every fixture-building suite under commands/repo/tests/ is adopted, and
 # test-git-fixture-hermeticity.sh's drift case mechanically enforces that it
 # stays that way (it greps for both raw spellings, `git init …` and
-# `git -C <path> init …`). Suites under hooks/repo/tests/ are NOT adopted and
-# are NOT covered by that drift case — tracked separately as repo#524. They
-# can source the helper the same way when that lands:
+# `git -C <path> init …`). Suites under hooks/repo/tests/ do not build their
+# fixtures through git_fixture_init and are NOT covered by that drift case.
+# Their guard entry points do call git_fixture_scrub_env — hooks/repo/tests/
+# run.sh, lib/guard-destructive-harness.sh and test-guard-destructive.sh
+# (repo#906) — and the rest can source the helper the same way:
 #   source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/git-fixture.sh"
 #
 # This file defines functions only — it does not mutate the environment when
