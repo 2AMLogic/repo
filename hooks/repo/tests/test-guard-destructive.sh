@@ -4938,6 +4938,10 @@ assert_deny_tag 'write-confinement (#1125): install with a destination inside ${
     "cd $_1125_OUT ; install $_1125_OUT/\${Y:-src.txt $WTC_MAIN/i.sh}" "$WTC_WT" "$_1125_UV"
 assert_deny_tag 'write-confinement (#1125): a tab-separated destination inside ${Y:-...} fails closed' \
     "cp $_1125_OUT/\${Y:-src.txt${_1125_TAB}$WTC_MAIN/t.sh}" "$WTC_WT" "$_1125_UV"
+# The fail-closed marker must not be a legal parameter name: a same-command
+# assignment of it would otherwise resolve the marker away and re-allow.
+assert_deny_tag 'write-confinement (#1125): assigning the fail-closed marker name does not cancel the denial' \
+    "LOOM_BRACED_WS=/tmp; cd $_1125_OUT ; cp $_1125_OUT/\${Y:-src.txt $WTC_MAIN/sentinel-bypass.sh}" "$WTC_WT" "$_1125_UV"
 assert_deny_tag 'write-confinement (#1125): a destination glued to a braced span fails closed' \
     "cd $_1125_OUT ; cp $_1125_OUT/src.txt $_1125_OUT/ok\${Y:-x $WTC_MAIN/e.sh}" "$WTC_WT" "$_1125_UV"
 assert_deny_tag 'write-confinement (#1125): a ${A[0 + 0]:+...} word holding the destination fails closed' \

@@ -11452,7 +11452,7 @@ extract_write_targets() {
             print curcwd SEP resolve_var(tdir)
         } else if (nf >= 2) {
             print curcwd SEP resolve_var(ops[nf])
-        } else if (nf == 1 && index(ops[1], "${LOOM_BRACED_WS}") == 1) {
+        } else if (nf == 1 && index(ops[1], "${0LOOM_BRACED_WS}") == 1) {
             # repo#1125: see the cp/mv scan -- one braced operand may be
             # several words at run time, so it is judged as the destination.
             print curcwd SEP resolve_var(ops[1])
@@ -11982,7 +11982,7 @@ extract_write_targets() {
             # the token fails closed: it is rebuilt with an unresolved
             # variable from the path root down, the unresolved-var denial.
             for (j = 1; j <= m; j++) {
-                if (index(toks[j], sprintf("%c", 4)) || index(toks[j], sprintf("%c", 5))) toks[j] = "${LOOM_BRACED_WS}" unmask_ws(toks[j])
+                if (index(toks[j], sprintf("%c", 4)) || index(toks[j], sprintf("%c", 5))) toks[j] = "${0LOOM_BRACED_WS}" unmask_ws(toks[j])
                 else toks[j] = unmask_ws(toks[j])
             }
 
@@ -12374,7 +12374,7 @@ extract_write_targets() {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-                else if (nf == 1 && index(nfargs[1], "${LOOM_BRACED_WS}") == 1) {
+                else if (nf == 1 && index(nfargs[1], "${0LOOM_BRACED_WS}") == 1) {
                     # repo#1125: one operand whose braces held whitespace may
                     # be several words (source AND destination) at run time.
                     print curcwd SEP resolve_var(nfargs[1])
