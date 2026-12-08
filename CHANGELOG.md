@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.29.1 (2026-12-08)
+## 0.29.2 (2026-12-08)
 
 - **The worktree write-confinement guard no longer masks a backslash-continued heredoc opener line as body (#1080).** `cat <<EOF \` with `&& cp /tmp/src.txt <main-checkout>/e.sh` on the next line is one command to bash: the backslash-newline pair is removed, so the `cp` runs and the heredoc body starts only at the next non-continued newline. The pass that keeps heredoc bodies out of the write-target scan started the body one physical line after the opener, so the continuation line was blanked from `extract_write_targets()` and the write was allowed from a Loom-managed worktree, with one continuation line and with two (`&& echo a \` then `&& cp …`), while the same command on one physical line was denied. The body now starts after the opener's logical line, by the backslash-parity rule the shared multiline lexer already applies (`cat <<EOF \\`, an even number of backslashes, still opens the body on the next line), and the search for the terminator starts at the same boundary. Physical lines, newlines and offsets are unchanged. A continuation whose `cp` writes inside the worktree still allows, and a write idiom on a body line is still data. 11 new cases in `test-guard-destructive.sh`; 4 failed against the unmodified guard, all with a false allow, and 7 are controls that give the same verdict against both. `bs_escaped()` lives in the shared `_ESCAPE_AWK` source string, so every awk program that loads the heredoc lexer now loads it too: the `mktemp` decoy scan did not, and mawk refuses an undefined function at parse time, which emptied that scan text and denied an ephemeral `rm` whose binding sat before an inert heredoc body. Three neighbouring shapes are tracked separately: an interpreter named on the continuation line (#1113), the same body start in the SQL DDL heredoc pass (#1114), and an opener line continued by an open quote (#1115).
+
+## 0.29.1 (2026-12-08)
+
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes arithmetic shifts from heredocs in command substitutions and subshells, including when the closing parentheses are on a later line. It ignores these extended delimiter spellings when the operator is inside quoted text and handles escaped apostrophes in ANSI-C quoted arguments. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
 
 ## 0.29.0 (2026-12-07)
 
