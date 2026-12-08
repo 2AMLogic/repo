@@ -445,7 +445,9 @@ if [[ "$DRY_RUN" == true ]]; then
   else
     echo "  $TARGET/.claude/skills/repo/hooks/guard-destructive.sh"
     if [[ "$GUARD_ENGINE_WANT" == true ]]; then
-      if guard_engine_is_current "$TARGET"; then
+      if [[ "$GUARD_ENGINE_BIN" != true ]] && ! guard_engine_target >/dev/null 2>&1; then
+        echo "  (loom-guard binary NOT downloaded: no pinned release for $(uname -s) $(uname -m), the bash guard answers; install-metadata.json would record \"guardEngineBinary\": \"rust\")"
+      elif guard_engine_is_current "$TARGET"; then
         echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, already the pinned binary — no download)"
       else
         echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
@@ -792,6 +794,13 @@ if [[ "$GUARD_ENGINE_WANT" == true ]]; then
   if [[ "$GUARD_HOOK_INSTALLED" != true ]]; then
     warning "$GUARD_ENGINE_WHY ignored for now: the Repo Skills guard is not installed here, so nothing would run loom-guard"
     warning "(\"guardEngineBinary\": \"rust\" is recorded all the same; an install that does install the guard fetches the binary)"
+  elif [[ "$GUARD_ENGINE_BIN" != true ]] && ! guard_engine_target >/dev/null 2>&1; then
+    # Only the SAVED opt-in lands here: it travels through git, so it reaches
+    # hosts with no pinned target (e.g. ppc64le) that its author never ran on.
+    # Failing would abort the whole install there; the bash guard answers instead.
+    # An explicit --guard-engine=rust still fails below, in guard_engine_fetch.
+    warning "$GUARD_ENGINE_WHY ignored here: loom-guard has no pinned release binary for $(uname -s) $(uname -m), so the bash guard answers"
+    warning "(\"guardEngineBinary\": \"rust\" is recorded all the same; a host with a pinned target fetches the binary)"
   elif guard_engine_is_current "$TARGET"; then
     info "loom-guard $LOOM_GUARD_VERSION is already installed at $GUARD_ENGINE_BIN_REL (the pinned binary) — no download"
   else

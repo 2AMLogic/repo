@@ -1851,6 +1851,46 @@ fi
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "--- saved loom-guard opt-in on a host with no pinned target (repo#1118) ---"
+# "guardEngineBinary": "rust" is committed, so it reaches hosts the opt-in's
+# author never ran on. A plain install / resync there must warn and skip, not
+# abort. Needs no release: a uname shim stands in for an unpinned host.
+UNP_BIN="$SCRATCH/unpinned-bin"
+mkdir -p "$UNP_BIN"
+printf '#!/bin/sh\ncase "$1" in -m) echo ppc64le ;; -s) echo Linux ;; *) echo Linux ;; esac\n' >"$UNP_BIN/uname"
+chmod +x "$UNP_BIN/uname"
+USRC="$SCRATCH/src-unpinned"; UTGT="$SCRATCH/tgt-unpinned"
+UMETA="$UTGT/.claude/skills/repo/install-metadata.json"
+new_source "$USRC"; new_target "$UTGT"
+do_install "$USRC" "$UTGT"
+jq '.guardEngineBinary = "rust"' "$UMETA" >"$UMETA.new" && mv "$UMETA.new" "$UMETA"
+UNEXIST="file://$SCRATCH/no-such-release"
+
+UOUT="$( cd "$UTGT" && PATH="$UNP_BIN:$PATH" HOME="$FAKE_HOME" REPO_LOOM_GUARD_RELEASE_BASE="$UNEXIST" bash "$USRC/install.sh" -y --no-codex "$UTGT" 2>&1 )"; URC=$?
+assert_eq "plain install with a saved opt-in on an unpinned host exits 0" "0" "$URC"
+assert_contains "plain install on an unpinned host says the bash guard answers" "$UOUT" "no pinned release binary"
+assert_contains "plain install on an unpinned host keeps the field" "$(cat "$UMETA")" '"guardEngineBinary": "rust"'
+if [[ ! -e "$UTGT/.claude/skills/repo/bin/loom-guard" ]]; then ok "plain install on an unpinned host fetches nothing"; else no "plain install on an unpinned host fetches nothing"; fi
+
+UOUT="$( cd "$UTGT" && PATH="$UNP_BIN:$PATH" HOME="$FAKE_HOME" bash "$USRC/install.sh" --dry-run --no-codex "$UTGT" 2>&1 )"
+assert_contains "install --dry-run on an unpinned host does not promise a download" "$UOUT" "loom-guard binary NOT downloaded: no pinned release"
+assert_not_contains "install --dry-run on an unpinned host names no SHA256SUMS fetch" "$UOUT" "verified against SHA256SUMS"
+
+UOUT="$( cd "$UTGT" && PATH="$UNP_BIN:$PATH" HOME="$FAKE_HOME" REPO_LOOM_GUARD_RELEASE_BASE="$UNEXIST" bash "$USRC/install.sh" -y --no-codex --guard-engine=rust "$UTGT" 2>&1 )"; URC=$?
+assert_eq "an explicit --guard-engine=rust on an unpinned host still fails" "1" "$URC"
+assert_contains "the explicit flag failure names the host" "$UOUT" "no loom-guard release binary for"
+
+echo "97.0.0" >"$USRC/VERSION"
+RS_OUT="$( cd "$UTGT" && PATH="$UNP_BIN:$PATH" HOME="$FAKE_HOME" REPO_LOOM_GUARD_RELEASE_BASE="$UNEXIST" bash "$RESYNC_SRC" --dry-run 2>&1 )"; RS_RC=$?
+assert_not_contains "resync --dry-run on an unpinned host does not promise a download" "$RS_OUT" "would add"
+assert_matches "resync --dry-run on an unpinned host reports the binary skipped" "$RS_OUT" "skipped +\.claude/skills/repo/bin/loom-guard"
+RS_OUT="$( cd "$UTGT" && PATH="$UNP_BIN:$PATH" HOME="$FAKE_HOME" REPO_LOOM_GUARD_RELEASE_BASE="$UNEXIST" bash "$RESYNC_SRC" 2>&1 )"; RS_RC=$?
+assert_eq "resync apply with a saved opt-in on an unpinned host exits 0" "0" "$RS_RC"
+assert_contains "resync apply on an unpinned host re-stamps the version" "$(cat "$UMETA")" '"version": "97.0.0"'
+assert_contains "resync apply on an unpinned host keeps the field" "$(cat "$UMETA")" '"guardEngineBinary": "rust"'
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"

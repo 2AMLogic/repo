@@ -793,6 +793,11 @@ if [[ "$GUARD_ENGINE_WANT" == true ]]; then
   elif [[ "$GUARD_HOOK_INSTALLED" != true ]]; then
     N_SKIPPED=$((N_SKIPPED + 1))
     report "skipped" "$YELLOW" "$GUARD_ENGINE_BIN_REL" "the Repo Skills guard is not installed here, so nothing would run it"
+  elif ! guard_engine_target >/dev/null 2>&1; then
+    # The opt-in is a committed field, so it reaches hosts with no pinned
+    # target (e.g. ppc64le). Fetching there would abort the whole resync.
+    N_SKIPPED=$((N_SKIPPED + 1))
+    report "skipped" "$YELLOW" "$GUARD_ENGINE_BIN_REL" "no pinned loom-guard release for $(uname -s) $(uname -m); the bash guard answers"
   elif guard_engine_is_current "$TARGET"; then
     N_UNCHANGED=$((N_UNCHANGED + 1))
     report "unchanged" "" "$GUARD_ENGINE_BIN_REL" "already the pinned loom-guard $LOOM_GUARD_VERSION"
