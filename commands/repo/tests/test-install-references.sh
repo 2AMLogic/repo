@@ -12,7 +12,7 @@ ok()  { PASS=$((PASS + 1)); echo "PASS: $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL: $1"; }
 
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-git init -q "$T/c" && git -C "$T/c" -c user.name=t -c user.email=t@t commit -q --allow-empty -m i
+mkdir -p "$T/c"; git_fixture_init "$T/c" && git -C "$T/c" -c user.name=t -c user.email=t@t commit -q --allow-empty -m i
 SRC=()
 for f in "$ROOT"/skills/repo/references/*.md; do SRC+=("$(basename "$f")"); done
 [[ ${#SRC[@]} -gt 0 ]] || bad "source has no reference guides"
