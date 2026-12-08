@@ -11294,6 +11294,29 @@ wc949 allow "diff <(cat <<'EOF'" 'level > threshold' $'EOF\n) /dev/null'
 wc949 allow "cat <(printf x) <<'EOF'" 'level > threshold'
 wc949 allow "awk -f <(echo '{print}') <<'EOF'" 'level > threshold'
 wc949 allow "coproc cat <<'EOF'" 'level > threshold'
+
+# ---- (f2) Judge round 8: a heredoc reader inside a process substitution that
+# ---- is the OPERAND of an input redirection, a coproc brace group, and a
+# ---- compound command whose body holds its own heredoc.
+for _wc949_pre in 'cat' 'wc -l' 'grep -q x' 'read -r a' 'cat 3'; do
+    wc949 allow "$_wc949_pre < <(cat <<'EOF'" 'level > threshold' $'EOF\n)'
+done
+wc949 allow "cat < <(cat <<'EOF'" 'level > threshold' $'EOF\n) | wc -l'
+wc949 allow $'while IFS= read -r l; do :; done < <(cat <<\'EOF\'' 'level > threshold' $'EOF\n)'
+wc949 allow $'for i in 1; do :; done < <(cat <<\'EOF\'' 'level > threshold' $'EOF\n)'
+wc949 allow "{ :; } < <(cat <<'EOF'" 'level > threshold' $'EOF\n)'
+wc949 allow $'while read -r l; do :; done < <(python3 - <<\'PY\'' 'print(2 > 1)' $'PY\n)'
+wc949 allow "diff <(cat <<'A'" 'level > threshold' $'A\n) <(cat <<\'B\'\nlevel > threshold\nB\n)'
+wc949 allow "coproc { cat; } <<'EOF'" 'level > threshold'
+wc949 allow "coproc CP { cat; } <<'EOF'" 'level > threshold'
+wc949 allow $'while read -r l; do\n  cat <<\'A\'' 'level > threshold' $'A\ndone <<\'B\'\nlevel > threshold\nB'
+wc949 allow $'if true; then\n  cat <<\'A\'' 'level > threshold' $'A\nfi <<\'B\'\nlevel > threshold\nB'
+# The same shapes stay fail-closed when the receiver really reads a script.
+wc949 deny "bash < <(cat <<'EOF'" "$_wc949_live" $'EOF\n)'
+wc949 deny "cat < <(cat <<'EOF'" "$_wc949_live" $'EOF\n) | bash'
+wc949 deny "coproc { bash; } <<'EOF'" "$_wc949_live"
+wc949 deny "coproc CP { bash; } <<'EOF'" "$_wc949_live"
+wc949 deny $'while read -r l; do\n  cat <<\'A\'' 'echo x' $'A\n  bash\ndone <<\'B\'\n'"$_wc949_live"$'\nB'
 wc949 allow $'while read -r l; do\n  # Print each input line.\n  printf "%s" "$l"\ndone'" <<'EOF'" 'level > threshold'
 wc949 allow "cat <<'EOF' <(printf x)" 'level > threshold'
 wc949 allow "{ cat; } <<'EOF'" 'level > threshold'
@@ -11399,6 +11422,17 @@ none => cat <(printf x) <<'EOF'
 none => awk <<'EOF' -f <(echo '{print}')
 none => coproc cat <<'EOF'
 shell => coproc bash <<'EOF'
+none => cat < <(cat <<'EOF'\n)
+none => cat 3< <(cat <<'EOF'\n) | wc -l
+none => while IFS= read -r l; do :; done < <(cat <<'EOF'\n)
+none => { :; } < <(cat <<'EOF'\n)
+structured => while read -r l; do :; done < <(python3 - <<'EOF'\n)
+shell => bash < <(cat <<'EOF'\n)
+shell => cat < <(cat <<'EOF'\n) | bash
+none => coproc { cat; } <<'EOF'
+none => coproc CP { cat; } <<'EOF'
+shell => coproc { bash; } <<'EOF'
+shell => coproc CP { bash; } <<'EOF'
 structured => y) python3 <<'EOF'
 shell => f() { bash <<'EOF'
 structured => python3 <(printf x) <<'EOF'

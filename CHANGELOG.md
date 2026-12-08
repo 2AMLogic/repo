@@ -6,7 +6,7 @@
 
 ## 0.28.2 (2026-12-07)
 
-- **The guard no longer denies an inert heredoc body behind an assignment-prefixed sink (#949).** The guard selects the scan mode from the command receiving the heredoc and follows its output pipeline. Separate commands on the same line can use another interpreter without changing that choice. A shell or ambiguous receiver keeps the body visible to the shell scan.
+- **The guard no longer denies an inert heredoc body behind an assignment-prefixed sink (#949).** The guard selects the scan mode from the command receiving the heredoc and follows its output pipeline. Separate commands on the same line can use another interpreter without changing that choice. A shell or ambiguous receiver keeps the body visible to the shell scan. The reader reconstruction also handles `cmd < <(reader <<EOF)` (the substitution is the redirection operand), `coproc { cmd; } <<EOF` and `coproc NAME { cmd; } <<EOF`, and a compound command whose body holds its own heredoc before its own `done <<EOF` / `fi <<EOF`.
 
 ## 0.28.1 (2026-12-07)
 

@@ -9610,7 +9610,12 @@ function _interp_compound_start(tok, typ, last,   i, closer, w, nesting) {
             if (w == ")") nesting++
             if (w == "(" && --nesting == 0) return i
         } else {
-            if (typ[i] != "w" || (i > 1 && typ[i-1] != "s")) continue
+            if (typ[i] != "w") continue
+            # A coproc brace group (`coproc { cmd; }`, `coproc NAME { cmd; }`)
+            # opens after the coproc word rather than after a separator.
+            if (i > 1 && typ[i-1] != "s" &&
+                !(closer == "}" && w == "{" &&
+                  (tok[i-1] == "coproc" || (i > 2 && typ[i-1] == "w" && tok[i-2] == "coproc")))) continue
             if (w == closer) nesting++
             if ((closer == "}" && w == "{") || (closer == "fi" && w == "if") ||
                 (closer == "esac" && w == "case") ||
@@ -9904,7 +9909,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, opener, prefix, prev_close, k) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, opener, prefix, skipped, hd_at, hd_marked, k, prior) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -9947,15 +9952,27 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 }
             }
             # A terminator on its own line inherits stdin for the entire
-            # compound command. Recover earlier syntax up to the last heredoc.
+            # compound command. Recover the earlier syntax, skipping the bodies
+            # and terminators of heredocs already handled: the opening lines of
+            # the compound command stay. An earlier heredoc operator becomes a
+            # plain input redirection of the same shape (an operator and one
+            # operand word), since the lexer cannot scan a substitution that
+            # holds a second heredoc.
+            hd_marked = p
             if (i > 1 && line ~ /^[ \t]*(fi|done|esac|\}|\))([ \t<>]|$)/) {
                 prefix = ""
-                for (k = prev_close + 1; k < i; k++) prefix = prefix lines[k] "\n"
+                for (k = 1; k < i; k++) {
+                    if (skipped[k]) continue
+                    prior = lines[k]
+                    if (hd_at[k]) prior = substr(prior, 1, hd_at[k] - 1) "<" substr(prior, hd_at[k] + 2)
+                    prefix = prefix prior "\n"
+                }
                 opener = prefix opener
                 p += length(prefix)
             }
             kind = interpreter_opener_kind(opener, p, orig)
-            prev_close = closeat
+            hd_at[i] = hd_marked
+            for (k = i + 1; k <= closeat; k++) skipped[k] = 1
             if (kind == "" && delim_quoted) {
                 _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
             } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
@@ -10396,7 +10413,7 @@ function shell_subst_end(s, i, kind, C, heredoc_depth, heredoc_at,    n, c, st, 
     return 0
 }
 
-function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_at, scope,   n, i, c, cur, q, cnt, op, C, SQ, DQ, endpos, word_start, body_start, groups, level) {
+function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_at, scope,   n, i, c, cur, q, cnt, op, C, SQ, DQ, endpos, word_start, body_start, groups, level, redir_start) {
     SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
     n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
     while (i <= n) {
@@ -10411,13 +10428,28 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_a
             ((q == "" || q == DQ) && (c == "`" || (c == "$" && C[i+1] == "("))))) {
             body_start = i + (c == "`" ? 1 : 2)
             endpos = shell_subst_end(s, body_start, (c == "`" ? "`" : ")"), C, 1, heredoc_at)
-            if (!endpos) return -1
+            if (!endpos) {
+                # After the marked heredoc, an unclosed substitution is only
+                # the truncated tail of the opener (the rest of that physical
+                # line belongs to a different heredoc). It cannot read this
+                # one, so stop here instead of failing closed.
+                if (i > heredoc_at) { cur = cur "$dynamic"; i = n + 1; continue }
+                return -1
+            }
             if (i < heredoc_at && heredoc_at < endpos) {
                 if (c == "$" && C[body_start] == "(") return -1  # arithmetic expansion
                 scope["body"] = body_start
                 scope["end"] = endpos
                 scope["word"] = word_start
                 scope["replacement"] = substr(s, word_start, i - word_start) "$dynamic"
+                # `cmd < <(reader)`: the substitution is the operand of an
+                # input redirection, so its output is the stdin of that command.
+                # Replace the whole `< <(...)` with the marked input rather
+                # than leaving a heredoc where the redirection wants an operand.
+                if (c == "<" && cur == "" && cnt && typ[cnt] == "r" && tok[cnt] == "<") {
+                    scope["word"] = redir_start
+                    scope["replacement"] = ""
+                }
                 if (cur ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
                     scope["var"] = cur
                     sub(/=.*/, "", scope["var"])
@@ -10472,7 +10504,8 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, heredoc_a
         if (redirections && (c == "<" || c == ">" || (c == "&" && C[i+1] == ">"))) {
             if (cur != "" && (c == "&" || (cur !~ /^[0-9]+$/ && cur !~ /^\{[A-Za-z_][A-Za-z0-9_]*\}$/))) {
                 cnt++; tok[cnt] = cur; typ[cnt] = "w"
-            }
+                redir_start = i
+            } else redir_start = (cur != "" ? word_start : i)
             cur = ""
             op = c C[i+1] C[i+2]
             match(op, /^(&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/)
