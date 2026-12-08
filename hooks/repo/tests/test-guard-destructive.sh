@@ -5591,6 +5591,12 @@ for _c1049 in "$WTC_MAIN" "$WTC_WT"; do
         'echo x > "/tmp/wtc-1049/a $(echo "(") b"' "$_c1049"
     assert_allow "write-confinement (#1049, cwd=$_w1049): a paren inside the substitution's own single quotes is data" \
         'echo x > "/tmp/wtc-1049/a $(echo '"'"')x'"'"') b"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): a space inside the substitution's own double quotes allows a /tmp target" \
+        'echo x > "/tmp/wtc-1049/a $(echo "x y") b"' "$_c1049"
+    assert_allow "write-confinement (#1049, cwd=$_w1049): backtick spelling with a spaced nested string allows a /tmp target" \
+        'echo x > "/tmp/wtc-1049/a `echo "x y"` b"' "$_c1049"
+    assert_deny_tag "write-confinement (#1049, cwd=$_w1049): a main-checkout target with a spaced nested double-quoted string denies" \
+        "echo x > \"$WTC_MAIN/a \$(echo \"x y\") b\"" "$_c1049" "worktree-write-confinement"
     assert_deny_tag "write-confinement (#1049, cwd=$_w1049): a main-checkout target with the same nested quoting denies" \
         "echo x > \"$WTC_MAIN/a \$(echo \"it's\") b\"" "$_c1049" "worktree-write-confinement"
     assert_deny_tag "write-confinement (#1049, cwd=$_w1049): an unassigned \$DEST still fails closed" \
@@ -5606,13 +5612,16 @@ assert_deny_reason_matches "write-confinement (#1049): the main-checkout deny na
     "echo x > \"$WTC_MAIN/a \$(echo \"it's\") b\"" \
     "write to '${_re1049_main}/a \\\$\\(echo it's\\) b' resolves to the main repository checkout" "$WTC_MAIN"
 # Safety floor: genuinely INCOMPLETE input keeps today's verdict. A token
-# that ends inside an OPEN quote is still reported unterminated, the raw
-# token is kept, and (bash rejects the command anyway) a main-checkout cwd
-# still denies the relative fallback instead of promoting it to /tmp.
-assert_shell_rejects "write-confinement (#1049): a substitution left open inside its own quotes is not parseable" \
-    'echo x > "/tmp/wtc-1049/a $(echo "it'"'"'s'
-assert_deny_tag "write-confinement (#1049): an open inner quote keeps the raw fallback (main cwd denies)" \
-    'echo x > "/tmp/wtc-1049/a $(echo "it'"'"'s' "$WTC_MAIN" "worktree-write-confinement"
+# that ends inside an OPEN quote with NO substitution frame open is still
+# reported unterminated, the raw token is kept, and (bash rejects the command
+# anyway) a main-checkout cwd still denies the relative fallback instead of
+# promoting it to /tmp. A quote left open INSIDE a substitution is the other
+# shape: extract_write_targets() cuts a complete word there (the spaced
+# nested-string rows above), so it is not a floor.
+assert_shell_rejects "write-confinement (#1049): an outer double quote left open is not parseable" \
+    'echo x > "/tmp/wtc-1049/a $(echo b) c'
+assert_deny_tag "write-confinement (#1049): an open outer quote keeps the raw fallback (main cwd denies)" \
+    'echo x > "/tmp/wtc-1049/a $(echo b) c' "$WTC_MAIN" "worktree-write-confinement"
 unset _c1049 _w1049 _re1049_main
 
 # ---- Allow cases: writes that stay inside the acting worktree, or land

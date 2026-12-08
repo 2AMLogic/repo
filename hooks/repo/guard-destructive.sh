@@ -8169,11 +8169,13 @@ strip_target_quoting() {
 # with that same fresh state.
 #
 # Deliberately still static, and fail-closed where static is not enough:
-#   - an OPEN QUOTE at the innermost level is reported (return 1), so
+#   - an OPEN QUOTE with NO frame on the stack is reported (return 1), so
 #     genuinely incomplete input keeps the caller's raw-token fallback. A
-#     frame still on the stack is not: it means the token was CUT inside a
-#     substitution (extract_write_targets() hands over just
-#     `"/tmp/a $(echo "$(echo` for `"/tmp/a $(echo "$(echo "it's")") b"`),
+#     frame still on the stack is not, whether or not the innermost level also
+#     has a quote open: it means the token was CUT inside a substitution
+#     (extract_write_targets() hands over just `"/tmp/a $(echo "$(echo` for
+#     `"/tmp/a $(echo "$(echo "it's")") b"`, and `"/tmp/a $(echo "x` for
+#     `"/tmp/a $(echo "x y") b"`),
 #     and _SCANNED_TOKEN is then a quote-removed PREFIX of the real word —
 #     it classifies the word's literal root more truly than the raw token,
 #     which a leading quote makes look relative;
@@ -8276,6 +8278,11 @@ _scan_token_quoting() {
         i=$((i + 1))
     done
     _SCANNED_TOKEN="$_stq_out"
+    # A frame still on the stack means the token was CUT inside a substitution
+    # (see the header): whatever quote is open at the innermost level is then
+    # part of a complete, executable word the tokenizer split at a space, not
+    # an unterminated quote.
+    [[ ${#_stq_f[@]} -gt 0 ]] && return 0
     [[ $in_s -eq 0 && $in_d -eq 0 ]]
 }
 
