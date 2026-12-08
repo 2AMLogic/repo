@@ -762,6 +762,16 @@ mkdir -p "$TARGET/.claude/skills/repo"
 install_file "$SOURCE_ROOT/skills/repo/SKILL.md" "$TARGET/.claude/skills/repo/SKILL.md" ".claude/skills/repo/SKILL.md"
 success_installed ".claude/skills/repo/SKILL.md"
 
+# 1b. Reference appendices (progressive-disclosure splits of the bulky command
+# docs; the commands point at .claude/skills/repo/references/<name>.md).
+if compgen -G "$SOURCE_ROOT/skills/repo/references/*.md" >/dev/null; then
+  mkdir -p "$TARGET/.claude/skills/repo/references"
+  for ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    install_file "$ref" "$TARGET/.claude/skills/repo/references/$(basename "$ref")" ".claude/skills/repo/references/$(basename "$ref")"
+    success_installed ".claude/skills/repo/references/$(basename "$ref")"
+  done
+fi
+
 # 2. Command files
 # The count reported below is what was actually WRITTEN, not what was selected:
 # a command pinned as repo-owned (C10) is deliberately left alone, and rolling

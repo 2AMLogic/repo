@@ -19,8 +19,7 @@ Confirmed updates are committed and landed on the default branch (never pushed),
 unless `--no-commit` (`--stage-only`) is passed or the default branch is
 PR-protected (step 5 lands on a `tooling/…` branch and offers a PR; `--branch`
 forces that path). Detailed edge cases and scripts live in
-`.claude/skills/repo/references/update-tools-reference.md` (or
-`.agents/skills/repo/references/update-tools-reference.md`).
+`.claude/skills/repo/references/update-tools-reference.md`.
 
 ## Usage
 

@@ -16,8 +16,7 @@ Mining a private session and publishing into a public repo is a
 visibility boundary crossing, so every cross-repo candidate is scrubbed at
 authoring time against [[scrub]]'s detection classes before it is proposed — see step 3b.
 Extended routing and REST notes live in
-`.claude/skills/repo/references/followups-reference.md` (or
-`.agents/skills/repo/references/followups-reference.md`).
+`.claude/skills/repo/references/followups-reference.md`.
 
 ## Usage
 

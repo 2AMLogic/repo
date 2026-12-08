@@ -14,8 +14,7 @@ Catches broken links from reorganization, renames, and deletions.
 
 This is the cross-reference layer of [[docs]]. Use it directly when that's all
 you want to check; use [[docs]] for the full documentation sweep. Deep worked
-examples live in `.claude/skills/repo/references/links-reference.md` (or
-`.agents/skills/repo/references/links-reference.md`).
+examples live in `.claude/skills/repo/references/links-reference.md`.
 
 ## Usage
 
@@ -90,7 +89,7 @@ instruction file.
   - If `.claude/skill-graph.json` exists: every node references an existing
     file, and every edge connects two valid nodes
 - If the repo has `.agents/skills/`:
-  - Validate `SKILL.md` and `references/*.md` markdown links and cross-references
+  - Validate `SKILL.md` markdown links and cross-references
     (`[[wikilink]]`, `$repo-*`, `/repo-*`)
 - If `.agents/hooks.json` exists:
   - Verify every referenced hook script / command path resolves on disk (critical
