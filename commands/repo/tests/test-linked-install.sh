@@ -465,6 +465,18 @@ assert_eq "--link refuses a consumer with a .repo/resync-ignore pin (exit 1)" "1
 assert_contains "the refusal names the .repo pin list" "$LINK_OUT" ".repo/resync-ignore"
 assert_contains "the refusal names the .repo pin" "$LINK_OUT" ".claude/commands/repo/tidy.md"
 if [[ -e "$C_PIN2/.repo/install-metadata.json" ]]; then no "a refused link leaves no .repo/install-metadata.json behind"; else ok "a refused link leaves no .repo/install-metadata.json behind"; fi
+# The same pin in both lists: still refused, and named once (#1150).
+C_PIN3="$SCRATCH/consumer-pin3"; new_target "$C_PIN3"
+mkdir -p "$C_PIN3/.claude/skills/repo" "$C_PIN3/.repo"
+printf '%s\n' ".claude/commands/repo/scrub.md" >"$C_PIN3/.claude/skills/repo/resync-ignore"
+printf '%s\n' ".claude/commands/repo/scrub.md" ".claude/commands/repo/tidy.md" >"$C_PIN3/.repo/resync-ignore"
+link_install "$C_PIN3" --link --root "$ROOT" -y
+assert_eq "--link refuses a consumer with pins in both lists (exit 1)" "1" "$LINK_RC"
+assert_contains "the refusal names the legacy pin list (both lists)" "$LINK_OUT" ".claude/skills/repo/resync-ignore"
+assert_contains "the refusal names the .repo pin list (both lists)" "$LINK_OUT" ".repo/resync-ignore"
+assert_eq "the refusal lists a pin held in both lists once" "1" "$(grep -cF "    .claude/commands/repo/scrub.md" <<<"$LINK_OUT")"
+assert_contains "the refusal names the distinct .repo pin" "$LINK_OUT" "    .claude/commands/repo/tidy.md"
+if [[ -L "$C_PIN3/.claude/skills/repo" ]]; then no "a refused link leaves the both-lists consumer unlinked"; else ok "a refused link leaves the both-lists consumer unlinked"; fi
 
 # Foreign files: the link must not replace a directory holding anything the
 # tool did not ship, and the refusal names the files.

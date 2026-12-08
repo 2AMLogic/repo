@@ -1519,7 +1519,8 @@ if [[ "$DRY_RUN" == true ]]; then
     while IFS=$'\t' read -r _v _p; do echo "  $TARGET/$_p"; done <<<"$_dry_run_retired"
   fi
   if resync_ignore_active; then
-    echo "Pinned as repo-owned in $RESYNC_IGNORE_REL — NOT written (C10):"
+    _dry_run_pin_lists="$(resync_ignore_pin_lists "$TARGET" | tr '\n' ' ')"
+    echo "Pinned as repo-owned in ${_dry_run_pin_lists% } — NOT written (C10):"
     while IFS= read -r _dry_run_pin; do
       [[ -n "$_dry_run_pin" ]] && echo "  $_dry_run_pin"
     done < <(printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})
@@ -1583,7 +1584,7 @@ done <<<"$_retired_output"
 # on which writer ran is the bug this list exists to fix (repo#511).
 INSTALL_FILE_SKIPPED=false
 install_file() {  # <source-abs> <dest-abs> <label>
-  local rel="${2#"$TARGET"/}" _d
+  local rel="${2#"$TARGET"/}" _d _pin_lists
   INSTALL_FILE_SKIPPED=false
   # Copy mode must never write THROUGH a link: a symlinked parent between the
   # target and the destination leads into a shared version tree (L1, L4).
@@ -1600,7 +1601,8 @@ install_file() {  # <source-abs> <dest-abs> <label>
       info "Pinned (repo-owned, left alone): $rel"
     else
       warning "Pinned (repo-owned) but absent: $rel — nothing provides this file now;"
-      warning "remove the entry from $RESYNC_IGNORE_REL if you want the shipped copy back."
+      _pin_lists="$(resync_ignore_pin_lists "$TARGET" | tr '\n' ' ')"
+      warning "remove the entry from ${_pin_lists% } if you want the shipped copy back."
     fi
     return 0
   fi
