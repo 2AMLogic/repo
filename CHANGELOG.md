@@ -2,9 +2,17 @@
 
 ## Unreleased
 
-## 0.28.5 (2026-12-08)
+## 0.29.2 (2026-12-08)
 
 - **A backslash-escaped quote inside a single-quoted span inside a command substitution no longer hides a write from the worktree confinement guard (#967).** From a Loom-managed worktree, `echo "$(echo 'a\' ; cp /tmp/src.txt <main-checkout>/x)"` was allowed, and bash runs the `cp`: between single quotes a backslash is an ordinary character, so the quote after it really closes the span and the `;` is a live separator. `subst_depth()`, the substitution-nesting walk that every quote-aware pass of the guard shares, ran that close through backslash parity like every other syntax byte, so it kept the inner span open to the end of the command, read the `;` as quoted data and never made `cp` the command word of its own segment. `mv`, `tee` and `sed -i` allowed the same way. The `>` spelling denied all along, because a redirect token is found wherever it sits in the captured substitution head. A plain single-quoted span now ends at its next quote, escaped or not. An ANSI-C `$'...'` span keeps the parity rule, because there the backslash is an escape again, and the ANSI-C spelling of the same command still denies; consecutive unescaped dollar pairs (`$$`) are consumed as bash's process-ID parameter (via `ansi_c_opener()`, shared by `subst_depth()` and `qsplit()`, plus `$$` handling in `extract_proc_subst()` and `sh_words()`), so `$$'x\'` uses plain single-quote rules rather than staying open as ANSI-C. The exact close exposed a second leak in `extract_write_targets()`: it masked the segments that a substitution's inner separators produce by threading them through the outer command's own quote walk, so whatever quote mode that walk ended in was carried into them and their whitespace was masked as quoted data. Without segment isolation, the issue's shape nested once (which `main` denied before this change) regressed to allow under a `subst_depth()`-only fix, and the older `echo "$(echo "it's" ; cp /tmp/a <main-checkout>/f)"` (one apostrophe in a nested double-quoted string) was already allowed on `main` while writing into the main checkout. Each inner segment is now masked on its own, as the substitution heads already were. 49 new cases in `test-guard-destructive.sh`; 26 failed against the unmodified guard, and the rest pin the ANSI-C exception, the unchanged denies and the in-worktree, `/tmp` and no-write controls.
+
+## 0.29.1 (2026-12-08)
+
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes arithmetic shifts from heredocs in command substitutions and subshells, including when the closing parentheses are on a later line. It ignores these extended delimiter spellings when the operator is inside quoted text and handles escaped apostrophes in ANSI-C quoted arguments. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
+
+## 0.29.0 (2026-12-07)
+
+- **Linked install mode (`install.sh --host` / `install.sh --link`, `INSTALLER-CONTRACT.md` L1–L8, #880).** Adds machine-level immutable version trees with atomic channel switching (`--host`, `--activate`, `--list`, `--prune`), consumer symlink wiring (`--link`, fail-closed `hooks/repo/dispatch.sh`, `.repo/install-metadata.json`, `.repo/resync-ignore`), mode switching (`--link` / plain copy / `uninstall.sh`), and linked-mode `resync-installed.sh` layout checks.
 
 ## 0.28.4 (2026-12-08)
 
