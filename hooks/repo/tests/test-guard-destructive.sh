@@ -9148,6 +9148,21 @@ for _wc_cwd in "$WC_WT" "$WC_MAIN"; do
     assert_wc deny "#582 mktemp ($_wc_where): cd into a mktemp dir then a relative write is not admitted" "$_wc_cwd" "" 'tmp=$(mktemp -d); cd "$tmp"; echo x > f.txt'
     assert_wc deny "#582 mktemp ($_wc_where): a proven chain lends nothing to an absolute main target" "$_wc_cwd" "" "tmp=\$(mktemp -d); echo x > \"\$tmp/o\"; echo y > $WC_MAIN/src/f"
 done
+# mawk resolves every called function at PARSE time, even one never reached
+# (gawk / busybox / BWK awk do not). _MASKHEREDOC_AWK's _hd_logical_opener()
+# calls bs_escaped(), defined only in _ESCAPE_AWK, so EVERY awk call site that
+# composes _MASKHEREDOC_AWK must also compose $_ESCAPE_AWK: a bare site makes
+# mawk exit 2 with no output and the mktemp same-command proof fails closed
+# (#1113). Checked statically so it holds on hosts without mawk.
+_1113_bare=$(grep -nE 'awk .*"[^"]*\$_MASKHEREDOC_AWK' "$GUARD" | grep -v '\$_ESCAPE_AWK' || true)
+_1113_sites=$(grep -cE 'awk .*"[^"]*\$_MASKHEREDOC_AWK' "$GUARD" || true)
+TOTAL=$((TOTAL + 1))
+if [[ -z "$_1113_bare" && "${_1113_sites:-0}" -ge 3 ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: #1113 (mawk): every _MASKHEREDOC_AWK call site composes \$_ESCAPE_AWK ($_1113_sites sites)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: #1113 (mawk): _MASKHEREDOC_AWK call site(s) without \$_ESCAPE_AWK (sites=${_1113_sites:-0})"
+    echo -e "       $_1113_bare"
+fi
 assert_wc deny "#582 mktemp: single-quoted '\$tmp/x' is a literal main path, not a mktemp target" "$WC_MAIN" "" "tmp=\$(mktemp -d); echo x > '\$tmp/x'"
 assert_wc allow "#582 mktemp: single-quoted literal under the worktree cwd still allows" "$WC_WT" "" "echo x > '\$tmp/x'"
 # cd FRESH-ROOT classification: a `$VAR` cd argument supplies its own root.

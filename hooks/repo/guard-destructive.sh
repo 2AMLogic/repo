@@ -7357,7 +7357,7 @@ mktemp_scan_text_ensure() {
     _MKTEMP_SCAN_DONE=1
     COMMAND_MKTEMP_SCAN="$COMMAND_NO_LITERAL_TEXT"
     if [[ "$COMMAND_MKTEMP_SCAN" == *"<<"* ]]; then
-        COMMAND_MKTEMP_SCAN=$(printf '%s' "$COMMAND_MKTEMP_SCAN" | awk "$_MASKHEREDOC_AWK"'
+        COMMAND_MKTEMP_SCAN=$(printf '%s' "$COMMAND_MKTEMP_SCAN" | awk "$_ESCAPE_AWK$_MASKHEREDOC_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { printf "%s", mask_heredoc_bodies(buf) }') || COMMAND_MKTEMP_SCAN=""
     fi
