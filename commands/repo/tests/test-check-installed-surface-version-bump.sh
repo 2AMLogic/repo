@@ -69,6 +69,45 @@ make_fixture_version() {
     git -C "$REPO" tag base
 }
 
+MARKER='<!-- loom:no-surface-change -->'
+
+# commit_line <path> <line> <message> [marked]
+#
+# Append <line> to <path> (creating its directories as needed) and commit it
+# on the fixture's current branch. A 4th argument puts the no-surface-change
+# marker in the commit message.
+commit_line() {
+    local path="$1" line="$2" msg="$3" marked="${4:-}"
+    mkdir -p "$REPO/$(dirname "$path")"
+    echo "$line" >> "$REPO/$path"
+    git -C "$REPO" add -A
+    if [[ -n "$marked" ]]; then
+        git -C "$REPO" commit -q -m "$msg
+
+$MARKER"
+    else
+        git -C "$REPO" commit -q -m "$msg"
+    fi
+}
+
+# set_version <version> <message>
+set_version() {
+    echo "$1" > "$REPO/VERSION"
+    git -C "$REPO" commit -q -am "$2"
+}
+
+# run_gate <base-ref> <head-ref> [pr-body] -> OUT, RC. PR_BODY is empty unless
+# given, which is what a merge_group run supplies (#843).
+run_gate() {
+    local base="$1" head="$2" body="${3:-}"
+    RC=0
+    OUT="$(cd "$REPO" && PR_BODY="$body" "$SCRIPT" --base "$base" --head "$head" 2>&1)" || RC=$?
+}
+
+short_sha() {
+    git -C "$REPO" rev-parse --short "$1"
+}
+
 echo "check-installed-surface-version-bump.sh test suite"
 echo "===================================================="
 echo ""
@@ -293,6 +332,444 @@ git -C "$REPO" commit -q -am "bump"
 OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)"
 STATUS=$?
 assert_eq "1.0.9 -> 1.0.10 (numeric order) exits 0" "0" "$STATUS"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 17: a marker on one commit exempts only that commit's changes, not an unmarked installed change elsewhere (#1091) --"
+# ---------------------------------------------------------------------------
+make_fixture
+commit_line "commands/repo/tests/inner.sh" "# test-only" "test: edit a test" marked
+commit_line "hooks/repo/guard.sh" "run it" "fix(guard): change installed behavior"
+run_gate base HEAD ''
+assert_eq "marked test commit then unmarked installed change exits 1" "1" "$RC"
+assert_contains "failure names the unmarked installed change" "$OUT" "hooks/repo/guard.sh"
+assert_contains "failure names the commit that made it" "$OUT" "$(short_sha HEAD)"
+assert_not_contains "failure does not report the covered test edit" "$OUT" "commands/repo/tests/inner.sh"
+assert_contains "failure suggests the version bump remediation" "$OUT" "version.sh bump patch"
+
+# The #995 order: the marker sits in a later commit than the installed change.
+make_fixture
+commit_line "hooks/repo/guard.sh" "run it" "fix(guard): change installed behavior"
+commit_line "commands/repo/tests/inner.sh" "# test-only" "test: edit a test" marked
+run_gate base HEAD ''
+assert_eq "unmarked installed change then marked test commit exits 1" "1" "$RC"
+assert_contains "failure names the unmarked installed change (later marker)" "$OUT" "hooks/repo/guard.sh"
+assert_contains "failure names the earlier commit that made it" "$OUT" "$(short_sha HEAD^)"
+assert_not_contains "failure does not name the covered commit" "$OUT" "$(short_sha HEAD)"
+assert_not_contains "failure does not report the covered test edit (later marker)" "$OUT" "commands/repo/tests/inner.sh"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 18: a later marked edit to a file does not excuse an earlier unmarked edit to that file (#1091) --"
+# ---------------------------------------------------------------------------
+make_fixture
+commit_line "commands/repo/foo.md" "behavior change" "fix: change installed behavior"
+commit_line "commands/repo/foo.md" "typo fix" "doc: typo fix" marked
+run_gate base HEAD ''
+assert_eq "unmarked edit then marked edit to the same file exits 1" "1" "$RC"
+assert_contains "same-file failure lists the file" "$OUT" "commands/repo/foo.md"
+assert_contains "same-file failure names the unmarked commit" "$OUT" "$(short_sha HEAD^)"
+assert_not_contains "same-file failure does not name the covered commit" "$OUT" "$(short_sha HEAD)"
+
+make_fixture
+commit_line "commands/repo/foo.md" "typo fix" "doc: typo fix" marked
+commit_line "commands/repo/foo.md" "behavior change" "fix: change installed behavior"
+run_gate base HEAD ''
+assert_eq "marked edit then unmarked edit to the same file exits 1" "1" "$RC"
+assert_contains "same-file failure (reverse order) lists the file" "$OUT" "commands/repo/foo.md"
+assert_contains "same-file failure (reverse order) names the unmarked commit" "$OUT" "$(short_sha HEAD)"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 19: a marked watched change plus an unrelated unmarked edit outside the watched paths passes --"
+# ---------------------------------------------------------------------------
+make_fixture
+commit_line "commands/repo/foo.md" "typo fix" "doc: typo fix" marked
+commit_line "README.md" "more" "docs: readme"
+run_gate base HEAD ''
+assert_eq "covered watched change + unmarked unwatched edit exits 0" "0" "$RC"
+assert_contains "pass reports commit-marker coverage" "$OUT" "commit"
+assert_not_contains "pass does not lean on the PR body" "$OUT" "PR body"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 20: every watched change covered by its own commit marker passes with an empty PR body --"
+# ---------------------------------------------------------------------------
+make_fixture
+commit_line "commands/repo/foo.md" "typo fix" "doc: typo fix" marked
+commit_line "hooks/repo/guard.sh" "# comment only" "fix(guard): comment only" marked
+commit_line "skills/repo/SKILL.md" "wording" "docs: skill wording" marked
+run_gate base HEAD ''
+assert_eq "all watched changes covered by their own commits exits 0" "0" "$RC"
+assert_contains "pass counts the covered commits" "$OUT" "3 commits"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 21: a PR-body marker still declares the whole PR on pull requests --"
+# ---------------------------------------------------------------------------
+make_fixture
+commit_line "commands/repo/tests/inner.sh" "# test-only" "test: edit a test" marked
+commit_line "hooks/repo/guard.sh" "run it" "fix(guard): change installed behavior"
+run_gate base HEAD 'test-only edits
+
+<!-- loom:no-surface-change -->'
+assert_eq "PR_BODY marker exempts a mixed history" "0" "$RC"
+assert_contains "PR_BODY pass names the PR body" "$OUT" "PR body"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 22: the #995 collision - base and topic bump to the same patch, a marked test change rides with an unmarked installed change --"
+# ---------------------------------------------------------------------------
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/tests/inner.sh" "# test-only" "test: gate a check" marked
+commit_line "hooks/repo/guard.sh" "run it" "fix(guard): change installed behavior"
+set_version 1.0.1 "chore: bump version to 1.0.1"
+git -C "$REPO" checkout -q main
+commit_line "CHANGELOG.md" "- main entry" "chore: main changelog"
+set_version 1.0.1 "chore: bump version to 1.0.1"
+# Base merges into the topic; the conflict resolution touches only CHANGELOG.md.
+git -C "$REPO" checkout -q topic
+commit_line "CHANGELOG.md" "- topic entry" "chore: topic changelog"
+git -C "$REPO" merge --no-edit main >/dev/null 2>&1
+printf -- "- main entry\n- topic entry\n" > "$REPO/CHANGELOG.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "Merge main into topic (resolve conflicts)"
+assert_eq "the merge is a two-parent commit" "3" "$(git -C "$REPO" rev-list --parents -n 1 HEAD | wc -w | tr -d ' ')"
+run_gate main topic ''
+assert_eq "consumed bump with a mixed history exits 1" "1" "$RC"
+assert_contains "collision failure names the uncovered installed change" "$OUT" "hooks/repo/guard.sh"
+assert_contains "collision failure suggests the version bump remediation" "$OUT" "version.sh bump patch"
+assert_not_contains "collision failure does not report the covered test edit" "$OUT" "commands/repo/tests/inner.sh"
+assert_not_contains "collision failure does not blame the unwatched conflict resolution" "$OUT" "CHANGELOG.md"
+set_version 1.0.2 "chore: bump version to 1.0.2"
+run_gate main topic ''
+assert_eq "a strictly greater head VERSION passes after a fresh bump" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 23: a clean merge carries already-marked changes without needing a marker on the merge commit --"
+# ---------------------------------------------------------------------------
+# Both sides edit the same watched file: the merge result differs from each
+# parent, but the merge wrote no line of its own.
+make_fixture
+printf 'l1\nl2\nl3\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" commit -q -am "layout"
+git -C "$REPO" checkout -q -b topic
+printf 'l1-topic\nl2\nl3\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "doc: topic line
+
+$MARKER"
+git -C "$REPO" checkout -q main
+printf 'l1\nl2\nl3-main\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" commit -q -am "doc: main line"
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge -q --no-edit main >/dev/null 2>&1
+run_gate main topic ''
+assert_eq "clean merge of the same file carrying a marked change exits 0" "0" "$RC"
+assert_contains "clean merge passes on commit-marker coverage" "$OUT" "covered"
+
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "typo fix" "doc: typo fix" marked
+git -C "$REPO" checkout -q main
+commit_line "README.md" "base side" "docs: readme"
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge -q --no-edit main >/dev/null 2>&1
+run_gate main topic ''
+assert_eq "clean merge on unwatched paths carrying a marked change exits 0" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 24: a merge resolution that introduces its own watched edit needs coverage --"
+# ---------------------------------------------------------------------------
+make_fixture
+printf 'l1\nl2\nl3\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" commit -q -am "layout"
+git -C "$REPO" checkout -q -b topic
+printf 'l1\nl2-topic\nl3\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "doc: topic line
+
+$MARKER"
+git -C "$REPO" checkout -q main
+printf 'l1\nl2-main\nl3\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" commit -q -am "doc: main line"
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge --no-edit main >/dev/null 2>&1
+printf 'l1\nl2-both\nl3\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "Merge main into topic (resolve conflicts)"
+run_gate main topic ''
+assert_eq "unmarked merge resolution introducing a watched edit exits 1" "1" "$RC"
+assert_contains "resolution failure names the file the merge introduced" "$OUT" "commands/repo/foo.md"
+assert_contains "resolution failure names the merge commit" "$OUT" "$(short_sha topic)"
+assert_not_contains "resolution failure does not blame the covered topic commit" "$OUT" "$(short_sha topic^1)"
+git -C "$REPO" commit -q --amend -m "Merge main into topic (resolve conflicts)
+
+$MARKER"
+run_gate main topic ''
+assert_eq "merge resolution carrying its own marker exits 0" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 25: a synthetic merge-group head (no PR body) --"
+# ---------------------------------------------------------------------------
+# The queue stacks PR branches onto the base with merge commits; PR_BODY is
+# empty there, so only commit-message markers can cover a watched change.
+make_fixture
+git -C "$REPO" checkout -q -b pr-a
+commit_line "commands/repo/tests/inner.sh" "# test-only" "test: edit a test" marked
+git -C "$REPO" checkout -q main
+git -C "$REPO" checkout -q -b pr-b
+commit_line "hooks/repo/guard.sh" "run it" "fix(guard): change installed behavior"
+git -C "$REPO" checkout -q -b group main
+git -C "$REPO" merge -q --no-ff --no-edit pr-a >/dev/null 2>&1
+git -C "$REPO" merge -q --no-ff --no-edit pr-b >/dev/null 2>&1
+run_gate main group ''
+assert_eq "merge group with an uncovered watched edit fails when VERSION has not increased" "1" "$RC"
+assert_contains "merge-group failure names the uncovered change" "$OUT" "hooks/repo/guard.sh"
+assert_contains "merge-group failure names the commit that made it" "$OUT" "$(short_sha pr-b)"
+assert_not_contains "merge-group failure does not report the covered change" "$OUT" "commands/repo/tests/inner.sh"
+
+# Both PRs edit the same watched file in different places: a clean merge
+# between neighbours needs no marker of its own.
+make_fixture
+printf 'l1\nl2\nl3\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" commit -q -am "layout"
+git -C "$REPO" checkout -q -b pr-a
+printf 'l1-a\nl2\nl3\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "doc: pr-a line
+
+$MARKER"
+git -C "$REPO" checkout -q main
+git -C "$REPO" checkout -q -b pr-b
+printf 'l1\nl2\nl3-b\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "doc: pr-b line
+
+$MARKER"
+git -C "$REPO" checkout -q -b group main
+git -C "$REPO" merge -q --no-ff --no-edit pr-a >/dev/null 2>&1
+git -C "$REPO" merge -q --no-ff --no-edit pr-b >/dev/null 2>&1
+run_gate main group ''
+assert_eq "merge group whose watched changes are all covered exits 0" "0" "$RC"
+
+make_fixture
+git -C "$REPO" checkout -q -b pr-a
+commit_line "commands/repo/tests/inner.sh" "# test-only" "test: edit a test" marked
+git -C "$REPO" checkout -q main
+git -C "$REPO" checkout -q -b pr-b
+commit_line "hooks/repo/guard.sh" "run it" "fix(guard): change installed behavior"
+set_version 1.0.1 "chore: bump version to 1.0.1"
+git -C "$REPO" checkout -q -b group main
+git -C "$REPO" merge -q --no-ff --no-edit pr-a >/dev/null 2>&1
+git -C "$REPO" merge -q --no-ff --no-edit pr-b >/dev/null 2>&1
+run_gate main group ''
+assert_eq "merge group whose VERSION increased passes on the bump" "0" "$RC"
+assert_contains "bumped merge group passes on the VERSION bump" "$OUT" "bumped"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 26: a watched change no commit in base..head made cannot be attributed to a marker --"
+# ---------------------------------------------------------------------------
+# main moved ahead of the topic; the base..topic diff shows main's installed
+# change in reverse, and no commit on the topic carries a marker for it.
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/tests/inner.sh" "# test-only" "test: edit a test" marked
+git -C "$REPO" checkout -q main
+commit_line "hooks/repo/guard.sh" "landed on main" "fix(guard): landed on main"
+set_version 1.0.1 "chore: bump version to 1.0.1"
+git -C "$REPO" checkout -q topic
+run_gate main topic ''
+assert_eq "watched change made only on the base side exits 1" "1" "$RC"
+assert_contains "unattributed failure names the file" "$OUT" "hooks/repo/guard.sh"
+assert_contains "unattributed failure says coverage could not be attributed" "$OUT" "could not be attributed"
+assert_not_contains "unattributed failure does not blame the covered commit" "$OUT" "$(short_sha topic)"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 27: a watched edit that a later commit reverted is not part of the final diff --"
+# ---------------------------------------------------------------------------
+# Two unmarked commits touch foo.md and net out, so the diff carries only
+# reverted.md; the unmarked commits are held to nothing.
+make_fixture
+commit_line "commands/repo/foo.md" "tried and reverted" "fix: tried and reverted"
+commit_line "commands/repo/reverted.md" "kept" "doc: keep a comment in reverted.md" marked
+printf 'hello\n' > "$REPO/commands/repo/foo.md"
+git -C "$REPO" commit -q -am "revert foo.md"
+run_gate base HEAD ''
+assert_eq "watched edits that net out leave nothing for their unmarked commits" "0" "$RC"
+assert_contains "netted-out pass counts only the commit that made a kept change" "$OUT" "1 commit"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 28: a rename keeps the history of the name it replaced --"
+# ---------------------------------------------------------------------------
+# An unmarked commit edits lib/old.txt; a marked commit renames it, edit intact.
+make_fixture
+mkdir -p "$REPO/lib"
+printf 'orig line one\norig line two\norig line three\n' > "$REPO/lib/old.txt"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "add lib/old.txt"
+git -C "$REPO" tag -f base >/dev/null
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/old.txt" "unmarked installed edit" "fix: edit old.txt"
+git -C "$REPO" mv lib/old.txt lib/new.txt
+git -C "$REPO" commit -q -m "refactor: rename
+
+$MARKER"
+run_gate base topic ''
+assert_eq "an unmarked edit to a renamed file is not hidden by the marked rename" "1" "$RC"
+assert_contains "rename failure names the old path" "$OUT" "lib/old.txt"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 29: a mode change in a merge is the merge's own change --"
+# ---------------------------------------------------------------------------
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "marked edit" "doc: marked edit" marked
+git -C "$REPO" checkout -q main
+commit_line "README.md" "main side" "docs: readme"
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge -q --no-ff --no-commit main >/dev/null 2>&1
+chmod +x "$REPO/commands/repo/foo.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "Merge main into topic"
+run_gate main topic ''
+assert_eq "an unmarked merge that adds the executable bit exits 1" "1" "$RC"
+assert_contains "mode failure names the merge commit" "$OUT" "$(short_sha topic)"
+assert_contains "mode failure names the file" "$OUT" "commands/repo/foo.md"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 30: edits that net to zero do not vouch for the base's own change --"
+# ---------------------------------------------------------------------------
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "temporary" "doc: temporary" marked
+git -C "$REPO" revert --no-edit HEAD >/dev/null 2>&1
+git -C "$REPO" commit -q --amend -m "revert temporary
+
+$MARKER"
+git -C "$REPO" checkout -q main
+commit_line "commands/repo/foo.md" "main-only line" "doc: main-only line"
+git -C "$REPO" checkout -q topic
+run_gate main topic ''
+assert_eq "a net-zero topic over a base-side edit exits 1" "1" "$RC"
+assert_contains "net-zero failure reports the path as unattributed" "$OUT" "could not be attributed"
+assert_contains "net-zero failure names the file" "$OUT" "commands/repo/foo.md"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 31: shallow history cannot establish coverage --"
+# ---------------------------------------------------------------------------
+# An unmarked edit, then a marked edit to the same file. In a depth-2 clone
+# the unmarked commit is the shallow boundary, so the marked one must not be taken as
+# covering the whole change.
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "unmarked" "fix: unmarked edit"
+commit_line "commands/repo/foo.md" "marked" "doc: marked edit" marked
+run_gate base topic ''
+assert_eq "full history: unmarked then marked edit to one file exits 1" "1" "$RC"
+SHALLOW="$WORKDIR/shallow"
+rm -rf "$SHALLOW"
+git clone -q --depth 2 "file://$REPO" -b topic "$SHALLOW" 2>/dev/null
+git -C "$SHALLOW" fetch -q --depth 1 origin "refs/tags/base:refs/tags/base" 2>/dev/null
+RC=0
+OUT="$(cd "$SHALLOW" && PR_BODY="" "$SCRIPT" --base base --head HEAD 2>&1)" || RC=$?
+assert_eq "shallow history with the same edits exits 1" "1" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 32: a clean merge that follows a rename is not the merge's own change --"
+# ---------------------------------------------------------------------------
+make_fixture
+mkdir -p "$REPO/lib"
+printf 'l1\nl2\nl3\n' > "$REPO/lib/old.txt"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "add lib/old.txt"
+git -C "$REPO" tag -f base >/dev/null
+git -C "$REPO" checkout -q -b topic
+git -C "$REPO" mv lib/old.txt lib/new.txt
+git -C "$REPO" commit -q -m "refactor: rename
+
+$MARKER"
+git -C "$REPO" checkout -q main
+printf 'l1\nl2\nl3\nmain\n' > "$REPO/lib/old.txt"
+git -C "$REPO" commit -q -am "fix: main edits the old name"
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge -q --no-edit main >/dev/null 2>&1
+run_gate main topic ''
+assert_eq "a clean merge across a rename and an old-name edit exits 0" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 33: a rename follows a file added on the topic --"
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/old.txt" "content" "feat: add lib/old.txt"
+git -C "$REPO" mv lib/old.txt lib/new.txt
+git -C "$REPO" commit -q -m "refactor: rename
+
+$MARKER"
+run_gate base topic ''
+assert_eq "unmarked addition renamed by a marked commit exits 1" "1" "$RC"
+assert_contains "the unmarked addition is named" "$OUT" "lib/new.txt"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 34: an unrelated conflict does not make the merge own a clean path --"
+make_fixture
+git -C "$REPO" checkout -q -b topic
+echo "topic" >> "$REPO/README.md"
+git -C "$REPO" commit -q -am "docs: topic readme"
+git -C "$REPO" checkout -q -b side base
+echo "side" >> "$REPO/README.md"
+git -C "$REPO" add README.md
+commit_line "lib/note.txt" "note" "feat: note" marked
+git -C "$REPO" checkout -q topic
+git -C "$REPO" merge --no-edit side >/dev/null 2>&1
+printf 'resolved\n' > "$REPO/README.md"
+git -C "$REPO" add README.md
+git -C "$REPO" commit -q --no-edit
+run_gate base topic ''
+assert_eq "a merge resolving only README.md exits 0" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 35: non-ASCII pathnames are compared literally --"
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/café.txt" "temp" "feat: temp" marked
+git -C "$REPO" revert --no-edit HEAD >/dev/null 2>&1
+git -C "$REPO" commit -q --amend -m "revert temp
+
+$MARKER"
+git -C "$REPO" checkout -q main
+commit_line "lib/café.txt" "main-only" "feat: main-only"
+git -C "$REPO" checkout -q topic
+run_gate main topic ''
+assert_eq "a UTF-8 path with a base-only change exits 1" "1" "$RC"
+assert_contains "it is reported as unattributed" "$OUT" "could not be attributed"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 36: a base change the topic already carries does not block coverage --"
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/note.txt" "same" "feat: note (topic)" marked
+git -C "$REPO" checkout -q main
+commit_line "lib/note.txt" "same" "feat: note (main)"
+git -C "$REPO" checkout -q topic
+commit_line "lib/note.txt" "more" "feat: more" marked
+run_gate main topic ''
+assert_eq "an incorporated base change plus a marked edit exits 0" "0" "$RC"
 
 # ---------------------------------------------------------------------------
 echo ""

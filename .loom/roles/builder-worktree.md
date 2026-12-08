@@ -94,6 +94,14 @@ silently contaminating main (#3513, recurrence of #2802).
    git -C "$WORKTREE_ABS" status        # changes should be HERE
    ./.loom/scripts/check-main-clean.sh  # backstop: exits 3 if main is dirty
    ```
+   On exit 3, read the `Offending changes:` list before anything else. A
+   path that `git worktree list` shows as a registered worktree on a branch
+   you do not own is **not yours to quarantine, restore, or remove** — it is a
+   peer's live worktree, not your contamination (a current check prints it as
+   `informational: registered worktree …` and leaves it out of the list,
+   repo#1141; an older copy still lists it). Leave it and say so in your PR.
+   Only main's own dirt gets the ALL-OR-NOTHING `--quarantine` recovery
+   (builder.md → "If it exits 3").
 
 **A guard denial is not a signal to retry via a different tool.** Two
 independent PreToolUse guards confine writes to your worktree while any
