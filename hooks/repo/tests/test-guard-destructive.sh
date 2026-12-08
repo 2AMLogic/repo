@@ -11423,6 +11423,20 @@ assert_allow "#1005 row 2 control: prose on a heredoc body line inside the subst
 # is gone before the lifecycle check reads the command.
 assert_allow "#1005 row 2 control: a substitution mentioned in a comment allows" \
     "echo \"\$(id)\" # \$(halt)" "$REPO_ROOT"
+assert_allow "#1005 row 2: a backtick body comment can contain separators" \
+    "printf '%s' \"\`printf ok # actions; reboot\`\"" "$REPO_ROOT"
+assert_allow "#1005 row 2: a comment parenthesis does not close a substitution" \
+    "printf '%s' \"\$(printf ok # ); reboot${NL1005})\"" "$REPO_ROOT"
+assert_deny_tag "#1005 row 2: a real command on the line after a body comment is checked" \
+    "printf '%s' \"\$(printf ok # comment${NL1005}reboot)\"" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_deny_tag "#1005 row 2: a quoted hash does not start a body comment" \
+    "printf '%s' \"\$(printf '%s' '#'; reboot)\"" "$REPO_ROOT" "lifecycle-or-cloud-delete"
+assert_allow "#1005 row 2: a multiline case pattern does not close a substitution" \
+    "printf '%s' \"\$(case start in${NL1005}reboot) printf no ;;${NL1005}*) printf ok ;;${NL1005}esac)\"" "$REPO_ROOT"
+assert_allow "#1005 row 2: a case alternative can be a lifecycle word" \
+    "printf '%s' \"\$(case start in (reboot | shutdown ) printf no ;; *) printf ok ;; esac)\"" "$REPO_ROOT"
+assert_deny_tag "#1005 row 2: a command after a case remains inside the substitution" \
+    "printf '%s' \"\$(case start in start) printf ok ;; esac; reboot)\"" "$REPO_ROOT" "lifecycle-or-cloud-delete"
 # The cloud toggle still gates the cloud reason only.
 assert_allow_env "#1005 row 2: the cloud toggle admits the cloud delete inside the substitution" \
     "REPO_GUARD_CLOUD=0" "echo \"\$(az group delete --g x)\""

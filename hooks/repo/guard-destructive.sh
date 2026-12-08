@@ -1806,7 +1806,28 @@ function ansi_quote_prefix(s, i,    p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+# Reserved words are recognized at the start of a command, including just
+# after a case arm opens. Use the preceding shell token, not a word substring.
+function subst_command_start(s, C, d, syntax, i,   p, last) {
+    p = i - 1
+    while (p > 0) {
+        if (bs_escaped(s, p)) return 0
+        if (syntax[p] == -2 || C[p] ~ /[\n;|&(]/ ||
+            (C[p] == sprintf("%c", 96) && d[p] > d[p - 1])) return 1
+        if (C[p] ~ /[ \t]/) { p--; continue }
+        last = p
+        while (C[p] ~ /[a-z!{]/) p--
+        if (substr(s, p + 1, last - p) !~ /^(if|then|elif|else|while|until|do|time|!|\{)$/) return 0
+        # then/elif/else/do follow a command terminator; the others can prefix
+        # another reserved word directly.
+    }
+    return 1
+}
+# The lifecycle scan requests syntax locations alongside the depth map.
+# Positive entries end a comment; -1 marks case pattern text and -2 its close.
+# The depth-only callers retain their quote and delimiter rules above.
+function subst_depth(s, d, q, C, lifecycle, syntax,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ,
+                     ansi, braces, count, phase, from, first, frame, j, track_case) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1815,13 +1836,79 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     split("", q)
     split("", kind)
     split("", qs)            # qs[k] — inner-shell open quote char at depth k
+    track_case = lifecycle && index(s, "case")
     dep = 0
     i = 1
     while (i <= n) {
         c = C[i]
+        inq = (dep > 0 || lifecycle) ? qs[dep] : ""
+        if (lifecycle && inq == "") {
+            if (c == "$" && C[i + 1] == "{" && !bs_escaped(s, i)) braces[dep]++
+            if (c == "}" && braces[dep] && !bs_escaped(s, i)) braces[dep]--
+            if (c == "#" && !braces[dep] && !bs_escaped(s, i) &&
+                (i == 1 || (!bs_escaped(s, i - 1) && C[i - 1] ~ /[ \t\n;|&()<>]/) ||
+                    (C[i - 1] == BQ && d[i - 1] > d[i - 2]))) {
+                j = i + 1
+                while (j <= n && C[j] != "\n" &&
+                       !(kind[dep] == "B" && C[j] == BQ && !bs_escaped(s, j))) j++
+                syntax[i] = j
+                while (i < j) { d[i] = dep; q[i] = 0; i++ }
+                continue
+            }
+        }
+        if (track_case) {
+            frame = dep SUBSEP count[dep]
+            if (inq == "" && !braces[dep]) {
+                if (phase[frame] != "pattern" && phase[frame] != "header" && c == "c" &&
+                    substr(s, i, 4) == "case" && C[i + 4] ~ /[ \t\n]/ &&
+                    subst_command_start(s, C, d, syntax, i)) {
+                    count[dep]++
+                    frame = dep SUBSEP count[dep]
+                    phase[frame] = "header"
+                    from[frame] = i + 4
+                } else if (phase[frame] == "header" && c == "i" && substr(s, i, 2) == "in" &&
+                           C[i - 1] ~ /[ \t\n]/ && !bs_escaped(s, i - 1) &&
+                           C[i + 2] ~ /[ \t\n(]/ && substr(s, from[frame], i - from[frame]) ~ /[^ \t\n]/) {
+                    phase[frame] = "pattern"
+                    from[frame] = i + 2
+                    first[frame] = 0
+                } else if (count[dep] && c == "e" && substr(s, i, 4) == "esac" &&
+                           (i + 4 > n || C[i + 4] ~ /[ \t\n;&|)]/ || C[i + 4] == BQ) &&
+                           ((phase[frame] == "pattern" && i >= from[frame] && !first[frame]) ||
+                            (phase[frame] == "body" && subst_command_start(s, C, d, syntax, i)))) {
+                    delete phase[frame]
+                    count[dep]--
+                } else if (phase[frame] == "body" && c == ";" && !bs_escaped(s, i)) {
+                    j = (substr(s, i, 3) == ";;&") ? 3 : (C[i + 1] ~ /[;&]/ ? 2 : 0)
+                    if (j) {
+                        phase[frame] = "pattern"
+                        from[frame] = i + j
+                        first[frame] = 0
+                    }
+                }
+            }
+            if (phase[frame] == "pattern" && i >= from[frame]) {
+                syntax[i] = -1
+                if (inq == "" && !bs_escaped(s, i)) {
+                    if (c == ")") {
+                        syntax[i] = -2
+                        phase[frame] = "body"
+                        d[i] = dep; q[i] = 0; i++
+                        continue
+                    }
+                    # An optional opening paren belongs to the same pattern.
+                    if (c == "(" && !first[frame]) {
+                        first[frame] = i
+                        d[i] = dep; q[i] = 0; i++
+                        continue
+                    }
+                }
+                if (c !~ /[ \t\n]/ && !first[frame]) first[frame] = i
+            }
+        }
         # Only syntax characters consult the preceding backslash run.
-        if ((c == BQ || c == SQ || c == DQ || c == "$" || c == "(" || c == ")") && !bs_escaped(s, i)) {
-            inq = (dep > 0) ? qs[dep] : ""
+        if ((c == BQ || c == SQ || c == DQ || c == "$" || c == "(" || c == ")") &&
+            (!bs_escaped(s, i) || (lifecycle && c == SQ && inq == SQ && !ansi[dep]))) {
             # A backtick span ends at the next unescaped backtick whatever the
             # inner text quotes, so its close is resolved BEFORE the quote-state
             # branch below (and abandons any inner span still open at its level).
@@ -1841,6 +1928,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                     dep++
                     kind[dep] = "P"
                     qs[dep] = ""
+                    if (lifecycle) count[dep] = braces[dep] = 0
                     d[i] = dep
                     d[i + 1] = dep
                     q[i] = 0
@@ -1852,6 +1940,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                     dep++
                     kind[dep] = "B"
                     qs[dep] = ""
+                    if (lifecycle) count[dep] = braces[dep] = 0
                     d[i] = dep
                     q[i] = 0
                     i++
@@ -1864,8 +1953,9 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             }
             # Unquoted at this depth. A quote character OPENS an inner span —
             # only inside a substitution; at the top level this stays blind.
-            if (dep > 0 && (c == SQ || c == DQ)) {
+            if ((dep > 0 || lifecycle) && (c == SQ || c == DQ)) {
                 qs[dep] = c
+                if (lifecycle) ansi[dep] = (c == SQ && ansi_quote_prefix(s, i))
                 d[i] = dep
                 q[i] = 0
                 i++
@@ -1875,6 +1965,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 dep++
                 kind[dep] = "P"
                 qs[dep] = ""
+                if (lifecycle) count[dep] = braces[dep] = 0
                 d[i] = dep
                 d[i + 1] = dep
                 q[i] = 0
@@ -1886,6 +1977,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 dep++
                 kind[dep] = "B"
                 qs[dep] = ""
+                if (lifecycle) count[dep] = braces[dep] = 0
                 d[i] = dep
                 q[i] = 0
                 i++
@@ -1895,6 +1987,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 dep++
                 kind[dep] = "p"
                 qs[dep] = ""
+                if (lifecycle) count[dep] = braces[dep] = 0
                 d[i] = dep
                 q[i] = 0
                 i++
@@ -2676,10 +2769,10 @@ function _ml_heredoc_end(s, n, i, hdc, hddelim, hdstrip, hdquoted,   start, k, h
 # substitution on a later line.
 # SAFETY DIRECTION. Recording adds bodies for the caller to judge; it never
 # removes or alters a segment, so no existing verdict can be widened.
-function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
+function ml_segment(buf, segs, heredocs, subs, lifecycle,   SQ, DQ, BQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
                     hdc, hddelim, hdstrip, hdquoted, hdo, hdnext,
                     arO, arC, t, incmt, pc, acs, acn, match_info, quoted_through, sdep, segbeg,
-                    cmt, ostart, odep, pd) {
+                    cmt, ostart, odep, pd, syntax, depth_quotes, depth_chars) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     BQ = sprintf("%c", 96)   # backtick
@@ -2697,7 +2790,7 @@ function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i,
     acn = 0
     s = buf
     n = length(s)
-    subst_depth(s, sdep)     # byte -> enclosing `$( … )`/backtick depth (#436, #453)
+    subst_depth(s, sdep, depth_quotes, depth_chars, lifecycle, syntax)
     seg = ""
     segc = 0
     hdc = 0                  # heredoc openers pending a body on the next line
@@ -2720,6 +2813,15 @@ function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i,
             subs[ostart] = i
             odep = 0
         }
+        if (syntax[i] > 0) {
+            i = syntax[i]
+            continue
+        }
+        if (syntax[i] == -1) {
+            i++
+            continue
+        }
+        if (syntax[i] == -2) c = ";"
         # ACTIVE-SPAN CLOSE (#113). When the span below carries a command
         # substitution its separators stay ACTIVE, so the walk continues
         # character-by-character INTO the span — and eventually reaches the REAL
@@ -2979,7 +3081,7 @@ function ml_segment(buf, segs, heredocs, subs,   SQ, DQ, BQ, s, n, seg, segc, i,
                 # Each substitution body handles its own comments when segmented.
                 # Only a hash outside both the body and any surrounding quote
                 # can suppress later substitutions in this shell.
-                if (!odep && i > quoted_through && !bs_escaped(s, i) &&
+                if (!lifecycle && !odep && i > quoted_through && !bs_escaped(s, i) &&
                     (i == 1 || !bs_escaped(s, i - 1))) cmt = 1
             }
         }
@@ -6510,7 +6612,7 @@ lifecycle_or_cloud_reason() {
     END {
         if (!index(buf, "\n") && buf !~ /halt|reboot|poweroff|shutdown|init|az|gcloud/) exit
         split("", segs); split("", hds); split("", subs)
-        n = ml_segment(buf, segs, hds, subs)
+        n = ml_segment(buf, segs, hds, subs, 1)
         lc_judge(segs, n)
         lc_bodies(buf, subs, 1)
     }
@@ -6544,7 +6646,7 @@ lifecycle_or_cloud_reason() {
             # hold one, at any depth: the word itself would have to be in it.
             if (body !~ /halt|reboot|poweroff|shutdown|init|az|gcloud/) continue
             split("", s2); split("", h2); split("", u2)
-            m = ml_segment(body, s2, h2, u2)
+            m = ml_segment(body, s2, h2, u2, 1)
             lc_judge(s2, m)
             lc_bodies(body, u2, depth + 1)
         }
