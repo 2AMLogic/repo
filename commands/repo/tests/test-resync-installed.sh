@@ -1085,6 +1085,82 @@ for writer in resync reinstall; do
     fi
 done
 
+# Regression: a customized legacy Codex reference pinned in EITHER pin-list
+# location (.claude/skills/repo/resync-ignore or .repo/resync-ignore) must
+# survive both resync and reinstall (dry-run and apply), while an unpinned
+# sibling still migrates. Also verify codex_skill_is_managed honors pins from
+# either list when --include-pinned is not passed.
+PIN_LEGACY_REF=.agents/skills/repo/references/tidy.md
+UNPIN_LEGACY_REF=.agents/skills/repo/references/help.md
+PIN_LEGACY_BODY="custom local tidy reference"
+for pin_list in .claude/skills/repo/resync-ignore .repo/resync-ignore; do
+    pin_tag="${pin_list//\//-}"
+    for writer in resync reinstall; do
+        LTGT="$SCRATCH/codex-legacy-pin-$pin_tag-$writer"; new_target "$LTGT"
+        do_install "$RSRC" "$LTGT"
+        mkdir -p "$LTGT/.agents/skills/repo/references" "$(dirname "$LTGT/$pin_list")"
+        printf '%s\n' "$PIN_LEGACY_BODY" >"$LTGT/$PIN_LEGACY_REF"
+        printf 'unpinned legacy help\n' >"$LTGT/$UNPIN_LEGACY_REF"
+        printf '%s\n' "$PIN_LEGACY_REF" >"$LTGT/$pin_list"
+        if [[ "$writer" == resync ]]; then
+            run_resync "$LTGT" --dry-run
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run sees unpinned sibling drift" "2" "$RS_RC"
+            assert_contains "legacy ref pin ($pin_list/$writer): dry-run reports 1 pinned" "$RS_OUT" "1 pinned"
+            assert_not_contains "legacy ref pin ($pin_list/$writer): dry-run records a live pin" "$RS_OUT" "pin had no effect"
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run excludes pinned ref and parent from removals" "" \
+                "$(grep -Ei '(would drop|removed)[[:space:]]+[^ ]*/references/(tidy\.md)?([[:space:]]|$)' <<<"$RS_OUT")"
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run preserves customized bytes" \
+                "$PIN_LEGACY_BODY" "$(cat "$LTGT/$PIN_LEGACY_REF" 2>/dev/null || true)"
+            run_resync "$LTGT"
+            assert_eq "legacy ref pin ($pin_list/$writer): apply exits 0" "0" "$RS_RC"
+            assert_contains "legacy ref pin ($pin_list/$writer): apply reports 1 pinned" "$RS_OUT" "1 pinned"
+            assert_not_contains "legacy ref pin ($pin_list/$writer): apply records a live pin" "$RS_OUT" "pin had no effect"
+        else
+            IN_DRY_RC=0
+            IN_DRY_OUT="$(cd "$LTGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" --dry-run "$LTGT" 2>&1)" || IN_DRY_RC=$?
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run exits 0" "0" "$IN_DRY_RC"
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run excludes pinned ref and parent from removals" "" \
+                "$(grep -Ei 'removes[[:space:]]+[^ ]*/references/(tidy\.md)?([[:space:]]|$)' <<<"$IN_DRY_OUT")"
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run preserves customized bytes" \
+                "$PIN_LEGACY_BODY" "$(cat "$LTGT/$PIN_LEGACY_REF" 2>/dev/null || true)"
+            IN_APP_RC=0
+            IN_APP_OUT="$(cd "$LTGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y "$LTGT" 2>&1)" || IN_APP_RC=$?
+            assert_eq "legacy ref pin ($pin_list/$writer): apply exits 0" "0" "$IN_APP_RC"
+            assert_not_contains "legacy ref pin ($pin_list/$writer): apply records a live pin" "$IN_APP_OUT" "pin had no effect"
+        fi
+        assert_file "legacy ref pin ($pin_list/$writer): customized reference survives" "$LTGT/$PIN_LEGACY_REF"
+        assert_eq "legacy ref pin ($pin_list/$writer): customized bytes intact" \
+            "$PIN_LEGACY_BODY" "$(cat "$LTGT/$PIN_LEGACY_REF" 2>/dev/null || true)"
+        if [[ -e "$LTGT/$UNPIN_LEGACY_REF" ]]; then
+            no "legacy ref pin ($pin_list/$writer): unpinned sibling migrated"
+        else
+            ok "legacy ref pin ($pin_list/$writer): unpinned sibling migrated"
+        fi
+    done
+
+    # Also verify codex_skill_is_managed and directory-pin protection directly
+    # with each pin-list location.
+    MTGT="$SCRATCH/codex-managed-pin-$pin_tag"; new_target "$MTGT"
+    do_install "$RSRC" "$MTGT"
+    mkdir -p "$MTGT/.agents/skills/repo/references" "$(dirname "$MTGT/$pin_list")"
+    printf '%s\n' ".agents/skills/repo-help/SKILL.md" ".agents/skills/repo/references/" >"$MTGT/$pin_list"
+    if ( source "$RSRC/lib/resync-ignore.sh"; source "$RSRC/lib/codex-skill.sh"
+         resync_ignore_load "$MTGT"
+         ! codex_skill_is_managed "$MTGT/.agents/skills/repo-help/SKILL.md" \
+         && codex_skill_is_managed "$MTGT/.agents/skills/repo-help/SKILL.md" --include-pinned ); then
+        ok "codex_skill_is_managed honors pinned command skill from $pin_list"
+    else
+        no "codex_skill_is_managed honors pinned command skill from $pin_list"
+    fi
+    run_resync "$MTGT"
+    assert_eq "pinned references dir ($pin_list): resync exits 0" "0" "$RS_RC"
+    if [[ -d "$MTGT/.agents/skills/repo/references" ]]; then
+        ok "pinned references dir ($pin_list): directory preserved by resync"
+    else
+        no "pinned references dir ($pin_list): directory preserved by resync"
+    fi
+done
+
 # --dev install: a retired symlink pointing to its historical source destination
 # goes (leaving any target file untouched); a foreign or non-historical symlink
 # is preserved (#890).

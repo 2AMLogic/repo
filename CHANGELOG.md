@@ -2,11 +2,15 @@
 
 ## Unreleased
 
-## 0.28.5 (2026-12-08)
+## 0.29.1 (2026-12-08)
 
 - **Installer and resync now ship the shared reference guides (#1145).** `install.sh` and `resync-installed.sh` copy `skills/repo/references/*.md` into `.claude/skills/repo/references/` and `.agents/skills/repo/references/`, and the Codex legacy-references migration keeps them. Also restores the commit-before-tag step in `/repo:release`, independent `--prune`/`--ask` forwarding in `/repo:all`, the Dependabot-verified condition before removing Renovate in `/repo:deps`, and the `## Safety Rules` heading in the umbrella skill.
 
 - **Batch B Repo Skills split under 20 KB with Antigravity MCP and merge checks (#1145).** Refactored `commands/repo/deps.md`, `commands/repo/tidy.md`, `commands/repo/release.md`, `commands/repo/all.md`, and `skills/repo/SKILL.md` so each file stays under 19,000 bytes and 480 lines (keeping generated `.agents/skills/*/SKILL.md` under Antigravity's 24 KB preload cap), moving deep reference material into `skills/repo/references/{all-reference,deps-ecosystems,deps-reference,guard-config,release-reference,tidy-reference}.md`. Extended `/repo:tidy`'s live MCP `dist/` bundle protection to inspect `.agents/mcp_config.json`, `.agents/plugins/*/mcp_config.json`, and `~/.gemini/config/mcp_config.json` (plus `.agents/` coordination root notes), replaced `/repo:deps`' hardcoded `gh pr merge --squash` fallback with an allowed-merge-method query preferring `--merge` when `allow_merge_commit` is enabled, and added Antigravity CLI async background-wait guidance to `deps.md` and `release.md`.
+
+## 0.29.0 (2026-12-07)
+
+- **Linked install mode (`install.sh --host` / `install.sh --link`, `INSTALLER-CONTRACT.md` L1–L8, #880).** Adds machine-level immutable version trees with atomic channel switching (`--host`, `--activate`, `--list`, `--prune`), consumer symlink wiring (`--link`, fail-closed `hooks/repo/dispatch.sh`, `.repo/install-metadata.json`, `.repo/resync-ignore`), mode switching (`--link` / plain copy / `uninstall.sh`), and linked-mode `resync-installed.sh` layout checks.
 
 ## 0.28.4 (2026-12-08)
 
