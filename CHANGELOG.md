@@ -2,11 +2,19 @@
 
 ## Unreleased
 
-## 0.29.1 (2026-12-08)
+## 0.29.3 (2026-12-08)
 
 - **Installer and resync now ship the shared reference guides (#1145).** `install.sh` and `resync-installed.sh` copy `skills/repo/references/*.md` into `.claude/skills/repo/references/` and `.agents/skills/repo/references/`, and the Codex legacy-references migration keeps them. Also restores the commit-before-tag step in `/repo:release`, independent `--prune`/`--ask` forwarding in `/repo:all`, the Dependabot-verified condition before removing Renovate in `/repo:deps`, and the `## Safety Rules` heading in the umbrella skill.
 
 - **Batch B Repo Skills split under 20 KB with Antigravity MCP and merge checks (#1145).** Refactored `commands/repo/deps.md`, `commands/repo/tidy.md`, `commands/repo/release.md`, `commands/repo/all.md`, and `skills/repo/SKILL.md` so each file stays under 19,000 bytes and 480 lines (keeping generated `.agents/skills/*/SKILL.md` under Antigravity's 24 KB preload cap), moving deep reference material into `skills/repo/references/{all-reference,deps-ecosystems,deps-reference,guard-config,release-reference,tidy-reference}.md`. Extended `/repo:tidy`'s live MCP `dist/` bundle protection to inspect `.agents/mcp_config.json`, `.agents/plugins/*/mcp_config.json`, and `~/.gemini/config/mcp_config.json` (plus `.agents/` coordination root notes), replaced `/repo:deps`' hardcoded `gh pr merge --squash` fallback with an allowed-merge-method query preferring `--merge` when `allow_merge_commit` is enabled, and added Antigravity CLI async background-wait guidance to `deps.md` and `release.md`.
+
+## 0.29.2 (2026-12-08)
+
+- **The worktree write-confinement guard no longer reads `-L` / `-P` / `--` after the directory as an option of `cd` (#1074).** `cd <worktree> -L; touch x`, `cd <worktree> -P; touch x` and `cd <worktree> --; touch x`, issued from the main checkout while a Loom-managed worktree existed, were allowed although bash fails each of them with `cd: too many arguments` (exit 1) and leaves the shell where it was, so `touch x` wrote into the main checkout. The shared recognizer `cd_operand()` kept recognising the option tokens after the first operand and skipped them, so the cd counted as a proven change into the worktree and the relative write was judged against it -- the fail-open direction, for a command that behaves exactly like `cd <worktree> extra`, which was already unknown. Option recognition is now limited to the prefix before the first operand; every token after the operand counts as an extra argument and the working directory is unknown, so a later relative write fails closed under `worktree-write-confinement-unknown-cwd`. Leading options (`cd -L <dir>`, `cd -P <dir>`, bundled) and an explicit leading terminator (`cd -- <dir>`) still prove the change, and `CDW_ENDOPTS` still reports only a leading `--`. From the worktree's own cwd the same commands now deny too: the modelled directory was equally wrong there and the verdict had been right only because the real write also landed in the worktree. 38 new cases in `test-guard-destructive.sh`; 18 failed against the unmodified guard: 9 issued from the main checkout's cwd, where the write landed in the checkout (the eight direct `-L` / `-P` / `--` / `-LP` shapes on `;` and on a newline, plus a follow-up relative `cd` from the wrongly proven directory), and 9 from the worktree's own cwd (the right verdict reached through the wrong model). The other 20 are controls that give the same verdict against both.
+
+## 0.29.1 (2026-12-08)
+
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes arithmetic shifts from heredocs in command substitutions and subshells, including when the closing parentheses are on a later line. It ignores these extended delimiter spellings when the operator is inside quoted text and handles escaped apostrophes in ANSI-C quoted arguments. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
 
 ## 0.29.0 (2026-12-07)
 
