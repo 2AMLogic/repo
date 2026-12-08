@@ -16455,6 +16455,18 @@ primary_checkout_document_only() {
 # until the line that carries its closing delimiter, and the rest of that
 # line is read in the enclosing context.
 #
+# A FAILED CD (repo#1072). bash fails a cd whose operand is not a directory
+# that is there -- one that does not exist, or a plain file -- and leaves the
+# shell where it was. A `cd` with a plain literal operand is resolved where it
+# stands, the way bash walks the operand of a logical cd, and looked up on disk
+# (pcm_cd_missing): one that cannot succeed moves nothing. The && list it
+# gates never runs, so inside that list the directory the cd named stays (a
+# record against it is dropped downstream, as before); the list is marked
+# (PCM_FAIL) with the directory the cd started in, which is where the shell
+# still is once the list has ended. A cd option is not an operand (#1043), and
+# a directory that exists without the search permission bash needs to enter it
+# is still adopted.
+#
 # HEREDOC BODIES. The hook reads a command line by line, so it must know where
 # a heredoc body starts and ends -- otherwise `x=$(git commit -m z)` written
 # INSIDE one starts denying, and this repo's own comment idiom writes exactly
@@ -16505,6 +16517,11 @@ primary_checkout_document_only() {
 #      `for f in a; do git commit` is seen because `do` is a keyword, the arm
 #      of a `case` and the body of a shell function are not; and the string
 #      operand of `env -S` is not split into the command it names.
+#   7. FAIL-CLOSED, behind a failed cd (repo#1072). A compound command other
+#      than `( ... )` that the && list of a failed cd opens -- `{ ...; }`,
+#      `if`, a loop -- is not told from the end of that list, so the commands
+#      inside it are judged as if the list had ended, although nothing in it
+#      runs: denied from the primary checkout, allowed from a worktree.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -17184,7 +17201,52 @@ resolve_primary_mutations() {
         return (dir ~ /^\// ? w[n] : cwd "/" w[n])
     }
 
-    # One command segment, starting in cwd: returns the cwd after it.
+    # Each directory the lookup names goes to test as a single quoted
+    # argument, never through eval.
+    function pcm_dir_absent(d,    q, sq) {
+        sq = sprintf("%c", 39)
+        q = d
+        gsub(sq, sq "\\" sq sq, q)
+        return system("test -d " sq q sq) != 0
+    }
+    # The path of the first m components st[1..m], each below the root.
+    function pcm_path(st, m,    out, i) {
+        if (m == 0) return "/"
+        out = ""
+        for (i = 1; i <= m; i++) out = out "/" st[i]
+        return out
+    }
+
+    # Whether the tracked cwd c names a directory that is not there, so that
+    # a cd to it fails and leaves the shell where it was (repo#1072). c is the
+    # shell-quoted text cd and -C operands are appended to; only a fully
+    # literal, absolute path is judged, and anything else keeps the existing
+    # handling. The path is walked the way bash walks the operand of a logical
+    # cd: `.` and empty segments are dropped, and `X/..` steps back only when
+    # X is a directory -- otherwise bash fails the cd, whatever lies at the
+    # place the text points to.
+    function pcm_cd_missing(c,    p, n, a, i, m, st) {
+        p = pcm_word(c, "literal")
+        if (p == UNKNOWN || p == "" || substr(p, 1, 1) != "/") return 0
+        if (p !~ /\/\.\.(\/|$)/) return pcm_dir_absent(p)
+        n = split(p, a, "/"); m = 0
+        for (i = 2; i <= n; i++) {
+            if (a[i] == "" || a[i] == ".") continue
+            if (a[i] == "..") {
+                if (m == 0) continue
+                if (pcm_dir_absent(pcm_path(st, m))) return 1
+                m--
+                continue
+            }
+            st[++m] = a[i]
+        }
+        return pcm_dir_absent(pcm_path(st, m))
+    }
+
+    # One command segment, starting in cwd: returns the cwd after it. A cd
+    # there leaves PCM_CD_FAILED at 1 when its operand names a directory that
+    # is not there (repo#1072): the returned cwd is then the one it named,
+    # and pcm_text decides which of the two the next command runs in.
     function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
@@ -17217,6 +17279,11 @@ resolve_primary_mutations() {
                 cdclass = strip_cd_quoting(cdarg)
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
+                # A plain operand naming a directory that is not there
+                # (repo#1072): bash fails the cd and the shell stays where it
+                # was. A word that starts with `-` is an option, not that
+                # operand; how an option is read is #1043.
+                if (toks[2] !~ /^-/ && pcm_cd_missing(cwd)) PCM_CD_FAILED = 1
             }
             return cwd
         }
@@ -17327,8 +17394,14 @@ resolve_primary_mutations() {
     # one level deeper per paren the segment opens, written back there, and
     # cut back by the parens it closes. A pipeline element or a backgrounded
     # list is a child environment too: the cwd it leaves is not kept.
+    #
+    # PARAMETER BUDGET. The one-true awk (BSD, so macOS) refuses a call whose
+    # argument count plus the parameter count of the function exceeds 50, and
+    # the whole scan dies with it. The four arguments and the locals below
+    # must therefore stay at 50 or fewer in total: reuse a local before adding
+    # one (o holds the segment offsets before the loop, a mark offset in it).
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, run, held) {
         ne = 0
         if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         t = s
@@ -17366,13 +17439,34 @@ resolve_primary_mutations() {
             scope = pcm_ctxget(ctx, d)
             split(scope, state, "\037")
             cwd = state[1]
+            # A cwd that starts with PCM_FAIL was left by a cd that failed
+            # (repo#1072), as PCM_FAIL <the directory the cd started in>
+            # PCM_FAIL <the directory it named>. The && list the cd gates never
+            # runs: inside it the named directory stays (a record against it is
+            # dropped, as before); once the list has ended the shell is still
+            # in the directory the cd started in. A subshell the list opens
+            # keeps the named directory throughout. held is 1 inside that list
+            # and 2 for the segment whose own cd failed; run is the scope of
+            # this segment with the mark resolved, for the heredoc bodies and
+            # substitutions it opens.
+            run = scope; held = 0
+            if (substr(cwd, 1, 1) == PCM_FAIL) {
+                # o is free here: its segment offsets were used before the loop.
+                o = index(substr(cwd, 2), PCM_FAIL)
+                cwd = ((before == "&&" || before == "|") ? substr(cwd, o + 2) : substr(cwd, 2, o - 1))
+                run = cwd "\037" state[2] "\037" state[3]
+                if (before == "&&" || before == "|") {
+                    if (PO[i]) scope = run
+                    else held = 1
+                } else scope = run
+            }
             first_body = k
             while (k <= ne && B[k, "o"] < hi) {
                 if (B[k, "k"] == "h") {
                     # The body runs in a shell of its own that starts here.
                     hd0 = PCM_HDN
                     pcm_heredoc(substr(s, B[k, "o"]))
-                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = scope
+                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = run
                 } else {
                     # Not closed on this line: the body goes on, in a frame
                     # that keeps the context of the body (pushed first, so a
@@ -17381,7 +17475,7 @@ resolve_primary_mutations() {
                     f = 0
                     if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode) }
                     pcm_enter(depth + 1)
-                    subctx = pcm_text(B[k, "t"], scope, depth + 1, 1)
+                    subctx = pcm_text(B[k, "t"], run, depth + 1, 1)
                     pcm_leave(depth + 1)
                     if (opened) PCM_FCTX[f] = subctx
                 }
@@ -17410,7 +17504,20 @@ resolve_primary_mutations() {
             cd_cwd = (can_probe && next_op == "&&" ? pcm_probe_cd(seg, cwd) : "")
             if (!only_assignments) {
                 previous_assignment = 0
-                nctx = (cd_cwd != "" ? cd_cwd : pcm_seg(bodyseg, cwd, can_probe && next_op != "&", state))
+                # pcm_seg also reads a cd that the probe path takes over
+                # below: it is the one that resolves the operand, so it is the
+                # one to say whether the cd failed.
+                PCM_CD_FAILED = 0
+                nctx = pcm_seg(bodyseg, cwd, can_probe && next_op != "&", state)
+                if (cd_cwd != "" && !PCM_CD_FAILED) nctx = cd_cwd
+                # The cd failed (repo#1072), so the shell is still in cwd. The
+                # && list it gates is marked with cwd below; a command after
+                # any other operator already runs in cwd.
+                if (PCM_CD_FAILED) {
+                    can_probe = 0
+                    if (next_op != "&&") nctx = cwd
+                    else if (!held) held = 2
+                }
             }
             # After a cd, only && proves that every directory change succeeded.
             # With just read-only commands so far, ; preserves the cwd as well.
@@ -17418,6 +17525,9 @@ resolve_primary_mutations() {
             else can_probe = (can_probe && (next_op == "&&" || (next_op == ";" && !probe_after_cd)) &&
                               pcm_probe_readonly(seg))
             pcm_shell_selectors(bodyseg, state, definite)
+            # What a segment inside the list of a failed cd leaves behind
+            # stays in that list (repo#1072).
+            if (held) nctx = PCM_FAIL (held == 1 ? substr(state[1], 2, o - 1) : cwd) PCM_FAIL nctx
             if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
             ctx = pcm_ctxput(ctx, d, nctx)
             # A pipeline element leaves its cwd where it found it.
@@ -17456,6 +17566,8 @@ resolve_primary_mutations() {
 
     BEGIN {
         PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
+        PCM_FAIL = sprintf("%c", 29)   # marks the cwd a cd to a missing directory leaves (repo#1072)
+        PCM_CD_FAILED = 0
         simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -17689,6 +17801,18 @@ primary_checkout_is_protected() {
 # `git commit -m z` is denied again and the worktree-side forms stay allowed.
 # It used to be allowed: resolve_primary_mutations() judged a segment by its
 # first word and threaded one cwd through every line.
+# Also denied (repo#1072): the same mutation after `cd <dir>;` (or a newline,
+# or `||`) when <dir> is not a directory that is there: one that does not
+# exist, or a plain file. bash fails that cd and leaves the shell where it
+# was, so from the primary checkout a mistyped worktree path followed by `;`
+# or a newline committed on `main`, while the scan had adopted the cd operand
+# and dropped every record against the directory that is not there. The
+# tracker now resolves a plain literal operand when it reads the cd; a
+# directory that is not there makes the cd the no-op it is. The && list
+# joined to the cd never runs and keeps its verdict; after that list the
+# mutation is judged from the directory the cd started in -- allowed inside a
+# worktree, denied from the primary. A cd option is still read as it was
+# (#1043).
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
