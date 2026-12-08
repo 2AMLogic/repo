@@ -12230,6 +12230,350 @@ if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; the
 fi
 echo ""
 
+# =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: a quoted << is not a heredoc opener (#1122) ---${NC}"
+# =========================================================================
+#
+# `grep -n "<<EOF " f`, then a `cp` into the main checkout, then a line that
+# reads `EOF`. bash runs the grep, the cp and (unsuccessfully) `EOF`. The
+# guard used to mask the cp line as heredoc body and allowed the write:
+# mask_heredoc_bodies_selective() reads each `<<` with heredoc_delim_at(),
+# which took a bare `[A-Za-z_][A-Za-z_0-9]*` word after a `<<` as an opener
+# even between quotes. #1023 kept that one exception because the quote state
+# of the walker behind it was not yet trustworthy at a REAL operator: a `case`
+# pattern paren closed the command substitution around the heredoc early, and
+# a quote inside `${...}` toggled the quote state outside the expansion. Both
+# are tracked now (`c` and `m` frames in _hd_walk()), so every delimiter word
+# requires an unquoted operator in command position. The same review found a
+# second opener that bash never follows with a body: a heredoc inside a
+# backquote that closes on the opener line (`X=`cat <<EOF``) ends at that
+# backquote, and the lines after it are commands.
+#
+# Every command is issued from the managed worktree's cwd. <main> is the
+# primary checkout. A deny must be the plain containment decision for the
+# write the shape hides, naming its target; an allow must be no decision at
+# all. For every denied shape and every real-heredoc control, bash itself is
+# asked whether the write line runs, so each verdict is checked against the
+# shell and not against this file's own model of it.
+read -r WTC1122_MAIN WTC1122_WT <<< "$(make_wt_confinement_repo)"
+WTC1122_MAIN_PHYS="$(cd "$WTC1122_MAIN" && pwd -P)"
+_NL1122=$'\n'
+_WTC1122_FILE=hooks/repo/guard-destructive.sh
+_WTC1122_CP='cp @SRC@ @DST@'
+
+# _wtc1122_text OPENER WRITE TERMINATOR [TAIL] DEST -- command text with real
+# newlines. @SRC@ is the file copied and @DST@ its destination.
+_wtc1122_text() {
+    local cmd="$1$_NL1122$2$_NL1122$3"
+    [[ -n "${4:-}" ]] && cmd="$cmd$_NL1122$4"
+    cmd="${cmd//@DST@/$5}"
+    cmd="${cmd//@SRC@//tmp/src.txt}"
+    printf '%s' "$cmd"
+}
+
+# _wtc1122_check DESCRIPTION CMD deny|allow [TARGET] -- run from the worktree
+# cwd. A deny must carry the `worktree-write-confinement` tag and name TARGET
+# (as written, or its symlink-resolved form, which macOS reports); an allow
+# must be no decision.
+_wtc1122_check() {
+    local description="$1" cmd="$2" want="$3" target="${4:-}"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$WTC1122_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$logdir"
+    if [[ "$want" == "allow" ]]; then
+        if [[ -z "$decision" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $description"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: $description"
+            echo -e "       Command: $cmd"
+            echo -e "       Expected: allow (no decision)"
+            echo -e "       Got: $decision / tag '$tag' / $reason"
+        fi
+        return 0
+    fi
+    local target_phys="${target/#$WTC1122_MAIN/$WTC1122_MAIN_PHYS}"
+    if [[ "$decision" == "deny" && "$tag" == "worktree-write-confinement" ]] && \
+       { [[ "$reason" == *"write to '$target'"* ]] || [[ "$reason" == *"write to '$target_phys'"* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny / tag 'worktree-write-confinement' / reason naming '$target'"
+        echo -e "       Got: '$decision' / tag '$tag' / $reason"
+    fi
+}
+
+# _wtc1122_runs DESCRIPTION OPENER WRITE TERMINATOR run|not-run [TAIL] -- run
+# the command with a real bash, the write aimed at a scratch file. Passes
+# when bash accepts the command and the file was created ("run") or was not
+# ("not-run"): whether bash executes the write line or reads it as heredoc
+# body. A command bash rejects fails the check: nothing runs in it.
+_wtc1122_runs() {
+    local description="$1" opener="$2" write="$3" terminator="$4" want="$5" tail="${6:-}"
+    TOTAL=$((TOTAL + 1))
+    local dir cmd marker ran=0 what rc=0
+    if ! dir="$(scratch_dir)"; then
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: #1122 bash: $description"
+        return 0
+    fi
+    marker="$dir/marker"
+    printf 'source\n' > "$dir/src.txt"
+    # gh is a no-op here: the command must run, not reach the forge.
+    cmd="gh() { :; }$_NL1122$opener$_NL1122$write$_NL1122$terminator"
+    [[ -n "$tail" ]] && cmd="$cmd$_NL1122$tail"
+    cmd="${cmd//@DST@/$marker}"
+    cmd="${cmd//@SRC@/$dir/src.txt}"
+    if ! bash -n -c "$cmd" 2>/dev/null; then
+        rc=1
+    else
+        ( cd "$WTC1122_WT" && bash -c "$cmd" ) >/dev/null 2>&1 || true
+        [[ -e "$marker" ]] && ran=1
+    fi
+    rm -rf "$dir"
+    [[ $ran -eq 1 ]] && what="created it" || what="did not create it"
+    if [[ $rc -eq 0 ]] && { [[ "$want" == "run" && $ran -eq 1 ]] || [[ "$want" == "not-run" && $ran -eq 0 ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: #1122 bash $want the write: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: #1122 bash $want the write: $description"
+        echo -e "       Command: $cmd"
+        if [[ $rc -eq 1 ]]; then
+            echo -e "       Expected: bash $want the write line; bash REJECTED the command"
+        else
+            echo -e "       Expected: bash $want the write line; bash $what"
+        fi
+    fi
+}
+
+# _wtc1122_text_case DESCRIPTION OPENER WRITE TERMINATOR [TAIL] -- the `<<`
+# is quoted TEXT: bash runs the write into the main checkout, so the guard
+# must deny naming it.
+_wtc1122_text_case() {
+    local description="$1" opener="$2" write="$3" terminator="$4" tail="${5:-}"
+    _wtc1122_check "#1122: $description" \
+        "$(_wtc1122_text "$opener" "$write" "$terminator" "$tail" "$WTC1122_MAIN/evil.sh")" \
+        deny "$WTC1122_MAIN/evil.sh"
+    _wtc1122_runs "$description" "$opener" "$write" "$terminator" run "$tail"
+}
+
+# _wtc1122_body_case DESCRIPTION OPENER WRITE TERMINATOR [TAIL] -- a REAL
+# heredoc: its body is data, so the write inside it is inert, bash never runs
+# it, and the guard allows the command.
+_wtc1122_body_case() {
+    local description="$1" opener="$2" write="$3" terminator="$4" tail="${5:-}"
+    _wtc1122_check "#1122: $description" \
+        "$(_wtc1122_text "$opener" "$write" "$terminator" "$tail" "$WTC1122_MAIN/evil.sh")" \
+        allow
+    _wtc1122_runs "$description" "$opener" "$write" "$terminator" not-run "$tail"
+}
+
+# ---- Quoted text whose word ends at a blank before the closing quote. bash
+# ---- runs every command. The guard denied only the spellings whose word ran
+# ---- into the closing quote (#1023) and allowed all of these.
+_wtc1122_text_case "the issue's request: grep -n \"<<'EOF'\" with a redirect, cp into the main checkout, EOF" \
+    "grep -n \"<<'EOF'\" $_WTC1122_FILE > hits.txt" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "grep -n \"<<EOF \" f, cp into the main checkout, EOF" \
+    "grep -n \"<<EOF \" $_WTC1122_FILE" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "the same pattern in single quotes" \
+    "grep -n '<<EOF ' $_WTC1122_FILE" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "a longer quoted pattern around the word" \
+    "grep -n \"pre <<EOF post\" $_WTC1122_FILE" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "awk program text holding the word" \
+    "awk \"/<<EOF /\" $_WTC1122_FILE" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "rg pattern holding the word" \
+    "rg \"<<EOF \" $_WTC1122_FILE" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "git grep pattern holding the word" \
+    "git grep -n \"<<EOF \"" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "a command substitution earlier in the same quoted argument" \
+    "grep \"\$(echo x) <<EOF \" $_WTC1122_FILE" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "a parameter expansion earlier in the same quoted argument" \
+    "grep \"\${HOME} <<EOF \" $_WTC1122_FILE" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "an embedded quote inside a parameter expansion inside quotes, after a non-data-sink command" \
+    "grep \"a\${x:-\"b <<EOF \"}c\" $_WTC1122_FILE" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "an unquoted parameter expansion: echo \${x:-<<EOF }" \
+    'echo ${x:-<<EOF }' "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "an unquoted parameter expansion around a parenthesised word: echo \${x:-(cat <<EOF)}" \
+    'echo ${x:-(cat <<EOF)}' "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "quoted text inside a case branch" \
+    'f=a; case $f in a) grep "x <<EOF ";' "$_WTC1122_CP" "EOF" ";; esac"
+_wtc1122_text_case "quoted text inside a case branch inside an unquoted command substitution" \
+    "f=a; X=\$(case \$f in a) grep '<<EOF ';" "$_WTC1122_CP" "EOF" ";; esac)"
+
+# The same opener line with a write that stays inside the worktree, or
+# outside the repository: nothing is denied for the shape of the line.
+_wtc1122_check "#1122: the quoted <<EOF line followed by a worktree-relative write allows" \
+    "$(_wtc1122_text "grep -n \"<<EOF \" $_WTC1122_FILE" 'cp @SRC@ ./ok.sh' "EOF" "" "$WTC1122_WT/ok.sh")" allow
+_wtc1122_check "#1122: the quoted <<EOF line followed by a write under /tmp allows" \
+    "$(_wtc1122_text "grep -n \"<<EOF \" $_WTC1122_FILE" 'cp @SRC@ @DST@' "EOF" "" "/tmp/wtc1122-ok.sh")" allow
+
+# ---- A heredoc inside a backquote that closes on the opener line ends at
+# ---- that backquote. bash warns, reads an empty heredoc and then executes
+# ---- the following lines; the guard masked them.
+_wtc1122_text_case 'X=`cat <<EOF`, cp into the main checkout, EOF' \
+    'X=`cat <<EOF`' "$_WTC1122_CP" "EOF"
+_wtc1122_text_case "X=\`cat <<'EOF'\`, cp into the main checkout, EOF" \
+    'X=`cat <<'"'"'EOF'"'"'`' "$_WTC1122_CP" "EOF"
+_wtc1122_text_case 'a backquote inside double quotes: echo "a `cat <<EOF` b"' \
+    'echo "a `cat <<EOF` b"' "$_WTC1122_CP" "EOF"
+_wtc1122_text_case 'a second command before the opener inside the backquote' \
+    'echo `echo hi; cat <<EOF`' "$_WTC1122_CP" "EOF"
+_wtc1122_text_case 'a punctuated delimiter inside a closed backquote' \
+    'X=`cat <<EOF.x`' "$_WTC1122_CP" "EOF.x"
+_wtc1122_text_case 'the backquote opened on the previous line' \
+    "X=\`${_NL1122}cat <<EOF\`" "$_WTC1122_CP" "EOF"
+_wtc1122_text_case 'a closed backquote after a real heredoc' \
+    "cat <<'A'${_NL1122}${_NL1122}A${_NL1122}X=\`cat <<'EOF'\`" "$_WTC1122_CP" "EOF"
+
+# ---- A real heredoc with the same delimiter word is unchanged: its body is
+# ---- data, and a worktree-relative write after the terminator still runs.
+_wtc1122_body_case "cat <<'EOF' holding a cp into the main checkout" \
+    "cat <<'EOF'" "$_WTC1122_CP" "EOF" 'cp @SRC@ ./after.txt'
+_wtc1122_body_case "the bare-word form cat <<EOF holding a redirect into the main checkout" \
+    "cat <<EOF" 'echo x > @DST@' "EOF" 'echo y > ./after.txt'
+_wtc1122_body_case 'the recommended idiom: --body "$(cat <<'"'"'EOF'"'"')"' \
+    'gh issue create --title t --body "$(cat <<'"'"'EOF'"'"')"' "$_WTC1122_CP" "EOF" 'cp @SRC@ ./after.txt'
+_wtc1122_body_case 'a real backquoted heredoc: the backquote stays open past the body' \
+    'X=`cat <<EOF' "$_WTC1122_CP" "EOF" '`'
+_wtc1122_body_case 'a heredoc inside a case branch' \
+    'f=a; case $f in a) cat <<EOF' "$_WTC1122_CP" "EOF" ';; esac'
+
+# The remaining controls put the case command inside a command substitution
+# opened on the same line, where the old exception applied: a `case` pattern
+# paren used to close the substitution early and leave the walker in double
+# quotes at the real operator. Each opener line is bash input as written; its
+# closing `)"` follows the terminator, and bash reads the line between as
+# heredoc body. Text before the heredoc inside the case branch:
+for _wtc1122_pre in '' 'time ' '! ' 'x=y; ' 'x=$(y); ' 'arr=(1); ' 'echo ")"; ' \
+                    "echo \"it's\"; " 'echo "case"; ' 'echo esac; ' 'x=esac; ' \
+                    'echo "$(y)"; ' 'echo $(( 1 << 3 )); ' 'v[1 << 3]=y; ' \
+                    'echo "x <<EOF "; ' 'case $g in b) y ;; esac; ' \
+                    'for i in 1; do echo x; done; '; do
+    _wtc1122_body_case "a bare-word heredoc after '$_wtc1122_pre' inside a case branch in quotes" \
+        "f=a; echo \"\$(case \$f in a) ${_wtc1122_pre}cat <<EOF | cat" "$_WTC1122_CP" "EOF" ';; esac)"'
+done
+# Text after the delimiter on the opener line:
+for _wtc1122_aft in '' ' 2>/dev/null' ' ; echo x'; do
+    _wtc1122_body_case "a bare-word heredoc followed by '$_wtc1122_aft' inside a case branch in quotes" \
+        "f=a; echo \"\$(case \$f in a) cat <<EOF${_wtc1122_aft}" "$_WTC1122_CP" "EOF" ';; esac)"'
+done
+_wtc1122_body_case 'a heredoc after a nested case pattern paren' \
+    'f=a; echo "$(case $f in a) case $g in c) cat <<EOF | cat' "$_WTC1122_CP" "EOF" ';; esac ;; esac)"'
+_wtc1122_body_case 'the parenthesised and alternated pattern spellings' \
+    'f=a; echo "$(case $f in (a|b) cat <<EOF | cat' "$_WTC1122_CP" "EOF" ';; esac)"'
+_wtc1122_body_case 'the unquoted substitution form' \
+    'f=a; echo $(case $f in a) cat <<EOF | cat' "$_WTC1122_CP" "EOF" ';; esac)'
+_wtc1122_body_case 'a second heredoc after an earlier one in the same case command' \
+    'f=a; case $f in a) cat <<EOF2 ;; esac; cat <<EOF' "$_WTC1122_CP" "EOF"
+_wtc1122_body_case 'the word esac as data before a heredoc in the same case command' \
+    'f=a; case $f in a) echo esac ;; esac; cat <<EOF' "$_WTC1122_CP" "EOF"
+
+# ---- Safety floor: a write after a real terminator, or inside a heredoc
+# ---- fed to an interpreter, is live and still denies.
+_wtc1122_check "#1122 safety: a write into the main checkout after a real heredoc's terminator denies" \
+    "$(_wtc1122_text "cat <<'EOF'" "nothing" "EOF" "$_WTC1122_CP" "$WTC1122_MAIN/evil.sh")" deny "$WTC1122_MAIN/evil.sh"
+_wtc1122_runs "a write after a real heredoc's terminator" "cat <<'EOF'" "nothing" "EOF" run "$_WTC1122_CP"
+_wtc1122_check "#1122 safety: a write after a bare-word heredoc inside a case branch in quotes denies" \
+    "$(_wtc1122_text 'f=a; echo "$(case $f in a) cat <<EOF | cat' "nothing" "EOF" ";; esac)\"$_NL1122$_WTC1122_CP" "$WTC1122_MAIN/evil.sh")" deny "$WTC1122_MAIN/evil.sh"
+_wtc1122_check "#1122 safety: a bash-fed heredoc body write into the main checkout denies" \
+    "$(_wtc1122_text "bash <<'EOF'" 'echo pwned > @DST@' "EOF" "" "$WTC1122_MAIN/evil.sh")" deny "$WTC1122_MAIN/evil.sh"
+# The heredoc inside the case branch must be recognized as one: left
+# visible, the quote in its body would pair with a later quote and hide the
+# write that follows the terminator from the line-by-line scan.
+_wtc1122_tail=";; esac)\"$_NL1122$_WTC1122_CP; echo \"'\""
+_wtc1122_check "#1122 safety: a quote in the body of a bare-word heredoc inside a case branch in quotes does not hide the write after it" \
+    "$(_wtc1122_text 'f=a; echo "$(case $f in a) cat <<EOF | cat' 'x "' "EOF" "$_wtc1122_tail" "$WTC1122_MAIN/evil.sh")" \
+    deny "$WTC1122_MAIN/evil.sh"
+_wtc1122_runs "a quote in the body of a bare-word heredoc inside a case branch in quotes, then a write" \
+    'f=a; echo "$(case $f in a) cat <<EOF | cat' 'x "' "EOF" run "$_wtc1122_tail"
+
+# ---- Probe the production reader and both maskers directly.
+_wtc1122_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1122_read() { # description, input, expected delimiter, expected quote flag
+    local actual expected="$3|$4" status=0
+    actual=$(printf '%s\n' "$2" | awk "$_wtc1122_reader"'
+        NR > 1 { _hd_line_end(line) }
+        { line = $0; _hd_line_begin() }
+        END {
+            p = 0
+            while ((off = index(substr(line, p + 1), "<<"))) p += off
+            delim = heredoc_delim_at(line, p)
+            print delim "|" HEREDOC_DELIM_QUOTED
+        }') || status=$?
+    [[ "$actual" == "$expected" ]] || status=1
+    gi_assert "#1122 reader: $1" "$status" "Expected [$expected], got [$actual]"
+}
+_wtc1122_read 'bare word in double quotes ending at a blank' 'grep -n "<<EOF " f' '' 0
+_wtc1122_read 'bare word in single quotes ending at a blank' "grep -n '<<EOF ' f" '' 0
+_wtc1122_read 'bare word inside an ANSI-C string' "echo \$'a\\'b <<EOF '" '' 0
+_wtc1122_read 'bare word inside an unquoted parameter expansion' 'echo ${x:-<<EOF }' '' 0
+_wtc1122_read 'operator inside a parenthesised word in a parameter expansion' 'echo ${x:-(cat <<EOF)}' '' 0
+_wtc1122_read 'bare word behind an embedded quote in a parameter expansion' 'echo "a${x:-"b <<EOF "}c"' '' 0
+_wtc1122_read 'bare word inside a case branch in quotes' 'f=a; echo "$(case $f in a) grep "<<EOF ";' '' 0
+_wtc1122_read 'bare word after the pattern paren of a case inside quotes' 'f=a; echo "$(case $f in a) cat <<EOF | cat' EOF 0
+_wtc1122_read 'bare word after a nested case pattern paren' 'f=a; echo "$(case $f in a) case $g in c) cat <<EOF' EOF 0
+_wtc1122_read 'bare word after an apostrophe inside quotes' 'f=a; echo "$(case $f in a) echo "it'"'"'s"; cat <<EOF' EOF 0
+_wtc1122_read 'bare word after the word esac inside quotes' 'f=a; echo "$(case $f in a) cat <<EOF ; echo "esac"' EOF 0
+_wtc1122_read 'bare word after an indexed assignment' 'f=a; echo "$(case $f in a) v[1 << 3]=y; cat <<EOF' EOF 0
+_wtc1122_read 'bare word after the case command closes' 'f=a; echo $(case $f in a) x ;; esac) ; cat <<EOF' EOF 0
+_wtc1122_read 'bare word inside an arithmetic expansion in a case branch' 'f=a; echo "$(case $f in a) echo $(( x << EOF ))"' '' 0
+_wtc1122_read 'a shift in an indexed assignment in a case branch' 'f=a; echo "$(case $f in a) v[1 << EOF ]=y"' '' 0
+_wtc1122_read 'bare word after a backquote closes' 'X=`echo hi`; cat <<EOF' EOF 0
+
+# Compare the full text from both maskers, including the opener and terminator.
+_wtc1122_masks() { # description, input, expected masked input
+    local status=0
+    printf '%s\n' "$2" | WTC_EXPECTED="$3" awk "$_wtc1122_reader"'
+        { s = s (NR > 1 ? "\n" : "") $0 }
+        END {
+            generic = mask_heredoc_bodies(s)
+            selective = mask_heredoc_bodies_selective(s, 1, s)
+            exit !(generic == ENVIRON["WTC_EXPECTED"] && selective == ENVIRON["WTC_EXPECTED"])
+        }' || status=$?
+    gi_assert "#1122 masking: $1" "$status" "Expected both maskers to produce [$3]"
+}
+_wtc1122_masked=$'\027\027\027\027\027'
+_wtc1122_input=$'X=`cat <<EOF`\nthere\nEOF'
+_wtc1122_masks 'a backquote that closes on the opener line leaves the next lines visible' "$_wtc1122_input" "$_wtc1122_input"
+_wtc1122_input=$'X=`\ncat <<EOF`\nthere\nEOF'
+_wtc1122_masks 'the same with the backquote opened on the previous line' "$_wtc1122_input" "$_wtc1122_input"
+_wtc1122_input=$'grep -n "<<EOF " f\nthere\nEOF'
+_wtc1122_masks 'a quoted bare word ending at a blank leaves the next lines visible' "$_wtc1122_input" "$_wtc1122_input"
+_wtc1122_input=$'echo ${x:-(cat <<EOF)}\nthere\nEOF'
+_wtc1122_masks 'an operator inside a parameter expansion leaves the next lines visible' "$_wtc1122_input" "$_wtc1122_input"
+_wtc1122_input=$'X=`cat <<EOF\nthere\nEOF\n`'
+_wtc1122_masks 'a real backquoted heredoc still masks its body' "$_wtc1122_input" "${_wtc1122_input/there/$_wtc1122_masked}"
+_wtc1122_input=$'X=`cat <<EOF`\ncat <<EOF2\nthere\nEOF2'
+_wtc1122_masks 'a real heredoc after a closed backquote is still masked' "$_wtc1122_input" "${_wtc1122_input/there/$_wtc1122_masked}"
+_wtc1122_input=$'f=a; echo "$(case $f in a) cat <<EOF | cat\nthere\nEOF\n;; esac)"'
+_wtc1122_masks 'a bare-word heredoc inside a case branch in quotes is masked' "$_wtc1122_input" "${_wtc1122_input/there/$_wtc1122_masked}"
+_wtc1122_input=$'f=a; echo "$(case $f in a) grep "x <<EOF ";\nthere\nEOF\n;; esac)"'
+_wtc1122_masks 'quoted text inside a case branch in quotes leaves the next lines visible' "$_wtc1122_input" "$_wtc1122_input"
+_wtc1122_input=$'f=a; echo "$(case $f in a) echo "${x:-"b"}"; cat <<EOF\nthere\nEOF'
+_wtc1122_masks 'an embedded quote inside a parameter expansion before a bare-word heredoc' "$_wtc1122_input" "${_wtc1122_input/there/$_wtc1122_masked}"
+_wtc1122_input=$'cat <<EOF\nthere\nEOF\ncat <<EOF2\nagain\nEOF2'
+_wtc1122_masks 'two plain heredocs in a row are both masked' "$_wtc1122_input" \
+    "cat <<EOF$_NL1122$_wtc1122_masked${_NL1122}EOF${_NL1122}cat <<EOF2$_NL1122$_wtc1122_masked${_NL1122}EOF2"
+
+# Clean up this section's temp repo/worktree.
+git -C "$WTC1122_MAIN" worktree remove --force "$WTC1122_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1122_MAIN" && "$WTC1122_MAIN" != "/" && -d "$WTC1122_MAIN" ]]; then
+    rm -rf "$WTC1122_MAIN"
+fi
+echo ""
+
 }
 
 case "$GD_PART" in

@@ -9681,7 +9681,10 @@ function unmask_ws(s) {
 # (`cat <<3`) unmasked; the context is now read from the line itself
 # (heredoc_delim_at() / _hd_walk()). Every `<<` occurrence on a line is
 # considered in turn (not just the first), so one rejected candidate never
-# hides a real terminated heredoc later on the same line.
+# hides a real terminated heredoc later on the same line. Since #1122 the
+# same holds for a `<<` inside a quoted string or a parameter expansion:
+# bash reads it as text whatever word follows, so a later line that equals
+# that word must not turn the real commands in between into body.
 #
 # Deliberately narrow / best-effort, consistent with every other quote-
 # tracking scan in this file: an opener this reader cannot resolve (a
@@ -9735,14 +9738,24 @@ function unmask_ws(s) {
 #      materially larger, separate piece of work than the heredoc masking pass
 #      and is deliberately out of scope for #5351.
 #
-#   2. Quoted text can still resemble a legacy bare-word opener (a letter or
-#      underscore followed by letters, digits or underscores). If the word
-#      ends before the closing quote and a later line matches it, the masker
-#      can mistake the intervening lines for a body. The walker models shell
-#      substitutions for arithmetic disambiguation only. Applying its quote
-#      state to legacy words also needs to account for parameter expansions
-#      and case patterns inside substitutions. Extended delimiter spellings
-#      already require an unquoted operator (#1023).
+#   2. Quoted text read as a legacy bare-word opener -- CLOSED (#1122). A
+#      letter-or-underscore word right after a `<<` inside quotes used to be
+#      taken as an opener whenever the word ended before the closing quote
+#      (`grep -n "<<EOF " f`, `grep -n '<<EOF ' f`), so a later line equal to
+#      the word turned every real command in between into masked body -- a
+#      `cp` into the main checkout included, which bash ran while the guard
+#      allowed it. #1023 already required an unquoted operator for every other
+#      delimiter spelling and kept this one exception because the walker's
+#      quote state was not yet trustworthy at a real operator: a `case`
+#      pattern paren closed the command substitution around the heredoc early,
+#      and a quote inside `${...}` toggled the quote state outside the
+#      expansion. The walker now carries a frame for each (`c`, `m`), the
+#      operator's quote state is applied to every delimiter word, and an
+#      operator inside a parameter expansion with no command substitution of
+#      its own is refused outright. The walker remains a model of the shell
+#      rather than a parser -- a construct it does not track can leave it out
+#      of step -- so the reader probes at the end of the #1023 block and the
+#      #1122 block pin the shapes it does track.
 # =============================================================================
 _MASKHEREDOC_AWK='
 # Return the heredoc delimiter opened by the `<<` at byte offset p in line, or
@@ -9774,10 +9787,21 @@ _MASKHEREDOC_AWK='
 # which refused every bare digit word as a probable shift (#5087) and so left
 # every real digit-delimited heredoc unmasked. The same test covers shift
 # operands that are not digits (`$(( x << n ))`), which were read as openers
-# before. Numeric, punctuated and quoted delimiter words require an unquoted
-# operator. A command substitution inside double quotes starts its own shell
-# context, so it can contain a real heredoc with any of those spellings.
-# For the legacy bare-word exception in quoted text, see KNOWN LIMITATION 2.
+# before.
+#
+# OPERATOR OR TEXT? (#1122) Every delimiter word requires an unquoted
+# operator. A `<<` between quotes is text whatever follows it -- `grep -n
+# "<<EOF " f`, the same pattern in single quotes, an ANSI-C string -- and so
+# is one between `${` and `}`, which bash expands and never parses as a
+# command until a `$(` or a backquote inside the braces opens a context of
+# its own. Reading such text as an opener masked every line up to a later
+# line that happened to equal the word: real commands, a `cp` into the main
+# checkout included, which bash ran while the guard allowed. #1023 kept one
+# exception for a bare word in quoted text because _hd_walk() could then
+# report a real operator as quoted: a `case` pattern paren closed the
+# command substitution around it early, and quotes inside a parameter
+# expansion toggled the quote state outside it. The walker now tracks both,
+# so the exception is gone (KNOWN LIMITATION 2).
 #
 # Also not recognized: `<<<` (a here-string), an empty delimiter, an
 # unterminated or continued word, locale or backquote expansion, ANSI-C
@@ -9797,23 +9821,32 @@ function _hd_split(s, lines, offsets,   n, i) {
     offsets[1] = 0
     for (i = 2; i <= n; i++) offsets[i] = offsets[i-1] + length(lines[i-1]) + 1
     HD_INPUT = s
-    HD_Q_CARRY = HD_STK_CARRY = HD_PREFIX_CARRY = HD_PREV_CARRY = ""
+    HD_Q_CARRY = HD_STK_CARRY = HD_RESUME_CARRY = HD_PREFIX_CARRY = HD_PREV_CARRY = ""
     return n
 }
 # The stack has one byte per opening delimiter. a/b are arithmetic
 # parentheses/brackets, p/t are command substitutions/backquotes, g is a shell
-# group, and v is a compound array assignment. Capitals resume double quotes
-# on exit. Looking only at the innermost frame suspends the outer arithmetic
-# while a substitution is open, including across physical lines.
+# group, v is a compound array assignment, m is a parameter expansion and c a
+# case command (#1122). Capitals were pushed inside quotes. Looking only at
+# the innermost frame suspends the outer arithmetic while a substitution is
+# open, including across physical lines.
+#
+# HD_RESUME holds one byte per frame as well: the quote state to restore when
+# that frame closes ("0" for unquoted; see _hd_qcode()). A frame opened
+# inside a parameter expansion that is itself inside double quotes resumes
+# the state of that expansion ("D"), which plain double quotes cannot stand
+# in for.
 function _hd_line_begin(offset) {
     HD_OFFSET = offset
     HD_Q_BASE = HD_Q_CARRY
     HD_STK_BASE = HD_STK_CARRY
+    HD_RESUME_BASE = HD_RESUME_CARRY
 }
 function _hd_line_end(line) {
     _hd_walk(line, length(line) + 1)
     HD_Q_CARRY = HD_QUOTE
     HD_STK_CARRY = HD_STK
+    HD_RESUME_CARRY = HD_RESUME
     HD_PREFIX_CARRY = HD_NEXT_PREFIX
     HD_PREV_CARRY = HD_NEXT_PREV
 }
@@ -9860,12 +9893,82 @@ function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
     }
     return outer "a"
 }
-function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
+# _hd_qcode(Q) -- the byte HD_RESUME holds for a frame opened while the quote
+# state was Q: "0" for unquoted text, otherwise Q itself.
+function _hd_qcode(q) {
+    return (q == "" ? "0" : q)
+}
+# _hd_qval(CODE) -- the quote state to restore, read back from that byte.
+function _hd_qval(code) {
+    return (code == "0" ? "" : code)
+}
+# The resume bytes for the frames F, all pushed by one construct while the
+# quote state was Q: the first frame reopens Q; the rest are nested by the
+# same construct and reopen unquoted text.
+function _hd_qresume(f, q,   k, out) {
+    out = _hd_qcode(q)
+    for (k = 2; k <= length(f); k++) out = out "0"
+    return out
+}
+# _hd_sofar(LINE, START, PREFIX, UPTO) -- the text of the current command
+# from its first byte through byte UPTO of LINE, with PREFIX, the part a
+# backslash-newline carried over from the previous line.
+function _hd_sofar(line, start, prefix, upto) {
+    return prefix (upto >= start ? substr(line, start, upto - start + 1) : "")
+}
+# _hd_word_at(LINE, J, NC, WORD) -- WORD ends at byte J as a whole word: the
+# byte before it lets a word start there, and NC, the byte after it, is a
+# blank, a separator, a grouping character or the end of the line.
+function _hd_word_at(line, j, nc, word,   n) {
+    n = length(word)
+    if (j < n || substr(line, j - n + 1, n) != word) return 0
+    if (j > n && !_hd_wordstart(substr(line, j - n, 1))) return 0
+    return (nc == "" || nc ~ /^[ \t;&|(){}<>]/)
+}
+# _hd_cmdpos(TEXT) -- true when TEXT, everything from the start of the current
+# command up to a word, lets that word begin a command: blanks, or reserved
+# words, a brace group opener or assignments, each followed by a blank.
+function _hd_cmdpos(text) {
+    return text ~ /^[ \t]*((if|then|elif|else|while|until|do|!|time|[{]|[a-zA-Z_][a-zA-Z_0-9]*=[^ \t;&|()]*)[ \t]+)*$/
+}
+# _hd_not_command(STK) -- true when a `<<` met with the stack STK sits where
+# bash parses no command, so it never opens a heredoc: inside arithmetic (it
+# is a left shift), or inside a parameter expansion that has no command
+# substitution or backquote of its own in between (the text between `${` and
+# `}` is expanded, not parsed). In the second case every frame above the
+# expansion is a brace-local group or arithmetic parenthesis.
+function _hd_not_command(stk,   low, mi) {
+    low = tolower(stk)
+    mi = index(low, "m")
+    if (mi && substr(low, mi) !~ /[pt]/) return 1
+    return substr(low, length(low), 1) ~ /^[ab]$/
+}
+# _hd_backquote_closed(LINE, P) -- true when the `<<` at byte P, already read by
+# heredoc_delim_at(), sits inside a backquote (the nearest one in HD_STK) that
+# closes before the end of LINE. Bash ends such a heredoc at that backquote:
+# the lines after LINE are commands, never body (#1122). Walks the rest of
+# LINE from the candidate state, then restores the base state of the line.
+function _hd_backquote_closed(line, p,   k, qp, qv) {
+    for (k = length(HD_STK); k >= 1 && substr(HD_STK, k, 1) !~ /^[tT]$/; k--) ;
+    if (k < 1) return 0
+    HD_Q_BASE = HD_QUOTE; HD_STK_BASE = HD_STK; HD_RESUME_BASE = HD_RESUME
+    HD_OFFSET = HD_OFFSET + p - 1
+    qp = HD_PREFIX_CARRY; qv = HD_PREV_CARRY
+    HD_PREFIX_CARRY = ""; HD_PREV_CARRY = ""
+    HD_WATCH_DEPTH = k; HD_WATCH_CLOSED = 0
+    _hd_walk(substr(line, p), length(line) - p + 2)
+    HD_WATCH_DEPTH = 0
+    _hd_line_begin(HD_OFFSET - p + 1)
+    HD_PREFIX_CARRY = qp; HD_PREV_CARRY = qv
+    return HD_WATCH_CLOSED
+}
+function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, res, f, start, prefix, prev, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
     q = HD_Q_BASE
     stk = HD_STK_BASE
+    res = HD_RESUME_BASE
     HD_LITERAL = 0
     start = 1
     prefix = HD_PREFIX_CARRY
@@ -9876,6 +9979,7 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
         nc = substr(line, j + 1, 1)
         top = substr(stk, length(stk), 1)
         t = tolower(top)
+        if (HD_WATCH_DEPTH && length(stk) < HD_WATCH_DEPTH) HD_WATCH_CLOSED = 1
         if (q == "A") {
             # ANSI-C quoting ($'...'): a backslash escapes the next byte,
             # including an apostrophe, which therefore does not close it.
@@ -9886,7 +9990,7 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
         } else if (c == "\\") {
             # Backslash-newline joins words and preserves command position.
             if (nc == "") {
-                HD_NEXT_PREFIX = prefix substr(line, start, j - start)
+                HD_NEXT_PREFIX = _hd_sofar(line, start, prefix, j - 1)
                 HD_NEXT_PREV = prev
                 break
             }
@@ -9898,14 +10002,17 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             continue
         } else if (c == SQ && q == "" && prev == "$") {
             q = "A"
-        } else if (c == DQ || (c == SQ && q == "")) {
+        } else if ((c == DQ && q != "D") || (c == SQ && q == "")) {
             q = (q == "") ? c : ""
         } else if (c == "$" && nc == "(") {
             if (substr(line, j + 2, 1) == "(") {
-                stk = stk _hd_pair_frames(line, j + 3, q == DQ ? "P" : "p")
+                f = _hd_pair_frames(line, j + 3, (q == "" ? "p" : "P"))
+                stk = stk f
+                res = res _hd_qresume(f, q)
                 j += 2
             } else {
-                stk = stk (q == DQ ? "P" : "p")
+                stk = stk (q == "" ? "p" : "P")
+                res = res _hd_qcode(q)
                 j++
                 prefix = ""; start = j + 1
             }
@@ -9915,51 +10022,93 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
                    match(substr(line, j), /^[$][{][!#]?[A-Za-z_][A-Za-z_0-9]*\[/)))) {
             # A legacy arithmetic expansion or a parameter subscript.
             j += (nc == "[" ? 1 : RLENGTH - 1)
-            stk = stk (q == DQ ? "B" : "b")
+            stk = stk (q == "" ? "b" : "B")
+            res = res _hd_qcode(q)
             q = ""; prev = ""
+            continue
+        } else if (c == "$" && nc == "{") {
+            # A parameter expansion is a quoting context of its own: quotes
+            # inside it pair among themselves and never toggle the state
+            # outside it (#1122). Outside double quotes they quote as usual;
+            # inside them an apostrophe or an embedded double quote is text,
+            # and only a command substitution or backquote opens a context.
+            stk = stk "m"
+            res = res _hd_qcode(q)
+            q = (q == "" ? "" : "D")
+            j++
+            prev = ""
             continue
         } else if (c == BT) {
             if (t == "t") {
                 stk = substr(stk, 1, length(stk) - 1)
-                q = (top == "T" ? DQ : "")
+                q = _hd_qval(substr(res, length(res), 1))
+                res = substr(res, 1, length(res) - 1)
                 prev = "x"
             } else {
-                stk = stk (q == DQ ? "T" : "t")
+                stk = stk (q == "" ? "t" : "T")
+                res = res _hd_qcode(q)
                 q = ""; prev = ""
                 prefix = ""; start = j + 1
             }
             continue
-        } else if (q == "") {
-            if (c == "#" && t != "a" && t != "b" && _hd_wordstart(prev)) {
+        } else if (q == "" || q == "D") {
+            if (c == "#" && t != "a" && t != "b" && t != "m" && _hd_wordstart(prev)) {
                 HD_LITERAL = 1
                 break
             }
             if (c == "(") {
-                if (t == "a" || t == "b") stk = stk "a"
+                if (t == "a" || t == "b") { stk = stk "a"; res = res "0" }
                 else if (nc == "(" && _hd_wordstart(prev)) {
-                    stk = stk _hd_pair_frames(line, j + 2, "g")
+                    f = _hd_pair_frames(line, j + 2, "g")
+                    stk = stk f
+                    res = res _hd_qresume(f, q)
                     j++
                 }
-                else if (prev == "=" && _hd_assignment_name(prefix substr(line, start, j - 1 - start))) stk = stk "v"
-                else stk = stk "g"
+                else if (prev == "=" && _hd_assignment_name(_hd_sofar(line, start, prefix, j - 2))) {
+                    stk = stk "v"
+                    res = res _hd_qcode(q)
+                }
+                else { stk = stk "g"; res = res _hd_qcode(q) }
                 prefix = ""; start = j + 1
             } else if (c == "[") {
                 if (t == "a" || t == "b" || (t == "v" && _hd_wordstart(prev)) ||
-                    _hd_assignment_name(prefix substr(line, start, j - start))) stk = stk "b"
+                    _hd_assignment_name(_hd_sofar(line, start, prefix, j - 1))) {
+                    stk = stk "b"
+                    res = res _hd_qcode(q)
+                }
             } else if ((c == ")" && (t == "p" || t == "g" || t == "a" || t == "v")) ||
-                       (c == "]" && t == "b")) {
+                       (c == "]" && t == "b") || (c == "}" && t == "m")) {
+                # Close the innermost frame and reopen the quote state it was
+                # pushed in. A `}` here is the end of a parameter expansion.
                 stk = substr(stk, 1, length(stk) - 1)
-                q = (top != t ? DQ : "")
+                q = _hd_qval(substr(res, length(res), 1))
+                res = substr(res, 1, length(res) - 1)
                 if (t != "g") { prev = "x"; continue }
             } else if (c == ";" || (c == "|" && prev != ">") ||
-                       (c == "&" && prev != ">" && prev != "<")) {
+                       (c == "&" && prev != ">" && prev != "<") ||
+                       (c == ")" && t == "c")) {
+                # A separator, or the paren that ends a case pattern: a
+                # command starts after it.
                 prefix = ""; start = j + 1
+            } else if (q == "" && t != "m" && t != "a" && t != "b" &&
+                       _hd_word_at(line, j, nc, "case") &&
+                       _hd_cmdpos(_hd_sofar(line, start, prefix, j - 4))) {
+                # A case command opens: until its esac, a `)` ends a pattern
+                # and must not close the command context around it (#1122).
+                stk = stk "c"
+                res = res "0"
+            } else if (t == "c" && _hd_word_at(line, j, nc, "esac") &&
+                       _hd_sofar(line, start, prefix, j - 4) ~ /^[ \t]*$/) {
+                stk = substr(stk, 1, length(stk) - 1)
+                res = substr(res, 1, length(res) - 1)
             }
         }
         prev = c
     }
+    if (HD_WATCH_DEPTH && length(stk) < HD_WATCH_DEPTH) HD_WATCH_CLOSED = 1
     HD_QUOTE = q
     HD_STK = stk
+    HD_RESUME = res
 }
 # These balanced spellings contribute their literal bytes, including blanks.
 # Only accept simple contents. Quoting, command grammar (e.g. case patterns)
@@ -9985,7 +10134,7 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
     while (substr(line, j, 1) == " " || substr(line, j, 1) == "\t") j++
     _hd_walk(line, p)
     top = tolower(substr(HD_STK, length(HD_STK), 1))
-    if (HD_LITERAL || top == "a" || top == "b") return ""
+    if (HD_LITERAL || _hd_not_command(HD_STK)) return ""
     n = length(line)
     while (j <= n) {
         c = substr(line, j, 1)
@@ -10036,10 +10185,9 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
         }
         j++
     }
-    # The legacy plain-word case is documented in KNOWN LIMITATION 2. Every
-    # extended spelling requires an unquoted operator, even when its first
-    # byte is a letter and the punctuation comes later.
-    if (w == "" || (HD_QUOTE != "" && (quoted || w !~ /^[A-Za-z_][A-Za-z_0-9]*$/))) return ""
+    # The operator must be unquoted (#1122): between quotes `<<` is text
+    # whatever the word after it looks like, and bash opens no heredoc there.
+    if (w == "" || HD_QUOTE != "") return ""
     HEREDOC_DELIM_QUOTED = quoted + 0
     return w
 }
@@ -10060,6 +10208,7 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
             off = p + 2            # where the next candidate search resumes
             delim = heredoc_delim_at(line, p)
             if (delim == "") continue
+            if (_hd_backquote_closed(line, p)) continue
             # PASS 1 -- locate the terminating delimiter line. A `<<-` opener
             # permits (and strips) leading tabs on the delimiter line; only
             # leading TABS (never spaces) are ever stripped, per real heredoc
@@ -10459,6 +10608,9 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             } else {
                 delim = heredoc_delim_at(line, p)
                 delim_quoted = HEREDOC_DELIM_QUOTED
+                # A heredoc opened inside a backquote that closes on this
+                # line ends with that backquote; the lines after it run.
+                if (delim != "" && _hd_backquote_closed(line, p)) delim = ""
             }
             if (delim == "") continue
             closeat = 0
