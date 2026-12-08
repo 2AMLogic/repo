@@ -2,9 +2,17 @@
 
 ## Unreleased
 
-## 0.28.5 (2026-12-08)
+## 0.29.2 (2026-12-08)
 
 - **The guard classifies a quoted write target that carries a nested-quoted command substitution by its real path (#1049).** `echo x > "/tmp/a $(echo "it's") b"` issued from the main checkout's own cwd while a Loom-managed worktree existed elsewhere was denied as a worktree-isolation bypass. bash parses the body of `$( … )` with a quote state of its own, but `_scan_token_quoting()` — the one quote-removal pass behind `strip_target_quoting()` and `mark_expandable_dollars()` — walked the token flat: the inner `"` closed the outer span and the apostrophe opened a single-quoted run that never closed. The scan reported an unterminated quote, the classification fell back to the raw token, and because that token starts with `"` rather than `/` an absolute path was treated as relative and joined onto the cwd. From the main checkout that fabricated a location inside the checkout, so a `/tmp` scratch write through `>` or `cp` was denied. The same misclassification had a false-allow side the report did not mention: from a linked-worktree cwd, `echo x > "<main-checkout>/a $(echo "it's") b"` was allowed as a worktree-relative write. The scanner now tracks quoting per shell level: entering `$( … )` or `` ` … ` `` pushes the enclosing quote state, a paren inside the substitution's own quotes is data, and the enclosing state resumes when the substitution closes. A token that ends inside an open quote is still reported unterminated and keeps the raw-token fallback; a token the tokenizer cuts inside a substitution is classified by its quote-removed prefix. `${ … }` parameter expansions are not a level of their own yet (#1078). 27 new cases in `test-guard-destructive.sh`; 6 failed against the unmodified guard (four with a false deny from the main-checkout cwd, one with a false allow from a worktree cwd, one with the deny naming the quoted, cwd-joined path) and 21 keep their verdict against both.
+
+## 0.29.1 (2026-12-08)
+
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes arithmetic shifts from heredocs in command substitutions and subshells, including when the closing parentheses are on a later line. It ignores these extended delimiter spellings when the operator is inside quoted text and handles escaped apostrophes in ANSI-C quoted arguments. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
+
+## 0.29.0 (2026-12-07)
+
+- **Linked install mode (`install.sh --host` / `install.sh --link`, `INSTALLER-CONTRACT.md` L1–L8, #880).** Adds machine-level immutable version trees with atomic channel switching (`--host`, `--activate`, `--list`, `--prune`), consumer symlink wiring (`--link`, fail-closed `hooks/repo/dispatch.sh`, `.repo/install-metadata.json`, `.repo/resync-ignore`), mode switching (`--link` / plain copy / `uninstall.sh`), and linked-mode `resync-installed.sh` layout checks.
 
 ## 0.28.4 (2026-12-08)
 
