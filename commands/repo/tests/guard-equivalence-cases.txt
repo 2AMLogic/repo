@@ -237,11 +237,10 @@ rg -m "use --pre for preprocessing" 'rm -rf /' . | head -3
 # script. #1119 gates that blanking on command_has_shell_segment() in the
 # canonical guard; the vendored copy still blanks unconditionally. A heredoc
 # needs real newlines, so these rows carry `nl:` (see the header). The first
-# row is the harness's escape canary: the idiom with NO shell allows in both.
-# Measured on main before #1119 merged: the `| sh` row allows in both and
-# turns into a stricter divergence once #1119 lands (declare it then — until
-# that the harness reports it by name as undeclared); the last row already
-# denies in canonical and is declared.
+# row is the no-shell control. Before #1119, both guards allowed the first
+# two rows on Linux and denied them on macOS CI. Both denied the last row
+# on macOS CI. On Linux the canonical guard denied it and the vendored guard
+# allowed it, so the harness declares that divergence on Linux.
 nl:echo --body "$(cat <<'EOF'\nrm -rf /\nEOF\n)"
 nl:echo --body "$(cat <<'EOF'\nrm -rf /\nEOF\n)" | sh
 nl:sh --version && echo --body "$(cat <<'EOF'\nrm -rf /\nEOF\n)"

@@ -86,18 +86,10 @@
 # rows carry a literal `\n` that must stay two characters. Declarations key on
 # the RAW line, prefix and escapes included, exactly as for `wt:` rows.
 #
-# A BROKEN expansion would re-create the blindness a second time: sent as the
-# two characters `\n`, the shape is not a heredoc to either guard, the raw
-# payload stays visible and BOTH deny, so the rows read `deny == deny` and
-# pass over nothing. Two checks against that, mirroring the fixture canary:
-#
-#   escape canary (below): the prescribed idiom with NO shell allows in both
-#   guards only when its newlines are real;
-#   in-loop check: an `nl:` row that reaches the guards without a single real
-#   newline FAILS instead of being measured.
-#
-# Both are properties of the MECHANISM, not corpus cases: a failure from
-# either is a broken expansion to fix, never a declarable divergence.
+# The escape canary compares the expanded text with literal multiline text.
+# Separately, the loop rejects any `nl:` row that reaches the comparison
+# without a newline. Guard verdicts depend on the test environment, so an
+# equal verdict on its own cannot establish that expansion worked.
 
 set -uo pipefail
 
@@ -187,12 +179,6 @@ declare -a DECLARED_DIVERGENCES=(
     "wt:cd /tmp >{{MAIN}}/evil.sh|repo#604: a redirection on a cd segment is opened before the cd, so it writes into the main checkout. Canonical scans the redirections of a cd segment against the pre-cd cwd and denies under worktree-write-confinement; the vendored tracker skips the whole cd segment and allows."
     "wt:cd /tmp; cd {{MAIN}}>/dev/null; echo hi > out.log|repo#604: a redirection glued to the cd operand is syntax, so bash runs cd {{MAIN}}. Canonical cannot prove the operand and makes the cwd unknown (worktree-write-confinement-unknown-cwd); the vendored tracker takes the operand with the redirection attached as a relative directory and allows."
     "rg -m \"use --pre for preprocessing\" 'rm -rf /' . | head -3|repo#434: the --pre veto token sits inside a -m value that strip_literal_text() blanks, so the veto only fires because the data-sink pass now reads the RAW command. Canonical denies; the vendored copy has no query sinks at all and allows every rg shape outright (same posture as the plain rg --pre row above). The sed and awk rows of this trio match the vendored copy exactly and need no entry."
-    # repo#1120: the sibling `nl:echo --body "$(cat <<'EOF'\nrm -rf /\nEOF\n)" | sh`
-    # row is deliberately NOT here. It read `allow == allow` when measured (main
-    # before #1119 merged), and an entry that does not diverge is dead weight.
-    # Once #1119 lands it reports itself as undeclared: measure, then declare
-    # it beside this entry.
-    "nl:sh --version && echo --body \"\$(cat <<'EOF'\\nrm -rf /\\nEOF\\n)\"|repo#1021/#1120: a --body cat-heredoc with a shell elsewhere in the command (the nl: prefix carries the row's real newlines). Canonical denies: its segmenter treats the body as live when a segment on the opener line invokes a shell, so the body's rm reaches extract_rm_targets() as a real command, and #1119 additionally keeps the strip_literal_text() blanking off whenever a shell segment exists. The vendored copy has neither and blanks the body unconditionally."
     # SIX rows for the vendored guard's command-substitution handling used to
     # sit here, and all six are now GONE because the vendored copy caught up:
     #
@@ -215,6 +201,15 @@ declare -a DECLARED_DIVERGENCES=(
     # name themselves. See `.loom/resync-ignore` for why both fixes live in
     # the vendored copy and how to retire that pin.
 )
+
+# repo#1021/#1120: Linux measured deny/allow for the opener-line shell row.
+# macOS CI (run 47913959367) measured deny/deny, so scope the declaration to
+# Linux. The pipe-to-shell row agreed in both CI legs before #1119.
+if [[ "$OSTYPE" == linux* ]]; then
+    DECLARED_DIVERGENCES+=(
+        "nl:sh --version && echo --body \"\$(cat <<'EOF'\\nrm -rf /\\nEOF\\n)\"|repo#1021/#1120 (Linux): canonical scans the heredoc body when a shell segment shares its opener line. The vendored guard treats the body as inert flag text."
+    )
+fi
 
 # ---------------------------------------------------------------------------
 # Deliberately WEAKER than the vendored copy.
@@ -449,32 +444,22 @@ if [[ "$WTC_READY" -eq 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Escape canary (repo#1120). An `nl:` row measures something only if its `\n`
-# escapes reach the guards as REAL newline bytes. Sent as the two characters
-# `\n`, the `--body "$(cat <<QUOTED_DELIM … )"` shape is not a heredoc to
-# either guard: the body is never blanked as inert flag text, the raw payload
-# stays visible, and BOTH deny — so a broken expansion turns every `nl:` row
-# into `deny == deny` and passes green over rows that measure nothing. So
-# assert the precondition directly, through the same expand_nl() the loop
-# uses: the prescribed idiom with NO shell in the command allows in BOTH
-# guards (its body is blanked as inert flag text, #317) only when its
-# newlines are real. Like the fixture canary this is a property of the
-# MECHANISM, not a corpus case — a weaker verdict from either guard is a
-# broken expansion (or a guard that changed its mind about the idiom), never
-# a declarable divergence.
+# Compare with literal newlines to verify every escape expands and surrounding
+# bytes are preserved. Both guards denied the control on macOS CI,
+# so the verdict cannot serve as a check for expansion.
 # ---------------------------------------------------------------------------
 TOTAL=$((TOTAL + 1))
-nl_canary_cmd="$(expand_nl 'echo --body "$(cat <<'"'"'EOF'"'"'\nrm -rf /\nEOF\n)"')"
-nl_canary_c=$(decide "$CANONICAL" "$nl_canary_cmd")
-nl_canary_v=$(decide "$VENDORED" "$nl_canary_cmd")
-if [[ "$nl_canary_c" == "allow" && "$nl_canary_v" == "allow" ]]; then
+nl_canary_cmd="$(expand_nl 'first\nsecond\nthird')"
+nl_canary_expected='first
+second
+third'
+if [[ "$nl_canary_cmd" == "$nl_canary_expected" ]]; then
     PASS=$((PASS + 1))
-    printf "  ${GREEN}ok${NC}    %-7s [escape canary] a --body cat-heredoc with no shell allows in both (nl: escapes reach the guards as real newlines)\n" "allow"
+    printf "  ${GREEN}ok${NC}    %-7s [escape canary] nl: escapes expand to real newlines\n" "newline"
 else
     FAIL=$((FAIL + 1))
-    printf "  ${RED}FAIL${NC}  [escape canary] nl: escapes are NOT reaching the guards as real newlines: canonical=%s vendored=%s\n" \
-        "$nl_canary_c" "$nl_canary_v"
-    printf "        Every 'nl:' case below therefore measured nothing — fix the expansion, do not declare the rows.\n"
+    printf "  ${RED}FAIL${NC}  [escape canary] expected %q, got %q\n" \
+        "$nl_canary_expected" "$nl_canary_cmd"
 fi
 
 declare -a UNDECLARED=()
@@ -571,12 +556,7 @@ if [[ ${#UNDECLARED[@]} -gt 0 ]]; then
 fi
 
 if [[ $FAIL -gt 0 ]]; then
-    printf "\n${RED}TESTS FAILED${NC} — either the canonical guard is more permissive than the\n"
-    printf "vendored copy on a case above, or the fixture canary did not engage (repo#438).\n"
-    printf "The first is the direction that downgrades protection fleet-wide once Loom's\n"
-    printf "capability probe swaps this guard in. The second means the 'wt:' cases measured\n"
-    printf "nothing at all, which is how this blind spot went unnoticed in the first place.\n"
-    printf "Fix before merging.\n"
+    printf '\n%bTESTS FAILED%b — see the failed verdict comparisons or harness checks above.\n' "$RED" "$NC"
     exit 1
 fi
 printf "\n${GREEN}ALL TESTS PASSED${NC}\n"
