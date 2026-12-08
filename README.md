@@ -304,6 +304,8 @@ policies/                    Canonical organization preferences (Dependabot-firs
                              /repo:org-policy reads from GitHub — consumer-visible, not installed
 hooks/repo/guard-destructive.sh  PreToolUse guard hook installed to .claude/skills/repo/hooks/
 hooks/repo/session-start-handoff.sh  SessionStart handoff-note hook installed to the same place
+hooks/repo/dispatch.sh     Version-independent, fail-closed hook entry point for the linked install
+                             mode (install.sh --host / --link, INSTALLER-CONTRACT.md L1-L8)
 hooks/repo/tests/run.sh      Test entry point (bash, no framework needed): inline smoke cases
                              plus every delegated suite below. `pnpm test` runs it
 hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLAUDE.md
@@ -313,6 +315,7 @@ hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLA
 commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
+                             linked install (contract L1-L8),
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence
                              (its case table lives in guard-equivalence-cases.txt),
