@@ -11598,6 +11598,17 @@ extract_write_targets() {
         if (b ~ /^-?[0-9]+\.\.-?[0-9]+(\.\.-?[0-9]+)?$/) return 1
         return 0
     }
+    # wt_pad(v, w): the integer v zero-padded to width w, sign counted in the
+    # width (`-02`, `009`), as bash pads. Built without a `%0*d` star width:
+    # that is not POSIX awk and busybox awk aborts on it at run time, which
+    # would take the whole write-confinement scan down with it (fail open).
+    function wt_pad(v, w,   sgn, s) {
+        sgn = ""
+        if (v < 0) { sgn = "-"; v = -v }
+        s = v ""
+        while (length(s) + length(sgn) < w) s = "0" s
+        return sgn s
+    }
     # wt_seq(b, E): the elements of the vetted sequence expression b, appended
     # to E[]; returns their number, or 0 past WT_WORD_CAP. X to Y inclusive in
     # ASCII or numeric order, stepping by the absolute value of Z (bash reads a
@@ -11623,7 +11634,7 @@ extract_write_targets() {
         for (i = 0; i < n; i++) {
             v = up ? ax + i * st : ax - i * st
             if (ltr) E[i + 1] = substr(WT_ASC, v, 1)
-            else E[i + 1] = pad ? sprintf("%0*d", pad, v) : v ""
+            else E[i + 1] = pad ? wt_pad(v, pad) : v ""
         }
         return n
     }

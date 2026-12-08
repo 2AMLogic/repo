@@ -11409,24 +11409,32 @@ done
 
 # Compare every element, including intermediate values and the sign change.
 # Use literal expectations so the test also runs on older host shells.
-_seq1012=$(sed -n '/^    function wt_seq(/,/^    }$/p' "$GUARD")
-for _row1012 in '09..111..50|009 059 109' '-02..1|-02 -01 000 001' \
-                '111..09..50|111 061 011' '0..12..5|0 5 10'; do
-    IFS='|' read -r _range1012 _want1012 <<< "$_row1012"
-    _got1012=$(awk -v range="$_range1012" "$_seq1012"'
-        BEGIN {
-            WT_WORD_CAP = 64
-            n = wt_seq(range, words)
-            for (i = 1; i <= n; i++) printf "%s%s", (i == 1 ? "" : " "), words[i]
-        }')
-    TOTAL=$((TOTAL + 1))
-    if [[ "$_got1012" == "$_want1012" ]]; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: #1012: {$_range1012} expands to $_want1012"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: #1012: {$_range1012} produced '$_got1012', expected '$_want1012'"
-    fi
+_seq1012=$(sed -n '/^    function wt_pad(/,/^    }$/p;/^    function wt_seq(/,/^    }$/p' "$GUARD")
+# Run every row under each awk the host has: the guard's scan is one awk
+# program, and a construct one implementation rejects at run time (busybox awk
+# aborts on a `%0*d` star width) turns real denies into allows.
+for _awk1012 in awk gawk mawk "busybox awk"; do
+    # shellcheck disable=SC2086  # "busybox awk" is deliberately two words
+    command -v ${_awk1012%% *} >/dev/null 2>&1 || continue
+    for _row1012 in '09..111..50|009 059 109' '-02..1|-02 -01 000 001' \
+                    '111..09..50|111 061 011' '0..12..5|0 5 10'; do
+        IFS='|' read -r _range1012 _want1012 <<< "$_row1012"
+        # shellcheck disable=SC2086
+        _got1012=$($_awk1012 -v range="$_range1012" "$_seq1012"'
+            BEGIN {
+                WT_WORD_CAP = 64
+                n = wt_seq(range, words)
+                for (i = 1; i <= n; i++) printf "%s%s", (i == 1 ? "" : " "), words[i]
+            }' 2>&1)
+        TOTAL=$((TOTAL + 1))
+        if [[ "$_got1012" == "$_want1012" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: #1012: {$_range1012} expands to $_want1012 ($_awk1012)"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: #1012: {$_range1012} produced '$_got1012', expected '$_want1012' ($_awk1012)"
+        fi
+    done
 done
 assert_deny_tag_target "#1012: a padded brace element keeps its spelling in the target path" \
     "{touch,$WTC1012_MAIN/{09..111..50}}" "$WTC1012_WT" "$_C1012" "$WTC1012_MAIN/009"
