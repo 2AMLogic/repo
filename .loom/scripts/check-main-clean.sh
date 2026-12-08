@@ -80,6 +80,9 @@
 #   - Only paths the check flagged as NEW are stashed. Pre-existing (baselined)
 #     dirt is passed to `git stash push` as an explicit pathspec exclusion — an
 #     operator's unrelated working-tree edits are never swept up.
+#   - A registered linked worktree inside main is never a stash candidate
+#     (repo#1141): its porcelain lines are dropped before the offending set is
+#     built, in the pre-push re-derivation below too.
 #   - `--label TEXT` keys the stash message (e.g. the sweep RUN_ID + issue
 #     number) so a quarantined stash is attributable to the builder that caused
 #     it. Defaults to `$LOOM_QUARANTINE_LABEL`, else "unattributed".
@@ -150,7 +153,8 @@
 #     an outstanding quarantine is discoverable without knowing one happened.
 #
 # Exit codes:
-#   0 - Main worktree is clean (or, in --baseline mode, only pre-existing dirt
+#   0 - Main worktree is clean (or only Loom-owned transients and registered
+#       linked worktrees remain, or, in --baseline mode, only pre-existing dirt
 #       remains); or a --snapshot completed successfully; or a --quarantine
 #       found nothing left to quarantine and created no stash (the `no_op`
 #       result, #5185); or a --list-quarantined report completed (always 0 —
@@ -168,6 +172,18 @@
 #     correctly in its own worktree leaves the main worktree pristine.
 #   - Issue worktrees live under <main>/.loom/worktrees/ which is gitignored, so
 #     their existence does NOT make the main worktree dirty.
+#   - A REGISTERED linked worktree somewhere else inside the main worktree
+#     (repo#1141: `.loom-wt-<n>/` in the root, not gitignored) does show up in
+#     main's status, but it is a peer sweep's live worktree, not builder
+#     contamination. It is recognized by Git's own registration
+#     (`git worktree list --porcelain`), never by name, reported as
+#     `informational: registered worktree <path> (branch <b>)`, and kept out of
+#     the offending set and out of every --quarantine pathspec. An unregistered
+#     directory that merely looks like a worktree path is still ordinary dirt,
+#     and so is a stale (prunable) registration. Only the worktree's own path
+#     and paths inside it are excluded: an untracked directory that merely
+#     CONTAINS one beside other content (`?? lanes/` for `lanes/wt-1/`) stays
+#     reported, since dropping it could hide that other content.
 #   - Does NOT adopt the installed-surface byte-match ignore class added to
 #     `main_health_gate.rs`'s `is_ignorable_dirt` (#4332) — a deliberate
 #     divergence, not an oversight. That class exists to protect a *different*
@@ -294,6 +310,149 @@ filter_loom_owned() {
         out+="$line"$'\n'
     done <<< "$in"
     printf '%s' "${out%$'\n'}"
+}
+
+# ---- Registered linked worktrees (repo#1141) ------------------------------
+# A REGISTERED linked worktree whose directory sits inside the main worktree
+# and is not gitignored there (`<root>/.loom-wt-<n>/`, or any path a lane-local
+# helper chose) is an untracked directory in main's `git status`, so the check
+# below reported a peer sweep's LIVE worktree as builder contamination — and,
+# since no stash could ever clear it, `--quarantine` rescued the real dirt
+# beside it and still failed. Detection is by Git's own registration
+# (`git worktree list --porcelain`), never by a name pattern: an unregistered
+# directory that merely looks like a worktree path is still ordinary dirt.
+#
+# LINKED_WORKTREES holds one repo-relative path per LIVE registered worktree
+# other than the primary that lies inside the main worktree, each with a
+# trailing "/" so a prefix match cannot hit a sibling (`.loom-wt-9/` vs
+# `.loom-wt-929/`); LINKED_WORKTREE_LABELS is its parallel display text. Both
+# are empty until load_linked_worktrees runs.
+#
+# The matchers below only READ these arrays, so they work inside a `$(...)`
+# (a subshell inherits them) — which is also why load_linked_worktrees must be
+# called in the CALLER'S shell, before the command substitution is forked:
+# anything a subshell loads is lost with it. Callers reload right before each
+# status read, so the registration is as fresh as the status it filters. When
+# the list cannot be read at all the arrays stay empty and the text passes
+# through untouched: a missed exclusion is only the pre-repo#1141 false
+# positive, never hidden dirt.
+LINKED_WORKTREES=()
+LINKED_WORKTREE_LABELS=()
+
+# _phys_dir <dir> -> the symlink-resolved absolute path of an existing
+# directory. The same `cd` + `pwd -P` form as loom_canonical_dir
+# (lib/canonical-path.sh), inlined because this script is copied standalone
+# into fixture repos; falls back to the given path when it cannot be entered.
+_phys_dir() {
+    local out
+    out=$(cd "$1" 2>/dev/null && pwd -P 2>/dev/null) || out=""
+    printf '%s' "${out:-$1}"
+}
+
+# _add_linked_worktree <abs-path> <branch> <dead> <main-phys>
+# <dead> is 1 for a stale registration. The primary itself, and anything
+# outside the main worktree, can never appear in main's status.
+_add_linked_worktree() {
+    local wt_phys
+    [[ -n "$1" && "$3" -eq 0 ]] || return 0
+    wt_phys=$(_phys_dir "$1")
+    [[ "$wt_phys" == "$4"/* ]] || return 0
+    LINKED_WORKTREES+=("${wt_phys#"$4"/}/")
+    if [[ "$2" == "detached" ]]; then
+        LINKED_WORKTREE_LABELS+=("$wt_phys (detached)")
+    else
+        LINKED_WORKTREE_LABELS+=("$wt_phys (branch $2)")
+    fi
+}
+
+# load_linked_worktrees -> refill the two arrays from `git worktree list
+# --porcelain`. Porcelain paths are absolute and symlink-resolved while the
+# main root may have been reached through a symlink (macOS /var ->
+# /private/var), so both are compared in physical form and each worktree is
+# then stored relative to the main root — the way `git status` spells paths.
+# A PRUNABLE entry (its `.git` file is gone) is a stale registration, not a
+# live worktree: whatever sits at its path now is ordinary dirt.
+load_linked_worktrees() {
+    LINKED_WORKTREES=()
+    LINKED_WORKTREE_LABELS=()
+    local line path="" branch="detached" dead=0 main_phys
+    main_phys=$(_phys_dir "$main_root")
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                _add_linked_worktree "$path" "$branch" "$dead" "$main_phys"
+                path="${line#worktree }"
+                branch="detached"
+                dead=0
+                ;;
+            "branch "*)
+                branch="${line#branch }"
+                branch="${branch#refs/heads/}"
+                ;;
+            prunable*|bare)
+                dead=1
+                ;;
+        esac
+    done < <(git -C "$main_root" worktree list --porcelain 2>/dev/null || true)
+    _add_linked_worktree "$path" "$branch" "$dead" "$main_phys"
+}
+
+# _linked_worktree_match <porcelain-line> -> sets LINKED_MATCH to the index in
+# LINKED_WORKTREES of the worktree the line's path is, or lies inside, else
+# -1. Keyed like filter_loom_owned (a rename on its new side, C-quoted paths
+# decoded). Sets a variable rather than printing so the per-line loops below
+# stay fork-free.
+_linked_worktree_match() {
+    local line="$1" i
+    LINKED_MATCH_PATH="${line:3}"
+    if [[ "${line:0:2}" == *[RC]* ]]; then LINKED_MATCH_PATH="${LINKED_MATCH_PATH##* -> }"; fi
+    [[ "$LINKED_MATCH_PATH" == \"*\" ]] && LINKED_MATCH_PATH=$(unquote_path "$LINKED_MATCH_PATH")
+    LINKED_MATCH=-1
+    for ((i = 0; i < ${#LINKED_WORKTREES[@]}; i++)); do
+        if [[ "$LINKED_MATCH_PATH" == "${LINKED_WORKTREES[i]}" || "$LINKED_MATCH_PATH" == "${LINKED_WORKTREES[i]}"* ]]; then
+            LINKED_MATCH=$i
+            return 0
+        fi
+    done
+}
+
+# filter_linked_worktrees <porcelain-text> -> the same text minus lines whose
+# path is, or lies inside, a registered linked worktree (repo#1141).
+filter_linked_worktrees() {
+    local in="$1" line out=""
+    [[ -n "$in" ]] || { printf '%s' "$in"; return 0; }
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        _linked_worktree_match "$line"
+        [[ "$LINKED_MATCH" -ge 0 ]] && continue
+        out+="$line"$'\n'
+    done <<< "$in"
+    printf '%s' "${out%$'\n'}"
+}
+
+# filter_ignorable <porcelain-text> -> the text minus Loom-owned transients
+# (#3778) and registered linked worktrees (repo#1141): the ONE filter every
+# status read goes through, so plain, --baseline, --snapshot and --quarantine
+# (including its pre-push re-derivation and post-push verification) agree.
+filter_ignorable() {
+    filter_linked_worktrees "$(filter_loom_owned "$1")"
+}
+
+# report_linked_worktrees <porcelain-text> -> one informational line (stdout:
+# it is not a failure) per registered linked worktree the text has a line for.
+report_linked_worktrees() {
+    local line i
+    local -a reported=()
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        _linked_worktree_match "$line"
+        [[ "$LINKED_MATCH" -lt 0 ]] && continue
+        for i in ${reported[@]+"${reported[@]}"}; do
+            [[ "$i" -eq "$LINKED_MATCH" ]] && continue 2
+        done
+        reported+=("$LINKED_MATCH")
+        echo "check-main-clean.sh: informational: registered worktree ${LINKED_WORKTREE_LABELS[LINKED_MATCH]} — not main-worktree dirt; excluded"
+    done <<< "$1"
 }
 
 # Print the leading comment block (everything from line 2 up to the first
@@ -536,9 +695,21 @@ fi
 status=$(git -C "$main_root" status --porcelain 2>/dev/null || true)
 
 # Exclude Loom-owned transient state paths regardless of the consumer's
-# .gitignore currency (#3778) — applied before snapshot/baseline/plain logic so
-# every mode sees a consistently-filtered view.
-status=$(filter_loom_owned "$status")
+# .gitignore currency (#3778), and registered linked worktrees (repo#1141) —
+# applied before snapshot/baseline/plain logic so every mode sees a
+# consistently-filtered view. The registration is loaded HERE, in this shell:
+# the filters run inside command substitutions and can only inherit it. A
+# clean main skips all of it.
+if [[ -n "$status" ]]; then
+    status=$(filter_loom_owned "$status")
+    if [[ -n "$status" ]]; then
+        load_linked_worktrees
+        # What the worktree filter is about to drop is not dirt, but it
+        # explains why `git status` in main is not empty: say so, once each.
+        report_linked_worktrees "$status"
+        status=$(filter_linked_worktrees "$status")
+    fi
+fi
 
 # ---- Abandoned-conflict detection (#6162 AC3) -----------------------------
 #
@@ -804,7 +975,8 @@ if [[ -n "$effective_status" && "$QUARANTINE" -eq 1 ]]; then
     # else's stash as this run's rescue ref); at worst it is an EMPTY stash
     # entry that carries no information and pushes the real entries further
     # down a shared stack nobody can safely prune.
-    recheck_status=$(filter_loom_owned "$(git -C "$main_root" status --porcelain 2>/dev/null || true)")
+    load_linked_worktrees   # in this shell, before the subshell below forks (repo#1141)
+    recheck_status=$(filter_ignorable "$(git -C "$main_root" status --porcelain 2>/dev/null || true)")
     if [[ "$MODE" == "baseline" && -r "$MODE_FILE" ]]; then
         recheck_status=$(comm -13 \
             <(sort "$MODE_FILE") \
@@ -921,7 +1093,8 @@ if [[ -n "$effective_status" && "$QUARANTINE" -eq 1 ]]; then
     # Verify the rescue was COMPLETE: re-run the same detection and require that
     # no new dirt remains. A partial quarantine is exactly the failure mode this
     # mode exists to prevent, so it is reported as a hard failure, not a success.
-    post_status=$(filter_loom_owned "$(git -C "$main_root" status --porcelain 2>/dev/null || true)")
+    load_linked_worktrees
+    post_status=$(filter_ignorable "$(git -C "$main_root" status --porcelain 2>/dev/null || true)")
     post_effective=$(bt_filter "$post_status")
     if [[ "$MODE" == "baseline" && -r "$MODE_FILE" ]]; then
         post_effective=$(comm -13 \
