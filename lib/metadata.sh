@@ -76,7 +76,8 @@ REPO_SKILLS_LAYOUT_VERSION=2
 # The ninth argument is that opt-in ("rust", or empty).
 metadata_tracked_json() {
   local version="$1" commit="$2" dev="$3" filtered="$4" commands="$5" \
-        guard_hook_installed="${6:-true}" guard_hook_policy="${7:-}" tag="${8:-}" commands_json
+        guard_hook_installed="${6:-true}" guard_hook_policy="${7:-}" tag="${8:-}" \
+        guard_engine_binary commands_json
   guard_engine_binary="${9:-}"
   commands_json="$(printf '%s\n' "$commands" | sed '/^$/d; s/.*/"&"/' | paste -sd, -)"
   echo "{"

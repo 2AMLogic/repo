@@ -612,6 +612,19 @@ else
     else
         no "a source that predates the refresh downloads nothing"
     fi
+    # A source clone with no lib/guard-engine.sh at all (older still): under
+    # `set -u` an unguarded read of GUARD_ENGINE_STAGED aborted the whole run
+    # before the metadata re-stamp. It must still finish and re-stamp.
+    NSRC="$SCRATCH/src-guard-none"
+    new_source "$NSRC"
+    rm -f "$NSRC/lib/guard-engine.sh"
+    printf '97.5.0\n' >"$NSRC/VERSION"
+    run_resync_at "$GNOREL" "$GTGT" --source "$NSRC"
+    assert_eq "resync from a source with no lib/guard-engine.sh exits 0" "0" "$RS_RC"
+    assert_not_contains "no unbound-variable error from a source with no lib/guard-engine.sh" "$RS_OUT" "unbound variable"
+    assert_contains "a source with no lib/guard-engine.sh is named" "$RS_OUT" "predates"
+    assert_contains "a source with no lib/guard-engine.sh still re-stamps the metadata" "$(cat "$GMETA")" '"version": "97.5.0"'
+    assert_contains "a source with no lib/guard-engine.sh leaves the field in place" "$(cat "$GMETA")" '"guardEngineBinary": "rust"'
     # (A --source run re-points the sidecar at that source, so name GSRC.)
     run_resync_at "file://$GREL" "$GTGT" --source "$GSRC"
     assert_eq "the current source still fetches it afterwards" "0" "$RS_RC"

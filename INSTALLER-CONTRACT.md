@@ -112,8 +112,8 @@ timestamp — those go in the sidecar (C6).
 
 Additional fields are permitted as long as they preserve that property (Repo
 Skills also records `dev`, `filtered`, `guardHookInstalled`, the selected
-`commands` — only when the operator opted out — `guardHook`, and — only when
-the operator opted into the loom-guard binary — `guardEngineBinary`).
+`commands`, `guardHook` (only when the operator opted out), and
+`guardEngineBinary` (only when the operator opted into the loom-guard binary)).
 
 **Recorded policy vs. recorded outcome.** A tracked field may record an
 operator *policy* that later runs must honor, as distinct from the *outcome* of

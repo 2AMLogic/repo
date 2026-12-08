@@ -57,7 +57,7 @@ GUARD_ENGINE_BIN_REL=".claude/skills/repo/bin/loom-guard"
 
 # guard_engine_error <message> — fail the run. install.sh's error() exits 1
 # before anything is written; resync-installed.sh routes it to its own die().
-guard_engine_error() { error "--guard-engine=rust: $*"; }
+guard_engine_error() { error "${GUARD_ENGINE_WHY:---guard-engine=rust}: $*"; }
 
 # guard_engine_target -> the release target for this host, or nonzero.
 guard_engine_target() {

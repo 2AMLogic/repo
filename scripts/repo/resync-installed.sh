@@ -450,6 +450,8 @@ if [[ -f "$SOURCE_ROOT/lib/guard-engine.sh" ]]; then
   fi
 fi
 GUARD_ENGINE_BIN_REL="${GUARD_ENGINE_BIN_REL:-.claude/skills/repo/bin/loom-guard}"
+# lib/guard-engine.sh is soft-sourced; a source clone that predates it never sets this.
+GUARD_ENGINE_STAGED="${GUARD_ENGINE_STAGED:-}"
 
 # A layout bump means destinations moved or a metadata field changed meaning —
 # things a pure file refresh cannot fix. Warn loudly and keep going (the refresh
