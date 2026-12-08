@@ -5865,6 +5865,230 @@ command_has_shell_segment() {
     }'
 }
 
+# =============================================================================
+# SUBSHELL AND PROCESS-SUBSTITUTION OPENERS (repo#1134)
+#
+# The command-position anchor `(^|[;&|[:space:]])` — of ALWAYS_BLOCK_PATTERNS's
+# two `gh` entries and of six ASK_PATTERNS entries — is read as "a command
+# starts here". bash starts a command at three more places, and none of the
+# three is in that class: right after a subshell opener `(gh repo delete o/r)`,
+# and right after a process substitution opener `<(gh repo delete o/r)` /
+# `>(gh repo delete o/r)`, which may stand anywhere a word can (`echo >(…)`,
+# `cat <(…)`, `x=<(…)`, `arr=(<(…))`, `gh api x 2>(…)`). With the verb glued
+# to the opener neither the raw nor the dequoted copy matched, and the command
+# was ALLOWED although bash runs it. A blank after the opener was never a gap:
+# the anchor's `[:space:]` branch already matches `( gh repo delete o/r)`.
+#
+# group_command_positions() lists the text that directly follows every LIVE
+# opener — one record per opener, the rest of its line — and the callers grep
+# the list with `^` in place of the anchor, IN ADDITION to the scans they run
+# over unchanged copies. An opener the walk does not list leaves the verdict
+# this guard gives today; a listed record can only add a deny or an ask.
+#
+# It walks the ORIGINAL command, never a redacted copy. The walk is
+# quote-aware and needs no redaction, and the data-sink redaction pairs quotes
+# without modelling `$'…'` (repo#992): handed `echo $'it\'s (gh …)'` after
+# that pass, this walk saw the opener as unquoted.
+#
+# LIVE, as bash reads it:
+#   - single quotes, `$'…'` (ANSI-C, backslash escapes included) and a
+#     backslash make an opener literal text, and so does an opener glued to an
+#     escaped byte (`\<(x)`, which bash rejects);
+#   - inside double quotes a bare `(`, `<(` and `>(` are literal — bash
+#     performs no process substitution there (measured: `echo "<(touch x)"`
+#     runs nothing) — while `$(…)` and a backtick still open a nested parse;
+#   - a `#` that begins a word comments out the rest of its line, and a
+#     backslash at the end of a comment does not continue it (measured: the
+#     next line runs);
+#   - `$( … )` and a backtick span open a frame with a fresh quote state, so
+#     an inner quote can neither close an outer string early nor open one;
+#     `))`-terminated arithmetic `$(( … ))` is a frame that exposes nothing
+#     (bash evaluates it; it runs no command).
+# Three openers start no command and expose nothing of their own:
+#   - `name=(` / `name+=(` — a compound assignment; its words are data, though
+#     a process substitution among them is live and is still listed
+#     (`arr=(<(gh repo delete o/r))` denies);
+#   - the inner `(` of `$((`;
+#   - `<<(` — a heredoc delimiter word.
+# Everything else unquoted is listed, including shapes bash rejects (`case $x
+# in (gh repo delete o/r)` is a syntax error) or does not run
+# (`((gh repo delete o/r))` is an arithmetic error; a function body nobody
+# calls). The walk cannot tell those from `then(gh …)`, `!(gh …)`,
+# `time(gh …)` and `((gh …); x)`, which bash does run, so it lists them all.
+# Heredoc bodies are skipped, not walked: bash never parses them as this
+# shell's syntax, and an apostrophe in a body must not end a string early on a
+# later line. The opener is read with the segmenters' own hd_opener(); a body
+# is skipped only when its terminator line is in the buffer (an unterminated or
+# mis-read opener has its text walked like any other); `<<<` and an all-digit
+# delimiter are not openers, so `$((1 << 3))` stays arithmetic.
+#
+# shield = 0 — a shell segment is present (command_has_shell_segment()), so
+# quoted data may reach an interpreter: `echo '(gh repo delete o/r)' | sh`,
+# `bash -c '(gh repo delete o/r)'`, `bash <<'EOF' … EOF`,
+# `cat <<'EOF' … EOF | bash`. Nothing shields then: every `(` that is not a
+# compound-assignment or `$((` opener exposes its tail, comments and heredoc
+# bodies included. That is the data-sink redaction's own gate, and the raw
+# scan's own treatment of the neighbouring shapes — `echo 'gh repo delete o/r'
+# | sh`, and a `# gh repo delete o/r` line in a `bash <<'EOF'` body, already
+# deny through it.
+#
+# A quoted verb reaches the callers' dequoted pass: `("gh" repo delete o/r)`,
+# `(gh "repo" delete o/r)` and `("gh" "repo" "delete" o/r)` run and deny;
+# `("gh repo delete o/r")` is one word, runs nothing, and denies exactly as
+# the quoted phrase does without the subshell.
+#
+# NOT THIS PASS (each still allowed, each measured): `echo $(gh repo delete
+# o/r)` and its backtick spelling — the command-substitution opener,
+# repo#1103; a verb split by a backslash (`\gh repo delete o/r`), which the
+# anchor misses at a command position too; a heredoc body that reaches a shell
+# with no shell word in the command (`. /dev/stdin <<'EOF'`, `$SHELL <<'EOF'`)
+# or an interpreter that shells out — the interpreter-mediated class of
+# repo#1110.
+# =============================================================================
+group_command_positions() {
+    printf '%s' "$1" | awk -v shield="${2:-1}" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_ML_QSPLIT_AWK"'
+    function push(k) { nf++; FK[nf] = k; FD[nf] = (k == "B") ? 0 : 1; FQ[nf] = ""; FA[nf] = 0; boundary = 1 }
+    function isname(ch) { return ch ~ /^[A-Za-z0-9_]$/ }
+    # True when the `(` at i is the opener of a compound assignment (`name=(`,
+    # `name+=(`): its words are data, not a command.
+    function assign_open(i) {
+        if (C[i-1] != "=") return 0
+        if (isname(C[i-2])) return 1
+        return (C[i-2] == "+" && isname(C[i-3]))
+    }
+    # The line that terminates the heredoc body starting on line k, or 0 when
+    # no line of the buffer is that terminator.
+    function body_end(k, delim, strip,    line) {
+        for (; k <= nl; k++) {
+            line = L[k]
+            if (strip) sub(/^\t+/, "", line)
+            if (line == delim) return k
+        }
+        return 0
+    }
+    # The rest of the opener line, bounded: a record only has to carry the
+    # first words after the opener.
+    function emit(i,    rest, e) {
+        rest = substr(buf, i + 1, 513)
+        e = index(rest, "\n")
+        if (e > 0) rest = substr(rest, 1, e - 1)
+        else if (length(rest) > 512) rest = substr(rest, 1, 512)
+        out = out (out == "" ? "" : "\n") rest
+    }
+    BEGIN { SQ = sprintf("%c", 39); DQ = sprintf("%c", 34) }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        n = split(buf, C, "")
+        nf = 0; FD[0] = 0; FQ[0] = ""; FA[0] = 0; out = ""
+        boundary = 1; esc = 0; hd = 0
+        if (index(buf, "<<") > 0) {
+            nl = split(buf, L, "\n")
+            OFF[1] = 1
+            for (k = 2; k <= nl; k++) OFF[k] = OFF[k-1] + length(L[k-1]) + 1
+        } else {
+            nl = 0
+        }
+        ln = 1
+        for (i = 1; i <= n; i++) {
+            c = C[i]
+            if (c == "\n") ln++
+            # esc: 1 = this byte is backslash-escaped (skip it), 2 = the byte
+            # before this one was (so it cannot be an operator for this byte).
+            if (esc == 1) { esc = 2; boundary = 0; continue }
+            pe = (esc == 2); esc = 0
+            if (!shield) {
+                if (c == "(" && !assign_open(i) && !(C[i-1] == "(" && C[i-2] == "$")) emit(i)
+                continue
+            }
+            if (nf > 0 && FK[nf] == "A") {
+                if (c == "$" && C[i+1] == "(") { push("S"); i++; if (C[i+1] == "(") { push("A"); i++ } }
+                else if (c == "`") push("B")
+                else if (c == "(") FD[nf]++
+                else if (c == ")") { if (FD[nf] > 1) FD[nf]--; else nf-- }
+                continue
+            }
+            if (FA[nf]) {
+                if (c == "\\") esc = 1
+                else if (c == SQ) { FA[nf] = 0; boundary = 0 }
+                continue
+            }
+            if (FQ[nf] == SQ) {
+                if (c == SQ) { FQ[nf] = ""; boundary = 0 }
+                continue
+            }
+            if (FQ[nf] == DQ) {
+                if (c == "\\") { esc = 1; continue }
+                if (c == DQ) { FQ[nf] = ""; boundary = 0; continue }
+                if (c == "$" && C[i+1] == "(") { push("S"); i++; if (C[i+1] == "(") { push("A"); i++ }; continue }
+                if (c == "`") { if (nf > 0 && FK[nf] == "B") nf--; else push("B") }
+                continue
+            }
+            if (c == "\\") { if (C[i+1] == "\n") { i++; ln++ } else esc = 1; continue }
+            if (c == "$") {
+                if (C[i+1] == SQ) { FA[nf] = 1; boundary = 0; i++; continue }
+                if (C[i+1] == "(") { push("S"); i++; if (C[i+1] == "(") { push("A"); i++ }; continue }
+                if (C[i+1] == DQ) { FQ[nf] = DQ; boundary = 0; i++; continue }
+                boundary = 0; continue
+            }
+            if (c == SQ) { FQ[nf] = SQ; boundary = 0; continue }
+            if (c == DQ) { FQ[nf] = DQ; boundary = 0; continue }
+            if (c == "`") { if (nf > 0 && FK[nf] == "B") nf--; else push("B"); continue }
+            if (c == "#") {
+                if (boundary) { while (i < n && C[i+1] != "\n") i++; continue }
+                boundary = 0; continue
+            }
+            if (c == "<" && C[i+1] == "<") {
+                j = hd_opener(buf, n, i, HD)
+                if (j > 0) {
+                    hd++; HD_D[hd] = HD["delim"]; HD_S[hd] = HD["strip"]
+                    split("", HD)
+                    i = j - 1; boundary = 0
+                } else {
+                    i++; boundary = 1
+                }
+                continue
+            }
+            if (c == "(") {
+                # An opener glued to an escaped byte (`\<(x)`, `\=(x)`) only
+                # ends a word, which bash rejects; it starts nothing.
+                if (pe) { boundary = 0; continue }
+                p = C[i - 1]
+                if ((p == "<" || p == ">") && C[i-2] != "<") { emit(i); push("P"); continue }
+                if (assign_open(i)) { FD[nf]++; boundary = 1; continue }
+                emit(i); FD[nf]++; boundary = 1; continue
+            }
+            if (c == ")") {
+                if (nf > 0) { if (FD[nf] > 1) FD[nf]--; else if (FK[nf] != "B") nf-- }
+                else if (FD[0] > 0) FD[0]--
+                boundary = 1; continue
+            }
+            if (c == "\n") {
+                boundary = 1
+                # The bodies of every heredoc opened on the line that just
+                # ended start on line ln, in order. They are skipped only when
+                # each terminator line is in the buffer; otherwise the text is
+                # walked like any other line.
+                if (hd > 0) {
+                    start = ln; ok = 1
+                    for (h = 1; h <= hd; h++) {
+                        t = body_end(start, HD_D[h], HD_S[h])
+                        if (t == 0) { ok = 0; break }
+                        start = t + 1
+                    }
+                    hd = 0
+                    if (ok) {
+                        ln = start - 1
+                        i = (ln >= nl) ? n : OFF[ln + 1] - 1
+                    }
+                }
+                continue
+            }
+            boundary = (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "<" || c == ">")
+        }
+        printf "%s", out
+    }'
+}
+
 # Mask the bodies of direct file-write heredocs (`cat > file <<'EOF' ... EOF`)
 # for the catastrophic scan (#9870) and the primary-checkout guard (#15487).
 # A fixture or note written with a QUOTED-delimiter heredoc used to deny when its body
@@ -6320,9 +6544,13 @@ fi
 # catastrophic scan. See strip_datasink_literals()'s contract.
 if [[ "$COMMAND" == *"echo"* || "$COMMAND" == *"printf"* || \
       "$COMMAND" == *"jq"* || "$COMMAND" == *"grep"* || "$COMMAND" == *"rg"* || \
-      "$COMMAND" == *"sed"* || "$COMMAND" == *"awk"* ]] && \
-   [[ "$(command_has_shell_segment "$COMMAND")" == "no" ]]; then
-    apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_datasink_literals query
+      "$COMMAND" == *"sed"* || "$COMMAND" == *"awk"* ]]; then
+    # Kept in a variable: the group-opener pass below asks the same question.
+    # `||` matters: a failing awk must not reach the ERR trap, which exits 0.
+    _COMMAND_SHELL_SEGMENT="$(command_has_shell_segment "$COMMAND")" || _COMMAND_SHELL_SEGMENT=""
+    if [[ "$_COMMAND_SHELL_SEGMENT" == "no" ]]; then
+        apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_datasink_literals query
+    fi
 fi
 # Loom check-duplicate.sh positional dedup arguments (loom#5838/#7515).
 if [[ "$COMMAND" == *"check-duplicate.sh"* ]]; then
@@ -6406,6 +6634,75 @@ for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
         deny "BLOCKED: Command matches dangerous pattern: $pattern (quoting an argument does not change what the shell runs)" "catastrophic-dequoted:$pattern"
     fi
 done
+
+# =============================================================================
+# THE SAME PATTERNS AT A SUBSHELL / PROCESS-SUBSTITUTION OPENER (repo#1134)
+#
+# The loop above reads `(^|[;&|[:space:]])` as the start of a command. bash
+# also starts one right after `(`, `<(` and `>(`, so `(gh repo delete o/r)`,
+# `echo <(gh repo delete o/r)` and `cat <(gh repo archive o/r)` matched
+# neither copy and were ALLOWED although bash runs them. group_command_positions()
+# lists the text that follows every live opener (what is live — quotes,
+# comments, heredoc bodies, compound assignments, a shell downstream — is
+# specified on the function), and the command-position-anchored entries are
+# matched here with `^` in place of their anchor, over the list and over its
+# dequoted form.
+#
+# Scoped IN ADDITION to the loop above: an opener the walk does not list
+# leaves the verdict this guard gives today, and a listed record can only add
+# a deny. Only an entry whose anchor is exactly `(^|[;&|[:space:]])` is read
+# here; an entry that widened its own anchor class (the pipe-to-shell entry
+# carries `(`) already matches at these openers through the loop above.
+# =============================================================================
+_COMMAND_ANCHOR='(^|[;&|[:space:]])'
+COMMAND_GROUP_POSITIONS=""
+if [[ "$COMMAND" == *"("* ]]; then
+    if [[ -z "${_COMMAND_SHELL_SEGMENT:-}" ]]; then
+        _COMMAND_SHELL_SEGMENT="$(command_has_shell_segment "$COMMAND")" || _COMMAND_SHELL_SEGMENT=""
+    fi
+    if [[ "$_COMMAND_SHELL_SEGMENT" == "yes" ]]; then
+        _COMMAND_GROUP_SHIELD=0
+    else
+        _COMMAND_GROUP_SHIELD=1
+    fi
+    COMMAND_GROUP_POSITIONS="$(group_command_positions "$COMMAND" "$_COMMAND_GROUP_SHIELD")" || COMMAND_GROUP_POSITIONS=""
+fi
+if [[ -n "$COMMAND_GROUP_POSITIONS" ]]; then
+    # One grep over every anchored entry; the entry that matched is looked up
+    # only on a hit, which is the only path that needs it for the decision tag.
+    _GROUP_RES=""
+    for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
+        [[ "$pattern" == "$_COMMAND_ANCHOR"* ]] || continue
+        _GROUP_RES+="|(${pattern#"$_COMMAND_ANCHOR"})"
+    done
+    if [[ -n "$_GROUP_RES" ]]; then
+        _GROUP_RE="^(${_GROUP_RES#|})"
+        _GROUP_HIT=""
+        if printf '%s\n' "$COMMAND_GROUP_POSITIONS" | grep -qiE "$_GROUP_RE"; then
+            _GROUP_HIT="listed"
+        elif [[ "$COMMAND_GROUP_POSITIONS" == *'"'* || "$COMMAND_GROUP_POSITIONS" == *"'"* ]]; then
+            # Fail toward the listed text: an awk failure only loses the dequoted pass.
+            _GROUP_DEQUOTED=$(dequote_inert_spans "$COMMAND_GROUP_POSITIONS") || _GROUP_DEQUOTED="$COMMAND_GROUP_POSITIONS"
+            if [[ "$_GROUP_DEQUOTED" != "$COMMAND_GROUP_POSITIONS" ]] && \
+               printf '%s\n' "$_GROUP_DEQUOTED" | grep -qiE "$_GROUP_RE"; then
+                _GROUP_HIT="dequoted"
+            fi
+        fi
+        if [[ -n "$_GROUP_HIT" ]]; then
+            for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
+                [[ "$pattern" == "$_COMMAND_ANCHOR"* ]] || continue
+                _group_re="^${pattern#"$_COMMAND_ANCHOR"}"
+                if [[ "$_GROUP_HIT" == "listed" ]] && printf '%s\n' "$COMMAND_GROUP_POSITIONS" | grep -qiE "$_group_re"; then
+                    deny "BLOCKED: Command matches dangerous pattern: $pattern (a subshell or process substitution runs its body)" "catastrophic-group:$pattern"
+                fi
+                if [[ "$_GROUP_HIT" == "dequoted" ]] && \
+                   printf '%s\n' "$_GROUP_DEQUOTED" | grep -qiE "$_group_re"; then
+                    deny "BLOCKED: Command matches dangerous pattern: $pattern (a subshell or process substitution runs its body; quoting an argument does not change what the shell runs)" "catastrophic-group-dequoted:$pattern"
+                fi
+            done
+        fi
+    fi
+fi
 
 # =============================================================================
 # COMMENT-STRIPPED WORKING COPY - used ONLY for the ASK-word and SQL DDL/DML
@@ -14965,6 +15262,30 @@ for pattern in "${ASK_PATTERNS[@]}"; do
         ask "Command requires confirmation: $COMMAND" "ask:$pattern"
     fi
 done
+# The same openers for the ask entries whose anchor is exactly
+# `(^|[;&|[:space:]])` (repo#1134): `(kubectl delete pod x)` and
+# `echo <(kubectl delete pod x)` are commands bash runs, and were allowed
+# while the bare command asks. See group_command_positions() and the
+# catastrophic-tier call site for what is listed; it is the SAME list, so the
+# walk has already run.
+if [[ -n "$COMMAND_GROUP_POSITIONS" ]]; then
+    # One grep over every anchored entry; the entry that matched is looked up
+    # only on a hit, which is the only path that needs it for the decision tag.
+    _ASK_GROUP_RES=""
+    for pattern in "${ASK_PATTERNS[@]}"; do
+        [[ "$pattern" == "$_COMMAND_ANCHOR"* ]] || continue
+        _ASK_GROUP_RES+="|(${pattern#"$_COMMAND_ANCHOR"})"
+    done
+    if [[ -n "$_ASK_GROUP_RES" ]] && \
+       printf '%s\n' "$COMMAND_GROUP_POSITIONS" | grep -qE "^(${_ASK_GROUP_RES#|})"; then
+        for pattern in "${ASK_PATTERNS[@]}"; do
+            [[ "$pattern" == "$_COMMAND_ANCHOR"* ]] || continue
+            if printf '%s\n' "$COMMAND_GROUP_POSITIONS" | grep -qE "^${pattern#"$_COMMAND_ANCHOR"}"; then
+                ask "Command requires confirmation: $COMMAND" "ask-group:$pattern"
+            fi
+        done
+    fi
+fi
 
 # Shell-word segmentation and unquoting shared by argument-aware ask checks
 # (gh_release_delete_ask, docker_rm_volumes_ask). Splits via qsplit() with

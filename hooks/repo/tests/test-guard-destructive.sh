@@ -3024,6 +3024,660 @@ assert_deny "Regression: DROP TABLE (guard on) still denied" \
 assert_deny "Regression: DELETE FROM without WHERE (guard on) still denied" \
     "psql -c 'DELETE FROM users;'"
 
+
+# =========================================================================
+echo -e "${YELLOW}--- #1134: a subshell or process substitution runs the verb glued to its opener ---${NC}"
+# =========================================================================
+#
+# `gh repo delete` / `gh repo archive` (and six ASK_PATTERNS entries) are
+# anchored `(^|[;&|[:space:]])`. bash also starts a command right after `(`,
+# `<(` and `>(`, so with the verb glued to the opener — `(gh repo delete o/r)`,
+# `echo <(gh repo delete o/r)`, `cat <(gh repo archive o/r)` — neither the raw
+# nor the dequoted copy matched and the command was ALLOWED although bash runs
+# it. A blank after the opener was never a gap (the anchor's `[:space:]`
+# branch). group_command_positions() now lists the text after every live
+# opener and the anchored entries are matched at `^` over that list, in
+# addition to the copies the scans already read.
+#
+# Verdict rows are grouped by what bash does with the shape. The "bash runs"
+# and "bash skips" rows run the command's EXACT text against a fake `gh` /
+# `kubectl` / `sky` so the verdict each row pins is compared with what bash
+# executes, not with what the shape looks like.
+
+# --- bash execution oracle --------------------------------------------------
+# A scratch directory whose PATH holds a fake `gh`/`kubectl`/`sky` — each only
+# touches a marker named after its first two words — plus a few read-only
+# tools. Nothing destructive is reachable from inside. Prints the markers bash
+# created, space separated.
+_g1134_oracle() {
+    local cmd="$1" d real t m out="" to
+    d=$(mktemp -d 2>/dev/null) || { echo "oracle-scratch-failed"; return 0; }
+    real="$d/bin"
+    mkdir -p "$real" "$d/markers"
+    for t in touch cat grep sed git env tar sleep xargs python3; do
+        if command -v "$t" >/dev/null 2>&1; then ln -s "$(command -v "$t")" "$real/$t"; fi
+    done
+    ln -s "$(command -v bash)" "$real/sh"
+    ln -s "$(command -v bash)" "$real/bash"
+    for t in gh kubectl sky; do
+        printf '#!/bin/sh\nexec touch "$MARKERS/%s-$1-$2"\n' "$t" > "$real/$t"
+        chmod +x "$real/$t"
+    done
+    to="$(command -v timeout 2>/dev/null || true)"
+    if [[ -n "$to" ]]; then
+        ( cd "$d" && MARKERS="$d/markers" "$to" 10 env PATH="$real" bash --noprofile --norc -c "$cmd" >/dev/null 2>&1 ) || true
+    else
+        ( cd "$d" && MARKERS="$d/markers" PATH="$real" bash --noprofile --norc -c "$cmd" >/dev/null 2>&1 ) || true
+    fi
+    # A process substitution may outlive a short-lived reader by a few ms.
+    sleep 0.2
+    for m in "$d"/markers/*; do
+        [[ -e "$m" ]] && out+="$(basename "$m") "
+    done
+    rm -rf "$d"
+    echo "$out"
+}
+assert_bash_runs() {  # <description> <marker-substring> <command>
+    local got
+    TOTAL=$((TOTAL + 1))
+    got=$(_g1134_oracle "$3")
+    if [[ "$got" == *"$2"* ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Command: $3"
+        echo -e "       Expected: bash executes it (marker '$2')"
+        echo -e "       Got markers: '${got:-none}'"
+    fi
+}
+assert_bash_skips() {  # <description> <command>
+    local got
+    TOTAL=$((TOTAL + 1))
+    got=$(_g1134_oracle "$2")
+    if [[ "$got" != *"-repo-delete"* && "$got" != *"-repo-archive"* ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Command: $2"
+        echo -e "       Expected: bash executes no gh segment"
+        echo -e "       Got markers: '${got:-none}'"
+    fi
+}
+_g1134_ask_tag() {  # <description> <command> <want-tag>
+    local log out decision got_tag
+    TOTAL=$((TOTAL + 1))
+    log=$(scratch_dir)/decisions.log
+    out=$(make_input "$2" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>/dev/null) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || got_tag=""
+    if [[ "$decision" == "ask" && "$got_tag" == "$3" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Command: $2"
+        echo -e "       Expected: ask / tag '$3'"
+        echo -e "       Got: '$decision' / tag '$got_tag'"
+    fi
+}
+
+# ---- the issue's table ------------------------------------------------------
+assert_deny "#1134: (gh repo delete o/r) denies — subshell group" \
+    "(gh repo delete acme/widgets)"
+assert_deny "#1134: echo <(gh repo delete o/r) denies — process substitution" \
+    "echo <(gh repo delete acme/widgets)"
+assert_deny "#1134: cat <(gh repo archive o/r) denies — process substitution" \
+    "cat <(gh repo archive acme/widgets)"
+assert_deny "#1134: echo >(gh repo delete o/r) denies — output process substitution" \
+    "echo >(gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs (gh repo delete o/r)" gh-repo-delete "(gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs echo <(gh repo delete o/r)" gh-repo-delete "echo <(gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs cat <(gh repo archive o/r)" gh-repo-archive "cat <(gh repo archive acme/widgets)"
+assert_bash_runs "#1134 bash runs echo >(gh repo delete o/r)" gh-repo-delete "echo >(gh repo delete acme/widgets)"
+# Controls that were never a gap: the blank after the opener is in the anchor.
+assert_deny "#1134 control: bare gh repo delete still denies" \
+    "gh repo delete acme/widgets"
+assert_deny "#1134 control: subshell whose verb follows a separator still denies" \
+    "(cd /tmp && gh repo delete acme/widgets)"
+assert_deny "#1134 control: subshell with a blank after the opener still denies" \
+    "( gh repo delete acme/widgets)"
+assert_deny "#1134 control: brace group still denies" \
+    "{ gh repo delete acme/widgets; }"
+assert_bash_runs "#1134 bash runs ( gh repo delete o/r)" gh-repo-delete "( gh repo delete acme/widgets)"
+# Literal text stays data.
+assert_allow "#1134 allow: single-quoted flag value" \
+    "gh pr comment 5 --body 'see (gh repo delete acme/widgets)'"
+assert_allow "#1134 allow: double-quoted echo argument" \
+    'echo "(gh repo delete acme/widgets)"'
+assert_allow "#1134 allow: single-quoted echo argument, process-substitution shape" \
+    "echo '<(gh repo delete acme/widgets)>'"
+assert_allow "#1134 allow: compound assignment" \
+    'arr=(gh repo delete acme/widgets); echo "${arr[1]}"'
+assert_bash_skips "#1134 bash skips the flag value" \
+    "gh pr comment 5 --body 'see (gh repo delete acme/widgets)'"
+assert_bash_skips "#1134 bash skips the double-quoted echo argument" \
+    'echo "(gh repo delete acme/widgets)"'
+assert_bash_skips "#1134 bash skips the single-quoted process-substitution shape" \
+    "echo '<(gh repo delete acme/widgets)>'"
+assert_bash_skips "#1134 bash skips the compound assignment" \
+    'arr=(gh repo delete acme/widgets); echo "${arr[1]}"'
+assert_allow "#1134 allow unchanged (#1103): single-quoted flag value with a substitution" \
+    "gh pr comment 5 --body 'see $(gh repo delete acme/widgets)'"
+
+# ---- every unquoted subshell opener is a command position --------------------
+for _v in delete archive; do
+    assert_deny "#1134: if (gh repo $_v o/r); then … denies" \
+        "if (gh repo $_v acme/widgets); then echo; fi"
+    assert_deny "#1134: while (gh repo $_v o/r); do … denies" \
+        "while (gh repo $_v acme/widgets); do break; done"
+    assert_deny "#1134: ! (gh repo $_v o/r) denies" \
+        "! (gh repo $_v acme/widgets)"
+    assert_deny "#1134: time (gh repo $_v o/r) denies" \
+        "time (gh repo $_v acme/widgets)"
+    assert_deny "#1134: (gh repo $_v o/r) & denies" \
+        "(gh repo $_v acme/widgets) &"
+    assert_deny "#1134: (gh repo $_v o/r) > out.txt denies" \
+        "(gh repo $_v acme/widgets) > /tmp/g1134-out.txt"
+done
+assert_deny "#1134: then(gh repo delete o/r) — no blank after the reserved word" \
+    "if true; then(gh repo delete acme/widgets); fi"
+assert_deny "#1134: do(gh repo delete o/r) — no blank after the reserved word" \
+    "for x in 1; do(gh repo delete acme/widgets); done"
+assert_deny "#1134: !(gh repo delete o/r) — no blank after the reserved word" \
+    "!(gh repo delete acme/widgets)"
+assert_deny "#1134: if(gh repo delete o/r) — no blank after the reserved word" \
+    "if(gh repo delete acme/widgets); then echo; fi"
+assert_deny "#1134: && (gh repo delete o/r) denies" \
+    "true && (gh repo delete acme/widgets)"
+assert_deny "#1134: |(gh repo delete o/r) denies" \
+    "echo x |(gh repo delete acme/widgets)"
+assert_deny "#1134: ; (gh repo delete o/r) after a case denies" \
+    "case x in x) echo;; esac; (gh repo delete acme/widgets)"
+assert_deny "#1134: { (gh repo delete o/r); } denies" \
+    "{ (gh repo delete acme/widgets); }"
+assert_deny "#1134: coproc (gh repo delete o/r) denies" \
+    "coproc (gh repo delete acme/widgets); wait"
+assert_deny "#1134: (gh repo delete o/r); echo done denies" \
+    "(gh repo delete acme/widgets); echo done"
+assert_deny "#1134: (gh repo delete o/r on two lines) denies" \
+    "$(printf '(gh repo delete acme/widgets\n)')"
+assert_deny "#1134: (env gh repo delete o/r) denies" \
+    "(env gh repo delete acme/widgets)"
+assert_deny "#1134: (sudo gh repo delete o/r) denies" \
+    "(sudo gh repo delete acme/widgets)"
+assert_deny "#1134: case body subshell denies" \
+    "case a in a) (gh repo delete acme/widgets);; esac"
+assert_deny "#1134: function body subshell denies (the function may be called later)" \
+    'f() { (gh repo delete acme/widgets); }; f'
+assert_deny "#1134: arithmetic fallback — ((gh repo delete o/r); true) runs nested subshells" \
+    "((gh repo delete acme/widgets); true)"
+assert_bash_runs "#1134 bash runs if (gh repo delete o/r)" gh-repo-delete \
+    "if (gh repo delete acme/widgets); then echo; fi"
+assert_bash_runs "#1134 bash runs ! (gh repo delete o/r)" gh-repo-delete \
+    "! (gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs time (gh repo delete o/r)" gh-repo-delete \
+    "time (gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs then(gh repo delete o/r)" gh-repo-delete \
+    "if true; then(gh repo delete acme/widgets); fi"
+assert_bash_runs "#1134 bash runs !(gh repo delete o/r)" gh-repo-delete \
+    "!(gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs coproc (gh repo delete o/r)" gh-repo-delete \
+    "coproc (gh repo delete acme/widgets); wait"
+assert_bash_runs "#1134 bash runs |(gh repo delete o/r)" gh-repo-delete \
+    "echo x |(gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs the case body subshell" gh-repo-delete \
+    "case a in a) (gh repo delete acme/widgets);; esac"
+assert_bash_runs "#1134 bash runs ((gh repo delete o/r); true)" gh-repo-delete \
+    "((gh repo delete acme/widgets); true)"
+assert_bash_runs "#1134 bash runs (env gh repo delete o/r)" gh-repo-delete \
+    "(env gh repo delete acme/widgets)"
+
+# ---- a process substitution opens a command wherever a word can stand --------
+for _v in delete archive; do
+    assert_deny "#1134: <(gh repo $_v o/r) as the whole command denies" \
+        "<(gh repo $_v acme/widgets)"
+    assert_deny "#1134: >(gh repo $_v o/r) as the whole command denies" \
+        ">(gh repo $_v acme/widgets)"
+    assert_deny "#1134: echo >(gh repo $_v o/r) denies" \
+        "echo >(gh repo $_v acme/widgets)"
+    assert_deny "#1134: cat < <(gh repo $_v o/r) denies" \
+        "cat < <(gh repo $_v acme/widgets)"
+    assert_deny "#1134: x=<(gh repo $_v o/r) denies — assignment" \
+        "x=<(gh repo $_v acme/widgets); cat \"\$x\""
+    assert_deny "#1134: echo \${x:-<(gh repo $_v o/r)} denies — parameter default" \
+        "echo \${x:-<(gh repo $_v acme/widgets)}"
+    assert_deny "#1134: arr=(<(gh repo $_v o/r)) denies — compound assignment element" \
+        "arr=(<(gh repo $_v acme/widgets)); cat \"\${arr[0]}\""
+    assert_deny "#1134: gh api x 2>(gh repo $_v o/r) denies — fd redirect" \
+        "gh api x 2>(gh repo $_v acme/widgets)"
+done
+assert_deny "#1134: cat <((gh repo delete o/r)) denies — process substitution of a subshell" \
+    "cat <((gh repo delete acme/widgets))"
+assert_deny "#1134: x=<((gh repo delete o/r)) denies" \
+    'x=<((gh repo delete acme/widgets)); cat "$x"'
+assert_deny "#1134: declare -a arr=(<(gh repo delete o/r)) denies" \
+    "declare -a arr=(<(gh repo delete acme/widgets))"
+assert_deny "#1134: cat <(gh repo archive o/r) | tar -x denies" \
+    "cat <(gh repo archive acme/widgets) | tar -x"
+assert_deny "#1134: grep foo <(gh repo archive o/r) denies" \
+    "grep foo <(gh repo archive acme/widgets)"
+assert_deny "#1134: diff <(gh repo archive a) <(gh repo archive b) denies" \
+    "diff <(gh repo archive acme/widgets) <(gh repo archive acme/other)"
+assert_deny "#1134: tee >(gh repo delete o/r) denies" \
+    "tee >(gh repo delete acme/widgets)"
+assert_deny "#1134: while read …; do …; done < <(gh repo delete o/r) denies" \
+    'while read -r l; do echo "$l"; done < <(gh repo delete acme/widgets)'
+assert_deny "#1134: mapfile -t a < <(gh repo delete o/r) denies" \
+    "mapfile -t a < <(gh repo delete acme/widgets)"
+assert_deny "#1134: if grep -q x <(gh repo delete o/r); then … denies" \
+    "if grep -q x <(gh repo delete acme/widgets); then echo; fi"
+assert_deny "#1134: echo \"\$(cat <(gh repo delete o/r))\" denies — inside a substitution" \
+    'echo "$(cat <(gh repo delete acme/widgets))"'
+assert_deny "#1134: cat <(gh repo delete o/r) | (tar -x) denies" \
+    "cat <(gh repo delete acme/widgets) | (tar -x)"
+assert_deny "#1134 control: cat <( gh repo delete o/r) — blank after the opener — still denies" \
+    "cat <( gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs <(gh repo delete o/r) as the whole command" gh-repo-delete \
+    "<(gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs >(gh repo delete o/r) as the whole command" gh-repo-delete \
+    ">(gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs cat <((gh repo delete o/r))" gh-repo-delete \
+    "cat <((gh repo delete acme/widgets))"
+assert_bash_runs "#1134 bash runs x=<(gh repo delete o/r)" gh-repo-delete \
+    'x=<(gh repo delete acme/widgets); cat "$x"'
+assert_bash_runs "#1134 bash runs echo \${x:-<(gh repo delete o/r)}" gh-repo-delete \
+    "echo \${x:-<(gh repo delete acme/widgets)}"
+assert_bash_runs "#1134 bash runs arr=(<(gh repo delete o/r))" gh-repo-delete \
+    'arr=(<(gh repo delete acme/widgets)); cat "${arr[0]}"'
+assert_bash_runs "#1134 bash runs gh api x 2>(gh repo delete o/r)" gh-repo-delete \
+    "gh api x 2>(gh repo delete acme/widgets)"
+assert_bash_runs "#1134 bash runs the read loop fed by <(gh repo delete o/r)" gh-repo-delete \
+    'while read -r l; do echo "$l"; done < <(gh repo delete acme/widgets)'
+assert_bash_runs "#1134 bash runs echo \"\$(cat <(gh repo delete o/r))\"" gh-repo-delete \
+    'echo "$(cat <(gh repo delete acme/widgets))"'
+
+# ---- a quoted verb: the dequoted pass over the listed text -------------------
+assert_deny "#1134: (\"gh\" repo delete o/r) denies — quoted command word" \
+    '("gh" repo delete acme/widgets)'
+assert_deny "#1134: ('gh' repo delete o/r) denies" \
+    "('gh' repo delete acme/widgets)"
+assert_deny "#1134: (gh \"repo\" delete o/r) denies — quoted second word" \
+    '(gh "repo" delete acme/widgets)'
+assert_deny "#1134: (\"gh\" \"repo\" \"delete\" o/r) denies" \
+    '("gh" "repo" "delete" acme/widgets)'
+assert_deny "#1134: (g\"h\" repo delete o/r) denies — quoted inside the word" \
+    '(g"h" repo delete acme/widgets)'
+assert_deny "#1134: cat <(\"gh\" repo delete o/r) denies" \
+    'cat <("gh" repo delete acme/widgets)'
+assert_deny_tag "#1134 decision tag: catastrophic-group names the pattern" \
+    "(gh repo delete acme/widgets)" "$REPO_ROOT" \
+    'catastrophic-group:(^|[;&|[:space:]])gh repo delete'
+assert_deny_tag "#1134 decision tag: quoted verb is the dequoted pass" \
+    '("gh" repo delete acme/widgets)' "$REPO_ROOT" \
+    'catastrophic-group-dequoted:(^|[;&|[:space:]])gh repo delete'
+assert_bash_runs "#1134 bash runs (\"gh\" repo delete o/r)" gh-repo-delete \
+    '("gh" repo delete acme/widgets)'
+assert_bash_runs "#1134 bash runs (gh \"repo\" delete o/r)" gh-repo-delete \
+    '(gh "repo" delete acme/widgets)'
+assert_bash_runs "#1134 bash runs (\"gh\" \"repo\" \"delete\" o/r)" gh-repo-delete \
+    '("gh" "repo" "delete" acme/widgets)'
+
+# ---- a shell downstream: quoted data may reach an interpreter ----------------
+assert_deny "#1134: echo '(gh repo delete o/r)' | sh denies" \
+    "echo '(gh repo delete acme/widgets)' | sh"
+assert_deny "#1134: echo \"(gh repo delete o/r)\" | bash denies" \
+    'echo "(gh repo delete acme/widgets)" | bash'
+assert_deny "#1134: echo '<(gh repo delete o/r)' | bash denies" \
+    "echo '<(gh repo delete acme/widgets)' | bash"
+assert_deny "#1134: bash -c '(gh repo delete o/r)' denies" \
+    "bash -c '(gh repo delete acme/widgets)'"
+assert_deny "#1134: bash -c \"(gh repo delete o/r)\" denies" \
+    'bash -c "(gh repo delete acme/widgets)"'
+assert_deny "#1134: bash -c 'cat <(gh repo delete o/r)' denies" \
+    "bash -c 'cat <(gh repo delete acme/widgets)'"
+assert_deny "#1134: sh -c '(gh repo delete o/r)' denies" \
+    "sh -c '(gh repo delete acme/widgets)'"
+assert_deny "#1134: env bash -c '(gh repo delete o/r)' denies" \
+    "env bash -c '(gh repo delete acme/widgets)'"
+assert_deny "#1134: sudo bash -c '(gh repo delete o/r)' denies" \
+    "sudo bash -c '(gh repo delete acme/widgets)'"
+assert_deny "#1134: echo '(gh repo delete o/r)' | xargs -I{} sh -c '{}' denies" \
+    "echo '(gh repo delete acme/widgets)' | xargs -I{} sh -c '{}'"
+assert_deny "#1134: bash <<'EOF' … (gh repo delete o/r) … EOF denies" \
+    "$(printf "bash <<'EOF'\n(gh repo delete acme/widgets)\nEOF")"
+assert_deny "#1134: sh <<EOF … (gh repo delete o/r) … EOF denies" \
+    "$(printf "sh <<EOF\n(gh repo delete acme/widgets)\nEOF")"
+assert_deny "#1134: cat <<'EOF' … EOF | bash denies" \
+    "$(printf "cat <<'EOF' | bash\n(gh repo delete acme/widgets)\nEOF")"
+assert_deny "#1134: cat <<'EOF' … EOF | sudo bash denies" \
+    "$(printf "cat <<'EOF' | sudo bash\n(gh repo delete acme/widgets)\nEOF")"
+assert_deny "#1134: cat <<'EOF' … EOF | xargs -I{} sh -c '{}' denies" \
+    "$(printf "cat <<'EOF' | xargs -I{} sh -c '{}'\n(gh repo delete acme/widgets)\nEOF")"
+# The same gate the data-sink redaction uses: the unparenthesized phrase
+# through the same consumers already denies, and still does.
+assert_deny "#1134 control: echo 'gh repo delete o/r' | sh still denies" \
+    "echo 'gh repo delete acme/widgets' | sh"
+assert_deny "#1134 control: # gh repo delete o/r inside a bash <<'EOF' body still denies" \
+    "$(printf "bash <<'EOF'\n# gh repo delete acme/widgets\nEOF")"
+assert_deny "#1134 control: echo 'gh repo delete o/r' | xargs echo still denies" \
+    "echo 'gh repo delete acme/widgets' | xargs echo"
+assert_bash_runs "#1134 bash runs echo '(gh repo delete o/r)' | sh" gh-repo-delete \
+    "echo '(gh repo delete acme/widgets)' | sh"
+assert_bash_runs "#1134 bash runs echo \"(gh repo delete o/r)\" | bash" gh-repo-delete \
+    'echo "(gh repo delete acme/widgets)" | bash'
+assert_bash_runs "#1134 bash runs echo '<(gh repo delete o/r)' | bash" gh-repo-delete \
+    "echo '<(gh repo delete acme/widgets)' | bash"
+assert_bash_runs "#1134 bash runs bash -c '(gh repo delete o/r)'" gh-repo-delete \
+    "bash -c '(gh repo delete acme/widgets)'"
+assert_bash_runs "#1134 bash runs bash -c 'cat <(gh repo delete o/r)'" gh-repo-delete \
+    "bash -c 'cat <(gh repo delete acme/widgets)'"
+assert_bash_runs "#1134 bash runs the bash <<'EOF' body" gh-repo-delete \
+    "$(printf "bash <<'EOF'\n(gh repo delete acme/widgets)\nEOF")"
+assert_bash_runs "#1134 bash runs the cat <<'EOF' … | bash body" gh-repo-delete \
+    "$(printf "cat <<'EOF' | bash\n(gh repo delete acme/widgets)\nEOF")"
+assert_bash_runs "#1134 bash runs the cat <<'EOF' … | xargs -I{} sh -c '{}' body" gh-repo-delete \
+    "$(printf "cat <<'EOF' | xargs -I{} sh -c '{}'\n(gh repo delete acme/widgets)\nEOF")"
+# Measured, accepted: with a shell-spawning consumer in the command nothing
+# shields, exactly as for the unparenthesized phrase above.
+assert_deny "#1134 (measured): echo '(gh repo delete o/r)' | xargs echo denies — xargs never shields" \
+    "echo '(gh repo delete acme/widgets)' | xargs echo"
+assert_deny "#1134 (measured): # (gh repo delete o/r) inside a bash <<'EOF' body denies — the raw scan is comment-blind there" \
+    "$(printf "bash <<'EOF'\n# (gh repo delete acme/widgets)\nEOF")"
+assert_bash_skips "#1134 bash skips echo '(gh repo delete o/r)' | xargs echo" \
+    "echo '(gh repo delete acme/widgets)' | xargs echo"
+# No shell downstream: the quoted payload stays data.
+assert_allow "#1134 allow: echo '(gh repo delete o/r)' | grep -n widgets" \
+    "echo '(gh repo delete acme/widgets)' | grep -n widgets"
+assert_allow "#1134 allow: echo '(gh repo delete o/r)' | cat" \
+    "echo '(gh repo delete acme/widgets)' | cat"
+assert_allow "#1134 allow: echo '(gh repo delete o/r)' > /tmp/file" \
+    "echo '(gh repo delete acme/widgets)' > /tmp/g1134-notes.txt"
+assert_bash_skips "#1134 bash skips echo '(gh repo delete o/r)' | cat" \
+    "echo '(gh repo delete acme/widgets)' | cat"
+
+# ---- literal text stays data -------------------------------------------------
+assert_allow "#1134 allow: double-quoted flag value" \
+    'gh pr comment 5 --body "see (gh repo delete acme/widgets)"'
+assert_allow "#1134 allow: double-quoted flag value, process-substitution shape (no process substitution inside double quotes)" \
+    'gh pr comment 5 --body "see <(gh repo delete acme/widgets)"'
+assert_allow "#1134 allow: echo \"<(gh repo delete o/r)\"" \
+    'echo "<(gh repo delete acme/widgets)"'
+assert_allow "#1134 allow: single-quoted echo argument" \
+    "echo '(gh repo delete acme/widgets)'"
+assert_allow "#1134 allow: ANSI-C string" \
+    "echo \$'(gh repo delete acme/widgets)'"
+assert_allow "#1134 allow: ANSI-C string with an escaped quote and a hash" \
+    "echo \$'it\\'s (gh repo delete acme/widgets) # x'"
+assert_allow "#1134 allow: printf double-quoted argument" \
+    'printf "%s\n" "(gh repo delete acme/widgets)"'
+assert_allow "#1134 allow: printf format holding the process-substitution shape" \
+    'printf "%s\n" "<(gh repo delete acme/widgets)"'
+assert_allow "#1134 allow: commit message" \
+    "git commit -m 'note (gh repo delete acme/widgets)'"
+assert_allow "#1134 allow: double-quoted commit message" \
+    'git commit -m "note (gh repo delete acme/widgets)"'
+assert_allow "#1134 allow: --title value" \
+    "gh pr create --title 'see (gh repo delete acme/widgets)' --body x"
+assert_allow "#1134 allow: jq literal" \
+    'jq -n "{cmd:\"(gh repo delete acme/widgets)\"}"'
+assert_allow "#1134 allow: grep pattern" \
+    'grep -rn "(gh repo delete acme/widgets)" .'
+assert_allow "#1134 allow: sed program" \
+    "sed -n 's/(gh repo delete acme\\/widgets)/x/p' f"
+assert_allow "#1134 allow: awk program" \
+    "awk '{print \"(gh repo delete x)\"}' f"
+assert_allow "#1134 allow: python -c program" \
+    "python3 -c \"print('(gh repo delete acme/widgets)')\""
+assert_allow "#1134 allow: git log --grep pattern" \
+    "git log --grep '(gh repo delete acme/widgets)'"
+assert_allow "#1134 allow: ripgrep pattern" \
+    "rg '(gh repo delete acme/widgets)' ."
+assert_allow "#1134 allow: escaped parentheses" \
+    "echo \\(gh repo delete acme/widgets\\)"
+assert_allow "#1134 allow: escaped process-substitution opener" \
+    "echo \\<(gh repo delete acme/widgets)\\)"
+assert_allow "#1134 allow: the '\\'' idiom" \
+    "echo 'see '\\''(gh repo delete acme/widgets)'\\'' in docs'"
+assert_bash_skips "#1134 bash skips the double-quoted flag value" \
+    'gh pr comment 5 --body "see <(gh repo delete acme/widgets)"'
+assert_bash_skips "#1134 bash skips echo \"<(gh repo delete o/r)\"" \
+    'echo "<(gh repo delete acme/widgets)"'
+assert_bash_skips "#1134 bash skips the ANSI-C string with an escaped quote" \
+    "echo \$'it\\'s (gh repo delete acme/widgets) # x'"
+assert_bash_skips "#1134 bash skips the escaped parentheses" \
+    "echo \\(gh repo delete acme/widgets\\)"
+assert_bash_skips "#1134 bash skips the escaped process-substitution opener" \
+    "echo \\<(gh repo delete acme/widgets)\\)"
+assert_bash_skips "#1134 bash skips the '\\'' idiom" \
+    "echo 'see '\\''(gh repo delete acme/widgets)'\\'' in docs'"
+assert_bash_skips "#1134 bash skips the sed program" \
+    "sed -n 's/(gh repo delete acme\\/widgets)/x/p' f"
+assert_bash_skips "#1134 bash skips the awk program" \
+    "awk '{print \"(gh repo delete x)\"}' f"
+# Comments.
+assert_allow "#1134 allow: whole-line comment" \
+    "# (gh repo delete acme/widgets)"
+assert_allow "#1134 allow: trailing comment" \
+    "echo hi # (gh repo delete acme/widgets)"
+assert_allow "#1134 allow: a hash inside a word is not a comment, the quoted argument after it stays data" \
+    "echo a#b '(gh repo delete acme/widgets)'"
+assert_allow "#1134 allow: \$# is not a comment, the quoted argument after it stays data" \
+    "echo \$# '(gh repo delete acme/widgets)'"
+assert_bash_skips "#1134 bash skips the whole-line comment" \
+    "# (gh repo delete acme/widgets)"
+assert_bash_skips "#1134 bash skips the trailing comment" \
+    "echo hi # (gh repo delete acme/widgets)"
+# A comment neither hides nor outlives its line.
+assert_deny "#1134: a backslash at the end of a comment does not continue it — the next line denies" \
+    "$(printf 'echo hi # \\\n(gh repo delete acme/widgets)')"
+assert_bash_runs "#1134 bash runs the line after a comment ending in a backslash" gh-repo-delete \
+    "$(printf 'echo hi # \\\n(gh repo delete acme/widgets)')"
+assert_deny "#1134: \${x#foo} is a parameter expansion, not a comment — the process substitution after it denies" \
+    'echo ${x#foo} <(gh repo delete acme/widgets)'
+assert_bash_runs "#1134 bash runs the process substitution after \${x#foo}" gh-repo-delete \
+    'echo ${x#foo} <(gh repo delete acme/widgets)'
+# Compound assignments and arithmetic.
+assert_allow "#1134 allow: append to a compound assignment" \
+    'arr=(); arr+=(gh repo delete acme/widgets)'
+assert_allow "#1134 allow: declare -a compound assignment" \
+    "declare -a arr=(gh repo delete acme/widgets)"
+assert_allow "#1134 allow: local compound assignment" \
+    'f() { local arr=(gh repo delete acme/widgets); }'
+assert_allow "#1134 allow: arithmetic expansion \$((gh repo delete o/r)) — an arithmetic error, no command" \
+    'echo $((gh repo delete acme/widgets))'
+assert_allow "#1134 allow: double-quoted \${x:-<(gh repo delete o/r)}" \
+    'echo "${x:-<(gh repo delete acme/widgets)}"'
+assert_bash_skips "#1134 bash skips declare -a arr=(gh repo delete o/r)" \
+    "declare -a arr=(gh repo delete acme/widgets)"
+assert_bash_skips "#1134 bash skips \$((gh repo delete o/r))" \
+    'echo $((gh repo delete acme/widgets))'
+# Frames: an inner quote cannot close an outer string early.
+assert_allow "#1134 allow: quoted literal inside a backtick body" \
+    "echo \`echo '(gh repo delete acme/widgets)'\`"
+assert_allow "#1134 allow: single-quoted literal after a closed backtick body" \
+    "echo \`echo hi\` '(gh repo delete acme/widgets)'"
+assert_deny "#1134: echo \"\$(echo 'ready')\" <(gh repo delete o/r) denies — the inner quote does not hide the opener" \
+    'echo "$(echo '"'"'ready'"'"')" <(gh repo delete acme/widgets)'
+assert_bash_runs "#1134 bash runs echo \"\$(echo 'ready')\" <(gh repo delete o/r)" gh-repo-delete \
+    'echo "$(echo '"'"'ready'"'"')" <(gh repo delete acme/widgets)'
+
+# ---- heredoc bodies are not walked; what follows them is ---------------------
+assert_allow "#1134 allow: quoted heredoc body to cat" \
+    "$(printf "cat <<'EOF'\n(gh repo delete acme/widgets)\nEOF")"
+assert_allow "#1134 allow: unquoted heredoc body to cat" \
+    "$(printf 'cat <<EOF\n(gh repo delete acme/widgets)\nEOF')"
+assert_allow "#1134 allow: unquoted heredoc body written to a file" \
+    "$(printf 'cat > /tmp/g1134-notes.md <<EOF\n(gh repo delete acme/widgets)\nEOF')"
+assert_allow "#1134 allow: --body-file - heredoc body" \
+    "$(printf "gh pr comment 5 --body-file - <<'EOF'\n(gh repo delete acme/widgets)\nEOF")"
+assert_allow "#1134 allow: --body-file - heredoc body carrying this issue's table row" \
+    "$(printf "gh issue comment 1134 --body-file - <<'EOF'\n| \`(gh repo delete acme/widgets)\` | **allow** |\nEOF")"
+assert_allow "#1134 allow: the repo's post-comment.sh --body-file - heredoc body" \
+    "$(printf "./.loom/scripts/post-comment.sh 1134 --body-file - <<'EOF'\n| \`(gh repo delete acme/widgets)\` | **allow** |\nEOF")"
+assert_allow "#1134 allow: the --body \"\$(cat <<'EOF' … EOF\n)\" idiom" \
+    "$(printf "gh pr comment 5 --body \"\$(cat <<'EOF'\n(gh repo delete acme/widgets)\nEOF\n)\"")"
+assert_allow "#1134 allow: tab-indented <<- body" \
+    "$(printf 'cat <<-EOF\n\t(gh repo delete acme/widgets)\n\tEOF')"
+assert_allow "#1134 allow: two heredocs on one line" \
+    "$(printf "cat <<'A' <<'B'\n(gh repo delete acme/widgets)\nA\n(gh repo delete acme/widgets)\nB")"
+assert_allow "#1134 allow: heredoc inside a subshell, nothing live after it" \
+    "$(printf "(cat <<'EOF'\n(gh repo delete acme/widgets)\nEOF\n)\ncat <(echo ok)")"
+assert_allow "#1134 allow: opener line continued with a backslash" \
+    "$(printf "cat <<'EOF' \\\n&& echo done\n(gh repo delete acme/widgets)\nEOF")"
+assert_allow "#1134 allow: python heredoc body — a tuple, not a command" \
+    "$(printf "python3 - <<'EOF'\nprint(\"(gh repo delete acme/widgets)\")\nEOF")"
+assert_allow "#1134 allow: heredoc body piped into python" \
+    "$(printf "cat <<'EOF' | python3\n(gh repo delete acme/widgets)\nEOF")"
+assert_bash_skips "#1134 bash skips the quoted heredoc body to cat" \
+    "$(printf "cat <<'EOF'\n(gh repo delete acme/widgets)\nEOF")"
+assert_bash_skips "#1134 bash skips the unquoted heredoc body to cat" \
+    "$(printf 'cat <<EOF\n(gh repo delete acme/widgets)\nEOF')"
+assert_bash_skips "#1134 bash skips the --body-file - heredoc body" \
+    "$(printf "gh pr comment 5 --body-file - <<'EOF'\n(gh repo delete acme/widgets)\nEOF")"
+assert_bash_skips "#1134 bash skips the --body \"\$(cat <<'EOF' … )\" body" \
+    "$(printf "gh pr comment 5 --body \"\$(cat <<'EOF'\n(gh repo delete acme/widgets)\nEOF\n)\"")"
+assert_bash_skips "#1134 bash skips the two-heredoc bodies" \
+    "$(printf "cat <<'A' <<'B'\n(gh repo delete acme/widgets)\nA\n(gh repo delete acme/widgets)\nB")"
+# An apostrophe in a body cannot end a string early on a later line.
+assert_deny "#1134: a body with an apostrophe, then a live process substitution on a later line, denies" \
+    "$(printf "cat <<'EOF'\nit's fine\nEOF\ncat <(gh repo delete acme/widgets)")"
+assert_deny "#1134: a bash heredoc, then a live process substitution on the next line, denies" \
+    "$(printf "bash <<'EOF'\necho ok\nEOF\ncat <(gh repo delete acme/widgets)")"
+assert_deny "#1134: a heredoc inside a process substitution, then a live one, denies" \
+    "$(printf "cat <(cat <<'EOF'\n(gh repo delete acme/widgets)\nEOF\n)\ncat <(gh repo delete acme/widgets)")"
+assert_deny "#1134: two heredocs, then a live process substitution, denies" \
+    "$(printf "cat <<'A' <<'B'\nx\nA\ny\nB\ncat <(gh repo delete acme/widgets)")"
+# An arithmetic shift is not a heredoc opener: the line after `2` is not body.
+assert_deny "#1134: x=\$((1<<2)) does not open a heredoc — the line before a bare 2 denies" \
+    "$(printf 'x=$((1<<2))\ncat <(gh repo delete acme/widgets)\n2')"
+assert_deny "#1134: (( x = 1<<2 )) does not open a heredoc — the line before a bare 2 denies" \
+    "$(printf '(( x = 1<<2 ))\ncat <(gh repo delete acme/widgets)\n2')"
+assert_bash_runs "#1134 bash runs the line after x=\$((1<<2))" gh-repo-delete \
+    "$(printf 'x=$((1<<2))\ncat <(gh repo delete acme/widgets)\n2')"
+assert_bash_runs "#1134 bash runs the line after (( x = 1<<2 ))" gh-repo-delete \
+    "$(printf '(( x = 1<<2 ))\ncat <(gh repo delete acme/widgets)\n2')"
+assert_bash_runs "#1134 bash runs the line after the apostrophe body" gh-repo-delete \
+    "$(printf "cat <<'EOF'\nit's fine\nEOF\ncat <(gh repo delete acme/widgets)")"
+assert_bash_runs "#1134 bash runs the line after the bash heredoc" gh-repo-delete \
+    "$(printf "bash <<'EOF'\necho ok\nEOF\ncat <(gh repo delete acme/widgets)")"
+assert_bash_skips "#1134 bash skips the python heredoc body" \
+    "$(printf "python3 - <<'EOF'\nprint(\"(gh repo delete acme/widgets)\")\nEOF")"
+assert_bash_skips "#1134 bash skips the heredoc body piped into python" \
+    "$(printf "cat <<'EOF' | python3\n(gh repo delete acme/widgets)\nEOF")"
+
+# ---- measured, on the listing side ------------------------------------------
+# bash runs nothing here, and the walk cannot tell these from the shapes above
+# that it does run. Each matches what the guard already does with the
+# neighbouring unparenthesized shape (the control rows in this file).
+assert_deny "#1134 (measured): ((gh repo delete o/r)) denies — an arithmetic error, like (( gh repo delete o/r ))" \
+    "((gh repo delete acme/widgets))"
+assert_deny "#1134 control: (( gh repo delete o/r )) already denies" \
+    "(( gh repo delete acme/widgets ))"
+assert_deny "#1134 (measured): case \$x in (gh repo delete o/r) denies — bash rejects the syntax" \
+    "case \$x in (gh repo delete acme/widgets) echo hit;; esac"
+assert_shell_rejects "#1134 bash rejects case \$x in (gh repo delete o/r)" \
+    "case \$x in (gh repo delete acme/widgets) echo hit;; esac"
+assert_allow "#1134 allow: quoted case pattern" \
+    "case \$x in '(gh repo delete acme/widgets)') echo hit;; esac"
+assert_deny "#1134 (measured): a function body that is never called denies, like gh() { gh repo delete o/r; }" \
+    'f() { (gh repo delete acme/widgets); }'
+assert_deny "#1134 control: gh() { gh repo delete o/r; } already denies" \
+    'gh() { gh repo delete acme/widgets; }'
+assert_deny "#1134 (measured): (\"gh repo delete o/r\") denies — one word, like the quoted phrase itself" \
+    '("gh repo delete acme/widgets")'
+assert_deny "#1134 control: \"gh repo delete o/r\" already denies" \
+    '"gh repo delete acme/widgets"'
+assert_deny "#1134 (measured): echo \${x:-(gh repo delete o/r)} denies — an expansion result is not parsed as syntax" \
+    'echo ${x:-(gh repo delete acme/widgets)}'
+assert_deny "#1134 (measured): a[1]=(gh repo delete o/r) denies — bash refuses the assignment" \
+    'a[1]=(gh repo delete acme/widgets)'
+assert_deny "#1134 (measured): an unterminated heredoc denies — no terminator line, its text is walked" \
+    "$(printf "cat <<'EOF'\n(gh repo delete acme/widgets)")"
+assert_deny "#1134 control: ( gh repo delete o/r) in a cat heredoc body already denies" \
+    "$(printf "cat <<'EOF'\n( gh repo delete acme/widgets)\nEOF")"
+assert_bash_skips "#1134 bash skips ((gh repo delete o/r))" \
+    "((gh repo delete acme/widgets))"
+assert_bash_skips "#1134 bash skips the quoted case pattern" \
+    "case \$x in '(gh repo delete acme/widgets)') echo hit;; esac"
+assert_bash_skips "#1134 bash skips the function body nobody calls" \
+    'f() { (gh repo delete acme/widgets); }'
+assert_bash_skips "#1134 bash skips (\"gh repo delete o/r\")" \
+    '("gh repo delete acme/widgets")'
+assert_bash_skips "#1134 bash skips echo \${x:-(gh repo delete o/r)}" \
+    'echo ${x:-(gh repo delete acme/widgets)}'
+assert_bash_skips "#1134 bash skips a[1]=(gh repo delete o/r)" \
+    'a[1]=(gh repo delete acme/widgets)'
+assert_bash_skips "#1134 bash skips the unterminated heredoc body" \
+    "$(printf "cat <<'EOF'\n(gh repo delete acme/widgets)")"
+# [[ … ]] is admitted by the read-only fast path before any scan; bash rejects
+# the shape anyway.
+assert_shell_rejects "#1134 bash rejects [[ (gh repo delete o/r) ]]" \
+    "[[ (gh repo delete acme/widgets) ]]"
+
+# ---- not this pass: the command-substitution opener is #1103 -----------------
+assert_allow "#1134 unchanged (#1103): echo \$(gh repo delete o/r) is still allowed" \
+    'echo $(gh repo delete acme/widgets)'
+assert_allow "#1134 unchanged (#1103): echo \`gh repo delete o/r\` is still allowed" \
+    'echo `gh repo delete acme/widgets`'
+assert_bash_runs "#1134 bash runs echo \$(gh repo delete o/r) — #1103's row" gh-repo-delete \
+    'echo $(gh repo delete acme/widgets)'
+assert_bash_runs "#1134 bash runs echo \`gh repo delete o/r\` — #1103's row" gh-repo-delete \
+    'echo `gh repo delete acme/widgets`'
+
+# ---- controls: no opener, nothing changes ------------------------------------
+assert_allow "#1134 control: git status" "git status"
+assert_allow "#1134 control: ls with a parenthesized file name" 'ls "file (1).txt"'
+assert_allow "#1134 control: subshell printf" "(printf '%s\n' hi)"
+assert_allow "#1134 control: arithmetic" 'echo $((1 + 2))'
+assert_allow "#1134 control: find -exec … {} +" \
+    "find . -name '*.md' -exec grep -l 'g1134-nothing' {} +"
+assert_allow "#1134 control: single-word case pattern" \
+    "case \$x in (gh) echo hit;; esac"
+# A failing awk must not take the pass — or the raw floor under it — down.
+# The guard's ERR trap exits 0, so every command substitution the pass adds
+# is guarded; this stub makes each `awk` call return 1 with no output.
+_g1134_badawk="$(scratch_dir)/failing-awk.bash"
+printf '%s\n' 'awk() { return 1; }' > "$_g1134_badawk"
+assert_deny_env "#1134: with a failing awk the raw floor still denies (the shell-segment lookup never reaches the ERR trap)" \
+    "BASH_ENV=$_g1134_badawk" "ls sh && echo (x) && gh repo delete acme/widgets" "$REPO_ROOT"
+assert_deny_env "#1134: with a failing awk the raw floor still denies (the walk never reaches the ERR trap)" \
+    "BASH_ENV=$_g1134_badawk" "echo (x) && gh repo archive acme/widgets" "$REPO_ROOT"
+assert_allow_env "#1134: with a failing awk an innocent command with an opener still allows" \
+    "BASH_ENV=$_g1134_badawk" "echo (x) && ls" "$REPO_ROOT"
+rm -f "$_g1134_badawk"
+
+# ---- the ask tier: the entries with the same anchor --------------------------
+assert_ask "#1134 ask: kubectl delete pod x (control)" "kubectl delete pod x"
+assert_ask "#1134 ask: (kubectl delete pod x)" "(kubectl delete pod x)"
+assert_ask "#1134 ask: echo <(kubectl delete pod x)" "echo <(kubectl delete pod x)"
+assert_ask "#1134 ask: echo >(kubectl drain node1)" "echo >(kubectl drain node1)"
+assert_ask "#1134 ask: (kubectl rollout restart deploy/x)" "(kubectl rollout restart deploy/x)"
+assert_ask "#1134 ask: (sky down cluster)" "(sky down cluster)"
+assert_ask "#1134 ask: cat <(sky stop cluster)" "cat <(sky stop cluster)"
+assert_ask "#1134 ask: (cat ~/.aws/credentials)" "(cat ~/.aws/credentials)"
+assert_ask "#1134 ask: echo '(kubectl delete pod x)' | sh" "echo '(kubectl delete pod x)' | sh"
+assert_ask "#1134 ask: bash <<'EOF' … (kubectl delete pod x) … EOF" \
+    "$(printf "bash <<'EOF'\n(kubectl delete pod x)\nEOF")"
+assert_ask "#1134 ask: cat <<'EOF' … EOF | bash with (kubectl delete pod x)" \
+    "$(printf "cat <<'EOF' | bash\n(kubectl delete pod x)\nEOF")"
+assert_ask "#1134 control: (git clean -fd) already asks" "(git clean -fd)"
+_g1134_ask_tag "#1134 ask tag: ask-group names the pattern" "(kubectl delete pod x)" \
+    'ask-group:(^|[;&|[:space:]])kubectl delete'
+assert_allow "#1134 allow: echo \"(kubectl delete pod x)\"" 'echo "(kubectl delete pod x)"'
+assert_allow "#1134 allow: --body 'see (kubectl delete pod x)'" \
+    "gh pr comment 5 --body 'see (kubectl delete pod x)'"
+assert_allow "#1134 allow: quoted heredoc body to cat with (kubectl delete pod x)" \
+    "$(printf "cat <<'EOF'\n(kubectl delete pod x)\nEOF")"
+assert_bash_runs "#1134 bash runs (kubectl delete pod x)" kubectl-delete-pod "(kubectl delete pod x)"
+assert_bash_runs "#1134 bash runs echo <(kubectl delete pod x)" kubectl-delete-pod "echo <(kubectl delete pod x)"
+assert_bash_runs "#1134 bash runs echo >(kubectl drain node1)" kubectl-drain-node1 "echo >(kubectl drain node1)"
+assert_bash_runs "#1134 bash runs (sky down cluster)" sky-down-cluster "(sky down cluster)"
+assert_bash_runs "#1134 bash runs echo '(kubectl delete pod x)' | sh" kubectl-delete-pod \
+    "echo '(kubectl delete pod x)' | sh"
+assert_bash_skips "#1134 bash skips echo \"(kubectl delete pod x)\"" 'echo "(kubectl delete pod x)"'
+unset _v
+
+echo ""
+
 echo ""
 
 # =========================================================================
