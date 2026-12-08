@@ -735,6 +735,16 @@ mkdir -p "$TARGET/.claude/skills/repo"
 install_file "$SOURCE_ROOT/skills/repo/SKILL.md" "$TARGET/.claude/skills/repo/SKILL.md" ".claude/skills/repo/SKILL.md"
 success_installed ".claude/skills/repo/SKILL.md"
 
+# 1b. Shared reference guides (skills/repo/references/*.md). Command and skill
+# bodies point at these paths, so they must ship with the skill, on both
+# runtimes' surfaces (the Codex copy is written in step 3f).
+mkdir -p "$TARGET/.claude/skills/repo/references"
+for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+  _ref_name="$(basename "$_ref")"
+  install_file "$_ref" "$TARGET/.claude/skills/repo/references/$_ref_name" "skills/repo/references/$_ref_name"
+  success_installed ".claude/skills/repo/references/$_ref_name"
+done
+
 # 2. Command files
 # The count reported below is what was actually WRITTEN, not what was selected:
 # a command pinned as repo-owned (C10) is deliberately left alone, and rolling
@@ -1011,6 +1021,22 @@ else
   fi
 
   CODEX_INSTALLED=true
+
+  # Shared reference guides, same payload as the Claude surface (rendered, never
+  # symlinked: the Codex copy is generated like SKILL.md).
+  mkdir -p "$TARGET/$CODEX_REFERENCES_REL"
+  _ref_count=0
+  for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    _ref_name="$(basename "$_ref")"
+    if resync_ignore_is_pinned "$CODEX_REFERENCES_REL/$_ref_name"; then
+      info "Pinned (repo-owned, left alone): $CODEX_REFERENCES_REL/$_ref_name"
+    else
+      render <"$_ref" >"$TARGET/$CODEX_REFERENCES_REL/$_ref_name"
+      assert_no_placeholders "$TARGET/$CODEX_REFERENCES_REL/$_ref_name" "$CODEX_REFERENCES_REL/$_ref_name"
+      _ref_count=$((_ref_count + 1))
+    fi
+  done
+  success "Installed $_ref_count reference guides into $CODEX_REFERENCES_REL/"
 
   # Per-command skills (repo#676): each selected command is also its own
   # `repo-<verb>` skill so Codex lists the verbs individually. Generated (never

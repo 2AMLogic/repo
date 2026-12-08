@@ -122,7 +122,7 @@ Inventory filesystem clutter and delete SAFE junk (OS droppings, merge leftovers
 
 ### 7. Reset (see [[reset]])
 
-The **pruning half always runs here** with its existing gates (pass `--prune` and `--ask`). If stage 2 already synced and switched, run [[reset]] unchanged anyway to pick up remote updates and prune, but **don't report the switch twice**.
+The **pruning half always runs here** with its existing gates (forward `--prune` and `--ask` to [[reset]] only if the caller supplied each, independently — a plain `/repo:all` never prunes). If stage 2 already synced and switched, run [[reset]] unchanged anyway to pick up remote updates and prune, but **don't report the switch twice**.
 
 ## Final Summary
 

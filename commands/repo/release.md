@@ -178,7 +178,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    ```
 
    For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged.
-3. **Show version-bearing files**, then bump (stage bumped files + `CHANGELOG.md` and `git tag -a "v$NEW" -m "v$NEW"` for non-self-committing tools; see `release-reference.md` for `pyproject`/`declared-policy` details):
+3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `pyproject`/`declared-policy` details):
 
    ```bash
    case "$VERSION_TOOL" in

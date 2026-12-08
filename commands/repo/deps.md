@@ -27,7 +27,7 @@ Confirm GitHub origin (`git config --get remote.origin.url` and `gh auth status`
 
 Read `repo-policy.json` from `OWNER/.github` (records **2AMLogic/repo/policies/** source, provider, and `dependencies.renovatePreset`; use [[org-policy]] to reconcile). Never silently fall back across absent/403/invalid policy errors. Detect existing Renovate configs (`renovate.json`, `renovate.json5`, `.github/renovate.json[5]`, `.renovaterc[.json]`, `.renovaterc.json5`, `.gitlab/renovate.json[5]`, `package.json` `renovate` key) alongside `.github/dependabot.yml`. Without policy/provider, **Dependabot is the default** (`cooldown: default-days: 14`; Renovate opt-in only, Mend-hosted and silent-by-default `#636`).
 
-- When org provider is `dependabot`, never propose Renovate; defer to `dependencies.policySource` if set. For Renovate→Dependabot migration, add `dependabot.yml` in PR 1 and remove Renovate config in PR 2.
+- When org provider is `dependabot`, never propose Renovate; defer to `dependencies.policySource` if set. For Renovate→Dependabot migration, add `dependabot.yml` in PR 1 and remove Renovate config in PR 2 only after PR 1 has merged and Dependabot has opened or verified its first PRs (never leave the repo without a working updater).
 - **`--all-repos`:** Fan-out org migration survey (`deps-reference.md`). Open-alert counts are deliberately not a survey column; a survey row is not evidence that a repo has no open vulnerabilities.
 - **Renovate setup path (opt-in):** Replaces steps 1 and 4–6 (`deps-reference.md`), **including the open-alert read** (`dependabot/alerts?state=open`) and confirm-first Deferred Dependabot shutdown tracking.
 

@@ -433,6 +433,10 @@ plan() {  # <source-rel> <dest-rel> <exec:0|1> [transform: render|codex-skill|co
 }
 
 plan "skills/repo/SKILL.md"                 ".claude/skills/repo/SKILL.md"                    0
+for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+  [[ -f "$_ref" ]] || continue
+  plan "skills/repo/references/$(basename "$_ref")" ".claude/skills/repo/references/$(basename "$_ref")" 0
+done
 # Only planned when the recorded install decision says the guard was actually
 # installed (repo#490) — a target that deferred to another tool's guard at
 # install time (GUARD_HOOK_INSTALLED=false) never had this file, and a resync
@@ -495,6 +499,10 @@ if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKIL
     die "The source cannot safely migrate local Codex references. Update the source clone and retry."
   fi
   plan "skills/repo/SKILL.md" "$CODEX_SKILL_REL/SKILL.md" 0 codex-skill
+  for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    [[ -f "$_ref" ]] || continue
+    plan "skills/repo/references/$(basename "$_ref")" "$CODEX_REFERENCES_REL/$(basename "$_ref")" 0
+  done
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
     # Per-command skills (repo#676). A repo-<verb> dir someone else authored

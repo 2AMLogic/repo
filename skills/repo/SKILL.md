@@ -54,7 +54,7 @@ skills, auth, and optional cloud credits, asking before local installs or upgrad
 - Periodically for tool/dependency currency (`update-tools`, `deps`) or CI efficiency (`optimize-ci`)
 - To preview/install org dependency preferences (`org-policy`) or audit public exposure (`scrub`)
 
-## Principles
+## Safety Rules
 
 1. **Apply safe fixes, gate destructive ones.** Reversible fixes apply by default and are reported; `--ask` confirms first. Irreversible deletions or infrastructure changes always show the plan, pass the permanent-loss check, and require explicit opt-in.
 2. **Scope matters.** Most hygiene commands accept an optional path argument (e.g. `/repo:readme docs/`); otherwise they scan the full repo.
