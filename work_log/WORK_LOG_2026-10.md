@@ -2,6 +2,16 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-08
+- **Issue #150** (closed): Guard-decision review: rm-scope-unresolved-var never got its own #3898 review, propose keep-flagged
+- **PR #592**: Guard: reconcile Loom write confinement and managed worktree rules (#582)
+- **PR #591**: Guard: port cargo clean scope while preserving tmpfs target-dir resolution
+- **Issue #583** (closed): Guard: port cargo clean scope while preserving tmpfs target-dir resolution
+- **Issue #582** (closed): Guard: reconcile Loom write confinement and managed worktree rules
+- **PR #588**: Guard: port rm-scope session scratch and same-command resolution (#581)
+- **PR #587**: Guard: port Loom --search/jq --arg masking and gh body @path denies (#580)
+- **Issue #581** (closed): Guard: reconcile Loom rm scope and session scratch allowances
+- **Issue #580** (closed): Guard: port Loom literal masking and gh body-file misuse checks
 ### 2026-10-07
 - **PR #576**: fix(optimize-ci): cache false positives for version keys and shared matrix caches
 - **Issue #574** (closed): optimize-ci: false positives for version-keyed caches and matrix legs that share one cache
