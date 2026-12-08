@@ -2797,6 +2797,17 @@ pc_verdict allow "REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=0 beats LOOM_GUARD_PRIMAR
 pc_verdict deny "REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=1 beats LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0" \
     "git commit -m x" "$PC_REPO" "$AGENT" "LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0" "REPO_GUARD_PRIMARY_CHECKOUT_MUTATION=1"
 
+# A redirected cd and a cd to a missing directory in one command (#1061 with
+# #1072): each mark is resolved on its own and neither hides the other.
+pcm_redir_deny "a redirected cd to a missing directory leaves the directory unknown, not the start" \
+    "cd $PC_MISS </nonexistent-input; git commit -m z"
+pcm_redir_deny "a redirected cd inside the && list of a failed cd does not reset the directory" \
+    "cd $PC_MISS && cd $PC_WT </nonexistent-input; git commit -m z"
+pcm_redir_deny "a failed cd inside the && list of a redirected cd leaves the directory unknown" \
+    "cd $PC_WT </nonexistent-input && cd /nonexistent-dir-abc && echo hi; git commit -m z"
+pcm_redir_deny "a failed cd then || a redirected cd leaves the directory unknown" \
+    "cd $PC_MISS || cd $PC_WT </nonexistent-input; git commit -m z"
+
 rm -rf "$PC_REPO" "$PC_CFG" "$PC_REPO_CFG" "$PC_PROJ_CFG" "$PC_PREC_CFG" "$PC_REGISTRY_DIR"
 echo ""
 print_summary
