@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.28.3 (2026-12-08)
+
 ## 0.28.2 (2026-12-07)
 
 - **Installer and resync now ship the shared reference guides (#1145).** `install.sh` and `resync-installed.sh` copy `skills/repo/references/*.md` into `.claude/skills/repo/references/` and `.agents/skills/repo/references/`, and the Codex legacy-references migration keeps them. Also restores the commit-before-tag step in `/repo:release`, independent `--prune`/`--ask` forwarding in `/repo:all`, the Dependabot-verified condition before removing Renovate in `/repo:deps`, and the `## Safety Rules` heading in the umbrella skill.
