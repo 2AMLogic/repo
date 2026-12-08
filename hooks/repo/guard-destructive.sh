@@ -7501,8 +7501,13 @@ mktemp_same_command_bound() {
 # fast paths (rm scope and write confinement): a heredoc body is never a live
 # top-level assignment of the current shell, so masking can only narrow (a
 # decoy `NAME=$(mktemp -d)` inside an inert body cannot launder a live
-# binding, Loom #6549). A masking failure leaves the text EMPTY, which no proof
-# can pass (fail closed), instead of reaching the ERR trap's allow path.
+# binding, Loom #6549). A masking failure leaves the text EMPTY -- the `||`
+# keeps the failed awk off the ERR trap's fail-open path -- and that empty
+# text is no explicit "scan unavailable" state: it refuses only because it
+# gives mktemp_same_command_bound() no assignment at all (total == 0), so the
+# verdict is UNSAFE and each consumer denies. A consumer that read an empty
+# scan as "no decoy found" would flip this to allow; the awk-stub rows in
+# test-guard-destructive-filesink-heredoc.sh pin it (#1179).
 _MKTEMP_SCAN_DONE=""
 COMMAND_MKTEMP_SCAN=""
 mktemp_scan_text_ensure() {

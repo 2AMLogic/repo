@@ -2,7 +2,8 @@
 # hooks/repo/tests/test-guard-destructive-filesink-heredoc.sh
 #
 # Direct file-write heredocs (`cat > file <<'EOF' … EOF`) vs. the catastrophic
-# scan (loom#9870), and the denial floor's independence from awk.
+# scan (loom#9870), the denial floor's independence from awk, and the mktemp
+# scan's refusal when its heredoc mask fails (#1179).
 #
 # Delegated from run.sh; self-contained (same helper vocabulary as
 # test-guard-destructive.sh) so it stays runnable standalone:
@@ -80,10 +81,10 @@ show_stream() {
 }
 
 assert_decision() {
-    local description="$1" cmd="$2" expected="$3" reason="${4:-}"
+    local description="$1" cmd="$2" expected="$3" reason="${4:-}" cwd="${5:-$TEST_REPO}"
     local output="$TEST_REPO/guard.stdout" errors="$TEST_REPO/guard.stderr" rc=0
     TOTAL=$((TOTAL + 1))
-    make_input "$cmd" | "$GUARD" >"$output" 2>"$errors" || rc=$?
+    make_input "$cmd" "$cwd" | "$GUARD" >"$output" 2>"$errors" || rc=$?
 
     # Silence is the hook's allow response. Any nonempty stdout must parse as
     # a single decision. Keep the original streams for the runner's FAIL log.
@@ -371,6 +372,95 @@ else
     show_stream stderr "$TEST_REPO/probe.stderr"
     echo '  SKIP: both failing-awk decisions require a working fixture'
 fi
+
+# --- mktemp scan-text regression (#1179): both same-command mktemp proofs (rm
+# scope and write confinement) read one lazily built scan text whose heredoc
+# bodies mktemp_scan_text_ensure() masks away. Its awk call is guarded, so a
+# failed mask leaves the text EMPTY instead of tripping the fail-open ERR trap.
+# The empty text is no explicit "scan unavailable" state: it refuses only
+# because it yields the binding proof no assignment at all. Pin that through
+# the verdict, so a consumer that ever reads an empty scan as "no decoy found"
+# cannot flip it silently.
+#
+# A PATH stub, not the BASH_ENV one above: exactly one invocation must fail
+# (the only awk program that calls mask_heredoc_bodies(buf)) and every other
+# awk the guard runs must stay real. With a working awk the verdicts are the
+# same, so each row also pins the stub's fire count -- the evidence that the
+# row exercised the failure path at all.
+M1179_STUB="$TEST_REPO/awk-stub-1179"
+M1179_LOG="$TEST_REPO/awk-stub-1179.log"
+mkdir -p "$M1179_STUB"
+cat >"$M1179_STUB/awk" <<STUB1179
+#!/usr/bin/env bash
+for _a in "\$@"; do
+    case "\$_a" in *mask_heredoc_bodies\(buf\)*) printf 'fired\n' >>"$M1179_LOG"; exit 2 ;; esac
+done
+exec "$(command -v awk)" "\$@"
+STUB1179
+chmod +x "$M1179_STUB/awk"
+# m1179_assert <expected-stub-fires> <allow|deny> <description> <cwd> <command> [reason]
+m1179_assert() {
+    local fires="$1" want="$2" got
+    : >"$M1179_LOG"
+    PATH="$M1179_STUB:$PATH" assert_decision "$3" "$5" "$want" "${6:-}" "$4"
+    got=$(wc -l <"$M1179_LOG" | tr -d ' ')
+    TOTAL=$((TOTAL + 1))
+    if [[ "$got" == "$fires" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: awk stub fired ${fires}x: $3"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: awk stub fired ${fires}x: $3"
+        printf '       Got: %s\n' "$got"
+    fi
+}
+
+# Fixture self-check: the stub delegates every other program and fails the
+# masked-scan one silently (rc 2, no output), the way an awk dialect error does.
+probe1179_rc=0
+"$M1179_STUB/awk" 'BEGIN { print "delegated" }' >"$TEST_REPO/probe1179.stdout" 2>"$TEST_REPO/probe1179.stderr" \
+    || probe1179_rc=$?
+"$M1179_STUB/awk" 'END { printf "%s", mask_heredoc_bodies(buf) }' </dev/null \
+    >>"$TEST_REPO/probe1179.stdout" 2>>"$TEST_REPO/probe1179.stderr" || probe1179_rc=$?
+TOTAL=$((TOTAL + 1))
+if [[ $probe1179_rc -eq 2 && "$(cat "$TEST_REPO/probe1179.stdout")" == delegated && ! -s "$TEST_REPO/probe1179.stderr" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: awk stub delegates other programs and fails the mask one (#1179)"
+    # A main checkout with one sentinel-managed linked worktree: the write
+    # rows must run where the proof is actually consulted.
+    M1179_BASE=$(mktemp -d "${TMPDIR:-/tmp}/mktemp-scan.XXXXXX")
+    M1179_MAIN="$M1179_BASE/main"
+    M1179_WT="$M1179_MAIN/.loom/worktrees/issue-1"
+    mkdir -p "$M1179_MAIN"
+    git -C "$M1179_MAIN" init -q >/dev/null 2>&1
+    git -C "$M1179_MAIN" -c user.email=guard-test@example.com -c user.name=guard-test \
+        commit -q --allow-empty -m "mktemp scan fixture" >/dev/null 2>&1 || true
+    git -C "$M1179_MAIN" worktree add -q -b feature/issue-1 "$M1179_WT" >/dev/null 2>&1 || true
+    printf '# Loom-managed worktree marker\n# Issue: 1\n# Branch: feature/issue-1\n' >"$M1179_WT/.loom-managed"
+    M1179_RM=$'export d=$(cat /etc/hostname); rm -rf "$d"; cat <<\'EOF\'\nd=$(mktemp -d)\nEOF'
+    M1179_WRITE=$'echo x > "$tmp/o"; cat <<\'EOF\'\ntmp=$(mktemp -d)\nEOF'
+    M1179_REASON='is an unexpanded shell variable from the path root down'
+    m1179_assert 1 deny "mktemp scan (#1179): a failed heredoc mask denies an rm decoy at the main checkout" \
+        "$M1179_MAIN" "$M1179_RM" "$M1179_REASON"
+    m1179_assert 1 deny "mktemp scan (#1179): a failed heredoc mask denies a write decoy at the main checkout" \
+        "$M1179_MAIN" "$M1179_WRITE" "$M1179_REASON"
+    m1179_assert 1 deny "mktemp scan (#1179): a failed heredoc mask denies a write decoy at a managed worktree" \
+        "$M1179_WT" "$M1179_WRITE" "$M1179_REASON"
+    # Companion: with no `<<` the scan never reaches awk, so the stub is inert
+    # and a legitimate binding still passes the proof -- the denies above are
+    # the proof refusing, not the stub failing the guard closed.
+    m1179_assert 0 allow "mktemp scan (#1179): the stub spares a legitimate mktemp binding at the main checkout" \
+        "$M1179_MAIN" 'tmp=$(mktemp -d); echo x > "$tmp/o"'
+    m1179_assert 0 allow "mktemp scan (#1179): the stub spares a legitimate mktemp binding at a managed worktree" \
+        "$M1179_WT" 'tmp=$(mktemp -d); echo x > "$tmp/o"'
+    rm -rf "$M1179_BASE"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: awk stub must delegate other programs and fail the mask one (#1179)"
+    printf '       Got exit: %s\n' "$probe1179_rc"
+    show_stream stdout "$TEST_REPO/probe1179.stdout"
+    show_stream stderr "$TEST_REPO/probe1179.stderr"
+    echo '  SKIP: every mktemp scan decision requires a working stub'
+fi
+rm -rf "$M1179_STUB" "$M1179_LOG" "$TEST_REPO/probe1179.stdout" "$TEST_REPO/probe1179.stderr"
 
 # =========================================================================
 # Summary
