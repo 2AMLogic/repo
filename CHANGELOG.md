@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.28.3 (2026-12-08)
+
 ## 0.28.2 (2026-12-07)
 
 - **Deduplicate `.agents/skills/<tool>/install-metadata.json` mirrors, add Antigravity hygiene coverage across Batch A commands, and split bulky command docs under 20 KB (#1144).** `commands/repo/update-tools.md` and `commands/repo/followups.md` now deduplicate `.agents/skills/<tool>/install-metadata.json` against primary `.claude/skills/<tool>/install-metadata.json` and recognize `.agents/skills/<tool>/` as a C5 tracked mirror that intentionally omits `.install-local.json` (preventing false `repo#96` `sidecar missing` / `UNKNOWN` alarms), while `followups.md` resolves self-targets and `squad` release paths across both `.claude/` and `.agents/` roots and scans `AGENTS.md` / `GEMINI.md` alongside `CLAUDE.md` in step 3c. Hygiene coverage expands for Antigravity surfaces across `orphans.md`, `links.md`, `docs.md`, `audit.md`, `help.md`, `browser.md`, and `host-optimize.md` (`AGENTS.md`, `GEMINI.md`, `.agents/*`, and `~/.gemini/antigravity-cli/worktrees/`). `update-tools.md`, `followups.md`, and `links.md` are each split under 20,000 bytes and 500 lines, extracting deep reference appendices to `skills/repo/references/{update-tools-reference,followups-reference,links-reference}.md`.
