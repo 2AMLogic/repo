@@ -4,6 +4,10 @@
 
 - **The root `CLAUDE.md` and `AGENTS.md` instructions document how to recover a `VERSION` bump that `main` consumed while a PR was in review (#1107).** `consumer-visible changes require a VERSION bump` goes red once an updated PR branch's `VERSION` equals its base's, and the vendored Loom rule against a hand-bump on a PR branch (loom#7743) had Doctor decline the only repair, so the PR sat red and a Judge dispatch was spent re-deriving the finding. That rule describes Loom's own `defaults/` release policy, where a post-merge workflow bumps; this repo has none, and nothing here rejects a PR-side bump. The procedure now sits beside the release policy, outside the Loom-managed block: update the branch from `main` first and finish the merge or rebase, put the branch's pending changelog entry back under `## Unreleased`, bump without `--tag` at the level the PR intended, verify the version commit, run both checks, then push through the normal role workflow. It also separates that failure from a version-sync mismatch, which by itself never calls for a bump. Instructions only: no gate, script or workflow changes.
 
+## 0.29.1 (2026-12-08)
+
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes arithmetic shifts from heredocs in command substitutions and subshells, including when the closing parentheses are on a later line. It ignores these extended delimiter spellings when the operator is inside quoted text and handles escaped apostrophes in ANSI-C quoted arguments. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
+
 ## 0.29.0 (2026-12-07)
 
 - **Linked install mode (`install.sh --host` / `install.sh --link`, `INSTALLER-CONTRACT.md` L1–L8, #880).** Adds machine-level immutable version trees with atomic channel switching (`--host`, `--activate`, `--list`, `--prune`), consumer symlink wiring (`--link`, fail-closed `hooks/repo/dispatch.sh`, `.repo/install-metadata.json`, `.repo/resync-ignore`), mode switching (`--link` / plain copy / `uninstall.sh`), and linked-mode `resync-installed.sh` layout checks.
