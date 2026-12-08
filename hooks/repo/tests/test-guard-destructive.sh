@@ -11979,7 +11979,10 @@ _wtc1023_check "#1023: a quoted (( inside a substitution on the opener line does
 
 # Probe the production reader directly. Each line before the last establishes
 # shell context. The last << on the final line is the candidate under test.
-_wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+# _MASKHEREDOC_AWK calls bs_escaped() (#1113), which _ESCAPE_AWK defines; every
+# real call site composes the two, so this extracted reader must as well.
+_wtc1023_reader=$(sed -n "/^_ESCAPE_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1023_reader+=$'\n'$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
 _wtc1023_read() { # description, input, expected delimiter, expected quote flag
     local actual expected="$3|$4" status=0
     actual=$(printf '%s\n' "$2" | awk "$_wtc1023_reader"'
