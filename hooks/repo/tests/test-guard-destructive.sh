@@ -3872,7 +3872,8 @@ _verdict_of() {
     out=$(make_input "$cmd" "$cwd" | env ${ea[@]+"${ea[@]}"} REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
     d=allow
     [[ -n "$out" ]] && d=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || true)
-    t=$(tail -1 "$log" 2>/dev/null | jq -r '.tier "|" (.pattern | sub(/^catastrophic-(dequoted|substituted):/; "catastrophic:"))' 2>/dev/null) || t="none|none"
+    t=$(tail -1 "$log" 2>/dev/null | jq -r '(.tier // "none") + "|" + ((.pattern // "none") | sub("^catastrophic-(dequoted|substituted):"; "catastrophic:"))' 2>/dev/null) || t="none|none"
+    [[ -z "$t" ]] && t="none|none"
     rm -rf "$logdir"
     echo "$d $t"
 }
