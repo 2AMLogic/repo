@@ -9911,7 +9911,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, bodystart, lastclose, p, off, MASKC, kind, hasmarker, first, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -9921,6 +9921,12 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
+        # One line can open several heredocs (`cat <<'A' ; cat <<'B'`,
+        # `cat <<'A' <<'B'`). The shell reads their bodies in opener order,
+        # each starting right after the previous terminator, so every opener
+        # on the line is handled in turn (#1166).
+        lastclose = 0
+        bodystart = i + 1
         while (1) {
             p = index(substr(line, off), "<<")
             if (p == 0) break
@@ -9936,7 +9942,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             }
             if (delim == "") continue
             closeat = 0
-            for (j = i + 1; j <= nl; j++) {
+            for (j = bodystart; j <= nl; j++) {
                 trimmed = lines[j]
                 sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
@@ -9947,13 +9953,13 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             # regardless of quoting or expansions at capture time.
             if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
             if (kind == "" && delim_quoted) {
-                _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
+                _mask_heredoc_body_lines(lines, bodystart, closeat, MASKC)
             } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
                 delete _HBEF_LIVE
                 _HBEF_DEPTH = 0
                 _HBEF_BTOPEN = 0
-                _heredoc_mark_live_lines(lines, i + 1, closeat)
-                for (j = i + 1; j < closeat; j++) {
+                _heredoc_mark_live_lines(lines, bodystart, closeat)
+                for (j = bodystart; j < closeat; j++) {
                     if (_HBEF_LIVE[j]) continue
                     body = lines[j]
                     gsub(/./, MASKC, body)
@@ -9961,12 +9967,12 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 }
             } else if (shell_only && kind == "structured") {
                 bodytext = ""
-                for (j = i + 1; j < closeat; j++)
+                for (j = bodystart; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
                 hasmarker = structured_body_has_write_marker(bodytext)
                 if (hasmarker) {
                     first = 1
-                    for (j = i + 1; j < closeat; j++) {
+                    for (j = bodystart; j < closeat; j++) {
                         if (first) {
                             lines[j] = "> __loom_opaque_heredoc_write__"
                             first = 0
@@ -9977,14 +9983,15 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                         }
                     }
                 } else {
-                    _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
+                    _mask_heredoc_body_lines(lines, bodystart, closeat, MASKC)
                 }
             }
             # kind == "shell" or "unresolvable" -- leave the body fully
             # visible, byte-for-byte unchanged (original #5351 behavior).
-            i = closeat            # resume scanning after the delimiter line
-            break
+            lastclose = closeat
+            bodystart = closeat + 1
         }
+        if (lastclose > 0) i = lastclose    # resume after the last terminator
     }
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]

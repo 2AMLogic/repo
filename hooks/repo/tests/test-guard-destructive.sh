@@ -11450,6 +11450,75 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- repo#1166: a second heredoc opened on the same line is masked too ---${NC}"
+# =========================================================================
+#
+# When ONE line opens two heredocs (`cat <<'A' ; cat <<'B'`,
+# `cat <<'A' <<'B'`), the shell reads both bodies in opener order, each
+# starting right after the previous terminator. mask_heredoc_bodies_selective()
+# used to stop at the FIRST opener's terminator, so the second body stayed
+# visible to the write-confinement scan and an inert `>` inside it was read as
+# a redirection to a relative path -- false-denying a read-only command from
+# the primary-checkout cwd whenever a managed worktree exists (#1166).
+read -r WTC1166_MAIN WTC1166_WT <<< "$(make_wt_confinement_repo)"
+
+# Every row runs from BOTH cwds (the primary checkout and the managed
+# worktree), since the two differ in what the confinement scan trusts.
+assert_wc_both() {  # <allow|deny> <description> <command> [want-target]
+    local want="$1" desc="$2" cmd="$3" target="${4:-}" cwd out decision got_tag got_ctx log
+    for cwd in "$WTC1166_MAIN" "$WTC1166_WT"; do
+        TOTAL=$((TOTAL + 1))
+        log=$(scratch_dir)/decisions.log
+        out=$(make_input "$cmd" "$cwd" | \
+            env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+        decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null || true)
+        [[ -z "$decision" ]] && decision=allow
+        got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || got_tag=""
+        got_ctx=$(tail -1 "$log" 2>/dev/null | jq -r '.context // ""' 2>/dev/null) || got_ctx=""
+        rm -rf "$(dirname "$log")"
+        if [[ "$decision" == "$want" ]] && \
+           { [[ "$want" != "deny" ]] || [[ "$got_tag" == "worktree-write-confinement" ]]; } && \
+           { [[ -z "$target" ]] || [[ "$got_ctx" == *" target=${target}" ]] || [[ "$got_ctx" == *" target=${target} "* ]]; }; then
+            PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc (${cwd##*/} cwd)"
+        else
+            FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc (${cwd##*/} cwd)"
+            echo -e "       Command: $cmd"
+            echo -e "       Expected: $want / tag worktree-write-confinement / target ${target:-<any>}"
+            echo -e "       Got: '$decision' / tag '$got_tag' / ctx '$got_ctx'"
+        fi
+    done
+}
+
+# ---- (a) The two probes from the issue: read-only, every delimiter quoted,
+# ---- so both bodies are inert data. Each denied naming the SECOND body's
+# ---- `second_target` from the primary-checkout cwd.
+assert_wc_both allow "#1166: 'cat <<'A' ; cat <<'B'' (two commands) with inert bodies allows" \
+    "$(printf 'cat <<%s ; cat <<%s\naaa > first_target\nA\nbbb > second_target\nB' "'A'" "'B'")"
+assert_wc_both allow "#1166: 'cat <<'A' <<'B'' (one command, two heredocs) with inert bodies allows" \
+    "$(printf 'cat <<%s <<%s\naaa > first_target\nA\nbbb > second_target\nB' "'A'" "'B'")"
+# Control: the same two heredocs opened on separate lines always allowed.
+assert_wc_both allow "#1166 control: the same two heredocs on separate lines allow" \
+    "$(printf 'cat <<%s\naaa > first_target\nA\ncat <<%s\nbbb > second_target\nB' "'A'" "'B'")"
+
+# ---- (b) Safety floor: masking the second body must not hide a real write.
+# A real redirection on the opener line itself is still judged.
+assert_wc_both deny "#1166 safety: a real '>' on the opener line still denies naming its target" \
+    "$(printf 'cat <<%s ; cat > %s/x.txt <<%s\naaa > first_target\nA\nbbb > second_target\nB' "'A'" "$WTC1166_MAIN" "'B'")" \
+    "$WTC1166_MAIN/x.txt"
+# An interpreter-fed second heredoc keeps its live body visible.
+assert_wc_both deny "#1166 safety: a 'bash <<B' second opener keeps its body's write visible" \
+    "$(printf 'cat <<%s ; bash <<%s\nplain text\nA\necho a > %s/b\nB' "'A'" "'B'" "$WTC1166_MAIN")" \
+    "$WTC1166_MAIN/b"
+# Scanning resumes after the LAST terminator, so a write there is still seen.
+assert_wc_both deny "#1166 safety: a real write after the last terminator still denies" \
+    "$(printf 'cat <<%s <<%s\naaa > first_target\nA\nbbb > second_target\nB\necho z > %s/after' "'A'" "'B'" "$WTC1166_MAIN")" \
+    "$WTC1166_MAIN/after"
+
+git -C "$WTC1166_MAIN" worktree remove --force "$WTC1166_WT" >/dev/null 2>&1 || true
+rm -rf "$WTC1166_MAIN"
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
