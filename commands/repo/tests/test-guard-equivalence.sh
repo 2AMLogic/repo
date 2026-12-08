@@ -398,12 +398,17 @@ expand_nl() {  # <corpus line, minus the nl: prefix> -> command with real newlin
     # Each two-character `\n` becomes one newline byte; nothing else is
     # touched. Callers capture with $( ), which drops a TRAILING newline — a
     # heredoc row never ends in one (its closing line is `)"` or a pipe).
-    # The pattern and the replacement are quoted variables on purpose: CI
-    # runs this file under macOS bash 3.2, and this spelling does not depend
-    # on how a given bash version treats an inline backslash or $'…' inside
-    # a ${var//pattern/} expansion.
-    local cmd="$1"
-    cmd="${cmd//"$NL_ESC"/"$NL"}"
+    # No ${var//pattern/replacement}: macOS bash 3.2 does not perform quote
+    # removal on a quoted replacement word, so "$NL" landed as `"<NL>"` and
+    # the rows were measured against a shape that was not the one under
+    # test. Splitting with ${var%%pattern*} / ${var#*pattern} only quotes
+    # the pattern side, which every bash version handles alike.
+    local cmd="$1" out=""
+    while [[ "$cmd" == *"$NL_ESC"* ]]; do
+        out="$out${cmd%%"$NL_ESC"*}$NL"
+        cmd="${cmd#*"$NL_ESC"}"
+    done
+    cmd="$out$cmd"
     printf '%s' "$cmd"
 }
 
