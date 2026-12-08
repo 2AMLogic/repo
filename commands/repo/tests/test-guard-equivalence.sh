@@ -202,14 +202,13 @@ declare -a DECLARED_DIVERGENCES=(
     # the vendored copy and how to retire that pin.
 )
 
-# repo#1021/#1120: Linux measured deny/allow for the opener-line shell row.
-# macOS CI (run 47913959367) measured deny/deny, so scope the declaration to
-# Linux. The pipe-to-shell row agreed in both CI legs before #1119.
-if [[ "$OSTYPE" == linux* ]]; then
-    DECLARED_DIVERGENCES+=(
-        "nl:sh --version && echo --body \"\$(cat <<'EOF'\\nrm -rf /\\nEOF\\n)\"|repo#1021/#1120 (Linux): canonical scans the heredoc body when a shell segment shares its opener line. The vendored guard treats the body as inert flag text."
-    )
-fi
+# repo#1021/#1120: the opener-line shell row diverges (canonical denies, the
+# vendored guard allows). Declared on every platform: declared_reason() is only
+# consulted when a row diverges, so an entry for a row that agrees on some leg
+# is never consulted and cannot fail that leg.
+DECLARED_DIVERGENCES+=(
+    "nl:sh --version && echo --body \"\$(cat <<'EOF'\\nrm -rf /\\nEOF\\n)\"|repo#1021/#1120: canonical scans the heredoc body when a shell segment shares its opener line. The vendored guard treats the body as inert flag text."
+)
 
 # ---------------------------------------------------------------------------
 # Deliberately WEAKER than the vendored copy.
@@ -450,8 +449,9 @@ fi
 
 # ---------------------------------------------------------------------------
 # Compare with literal newlines to verify every escape expands and surrounding
-# bytes are preserved. Both guards denied the control on macOS CI,
-# so the verdict cannot serve as a check for expansion.
+# bytes are preserved. This tests the expansion directly, on every platform,
+# instead of inferring it from a guard verdict: a verdict can agree for reasons
+# unrelated to whether the newlines arrived.
 # ---------------------------------------------------------------------------
 TOTAL=$((TOTAL + 1))
 nl_canary_cmd="$(expand_nl 'first\nsecond\nthird')"
