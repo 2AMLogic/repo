@@ -12100,6 +12100,69 @@ extract_write_targets() {
         }
         return out
     }
+    function mark_esc_sep(s,   d, q, n, i, c, x, g, inq, ci, j, out, SQ, DQ) {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        subst_depth(s, d, q)
+        n = length(s)
+        out = ""
+        inq = ""
+        i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (inq == "") {
+                if ((c == SQ || c == DQ) && !bs_escaped(s, i)) {
+                    ci = 0
+                    for (j = i + 1; j <= n; j++) {
+                        if (substr(s, j, 1) == c && !(c == DQ && bs_escaped(s, j))) { ci = j; break }
+                    }
+                    if (ci > 0) inq = c
+                    out = out c
+                    i++
+                    continue
+                }
+                if (c == "\\") {
+                    x = substr(s, i + 1, 1)
+                    g = (i + 1 < n && substr(s, i + 2, 1) !~ /[ \t\n]/)
+                    if (d[i + 1] == 0 && x == ";") out = out c sprintf("%c", 6) (g ? "s" : "")
+                    else if (d[i + 1] == 0 && x == "&") out = out c sprintf("%c", 6) (g ? "a" : "")
+                    else if (d[i + 1] == 0 && x == "|") out = out c sprintf("%c", 6) (g ? "p" : "")
+                    else out = out c x
+                    i += 2
+                    continue
+                }
+                out = out c
+                i++
+                continue
+            }
+            if (c == inq && !(inq == DQ && bs_escaped(s, i))) inq = ""
+            out = out c
+            i++
+        }
+        return out
+    }
+    function reattach_targets(   j, skip, mt, lt, k, rest, t) {
+        skip = 0
+        for (j = 1; j <= m; j++) {
+            if (toks[j] == "") continue
+            if (skip) { skip = 0; continue }
+            mt = mtoks[j]
+            lt = ltoks[j]
+            if (mt ~ /^[0-9]*>>?/ || lt ~ /^[0-9]*</) {
+                if (mt ~ /^[0-9]*>>?$/ || lt ~ /^[0-9]*(<|<<-?|<<<)$/) skip = 1
+                continue
+            }
+            t = toks[j]
+            k = index(lt, "<")
+            if (k > 0) {
+                rest = substr(lt, k)
+                if (rest ~ /(<|<<-?|<<<)$/) skip = 1
+                t = substr(t, 1, k - 1)
+            }
+            if (t == "" || t ~ /^-/) continue
+            print curcwd SEP resolve_var(t)
+        }
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
@@ -12150,11 +12213,13 @@ extract_write_targets() {
             varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
         }
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        esc_idiom = ""; esc_own = ""
         q_head++
 
         delete ps_owned
         ps_before = q_tail
         out_buf = extract_proc_subst(cur_buf, ps_owned)
+        out_buf = mark_esc_sep(out_buf)
         has_ps = (q_tail > ps_before)
 
         # Quote-aware segmentation (#3755), plus the FIRST command of every
@@ -12178,6 +12243,10 @@ extract_write_targets() {
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
         qbuf = qsplit(out_buf)
+        gsub(sprintf("%c", 6) "s", "\n" sprintf("%c", 5) "E;", qbuf)
+        gsub(sprintf("%c", 6) "a", "\n" sprintf("%c", 5) "E\\&", qbuf)
+        gsub(sprintf("%c", 6) "p", "\n" sprintf("%c", 5) "E|", qbuf)
+        gsub(sprintf("%c", 6), "\n" sprintf("%c", 5) "E", qbuf)
         hbuf = subst_heads(out_buf, HSEP)
 
         delete seg_ps
@@ -12264,6 +12333,9 @@ extract_write_targets() {
             lsegs[i] = flow_unmark(lsegs[i])
         }
         for (i = 1; i <= n; i++) {
+            if (SK[i] == "E") { if (SK[i - 1] != "E" && esc_own != "") esc_idiom = esc_own }
+            else esc_idiom = ""
+            if (SK[i] != "R") esc_own = ""
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
@@ -12368,6 +12440,7 @@ extract_write_targets() {
             # Every remaining `<` has the same index in toks[j].
             lseg = substr(lsegs[i], stripped + 1)
             nltoks = split(lseg, ltoks, /[ \t]+/)
+            if (SK[i] == "E" && esc_idiom != "") reattach_targets()
 
             # COMMAND-WORD RECOGNITION (repo#600): the shared static
             # recognizer (_CDWORD_AWK) replaces the old literal
@@ -12693,6 +12766,7 @@ extract_write_targets() {
             }
 
             if (toks[1] == "tee") {
+                esc_own = "tee"
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
@@ -12727,10 +12801,12 @@ extract_write_targets() {
                     nfargs[++nf] = arg
                 }
                 if (has_i) {
+                    esc_own = "sed"
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
+                esc_own = toks[1]
                 nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
@@ -12742,6 +12818,7 @@ extract_write_targets() {
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
             } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
+                esc_own = toks[1]
                 creator_targets(toks[1])
             }
 

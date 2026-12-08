@@ -5848,6 +5848,93 @@ assert_allow "issue #932: tee with adjacent input redirections writes only stdou
 assert_allow "issue #932: tee with an attached second input redirection allows" \
     "tee<first.txt<$WTC_WT/second.txt" "$WTC_WT"
 
+assert_deny_tag "issue #1177: touch with an escaped ';' before the main-checkout operand denies" \
+    "touch /tmp/a \\; $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: mkdir -p with an escaped ';' before the main-checkout operand denies" \
+    "mkdir -p /tmp/d \\; $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: tee with an escaped ';' before the main-checkout operand denies" \
+    "echo x | tee /tmp/o \\; $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: cp with an escaped '|' before the main-checkout destination denies" \
+    "cp /tmp/s \\| $WTC_MAIN/" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: mv with an escaped ';' before the main-checkout destination denies" \
+    "mv /tmp/s \\; $WTC_MAIN/" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: ln -s with an escaped ';' before the main-checkout destination denies" \
+    "ln -s /tmp/s \\; $WTC_MAIN/" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: install with an escaped ';' before the main-checkout destination denies" \
+    "install /tmp/s /tmp/d \\; $WTC_MAIN/" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: install -d with an escaped ';' before the main-checkout operand denies" \
+    "install -d /tmp/x \\; $WTC_MAIN/y" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: an escaped '&' before the main-checkout operand denies" \
+    "touch /tmp/a \\& $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: a quoted main-checkout operand after an escaped ';' denies" \
+    "touch /tmp/a \\; \"$WTC_MAIN/f\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: an option and its value in the tail do not hide the operand" \
+    "mkdir -p /tmp/d \\; -m 755 $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: every tail operand is judged, not only the last (cp -t in the tail)" \
+    "cp /tmp/s \\; -t $WTC_MAIN/" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: the idiom stays pending across chained escaped separators" \
+    "touch a \\; -v \\; $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: a sudo prefix is stripped before the idiom is read" \
+    "sudo touch /tmp/a \\; $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: an assignment prefix is stripped before the idiom is read" \
+    "FOO=1 tee /tmp/o \\; $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: sed -i with an escaped ';' before a main-checkout file denies" \
+    "sed -i s/a/b/ /tmp/o \\; $WTC_MAIN/existing" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: a tail that only looks like a cd is still an operand of the idiom" \
+    "touch a \\; cd $WTC_MAIN/x" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177: a heredoc opener after the operand does not hide it" \
+    "touch /tmp/a \\; $WTC_MAIN/f <<'EOF'${_NL932}body${_NL932}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177 control: an unescaped ';' before a touch into the main checkout still denies" \
+    "touch /tmp/a ; touch $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177 control: a quoted ';' operand before a main-checkout operand still denies" \
+    "touch /tmp/a ';' $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177 control: an escaped '|' before a command word keeps its deny (#1152)" \
+    "echo a \\| touch $WTC_MAIN/b" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1177 control: an escaped ';' before a command word keeps its deny (#1152)" \
+    "echo a \\; touch $WTC_MAIN/b" "$WTC_WT" "worktree-write-confinement"
+assert_allow "issue #1177 control: an escaped ';' between two /tmp touch operands allows" \
+    "touch /tmp/a \\; /tmp/b" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' between two worktree touch operands allows" \
+    "touch $WTC_WT/a1177 \\; $WTC_WT/b1177" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' between two worktree-relative operands allows" \
+    "touch a1177 \\; b1177" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped '|' after a /tmp cp destination allows" \
+    "cp /tmp/s /tmp/d1177/ \\| /tmp/e1177" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' after a /tmp tee operand allows" \
+    "echo x | tee /tmp/o1177 \\; /tmp/p1177" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' between a worktree and a /tmp operand allows" \
+    "touch $WTC_WT/a1177 \\; /tmp/b1177" "$WTC_WT"
+assert_allow "issue #1177 control: a relative write after cd to /tmp with an escaped ';' allows" \
+    "cd /tmp && touch a \\; b" "$WTC_WT"
+assert_allow "issue #1177 control: an option-looking tail token is not a destination" \
+    "touch -- a \\; -x" "$WTC_WT"
+assert_allow "issue #1177 control: find -exec's escaped ';' carries no operands" \
+    "find . -name x -exec touch {} \\;" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' inside single quotes stays quoted data" \
+    "echo 'a \\; touch $WTC_MAIN/x'" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' inside double quotes stays quoted data" \
+    "echo \"a \\; touch $WTC_MAIN/x\"" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' inside awk program text stays data" \
+    "awk 'BEGIN{print \"a\\;b\"}' > $WTC_WT/f1177" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' inside a heredoc body stays data" \
+    "cat <<EOF${_NL932}touch a \\; $WTC_MAIN/f${_NL932}EOF" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' inside a commit message stays data" \
+    "git commit -m \"fix \\; thing\" && cp /tmp/s $WTC_WT/x" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped backslash before a real ';' does not re-attach the tail" \
+    "touch /tmp/a \\\\; $WTC_MAIN/f" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped backslash before a real '|' does not re-attach the tail" \
+    "cp /tmp/s \\\\| $WTC_MAIN/" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' glued to the operand keeps it one relative word" \
+    "touch /tmp/a \\;$WTC_MAIN/f" "$WTC_WT"
+assert_allow "issue #1177 control: an input redirection from the main checkout in the tail allows" \
+    "tee /tmp/o \\; < $WTC_MAIN/in" "$WTC_WT"
+assert_allow "issue #1177 control: a write idiom inside an echo tail claims no further tail" \
+    "echo hi \\; touch a \\; $WTC_MAIN/f" "$WTC_WT"
+assert_allow "issue #1177 control: an escaped ';' with no write idiom in front allows" \
+    "echo hi \\; $WTC_MAIN/f" "$WTC_WT"
+assert_allow "issue #1177 control: a real separator after an escaped one ends the idiom" \
+    "touch /tmp/a \\;; $WTC_MAIN/cmd" "$WTC_WT"
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)
