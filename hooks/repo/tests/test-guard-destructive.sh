@@ -5229,6 +5229,44 @@ for _c604 in "$WTC_MAIN" "$WTC_WT"; do
     assert_allow "write-confinement (#604, cwd=$_w604): absolute write after unknown cwd into /tmp" \
         'cd -x; echo hi > /tmp/ok.log' "$_c604"
 done
+
+# repo#1074: bash reads no cd option after the directory operand -- `cd DIR
+# -L`, `cd DIR -P` and `cd DIR --` are all `cd: too many arguments` (exit 1,
+# cwd unchanged) exactly like an ordinary second operand. cd_operand() kept
+# recognising the option tokens there and skipped them, so the cd counted as a
+# proven change into <wt> and a `;`-chained relative write -- which really
+# lands in the pre-cd cwd -- was judged against the worktree and allowed.
+# Option recognition is now limited to the prefix before the first operand,
+# so every trailing token is an extra argument and the cwd is unknown.
+_U1074="worktree-write-confinement-unknown-cwd"
+_NL1074=$'\n'
+for _c1074 in "$WTC_MAIN" "$WTC_WT"; do
+    _w1074="main"; [[ "$_c1074" == "$WTC_WT" ]] && _w1074="worktree"
+    for _tok in -L -P -- extra -LP; do
+        for _sep in '; ' "$_NL1074"; do
+            _sn1074="${_sep//$'\n'/<newline>}"
+            assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> $_tok${_sn1074}relative redirect" \
+                "cd $WTC_WT $_tok${_sep}echo hi > out.log" "$_c1074" "$_U1074"
+        done
+    done
+    # A quoted trailing option was already unprovable as a non-literal one;
+    # pinned so both rules keep the same verdict.
+    assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> quoted '-L'; relative redirect" \
+        "cd $WTC_WT '-L'; echo hi > out.log" "$_c1074" "$_U1074"
+    # Controls: a leading option or an explicit leading terminator still
+    # proves the change into <wt>, so the relative write lands there.
+    for _sp in "cd -L" "cd -P" "cd -LP" "cd --" "cd -L --" "cd -P --"; do
+        assert_allow "write-confinement (#1074, cwd=$_w1074): $_sp <wt>; relative write" \
+            "$_sp $WTC_WT; echo hi > out.log" "$_c1074"
+    done
+    # Sticky like any other unknown cwd: a later relative cd does not
+    # recover it, an absolute one does.
+    assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> -L; cd sub stays unknown" \
+        "cd $WTC_WT -L; cd sub && echo hi > out.log" "$_c1074" "$_U1074"
+    assert_allow "write-confinement (#1074, cwd=$_w1074): cd <wt> -L; absolute cd recovers" \
+        "cd $WTC_WT -L; cd /tmp; echo hi > out.log" "$_c1074"
+done
+unset _U1074 _NL1074 _c1074 _w1074 _tok _sep _sn1074 _sp
 echo ""
 
 # Statically provable spellings are tracked exactly like the literal word, in
@@ -11901,6 +11939,8 @@ _wtc1023_check "#1023: a quoted (( inside a substitution on the opener line does
 # Probe the production reader directly. Each line before the last establishes
 # shell context. The last << on the final line is the candidate under test.
 _wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+# mask_heredoc_bodies_selective() calls bs_escaped() from _ESCAPE_AWK (#1080).
+_wtc1023_escape=$(sed -n "/^_ESCAPE_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
 _wtc1023_read() { # description, input, expected delimiter, expected quote flag
     local actual expected="$3|$4" status=0
     actual=$(printf '%s\n' "$2" | awk "$_wtc1023_reader"'
@@ -11964,7 +12004,7 @@ _wtc1023_read 'punctuated delimiter inside a quoted substitution' 'echo "$(cat <
 # Compare the full text from both maskers, including the opener and terminator.
 _wtc1023_masks() { # description, input, expected masked input
     local status=0
-    printf '%s\n' "$2" | WTC_EXPECTED="$3" awk "$_wtc1023_reader"'
+    printf '%s\n' "$2" | WTC_EXPECTED="$3" awk "$_wtc1023_escape$_wtc1023_reader"'
         { s = s (NR > 1 ? "\n" : "") $0 }
         END {
             generic = mask_heredoc_bodies(s)
