@@ -5543,6 +5543,144 @@ assert_deny_tag 'write-confinement (#293): root-unknown shape still fails closed
 assert_deny_tag 'write-confinement (#293): unknown-directory-component shape still fails closed (#4921)' \
     'echo x > ./$A/evil.sh' "$WTC_WT" "worktree-write-confinement-unresolved-var"
 
+# ---- (e2) repo#1079: the `cd`-argument classifier tracks quoting PER SHELL ----
+# ---- LEVEL. extract_write_targets() classifies a tracked `cd` argument (and
+# ---- resolve_stash_cwd() a `-C` / --git-dir / --work-tree operand) as
+# ---- absolute through the awk function strip_cd_quoting(). It walked the
+# ---- token flat, so `"/tmp/d $(echo "it's")"` -- ONE closed double-quoted
+# ---- word whose substitution holds a nested double-quoted string -- read as
+# ---- unterminated, fell back to the RAW token, and that token starts with
+# ---- `"` rather than `/`: an absolute cd classed RELATIVE and joined onto
+# ---- the tracked cwd, a directory inside the acting checkout. The
+# ---- end-to-end row only reaches this code once the #1028 masking fix
+# ---- (#1052) stops hiding the write altogether, so the classification is
+# ---- asserted where it is made: on the classifier itself, then through
+# ---- resolve_stash_cwd(), a real caller whose first output line (the
+# ---- effective cwd) is built from it. ----
+_cdq_src=$(mktemp)
+sed -n "/^_ESCAPE_AWK='/,/^'\$/p;/^_CDQUOTE_AWK='/,/^'\$/p" "$GUARD" > "$_cdq_src"
+# shellcheck source=/dev/null
+source "$_cdq_src"
+rm -f "$_cdq_src"
+_cdq_check() {
+    # $1 description, $2 raw cd argument, $3 expected "<abs|rel> <stripped|kept>":
+    # `kept` is the fallback contract (the token came back UNCHANGED while
+    # holding a quote character), `stripped` everything else.
+    local tok="$2" want="$3" got cls
+    TOTAL=$((TOTAL + 1))
+    if [[ -z "${_CDQUOTE_AWK:-}" ]]; then
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: write-confinement (#1079): cd classifier: $1 (awk source not extracted from the guard)"
+        return
+    fi
+    got=$(printf '%s\n' "$tok" | awk "$_ESCAPE_AWK""$_CDQUOTE_AWK"'{ print strip_cd_quoting($0) }') || true
+    if [[ -z "$got" && -n "$tok" ]]; then cls="error"
+    else
+        [[ "$got" == /* ]] && cls="abs" || cls="rel"
+        if [[ "$got" == "$tok" && ( "$tok" == *'"'* || "$tok" == *"'"* ) ]]; then cls="$cls kept"; else cls="$cls stripped"; fi
+    fi
+    if [[ "$cls" == "$want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#1079): cd classifier: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#1079): cd classifier: $1"
+        echo -e "       Argument: $tok"
+        echo -e "       Expected: $want"
+        echo -e "       Got:      $cls (returned: $got)"
+    fi
+}
+_cdq_check 'the issue shape, a quoted absolute cd holding $(echo "it'"'"'s"), classifies absolute' \
+    $'"/tmp/d $(echo "it\'s")"' "abs stripped"
+_cdq_check 'the same argument, partially quoted on top of it' \
+    $'"/tmp/d $(echo "it\'s")"/sub' "abs stripped"
+_cdq_check 'the backtick spelling of the substitution' \
+    $'"/tmp/d `echo "it\'s"`"' "abs stripped"
+_cdq_check 'quote state resumes at each of two nested closes' \
+    $'"/tmp/d $(echo "$(echo "it\'s")")"' "abs stripped"
+_cdq_check 'a paren inside the substitution own double quotes is data' \
+    $'"/tmp/d $(echo "(")"' "abs stripped"
+_cdq_check 'a paren inside the substitution own single quotes is data' \
+    $'"/tmp/d $(echo \')\')"' "abs stripped"
+_cdq_check 'a backslash-escaped quote neither opens nor closes a span' \
+    $'"/tmp/a\\"b"' "abs stripped"
+_cdq_check 'an escaped backtick does not open a body' \
+    $'"/tmp/a \\`b"' "abs stripped"
+_cdq_check 'an escaped \$-paren does not open a body' \
+    $'"/tmp/a \\$(y"' "abs stripped"
+_cdq_check 'a shielded backtick inside the body own single quotes is data' \
+    $'"/tmp/`echo \'a\\`b\'`"' "abs stripped"
+_cdq_check 'a token cut inside a substitution is classified by its quote-removed text' \
+    $'"/tmp/d $(echo "$(echo' "abs stripped"
+# Safety floor: a quote left OPEN at the innermost level still returns the RAW
+# token, so it can only keep the relative (cwd-joined) classification.
+_cdq_check 'a quote left open inside the substitution keeps the raw fallback' \
+    $'"/tmp/d $(echo "it\'s' "rel kept"
+_cdq_check 'a closing paren inside the substitution own open quote does not close it' \
+    $'"/tmp/d $(echo "it\'s)' "rel kept"
+_cdq_check 'a quote left open at the outer level keeps the raw fallback' \
+    '"/tmp/d' "rel kept"
+# The verdict does not depend on WHERE the absolute path leads: a main-checkout
+# path with the same nesting classifies absolute too -- that is the
+# classification the worktree-write-confinement deny is reached through.
+_cdq_check "a main-checkout path with the same nesting classifies absolute" \
+    "\"$WTC_MAIN/a \$(echo \"it's\") b\"" "abs stripped"
+# Relative stays relative.
+_cdq_check 'a relative word holding the same substitution stays relative' \
+    $'"$(echo "it\'s")"' "rel stripped"
+_cdq_check 'an unassigned $A stays relative (the fresh-root shape fails closed downstream)' \
+    '"$A"' "rel stripped"
+_cdq_check 'an unassigned $A with a suffix stays relative' \
+    '"$A/x"' "rel stripped"
+# Controls from #5363 and the #4933 strip it replaced: still absolute.
+_cdq_check '#5363: a fully single-quoted absolute argument' \
+    "'$WTC_MAIN'" "abs stripped"
+_cdq_check '#5363: a fully double-quoted absolute argument' \
+    "\"$WTC_WT\"" "abs stripped"
+_cdq_check '#5363: a partially quoted absolute argument' \
+    "'$WTC_MAIN/.loom/worktrees'/issue-1" "abs stripped"
+_cdq_check 'control: an unquoted absolute argument is returned as is' \
+    "$WTC_WT" "abs stripped"
+# Documented boundary, not a level of its own yet (#1078): the parameter
+# default is scanned with the enclosing state, as the flat walk scanned it.
+_cdq_check 'a ${X:-"it'"'"'s"} default is not a level of its own (#1078) and keeps the raw fallback' \
+    $'"/tmp/${X:-"it\'s"}"' "rel kept"
+unset _CDQUOTE_AWK _ESCAPE_AWK
+
+# The same classification as a REAL caller threads it: resolve_stash_cwd()
+# prints the effective cwd on its first line -- the RAW argument once it is
+# classed absolute, the argument joined onto the tracked cwd when relative.
+# Only the `cd` spelling is exercisable here: the whitespace-masking pass that
+# precedes token splitting still walks quoting flat (#1028), so for this
+# shape a `-C` operand swallows the rest of the segment and the blank before
+# `&&` is glued onto the cd argument -- trailing blanks are trimmed below for
+# that reason, and they take no part in the absolute/relative decision.
+_cdq_rsc=$(mktemp)
+sed -n "/^_ESCAPE_AWK='/,/^'\$/p;/^_HASLIVESUBST_AWK='/,/^'\$/p;/^_QSPLIT_AWK='/,/^'\$/p;/^_CDEXPAND_AWK='/,/^'\$/p;/^_CDQUOTE_AWK='/,/^'\$/p;/^_CDWORD_AWK='/,/^'\$/p;/^_MASKWS_AWK='/,/^'\$/p;/^resolve_stash_cwd() {$/,/^}$/p" "$GUARD" > "$_cdq_rsc"
+_cdq_nl='
+'
+_cdq_rsc_check() {
+    # $1 description, $2 command, $3 expected effective-cwd line
+    local out got
+    TOTAL=$((TOTAL + 1))
+    # shellcheck source=/dev/null
+    out=$(source "$_cdq_rsc"; HOME=/nonexistent-1079 resolve_stash_cwd "$2" /start/1079) || true
+    got="${out%%"$_cdq_nl"*}"
+    while [[ "$got" == *" " ]]; do got=${got% }; done
+    if [[ -n "$got" && "$got" == "$3" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#1079): resolve_stash_cwd cwd line: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#1079): resolve_stash_cwd cwd line: $1"
+        echo -e "       Command:  $2"
+        echo -e "       Expected: $3"
+        echo -e "       Got:      $got"
+    fi
+}
+_cdq_rsc_check 'a nested-quoted absolute cd threads the RAW argument through as the effective cwd' \
+    $'cd "/tmp/d $(echo "it\'s")" && git stash pop' $'"/tmp/d $(echo "it\'s")"'
+_cdq_rsc_check 'an unassigned $A cd argument is still joined onto the tracked cwd (fails closed)' \
+    'cd "$A" && git stash pop' '/start/1079/"$A"'
+rm -f "$_cdq_rsc"
+unset _cdq_src _cdq_rsc _cdq_nl
+
 # ---- (f) The `cd <literal>` + $VAR-free relative write shape, in both
 # ---- quoted and unquoted spellings, resolves through the existing
 # ---- cd-tracking and stays confined. ----

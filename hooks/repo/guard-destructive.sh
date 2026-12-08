@@ -8270,31 +8270,112 @@ function expand_cd_arg(tok, home) {
 # share code with) the shell layer's _scan_token_quoting() used by
 # strip_target_quoting() for the write-TARGET side (#4926) -- that scanner is
 # unreachable from here because this decision is made entirely inside awk,
-# before the shell layer ever sees a token. Backslash-escapes and `$` are
-# deliberately left untouched (out of scope for a leading-`/` classification
-# test, and the existing unresolved-`$` detector downstream,
-# mark_expandable_dollars()/#4921, still needs the RAW curcwd this function
-# never touches).
+# before the shell layer ever sees a token.
+#
+# QUOTING IS TRACKED PER SHELL LEVEL (repo#1079) -- the same rule as
+# _scan_token_quoting() (repo#1049), decided on rather than documented as a
+# divergence so the two scanners cannot disagree about where a word's quotes
+# end. bash parses the body of a command substitution -- `$( … )` or `` ` … ``
+# -- as a command of its own, so a quote inside it opens and closes
+# independently of the enclosing word, and the enclosing quote state resumes
+# when the substitution closes:
+#
+#   "/tmp/d $(echo "it's")"    ONE closed double-quoted word; bash cds to
+#                              /tmp/d it's -- the apostrophe is data inside
+#                              the substitution's own "…"
+#
+# A flat walk read the inner `"` as closing the outer span and the apostrophe
+# as opening a single-quoted run that never closes. It reported an
+# unterminated quote, this function returned the RAW token, and because that
+# token starts with `"` rather than `/` an ABSOLUTE cd argument was classed
+# RELATIVE and joined onto the tracked cwd (`<cwd>/"/tmp/d $(echo "it's")"`),
+# a directory the command never reaches -- under extract_write_targets() a
+# location inside the acting checkout, so a /tmp write through that cd is
+# denied: a false deny that only shows once the #1028 masking fix stops
+# hiding the write altogether.
+#
+# Entering a substitution pushes the enclosing level's quote flags, paren
+# depth and backtick flag (one frame each; `top` is the stack height) and the
+# body starts with a clean state; its closing delimiter pops the frame. `pd`
+# is the paren depth of the innermost open `$( … )`: a paren counts only
+# there, and only outside quotes at that level. Inside a backtick body
+# (`bt`) the closing backtick is found with a RAW scan -- a backtick ends the
+# body even where the body's own quotes are open, and a backslash before it
+# keeps it from ending the body; a backslash before `$`, `\` or `"` shields
+# that character and is otherwise kept.
+#
+# A backslash outside a single-quoted span escapes the NEXT character for
+# this tracking, as in the shell scanner: an escaped quote neither opens nor
+# closes a span (`"/tmp/a\"b"` is one closed word), and `\$(` / `` \` `` do
+# not open a body. The backslash itself stays in the returned text (below).
+#
+# Deliberately the same narrowness as the shell scanner, and fail-closed
+# where it is static:
+#   - a quote still OPEN at the INNERMOST level returns the token UNCHANGED
+#     (the fallback contract below). A frame still on the stack does not:
+#     the token was cut inside a substitution, and the quote-removed text
+#     classifies its literal root more truly than the raw token, which a
+#     leading quote makes look relative;
+#   - `$( … )` closes at the first unquoted `)` of its own depth, so a `case`
+#     pattern's `)` can end a body early (where a substitution really ends is
+#     #942 / #967's question);
+#   - ANSI-C `$'…'` is not recognised (#966) and `${ … }` is not a level of
+#     its own (#1078); both are scanned as the flat walk scanned them.
+#
+# `$` and backslashes are deliberately left untouched in the RETURNED text
+# (out of scope for a leading-`/` classification test, and the existing
+# unresolved-`$` detector downstream, mark_expandable_dollars()/#4921, still
+# needs the RAW curcwd this function never touches).
 #
 # Returns the token UNCHANGED whenever a quote is left open at end-of-token
-# (in_s or in_d still true) -- an unbalanced/unterminated quote can therefore
-# only ever KEEP today's classification, never flip a relative-looking token
-# into an absolute one it never proved (same fallback contract as
-# strip_target_quoting()/#4926 and the #4933 leading/trailing strip it
-# replaces here).
+# at the innermost level (in_s or in_d still true) -- an unbalanced/
+# unterminated quote can therefore only ever KEEP today's classification,
+# never flip a relative-looking token into an absolute one it never proved
+# (same fallback contract as strip_target_quoting()/#4926 and the #4933
+# leading/trailing strip it replaces here). Conversely, whenever the returned
+# text does start with `/` so does the word bash hands to cd: the token then
+# opens with a quote character immediately followed by `/`.
 # =============================================================================
 _CDQUOTE_AWK='
-function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
+function strip_cd_quoting(tok,   out, n, i, c, nc, in_s, in_d, pd, bt, top, fs, fd, fp, fb, sq, dq) {
     sq = sprintf("%c", 39)
     dq = sprintf("%c", 34)
     out = ""
     n = length(tok)
     in_s = 0
     in_d = 0
+    pd = 0
+    bt = 0
+    top = 0
     for (i = 1; i <= n; i++) {
         c = substr(tok, i, 1)
+        nc = substr(tok, i + 1, 1)
+        # Raw scan of a backtick body, ahead of the single-quote branch: the
+        # closing backtick is found whatever the body own quotes hold. A
+        # backslash before a backtick keeps that backtick from ending the
+        # body (both are data); before $, backslash or double quote it only
+        # shields the next character, which the loop then reads by the
+        # ordinary rules below.
+        if (bt && c == "\\") {
+            if (nc == "`") { out = out c nc; i++; continue }
+            if (nc == "$" || nc == "\\" || nc == dq) { out = out c; continue }
+        }
+        # The closing backtick: resume the enclosing level.
+        if (bt && c == "`") {
+            top--
+            in_s = fs[top] + 0; in_d = fd[top] + 0; pd = fp[top] + 0; bt = fb[top] + 0
+            out = out c
+            continue
+        }
         if (in_s) {
             if (c == sq) { in_s = 0 } else { out = out c }
+            continue
+        }
+        # A backslash escapes the NEXT character, kept verbatim as well (a
+        # trailing backslash is copied alone).
+        if (c == "\\") {
+            out = out c
+            if (i < n) { out = out nc; i++ }
             continue
         }
         if (c == sq) {
@@ -8303,6 +8384,40 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
         }
         if (c == dq) {
             if (in_d) { in_d = 0 } else { in_d = 1 }
+            continue
+        }
+        # `$( ... )`: the body is parsed with a quote state of its own.
+        if (c == "$" && nc == "(") {
+            fs[top] = in_s; fd[top] = in_d; fp[top] = pd; fb[top] = bt
+            top++
+            in_s = 0; in_d = 0; pd = 1; bt = 0
+            out = out c nc
+            i++
+            continue
+        }
+        # Old-style command substitution: same independent quote state.
+        if (c == "`") {
+            fs[top] = in_s; fd[top] = in_d; fp[top] = pd; fb[top] = bt
+            top++
+            in_s = 0; in_d = 0; pd = 0; bt = 1
+            out = out c
+            continue
+        }
+        if (c == "(") {
+            # A paren inside this level own double quotes is data.
+            if (!in_d && pd > 0) pd++
+            out = out c
+            continue
+        }
+        if (c == ")") {
+            if (!in_d && pd == 1 && top > 0) {
+                # Closes the innermost `$( ... )`: resume the enclosing state.
+                top--
+                in_s = fs[top] + 0; in_d = fd[top] + 0; pd = fp[top] + 0; bt = fb[top] + 0
+            } else if (!in_d && pd > 1) {
+                pd--
+            }
+            out = out c
             continue
         }
         out = out c
