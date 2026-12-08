@@ -135,10 +135,12 @@ For each qualifying run, in this order:
 2. **Read the run's recorded disposition, then record on the incident tracker,
    before the request.** The tracker is #1135 while it exists; look it up by
    number, since a title search misses it (it returned `[]` while #1135 was
-   `OPEN`). If it is closed, comment on its successor, linked from it. File a new
-   one only when the number resolves to nothing and no link leads on. Search by
-   title is not the lookup, and a second tracker splits the refusal history that
-   enforces the retry limit. Before any request, find this run id on the tracker:
+   `OPEN`). If it is closed, comment on its successor, linked from it. If it is
+   closed and no comment on it links a successor, or the number resolves to
+   nothing, file a new tracker, then comment the new number on #1135 (when that
+   number resolves) so later passes find it from the number they already have.
+   Search by title is not the lookup, and a second tracker splits the refusal
+   history that enforces the retry limit. Before any request, find this run id on the tracker:
    a recorded request or refusal sets the budget (step 4.4).
 
    ```bash
