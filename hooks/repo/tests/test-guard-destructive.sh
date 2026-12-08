@@ -7142,6 +7142,165 @@ if [[ -n "$PM548_MAIN" && "$PM548_MAIN" != "/" && -d "$PM548_MAIN" ]]; then
     rm -rf "$PM548_MAIN"
 fi
 
+# =========================================================================
+echo -e "${YELLOW}--- #1075: a quoted blank inside a command word no longer hides a write ---${NC}"
+# =========================================================================
+#
+# strip_datasink_literals() read the command word as "a run of bytes up to the
+# next blank", with no notion of quoting. A word that CONTAINS a quoted blank
+# (`"$(echo true)"`, `x" ; echo "`, `` "`echo true`" ``, `$(true)" ; echo "`)
+# was therefore cut in two: the opening quote went into the truncated token and
+# the orphaned closing quote was handed to the argument walk as a phantom
+# OPENER. Every later span shifted by one, so the text inside `" ; echo "` was
+# read as live shell syntax and ITS closing quote opened a phantom echo span
+# that blanked ` && cp /tmp/src.txt ` — the write target extract_write_targets()
+# should have judged. From a managed worktree, a cp into the main checkout
+# ALLOWED where bash really performs it.
+#
+# Sibling of #548/#539 but a DISTINCT site: those fixed the quote-pairing
+# SCANS (an escaped quote, a quoted `)`); this one is the command-word READER,
+# which had no quote state at all. The reader now consumes the whole shell word
+# (word_end()) before classifying it, so a quote that belongs to the command
+# word is never left behind.
+#
+# Every deny below is paired: the same prefix aimed INSIDE the acting worktree
+# allows (AC 2), and the decision tag is asserted alongside the decision so a
+# deny from an unrelated rule cannot satisfy the confinement criterion (AC 1).
+read -r WTC1075_MAIN WTC1075_WT <<< "$(make_wt_confinement_repo)"
+
+# ---- (a) The eight reported rows. ALL allowed before the fix.
+assert_deny_tag "#1075: a double-quoted \$( ) word with a blank, then a cp into main denies" \
+    "\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: ...with printf as the phantom sink word denies" \
+    "\"\$(echo true)\" \" ; printf \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: a double-quoted backtick word with a blank denies" \
+    "\"\`echo true\`\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: a bare byte glued onto the quoted word denies" \
+    "x\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the word after a leading \`true;\` denies" \
+    "true; \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the word behind a bare sudo wrapper denies" \
+    "sudo \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: a quoted span mid-word with NO substitution denies" \
+    "x\" ; echo \" ; cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: an unquoted \$( ) followed by a quoted span denies" \
+    "\$(true)\" ; echo \" ; cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+# A ninth shape of the same family: the truncated word glued to a redirect.
+assert_deny_tag "#1075: a glued redirect after the truncated word denies" \
+    "echo>x\" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+# The report's two controls denied BEFORE the fix too — their first word holds
+# no blank, so the old reader happened to stop at the true word boundary. They
+# must keep denying: the fix narrows nothing here.
+assert_deny_tag "#1075 (control): a double-quoted word with NO blank still denies" \
+    "\"true\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075 (control): a single-quoted word with NO blank still denies" \
+    "'a' \" ; echo \" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+
+# Every row is a shape bash really parses (the guard then denies a real,
+# executable write; it is not passing on a syntax error).
+for _q1075_shape in \
+    "\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "\"\$(echo true)\" \" ; printf \" && cp /tmp/src.txt \"/dev/null\"" \
+    "\"\`echo true\`\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "x\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "true; \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "sudo \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"/dev/null\"" \
+    "x\" ; echo \" ; cp /tmp/src.txt \"/dev/null\"" \
+    "\$(true)\" ; echo \" ; cp /tmp/src.txt \"/dev/null\"" \
+    "echo>x\" ; echo \" && cp /tmp/src.txt \"/dev/null\""; do
+    assert_shell_accepts "#1075: the shape is real bash: $_q1075_shape" "$_q1075_shape"
+done
+
+# ---- (b) Every write idiom behind the same prefix, not only cp.
+assert_deny_tag "#1075: the quoted-blank word then a > into main denies" \
+    "\"\$(echo true)\" \" ; echo \" && echo x > \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the quoted-blank word then tee into main denies" \
+    "\"\$(echo true)\" \" ; echo \" && tee \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the quoted-blank word then mv into main denies" \
+    "\"\$(echo true)\" \" ; echo \" && mv /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+assert_deny_tag "#1075: the quoted-blank word then sed -i on main denies" \
+    "\"\$(echo true)\" \" ; echo \" && sed -i s/a/b/ \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+
+# ---- (c) The ASK tier was blinded too: strip_datasink_literals() also builds
+# ---- the ask working copy (COMMAND_ASK_SCAN), so a force push behind the
+# ---- quoted-blank word ALLOWED where it must ask. The catastrophic tier was
+# ---- NOT blinded — it reads the raw command, not the data-sink copy — and the
+# ---- two deny rows pin that difference so the tiers stay distinguishable.
+assert_ask_env "#1075: a force push behind the quoted-blank word still asks" \
+    "LOOM_FORCE_SCOPE=all" \
+    "\"\$(echo true)\" \" ; echo \" && git push --force origin feature/x; echo \"z\"" "$WTC1075_WT"
+assert_deny "#1075: a catastrophic payload behind the quoted-blank word denies (raw-tier scan, unchanged)" \
+    "\"\$(echo true)\" \" ; echo \" && rm -rf /; echo \"z\"" "$WTC1075_WT"
+assert_deny "#1075: a lifecycle command behind the quoted-blank word denies (raw-tier scan, unchanged)" \
+    "\"\$(echo true)\" \" ; echo \" && halt; echo \"z\"" "$WTC1075_WT"
+
+# ---- (d) No widened deny: the permitted twin. The reported shapes, aimed
+# ---- INSIDE the acting worktree (or at /tmp scratch), are still ALLOWED.
+assert_allow "#1075: the quoted-blank word then a cp INSIDE the worktree is allowed" \
+    "\"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the backtick word then a cp INSIDE the worktree is allowed" \
+    "\"\`echo true\`\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the mid-word quote then a cp INSIDE the worktree is allowed" \
+    "x\" ; echo \" ; cp /tmp/src.txt \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the word behind sudo then a cp INSIDE the worktree is allowed" \
+    "sudo \"\$(echo true)\" \" ; echo \" && cp /tmp/src.txt \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the unquoted \$( ) word then a cp to /tmp scratch is allowed" \
+    "\$(true)\" ; echo \" ; cp /tmp/src.txt \"/tmp/loom-1075-scratch.txt\"" "$WTC1075_WT"
+assert_allow "#1075: the quoted-blank word then a > INSIDE the worktree is allowed" \
+    "\"\$(echo true)\" \" ; echo \" && echo x > \"$WTC1075_WT/ok.sh\"" "$WTC1075_WT"
+assert_allow "#1075: the quoted-blank word with no write idiom at all is allowed" \
+    "\"\$(echo true)\" \" ; echo \"" "$WTC1075_WT"
+
+# ---- (e) No new false positive: a REAL data sink still has its quoted
+# ---- arguments redacted, shell punctuation and all. These are the rows the
+# ---- command-word change must leave untouched — the word is exactly `echo` /
+# ---- `printf`, so the whole quoted value is inert data, exactly as before.
+assert_allow "#1075: echo prose carrying ; | && > is still inert data" \
+    "echo \"a; b | c && d > e\"" "$WTC1075_WT"
+assert_allow "#1075: echo prose quoting a cp idiom is still inert data" \
+    "echo \"cp /tmp/a $WTC1075_MAIN/f; rm -rf /\"" "$WTC1075_WT"
+assert_allow "#1075: printf prose quoting a redirect into main is still inert data" \
+    "printf '%s\n' \"id > $WTC1075_MAIN/e.sh\"" "$WTC1075_WT"
+# ...and the redaction still stops at the value's real close, so a write
+# chained AFTER inert echo data is seen.
+assert_deny_tag "#1075: a real cp after an inert echo value still denies" \
+    "echo \"a b\" && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+# The contrast row. A quoted blank inside an echo ARGUMENT is a different
+# thing from one inside the command WORD: the argument walk already reads that
+# span whole, so the redaction ends at its real close and the `&&` after it
+# stays live — bash runs this cp. It denied before the fix and must keep
+# denying (no over-long word may swallow the boundary that follows it).
+assert_deny_tag "#1075 (contrast): a quoted blank inside an echo ARGUMENT does not extend the redaction" \
+    "echo pre\"a ; echo \"post && cp /tmp/src.txt \"$WTC1075_MAIN/evil.sh\"" "$WTC1075_WT" \
+    "worktree-write-confinement"
+# An OPT-IN query sink (repo#311) is classified by the same reader: its quoted
+# program, shell punctuation and all, is still admitted as inert data.
+assert_allow "#1075: a jq query carrying ; | is still inert data" \
+    "jq -r '.a, .b | select(.x > 1); .c' file.json" "$WTC1075_WT"
+assert_allow "#1075: a grep pattern carrying ; | && is still inert data" \
+    "grep \"a; b | c && d\" file.txt" "$WTC1075_WT"
+
+git -C "$WTC1075_MAIN" worktree remove --force "$WTC1075_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1075_MAIN" && "$WTC1075_MAIN" != "/" && -d "$WTC1075_MAIN" ]]; then
+    rm -rf "$WTC1075_MAIN"
+fi
+
 echo ""
 
 # =========================================================================
