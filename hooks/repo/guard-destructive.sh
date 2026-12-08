@@ -2344,16 +2344,23 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi) {
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
     n = length(s)
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
+    cmt = 0                  # a shell COMMENT is open (read by the QS_CONT walk, repo#1108)
     subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
+    pi = 0
     while (i <= n) {
+        # repo#1108: a comment ends at the next physical newline, wherever the
+        # walk met it (also inside a span it copies verbatim), so the comment
+        # state the QS_CONT walk keeps cannot outlive its line.
+        if (QS_CONT && pi && index(substr(s, pi, i - pi), "\n") > 0) cmt = 0
+        pi = i
         c = substr(s, i, 1)
         # A quote character at a position ALREADY KNOWN to be the closing quote of
         # an open active (command-substitution-bearing) span TERMINATES that span —
@@ -2449,7 +2456,12 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         }
         # Shell line continuation outside an inert quoted span. An escaped
         # backslash is data and leaves the following newline as a boundary.
+        # repo#1108: a QS_CONT walk hands the continuation to
+        # cont_redir_record() when it sits inside an output redirection and
+        # is not inside a comment (a comment ends at that newline even with
+        # the backslash before it).
         if (c == "\\" && substr(s, i + 1, 1) == "\n" && !bs_escaped(s, i)) {
+            if (QS_CONT && !cmt) cont_redir_record(s, n, i)
             i += 2
             continue
         }
@@ -2477,10 +2489,137 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             if (i < n && substr(s, i + 1, 1) == "|") { out = out "\n" (QS_MARK ? sprintf("%c", 5) "O" : ""); i += 2; continue }
             out = out "\n" (QS_MARK ? sprintf("%c", 5) "P" : ""); i++; continue
         }
+        # repo#1108: comment state for the QS_CONT walk. A word-initial
+        # unquoted `#` (the metacharacter set ml_segment() uses) opens a
+        # comment; inside an active span the byte is quoted data. It only
+        # ever SUPPRESSES a cont_redir_record() rewrite, never orders one.
+        if (QS_CONT && acn == 0 && !cmt && c == "#" &&
+            (i == 1 || substr(s, i - 1, 1) ~ /[ \t\n;&|()<>]/)) cmt = 1
         out = out c
         i++
     }
     return out subst_inner(s, sdep, sq)
+}
+# cont_redir_record(s, n, i) — repo#1108. i indexes the backslash of a line
+# continuation qsplit() has just proved UNQUOTED. bash deletes `\`+newline
+# before it tokenizes, so an output redirection can be cut in two:
+#
+#     echo hi>\            ->  echo hi><main>/evil.sh
+#     <main>/evil.sh
+#     echo hi>\            ->  echo hi>&<main>/evil.sh
+#     &<main>/evil.sh
+#     echo hi>&\           ->  echo hi>&<main>/evil.sh
+#     <main>/evil.sh
+#
+# Joined, that text is an operator glued to the word before it (#935) or an
+# `>&word` operator (#943); neither is claimed by the `>`/`>>` scan, and the
+# text subst_heads()/subst_inner() emit for a substitution is never joined at
+# all. The operand went unread and the write allowed. This records the RAW
+# span cont_redir_buf() replaces with a spelling the scan reads on one line:
+#
+#     [>&\<newline>]  and  [>\<newline>&]  ->  " &>"   (`&>` is the operator
+#                                                   `>&`, read attached)
+#     [operator[blanks]\<newline>]        ->  " " operator
+#
+# The second row rewrites an operator that already stands apart as well, to
+# one blank: the tokens the scan reads today, on one line for every text path.
+# Left as written, because bash opens no file there or the scan already reads
+# it: a `>&` with an io number (`2>\`+newline+`&word` is an ambiguous
+# redirect); a `>&` whose word is a descriptor (digits, an optional trailing
+# `-`, or a bare `-`); `>>&` + word, which does not parse (the operator is
+# exactly `>&`); `&` not glued to the joined newline (`> \`+newline+`&word`
+# and `>\`+newline+` &word` are syntax errors); the `&>` operator, already
+# read as written.
+function cont_redir_record(s, n, i,   p, q0, w) {
+    p = i - 1
+    while (p > 0 && (substr(s, p, 1) == " " || substr(s, p, 1) == "\t")) p--
+    if (p < 1) return
+    if (substr(s, p, 1) == "&") {
+        if (p < 2 || substr(s, p - 1, 1) != ">" || bs_escaped(s, p - 1) ||
+            cont_fd_number(s, p - 1)) return
+        # `>>&word` does not parse: the operator is exactly `>&`.
+        if (p >= 3 && substr(s, p - 2, 1) == ">" && !bs_escaped(s, p - 2)) return
+        w = cont_word(s, n, cont_skip_blanks(s, n, i + 2))
+        if (w == "" || cont_is_descriptor(w)) return
+        cont_save(p - 1, i + 1, " &>")
+        return
+    }
+    if (substr(s, p, 1) != ">" || bs_escaped(s, p)) return
+    q0 = p
+    while (q0 > 1 && substr(s, q0 - 1, 1) == ">") q0--
+    if (q0 > 1 && substr(s, q0 - 1, 1) == "&" && !bs_escaped(s, q0 - 1)) return
+    # `>\` + newline + `&`: the `>&` operator, exactly `>&`.
+    if (p == i - 1 && q0 == p && i + 2 <= n && substr(s, i + 2, 1) == "&") {
+        if (cont_fd_number(s, q0)) return
+        w = cont_word(s, n, cont_skip_blanks(s, n, i + 3))
+        if (w == "" || cont_is_descriptor(w)) return
+        cont_save(p, i + 2, " &>")
+        return
+    }
+    cont_save(q0, i + 1, " " substr(s, q0, p - q0 + 1))
+}
+# cont_fd_number(s, q) — a run of digits ends just before q and itself starts
+# at a word boundary: bash reads it as the redirection-s io number.
+function cont_fd_number(s, q,   k) {
+    k = q - 1
+    while (k > 0 && substr(s, k, 1) ~ /^[0-9]$/) k--
+    return (k < q - 1 && (k == 0 || substr(s, k, 1) ~ /[ \t\n;&|()<>]/))
+}
+# cont_skip_blanks(s, n, j) — j advanced past any space or tab.
+function cont_skip_blanks(s, n, j) {
+    while (j <= n && (substr(s, j, 1) == " " || substr(s, j, 1) == "\t")) j++
+    return j
+}
+# cont_word(s, n, j) — the shell word starting at j, cut at the next blank or
+# operator byte.
+function cont_word(s, n, j,   w, ch) {
+    w = ""
+    while (j <= n) {
+        ch = substr(s, j, 1)
+        if (ch == "" || ch ~ /[ \t\n;&|<>()]/) break
+        w = w ch
+        j++
+    }
+    return w
+}
+# cont_is_descriptor(w) — `>&word` duplicates or closes a descriptor instead
+# of opening the file, when word (quotes aside) is a number, a number and a
+# trailing `-`, or `-`.
+function cont_is_descriptor(w,   SQ) {
+    SQ = sprintf("%c", 39)
+    gsub(/"/, "", w)
+    gsub(SQ, "", w)
+    return (w == "-" || w ~ /^[0-9]+-?$/)
+}
+function cont_save(a, b, r) {
+    CR_N++
+    CR_FROM[CR_N] = a; CR_TO[CR_N] = b; CR_REP[CR_N] = r
+}
+# cont_redir_buf(s) — repo#1108. s with every line continuation inside an
+# output redirection replaced by its same-line spelling (cont_redir_record()),
+# or s itself when there is nothing to rewrite. A recording walk of qsplit()
+# locates the continuations, so the decision rests on the quote tracking
+# every other qsplit() consumer already reads and no second lexer is added;
+# qsplit() itself returns what it always did. Only extract_write_targets()
+# calls it, so the ml_segment() parsers and qsplit()s other consumers do not
+# change verdict.
+function cont_redir_buf(s,   saved, k, res, pos) {
+    if (index(s, "\\\n") == 0) return s
+    split("", CR_FROM); split("", CR_TO); split("", CR_REP)
+    CR_N = 0
+    saved = QS_CONT; QS_CONT = 1
+    qsplit(s)
+    QS_CONT = saved
+    if (CR_N == 0) return s
+    res = ""; pos = 1
+    for (k = 1; k <= CR_N; k++) {
+        # A record that starts inside the one before it (the second `>` of
+        # `>\`+newline+`>\`+newline+`word`) was consumed with that one.
+        if (CR_FROM[k] < pos) continue
+        res = res substr(s, pos, CR_FROM[k] - pos) CR_REP[k]
+        pos = CR_TO[k] + 1
+    }
+    return res substr(s, pos)
 }
 '
 
@@ -12198,6 +12337,12 @@ extract_write_targets() {
         ps_before = q_tail
         out_buf = extract_proc_subst(cur_buf, ps_owned)
         has_ps = (q_tail > ps_before)
+        # repo#1108: a line continuation inside an output redirection is
+        # replaced by its same-line spelling before any text path below reads
+        # this buffer — qsplit(), subst_heads() and the process substitution
+        # bodies queued above. A command with no `\`+newline gets its buffer
+        # back untouched.
+        out_buf = cont_redir_buf(out_buf)
 
         # Quote-aware segmentation (#3755), plus the FIRST command of every
         # `$( … )`/backtick substitution as its own appended segment (repo#439).
