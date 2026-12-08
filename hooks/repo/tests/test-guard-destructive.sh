@@ -11767,6 +11767,211 @@ unset _C1108 _TB1108 _NL1108 _T1108 _E1108 _E2_1108 WTC1108_MAIN WTC1108_WT
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1183: a line continuation between '>' and '(' hides a process substitution ---${NC}"
+# =========================================================================
+#
+# bash deletes `\`+newline before it tokenizes, so a process substitution
+# opener can be split across lines:
+#
+#     echo hi >\                   ->  echo hi >(tee <main>/evil.sh)  (runs tee)
+#     (tee <main>/evil.sh)
+#
+# extract_proc_subst() recognised the opener only when `(` directly followed
+# `<`/`>` in the raw text. With the continuation between them the body was
+# never queued as a segment of its own, and the write it made was never
+# scanned. The opener now spans the unquoted line continuations bash deletes.
+#
+# The controls pin what bash keeps apart: a blank between `>` and `(` is a
+# syntax error; `>` + two backslashes + newline + `(` is a redirection to a
+# file named `\` followed by a subshell command, not a process substitution;
+# and inside quotes or a heredoc body nothing runs. A comment ends at its
+# newline even with a backslash before it, so the next line is a live command.
+read -r WTC1183_MAIN WTC1183_WT <<< "$(make_wt_confinement_repo)"
+_C1183=$'\\\n'                  # a line continuation: a backslash, then a newline
+_NL1183=$'\n'                    # a plain newline (a real line break)
+_T1183="worktree-write-confinement"
+_E1183="$WTC1183_MAIN/evil.sh"
+
+# _1183_bash_creates <description> <expected relative paths> <command>
+# Runs <command> with bash in a fresh scratch directory and checks every listed
+# path exists afterwards. A process substitution runs asynchronously, so each
+# is polled for up to a second.
+_1183_bash_creates() {
+    local description="$1" wants="$2" cmd="$3" dir want i st=0
+    dir=$(scratch_dir)
+    (cd "$dir" && bash -c "$cmd" >/dev/null 2>&1) || true
+    for want in $wants; do
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            [[ -e "$dir/$want" ]] && break
+            sleep 0.1
+        done
+        [[ -e "$dir/$want" ]] || st=1
+    done
+    gi_assert "$description" "$st" "bash did not create '$wants' for: $cmd"
+    rm -rf "$dir"
+}
+
+# ---- (a) bash really parses and runs the rows: the denies below guard an
+# ---- executable shape, not text the shell rejects.
+assert_shell_accepts "#1183: bash parses 'echo hi >\' + newline + '(tee <main>/evil.sh)'" \
+    "echo hi >${_C1183}(tee $_E1183)"
+assert_shell_accepts "#1183: bash parses 'echo hi >\' + newline + '(cp /etc/hostname <main>/evil.sh)'" \
+    "echo hi >${_C1183}(cp /etc/hostname $_E1183)"
+assert_shell_accepts "#1183: bash parses 'cat <\' + newline + '(cp /etc/hostname <main>/evil.sh)'" \
+    "cat <${_C1183}(cp /etc/hostname $_E1183)"
+_1183_bash_creates "#1183: bash runs the body of 'echo hi >\' + newline + '(touch probe.sh)'" \
+    "probe.sh" "echo hi >${_C1183}(touch probe.sh)"
+_1183_bash_creates "#1183: bash runs the body of 'cat <\' + newline + '(touch probe.sh)'" \
+    "probe.sh" "cat <${_C1183}(touch probe.sh)"
+_1183_bash_creates "#1183: bash runs the body of 'echo hi >\' + newline + \' + newline + '(touch probe.sh)' (two continuations)" \
+    "probe.sh" "echo hi >${_C1183}${_C1183}(touch probe.sh)"
+
+# ---- (b) The three rows from the issue.
+assert_deny_tag_target "write-confinement (#1183): 'echo hi >\' + newline + '(tee <main>/evil.sh)' denies naming real path" \
+    "echo hi >${_C1183}(tee $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): 'echo hi >\' + newline + '(cp /etc/hostname <main>/evil.sh)' denies naming real path" \
+    "echo hi >${_C1183}(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): 'cat <\' + newline + '(cp /etc/hostname <main>/evil.sh)' denies naming real path" \
+    "cat <${_C1183}(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+
+# ---- (c) The opener split at every spelling bash accepts, and the write
+# ---- made in every place such a body can sit.
+assert_deny_tag_target "write-confinement (#1183): '>' + two continuations + '(tee …)' denies naming real path" \
+    "echo hi >${_C1183}${_C1183}(tee $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): '<' + two continuations + '(cp …)' denies naming real path" \
+    "cat <${_C1183}${_C1183}(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): '2>' + continuation + '(tee …)' denies naming real path" \
+    "echo hi 2>${_C1183}(tee $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): the opener glued to a word, 'x>' + continuation + '(cp …)', denies naming real path" \
+    "ls x>${_C1183}(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): the opener standing apart, 'x >' + continuation + '(cp …)', denies naming real path" \
+    "ls x >${_C1183}(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a redirection inside the body denies naming real path" \
+    "echo hi >${_C1183}(echo x > $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a second continuation inside the body denies naming real path" \
+    "echo hi >${_C1183}(touch ${_C1183}$_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): the command after ';' inside the body denies naming real path" \
+    "echo hi >${_C1183}(echo x; cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a pipeline stage inside the body denies naming real path" \
+    "echo hi >${_C1183}(echo x | tee $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a 'sed -i' inside the body denies naming real path" \
+    "echo hi >${_C1183}(sed -i s/a/b/ $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a 'mkdir' inside the body denies naming <main>/d1183" \
+    "echo hi >${_C1183}(mkdir $WTC1183_MAIN/d1183)" "$WTC1183_WT" "$_T1183" "$WTC1183_MAIN/d1183"
+assert_deny_tag_target "write-confinement (#1183): nested, 'cat <(cat <\' + newline + '(cp …))' denies naming real path" \
+    "cat <(cat <${_C1183}(cp /etc/hostname $_E1183))" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): inside an unquoted '\$( … )' denies naming real path" \
+    "echo \$(cat <${_C1183}(cp /etc/hostname $_E1183))" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): inside a quoted '\$( … )' denies naming real path" \
+    "echo \"\$(cat <${_C1183}(cp /etc/hostname $_E1183))\"" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): inside a quoted backtick substitution denies naming real path" \
+    "echo \`cat <${_C1183}(cp /etc/hostname $_E1183)\`" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): in a pipeline stage, 'cat <' + continuation + '(cp …)' denies naming real path" \
+    "echo x | cat <${_C1183}(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): the second of 'diff <(a) <\' + newline + '(…)' denies naming real path" \
+    "diff <(echo a) <${_C1183}(echo b; cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): after 'cd /tmp' an absolute target inside the body denies naming real path" \
+    "cd /tmp; echo hi >${_C1183}(echo hi > $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): after 'cd <main>' a relative target inside the body denies naming <main>/evil.sh" \
+    "cd $WTC1183_MAIN; echo hi >${_C1183}(echo hi > evil.sh)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): an outer variable assignment resolves inside the body and denies naming real path" \
+    "V=\"$_E1183\"; cat <${_C1183}(cp /etc/hostname \"\$V\")" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a quoted target inside the body denies naming real path" \
+    "cat <${_C1183}(tee \"$_E1183\")" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): an unclosed '<' + continuation + '(' fails closed naming real path" \
+    "cat <${_C1183}(cp /etc/hostname $_E1183" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a single-quoted ')' inside the body does not end it early and denies naming real path" \
+    "echo hi >${_C1183}(echo 'a)b' && cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a real write after the body does not hide it: names <main>/evil.sh" \
+    "echo hi >${_C1183}(cp /etc/hostname $_E1183); echo hi > $WTC1183_WT/ok.txt" "$WTC1183_WT" "$_T1183" "$_E1183"
+
+# ---- (d) The control rows from the issue keep denying.
+assert_deny_tag_target "write-confinement (#1183 control): 'echo hi >(tee <main>/evil.sh)' denies naming real path" \
+    "echo hi >(tee $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183 control): 'echo hi >\' + newline + ' >(tee <main>/evil.sh)' denies naming real path" \
+    "echo hi >${_C1183} >(tee $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183 control): 'cat <(cp /etc/hostname <main>/evil.sh)' denies naming real path" \
+    "cat <(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+
+# ---- (e) No write inside the body, or one that stays in the worktree or
+# ---- outside the repository: each keeps allowing.
+assert_allow "write-confinement (#1183): 'echo hi >\' + newline + '(cat)' allows" \
+    "echo hi >${_C1183}(cat)" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): 'cat <\' + newline + '(cat)' allows" \
+    "cat <${_C1183}(cat)" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): 'ls >\' + newline + '(true)' allows" \
+    "ls >${_C1183}(true)" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): 'ls 2>\' + newline + '(true)' allows" \
+    "ls 2>${_C1183}(true)" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): a process substitution writing inside the acting worktree allows" \
+    "echo hi >${_C1183}(cp /etc/hostname $WTC1183_WT/ok.sh)" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): a process substitution writing to /tmp allows" \
+    "echo hi >${_C1183}(echo hi > /tmp/loom-1183-scratch.txt)" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): a relative write inside the body after 'cd /tmp' allows" \
+    "cd /tmp; echo hi >${_C1183}(echo hi > ok.txt)" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): 'tee < <\' + newline + '(echo hi)' reads from a process substitution and allows" \
+    "tee /tmp/loom-1183-scratch.txt < <${_C1183}(echo hi)" "$WTC1183_WT"
+
+# ---- (f) Quoting and inert text: no new false positives.
+assert_allow "write-confinement (#1183): single-quoted '>' + continuation + '(tee …)' is literal text and allows" \
+    "echo '>${_C1183}(tee $_E1183)'" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): double-quoted '>' + continuation + '(tee …)' is literal text and allows" \
+    "echo \">${_C1183}(tee $_E1183)\"" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): ANSI-C quoted '>' + continuation + '(tee …)' is literal text and allows" \
+    "echo \$'>${_C1183}(tee $_E1183)'" "$WTC1183_WT"
+assert_deny_tag_target "write-confinement (#1183): a continuation inside single quotes is literal and a later '>(tee …)' still denies naming real path" \
+    "echo 'a>${_C1183}b' >(tee $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a continuation inside double quotes is literal and a later '>(tee …)' still denies naming real path" \
+    "echo \"a>${_C1183}b\" >(tee $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_deny_tag_target "write-confinement (#1183): a continuation inside single quotes is literal and a later '<' + continuation + '(' still denies naming real path" \
+    "echo 'a>${_C1183}b'; cat <${_C1183}(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_shell_rejects "#1183: bash rejects '>' + blank + continuation + '(cat)'" \
+    "echo hi > ${_C1183}(cat)"
+assert_allow "write-confinement (#1183): '>' + blank + continuation + '(cat)' is a syntax error and allows" \
+    "echo hi > ${_C1183}(cat)" "$WTC1183_WT"
+assert_shell_rejects "#1183: bash rejects '>' + continuation + blank + '(cat)'" \
+    "echo hi >${_C1183} (cat)"
+assert_allow "write-confinement (#1183): '>' + continuation + blank + '(cat)' is a syntax error and allows" \
+    "echo hi >${_C1183} (cat)" "$WTC1183_WT"
+assert_shell_rejects "#1183: bash rejects an escaped '>' before the continuation, '\>' + newline + '(cat)'" \
+    "echo hi \\>${_C1183}(cat)"
+assert_allow "write-confinement (#1183): an escaped '>' before the continuation is a literal and allows" \
+    "echo hi \\>${_C1183}(cat)" "$WTC1183_WT"
+assert_allow "write-confinement (#1183): '>' + continuation + '(cat)' inside a comment allows" \
+    "echo A # c >${_C1183}(cat)" "$WTC1183_WT"
+# A comment ends at its newline even with a backslash before it, so bash runs
+# the next line as its own command. An earlier substitution keeps the comment
+# in the text this scan reads, where the split opener is read like any other.
+assert_deny_tag_target "write-confinement (#1183): '>' + continuation + '(cp …)' in a comment bash ends at the newline denies naming real path" \
+    "echo \"\$(date)\" # c >${_C1183}(cp /etc/hostname $_E1183)" "$WTC1183_WT" "$_T1183" "$_E1183"
+assert_allow "write-confinement (#1183): '>' + continuation + '(touch …)' inside a heredoc body is data and allows" \
+    "cat <<'EOF' > $WTC1183_WT/note.txt${_NL1183}data >${_C1183}(touch $_E1183)${_NL1183}EOF" "$WTC1183_WT"
+
+# ---- (g) An escaped backslash: '>' + two backslashes + newline + '(' is NOT
+# ---- a process substitution. bash reads a redirection to a file named `\`,
+# ---- then a newline, then a subshell command. The body still runs and the
+# ---- redirection still opens the file, so the opener must stop there.
+assert_shell_accepts "#1183: bash parses '>' + two backslashes + newline + '(cat)'" \
+    "echo hi >\\${_C1183}(cat)"
+_1183_bash_creates "#1183: bash reads '>' + two backslashes + newline + '(touch probe.sh)' as a file named '\\' and a subshell command" \
+    "\\ probe.sh" "echo hi >\\${_C1183}(touch probe.sh)"
+assert_allow "write-confinement (#1183): '>' + two backslashes + newline + '(cat)' writes a file named '\\' in the worktree and allows" \
+    "echo hi >\\${_C1183}(cat)" "$WTC1183_WT"
+assert_deny_tag "write-confinement (#1183): after 'cd <main>' the file named '\\' opened by '>' + two backslashes + newline + '(cat)' denies" \
+    "cd $WTC1183_MAIN; echo hi >\\${_C1183}(cat)" "$WTC1183_WT" "$_T1183"
+# Three backslashes: an escaped backslash, then a continuation that glues the
+# redirection operand to `(`. bash refuses to parse it.
+assert_shell_rejects "#1183: bash rejects '>' + three backslashes + newline + '(cat)'" \
+    "echo hi >\\\\${_C1183}(cat)"
+assert_allow "write-confinement (#1183): '>' + three backslashes + newline + '(cat)' is a syntax error and allows" \
+    "echo hi >\\\\${_C1183}(cat)" "$WTC1183_WT"
+
+rm -rf "$WTC1183_MAIN"
+unset _C1183 _NL1183 _T1183 _E1183 WTC1183_MAIN WTC1183_WT
+unset -f _1183_bash_creates
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \

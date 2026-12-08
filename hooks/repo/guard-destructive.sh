@@ -12114,8 +12114,19 @@ extract_write_targets() {
     # data -- unlike `$(` and backticks, which still expand inside double
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
-        if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
+    #
+    # repo#1183: bash deletes `\`+newline before it tokenizes, so the opener
+    # can be split across lines (`>` + continuation + `(` is `>(`). The `(` is
+    # therefore looked for past the unquoted continuations that follow the
+    # `<`/`>` (ps_paren()); those bytes are consumed with the opener, so every
+    # span below is still measured against `s`.
+    function ps_paren(s, n, i,   j) {
+        j = i + 1
+        while (j <= n && substr(s, j, 2) == "\\\n" && !bs_escaped(s, j)) j += 2
+        return (j <= n && substr(s, j, 1) == "(") ? j : 0
+    }
+    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, pj) {
+        if (index(s, "<(") == 0 && index(s, ">(") == 0 && index(s, "\\\n") == 0) return s
         n = split(s, C, "")
         split("", kind)
         split("", qs)
@@ -12183,15 +12194,15 @@ extract_write_targets() {
                     dep++; kind[dep] = "B"; qs[dep] = ""
                     i++; continue
                 }
-                if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
+                if ((c == "<" || c == ">") && (pj = ps_paren(s, n, i)) > 0) {
                     dep++; kind[dep] = "S"; qs[dep] = ""
                     if (ps_dep == 0) {
                         out = out substr(s, out_start, i - out_start)
                         ps_dep = dep
                         ps_op = c
-                        ps_start = i + 2
+                        ps_start = pj + 1
                     }
-                    i += 2; continue
+                    i = pj + 1; continue
                 }
                 if (c == "(" && dep > 0) {
                     dep++; kind[dep] = "p"; qs[dep] = ""
