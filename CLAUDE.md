@@ -18,8 +18,19 @@ above?**
 - **Yes, and it changes installed behavior** → bump the version:
   `./scripts/version.sh bump patch` (or `minor`/`major` for a larger change).
 - **Yes, but it does not change installed behavior** (a comment, a test-only
-  edit, a typo fix) → add this exact marker to the PR body or a commit
-  message instead of bumping: `<!-- loom:no-surface-change -->`
+  edit, a typo fix) → add this exact marker instead of bumping:
+  `<!-- loom:no-surface-change -->`. Where it sits decides what it covers:
+  - **A commit message** exempts only the watched paths that commit changes.
+    Every commit with a watched change needs its own marker: one marked commit
+    does not cover a neighbour's unmarked installed change, even in the same
+    file. A merge commit needs one only when its conflict resolution itself
+    changes a watched path; a clean merge does not.
+  - **The PR body** declares the whole PR. It is read on `pull_request` runs
+    only: a merge-group run carries no PR body, so there only commit markers
+    count.
+  - A watched change that no commit on the branch made — because `main` moved
+    ahead and the branch has not merged it — cannot be attributed to any
+    marker. Merge `main` into the branch, or bump.
 - **No** (e.g. only `.loom/`, docs, or tests outside the installed surface) →
   nothing to do.
 
