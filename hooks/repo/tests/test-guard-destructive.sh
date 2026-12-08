@@ -11578,7 +11578,8 @@ echo ""
 
 # =========================================================================
 echo -e "${YELLOW}--- #943: \`>&word\` with a file word is an output redirection, not an fd dup ---${NC}"
-# ==================================================================#
+# =========================================================================
+#
 # Bash reads `>&word` as a descriptor duplication only when `word` expands to
 # a digit run, `digit-` or `-`. Any other word names the FILE that standard
 # output (and standard error) are sent to: `>&word` is `>word`, and the same
@@ -11904,7 +11905,6 @@ rm -rf "$WTC943_MAIN"
 echo ""
 
 
-=======
 echo -e "${YELLOW}--- worktree-write-confinement: unrecognized heredoc openers (#1023) ---${NC}"
 # =========================================================================
 #
