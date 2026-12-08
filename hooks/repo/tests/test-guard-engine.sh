@@ -227,6 +227,10 @@ assert_eq "shadow, binary hangs: recorded as rust=error" "error" "$(jq -r '.rust
 
 echo "--- install.sh --guard-engine=rust ---"
 
+invalid_engine_output="$(bash "$INSTALL_SH" -y --no-codex --guard-engine=bash "$REPO" 2>&1)"
+assert_eq "unknown --guard-engine value: install fails" "1" "$?"
+assert_contains "unknown --guard-engine value is refused" "$invalid_engine_output" "Unknown --guard-engine value 'bash'"
+
 # Build a stub release for this host's target.
 TARGET_TRIPLE="$(source "$REPO_ROOT/lib/guard-engine.sh" && guard_engine_target)" || TARGET_TRIPLE=""
 if [[ -z "$TARGET_TRIPLE" ]]; then
@@ -466,16 +470,12 @@ else
     if [[ ! -e "$P7/.claude" ]]; then ok "binary digest pin mismatch: nothing written"; else no "binary digest pin mismatch: nothing written" "$(ls -R "$P7/.claude")"; fi
 
     # The refusal guards a pin that names no release; stub the pin to one.
-    T3="$(new_repo install-placeholder)"
     OUT3="$( (error() { echo "$*"; exit 1; }; info() { :; }
               source "$REPO_ROOT/lib/guard-engine.sh"
               LOOM_GUARD_VERSION="0.0.0-unreleased"; guard_engine_fetch) 2>&1)"
     RC3=$?
     assert_eq "unreleased placeholder pin: install fails" "1" "$RC3"
     assert_contains "unreleased placeholder pin: says so" "$OUT3" "no loom-guard release is pinned yet"
-
-    OUT4="$(bash "$INSTALL_SH" -y --no-codex --guard-engine=bash "$T3" 2>&1)"
-    assert_contains "unknown --guard-engine value is refused" "$OUT4" "Unknown --guard-engine value"
 fi
 
 # ---------------------------------------------------------------------------
