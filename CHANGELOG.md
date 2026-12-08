@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.1 (2026-12-08)
+
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes arithmetic shifts from heredocs in command substitutions and subshells, including when the closing parentheses are on a later line. It ignores these extended delimiter spellings when the operator is inside quoted text and handles escaped apostrophes in ANSI-C quoted arguments. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
+
 ## 0.29.0 (2026-12-07)
 
 - **Linked install mode (`install.sh --host` / `install.sh --link`, `INSTALLER-CONTRACT.md` L1–L8, #880).** Adds machine-level immutable version trees with atomic channel switching (`--host`, `--activate`, `--list`, `--prune`), consumer symlink wiring (`--link`, fail-closed `hooks/repo/dispatch.sh`, `.repo/install-metadata.json`, `.repo/resync-ignore`), mode switching (`--link` / plain copy / `uninstall.sh`), and linked-mode `resync-installed.sh` layout checks.
