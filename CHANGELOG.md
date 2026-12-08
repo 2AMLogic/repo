@@ -2,9 +2,21 @@
 
 ## Unreleased
 
-## 0.28.5 (2026-12-08)
+## 0.29.3 (2026-12-08)
 
 - **The primary-checkout guard no longer trusts a `cd` that carries a redirection (#1061).** bash opens a simple command's redirections before the builtin runs, and a failed open skips the builtin, so `cd <worktree> </missing; git commit -m x` issued from the primary checkout committed on `main` while the guard, having adopted the worktree directory, allowed it. The guard now treats the directory after any redirected `cd` — before or after the operand, glued to it, an fd duplication, a heredoc, even one to `/dev/null` — as unknown and fails closed, as the worktree write-confinement scan already does. Only the `&&` list joined to the cd still relies on that directory, because a failed open fails the list; a commit after that list is denied again. The `&&` form and an unredirected `cd` into a worktree keep their allow. A negated redirected `cd` (`! cd d <missing && …`) and a redirected relative `cd` while `CDPATH` is set also leave the directory unknown, because the status inversion and the search path each change where the list runs.
+
+## 0.29.2 (2026-12-08)
+
+- **The worktree write-confinement guard no longer reads `-L` / `-P` / `--` after the directory as an option of `cd` (#1074).** `cd <worktree> -L; touch x`, `cd <worktree> -P; touch x` and `cd <worktree> --; touch x`, issued from the main checkout while a Loom-managed worktree existed, were allowed although bash fails each of them with `cd: too many arguments` (exit 1) and leaves the shell where it was, so `touch x` wrote into the main checkout. The shared recognizer `cd_operand()` kept recognising the option tokens after the first operand and skipped them, so the cd counted as a proven change into the worktree and the relative write was judged against it -- the fail-open direction, for a command that behaves exactly like `cd <worktree> extra`, which was already unknown. Option recognition is now limited to the prefix before the first operand; every token after the operand counts as an extra argument and the working directory is unknown, so a later relative write fails closed under `worktree-write-confinement-unknown-cwd`. Leading options (`cd -L <dir>`, `cd -P <dir>`, bundled) and an explicit leading terminator (`cd -- <dir>`) still prove the change, and `CDW_ENDOPTS` still reports only a leading `--`. From the worktree's own cwd the same commands now deny too: the modelled directory was equally wrong there and the verdict had been right only because the real write also landed in the worktree. 38 new cases in `test-guard-destructive.sh`; 18 failed against the unmodified guard: 9 issued from the main checkout's cwd, where the write landed in the checkout (the eight direct `-L` / `-P` / `--` / `-LP` shapes on `;` and on a newline, plus a follow-up relative `cd` from the wrongly proven directory), and 9 from the worktree's own cwd (the right verdict reached through the wrong model). The other 20 are controls that give the same verdict against both.
+
+## 0.29.1 (2026-12-08)
+
+- The worktree write guard now recognizes numeric, punctuated, and backslash-quoted heredoc delimiters. It distinguishes arithmetic shifts from heredocs in command substitutions and subshells, including when the closing parentheses are on a later line. It ignores these extended delimiter spellings when the operator is inside quoted text and handles escaped apostrophes in ANSI-C quoted arguments. For a continued delimiter or an unsupported word, it leaves the input visible to the scanner (#1023).
+
+## 0.29.0 (2026-12-07)
+
+- **Linked install mode (`install.sh --host` / `install.sh --link`, `INSTALLER-CONTRACT.md` L1–L8, #880).** Adds machine-level immutable version trees with atomic channel switching (`--host`, `--activate`, `--list`, `--prune`), consumer symlink wiring (`--link`, fail-closed `hooks/repo/dispatch.sh`, `.repo/install-metadata.json`, `.repo/resync-ignore`), mode switching (`--link` / plain copy / `uninstall.sh`), and linked-mode `resync-installed.sh` layout checks.
 
 ## 0.28.4 (2026-12-08)
 
