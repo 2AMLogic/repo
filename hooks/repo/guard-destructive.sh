@@ -30,13 +30,17 @@
 #         <script-dir>/../logs/hook-errors.log, and resolves to allow (fail
 #         open) to prevent infinite retry loops in Claude Code.
 #
-# Config: guards.* keys are read from two config locations —
-#           .claude/skills/repo/config.json   (Repo Skills' own; WINS)
-#           .loom/config.json                 (legacy/Loom; fallback)
-#         primaryCheckoutMutation, gitReadTree and the read-only fast path also check
-#         .loom-project/project.json between those locations.
-#         Env vars override config; the REPO_* name wins over the legacy
-#         LOOM_* name. Both names are a stable part of this interface.
+# Config: guards.* keys are read from the config locations, in this order —
+#           .repo/config.json                (repo-owned; the only home a
+#                                             LINKED consumer has — repo#880)
+#           .claude/skills/repo/config.json   (Repo Skills' own copy-mode home)
+#           .loom/config.json                (legacy/Loom; fallback)
+#         The read-only fast path, primaryCheckoutMutation and gitReadTree
+#         also check .loom-project/project.json before .loom/config.json.
+#         The first file that DEFINES a key wins it; the others are not
+#         consulted for that key. Env vars override config; the REPO_* name
+#         wins over the legacy LOOM_* name. Both names are a stable part of
+#         this interface.
 #
 #   Toggle (config key)          REPO_* env                     legacy LOOM_* env              default
 #   guards.readOnlyFastPath      REPO_GUARD_READONLY_FASTPATH   LOOM_GUARD_READONLY_FASTPATH   on
@@ -102,6 +106,99 @@
 
 # Determine log directory relative to this script's location
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
+
+# =============================================================================
+# LINKED-MODE RUNTIME OUTPUT (INSTALLER-CONTRACT.md L4, repo#880).
+#
+# In a linked consumer this script runs out of a read-only version tree
+# (<link-root>/repo/<channel>/skills/repo/hooks/), so `${SCRIPT_DIR}/../logs`
+# resolves INTO the link root — a place no agent session may write, and one
+# that is shared by every consumer on the machine (a decision log there would
+# mix repos). There the logs move to the consumer's own `.repo/logs/`, found
+# from the harness (CLAUDE_PROJECT_DIR) or by walking up from a directory the
+# payload names — never from this script's location, which under a link is
+# the wrong way to find the repo (L4). When linked but no consumer root can be
+# resolved, logging is skipped outright: a guard must not write under the link
+# root, and must not drop a log into whatever the cwd happens to be.
+#
+# Copy mode is untouched: a copy under .claude/skills/repo/hooks/ is not inside
+# a version tree, so the defaults stay exactly `${SCRIPT_DIR}/../logs/...`.
+# Fork-free (builtins only) and re-run once CWD and REPO_ROOT are known.
+# =============================================================================
+REPO_SKILLS_LINKED=false
+REPO_LOGS_ROOT=""
+REPO_HOOK_ERROR_LOG_DEFAULT=""
+REPO_DECISION_LOG_DEFAULT=""
+
+_repo_skills_inside_version_tree() {
+    # This script is <version>/skills/repo/hooks/<name>, so the version root is
+    # THREE levels up; it carries VERSION and layout_version by contract (L1)
+    # and the dispatcher (L6). In a copy install that resolves to the consumer's
+    # .claude/, which has none of them.
+    [[ -f "$SCRIPT_DIR/../../../VERSION" && -f "$SCRIPT_DIR/../../../layout_version" \
+       && -f "$SCRIPT_DIR/../../../hooks/dispatch.sh" ]]
+}
+
+_repo_skills_nearest_consumer() {  # <start-dir> -> prints the consumer root, or nothing
+    local d="$1"
+    [[ -n "$d" && -d "$d" && "$d" == /* ]] || return 0
+    while :; do
+        if [[ -f "$d/.repo/install-metadata.json" || -d "$d/.git" ]]; then
+            printf '%s' "$d"
+            return 0
+        fi
+        [[ "$d" == "/" ]] && return 0
+        d="${d%/*}"
+        [[ -z "$d" ]] && d="/"
+    done
+}
+
+_repo_skills_log_home() {
+    local d cand
+    REPO_SKILLS_LINKED=false
+    REPO_LOGS_ROOT=""
+    if [[ -n "${CLAUDE_PROJECT_DIR:-}" && -d "$CLAUDE_PROJECT_DIR" ]] && {
+        [[ -L "$CLAUDE_PROJECT_DIR/.claude/skills/repo" || -f "$CLAUDE_PROJECT_DIR/.repo/install-metadata.json" ]]; }; then
+        REPO_SKILLS_LINKED=true
+        REPO_LOGS_ROOT="$CLAUDE_PROJECT_DIR"
+        return 0
+    fi
+    _repo_skills_inside_version_tree || return 0
+    REPO_SKILLS_LINKED=true
+    if [[ -n "${CLAUDE_PROJECT_DIR:-}" && -d "$CLAUDE_PROJECT_DIR" ]]; then
+        REPO_LOGS_ROOT="$CLAUDE_PROJECT_DIR"
+        return 0
+    fi
+    # REPO_ROOT (git toplevel of the payload cwd) is the better anchor when it
+    # is known; CWD may be a subdirectory of the consumer.
+    for d in "${REPO_ROOT:-}" "${CWD:-}"; do
+        cand="$(_repo_skills_nearest_consumer "$d")"
+        if [[ -n "$cand" ]]; then
+            REPO_LOGS_ROOT="$cand"
+            return 0
+        fi
+    done
+    return 0
+}
+
+_repo_skills_apply_log_home() {
+    REPO_HOOK_ERROR_LOG_DEFAULT="${SCRIPT_DIR}/../logs/hook-errors.log"
+    REPO_DECISION_LOG_DEFAULT="${SCRIPT_DIR}/../logs/guard-decisions.log"
+    if [[ "$REPO_SKILLS_LINKED" == true ]]; then
+        if [[ -n "$REPO_LOGS_ROOT" ]]; then
+            REPO_HOOK_ERROR_LOG_DEFAULT="$REPO_LOGS_ROOT/.repo/logs/hook-errors.log"
+            REPO_DECISION_LOG_DEFAULT="$REPO_LOGS_ROOT/.repo/logs/guard-decisions.log"
+        else
+            # Linked, consumer unknown: no safe place to write. Empty = skip.
+            REPO_HOOK_ERROR_LOG_DEFAULT=""
+            REPO_DECISION_LOG_DEFAULT=""
+        fi
+    fi
+    HOOK_ERROR_LOG="$REPO_HOOK_ERROR_LOG_DEFAULT"
+    DECISION_LOG="${REPO_GUARD_DECISION_LOG_FILE:-${LOOM_GUARD_DECISION_LOG_FILE:-$REPO_DECISION_LOG_DEFAULT}}"
+}
+
+_repo_skills_log_home
 HOOK_ERROR_LOG="${SCRIPT_DIR}/../logs/hook-errors.log"
 
 # Decision telemetry log (issue #3771) — a SEPARATE JSONL file from
@@ -112,6 +209,8 @@ HOOK_ERROR_LOG="${SCRIPT_DIR}/../logs/hook-errors.log"
 # test seam; also lets an operator point the log elsewhere). Off by default —
 # see decision_log_enabled() below.
 DECISION_LOG="${REPO_GUARD_DECISION_LOG_FILE:-${LOOM_GUARD_DECISION_LOG_FILE:-${SCRIPT_DIR}/../logs/guard-decisions.log}}"
+# Resolve the defaults set above for the mode this run is in (linked vs copy).
+_repo_skills_apply_log_home
 
 # ensure_log_dir <log-file> — create the log file's directory and make that
 # directory ignore its own contents (repo#482).
@@ -159,6 +258,8 @@ ensure_log_dir() {  # <log-file-path>
 # Log a diagnostic error message (best-effort, never fails the script)
 log_hook_error() {
     local msg="$1"
+    # Empty path = linked mode with no resolvable consumer root (L4): skip.
+    [[ -n "$HOOK_ERROR_LOG" ]] || return 0
     # Ensure log directory exists (and ignores itself — see ensure_log_dir)
     ensure_log_dir "$HOOK_ERROR_LOG"
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-destructive] $msg" >> "$HOOK_ERROR_LOG" 2>/dev/null || true
@@ -252,6 +353,9 @@ log_guard_decision() {
             2>/dev/null) || return 0
     fi
     [[ -n "$line" ]] || return 0
+    # Empty path = linked mode with no resolvable consumer root (L4): skip,
+    # and never let ensure_log_dir fall back to the cwd (dirname of "" is ".").
+    [[ -n "$DECISION_LOG" ]] || return 0
     ensure_log_dir "$DECISION_LOG"
     # Group the append so a FAILED >> redirection (unwritable/nonexistent dir)
     # has its bash-level error caught by the group's stderr redirect too — a bare
@@ -283,6 +387,12 @@ fi
 
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null) || COMMAND=""
 CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null) || CWD=""
+
+# Linked, and the consumer is still unknown: the payload's cwd may name it now.
+if [[ "$REPO_SKILLS_LINKED" == true && -z "$REPO_LOGS_ROOT" ]]; then
+    _repo_skills_log_home
+    _repo_skills_apply_log_home
+fi
 
 # If no command to check, allow
 if [[ -z "$COMMAND" ]]; then
@@ -356,8 +466,10 @@ fi
 # =============================================================================
 
 # Locate the nearest guard config ROOT by walking up from CWD, fork-free (no git
-# rev-parse): a directory holding EITHER Repo Skills' own config
-# (.claude/skills/repo/config.json) OR the legacy .loom/config.json. Cached.
+# rev-parse): a directory holding a Repo Skills config — the repo-owned
+# `.repo/config.json` (repo#880; the only home a LINKED consumer has, since
+# .claude/skills/repo is a symlink there) OR the copy-mode
+# (.claude/skills/repo/config.json) — OR the legacy .loom/config.json. Cached.
 # Best-effort: empty when neither is found.
 #
 # Why the fast path does NOT call guard_cfg()/guard_cfg_array() below: those
@@ -373,7 +485,7 @@ fastpath_config_root() {
         local d="$CWD"
         if [[ -n "$d" && "$d" == /* ]]; then
             while :; do
-                if [[ -f "$d/.claude/skills/repo/config.json" || -f "$d/.loom-project/project.json" || -f "$d/.loom/config.json" ]]; then
+                if [[ -f "$d/.repo/config.json" || -f "$d/.claude/skills/repo/config.json" || -f "$d/.loom-project/project.json" || -f "$d/.loom/config.json" ]]; then
                     _FASTPATH_CFG_ROOT="$d"
                     break
                 fi
@@ -396,7 +508,7 @@ _fastpath_tiered_get() {
     local key="$1" root cfg value
     root=$(fastpath_config_root)
     [[ -n "$root" ]] || return 0
-    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
+    for cfg in "$root/.repo/config.json" "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
         [[ -f "$cfg" ]] || continue
         value=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) and .[$k] != null then (.[$k] | tostring) else empty end)' "$cfg" 2>/dev/null) || value=""
         if [[ -n "$value" ]]; then
@@ -416,7 +528,7 @@ _fastpath_tiered_get_array() {
     local key="$1" root cfg has
     root=$(fastpath_config_root)
     [[ -n "$root" ]] || return 0
-    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
+    for cfg in "$root/.repo/config.json" "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
         [[ -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k) and .[$k] != null)' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -816,6 +928,11 @@ elif [[ -n "$CWD" ]]; then
     # CWD doesn't exist (e.g., deleted worktree) — log but continue without repo root
     log_hook_error "cwd does not exist: $CWD — skipping repo root resolution"
 fi
+# Linked, and the consumer is still unknown: the git toplevel names it now.
+if [[ "$REPO_SKILLS_LINKED" == true && -z "$REPO_LOGS_ROOT" ]]; then
+    _repo_skills_log_home
+    _repo_skills_apply_log_home
+fi
 
 # =============================================================================
 # Shared config reader for the guards.* toggles below.
@@ -823,9 +940,10 @@ fi
 # guard_cfg <key> — echo .guards.<key> via jq
 # tostring (booleans as "true"/"false", strings as their bare text), or "unset"
 # when the key is absent, the file is missing/malformed, or there is no repo
-# root. Repo Skills' own config (.claude/skills/repo/config.json) WINS over the
-# legacy Loom location (.loom/config.json). Only primaryCheckoutMutation and
-# gitReadTree also consult the Loom project config between them. Any jq failure reads
+# root. The repo-owned `.repo/config.json` (repo#880 — the only home a LINKED
+# consumer has) WINS over the copy-mode location, which WINS over the legacy
+# Loom location (.loom/config.json). primaryCheckoutMutation and gitReadTree also
+# consult .loom-project/project.json before the legacy location. Any jq failure reads
 # as unset and never trips the ERR trap; each caller applies its own default
 # and polarity, so a malformed config always falls through to that caller's
 # safe default.
@@ -836,7 +954,7 @@ guard_cfg() {
     case "$key" in
         primaryCheckoutMutation|gitReadTree) project_cfg="$REPO_ROOT/.loom-project/project.json" ;;
     esac
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$project_cfg" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.repo/config.json" "$REPO_ROOT/.claude/skills/repo/config.json" "$project_cfg" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         val=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) then (.[$k] | tostring) else "unset" end)' "$cfg" 2>/dev/null) || val="unset"
         if [[ -n "$val" && "$val" != "unset" ]]; then
@@ -859,7 +977,7 @@ guard_cfg() {
 # =============================================================================
 guard_cfg_array() {
     local key="$1" cfg has
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.repo/config.json" "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k))' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -1319,10 +1437,11 @@ resolve_worktree_root() {
         printf '%s/%s' "${LOOM_WORKTREE_ROOT%/}" "$(basename "$repo_root")"
         return 0
     fi
-    # 2. Config key worktree.root (absolute only), read from both config
-    #    locations — repo config wins over legacy .loom.
+    # 2. Config key worktree.root (absolute only), read from every config
+    #    location — the repo-owned .repo/config.json wins over the copy-mode
+    #    location, which wins over legacy .loom.
     local config_file
-    for config_file in "$repo_root/.claude/skills/repo/config.json" "$repo_root/.loom/config.json"; do
+    for config_file in "$repo_root/.repo/config.json" "$repo_root/.claude/skills/repo/config.json" "$repo_root/.loom/config.json"; do
         [[ -f "$config_file" ]] || continue
         local cfg_root
         cfg_root=$(jq -r '.worktree.root? // empty' "$config_file" 2>/dev/null) || cfg_root=""
@@ -5062,6 +5181,65 @@ strip_datasink_literals() {
         }
         return out
     }
+    # End index (EXCLUSIVE) of the complete shell word starting at `start` —
+    # the byte the caller resumes from: a separator, a blank, or n+1
+    # (repo#1075).
+    #
+    # A shell word is NOT "a run of bytes up to the next blank". bash builds it
+    # out of bare bytes AND whole quoted spans AND whole `$( )`/backtick
+    # substitutions, and any of those may contain blanks and separators that
+    # are LITERAL inside the word:
+    #
+    #     "$(echo true)"    x" ; echo "    $(true)" ; echo "    `echo true`"
+    #
+    # The reader this replaces stopped at the first blank with no notion of
+    # quoting, so for
+    #
+    #     "$(echo true)" " ; echo " && cp /tmp/src.txt "<main>/evil.sh"
+    #
+    # it consumed `"$(echo` and handed the orphaned closing quote to the
+    # mid-command walk below. That quote became a phantom OPENER, every later
+    # span shifted by one, the text inside `" ; echo "` was read as live shell
+    # syntax, and ITS closing quote opened a phantom echo span that blanked
+    # ` && cp /tmp/src.txt ` before extract_write_targets() ran. From a managed
+    # worktree the write into the main checkout was ALLOWED, where bash really
+    # performs it. The report-s two controls (`"true" " ; echo "`, `'"'"'a'"'"' " ;
+    # echo "`) denied only because their first word holds no blank, so the old
+    # reader happened to stop at the true word boundary.
+    #
+    # The rules are the ones the mid-command walk already applies, so both
+    # halves of this lexer pair every quote the same way:
+    #   - an ESCAPED quote opens nothing (`\"` is a literal byte of the word);
+    #   - a DOUBLE-quoted span closes only on a `"` at its OWN substitution
+    #     depth (#453) — one a `$(` level deeper belongs to the inner shell;
+    #   - a SINGLE-quoted span closes at its next quote: no escape, no nesting;
+    #   - at depth > 0 (inside `$(`…`)` or a backtick span, per subst_depth())
+    #     a blank or separator is part of the word, not a boundary.
+    #
+    # An unterminated span runs the word to the end of the buffer: the whole
+    # remainder is emitted as the command word, verbatim, so nothing after it
+    # is redacted — the safe direction, same as the unterminated branch below.
+    #
+    # Reading a LONGER word can only ever LOWER the sink classification. The
+    # old byte-run is always a prefix of this word, so a word equal to `echo`
+    # was `echo` before too; what changes is that a truncated NON-sink word
+    # (`"$(echo`) no longer drags a stray quote into the argument walk. No new
+    # data sink is admitted, and no argument is redacted that was not already.
+    function word_end(s, start, n, sdep,    j, c, q, qo) {
+        q = ""
+        for (j = start; j <= n; j++) {
+            c = substr(s, j, 1)
+            if (q != "") {
+                if (c == q && !(q == DQ && bs_escaped(s, j)) && \
+                    (q != DQ || sdep[j] == sdep[qo])) q = ""
+                continue
+            }
+            if ((c == SQ || c == DQ) && !bs_escaped(s, j)) { q = c; qo = j; continue }
+            if (sdep[j] > 0) continue
+            if (c == " " || c == "\t" || c == ";" || c == "&" || c == "|" || c == "\n") break
+        }
+        return j
+    }
     # Is `tok` a query-sink command word at all? (The veto is separate.)
     function is_query_sink(tok) {
         return (tok == "jq" || tok == "grep" || tok == "egrep" || \
@@ -5140,17 +5318,15 @@ strip_datasink_literals() {
             # cp, mv and sed -i confine quoted targets correctly because they
             # are not data sinks.
             if (c == ">") { out = out c; i++; redir = 1; continue }
-            # Command-word position: read the first token and classify it.
+            # Command-word position: read the WHOLE first word (quoted spans
+            # and substitutions included — see word_end(), repo#1075) and
+            # classify it. Its original text is emitted byte-for-byte and the
+            # walk resumes at the real boundary that follows, so a quote that
+            # belongs to this word is never left behind as a phantom opener.
             if (atcmd) {
                 atcmd = 0
-                tok = ""
-                j = i
-                while (j <= n) {
-                    cc = C[j]
-                    if (cc == " " || cc == "\t" || cc == ";" || cc == "&" || cc == "|" || cc == "\n") break
-                    tok = tok cc
-                    j++
-                }
+                j = word_end(s, i, n, sdep)
+                tok = substr(s, i, j - i)
                 # A bare sudo/env wrapper: emit it and stay in command-word
                 # position so the NEXT token is classified as the command word.
                 if (tok == "sudo" || tok == "env") {
@@ -8505,7 +8681,9 @@ function cd_skip_prefix(toks, j, m,   nj) {
 # or non-literal option, an extra operand, an option without an operand, or a
 # -P operand containing dot-dot whose physical meaning differs from the logical
 # one, or a directory-stack operand +N / -N / ~+ / ~- (repo#626)), 1
-# otherwise. After -- a leading dash is an operand.
+# otherwise. After -- a leading dash is an operand. Options are recognised
+# only before the first operand (repo#1074): bash reads none after it, so in
+# `cd DIR -L` the -L is an extra operand and the directory is unprovable.
 function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci, ch) {
     CDW_ARG = ""
     CDW_PHYS = 0
@@ -8530,7 +8708,7 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci,
         if (nj != p) { CDW_REDIR = 1; p = nj; continue }
         if (w == "") { p++; continue }
         if (redir_pos(w) > 0) return 0
-        if (!done) {
+        if (!done && nopd == 0) {
             if (w == "--") { done = 1; opts = 1; p++; continue }
             raw = w
             gsub(/[\\\047\042]/, "", raw)
@@ -9325,9 +9503,9 @@ function unmask_ws(s) {
 # lifecycle_or_cloud_reason(), out of THIS fix's scope (#5000's own Affected
 # Files list names only strip_literal_text() and extract_write_targets()/
 # mask_gt()). It walks the WHOLE (possibly multi-line) buffer ONCE, looking
-# for a `<<`/`<<-` heredoc opener whose delimiter is a bare or single/double
-# -quoted identifier (`EOF`, `'EOF'`, `"EOF"`, ... -- the near-universal
-# real-world shape), then replaces every byte of the BODY -- every full line
+# for a `<<`/`<<-` heredoc opener -- its delimiter read as one complete shell
+# word (`EOF`, `'EOF'`, `"EOF"`, `\EOF`, `EOF.x`, `3`, ...; #1023) -- then
+# replaces every byte of the BODY -- every full line
 # strictly between the opener line and the first following line that is
 # exactly (barring `<<-`'s permitted leading tabs) the bare delimiter -- with
 # a neutral placeholder byte (ETB, 0x17: never meaningful shell syntax, never
@@ -9357,18 +9535,24 @@ function unmask_ws(s) {
 #
 # Opener detection is correspondingly tightened so the commonest false
 # openers are rejected before the forward scan even runs: a `<<<` herestring
-# is never a heredoc opener, and a BARE (unquoted) delimiter starting with a
-# DIGIT is read as an arithmetic shift operand (`1 << 3`), not a delimiter --
-# `<<'3'`/`<<"3"` stay recognized, since an explicitly quoted delimiter is
-# unambiguous heredoc intent. Every `<<` occurrence on a line is considered
-# in turn (not just the first), so one rejected candidate never hides a real
-# terminated heredoc later on the same line.
+# is never a heredoc opener, and a `<<` inside arithmetic context is a left
+# shift (`$((1 << 3))`, `(( n = 1 << 3 ))`), not an opener. Until #1023 that
+# second rule was a guess made from the delimiter word alone -- every bare
+# digit word was refused -- which kept every real digit-delimited heredoc
+# (`cat <<3`) unmasked; the context is now read from the line itself
+# (heredoc_delim_at() / _hd_walk()). Every `<<` occurrence on a line is
+# considered in turn (not just the first), so one rejected candidate never
+# hides a real terminated heredoc later on the same line.
 #
 # Deliberately narrow / best-effort, consistent with every other quote-
-# tracking scan in this file: an exotic delimiter (not a bare identifier, or
-# using shell metacharacters) is simply not recognized as a heredoc opener --
-# fail-open for THIS masking pass only, never a NEW risk, since the text then
-# flows through the pre-#5000 per-line scan exactly as it always has. Never
+# tracking scan in this file: an opener this reader cannot resolve (a
+# delimiter with an unterminated quote, an empty delimiter, a word that a
+# trailing backslash continues onto the next line) is simply not recognized
+# as a heredoc opener -- fail-open for THIS masking pass only, never a NEW
+# risk, since the text then flows through the pre-#5000 per-line scan exactly
+# as it always has. That is also why an opener that IS one has to be
+# recognized (#1023): a quote in the unmasked body of a real heredoc hides
+# the first real write after its terminator from that per-line scan. Never
 # denies by itself; only ever narrows what extract_write_targets() can find,
 # matching that scanner's own documented fail-open contract (a missed target
 # is the accepted safe direction there) -- a real write-idiom byte OUTSIDE
@@ -9412,60 +9596,321 @@ function unmask_ws(s) {
 #      materially larger, separate piece of work than the heredoc masking pass
 #      and is deliberately out of scope for #5351.
 #
-#   2. Crafted false opener whose delimiter later appears. Opener detection
-#      (heredoc_delim_at()) runs on a single physical line, before qsplit()
-#      -- it cannot know a `<<TOKEN` substring actually sits inside a quoted
-#      string on that line (e.g. `echo "test <<EOF" > /etc/passwd`). If a
-#      later line in the SAME buffer happens to equal the bare delimiter
-#      (`EOF`) for unrelated reasons, PASS 1 finds it and PASS 2 masks every
-#      line in between -- even though real bash treats the whole `<<EOF`
-#      substring as quoted text (no heredoc at all) and executes the write
-#      immediately. `origin/main` denies this; this masking pass ALLOWs it.
-#      This is explicitly NOT fixed here: doing so would require teaching
-#      heredoc_delim_at() the same quote state qsplit() tracks, and
-#      qsplit()/mask_gt()/mask_ws() are SHARED with extract_rm_targets()/
-#      parse_force_ops()/lifecycle_or_cloud_reason() -- exactly the
-#      cross-function coupling #5000 deliberately avoided by giving
-#      mask_heredoc_bodies() its own single, whole-buffer pre-pass instead of
-#      threading state through the shared per-line scanners. A structural
-#      fix belongs in its own issue, scoped against that coupling risk, not
-#      folded in here.
+#   2. Quoted text can still resemble a legacy bare-word opener (a letter or
+#      underscore followed by letters, digits or underscores). If the word
+#      ends before the closing quote and a later line matches it, the masker
+#      can mistake the intervening lines for a body. The walker models shell
+#      substitutions for arithmetic disambiguation only. Applying its quote
+#      state to legacy words also needs to account for parameter expansions
+#      and case patterns inside substitutions. Extended delimiter spellings
+#      already require an unquoted operator (#1023).
 # =============================================================================
 _MASKHEREDOC_AWK='
-# Return the heredoc delimiter opened by the `<<` at byte offset p in line,
-# or "" when that `<<` is not a recognized heredoc opener.
-function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
-    SQ = sprintf("%c", 39)    # single quote
-    DQ = sprintf("%c", 34)    # double quote
-    start = p + 2
-    # `<<<` is a herestring, never a heredoc opener.
-    if (substr(line, start, 1) == "<") return ""
-    if (substr(line, start, 1) == "-") start++
-    while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
-    qc = ""
-    c = substr(line, start, 1)
-    if (c == SQ || c == DQ) { qc = c; start++ }
-    wordend = start
-    while (1) {
-        c = substr(line, wordend, 1)
-        if (c ~ /^[A-Za-z0-9_]$/) { wordend++; continue }
-        break
-    }
-    if (wordend <= start) return ""
-    d = substr(line, start, wordend - start)
-    # A BARE delimiter starting with a digit is an arithmetic shift operand
-    # (`$((1 << 3))`) far more often than a real heredoc delimiter. A quoted
-    # one (`<<"3"`) is unambiguous heredoc intent, so it stays recognized.
-    if (qc == "" && d ~ /^[0-9]/) return ""
-    HEREDOC_DELIM_QUOTED = (qc != "")
-    return d
+# Return the heredoc delimiter opened by the `<<` at byte offset p in line, or
+# "" when that `<<` is not a recognized heredoc opener. As a side effect, sets
+# the global HEREDOC_DELIM_QUOTED to 1 when any part of the delimiter word was
+# quoted or backslash-escaped (bash then performs no expansion on the body) and
+# to 0 when the word was bare; mask_heredoc_bodies_selective() reads it to
+# classify the body, and it is meaningful only when the return value is
+# non-empty.
+#
+# THE DELIMITER IS ONE COMPLETE SHELL WORD (#1023). bash ends the word at the
+# first unquoted blank or metacharacter -- except that a `$(` brings its own
+# parens, so the delimiter of `<<$(X)` is `$(X)` -- and matches the terminator
+# line against quote removal of what it read, never against an expansion: `<<$X`
+# ends at a line reading `$X`. The word may hold punctuation (`EOF.x`, `x/y`,
+# `a,b`), begin with a digit (`3`), and be quoted in whole or in part:
+# `"EOF"`, `\EOF`, `E"O"F`, `EO\F` below, and a word in single quotes is read
+# the same way. This reader used to accept a bare `[A-Za-z0-9_]+` word only:
+# a leading digit was refused, `EOF.x` was cut to `EOF` (no line equals that,
+# so the block read as unterminated) and `\EOF` yielded nothing. An opener
+# that is not recognized masks NO body, and a quote byte in that unmasked body
+# then opens a span that hides the first real write after the terminator -- a
+# cp into the main checkout was allowed from a managed worktree.
+#
+# SHIFT OR OPENER? Outside arithmetic bash makes `word << N` a heredoc whatever
+# N starts with, so the word itself can never tell `cat <<3` from `1 << 3`:
+# only the context can. A `<<` is a left shift exactly while _hd_walk() finds
+# an arithmetic context open around it. That replaces the earlier digit rule,
+# which refused every bare digit word as a probable shift (#5087) and so left
+# every real digit-delimited heredoc unmasked. The same test covers shift
+# operands that are not digits (`$(( x << n ))`), which were read as openers
+# before. Numeric, punctuated and quoted delimiter words require an unquoted
+# operator. A command substitution inside double quotes starts its own shell
+# context, so it can contain a real heredoc with any of those spellings.
+# For the legacy bare-word exception in quoted text, see KNOWN LIMITATION 2.
+#
+# Also not recognized: `<<<` (a here-string), an empty delimiter, an
+# unterminated or continued word, locale or backquote expansion, ANSI-C
+# escapes, and complex expressions inside a delimiter. These return the
+# unresolved result for the entire word.
+#
+# _hd_wordstart(PREV) -- true when PREV, the byte before a word, lets a word
+# begin there: start of line, a blank, a separator, or a grouping character.
+function _hd_wordstart(prev) {
+    return prev == "" || prev == " " || prev == "\t" || prev == ";" ||
+           prev == "&" || prev == "|" || prev == "(" || prev == ")" || prev == "<" || prev == ">"
 }
-function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC) {
+# Keep the original input for parenthesis lookahead. Body masking rewrites
+# lines in place, so their later contents cannot supply shell syntax.
+function _hd_split(s, lines, offsets,   n, i) {
+    n = split(s, lines, "\n")
+    offsets[1] = 0
+    for (i = 2; i <= n; i++) offsets[i] = offsets[i-1] + length(lines[i-1]) + 1
+    HD_INPUT = s
+    HD_Q_CARRY = HD_STK_CARRY = HD_PREFIX_CARRY = HD_PREV_CARRY = ""
+    return n
+}
+# The stack has one byte per opening delimiter. a/b are arithmetic
+# parentheses/brackets, p/t are command substitutions/backquotes, g is a shell
+# group, and v is a compound array assignment. Capitals resume double quotes
+# on exit. Looking only at the innermost frame suspends the outer arithmetic
+# while a substitution is open, including across physical lines.
+function _hd_line_begin(offset) {
+    HD_OFFSET = offset
+    HD_Q_BASE = HD_Q_CARRY
+    HD_STK_BASE = HD_STK_CARRY
+}
+function _hd_line_end(line) {
+    _hd_walk(line, length(line) + 1)
+    HD_Q_CARRY = HD_QUOTE
+    HD_STK_CARRY = HD_STK
+    HD_PREFIX_CARRY = HD_NEXT_PREFIX
+    HD_PREV_CARRY = HD_NEXT_PREV
+}
+# Bash recognizes an indexed assignment word in command position. A bracket
+# in an ordinary argument (echo values[1 ...) does not have that meaning.
+function _hd_assignment_name(prefix) {
+    return prefix ~ /^[ \t]*((if|then|elif|else|while|until|do|!|[{]|[a-zA-Z_][a-zA-Z_0-9]*=[^ \t;&|()]*)[ \t]+)*[a-zA-Z_][a-zA-Z_0-9]*$/
+}
+# After `((` (or `$((`), is this arithmetic? Bash tries arithmetic first and
+# falls back to a command substitution or subshell when the closer is not an
+# adjacent `))`. Scan to the first unmatched `)`: arithmetic when another `)`
+# follows it directly. Quotes and nested parentheses can span physical lines.
+# outer is the frame for the command interpretation (p, P or g). With only
+# a prefix available, suppress shifts inside the undecided inner frame. Once
+# its first parenthesis closes, the outer command frame resumes. In a real
+# arithmetic pair the second parenthesis closes that outer frame immediately.
+function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    if (HD_INPUT != "") {
+        input = HD_INPUT
+        k += HD_OFFSET
+    }
+    n = length(input)
+    for (; k <= n; k++) {
+        c = substr(input, k, 1)
+        if (c == "\\" && q != SQ) k++
+        else if (q != "") {
+            if ((q == "A" ? SQ : q) == c) q = ""
+        } else if (c == "$" && substr(input, k + 1, 1) == SQ) {
+            q = "A"; k++
+        } else if (c == SQ || c == DQ || c == BT) q = c
+        else if (c == "(") depth++
+        else if (c == ")") {
+            if (depth > 0) depth--
+            else {
+                # Bash removes backslash-newline even between the closers.
+                while (substr(input, k + 1, 2) == "\\\n") k += 2
+                if (substr(input, k + 1, 1) == ")") return outer == "P" ? "Aa" : "aa"
+                return outer "g"
+            }
+        }
+    }
+    return outer "a"
+}
+function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    q = HD_Q_BASE
+    stk = HD_STK_BASE
+    HD_LITERAL = 0
+    start = 1
+    prefix = HD_PREFIX_CARRY
+    prev = HD_PREV_CARRY
+    HD_NEXT_PREFIX = HD_NEXT_PREV = ""
+    for (j = 1; j < limit; j++) {
+        c = substr(line, j, 1)
+        nc = substr(line, j + 1, 1)
+        top = substr(stk, length(stk), 1)
+        t = tolower(top)
+        if (q == "A") {
+            # ANSI-C quoting ($'...'): a backslash escapes the next byte,
+            # including an apostrophe, which therefore does not close it.
+            if (c == "\\") j++
+            else if (c == SQ) q = ""
+        } else if (q == SQ) {
+            if (c == SQ) q = ""
+        } else if (c == "\\") {
+            # Backslash-newline joins words and preserves command position.
+            if (nc == "") {
+                HD_NEXT_PREFIX = prefix substr(line, start, j - start)
+                HD_NEXT_PREV = prev
+                break
+            }
+            # In double quotes only shell-special bytes are escaped.
+            if (q == "" || nc == DQ || nc == BT || nc == "$" || nc == "\\") {
+                if (++j == limit) HD_LITERAL = 1
+            }
+            prev = "x"
+            continue
+        } else if (c == SQ && q == "" && prev == "$") {
+            q = "A"
+        } else if (c == DQ || (c == SQ && q == "")) {
+            q = (q == "") ? c : ""
+        } else if (c == "$" && nc == "(") {
+            if (substr(line, j + 2, 1) == "(") {
+                stk = stk _hd_pair_frames(line, j + 3, q == DQ ? "P" : "p")
+                j += 2
+            } else {
+                stk = stk (q == DQ ? "P" : "p")
+                j++
+                prefix = ""; start = j + 1
+            }
+            q = ""; prev = ""
+            continue
+        } else if (c == "$" && (nc == "[" || (nc == "{" &&
+                   match(substr(line, j), /^[$][{][!#]?[A-Za-z_][A-Za-z_0-9]*\[/)))) {
+            # A legacy arithmetic expansion or a parameter subscript.
+            j += (nc == "[" ? 1 : RLENGTH - 1)
+            stk = stk (q == DQ ? "B" : "b")
+            q = ""; prev = ""
+            continue
+        } else if (c == BT) {
+            if (t == "t") {
+                stk = substr(stk, 1, length(stk) - 1)
+                q = (top == "T" ? DQ : "")
+                prev = "x"
+            } else {
+                stk = stk (q == DQ ? "T" : "t")
+                q = ""; prev = ""
+                prefix = ""; start = j + 1
+            }
+            continue
+        } else if (q == "") {
+            if (c == "#" && t != "a" && t != "b" && _hd_wordstart(prev)) {
+                HD_LITERAL = 1
+                break
+            }
+            if (c == "(") {
+                if (t == "a" || t == "b") stk = stk "a"
+                else if (nc == "(" && _hd_wordstart(prev)) {
+                    stk = stk _hd_pair_frames(line, j + 2, "g")
+                    j++
+                }
+                else if (prev == "=" && _hd_assignment_name(prefix substr(line, start, j - 1 - start))) stk = stk "v"
+                else stk = stk "g"
+                prefix = ""; start = j + 1
+            } else if (c == "[") {
+                if (t == "a" || t == "b" || (t == "v" && _hd_wordstart(prev)) ||
+                    _hd_assignment_name(prefix substr(line, start, j - start))) stk = stk "b"
+            } else if ((c == ")" && (t == "p" || t == "g" || t == "a" || t == "v")) ||
+                       (c == "]" && t == "b")) {
+                stk = substr(stk, 1, length(stk) - 1)
+                q = (top != t ? DQ : "")
+                if (t != "g") { prev = "x"; continue }
+            } else if (c == ";" || (c == "|" && prev != ">") ||
+                       (c == "&" && prev != ">" && prev != "<")) {
+                prefix = ""; start = j + 1
+            }
+        }
+        prev = c
+    }
+    HD_QUOTE = q
+    HD_STK = stk
+}
+# These balanced spellings contribute their literal bytes, including blanks.
+# Only accept simple contents. Quoting, command grammar (e.g. case patterns)
+# or nested constructs need a shell parser to locate the matching closer.
+function _hd_literal_group(rest,   op, end, k, inner) {
+    op = substr(rest, 2, 1)
+    end = (op == "(" ? ")" : (op == "{" ? "}" : "]"))
+    k = index(rest, end)
+    if (!k) return 0
+    inner = substr(rest, 3, k - 3)
+    if (inner !~ /^[A-Za-z0-9_.\/:+=%,@ \t-]*$/ ||
+        (op == "(" && inner ~ /(^|[ \t])case([ \t]|$)/)) return 0
+    return k
+}
+function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    HEREDOC_DELIM_QUOTED = 0
+    j = p + 2
+    if (substr(line, j, 1) == "<") return ""
+    if (substr(line, j, 1) == "-") j++
+    while (substr(line, j, 1) == " " || substr(line, j, 1) == "\t") j++
+    _hd_walk(line, p)
+    top = tolower(substr(HD_STK, length(HD_STK), 1))
+    if (HD_LITERAL || top == "a" || top == "b") return ""
+    n = length(line)
+    while (j <= n) {
+        c = substr(line, j, 1)
+        nc = substr(line, j + 1, 1)
+        if (c == BT && top == "t") break
+        if (((c == "$" || c == "<" || c == ">") && nc == "(") ||
+            (c == "$" && (nc == "{" || nc == "["))) {
+            len = _hd_literal_group(substr(line, j))
+            if (!len) return ""
+            w = w substr(line, j, len)
+            j += len
+            continue
+        }
+        if (nc == "(" && c ~ /^[@*?!+]$/) return ""  # possible extended glob
+        if (c ~ /^[ \t;&|<>()]$/ || (c == "#" && w == "" && !quoted)) break
+        if (c == BT || (c == "$" && nc == DQ)) return ""
+        if (c == "\\") {
+            if (++j > n) return ""
+            w = w nc
+            quoted = 1
+        } else if (c == SQ || (c == "$" && nc == SQ)) {
+            ansi = (c == "$")
+            if (ansi) j++
+            for (j++; j <= n && (c = substr(line, j, 1)) != SQ; j++) {
+                if (ansi && c == "\\") return ""
+                w = w c
+            }
+            if (j > n) return ""
+            quoted = 1
+        } else if (c == DQ) {
+            for (j++; j <= n && (c = substr(line, j, 1)) != DQ; j++) {
+                nc = substr(line, j + 1, 1)
+                if (c == "\\" && (nc == "$" || nc == DQ || nc == "\\" || nc == BT)) {
+                    c = nc
+                    j++
+                } else if (c == BT || (c == "$" && (nc == "(" || nc == "{" || nc == "["))) {
+                    # Quotes nested inside an expansion belong to that expansion.
+                    if (c == BT || !(len = _hd_literal_group(substr(line, j)))) return ""
+                    c = substr(line, j, len)
+                    j += len - 1
+                }
+                w = w c
+            }
+            if (j > n) return ""
+            quoted = 1
+        } else {
+            w = w c
+        }
+        j++
+    }
+    # The legacy plain-word case is documented in KNOWN LIMITATION 2. Every
+    # extended spelling requires an unquoted operator, even when its first
+    # byte is a letter and the punctuation comes later.
+    if (w == "" || (HD_QUOTE != "" && (quoted || w !~ /^[A-Za-z_][A-Za-z_0-9]*$/))) return ""
+    HEREDOC_DELIM_QUOTED = quoted + 0
+    return w
+}
+function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
-    nl = split(s, lines, "\n")
+    nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
+        _hd_line_begin(start[i])
         off = 1
         # Consider every `<<` on this line, left to right, until one is
         # confirmed to open a CLOSED heredoc block.
@@ -9501,6 +9946,7 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
             i = closeat            # resume scanning after the delimiter line
             break
         }
+        _hd_line_end(line)
     }
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]
@@ -9856,13 +10302,11 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
 }
 function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
-    nl = split(s, lines, "\n")
+    nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
-    if (gh_body) {
-        for (i = 2; i <= nl; i++) start[i] = start[i-1] + length(lines[i-1]) + 1
-    }
     for (i = 1; i <= nl; i++) {
         line = lines[i]
+        _hd_line_begin(start[i])
         off = 1
         while (1) {
             p = index(substr(line, off), "<<")
@@ -9928,6 +10372,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             i = closeat            # resume scanning after the delimiter line
             break
         }
+        _hd_line_end(line)
     }
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]
