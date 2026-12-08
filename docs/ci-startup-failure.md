@@ -90,22 +90,30 @@ environment-gap path, and no rerun request.
 ## 3. Decide
 
 A confirmed run **qualifies for the one retry** when it is on attempt `1` and
-the reviewed diff touches no file under `.github/workflows/` (a workflow file the
-PR edits can stop its own workflow from starting). A diff that does edit one is
-bounded by the table below; an unrelated edit does not remove the retry:
+the diff does not edit **that run's own workflow file** (a PR that edits the
+file can stop its own workflow from starting). The test is per run, not per
+directory: compare the run's `path` (printed in step 1) with the files the diff
+touches. An edit to a different workflow file does not remove the retry, and a
+`dynamic/…` path (the default-setup CodeQL run) can never match a repository
+file, so that run always passes this test:
 
 ```bash
-gh api "repos/{owner}/{repo}/pulls/<number>/files" --paginate --jq '.[].filename' \
-  | grep -E '^\.github/workflows/'        # no output: the diff touches none
+run_path="<path from step 1>"; run_file="${run_path%%@*}"   # drop any @ref suffix
+files="$(gh api "repos/{owner}/{repo}/pulls/<number>/files" --paginate \
+  --jq '.[] | .filename, (.previous_filename // empty)')" || echo "lookup failed"
+printf '%s\n' "$files" | grep -Fx -- "$run_file"   # output: the run's own workflow file is in the diff
 ```
+
+A failed lookup is not "no match": see the table. A rename counts through
+`previous_filename`.
 
 | Reading at the head | Action |
 |---|---|
 | A job ran and a test or step failed | Not this case: `judge-ci-red.md`, with the test or step named |
 | The latest run of a workflow is `queued` or `in_progress` | Not this case: ordinary pending. A queued run has not failed to start |
 | Jobs response unreadable, or only a missing check | Not this case: ordinary pending or environment gap; no rerun request |
-| Confirmed, attempt `1`, no workflow file in the diff | Qualifies: step 4 |
-| Confirmed, but the diff edits `.github/workflows/` | No retry: the red may be the PR's own. Without a specific diagnostic or a diagnosed failed job or step, an edited filename alone is no finding and gives the author nothing to fix (a zero-job default-setup CodeQL run, path `dynamic/…`, is not the edited file's workflow): leave it unattributed and take step 6. With one, it is a workflow defect: CI-failing verdict naming the diagnostic, for the Doctor |
+| Confirmed, attempt `1`, the run's own workflow file is not in the diff (including a `dynamic/…` path, or an edit to another workflow file) | Qualifies: step 4 |
+| Confirmed, but the diff edits the run's own workflow file | No retry: the red may be the PR's own. Without a specific diagnostic or a diagnosed failed job or step, an edited filename alone is no finding and gives the author nothing to fix: leave it unattributed and take step 6. With one, it is a workflow defect: CI-failing verdict naming the diagnostic, for the Doctor |
 | The changed-files lookup failed | Applicability unknown: no retry, no attribution; ordinary pending or environment gap |
 | Confirmed on attempt `2` or later | The retry is spent: step 6 |
 
