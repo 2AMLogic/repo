@@ -10704,6 +10704,126 @@ assert_allow "#1114: clean continued opener (cat <<EOF \\ then > file) still mas
 assert_allow "#1114: even backslash run (cat <<EOF \\\\) is not a continuation; body still masks" \
     "cat <<EOF \\\\"$'\n'"&& mysql -e '$_H_DDL users'"$'\n'"EOF"
 
+# --- #1156: a quote-continued opener line is still the opener COMMAND ---
+# `cat <<EOF 'foo` + newline + `bar'; mysql -e DDL` is ONE command: a quote
+# left open at the end of the physical line continues the logical line until
+# it closes, so the client named after the closing quote really runs and the
+# heredoc body starts one line later. The SQL mask judged the first physical
+# line alone and blanked the line that closes the quote. The one-line
+# controls pin the verdict the continued rows must match (tag included).
+assert_deny_tag "#1156 control: cat <<EOF 'foobar'; mysql -e DDL (one line) denies sql-ddl" \
+    "cat <<EOF 'foobar'; mysql -e '$_H_DDL users'"$'\n'"body text"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1156 control: cat <<EOF 'foobar' /dev/null && mysql -e DDL (one line) denies sql-ddl" \
+    "cat <<EOF 'foobar' /dev/null && mysql -e '$_H_DDL users'"$'\n'"body text"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1156 control: cat <<EOF \"foobar\" | psql with DDL body (one line) denies sql-ddl" \
+    "cat <<EOF \"foobar\" | psql"$'\n'"$_H_DDL users;"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1156: cat <<EOF 'foo continued onto bar'; mysql -e DDL denies sql-ddl" \
+    "cat <<EOF 'foo"$'\n'"bar'; mysql -e '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1156: cat <<EOF 'foo continued onto bar' /dev/null && mysql -e DDL denies sql-ddl" \
+    "cat <<EOF 'foo"$'\n'"bar' /dev/null && mysql -e '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1156: cat <<EOF \"foo continued onto bar\" | psql with DDL body denies sql-ddl" \
+    "cat <<EOF \"foo"$'\n'"bar\" | psql"$'\n'"$_H_DDL users;"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# The quote kind does not matter, and neither does the owner word or whether
+# a client or an interpreter sits after the closing quote.
+assert_deny_tag "#1156: cat <<EOF \"foo continued onto bar\" && mysql -e DDL denies sql-ddl" \
+    "cat <<EOF \"foo"$'\n'"bar\" && mysql -e '$_H_DDL users'"$'\n'"body text"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1156: cat <<EOF 'foo continued onto bar' | bash with psql in the body denies sql-ddl" \
+    "cat <<EOF 'foo"$'\n'"bar' | bash"$'\n'"psql -c '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1156: tee <<EOF 'foo continued onto bar'; psql -c DDL denies sql-ddl" \
+    "tee /tmp/b.md <<EOF 'foo"$'\n'"bar'; psql -c '$_H_DDL users'"$'\n'"body text"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+assert_deny_tag "#1156: git commit -F - <<EOF \"foo continued onto bar\" && mysql -e DDL denies sql-ddl" \
+    "git commit -F - <<EOF \"foo"$'\n'"bar\" && mysql -e '$_H_DDL users'"$'\n'"body text"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# A quote continuation and a backslash continuation (#1114) chain: the
+# logical line runs on until neither continues it.
+assert_deny_tag "#1156: quote continuation then backslash continuation onto | psql denies sql-ddl" \
+    "cat <<EOF 'foo"$'\n'"bar' \\"$'\n'"| psql"$'\n'"$_H_DDL users;"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# A quoted argument spanning three physical lines whose middle line ends in a
+# literal backslash (inside single quotes bash keeps it, and keeps reading).
+assert_deny_tag "#1156: three-line single-quoted argument then ; mysql -e DDL denies sql-ddl" \
+    "cat <<EOF 'a"$'\n'"b\\"$'\n'"c'; mysql -e '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# The quote may open BEFORE the marker: the marker is then quoted data and
+# no heredoc opens at all. (The trailing space keeps the marker a word of
+# its own once the two lines are joined.)
+assert_deny_tag "#1156: quote opened before <<EOF, client on the line after it closes denies sql-ddl" \
+    "cat 'foo <<EOF "$'\n'"bar'"$'\n'"mysql -e '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# A `<<` inside a quoted span is data, not a heredoc operator: a quoted
+# look-alike opener inside a client's own heredoc body must not mask that body.
+assert_deny_tag "#1156: quoted look-alike opener inside a psql heredoc body denies sql-ddl" \
+    "psql <<SQL"$'\n'"cat \"x <<EOF\""$'\n'"$_H_DDL users;"$'\n'"EOF"$'\n'"SQL" \
+    "$REPO_ROOT" "sql-ddl"
+# A `<<` behind a backslash is a literal `<` inside a word, not the
+# operator: `cat \<<EOF` opens no heredoc, so the next line is command.
+assert_deny_tag "#1156: backslash-escaped \\<<EOF is not an operator; psql on the next line denies sql-ddl" \
+    "cat \\<<EOF"$'\n'"psql -c '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# An ANSI-C string ($'…') closes only at an UNESCAPED quote, as in bash.
+assert_deny_tag "#1156: cat <<EOF \$'a\\' continued onto b'; mysql -e DDL denies sql-ddl" \
+    "cat <<EOF \$'a\\'"$'\n'"b'; mysql -e '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# Inside double quotes an escaped quote does not close, so the line runs on.
+assert_deny_tag "#1156: cat <<EOF \"a\\\" continued onto b\"; mysql -e DDL denies sql-ddl" \
+    "cat <<EOF \"a\\\""$'\n'"b\"; mysql -e '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# Two quotes continue ONE logical line: the first spans lines 1-2, the
+# second lines 2-3.
+assert_deny_tag "#1156: double- then single-quoted argument across three lines then ; mysql -e DDL denies sql-ddl" \
+    "cat <<EOF \"a"$'\n'"b\" 'c"$'\n'"d'; mysql -e '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# A `#` inside the open quote is data, not a comment: the quote still
+# continues the line.
+assert_deny_tag "#1156: hash inside the open quote is not a comment; mysql -e DDL after the close denies sql-ddl" \
+    "cat <<EOF 'foo # bar"$'\n'"baz'; mysql -e '$_H_DDL users'"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# A quote that never closes leaves the rest of the input inside the string:
+# none of it is a heredoc body, so the phrase stays visible.
+assert_deny_tag "#1156: unterminated quote on the opener keeps the phrase visible (denies sql-ddl)" \
+    "cat <<EOF 'foo"$'\n'"$_H_DDL users"$'\n'"EOF" \
+    "$REPO_ROOT" "sql-ddl"
+# SAFETY FLOOR: joining the opener line widens no allow past its one-line
+# spelling, and a quote that closes on the opener's own line still masks.
+assert_allow "#1156: single-quoted-delimiter cat heredoc (<<'EOF') still masks its body" \
+    "cat > /tmp/b.md <<'EOF'"$'\n'"$_H_DDL users"$'\n'"EOF"
+assert_allow "#1156: double-quoted-delimiter cat heredoc (<<\"EOF\") still masks its body" \
+    "cat > /tmp/b.md <<\"EOF\""$'\n'"$_H_DDL users"$'\n'"EOF"
+assert_allow "#1156: opener argument with a double-quoted path holding an apostrophe still masks" \
+    "cat > \"/tmp/it's.md\" <<'EOF'"$'\n'"$_H_DDL users"$'\n'"EOF"
+assert_allow "#1156: opener argument holding an escaped double quote still masks its body" \
+    "cat <<EOF \"a\\\"b\""$'\n'"$_H_DDL users"$'\n'"EOF"
+assert_allow "#1156: ANSI-C argument closed on the opener line still masks its body" \
+    "cat <<EOF \$'a\\''"$'\n'"$_H_DDL users"$'\n'"EOF"
+# A quoted argument spanning lines: the body starts after the line that
+# closes the quote and is still the inert consumer's data.
+assert_allow "#1156: double-quoted opener argument spanning lines still masks its body" \
+    "cat > /tmp/b.md <<EOF \"foo"$'\n'"bar\""$'\n'"$_H_DDL users"$'\n'"EOF"
+assert_allow "#1156: three-line single-quoted argument with a literal backslash still masks its body" \
+    "cat > /tmp/b.md <<EOF 'a\\"$'\n'"b'"$'\n'"$_H_DDL users"$'\n'"EOF"
+assert_allow "#1156: single-quoted opener argument spanning lines still masks its body" \
+    "gh pr comment 5 --body-file - <<EOF 'foo"$'\n'"bar'"$'\n'"note about $_H_DDL users"$'\n'"EOF"
+# A trailing comment ends the line whatever it holds: its apostrophe opens
+# no quote, so the body is still the next line.
+assert_allow "#1156: apostrophe in a trailing comment on the opener continues nothing; body still masks" \
+    "cat <<EOF > /tmp/b.md # don't"$'\n'"$_H_DDL users"$'\n'"EOF"
+# An escaped quote is a literal and opens no span.
+assert_allow "#1156: escaped quote on the opener opens nothing; body still masks" \
+    "cat <<EOF \\'foo"$'\n'"$_H_DDL users"$'\n'"EOF"
+# `$$` is the pid: the quote that follows is a plain single-quoted argument
+# closed on the opener's own line, so the next line is body.
+assert_allow "#1156: pid (\$\$) before a single-quoted argument opens no ANSI-C string; body still masks" \
+    "cat <<EOF \$\$'a\\'"$'\n'"b'; mysql -e '$_H_DDL users'"$'\n'"EOF"
+
 # =========================================================================
 # gitReadTree tier toggle (2AMLogic/loom#16469): default ask, opt-in deny
 # =========================================================================

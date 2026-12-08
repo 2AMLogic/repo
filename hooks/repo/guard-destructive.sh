@@ -6639,14 +6639,22 @@ SQL_DDL_PATTERN='DROP DATABASE|DROP TABLE|DROP SCHEMA|TRUNCATE TABLE'
 # down this file, after this straight-line check runs), with _ESCAPE_AWK
 # prepended for its bs_escaped() escape-parity helper (#1114). A body is
 # blanked ONLY when ALL hold, so this can only narrow a deny in the clear case:
-#   - the opener is ONE LOGICAL line (#1114): a physical line whose newline is
-#     escaped (an odd run of trailing backslashes) is continued by the next
-#     one — bash removes the pair — so the text there is command, never
-#     heredoc data. `cat <<EOF \` + newline + `| psql` is the same command as
-#     `cat <<EOF | psql`, so every check below reads the joined line and the
-#     body range starts AFTER the last continued physical line. Blanking from
-#     the opener's own line plus one masked that continuation out of the scan
-#     and allowed a client named on it, and the body fed to it;
+#   - the opener is ONE LOGICAL line (#1114, #1156): a physical line that ends
+#     inside a construct bash reads across the newline is continued by the
+#     next one, so the text there is command, never heredoc data. Two such
+#     constructs are followed: an escaped newline (an odd run of trailing
+#     backslashes — bash removes the pair) and a quote still open (`'`, `"`
+#     or `$'…'`). `cat <<EOF \` + newline + `| psql` and `cat <<EOF 'foo` +
+#     newline + `bar'; mysql …` are each the same command as their one-line
+#     spelling, so every check below reads the joined line and the body range
+#     starts AFTER the last continued physical line. Blanking from the
+#     opener's own line plus one masked that continuation out of the scan and
+#     allowed a client named on it, and the body fed to it. The opener is
+#     read by bash's own quoting rules (lex_opener(): escapes, both quote
+#     kinds, ANSI-C `$'…'`, a trailing comment), so a `<<` inside a quoted
+#     span or behind a backslash is data and not an operator, and a quote
+#     that never closes before the end of the input leaves all of it visible.
+#     Command substitutions are not followed (#1197);
 #   - nothing is chained after the heredoc marker on the opener line: no `|`,
 #     `;`, `&&`, `||` or `&` (fd dups like `2>&1` excepted) — `cat <<EOF | duckdb`
 #     pipes the body into an arbitrary, unlisted client, so any onward command
@@ -6664,24 +6672,81 @@ SQL_DDL_PATTERN='DROP DATABASE|DROP TABLE|DROP SCHEMA|TRUNCATE TABLE'
 # mask must not be read as covering that case.
 _sql_scan_mask_heredocs() {
     printf '%s' "$1" | awk "$_ESCAPE_AWK"'
+    # lex_opener(s, r) — one pass over the opener text s (its continued
+    # physical lines joined with a newline), by the rules bash applies when
+    # it reads a command line (#1156). Fills:
+    #   r["op"]  — byte of the FIRST `<<` in s (0: none);
+    #   r["q"]   — 1 when that `<<` sits inside a quoted span: data, not
+    #              the operator, so no heredoc opens on this line;
+    #   r["end"] — what carries the logical line past the end of s: "sq",
+    #              "dq" or "ansi" for a quote still open, "bs" for an
+    #              escaped newline; "" once the line is complete.
+    # Escape parity is bs_escaped() at every byte that can change the state.
+    # A plain single-quoted span takes every byte literally, backslashes
+    # included, so its close is asked before the escape check (a backslash
+    # does not protect it); in an ANSI-C string an escaped quote does not
+    # close. `$$` is the pid and its second `$` opens no ANSI-C string. An
+    # unquoted `#` at a word boundary (the comment stripper rule) ends the
+    # line like a complete one: a comment continues nothing, not even
+    # through a trailing backslash. Command substitutions are not followed
+    # (#1197).
+    function lex_opener(s, r,    n, i, c, d, q, SQ, DQ) {
+        SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+        n = length(s)
+        r["op"] = 0; r["q"] = 0; r["end"] = ""
+        q = ""
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (q != SQ && bs_escaped(s, i)) continue
+            if (c == "<" && substr(s, i + 1, 1) == "<" && r["op"] == 0) { r["op"] = i; r["q"] = (q != "") }
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (c == "\\") { i++; continue }
+            if (q == "ansi") { if (c == SQ) q = ""; continue }
+            if (q == DQ) { if (c == DQ) q = ""; continue }
+            if (c == SQ || c == DQ) { q = c; continue }
+            if (c == "$" && i < n) {
+                d = substr(s, i + 1, 1)
+                if (d == "$") { i++; continue }
+                if (d == SQ)  { q = "ansi"; i++; continue }
+                if (d == DQ)  { q = DQ; i++; continue }
+                continue
+            }
+            if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t\n]/)) return
+        }
+        if (q == SQ) r["end"] = "sq"
+        else if (q == DQ) r["end"] = "dq"
+        else if (q == "ansi") r["end"] = "ansi"
+        else r["end"] = bs_escaped(s, n + 1) ? "bs" : ""
+    }
     { lines[NR] = $0 }
     END {
         nl = NR
         for (i = 1; i <= nl; i++) {
+            # The operator must sit on the first physical line, unquoted and
+            # not the `<<<` here-string.
+            if (index(lines[i], "<<") == 0) continue
+            lex_opener(lines[i], lx)
+            p = lx["op"]
+            if (p == 0 || lx["q"] || substr(lines[i], p + 2, 1) == "<") continue
+            # Join the continued opener (#1114, #1156). An escaped newline
+            # drops only the ONE backslash bash removes, so an even run stays
+            # literal and ends the logical line (bs_escaped() asked at the
+            # newline byte, the rule ml_segment() applies there). An open
+            # quote keeps the newline it holds. Every check below reads the
+            # joined line; the terminator search, the `$(`/backtick liveness
+            # scan and the blanked range all start after the last continued
+            # physical line.
             line = lines[i]
-            p = index(line, "<<")
-            if (p == 0 || substr(line, p + 2, 1) == "<") continue
-            # Join the continued opener (#1114). bs_escaped(line, len + 1)
-            # asks the escape-parity question at the newline byte, the same
-            # rule ml_segment() applies there; only the ONE escaped backslash
-            # bash removes is dropped per join, so an even run stays literal
-            # and ends the logical line.
             e = i
-            while (e < nl && bs_escaped(lines[e], length(lines[e]) + 1)) {
-                sub(/\\$/, "", line)
+            while (lx["end"] != "" && e < nl) {
+                if (lx["end"] == "bs") sub(/\\$/, "", line)
+                else                   line = line "\n"
                 e++
                 line = line lines[e]
+                lex_opener(line, lx)
             }
+            # Still open at the end of the input: nothing below is a body.
+            if (lx["end"] != "") continue
             rest = substr(line, p + 2)
             sub(/^-/, "", rest); sub(/^[ \t]+/, "", rest)
             sub(/^["\047]/, "", rest)
