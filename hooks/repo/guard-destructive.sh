@@ -9657,13 +9657,18 @@ function _hd_split(s, lines, offsets,   n, i) {
     for (i = 2; i <= n; i++) offsets[i] = offsets[i-1] + length(lines[i-1]) + 1
     HD_INPUT = s
     HD_Q_CARRY = HD_STK_CARRY = HD_PREFIX_CARRY = HD_PREV_CARRY = ""
+    HD_STREAM_NEXT = 0
+    HEREDOC_BODY_AFTER = ""
+    delete HD_PAIR_CLOSE_AT
     return n
 }
 # The stack has one byte per opening delimiter. a/b are arithmetic
 # parentheses/brackets, p/t are command substitutions/backquotes, g is a shell
-# group, and v is a compound array assignment. Capitals resume double quotes
-# on exit. Looking only at the innermost frame suspends the outer arithmetic
-# while a substitution is open, including across physical lines.
+# group, v is a compound array assignment, and s is the subshell bash reads a
+# `((` as when no adjacent `))` closes it (#1129, _hd_pair_frames). Capitals
+# resume double quotes on exit. Looking only at the innermost frame suspends
+# the outer arithmetic while a substitution is open, including across physical
+# lines.
 function _hd_line_begin(offset) {
     HD_OFFSET = offset
     HD_Q_BASE = HD_Q_CARRY
@@ -9689,6 +9694,18 @@ function _hd_assignment_name(prefix) {
 # a prefix available, suppress shifts inside the undecided inner frame. Once
 # its first parenthesis closes, the outer command frame resumes. In a real
 # arithmetic pair the second parenthesis closes that outer frame immediately.
+#
+# A standalone `((` that is not arithmetic (outer g) does not become an
+# ordinary nested subshell either (#1129). Bash has already read through the
+# closer when it decides, so it re-reads the text it consumed from a pushed
+# string: two nested subshells whose lines are ordinary commands, while the
+# body of a heredoc opened among them is taken from the INPUT AFTER THE LINE
+# HOLDING THE CLOSER. Reading `((cat <<END` as a plain opener therefore masked
+# lines bash executes -- a cp into the main checkout was allowed from a managed
+# worktree. The inner frame is s to tell the two apart, and HD_PAIR_CLOSE
+# records the offset of the closer in the input. `$((` has no such fallback: its
+# text, heredoc bodies included, is read by the command substitution parser,
+# so its frames are unchanged.
 function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -9712,8 +9729,9 @@ function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
             else {
                 # Bash removes backslash-newline even between the closers.
                 while (substr(input, k + 1, 2) == "\\\n") k += 2
+                HD_PAIR_CLOSE = k
                 if (substr(input, k + 1, 1) == ")") return outer == "P" ? "Aa" : "aa"
-                return outer "g"
+                return outer (outer == "g" ? "s" : "g")
             }
         }
     }
@@ -9795,9 +9813,11 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             }
             if (c == "(") {
                 if (t == "a" || t == "b") stk = stk "a"
-                else if (nc == "(" && _hd_wordstart(prev)) {
+                else if (nc == "(" && (_hd_wordstart(prev) || prev == "!")) {
+                    # `!` needs no blank before `((` and still puts it in command position.
                     stk = stk _hd_pair_frames(line, j + 2, "g")
                     j++
+                    if (substr(stk, length(stk)) == "s") HD_PAIR_CLOSE_AT[length(stk)] = HD_PAIR_CLOSE
                 }
                 else if (prev == "=" && _hd_assignment_name(prefix substr(line, start, j - 1 - start))) stk = stk "v"
                 else stk = stk "g"
@@ -9805,11 +9825,11 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             } else if (c == "[") {
                 if (t == "a" || t == "b" || (t == "v" && _hd_wordstart(prev)) ||
                     _hd_assignment_name(prefix substr(line, start, j - start))) stk = stk "b"
-            } else if ((c == ")" && (t == "p" || t == "g" || t == "a" || t == "v")) ||
+            } else if ((c == ")" && (t == "p" || t == "g" || t == "s" || t == "a" || t == "v")) ||
                        (c == "]" && t == "b")) {
                 stk = substr(stk, 1, length(stk) - 1)
                 q = (top != t ? DQ : "")
-                if (t != "g") { prev = "x"; continue }
+                if (t != "g" && t != "s") { prev = "x"; continue }
             } else if (c == ";" || (c == "|" && prev != ">") ||
                        (c == "&" && prev != ">" && prev != "<")) {
                 prefix = ""; start = j + 1
@@ -9900,13 +9920,46 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
     # byte is a letter and the punctuation comes later.
     if (w == "" || (HD_QUOTE != "" && (quoted || w !~ /^[A-Za-z_][A-Za-z_0-9]*$/))) return ""
     HEREDOC_DELIM_QUOTED = quoted + 0
+    HEREDOC_BODY_AFTER = _hd_stream_after()
     return w
 }
-function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC, start) {
+# Input offset of the closer of the outermost `((` still open whose text bash
+# re-reads as nested subshells (#1129, _hd_pair_frames), or "" when the `<<`
+# is not inside one. Every heredoc opened in that text takes its body from
+# the input after the line holding the closer -- through a command
+# substitution too -- except in backquote text, which bash reads as a whole
+# from the re-read text, body included.
+function _hd_stream_after(   d) {
+    d = index(HD_STK, "s")
+    if (!d || substr(HD_STK, d) ~ /[tT]/) return ""
+    return HD_PAIR_CLOSE_AT[d]
+}
+# First line of the body of the opener heredoc_delim_at() just accepted on
+# line i: normally the next line. For an opener inside a `((` that bash
+# re-reads as nested subshells (#1129) the body begins after the line holding
+# the closer of that pair, and each heredoc opened there takes the lines after
+# the terminator of the previous one, so the lines following the opener stay
+# ordinary commands and are never masked. HD_PAIR_LINE is the line of
+# the closer, or 0 for an ordinary opener.
+function _hd_body_from(i, start, nl,   from, k) {
+    from = HD_STREAM_NEXT > i + 1 ? HD_STREAM_NEXT : i + 1
+    HD_PAIR_LINE = 0
+    if (HEREDOC_BODY_AFTER != "") {
+        for (k = 1; k < nl && start[k + 1] <= HEREDOC_BODY_AFTER; k++) ;
+        HD_PAIR_LINE = k
+        if (k + 1 > from) from = k + 1
+    }
+    return from
+}
+function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC, start, body_from, skip_from, skip_to) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
+    skip_from = skip_to = 0
     for (i = 1; i <= nl; i++) {
+        # A body that follows the closer of a `((` (#1129): already masked,
+        # and bash did not read it as commands.
+        if (i >= skip_from && i <= skip_to) { i = skip_to; continue }
         line = lines[i]
         _hd_line_begin(start[i])
         off = 1
@@ -9919,13 +9972,14 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
             off = p + 2            # where the next candidate search resumes
             delim = heredoc_delim_at(line, p)
             if (delim == "") continue
+            body_from = _hd_body_from(i, start, nl)
             # PASS 1 -- locate the terminating delimiter line. A `<<-` opener
             # permits (and strips) leading tabs on the delimiter line; only
             # leading TABS (never spaces) are ever stripped, per real heredoc
             # semantics. Stripping them unconditionally can only terminate the
             # block EARLIER, i.e. mask LESS -- the safe direction here.
             closeat = 0
-            for (j = i + 1; j <= nl; j++) {
+            for (j = body_from; j <= nl; j++) {
                 trimmed = lines[j]
                 sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
@@ -9935,13 +9989,19 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
             # exactly as in the pre-#5000 per-line scan (#5087).
             if (closeat == 0) continue
             # PASS 2 -- only now that the block is known to be closed, mask
-            # the body lines strictly between opener and delimiter line.
-            for (j = i + 1; j < closeat; j++) {
+            # the body lines strictly before the delimiter line.
+            for (j = body_from; j < closeat; j++) {
                 body = lines[j]
                 gsub(/./, MASKC, body)
                 lines[j] = body
             }
-            i = closeat            # resume scanning after the delimiter line
+            HD_STREAM_NEXT = closeat + 1
+            if (body_from > i + 1) {
+                # The opener precedes the closer of a `((`: the lines up to it
+                # are ordinary commands and still need scanning (#1129).
+                skip_from = HD_PAIR_LINE + 1
+                if (closeat > skip_to) skip_to = closeat
+            } else i = closeat     # resume scanning after the delimiter line
             break
         }
         _hd_line_end(line)
@@ -10298,11 +10358,15 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, body_from, skip_from, skip_to) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
+    skip_from = skip_to = 0
     for (i = 1; i <= nl; i++) {
+        # A body that follows the closer of a `((` (#1129): already masked,
+        # and bash did not read it as commands.
+        if (i >= skip_from && i <= skip_to) { i = skip_to; continue }
         line = lines[i]
         _hd_line_begin(start[i])
         off = 1
@@ -10315,13 +10379,15 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 # Ignore << inside a quoted argument or a shell comment.
                 delim = heredocs[start[i] + p]
                 delim_quoted = heredocs[start[i] + p, "quoted"]
+                HEREDOC_BODY_AFTER = ""
             } else {
                 delim = heredoc_delim_at(line, p)
                 delim_quoted = HEREDOC_DELIM_QUOTED
             }
             if (delim == "") continue
+            body_from = _hd_body_from(i, start, nl)
             closeat = 0
-            for (j = i + 1; j <= nl; j++) {
+            for (j = body_from; j <= nl; j++) {
                 trimmed = lines[j]
                 sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
@@ -10332,13 +10398,13 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             # regardless of quoting or expansions at capture time.
             if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
             if (kind == "" && delim_quoted) {
-                _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
+                _mask_heredoc_body_lines(lines, body_from, closeat, MASKC)
             } else if ((shell_only || gh_body) && kind == "" && !delim_quoted) {
                 delete _HBEF_LIVE
                 _HBEF_DEPTH = 0
                 _HBEF_BTOPEN = 0
-                _heredoc_mark_live_lines(lines, i + 1, closeat)
-                for (j = i + 1; j < closeat; j++) {
+                _heredoc_mark_live_lines(lines, body_from, closeat)
+                for (j = body_from; j < closeat; j++) {
                     if (_HBEF_LIVE[j]) continue
                     body = lines[j]
                     gsub(/./, MASKC, body)
@@ -10346,12 +10412,12 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 }
             } else if (shell_only && kind == "structured") {
                 bodytext = ""
-                for (j = i + 1; j < closeat; j++)
+                for (j = body_from; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
                 hasmarker = structured_body_has_write_marker(bodytext)
                 if (hasmarker) {
                     first = 1
-                    for (j = i + 1; j < closeat; j++) {
+                    for (j = body_from; j < closeat; j++) {
                         if (first) {
                             lines[j] = "> __loom_opaque_heredoc_write__"
                             first = 0
@@ -10362,12 +10428,18 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                         }
                     }
                 } else {
-                    _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
+                    _mask_heredoc_body_lines(lines, body_from, closeat, MASKC)
                 }
             }
             # kind == "shell" or "unresolvable" -- leave the body fully
             # visible, byte-for-byte unchanged (original #5351 behavior).
-            i = closeat            # resume scanning after the delimiter line
+            HD_STREAM_NEXT = closeat + 1
+            if (body_from > i + 1) {
+                # The opener precedes the closer of a `((`: the lines up to it
+                # are ordinary commands and still need scanning (#1129).
+                skip_from = HD_PAIR_LINE + 1
+                if (closeat > skip_to) skip_to = closeat
+            } else i = closeat     # resume scanning after the delimiter line
             break
         }
         _hd_line_end(line)

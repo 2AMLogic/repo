@@ -11882,9 +11882,12 @@ _wtc1023_masks 'heredoc in a multiline command substitution' "$_wtc1023_input" \
 _wtc1023_input=$'((printf hello\n); cat <<END\nthere\nEND\n)'
 _wtc1023_masks 'heredoc in a multiline standalone group' "$_wtc1023_input" \
     "${_wtc1023_input/there/$'\027\027\027\027\027'}"
+# Inverted for #1129: no `))` follows the closer, so bash re-reads this text as
+# two nested subshells. `hello` is a command it runs, and the heredoc body
+# would be read from after the closer line. The full matrix is in the #1129
+# section below.
 _wtc1023_input=$'((cat <<END\nhello\nEND\n); printf there)'
-_wtc1023_masks 'heredoc before the inner subshell closes' "$_wtc1023_input" \
-    "${_wtc1023_input/hello/$'\027\027\027\027\027'}"
+_wtc1023_masks 'heredoc before the inner subshell closes' "$_wtc1023_input" "$_wtc1023_input"
 _wtc1023_input=$'echo $((\n(1 << 3) + 2\n))\nprintf three\n3'
 _wtc1023_masks 'shift before a multiline arithmetic closer' "$_wtc1023_input" "$_wtc1023_input"
 _wtc1023_input=$'printf %s "$((1 << 3 )\\\n)"\nprintf three\n3'
@@ -11910,6 +11913,194 @@ gi_assert '#1023: mask the nested heredoc and resume outer arithmetic' "$_wtc102
 git -C "$WTC1023_MAIN" worktree remove --force "$WTC1023_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; then
     rm -rf "$WTC1023_MAIN"
+fi
+echo ""
+
+# =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: heredoc opened before the closer of a \`((\` that is not arithmetic (#1129) ---${NC}"
+# =========================================================================
+#
+# `((cat <<END` / `cp ... <main>/e.sh` / `END` / `); printf there)` is not an
+# arithmetic command: no `))` follows the first unmatched `)`. bash has read
+# through that `)` before it decides so, and re-reads what it consumed as two
+# nested subshells: the lines up to the `)` are ordinary commands, and the
+# heredoc body is taken from AFTER the line holding the `)`. Both maskers read
+# `<<END` as a plain opener and blanked the lines that follow it, so the copy
+# vanished from extract_write_targets() and the guard ALLOWed a write into the
+# main checkout from a managed worktree.
+#
+# <main> is the primary checkout and <wt> the worktree. Every command is
+# issued from the worktree's cwd; only the destination changes between a deny
+# row and its allow twin. Each verdict row is anchored to bash first: with a
+# stubbed cp, the copy executes in exactly the rows the guard must deny.
+read -r WTC1129_MAIN WTC1129_WT <<< "$(make_wt_confinement_repo)"
+WTC1129_MAIN_PHYS="$(cd "$WTC1129_MAIN" && pwd -P)"
+
+# _wtc1129_check DESCRIPTION CMD deny|allow [TARGET] -- same contract as
+# _wtc1023_check: a deny is the plain containment decision with the reason
+# naming TARGET, an allow is no decision at all.
+_wtc1129_check() {
+    local description="$1" cmd="$2" want="$3" target="${4:-}"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$WTC1129_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$logdir"
+    if [[ "$want" == "allow" ]]; then
+        if [[ -z "$decision" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $description"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: $description"
+            echo -e "       Command: $cmd"
+            echo -e "       Expected: allow (no decision)"
+            echo -e "       Got: $decision / tag '$tag' / $reason"
+        fi
+        return 0
+    fi
+    local target_phys="${target/#$WTC1129_MAIN/$WTC1129_MAIN_PHYS}"
+    if [[ "$decision" == "deny" && "$tag" == "worktree-write-confinement" ]] && \
+       { [[ "$reason" == *"write to '$target'"* ]] || [[ "$reason" == *"write to '$target_phys'"* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny / tag 'worktree-write-confinement' / reason naming '$target'"
+        echo -e "       Got: '$decision' / tag '$tag' / $reason"
+    fi
+}
+
+# _wtc1129_bash DESCRIPTION CMD runs|inert -- run CMD under bash with cp
+# stubbed to print a marker, and assert whether the copy executed. This
+# anchors every expectation to what bash does, not to what the masker assumes.
+_wtc1129_bash() {
+    local description="$1" cmd="$2" want="$3" out
+    TOTAL=$((TOTAL + 1))
+    # The stub lives only inside the command substitution, so the suite's own cp is untouched.
+    out=$(cp() { printf 'STUBBED-CP\n'; }; export -f cp; bash -c "$cmd" </dev/null 2>/dev/null) || true
+    if [[ "$want" == "runs" && "$out" == *"STUBBED-CP"* ]] || \
+       [[ "$want" == "inert" && "$out" != *"STUBBED-CP"* ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: bash $want the copy"
+    fi
+}
+
+_wtc1129_NL=$'\n'
+_wtc1129_shape() { # LEAD TERMINATOR TAIL DEST -> lead line, the copy, the terminator line, the tail line
+    printf '%s\ncp /tmp/src.txt %s\n%s\n%s' "$1" "$4" "$2" "$3"
+}
+
+# ---- The reported shape, per delimiter spelling: the copy after the opener
+# ---- denies naming its target, and the same shape with a worktree-local
+# ---- copy allows. bash runs the copy in both deny rows.
+for _wtc1129_row in "word delimiter|((cat <<END|END" "digit delimiter|((cat <<3|3"; do
+    _wtc1129_label="${_wtc1129_row%%|*}"
+    _wtc1129_rest="${_wtc1129_row#*|}"
+    _wtc1129_lead="${_wtc1129_rest%%|*}"
+    _wtc1129_term="${_wtc1129_rest##*|}"
+    _wtc1129_deny="$(_wtc1129_shape "$_wtc1129_lead" "$_wtc1129_term" '); printf there)' "$WTC1129_MAIN/e.sh")"
+    _wtc1129_allow="$(_wtc1129_shape "$_wtc1129_lead" "$_wtc1129_term" '); printf there)' "$WTC1129_WT/f")"
+    assert_shell_accepts "#1129: bash parses the reported shape with a $_wtc1129_label, so the deny guards a real write" \
+        "$_wtc1129_deny"
+    _wtc1129_bash "#1129: bash executes the copy on the line after a $_wtc1129_label opener inside (( (it is not heredoc body)" \
+        "$_wtc1129_deny" runs
+    _wtc1129_check "#1129: a heredoc opened before the closer of (( no longer hides the copy after it ($_wtc1129_label)" \
+        "$_wtc1129_deny" deny "$WTC1129_MAIN/e.sh"
+    _wtc1129_check "#1129: the same $_wtc1129_label shape with a worktree-local copy allows" \
+        "$_wtc1129_allow" allow
+done
+
+# ---- The pair is still in command position after `!`, after a separator and
+# ---- inside a brace group, so bash falls back the same way there. Each row
+# ---- is LEAD|TAIL: the tail closes what the lead opened.
+for _wtc1129_row in '!((cat <<END|); printf there)' \
+                    'echo a; ((cat <<END|); printf there)' \
+                    '{ ((cat <<END|); printf there); }'; do
+    _wtc1129_lead="${_wtc1129_row%%|*}"
+    _wtc1129_tail="${_wtc1129_row#*|}"
+    _wtc1129_deny="$(_wtc1129_shape "$_wtc1129_lead" 'END' "$_wtc1129_tail" "$WTC1129_MAIN/e.sh")"
+    _wtc1129_bash "#1129: bash executes the copy after the lead: $_wtc1129_lead" "$_wtc1129_deny" runs
+    _wtc1129_check "#1129: the copy after the lead '$_wtc1129_lead' denies" "$_wtc1129_deny" deny "$WTC1129_MAIN/e.sh"
+done
+
+# ---- The controls keep their verdicts: there the copy line really is body.
+_wtc1129_ctl="$(_wtc1129_shape '(cat <<END' 'END' '); printf there' "$WTC1129_MAIN/e.sh")"
+_wtc1129_bash "#1129: bash reads the copy line as body in the single-paren control" "$_wtc1129_ctl" inert
+_wtc1129_check "#1129: the single-paren control allows (the copy is heredoc body)" "$_wtc1129_ctl" allow
+_wtc1129_ctl="$(printf 'cat <<END\ncp /tmp/src.txt %s\nEND' "$WTC1129_MAIN/e.sh")"
+_wtc1129_bash "#1129: bash reads the copy line as body in the plain control" "$_wtc1129_ctl" inert
+_wtc1129_check "#1129: the plain heredoc control allows (the copy is heredoc body)" "$_wtc1129_ctl" allow
+_wtc1129_check "#1129: the copy on its own denies (baseline)" \
+    "cp /tmp/src.txt $WTC1129_MAIN/e.sh" deny "$WTC1129_MAIN/e.sh"
+
+# ---- The body bash really reads begins after the closer line. A write idiom
+# ---- there is inert data: it used to stay visible and false-denied.
+_wtc1129_body="(( X=\$(cat <<END${_wtc1129_NL}echo in${_wtc1129_NL}END${_wtc1129_NL}); printf done)${_wtc1129_NL}cp /tmp/src.txt $WTC1129_MAIN/e.sh${_wtc1129_NL}END${_wtc1129_NL}; printf there)"
+_wtc1129_bash "#1129: bash reads a copy line after the closer as heredoc body, even inside a command substitution" \
+    "$_wtc1129_body" inert
+_wtc1129_check "#1129: the heredoc body after the closer line is inert data and allows" "$_wtc1129_body" allow
+
+# Probe both maskers directly. Each row is the input line by line and the
+# text they must produce; only heredoc bodies ever change.
+_wtc1129_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1129_masks() { # description, input, expected masked input
+    local status=0
+    printf '%s\n' "$2" | WTC_EXPECTED="$3" awk "$_wtc1129_reader"'
+        { s = s (NR > 1 ? "\n" : "") $0 }
+        END {
+            generic = mask_heredoc_bodies(s)
+            selective = mask_heredoc_bodies_selective(s, 1, s)
+            exit !(generic == ENVIRON["WTC_EXPECTED"] && selective == ENVIRON["WTC_EXPECTED"])
+        }' || status=$?
+    gi_assert "#1129 masking: $1" "$status" "Expected both maskers to produce [$3]"
+}
+_wtc1129_M4=$'\027\027\027\027'
+_wtc1129_M6=$'\027\027\027\027\027\027'
+_wtc1129_input=$'((cat <<END\nhello\nEND\n); printf there\nbody "\nEND\nprintf done'
+_wtc1129_masks 'only the lines after the closer are the body' "$_wtc1129_input" \
+    "${_wtc1129_input/body \"/$_wtc1129_M6}"
+_wtc1129_input=$'((cat <<A\ncat <<B\n)\na-body\nA\nb-body\nB\n; printf there)'
+_wtc1129_want="${_wtc1129_input/a-body/$_wtc1129_M6}"
+_wtc1129_masks 'two heredocs opened before the closer take the body lines in turn' "$_wtc1129_input" \
+    "${_wtc1129_want/b-body/$_wtc1129_M6}"
+_wtc1129_input=$'((cat <<A\n); cat <<X\na-body\nA\nx-body\nX\nprintf there)'
+_wtc1129_want="${_wtc1129_input/a-body/$_wtc1129_M6}"
+_wtc1129_masks 'a heredoc opened after the closer on the same line follows the ones before it' "$_wtc1129_input" \
+    "${_wtc1129_want/x-body/$_wtc1129_M6}"
+_wtc1129_input=$'(( X=$(cat <<END\necho in\nEND\n); printf done)\nbody "\nEND\n; printf there)'
+_wtc1129_masks 'through a command substitution the body still follows the closer' "$_wtc1129_input" \
+    "${_wtc1129_input/body \"/$_wtc1129_M6}"
+_wtc1129_input=$'(( ((cat <<END\nhello\nEND\n); printf x)\n)\nbody\nEND\n; printf there)'
+_wtc1129_masks 'a nested pair takes its body after the outer closer' "$_wtc1129_input" \
+    "${_wtc1129_input/body/$_wtc1129_M4}"
+_wtc1129_input=$'((cat <<END\nhello\nEND\n; printf there)'
+_wtc1129_masks 'no line after the closer means no body to mask' "$_wtc1129_input" "$_wtc1129_input"
+# Not the fallback: $(( reads its whole text, heredoc bodies included, and so
+# does backquote text inside the pair. Those bodies stay where they always were.
+_wtc1129_input=$'X=$((cat <<END\nhello\nEND\n); printf there)'
+_wtc1129_masks 'a command substitution reads its heredoc body from the text' "$_wtc1129_input" \
+    "${_wtc1129_input/hello/$'\027\027\027\027\027'}"
+_wtc1129_input=$'(( X=`cat <<END\nhello\nEND\n`; printf there)'
+_wtc1129_masks 'backquote text inside the pair carries its own heredoc body' "$_wtc1129_input" \
+    "${_wtc1129_input/hello/$'\027\027\027\027\027'}"
+
+# Clean up this section's temp repo/worktree.
+git -C "$WTC1129_MAIN" worktree remove --force "$WTC1129_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1129_MAIN" && "$WTC1129_MAIN" != "/" && -d "$WTC1129_MAIN" ]]; then
+    rm -rf "$WTC1129_MAIN"
 fi
 echo ""
 
