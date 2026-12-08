@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## 0.29.3 (2026-12-08)
+## 0.29.4 (2026-12-08)
 
 - **The Bash guard handles trailing comments, quoted substitutions and ANSI-C strings (#1005).** Trailing comments after closed substitutions no longer obscure write destinations. The lifecycle scan recognizes comments and case patterns inside substitution bodies. Echo and printf data masking accounts for escaped quotes in ANSI-C strings.
+
+## 0.29.3 (2026-12-08)
+
+- **The worktree write-confinement guard sees a redirection operator that a line continuation cuts in two (#1108).** bash deletes `\`+newline before it tokenizes, so `echo hi>\` + newline + `<main-checkout>/evil.sh` and `echo hi>\` + newline + `&<main-checkout>/evil.sh` each write into the main checkout from a worktree cwd, and so do `echo hi>\` + newline + `><main-checkout>/evil.sh`, `echo hi>>\` + newline + `<main-checkout>/evil.sh` and `echo hi>&\` + newline + `<main-checkout>/evil.sh`. The write scan already joined the two lines, but the joined text is then an operator glued to the word before it (`echo hi><main-checkout>/evil.sh`, #935) or an `>&word` operator (#943), and the `>`/`>>` scan claims neither; the text it reads for a command substitution, a backtick substitution or a process substitution was never joined at all. The operand went unread and the write was allowed, with the operator glued to the word before it or standing apart. The scan now replaces each such continuation with its same-line spelling before any of its text paths read the command: `>\`+newline+`&word` and `>&\`+newline+`word` become `&>word`, and an operator followed by a continuation gets a blank in front of it. The same redirection inside `"$( … )"`, backticks or `>( … )` denies too, naming the real path. Left as written, because bash opens no file there or the scan already read it: `2>&word` across the continuation (an ambiguous redirect), a `>&` whose word is a descriptor (`>&1`, `2>&-`), the `>>&` and `> &word` stacks bash refuses to parse, a continuation inside quotes, inside a comment or inside a heredoc body, and the `&>` operator. `echo hi><main-checkout>/evil.sh` and `echo hi >&<main-checkout>/evil.sh` written without a continuation are unchanged and stay with #935 and #943. A line continuation elsewhere in the command keeps its verdict. Only the write scan changes: `qsplit()` returns what it always did for its other consumers, and the `ml_segment()` parsers do not change. 102 new cases in `test-guard-destructive.sh`; 42 failed against the unmodified guard (40 with a false allow, 2 with a deny that named the command's other write instead of the one split across the continuation) and 60 are controls and safety-floor cases that give the same verdict against both.
 
 ## 0.29.2 (2026-12-08)
 
