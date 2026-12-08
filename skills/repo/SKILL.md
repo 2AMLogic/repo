@@ -163,7 +163,11 @@ invocation's own quoted pattern, the vendored copy's reason for excluding the
 grep family) and the #4178 Bash-tool write-confinement check (which extracts
 `cp`/`mv`/`tee`/`sed` write targets from that same text). Masking either
 scan's subject would silently downgrade a hard deny to an allow, so the
-exclusion set is hardcoded and not operator-overridable. **Only allowlist a
+exclusion set is hardcoded and not operator-overridable. The shell words
+(`bash`/`sh`/`zsh`/…), `eval`, `find` and the interpreter words
+(`python*`/`perl`/`ruby`/`node`/`awk`) are excluded for the same reason
+(#1168): the command string each of them receives is itself what the
+write-confinement check reads. **Only allowlist a
 command whose positional arguments are inert text it merely reads** — never
 one that acts on them (writes them as paths, executes them as statements).
 See `positional_mask_cmdre()`'s consumer audit table in
@@ -175,6 +179,31 @@ Precision features ported from Loom's guard: quote-aware command segmentation
 quoted in `--body`/`-m`/`--title`/`--notes`/`--comment` values doesn't trip the
 scan — command substitution inside such a value still does), comment stripping,
 and an opt-in JSONL decision-telemetry log for measuring guard friction.
+
+**Wrapped writes (#1168).** The Bash-tool write-confinement check also reads
+a write that sits one level down. The payload of `bash -c`/`sh -c`/`zsh -c`
+(and the other shells), the words after `eval`, and the command after
+`find … -exec` are judged exactly as if they had been typed unwrapped — same
+cwd tracking, same literal-path containment test — after the launchers whose
+options the guard models (`sudo`, `env`, `timeout`, `xargs`, …). An inline
+program for `python -c`, `perl -e`, `ruby -e`, `node -e` or `awk` is not
+parsed: one carrying a write-mode marker (the interpreter-heredoc list —
+`open(…, "w")`, `os.system(`, `subprocess.`, `execSync(`, …) is judged as
+writing to the cwd, the rule an interpreter heredoc already follows, and one
+whose text names the main checkout root is denied from any cwd
+(`worktree-write-confinement-opaque-inline`). So from a builder worktree
+`bash -c "cp /tmp/x <main>/evil.sh"` and `python3 -c "os.system('cp /tmp/x
+<main>/evil.sh')"` now deny, while `bash -c "cp /tmp/x /tmp/out"` and
+`python3 -c "open('out.json', 'w')"` stay allowed. What it does **not** read
+— the documented boundary of a bounded guard (#693), not a shell sandbox: a
+payload that is not static text (`bash -c "$CMD"`, `bash script.sh`,
+`printf … | bash`), `xargs` feeding a write idiom, a launcher whose options
+it does not model, an interpreter outside that list, and an inline write
+whose target is built from anything but a literal path (`os.system('cp ' +
+d)`, a relative `..`). The deny names the carrier; the remediation is the
+same as for an unwrapped write — write inside the worktree or under `/tmp`,
+with a literal path. The full list is in `extract_write_targets()`'s WRAPPER
+SUB-STREAMS header in `guard-destructive.sh`.
 
 The hook only fires when Claude Code runs with `--dangerously-skip-permissions`
 (it is skipped entirely under `--permission-mode bypassPermissions`).
@@ -189,7 +218,7 @@ All toggles resolve: `REPO_*` env var (wins) → legacy `LOOM_*` env var →
 | Toggle | Env var (wins) | Legacy env var | Config key | Default |
 |--------|----------------|----------------|------------|---------|
 | Read-only fast path | `REPO_GUARD_READONLY_FASTPATH` | `LOOM_GUARD_READONLY_FASTPATH` | `guards.readOnlyFastPath` (+ extend-only `guards.readOnlyFastPathExtra`) | on |
-| ASK-tier positional-arg masking allowlist | — (config-only) | — | `guards.positionalMaskAllowlist` (array of command names; grep/egrep/fgrep/rg and cp/mv/tee/sed can never be added — they are the subjects of deny-tier scans) | `[]` (no-op) |
+| ASK-tier positional-arg masking allowlist | — (config-only) | — | `guards.positionalMaskAllowlist` (array of command names; grep/egrep/fgrep/rg, cp/mv/tee/sed and the shell, eval, find and interpreter words can never be added — they are the subjects of deny-tier scans) | `[]` (no-op) |
 | SQL DDL/DML | `REPO_GUARD_SQL` | `LOOM_GUARD_SQL` | `guards.sqlDdl` | on |
 | Cloud CLI (mutating-verb asks + `az`/`gcloud` delete denies, `aws iam delete` asks regardless of this toggle) | `REPO_GUARD_CLOUD` | `LOOM_GUARD_CLOUD` | `guards.cloudCli` | on |
 | Reversible-GitHub asks (`gh pr/issue close`, `gh label delete`) | `REPO_GUARD_REVERSIBLE_GH` | `LOOM_GUARD_REVERSIBLE_GH` | `guards.reversibleGh` | **off** (opt-in) |

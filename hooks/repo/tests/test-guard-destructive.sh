@@ -6322,6 +6322,467 @@ assert_deny "#722: heredoc with explicit '> src/file' redirect from primary chec
     "$WTC722_REDIR_CMD" "$WTC_MAIN"
 
 
+# ---- #1168: a write wrapped in `bash -c` / `eval` / `find -exec` / an inline
+# ---- interpreter program. The unwrapped write was already denied; the same
+# ---- write one level down was allowed, because the segmenter looked for a
+# ---- write idiom only as a command word and the wrapped `cp` is one quoted
+# ---- argument of another command. The payload is now judged as a stream of
+# ---- its own (extract_write_targets(), WRAPPER SUB-STREAMS).
+#
+# wtc1168_check asserts the decision-log tag too (assert_deny reads only
+# permissionDecision) plus the wording an operator can act on: the opt-out
+# hint, the diagnosis, and -- for a parsed payload -- that it is NOT reported
+# as an opaque interpreter write.
+wtc1168_check() { # desc cmd cwd expect-tag must-contain-1 must-contain-2 must-not-contain
+    TOTAL=$((TOTAL + 1))
+    local log out ctx
+    log=$(scratch_dir)/decisions.log
+    out=$(make_input "$2" "$3" | env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>/dev/null) || true
+    if [[ "$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null)" == "$4" ]] && \
+       [[ "$out" == *"$5"* ]] && [[ "$out" == *"$6"* ]] && [[ "$out" != *"$7"* ]] && \
+       { ctx=$(tail -1 "$log" | jq -r '.context' 2>/dev/null)
+         # wtMainRoot= is the physical root spelling on Linux, the logical one
+         # where they differ (macOS); either is the root this block resolved.
+         [[ "$ctx" == *"wtMainRoot=$WTC_MAIN_PHYS"* || "$ctx" == *"wtMainRoot=$WTC_MAIN"* ]]; }; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Got: $(tail -1 "$log" 2>/dev/null)"
+    fi
+    rm -rf "$(dirname "$log")"
+}
+_W1168_OPTOUT="guards.worktreeIsolation:false"
+_W1168_MAIN="resolves to the main repository checkout"
+_W1168_OPAQUE="cannot determine from the program text"
+_W1168_HEREDOC="this interpreter heredoc"
+
+# ---- The table from the issue, from the builder worktree's cwd. ------------
+wtc1168_check "#1168: bash -c \"cp … <main>/evil.sh\" denies as the unwrapped cp does" \
+    "bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" \
+    worktree-write-confinement "$_W1168_MAIN" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+wtc1168_check "#1168: sh -c 'cp … <main>/evil.sh' denies" \
+    "sh -c 'cp /tmp/src.txt $WTC_MAIN/evil.sh'" "$WTC_WT" \
+    worktree-write-confinement "$_W1168_MAIN" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+wtc1168_check "#1168: eval \"cp … <main>/evil.sh\" denies" \
+    "eval \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT" \
+    worktree-write-confinement "$_W1168_MAIN" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+wtc1168_check "#1168: awk 'BEGIN{system(\"cp … <main>/evil.sh\")}' denies as an opaque inline program naming the root" \
+    "awk 'BEGIN{system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")}'" "$WTC_WT" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+wtc1168_check "#1168: perl -e 'system(\"cp … <main>/evil.sh\")' denies the same way" \
+    "perl -e 'system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")'" "$WTC_WT" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+wtc1168_check "#1168: python3 -c \"os.system('cp … <main>/evil.sh')\" denies the same way" \
+    "python3 -c \"import os; os.system('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_WT" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+# The issue spells the terminator unescaped. bash cuts the command at that
+# `;` and find then fails with "missing argument to -exec", so no write runs
+# -- but the words are judged anyway: the segmenter cannot tell a typo from
+# a quoted `';'`.
+wtc1168_check "#1168: find … -exec cp … <main>/evil.sh ; (unescaped terminator, as filed) denies" \
+    "find /tmp -maxdepth 0 -exec cp /tmp/src.txt $WTC_MAIN/evil.sh ;" "$WTC_WT" \
+    worktree-write-confinement "$_W1168_MAIN" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+wtc1168_check "#1168: find … -exec cp … <main>/evil.sh \\; denies" \
+    "find /tmp -maxdepth 0 -exec cp /tmp/src.txt $WTC_MAIN/evil.sh \\;" "$WTC_WT" \
+    worktree-write-confinement "$_W1168_MAIN" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+wtc1168_check "#1168: find … -exec cp … <main>/evil.sh ';' (quoted terminator) denies" \
+    "find . -name x -exec cp /tmp/src.txt $WTC_MAIN/evil.sh ';'" "$WTC_WT" \
+    worktree-write-confinement "$_W1168_MAIN" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+
+# ---- A parsed payload gets the decision the unwrapped command always got:
+# ---- every write idiom, each with its ordinary tag. ------------------------
+assert_deny "#1168: bash -c with a '>' redirect into the main checkout denies" \
+    "bash -c \"echo x > $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: bash -c (single-quoted payload) with a '>' redirect denies" \
+    "bash -c 'echo x > $WTC_MAIN/evil.sh'" "$WTC_WT"
+assert_deny "#1168: bash -c with a '>>' redirect denies" \
+    "bash -c \"echo x >> $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: bash -c tee into the main checkout denies" \
+    "bash -c \"tee $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: bash -c sed -i in the main checkout denies" \
+    "bash -c \"sed -i s/a/b/ $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: bash -c mv into the main checkout denies" \
+    "bash -c \"mv /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: bash -c mkdir in the main checkout denies" \
+    "bash -c \"mkdir -p $WTC_MAIN/evil\"" "$WTC_WT"
+assert_deny "#1168: bash -c touch in the main checkout denies" \
+    "bash -c \"touch $WTC_MAIN/evil\"" "$WTC_WT"
+assert_deny "#1168: bash -c ln into the main checkout denies" \
+    "bash -c \"ln -s /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: bash -c install into the main checkout denies" \
+    "bash -c \"install /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: bash -c 'cd <main> && echo hi > out.log' tracks the payload's own cd" \
+    "bash -c \"cd $WTC_MAIN && echo hi > out.log\"" "$WTC_WT"
+assert_deny "#1168: eval 'cd <main>; echo hi > out.log' tracks the payload's own cd" \
+    "eval \"cd $WTC_MAIN; echo hi > out.log\"" "$WTC_WT"
+assert_deny "#1168: eval with unquoted operands denies" \
+    "eval cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_deny "#1168: a redirect on the eval itself is still the outer shell's write" \
+    "eval \"echo hi\" > $WTC_MAIN/evil.sh" "$WTC_WT"
+# The shell reads `-c`'s argument only as the next word; the words after it
+# are $0 $1 ..., so a positional target cannot be resolved and fails closed
+# exactly as `cp \"$1\" \"$2\"` typed at the top level does.
+wtc1168_check "#1168: sh -c with a positional target fails closed (unresolved variable)" \
+    "sh -c 'cp \"\$1\" \"\$2\"' sh /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT" \
+    worktree-write-confinement-unresolved-var "unexpanded shell variable" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+wtc1168_check "#1168: an unresolvable \$M target inside the payload fails closed" \
+    "bash -c \"cp /tmp/src.txt \$M/evil.sh\"" "$WTC_WT" \
+    worktree-write-confinement-unresolved-var "unexpanded shell variable" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+wtc1168_check "#1168: a static same-command assignment resolves inside the payload (#4881)" \
+    "M=$WTC_MAIN; bash -c \"cp /tmp/src.txt \$M/evil.sh\"" "$WTC_WT" \
+    worktree-write-confinement "$_W1168_MAIN" "$_W1168_OPTOUT" "$_W1168_OPAQUE"
+
+# ---- Launchers: the payload is found behind the wrappers whose option
+# ---- grammar the guard already models (_CMDWORD_AWK). ----------------------
+for _w1168_launch in \
+    "env bash -c" \
+    "timeout 5 bash -c" \
+    "bash -lc" \
+    "bash -o pipefail -c" \
+    "bash -euo pipefail -c" \
+    "/bin/bash -c" \
+    "\"bash\" -c" \
+    "command bash -c" \
+    "exec bash -c" \
+    "nohup bash -c" \
+    "nice -n 5 bash -c" \
+    "sudo -u root bash -c" \
+    "sudo -- bash -c" \
+    "LC_ALL=C sh -c" \
+    "xargs bash -c"; do
+    assert_deny "#1168: $_w1168_launch \"cp … <main>/evil.sh\" denies" \
+        "$_w1168_launch \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+done
+assert_deny "#1168: zsh -c cp into the main checkout denies" \
+    "zsh -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: dash -c cp into the main checkout denies" \
+    "dash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: ksh -c cp into the main checkout denies" \
+    "ksh -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+# A launcher whose option grammar is not modelled leaves the command word
+# unresolved, so every later word of the segment is tried as a carrier.
+assert_deny "#1168: watch -n 5 bash -c (unmodelled launcher) cp into the main checkout denies" \
+    "watch -n 5 bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_deny "#1168: docker run … sh -c (unmodelled launcher) cp into the main checkout denies" \
+    "docker run --rm img sh -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow "#1168: docker run … sh -c with a cwd-relative write allows" \
+    "docker run --rm img sh -c \"echo hi > out.txt\"" "$WTC_WT"
+
+# ---- Payload spellings the tokenizer has to see through. --------------------
+assert_deny "#1168: backslash-escaped payload (bash -c cp\\ a\\ b) denies" \
+    "bash -c cp\\ /tmp/src.txt\\ $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_deny "#1168: mixed quoting ('…'\"…\"'…') in one payload word denies" \
+    "bash -c 'cp /tmp/src.txt '\"$WTC_MAIN\"'/evil.sh'" "$WTC_WT"
+assert_deny "#1168: tab-separated cp inside the payload denies (the idiom substring pre-check alone misses 'cp<TAB>')" \
+    "bash -c \"cp"$'\t'"/tmp/src.txt"$'\t'"$WTC_MAIN/evil.sh\"" "$WTC_WT"
+WTC1168_MULTILINE_CMD="bash -c \"
+cp /tmp/src.txt $WTC_MAIN/evil.sh
+\""
+assert_deny "#1168: multi-line quoted payload denies" \
+    "$WTC1168_MULTILINE_CMD" "$WTC_WT"
+# An active double-quoted span: qsplit() cuts the segment at the `;`, so the
+# payload word continues into the next segment.
+WTC1168_SUBST_CMD="bash -c \"echo \$(date); cp /tmp/src.txt $WTC_MAIN/evil.sh\""
+assert_deny "#1168: payload with a command substitution and a ';' denies" \
+    "$WTC1168_SUBST_CMD" "$WTC_WT"
+
+# ---- Nesting: a queued payload is scanned by the same loop. -----------------
+assert_deny "#1168: bash -c inside bash -c denies" \
+    "bash -c \"bash -c \\\"cp /tmp/src.txt $WTC_MAIN/evil.sh\\\"\"" "$WTC_WT"
+assert_deny "#1168: eval inside eval denies" \
+    "eval \"eval 'cp /tmp/src.txt $WTC_MAIN/evil.sh'\"" "$WTC_WT"
+assert_deny "#1168: eval wrapping bash -c denies" \
+    "eval 'bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"'" "$WTC_WT"
+assert_deny "#1168: bash -c inside a subshell denies" \
+    "( bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\" )" "$WTC_WT"
+assert_deny "#1168: bash -c inside an if-then list denies" \
+    "if true; then bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"; fi" "$WTC_WT"
+assert_deny "#1168: bash -c after && denies" \
+    "echo hi && bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+
+# ---- find -exec: the words before the terminator, each list, nested. -------
+assert_deny "#1168: find -execdir cp into the main checkout denies" \
+    "find . -type f -execdir cp /tmp/src.txt $WTC_MAIN/evil.sh \\;" "$WTC_WT"
+assert_deny "#1168: find -ok cp into the main checkout denies" \
+    "find . -ok cp /tmp/src.txt $WTC_MAIN/evil.sh \\;" "$WTC_WT"
+assert_deny "#1168: find -exec touch in the main checkout denies" \
+    "find . -name x -exec touch $WTC_MAIN/evil.sh \\;" "$WTC_WT"
+assert_deny "#1168: find -exec tee into the main checkout denies" \
+    "find . -name x -exec tee $WTC_MAIN/evil.sh \\;" "$WTC_WT"
+assert_deny "#1168: find -exec mkdir in the main checkout denies" \
+    "find . -name x -exec mkdir -p $WTC_MAIN/evil \\;" "$WTC_WT"
+# qsplit() cuts the segment at the `;` of the first list's `\\;`; the next
+# `-exec` therefore opens its own segment.
+assert_deny "#1168: a second -exec list (after \\;) is scanned too" \
+    "find . -exec cp /tmp/src.txt /tmp/wtc1168-ok.txt \\; -exec touch $WTC_MAIN/evil.sh \\;" "$WTC_WT"
+assert_deny "#1168: find -exec sh -c 'cp …' (nested) denies" \
+    "find . -exec sh -c 'cp /tmp/src.txt $WTC_MAIN/evil.sh' sh \\;" "$WTC_WT"
+assert_deny "#1168: sudo find -exec cp into the main checkout denies" \
+    "sudo find . -exec cp /tmp/src.txt $WTC_MAIN/evil.sh \\;" "$WTC_WT"
+assert_deny "#1168: timeout 5 find -exec cp into the main checkout denies" \
+    "timeout 5 find . -exec cp /tmp/src.txt $WTC_MAIN/evil.sh \\;" "$WTC_WT"
+
+# ---- Inline interpreter programs: not parsed. A write-mode marker makes the
+# ---- program an opaque write; one that names the main checkout root is
+# ---- denied from any cwd. ----------------------------------------------------
+wtc1168_check "#1168: python3 -c open('<main>/evil.sh', 'w') denies as opaque-inline" \
+    "python3 -c \"open('$WTC_MAIN/evil.sh','w')\"" "$WTC_WT" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+wtc1168_check "#1168: python3 -c subprocess.run(['cp', …, '<main>/evil.sh']) denies" \
+    "python3 -c \"import subprocess; subprocess.run(['cp','/tmp/src.txt','$WTC_MAIN/evil.sh'])\"" "$WTC_WT" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+wtc1168_check "#1168: python3 -c os.remove('<main>/evil.sh') denies" \
+    "python3 -c \"import os; os.remove('$WTC_MAIN/evil.sh')\"" "$WTC_WT" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+assert_deny "#1168: python3 -W ignore -c (an option operand before -c) denies" \
+    "python3 -W ignore -c \"import os; os.system('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_WT"
+assert_deny "#1168: python3 -c'…' (attached program) denies" \
+    "python3 -c'import os;os.system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")'" "$WTC_WT"
+assert_deny "#1168: /usr/bin/python3 -c denies" \
+    "/usr/bin/python3 -c \"import os; os.system('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_WT"
+assert_deny "#1168: sudo python3 -c denies" \
+    "sudo python3 -c \"import os; os.system('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_WT"
+assert_deny "#1168: eight option words before -c are still within the pre-check bound" \
+    "python3 -u -B -I -s -S -O -q -v -c \"open('$WTC_MAIN/evil.sh','w')\"" "$WTC_WT"
+WTC1168_PY_ML_CMD="python3 -c \"
+import os
+os.system('cp /tmp/src.txt $WTC_MAIN/evil.sh')
+\""
+assert_deny "#1168: multi-line python3 -c program naming the root denies" \
+    "$WTC1168_PY_ML_CMD" "$WTC_WT"
+assert_deny "#1168: perl -e with a '>' open into the main checkout denies" \
+    "perl -e \"open(F,'>','$WTC_MAIN/evil.sh')\"" "$WTC_WT"
+assert_deny "#1168: perl -ne 'END{system(…)}' (bundled flags) denies" \
+    "perl -ne 'END{system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")}' $WTC_MAIN/README.md" "$WTC_WT"
+assert_deny "#1168: perl -Mstrict -e (an option operand before -e) denies" \
+    "perl -Mstrict -e 'system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")'" "$WTC_WT"
+assert_deny "#1168: perl -e'…' (attached program) denies" \
+    "perl -e'system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")'" "$WTC_WT"
+assert_deny "#1168: ruby -e 'system(…)' denies" \
+    "ruby -e 'system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")'" "$WTC_WT"
+assert_deny "#1168: ruby -e File.write('<main>/evil.sh') denies" \
+    "ruby -e \"File.write('$WTC_MAIN/evil.sh','x')\"" "$WTC_WT"
+assert_deny "#1168: node -e execSync('cp …') denies" \
+    "node -e \"require('child_process').execSync('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_WT"
+assert_deny "#1168: node --eval execSync('cp …') denies" \
+    "node --eval \"require('child_process').execSync('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_WT"
+assert_deny "#1168: node --eval=… (attached program) denies" \
+    "node --eval=\"require('child_process').execSync('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_WT"
+assert_deny "#1168: node -e fs.writeFile('<main>/evil.sh') denies" \
+    "node -e \"const fs=require('fs'); fs.writeFile('$WTC_MAIN/evil.sh','x',()=>{})\"" "$WTC_WT"
+assert_deny "#1168: awk -v x=1 (an option operand before the program) denies" \
+    "awk -v x=1 'BEGIN{system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")}'" "$WTC_WT"
+assert_deny "#1168: awk -F: (attached option value) denies" \
+    "awk -F: 'BEGIN{system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")}'" "$WTC_WT"
+assert_deny "#1168: awk -F : (separate option value) denies" \
+    "awk -F : 'BEGIN{system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")}'" "$WTC_WT"
+assert_deny "#1168: gawk 'BEGIN{system(…)}' denies" \
+    "gawk 'BEGIN{system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\")}'" "$WTC_WT"
+# A path under the worktree base continues the root without being the
+# checkout; `..` or a lookalike sibling does not get that credit.
+assert_deny "#1168: a worktree path that climbs out with .. is still the checkout" \
+    "python3 -c \"open('$WTC_MAIN/.loom/worktrees/../../evil.sh','w')\"" "$WTC_WT"
+assert_deny "#1168: a sibling of the worktree base (<main>/.loom/worktrees-old) is the checkout" \
+    "python3 -c \"open('$WTC_MAIN/.loom/worktrees-old/x','w')\"" "$WTC_WT"
+
+# ---- No new false positives: write-free wrappers, and wrapped writes that
+# ---- stay inside the worktree or under /tmp. --------------------------------
+assert_allow "#1168: bash -c \"echo hi\" allows" \
+    "bash -c \"echo hi\"" "$WTC_WT"
+assert_allow "#1168: eval \"ls\" allows" \
+    "eval \"ls\"" "$WTC_WT"
+assert_allow "#1168: bash -lc \"echo hi\" allows" \
+    "bash -lc \"echo hi\"" "$WTC_WT"
+assert_allow "#1168: python3 -c \"print(1)\" allows" \
+    "python3 -c \"print(1)\"" "$WTC_WT"
+assert_allow "#1168: python3 -c with a read-only open() allows" \
+    "python3 -c \"import json; print(json.load(open('x.json')))\"" "$WTC_WT"
+assert_allow "#1168: python3 -c reading a main-checkout file allows (no write marker)" \
+    "python3 -c \"print(open('$WTC_MAIN/README.md').read())\"" "$WTC_WT"
+assert_allow "#1168: perl -e 'print 1' allows" \
+    "perl -e 'print 1'" "$WTC_WT"
+assert_allow "#1168: node -e \"console.log(1)\" allows" \
+    "node -e \"console.log(1)\"" "$WTC_WT"
+assert_allow "#1168: ruby -e 'puts 1' allows" \
+    "ruby -e 'puts 1'" "$WTC_WT"
+assert_allow "#1168: awk '{print}' over a main-checkout file allows" \
+    "awk '{print}' $WTC_MAIN/README.md" "$WTC_WT"
+assert_allow "#1168: awk -f progfile (program read from a file, not inline) allows" \
+    "awk -f $WTC_MAIN/prog.awk $WTC_MAIN/README.md" "$WTC_WT"
+assert_allow "#1168: find -exec grep over files allows" \
+    "find . -name '*.log' -exec grep -l foo {} \\;" "$WTC_WT"
+assert_allow "#1168: find -exec ls {} + allows" \
+    "find . -type f -exec ls {} +" "$WTC_WT"
+assert_allow "#1168: find -exec rm (rm's own tier) allows a scoped delete" \
+    "find . -name '*.tmp' -exec rm -f {} \\;" "$WTC_WT"
+assert_allow "#1168: git -C <main> -c <config> status -- git's own -c is not a shell -c" \
+    "git -C $WTC_MAIN -c core.pager=cat status" "$WTC_WT"
+assert_allow "#1168: a quoted sentence that merely mentions bash -c allows" \
+    "echo \"run: bash -c 'cp a b'\"" "$WTC_WT"
+assert_allow "#1168: python3 -m pytest (no inline program) allows" \
+    "python3 -m pytest tests/" "$WTC_WT"
+assert_allow "#1168: python3 script.py (program read from a file) allows" \
+    "python3 $WTC_MAIN/scripts/x.py" "$WTC_WT"
+assert_allow "#1168: node script.js (program read from a file) allows" \
+    "node $WTC_MAIN/scripts/build.js" "$WTC_WT"
+assert_allow "#1168: bash script.sh (commands read from a file) allows" \
+    "bash $WTC_MAIN/scripts/x.sh" "$WTC_WT"
+assert_allow "#1168: bash -c cp into the worktree (absolute) allows" \
+    "bash -c \"cp /tmp/src.txt $WTC_WT/ok.txt\"" "$WTC_WT"
+assert_allow "#1168: bash -c cp into /tmp allows" \
+    "bash -c \"cp /tmp/src.txt /tmp/wtc1168-scratch.txt\"" "$WTC_WT"
+assert_allow "#1168: bash -c '>' redirect into /tmp allows" \
+    "bash -c \"echo hi > /tmp/wtc1168-scratch.txt\"" "$WTC_WT"
+assert_allow "#1168: bash -c '>' redirect to a worktree-relative path allows" \
+    "bash -c \"echo hi > ok.txt\"" "$WTC_WT"
+assert_allow "#1168: bash -c mkdir -p of a worktree-relative dir allows" \
+    "bash -c \"mkdir -p sub/dir\"" "$WTC_WT"
+assert_allow "#1168: bash -c sed -i on a worktree-relative file allows" \
+    "bash -c \"sed -i s/a/b/ ./file.txt\"" "$WTC_WT"
+assert_allow "#1168: bash -c touch / mv / ln / install -d inside the worktree allow" \
+    "bash -c \"touch a && mv a b && ln -s b c && install -d d\"" "$WTC_WT"
+assert_allow "#1168: sh -c 'tee /tmp/out.txt' allows" \
+    "sh -c 'tee /tmp/out.txt'" "$WTC_WT"
+assert_allow "#1168: bash -c 'cd /tmp && echo hi > out.txt' resolves against the payload's cd" \
+    "bash -c \"cd /tmp && echo hi > out.txt\"" "$WTC_WT"
+assert_allow "#1168: bash -c cp FROM the main checkout (a read) into the worktree allows" \
+    "bash -c \"cp $WTC_MAIN/README.md $WTC_WT/README.copy\"" "$WTC_WT"
+assert_allow "#1168: eval with a worktree-relative redirect allows" \
+    "eval \"echo x > ./local.txt\"" "$WTC_WT"
+assert_allow "#1168: eval with a tee into /tmp allows" \
+    "eval \"echo x | tee /tmp/wtc1168-eval.txt\"" "$WTC_WT"
+assert_allow "#1168: a static assignment to a /tmp path resolves inside the payload" \
+    "M=/tmp/x; bash -c \"cp /tmp/src.txt \$M/evil.sh\"" "$WTC_WT"
+WTC1168_ML_OK_CMD="bash -c \"
+echo hi > ok2.txt
+\""
+assert_allow "#1168: multi-line payload writing the worktree allows" \
+    "$WTC1168_ML_OK_CMD" "$WTC_WT"
+WTC1168_PY_ML_OK_CMD="python3 -c \"
+import json
+json.dump({}, open('out2.json','w'))
+\""
+assert_allow "#1168: multi-line python3 -c writing a worktree-relative file allows" \
+    "$WTC1168_PY_ML_OK_CMD" "$WTC_WT"
+assert_allow "#1168: find -exec cp into a worktree-relative dir allows" \
+    "find . -type f -exec cp {} sub/ \\;" "$WTC_WT"
+assert_allow "#1168: find -exec cp into the worktree (absolute) allows" \
+    "find . -type f -exec cp {} $WTC_WT/sub/ \\;" "$WTC_WT"
+# An inline write that names neither the root nor (from a worktree) the
+# checkout is judged as landing in the cwd -- the heredoc rule of #722.
+assert_allow "#1168: python3 -c open('out.json', 'w') from the worktree allows (judged as the cwd)" \
+    "python3 -c \"open('out.json','w')\"" "$WTC_WT"
+assert_allow "#1168: python3 -c open('/tmp/x.json', 'w') allows" \
+    "python3 -c \"open('/tmp/x.json','w')\"" "$WTC_WT"
+assert_allow "#1168: python3 -c open('<worktree>/out.json', 'w') allows: the path continues into the worktree base" \
+    "python3 -c \"open('$WTC_WT/out.json','w')\"" "$WTC_WT"
+assert_allow "#1168: python3 -c Path('<worktree>/x.txt').write_text(...) allows" \
+    "python3 -c \"from pathlib import Path; Path('$WTC_WT/x.txt').write_text('y')\"" "$WTC_WT"
+assert_allow "#1168: python3 -c subprocess.run(['ls']) from the worktree allows (no root named)" \
+    "python3 -c \"import subprocess; subprocess.run(['ls'])\"" "$WTC_WT"
+# From the main checkout's own cwd the cwd-judged form denies, exactly as an
+# interpreter heredoc with a write marker does there (the #722 rows above).
+wtc1168_check "#1168: python3 -c open('out.json', 'w') from the primary checkout denies (cwd rule)" \
+    "python3 -c \"open('out.json','w')\"" "$WTC_MAIN" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+wtc1168_check "#1168: python3 -c subprocess.run(['ls']) from the primary checkout denies (cwd rule)" \
+    "python3 -c \"import subprocess; subprocess.run(['ls'])\"" "$WTC_MAIN" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+wtc1168_check "#1168: an inline program naming the root denies from a subdirectory of the checkout too (any cwd)" \
+    "python3 -c \"import os; os.system('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_MAIN/.loom" \
+    worktree-write-confinement-opaque-inline "$_W1168_OPAQUE" "$_W1168_OPTOUT" "$_W1168_HEREDOC"
+assert_allow "#1168: python3 -c \"print(1)\" from the primary checkout allows" \
+    "python3 -c \"print(1)\"" "$WTC_MAIN"
+assert_allow "#1168: bash -c '>' redirect into /tmp from the primary checkout allows" \
+    "bash -c \"echo hi > /tmp/wtc1168-scratch.txt\"" "$WTC_MAIN"
+assert_allow "#1168: bash -c '>' redirect to /tmp after cd /tmp allows" \
+    "cd /tmp && bash -c \"echo hi > out.txt\"" "$WTC_WT"
+assert_deny "#1168: cd /tmp && bash -c cp into the main checkout denies" \
+    "cd /tmp && bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+
+# ---- Fail-open contract: the toggle, and a repo with no managed worktree. --
+assert_allow_env "#1168: REPO_GUARD_WORKTREE_ISOLATION=0 lets bash -c cp into the checkout through" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"" "$WTC_WT"
+assert_allow_env "#1168: REPO_GUARD_WORKTREE_ISOLATION=0 lets an inline program naming the root through" \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "python3 -c \"import os; os.system('cp /tmp/src.txt $WTC_MAIN/evil.sh')\"" "$WTC_WT"
+assert_allow_env "#1168: LOOM_GUARD_WORKTREE_ISOLATION=0 (legacy name) lets find -exec cp through" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "find . -exec cp /tmp/src.txt $WTC_MAIN/evil.sh \\;" "$WTC_WT"
+assert_allow "#1168: no managed worktree anywhere -> a wrapped write fails open like an unwrapped one" \
+    "bash -c \"cp /tmp/src.txt $WTC_NOWT/evil.sh\"" "$WTC_NOWT"
+assert_allow "#1168: no managed worktree anywhere -> an inline program naming the checkout fails open" \
+    "python3 -c \"open('$WTC_NOWT/evil.sh','w')\"" "$WTC_NOWT"
+
+# ---- The documented boundary (#693: a bounded guard, not a shell sandbox).
+# ---- Each row is a payload this guard cannot read; pinned here so a later
+# ---- change that starts reading it is a deliberate one.
+assert_allow "#1168 boundary: bash -c \"\$CMD\" (payload not static text) allows" \
+    "bash -c \"\$CMD\"" "$WTC_WT"
+assert_allow "#1168 boundary: a spaced quoted assignment is not a resolvable literal (#4881)" \
+    "CMD=\"cp /tmp/src.txt $WTC_MAIN/evil.sh\"; bash -c \"\$CMD\"" "$WTC_WT"
+assert_allow "#1168 boundary: an unterminated payload quote runs nothing" \
+    "bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "#1168 boundary: printf '…' | bash (a pipe into a shell) allows" \
+    "printf 'cp /tmp/src.txt $WTC_MAIN/evil.sh' | bash" "$WTC_WT"
+assert_allow "#1168 boundary: xargs feeding a write idiom directly allows" \
+    "echo x | xargs -I{} cp /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
+assert_allow "#1168 boundary: an inline target built by concatenation allows (no root named)" \
+    "python3 -c \"import os; os.system('cp /tmp/src.txt ' + d)\"" "$WTC_WT"
+assert_allow "#1168 boundary: an inline relative path through .. allows (no root named)" \
+    "python3 -c \"import os; os.system('cp /tmp/src.txt ../../evil.sh')\"" "$WTC_WT"
+assert_allow "#1168 boundary: awk's own '>' redirection inside the program is not a marker" \
+    "awk '{print > \"$WTC_MAIN/evil.sh\"}' $WTC_MAIN/README.md" "$WTC_WT"
+assert_allow "#1168 boundary: require('fs').writeFile is not in the marker list" \
+    "node -e \"require('fs').writeFileSync('$WTC_MAIN/evil.sh','x')\"" "$WTC_WT"
+assert_allow "#1168 boundary: php -r (an interpreter outside the list) allows" \
+    "php -r 'system(\"cp /tmp/src.txt $WTC_MAIN/evil.sh\");'" "$WTC_WT"
+assert_allow "#1168 boundary: env -S with the wrapper inside one quoted word allows" \
+    "env -S 'bash -c \"cp /tmp/src.txt $WTC_MAIN/evil.sh\"'" "$WTC_WT"
+
+# ---- The other tiers were never blinded by the wrapping and must not move:
+# ---- a force push and a catastrophic command inside bash -c / awk. ---------
+assert_deny "#1168 (unchanged): rm -rf / inside bash -c still denies at the catastrophic tier" \
+    "bash -c 'rm -rf /'"
+assert_deny "#1168 (unchanged): rm -rf / inside awk 'BEGIN{system(…)}' still denies" \
+    "awk 'BEGIN{system(\"rm -rf /\")}'"
+assert_deny "#1168 (unchanged): force-push to main inside bash -c still denies" \
+    "bash -c 'git push --force origin main'"
+
+# ---- guards.positionalMaskAllowlist can no longer hide a payload: with
+# ---- `bash` allowlisted, `bash -c "<write>"` was masked as an inert quoted
+# ---- positional argument of bash and allowed. The wrapper words join the
+# ---- mandatory exclusion set (_POSITIONAL_MASK_NEVER).
+WTC1168_MASK=$(mktemp -d 2>/dev/null)
+git -C "$WTC1168_MASK" init -q >/dev/null 2>&1
+git -C "$WTC1168_MASK" -c user.email=test@example.com -c user.name=test commit -q --allow-empty -m init >/dev/null 2>&1
+mkdir -p "$WTC1168_MASK/.loom/worktrees" "$WTC1168_MASK/.claude/skills/repo"
+printf '%s' '{"guards":{"positionalMaskAllowlist":["bash","sh","python3","perl","eval","find","awk","/bin/bash","mytool.sh"]}}' > "$WTC1168_MASK/.claude/skills/repo/config.json"
+git -C "$WTC1168_MASK" worktree add -q -b wtc1168 "$WTC1168_MASK/.loom/worktrees/issue-1" >/dev/null 2>&1
+touch "$WTC1168_MASK/.loom/worktrees/issue-1/.loom-managed"
+mkdir -p "$WTC1168_MASK/.loom/worktrees/issue-1/.claude/skills/repo"
+cp "$WTC1168_MASK/.claude/skills/repo/config.json" "$WTC1168_MASK/.loom/worktrees/issue-1/.claude/skills/repo/config.json"
+WTC1168_MASK_WT="$WTC1168_MASK/.loom/worktrees/issue-1"
+# The masking IS live in this fixture: for an allowlisted command that is not
+# a wrapper, the quoted ask-phrase that would ask is replaced.
+assert_allow "#1168 fixture control: mytool.sh is allowlisted here, so its quoted ask-phrase no longer asks" \
+    'mytool.sh "please run: gh release delete v1"' "$WTC1168_MASK_WT"
+assert_ask "#1168 fixture control: the same phrase after a command word that is not allowlisted still asks" \
+    'mytool2.sh "please run: gh release delete v1"' "$WTC1168_MASK_WT"
+assert_deny "#1168: SQL DDL in bash -c is still denied with bash allowlisted (masking never reaches the wrapper)" \
+    "bash -c 'sqlite3 db \"DROP TABLE t;\"'" "$WTC1168_MASK_WT"
+assert_deny "#1168: with bash in positionalMaskAllowlist, bash -c cp into the checkout still denies" \
+    "bash -c \"cp /tmp/src.txt $WTC1168_MASK/evil.sh\"" "$WTC1168_MASK_WT"
+assert_deny "#1168: with sh in positionalMaskAllowlist, sh -c cp into the checkout still denies" \
+    "sh -c 'cp /tmp/src.txt $WTC1168_MASK/evil.sh'" "$WTC1168_MASK_WT"
+assert_deny "#1168: with python3 in positionalMaskAllowlist, an inline program naming the checkout still denies" \
+    "python3 -c \"import os; os.system('cp /tmp/src.txt $WTC1168_MASK/evil.sh')\"" "$WTC1168_MASK_WT"
+assert_deny "#1168: with /bin/bash in positionalMaskAllowlist (basename match), /bin/bash -c cp still denies" \
+    "/bin/bash -c \"cp /tmp/src.txt $WTC1168_MASK/evil.sh\"" "$WTC1168_MASK_WT"
+assert_deny "#1168: with eval in positionalMaskAllowlist, eval cp into the checkout still denies" \
+    "eval \"cp /tmp/src.txt $WTC1168_MASK/evil.sh\"" "$WTC1168_MASK_WT"
+git -C "$WTC1168_MASK" worktree remove --force "$WTC1168_MASK_WT" >/dev/null 2>&1 || true
+[[ -n "$WTC1168_MASK" && "$WTC1168_MASK" != "/" && -d "$WTC1168_MASK" ]] && rm -rf "$WTC1168_MASK"
+
+
 WTC331_PERL_UNLINK_CMD=$(cat <<'WTC331_OUTER_EOF'
 perl - <<'PYEOF'
 unlink("evil.txt");

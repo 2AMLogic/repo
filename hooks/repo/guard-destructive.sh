@@ -1022,9 +1022,16 @@ guard_cfg_array() {
 #                                               grep/rg pattern argument blinds
 #                                               it. => grep|egrep|fgrep|rg
 #   extract_write_targets (#4178         DENY   NO — extracts a write idiom's own
-#   worktree-write-confinement)                 target PATH from this scan;
-#                                               masking that argument blinds the
-#                                               confinement deny. => cp|mv|tee|sed
+#   worktree-write-confinement)                 target PATH from this scan, and
+#                                               (#1168) the payload a wrapper
+#                                               carries: `bash -c "..."`, `eval
+#                                               "..."`, an interpreter program.
+#                                               Masking that text blinds the
+#                                               confinement deny.
+#                                               => cp|mv|tee|sed|mkdir|touch|
+#                                                  ln|install, the shell/eval/
+#                                                  find words and the
+#                                                  interpreter words (#1168)
 #   tmpfs_scratch_assignments            DENY   yes — no exclusion needed. It
 #   (tmpfs-scratch-dir, shapes 1-3,             reads a leading `VAR=` run and a
 #   #454/#461)                                  `--target-dir` flag value, neither
@@ -1045,6 +1052,17 @@ guard_cfg_array() {
 # redirection has no command word and is never maskable by construction), so
 # excluding them restores the pre-#195 deny in every configuration.
 #
+# #1168 adds the WRAPPER words for the same reason: the command string a
+# shell, `eval` or an inline interpreter program receives is now itself the
+# subject of the confinement deny (extract_write_targets(), WRAPPER
+# SUB-STREAMS). With `positionalMaskAllowlist: ["bash"]` configured and no
+# exclusion, `bash -c "cp /tmp/src.txt <main-checkout>/evil.sh"` issued from
+# a builder worktree went from `deny` to ALLOW -- the quoted payload is
+# exactly the "quoted positional argument after the command word" this
+# masking replaces, and `sudo bash -c "..."` matched the same anchor. The
+# operator still decides for every other command: an unconfigured
+# `positionalMaskAllowlist` masks nothing.
+#
 # Comparison is on the BASENAME of the configured entry, so a path-qualified
 # spelling (`/bin/cp`, `./tee`) cannot smuggle an excluded name past the set.
 #
@@ -1057,7 +1075,7 @@ guard_cfg_array() {
 # exists to read. Extend _POSITIONAL_MASK_NEVER whenever a new deny-tier
 # consumer of COMMAND_ASK_SCAN is added with a recognizable command word.
 # =============================================================================
-_POSITIONAL_MASK_NEVER='grep egrep fgrep rg cp mv tee sed mkdir touch ln install'
+_POSITIONAL_MASK_NEVER='grep egrep fgrep rg cp mv tee sed mkdir touch ln install bash sh zsh dash ksh mksh eval find python perl ruby node nodejs awk gawk mawk nawk'
 _POSITIONAL_MASK_CMDRE_CACHE=""
 _POSITIONAL_MASK_CMDRE_DONE=""
 positional_mask_cmdre() {
@@ -1074,6 +1092,9 @@ positional_mask_cmdre() {
                 # bare spellings.
                 base="${cmd##*/}"
                 local excluded=""
+                # pythonN / pythonN.M: every versioned spelling of the
+                # interpreter is a wrapper word too (#1168).
+                [[ "$base" == python[0-9.]* ]] && excluded=1
                 for never in $_POSITIONAL_MASK_NEVER; do
                     [[ "$base" == "$never" ]] && { excluded=1; break; }
                 done
@@ -11682,11 +11703,26 @@ extract_write_targets() {
     # guard's separate, older qsplit() copy — the two must not both define a
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
+    #
+    # _CMDWORD_AWK (launcher option grammar, cw_*) and _MASKHEREDOC_AWK
+    # (structured_body_has_write_marker) are linked in for the WRAPPER
+    # SUB-STREAMS below (#1168): one definition of each, shared with the
+    # index/primary-checkout scans and the heredoc masker, so this scan cannot
+    # drift from them.
+    #
+    # $3/$4 (optional): the main checkout root, physical and logical spelling,
+    # and $5 the worktree base — what an inline interpreter program has to
+    # name to be denied from any cwd (wt_names_main()). Absent, an inline
+    # program is only ever judged as writing to the cwd.
     local write_scan="$1"
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    # The program is longer than one argv element may be (MAX_ARG_STRLEN, 128
+    # KiB on Linux), so it is handed to awk on fd 3 rather than as its
+    # argument; the command text stays on stdin.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v mainroot="${3:-}" -v mainrootlog="${4:-}" -v wtbase="${5:-}" \
+        -f /dev/fd/3 - 3<<< "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_CMDWORD_AWK$_MASKHEREDOC_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -12100,8 +12136,442 @@ extract_write_targets() {
         }
         return out
     }
+    # =====================================================================
+    # WRAPPER SUB-STREAMS (#1168)
+    #
+    # A write hidden one level down was invisible to this scan. The command
+    # word of `bash -c "cp /tmp/src.txt <main>/evil.sh"` is `bash`, so no write
+    # idiom was ever looked for, while the identical unwrapped `cp` was denied.
+    # The same held for `eval`, `find -exec` and every inline interpreter
+    # program. Three carrier kinds are now recognised in a scanned segment:
+    #
+    #   shell   `bash|sh|zsh|dash|ksh|mksh -c PAYLOAD` and `eval WORDS`
+    #          The payload is shell text. It is queued as a stream of its own
+    #          and judged by the rules in END below exactly as if it had been
+    #          typed unwrapped: same cwd tracking, same static-literal variable
+    #          resolution, same literal-target containment tests.
+    #   find    `find ... -exec|-execdir|-ok|-okdir CMD ARGS... ;|+`
+    #          No shell is involved: the words before the terminator are
+    #          queued as one stream.
+    #   inline  `python* -c`, `perl -e|-E`, `ruby -e`, `node -e|-p|--eval|
+    #          --print`, `awk PROGRAM` (also gawk/mawk/nawk)
+    #          The program is not shell and is NOT parsed. A write-mode marker
+    #          in it -- structured_body_has_write_marker(), the same list the
+    #          interpreter-heredoc rule of #722/#5351 uses -- makes it an
+    #          opaque write: judged as landing in the cwd like the heredoc
+    #          twin, and denied from ANY cwd when the program text literally
+    #          names the main checkout root (wt_inline_verdict()).
+    #
+    # A queued payload is scanned by this same loop, so nested wrappers need
+    # no recursion: `find . -exec sh -c CMD \;` queues twice.
+    #
+    # RESIDUAL BOUNDARY -- not read, hence not judged (each is a documented
+    # limit of a bounded guard, #693, not an oversight):
+    #   - a payload that is not static text: `bash -c "$CMD"` (a bare $NAME is
+    #     resolved only from a static same-command assignment), `bash -c
+    #     "$(cat script.sh)"`, `bash script.sh`, `printf ... | bash`, a
+    #     payload whose quote never closes;
+    #   - a wrapper behind an option this grammar does not model
+    #     (`sudo --prompt="x y" bash -c ...`, `env -S "bash -c ..."`); behind
+    #     a launcher _CMDWORD_AWK does not model (watch, flock, docker, ssh,
+    #     ...) only a carrier word that appears verbatim later in the same
+    #     segment is seen;
+    #   - `xargs` feeding a write idiom (`... | xargs -I{} cp {} <main>/x`)
+    #     and every other unmodelled launcher (make, npm run, ssh, ...);
+    #   - an interpreter outside the list above, a program read from a file
+    #     (`python3 script.py`, `awk -f prog.awk`), and an inline write whose
+    #     target is built from anything but a literal path: variable-built
+    #     (an os.system argument built by concatenation), relative through `..`, or spelled without
+    #     the root. Such a program is still judged as writing to the cwd.
+    # =====================================================================
+
+    function wt_is_shell(b) { return b ~ /^(bash|sh|zsh|dash|ksh|mksh)$/ }
+    function wt_is_interp(b) { return b ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/ }
+    function wt_is_awk(b) { return b ~ /^(awk|gawk|mawk|nawk)$/ }
+
+    # wt_qstate(s, q): the quote state after s ("", SQ or DQ), given the state
+    # q before it. A backslash outside single quotes escapes the next byte.
+    function wt_qstate(s, q,   n, i, c) {
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (c == "\\" && i < n) { i++; continue }
+            if (q == DQ) { if (c == DQ) q = ""; continue }
+            if (c == SQ || c == DQ) q = c
+        }
+        return q
+    }
+    # wt_word_end(s): the length of the first shell word of s.
+    function wt_word_end(s,   n, i, c, q) {
+        n = length(s); q = ""
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (c == "\\" && i < n) { i++; continue }
+            if (q == DQ) { if (c == DQ) q = ""; continue }
+            if (c == SQ || c == DQ) { q = c; continue }
+            if (index(" \t\n;&|()<>", c) > 0) return i - 1
+        }
+        return n
+    }
+    # wt_unquote(s): remove ONE quoting layer from a shell word, as bash does
+    # when it hands the word on as an argument (a quote of the other kind
+    # nested inside stays). Inside double quotes a backslash escapes only
+    # $ ` " \ and newline.
+    function wt_unquote(s,   out, n, i, c, nc, q) {
+        out = ""; n = length(s); q = ""
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (q == SQ) {
+                if (c == SQ) q = ""
+                else out = out c
+                continue
+            }
+            if (c == "\\" && i < n) {
+                nc = substr(s, i + 1, 1)
+                if (q == DQ && nc != "$" && nc != BQ && nc != DQ && nc != "\\" && nc != "\n") { out = out c; continue }
+                i++
+                if (nc != "\n") out = out nc
+                continue
+            }
+            if (c == DQ) { q = (q == DQ ? "" : DQ); continue }
+            if (c == SQ && q != DQ) { q = SQ; continue }
+            out = out c
+        }
+        return out
+    }
+    # A payload word split by an embedded newline (mask_ws() does not mask
+    # newlines, so the segment loop sees one line at a time): `first` runs
+    # from the first byte of the word to the end of segment i; the following raw
+    # segments are appended until its quote closes. Returns the whole word,
+    # or "" when the quote never closes (bash runs nothing then).
+    function wt_span_word(first, i, n, segs,   text, j, q) {
+        text = first
+        q = wt_qstate(first, "")
+        for (j = i + 1; q != "" && j <= n; j++) {
+            text = text "\n" segs[j]
+            q = wt_qstate(segs[j], q)
+        }
+        if (q != "") return ""
+        return substr(text, 1, wt_word_end(text))
+    }
+    # The payload carried by shell word tok, as the receiving shell or
+    # interpreter sees it.
+    function wt_payload(tok, i, n, segs) {
+        if (wt_qstate(tok, "") != "") tok = wt_span_word(tok, i, n, segs)
+        return (tok == "" ? "" : wt_unquote(tok))
+    }
+    # Queue text as a stream of its own, judged in the tracked cwd with the
+    # variable bindings in effect here (the same inheritance a `<(...)`
+    # process-substitution body gets). Bounded: each nesting level is strictly
+    # shorter than the text it came from, and the cap is a backstop.
+    function wt_queue(text,   id, vk, vn) {
+        if (text ~ /^[ \t\n]*$/) return
+        if (wt_wr_n >= WT_WR_MAX) return
+        wt_wr_n++
+        id = ++q_tail
+        q_text[id] = text
+        q_cwd[id] = curcwd
+        vn = 0
+        for (vk in varmap) { vn++; q_vm_k[id, vn] = vk; q_vm_v[id, vn] = varmap[vk] }
+        q_vm_n[id] = vn
+    }
+    # A payload that is a bare $NAME is read only when a static literal
+    # assignment earlier in this command resolves it (#4881); otherwise there
+    # is nothing here to judge.
+    function wt_queue_static(text) {
+        if (text ~ /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/) {
+            text = resolve_var_core(text)
+            if (substr(text, 1, 1) == "$") return
+        }
+        wt_queue(text)
+    }
+    # Index in toks[1..m] of the segment command word once `NAME=value`
+    # prefixes, grammar openers and the launcher wrappers _CMDWORD_AWK models
+    # (sudo, env, timeout, xargs, ...) are stepped over -- one definition of
+    # the option grammar of each launcher, shared with the Git-index and
+    # GitHub-body checks. 0 when that grammar hits an option it does not
+    # model, or when the resolved word is a launcher it does not model at all
+    # (eval, find, watch, docker, ...): the header of _CMDWORD_AWK makes
+    # those its ambiguous case.
+    function wt_cmd_index(toks, m,   j, b, nj) {
+        for (j = 1; j <= m; j++) wt_words[j] = cw_unq(toks[j])
+        j = 1
+        # The segment loop has already removed a leading `sudo `, so a segment
+        # that opens with an option is a sudo invocation.
+        if (wt_words[1] ~ /^-/) {
+            nj = cw_after_launcher(wt_words, m, 0, "sudo")
+            if (nj <= 0) return 0
+            j = nj
+        }
+        while (j <= m) {
+            if (wt_words[j] == "" || cw_assignment(toks[j])) { j++; continue }
+            b = cw_base(wt_words[j])
+            if (b ~ /^(!|\{|\(|if|then|else|elif|while|until|do)$/) { j++; continue }
+            if (cw_ambiguous_launcher(b)) return j
+            nj = cw_after_launcher(wt_words, m, j, b)
+            if (nj == j) return j
+            if (nj < 0) return 0
+            j = nj
+        }
+        return 0
+    }
+    # The next non-empty token that is not a redirection operator or its
+    # operand, starting at k + 1 (0 when there is none).
+    function wt_next_arg(m, k) {
+        while (++k <= m && (k in stdin_redir || k in stdout_redir || toks[k] == "")) ;
+        return (k > m ? 0 : k)
+    }
+    # True when s ends with an odd number of backslashes.
+    function wt_bs_ends(s,   n, i) {
+        n = length(s)
+        for (i = n; i > 0 && substr(s, i, 1) == "\\"; i--) ;
+        return ((n - i) % 2 == 1)
+    }
+    # The raw shell word starting at token k. The tokenizer splits on every
+    # unquoted blank, escaped or not, so `cp\ a\ b` arrives as three tokens;
+    # a token ending in a backslash continues with the next one.
+    function wt_word_at(toks, m, k,   text) {
+        WT_K = k
+        text = toks[k]
+        while (wt_bs_ends(text) && k + 1 <= m && !((k + 1) in stdin_redir) && !((k + 1) in stdout_redir)) {
+            k++
+            text = text " " toks[k]
+            WT_K = k
+        }
+        return text
+    }
+    # `<shell> ... -c PAYLOAD`: bash, zsh and dash read the command string
+    # only as the token after a `-c` option letter (an attached -cPAYLOAD is
+    # rejected by each of them), which may sit behind other options.
+    function wt_shell_c(toks, m, j, i, n, segs,   k, seen) {
+        # WT_WR_LOOK bounds the option scan exactly as the shell-layer
+        # pre-check bounds the words it admits before the `-c`: up to that
+        # many words, then the option itself.
+        seen = 0
+        for (k = j + 1; k <= m; k++) {
+            if (k in stdin_redir || k in stdout_redir || wt_words[k] == "") continue
+            if (wt_words[k] == "--" || ++seen > WT_WR_LOOK + 1) return
+            if (wt_words[k] ~ /^-[a-zA-Z]*c$/) {
+                k = wt_next_arg(m, k)
+                if (k > 0) wt_queue_static(wt_payload(wt_word_at(toks, m, k), i, n, segs))
+                return
+            }
+        }
+    }
+    # `eval <words>` concatenates its operands and parses the result as shell.
+    # A redirection on the eval itself was already judged as one.
+    function wt_eval(toks, m, j, i, n, segs,   k, text) {
+        text = ""
+        for (k = j + 1; k <= m; k++) {
+            if (k in stdin_redir || k in stdout_redir || toks[k] == "") continue
+            text = (text == "" ? "" : text " ") toks[k]
+        }
+        wt_queue_static(wt_payload(text, i, n, segs))
+    }
+    # `find ... -exec CMD ARGS... \;`: the words between the opener and the
+    # terminator are a command find runs directly. qsplit() cuts the segment
+    # at the `;` of `\;`, which leaves the backslash as a lone final token.
+    function wt_find_exec(toks, m, j,   k, u, text, inexec) {
+        text = ""; inexec = 0
+        for (k = j + 1; k <= m; k++) {
+            if (k in stdin_redir || k in stdout_redir || toks[k] == "") continue
+            u = wt_words[k]
+            if (!inexec) {
+                if (u ~ /^-(exec|execdir|ok|okdir)$/) inexec = 1
+                continue
+            }
+            if (u == ";" || u == "+" || toks[k] == "\\") { wt_queue(text); text = ""; inexec = 0; continue }
+            text = (text == "" ? "" : text " ") toks[k]
+        }
+        if (inexec) wt_queue(text)
+    }
+    # Length of the option cluster at the start of t up to and including its
+    # flag letter ch (`-ne` for e, `-Bc` for c): 0 when the letters before
+    # ch contain a non-letter, or when there is no ch. WT_CLUSTR is that
+    # length: the attached text starts right after it.
+    function wt_cluster(t, ch,   n, i, c) {
+        n = length(t)
+        for (i = 2; i <= n; i++) {
+            c = substr(t, i, 1)
+            if (c == ch || c == toupper(ch)) { WT_CLUSTR = i; return i }
+            if (c !~ /[a-zA-Z]/) break
+        }
+        WT_CLUSTR = 0
+        return 0
+    }
+    # How interpreter b reads its option token t: "prog" (the program is the
+    # next token), "att" (attached to t; it starts after byte WT_CLUSTR),
+    # "stop" (no inline program can follow), "" (an ordinary flag).
+    function wt_opt_kind(b, t,   p) {
+        if (b ~ /^python/) {
+            if (t == "-c") return "prog"
+            if (t ~ /^-[WX]/) return ""     # -W/-X carry their own value
+            p = wt_cluster(t, "c")
+            if (p > 0) return (p < length(t) ? "att" : "prog")
+            if (t == "-m" || wt_cluster(t, "m") > 0) return "stop"
+            return ""
+        }
+        if (b == "perl" || b == "ruby") {
+            p = wt_cluster(t, "e")
+            if (p > 0) return (p < length(t) ? "att" : "prog")
+            return ""
+        }
+        if (t == "-e" || t == "-p" || t == "--eval" || t == "--print" || t ~ /^-[a-zA-Z]*[ep]$/) return "prog"
+        if (t ~ /^--(eval|print)=/) { WT_CLUSTR = index(t, "="); return "att" }
+        return ""
+    }
+    # The inline program text of a python/perl/ruby/node invocation: the
+    # leading options only, up to the first script operand (a non-option word
+    # right after an option may be the operand of that option: `-W ignore`,
+    # `-M strict`, `-I lib`), and no further than the shell-layer pre-check
+    # looks for the program option (WT_WR_LOOK words).
+    function wt_inline(toks, m, j, b, i, n, segs,   k, t, prog, sep, prevopt, kind, seen) {
+        prog = ""; sep = ""; prevopt = 0; seen = 0
+        for (k = j + 1; k <= m; k++) {
+            if (k in stdin_redir || k in stdout_redir || toks[k] == "") continue
+            if (++seen > WT_WR_LOOK + 1) break
+            t = wt_words[k]
+            if (t == "--") break
+            if (t !~ /^-/) {
+                if (prevopt) { prevopt = 0; continue }
+                break
+            }
+            prevopt = 1
+            kind = wt_opt_kind(b, t)
+            if (kind == "stop") break
+            if (kind == "prog") {
+                k = wt_next_arg(m, k)
+                if (k == 0) break
+                prog = prog sep wt_payload(wt_word_at(toks, m, k), i, n, segs)
+                k = WT_K
+            } else if (kind == "att") {
+                prog = prog sep wt_unquote(substr(toks[k], WT_CLUSTR + 1))
+            } else {
+                continue
+            }
+            sep = "\n"
+            if (b ~ /^python/) break
+        }
+        wt_inline_verdict(prog)
+    }
+    # The inline program text of an awk invocation: the first operand when no
+    # `-f`/`-e`/`-i` source was given (afterwards the operands are data
+    # files), plus any `-e`/`--source` program text.
+    function wt_awk(toks, m, j, i, n, segs,   k, t, seenf) {
+        seenf = 0
+        for (k = j + 1; k <= m; k++) {
+            if (k in stdin_redir || k in stdout_redir || toks[k] == "") continue
+            t = wt_words[k]
+            if (t == "--") return
+            if (t !~ /^-/) {
+                if (!seenf) { wt_inline_verdict(wt_payload(wt_word_at(toks, m, k), i, n, segs)); return }
+                continue
+            }
+            if (t == "-e" || t == "--source") {
+                seenf = 1
+                k = wt_next_arg(m, k)
+                if (k == 0) return
+                wt_inline_verdict(wt_payload(wt_word_at(toks, m, k), i, n, segs))
+                k = WT_K
+                continue
+            }
+            if (t ~ /^--source=./) { seenf = 1; wt_inline_verdict(wt_unquote(substr(toks[k], index(toks[k], "=") + 1))); continue }
+            if (substr(t, 1, 2) == "-e" && length(t) > 2) { seenf = 1; wt_inline_verdict(wt_unquote(substr(toks[k], 3))); continue }
+            if (t ~ /^-f/ || t ~ /^--file/ || t ~ /^-i/ || t ~ /^--include/) seenf = 1
+            if (t ~ /^-[Fvfilo]$/ || t ~ /^--(field-separator|assign|var|file|include|load|lib|output)$/) k++
+        }
+    }
+    # `<main>/.loom/worktrees` relative to the main checkout root -- "" when
+    # the worktree base is not inside the checkout. An occurrence of the root
+    # that continues with it names a managed worktree, not the checkout.
+    function wt_relbase() {
+        if (wtbase == "") return ""
+        if (mainroot != "" && substr(wtbase, 1, length(mainroot)) == mainroot) return substr(wtbase, length(mainroot) + 1)
+        if (mainrootlog != "" && substr(wtbase, 1, length(mainrootlog)) == mainrootlog) return substr(wtbase, length(mainrootlog) + 1)
+        return ""
+    }
+    # Position of the next occurrence of either spelling of the main root in
+    # s at or after `from` (0 when none); WT_ROOTLEN is its length.
+    function wt_root_pos(s, from,   ka, kb) {
+        ka = (mainroot != "") ? index(substr(s, from), mainroot) : 0
+        kb = (mainrootlog != "" && mainrootlog != mainroot) ? index(substr(s, from), mainrootlog) : 0
+        if (ka == 0 && kb == 0) return 0
+        if (ka == 0 || (kb > 0 && kb < ka)) { WT_ROOTLEN = length(mainrootlog); return from + kb - 1 }
+        WT_ROOTLEN = length(mainroot)
+        return from + ka - 1
+    }
+    # True when the path text starting at s climbs out with a `..` component
+    # (read to the first byte that cannot belong to a path).
+    function wt_dotdot(s,   e) {
+        e = match(s, /[^A-Za-z0-9_.\/~+-]/)
+        return ((e == 0 ? s : substr(s, 1, e - 1)) ~ /(^|\/)\.\.(\/|$)/)
+    }
+    # True when the inline program names the main checkout root somewhere
+    # other than in a path under the worktree base.
+    function wt_names_main(prog,   relbase, from, k, rest, aft) {
+        relbase = wt_relbase()
+        from = 1
+        while ((k = wt_root_pos(prog, from)) > 0) {
+            rest = substr(prog, k + WT_ROOTLEN)
+            from = k + 1
+            aft = substr(rest, length(relbase) + 1, 1)
+            if (relbase != "" && substr(rest, 1, length(relbase)) == relbase && \
+                (aft == "" || aft == "/" || aft ~ /[^A-Za-z0-9_.+~-]/) && !wt_dotdot(rest)) continue
+            return 1
+        }
+        return 0
+    }
+    # The verdict on an inline interpreter program carrying a write-mode
+    # marker. The shell layer resolves both sentinels against the cwd (the
+    # interpreter-heredoc contract: the write is assumed to land where the
+    # command runs). A program that literally names the main checkout root is
+    # reported with WT_OPQ_MAIN and denied from any cwd.
+    function wt_inline_verdict(prog) {
+        if (prog == "" || !structured_body_has_write_marker(prog)) return
+        print curcwd SEP (wt_names_main(prog) ? WT_OPQ_MAIN : WT_OPQ_CWD)
+    }
+    # Scan one segment for the carriers above. A precise walk first; a
+    # launcher _CMDWORD_AWK does not model (or an option it does not know)
+    # leaves the command word unresolved, so every later token of the segment
+    # is then tried as a carrier word -- the fail-closed rule that resolver
+    # own header states for its ambiguous result.
+    function wt_wrappers(toks, m, i, n, segs,   j, b, k) {
+        for (j = 1; j <= m; j++) wt_words[j] = cw_unq(toks[j])
+        # The segment after `find ... -exec ... \;`: qsplit() cut it at `;`.
+        if (wt_words[1] ~ /^-(exec|execdir|ok|okdir)$/) { wt_find_exec(toks, m, 0); return }
+        j = wt_cmd_index(toks, m)
+        if (j > 0) {
+            b = cw_base(wt_words[j])
+            if (wt_is_shell(b)) { wt_shell_c(toks, m, j, i, n, segs); return }
+            if (b == "eval") { wt_eval(toks, m, j, i, n, segs); return }
+            if (b == "find") { wt_find_exec(toks, m, j); return }
+            if (wt_is_interp(b)) { wt_inline(toks, m, j, b, i, n, segs); return }
+            if (wt_is_awk(b)) { wt_awk(toks, m, j, i, n, segs); return }
+            if (!cw_ambiguous_launcher(b)) return
+        }
+        for (k = (j > 0 ? j + 1 : 2); k <= m; k++) {
+            b = cw_base(wt_words[k])
+            if (wt_is_shell(b)) wt_shell_c(toks, m, k, i, n, segs)
+            else if (b == "eval") wt_eval(toks, m, k, i, n, segs)
+            else if (b == "find") wt_find_exec(toks, m, k)
+            else if (wt_is_interp(b)) wt_inline(toks, m, k, b, i, n, segs)
+            else if (wt_is_awk(b)) wt_awk(toks, m, k, i, n, segs)
+        }
+    }
+
     BEGIN {
         SEP = sprintf("%c", 31)
+        # WRAPPER SUB-STREAMS (#1168): sentinels for an inline interpreter
+        # program with a write-mode marker (wt_inline_verdict()), the number
+        # of words of options scanned before a `-c`, the number of streams
+        # queued per command and its backstop cap.
+        WT_OPQ_MAIN = "__loom_opaque_inline_main__"
+        WT_OPQ_CWD = "__loom_opaque_inline_write__"
+        wt_wr_n = 0
+        WT_WR_MAX = 48
+        WT_WR_LOOK = 8
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
         # carries as a separator, so one head is told from the next even when
         # a head holds an embedded newline.
@@ -12779,6 +13249,12 @@ extract_write_targets() {
                 # bare `>` followed by a separate `(x)` token is still judged
                 # as written by the bare-operator branch above.)
             }
+            # WRAPPER SUB-STREAMS (#1168): a write wrapped in `bash -c`,
+            # `eval`, `find -exec` or an inline interpreter program (the
+            # wt_* functions above) is queued here as a stream of its own and
+            # judged by this same loop in the cwd and variable environment in
+            # effect at this segment.
+            wt_wrappers(toks, m, i, n, segs)
             # repo#600: an unresolvable command word (or a cd behind a group /
             # conditional prefix) leaves every LATER segment with an unknown
             # cwd. Applied after this segment-s own writes were emitted.
@@ -13138,6 +13614,23 @@ fi
 # for the vast majority of Bash calls that contain none of the recognized
 # write idioms at all.
 #
+# WRAPPED WRITES (#1168) are admitted by the same pre-check. A write can sit
+# one level down, where no write idiom is visible in the command text: the
+# command word of `bash -c "cp /tmp/x <main>/evil.sh"` is `bash`. The
+# segmenter now queues the payload of a shell `-c`, of `eval`, of `find
+# -exec` and of an inline interpreter program as a stream of its own and
+# judges it with the rules of this block (extract_write_targets(), WRAPPER
+# SUB-STREAMS). Such a payload carries none of the bytes above -- `python3
+# -c "open('x','w')"` -- so the pre-check also admits the carrier itself: a
+# whole word (so `node_modules` and `build.sh` stay off the path) that is
+# eval or awk, a shell word within eight words of a `-c` option, or a
+# python/perl/ruby/node word within eight words of a program option, and
+# `find`'s `-exec`. Those bounds are the same the segmenter scans to. What
+# is NOT read -- a payload built from a variable, a script file, a pipe into
+# a shell, a launcher this grammar does not model -- is listed with the
+# wrapper functions in extract_write_targets(), and is the boundary of a
+# bounded guard (#693).
+#
 # `<<` is ALSO in this pre-check (#331): a structured-interpreter (python/
 # perl/ruby/node) heredoc body containing a write-mode marker but none of the
 # literal shell bytes above -- `open(f, "w")`, `os.remove(...)`,
@@ -13220,7 +13713,12 @@ if worktree_isolation_guard_enabled && \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
+     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"-exec"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" =~ (^|[^A-Za-z0-9_.+-])eval([[:space:]]|$) ]] || \
+     [[ "$COMMAND_ASK_SCAN" =~ (^|[^A-Za-z0-9_.+-])(awk|gawk|mawk|nawk)([[:space:]]|$) ]] || \
+     [[ "$COMMAND_ASK_SCAN" =~ (^|[^A-Za-z0-9_.+-])(bash|sh|zsh|dash|ksh|mksh)([[:space:]]+[^[:space:]]+){0,8}[[:space:]]+-[a-zA-Z]*c([[:space:]]|$) ]] || \
+     [[ "$COMMAND_ASK_SCAN" =~ (^|[^A-Za-z0-9_.+-])(python[0-9.]*|perl|ruby|node|nodejs)([[:space:]]+[^[:space:]]+){0,8}[[:space:]]+(-[a-zA-Z]*[cepE]|--eval|--print)([[:space:]]|=|$) ]]; }; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
@@ -13680,7 +14178,12 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    # The main checkout root (both spellings) and the worktree base go to the
+    # segmenter for the inline-interpreter rule (#1168): a program that
+    # literally names the root is denied from any cwd, unless the path it
+    # names continues into the worktree base.
+    _WT_WRAP_BASE=$(resolve_worktree_root "$_WT_MAIN_ROOT")
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" "$_WT_MAIN_ROOT" "$_WT_MAIN_ROOT_LOGICAL" "$_WT_WRAP_BASE" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
@@ -13692,6 +14195,21 @@ if worktree_isolation_guard_enabled && \
         if [[ "$_wtarget" == "__loom_opaque_heredoc_write__" ]]; then
             _wopaque=1
             _wtarget="."
+        elif [[ "$_wtarget" == "__loom_opaque_inline_write__" ]]; then
+            # WRAPPER SUB-STREAMS (#1168): an inline interpreter program with
+            # a write-mode marker. Judged exactly like the heredoc twin --
+            # as a write to the cwd -- by the ordinary rules below.
+            _wopaque=3
+            _wtarget="."
+        elif [[ "$_wtarget" == "__loom_opaque_inline_main__" ]]; then
+            # The same program, and its text names the main checkout root:
+            # the write cannot be assumed to land in the cwd wherever that
+            # is, so this one is denied from any cwd (a plain absolute write
+            # into the checkout is treated the same way).
+            if _wt_isolation_in_play; then
+                deny "BLOCKED: this inline interpreter program (python/perl/ruby/node -c/-e, or an awk program) contains a file write or a nested shell call whose target this guard cannot determine from the program text, and the program names the main repository checkout root ('${_WT_MAIN_ROOT}') -- so the write may land in the main checkout, while a Loom-managed worktree exists elsewhere in this repository (#1168). The program may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Write inside your issue worktree ($(_wt_worktree_hint)) or a spelled-out /tmp path instead of naming the main checkout, write the file with the Write tool, or use a shell command with a literal path. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-inline" "$(_wt_confinement_context "$CWD")"
+            fi
+            continue
         fi
 
         # Same-command $VAR/${VAR} resolution (#4881) happens inside
@@ -14058,6 +14576,8 @@ if worktree_isolation_guard_enabled && \
         if _wt_isolation_in_play; then
             if [[ "$_wopaque" -eq 1 ]]; then
                 deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-heredoc" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
+            elif [[ "$_wopaque" -eq 3 ]]; then
+                deny "BLOCKED: this inline interpreter program (python/perl/ruby/node -c/-e, or an awk program) performs a file write or a nested shell call whose target this guard cannot determine from the program text, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#1168; the same rule as an interpreter heredoc). The program may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path shell command. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-inline" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
             fi
             deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir/touch/ln/install — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
         fi
