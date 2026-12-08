@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.3 (2026-12-08)
+
 - The worktree write guard no longer treats a heredoc opened before the closer of a `((` that is not arithmetic as if its body followed the opener. `((cat <<END` / `cp … <main>/e.sh` / `END` / `); printf there)` has no adjacent `))`, so bash, which has already read through the first unmatched `)` when it decides, re-reads what it consumed as two nested subshells: the lines up to that `)` are ordinary commands, and the heredoc body is taken from after the line holding it. Both maskers read `<<END` as a plain opener and blanked the copy line, so a write into the main checkout was allowed from a managed worktree. The context walker now marks that inner subshell frame, and the maskers look for each heredoc body opened inside it only after the closer line (in turn, through a command substitution, and after a nested pair; backquote text still carries its own body where it always did). The lines bash executes stay visible to the scan, so the copy denies naming its target, the same shape aimed inside the worktree allows, and the body bash really reads is still masked instead of false-denying. `!((` and `{ ((` get the same reading. 29 new cases in `test-guard-destructive.sh`, 12 of which fail against the unmodified guard (#1129).
 
 ## 0.29.2 (2026-12-08)
