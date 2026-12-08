@@ -1024,7 +1024,9 @@ guard_cfg_array() {
 #   extract_write_targets (#4178         DENY   NO — extracts a write idiom's own
 #   worktree-write-confinement)                 target PATH from this scan;
 #                                               masking that argument blinds the
-#                                               confinement deny. => cp|mv|tee|sed
+#                                               confinement deny.
+#                                               => cp|mv|dd|tee|sed|mkdir|touch|
+#                                                  ln|install
 #   tmpfs_scratch_assignments            DENY   yes — no exclusion needed. It
 #   (tmpfs-scratch-dir, shapes 1-3,             reads a leading `VAR=` run and a
 #   #454/#461)                                  `--target-dir` flag value, neither
@@ -1040,8 +1042,8 @@ guard_cfg_array() {
 # `cp "/tmp/src.txt" "<main-checkout>/evil.sh"` issued from a builder worktree
 # went from `deny` (worktree-write-confinement) to ALLOW, because
 # extract_write_targets() could no longer see the masked destination path.
-# cp/mv/tee/sed are exactly the command words extract_write_targets() recognizes
-# as write idioms (its `toks[1] == "tee" / "sed" / "cp" / "mv"` scans; `>`/`>>`
+# cp/mv/dd/tee/sed are command words extract_write_targets() recognizes
+# as write idioms (its `toks[1] == "tee" / "sed" / "cp" / "mv" / "dd"` scans; `>`/`>>`
 # redirection has no command word and is never maskable by construction), so
 # excluding them restores the pre-#195 deny in every configuration.
 #
@@ -1051,13 +1053,13 @@ guard_cfg_array() {
 # GENERAL OPERATOR RULE (the invariant this set enforces mechanically for the
 # two known deny-tier subjects): only allowlist a command whose positional
 # arguments are INERT TEXT it merely reads. A command that ACTS on its
-# positional arguments — writes them as paths (cp/mv/tee/sed) or executes them
+# positional arguments — writes them as paths (cp/mv/dd/tee/sed) or executes them
 # as statements (`psql "DROP TABLE …"`, `sh -c "…"`) — must never be
 # allowlisted; masking its arguments hides exactly the text a deny-tier scan
 # exists to read. Extend _POSITIONAL_MASK_NEVER whenever a new deny-tier
 # consumer of COMMAND_ASK_SCAN is added with a recognizable command word.
 # =============================================================================
-_POSITIONAL_MASK_NEVER='grep egrep fgrep rg cp mv tee sed mkdir touch ln install'
+_POSITIONAL_MASK_NEVER='grep egrep fgrep rg cp mv dd tee sed mkdir touch ln install'
 _POSITIONAL_MASK_CMDRE_CACHE=""
 _POSITIONAL_MASK_CMDRE_DONE=""
 positional_mask_cmdre() {
@@ -2036,6 +2038,17 @@ function trusted_close(s, n, ci, qc, dqc, d, dep0,   j) {
     }
     if (ci > 1 && substr(s, ci - 1, 1) == "\\") return 0
     return ci
+}
+# subst_mindep(d, n, mn) — fill mn[i] with the shallowest substitution depth
+# at or after byte i of a string of n bytes (d[] from subst_depth(); mn[n + 1]
+# is set deeper than any depth a string can hold). mask_ws()/mask_gt()/
+# mask_lt() use it to tell an inner-level `"` the substitution CLOSES after
+# (the depth comes back to the enclosing span-s) from one inside an
+# UNTERMINATED substitution (the depth stays deeper to the end of the string),
+# which bash cannot parse (#1191).
+function subst_mindep(d, n, mn,   i) {
+    mn[n + 1] = n + 2
+    for (i = n; i >= 1; i--) mn[i] = (d[i] < mn[i + 1]) ? d[i] : mn[i + 1]
 }
 '
 
@@ -9258,16 +9271,26 @@ cmd_has_unproven_cwd_change() {
 # here. An unterminated quote (no matching close before end-of-string) just runs
 # to the end of the string in that quote state -- never crashes, never
 # mis-indexes.
+#
+# PER-LEVEL DOUBLE-QUOTE CLOSE (#1191). A `"` inside a `$( … )`/backtick
+# substitution that was opened within a double-quoted span belongs to the
+# inner shell and does not close that span (see mask_ws() below for the full
+# rationale and the bypass the flat close let through). The span closes only
+# at a `"` whose subst_depth() depth equals the depth it opened at, so a `>`
+# between an inner `"` and the real close is quoted data, as it is for bash.
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
+function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK, dep, inq, mn, dqdep) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted ">" (never a real char)
     out = ""
     n = length(s)
+    subst_depth(s, dep, inq)   # per-byte substitution depth (#1191)
+    subst_mindep(dep, n, mn)
     i = 1
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    dqdep = 0
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -9282,7 +9305,7 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
             }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
-            if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
+            if (c == DQ && !bs_escaped(s, i)) { mode = 2; dqdep = dep[i]; out = out c; i++; continue }
             out = out c
             i++
             continue
@@ -9297,8 +9320,11 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
         }
         # mode == 2 (double-quoted): the matching quote ends the span unless it
         # is backslash-escaped, in which case bash reads it as literal text and
-        # the span runs on (#548).
-        if (c == DQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
+        # the span runs on (#548), or it sits inside a substitution that closes
+        # later (#1191). In an UNTERMINATED substitution it never closes: bash
+        # cannot parse that, so the quote is read as the flat walk read it and
+        # the rest stays live code for this scanner (the #436 floor).
+        if (c == DQ && !bs_escaped(s, i) && (dep[i] == dqdep || mn[i] > dqdep)) { mode = 0; out = out c; i++; continue }
         out = out (c == ">" ? MASK : c)
         i++
     }
@@ -9327,16 +9353,25 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # Same byte-for-byte contract as mask_gt(): only a `<` is ever replaced, by
 # EOT (0x04), so the masked string keeps the input's length and whitespace
 # positions and splits into identically positioned tokens.
+#
+# Same PER-LEVEL DOUBLE-QUOTE CLOSE as mask_gt() (#1191): a `"` inside a
+# `$( … )`/backtick substitution opened within a double-quoted span does not
+# close that span. Without it a `<` inside that inner string stayed unmasked
+# and the GLUED STDIN OPENER SPLIT cut the word there, so the last-operand
+# idioms (cp/mv) were handed a truncated destination again.
 # =============================================================================
 _MASKLT_AWK='
-function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
+function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK, dep, inq, mn, dqdep) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 4)   # EOT -- placeholder for a literal "<" (never a real char)
     out = ""
     n = length(s)
+    subst_depth(s, dep, inq)   # per-byte substitution depth (#1191)
+    subst_mindep(dep, n, mn)
     i = 1
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    dqdep = 0
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -9351,7 +9386,7 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
             }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
-            if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
+            if (c == DQ && !bs_escaped(s, i)) { mode = 2; dqdep = dep[i]; out = out c; i++; continue }
             out = out (c == "<" && bs_escaped(s, i) ? MASK : c)
             i++
             continue
@@ -9365,8 +9400,11 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
             continue
         }
         # mode == 2 (double-quoted): the matching quote ends the span unless it
-        # is backslash-escaped (#548).
-        if (c == DQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
+        # is backslash-escaped (#548) or sits inside a substitution that closes
+        # later (#1191). In an UNTERMINATED substitution it never closes: bash
+        # cannot parse that, so the quote is read as the flat walk read it and
+        # the rest stays live code for this scanner (the #436 floor).
+        if (c == DQ && !bs_escaped(s, i) && (dep[i] == dqdep || mn[i] > dqdep)) { mode = 0; out = out c; i++; continue }
         out = out (c == "<" ? MASK : c)
         i++
     }
@@ -9417,20 +9455,57 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # and never widens a deny into an allow (the SAME fallback direction qsplit()'s
 # own unterminated-quote handling already uses, #4926).
 #
+# QUOTES ARE TRACKED PER SHELL LEVEL for the DOUBLE-quote close (#1191), by the
+# same subst_depth() reading trusted_close() applies (#453). bash parses the
+# body of a `$( … )` or backtick substitution with a quote state of its own,
+# so a `"` inside a substitution that was opened WITHIN a double-quoted span
+# belongs to the inner shell and does not close that span:
+#
+#     "<main>/a $(echo "x y") b"     ONE word; bash writes <main>/a x y b
+#
+# The flat walk read the inner `"` as the close of the outer span. The blank
+# inside the substitution was then left unmasked and the word was split in
+# two, `"<main>/a $(echo "x` and `y") b"`. The idioms that read their target
+# from the FIRST fragment (`>`/`>>`, tee) still saw the real root, but cp and
+# mv take their destination from the LAST operand, which had become the
+# relative fragment `y") b"`: from a managed worktree it was judged against
+# the worktree and a cp into the main checkout was ALLOWED, and from the main
+# checkout's own cwd a cp into /tmp was DENIED as a write into the checkout.
+# A double-quoted span therefore closes only at a `"` whose substitution depth
+# equals the depth the span opened at. A `"` at a deeper depth is data here --
+# as long as that substitution actually CLOSES later, which bash's parse
+# requires. Where it never does (an unterminated `$(`, input bash rejects) the
+# quote is read exactly as the flat walk read it, so the rest of the string
+# stays live code for this scanner rather than being swallowed as one long
+# quoted span: that is the #436 floor (an unterminated `$(` followed by `;`
+# and a write still denies) and it must survive this change.
+# mask_gt() and mask_lt() apply the identical rule, so the three views stay in
+# lockstep (a `<` inside that inner string must not cut the word either).
+# Single quotes are unchanged: a `'` never closes a double-quoted span, and a
+# single-quoted span ends at its next `'` whatever a depth counter says.
+# `${ … }` is not a level of its own (#1078), and a `)` the real parser treats
+# as punctuation (a `case` pattern) still ends the substitution early here,
+# exactly as it does for subst_depth()'s other readers.
+#
 # This is scoped ONLY to extract_write_targets() -- qsplit() itself (and its
 # verbatim-quote-preservation contract depended on by extract_rm_targets() /
 # parse_force_ops()) is untouched.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
+function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, dep, inq, mn, dqdep) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
     TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
     out = ""
     n = length(s)
+    # Per-byte substitution depth (#1191); dqdep is the depth the open
+    # double-quoted span began at.
+    subst_depth(s, dep, inq)
+    subst_mindep(dep, n, mn)
     i = 1
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    dqdep = 0
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -9443,7 +9518,7 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
             }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
-            if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
+            if (c == DQ && !bs_escaped(s, i)) { mode = 2; dqdep = dep[i]; out = out c; i++; continue }
             out = out c
             i++
             continue
@@ -9459,8 +9534,11 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
             continue
         }
         # mode == 2 (double-quoted): the matching quote ends the span unless it
-        # is backslash-escaped (#548).
-        if (c == DQ && !bs_escaped(s, i)) { mode = 0; out = out c; i++; continue }
+        # is backslash-escaped (#548) or sits inside a substitution that closes
+        # later (#1191). In an UNTERMINATED substitution it never closes: bash
+        # cannot parse that, so the quote is read as the flat walk read it and
+        # the rest stays live code for this scanner (the #436 floor).
+        if (c == DQ && !bs_escaped(s, i) && (dep[i] == dqdep || mn[i] > dqdep)) { mode = 0; out = out c; i++; continue }
         if (c == " ") { out = out SPMASK; i++; continue }
         if (c == "\t") { out = out TABMASK; i++; continue }
         out = out c
@@ -9589,9 +9667,11 @@ function unmask_ws(s) {
 #      ... EOF)"` sink) stay intact.
 #      STILL OPEN (its own follow-up, NOT closed here): the BROADER,
 #      heredoc-independent class of interpreter-mediated writes -- `bash -c
-#      '... > f'`, `printf ... | bash`, `dd of=f`, `install -m ... f` -- which
-#      extract_write_targets(), a command-word-based scanner, still does not
-#      cover regardless of heredocs. Closing that (spotting an inner interpreter
+#      '... > f'`, `printf ... | bash` -- which extract_write_targets(), a
+#      command-word-based scanner, still does not cover regardless of heredocs.
+#      (`install -m ... f` became a recognized creator in #693 and `dd of=f` a
+#      recognized destination in #1191; neither is interpreter-mediated.)
+#      Closing that (spotting an inner interpreter
 #      invocation and recursively re-scanning its script/stdin argument) is a
 #      materially larger, separate piece of work than the heredoc masking pass
 #      and is deliberately out of scope for #5351.
@@ -11547,6 +11627,9 @@ fi
 #     rather than guessed — allow on uncertainty, never deny on uncertainty.
 #   - `cp` / `mv ... <dest>`     — the LAST non-flag argument (the common
 #     `cp/mv src... dest` shape).
+#   - `dd of=<dest>`             — every `of=` operand (#1191); `if=`, `bs=`,
+#     `count=`… are read-only data. The operand is recognized on its
+#     quote-stripped form, so a fully quoted `"of=<dest>"` word counts too.
 #
 # In the three idiom scans above (NOT the `>`/`>>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
@@ -12741,6 +12824,16 @@ extract_write_targets() {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
+            } else if (toks[1] == "dd") {
+                # `dd of=FILE` writes FILE (#1191); if=/bs=/count=/... are
+                # read-only data. The operand is classified on its
+                # quote-stripped form so a fully quoted `of=...` word counts
+                # too, and the path is emitted unquoted.
+                for (j = 2; j <= m; j++) {
+                    if (j in stdin_redir || j in stdout_redir) continue
+                    ddop = strip_cd_quoting(toks[j])
+                    if (ddop ~ /^of=/) print curcwd SEP resolve_var(substr(ddop, 4))
+                }
             } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
                 creator_targets(toks[1])
             }
@@ -13151,6 +13244,15 @@ fi
 # practice that this stays a cheap, narrow widening of the pre-check, not a
 # reintroduction of the hot-path cost this comment describes avoiding.
 #
+# `of=` is ALSO in this pre-check (#1191): `dd of=FILE` carries none of the
+# literal bytes above -- no redirect, no listed command word -- so a dd into
+# the main checkout never even reached the segmenter and the `of=` destination
+# branch in extract_write_targets() could not fire. The substring is matched
+# loosely on purpose (as `cp `/`mv ` already are): entering this block denies
+# nothing by itself -- extract_write_targets() only ever reports a target for
+# a recognized write idiom, and the dd branch requires the segment's command
+# word to be `dd`.
+#
 # NARROW ALLOWANCES (#582, reconciled from Loom's vendored copy). Each is an
 # allow condition with its own proof, checked only for a target that already
 # resolved inside the main checkout; none is a general worktree opt-out, and
@@ -13220,7 +13322,8 @@ if worktree_isolation_guard_enabled && \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
+     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"of="* ]]; }; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
@@ -14059,7 +14162,7 @@ if worktree_isolation_guard_enabled && \
             if [[ "$_wopaque" -eq 1 ]]; then
                 deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-heredoc" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
             fi
-            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir/touch/ln/install — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
+            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/dd of=/mkdir/touch/ln/install — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
         fi
     done <<< "$WRITE_TARGETS"
 fi

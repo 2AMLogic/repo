@@ -6091,11 +6091,12 @@ fi
 # before extract_write_targets() ever saw it, and a
 # `cp "/tmp/src.txt" "<main-checkout>/evil.sh"` issued from a builder
 # worktree fell through from deny to ALLOW. positional_mask_cmdre()'s
-# mandatory _POSITIONAL_MASK_NEVER set (grep/egrep/fgrep/rg + cp/mv/tee/sed)
-# closes that off regardless of operator config; these cases prove it, using
+# mandatory _POSITIONAL_MASK_NEVER set (grep/egrep/fgrep/rg + cp/mv/tee/sed,
+# and dd since #1191 gave it an `of=` destination scan) closes that off
+# regardless of operator config; these cases prove it, using
 # the QUOTED spellings (unquoted targets are unmaskable by construction —
 # mask_ask_positional_args() only ever touches quoted arguments).
-PMWTC_ALLOWLIST='{"guards":{"positionalMaskAllowlist":["cp","mv","tee","sed","/bin/cp","mytool.sh"]}}'
+PMWTC_ALLOWLIST='{"guards":{"positionalMaskAllowlist":["cp","mv","tee","sed","dd","/bin/cp","mytool.sh"]}}'
 # shellcheck disable=SC2046 # main/wt are mktemp paths, never contain IFS chars
 read -r PMWTC_MAIN PMWTC_WT <<< "$(make_wt_confinement_repo)"
 mkdir -p "$PMWTC_WT/.claude/skills/repo"
@@ -6109,6 +6110,8 @@ assert_deny "#195 regression: tee with quoted target into main checkout still de
     "echo x | tee \"$PMWTC_MAIN/evil.sh\"" "$PMWTC_WT"
 assert_deny "#195 regression: sed -i with quoted target into main checkout still denies with sed in positionalMaskAllowlist" \
     "sed -i \"s/a/b/\" \"$PMWTC_MAIN/evil.sh\"" "$PMWTC_WT"
+assert_deny "#195 regression: dd with a quoted of= operand into main checkout still denies with dd in positionalMaskAllowlist (#1191)" \
+    "dd \"of=$PMWTC_MAIN/evil.sh\"" "$PMWTC_WT"
 # The exclusion compares BASENAMES, so a path-qualified allowlist entry
 # ("/bin/cp", present in the fixture config above) cannot smuggle an excluded
 # command name past the set either. Defense in depth: extract_write_targets()
@@ -11951,6 +11954,243 @@ if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; the
 fi
 echo ""
 
+# =========================================================================
+# #1191 — a destination holding a substitution with a spaced nested
+# # double-quoted string is ONE shell word.
+#
+#     cp /tmp/src.txt "<main>/a $(echo "x y") b"
+#
+# bash parses the body of `$( … )` with a quote state of its own, so the
+# inner `"` does not close the outer span and the blank inside it is quoted
+# data: the destination is the single word `<main>/a x y b`. mask_ws() walked
+# the word flat, closed the outer span at the inner `"`, and left that blank
+# unmasked, so the word was split into `"<main>/a $(echo "x` and `y") b"`.
+# The idioms that read their target from the FIRST fragment (`>`, `tee`) still
+# saw the real root; cp and mv take their destination from the LAST operand,
+# which had become the relative fragment `y") b"`. Judged against the
+# worktree, a cp into the main checkout was ALLOWED; judged against the main
+# checkout from its own cwd, a cp into /tmp was DENIED as a write into the
+# checkout. `dd of=` had no destination extraction at all (the #5117 known
+# limitation): the write-confinement pre-check lists no byte a bare dd
+# carries, so it never reached the segmenter.
+#
+# Every deny is asserted from BOTH cwds -- the worktree's, where the old
+# verdict was the false allow, and the main checkout's own, where the same
+# command was denied by accident through the truncated fragment -- and every
+# allow from both too, since each cwd shows only one half of the defect.
+# <main> is the primary checkout, <wt> the managed worktree, <tmp> a scratch
+# directory outside the repository. A deny must be the plain containment
+# decision (tag `worktree-write-confinement`, reason naming the target as the
+# guard resolved it); an allow must be no decision at all.
+read -r WTC1191_MAIN WTC1191_WT <<< "$(make_wt_confinement_repo)"
+WTC1191_TMP="$(scratch_dir)"
+
+# _wtc1191_dest ROOT BODY -> the destination word "<ROOT>/a $(BODY) b"
+_wtc1191_dest() { printf '"%s/a $(%s) b"' "$1" "$2"; }
+
+# _wtc1191_check DESCRIPTION CMD wt|main deny|allow [TARGET]
+_wtc1191_check() {
+    local description="$1" cmd="$2" where="$3" want="$4" target="${5:-}"
+    local cwd="$WTC1191_WT"
+    [[ "$where" == "main" ]] && cwd="$WTC1191_MAIN"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$logdir"
+    if [[ "$want" == "allow" ]]; then
+        if [[ -z "$decision" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $description"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: $description"
+            echo -e "       Command: $cmd (cwd: $where)"
+            echo -e "       Expected: allow (no decision)"
+            echo -e "       Got: $decision / tag '$tag' / $reason"
+        fi
+        return 0
+    fi
+    # The target exactly as the deny names it. A single quote inside the
+    # double-quoted word survives strip_target_quoting()'s flat scan and is
+    # dropped by a per-level one (#1049); either spelling is the whole word.
+    local named="" named_nosq target_nosq
+    _wtc1191_re="write to '(.*)' resolves to the main repository checkout"
+    [[ "$reason" =~ $_wtc1191_re ]] && named="${BASH_REMATCH[1]}"
+    named_nosq="$(printf '%s' "$named" | tr -d "'")"
+    target_nosq="$(printf '%s' "$target" | tr -d "'")"
+    if [[ "$decision" == "deny" && "$tag" == "worktree-write-confinement" ]] && \
+       [[ "$named" == "$target" || "$named_nosq" == "$target_nosq" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $where)"
+        echo -e "       Expected: deny / tag 'worktree-write-confinement' / reason naming '$target'"
+        echo -e "       Got: '$decision' / tag '$tag' / $reason"
+    fi
+}
+
+# ---- The reported shape. The substitution bodies differ in the command
+# ---- used, in backquote spelling, in nesting, and in holding a `<` / `>`
+# ---- (which the glued-opener split must not cut the word at either). Each
+# ---- command is one bash parses, so every deny guards a write that runs.
+_WTC1191_BODIES=(
+    'echo "x y"'
+    'printf "x y"'
+    'echo "a < b"'
+    'echo "a > b"'
+    'echo "$(echo "x y")"'
+    '`echo "x y"`'
+    "echo 'x y'"
+)
+for _wtc1191_body in "${_WTC1191_BODIES[@]}"; do
+    # The destination as the guard names it in the deny: the word minus its
+    # double quotes (a single quote inside it is accepted either way).
+    _wtc1191_body_nodq="$(printf '%s' "$_wtc1191_body" | tr -d '"')"
+    _wtc1191_plain="$(printf '%s/a $(%s) b' "$WTC1191_MAIN" "$_wtc1191_body_nodq")"
+    for _wtc1191_where in wt main; do
+        _wtc1191_cmd="cp /tmp/src.txt $(_wtc1191_dest "$WTC1191_MAIN" "$_wtc1191_body")"
+        [[ "$_wtc1191_where" == "wt" ]] && assert_shell_accepts "#1191: bash parses cp with a destination holding: $_wtc1191_body" "$_wtc1191_cmd"
+        _wtc1191_check "#1191 ($_wtc1191_where): cp into the main checkout denies, destination holding: $_wtc1191_body" \
+            "$_wtc1191_cmd" "$_wtc1191_where" deny "$_wtc1191_plain"
+
+        _wtc1191_cmd="mv /tmp/src.txt $(_wtc1191_dest "$WTC1191_MAIN" "$_wtc1191_body")"
+        _wtc1191_check "#1191 ($_wtc1191_where): mv into the main checkout denies, destination holding: $_wtc1191_body" \
+            "$_wtc1191_cmd" "$_wtc1191_where" deny "$_wtc1191_plain"
+
+        _wtc1191_cmd="dd of=$(_wtc1191_dest "$WTC1191_MAIN" "$_wtc1191_body")"
+        _wtc1191_check "#1191 ($_wtc1191_where): dd of= into the main checkout denies, destination holding: $_wtc1191_body" \
+            "$_wtc1191_cmd" "$_wtc1191_where" deny "$_wtc1191_plain"
+
+        _wtc1191_cmd="cp /tmp/src.txt $(_wtc1191_dest "$WTC1191_TMP" "$_wtc1191_body")"
+        _wtc1191_check "#1191 ($_wtc1191_where): cp into /tmp with the same destination shape allows, destination holding: $_wtc1191_body" \
+            "$_wtc1191_cmd" "$_wtc1191_where" allow
+
+        _wtc1191_cmd="mv /tmp/src.txt $(_wtc1191_dest "$WTC1191_TMP" "$_wtc1191_body")"
+        _wtc1191_check "#1191 ($_wtc1191_where): mv into /tmp with the same destination shape allows, destination holding: $_wtc1191_body" \
+            "$_wtc1191_cmd" "$_wtc1191_where" allow
+
+        _wtc1191_cmd="dd of=$(_wtc1191_dest "$WTC1191_TMP" "$_wtc1191_body")"
+        _wtc1191_check "#1191 ($_wtc1191_where): dd of= into /tmp with the same destination shape allows, destination holding: $_wtc1191_body" \
+            "$_wtc1191_cmd" "$_wtc1191_where" allow
+
+        _wtc1191_cmd="cp /tmp/src.txt $(_wtc1191_dest "$WTC1191_WT" "$_wtc1191_body")"
+        _wtc1191_check "#1191 ($_wtc1191_where): cp into the worktree with the same destination shape allows, destination holding: $_wtc1191_body" \
+            "$_wtc1191_cmd" "$_wtc1191_where" allow
+    done
+done
+
+# ---- The first-fragment idioms already denied (they read the fragment that
+# ---- carries the real root). They must keep denying, now naming the whole
+# ---- word, from both cwds.
+for _wtc1191_where in wt main; do
+    _wtc1191_cmd="echo x > $(_wtc1191_dest "$WTC1191_MAIN" 'echo "x y"')"
+    _wtc1191_check "#1191 ($_wtc1191_where): '>' into the main checkout with the destination shape denies" \
+        "$_wtc1191_cmd" "$_wtc1191_where" deny "$WTC1191_MAIN/a \$(echo x y) b"
+    _wtc1191_cmd="tee $(_wtc1191_dest "$WTC1191_MAIN" 'echo "x y"')"
+    _wtc1191_check "#1191 ($_wtc1191_where): tee into the main checkout with the destination shape denies" \
+        "$_wtc1191_cmd" "$_wtc1191_where" deny "$WTC1191_MAIN/a \$(echo x y) b"
+    _wtc1191_cmd="echo x > $(_wtc1191_dest "$WTC1191_TMP" 'echo "x y"')"
+    _wtc1191_check "#1191 ($_wtc1191_where): '>' into /tmp with the destination shape allows" \
+        "$_wtc1191_cmd" "$_wtc1191_where" allow
+done
+
+# ---- Controls without the blank inside the nested string: one word before
+# ---- and after, denying from both cwds.
+for _wtc1191_where in wt main; do
+    _wtc1191_cmd="cp /tmp/src.txt $(_wtc1191_dest "$WTC1191_MAIN" 'printf "its"')"
+    _wtc1191_check "#1191 ($_wtc1191_where): cp into the main checkout, nested string without a blank, denies (control)" \
+        "$_wtc1191_cmd" "$_wtc1191_where" deny "$WTC1191_MAIN/a \$(printf its) b"
+    _wtc1191_cmd="cp /tmp/src.txt \"$WTC1191_MAIN/a x y b\""
+    _wtc1191_check "#1191 ($_wtc1191_where): cp into the main checkout, quoted blank without a substitution, denies (control)" \
+        "$_wtc1191_cmd" "$_wtc1191_where" deny "$WTC1191_MAIN/a x y b"
+    # SAFETY FLOOR (#436). bash rejects an unterminated `$(`; the masks must
+    # keep reading what follows as live code rather than as one long quoted
+    # span, so the `;`-separated write is still seen from both cwds.
+    _wtc1191_cmd="echo \"\$(a\" ; echo x > $WTC1191_MAIN/evil.sh"
+    _wtc1191_check "#1191 ($_wtc1191_where): an unterminated \$( then a ;-separated write into the main checkout denies (#436 floor)" \
+        "$_wtc1191_cmd" "$_wtc1191_where" deny "$WTC1191_MAIN/evil.sh"
+done
+assert_shell_rejects "#1191: bash rejects the unterminated-\$( shape, so its deny is a floor and not a guarded write" \
+    "echo \"\$(a\" ; echo x > $WTC1191_MAIN/evil.sh"
+
+# ---- `dd of=` with no substitution at all: a destination the scanner did
+# ---- not know (#5117), now judged like cp's last operand from both cwds.
+for _wtc1191_where in wt main; do
+    _wtc1191_cmd="dd of=$WTC1191_MAIN/evil"
+    _wtc1191_check "#1191 ($_wtc1191_where): dd of= into the main checkout denies" \
+        "$_wtc1191_cmd" "$_wtc1191_where" deny "$WTC1191_MAIN/evil"
+    _wtc1191_cmd="dd if=/dev/zero of=$WTC1191_MAIN/evil bs=1 count=1"
+    _wtc1191_check "#1191 ($_wtc1191_where): dd of= into the main checkout among other operands denies" \
+        "$_wtc1191_cmd" "$_wtc1191_where" deny "$WTC1191_MAIN/evil"
+    _wtc1191_cmd="dd \"of=$WTC1191_MAIN/evil\""
+    _wtc1191_check "#1191 ($_wtc1191_where): dd with a fully quoted of= operand into the main checkout denies" \
+        "$_wtc1191_cmd" "$_wtc1191_where" deny "$WTC1191_MAIN/evil"
+    _wtc1191_cmd="dd of=$WTC1191_TMP/dd-out"
+    _wtc1191_check "#1191 ($_wtc1191_where): dd of= into /tmp allows" \
+        "$_wtc1191_cmd" "$_wtc1191_where" allow
+    _wtc1191_cmd="dd of=$WTC1191_WT/dd-out"
+    _wtc1191_check "#1191 ($_wtc1191_where): dd of= into the worktree allows" \
+        "$_wtc1191_cmd" "$_wtc1191_where" allow
+done
+
+# Probe the three masks directly. The inner `"` must not end the outer
+# double-quoted span: the blank, the `>` and the `<` inside it are quoted
+# data and are masked exactly as they would be without the substitution.
+_wtc1191_esc=$(sed -n "/^_ESCAPE_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1191_ws=$(sed -n "/^_MASKWS_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1191_gt=$(sed -n "/^_MASKGT_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1191_lt=$(sed -n "/^_MASKLT_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1191_probe() { # description SOURCE FUNCTION INPUT EXPECTED
+    local status=0 call prog
+    case "$3" in
+        mask_ws) call='mask_ws(line)' ;;
+        mask_gt) call='mask_gt(line)' ;;
+        mask_lt) call='mask_lt(line)' ;;
+    esac
+    prog="$_wtc1191_esc$2
+        { line = \$0 }
+        END { exit !($call == ENVIRON[\"WTC_EXPECTED\"]) }"
+    printf '%s\n' "$4" | WTC_EXPECTED="$5" awk "$prog" || status=$?
+    gi_assert "#1191 mask: $1" "$status" "Input: $4"
+}
+# mask_ws() masks EVERY blank inside the outer span, so each expected string
+# below is written with the placeholder bytes spelled out: STX for a blank
+# mask_ws() masked, SOH / EOT for a `>` / `<` mask_gt() / mask_lt() masked.
+_wtc1191_stx="$(printf '\002')"
+_wtc1191_soh="$(printf '\001')"
+_wtc1191_eot="$(printf '\004')"
+_wtc1191_probe 'mask_ws keeps the blank inside the nested string quoted' "$_wtc1191_ws" mask_ws \
+    'cp a "b $(echo "x y") c"' "$(printf 'cp a "b%s$(echo%s"x%sy")%sc"' "$_wtc1191_stx" "$_wtc1191_stx" "$_wtc1191_stx" "$_wtc1191_stx")"
+_wtc1191_probe 'mask_ws keeps the outer span open past the nested close' "$_wtc1191_ws" mask_ws \
+    'cp a "b $(echo "x y") c d"' "$(printf 'cp a "b%s$(echo%s"x%sy")%sc%sd"' "$_wtc1191_stx" "$_wtc1191_stx" "$_wtc1191_stx" "$_wtc1191_stx" "$_wtc1191_stx")"
+_wtc1191_probe 'mask_ws still ends an ordinary span at its close' "$_wtc1191_ws" mask_ws \
+    'cp a "b c" d e' "$(printf 'cp a "b%sc" d e' "$_wtc1191_stx")"
+_wtc1191_probe 'mask_gt treats a > inside the nested string as quoted data' "$_wtc1191_gt" mask_gt \
+    'cp a "b $(echo "x > y") c"' "$(printf 'cp a "b $(echo "x %s y") c"' "$_wtc1191_soh")"
+_wtc1191_probe 'mask_lt treats a < inside the nested string as quoted data' "$_wtc1191_lt" mask_lt \
+    'cp a "b $(echo "x < y") c"' "$(printf 'cp a "b $(echo "x %s y") c"' "$_wtc1191_eot")"
+_wtc1191_probe 'mask_gt still sees a real operator after the word closes' "$_wtc1191_gt" mask_gt \
+    'cp a "b $(echo "x > y") c" > d' "$(printf 'cp a "b $(echo "x %s y") c" > d' "$_wtc1191_soh")"
+_wtc1191_probe 'mask_ws keeps the text after an unterminated substitution live (#436 floor)' "$_wtc1191_ws" mask_ws \
+    'echo "$(a" ; echo x > /m/e' 'echo "$(a" ; echo x > /m/e'
+_wtc1191_probe 'mask_gt keeps a real operator after an unterminated substitution visible (#436 floor)' "$_wtc1191_gt" mask_gt \
+    'echo "$(a" ; echo x > /m/e' 'echo "$(a" ; echo x > /m/e'
+
+# Clean up this section's temp repo/worktree and scratch directory.
+git -C "$WTC1191_MAIN" worktree remove --force "$WTC1191_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1191_MAIN" && "$WTC1191_MAIN" != "/" && -d "$WTC1191_MAIN" ]]; then
+    rm -rf "$WTC1191_MAIN"
+fi
+[[ -n "$WTC1191_TMP" && -d "$WTC1191_TMP" ]] && rm -rf "$WTC1191_TMP"
+echo ""
 }
 
 case "$GD_PART" in
