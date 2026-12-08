@@ -30,13 +30,17 @@
 #         <script-dir>/../logs/hook-errors.log, and resolves to allow (fail
 #         open) to prevent infinite retry loops in Claude Code.
 #
-# Config: guards.* keys are read from two config locations —
-#           .claude/skills/repo/config.json   (Repo Skills' own; WINS)
-#           .loom/config.json                 (legacy/Loom; fallback)
-#         primaryCheckoutMutation, gitReadTree and the read-only fast path also check
-#         .loom-project/project.json between those locations.
-#         Env vars override config; the REPO_* name wins over the legacy
-#         LOOM_* name. Both names are a stable part of this interface.
+# Config: guards.* keys are read from the config locations, in this order —
+#           .repo/config.json                (repo-owned; the only home a
+#                                             LINKED consumer has — repo#880)
+#           .claude/skills/repo/config.json   (Repo Skills' own copy-mode home)
+#           .loom/config.json                (legacy/Loom; fallback)
+#         The read-only fast path, primaryCheckoutMutation and gitReadTree
+#         also check .loom-project/project.json before .loom/config.json.
+#         The first file that DEFINES a key wins it; the others are not
+#         consulted for that key. Env vars override config; the REPO_* name
+#         wins over the legacy LOOM_* name. Both names are a stable part of
+#         this interface.
 #
 #   Toggle (config key)          REPO_* env                     legacy LOOM_* env              default
 #   guards.readOnlyFastPath      REPO_GUARD_READONLY_FASTPATH   LOOM_GUARD_READONLY_FASTPATH   on
@@ -102,6 +106,99 @@
 
 # Determine log directory relative to this script's location
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
+
+# =============================================================================
+# LINKED-MODE RUNTIME OUTPUT (INSTALLER-CONTRACT.md L4, repo#880).
+#
+# In a linked consumer this script runs out of a read-only version tree
+# (<link-root>/repo/<channel>/skills/repo/hooks/), so `${SCRIPT_DIR}/../logs`
+# resolves INTO the link root — a place no agent session may write, and one
+# that is shared by every consumer on the machine (a decision log there would
+# mix repos). There the logs move to the consumer's own `.repo/logs/`, found
+# from the harness (CLAUDE_PROJECT_DIR) or by walking up from a directory the
+# payload names — never from this script's location, which under a link is
+# the wrong way to find the repo (L4). When linked but no consumer root can be
+# resolved, logging is skipped outright: a guard must not write under the link
+# root, and must not drop a log into whatever the cwd happens to be.
+#
+# Copy mode is untouched: a copy under .claude/skills/repo/hooks/ is not inside
+# a version tree, so the defaults stay exactly `${SCRIPT_DIR}/../logs/...`.
+# Fork-free (builtins only) and re-run once CWD and REPO_ROOT are known.
+# =============================================================================
+REPO_SKILLS_LINKED=false
+REPO_LOGS_ROOT=""
+REPO_HOOK_ERROR_LOG_DEFAULT=""
+REPO_DECISION_LOG_DEFAULT=""
+
+_repo_skills_inside_version_tree() {
+    # This script is <version>/skills/repo/hooks/<name>, so the version root is
+    # THREE levels up; it carries VERSION and layout_version by contract (L1)
+    # and the dispatcher (L6). In a copy install that resolves to the consumer's
+    # .claude/, which has none of them.
+    [[ -f "$SCRIPT_DIR/../../../VERSION" && -f "$SCRIPT_DIR/../../../layout_version" \
+       && -f "$SCRIPT_DIR/../../../hooks/dispatch.sh" ]]
+}
+
+_repo_skills_nearest_consumer() {  # <start-dir> -> prints the consumer root, or nothing
+    local d="$1"
+    [[ -n "$d" && -d "$d" && "$d" == /* ]] || return 0
+    while :; do
+        if [[ -f "$d/.repo/install-metadata.json" || -d "$d/.git" ]]; then
+            printf '%s' "$d"
+            return 0
+        fi
+        [[ "$d" == "/" ]] && return 0
+        d="${d%/*}"
+        [[ -z "$d" ]] && d="/"
+    done
+}
+
+_repo_skills_log_home() {
+    local d cand
+    REPO_SKILLS_LINKED=false
+    REPO_LOGS_ROOT=""
+    if [[ -n "${CLAUDE_PROJECT_DIR:-}" && -d "$CLAUDE_PROJECT_DIR" ]] && {
+        [[ -L "$CLAUDE_PROJECT_DIR/.claude/skills/repo" || -f "$CLAUDE_PROJECT_DIR/.repo/install-metadata.json" ]]; }; then
+        REPO_SKILLS_LINKED=true
+        REPO_LOGS_ROOT="$CLAUDE_PROJECT_DIR"
+        return 0
+    fi
+    _repo_skills_inside_version_tree || return 0
+    REPO_SKILLS_LINKED=true
+    if [[ -n "${CLAUDE_PROJECT_DIR:-}" && -d "$CLAUDE_PROJECT_DIR" ]]; then
+        REPO_LOGS_ROOT="$CLAUDE_PROJECT_DIR"
+        return 0
+    fi
+    # REPO_ROOT (git toplevel of the payload cwd) is the better anchor when it
+    # is known; CWD may be a subdirectory of the consumer.
+    for d in "${REPO_ROOT:-}" "${CWD:-}"; do
+        cand="$(_repo_skills_nearest_consumer "$d")"
+        if [[ -n "$cand" ]]; then
+            REPO_LOGS_ROOT="$cand"
+            return 0
+        fi
+    done
+    return 0
+}
+
+_repo_skills_apply_log_home() {
+    REPO_HOOK_ERROR_LOG_DEFAULT="${SCRIPT_DIR}/../logs/hook-errors.log"
+    REPO_DECISION_LOG_DEFAULT="${SCRIPT_DIR}/../logs/guard-decisions.log"
+    if [[ "$REPO_SKILLS_LINKED" == true ]]; then
+        if [[ -n "$REPO_LOGS_ROOT" ]]; then
+            REPO_HOOK_ERROR_LOG_DEFAULT="$REPO_LOGS_ROOT/.repo/logs/hook-errors.log"
+            REPO_DECISION_LOG_DEFAULT="$REPO_LOGS_ROOT/.repo/logs/guard-decisions.log"
+        else
+            # Linked, consumer unknown: no safe place to write. Empty = skip.
+            REPO_HOOK_ERROR_LOG_DEFAULT=""
+            REPO_DECISION_LOG_DEFAULT=""
+        fi
+    fi
+    HOOK_ERROR_LOG="$REPO_HOOK_ERROR_LOG_DEFAULT"
+    DECISION_LOG="${REPO_GUARD_DECISION_LOG_FILE:-${LOOM_GUARD_DECISION_LOG_FILE:-$REPO_DECISION_LOG_DEFAULT}}"
+}
+
+_repo_skills_log_home
 HOOK_ERROR_LOG="${SCRIPT_DIR}/../logs/hook-errors.log"
 
 # Decision telemetry log (issue #3771) — a SEPARATE JSONL file from
@@ -112,6 +209,8 @@ HOOK_ERROR_LOG="${SCRIPT_DIR}/../logs/hook-errors.log"
 # test seam; also lets an operator point the log elsewhere). Off by default —
 # see decision_log_enabled() below.
 DECISION_LOG="${REPO_GUARD_DECISION_LOG_FILE:-${LOOM_GUARD_DECISION_LOG_FILE:-${SCRIPT_DIR}/../logs/guard-decisions.log}}"
+# Resolve the defaults set above for the mode this run is in (linked vs copy).
+_repo_skills_apply_log_home
 
 # ensure_log_dir <log-file> — create the log file's directory and make that
 # directory ignore its own contents (repo#482).
@@ -159,6 +258,8 @@ ensure_log_dir() {  # <log-file-path>
 # Log a diagnostic error message (best-effort, never fails the script)
 log_hook_error() {
     local msg="$1"
+    # Empty path = linked mode with no resolvable consumer root (L4): skip.
+    [[ -n "$HOOK_ERROR_LOG" ]] || return 0
     # Ensure log directory exists (and ignores itself — see ensure_log_dir)
     ensure_log_dir "$HOOK_ERROR_LOG"
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-destructive] $msg" >> "$HOOK_ERROR_LOG" 2>/dev/null || true
@@ -252,6 +353,9 @@ log_guard_decision() {
             2>/dev/null) || return 0
     fi
     [[ -n "$line" ]] || return 0
+    # Empty path = linked mode with no resolvable consumer root (L4): skip,
+    # and never let ensure_log_dir fall back to the cwd (dirname of "" is ".").
+    [[ -n "$DECISION_LOG" ]] || return 0
     ensure_log_dir "$DECISION_LOG"
     # Group the append so a FAILED >> redirection (unwritable/nonexistent dir)
     # has its bash-level error caught by the group's stderr redirect too — a bare
@@ -283,6 +387,12 @@ fi
 
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null) || COMMAND=""
 CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null) || CWD=""
+
+# Linked, and the consumer is still unknown: the payload's cwd may name it now.
+if [[ "$REPO_SKILLS_LINKED" == true && -z "$REPO_LOGS_ROOT" ]]; then
+    _repo_skills_log_home
+    _repo_skills_apply_log_home
+fi
 
 # If no command to check, allow
 if [[ -z "$COMMAND" ]]; then
@@ -356,8 +466,10 @@ fi
 # =============================================================================
 
 # Locate the nearest guard config ROOT by walking up from CWD, fork-free (no git
-# rev-parse): a directory holding EITHER Repo Skills' own config
-# (.claude/skills/repo/config.json) OR the legacy .loom/config.json. Cached.
+# rev-parse): a directory holding a Repo Skills config — the repo-owned
+# `.repo/config.json` (repo#880; the only home a LINKED consumer has, since
+# .claude/skills/repo is a symlink there) OR the copy-mode
+# (.claude/skills/repo/config.json) — OR the legacy .loom/config.json. Cached.
 # Best-effort: empty when neither is found.
 #
 # Why the fast path does NOT call guard_cfg()/guard_cfg_array() below: those
@@ -373,7 +485,7 @@ fastpath_config_root() {
         local d="$CWD"
         if [[ -n "$d" && "$d" == /* ]]; then
             while :; do
-                if [[ -f "$d/.claude/skills/repo/config.json" || -f "$d/.loom-project/project.json" || -f "$d/.loom/config.json" ]]; then
+                if [[ -f "$d/.repo/config.json" || -f "$d/.claude/skills/repo/config.json" || -f "$d/.loom-project/project.json" || -f "$d/.loom/config.json" ]]; then
                     _FASTPATH_CFG_ROOT="$d"
                     break
                 fi
@@ -396,7 +508,7 @@ _fastpath_tiered_get() {
     local key="$1" root cfg value
     root=$(fastpath_config_root)
     [[ -n "$root" ]] || return 0
-    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
+    for cfg in "$root/.repo/config.json" "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
         [[ -f "$cfg" ]] || continue
         value=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) and .[$k] != null then (.[$k] | tostring) else empty end)' "$cfg" 2>/dev/null) || value=""
         if [[ -n "$value" ]]; then
@@ -416,7 +528,7 @@ _fastpath_tiered_get_array() {
     local key="$1" root cfg has
     root=$(fastpath_config_root)
     [[ -n "$root" ]] || return 0
-    for cfg in "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
+    for cfg in "$root/.repo/config.json" "$root/.claude/skills/repo/config.json" "$root/.loom-project/project.json" "$root/.loom/config.json"; do
         [[ -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k) and .[$k] != null)' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -816,6 +928,11 @@ elif [[ -n "$CWD" ]]; then
     # CWD doesn't exist (e.g., deleted worktree) — log but continue without repo root
     log_hook_error "cwd does not exist: $CWD — skipping repo root resolution"
 fi
+# Linked, and the consumer is still unknown: the git toplevel names it now.
+if [[ "$REPO_SKILLS_LINKED" == true && -z "$REPO_LOGS_ROOT" ]]; then
+    _repo_skills_log_home
+    _repo_skills_apply_log_home
+fi
 
 # =============================================================================
 # Shared config reader for the guards.* toggles below.
@@ -823,9 +940,10 @@ fi
 # guard_cfg <key> — echo .guards.<key> via jq
 # tostring (booleans as "true"/"false", strings as their bare text), or "unset"
 # when the key is absent, the file is missing/malformed, or there is no repo
-# root. Repo Skills' own config (.claude/skills/repo/config.json) WINS over the
-# legacy Loom location (.loom/config.json). Only primaryCheckoutMutation and
-# gitReadTree also consult the Loom project config between them. Any jq failure reads
+# root. The repo-owned `.repo/config.json` (repo#880 — the only home a LINKED
+# consumer has) WINS over the copy-mode location, which WINS over the legacy
+# Loom location (.loom/config.json). primaryCheckoutMutation and gitReadTree also
+# consult .loom-project/project.json before the legacy location. Any jq failure reads
 # as unset and never trips the ERR trap; each caller applies its own default
 # and polarity, so a malformed config always falls through to that caller's
 # safe default.
@@ -836,7 +954,7 @@ guard_cfg() {
     case "$key" in
         primaryCheckoutMutation|gitReadTree) project_cfg="$REPO_ROOT/.loom-project/project.json" ;;
     esac
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$project_cfg" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.repo/config.json" "$REPO_ROOT/.claude/skills/repo/config.json" "$project_cfg" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         val=$(jq -r --arg k "$key" '((.guards? // {}) | if has($k) then (.[$k] | tostring) else "unset" end)' "$cfg" 2>/dev/null) || val="unset"
         if [[ -n "$val" && "$val" != "unset" ]]; then
@@ -859,7 +977,7 @@ guard_cfg() {
 # =============================================================================
 guard_cfg_array() {
     local key="$1" cfg has
-    for cfg in "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
+    for cfg in "$REPO_ROOT/.repo/config.json" "$REPO_ROOT/.claude/skills/repo/config.json" "$REPO_ROOT/.loom/config.json"; do
         [[ -n "$REPO_ROOT" && -f "$cfg" ]] || continue
         has=$(jq -r --arg k "$key" '((.guards? // {}) | has($k))' "$cfg" 2>/dev/null) || has="false"
         if [[ "$has" == "true" ]]; then
@@ -1319,10 +1437,11 @@ resolve_worktree_root() {
         printf '%s/%s' "${LOOM_WORKTREE_ROOT%/}" "$(basename "$repo_root")"
         return 0
     fi
-    # 2. Config key worktree.root (absolute only), read from both config
-    #    locations — repo config wins over legacy .loom.
+    # 2. Config key worktree.root (absolute only), read from every config
+    #    location — the repo-owned .repo/config.json wins over the copy-mode
+    #    location, which wins over legacy .loom.
     local config_file
-    for config_file in "$repo_root/.claude/skills/repo/config.json" "$repo_root/.loom/config.json"; do
+    for config_file in "$repo_root/.repo/config.json" "$repo_root/.claude/skills/repo/config.json" "$repo_root/.loom/config.json"; do
         [[ -f "$config_file" ]] || continue
         local cfg_root
         cfg_root=$(jq -r '.worktree.root? // empty' "$config_file" 2>/dev/null) || cfg_root=""
@@ -5062,6 +5181,65 @@ strip_datasink_literals() {
         }
         return out
     }
+    # End index (EXCLUSIVE) of the complete shell word starting at `start` —
+    # the byte the caller resumes from: a separator, a blank, or n+1
+    # (repo#1075).
+    #
+    # A shell word is NOT "a run of bytes up to the next blank". bash builds it
+    # out of bare bytes AND whole quoted spans AND whole `$( )`/backtick
+    # substitutions, and any of those may contain blanks and separators that
+    # are LITERAL inside the word:
+    #
+    #     "$(echo true)"    x" ; echo "    $(true)" ; echo "    `echo true`"
+    #
+    # The reader this replaces stopped at the first blank with no notion of
+    # quoting, so for
+    #
+    #     "$(echo true)" " ; echo " && cp /tmp/src.txt "<main>/evil.sh"
+    #
+    # it consumed `"$(echo` and handed the orphaned closing quote to the
+    # mid-command walk below. That quote became a phantom OPENER, every later
+    # span shifted by one, the text inside `" ; echo "` was read as live shell
+    # syntax, and ITS closing quote opened a phantom echo span that blanked
+    # ` && cp /tmp/src.txt ` before extract_write_targets() ran. From a managed
+    # worktree the write into the main checkout was ALLOWED, where bash really
+    # performs it. The report-s two controls (`"true" " ; echo "`, `'"'"'a'"'"' " ;
+    # echo "`) denied only because their first word holds no blank, so the old
+    # reader happened to stop at the true word boundary.
+    #
+    # The rules are the ones the mid-command walk already applies, so both
+    # halves of this lexer pair every quote the same way:
+    #   - an ESCAPED quote opens nothing (`\"` is a literal byte of the word);
+    #   - a DOUBLE-quoted span closes only on a `"` at its OWN substitution
+    #     depth (#453) — one a `$(` level deeper belongs to the inner shell;
+    #   - a SINGLE-quoted span closes at its next quote: no escape, no nesting;
+    #   - at depth > 0 (inside `$(`…`)` or a backtick span, per subst_depth())
+    #     a blank or separator is part of the word, not a boundary.
+    #
+    # An unterminated span runs the word to the end of the buffer: the whole
+    # remainder is emitted as the command word, verbatim, so nothing after it
+    # is redacted — the safe direction, same as the unterminated branch below.
+    #
+    # Reading a LONGER word can only ever LOWER the sink classification. The
+    # old byte-run is always a prefix of this word, so a word equal to `echo`
+    # was `echo` before too; what changes is that a truncated NON-sink word
+    # (`"$(echo`) no longer drags a stray quote into the argument walk. No new
+    # data sink is admitted, and no argument is redacted that was not already.
+    function word_end(s, start, n, sdep,    j, c, q, qo) {
+        q = ""
+        for (j = start; j <= n; j++) {
+            c = substr(s, j, 1)
+            if (q != "") {
+                if (c == q && !(q == DQ && bs_escaped(s, j)) && \
+                    (q != DQ || sdep[j] == sdep[qo])) q = ""
+                continue
+            }
+            if ((c == SQ || c == DQ) && !bs_escaped(s, j)) { q = c; qo = j; continue }
+            if (sdep[j] > 0) continue
+            if (c == " " || c == "\t" || c == ";" || c == "&" || c == "|" || c == "\n") break
+        }
+        return j
+    }
     # Is `tok` a query-sink command word at all? (The veto is separate.)
     function is_query_sink(tok) {
         return (tok == "jq" || tok == "grep" || tok == "egrep" || \
@@ -5140,17 +5318,15 @@ strip_datasink_literals() {
             # cp, mv and sed -i confine quoted targets correctly because they
             # are not data sinks.
             if (c == ">") { out = out c; i++; redir = 1; continue }
-            # Command-word position: read the first token and classify it.
+            # Command-word position: read the WHOLE first word (quoted spans
+            # and substitutions included — see word_end(), repo#1075) and
+            # classify it. Its original text is emitted byte-for-byte and the
+            # walk resumes at the real boundary that follows, so a quote that
+            # belongs to this word is never left behind as a phantom opener.
             if (atcmd) {
                 atcmd = 0
-                tok = ""
-                j = i
-                while (j <= n) {
-                    cc = C[j]
-                    if (cc == " " || cc == "\t" || cc == ";" || cc == "&" || cc == "|" || cc == "\n") break
-                    tok = tok cc
-                    j++
-                }
+                j = word_end(s, i, n, sdep)
+                tok = substr(s, i, j - i)
                 # A bare sudo/env wrapper: emit it and stay in command-word
                 # position so the NEXT token is classified as the command word.
                 if (tok == "sudo" || tok == "env") {
@@ -16475,6 +16651,18 @@ primary_checkout_document_only() {
 # until the line that carries its closing delimiter, and the rest of that
 # line is read in the enclosing context.
 #
+# A FAILED CD (repo#1072). bash fails a cd whose operand is not a directory
+# that is there -- one that does not exist, or a plain file -- and leaves the
+# shell where it was. A `cd` with a plain literal operand is resolved where it
+# stands, the way bash walks the operand of a logical cd, and looked up on disk
+# (pcm_cd_missing): one that cannot succeed moves nothing. The && list it
+# gates never runs, so inside that list the directory the cd named stays (a
+# record against it is dropped downstream, as before); the list is marked
+# (PCM_FAIL) with the directory the cd started in, which is where the shell
+# still is once the list has ended. A cd option is not an operand (#1043), and
+# a directory that exists without the search permission bash needs to enter it
+# is still adopted.
+#
 # HEREDOC BODIES. The hook reads a command line by line, so it must know where
 # a heredoc body starts and ends -- otherwise `x=$(git commit -m z)` written
 # INSIDE one starts denying, and this repo's own comment idiom writes exactly
@@ -16525,6 +16713,11 @@ primary_checkout_document_only() {
 #      `for f in a; do git commit` is seen because `do` is a keyword, the arm
 #      of a `case` and the body of a shell function are not; and the string
 #      operand of `env -S` is not split into the command it names.
+#   7. FAIL-CLOSED, behind a failed cd (repo#1072). A compound command other
+#      than `( ... )` that the && list of a failed cd opens -- `{ ...; }`,
+#      `if`, a loop -- is not told from the end of that list, so the commands
+#      inside it are judged as if the list had ended, although nothing in it
+#      runs: denied from the primary checkout, allowed from a worktree.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -17204,7 +17397,52 @@ resolve_primary_mutations() {
         return (dir ~ /^\// ? w[n] : cwd "/" w[n])
     }
 
-    # One command segment, starting in cwd: returns the cwd after it.
+    # Each directory the lookup names goes to test as a single quoted
+    # argument, never through eval.
+    function pcm_dir_absent(d,    q, sq) {
+        sq = sprintf("%c", 39)
+        q = d
+        gsub(sq, sq "\\" sq sq, q)
+        return system("test -d " sq q sq) != 0
+    }
+    # The path of the first m components st[1..m], each below the root.
+    function pcm_path(st, m,    out, i) {
+        if (m == 0) return "/"
+        out = ""
+        for (i = 1; i <= m; i++) out = out "/" st[i]
+        return out
+    }
+
+    # Whether the tracked cwd c names a directory that is not there, so that
+    # a cd to it fails and leaves the shell where it was (repo#1072). c is the
+    # shell-quoted text cd and -C operands are appended to; only a fully
+    # literal, absolute path is judged, and anything else keeps the existing
+    # handling. The path is walked the way bash walks the operand of a logical
+    # cd: `.` and empty segments are dropped, and `X/..` steps back only when
+    # X is a directory -- otherwise bash fails the cd, whatever lies at the
+    # place the text points to.
+    function pcm_cd_missing(c,    p, n, a, i, m, st) {
+        p = pcm_word(c, "literal")
+        if (p == UNKNOWN || p == "" || substr(p, 1, 1) != "/") return 0
+        if (p !~ /\/\.\.(\/|$)/) return pcm_dir_absent(p)
+        n = split(p, a, "/"); m = 0
+        for (i = 2; i <= n; i++) {
+            if (a[i] == "" || a[i] == ".") continue
+            if (a[i] == "..") {
+                if (m == 0) continue
+                if (pcm_dir_absent(pcm_path(st, m))) return 1
+                m--
+                continue
+            }
+            st[++m] = a[i]
+        }
+        return pcm_dir_absent(pcm_path(st, m))
+    }
+
+    # One command segment, starting in cwd: returns the cwd after it. A cd
+    # there leaves PCM_CD_FAILED at 1 when its operand names a directory that
+    # is not there (repo#1072): the returned cwd is then the one it named,
+    # and pcm_text decides which of the two the next command runs in.
     function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
@@ -17237,6 +17475,11 @@ resolve_primary_mutations() {
                 cdclass = strip_cd_quoting(cdarg)
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
+                # A plain operand naming a directory that is not there
+                # (repo#1072): bash fails the cd and the shell stays where it
+                # was. A word that starts with `-` is an option, not that
+                # operand; how an option is read is #1043.
+                if (toks[2] !~ /^-/ && pcm_cd_missing(cwd)) PCM_CD_FAILED = 1
             }
             return cwd
         }
@@ -17347,8 +17590,14 @@ resolve_primary_mutations() {
     # one level deeper per paren the segment opens, written back there, and
     # cut back by the parens it closes. A pipeline element or a backgrounded
     # list is a child environment too: the cwd it leaves is not kept.
+    #
+    # PARAMETER BUDGET. The one-true awk (BSD, so macOS) refuses a call whose
+    # argument count plus the parameter count of the function exceeds 50, and
+    # the whole scan dies with it. The four arguments and the locals below
+    # must therefore stay at 50 or fewer in total: reuse a local before adding
+    # one (o holds the segment offsets before the loop, a mark offset in it).
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, run, held) {
         ne = 0
         if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         t = s
@@ -17386,13 +17635,34 @@ resolve_primary_mutations() {
             scope = pcm_ctxget(ctx, d)
             split(scope, state, "\037")
             cwd = state[1]
+            # A cwd that starts with PCM_FAIL was left by a cd that failed
+            # (repo#1072), as PCM_FAIL <the directory the cd started in>
+            # PCM_FAIL <the directory it named>. The && list the cd gates never
+            # runs: inside it the named directory stays (a record against it is
+            # dropped, as before); once the list has ended the shell is still
+            # in the directory the cd started in. A subshell the list opens
+            # keeps the named directory throughout. held is 1 inside that list
+            # and 2 for the segment whose own cd failed; run is the scope of
+            # this segment with the mark resolved, for the heredoc bodies and
+            # substitutions it opens.
+            run = scope; held = 0
+            if (substr(cwd, 1, 1) == PCM_FAIL) {
+                # o is free here: its segment offsets were used before the loop.
+                o = index(substr(cwd, 2), PCM_FAIL)
+                cwd = ((before == "&&" || before == "|") ? substr(cwd, o + 2) : substr(cwd, 2, o - 1))
+                run = cwd "\037" state[2] "\037" state[3]
+                if (before == "&&" || before == "|") {
+                    if (PO[i]) scope = run
+                    else held = 1
+                } else scope = run
+            }
             first_body = k
             while (k <= ne && B[k, "o"] < hi) {
                 if (B[k, "k"] == "h") {
                     # The body runs in a shell of its own that starts here.
                     hd0 = PCM_HDN
                     pcm_heredoc(substr(s, B[k, "o"]))
-                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = scope
+                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = run
                 } else {
                     # Not closed on this line: the body goes on, in a frame
                     # that keeps the context of the body (pushed first, so a
@@ -17401,7 +17671,7 @@ resolve_primary_mutations() {
                     f = 0
                     if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode) }
                     pcm_enter(depth + 1)
-                    subctx = pcm_text(B[k, "t"], scope, depth + 1, 1)
+                    subctx = pcm_text(B[k, "t"], run, depth + 1, 1)
                     pcm_leave(depth + 1)
                     if (opened) PCM_FCTX[f] = subctx
                 }
@@ -17430,7 +17700,20 @@ resolve_primary_mutations() {
             cd_cwd = (can_probe && next_op == "&&" ? pcm_probe_cd(seg, cwd) : "")
             if (!only_assignments) {
                 previous_assignment = 0
-                nctx = (cd_cwd != "" ? cd_cwd : pcm_seg(bodyseg, cwd, can_probe && next_op != "&", state))
+                # pcm_seg also reads a cd that the probe path takes over
+                # below: it is the one that resolves the operand, so it is the
+                # one to say whether the cd failed.
+                PCM_CD_FAILED = 0
+                nctx = pcm_seg(bodyseg, cwd, can_probe && next_op != "&", state)
+                if (cd_cwd != "" && !PCM_CD_FAILED) nctx = cd_cwd
+                # The cd failed (repo#1072), so the shell is still in cwd. The
+                # && list it gates is marked with cwd below; a command after
+                # any other operator already runs in cwd.
+                if (PCM_CD_FAILED) {
+                    can_probe = 0
+                    if (next_op != "&&") nctx = cwd
+                    else if (!held) held = 2
+                }
             }
             # After a cd, only && proves that every directory change succeeded.
             # With just read-only commands so far, ; preserves the cwd as well.
@@ -17438,6 +17721,9 @@ resolve_primary_mutations() {
             else can_probe = (can_probe && (next_op == "&&" || (next_op == ";" && !probe_after_cd)) &&
                               pcm_probe_readonly(seg))
             pcm_shell_selectors(bodyseg, state, definite)
+            # What a segment inside the list of a failed cd leaves behind
+            # stays in that list (repo#1072).
+            if (held) nctx = PCM_FAIL (held == 1 ? substr(state[1], 2, o - 1) : cwd) PCM_FAIL nctx
             if (state[2] != "" || state[3] != "") nctx = nctx "\037" state[2] "\037" state[3]
             ctx = pcm_ctxput(ctx, d, nctx)
             # A pipeline element leaves its cwd where it found it.
@@ -17476,6 +17762,8 @@ resolve_primary_mutations() {
 
     BEGIN {
         PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
+        PCM_FAIL = sprintf("%c", 29)   # marks the cwd a cd to a missing directory leaves (repo#1072)
+        PCM_CD_FAILED = 0
         simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -17709,6 +17997,18 @@ primary_checkout_is_protected() {
 # `git commit -m z` is denied again and the worktree-side forms stay allowed.
 # It used to be allowed: resolve_primary_mutations() judged a segment by its
 # first word and threaded one cwd through every line.
+# Also denied (repo#1072): the same mutation after `cd <dir>;` (or a newline,
+# or `||`) when <dir> is not a directory that is there: one that does not
+# exist, or a plain file. bash fails that cd and leaves the shell where it
+# was, so from the primary checkout a mistyped worktree path followed by `;`
+# or a newline committed on `main`, while the scan had adopted the cd operand
+# and dropped every record against the directory that is not there. The
+# tracker now resolves a plain literal operand when it reads the cd; a
+# directory that is not there makes the cd the no-op it is. The && list
+# joined to the cd never runs and keeps its verdict; after that list the
+# mutation is judged from the directory the cd started in -- allowed inside a
+# worktree, denied from the primary. A cd option is still read as it was
+# (#1043).
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
