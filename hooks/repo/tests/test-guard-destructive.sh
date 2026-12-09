@@ -11762,6 +11762,24 @@ w1218_s_trailing() {
     printf '%s\n' 'f=a; X="$(case $f in a) echo x;; esac)" && echo done'
 }
 
+# Does the `bash` on PATH run a case command inside a command substitution?
+# bash 3.2 (the macOS system shell) counts parens naively inside `$( )`, so a
+# case pattern paren ends the substitution early: the unquoted shapes are
+# syntax errors there and the double-quoted ones parse but never run the clause
+# body. The bash-behaviour companions (parse + "bash runs the write") are only
+# true on a shell that reads the construct as bash >= 4 does, so they are gated
+# on this probe; the guard-verdict rows run everywhere. Probed by behaviour, not
+# by version number.
+W1218_BASH_CASE_OK=0
+rm -f "$WTC1218_SCRATCH/probe"
+bash -c 'X="$(case a in a) : > "$1/probe";; esac)"' _ "$WTC1218_SCRATCH" >/dev/null 2>&1 || true
+[[ -e "$WTC1218_SCRATCH/probe" ]] && W1218_BASH_CASE_OK=1
+rm -f "$WTC1218_SCRATCH/probe"
+if [[ "$W1218_BASH_CASE_OK" != 1 ]]; then
+    sc_skip "#1218: bash parse / bash-runs-the-write companions" \
+        "this bash (${BASH_VERSION%%[^0-9.]*}) does not run a case clause inside \$( ); the guard-verdict rows still run"
+fi
+
 # w1218_bash_wrote <shape> <relative path> -- the shape, run under bash from
 # the worktree with its write aimed at the scratch directory, created the path.
 w1218_bash_wrote() {
@@ -11805,9 +11823,10 @@ w1218_report() {  # <0 ok, 1 failed> <description> [<detail>...]
 w1218_deny() {  # <label> <shape> <relative path>
     local label="$1" shape="$2" rel="$3" cmd
     cmd=$("$shape" "$WTC1218_MAIN")
-    assert_shell_accepts "#1218: bash parses: $label" "$cmd"
+    [[ "$W1218_BASH_CASE_OK" == 1 ]] && assert_shell_accepts "#1218: bash parses: $label" "$cmd"
     assert_deny_tag_target "#1218: $label denies naming the target" \
         "$cmd" "$WTC1218_WT" "worktree-write-confinement" "$WTC1218_MAIN/$rel"
+    [[ "$W1218_BASH_CASE_OK" == 1 ]] || return 0
     TOTAL=$((TOTAL + 1))
     if w1218_bash_wrote "$shape" "$rel"; then
         w1218_report 0 "#1218 bash runs the write: $label"
@@ -11818,15 +11837,16 @@ w1218_deny() {  # <label> <shape> <relative path>
 }
 
 w1218_allow() {  # <label> <shape>
-    assert_shell_accepts "#1218: bash parses: $1" "$("$2" "$WTC1218_MAIN")"
+    [[ "$W1218_BASH_CASE_OK" == 1 ]] && assert_shell_accepts "#1218: bash parses: $1" "$("$2" "$WTC1218_MAIN")"
     assert_allow "#1218: $1 allows" "$("$2" "$WTC1218_MAIN")" "$WTC1218_WT"
 }
 
 # The shape allows, and bash does not perform the write its text shows.
 w1218_allow_data() {  # <label> <shape> <relative path>
     local label="$1" shape="$2" rel="$3"
-    assert_shell_accepts "#1218: bash parses: $label" "$("$shape" "$WTC1218_MAIN")"
+    [[ "$W1218_BASH_CASE_OK" == 1 ]] && assert_shell_accepts "#1218: bash parses: $label" "$("$shape" "$WTC1218_MAIN")"
     assert_allow "#1218: $label allows" "$("$shape" "$WTC1218_MAIN")" "$WTC1218_WT"
+    [[ "$W1218_BASH_CASE_OK" == 1 ]] || return 0
     TOTAL=$((TOTAL + 1))
     if w1218_bash_wrote "$shape" "$rel"; then
         w1218_report 1 "#1218 bash does not write: $label" "Got: bash created $rel"
