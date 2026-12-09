@@ -7504,13 +7504,17 @@ echo -e "${YELLOW}--- stash-scope recovery guidance (loom#6076, #6501, #5217, #5
 assert_ask_reason_lacks() {
     local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
-    local output reason decision decision_ok=0
+    local output reason decision decision_ok=0 grep_rc=0 grep_err
     output=$(run_guard "$cmd" "$cwd") || true
     reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
     if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
         decision_ok=1
     fi
-    if [[ "$decision_ok" -eq 1 ]] && ! grep -qE "$pattern" <<<"$reason"; then
+    # Only grep status 1 means "the text is absent". Status 0 is the forbidden
+    # text being present; status 2 is a malformed ERE, which `! grep -qE` would
+    # invert into a PASS without the reason ever having been checked (#1228).
+    grep_err=$(grep -qE "$pattern" <<<"$reason" 2>&1) || grep_rc=$?
+    if [[ "$decision_ok" -eq 1 && "$grep_rc" -eq 1 ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -7525,8 +7529,11 @@ assert_ask_reason_lacks() {
         elif [[ "$decision_ok" -eq 0 ]]; then
             decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
             echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
-        else
+        elif [[ "$grep_rc" -eq 0 ]]; then
             echo "       Failed condition: the reason matches the forbidden pattern"
+        else
+            echo "       Failed condition: grep could not evaluate the pattern (exit $grep_rc; a malformed ERE?)"
+            print_labeled "grep said" "$grep_err"
         fi
         print_raw reason "$reason"
         print_raw output "$output"
