@@ -2178,6 +2178,49 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # legacy inline split; its consumers are the three command-word parsers, where
 # the split costs no token integrity this change needs to restore.
 #
+# SEPARATORS INSIDE A BRACED PARAMETER EXPANSION (#1164)
+# ----------------------------------------------------
+# To bash a `;` `&` `|` inside an UNQUOTED `${ … }` is data as well: it belongs
+# to the one word the parser is reading, which splits only after the expansion,
+# and the result is never re-parsed for operators. qsplit() knew the depth of a
+# `$( … )` but not of a `${ … }`, so it ended the segment there:
+#
+#     cd <out> ; cp <out>/src.txt pre${X:-a b;c} <main>/e.sh
+#
+# became `cp <out>/src.txt pre${X:-a b` (whose last operand is a fragment of the
+# braced word) and `c} <main>/e.sh` (whose command word is `c}`): the
+# destination was never judged, and a write into the main checkout was ALLOWED
+# from a session a managed worktree confines, where the same command with no
+# separator denied.
+#
+# Only extract_write_targets() opts in (QS_BRACE). The other callers of this
+# qsplit() keep today's segmentation: for them a merged segment was not
+# measured, and it can only drop a judgment today's split makes by luck -- a
+# flag or operand glued to the separator, read as `--force;}` in one piece.
+#
+# THE RULES OF brace_close(), and why each errs on the safe side. A span is
+# read on ONE line only — the line below may be a heredoc body or follow a
+# comment, where a `${` is no opener at all. A nested `${ … }` is read whole,
+# `\}b` is two bytes, a quoted run ends at its own close (a backslash is an
+# ordinary byte inside `'…'` and escapes a `"` inside `"…"`), and a bare `{` or
+# `)` is an ordinary byte: bash closes at the first `}` all the same, so
+# `${X:-a{b};c}` really does run `c}`. A `(` or a backtick only TAINTS the
+# span: the shell body it opens is not interpreted, so a `}` inside that body
+# passes for the close and the span ends too EARLY — the rest of it then keeps
+# the segmentation it always had. Such a span is deliberately not read as data
+# even though bash would treat its separators as data too: where that body ends
+# is what subst_depth() can get wrong (#1064), and a close found too LATE would
+# swallow real separators. A tainted span therefore still splits, and the
+# segment each split cuts is recorded in QSCUT[], so extract_write_targets()
+# fails the write targets of a cut segment closed instead of judging an operand
+# list the cut may have truncated. An uncertified span (no close on the line)
+# is not tracked at all.
+#
+# This rationale lives OUTSIDE the awk source string on purpose: the assembled
+# extract_write_targets() program is passed as ONE argv element, which Linux
+# caps at 131,072 bytes (MAX_ARG_STRLEN), and everything inside the quotes
+# counts (#988).
+#
 # Shared as a single awk source string so the three parsers cannot drift.
 # =============================================================================
 _QSPLIT_AWK='
@@ -2344,7 +2387,55 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi) {
+# dollar_brace(s, i) -- 1 when the `$` at s[i] opens a braced parameter
+# expansion (unescaped, `{` right behind it), else 0 (#1164). bash pairs the
+# dollars of a run from the left: the `{` behind an EVEN run is an ordinary
+# byte, so `$${X:-a;b}` really runs `b}` as a command and `$$${X:-a;b}` does not.
+function dollar_brace(s, i,   r, p) {
+    if (substr(s, i, 1) != "$" || substr(s, i + 1, 1) != "{" || bs_escaped(s, i)) return 0
+    r = 1
+    for (p = i - 1; p && substr(s, p, 1) == "$" && !bs_escaped(s, p); p--) r++
+    return r % 2
+}
+# brace_close(s, i) -- where the braced expansion opening at the `$` s[i] ends:
+#   > 0  index of the closing `}`, and the body is PLAIN (no `(`, no backtick);
+#   < 0  the same, at -brace_close(), for a body that is NOT plain;
+#    0   no span this walk can end (unclosed on the line, a newline or an
+#        unbalanced quote inside). Rules and reasons: the #1164 block above this
+#        source string. The caller resets BRACE_TAINT, raised at any depth.
+function brace_close(s, i,   n, c, k, SQ, DQ, BQ) {
+    if (!dollar_brace(s, i)) return 0
+    SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BQ = sprintf("%c", 96)
+    n = length(s)
+    for (i += 2; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "\n") return 0
+        if (c == "\\") { if (substr(s, i + 1, 1) == "\n") return 0; i++; continue }
+        if (c == "(" || c == BQ) { BRACE_TAINT = 1; continue }
+        if (c == SQ || c == DQ) {
+            for (k = i + 1; k <= n && substr(s, k, 1) != c && substr(s, k, 1) != "\n"; k++)
+                if (c == DQ && substr(s, k, 1) == "\\") k++
+            if (k > n || substr(s, k, 1) != c) return 0
+            i = k
+            continue
+        }
+        if (dollar_brace(s, i)) {
+            k = brace_close(s, i)
+            if (!k) return 0
+            i = k < 0 ? -k : k
+            continue
+        }
+        if (c == "}") return BRACE_TAINT ? -i : i
+    }
+    return 0
+}
+# qscut(out) -- repo#1164: the segment qsplit() is about to end (the last
+# "\n"-delimited field of its output so far) was cut inside a braced span it
+# could not read as data. Recorded in QSCUT[] for the caller that opts in.
+function qscut(out,   t) {
+    QSCUT[split(out, t, "\n")] = 1
+}
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi, bend, btaint, bk) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2352,6 +2443,9 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
     cmt = 0                  # a shell COMMENT is open (read by the QS_CONT walk, repo#1108)
+    bend = 0                 # repo#1164: where the tracked `${ … }` ends (0: none)
+    btaint = 0               # …and it is NOT plain, so a cut inside it is recorded
+    if (QS_BRACE) delete QSCUT
     subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
     pi = 0
@@ -2362,6 +2456,8 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         if (QS_CONT && pi && index(substr(s, pi, i - pi), "\n") > 0) cmt = 0
         pi = i
         c = substr(s, i, 1)
+        # repo#1164: past the tracked braced span; only the tracking ends here.
+        if (bend && i > bend) { bend = 0; btaint = 0 }
         # A quote character at a position ALREADY KNOWN to be the closing quote of
         # an open active (command-substitution-bearing) span TERMINATES that span —
         # it is not the opener of a new one (#113). See the ml_segment() copy of
@@ -2465,16 +2561,30 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             i += 2
             continue
         }
+        # repo#1164: an unquoted `${` at the walk-s own level (not inside an
+        # ACTIVE quoted span, whose separators stay live by design) opens a
+        # braced expansion, tracked to the close brace_close() finds. A nested
+        # one changes nothing: the outer close lies beyond it.
+        if (QS_BRACE && !bend && acn == 0 && c == "$" && dollar_brace(s, i)) {
+            BRACE_TAINT = 0
+            bk = brace_close(s, i)
+            if (bk) { bend = bk < 0 ? -bk : bk; btaint = (bk < 0) }
+        }
         # A separator INSIDE a `$( … )`/backtick substitution is inert to the
         # OUTER shell (#436): copy it literally so the enclosing token — e.g. a
         # quoted redirect target `"/tmp/out-$(echo $F|tr -d x).json"` — is not
         # torn in half. The command it really does start is re-emitted as its own
         # segment by subst_inner() below, so nothing stops being segmented.
-        if ((c == ";" || c == "&" || c == "|") && sdep[i] > 0) {
+        # Inside a PLAIN `${ … }` it is data of the enclosing word as well
+        # (#1164): an expansion-s result is never re-parsed for operators.
+        if ((c == ";" || c == "&" || c == "|") && (sdep[i] > 0 || (bend && !btaint))) {
             out = out c
             i++
             continue
         }
+        # repo#1164: a separator inside a tracked NON-plain span still ends the
+        # segment; remember which one, whose operands the cut may truncate.
+        if (btaint && (c == ";" || c == "&" || c == "|")) qscut(out)
         # QS_MARK (repo#601): a caller that sets it gets the separator KIND
         # back, as a marker byte (ENQ) plus one kind letter at the start of
         # the segment the separator introduces: S ; A && O || P | B & R a
@@ -11821,6 +11931,20 @@ extract_write_targets() {
     # guard's separate, older qsplit() copy — the two must not both define a
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
+    #
+    # repo#1164: qsplit() reads an unquoted `${ … }` as one word for this
+    # caller (QS_BRACE; the block above _QSPLIT_AWK has the defect). A span it
+    # could not read as data -- one holding a `(` or a backtick -- still splits
+    # at its separators, and each segment cut that way is recorded (QSCUT[]).
+    # Its operand list may then be truncated: `cp s pre${X:-$(id) a;b} <main>/e.sh`
+    # arrives as `cp s pre${X:-$(id) a`, so the operand the idiom still points
+    # at need not be the destination bash gets. emit() therefore prefixes every
+    # OPERAND-derived target of a cut segment with `${0LOOM_BRACED_CUT}`: an
+    # unexpanded variable from the path root down, which the shell layer
+    # denies under `worktree-write-confinement-unresolved-var` (#4921), and
+    # which no same-command assignment can resolve away. Redirection targets
+    # are not emitted through emit(): the operator and its operand are one
+    # intact piece of text, cut or not, and are judged exactly as before.
     local write_scan="$1"
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
@@ -11854,6 +11978,15 @@ extract_write_targets() {
         # cannot resolve.
         if (res == cand) return tok
         return res
+    }
+    # emit(tok) -- a write target taken from an OPERAND of the command being
+    # scanned (repo#1164; the rationale sits above this awk call). In a segment
+    # qsplit() cut inside a braced span it could not read as data (`cut`), the
+    # operand list may be truncated, so the target fails closed as an
+    # unresolved variable from the path root down: `0LOOM_BRACED_CUT` is not a
+    # legal parameter name, hence never resolved by a same-command assignment.
+    function emit(tok) {
+        print curcwd SEP (cut ? "${0LOOM_BRACED_CUT}" : "") resolve_var(tok)
     }
     # dequote_expandable() -- conservative ELIGIBILITY TEST, deliberately NOT a
     # quote parser (repo#293).
@@ -11967,13 +12100,13 @@ extract_write_targets() {
             ops[nf] = t
         }
         if (cmd == "mkdir" || cmd == "touch" || (cmd == "install" && hasd)) {
-            for (j = 1; j <= nf; j++) print curcwd SEP resolve_var(ops[j])
+            for (j = 1; j <= nf; j++) emit(ops[j])
         } else if (tdir != "") {
-            print curcwd SEP resolve_var(tdir)
+            emit(tdir)
         } else if (nf >= 2) {
-            print curcwd SEP resolve_var(ops[nf])
+            emit(ops[nf])
         } else if (nf == 1 && cmd == "ln") {
-            print curcwd SEP "."
+            emit(".")
         }
     }
     function resolve_var_core(tok,   vname, rest, vv) {
@@ -12261,6 +12394,7 @@ extract_write_targets() {
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
+        QS_BRACE = 1  # repo#1164: …and reads an unquoted `${ … }` as one word
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12410,6 +12544,7 @@ extract_write_targets() {
         }
         for (i = 1; i <= n; i++) {
             seg = segs[i]
+            cut = (i in QSCUT)   # repo#1164: cut inside a braced span (see emit())
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
@@ -12841,7 +12976,7 @@ extract_write_targets() {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
-                    print curcwd SEP resolve_var(toks[j])
+                    emit(toks[j])
                 }
             } else if (toks[1] == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
@@ -12873,7 +13008,7 @@ extract_write_targets() {
                 }
                 if (has_i) {
                     # Without an explicit script option, the first operand is the script.
-                    for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
+                    for (j = (have_script ? 1 : 2); j <= nf; j++) emit(nfargs[j])
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
@@ -12885,7 +13020,7 @@ extract_write_targets() {
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
+                if (nf >= 2) emit(nfargs[nf])
             } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
                 creator_targets(toks[1])
             }

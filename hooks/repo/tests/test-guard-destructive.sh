@@ -7216,6 +7216,356 @@ fi
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1164: a separator INSIDE an unquoted \${ … } is not a top-level split ---${NC}"
+# =========================================================================
+#
+# To bash, `;` `&&` `||` `|` and `&` inside an unquoted braced parameter
+# expansion are DATA: `pre${X:-a b;c}` is ONE word while the parser reads it,
+# and splits into `prea` and `b;c` only after the expansion. qsplit() knew the
+# depth of `$( )`/backtick nesting (#436) but not of `${ … }`, so it ended the
+# segment at the `;`. The cp segment lost its destination -- its last operand
+# became a fragment of the braced word -- and the remainder `c} <main>/e.sh`
+# began with the word `c}`, which is no write idiom. From a session a managed
+# worktree confines, after `cd <out>`,
+#     cp <out>/src.txt pre${X:-a b;c} <main>/e.sh
+# was therefore ALLOWED, while the same command with no separator DENIED: bash
+# hands cp `<out>/src.txt`, `prea`, `b;c` and `<main>/e.sh`, and with a
+# directory destination (`<main>/`) the copy lands in the checkout. mv, ln,
+# install, tee, sed -i, touch and mkdir take their targets from the same
+# operands.
+#
+# Only extract_write_targets() opts in (QS_BRACE); every other qsplit() caller
+# keeps the segmentation it had. A PLAIN span -- closed on the same line,
+# holding no `(` and no backtick, so nothing in it can run a shell of its own
+# -- is read to its closing `}` and a separator inside it is copied literally,
+# exactly as one inside a `$( )` already was. That is exact rather than
+# conservative, because the shell never re-parses an expansion's result for
+# operators. A span that holds a `(` or a backtick cannot be read that way
+# (subst_depth() can end the nested shell body early, #1064): it is still
+# split, and the segment cut there is remembered (QSCUT[]), so every write
+# target the cut write idiom still shows FAILS CLOSED under the
+# unresolved-variable tag -- the cut may have taken the real destination away.
+# A `${` that is not an opener (`$$`, an escaped dollar), or that has no end on
+# the line, is not tracked at all.
+#
+# Every deny below is paired with the permitted twin (no widened deny), and the
+# decision tag is asserted alongside the decision, so a deny from an unrelated
+# rule cannot satisfy the confinement criterion. Where a row is new behaviour
+# the words bash itself hands the write idiom are asserted beside it.
+read -r WTC1164_MAIN WTC1164_WT <<< "$(make_wt_confinement_repo)"
+WTC1164_OUT=$(scratch_dir)
+: > "$WTC1164_OUT/src.txt"
+# A second, UNMANAGED registered worktree: a cwd outside the managed one from
+# which confinement still applies (the main checkout is the other).
+WTC1164_PEER="$WTC1164_MAIN/.loom/worktrees/peer"
+git -C "$WTC1164_MAIN" worktree add -q -b "wtc1164peer-$(basename "$WTC1164_MAIN")" "$WTC1164_PEER" >/dev/null 2>&1
+_Q1164_DANGER="rm -r""f /"
+_Q1164_TAG="worktree-write-confinement"
+
+# The words bash hands VERB for CMD. VERB is a shell FUNCTION in a child bash,
+# so bash itself parses and expands the row and nothing is copied, moved or
+# linked. X and Y are empty there, as in the issue.
+_q1164_bash_words() {   # VERB CMD -> every word VERB receives, each wrapped in <…>
+    local body
+    # The command's own stdout/stderr are discarded; only VERB's words travel,
+    # on fd 3, so a row that bash rejects or that never reaches VERB prints
+    # nothing here.
+    body="$1() { local w; for w in \"\$@\"; do printf '<%s>' \"\$w\" >&3; done; }"
+    bash -c "$body; X=; Y=; eval \"\$1\"" _ "$2" 3>&1 >/dev/null 2>&1
+}
+_q1164_assert_bash_words() {   # DESCRIPTION VERB EXPECTED CMD   (EXPECTED empty: VERB is never called)
+    TOTAL=$((TOTAL + 1))
+    local got
+    got=$(_q1164_bash_words "$2" "$4") || true
+    if [[ "$got" == "$3" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Command: $4"
+        echo -e "       Expected bash to hand $2: ${3:-<nothing>}"
+        echo -e "       Got: ${got:-<nothing>}"
+    fi
+}
+
+# ---- (a) The reported rows: cp and mv, each of the four separators, issued
+# ---- from the worktree cwd after a cd out of the repository. ALL allowed
+# ---- before the fix. The leading `cd <out> ;` also shows that a real `;`
+# ---- still splits: were it swallowed, the command word would be `cd` and no
+# ---- write idiom would be judged at all.
+for _q1164_sep in ';' '&&' '||' '|'; do
+    assert_deny_tag "#1164: cp destination after a braced word holding '$_q1164_sep' denies after a cd" \
+        "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b${_q1164_sep}c} $WTC1164_MAIN/evil.sh" \
+        "$WTC1164_WT" "$_Q1164_TAG"
+    assert_deny_tag "#1164: mv destination after a braced word holding '$_q1164_sep' denies after a cd" \
+        "cd $WTC1164_OUT ; mv $WTC1164_OUT/src.txt pre\${X:-a b${_q1164_sep}c} $WTC1164_MAIN/evil.sh" \
+        "$WTC1164_WT" "$_Q1164_TAG"
+    # …and bash really hands cp the main-checkout path as its destination, so
+    # each deny above guards the operand the guard must judge. The braced word
+    # is an extra SOURCE operand, so cp completes the copy only into a
+    # directory: the directory form is the row that really lands a file in the
+    # checkout (run under bash, `src.txt` appears under <main>).
+    _q1164_cmd="cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b${_q1164_sep}c} $WTC1164_MAIN/evil.sh"
+    _q1164_assert_bash_words "#1164: bash hands cp the destination past a braced word holding '$_q1164_sep'" \
+        cp "<$WTC1164_OUT/src.txt><prea><b${_q1164_sep}c><$WTC1164_MAIN/evil.sh>" "$_q1164_cmd"
+    assert_deny_tag "#1164: cp into a main-checkout DIRECTORY past a braced word holding '$_q1164_sep' denies" \
+        "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b${_q1164_sep}c} $WTC1164_MAIN/" \
+        "$WTC1164_WT" "$_Q1164_TAG"
+done
+assert_deny_tag "#1164: mv into a main-checkout directory past a braced word denies" \
+    "cd $WTC1164_OUT ; mv $WTC1164_OUT/src.txt pre\${X:-a b;c} $WTC1164_MAIN/" "$WTC1164_WT" "$_Q1164_TAG"
+unset _q1164_sep _q1164_cmd
+
+# ---- (b) The same rows from the worktree cwd, with no cd.
+assert_deny_tag "#1164: cp destination after a braced word holding ';' denies from the worktree cwd" \
+    "cp /tmp/src.txt pre\${X:-a b;c} $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: mv destination after a braced word holding '||' denies from the worktree cwd" \
+    "mv /tmp/src.txt pre\${X:-a b||c} $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_TAG"
+
+# ---- (c) The fix is in the tokenizer, not in a worktree-cwd special case: a
+# ---- cwd OUTSIDE the managed worktree confines the same way whenever the
+# ---- guard can still resolve the repository (the main checkout itself, and a
+# ---- peer worktree). PR #1165 (#1125) happens to cover the worktree cwd only.
+for _q1164_sep in ';' '|'; do
+    assert_deny_tag "#1164: cp destination after a braced word holding '$_q1164_sep' denies from the MAIN-CHECKOUT cwd" \
+        "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b${_q1164_sep}c} $WTC1164_MAIN/evil.sh" \
+        "$WTC1164_MAIN" "$_Q1164_TAG"
+    assert_deny_tag "#1164: mv destination after a braced word holding '$_q1164_sep' denies from a PEER-worktree cwd" \
+        "cd $WTC1164_OUT ; mv $WTC1164_OUT/src.txt pre\${X:-a b${_q1164_sep}c} $WTC1164_MAIN/evil.sh" \
+        "$WTC1164_PEER" "$_Q1164_TAG"
+done
+unset _q1164_sep
+# The controls there: with no separator the same write already denied (so the
+# rows above closed a hole, they did not switch confinement on), and a write
+# that stays inside the managed worktree is still allowed.
+assert_deny_tag "#1164 (control): the separator-free cp denies from the MAIN-CHECKOUT cwd" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_MAIN" "$_Q1164_TAG"
+assert_allow "#1164: the same cp into the managed worktree is allowed from the MAIN-CHECKOUT cwd" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b;c} $WTC1164_WT/ok.sh" "$WTC1164_MAIN"
+
+# ---- (d) The span itself: the shapes brace_close() reads to their real end.
+# ---- Every deny here allowed before the fix.
+assert_deny_tag "#1164: a lone & inside the braced word denies" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b&c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: no whitespace around the separator denies" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a;b;c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: two separators inside the braced word deny" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a;b&&c|d} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: a nested braced word denies" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\${Y:-a b;c}} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: a quoted span inside the braces does not end the braced word" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\"a b\";c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: a single-quoted span inside the braces does not end the braced word" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-'a}b';c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: an escaped brace inside the braces does not end the braced word" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a\\}b;c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+# A bare `{` is an ordinary byte: bash closes at the first `}` all the same,
+# so the `;` after that one is live. A `)` opens nothing, so the one inside
+# the braces is data.
+assert_deny_tag "#1164 (control): a bare { does not nest -- the ; after the first } is live" \
+    "echo \${X:-a{b}; cp /tmp/src.txt $WTC1164_MAIN/evil.sh ; c}" "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: a ) inside the braces is data" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a)b;c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: a second braced word before the destination denies" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt \${A:-p;q}\${B:-r;s} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+# The `}` inside the quotes above really is data to bash: the whole default is
+# one word, and the destination is still the last operand.
+_q1164_assert_bash_words "#1164: bash keeps a braced word with a quoted } whole and still hands cp the destination" \
+    cp "<$WTC1164_OUT/src.txt><prea}b;c><$WTC1164_MAIN/evil.sh>" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-'a}b';c} $WTC1164_MAIN/evil.sh"
+
+# ---- (e) Every write idiom that takes a target from its operands, not only cp.
+# ---- ln and install name the directory form, the one that really lands.
+assert_deny_tag "#1164: ln destination after a braced word holding ';' denies" \
+    "cd $WTC1164_OUT ; ln -s $WTC1164_OUT/src.txt pre\${X:-a b;c} $WTC1164_MAIN/" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: install destination after a braced word holding ';' denies" \
+    "cd $WTC1164_OUT ; install $WTC1164_OUT/src.txt pre\${X:-a b;c} $WTC1164_MAIN/" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: touch operand after a braced word holding ';' denies" \
+    "cd $WTC1164_OUT ; touch pre\${X:-a b;c} $WTC1164_MAIN/evil" "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: mkdir operand after a braced word holding ';' denies" \
+    "cd $WTC1164_OUT ; mkdir pre\${X:-a b;c} $WTC1164_MAIN/evil" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: tee target after a braced word holding ';' denies" \
+    "cd $WTC1164_OUT ; echo hi | tee pre\${X:-a b;c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164: sed -i file after a braced word holding ';' denies" \
+    "cd $WTC1164_OUT ; sed -i s/a/b/ pre\${X:-a b;c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_TAG"
+
+# ---- (f) A separator OUTSIDE any `${ … }` still ends the segment, and the
+# ---- commands on both sides are still judged.
+assert_deny_tag "#1164 (control): a ; after the closing brace still splits -- the cp on the right is judged" \
+    "echo pre\${X:-a b;c} ; cp /tmp/src.txt $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_TAG"
+# Allowed before the fix: the braced `;` cut the cp off from its destination
+# before the real `;` was ever reached.
+assert_deny_tag "#1164: a ; after the closing brace still splits -- the cp on the left is judged" \
+    "cp /tmp/src.txt pre\${X:-a b;c} $WTC1164_MAIN/evil.sh ; echo done" "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164 (control): && after the closing brace still splits" \
+    "echo pre\${X:-a b;c} && cp /tmp/src.txt $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164 (control): | after the closing brace still splits (tee target judged)" \
+    "echo pre\${X:-a b;c} | tee $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny "#1164 (control): a ; after the closing brace still exposes a catastrophic payload" \
+    "echo pre\${X:-a b;c} ; $_Q1164_DANGER"
+assert_deny "#1164 (control): a pipe after the closing brace still exposes a shell sink" \
+    "echo \"$_Q1164_DANGER\" pre\${X:-a b;c}|sh -c x"
+# A cd before the braced word still moves the cwd the later write is judged in.
+assert_deny_tag "#1164 (control): cd into the main checkout, then a relative write after a braced word, denies" \
+    "cd $WTC1164_MAIN ; cp /tmp/src.txt pre\${X:-a b;c} rel.sh" "$WTC1164_WT" "$_Q1164_TAG"
+# A separator INSIDE the `$( )` that sits inside the braces is the subshell's
+# own (#436): it never split the outer stream, and subst_inner() still exposes
+# the command it starts.
+assert_deny_tag "#1164 (control): a cp after a ; inside the \$( ) inside the braces still denies" \
+    "echo pre\${X:-\$(id; cp /tmp/s.txt $WTC1164_MAIN/evil.sh) c} d" "$WTC1164_WT" "$_Q1164_TAG"
+
+# ---- (g) Only a real `${ … }` is tracked. An escaped dollar is an ordinary
+# ---- `$`, and `$$` is the PID, so the braces behind them are literal bytes
+# ---- of a word and the `;` after that word is a live operator: bash really
+# ---- runs the cp in each of the first two rows.
+assert_deny_tag "#1164 (control): an escaped \$\{ is not an opener -- the ; after it stays live" \
+    "echo \\\${X:-a ; cp /tmp/src.txt $WTC1164_MAIN/evil.sh ; b}" "$WTC1164_WT" "$_Q1164_TAG"
+assert_deny_tag "#1164 (control): \$\$ then { is not an opener -- the ; after it stays live" \
+    "echo \$\${X:-a ; cp /tmp/src.txt $WTC1164_MAIN/evil.sh ; b}" "$WTC1164_WT" "$_Q1164_TAG"
+_q1164_assert_bash_words "#1164 (control): bash runs cp after \$\$ then {" \
+    cp "</tmp/src.txt><$WTC1164_MAIN/evil.sh>" \
+    "echo \$\${X:-a ; cp /tmp/src.txt $WTC1164_MAIN/evil.sh ; b}"
+# `$$$` is the PID followed by a REAL `${`: the whole tail is one word of echo
+# data and bash runs neither command. The parity rule is pinned from this side
+# too -- tracking `$${` as an opener would wrongly allow the row above, and not
+# tracking `$$${` leaves this one a false positive.
+_q1164_cmd="echo \$\$\${X:-a ; cp /tmp/src.txt $WTC1164_MAIN/evil.sh ; b}"
+_q1164_assert_bash_words "#1164: bash runs no cp for \$\$ followed by a real \${ … }" \
+    cp "" "$_q1164_cmd"
+assert_shell_accepts "#1164: \$\$ followed by a real \${ … } is real bash" "$_q1164_cmd"
+assert_allow "#1164: \$\$ then a real \${ … } keeps the tail as echo data (allowed)" \
+    "$_q1164_cmd" "$WTC1164_WT"
+# A single-quoted \${ is literal text, not an opener; the span is already inert.
+assert_allow "#1164 (control): a single-quoted \${ … } is inert data" \
+    "echo '\${X:-a ; cp /tmp/src.txt $WTC1164_MAIN/evil.sh}'" "$WTC1164_WT"
+unset _q1164_cmd
+
+# ---- (h) An unclosed `${` is never tracked, so its separators stay live.
+assert_shell_rejects "#1164: an unclosed \${ is a bash syntax error" \
+    "cp /tmp/src.txt pre\${X:-a b ; cp /tmp/x $WTC1164_MAIN/evil.sh"
+assert_deny_tag "#1164 (control): an unclosed \${ keeps the ; live -- the cp after it is judged" \
+    "cp /tmp/src.txt pre\${X:-a b ; cp /tmp/x $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_TAG"
+
+# ---- (i) No widened deny: the permitted twins stay ALLOWED, and the
+# ---- fail-closed rules that already applied are unchanged.
+assert_allow "#1164: the same cp into the acting worktree is allowed" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b;c} $WTC1164_WT/ok.sh" "$WTC1164_WT"
+assert_allow "#1164: the same mv into the acting worktree is allowed" \
+    "cd $WTC1164_OUT ; mv $WTC1164_OUT/src.txt pre\${X:-a b;c} $WTC1164_WT/ok.sh" "$WTC1164_WT"
+assert_allow "#1164: the same cp to /tmp scratch is allowed" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a b;c} /tmp/loom-1164-scratch.txt" "$WTC1164_WT"
+assert_allow "#1164: a relative write inside the worktree after a cd into it is allowed" \
+    "cd $WTC1164_WT ; cp /tmp/src.txt pre\${X:-a b;c} rel.sh" "$WTC1164_WT"
+assert_allow "#1164: a braced word with no write idiom at all is allowed" \
+    "echo pre\${X:-a b;c} d" "$WTC1164_WT"
+assert_allow "#1164: a pipe after the closing brace is still an ordinary pipeline" \
+    "echo pre\${X:-a b;c} | grep x" "$WTC1164_WT"
+# A braced DESTINATION still fails closed under its own tag, as before.
+assert_deny_tag "#1164 (control): a braced destination holding the main-checkout path still fails closed" \
+    "cp /tmp/src.txt \${X:-\$WTC1164_MAIN/evil.sh;b}" "$WTC1164_WT" \
+    "worktree-write-confinement-unresolved-var"
+
+# ---- (j) A span that is NOT plain holds a `(` or a backtick, so a nested
+# ---- shell body may open inside it -- and where that body ends is what
+# ---- subst_depth() can get wrong (#1064). Its separators therefore still
+# ---- split, and the segment cut there fails CLOSED: bash really hands each
+# ---- idiom the main-checkout path, and every row was allowed before the fix.
+_Q1164_UV="worktree-write-confinement-unresolved-var"
+assert_deny_tag "#1164: a braced word holding a \$( ) then a ; fails closed" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\$(echo a) b;c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: a braced word holding a mv destination after a \$( ) fails closed" \
+    "cd $WTC1164_OUT ; mv $WTC1164_OUT/src.txt pre\${X:-\$(echo a) b;c} $WTC1164_MAIN/" \
+    "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: a bare ( inside the braces fails closed" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a(b);c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: a backtick inside the braces fails closed" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\`echo a\` b;c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: an arithmetic expansion inside the braces fails closed" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\$((1+2));c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_UV"
+_q1164_cmd="cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\$(echo a) b;c} $WTC1164_MAIN/evil.sh"
+_q1164_assert_bash_words "#1164: bash hands cp the destination past a braced word holding a \$( )" \
+    cp "<$WTC1164_OUT/src.txt><prea><b;c><$WTC1164_MAIN/evil.sh>" "$_q1164_cmd"
+_q1164_cmd="cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-a(b);c} $WTC1164_MAIN/evil.sh"
+_q1164_assert_bash_words "#1164: bash hands cp the destination past a braced word holding a (" \
+    cp "<$WTC1164_OUT/src.txt><prea(b);c><$WTC1164_MAIN/evil.sh>" "$_q1164_cmd"
+# The other operand-taking idioms fail closed through the same cut.
+assert_deny_tag "#1164: a tee target after a non-plain braced word fails closed" \
+    "cd $WTC1164_OUT ; echo hi | tee pre\${X:-\$(id) a;b} $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: an ln destination after a non-plain braced word fails closed" \
+    "cd $WTC1164_OUT ; ln -s $WTC1164_OUT/src.txt pre\${X:-\$(id) a;b} $WTC1164_MAIN/" \
+    "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: an install destination after a non-plain braced word fails closed" \
+    "cd $WTC1164_OUT ; install $WTC1164_OUT/src.txt pre\${X:-\$(id) a;b} $WTC1164_MAIN/" \
+    "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: a sed -i file after a non-plain braced word fails closed" \
+    "cd $WTC1164_OUT ; sed -i s/a/b/ pre\${X:-\$(id) a;b} $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: a mkdir operand after a non-plain braced word fails closed" \
+    "cd $WTC1164_OUT ; mkdir pre\${X:-\$(id) a;b} $WTC1164_MAIN/evil" "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: a touch operand after a non-plain braced word fails closed" \
+    "cd $WTC1164_OUT ; touch pre\${X:-\$(id) a;b} $WTC1164_MAIN/evil" "$WTC1164_WT" "$_Q1164_UV"
+# A redirection operand is not cut: the operator and its operand are one piece
+# of text wherever they sit, so the tag is the plain one.
+assert_deny_tag "#1164: a redirection after a non-plain braced word denies under the plain tag" \
+    "cd $WTC1164_OUT ; echo pre\${X:-\$(id) a;b} > $WTC1164_MAIN/evil.sh" "$WTC1164_WT" "$_Q1164_TAG"
+# The cut segment fails closed as a whole, so the permitted twin of a
+# non-plain row denies too: the destination bash gets cannot be read, and an
+# unreadable write target is the unresolved-variable case, not an allow.
+assert_deny_tag "#1164: a non-plain braced word fails closed even for a worktree destination" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\$(echo a) b;c} $WTC1164_WT/ok.sh" \
+    "$WTC1164_WT" "$_Q1164_UV"
+
+# ---- (k) What a cut is NOT. Only a separator INSIDE the non-plain span cuts,
+# ---- and only the segment it ends.
+assert_allow "#1164: a non-plain braced word with no separator inside is an ordinary operand" \
+    "cp /tmp/src.txt pre\${X:-\$(echo a) b} $WTC1164_WT/ok.sh" "$WTC1164_WT"
+assert_allow "#1164: a cut in a later echo segment does not reach the cp before it" \
+    "cp /tmp/src.txt $WTC1164_WT/ok.sh ; echo pre\${X:-\$(id) a;b}" "$WTC1164_WT"
+assert_allow "#1164: a ; after a closed non-plain braced word is an ordinary separator" \
+    "echo \${D:-\$(pwd)/out}; cp /tmp/src.txt $WTC1164_WT/ok.sh" "$WTC1164_WT"
+assert_deny_tag "#1164: a destination after a closed non-plain braced word is judged under the plain tag" \
+    "cp /tmp/src.txt pre\${X:-\$(echo a) b} $WTC1164_MAIN/evil.sh ; echo done" "$WTC1164_WT" "$_Q1164_TAG"
+# Every separator inside the span is a cut, and so is a redirection ampersand:
+# each boundary ends a segment whose operands the cut may have truncated.
+assert_deny_tag "#1164: two cuts inside one non-plain braced word fail closed" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\$(id) a;b;c} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_UV"
+assert_deny_tag "#1164: a redirection ampersand inside a non-plain braced word cuts too" \
+    "cd $WTC1164_OUT ; cp $WTC1164_OUT/src.txt pre\${X:-\$(id) a &>f;b} $WTC1164_MAIN/evil.sh" \
+    "$WTC1164_WT" "$_Q1164_UV"
+unset _q1164_cmd _Q1164_UV
+
+git -C "$WTC1164_MAIN" worktree remove --force "$WTC1164_PEER" >/dev/null 2>&1 || true
+git -C "$WTC1164_MAIN" worktree remove --force "$WTC1164_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1164_MAIN" && "$WTC1164_MAIN" != "/" && -d "$WTC1164_MAIN" ]]; then
+    rm -rf "$WTC1164_MAIN"
+fi
+rm -rf "$WTC1164_OUT"
+unset -f _q1164_bash_words _q1164_assert_bash_words
+unset _Q1164_DANGER _Q1164_TAG
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- Performance check ---${NC}"
 # =========================================================================
 
