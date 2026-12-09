@@ -3220,8 +3220,15 @@ assert_bash_runs "#1134 bash runs then(gh repo delete o/r)" gh-repo-delete \
     "if true; then(gh repo delete acme/widgets); fi"
 assert_bash_runs "#1134 bash runs !(gh repo delete o/r)" gh-repo-delete \
     "!(gh repo delete acme/widgets)"
-assert_bash_runs "#1134 bash runs coproc (gh repo delete o/r)" gh-repo-delete \
-    "coproc (gh repo delete acme/widgets); wait"
+# `coproc` is a reserved word only from bash 4.0; under the stock macOS bash 3.2
+# it is a plain word, `coproc (...)` is a syntax error, and bash runs nothing.
+# The deny case above still covers the guard; only the oracle needs bash >= 4.
+if [[ "$(bash --noprofile --norc -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)" -ge 4 ]] 2>/dev/null; then
+    assert_bash_runs "#1134 bash runs coproc (gh repo delete o/r)" gh-repo-delete \
+        "coproc (gh repo delete acme/widgets); wait"
+else
+    echo "  SKIP: #1134 bash runs coproc (gh repo delete o/r) — coproc needs bash >= 4"
+fi
 assert_bash_runs "#1134 bash runs |(gh repo delete o/r)" gh-repo-delete \
     "echo x |(gh repo delete acme/widgets)"
 assert_bash_runs "#1134 bash runs the case body subshell" gh-repo-delete \
