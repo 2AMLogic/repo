@@ -7327,9 +7327,19 @@ assert_deny_tag "#1219: a single quote inside \${…} falls back and a chained c
 # ---- expansion is byte-identical to the pre-#1219 rewrite. Pinned as golden
 # ---- strings produced by the guard BEFORE this change, driving the real
 # ---- function (extracted, since the guard script cannot be sourced).
+# Portability (macOS: bash 3.2 + BSD sed/awk): one `sed -n` per range (no
+# `;`-chained ranges in one script), the subshell drops the suite's
+# errexit/nounset/pipefail (the guard is never run under them), and stderr is
+# kept (not sent to /dev/null) so a failure names its cause in "Got:".
 _sdl1219() {
-    ( eval "$(sed -n "/^_ESCAPE_AWK='/,/^'\$/p;/^_HASLIVESUBST_AWK='/,/^'\$/p;/^strip_datasink_literals() {/,/^}/p" "$GUARD")"
-      strip_datasink_literals "$1" ) 2>/dev/null
+    (
+        set +e +u +o pipefail
+        _src="$(sed -n -e "/^_ESCAPE_AWK='/,/^'\$/p" "$GUARD"
+                sed -n -e "/^_HASLIVESUBST_AWK='/,/^'\$/p" "$GUARD"
+                sed -n -e "/^strip_datasink_literals() {/,/^}/p" "$GUARD")"
+        eval "$_src"
+        strip_datasink_literals "$1"
+    ) 2>&1
 }
 _assert_sdl1219() {  # <description> <input> <expected-rewrite>
     local got; got="$(_sdl1219 "$2"; printf x)"; got="${got%x}"
