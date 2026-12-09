@@ -4766,7 +4766,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
 #     --force-with-lease` keeps resolving through its existing, separate
 #     code path).
 parse_force_ops() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_VARRESOLVE_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_VARRESOLVE_AWK"'
     # #7532: recognize a literal `$(cat <file>)` / `` `cat <file>` `` command
     # substitution (bare or double-quoted as a whole) and return the <file>
     # literal it names (unquoted), or "" if `v` is not that exact shape. Purely
@@ -5307,7 +5307,7 @@ parse_force_ops() {
 # false-NEGATIVE direction out of this issue's scope) — only a `cd <dir>`
 # prefix is.
 resolve_stash_cwd() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
     BEGIN { curcwd = startcwd; found = 0 }
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
@@ -6528,6 +6528,7 @@ deny() {
     local reason="$1"
     local tag="${2:-deny}"
     log_guard_decision "deny" "catastrophic" "$tag" || true
+    _GUARD_DECIDED=1
     if jq -n --arg reason "$reason" '{
         hookSpecificOutput: {
             hookEventName: "PreToolUse",
@@ -6553,6 +6554,7 @@ ask() {
     local reason="$1"
     local tag="${2:-ask}"
     log_guard_decision "ask" "ask" "$tag" || true
+    _GUARD_DECIDED=1
     if jq -n --arg reason "$reason" '{
         hookSpecificOutput: {
             hookEventName: "PreToolUse",
@@ -6568,6 +6570,79 @@ ask() {
     echo "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"${escaped_reason}\"}}"
     exit 0
 }
+
+# =============================================================================
+# AWK PROGRAM RUNNER (no argv cap, fails closed)
+#
+# The scan programs (_QSPLIT_AWK plus its companions) are concatenated into ONE
+# awk program. Passed inline (`awk "$_QSPLIT_AWK""$_X_AWK"'...'`) that program is
+# a single argv string, and Linux caps a single argument at MAX_ARG_STRLEN
+# (32 * PAGE_SIZE = 131072 bytes). Once the assembled program crosses it,
+# exec fails with E2BIG ("Argument list too long"), the scan produces no
+# output, and every write-target row sees "no write target" -- the hook exits 0
+# with no decision, which Claude Code treats as ALLOW (fail OPEN).
+#
+# _run_awk_prog writes the program to a private file and runs `awk -f`, which
+# has no argv cap. Usage mirrors `awk`, with the program as the LAST argument:
+#     printf '%s' "$text" | _run_awk_prog -v name="$val" "$_A_AWK""$_B_AWK"'...'
+#
+# FAIL CLOSED: a helper failure (no temp file, unwritable temp file, awk exiting
+# non-zero) happens inside `$(...)` / pipelines, where it cannot emit a decision
+# itself. It leaves a marker in the per-run private directory instead; the EXIT
+# trap below turns the marker into a deny unless another decision was already
+# emitted. SIGPIPE (141) is not a failure: a consumer that stops reading early
+# kills awk by design.
+# =============================================================================
+_GUARD_DECIDED=""
+_GUARD_STATE_DIR=""
+
+_awk_prog_fail() {
+    log_hook_error "_run_awk_prog: $1 -- denying fail-closed" 2>/dev/null || true
+    [[ -n "$_GUARD_STATE_DIR" ]] && { : > "$_GUARD_STATE_DIR/awk-failed"; } 2>/dev/null
+    return 0
+}
+
+_run_awk_prog() {
+    local prog="${!#}" progfile rc=0
+    local -a opts=("${@:1:$#-1}")
+    progfile=$(mktemp "${_GUARD_STATE_DIR:-${TMPDIR:-/tmp}}/awkprog.XXXXXX" 2>/dev/null) || {
+        _awk_prog_fail "mktemp failed"
+        return 1
+    }
+    if ! { printf '%s' "$prog" > "$progfile"; } 2>/dev/null; then
+        rm -f "$progfile" 2>/dev/null
+        _awk_prog_fail "could not write the awk program file"
+        return 1
+    fi
+    awk "${opts[@]}" -f "$progfile" || rc=$?
+    rm -f "$progfile" 2>/dev/null
+    if (( rc != 0 && rc != 141 )); then
+        _awk_prog_fail "awk -f exited $rc"
+    fi
+    return "$rc"
+}
+
+# Runs on every exit of the MAIN shell (traps are not inherited by $(...) or
+# ( ) subshells): emit the fail-closed deny if a helper failed and nothing
+# decided, then remove the private directory.
+_guard_exit() {
+    if [[ -n "$_GUARD_STATE_DIR" ]]; then
+        if [[ -e "$_GUARD_STATE_DIR/awk-failed" && -z "$_GUARD_DECIDED" ]]; then
+            _GUARD_DECIDED=1
+            log_guard_decision "deny" "catastrophic" "awk-prog-failed" 2>/dev/null || true
+            printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"guard-destructive-generic: an internal awk scan could not run (temp file or awk -f failed), so this command could not be checked. Denying fail-closed."}}'
+        fi
+        rm -rf "$_GUARD_STATE_DIR" 2>/dev/null
+    fi
+}
+
+# Create the private directory now (cold path only; the read-only fast path has
+# already exited). If it cannot be created no awk scan can run at all: deny.
+_GUARD_STATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/guard-awk.XXXXXX" 2>/dev/null) || _GUARD_STATE_DIR=""
+trap _guard_exit EXIT
+if [[ -z "$_GUARD_STATE_DIR" ]]; then
+    deny "guard-destructive-generic: cannot create a private temp directory for its awk scans (mktemp failed under ${TMPDIR:-/tmp}), so this command cannot be checked. Denying fail-closed." "awk-prog-unavailable"
+fi
 
 # =============================================================================
 # ALWAYS BLOCK - Catastrophic commands that should never execute
@@ -7286,7 +7361,7 @@ fi
 lifecycle_or_cloud_reason() {
     # Emit a deny reason (one per line) for every segment whose command word is a
     # system-lifecycle command or an az/gcloud delete. Portable awk only.
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | _run_awk_prog "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -7483,7 +7558,7 @@ _extract_rm_targets_scan() {
     # heredoc-substitution-span pass). It is a PREFIX and not a separate
     # channel so the caller's existing `for target in $RM_TARGETS` word split
     # keeps working unchanged.
-    printf '%s' "$1" | awk -v mark="$2" "$_QSPLIT_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v mark="$2" "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -7820,7 +7895,7 @@ rm_scope_mktemp_same_command_safe() {
     # _mktemp_canon_mask()'s doc comment above. A refusal (the token's bytes
     # already occur in the command text) fails closed.
     _mktemp_canon_mask "$varname" "$cmdtext" || return 1
-    verdict=$(printf '%s' "$_MKTEMP_CANON_MASKED" | awk -v varname="$varname" -v canontok="$_MKTEMP_CANON_TOKEN" "$_QSPLIT_AWK""$_MKTEMP_REBIND_AWK"'
+    verdict=$(printf '%s' "$_MKTEMP_CANON_MASKED" | _run_awk_prog -v varname="$varname" -v canontok="$_MKTEMP_CANON_TOKEN" "$_QSPLIT_AWK""$_MKTEMP_REBIND_AWK"'
     {
         $0 = qsplit($0)
         n = split($0, segs, "\n")
@@ -7965,7 +8040,7 @@ wt_write_mktemp_same_command_safe() {
     # before the segment scan, and fail closed if the token's own bytes are
     # already present in the command text.
     _mktemp_canon_mask "$varname" "$cmdtext" || return 1
-    verdict=$(printf '%s' "$_MKTEMP_CANON_MASKED" | awk -v varname="$varname" -v canontok="$_MKTEMP_CANON_TOKEN" "$_QSPLIT_AWK""$_MKTEMP_REBIND_AWK"'
+    verdict=$(printf '%s' "$_MKTEMP_CANON_MASKED" | _run_awk_prog -v varname="$varname" -v canontok="$_MKTEMP_CANON_TOKEN" "$_QSPLIT_AWK""$_MKTEMP_REBIND_AWK"'
     {
         $0 = qsplit($0)
         n = split($0, segs, "\n")
@@ -8124,7 +8199,7 @@ rm_scope_literal_same_command_resolve() {
     varname="${split%%$'\t'*}"
     suffix="${split#*$'\t'}"
     [[ -n "$varname" ]] || return 1
-    resolved=$(printf '%s' "$cmdtext" | awk -v varname="$varname" "$_QSPLIT_AWK""$_MKTEMP_REBIND_AWK"'
+    resolved=$(printf '%s' "$cmdtext" | _run_awk_prog -v varname="$varname" "$_QSPLIT_AWK""$_MKTEMP_REBIND_AWK"'
     BEGIN {
         DQ = sprintf("%c", 34)
         SQ = sprintf("%c", 39)
@@ -8546,7 +8621,7 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -10715,7 +10790,7 @@ done
 # an attempt at a general-purpose fix for the whole ASK_PATTERNS family.
 # =============================================================================
 systemctl_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | _run_awk_prog "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -10774,7 +10849,7 @@ fi
 # anything else) always misses the allowlist and keeps asking.
 # =============================================================================
 ssh_cat_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | _run_awk_prog "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -10858,7 +10933,7 @@ fi
 # allowed.
 # =============================================================================
 printenv_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | _run_awk_prog "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -10944,7 +11019,7 @@ fi
 # sharing mechanism this issue is about.
 # =============================================================================
 cargo_clean_scope_match() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | _run_awk_prog "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)
         n = split($0, segs, "\n")

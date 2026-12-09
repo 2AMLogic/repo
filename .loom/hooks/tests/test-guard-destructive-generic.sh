@@ -450,5 +450,97 @@ assert_shell_accepts "#447/#453: nested shape C is parseable" "$_Q447_NC"
 assert_deny "#447/#453: nested shape C (/etc target, cat inner command) denies" "$_Q447_NC"
 
 echo ""
+echo "=== (g) awk program past MAX_ARG_STRLEN / helper failure fails closed (issue #1266) ==="
+echo ""
+
+# The write-target scan passes its assembled awk program to `awk`. Passed as one
+# argv string it is capped at MAX_ARG_STRLEN (131072 bytes); past that exec fails
+# with E2BIG, the scan yields nothing, and the hook used to exit 0 with no
+# decision (ALLOW). _run_awk_prog runs `awk -f <file>` instead, which has no cap.
+#
+# Build a copy of the guard whose _QSPLIT_AWK is padded (an awk comment, so the
+# program's behavior is unchanged) just before deny() is defined -- after
+# _QSPLIT_AWK's definition and before any scan runs. 8000 bytes is more than
+# enough to push the largest assembled program (~130.7KB unpadded) past 131072.
+PADDED_DIR="$TMPROOT/padded/.loom/hooks"
+mkdir -p "$PADDED_DIR"
+PADDED_HOOK="$PADDED_DIR/guard-destructive-generic.sh"
+_PAD_BYTES=$(head -c 8000 /dev/zero | tr '\0' 'x')
+awk -v pad="$_PAD_BYTES" '
+    $0 == "# Helper: output a deny decision and exit" {
+        print "_QSPLIT_AWK=\"$_QSPLIT_AWK\"'"'"'"
+        print "# " pad
+        print "'"'"'"
+    }
+    { print }
+' "$SRC_HOOK" > "$PADDED_HOOK"
+chmod +x "$PADDED_HOOK"
+if grep -q '^# xxxxxxxxxx' "$PADDED_HOOK"; then
+    pass "(g) #1266: padded guard copy carries the oversized _QSPLIT_AWK pad"
+else
+    fail "(g) #1266: padded guard copy was not built (pad not inserted)"
+fi
+
+# Run an arbitrary guard copy, optionally with extra env assignments and a PATH
+# prefix, and print "<exit>|<output>" like run_hook().
+run_hook_with() {
+    local hook="$1" cmd="$2" cwd="$3"; shift 3
+    local exit_code=0 output
+    output=$(make_input "$cmd" "$cwd" | env "$@" "$hook" 2>&1) || exit_code=$?
+    printf '%s|%s' "$exit_code" "$output"
+}
+
+assert_deny_with() {
+    local desc="$1" hook="$2" cmd="$3" cwd="$4" want_re="$5"; shift 5
+    local result out
+    result=$(run_hook_with "$hook" "$cmd" "$cwd" "$@")
+    out="${result#*|}"
+    if echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 \
+        && echo "$out" | grep -Eq -- "$want_re"; then
+        pass "$desc"
+    else
+        fail "$desc (expected deny matching /$want_re/, got: $out)"
+    fi
+}
+
+read -r WTC1266_MAIN WTC1266_WT <<< "$(make_wt_confinement_repo)"
+_SRC_1266="/tmp/src-1266.txt"
+
+# The control row asserted elsewhere in this suite: a write into the main
+# checkout from a managed worktree denies.
+assert_deny "(g) #1266 control: unpadded guard denies cp into the main checkout from a worktree" \
+    "cp $_SRC_1266 $WTC1266_MAIN/evil.sh" "$WTC1266_WT"
+
+assert_deny_with "(g) #1266: guard with _QSPLIT_AWK padded past MAX_ARG_STRLEN still denies cp into main" \
+    "$PADDED_HOOK" "cp $_SRC_1266 $WTC1266_MAIN/evil.sh" "$WTC1266_WT" \
+    'main checkout|worktree|confin'
+
+# Fail closed: no private temp directory -> the scans cannot run -> deny.
+assert_deny_with "(g) #1266: unusable TMPDIR (mktemp fails) denies instead of exiting silently" \
+    "$HOOK" "cp $_SRC_1266 $WTC1266_WT/ok.sh" "$WTC1266_WT" \
+    'temp directory|fail-closed' "TMPDIR=/nonexistent-1266/dir"
+
+# Fail closed: `awk -f` fails (shim exits 2 for any -f run, delegates otherwise).
+# The command is one that is ALLOWED when the scan works (a write inside the
+# worktree), so a deny can only come from the fail-closed marker.
+mkdir -p "$TMPROOT/awkfail-bin"
+cat > "$TMPROOT/awkfail-bin/awk" <<'SHIM'
+#!/usr/bin/env bash
+for a in "$@"; do
+    if [[ "$a" == "-f" ]]; then exit 2; fi
+done
+exec /usr/bin/awk "$@"
+SHIM
+chmod +x "$TMPROOT/awkfail-bin/awk"
+assert_allow "(g) #1266 control: in-worktree write is allowed when awk -f works" \
+    "cp $_SRC_1266 $WTC1266_WT/ok.sh" "$WTC1266_WT"
+assert_deny_with "(g) #1266: awk -f failure denies instead of exiting silently" \
+    "$HOOK" "cp $_SRC_1266 $WTC1266_WT/ok.sh" "$WTC1266_WT" \
+    'awk scan could not run|fail-closed' "PATH=$TMPROOT/awkfail-bin:$PATH"
+
+git -C "$WTC1266_MAIN" worktree remove --force "$WTC1266_WT" >/dev/null 2>&1 || true
+rm -rf "$WTC1266_MAIN"
+
+echo ""
 echo "=== $PASS/$TOTAL passed ==="
 [[ "$FAIL" -eq 0 ]]
