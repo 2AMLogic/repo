@@ -397,6 +397,11 @@ add_suite "test-guard-destructive-primary-checkout.sh" \
     "pcm" 366 "primary-checkout mutation guard" \
     "-- test-guard-destructive-primary-checkout.sh (delegated suite) --"
 
+add_suite "test-guard-destructive-reason-assert.sh" \
+    "$TESTS_DIR/test-guard-destructive-reason-assert.sh" \
+    "bash" 1 "reason-match assertion helpers" \
+    "-- test-guard-destructive-reason-assert.sh (delegated suite) --"
+
 add_suite "test-session-start-handoff.sh" \
     "$TESTS_DIR/test-session-start-handoff.sh" \
     "bash" 20 "handoff hook" \

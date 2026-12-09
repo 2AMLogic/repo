@@ -314,6 +314,20 @@ assert_ask() {
     fi
 }
 
+# print_labeled <label> <text>: one `       <label>: <text>` line, with each
+# further line of a multi-line <text> indented under it: run.sh's
+# print_failures drops the rest of a FAIL block at its first column-0 line.
+print_labeled() {
+    printf '       %s: %s\n' "$1" "$2" | sed '1!s/^/                /'
+}
+
+# print_raw <what> <text>: the captured bytes, escaped onto one indented line.
+# The length is a real byte count: ${#var} counts characters in a UTF-8 locale
+# (repo#1198), and wc -c reads to EOF, so this pipe has no early-exit reader.
+print_raw() {
+    printf '       Raw %s (%s bytes): %q\n' "$1" "$(printf %s "$2" | wc -c | tr -d ' ')" "$2"
+}
+
 # Assert the guard asks AND the ask reason matches an extended regex.
 assert_ask_reason_matches() {
     local description="$1"
@@ -322,20 +336,33 @@ assert_ask_reason_matches() {
     local cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "ask with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -347,20 +374,33 @@ assert_deny_reason_matches() {
     local cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: deny with reason matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "deny with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"deny\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -4645,6 +4685,39 @@ assert_deny "sed attached expression still checks its first file operand" \
     "sed -i -nes/a/b/p $WTC_MAIN/note.txt" "$WTC_WT"
 assert_deny "sed long script option still checks files following --" \
     "sed -i --file=change.sed -- $WTC_MAIN/note.txt" "$WTC_WT"
+# repo#1109: after a bare `-i`, an empty operand (`""` / `''`) is the BSD
+# backup-suffix spelling -- but GNU sed takes no separate suffix, reads it as
+# an empty script and edits the NEXT operand in place. The handler consumed it
+# as the suffix alone, so the file landed in the script slot and no target was
+# emitted. Both readings must end with the file as a target.
+assert_deny_tag "repo#1109: sed -i \"\" into main checkout denies (worktree cwd)" \
+    "sed -i \"\" \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i '' into main checkout denies (worktree cwd)" \
+    "sed -i '' \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i \"\" with an unquoted main target denies (worktree cwd)" \
+    "sed -i \"\" $WTC_MAIN/plain.txt" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i \"\" into main checkout denies (main cwd)" \
+    "sed -i \"\" \"$WTC_MAIN/plain.txt\"" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i '' into main checkout denies (main cwd)" \
+    "sed -i '' \"$WTC_MAIN/plain.txt\"" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i \"\" with an unquoted main target denies (main cwd)" \
+    "sed -i \"\" $WTC_MAIN/plain.txt" "$WTC_MAIN" "worktree-write-confinement"
+assert_deny_tag "repo#1109: sed -i \"\" -- into main checkout denies" \
+    "sed -i \"\" -- \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+# Controls: the non-empty operand, the long flag and the three-operand shape
+# were never affected and must keep denying.
+assert_deny_tag "repo#1109 control: non-empty operand after -i still denies" \
+    "sed -i x \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109 control: --in-place \"\" still denies" \
+    "sed --in-place \"\" \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "repo#1109 control: three operands after -i \"\" still deny" \
+    "sed -i \"\" s/a/b/ \"$WTC_MAIN/plain.txt\"" "$WTC_WT" "worktree-write-confinement"
+assert_allow "repo#1109: sed -i \"\" on a worktree file still allows" \
+    "sed -i \"\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1109: BSD empty suffix with -e on a worktree file allows from the main checkout" \
+    "sed -i '' -e s/a/b/ \"$WTC_WT/note.txt\"" "$WTC_MAIN"
+assert_allow "repo#1109: BSD empty suffix without -e on a worktree file allows from the worktree" \
+    "sed -i '' s/a/b/ \"$WTC_WT/note.txt\"" "$WTC_WT"
 assert_allow "continued cp reads main and writes the worktree" \
     "cp $WTC_MAIN/input.txt "$'\\\n'" $WTC_WT/output.txt" "$WTC_WT"
 assert_deny "write-confinement: cp into main checkout denies" \
@@ -7431,19 +7504,32 @@ echo -e "${YELLOW}--- stash-scope recovery guidance (loom#6076, #6501, #5217, #5
 assert_ask_reason_lacks() {
     local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       ! echo "$reason" | grep -qE "$pattern"; then
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
+    if [[ "$decision_ok" -eq 1 ]] && ! grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason NOT matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "ask with reason NOT matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason matches the forbidden pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
