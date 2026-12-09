@@ -12223,6 +12223,173 @@ _wtc1023_ok=0
 [[ "$_wtc1023_masked" == "$_wtc1023_expected" && $(bash -c "$_wtc1023_expr") == 8 ]] || _wtc1023_ok=1
 gi_assert '#1023: mask the nested heredoc and resume outer arithmetic' "$_wtc1023_ok" "Got [$_wtc1023_masked]"
 
+# =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: ANSI-C word with an escaped apostrophe (#1217) ---${NC}"
+# =========================================================================
+#
+# bash reads a backslash inside `$'…'` as an escape, so an escaped apostrophe
+# is DATA and the word ends at its LAST quote:
+#
+#     X=$'a\'b'
+#     cp /tmp/src.txt <main>/e.sh
+#
+# The first line is one complete command and bash runs the cp. The guard's
+# lexers closed the word at the escaped quote and read the real one as a NEW
+# opener. That opener ran over the newline and took the cp for quoted data:
+# strip_datasink_literals() rewrote `echo $'a\'b'` to `echo $'XX'b'`, leaving
+# the stray quote for the scans, and for a non-sink command (an assignment)
+# extract_write_targets()'s own quote trackers swallowed the cp directly.
+#
+# Every command is issued from the managed worktree's cwd. The word is spelled
+# through variables because it is made of the quotes these rows are built with.
+_wtc1217_q="'"                                              # an apostrophe
+_wtc1217_d="\$"                                              # a dollar
+_wtc1217_w="$_wtc1217_d${_wtc1217_q}a\\${_wtc1217_q}b${_wtc1217_q}"  # $'a\'b'
+_wtc1217_pw="${_wtc1217_w:1}"                               # 'a\'b' : the word without its leading dollar
+_wtc1217_nl=$'\n'
+_wtc1217_two() { # FIRST-LINE DEST -> "<first line>\ncp /tmp/src.txt DEST"
+    printf '%s\ncp /tmp/src.txt %s' "$1" "$2"
+}
+
+# ---- The reported shape, per argument position: the write on the next line
+# ---- denies naming its target, the same word with a worktree-local write
+# ---- allows, and the word alone (no write at all) allows.
+for _wtc1217_row in "printf argument|printf '%s' $_wtc1217_w" \
+                    "assignment value|X=$_wtc1217_w" \
+                    "echo argument|echo $_wtc1217_w"; do
+    _wtc1217_label="${_wtc1217_row%%|*}"
+    _wtc1217_line="${_wtc1217_row#*|}"
+    assert_shell_accepts "#1217: bash parses the reported shape (word as $_wtc1217_label), so the deny guards a real write" \
+        "$(_wtc1217_two "$_wtc1217_line" "$WTC1023_MAIN/e.sh")"
+    _wtc1023_check "#1217: an escaped apostrophe in an ANSI-C word given as $_wtc1217_label no longer hides the write on the next line" \
+        "$(_wtc1217_two "$_wtc1217_line" "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+    _wtc1023_check "#1217: the same word as $_wtc1217_label with a worktree-local write allows" \
+        "$(_wtc1217_two "$_wtc1217_line" "$WTC1023_WT/f")" allow
+    _wtc1023_check "#1217: the same word as $_wtc1217_label and no write allows" \
+        "$_wtc1217_line" allow
+done
+_wtc1023_check "#1217: an escaped apostrophe in an ANSI-C echo argument before a worktree-local redirect allows" \
+    "echo $_wtc1217_w > $WTC1023_WT/f" allow
+
+# ---- Shapes the guard already paired the way bash does keep denying the
+# ---- same cp: the report's controls, an ANSI-C word closed after an escaped
+# ---- backslash, and the word inside double quotes (literal text there).
+for _wtc1217_row in "printf '%s' \$'ab'" \
+                    "echo \"a\\'b\"" \
+                    "echo a\\'b" \
+                    "echo \$'a\\\"b'" \
+                    "X=\$'a\\\\'" \
+                    "echo \"$_wtc1217_w\""; do
+    _wtc1023_check "#1217: '$_wtc1217_row' then cp into the main checkout keeps denying" \
+        "$(_wtc1217_two "$_wtc1217_row" "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+done
+
+# ---- SAFETY FLOOR: `$'` is an ANSI-C opener only when its `$` is a free
+# ---- dollar. After `$$` (the PID) or an escaped `\$` bash reads the quotes as
+# ---- PLAIN ones, so `\'` closes the first span and the quote at the end of
+# ---- the word opens one that really does run over the newline. Treating those
+# ---- as ANSI-C would pair that quote differently from bash and could hide the
+# ---- cp again. bash runs the cp in every row of this block.
+_wtc1217_plain="${_wtc1217_q} ; cp /tmp/src.txt %s; echo ${_wtc1217_q}${_wtc1217_q}"
+for _wtc1217_row in "X=${_wtc1217_d}${_wtc1217_d}$_wtc1217_pw" "X=\\${_wtc1217_d}$_wtc1217_pw"; do
+    assert_shell_accepts "#1217 safety: bash parses '$_wtc1217_row' with plain quotes, so the deny guards a real write" \
+        "$(printf '%s\n'"$_wtc1217_plain" "$_wtc1217_row" "$WTC1023_MAIN/e.sh")"
+    _wtc1023_check "#1217 safety: '$_wtc1217_row' is not an ANSI-C word, so the quote after it does not hide the cp" \
+        "$(printf '%s\n'"$_wtc1217_plain" "$_wtc1217_row" "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+    _wtc1023_check "#1217 safety: '$_wtc1217_row' with a worktree-local cp allows" \
+        "$(printf '%s\n'"$_wtc1217_plain" "$_wtc1217_row" "$WTC1023_WT/f")" allow
+done
+# An odd run (`$$` then `$'`) is ANSI-C again: the word closes on its own
+# line, and only a quote on a LATER line could pair with a misread one.
+assert_shell_accepts "#1217 safety: bash parses \$\$ + the word + cp + a quote pair, so the deny guards a real write" \
+    "$(printf 'X=$$$%s\ncp /tmp/src.txt %s\n: %s%s' "$_wtc1217_pw" "$WTC1023_MAIN/e.sh" "$_wtc1217_q" "$_wtc1217_q")"
+_wtc1023_check "#1217 safety: an escaped apostrophe in an ANSI-C word after \$\$ hides no cp" \
+    "$(printf 'X=$$$%s\ncp /tmp/src.txt %s\n: %s%s' "$_wtc1217_pw" "$WTC1023_MAIN/e.sh" "$_wtc1217_q" "$_wtc1217_q")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1217 safety: an ANSI-C word after \$\$ with a worktree-local cp allows" \
+    "$(printf 'X=$$$%s\ncp /tmp/src.txt %s\n: %s%s' "$_wtc1217_pw" "$WTC1023_WT/f" "$_wtc1217_q" "$_wtc1217_q")" allow
+
+# ---- A separator on the SAME line is hidden too: with the word read as a
+# ---- closed span, the real quote paired with the one in `echo "'"` and the
+# ---- text between them -- the cp included -- was copied as inert data.
+_wtc1217_closing="echo ${_wtc1217_q}\"${_wtc1217_q}"   # -> echo '"'
+for _wtc1217_row in "X=$_wtc1217_w" "echo $_wtc1217_w"; do
+    assert_shell_accepts "#1217: bash parses '$_wtc1217_row; cp ...; echo' with a quote, so the deny guards a real write" \
+        "$(printf '%s; cp /tmp/src.txt %s; %s' "$_wtc1217_row" "$WTC1023_MAIN/e.sh" "$_wtc1217_closing")"
+    _wtc1023_check "#1217: '$_wtc1217_row' then the cp and a quote on the same line denies" \
+        "$(printf '%s; cp /tmp/src.txt %s; %s' "$_wtc1217_row" "$WTC1023_MAIN/e.sh" "$_wtc1217_closing")" \
+        deny "$WTC1023_MAIN/e.sh"
+    _wtc1023_check "#1217: '$_wtc1217_row' then a worktree-local cp and a quote on the same line allows" \
+        "$(printf '%s; cp /tmp/src.txt %s; %s' "$_wtc1217_row" "$WTC1023_WT/f" "$_wtc1217_closing")" allow
+done
+
+# ---- A raw newline inside the word: the continuation line is part of the
+# ---- word, not a command of its own, and a relative write after the word is
+# ---- judged in the worktree's cwd. Each relative redirect below lands in the
+# ---- main checkout and must deny naming the path it resolves to.
+_wtc1217_multiline="echo \$${_wtc1217_q}a\\${_wtc1217_nl}cd${_wtc1217_q}"
+assert_shell_accepts "#1217: bash parses a newline inside an ANSI-C word, so the deny guards a real write" \
+    "$_wtc1217_multiline ; cp /tmp/src.txt $WTC1023_MAIN/e.sh"
+_wtc1023_check "#1217: a newline inside an ANSI-C word with an escaped apostrophe keeps the cp after it visible" \
+    "$_wtc1217_multiline ; cp /tmp/src.txt $WTC1023_MAIN/e.sh" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1217: a newline inside an ANSI-C word with an escaped apostrophe then a worktree-local cp allows" \
+    "$_wtc1217_multiline ; cp /tmp/src.txt $WTC1023_WT/f" allow
+_wtc1023_check "#1217: a newline inside an ANSI-C word with an escaped apostrophe keeps a relative redirect into the main checkout visible" \
+    "$_wtc1217_multiline ; echo x > ../../../e.sh" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1217: a two-level relative redirect after a multi-line ANSI-C word lands in <main>/.loom and denies" \
+    "$_wtc1217_multiline ; echo x > ../../evil.sh" deny "$WTC1023_MAIN/.loom/evil.sh"
+_wtc1023_check "#1217: a newline inside an ANSI-C word with an escaped apostrophe then a worktree-local redirect allows" \
+    "$_wtc1217_multiline ; echo x > f" allow
+
+# ---- The word inside a command substitution is parsed by its own shell and
+# ---- is ANSI-C there as well; the cp after the closing paren is live.
+_wtc1217_subst="X=\$(echo $_wtc1217_w)"
+assert_shell_accepts "#1217: bash parses the word inside \$(), so the deny guards a real write" \
+    "$_wtc1217_subst; cp /tmp/src.txt $WTC1023_MAIN/e.sh; $_wtc1217_closing"
+_wtc1023_check "#1217: an escaped apostrophe in an ANSI-C word inside \$() does not hide the cp after it" \
+    "$_wtc1217_subst; cp /tmp/src.txt $WTC1023_MAIN/e.sh; $_wtc1217_closing" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1217: an escaped apostrophe in an ANSI-C word inside \$() then a worktree-local cp allows" \
+    "$_wtc1217_subst; cp /tmp/src.txt $WTC1023_WT/f; $_wtc1217_closing" allow
+
+# ---- The heredoc mask still reads a real operator after the word: the lines
+# ---- up to `3` are its BODY, bash never runs the cp, and a quote on the
+# ---- first body line changes nothing. Allowed before the fix as well.
+_wtc1217_heredoc="$(printf 'X=%s <<3\n%s\ncp /tmp/src.txt %s\n3' "$_wtc1217_w" "$_wtc1217_q" "$WTC1023_MAIN/e.sh")"
+assert_shell_accepts "#1217: bash parses the word followed by a real heredoc" "$_wtc1217_heredoc"
+_wtc1023_check "#1217: a cp on a heredoc BODY line after an ANSI-C word is inert data and allows" \
+    "$_wtc1217_heredoc" allow
+
+# ---- bash cannot parse an unterminated ANSI-C word: nothing after it runs,
+# ---- and the rewrite leaves the text alone.
+_wtc1217_unterm="printf ${_wtc1217_q}%s${_wtc1217_q} \$${_wtc1217_q}a\\${_wtc1217_q}b"   # printf '%s' $'a\'b
+assert_shell_rejects "#1217: bash rejects an unterminated ANSI-C word" \
+    "$(_wtc1217_two "$_wtc1217_unterm" "$WTC1023_MAIN/e.sh")"
+
+# Probe the rewrite itself, the trace the report came from: the ANSI-C word is
+# ONE span of inert data, rewritten whole with no stray quote left for the
+# scans, and an unterminated one is copied verbatim (never redacted).
+_wtc1217_dir=$(scratch_dir)
+sed -n -e "/^_ESCAPE_AWK='/,/^'\$/p" -e "/^_HASLIVESUBST_AWK='/,/^'\$/p" \
+       -e "/^strip_datasink_literals() {/,/^}\$/p" "$GUARD" > "$_wtc1217_dir/lexer.sh"
+_wtc1217_strip() { # INPUT -> the scan copy strip_datasink_literals() builds
+    printf '%s' "$1" | bash -c '. "$1"; strip_datasink_literals "$(cat)"' _ "$_wtc1217_dir/lexer.sh"
+}
+_wtc1217_tail="cp /tmp/s /tmp/e"
+_wtc1217_probe() { # DESCRIPTION, INPUT FIRST LINE, EXPECTED FIRST LINE
+    local got want status=0
+    got="$(_wtc1217_strip "$(printf '%s\n%s' "$2" "$_wtc1217_tail")")"
+    want="$(printf '%s\n%s' "$3" "$_wtc1217_tail")"
+    [[ "$got" == "$want" ]] || status=1
+    gi_assert "#1217 rewrite: $1" "$status" "Expected [$want], got [$got]"
+}
+_wtc1217_probe 'an ANSI-C word with an escaped apostrophe is one redacted span' \
+    "printf ${_wtc1217_q}%s${_wtc1217_q} $_wtc1217_w" \
+    "printf ${_wtc1217_q}XX${_wtc1217_q} ${_wtc1217_d}${_wtc1217_q}XXXX${_wtc1217_q}"
+_wtc1217_probe 'an unterminated ANSI-C word is copied verbatim' \
+    "$_wtc1217_unterm" \
+    "printf ${_wtc1217_q}XX${_wtc1217_q} ${_wtc1217_d}${_wtc1217_q}a\\${_wtc1217_q}b"
+rm -rf "$_wtc1217_dir"
+
 # Clean up this section's temp repo/worktree.
 git -C "$WTC1023_MAIN" worktree remove --force "$WTC1023_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; then
