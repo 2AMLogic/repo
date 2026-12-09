@@ -12271,9 +12271,10 @@ done
 _wtc1023_check "#1217: an escaped apostrophe in an ANSI-C echo argument before a worktree-local redirect allows" \
     "echo $_wtc1217_w > $WTC1023_WT/f" allow
 
-# ---- Shapes the guard already paired the way bash does keep denying the
-# ---- same cp: the report's controls, an ANSI-C word closed after an escaped
-# ---- backslash, and the word inside double quotes (literal text there).
+# ---- Shapes the guard already paired the way bash does. Each keeps denying
+# ---- the cp into the main checkout and allowing the worktree-local one: the
+# ---- report's controls, an ANSI-C word closed after an escaped backslash,
+# ---- and the word inside double quotes (literal text there).
 for _wtc1217_row in "printf '%s' \$'ab'" \
                     "echo \"a\\'b\"" \
                     "echo a\\'b" \
@@ -12282,6 +12283,8 @@ for _wtc1217_row in "printf '%s' \$'ab'" \
                     "echo \"$_wtc1217_w\""; do
     _wtc1023_check "#1217: '$_wtc1217_row' then cp into the main checkout keeps denying" \
         "$(_wtc1217_two "$_wtc1217_row" "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+    _wtc1023_check "#1217: '$_wtc1217_row' then a worktree-local cp keeps allowing" \
+        "$(_wtc1217_two "$_wtc1217_row" "$WTC1023_WT/f")" allow
 done
 
 # ---- SAFETY FLOOR: `$'` is an ANSI-C opener only when its `$` is a free
@@ -12338,6 +12341,8 @@ _wtc1023_check "#1217: a newline inside an ANSI-C word with an escaped apostroph
     "$_wtc1217_multiline ; echo x > ../../../e.sh" deny "$WTC1023_MAIN/e.sh"
 _wtc1023_check "#1217: a two-level relative redirect after a multi-line ANSI-C word lands in <main>/.loom and denies" \
     "$_wtc1217_multiline ; echo x > ../../evil.sh" deny "$WTC1023_MAIN/.loom/evil.sh"
+_wtc1023_check "#1217: a one-level relative redirect after a multi-line ANSI-C word stays in the worktree and allows" \
+    "$_wtc1217_multiline ; echo x > ./evil.sh" allow
 _wtc1023_check "#1217: a newline inside an ANSI-C word with an escaped apostrophe then a worktree-local redirect allows" \
     "$_wtc1217_multiline ; echo x > f" allow
 
