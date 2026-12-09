@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The root `CLAUDE.md` and `AGENTS.md` instructions document how to recover a `VERSION` bump that `main` consumed while a PR was in review (#1107).** `consumer-visible changes require a VERSION bump` goes red once an updated PR branch's `VERSION` equals its base's, and the vendored Loom rule against a hand-bump on a PR branch (loom#7743) had Doctor decline the only repair, so the PR sat red and a Judge dispatch was spent re-deriving the finding. That rule describes Loom's own `defaults/` release policy, where a post-merge workflow bumps; this repo has none, and nothing here rejects a PR-side bump. The procedure now sits beside the release policy, outside the Loom-managed block: update the branch from `main` first and finish the merge or rebase, put the branch's pending changelog entry back under `## Unreleased`, bump without `--tag` at the level the PR intended, verify the version commit, run both checks, then push through the normal role workflow. It also separates that failure from a version-sync mismatch, which by itself never calls for a bump. Instructions only: no gate, script or workflow changes.
+
 ## 0.29.4 (2026-12-08)
 
 - **The Bash guard handles trailing comments, quoted substitutions and ANSI-C strings (#1005).** Trailing comments after closed substitutions no longer obscure write destinations. The lifecycle scan recognizes comments and case patterns inside substitution bodies. Echo and printf data masking accounts for escaped quotes in ANSI-C strings.
