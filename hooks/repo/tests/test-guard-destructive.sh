@@ -3388,6 +3388,54 @@ assert_deny "#317 safety: unquoted heredoc delimiter (\$(cat <<EOF ... EOF)) sti
 assert_deny "#317 safety: a real command chained after the heredoc inside \$(...) still denies" \
     "$(printf 'gh pr comment 315 --body "$(cat <<'"'"'EOF'"'"'\nharmless prose\nEOF\n%s\n)"' "$_HD_DANGER")"
 
+# --- #1234: a `case WORD in PATTERN) ` head before `cat`, closed by a
+# `;; esac)` line, is the same inert print as the plain shape. The head and
+# the tail are accepted only as a pair.
+_HD_NL=$'\n'
+_HD_Q="'EOF'"
+# _hd_case <head through `cat <<'EOF'`> <body line> <text before the `)`>
+_hd_case() {
+    printf '%s' "gh pr comment 1 --body \"\$($1${_HD_NL}$2${_HD_NL}EOF${_HD_NL}$3)\""
+}
+_HD_CASEHEAD="case \$f in a) cat <<$_HD_Q"
+
+assert_allow "#1234: case head + ';; esac)' tail, catastrophic line in the body, is allowed" \
+    "f=a; $(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ';; esac')"
+assert_allow "#1234: braced scrutinee and a|b pattern are allowed" \
+    "$(_hd_case "case \${f} in a|b) cat <<$_HD_Q" "$_HD_FORCE" ';;esac')"
+assert_allow "#1234: '*' pattern is allowed" \
+    "$(_hd_case "case x in *) cat <<$_HD_Q" "$_HD_DANGER" ';; esac')"
+assert_allow "#1234: the plain no-case control still allows" \
+    "$(printf 'gh pr comment 1 --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)"' "$_HD_FORCE")"
+
+# A command after the terminator on its line keeps its verdict (repo#913).
+assert_deny "#1234 safety (repo#913): ';; esac; <danger>)' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "harmless prose" ";; esac; $_HD_FORCE")"
+assert_deny "#1234 safety (repo#913): ';; esac | sh)' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ';; esac | sh')"
+# A scrutinee that is a command substitution keeps its verdict.
+assert_deny "#1234 safety: 'case \$(<danger>) in' scrutinee still denies" \
+    "$(_hd_case "case \$($_HD_FORCE) in a) cat <<$_HD_Q" "harmless prose" ';; esac')"
+assert_deny "#1234 safety: 'case \$(true) in' scrutinee with a danger body still denies" \
+    "$(_hd_case "case \$(true) in a) cat <<$_HD_Q" "$_HD_FORCE" ';; esac')"
+# A body piped into a shell keeps its verdict (repo#1021), plain and case-wrapped.
+assert_deny "#1234 safety (repo#1021): cat <<'EOF' | sh still denies" \
+    "$(printf 'cat <<'"'"'EOF'"'"' | sh\n%s\nEOF' "$_HD_FORCE")"
+assert_deny "#1234 safety (repo#1021): case-wrapped cat <<'EOF' | sh still denies" \
+    "$(printf 'case $f in a) cat <<'"'"'EOF'"'"' | sh\n%s\nEOF\n;; esac' "$_HD_FORCE")"
+# Head without the tail, and tail without the head, mask nothing.
+assert_deny "#1234 safety: case head with a plain ')' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" '')"
+assert_deny "#1234 safety: plain head with a ';; esac)' tail still denies" \
+    "$(_hd_case "cat <<$_HD_Q" "$_HD_FORCE" ';; esac')"
+assert_deny "#1234 safety: case head with a second arm in the tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ";; b) $_HD_FORCE;; esac")"
+# Unquoted delimiter and a \$( in the body still deny under a case head.
+assert_deny "#1234 safety: case head with an unquoted delimiter still denies" \
+    "$(_hd_case "case \$f in a) cat <<EOF" "$_HD_FORCE" ';; esac')"
+assert_deny "#1234 safety: case head with a \$( in the body still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "\$($_HD_FORCE)" ';; esac')"
+
 echo ""
 
 # =========================================================================
