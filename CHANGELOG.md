@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.5 (2026-12-09)
+
 - **The guard engine switch reads `guards.engine` from `.repo/config.json` (#1182).** `hooks/repo/guard-destructive.sh` reads the repo-owned `.repo/config.json` first at six of its seven config lookup sites; the seventh, the `GUARD_ENGINE` trigger scan, listed only the copy-mode and legacy tiers, so `guards.engine` set in `.repo/config.json` was silently ignored and the guard stayed on `bash`. In linked install mode (#884) that file is the only config home a consumer has, so the documented key did nothing there. The scan now lists `.repo/config.json` first, like the other six sites. Two new cases in `test-guard-engine.sh`: `.repo/config.json` alone selects the rust engine, and so does `.repo/config.json` beside a `.loom/config.json` without the key.
 
 ## 0.29.4 (2026-12-09)
