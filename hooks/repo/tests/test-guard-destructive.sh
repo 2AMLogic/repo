@@ -12284,6 +12284,26 @@ _wtc1023_check "#1224: control: three dollars end in a free one, which opens the
 _wtc1023_check "#1224: control: an escaped dollar then a free one opens the span" \
     "$(_wtc1224_cmd 'X=\$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
 
+# #1256: the same free-dollar rule for the heredoc DELIMITER. bash does quote
+# removal but no expansion there, so `<<$$'EOF'` closes at a `$$EOF` line.
+_wtc1256_sq="'"
+_wtc1256_cmd() { # OPENER, CLOSER -> opener, closer, the write, a decoy closer
+    printf 'cat %s\n%s\ncp /tmp/src.txt %s/e.sh\n$EOF' "$1" "$2" "$WTC1023_MAIN"
+}
+_wtc1256_body() { # OPENER, CLOSER -> opener, the write as the body, closer
+    printf 'cat %s\ncp /tmp/src.txt %s/e.sh\n%s' "$1" "$WTC1023_MAIN" "$2"
+}
+_wtc1023_check "#1256: a PID dollar before the quoted delimiter closes the heredoc at \$\$EOF, so the write runs" \
+    "$(_wtc1256_cmd '<<$$'"${_wtc1256_sq}"'EOF'"${_wtc1256_sq}" '$$EOF')" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1256: control: the same opener with a body that never closes early keeps the write inert" \
+    "$(_wtc1256_body '<<$$'"${_wtc1256_sq}"'EOF'"${_wtc1256_sq}" '$$EOF')" allow
+_wtc1023_check "#1256: control: a free dollar opens the span, the delimiter is EOF and the body is inert" \
+    "$(_wtc1256_body '<<$'"${_wtc1256_sq}"'EOF'"${_wtc1256_sq}" 'EOF')" allow
+_wtc1023_check "#1256: control: three dollars end in a free one, the delimiter is \$\$EOF and the body is inert" \
+    "$(_wtc1256_body '<<$$$'"${_wtc1256_sq}"'EOF'"${_wtc1256_sq}" '$$EOF')" allow
+_wtc1023_check "#1256: a PID dollar before a quoted delimiter also holds for the <<- form" \
+    "$(_wtc1256_cmd '<<-$$'"${_wtc1256_sq}"'EOF'"${_wtc1256_sq}" '$$EOF')" deny "$WTC1023_MAIN/e.sh"
+
 # Probe the production reader directly. Each line before the last establishes
 # shell context. The last << on the final line is the candidate under test.
 _wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
@@ -12343,6 +12363,10 @@ _wtc1023_read 'ANSI-C escaped apostrophe keeps quote state' "$(printf 'echo $%si
 
 _wtc1023_read 'PID dollar before a quote is not ANSI-C' "$(printf 'X=$$%sa\\%sb%s <<3' "'" "'" "'")" '' 0
 _wtc1023_read 'free dollar before a quote is ANSI-C' "$(printf 'X=$%sa\\%sb%s <<3' "'" "'" "'")" 3 0
+_wtc1023_read 'PID dollar before a quoted delimiter is plain' "cat <<\$\$'EOF'" '$$EOF' 1
+_wtc1023_read 'free dollar before a quoted delimiter is ANSI-C' "cat <<\$'EOF'" EOF 1
+_wtc1023_read 'three dollars before a quoted delimiter end in a free one' "cat <<\$\$\$'EOF'" '$$EOF' 1
+_wtc1023_read 'escaped dollar then a free one before a quoted delimiter' "cat <<\\\$\$'EOF'" '$EOF' 1
 
 _wtc1023_read 'multiline subshell first in a command substitution' $'printf %s "$((printf hello\n); cat <<END' END 0
 _wtc1023_read 'multiline subshell first in a standalone group' $'((printf hello\n); cat <<END' END 0

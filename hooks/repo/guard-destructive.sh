@@ -9978,7 +9978,7 @@ function _hd_literal_group(rest,   op, end, k, inner) {
         (op == "(" && inner ~ /(^|[ \t])case([ \t]|$)/)) return 0
     return k
 }
-function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ, DQ, BT) {
+function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, fd, pd, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
@@ -9994,6 +9994,12 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
     while (j <= n) {
         c = substr(line, j, 1)
         nc = substr(line, j + 1, 1)
+        # fd: the previous byte was a FREE dollar. A dollar right after one
+        # pairs with it (`$$` is the PID), so it is not itself free and cannot
+        # open an ANSI-C span: a quoted EOF after `<<$$` is the delimiter $$EOF.
+        # Only the plain-byte branch below sets pd, so a quote, an escape or
+        # an expansion in between leaves the next dollar free.
+        fd = pd; pd = 0
         if (c == BT && top == "t") break
         if (((c == "$" || c == "<" || c == ">") && nc == "(") ||
             (c == "$" && (nc == "{" || nc == "["))) {
@@ -10010,7 +10016,7 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
             if (++j > n) return ""
             w = w nc
             quoted = 1
-        } else if (c == SQ || (c == "$" && nc == SQ)) {
+        } else if (c == SQ || (c == "$" && nc == SQ && !fd)) {
             ansi = (c == "$")
             if (ansi) j++
             for (j++; j <= n && (c = substr(line, j, 1)) != SQ; j++) {
@@ -10037,6 +10043,7 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
             quoted = 1
         } else {
             w = w c
+            pd = (c == "$" && !fd)
         }
         j++
     }
