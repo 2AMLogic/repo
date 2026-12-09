@@ -277,6 +277,18 @@ expect_verdict FAIL "lacks: a reason with the forbidden text FAILs" "$out"
 expect_in "$out" "Failed condition: the reason matches the forbidden pattern" \
     "lacks: ... and names the forbidden text as the failed condition"
 
+# --- A malformed pattern ------------------------------------------------------
+
+echo "-- a malformed ERE --"
+
+# `grep -qE '(unclosed'` exits 2. The old `! grep -qE` turned that into a PASS
+# for `lacks` without the reason having been checked (#1228).
+MALFORMED="(unclosed"
+
+run_case "$SMALL_ASK" assert_ask_reason_lacks "malformed" "git reset --hard" "$MALFORMED"
+expect_verdict FAIL "lacks: a malformed ERE FAILs, not a vacuous PASS" "$out"
+expect_in "$out" "Failed condition: grep could not evaluate the pattern (exit 2"     "lacks: ... and names the grep error, not a forbidden match"
+
 # --- Wrong decision ----------------------------------------------------------
 
 echo "-- wrong decision --"
