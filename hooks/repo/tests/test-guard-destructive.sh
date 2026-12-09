@@ -6701,6 +6701,27 @@ assert_allow "#1168: find -exec cp into a worktree-relative dir allows" \
     "find . -type f -exec cp {} sub/ \\;" "$WTC_WT"
 assert_allow "#1168: find -exec cp into the worktree (absolute) allows" \
     "find . -type f -exec cp {} $WTC_WT/sub/ \\;" "$WTC_WT"
+# A checkout reached through a symlink (macOS /var -> /private/var): `git
+# rev-parse --git-common-dir` answers physically, but a program names the root
+# the way its author spelled it -- like the cwd, logically. Without the cwd's
+# spelling the inline program below named a root the guard did not know and
+# was allowed (the macOS-only failure of the wrapped-write family).
+WTC1168_REAL=$(mktemp -d)
+WTC1168_LINK="$WTC1168_REAL.link"
+ln -s "$WTC1168_REAL" "$WTC1168_LINK"
+mkdir -p "$WTC1168_REAL/main/.loom/worktrees"
+git -C "$WTC1168_REAL/main" init -q >/dev/null 2>&1
+git -C "$WTC1168_REAL/main" -c user.email=test@example.com -c user.name=test commit -q --allow-empty -m init >/dev/null 2>&1
+git -C "$WTC1168_REAL/main" worktree add -q -b "wtc1168-$(basename "$WTC1168_REAL")" "$WTC1168_REAL/main/.loom/worktrees/issue-1" >/dev/null 2>&1
+touch "$WTC1168_REAL/main/.loom/worktrees/issue-1/.loom-managed"
+WTC1168_LWT="$WTC1168_LINK/main/.loom/worktrees/issue-1"
+assert_deny "#1168: python3 -c open('<logical main>/evil.sh', 'w') denies when the checkout is reached through a symlink" \
+    "python3 -c \"open('$WTC1168_LINK/main/evil.sh','w')\"" "$WTC1168_LWT"
+assert_deny "#1168: python3 -c open('<physical main>/evil.sh', 'w') denies when the checkout is reached through a symlink" \
+    "python3 -c \"open('$WTC1168_REAL/main/evil.sh','w')\"" "$WTC1168_LWT"
+assert_allow "#1168: python3 -c open('<logical worktree>/ok.json', 'w') allows through a symlink" \
+    "python3 -c \"open('$WTC1168_LWT/ok.json','w')\"" "$WTC1168_LWT"
+rm -rf "$WTC1168_REAL" "$WTC1168_LINK"
 # An inline write that names neither the root nor (from a worktree) the
 # checkout is judged as landing in the cwd -- the heredoc rule of #722.
 assert_allow "#1168: python3 -c open('out.json', 'w') from the worktree allows (judged as the cwd)" \

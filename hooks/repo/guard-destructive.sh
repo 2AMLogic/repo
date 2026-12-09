@@ -14338,7 +14338,20 @@ if worktree_isolation_guard_enabled && \
     # literally names the root is denied from any cwd, unless the path it
     # names continues into the worktree base.
     _WT_WRAP_BASE=$(resolve_worktree_root "$_WT_MAIN_ROOT")
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" "$_WT_MAIN_ROOT" "$_WT_MAIN_ROOT_LOGICAL" "$_WT_WRAP_BASE" | head -20)
+    # `git rev-parse --git-common-dir` answers with the PHYSICAL path, so
+    # `_WT_MAIN_ROOT_LOGICAL` above equals `_WT_MAIN_ROOT` whenever the
+    # checkout is reached through a symlink (macOS /var -> /private/var, a
+    # symlinked home). A program text names the root the way its author spelled
+    # it, i.e. like the cwd does: take the logical spelling from the cwd, which
+    # sits under `<root>/<worktree base>/`, when the two differ.
+    _WT_WRAP_LOGICAL="$_WT_MAIN_ROOT_LOGICAL"
+    if [[ "$_WT_WRAP_LOGICAL" == "$_WT_MAIN_ROOT" && -n "$_WT_WRAP_BASE" && "$_WT_WRAP_BASE" == "$_WT_MAIN_ROOT"/* ]]; then
+        _wrap_rel="${_WT_WRAP_BASE#"$_WT_MAIN_ROOT"}"
+        case "$CWD" in
+            *"$_wrap_rel"/*) _WT_WRAP_LOGICAL="${CWD%%"$_wrap_rel"/*}" ;;
+        esac
+    fi
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" "$_WT_MAIN_ROOT" "$_WT_WRAP_LOGICAL" "$_WT_WRAP_BASE" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
