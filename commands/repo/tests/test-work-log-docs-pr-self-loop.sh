@@ -146,6 +146,20 @@ in_baseline() {  # <number>
     return 1
 }
 
+in_found() {  # <number>
+    # repo#1167: the reverse of in_baseline, and deliberately NOT a pipeline.
+    # `printf '%s\n' "${FOUND_NUMBERS[@]}" | grep -qx "$n"` under `set -o
+    # pipefail` reports printf's SIGPIPE (141) as a FAIL for an entry that IS
+    # present whenever `grep -q` closes the pipe before printf finishes writing
+    # — the same race repo#466 fixed in assert_matches() (lib/assert.sh). A
+    # plain membership loop has no pipeline status to inherit.
+    local n
+    for n in ${FOUND_NUMBERS[@]+"${FOUND_NUMBERS[@]}"}; do
+        [[ "$n" == "$1" ]] && return 0
+    done
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 echo "1. WORK_LOG.md records no NEW Guide document-maintenance PR"
 # ---------------------------------------------------------------------------
@@ -187,7 +201,7 @@ echo "2. The historical entries are preserved, not retroactively scrubbed"
 # quietly emptied to make section 1 vacuous.
 
 for n in "${HISTORICAL_DOCS_PRS[@]}"; do
-    if printf '%s\n' ${FOUND_NUMBERS[@]+"${FOUND_NUMBERS[@]}"} | grep -qx "$n"; then
+    if in_found "$n"; then
         ok "historical entry for PR #$n is still recorded"
     else
         no "historical entry for PR #$n is still recorded" \
