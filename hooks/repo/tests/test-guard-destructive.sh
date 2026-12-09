@@ -390,6 +390,18 @@ assert_allow() {
     fi
 }
 
+gi_assert() {  # <description> <status: 0=pass> [detail-on-fail]
+    TOTAL=$((TOTAL + 1))
+    if [[ "$2" -eq 0 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        [[ -n "${3:-}" ]] && echo -e "       ${3}"
+    fi
+}
+
 # --- Shared read-only constants and helpers used across multiple partitions ---
 _PB=main
 _MB=master
@@ -5217,6 +5229,44 @@ for _c604 in "$WTC_MAIN" "$WTC_WT"; do
     assert_allow "write-confinement (#604, cwd=$_w604): absolute write after unknown cwd into /tmp" \
         'cd -x; echo hi > /tmp/ok.log' "$_c604"
 done
+
+# repo#1074: bash reads no cd option after the directory operand -- `cd DIR
+# -L`, `cd DIR -P` and `cd DIR --` are all `cd: too many arguments` (exit 1,
+# cwd unchanged) exactly like an ordinary second operand. cd_operand() kept
+# recognising the option tokens there and skipped them, so the cd counted as a
+# proven change into <wt> and a `;`-chained relative write -- which really
+# lands in the pre-cd cwd -- was judged against the worktree and allowed.
+# Option recognition is now limited to the prefix before the first operand,
+# so every trailing token is an extra argument and the cwd is unknown.
+_U1074="worktree-write-confinement-unknown-cwd"
+_NL1074=$'\n'
+for _c1074 in "$WTC_MAIN" "$WTC_WT"; do
+    _w1074="main"; [[ "$_c1074" == "$WTC_WT" ]] && _w1074="worktree"
+    for _tok in -L -P -- extra -LP; do
+        for _sep in '; ' "$_NL1074"; do
+            _sn1074="${_sep//$'\n'/<newline>}"
+            assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> $_tok${_sn1074}relative redirect" \
+                "cd $WTC_WT $_tok${_sep}echo hi > out.log" "$_c1074" "$_U1074"
+        done
+    done
+    # A quoted trailing option was already unprovable as a non-literal one;
+    # pinned so both rules keep the same verdict.
+    assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> quoted '-L'; relative redirect" \
+        "cd $WTC_WT '-L'; echo hi > out.log" "$_c1074" "$_U1074"
+    # Controls: a leading option or an explicit leading terminator still
+    # proves the change into <wt>, so the relative write lands there.
+    for _sp in "cd -L" "cd -P" "cd -LP" "cd --" "cd -L --" "cd -P --"; do
+        assert_allow "write-confinement (#1074, cwd=$_w1074): $_sp <wt>; relative write" \
+            "$_sp $WTC_WT; echo hi > out.log" "$_c1074"
+    done
+    # Sticky like any other unknown cwd: a later relative cd does not
+    # recover it, an absolute one does.
+    assert_deny_tag "write-confinement (#1074, cwd=$_w1074): cd <wt> -L; cd sub stays unknown" \
+        "cd $WTC_WT -L; cd sub && echo hi > out.log" "$_c1074" "$_U1074"
+    assert_allow "write-confinement (#1074, cwd=$_w1074): cd <wt> -L; absolute cd recovers" \
+        "cd $WTC_WT -L; cd /tmp; echo hi > out.log" "$_c1074"
+done
+unset _U1074 _NL1074 _c1074 _w1074 _tok _sep _sn1074 _sp
 echo ""
 
 # Statically provable spellings are tracked exactly like the literal word, in
@@ -8717,18 +8767,6 @@ echo -e "${YELLOW}--- repo#482: the logs directory ignores its own contents ---$
 # directory, so the directory ignores its own contents — that .gitignore
 # included — and no consumer rule is needed.
 
-gi_assert() {  # <description> <status: 0=pass> [detail-on-fail]
-    TOTAL=$((TOTAL + 1))
-    if [[ "$2" -eq 0 ]]; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $1"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $1"
-        [[ -n "${3:-}" ]] && echo -e "       ${3}"
-    fi
-}
-
 GI_DIR="$(mktemp -d)"
 
 # (a) Creating the decision log creates a .gitignore beside it whose only rule
@@ -11688,6 +11726,285 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1108: a line continuation inside an output redirection ---${NC}"
+# =========================================================================
+#
+# bash removes `\`+newline before it tokenizes, so an output redirection can be
+# split across lines at any point of the operator:
+#
+#     echo hi>\            ->  echo hi><main>/evil.sh      (writes the file)
+#     <main>/evil.sh
+#     echo hi>\            ->  echo hi>&<main>/evil.sh      (writes the file)
+#     &<main>/evil.sh
+#     echo hi >\           ->  echo hi ><main>/evil.sh      (already denied)
+#     <main>/evil.sh
+#
+# qsplit() already joined the two lines, but the joined text is then an
+# operator glued to the word before it (`hi><main>/evil.sh`, #935) or an
+# `>&word` operator (#943), and the head of a `$( ... )` (subst_heads()) was
+# never joined at all — so no scan claimed the operand and a write into the
+# main checkout allowed. extract_write_targets() now rewrites each such
+# continuation to its same-line spelling in the raw buffer, before any of its
+# text paths (qsplit, subst_heads, subst_inner, a process substitution body)
+# reads it. Only extract_write_targets() asks for that: the other qsplit()
+# consumers and the ml_segment() parsers are unchanged.
+#
+# The deny rows are the two from the issue, for `>`, `>>` and `>&`, attached
+# (the operator glued to the word before it) and spaced, and each names the
+# real path. The controls at the end pin what must NOT change: descriptor
+# duplications and closes written across a continuation, the `2>&word`
+# redirect bash refuses at run time, the operator stacks bash refuses to
+# parse, a continuation inside quotes, a comment or a heredoc body, and a line
+# continuation elsewhere in the command.
+read -r WTC1108_MAIN WTC1108_WT <<< "$(make_wt_confinement_repo)"
+_C1108=$'\\\n'                  # a line continuation: a backslash, then a newline
+_TB1108=$'\t'                    # a TAB
+_NL1108=$'\n'                    # a plain newline (a real line break)
+_T1108="worktree-write-confinement"
+_E1108="$WTC1108_MAIN/evil.sh"
+_E2_1108="$WTC1108_MAIN/evil2.sh"
+
+# ---- (a) bash really parses and runs the rows: the denies below guard an
+# ---- executable shape, not text the shell rejects.
+assert_shell_accepts "#1108: bash parses 'echo hi>\' + newline + <main>/evil.sh" \
+    "echo hi>${_C1108}$_E1108"
+assert_shell_accepts "#1108: bash parses 'echo hi>\' + newline + '&' + <main>/evil.sh" \
+    "echo hi>${_C1108}&$_E1108"
+assert_shell_accepts "#1108: bash parses 'echo hi>\' + newline + '>' + <main>/evil.sh" \
+    "echo hi>${_C1108}>$_E1108"
+assert_shell_accepts "#1108: bash parses a quoted command substitution: 'echo hi>\' + newline + <main>/evil.sh" \
+    "echo \"\$(echo hi>${_C1108}$_E1108)\""
+
+# ---- (b) The two rows from the issue, and the operator split at every
+# ---- point: attached (glued to the word before it) and spaced.
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>\' + newline + '>' + <main>/evil.sh (>>) denies naming real path" \
+    "echo hi>${_C1108}>$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>\' + newline + '&' + <main>/evil.sh (>&) denies naming real path" \
+    "echo hi>${_C1108}&$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>>\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi>>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi>&\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi>&${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a tab between '>' and the continuation denies naming real path" \
+    "echo hi>${_TB1108}${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a blank before the operand on the next line denies naming real path" \
+    "echo hi>${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>>\' + newline + blank + operand denies naming real path" \
+    "echo hi>>${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>&\' + newline + blank + operand denies naming real path" \
+    "echo hi>&${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>&\' + newline + blank + operand denies naming real path" \
+    "echo hi>&${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>' + continuation + '&' + blank + operand denies naming real path" \
+    "echo hi >${_C1108}& $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi >${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >\' + newline + '>' + <main>/evil.sh denies naming real path" \
+    "echo hi >${_C1108}>$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >\' + newline + '&' + <main>/evil.sh denies naming real path" \
+    "echo hi >${_C1108}&$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >>\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi >>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'echo hi >&\' + newline + <main>/evil.sh denies naming real path" \
+    "echo hi >&${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a blank between '>' and the continuation denies naming real path" \
+    "echo hi > ${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a blank before the operand on the next line (spaced operator) denies naming real path" \
+    "echo hi >${_C1108} $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+
+# ---- (c) Every place a redirection operand can sit, written across the
+# ---- continuation: a quoted operand, a same-command variable, a word that
+# ---- merely ends in a digit (not an fd number), another command context.
+assert_deny_tag_target "write-confinement (#1108): quoted operand after the continuation denies naming real path" \
+    "echo hi>${_C1108}\"$_E1108\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): same-command variable as the operand denies naming real path" \
+    "F=\"$_E1108\"; echo hi>${_C1108}\"\$F\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a variable word glued to the operator denies naming real path" \
+    "E=hi; echo \$E>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a word ending in a digit glued to '>' is not an fd number and denies naming real path" \
+    "echo hi foo2>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a quoted word glued to '>' denies naming real path" \
+    "echo \"hi\">${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a subshell output redirected across the continuation denies naming real path" \
+    "(echo hi)>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a brace group output redirected across the continuation denies naming real path" \
+    "{ echo hi; }>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): the last stage of a pipeline redirected across the continuation denies naming real path" \
+    "echo hi | cat>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): 'sudo tee' output redirected across the continuation denies naming real path" \
+    "echo x | sudo tee>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): after 'cd /tmp' an absolute target across the continuation denies naming real path" \
+    "cd /tmp; echo hi>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): after 'cd <main>' a relative target across the continuation denies naming <main>/x" \
+    "cd $WTC1108_MAIN; echo hi>${_C1108}x" "$WTC1108_WT" "$_T1108" "$WTC1108_MAIN/x"
+assert_deny_tag_target "write-confinement (#1108): issued from the main checkout itself, a relative target across the continuation denies naming <main>/x" \
+    "echo hi>${_C1108}x" "$WTC1108_MAIN" "$_T1108" "$WTC1108_MAIN/x"
+assert_deny_tag_target "write-confinement (#1108): two continuations in a row before the operand deny naming real path" \
+    "echo hi>${_C1108}${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>' + continuation + '>' + continuation + operand (>>) denies naming real path" \
+    "echo hi>${_C1108}>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a second write later in the command does not hide the first naming <main>/evil.sh" \
+    "echo hi>${_C1108}$_E1108; echo hi >${_C1108}$_E2_1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a second redirection after the operand does not hide the first naming <main>/evil.sh" \
+    "echo hi>${_C1108}$_E1108 >${_C1108}$_E2_1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a worktree write followed by a redirected continuation names <main>/evil2.sh" \
+    "echo hi > $WTC1108_WT/ok.txt >${_C1108}$_E2_1108" "$WTC1108_WT" "$_T1108" "$_E2_1108"
+assert_deny_tag_target "write-confinement (#1108): '2>' + continuation + operand denies naming real path" \
+    "echo hi 2>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '&>' + continuation + operand denies naming real path" \
+    "echo hi &>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+
+# ---- (d) A command substitution is executed whatever quotes it: the same
+# ---- redirection inside one denies too. These reach the scan through
+# ---- subst_heads()/subst_inner(), which append raw text that a newline used
+# ---- to split.
+assert_deny_tag_target "write-confinement (#1108): a quoted command substitution, 'echo hi>\' + newline + <main>/evil.sh, denies naming real path" \
+    "echo \"\$(echo hi>${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a quoted command substitution, 'echo hi >\' + newline + <main>/evil.sh, denies naming real path" \
+    "echo \"\$(echo hi >${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): the command after ';' inside a quoted command substitution denies naming real path" \
+    "echo \"\$(x; echo hi>${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): the command after ';' inside a quoted command substitution, spaced operator, denies naming real path" \
+    "echo \"\$(x; echo hi >${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a backtick substitution with the redirection across the continuation denies naming real path" \
+    "echo \`echo hi>${_C1108}$_E1108 \`" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): an unquoted command substitution captured into a variable denies naming real path" \
+    "X=\$(cat /etc/hosts>${_C1108}$_E1108 ); echo \"\$X\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>' + continuation + '&' + operand inside a quoted command substitution denies naming real path" \
+    "echo \"\$(echo hi>${_C1108}&$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): '>&' + continuation + operand inside a quoted command substitution denies naming real path" \
+    "echo \"\$(echo hi>&${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): spaced '>' + continuation + '&' + operand inside a quoted command substitution denies naming real path" \
+    "echo \"\$(echo hi >${_C1108}&$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): an fd-prefixed redirection across the continuation inside a quoted command substitution denies naming real path" \
+    "echo \"\$(echo hi 2>${_C1108}$_E1108)\"" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): inside a process substitution body the redirection across the continuation denies naming real path" \
+    "echo hi > >(echo hi>${_C1108}$_E1108)" "$WTC1108_WT" "$_T1108" "$_E1108"
+
+# ---- (e) Controls: nothing here is a file write, and each keeps allowing.
+# ---- Descriptor duplications and closes written across a continuation.
+assert_shell_accepts "#1108: bash parses 'echo hi 2>\' + newline + '&1'" \
+    "echo hi 2>${_C1108}&1"
+assert_allow "write-confinement (#1108): '2>\' + newline + '&1' is a descriptor duplication and allows" \
+    "echo hi 2>${_C1108}&1" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '2>\' + newline + '&2' is a descriptor duplication and allows" \
+    "echo hi 2>${_C1108}&2" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>' + continuation + '&1' is a descriptor duplication and allows" \
+    "echo hi >${_C1108}&1" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>' + continuation + '&-' closes the descriptor and allows" \
+    "echo hi >${_C1108}&-" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '2>' + continuation + '&-' closes the descriptor and allows" \
+    "echo hi 2>${_C1108}&-" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>&' + continuation + '1' is a descriptor duplication and allows" \
+    "echo hi>&${_C1108}1" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>&' + continuation + '2-' moves a descriptor and allows" \
+    "echo hi>&${_C1108}2-" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>' + continuation + quoted '&\"1\"' is a descriptor duplication and allows" \
+    "echo hi >${_C1108}&\"1\"" "$WTC1108_WT"
+# `2>&word` with a word that is not a descriptor is refused by bash at run
+# time ("ambiguous redirect"), so it opens no file whichever way it is spelled.
+assert_shell_accepts "#1108: bash parses 'echo hi 2>\' + newline + '&<main>/evil.sh'" \
+    "echo hi 2>${_C1108}&$_E1108"
+assert_allow "write-confinement (#1108): '2>' + continuation + '&' + <main>/evil.sh is an ambiguous redirect and allows" \
+    "echo hi 2>${_C1108}&$_E1108" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '2>&' + continuation + <main>/evil.sh is an ambiguous redirect and allows" \
+    "echo hi 2>&${_C1108}$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '2>' + blank + continuation + '&' + <main>/evil.sh" \
+    "echo hi 2> ${_C1108}&$_E1108"
+assert_allow "write-confinement (#1108): '2>' + blank + continuation + '&' + <main>/evil.sh is a syntax error and allows" \
+    "echo hi 2> ${_C1108}&$_E1108" "$WTC1108_WT"
+# Operator stacks bash refuses to parse: nothing runs.
+assert_shell_rejects "#1108: bash rejects '>' + continuation + '>>' + operand" \
+    "echo hi >${_C1108}>>$_E1108"
+assert_allow "write-confinement (#1108): '>' + continuation + '>>' + operand is a syntax error and allows" \
+    "echo hi >${_C1108}>>$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>' + continuation + '>&' + operand" \
+    "echo hi >${_C1108}>&$_E1108"
+assert_allow "write-confinement (#1108): '>' + continuation + '>&' + operand is a syntax error and allows" \
+    "echo hi >${_C1108}>&$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>>&' + operand" \
+    "echo hi >>&${_C1108}$_E1108"
+assert_allow "write-confinement (#1108): '>>&' + continuation + operand is a syntax error and allows" \
+    "echo hi >>&${_C1108}$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>>' + continuation + '&' + operand" \
+    "echo hi >>${_C1108}&$_E1108"
+assert_allow "write-confinement (#1108): '>>' + continuation + '&' + operand is a syntax error and allows" \
+    "echo hi >>${_C1108}&$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>' + blank + continuation + '&' + operand" \
+    "echo hi > ${_C1108}&$_E1108"
+assert_allow "write-confinement (#1108): '>' + blank + continuation + '&' + operand is a syntax error and allows" \
+    "echo hi > ${_C1108}&$_E1108" "$WTC1108_WT"
+assert_shell_rejects "#1108: bash rejects '>' + continuation + blank + '&' + operand" \
+    "echo hi >${_C1108} &$_E1108"
+assert_allow "write-confinement (#1108): '>' + continuation + blank + '&' + operand is a syntax error and allows" \
+    "echo hi >${_C1108} &$_E1108" "$WTC1108_WT"
+# A continuation inside quotes is literal text (inside double quotes bash keeps
+# both bytes), inside a comment the next line is its own command, and a heredoc
+# body is data.
+assert_allow "write-confinement (#1108): a continuation inside a double-quoted argument is literal and a worktree write allows" \
+    "echo \"a>${_C1108}b\" > $WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a continuation inside a double-quoted argument carrying a substitution is literal and allows" \
+    "echo \"a>${_C1108}&b \$(echo x)\" > $WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a quoted argument with a continuation does not turn the text after it into an operator" \
+    "echo \"a>${_C1108}b\"; cat $WTC1108_MAIN/input.txt > $WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): inert quoted text ending in '>' + continuation allows" \
+    "echo \"x>${_C1108}y\"" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a comment ending in '>' + continuation allows (the next line is its own command)" \
+    "echo A # >${_C1108}$_E1108" "$WTC1108_WT"
+# A substitution earlier in the command makes the comment stripper keep the
+# rest of the line, so the comment text does reach this scan: a `>` inside it
+# is not an operator and is not rewritten into one.
+assert_allow "write-confinement (#1108): a glued '>' + continuation inside a comment after a substitution allows" \
+    "echo \"\$(echo ok)\" # hi>${_C1108}$_E1108" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>&' + continuation inside a comment after a substitution allows" \
+    "echo \"\$(echo ok)\" # >&${_C1108}$_E1108" "$WTC1108_WT"
+# Two apostrophes in earlier comments pair across their newlines in qsplit()'s
+# view, so the comment state must not survive the span it copies verbatim.
+assert_deny_tag_target "write-confinement (#1108): apostrophes in two earlier comments do not keep a comment open: '>' + continuation still denies naming real path" \
+    ": \"\$(pwd)\" # it's${_NL1108}: # a's${_NL1108}echo hi>${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a quoted hash is not a comment: '>' + continuation still denies naming real path" \
+    "echo \"a #b\">${_C1108}$_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_allow "write-confinement (#1108): a heredoc body line ending in '>' + continuation is data and allows" \
+    "cat <<'EOF' > $WTC1108_WT/note.txt${_C1108}body >${_C1108}EOF" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): an escaped '>' before a continuation is a literal and allows" \
+    "echo x \\>${_C1108}$_E1108" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a continuation inside single quotes is literal and allows" \
+    "echo 'a>${_C1108}b'" "$WTC1108_WT"
+# A write that stays inside the acting worktree, or outside the repository.
+assert_allow "write-confinement (#1108): '>' + continuation + a worktree path allows" \
+    "echo hi>${_C1108}$WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): 'hi>' + continuation + '&' + a worktree path allows" \
+    "echo hi>${_C1108}&$WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>' + continuation + an absolute /tmp path allows" \
+    "echo hi>${_C1108}/tmp/loom-1108-scratch.txt" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): a process substitution after a continuation allows" \
+    "echo hi >${_C1108}>(cat)" "$WTC1108_WT"
+assert_allow "write-confinement (#1108): '>>(cmd)' formed across a continuation is a process substitution and allows" \
+    "echo hi >${_C1108}>(cat)" "$WTC1108_WT"
+
+# ---- (f) A line continuation elsewhere in the command keeps its verdict.
+assert_deny_tag_target "write-confinement (#1108): a continuation before the command word keeps denying naming real path" \
+    "${_C1108}echo hi > $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a continuation between arguments keeps denying naming real path" \
+    "echo hi the${_C1108}re > $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_deny_tag_target "write-confinement (#1108): a continuation inside a quoted argument keeps denying the real write naming real path" \
+    "echo \"a${_C1108}b\" > $_E1108" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_allow "write-confinement (#1108): a continuation inside a quoted argument, worktree write, keeps allowing" \
+    "echo \"a${_C1108}b\" > $WTC1108_WT/ok.txt" "$WTC1108_WT"
+assert_deny_tag_target "write-confinement (#1108): a cp destination joined by a continuation into <main> keeps denying naming real path" \
+    "cp /tmp/src.txt $WTC1108_MAIN/${_C1108}evil.sh" "$WTC1108_WT" "$_T1108" "$_E1108"
+assert_allow "write-confinement (#1108): a cp destination joined by a continuation inside the worktree keeps allowing" \
+    "cp $WTC1108_MAIN/input.txt $WTC1108_WT/out${_C1108}put.txt" "$WTC1108_WT"
+assert_deny_tag_target "write-confinement (#1108): a trailing continuation after a real write keeps denying naming real path" \
+    "echo hi > $_E1108${_C1108}" "$WTC1108_WT" "$_T1108" "$_E1108"
+
+rm -rf "$WTC1108_MAIN"
+unset _C1108 _TB1108 _NL1108 _T1108 _E1108 _E2_1108 WTC1108_MAIN WTC1108_WT
+echo ""
+
+# =========================================================================
 # #914 — AWS IAM deletion requires confirmation, including with the cloud toggle off.
 # =========================================================================
 assert_ask "#914: aws iam delete-user asks (not a hard deny)" \
@@ -11812,6 +12129,343 @@ for _914_row in "${_914_log_expect[@]}"; do
         echo -e "       Got: ${_914_got:-<no record>}"
     fi
 done
+echo ""
+
+# =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: unrecognized heredoc openers (#1023) ---${NC}"
+# =========================================================================
+#
+# `cat <<3`, `cat <<EOF.x` and `cat <<\EOF` are real heredoc openers, but
+# heredoc_delim_at() read the delimiter as a bare `[A-Za-z0-9_]+` word: a bare
+# digit word was refused as a likely arithmetic shift, `EOF.x` was truncated to
+# `EOF` (no line equals that, so the block read as unterminated), and `\EOF`
+# yielded no word at all. No body was masked, so a double quote in the body
+# opened a span that swallowed the real write after the terminator:
+#
+#     cat <<3
+#     x "
+#     3
+#     cp /tmp/src.txt <main>/e.sh; echo '"'
+#
+# bash runs the cp, and the guard ALLOWed it, while the same command with a
+# plain `<<EOF` opener denied. The delimiter is now read as one complete shell
+# word (quote removal, punctuation and a leading digit included), and a `<<`
+# inside arithmetic context is a left shift, never an opener.
+#
+# Every command is issued from the managed worktree's cwd. <main> is the
+# primary checkout and <wt> the worktree itself; only the destination changes
+# between an allow row and its deny twin.
+read -r WTC1023_MAIN WTC1023_WT <<< "$(make_wt_confinement_repo)"
+WTC1023_MAIN_PHYS="$(cd "$WTC1023_MAIN" && pwd -P)"
+
+# The reported shape: the heredoc, then the write and the quote that balances
+# the one in the body.
+_WTC1023_CLOSE="echo \"'\""   # -> echo '"'
+_wtc1023_cmd() { # OPENER BODY TERMINATOR DEST -> command text
+    printf '%s\n%s\n%s\ncp /tmp/src.txt %s; %s' "$1" "$2" "$3" "$4" "$_WTC1023_CLOSE"
+}
+
+# _wtc1023_check DESCRIPTION CMD deny|allow [TARGET] -- run from the worktree
+# cwd. A deny must be the plain containment decision: the decision-log tag is
+# `worktree-write-confinement` and the reason names TARGET (as written, or its
+# symlink-resolved form, which macOS reports). An allow must be no decision.
+_wtc1023_check() {
+    local description="$1" cmd="$2" want="$3" target="${4:-}"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$WTC1023_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$logdir"
+    if [[ "$want" == "allow" ]]; then
+        if [[ -z "$decision" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $description"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: $description"
+            echo -e "       Command: $cmd"
+            echo -e "       Expected: allow (no decision)"
+            echo -e "       Got: $decision / tag '$tag' / $reason"
+        fi
+        return 0
+    fi
+    local target_phys="${target/#$WTC1023_MAIN/$WTC1023_MAIN_PHYS}"
+    if [[ "$decision" == "deny" && "$tag" == "worktree-write-confinement" ]] && \
+       { [[ "$reason" == *"write to '$target'"* ]] || [[ "$reason" == *"write to '$target_phys'"* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny / tag 'worktree-write-confinement' / reason naming '$target'"
+        echo -e "       Got: '$decision' / tag '$tag' / $reason"
+    fi
+}
+
+# ---- The reported shape, per delimiter spelling: the write after the body
+# ---- denies naming its target, and the same heredoc with a worktree-local
+# ---- write allows. bash parses every one of these, so each deny guards a
+# ---- write that really executes.
+_WTC1023_OPENERS=(
+    "digit delimiter|cat <<3|3"
+    "punctuation delimiter|cat <<EOF.x|EOF.x"
+    "backslash-quoted delimiter|cat <<\\EOF|EOF"
+    "partly quoted delimiter|cat <<E\"O\"F|EOF"
+    "slash in the delimiter|cat <<x/y|x/y"
+    "dash form with a digit delimiter|cat <<-3|3"
+    "spaced digit delimiter|cat << 3|3"
+    "bare word delimiter (control)|cat <<EOF|EOF"
+)
+for _wtc1023_row in "${_WTC1023_OPENERS[@]}"; do
+    _wtc1023_label="${_wtc1023_row%%|*}"
+    _wtc1023_rest="${_wtc1023_row#*|}"
+    _wtc1023_opener="${_wtc1023_rest%%|*}"
+    _wtc1023_term="${_wtc1023_rest##*|}"
+    _wtc1023_cmd="$(_wtc1023_cmd "$_wtc1023_opener" 'x "' "$_wtc1023_term" "$WTC1023_MAIN/e.sh")"
+    assert_shell_accepts "#1023: bash parses the reported shape with a $_wtc1023_label, so the deny guards a real write" \
+        "$_wtc1023_cmd"
+    _wtc1023_check "#1023: a quote in the body of a $_wtc1023_label heredoc no longer hides the write after it" \
+        "$_wtc1023_cmd" deny "$WTC1023_MAIN/e.sh"
+    _wtc1023_check "#1023: the same $_wtc1023_label heredoc with a worktree-local write allows" \
+        "$(_wtc1023_cmd "$_wtc1023_opener" 'x "' "$_wtc1023_term" "$WTC1023_WT/f")" allow
+done
+
+# ---- Recognizing the opener also removes a false deny: a write idiom on a
+# ---- BODY line is data for `cat`, and bash never runs it.
+for _wtc1023_row in "digit delimiter|cat <<3|3" \
+                    "punctuation delimiter|cat <<EOF.x|EOF.x" \
+                    "backslash-quoted delimiter|cat <<\\EOF|EOF" \
+                    "bare word delimiter (control)|cat <<EOF|EOF"; do
+    _wtc1023_label="${_wtc1023_row%%|*}"
+    _wtc1023_rest="${_wtc1023_row#*|}"
+    _wtc1023_opener="${_wtc1023_rest%%|*}"
+    _wtc1023_term="${_wtc1023_rest##*|}"
+    _wtc1023_check "#1023: a write on a body line of a $_wtc1023_label heredoc is inert data and allows" \
+        "$(printf '%s\ncp /tmp/src.txt %s/e.sh\n%s' "$_wtc1023_opener" "$WTC1023_MAIN" "$_wtc1023_term")" allow
+    # Without the quote nothing swallows the write; this denied before the fix
+    # and must keep denying.
+    _wtc1023_check "#1023: a $_wtc1023_label heredoc whose body carries no quote never hid the write" \
+        "$(_wtc1023_cmd "$_wtc1023_opener" 'x' "$_wtc1023_term" "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+done
+
+# ---- A `<<` inside arithmetic context is a left shift, never an opener. The
+# ---- digit rule used to be a guess (any bare digit word was refused); the
+# ---- context now decides, and the destination alone decides the verdict.
+for _wtc1023_shift in 'n=$(( 1 << 3 ))' '(( n = 1 << 3 ))' 'echo $[ 1 << 3 ]'; do
+    _wtc1023_check "#1023: '$_wtc1023_shift' then cp into the worktree allows" \
+        "$_wtc1023_shift; cp /tmp/src.txt $WTC1023_WT/f" allow
+    _wtc1023_check "#1023: '$_wtc1023_shift' then cp into the main checkout denies" \
+        "$_wtc1023_shift; cp /tmp/src.txt $WTC1023_MAIN/f" deny "$WTC1023_MAIN/f"
+done
+
+# SAFETY FLOOR (#5087, the reason the digit rule existed): the write sits
+# between the shift and a line equal to its operand. Reading the shift as an
+# opener would mask the write -- a line bash really executes.
+for _wtc1023_row in 'n=$(( 1 << 3 ))|3' \
+                    '(( n = 1 << 3 ))|3' \
+                    'echo $[ 1 << 3 ]|3' \
+                    'echo $(( x << n ))|n' \
+                    'echo $(( x << EOF ))|EOF'; do
+    _wtc1023_shift="${_wtc1023_row%%|*}"
+    _wtc1023_operand="${_wtc1023_row##*|}"
+    _wtc1023_check "#1023 safety: '$_wtc1023_shift' is not an opener, so a '$_wtc1023_operand' line does not mask the write before it" \
+        "$(printf '%s\ncp /tmp/src.txt %s/e.sh\n%s' "$_wtc1023_shift" "$WTC1023_MAIN" "$_wtc1023_operand")" \
+        deny "$WTC1023_MAIN/e.sh"
+done
+
+# The arithmetic expression closes on the opener line, so a `<<` after it is a
+# real heredoc again.
+_wtc1023_check "#1023: a digit heredoc after a closed arithmetic expression is still an opener" \
+    "$(_wtc1023_cmd 'echo $(( 1 << 3 )); cat <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a digit heredoc operand after a closed arithmetic expression is still an opener" \
+    "$(_wtc1023_cmd 'echo $(( 1 << 3 )) <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+
+# ---- The delimiter's quoted status reaches the body classifier. A line that
+# ---- carries a command substitution is live in an expanded body and inert in
+# ---- an unexpanded one, so it is masked only when the delimiter was quoted.
+_WTC1023_LIVE="X=\$(true); cp /tmp/src.txt $WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a backslash-quoted delimiter makes a live-looking body line inert" \
+    "$(printf 'cat <<\\EOF\n%s\nEOF' "$_WTC1023_LIVE")" allow
+_wtc1023_check "#1023: a quoted digit delimiter (<<'3') makes a live-looking body line inert" \
+    "$(printf "cat <<'3'\n%s\n3" "$_WTC1023_LIVE")" allow
+_wtc1023_check "#1023: a bare digit delimiter (<<3) keeps a live body line visible to the scan" \
+    "$(printf 'cat <<3\n%s\n3' "$_WTC1023_LIVE")" deny "$WTC1023_MAIN/e.sh"
+
+# ---- Masking still needs a CLOSED block: an opener whose terminator never
+# ---- appears masks nothing, and the write stays visible (fail safe).
+_wtc1023_check "#1023: an opener whose own terminator never appears masks nothing" \
+    "$(_wtc1023_cmd 'cat <<EOF.x' 'x' EOF "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+
+# ---- Arithmetic and quote context is carried from one line to the next
+# ---- (_hd_walk). Text on an EARLIER line that merely looks like arithmetic
+# ---- -- a `((` inside quotes or a comment -- must not stop a real digit
+# ---- heredoc on a later line from being masked. Every command here is that
+# ---- earlier line followed by the reported four lines.
+_WTC1023_SQ="'"
+for _wtc1023_prefix in \
+    'echo "$(( 1 << 3 ))"' \
+    'echo "(( not arithmetic"' \
+    "echo '(( in single quotes'" \
+    'echo hi # (( note' \
+    '(( n = 1 ))' \
+    'for (( i = 0; i < 3; i++ )); do echo "$i"; done' \
+    'echo $((echo hi); echo there)' \
+    "$(printf 'X=$(echo one;\necho two)')" \
+    "$(printf 'gh issue create --title t --body "$(cat <<%sEOF%s\ntext\nEOF\n)"' "$_WTC1023_SQ" "$_WTC1023_SQ")"; do
+    _wtc1023_check "#1023: a digit heredoc still masks after the line: ${_wtc1023_prefix//$'\n'/ ; }" \
+        "$(printf '%s\n%s' "$_wtc1023_prefix" "$(_wtc1023_cmd 'cat <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")")" \
+        deny "$WTC1023_MAIN/e.sh"
+done
+
+# A shift on a CONTINUATION line of an arithmetic expression is still a
+# shift, so the write before the operand line stays visible.
+_wtc1023_check "#1023 safety: a digit shift on a continuation line is not an opener" \
+    "$(printf 'echo $(( 1 +\n(2 << 3) ))\ncp /tmp/src.txt %s/e.sh\n3' "$WTC1023_MAIN")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023 safety: a word shift on a continuation line is not an opener" \
+    "$(printf 'echo $(( 1 +\n(2 << EOF) ))\ncp /tmp/src.txt %s/e.sh\nEOF' "$WTC1023_MAIN")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023 safety: a digit shift after a backslash continuation is not an opener" \
+    "$(printf 'echo $(( 1 \\\n<< 3 ))\ncp /tmp/src.txt %s/e.sh\n3' "$WTC1023_MAIN")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a shift on a continuation line then cp into the worktree allows" \
+    "$(printf 'echo $(( 1 +\n(2 << 3) ))\ncp /tmp/src.txt %s/f' "$WTC1023_WT")" allow
+
+# ---- A bare digit word inside a quote is not an operator: it opens nothing,
+# ---- so it cannot mask the write before a later line that equals it.
+_wtc1023_check "#1023: a digit shift inside a quoted program is not an opener and masks nothing" \
+    "$(printf 'python3 -c "print(1 << 3)" <<%sPY%s\nx "\nPY\ncp /tmp/src.txt %s/e.sh\n3' \
+        "$_WTC1023_SQ" "$_WTC1023_SQ" "$WTC1023_MAIN")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a digit shift in a quoted let argument is not an opener and masks nothing" \
+    "$(printf 'let "x = 1 << 3"\ncp /tmp/src.txt %s/e.sh\n3' "$WTC1023_MAIN")" deny "$WTC1023_MAIN/e.sh"
+
+# ---- A command substitution or a backquote span is a context of its own,
+# ---- so the openers inside one are read there exactly as at top level.
+_wtc1023_check "#1023: a digit heredoc inside a quoted command substitution no longer hides the write" \
+    "$(printf 'X="$(cat <<3\nx "\n3\n)"; cp /tmp/src.txt %s/e.sh; %s' "$WTC1023_MAIN" "$_WTC1023_CLOSE")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a backslash-quoted heredoc inside an unquoted command substitution no longer hides the write" \
+    "$(printf 'X=$(cat <<\\EOF\nx "\nEOF\n); cp /tmp/src.txt %s/e.sh; %s' "$WTC1023_MAIN" "$_WTC1023_CLOSE")" \
+    deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1023: a quoted (( inside a substitution on the opener line does not stop the masking" \
+    "$(_wtc1023_cmd 'echo "$(x "((" y)" <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
+
+# Probe the production reader directly. Each line before the last establishes
+# shell context. The last << on the final line is the candidate under test.
+_wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1023_read() { # description, input, expected delimiter, expected quote flag
+    local actual expected="$3|$4" status=0
+    actual=$(printf '%s\n' "$2" | awk "$_wtc1023_reader"'
+        NR > 1 { _hd_line_end(line) }
+        { line = $0; _hd_line_begin() }
+        END {
+            p = 0
+            while ((off = index(substr(line, p + 1), "<<"))) p += off
+            delim = heredoc_delim_at(line, p)
+            print delim "|" HEREDOC_DELIM_QUOTED
+        }') || status=$?
+    [[ "$actual" == "$expected" ]] || status=1
+    gi_assert "#1023 reader: $1" "$status" "Expected [$expected], got [$actual]"
+}
+
+_wtc1023_read 'shift in an indexed assignment' 'values[1 << 3 ]=yes' '' 0
+_wtc1023_read 'shift in a parameter subscript' 'echo "${values[1 << 3 ]}"' '' 0
+_wtc1023_read 'shift in a compound assignment' 'values=( [1 << 3 ]=yes )' '' 0
+_wtc1023_read 'bracket in a command argument' 'echo values[1 << 3 ]=yes' 3 0
+_wtc1023_read 'comment at a word boundary' 'echo ok # <<3' '' 0
+_wtc1023_read 'escaped less-than' 'echo \<<3' '' 0
+_wtc1023_read 'heredoc after a comment line' $'echo ok # <<3\ncat <<END' END 0
+_wtc1023_read 'heredoc in a substitution inside arithmetic' 'n=$(( $(cat <<EOF' EOF 0
+_wtc1023_read 'shift after the substitution closes' $'n=$(( $(cat <<EOF\n1\nEOF\n) << 3 ))' '' 0
+_wtc1023_read 'nested grouping across lines stays in the substitution' $'n=$(( $( (:\n); cat <<EOF' EOF 0
+_wtc1023_read 'backquote inside bracket arithmetic' 'n=$[ `cat <<EOF' EOF 0
+_wtc1023_read 'shift after a backquote closes' 'n=$[ `printf 1` << 3 ]' '' 0
+_wtc1023_read 'literal command substitution' 'cat <<$(printf tag)' '$(printf tag)' 0
+_wtc1023_read 'literal substitution in a larger word' 'cat <<pre$(printf tag)post' 'pre$(printf tag)post' 0
+_wtc1023_read 'unclosed command substitution' 'cat <<pre$(printf tag' '' 0
+_wtc1023_read 'ANSI-C quoted word' "cat <<\$'TAG'" TAG 1
+_wtc1023_read 'unsupported ANSI-C escape' "cat <<E\$'N\\x44'" '' 0
+_wtc1023_read 'continued delimiter' 'cat <<E\' '' 0
+_wtc1023_read 'backslash before an ordinary byte in double quotes' 'cat <<"E\q"' 'E\q' 1
+_wtc1023_read 'quoted numeric word' "cat <<'3'" 3 1
+
+_wtc1023_read 'hash glued to a substitution stays in the word' 'echo $(printf hi)#tag <<3' 3 0
+_wtc1023_read 'hash glued to a brace stays in the word' 'echo x{#tag <<3' 3 0
+_wtc1023_read 'command argument after line continuation' $'echo \\\nvalues[1 << 3 ]=yes' 3 0
+_wtc1023_read 'array assignment after continued assignment prefix' $'X= \\\nvalues[1 << 3 ]=yes' '' 0
+_wtc1023_read 'process substitution in a delimiter' 'cat <<pre<(printf tag)' 'pre<(printf tag)' 0
+_wtc1023_read 'complex substitution in a delimiter' "cat <<pre\$(printf 'a b')" '' 0
+_wtc1023_read 'backslash before a backquote in double quotes' 'cat <<"E\`"' 'E`' 1
+
+# Review round 3: quote state of the operator, subshell-first substitutions,
+# and an escaped apostrophe in an earlier ANSI-C quoted argument.
+_wtc1023_read 'backslash spelling inside single quotes is text' "echo '<<\\EOF text'" '' 0
+_wtc1023_read 'quoted spelling inside double quotes is text' 'echo "<<'"'"'EOF'"'"' text"' '' 0
+_wtc1023_read 'backslash opener inside a quoted substitution is real' 'echo "$(cat <<\EOF' EOF 1
+_wtc1023_read 'quoted opener inside a quoted substitution is real' "echo \"\$(cat <<'EOF'" EOF 1
+_wtc1023_read 'substitution starting with a subshell keeps its heredoc' 'echo $((echo first); cat <<EOF' EOF 0
+_wtc1023_read 'arithmetic with grouping stays arithmetic' 'echo $(( (1+2) << 3 ))' '' 0
+_wtc1023_read 'ANSI-C escaped apostrophe keeps quote state' "$(printf 'echo $%sit\\%ss%s\ncat <<3' "'" "'" "'")" 3 0
+
+_wtc1023_read 'multiline subshell first in a command substitution' $'printf %s "$((printf hello\n); cat <<END' END 0
+_wtc1023_read 'multiline subshell first in a standalone group' $'((printf hello\n); cat <<END' END 0
+_wtc1023_read 'punctuation-led word in quoted text' 'echo "literal <<.tag text"' '' 0
+_wtc1023_read 'punctuation inside a word in quoted text' "echo 'literal <<END.tag text'" '' 0
+_wtc1023_read 'punctuated delimiter inside a quoted substitution' 'echo "$(cat <<.tag' .tag 0
+
+# Compare the full text from both maskers, including the opener and terminator.
+_wtc1023_masks() { # description, input, expected masked input
+    local status=0
+    printf '%s\n' "$2" | WTC_EXPECTED="$3" awk "$_wtc1023_reader"'
+        { s = s (NR > 1 ? "\n" : "") $0 }
+        END {
+            generic = mask_heredoc_bodies(s)
+            selective = mask_heredoc_bodies_selective(s, 1, s)
+            exit !(generic == ENVIRON["WTC_EXPECTED"] && selective == ENVIRON["WTC_EXPECTED"])
+        }' || status=$?
+    gi_assert "#1023 masking: $1" "$status" "Expected both maskers to produce [$3]"
+}
+_wtc1023_input=$'printf %s "$((printf hello\n); cat <<END\nthere\nEND\n)"'
+_wtc1023_masks 'heredoc in a multiline command substitution' "$_wtc1023_input" \
+    "${_wtc1023_input/there/$'\027\027\027\027\027'}"
+_wtc1023_input=$'((printf hello\n); cat <<END\nthere\nEND\n)'
+_wtc1023_masks 'heredoc in a multiline standalone group' "$_wtc1023_input" \
+    "${_wtc1023_input/there/$'\027\027\027\027\027'}"
+_wtc1023_input=$'((cat <<END\nhello\nEND\n); printf there)'
+_wtc1023_masks 'heredoc before the inner subshell closes' "$_wtc1023_input" \
+    "${_wtc1023_input/hello/$'\027\027\027\027\027'}"
+_wtc1023_input=$'echo $((\n(1 << 3) + 2\n))\nprintf three\n3'
+_wtc1023_masks 'shift before a multiline arithmetic closer' "$_wtc1023_input" "$_wtc1023_input"
+_wtc1023_input=$'printf %s "$((1 << 3 )\\\n)"\nprintf three\n3'
+_wtc1023_masks 'backslash-newline joins arithmetic closers' "$_wtc1023_input" "$_wtc1023_input"
+_wtc1023_input=$'printf hi\n((printf "%s" "a\n))"; printf b\n); cat <<END\nthere\nEND\n)'
+_wtc1023_masks 'quoted parentheses on a continuation line are literal' "$_wtc1023_input" \
+    "${_wtc1023_input/there/$'\027\027\027\027\027'}"
+_wtc1023_input=$'echo "literal <<.tag text"\nprintf visible\n.tag'
+_wtc1023_masks 'punctuation in quoted text leaves the next lines visible' "$_wtc1023_input" "$_wtc1023_input"
+
+# On a whole input, mask just the line read by cat. Bash evaluates the
+# surrounding shift to 8. The line containing 3 must not terminate a heredoc.
+_wtc1023_expr=$'n=$(( $(cat <<EOF\n1\nEOF\n) << 3 ))\nprintf "%s\\n" "$n"\nexit 0\n3'
+_wtc1023_masked=$(printf '%s\n' "$_wtc1023_expr" | awk "$_wtc1023_reader"'
+    { input = input (NR > 1 ? "\n" : "") $0 }
+    END { print mask_heredoc_bodies(input) }')
+_wtc1023_expected=$'n=$(( $(cat <<EOF\n\027\nEOF\n) << 3 ))\nprintf "%s\\n" "$n"\nexit 0\n3'
+_wtc1023_ok=0
+[[ "$_wtc1023_masked" == "$_wtc1023_expected" && $(bash -c "$_wtc1023_expr") == 8 ]] || _wtc1023_ok=1
+gi_assert '#1023: mask the nested heredoc and resume outer arithmetic' "$_wtc1023_ok" "Got [$_wtc1023_masked]"
+
+# Clean up this section's temp repo/worktree.
+git -C "$WTC1023_MAIN" worktree remove --force "$WTC1023_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; then
+    rm -rf "$WTC1023_MAIN"
+fi
 echo ""
 
 }

@@ -11,8 +11,41 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-08
+
+- **PR #1196**: fix(guard): see an output redirection split by a line continuation in the write scan
+- **Issue #1135** (closed): Document recovery for GitHub Actions startup failures before jobs are created
+- **PR #1146**: docs: add runbook for Actions runs that fail before creating jobs
+- **Issue #1193** (closed): guard: when the closer of a non-arithmetic (( ends its line, bash run from a script file drops the first word of the next line it reads, so `echo cp … <primary>/x` runs the copy (found while fixing #1129)
+- **Issue #1074** (closed): guard: write-confinement allows `cd <worktree> -L; touch x` from outside the worktree (trailing cd option skipped)
+- **PR #1082**: fix(guard): read no cd option after the directory operand
+- **Issue #1023** (closed): guard: digit-delimited and other unrecognized heredoc openers hide the write after the body from worktree confinement (heredoc_delim_at)
+- **PR #1083**: fix(guard): read whole-word heredoc delimiters in the write guard
+- **Issue #880** (closed): Linked install mode: reference implementation (install.sh --host / --link)
+- **PR #884**: feat: add linked install mode (install.sh --host / --link) per INSTALLER-CONTRACT L1-L8
+- **Issue #1075** (closed): guard: quoted command word containing whitespace inverts quote parity in strip_datasink_literals (worktree confinement)
+- **PR #1104**: fix(guard): read the whole shell word before classifying a data sink
+- **Issue #1072** (closed): guard: primary-checkout mutation allows `cd <missing-dir>; git commit` (a failed cd leaves the shell in the primary checkout, the scan adopts the missing directory and drops the record)
+- **PR #1100**: fix(guard): deny primary-checkout mutations after a cd to a directory that is not there
+- **Issue #1163** (closed): guard: a literal 0x02 (STX) in a write target is reported as a space, so the denial names a file that does not exist (SPMASK not escaped)
+- **Issue #1141** (closed): check-main-clean.sh exits 3 on a registered .loom-wt-<n> worktree in the primary checkout; --quarantine then moves stray files yet still fails
+- **PR #1159**: fix: ignore Git-registered linked worktrees in check-main-clean.sh
+- **Issue #1157** (closed): Find what creates .loom-wt-<n> worktrees in the primary checkout root (follow-up to #1141)
+
 ### 2026-12-07
 
+- **Issue #906** (closed): Two guard test suites fail on a clean checkout of main when run locally on macOS
+- **PR #910**: test: isolate guard suites from HOME, git config and worktree state
+- **Issue #971** (closed): install: preserve literal dollar signs when migrating absolute SessionStart hook paths
+- **PR #1029**: fix(install): rewrite absolute SessionStart paths to variable form
+- **Issue #1140** (closed): Closed as not planned after reviewing the missing CI-run signal.
+- **Issue #1138** (closed): Closed as not planned after reviewing PR lease reattachment.
+- **Issue #1132** (closed): Closed as not planned after reviewing the Git version required by the merge-attribution tests.
+- **Issue #1093** (closed): Closed as not planned after reviewing arithmetic expansion handling in the guard.
+- **Issue #1091** (closed): Resolved incorrect scope and collision handling in the installed-surface version-bump checks.
+- **PR #1105**: fix: scope a commit's no-surface-change marker to the paths that commit changes
+- **Issue #1131** (closed): Closed as not planned after reviewing duplicate PreToolUse entries.
+- **Issue #769** (closed): Restored version headings in the changelog.
 - **PR #1130**: Parallelize the test runner and shard macOS CI.
 - **PR #1121**: Pin the optional Rust guard engine to `loom-guard` 0.1.1.
 - **PR #1117**: Add opt-in Rust and shadow guard modes and the installer flag.
@@ -21,6 +54,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-06
 
+- **PR #984**: docs: re-observe loom's installer-contract cells at a819d3f
+- **Issue #917** (closed): Fixed guard handling for tee commands with heredocs.
 - **PR #1067**: Record the Loom C9 runtime-log observation.
 - **Issue #816** (closed): Re-observe Loom's installer-contract cells.
 - **PR #1068**: Report failed scratch allocations in guard test fixtures.
@@ -363,24 +398,3 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **PR #594**: guard: port Loom read-only fast path pipelines, reserved extras, tiered config (#584)
 - **Issue #584** (closed): Guard: reconcile Loom read-only fast path and configuration precedence
 
-### 2026-10-08
-- **Issue #150** (closed): Guard-decision review: rm-scope-unresolved-var never got its own #3898 review, propose keep-flagged
-- **PR #592**: Guard: reconcile Loom write confinement and managed worktree rules (#582)
-- **PR #591**: Guard: port cargo clean scope while preserving tmpfs target-dir resolution
-- **Issue #583** (closed): Guard: port cargo clean scope while preserving tmpfs target-dir resolution
-- **Issue #582** (closed): Guard: reconcile Loom write confinement and managed worktree rules
-- **PR #588**: Guard: port rm-scope session scratch and same-command resolution (#581)
-- **PR #587**: Guard: port Loom --search/jq --arg masking and gh body @path denies (#580)
-- **Issue #581** (closed): Guard: reconcile Loom rm scope and session scratch allowances
-- **Issue #580** (closed): Guard: port Loom literal masking and gh body-file misuse checks
-
-### 2026-10-07
-- **PR #576**: fix(optimize-ci): cache false positives for version keys and shared matrix caches
-- **Issue #574** (closed): optimize-ci: false positives for version-keyed caches and matrix legs that share one cache
-- **PR #575**: optimize-ci: per-workflow run sampling with true totals and job spread
-- **Issue #573** (closed): optimize-ci: default run sample is far too small on busy repos, and bursty workflow_run workflows crowd it out
-- **PR #571**: feat(remote): per-session GitHub credentials via repo-remote attach (#565)
-- **PR #569**: optimize-ci: cover push-only default-branch workflows; measure overlap and heavy main suites
-- **Issue #566** (closed): optimize-ci: cover push-only default-branch workflows, and measure default-branch overlap and scheduled batching of heavy main suites
-- **PR #567**: feat(remote): optional SSM Session Manager transport for AWS
-- **Issue #564** (closed): repo-remote: optional SSM Session Manager transport (instance profile at launch, no inbound :22)
