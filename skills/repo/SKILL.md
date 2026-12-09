@@ -182,9 +182,17 @@ The hook only fires when Claude Code runs with `--dangerously-skip-permissions`
 ### Configuring per repo
 
 All toggles resolve: `REPO_*` env var (wins) → legacy `LOOM_*` env var →
-`guards.<key>` in `.claude/skills/repo/config.json` (wins) → legacy
-`.loom/config.json` → default. On/off values: `0`/`false`/`no` and
-`1`/`true`/`yes`.
+`guards.<key>` in the first of these config files that defines it →
+default:
+
+1. `.repo/config.json` — consumer-owned, and the only config home a linked
+   install has (`.claude/skills/repo` is a symlink into the shared version
+   tree there and carries no `config.json`); `install.sh` migrates a copy-mode
+   `config.json` into it.
+2. `.claude/skills/repo/config.json` — copy-mode's own home.
+3. `.loom/config.json` — legacy.
+
+On/off values: `0`/`false`/`no` and `1`/`true`/`yes`.
 
 | Toggle | Env var (wins) | Legacy env var | Config key | Default |
 |--------|----------------|----------------|------------|---------|
@@ -204,7 +212,7 @@ For the on-by-default guards only an explicit `false` disables — a missing key
 or malformed config keeps the guard on; the opt-in toggles are the inverse.
 
 ```json
-// .claude/skills/repo/config.json
+// .repo/config.json (or .claude/skills/repo/config.json in copy mode)
 { "guards": { "sqlDdl": false, "cloudCli": true, "forceScope": "protected" } }
 ```
 
