@@ -10012,6 +10012,8 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             prev = "x"
             continue
         } else if (c == SQ && q == "" && prev == "$") {
+            # prev is "$" only for a FREE dollar (see the end of the loop):
+            # the second byte of `$$` is the PID, so a quote after it is plain.
             q = "A"
         } else if (c == DQ || (c == SQ && q == "")) {
             q = (q == "") ? c : ""
@@ -10071,7 +10073,9 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
                 prefix = ""; start = j + 1
             }
         }
-        prev = c
+        # A dollar right after a free dollar pairs with it (`$$` is the PID),
+        # so it is not itself free: it cannot open an ANSI-C span.
+        prev = (c == "$" && prev == "$") ? "x" : c
     }
     HD_QUOTE = q
     HD_STK = stk
@@ -12229,7 +12233,7 @@ extract_write_targets() {
     # data -- unlike `$(` and backticks, which still expand inside double
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
+    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, fr, fk) {
         if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
         n = split(s, C, "")
         split("", kind)
@@ -12285,7 +12289,16 @@ extract_write_targets() {
             # Unquoted at current depth.
             if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
                 if (c == "$" && i < n && C[i + 1] == SQ) {
-                    qs[dep] = "A"; i += 2; continue
+                    # Only a FREE dollar opens an ANSI-C span: count the run of
+                    # dollars ending here, drop a leading escaped one, and
+                    # require an odd count (two dollars are the PID, and the
+                    # quote after them is plain).
+                    fr = 1
+                    for (fk = i - 1; fk >= 1 && C[fk] == "$"; fk--) fr++
+                    if (fr > 1 && bs_escaped(s, fk + 1)) fr--
+                    if (fr % 2 == 1) {
+                        qs[dep] = "A"; i += 2; continue
+                    }
                 }
                 if (c == SQ || c == DQ) {
                     qs[dep] = c; i++; continue

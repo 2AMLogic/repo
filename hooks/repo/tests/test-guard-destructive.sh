@@ -314,6 +314,20 @@ assert_ask() {
     fi
 }
 
+# print_labeled <label> <text>: one `       <label>: <text>` line, with each
+# further line of a multi-line <text> indented under it: run.sh's
+# print_failures drops the rest of a FAIL block at its first column-0 line.
+print_labeled() {
+    printf '       %s: %s\n' "$1" "$2" | sed '1!s/^/                /'
+}
+
+# print_raw <what> <text>: the captured bytes, escaped onto one indented line.
+# The length is a real byte count: ${#var} counts characters in a UTF-8 locale
+# (repo#1198), and wc -c reads to EOF, so this pipe has no early-exit reader.
+print_raw() {
+    printf '       Raw %s (%s bytes): %q\n' "$1" "$(printf %s "$2" | wc -c | tr -d ' ')" "$2"
+}
+
 # Assert the guard asks AND the ask reason matches an extended regex.
 assert_ask_reason_matches() {
     local description="$1"
@@ -322,20 +336,33 @@ assert_ask_reason_matches() {
     local cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "ask with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -347,20 +374,33 @@ assert_deny_reason_matches() {
     local cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: deny with reason matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "deny with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"deny\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -7602,19 +7642,32 @@ echo -e "${YELLOW}--- stash-scope recovery guidance (loom#6076, #6501, #5217, #5
 assert_ask_reason_lacks() {
     local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       ! echo "$reason" | grep -qE "$pattern"; then
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
+    if [[ "$decision_ok" -eq 1 ]] && ! grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason NOT matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "ask with reason NOT matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason matches the forbidden pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -12289,6 +12342,24 @@ _wtc1023_check "#1023: a backslash-quoted heredoc inside an unquoted command sub
 _wtc1023_check "#1023: a quoted (( inside a substitution on the opener line does not stop the masking" \
     "$(_wtc1023_cmd 'echo "$(x "((" y)" <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
 
+# #1224: only a FREE dollar opens an ANSI-C span. `$$` is the PID, so in
+# `X=$$'a\'b' <<3` the quotes are plain, `<<3` sits inside the span that the
+# quote after `b` opens, and the `cp` line runs.
+_wtc1224_sq="'"
+_wtc1224_cmd() { # ASSIGNMENT -> opener, a line holding one quote, the write, 3
+    printf '%s <<3\n%s\ncp /tmp/src.txt %s/e.sh\n3' "$1" "$_wtc1224_sq" "$WTC1023_MAIN"
+}
+_wtc1023_check "#1224: a PID dollar before the quote does not open an ANSI-C span in the heredoc reader" \
+    "$(_wtc1224_cmd 'X=$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1224: control: a free dollar opens the span, so <<3 is a real heredoc and its body never runs" \
+    "$(_wtc1224_cmd 'X=$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+_wtc1023_check "#1224: an escaped dollar before the quote keeps the quote plain" \
+    "$(_wtc1224_cmd 'X=\$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1224: control: three dollars end in a free one, which opens the span" \
+    "$(_wtc1224_cmd 'X=$$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+_wtc1023_check "#1224: control: an escaped dollar then a free one opens the span" \
+    "$(_wtc1224_cmd 'X=\$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+
 # Probe the production reader directly. Each line before the last establishes
 # shell context. The last << on the final line is the candidate under test.
 _wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
@@ -12345,6 +12416,9 @@ _wtc1023_read 'quoted opener inside a quoted substitution is real' "echo \"\$(ca
 _wtc1023_read 'substitution starting with a subshell keeps its heredoc' 'echo $((echo first); cat <<EOF' EOF 0
 _wtc1023_read 'arithmetic with grouping stays arithmetic' 'echo $(( (1+2) << 3 ))' '' 0
 _wtc1023_read 'ANSI-C escaped apostrophe keeps quote state' "$(printf 'echo $%sit\\%ss%s\ncat <<3' "'" "'" "'")" 3 0
+
+_wtc1023_read 'PID dollar before a quote is not ANSI-C' "$(printf 'X=$$%sa\\%sb%s <<3' "'" "'" "'")" '' 0
+_wtc1023_read 'free dollar before a quote is ANSI-C' "$(printf 'X=$%sa\\%sb%s <<3' "'" "'" "'")" 3 0
 
 _wtc1023_read 'multiline subshell first in a command substitution' $'printf %s "$((printf hello\n); cat <<END' END 0
 _wtc1023_read 'multiline subshell first in a standalone group' $'((printf hello\n); cat <<END' END 0
