@@ -12255,7 +12255,7 @@ _wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
 _wtc1023_escape=$(sed -n "/^_ESCAPE_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
 _wtc1023_read() { # description, input, expected delimiter, expected quote flag
     local actual expected="$3|$4" status=0
-    actual=$(printf '%s\n' "$2" | awk "$_wtc1023_reader"'
+    actual=$(printf '%s\n' "$2" | awk "$_wtc1023_escape$_wtc1023_reader"'
         NR > 1 { _hd_line_end(line) }
         { line = $0; _hd_line_begin() }
         END {
@@ -12347,7 +12347,7 @@ _wtc1023_masks 'punctuation in quoted text leaves the next lines visible' "$_wtc
 # On a whole input, mask just the line read by cat. Bash evaluates the
 # surrounding shift to 8. The line containing 3 must not terminate a heredoc.
 _wtc1023_expr=$'n=$(( $(cat <<EOF\n1\nEOF\n) << 3 ))\nprintf "%s\\n" "$n"\nexit 0\n3'
-_wtc1023_masked=$(printf '%s\n' "$_wtc1023_expr" | awk "$_wtc1023_reader"'
+_wtc1023_masked=$(printf '%s\n' "$_wtc1023_expr" | awk "$_wtc1023_escape$_wtc1023_reader"'
     { input = input (NR > 1 ? "\n" : "") $0 }
     END { print mask_heredoc_bodies(input) }')
 _wtc1023_expected=$'n=$(( $(cat <<EOF\n\027\nEOF\n) << 3 ))\nprintf "%s\\n" "$n"\nexit 0\n3'
