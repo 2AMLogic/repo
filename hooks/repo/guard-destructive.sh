@@ -10090,14 +10090,16 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, res, f, start, prefix
                 # A separator, or the paren that ends a case pattern: a
                 # command starts after it.
                 prefix = ""; start = j + 1
-            } else if (q == "" && t != "m" && t != "a" && t != "b" &&
+            } else if (c == "e" && q == "" && t != "m" && t != "a" && t != "b" &&
                        _hd_word_at(line, j, nc, "case") &&
                        _hd_cmdpos(_hd_sofar(line, start, prefix, j - 4))) {
+                # (The `c == "e"` / `c == "c"` tests keep the word probes off
+                # the per-byte hot path: a word ends in its last byte.)
                 # A case command opens: until its esac, a `)` ends a pattern
                 # and must not close the command context around it (#1122).
                 stk = stk "c"
                 res = res "0"
-            } else if (t == "c" && _hd_word_at(line, j, nc, "esac") &&
+            } else if (c == "c" && t == "c" && _hd_word_at(line, j, nc, "esac") &&
                        _hd_sofar(line, start, prefix, j - 4) ~ /^[ \t]*$/) {
                 stk = substr(stk, 1, length(stk) - 1)
                 res = substr(res, 1, length(res) - 1)
