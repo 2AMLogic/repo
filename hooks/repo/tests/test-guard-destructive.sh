@@ -6706,7 +6706,9 @@ assert_allow "#1168: find -exec cp into the worktree (absolute) allows" \
 # the way its author spelled it -- like the cwd, logically. Without the cwd's
 # spelling the inline program below named a root the guard did not know and
 # was allowed (the macOS-only failure of the wrapped-write family).
-WTC1168_REAL=$(mktemp -d)
+# `pwd -P`: on macOS mktemp answers /var/folders/... (itself a symlink to
+# /private/var), so without it "REAL" is a third spelling, not the physical one.
+WTC1168_REAL=$(cd "$(mktemp -d)" && pwd -P)
 WTC1168_LINK="$WTC1168_REAL.link"
 ln -s "$WTC1168_REAL" "$WTC1168_LINK"
 mkdir -p "$WTC1168_REAL/main/.loom/worktrees"
