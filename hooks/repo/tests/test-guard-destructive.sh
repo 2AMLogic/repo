@@ -11671,11 +11671,11 @@ assert_shell_accepts "#1108: bash parses 'echo hi 2>\' + newline + '&<main>/evil
     "echo hi 2>${_C1108}&$_E1108"
 assert_allow "write-confinement (#1108): '2>' + continuation + '&' + <main>/evil.sh is an ambiguous redirect and allows" \
     "echo hi 2>${_C1108}&$_E1108" "$WTC1108_WT"
-assert_allow "write-confinement (#1108): '2>&' + continuation + <main>/evil.sh is an ambiguous redirect and allows" \
+assert_deny "write-confinement (#1108): '2>&' + continuation + <main>/evil.sh is an ambiguous redirect and denies (#943: the >&word operand is read; fail-closed)" \
     "echo hi 2>&${_C1108}$_E1108" "$WTC1108_WT"
 assert_shell_rejects "#1108: bash rejects '2>' + blank + continuation + '&' + <main>/evil.sh" \
     "echo hi 2> ${_C1108}&$_E1108"
-assert_allow "write-confinement (#1108): '2>' + blank + continuation + '&' + <main>/evil.sh is a syntax error and allows" \
+assert_deny "write-confinement (#1108): '2>' + blank + continuation + '&' + <main>/evil.sh is a syntax error and denies (#943: the >&word operand is read; fail-closed)" \
     "echo hi 2> ${_C1108}&$_E1108" "$WTC1108_WT"
 # Operator stacks bash refuses to parse: nothing runs.
 assert_shell_rejects "#1108: bash rejects '>' + continuation + '>>' + operand" \
@@ -11684,19 +11684,19 @@ assert_allow "write-confinement (#1108): '>' + continuation + '>>' + operand is 
     "echo hi >${_C1108}>>$_E1108" "$WTC1108_WT"
 assert_shell_rejects "#1108: bash rejects '>' + continuation + '>&' + operand" \
     "echo hi >${_C1108}>&$_E1108"
-assert_allow "write-confinement (#1108): '>' + continuation + '>&' + operand is a syntax error and allows" \
+assert_deny "write-confinement (#1108): '>' + continuation + '>&' + operand is a syntax error and denies (#943: the >&word operand is read; fail-closed)" \
     "echo hi >${_C1108}>&$_E1108" "$WTC1108_WT"
 assert_shell_rejects "#1108: bash rejects '>>&' + operand" \
     "echo hi >>&${_C1108}$_E1108"
-assert_allow "write-confinement (#1108): '>>&' + continuation + operand is a syntax error and allows" \
+assert_deny "write-confinement (#1108): '>>&' + continuation + operand is a syntax error and denies (#943: the >&word operand is read; fail-closed)" \
     "echo hi >>&${_C1108}$_E1108" "$WTC1108_WT"
 assert_shell_rejects "#1108: bash rejects '>>' + continuation + '&' + operand" \
     "echo hi >>${_C1108}&$_E1108"
-assert_allow "write-confinement (#1108): '>>' + continuation + '&' + operand is a syntax error and allows" \
+assert_deny "write-confinement (#1108): '>>' + continuation + '&' + operand is a syntax error and denies (#943: the >&word operand is read; fail-closed)" \
     "echo hi >>${_C1108}&$_E1108" "$WTC1108_WT"
 assert_shell_rejects "#1108: bash rejects '>' + blank + continuation + '&' + operand" \
     "echo hi > ${_C1108}&$_E1108"
-assert_allow "write-confinement (#1108): '>' + blank + continuation + '&' + operand is a syntax error and allows" \
+assert_deny "write-confinement (#1108): '>' + blank + continuation + '&' + operand is a syntax error and denies (#943: the >&word operand is read; fail-closed)" \
     "echo hi > ${_C1108}&$_E1108" "$WTC1108_WT"
 assert_shell_rejects "#1108: bash rejects '>' + continuation + blank + '&' + operand" \
     "echo hi >${_C1108} &$_E1108"
@@ -11720,7 +11720,7 @@ assert_allow "write-confinement (#1108): a comment ending in '>' + continuation 
 # is not an operator and is not rewritten into one.
 assert_allow "write-confinement (#1108): a glued '>' + continuation inside a comment after a substitution allows" \
     "echo \"\$(echo ok)\" # hi>${_C1108}$_E1108" "$WTC1108_WT"
-assert_allow "write-confinement (#1108): '>&' + continuation inside a comment after a substitution allows" \
+assert_deny "write-confinement (#1108): '>&' + continuation inside a comment after a substitution denies (fail-closed, as for a glued >)" \
     "echo \"\$(echo ok)\" # >&${_C1108}$_E1108" "$WTC1108_WT"
 # Two apostrophes in earlier comments pair across their newlines in qsplit()'s
 # view, so the comment state must not survive the span it copies verbatim.

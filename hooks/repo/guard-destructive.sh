@@ -11829,7 +11829,10 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK""$_SHELL_LEX_AWK"'
+    # The program is fed through -f <(printf ...) rather than as an argument: the
+    # assembled source passes 131072 bytes (Linux MAX_ARG_STRLEN), and an awk that
+    # cannot exec reads nothing, so the scan returns no targets (repo#943 + #1108).
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK""$_SHELL_LEX_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -13144,7 +13147,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
