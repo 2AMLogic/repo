@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.5 (2026-12-09)
+
 - **The Bash guard handles trailing comments, quoted substitutions and ANSI-C strings (#1005).** Trailing comments after closed substitutions no longer obscure write destinations. The lifecycle scan recognizes comments and case patterns inside substitution bodies. Echo and printf data masking accounts for escaped quotes in ANSI-C strings.
 
 ## 0.29.4 (2026-12-09)
