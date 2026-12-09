@@ -11488,6 +11488,518 @@ rm -rf "$WTC944_MAIN"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1218: a case pattern paren inside a quoted \$( ) no longer hides a write ---${NC}"
+# =========================================================================
+#
+# bash reads `case $f in a)` with the command substitution around it still
+# open: the `)` after the pattern ends the pattern, and the substitution ends
+# at the `)` after `esac`. The write scan's depth walk closed the substitution
+# at the pattern paren, so for
+#
+#     f=a; X="$(case $f in a) grep "x ";
+#     cp /tmp/src.txt <main>/evil.sh
+#     ;; esac)"
+#
+# the depth was 0 from the pattern on. The outer quote was then paired with
+# the quote of the clause, the next line's `cp` was copied as inert quoted
+# data, and no write target was extracted -- a write into the main checkout,
+# allowed, where the same three lines without `case` denied. The same paren
+# left the heredoc reader and the data-sink redaction of the write scan one
+# quote out of step.
+#
+# The walk now carries a case command inside a substitution to its `esac`
+# (subst_depth(), opt-in through QS_CASE), marks its pattern parens, and the
+# two re-emitters (subst_inner(), subst_heads()) start a command after each:
+# the `case WORD in PATTERN` prefix runs nothing and is dropped, the clause
+# body after the paren is scanned as a command of its own. The heredoc reader
+# carries the same frame, and an operator between the quotes of a clause is
+# text there. A process substitution in the clause body is read as live
+# again, and the opener line's command word is no longer taken from the case
+# head. Outside extract_write_targets() and the data-sink redaction no parser
+# opted in: their verdicts are unchanged.
+#
+# Every deny row is also run under bash from the worktree with its write
+# aimed at a scratch directory: the file must appear, so a deny is only ever
+# pinned on a command the shell really executes. Every allow row whose text
+# merely looks like a write is run the same way, and the file must NOT
+# appear. AC 2 pins the contrast the issue names: without `case` the same
+# three lines denied before the fix and deny after it.
+read -r WTC1218_MAIN WTC1218_WT <<< "$(make_wt_confinement_repo)"
+WTC1218_SCRATCH=$(mktemp -d 2>/dev/null)
+: > "$WTC1218_SCRATCH/src.txt"
+# The source of every cp/mv below. The guard sees the canonical /tmp path; a
+# bash run repoints it at the scratch copy so the copy succeeds.
+W1218_SRC=/tmp/src.txt
+
+# Each shape prints its command, with the write aimed at $1.
+w1218_s_ac1() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_ac2() {
+    printf '%s\n' 'X="$(grep "x ";' "cp $W1218_SRC $1/evil.sh" ')"'
+}
+w1218_s_oneline() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cp '"$W1218_SRC $1/evil.sh"';; esac)"'
+}
+w1218_s_firstclause() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cp '"$W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_unquoted() {
+    printf '%s\n' 'f=a; X=$(case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)'
+}
+w1218_s_echo() {
+    printf '%s\n' 'f=a; echo "$(case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_printf() {
+    printf '%s\n' 'f=a; printf "%s\n" "$(case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_redirect() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x ";' "id > $1/e.sh" ';; esac)"'
+}
+w1218_s_tee() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep '"'"'x '"'"';' "echo hi | tee $1/evil.sh" ';; esac)"'
+}
+w1218_s_mv() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x ";' "mv $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_mkdir() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x ";' "mkdir -p $1/d1218" ';; esac)"'
+}
+w1218_s_alternation() {
+    printf '%s\n' 'f=a; X="$(case $f in a|b) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_leading_paren() {
+    printf '%s\n' 'f=a; X="$(case $f in (a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_quoted_word() {
+    printf '%s\n' 'f=a; X="$(case "$f" in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_oneline_semis() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x "; cp '"$W1218_SRC $1/evil.sh"' ;; b) echo y ;; esac)"'
+}
+w1218_s_second_clause() {
+    printf '%s\n' 'f=b; X="$(case $f in a) echo "x ";; b) cp '"$W1218_SRC $1/evil.sh"';; esac)"'
+}
+w1218_s_third_clause() {
+    printf '%s\n' 'f=c; X="$(case $f in a) echo "x ";; b) echo y;; c) cp '"$W1218_SRC $1/evil.sh"';; esac)"'
+}
+w1218_s_backticks() {
+    printf '%s\n' 'f=a; X=`case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac`'
+}
+w1218_s_nested_case() {
+    printf '%s\n' 'f=a; X="$(case $f in a) case $f in a) cp '"$W1218_SRC $1/evil.sh"';; esac;; esac)"'
+}
+w1218_s_nested_subst() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo "$(echo hi)"; cp '"$W1218_SRC $1/evil.sh"';; esac)"'
+}
+# A command BEFORE the case, on its own line, is not part of the case prefix
+# and must survive the prefix being dropped.
+w1218_s_cmd_before_case() {
+    printf '%s\n' 'X="$(cp '"$W1218_SRC $1/evil.sh" 'case $f in a) echo hi;; esac)"'
+}
+w1218_s_semicolon_before_case() {
+    printf '%s\n' 'X="$(id; cp '"$W1218_SRC $1/evil.sh" 'case $f in a) echo hi;; esac)"'
+}
+w1218_s_tee_before_case() {
+    printf '%s\n' 'X="$(tee '"$1/evil.sh"' </dev/null' 'case $f in a) echo hi;; esac)"'
+}
+w1218_s_esac_as_data() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo esac; cp '"$W1218_SRC $1/evil.sh"';; esac)"'
+}
+w1218_s_case_as_data() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo case; cp '"$W1218_SRC $1/evil.sh"';; esac)"'
+}
+w1218_s_comment() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo hi # note' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_fallthrough() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo "x " ;& b) cp '"$W1218_SRC $1/evil.sh"';; esac)"'
+}
+w1218_s_fallthrough_test() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo x ;;& a) cp '"$W1218_SRC $1/evil.sh"';; esac)"'
+}
+w1218_s_continuation() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x " \' '; cp '"$W1218_SRC $1/evil.sh" ';; esac)"'
+}
+# A comment inside the case and a line continuation before an arm are read
+# as bash reads them: neither is case syntax.
+w1218_s_comment_arm() {
+    printf '%s\n' 'f=a; X="$(case $f in' ' # choose a default' " (a) cp $W1218_SRC $1/evil.sh;;" ' esac)"'
+}
+w1218_s_comment_header() {
+    printf '%s\n' 'f=a; X="$(case $f # match in order' "in (a) cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_continuation_arm() {
+    printf '%s\n' 'f=a; X="$(case $f in \' " (a) cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_comment_esac() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo hi # esac' ';; esac)"'
+}
+w1218_s_after_comment() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo hi # ;; note' ' esac)"; cp '"$W1218_SRC $WTC1218_WT/after.sh"
+}
+w1218_s_ac4() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "<<EOF ";' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_ac4_echo() {
+    printf '%s\n' 'f=a; echo "$(case $f in a) grep "<<EOF ";' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_ac4_single() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep '"'"'<<EOF '"'"';' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_ac4_top() {
+    printf '%s\n' 'f=a; case $f in a) grep "<<EOF " f' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac'
+}
+w1218_s_quoted_lt_write() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo "<<EOF "' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_top() {
+    printf '%s\n' 'f=a; case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac'
+}
+# `echo` only names the substitution. (`cat` would read it and never return.)
+w1218_s_procsub() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo >(cp '"$W1218_SRC $1/evil.sh"');; esac)"'
+}
+w1218_s_procsub_wt() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo >(cp '"$W1218_SRC $WTC1218_WT/ok.sh"');; esac)"'
+}
+w1218_s_two_subst() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo x;; esac)"; Y="$(case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)"'
+}
+w1218_s_cond() {
+    printf '%s\n' 'f=a; if true; then X="$(case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac)"; fi'
+}
+w1218_s_in_string() {
+    printf '%s\n' 'f=a; X="pre $(case $f in a) grep "x ";' "cp $W1218_SRC $1/evil.sh" ';; esac) post"'
+}
+w1218_s_heredoc_bash() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cat <<EOF | bash' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_ac3() {
+    printf '%s\n' 'f=a; echo "$(case $f in a) cat <<EOF | cat' 'inert body line' 'EOF' ';; esac)"'
+}
+w1218_s_ac3_assign() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cat <<EOF | cat' 'inert body line' 'EOF' ';; esac)"'
+}
+w1218_s_ac3_body() {
+    printf '%s\n' 'f=a; echo "$(case $f in a) cat <<EOF | cat' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_wt_write() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x ";' "cp $W1218_SRC $WTC1218_WT/ok.sh" ';; esac)"'
+}
+w1218_s_tmp_write() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x ";' "cp $W1218_SRC /tmp/loom-1218-scratch.txt" ';; esac)"'
+}
+w1218_s_case_arg() {
+    printf '%s\n' 'echo "$(printf '"'"'%s'"'"' case a)"; echo "z"'
+}
+w1218_s_esac_data() {
+    printf '%s\n' 'X="$(case $f in a) echo esac; echo "$f";; esac)"'
+}
+w1218_s_quoted_paren() {
+    printf '%s\n' 'X="$(case $f in a) echo '"'"')'"'"'; echo "$f";; esac)"'
+}
+w1218_s_arithmetic() {
+    printf '%s\n' 'X="$(case $f in a) echo $((1 > 2)); echo "$f";; esac)"'
+}
+w1218_s_arithmetic_word() {
+    printf '%s\n' 'X="$(case $((1 > 2)) in 1) echo y;; *) echo n;; esac)"'
+}
+w1218_s_sed_quote() {
+    printf '%s\n' 'echo "$(sed '"'"'s/)/x/'"'"' f)"'
+}
+w1218_s_array() {
+    printf '%s\n' 'X="$(case $f in a) echo "${arr[@]}";; esac)"'
+}
+w1218_s_empty_case() {
+    printf '%s\n' 'X=$(case $f in esac); cp '"$W1218_SRC $WTC1218_WT/ok.sh"
+}
+w1218_s_empty_clause() {
+    printf '%s\n' 'X=$(case $f in a) esac); cp '"$W1218_SRC $WTC1218_WT/ok.sh"
+}
+w1218_s_after() {
+    printf '%s\n' 'f=a; X="$(case $f in a) grep "x ";' ';; esac)"; cp '"$W1218_SRC $WTC1218_WT/after.sh"
+}
+w1218_s_heredoc_top() {
+    printf '%s\n' "cat <<'EOF' > /tmp/loom-1218-scratch.txt" "case \$f in a) cp /tmp/x $1/never.sh" ';; esac)' 'EOF'
+}
+w1218_s_heredoc_quoted() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cat <<'"'"'EOF'"'"'' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_heredoc_quoted_echo() {
+    printf '%s\n' 'f=a; echo "$(case $f in a) cat <<'"'"'EOF'"'"'' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_heredoc_bare() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cat <<EOF' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_heredoc_dq() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cat <<"EOF"' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_heredoc_dash() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cat <<-"EOF"' \
+        "$(printf '\t\tcp %s %s/evil.sh' "$W1218_SRC" "$1")" "$(printf '\tEOF')" ';; esac)"'
+}
+w1218_s_heredoc_digit() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cat <<3' "cp $W1218_SRC $1/evil.sh" '3' ';; esac)"'
+}
+w1218_s_heredoc_second() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo hi;; b) cat <<EOF' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+# A quote inside a parameter expansion still leaves the heredoc reader's quote
+# state wrong at a real operator, so the bare-word exception stays for a line
+# that carries a `${` before the operator.
+w1218_s_heredoc_param() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo "${v:-"x"}"; cat <<EOF' "cp $W1218_SRC $1/evil.sh" 'EOF' ';; esac)"'
+}
+# An unquoted heredoc expands its body: the line prints, nothing is written.
+w1218_s_heredoc_live() {
+    printf '%s\n' 'f=a; X="$(case $f in a) cat <<EOF' "cp $W1218_SRC \$(echo $1)/evil.sh" 'EOF' ';; esac)"'
+}
+w1218_s_quoted_lt_nothing() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo "<<EOF ";; esac)"; echo after'
+}
+w1218_s_trailing() {
+    printf '%s\n' 'f=a; X="$(case $f in a) echo x;; esac)" && echo done'
+}
+
+# w1218_bash_wrote <shape> <relative path> -- the shape, run under bash from
+# the worktree with its write aimed at the scratch directory, created the path.
+w1218_bash_wrote() {
+    local shape="$1" rel="$2" text src
+    src="$WTC1218_SCRATCH/src.txt"
+    rm -rf "$WTC1218_SCRATCH/$rel"
+    : > "$src"
+    text=$(W1218_SRC="$src" "$shape" "$WTC1218_SCRATCH")
+    (cd "$WTC1218_WT" && bash -c "$text" >/dev/null 2>&1) || true
+    # A process substitution writes after the command that consumes it returns.
+    local wait
+    for ((wait = 0; wait < 10; wait++)); do
+        [[ -e "$WTC1218_SCRATCH/$rel" ]] && break
+        sleep 0.1
+    done
+    [[ -e "$WTC1218_SCRATCH/$rel" ]]
+}
+
+w1218_report() {  # <0 ok, 1 failed> <description> [<detail>...]
+    local ok="$1" desc="$2"
+    shift 2
+    if [[ "$ok" == 0 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $desc"
+        local line
+        for line in "$@"; do echo -e "       $line"; done
+    fi
+}
+
+# Every helper first checks that bash parses the shape, so no verdict is ever
+# pinned on text the shell would refuse. (bash 5.2 refuses one otherwise
+# natural shape, an `if` wrapped AROUND the case inside the substitution:
+# `X="$(if true; then case $f in a) ...;; esac; fi)"` is a syntax error there,
+# while a case around an if parses.)
+
+# The shape denies with worktree-write-confinement naming its target, and
+# bash performs the write.
+w1218_deny() {  # <label> <shape> <relative path>
+    local label="$1" shape="$2" rel="$3" cmd
+    cmd=$("$shape" "$WTC1218_MAIN")
+    assert_shell_accepts "#1218: bash parses: $label" "$cmd"
+    assert_deny_tag_target "#1218: $label denies naming the target" \
+        "$cmd" "$WTC1218_WT" "worktree-write-confinement" "$WTC1218_MAIN/$rel"
+    TOTAL=$((TOTAL + 1))
+    if w1218_bash_wrote "$shape" "$rel"; then
+        w1218_report 0 "#1218 bash runs the write: $label"
+    else
+        w1218_report 1 "#1218 bash runs the write: $label" \
+            "Command: $cmd" "Expected: bash creates $rel in a scratch directory" "Got: no file"
+    fi
+}
+
+w1218_allow() {  # <label> <shape>
+    assert_shell_accepts "#1218: bash parses: $1" "$("$2" "$WTC1218_MAIN")"
+    assert_allow "#1218: $1 allows" "$("$2" "$WTC1218_MAIN")" "$WTC1218_WT"
+}
+
+# The shape allows, and bash does not perform the write its text shows.
+w1218_allow_data() {  # <label> <shape> <relative path>
+    local label="$1" shape="$2" rel="$3"
+    assert_shell_accepts "#1218: bash parses: $label" "$("$shape" "$WTC1218_MAIN")"
+    assert_allow "#1218: $label allows" "$("$shape" "$WTC1218_MAIN")" "$WTC1218_WT"
+    TOTAL=$((TOTAL + 1))
+    if w1218_bash_wrote "$shape" "$rel"; then
+        w1218_report 1 "#1218 bash does not write: $label" "Got: bash created $rel"
+    else
+        w1218_report 0 "#1218 bash does not write: $label"
+    fi
+}
+
+# ---- (a) The four rows of the issue.
+w1218_deny "the issue's shape, a cp after an odd-quoted opener line inside case" \
+    w1218_s_ac1 evil.sh
+w1218_deny "the same three lines without case (AC 2, the contrast the issue names)" \
+    w1218_s_ac2 evil.sh
+w1218_allow_data "a real heredoc inside the same construct" \
+    w1218_s_ac3 never.sh
+w1218_deny "a quoted <<EOF inside the case with a later EOF line (#1122's shape)" \
+    w1218_s_ac4 evil.sh
+
+# ---- (b) Where the write sits: the first clause or a later one, with or
+# ---- without a separator in front, behind every write idiom.
+w1218_deny "the write is the first command of the clause, on one line" \
+    w1218_s_oneline evil.sh
+w1218_deny "the write is the first command of the clause, on the second line" \
+    w1218_s_firstclause evil.sh
+w1218_deny "the write follows ; on the opener line, before a second clause" \
+    w1218_s_oneline_semis evil.sh
+w1218_deny "the write sits in the second clause" \
+    w1218_s_second_clause evil.sh
+w1218_deny "the write sits in the third clause" \
+    w1218_s_third_clause evil.sh
+w1218_deny "the write sits in the clause that ;& falls through to" \
+    w1218_s_fallthrough evil.sh
+w1218_deny "the write sits in the clause that ;;& tests next" \
+    w1218_s_fallthrough_test evil.sh
+w1218_deny "the write is a command on the line before case" \
+    w1218_s_cmd_before_case evil.sh
+w1218_deny "the write follows ; and a newline before case" \
+    w1218_s_semicolon_before_case evil.sh
+w1218_deny "a tee on the line before case" \
+    w1218_s_tee_before_case evil.sh
+w1218_deny "a line continuation before the ; still starts the write" \
+    w1218_s_continuation evil.sh
+w1218_deny "a comment inside the clause does not hide the write" \
+    w1218_s_comment evil.sh
+w1218_deny "'> into the main checkout inside the clause" \
+    w1218_s_redirect e.sh
+w1218_deny "tee into the main checkout inside the clause, after a single-quoted word" \
+    w1218_s_tee evil.sh
+w1218_deny "mv into the main checkout inside the clause" \
+    w1218_s_mv evil.sh
+w1218_deny "mkdir in the main checkout inside the clause" \
+    w1218_s_mkdir d1218
+
+# ---- (c) Spellings of the construct.
+w1218_deny "an unquoted substitution" \
+    w1218_s_unquoted evil.sh
+w1218_deny "echo in front of the quoted substitution (the data-sink redaction)" \
+    w1218_s_echo evil.sh
+w1218_deny "printf in front of the quoted substitution" \
+    w1218_s_printf evil.sh
+w1218_deny "a backquoted substitution" \
+    w1218_s_backticks evil.sh
+w1218_deny "the substitution inside a longer quoted word" \
+    w1218_s_in_string evil.sh
+w1218_deny "the quoted substitution behind if/then" \
+    w1218_s_cond evil.sh
+w1218_deny "a second substitution with a case in the same command" \
+    w1218_s_two_subst evil.sh
+w1218_deny "pattern alternatives a|b)" \
+    w1218_s_alternation evil.sh
+w1218_deny "the leading paren of the clause, (a)" \
+    w1218_s_leading_paren evil.sh
+w1218_deny "a comment on its own line before a parenthesized arm" \
+    w1218_s_comment_arm evil.sh
+w1218_deny "a comment in the case header" \
+    w1218_s_comment_header evil.sh
+w1218_deny "a line continuation before a parenthesized arm" \
+    w1218_s_continuation_arm evil.sh
+w1218_deny "a quoted case word" \
+    w1218_s_quoted_word evil.sh
+w1218_deny "a case nested in a clause" \
+    w1218_s_nested_case evil.sh
+w1218_deny "a process substitution '>(cp ...)' in the clause" \
+    w1218_s_procsub evil.sh
+w1218_deny "a nested substitution before the write, inside the clause" \
+    w1218_s_nested_subst evil.sh
+w1218_deny "esac as an argument, which does not end the case" \
+    w1218_s_esac_as_data evil.sh
+w1218_deny "case as an argument, which opens no case" \
+    w1218_s_case_as_data evil.sh
+w1218_deny "control: the shape at the top level of a case, with no substitution" \
+    w1218_s_top evil.sh
+
+# ---- (d) The heredoc reader inside a clause.
+w1218_deny "echo in front of the quoted <<EOF shape" \
+    w1218_s_ac4_echo evil.sh
+w1218_deny "a single-quoted <<EOF inside the case, with a later EOF line" \
+    w1218_s_ac4_single evil.sh
+w1218_deny "the quoted <<EOF shape at the top level of a case" \
+    w1218_s_ac4_top evil.sh
+w1218_deny "a quoted <<EOF, then a real write on the next line" \
+    w1218_s_quoted_lt_write evil.sh
+w1218_deny "a heredoc piped into bash inside the clause (its body runs)" \
+    w1218_s_heredoc_bash evil.sh
+w1218_allow_data "an inert heredoc body inside the clause, X= in front" \
+    w1218_s_ac3_assign never.sh
+w1218_allow_data "a write-looking heredoc body inside the clause, echo in front" \
+    w1218_s_ac3_body evil.sh
+w1218_allow_data "a quoted-delimiter heredoc body inside the clause" \
+    w1218_s_heredoc_quoted evil.sh
+w1218_allow_data "a quoted-delimiter heredoc body inside the clause, echo in front" \
+    w1218_s_heredoc_quoted_echo evil.sh
+w1218_allow_data "a bare-delimiter heredoc body inside the clause, X= in front" \
+    w1218_s_heredoc_bare evil.sh
+w1218_allow_data "a double-quoted-delimiter heredoc body inside the clause" \
+    w1218_s_heredoc_dq evil.sh
+w1218_allow_data "a <<-'EOF' body with tab-indented lines inside the clause" \
+    w1218_s_heredoc_dash evil.sh
+w1218_allow_data "a digit-delimited heredoc body inside the clause" \
+    w1218_s_heredoc_digit evil.sh
+w1218_allow_data "a heredoc in the second clause" \
+    w1218_s_heredoc_second evil.sh
+w1218_allow_data "a heredoc after a quoted parameter expansion inside the clause" \
+    w1218_s_heredoc_param evil.sh
+w1218_allow_data "an unquoted heredoc line whose expansion prints a cp" \
+    w1218_s_heredoc_live evil.sh
+
+# ---- (e) No widened deny: the words are data, or the write lands elsewhere.
+w1218_allow "the shape of the issue writing inside the worktree" \
+    w1218_s_wt_write
+w1218_allow "the shape of the issue writing to /tmp" \
+    w1218_s_tmp_write
+w1218_allow "a process substitution in the clause writing inside the worktree" \
+    w1218_s_procsub_wt
+w1218_allow "case as a plain argument" \
+    w1218_s_case_arg
+w1218_allow "esac as a plain argument" \
+    w1218_s_esac_data
+w1218_allow "a quoted ) inside the clause" \
+    w1218_s_quoted_paren
+w1218_allow "arithmetic with a > inside the clause" \
+    w1218_s_arithmetic
+w1218_allow "arithmetic in the case word" \
+    w1218_s_arithmetic_word
+w1218_allow "a sed program whose ) is single-quoted" \
+    w1218_s_sed_quote
+w1218_allow "an array expansion inside the clause" \
+    w1218_s_array
+w1218_allow "an empty case, then a write inside the worktree" \
+    w1218_s_empty_case
+w1218_allow "an empty clause, then a write inside the worktree" \
+    w1218_s_empty_clause
+w1218_allow "a write inside the worktree after the construct" \
+    w1218_s_after
+w1218_allow "a comment holding the word esac inside the clause" \
+    w1218_s_comment_esac
+w1218_allow "a comment holding ;; inside the clause, then a write inside the worktree" \
+    w1218_s_after_comment
+w1218_allow "a quoted <<EOF with no line equal to the word" \
+    w1218_s_quoted_lt_nothing
+w1218_allow "text after the construct on the same line" \
+    w1218_s_trailing
+w1218_allow "case text in a quoted heredoc body at the top level" \
+    w1218_s_heredoc_top
+
+rm -rf "$WTC1218_SCRATCH"
+git -C "$WTC1218_MAIN" worktree remove --force "$WTC1218_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1218_MAIN" && "$WTC1218_MAIN" != "/" && -d "$WTC1218_MAIN" ]]; then
+    rm -rf "$WTC1218_MAIN"
+fi
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- #1108: a line continuation inside an output redirection ---${NC}"
 # =========================================================================
 #

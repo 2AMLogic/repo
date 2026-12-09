@@ -1919,7 +1919,79 @@ function bs_escaped(s, i,   bs, p) {
 # input stays fail-closed by the same mechanism the #436 header describes: an
 # inner quote with no partner leaves every later byte at depth > 0, where each
 # separator still starts an inner segment.
-function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
+#
+# CASE COMMANDS (#1218) — opt-in: a caller sets the global QS_CASE in its BEGIN
+# and passes a fifth array, which comes back with three marks: x[i] = 2 at the
+# first byte of a `case` reserved word at command position, x[i] = 1 at the
+# `)` that ends that case command-s pattern, and x[i] = 3 at a `|` between
+# alternative patterns of one clause, which is not a separator there. Other
+# callers leave QS_CASE unset and get exactly the walk above.
+#
+# To this walk a `)` is the close of the `$( )`/`( )`/backquote frame around
+# it. The `)` that ends a case pattern is not: bash reads `case $f in a)` with
+# the substitution still open until the `)` after `esac`, and every quote,
+# paren and separator between the two belongs to the clause body the inner
+# shell runs. Closing the frame at the pattern left the depth too shallow for
+# that whole body, so the outer quote of `X="$(case $f in a) grep "x "; … ;;`
+# + `esac)"` was paired with the clause-s own quote and the next line-s `cp`
+# was copied as inert quoted data -- a write into the main checkout, allowed.
+#
+# The inner shell-s grammar is tracked as far as that one question needs. At
+# every depth a stack of case frames (cs[k], one state byte per frame) holds:
+#   c  after `case`, waiting for the reserved word `in`;
+#   p  a pattern, blank so far;  q  a pattern with content;
+#   b  a clause body.
+# `case` opens a frame only as a whole unquoted word at command position (the
+# text of the command in progress, cb[k], is blanks, reserved words that start
+# a list, brace/function openers or assignments). `in` moves c to p. The first
+# unquoted `)` of a pattern is its terminator (x[i] = 1, frame to b); a `(` is
+# the clause-s optional leading paren while the pattern is blank and an
+# ordinary nested frame after that. `;;`, `;&` and `;;&` end a clause (b to p);
+# a lone `;`, `&`, `|` or newline only starts a new command. `esac`, as a whole
+# unquoted word at command position, pops its frame, so a case nested in a
+# clause returns to the clause around it.
+#
+# SAFETY DIRECTION. A boundary the state machine misses (a `case`, an `in`, a
+# clause end) falls back to the old walk from that point on, so no text is
+# read worse than before #1218: a frame with no `in` never marks, and one
+# whose clause end is missed closes at the next `)` the old walk closed at. A
+# `)` is marked only after `case` and `in` were both read as reserved words at
+# command position, where bash reads a case command and nothing else. Marked
+# bytes are consumed by subst_inner()/subst_heads() (see _QSPLIT_AWK) and
+# never change d[] or q[] beyond keeping the frame open, which is the
+# delayed-close direction the paragraph above already states is fail-closed.
+#
+# sd_word_end(s, i, w, n, after) — w is a whole word ENDING at byte i: the
+# byte before it lets a word start there, and the byte after it is a blank or
+# the end of text (after = 0) or also a separator, a closing paren or a
+# closing brace (after = 1, for `esac)` / `esac;`).
+function sd_word_end(s, i, w, n, after,   k, p, nx) {
+    k = length(w)
+    if (i < k || substr(s, i - k + 1, k) != w) return 0
+    p = (i > k) ? substr(s, i - k, 1) : ""
+    nx = (i < n) ? substr(s, i + 1, 1) : ""
+    if (p != "" && p !~ /[ \t\n;&|(){]/) return 0
+    if (after) return (nx == "" || nx ~ /[ \t\n;&|){]/)
+    return (nx == "" || nx ~ /[ \t\n]/)
+}
+# sd_cmdpos(text) — text, everything of the command in progress up to a word,
+# lets that word begin a command: blanks, or reserved words, a brace group
+# opener, a function name or assignments, each followed by a blank. A
+# backslash-newline inside it joins the lines.
+function sd_cmdpos(text) {
+    gsub(/\\\n/, " ", text)
+    return text ~ /^[ \t]*((if|then|elif|else|while|until|do|!|time|[{]|function[ \t]+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*=[^ \t\n;&|()]*)[ \t]+)*$/
+}
+# The case frames at depth dep are one string; the last byte is the innermost.
+function sd_top(cs, dep) { return substr(cs[dep], length(cs[dep]), 1) }
+function sd_pop(cs, dep) { return substr(cs[dep], 1, length(cs[dep]) - 1) }
+# sd_pre(s, cb, dep, upto) — the text of the command in progress at depth dep,
+# through byte upto.
+function sd_pre(s, cb, dep, upto,   b) {
+    b = cb[dep]
+    return (b <= upto) ? substr(s, b, upto - b + 1) : ""
+}
+function subst_depth(s, d, q, C, x,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ, cs, cb, st, ce) {
     BQ = sprintf("%c", 96)   # backtick
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -1928,7 +2000,9 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
     split("", q)
     split("", kind)
     split("", qs)            # qs[k] — inner-shell open quote char at depth k
+    if (QS_CASE) { split("", cs); split("", cb); split("", x) }
     dep = 0
+    st = ""
     i = 1
     while (i <= n) {
         c = C[i]
@@ -1941,6 +2015,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             if (c == BQ && dep > 0 && kind[dep] == "B") {
                 qs[dep] = ""
                 dep--
+                if (QS_CASE) st = sd_top(cs, dep)
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
                 i++
@@ -1954,6 +2029,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                     dep++
                     kind[dep] = "P"
                     qs[dep] = ""
+                    if (QS_CASE) { cs[dep] = ""; cb[dep] = i + 2; st = "" }
                     d[i] = dep
                     d[i + 1] = dep
                     q[i] = 0
@@ -1965,6 +2041,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                     dep++
                     kind[dep] = "B"
                     qs[dep] = ""
+                    if (QS_CASE) { cs[dep] = ""; cb[dep] = i + 1; st = "" }
                     d[i] = dep
                     q[i] = 0
                     i++
@@ -1978,6 +2055,7 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             # Unquoted at this depth. A quote character OPENS an inner span —
             # only inside a substitution; at the top level this stays blind.
             if (dep > 0 && (c == SQ || c == DQ)) {
+                if (QS_CASE && st == "p") { cs[dep] = sd_pop(cs, dep) "q"; st = "q" }
                 qs[dep] = c
                 d[i] = dep
                 q[i] = 0
@@ -1985,9 +2063,11 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 continue
             }
             if (c == "$" && i < n && C[i + 1] == "(") {
+                if (QS_CASE && st == "p") { cs[dep] = sd_pop(cs, dep) "q"; st = "q" }
                 dep++
                 kind[dep] = "P"
                 qs[dep] = ""
+                if (QS_CASE) { cs[dep] = ""; cb[dep] = i + 2; st = "" }
                 d[i] = dep
                 d[i + 1] = dep
                 q[i] = 0
@@ -1996,18 +2076,40 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
                 continue
             }
             if (c == BQ) {
+                if (QS_CASE && st == "p") { cs[dep] = sd_pop(cs, dep) "q"; st = "q" }
                 dep++
                 kind[dep] = "B"
                 qs[dep] = ""
+                if (QS_CASE) { cs[dep] = ""; cb[dep] = i + 1; st = "" }
+                d[i] = dep
+                q[i] = 0
+                i++
+                continue
+            }
+            # The `)` that ends a case pattern closes nothing (#1218): it ends
+            # the pattern, and a command starts after it.
+            if (c == ")" && dep > 0 && QS_CASE && (st == "p" || st == "q")) {
+                x[i] = 1
+                cs[dep] = sd_pop(cs, dep) "b"
+                st = "b"
+                cb[dep] = i + 1
                 d[i] = dep
                 q[i] = 0
                 i++
                 continue
             }
             if (c == "(" && dep > 0) {
+                if (QS_CASE && st == "p") {
+                    # The optional leading paren of a clause, `(pattern)`.
+                    d[i] = dep
+                    q[i] = 0
+                    i++
+                    continue
+                }
                 dep++
                 kind[dep] = "p"
                 qs[dep] = ""
+                if (QS_CASE) { cs[dep] = ""; cb[dep] = i + 1; st = "" }
                 d[i] = dep
                 q[i] = 0
                 i++
@@ -2015,10 +2117,75 @@ function subst_depth(s, d, q, C,   n, i, c, dep, kind, qs, inq, SQ, DQ, BQ) {
             }
             if (c == ")" && dep > 0 && kind[dep] != "B") {
                 dep--
+                if (QS_CASE) st = sd_top(cs, dep)
                 d[i] = dep
                 q[i] = (dep > 0 && qs[dep] != "") ? 1 : 0
                 i++
                 continue
+            }
+        } else if (QS_CASE && dep > 0 && qs[dep] == "" && !bs_escaped(s, i) &&
+                   (st == "p" || c == ";" || c == "&" || c == "|" || c == "\n" ||
+                    c == "e" || c == "n" || c == "c" || c == "#")) {
+            # Case keywords and clause structure (#1218). The word probes sit
+            # behind the last byte of each word, which keeps them off the
+            # per-byte path of everything that is not a candidate.
+            #
+            # bash drops a line continuation before it tokenizes, so a `\`
+            # before a newline is no pattern content.
+            if (c == "\\" && substr(s, i + 1, 1) == "\n") {
+                d[i] = dep; q[i] = 0
+                d[i + 1] = dep; q[i + 1] = 0
+                i += 2
+                continue
+            }
+            # A comment at a word start, inside a case command, is no case
+            # syntax: none of its words or `;;` move the state.
+            if (c == "#" && st != "" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t\n;&|(){]/)) {
+                ce = index(substr(s, i), "\n")
+                ce = (ce == 0) ? n + 1 : i + ce - 1
+                for (; i < ce; i++) { d[i] = dep; q[i] = 0 }
+                continue
+            }
+            if (c == "e" && sd_word_end(s, i, "case", n, 0) && sd_cmdpos(sd_pre(s, cb, dep, i - 4))) {
+                cs[dep] = cs[dep] "c"
+                st = "c"
+                x[i - 3] = 2
+            } else if (c == "n" && st == "c" && sd_word_end(s, i, "in", n, 0)) {
+                cs[dep] = sd_pop(cs, dep) "p"
+                st = "p"
+                cb[dep] = i + 1
+            } else if (c == "c" && st != "" && st != "c" && sd_word_end(s, i, "esac", n, 1) &&
+                       sd_pre(s, cb, dep, i - 4) ~ /^[ \t]*$/) {
+                cs[dep] = sd_pop(cs, dep)
+                st = sd_top(cs, dep)
+            } else if (c == ";" && st == "b" && substr(s, i + 1, 1) ~ /[;&]/) {
+                # `;;`, `;&` or `;;&` end the clause; the next pattern follows.
+                # (`&&` is an and-list inside the clause, not a clause end.)
+                # The whole run is consumed here, since a `;` of it read as a
+                # separator inside the new pattern would drop the frame.
+                cs[dep] = sd_pop(cs, dep) "p"
+                st = "p"
+                while (i <= n && substr(s, i, 1) ~ /[;&]/) { d[i] = dep; q[i] = 0; i++ }
+                cb[dep] = i
+                continue
+            } else if (st == "p" || st == "q") {
+                # `|` separates alternative patterns and is no separator
+                # there. Another separator cannot occur in a pattern, so the
+                # frame was no case command: drop it, marking nothing.
+                if (c == "|") x[i] = 3
+                else if (c == ";" || c == "&") { cs[dep] = sd_pop(cs, dep); st = sd_top(cs, dep); cb[dep] = i + 1 }
+                else if (st == "p" && c != " " && c != "\t" && c != "\n") {
+                    # The first byte of the pattern gives it content, after
+                    # which a `(` is no longer the leading paren of the clause.
+                    cs[dep] = sd_pop(cs, dep) "q"
+                    st = "q"
+                }
+            } else if (c == "\n" || c == ";" || c == "&" || c == "|") {
+                # A `;`, `&` or `|` before `in` means the frame was no case
+                # command. A newline, and a separator in a clause body or
+                # outside any case, starts a new command.
+                if (st == "c" && c != "\n") { cs[dep] = sd_pop(cs, dep); st = sd_top(cs, dep) }
+                cb[dep] = i + 1
             }
         }
         d[i] = dep
@@ -2196,7 +2363,15 @@ _QSPLIT_AWK='
 # inner separator is NOT emitted — it stayed part of the enclosing segment under
 # the legacy inline split too, so this function only ever reproduces boundaries
 # the old lexer already produced.
-function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
+# With QS_CASE set and x[] from subst_depth() passed as the fourth argument,
+# two more boundaries apply, both from the case grammar (#1218): a capture
+# that meets the `case` reserved word at command position ends there (x = 2;
+# the word starts a command of its own), and the capture a pattern paren ends
+# (x = 1) began at that `case` and is only `case WORD in PATTERN`, which runs
+# no command, so it is dropped and the clause body after the paren is
+# captured instead. Both act on a capture at the mark-s OWN depth; an
+# enclosing capture keeps the nested text verbatim.
+function subst_inner(s, d, q, x,   n, i, c, res, seg, cap, capd, act) {
     n = length(s)
     res = ""
     seg = ""
@@ -2219,7 +2394,24 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
             # above.
             continue
         }
-        if (d[i] > 0 && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        if (QS_CASE && x[i] == 2 && cap && capd == d[i]) {
+            # `case` at command position (#1218): a new command starts at the
+            # word, so what the capture holds before it is a command of its own.
+            res = res (QS_MARK ? "\n" sprintf("%c", 5) "H" : "\n") seg
+            seg = ""
+        }
+        if (QS_CASE && x[i] == 1 && (!cap || capd == d[i])) {
+            # The paren that ends a case pattern (#1218). The capture is the
+            # `case WORD in PATTERN` prefix, which runs no command: drop it.
+            # The clause body after the paren is a command of its own.
+            seg = ""
+            cap = 1
+            capd = d[i]
+            act[capd] = 1
+            continue
+        }
+        if (d[i] > 0 && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i) &&
+            !(QS_CASE && x[i] == 3)) {
             if (cap) { res = res (QS_MARK ? "\n" sprintf("%c", 5) "H" : "\n") seg }
             seg = ""
             cap = 1
@@ -2284,10 +2476,18 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # one caller passes a byte that cannot be a real segment boundary so it can
 # tell one head from the next even when a head carries an embedded newline,
 # and quote-mask every head in isolation (see extract_write_targets()).
-function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
+#
+# With QS_CASE set and x[] from subst_depth() passed as the third argument,
+# the case grammar adds two boundaries (#1218), on the capture at the mark-s
+# own depth: the head in progress ends where the `case` reserved word begins
+# at command position (x = 2), and the head that the pattern paren ends
+# (x = 1) -- `case WORD in PATTERN`, which runs no command -- is dropped, so
+# the clause body after the paren becomes a head of its own. Enclosing heads
+# keep the nested text verbatim, as for any other byte.
+function subst_heads(s, sep, x,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ, sc) {
     BQ = sprintf("%c", 96)   # backtick
     if (sep == "") sep = "\n"
-    subst_depth(s, d, q)
+    subst_depth(s, d, q, sc, x)
     n = length(s)
     split("", cseg)          # cseg[k] — text captured for the head at depth k
     split("", con)           # con[k]  — that capture is still open
@@ -2302,6 +2502,23 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
         while (top > dep) {
             if (con[top]) { res = res sep cseg[top]; con[top] = 0; cseg[top] = "" }
             top--
+        }
+        if (QS_CASE && x[i] == 2 && top == dep) {
+            # `case` at command position (#1218): the head in progress at this
+            # depth ends before the word, which opens a command of its own.
+            if (con[dep] && cseg[dep] != "") res = res sep cseg[dep]
+            con[dep] = 1
+            cseg[dep] = ""
+        }
+        if (QS_CASE && x[i] == 1 && top == dep) {
+            # The paren that ends a case pattern (#1218). The head it ends is
+            # the `case WORD in PATTERN` prefix, which runs no command: drop
+            # it. The clause body after the paren starts a head of its own.
+            con[dep] = 1
+            cseg[dep] = ""
+            for (k = 1; k < dep; k++) if (con[k]) cseg[k] = cseg[k] c
+            i++
+            continue
         }
         # `$(` opener. Both bytes belong to the ENCLOSING heads (verbatim
         # nesting), never to the head they open.
@@ -2325,7 +2542,8 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
         }
         # A separator at the capture-s OWN depth (outside inner quotes) ends the
         # head; whatever it starts is subst_inner()-s segment, not this function-s.
-        if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
+        if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i) &&
+            !(QS_CASE && x[i] == 3)) {
             res = res sep cseg[dep]
             con[dep] = 0
             cseg[dep] = ""
@@ -2344,7 +2562,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi) {
+function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi, sc, sx) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2352,7 +2570,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
     cmt = 0                  # a shell COMMENT is open (read by the QS_CONT walk, repo#1108)
-    subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
+    subst_depth(s, sdep, sq, sc, sx) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
     pi = 0
     while (i <= n) {
@@ -2498,7 +2716,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         out = out c
         i++
     }
-    return out subst_inner(s, sdep, sq)
+    return out subst_inner(s, sdep, sq, sx)
 }
 # cont_redir_record(s, n, i) — repo#1108. i indexes the backslash of a line
 # continuation qsplit() has just proved UNQUOTED. bash deletes `\`+newline
@@ -5426,13 +5644,17 @@ strip_datasink_literals() {
     BEGIN {
         SQ = sprintf("%c", 39)   # single quote
         DQ = sprintf("%c", 34)   # double quote
+        # #1218: a case pattern paren does not close the substitution around
+        # it, so a span of the clause body is never paired with, and redacted
+        # as data of, the echo/printf that encloses the substitution.
+        QS_CASE = 1
         buf = ""
     }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         s = buf
         n = length(s)
-        subst_depth(s, sdep, sdq, C)   # Populate depth, quote flags and characters in the same pass.
+        subst_depth(s, sdep, sdq, C, SX)   # Populate depth, quote flags and characters in the same pass.
         out = ""
         i = 1
         atcmd = 1     # at the start of a simple command (command-word position)
@@ -9739,10 +9961,13 @@ function unmask_ws(s) {
 #      underscore followed by letters, digits or underscores). If the word
 #      ends before the closing quote and a later line matches it, the masker
 #      can mistake the intervening lines for a body. The walker models shell
-#      substitutions for arithmetic disambiguation only. Applying its quote
-#      state to legacy words also needs to account for parameter expansions
-#      and case patterns inside substitutions. Extended delimiter spellings
-#      already require an unquoted operator (#1023).
+#      substitutions for arithmetic disambiguation only, so its quote state at
+#      an operator is trusted only as far as it is known to be right: a quote
+#      inside a parameter expansion still toggles the state outside the
+#      expansion. A case command no longer does (since #1218 the walker
+#      carries it to its esac), so inside one, with no `${` before the
+#      operator, a quoted operator is text and no opener. Extended delimiter
+#      spellings already require an unquoted operator (#1023).
 # =============================================================================
 _MASKHEREDOC_AWK='
 # Return the heredoc delimiter opened by the `<<` at byte offset p in line, or
@@ -9860,6 +10085,27 @@ function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
     }
     return outer "a"
 }
+# _hd_word_at(LINE, J, NC, WORD) -- WORD ends at byte J as a whole word: the
+# byte before it lets a word start there, and NC, the byte after it, is a
+# blank, a separator, a grouping character or the end of the line.
+function _hd_word_at(line, j, nc, word,   n) {
+    n = length(word)
+    if (j < n || substr(line, j - n + 1, n) != word) return 0
+    if (j > n && !_hd_wordstart(substr(line, j - n, 1))) return 0
+    return (nc == "" || nc ~ /^[ \t;&|(){}<>]/)
+}
+# _hd_sofar(LINE, START, PREFIX, UPTO) -- the text of the current command
+# from its first byte through byte UPTO of LINE, with PREFIX, the part a
+# backslash-newline carried over from the previous line.
+function _hd_sofar(line, start, prefix, upto) {
+    return prefix (upto >= start ? substr(line, start, upto - start + 1) : "")
+}
+# _hd_cmdpos(TEXT) -- true when TEXT, everything from the start of the current
+# command up to a word, lets that word begin a command: blanks, or reserved
+# words, a brace group opener or assignments, each followed by a blank.
+function _hd_cmdpos(text) {
+    return text ~ /^[ \t]*((if|then|elif|else|while|until|do|!|time|[{]|[a-zA-Z_][a-zA-Z_0-9]*=[^ \t;&|()]*)[ \t]+)*$/
+}
 function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -9952,8 +10198,25 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
                 q = (top != t ? DQ : "")
                 if (t != "g") { prev = "x"; continue }
             } else if (c == ";" || (c == "|" && prev != ">") ||
-                       (c == "&" && prev != ">" && prev != "<")) {
+                       (c == "&" && prev != ">" && prev != "<") ||
+                       (c == ")" && t == "c")) {
+                # A separator, or the paren that ends a case pattern (#1218):
+                # a command starts after it.
                 prefix = ""; start = j + 1
+            } else if (c == "e" && t != "a" && t != "b" &&
+                       _hd_word_at(line, j, nc, "case") &&
+                       _hd_cmdpos(_hd_sofar(line, start, prefix, j - 4))) {
+                # (The `c == "e"` / `c == "c"` tests keep the word probes off
+                # the per-byte hot path: a word ends in its last byte.)
+                # A case command opens: until its esac, a `)` ends a pattern
+                # and must not close the command context around it (#1218).
+                # Closing the substitution at the pattern left the quote state
+                # of everything in the clause one off, so a real heredoc
+                # there read as quoted text and its body stayed unmasked.
+                stk = stk "c"
+            } else if (c == "c" && t == "c" && _hd_word_at(line, j, nc, "esac") &&
+                       _hd_sofar(line, start, prefix, j - 4) ~ /^[ \t]*$/) {
+                stk = substr(stk, 1, length(stk) - 1)
             }
         }
         prev = c
@@ -10036,10 +10299,16 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
         }
         j++
     }
-    # The legacy plain-word case is documented in KNOWN LIMITATION 2. Every
-    # extended spelling requires an unquoted operator, even when its first
-    # byte is a letter and the punctuation comes later.
-    if (w == "" || (HD_QUOTE != "" && (quoted || w !~ /^[A-Za-z_][A-Za-z_0-9]*$/))) return ""
+    # The legacy plain-word case is documented in KNOWN LIMITATION 2. Inside
+    # a case command the quote state at the operator is trusted unless a `${`
+    # precedes it on the line: the pattern paren no longer closes the
+    # substitution around the case (#1218), so a `<<` between the quotes of a
+    # clause is text and no opener. Every extended spelling requires an
+    # unquoted operator, even when its first byte is a letter and the
+    # punctuation comes later.
+    if (w == "" || (HD_QUOTE != "" && (quoted || w !~ /^[A-Za-z_][A-Za-z_0-9]*$/ ||
+                                       (index(HD_STK, "c") > 0 &&
+                                        index(substr(line, 1, p - 1), "${") == 0)))) return ""
     HEREDOC_DELIM_QUOTED = quoted + 0
     return w
 }
@@ -10125,6 +10394,14 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
 # as interpreter-fed, so the body stays visible and the catastrophic-tier
 # check still sees any live invocation inside it.
 #
+# A case head is no command word either (#1218). `case WORD in PATTERN)`
+# feeds nothing to the heredoc; the command after the pattern paren does. A
+# plain head is blanked before the split, so `X="$(case $f in a) cat <<EOF`
+# resolves to `cat` and not to `$f`; read as an unresolvable command word,
+# that left the body of an ordinary `cat` heredoc visible to the write scan.
+# A head with a quote, a parenthesis or a backquote in its word or pattern is
+# left as it is: it may hold a command of its own.
+#
 # Inverting the whole test (mask ONLY for a known-inert SINK allowlist, so
 # every unknown opener fails closed) was considered and deliberately
 # rejected: the canonical Loom issue-filing idiom is
@@ -10154,7 +10431,11 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, head) {
+    # `case WORD in PATTERN)` blanks out; its command follows the paren. The
+    # word and the pattern must be plain: no quote, parenthesis or backquote.
+    head = "(^|[^A-Za-z0-9_])case[ \\t]+[^ \\t|;&(`\"" sprintf("%c", 39) "]+[ \\t]+in[ \\t]+[^)(`\"" sprintf("%c", 39) "]*\\)[ \\t]*"
+    gsub(head, " ", line)
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -11825,7 +12106,12 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    # The assembled program exceeds the per-argument limit Linux puts on one
+    # command-line argument (#1218 took it past it), as parse_force_ops()
+    # does: stream it through a separate descriptor so stdin still carries
+    # only the command text.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" \
+        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -12114,7 +12400,11 @@ extract_write_targets() {
     # data -- unlike `$(` and backticks, which still expand inside double
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
+    #
+    # x[] carries the case marks of s (subst_depth() with QS_CASE, #1218): the
+    # `)` that ends a case pattern inside a `$( )` body ends no frame here
+    # either, so a `>( ... )` in the clause body is still read as live.
+    function extract_proc_subst(s, ps_owned, x,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
         if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
         n = split(s, C, "")
         split("", kind)
@@ -12197,7 +12487,7 @@ extract_write_targets() {
                     dep++; kind[dep] = "p"; qs[dep] = ""
                     i++; continue
                 }
-                if (c == ")" && dep > 0 && kind[dep] != "B") {
+                if (c == ")" && dep > 0 && kind[dep] != "B" && !(QS_CASE && x[i] == 1)) {
                     if (dep == ps_dep) {
                         dep--
                         ps_dep = 0
@@ -12261,6 +12551,7 @@ extract_write_targets() {
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
+        QS_CASE = 1   # #1218: a case pattern paren does not close the substitution
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12293,7 +12584,10 @@ extract_write_targets() {
 
         delete ps_owned
         ps_before = q_tail
-        out_buf = extract_proc_subst(cur_buf, ps_owned)
+        # #1218: the case marks of this buffer, read by extract_proc_subst().
+        split("", PSX)
+        if (index(cur_buf, "<(") > 0 || index(cur_buf, ">(") > 0) subst_depth(cur_buf, PSD, PSQ, PSC, PSX)
+        out_buf = extract_proc_subst(cur_buf, ps_owned, PSX)
         has_ps = (q_tail > ps_before)
         # repo#1108: a line continuation inside an output redirection is
         # replaced by its same-line spelling before any text path below reads
@@ -12930,7 +13224,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
