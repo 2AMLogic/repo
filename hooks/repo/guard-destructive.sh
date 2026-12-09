@@ -11844,6 +11844,59 @@ extract_write_targets() {
     # unquoted spelling of the identical command has always resolved and
     # allowed). resolve_var() is now the quote-aware entry point and
     # resolve_var_core() is the unchanged resolution itself.
+    # rejoin_redir_amp() -- repo#1241. qsplit() cuts the command at EVERY
+    # unquoted `&`, including the one inside a redirection (`>&word`, `<&fd`,
+    # `&>file`); it only marks the cut with the kind letter R (a redirection
+    # ampersand, not a separator). A write idiom whose arguments straddle such a
+    # redirection was therefore split in two: `tee a>&/tmp/z MAIN/evil.sh`
+    # became `tee a>` and `/tmp/z MAIN/evil.sh`. The command word and its flags
+    # stayed in the first fragment, the remaining operands became the second
+    # fragment, and its command word was `/tmp/z` -- so no tee/cp/mv/sed -i/mkdir
+    # recognizer ever judged `MAIN/evil.sh` as a destination, although bash runs
+    # exactly `tee a MAIN/evil.sh` with stdout dup-ed. The plain `>` spelling
+    # was never cut and always denied.
+    #
+    # This puts the redirection back inside its own segment, which is what the
+    # shell parses: `>&` / `<&` keep their ampersand, `&>` loses it (the
+    # redirect scan reads the `>file` that remains, exactly as it did when the
+    # fragment started with it). When the word glued in front of `>&` is not a
+    # file descriptor (`a>&/tmp/z`), a space is put before the operator so that
+    # `a` stays an ordinary operand, as bash reads it; a digit run (`2>&1`) or a
+    # `{name}` fd stays attached. Only an UNESCAPED single `>` or `<` counts
+    # (`a\>&b` is a literal `>` followed by a background separator, and must
+    # stay cut so the command after it is still seen as a command). Anything
+    # else is left exactly as qsplit() made it.
+    function rejoin_redir_amp(s,   mk, nl, head, rest, p, n, last, k, c, w) {
+        mk = sprintf("%c", 5)
+        nl = "\n" mk "R"
+        head = ""
+        rest = s
+        while ((p = index(rest, nl)) > 0) {
+            head = head substr(rest, 1, p - 1)
+            rest = substr(rest, p + 3)
+            n = length(head)
+            last = substr(head, n, 1)
+            if ((last == ">" || last == "<") && substr(head, n - 1, 1) != last && !bs_escaped(head, n)) {
+                if (last == ">") {
+                    w = ""
+                    for (k = n - 1; k >= 1; k--) {
+                        c = substr(head, k, 1)
+                        if (c == " " || c == "\t" || c == "\n") break
+                        w = c w
+                    }
+                    if (w != "" && w !~ /^[0-9]+$/ && w !~ /^\{[A-Za-z_][A-Za-z0-9_]*\}$/) {
+                        head = substr(head, 1, n - 1) " >"
+                    }
+                }
+                head = head "&"
+            } else if (last != ">" && last != "<" && substr(rest, 1, 1) == ">") {
+                head = head " "
+            } else {
+                head = head nl
+            }
+        }
+        return head rest
+    }
     function resolve_var(tok,   cand, res) {
         if (substr(tok, 1, 1) == "$") return resolve_var_core(tok)
         cand = dequote_expandable(tok)
@@ -12322,7 +12375,7 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
-        qbuf = qsplit(out_buf)
+        qbuf = rejoin_redir_amp(qsplit(out_buf))   # repo#1241
         hbuf = subst_heads(out_buf, HSEP)
 
         delete seg_ps
@@ -12779,7 +12832,7 @@ extract_write_targets() {
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
-                if (toks[j] ~ /^[0-9]*(<|<<-?|<<<)$/) {
+                if (toks[j] ~ /^[0-9]*(<|<<-?|<<<|<&)$/) {   # repo#1241: `<& fd`
                     stdin_redir[j] = 1
                     for (k = j + 1; k <= m; k++) {
                         if (toks[k] == "") continue
@@ -12833,6 +12886,14 @@ extract_write_targets() {
                         stdout_redir[j+1] = 1
                     }
                 } else if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
+                    stdout_redir[j] = 1
+                } else if (mt ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>&$/) {
+                    # repo#1241: `>& word` / `2>& 1` (bare). The `>&` and its
+                    # operand are a redirection, never operands of the idiom.
+                    stdout_redir[j] = 1
+                    if (j + 1 <= m && toks[j+1] != "") stdout_redir[j+1] = 1
+                } else if (mt ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>&[^ \t]/) {
+                    # repo#1241: `>&word`, `2>&1`, `>&-` (attached).
                     stdout_redir[j] = 1
                 }
             }

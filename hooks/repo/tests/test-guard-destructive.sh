@@ -4725,6 +4725,83 @@ assert_deny "write-confinement: cp into main checkout denies" \
 assert_deny "write-confinement: mv into main checkout denies" \
     "mv /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
 
+# ---- repo#1241: qsplit() cuts the command at the `&` of `>&`, `<&` and `&>`,
+# ---- so a write idiom's operands after the redirection lost their command
+# ---- word and were never judged as destinations. The `>` spelling always
+# ---- denied. Every row below is run from the acting managed worktree. ----
+WTC_AMP_TAG="worktree-write-confinement"
+assert_deny_tag "repo#1241: tee a>&/tmp/z <main>/f denies (glued)" \
+    "tee a>&/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee a >& /tmp/z <main>/f denies (spaced)" \
+    "tee a >& /tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: cp src >&/tmp/z <main>/f denies" \
+    "cp /tmp/src.txt >&/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: sed -i script >&/tmp/z <main>/f denies" \
+    "sed -i s/a/b/ >&/tmp/z $WTC_MAIN/n.txt" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: mkdir >&/tmp/z <main>/d denies" \
+    "mkdir >&/tmp/z $WTC_MAIN/d" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: touch >&/tmp/z <main>/f denies" \
+    "touch >&/tmp/z $WTC_MAIN/t" "$WTC_WT" "$WTC_AMP_TAG"
+# The same cut by the other ampersand redirections and by a descriptor dup.
+assert_deny_tag "repo#1241: tee a &>/tmp/z <main>/f denies" \
+    "tee a &>/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee a 2>&1 <main>/f denies" \
+    "tee a 2>&1 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee a >&2 <main>/f denies" \
+    "tee a >&2 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee a<&0 <main>/f denies (input dup)" \
+    "tee a<&0 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: cp a <& 0 <main>/f denies (bare input dup)" \
+    "cp a <& 0 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee {fd}>&1 <main>/f denies (named fd)" \
+    "tee {v}>&1 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee <main>/f>&/tmp/z denies (destination glued to >&)" \
+    "tee $WTC_MAIN/evil.sh>&/tmp/z" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: cp src <main>/f 2>&1 still denies (destination last)" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh 2>&1" "$WTC_WT" "$WTC_AMP_TAG"
+# An escaped `>` is a literal, so the `&` after it is a real separator: the
+# command that follows must still be seen as a command (not swallowed as the
+# operand of a redirection).
+assert_deny_tag "repo#1241: escaped a\\>&tee <main>/f still sees the tee" \
+    "echo a\\>&tee $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+# `>` controls keep denying.
+assert_deny_tag "repo#1241 control: tee a>/tmp/z <main>/f denies" \
+    "tee a>/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241 control: cp src >/tmp/z <main>/f denies" \
+    "cp /tmp/src.txt >/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241 control: tee <main>/f (no redirect) denies" \
+    "tee $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+# The same shapes aimed inside the acting worktree keep allowing.
+assert_allow "repo#1241: tee a>&/tmp/z <worktree>/f allows" \
+    "tee a>&/tmp/z $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "repo#1241: tee a >& /tmp/z <worktree>/f allows" \
+    "tee a >& /tmp/z $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "repo#1241: cp src >&/tmp/z <worktree>/f allows" \
+    "cp /tmp/src.txt >&/tmp/z $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "repo#1241: sed -i script >&/tmp/z <worktree>/f allows" \
+    "sed -i s/a/b/ >&/tmp/z $WTC_WT/n.txt" "$WTC_WT"
+assert_allow "repo#1241: mkdir >&/tmp/z <worktree>/d allows" \
+    "mkdir >&/tmp/z $WTC_WT/d" "$WTC_WT"
+assert_allow "repo#1241: tee a &>/tmp/z <worktree>/f allows" \
+    "tee a &>/tmp/z $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "repo#1241: cp src <worktree>/f 2>&1 allows" \
+    "cp /tmp/src.txt $WTC_WT/ok.sh 2>&1" "$WTC_WT"
+# Descriptor redirections on their own keep allowing, and so do the ones that
+# follow a write idiom whose operands are all inside the worktree or /tmp.
+assert_allow "repo#1241 control: ls 2>&1 allows" "ls 2>&1" "$WTC_WT"
+assert_allow "repo#1241 control: ls >&2 allows" "ls >&2" "$WTC_WT"
+assert_allow "repo#1241 control: ls 2>&- allows" "ls 2>&-" "$WTC_WT"
+assert_allow "repo#1241 control: exec 3>&1 allows" "exec 3>&1" "$WTC_WT"
+assert_allow "repo#1241 control: ls &> /dev/null allows" "ls &> /dev/null" "$WTC_WT"
+assert_allow "repo#1241 control: tee a 2>&1 allows" "tee $WTC_WT/a 2>&1" "$WTC_WT"
+assert_allow "repo#1241 control: tee a >&2 allows" "tee $WTC_WT/a >&2" "$WTC_WT"
+assert_allow "repo#1241 control: tee /tmp/a >& /tmp/z allows" "tee /tmp/a >& /tmp/z" "$WTC_WT"
+assert_allow "repo#1241 control: cd /tmp && tee a 2>&1 allows" \
+    "cd /tmp && tee a 2>&1" "$WTC_WT"
+# A real `&` separator is untouched: the command after it is still judged.
+assert_deny_tag "repo#1241 control: tee a >&2 & tee <main>/f still denies" \
+    "tee a >&2 & tee $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+
 # ---- repo#785: process substitution `>(cmd)` / `<(cmd)` is not a redirect
 # ---- to a file named `(cmd)`; the inner command is still judged. ----
 assert_allow "write-confinement (#785): 'ls >(true)' allows" \
