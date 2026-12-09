@@ -4,7 +4,17 @@
 
 Repo is a collection of skills for keeping any git repository healthy and productive — auditing hygiene, tidying clutter, and preparing releases. Skills install into a target repository (the consumer repo) and are invoked from Claude Code as `/repo:<command>`, or from Codex CLI as the `repo` skill (see [Codex packaging](#codex-packaging-agentsskillsrepo)).
 
-**Sibling projects:** [Loom](https://github.com/rjwalters/loom) orchestrates AI development workers around a forge. [Anvil](https://github.com/rjwalters/anvil) orchestrates long-form artifact creation. Repo is the toolbox both of them assume: generic repository hygiene and environment skills that work in any repo. All three can be installed side by side.
+### The 2AM Logic Rig
+
+Five composable tools for agent-driven software and hardware engineering — **[2amlogic.com/rig](https://2amlogic.com/rig)**. All five install side by side in the same repository.
+
+| Tool | Role |
+| :--- | :--- |
+| **[`loom`](https://github.com/2AMLogic/loom)** | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
+| **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
+| **[`squad`](https://github.com/2AMLogic/squad)** | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 58 rules) |
+| **[`repo`](https://github.com/2AMLogic/repo)** *(this repo)* | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
 
 ## Skills
 
