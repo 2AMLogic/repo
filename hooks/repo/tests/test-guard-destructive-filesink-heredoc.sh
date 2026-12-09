@@ -373,6 +373,44 @@ else
 fi
 
 # =========================================================================
+# #1186 -- many unclosed `$((` openers in one command
+# =========================================================================
+#
+# Each unclosed `$((` made the heredoc lexer rescan the rest of the buffer for
+# its closer, and each one became a substitution head that ran to the end of
+# the command, so a ~14 KB command of 400 such lines took 7-23 s (it is a
+# PreToolUse hook on every Bash call). The scans now touch only the bytes that
+# can matter, and a head is sliced out of the command instead of appended to
+# once per byte per open depth. The verdicts must not move: the allow case still
+# allows, and a catastrophic phrase after the same prefix still denies.
+#
+# The wall-clock bound is a coarse backstop (about 5x the time on an idle
+# 8-vCPU host, below the 7-23 s the unfixed guard needed); the verdicts are the
+# exact assertions.
+echo ""
+echo -e "${YELLOW}--- Many unclosed \$(( openers (#1186) ---${NC}"
+P1186=""
+for i1186 in $(seq 1 400); do
+    P1186+="echo \$(( a << b    # unmatched $i1186"$'\n'
+done
+t1186=$SECONDS
+assert_allow "unclosed \$(( ×400 then a cp between /tmp paths still allows (#1186)" \
+    "${P1186}cp /tmp/src.txt /tmp/dest.txt"
+elapsed1186=$((SECONDS - t1186))
+TOTAL=$((TOTAL + 1))
+if [[ $elapsed1186 -le 8 ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: unclosed \$(( ×400 is decided within 8 s (took ${elapsed1186} s) (#1186)"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: unclosed \$(( ×400 took ${elapsed1186} s, expected at most 8 s (#1186)"
+fi
+deny9870 "unclosed \$(( ×400 then a force push still denies (#1186)" \
+    "${P1186}$P9870_PUSH"
+deny9870 "unclosed \$(( ×400 then rm of / still denies (#1186)" \
+    "${P1186}$P9870_RM"
+
+# =========================================================================
 # Summary
 # =========================================================================
 

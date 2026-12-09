@@ -2284,12 +2284,17 @@ function subst_inner(s, d, q,   n, i, c, res, seg, cap, capd, act) {
 # one caller passes a byte that cannot be a real segment boundary so it can
 # tell one head from the next even when a head carries an embedded newline,
 # and quote-mask every head in isolation (see extract_write_targets()).
-function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
+function subst_heads(s, sep,   d, q, n, i, c, dep, res, cst, con, top, BQ) {
     BQ = sprintf("%c", 96)   # backtick
     if (sep == "") sep = "\n"
     subst_depth(s, d, q)
     n = length(s)
-    split("", cseg)          # cseg[k] — text captured for the head at depth k
+    # An open capture at depth k holds every byte of s from cst[k] up to the
+    # byte being read, verbatim: each byte is offered to all open captures, and
+    # a capture only closes (and is read) before the next byte. So a capture is
+    # a slice of s, taken when it ends, not a string appended to per byte per
+    # open depth, which made N unclosed openers cost O(N * length) (#1186).
+    split("", cst)           # cst[k] — where the head captured at depth k starts
     split("", con)           # con[k]  — that capture is still open
     res = ""
     top = 0                  # deepest capture slot currently in play
@@ -2300,46 +2305,41 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
         # A byte SHALLOWER than an open capture is that substitution-s own
         # closing `)`/backtick: the head ends there.
         while (top > dep) {
-            if (con[top]) { res = res sep cseg[top]; con[top] = 0; cseg[top] = "" }
+            if (con[top]) { res = res sep substr(s, cst[top], i - cst[top]); con[top] = 0 }
             top--
         }
         # `$(` opener. Both bytes belong to the ENCLOSING heads (verbatim
         # nesting), never to the head they open.
         if (c == "$" && i < n && substr(s, i + 1, 1) == "(" && !bs_escaped(s, i)) {
-            for (k = 1; k <= top; k++) if (con[k]) cseg[k] = cseg[k] "$("
             top = d[i]       # the inner depth subst_depth() recorded
             con[top] = 1
-            cseg[top] = ""
+            cst[top] = i + 2
             i += 2
             continue
         }
         # Backtick opener — an opener raises the depth, a closer lowers it, so
         # d[i] > d[i-1] distinguishes the two without re-deriving the pairing.
         if (c == BQ && !bs_escaped(s, i) && dep > (i > 1 ? d[i - 1] : 0)) {
-            for (k = 1; k <= top; k++) if (con[k]) cseg[k] = cseg[k] c
             top = dep
             con[top] = 1
-            cseg[top] = ""
+            cst[top] = i + 1
             i++
             continue
         }
         # A separator at the capture-s OWN depth (outside inner quotes) ends the
         # head; whatever it starts is subst_inner()-s segment, not this function-s.
         if (dep > 0 && con[dep] && !q[i] && (c == ";" || c == "&" || c == "|") && !bs_escaped(s, i)) {
-            res = res sep cseg[dep]
+            res = res sep substr(s, cst[dep], i - cst[dep])
             con[dep] = 0
-            cseg[dep] = ""
-            for (k = 1; k < dep; k++) if (con[k]) cseg[k] = cseg[k] c
             i++
             continue
         }
-        for (k = 1; k <= top; k++) if (con[k]) cseg[k] = cseg[k] c
         i++
     }
     # Unclosed `$(`/backtick: emit what was captured rather than dropping it —
     # the same fail-closed direction subst_inner() takes for unbalanced input.
     while (top > 0) {
-        if (con[top]) { res = res sep cseg[top]; con[top] = 0 }
+        if (con[top]) { res = res sep substr(s, cst[top], i - cst[top]); con[top] = 0 }
         top--
     }
     return res
@@ -9403,6 +9403,10 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted ">" (never a real char)
+    # No quote or backtick means no mode change and no masked byte: the walk
+    # below would only copy s. Skipping it keeps a many-segment buffer from
+    # costing a char-by-char pass per substitution head (#1186).
+    if (index(s, SQ) == 0 && index(s, DQ) == 0 && index(s, "`") == 0) return s
     out = ""
     n = length(s)
     i = 1
@@ -9472,6 +9476,10 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 4)   # EOT -- placeholder for a literal "<" (never a real char)
+    # No quote or backtick means no mode change and no masked byte: the walk
+    # below would only copy s. Skipping it keeps a many-segment buffer from
+    # costing a char-by-char pass per substitution head (#1186).
+    if (index(s, SQ) == 0 && index(s, DQ) == 0 && index(s, "`") == 0) return s
     out = ""
     n = length(s)
     i = 1
@@ -9566,6 +9574,8 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
     TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
+    # Same no-op short-circuit as mask_gt(): only a quoted span is ever masked (#1186).
+    if (index(s, SQ) == 0 && index(s, DQ) == 0 && index(s, "`") == 0) return s
     out = ""
     n = length(s)
     i = 1
@@ -9797,6 +9807,7 @@ function _hd_split(s, lines, offsets,   n, i) {
     offsets[1] = 0
     for (i = 2; i <= n; i++) offsets[i] = offsets[i-1] + length(lines[i-1]) + 1
     HD_INPUT = s
+    HD_IDX_N = -1   # _hd_pair_frames() index belongs to the previous buffer
     HD_Q_CARRY = HD_STK_CARRY = HD_PREFIX_CARRY = HD_PREV_CARRY = ""
     return n
 }
@@ -9830,13 +9841,72 @@ function _hd_assignment_name(prefix) {
 # a prefix available, suppress shifts inside the undecided inner frame. Once
 # its first parenthesis closes, the outer command frame resumes. In a real
 # arithmetic pair the second parenthesis closes that outer frame immediately.
-function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
+# The scan below only reacts to a backslash, a quote, a backquote, `$` and a
+# parenthesis; every other byte is skipped without effect. A buffer with many
+# unclosed openers rescans the rest of itself from each one, so the bytes that
+# can matter are indexed once per buffer (HD_IPOS/HD_ICH) and the scan visits
+# only those. That bounds the per-opener cost by the number of such bytes, not
+# the buffer length (#1186). The index is built on first use and dropped by
+# _hd_split(), so a buffer without `((` never pays for it.
+function _hd_index(   n, i, c, special, SQ, DQ, BT) {
+    if (HD_IDX_N >= 0) return HD_IDX_N
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    special = "\\" SQ DQ BT "$()"
+    split("", HD_IPOS, FS)
+    split("", HD_ICH, FS)
+    HD_IDX_N = 0
+    n = length(HD_INPUT)
+    for (i = 1; i <= n; i++) {
+        c = substr(HD_INPUT, i, 1)
+        if (index(special, c)) {
+            HD_IDX_N++
+            HD_IPOS[HD_IDX_N] = i
+            HD_ICH[HD_IDX_N] = c
+        }
+    }
+    return HD_IDX_N
+}
+function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT, lo, hi, mid, m, p) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
     if (HD_INPUT != "") {
         input = HD_INPUT
         k += HD_OFFSET
+        m = _hd_index()
+        lo = 1
+        hi = m + 1
+        while (lo < hi) {
+            mid = int((lo + hi) / 2)
+            if (HD_IPOS[mid] < k) lo = mid + 1
+            else hi = mid
+        }
+        for (; lo <= m; lo++) {
+            p = HD_IPOS[lo]
+            if (p < k) continue     # swallowed by an escape or an ANSI-C quote opener
+            k = p
+            c = HD_ICH[lo]
+            if (c == "\\" && q != SQ) k++
+            else if (q != "") {
+                if ((q == "A" ? SQ : q) == c) q = ""
+            } else if (c == "$" && substr(input, k + 1, 1) == SQ) {
+                q = "A"; k++
+            } else if (c == SQ || c == DQ || c == BT) q = c
+            else if (c == "(") depth++
+            else if (c == ")") {
+                if (depth > 0) depth--
+                else {
+                    # Bash removes backslash-newline even between the closers.
+                    while (substr(input, k + 1, 2) == "\\\n") k += 2
+                    if (substr(input, k + 1, 1) == ")") return outer == "P" ? "Aa" : "aa"
+                    return outer "g"
+                }
+            }
+            k++
+        }
+        return outer "a"
     }
     n = length(input)
     for (; k <= n; k++) {
