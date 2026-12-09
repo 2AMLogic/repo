@@ -9897,6 +9897,8 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             prev = "x"
             continue
         } else if (c == SQ && q == "" && prev == "$") {
+            # prev is "$" only for a FREE dollar (see the end of the loop):
+            # the second byte of `$$` is the PID, so a quote after it is plain.
             q = "A"
         } else if (c == DQ || (c == SQ && q == "")) {
             q = (q == "") ? c : ""
@@ -9956,7 +9958,9 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
                 prefix = ""; start = j + 1
             }
         }
-        prev = c
+        # A dollar right after a free dollar pairs with it (`$$` is the PID),
+        # so it is not itself free: it cannot open an ANSI-C span.
+        prev = (c == "$" && prev == "$") ? "x" : c
     }
     HD_QUOTE = q
     HD_STK = stk
@@ -12125,7 +12129,7 @@ extract_write_targets() {
         while (j <= n && substr(s, j, 2) == "\\\n" && !bs_escaped(s, j)) j += 2
         return (j <= n && substr(s, j, 1) == "(") ? j : 0
     }
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, pj) {
+    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, fr, fk, pj) {
         if (index(s, "<(") == 0 && index(s, ">(") == 0 && index(s, "\\\n") == 0) return s
         n = split(s, C, "")
         split("", kind)
@@ -12181,7 +12185,16 @@ extract_write_targets() {
             # Unquoted at current depth.
             if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
                 if (c == "$" && i < n && C[i + 1] == SQ) {
-                    qs[dep] = "A"; i += 2; continue
+                    # Only a FREE dollar opens an ANSI-C span: count the run of
+                    # dollars ending here, drop a leading escaped one, and
+                    # require an odd count (two dollars are the PID, and the
+                    # quote after them is plain).
+                    fr = 1
+                    for (fk = i - 1; fk >= 1 && C[fk] == "$"; fk--) fr++
+                    if (fr > 1 && bs_escaped(s, fk + 1)) fr--
+                    if (fr % 2 == 1) {
+                        qs[dep] = "A"; i += 2; continue
+                    }
                 }
                 if (c == SQ || c == DQ) {
                     qs[dep] = c; i++; continue
@@ -12333,6 +12346,30 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
+        #
+        # A BACKSLASH-ESCAPED `;` / `&` / `|` AT DEPTH 0 SPLITS HERE ON PURPOSE
+        # (#1152). bash reads the escaped byte as literal text, so
+        #     echo a \| touch <main>/b
+        # is ONE echo that writes nothing. qsplit() emits a boundary for an
+        # unquoted separator byte without consulting bs_escaped() at
+        # substitution depth 0, so the text after it still arrives here as
+        # its own segment -- a phantom `touch` aimed at the main checkout --
+        # and this scan denies the command: a false deny, pinned in the suite
+        # next to its quoted controls.
+        # The reading is kept as the conservative one. No separator byte is
+        # ever dropped from the stream on the strength of a backslash, and
+        # both shared lexers read the byte this way: every scanner that
+        # loads qsplit() -- command_has_shell_segment(),
+        # resolve_stash_cwd(), cmd_has_unproven_cwd_change(), the
+        # tmpfs-scratch and ask-reason parsers -- and ml_segment() behind the
+        # force-op, lifecycle and rm-scope parsers. Honouring the escape in
+        # qsplit() is a deny -> allow movement in all of them at once, so it
+        # is a per-scanner decision, not a local one. Both measured costs of
+        # keeping it are on file: the false deny above (#1152), and a
+        # destination operand cut off into the tail segment when the escaped
+        # byte follows a write command (#1177). Literal separator text
+        # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
+        # is one inert argument to bash and to this scan alike.
         qbuf = qsplit(out_buf)
         hbuf = subst_heads(out_buf, HSEP)
 
