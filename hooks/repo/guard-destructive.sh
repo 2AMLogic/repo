@@ -6829,12 +6829,20 @@ _sql_scan_mask_heredocs() {
     # line like a complete one: a comment continues nothing, not even
     # through a trailing backslash. Command substitutions are not followed
     # (#1197).
-    function lex_opener(s, r,    n, i, c, d, q, SQ, DQ) {
+    # Resumable: with `from` > 1 the pass starts at that byte of s with the
+    # quote state `q0` a previous call left in r["st"], and keeps the "op"/"q"
+    # it already found, so the join loop lexes each appended physical line
+    # once and not the whole accumulated opener again (linear in the command,
+    # not quadratic). bs_escaped() still reads the bytes before `from`, so
+    # escape parity at the seam is unchanged.
+    function lex_opener(s, r, from, q0,    n, i, c, d, q, SQ, DQ) {
         SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
         n = length(s)
-        r["op"] = 0; r["q"] = 0; r["end"] = ""
-        q = ""
-        for (i = 1; i <= n; i++) {
+        if (from == "") from = 1
+        if (from == 1) { r["op"] = 0; r["q"] = 0 }
+        r["end"] = ""; r["st"] = ""
+        q = (from == 1) ? "" : q0
+        for (i = from; i <= n; i++) {
             c = substr(s, i, 1)
             if (q != SQ && bs_escaped(s, i)) continue
             if (c == "<" && substr(s, i + 1, 1) == "<" && r["op"] == 0) { r["op"] = i; r["q"] = (q != "") }
@@ -6852,6 +6860,7 @@ _sql_scan_mask_heredocs() {
             }
             if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t\n]/)) return
         }
+        r["st"] = q
         if (q == SQ) r["end"] = "sq"
         else if (q == DQ) r["end"] = "dq"
         else if (q == "ansi") r["end"] = "ansi"
@@ -6878,11 +6887,12 @@ _sql_scan_mask_heredocs() {
             line = lines[i]
             e = i
             while (lx["end"] != "" && e < nl) {
-                if (lx["end"] == "bs") sub(/\\$/, "", line)
-                else                   line = line "\n"
+                q0 = lx["st"]
+                if (lx["end"] == "bs") { sub(/\\$/, "", line); from = length(line) + 1 }
+                else                   { line = line "\n";     from = length(line) }
                 e++
                 line = line lines[e]
-                lex_opener(line, lx)
+                lex_opener(line, lx, from, q0)
             }
             # Still open at the end of the input: nothing below is a body.
             if (lx["end"] != "") continue

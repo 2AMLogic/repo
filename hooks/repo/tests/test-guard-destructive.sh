@@ -10857,6 +10857,32 @@ assert_allow "#1156: escaped quote on the opener opens nothing; body still masks
 assert_allow "#1156: pid (\$\$) before a single-quoted argument opens no ANSI-C string; body still masks" \
     "cat <<EOF \$\$'a\\'"$'\n'"b'; mysql -e '$_H_DDL users'"$'\n'"EOF"
 
+# The join loop resumes the opener lexer at the appended line instead of
+# re-lexing the whole accumulated text, so a quote left open across thousands
+# of quote-free lines costs linear time (the re-lexing loop took ~19 s at 2000
+# lines of 53 bytes, and a `<<`-plus-apostrophe header over a long machine
+# generated body looked like a hang). The long join must also still deny when
+# the quote finally closes on the last line. (2000 x 53 bytes stays under the
+# 128 KB per-argument limit make_input's `jq --arg` is bound by.)
+_long_body=""
+for _n in $(seq 1 2000); do
+    _long_body+="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"$'\n'
+done
+_long_cmd="cat <<EOF 'foo"$'\n'"${_long_body}bar'; mysql -e '$_H_DDL users'"$'\n'"EOF"
+_long_t0=$SECONDS
+assert_deny_tag "#1156: quote left open across 2000 lines still joins and denies sql-ddl" \
+    "$_long_cmd" "$REPO_ROOT" "sql-ddl"
+_long_dt=$((SECONDS - _long_t0))
+TOTAL=$((TOTAL + 1))
+if (( _long_dt <= 10 )); then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1156: 2000-line quote-continued opener scans in linear time (${_long_dt}s <= 10s)"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1156: 2000-line quote-continued opener took ${_long_dt}s (> 10s): the join loop is re-lexing the accumulated opener"
+fi
+unset _long_body _long_cmd _long_t0 _long_dt _n
+
 # =========================================================================
 # gitReadTree tier toggle (2AMLogic/loom#16469): default ask, opt-in deny
 # =========================================================================
