@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.5 (2026-12-09)
+
 - **The SQL DDL guard no longer masks the line that continues a backslash-escaped heredoc opener (#1114).** `_sql_scan_mask_heredocs()` blanks a heredoc body fed to an inert text consumer (`cat`/`tee`/`gh`/`git`) before the DDL scan runs, and it started that range one physical line after the opener. A physical line ending in an escaped newline has not ended the command: bash removes the pair and reads on, so `cat <<EOF \` followed on the next line by `&& mysql -e '…'` is one command whose client really runs, and the same opener continued with `| psql` really pipes the body into `psql`. That opener line carries no `|`, `;` or `&` after the delimiter and names no client (the trailing backslash is none of them), so the pass blanked the continuation line together with the body and allowed both, where the same command written on one line denied with `sql-ddl`. The pass now judges the opener as one logical line, asking the `bs_escaped()` parity rule the `ml_segment()` lexer already applies at the newline byte: a line ending in an odd run of backslashes is continued by the next one, every shape check reads the joined line, and the body range starts after the last continued physical line. An even run is a literal backslash before a real newline and continues nothing, and an opener with no continuation masks exactly as before (#721). 8 new cases in `test-guard-destructive.sh`; the 3 continued rows failed against the unmodified guard, all with a false allow, and 5 are one-line controls and allow controls that give the same verdict against both.
 
 ## 0.29.4 (2026-12-09)
