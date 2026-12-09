@@ -6,16 +6,19 @@
 # ---------------------------------------------------------------------------
 # hooks/guard-destructive-generic.sh
 #   — repo#441 (ports repo#439) + repo#545 (ports repo#436/#437)
+#   + repo#1226 (ports repo#1217)
 #
 # WHY THIS IS PINNED
 #
-# TWO ports now live in this file, both closing the same class of escape: a
-# write into the main checkout that the shell really performs because a command
-# substitution is EXECUTED whatever quoting wraps it. Each was fixed in the
-# CANONICAL guard (`hooks/repo/guard-destructive.sh`) first and did not arrive
-# here, and the vendored copy is the one a Loom-managed repo runs BEFORE the
-# capability probe flips it to the canonical copy — so both escapes were live
-# here.
+# THREE ports now live in this file, each closing a write into the main
+# checkout that the shell really performs from a managed worktree. (a) and (b)
+# share one cause — a command substitution is EXECUTED whatever quoting wraps
+# it — and each was fixed in the CANONICAL guard
+# (`hooks/repo/guard-destructive.sh`) first and did not arrive here. (c) is the
+# ANSI-C quoting defect of repo#1217, whose canonical fix (PR #1227) was still
+# open when (c) was ported. The vendored copy is the one a Loom-managed repo
+# runs whenever the dispatcher falls back to it, so every one of these escapes
+# was live here.
 #
 # (a) repo#439 / PR #442 — a quoted SINGLE-command substitution, ported by
 #     repo#441 (`bs_escaped()` / `subst_depth()` / `subst_heads()`, wired into
@@ -42,6 +45,27 @@
 #     that inner `&&` and has no canonical counterpart. See the `sdaware`
 #     paragraphs in the file's `_QSPLIT_AWK` header.
 #
+# (c) repo#1226 — an ANSI-C word with an ESCAPED APOSTROPHE, ported from the
+#     canonical guard's repo#1217 fix (PR #1227; `ansi_open()` is a straight
+#     port). bash reads a backslash inside `$'…'` as an escape, so `\'` there
+#     is data and the word ends at its LAST quote. This file's own `qsplit()`,
+#     `mask_ws()` and `mask_gt()` applied the plain single-quote rule, closed
+#     the word at the escaped quote, and let its real quote open a span that
+#     swallowed the next line:
+#
+#     X=$'a\'b'
+#     cp /tmp/src.txt <main-checkout>/evil.sh
+#
+#     The same with the word as an `echo` or `printf` argument. The first line
+#     is one complete command and bash runs the cp; to the guard the cp was
+#     quoted text, and the write into the main checkout ALLOWED. Ported as
+#     `ansi_open()` in `_QSPLIT_AWK` (an ANSI-C span opens only behind a FREE
+#     dollar and closes at its first unescaped quote), an opt-in third
+#     `qsplit()` parameter (`qsplit(buf, 1, ANSI_NL)`, called from the same one
+#     place as (b)), and a third quote state in both masks. Opt-in for the same
+#     reason as (b): every other `qsplit()` consumer keeps its segmentation by
+#     construction.
+#
 # `.loom/docs/repo-owned-files.md` gives exactly two durable dispositions for
 # a bug in an installed Loom file: **upstream it** to `rjwalters/loom`'s
 # `defaults/` tree, or **pin it** here. Upstreaming was attempted first and is
@@ -58,7 +82,8 @@
 # as the only disposition an automated Builder can actually complete, and the
 # fix is a hard-deny write-confinement escape that should not wait on a human
 # forking round-trip. The same credential check was re-run for repo#545 with
-# the same result, so (b) took the same disposition rather than a new pin.
+# the same result, so (b) took the same disposition rather than a new pin, and
+# again for repo#1226 on 2026-12-09 with the same result.
 #
 # COST OF THIS PIN, STATED PLAINLY
 #
@@ -66,29 +91,48 @@
 # sweep will never refresh it from upstream again, so upstream fixes to the
 # generic guard stop arriving here automatically.
 #
+# One more cost is specific to this file. Its write scan hands awk ONE argument
+# holding the whole program, and a Linux kernel with 4 KiB pages caps a single
+# argument at 131,071 bytes; the program sat 275 bytes under that cap before
+# repo#1226 and 935 under it after (see "SIZE OF THIS PROGRAM" in the file).
+# Past the cap the scan silently allows every write, so a change that grows the
+# program must move comment text out of the awk source first — repo#1226 did,
+# and `commands/repo/tests/test-guard-vendored-ansi-c.sh` measures the size.
+#
 # HOW TO RETIRE IT
 #
-# One upstream PR retires BOTH ports at once — do not split them; (b) builds on
-# (a)'s `subst_depth()` and is meaningless without it.
+# One upstream PR retires (a) and (b) at once — do not split them; (b) builds
+# on (a)'s `subst_depth()` and is meaningless without it. (c) retires with them
+# or on its own: once the canonical repo#1217 fix (PR #1227) has reached a
+# vendored copy through a resync, (c)'s rule is already upstream's.
 #
 # 1. Open a PR against `rjwalters/loom`'s
-#    `defaults/hooks/guard-destructive-generic.sh` carrying both ports:
+#    `defaults/hooks/guard-destructive-generic.sh` carrying the ports:
 #      * (a) `bs_escaped()` / `subst_depth()` / `subst_heads()` and the
 #        `_extract_write_targets_scan()` wiring — search this file for
 #        `repo#439`;
 #      * (b) `subst_inner()`, qsplit()'s `sdaware` parameter and the three
 #        `sdaware`-gated branches inside it, and the `qsplit(buf, 1)` call —
 #        search this file for `repo#545`.
+#      * (c) `ansi_open()` beside `bs_escaped()`, qsplit()'s `ansi_marker`
+#        parameter and its ANSI-C branches, the ANSI-C state of `mask_gt()` /
+#        `mask_ws()`, and the `qsplit(buf, 1, ANSI_NL)` call — search this
+#        file for `repo#1226`.
 #    Carry the `sdaware` rationale upstream too: `defaults/`' own copy is the
 #    one that will grow more `qsplit()` consumers, so the reason the mode is
 #    opt-in must travel with the code.
 # 2. Once it merges and a `chore: resync installed Loom surfaces` commit lands
-#    a vendored copy that already denies all six shapes above, DELETE this
+#    a vendored copy that already denies every shape above, DELETE this
 #    stanza and let the file resync normally again.
 # 3. `commands/repo/tests/test-guard-equivalence.sh` is the regression net for
 #    step 2: if a resync ever reverts either port, the six `wt:` corpus rows
 #    (the repo#438 and repo#439 blocks of `guard-equivalence-cases.txt`) come
 #    back as UNDECLARED stricter divergences and say so by name.
+#    `commands/repo/tests/test-guard-vendored-ansi-c.sh` is the net for (c),
+#    which that corpus cannot hold: it fails only when the canonical guard is
+#    WEAKER than this copy, so a reverted (c) reads `allow == allow` for as
+#    long as the canonical copy carries the same defect. The suite asserts
+#    this copy's own verdicts and must keep passing after the pin is retired.
 #
 # KNOWN FALSE POSITIVE: `resync-installed.sh` may print "pin had no effect" for
 # `hooks/guard-destructive-generic.sh`. It is harmless -- DO NOT remove the pin

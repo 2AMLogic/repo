@@ -522,6 +522,11 @@ add_suite "test-guard-equivalence.sh" \
     "equiv" 135 "vendored-guard equivalence" \
     "-- guard equivalence vs vendored copy (delegated suite) --"
 
+add_suite "test-guard-vendored-ansi-c.sh" \
+    "$REPO_TOP/commands/repo/tests/test-guard-vendored-ansi-c.sh" \
+    "bash" 25 "vendored guard: ANSI-C words" \
+    "-- vendored guard: ANSI-C word pairing (delegated suite) --"
+
 add_suite "test-guard-entry-forms.sh" \
     "$REPO_TOP/commands/repo/tests/test-guard-entry-forms.sh" \
     "bash" 24 "guard entry forms" \
