@@ -5005,6 +5005,13 @@ dequote_inert_spans() {
 #      it keeps this masking pass narrowly scoped to bodies that cannot even
 #      be misread as carrying a substitution, rather than trusting every
 #      caller of this function to reason about heredoc-quoting semantics.
+# One widening of conditions 1 and 4 (#1234), accepted only as a PAIR: a
+# `case WORD in PATTERN) ` head directly before `cat` (WORD a bare word, `$name`
+# or `${name}`; PATTERN `*` or `|`-separated literal words) with the line after
+# the delimiter being exactly `;; esac)` + the opening quote. A head without
+# that tail, or that tail without the head, masks nothing; a `case $(cmd) in`
+# scrutinee never matches the head; `;; esac; cmd)` and `;; esac | sh)` never
+# match the tail, so the body stays visible there (repo#913, repo#1021).
 # Condition 4 is what keeps `--body "$(cat <<'EOF' … EOF` <newline> `rm -rf /`
 # <newline> `)"` denying: bash ends the heredoc at the delimiter line and then
 # genuinely RUNS the following line inside the substitution, so nothing is
@@ -5037,7 +5044,7 @@ strip_literal_text() {
     # load-bearing. Body bytes are replaced 1:1 with "X" so the buffer keeps
     # its byte offsets and line count; the opener line, the delimiter line and
     # everything outside the body are left untouched.
-    function mask_flag_cat_heredocs(s,   lines, nl, i, j, line, pre, oq, delim, dq, closeat, trimmed, body, dashform, dirty) {
+    function mask_flag_cat_heredocs(s,   lines, nl, i, j, line, pre, oq, delim, dq, closeat, trimmed, body, dashform, dirty, casemode, tail) {
         if (index(s, "<<") == 0) return s
         nl = split(s, lines, "\n")
         for (i = 1; i <= nl; i++) {
@@ -5054,7 +5061,18 @@ strip_literal_text() {
             if (delim == "") continue
             # (1) …immediately preceded by <flag> <openquote>$(cat.
             pre = substr(line, 1, RSTART - 1)
-            if (pre !~ /(^|[ \t])(--message|--body|--notes|--title|--comment|-m)[ \t]*=?[ \t]*["'"'"']\$\([ \t]*cat[ \t]+$/) continue
+            casemode = 0
+            if (pre !~ /(^|[ \t])(--message|--body|--notes|--title|--comment|-m)[ \t]*=?[ \t]*["'"'"']\$\([ \t]*cat[ \t]+$/) {
+                # (1b) the ONE widening (#1234): a `case WORD in PATTERN) `
+                # head in front of `cat`. WORD is a bare word, `$name` or
+                # `${name}`; PATTERN is `*` or `|`-separated literal words.
+                # Neither can carry a `$(`, a backtick, a quote, `;`, `&` or a
+                # space-separated command, so a `case $(cmd) in` scrutinee
+                # never matches and keeps its verdict. A case head is masked
+                # only together with the `;; esac)` tail checked in (4).
+                if (pre !~ /(^|[ \t])(--message|--body|--notes|--title|--comment|-m)[ \t]*=?[ \t]*["'"'"']\$\([ \t]*case[ \t]+(\$[A-Za-z_][A-Za-z0-9_]*|\$[{][A-Za-z_][A-Za-z0-9_]*[}]|[A-Za-z0-9_.-]+)[ \t]+in[ \t]+(\*|[A-Za-z0-9_.-]+([|][A-Za-z0-9_.-]+)*)\)[ \t]+cat[ \t]+$/) continue
+                casemode = 1
+            }
             oq = ""
             for (j = length(pre); j >= 1; j--) {
                 if (substr(pre, j, 2) == "$(") { oq = substr(pre, j - 1, 1); break }
@@ -5072,7 +5090,15 @@ strip_literal_text() {
             #     line — `)` + the same opening quote — so nothing chained
             #     after the heredoc inside `$( … )` is masked away.
             if (closeat == nl) continue
-            if (substr(lines[closeat + 1], 1, 2) != ")" oq) continue
+            #     A case head (1b) must close with exactly `;; esac)` + the
+            #     opening quote; a plain head must close with `)` + quote. The
+            #     two never mix, so neither widening stands alone.
+            tail = lines[closeat + 1]
+            if (casemode) {
+                if (tail !~ /^;; ?esac\)/) continue
+                sub(/^;; ?esac/, "", tail)
+            }
+            if (substr(tail, 1, 2) != ")" oq) continue
             # (5) the body must carry no `$(`/backtick on ANY line — a
             #     deliberately conservative floor, see the header comment.
             dirty = 0
@@ -12335,6 +12361,30 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
+        #
+        # A BACKSLASH-ESCAPED `;` / `&` / `|` AT DEPTH 0 SPLITS HERE ON PURPOSE
+        # (#1152). bash reads the escaped byte as literal text, so
+        #     echo a \| touch <main>/b
+        # is ONE echo that writes nothing. qsplit() emits a boundary for an
+        # unquoted separator byte without consulting bs_escaped() at
+        # substitution depth 0, so the text after it still arrives here as
+        # its own segment -- a phantom `touch` aimed at the main checkout --
+        # and this scan denies the command: a false deny, pinned in the suite
+        # next to its quoted controls.
+        # The reading is kept as the conservative one. No separator byte is
+        # ever dropped from the stream on the strength of a backslash, and
+        # both shared lexers read the byte this way: every scanner that
+        # loads qsplit() -- command_has_shell_segment(),
+        # resolve_stash_cwd(), cmd_has_unproven_cwd_change(), the
+        # tmpfs-scratch and ask-reason parsers -- and ml_segment() behind the
+        # force-op, lifecycle and rm-scope parsers. Honouring the escape in
+        # qsplit() is a deny -> allow movement in all of them at once, so it
+        # is a per-scanner decision, not a local one. Both measured costs of
+        # keeping it are on file: the false deny above (#1152), and a
+        # destination operand cut off into the tail segment when the escaped
+        # byte follows a write command (#1177). Literal separator text
+        # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
+        # is one inert argument to bash and to this scan alike.
         qbuf = qsplit(out_buf)
         hbuf = subst_heads(out_buf, HSEP)
 
