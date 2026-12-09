@@ -12368,7 +12368,8 @@ _wtc1122_runs() {
     [[ -n "$tail" ]] && cmd="$cmd$_NL1122$tail"
     cmd="${cmd//@DST@/$marker}"
     cmd="${cmd//@SRC@/$dir/src.txt}"
-    if ! bash -n -c "$cmd" 2>/dev/null; then
+    local syntax_err=""
+    if ! syntax_err=$(bash -n -c "$cmd" 2>&1); then
         rc=1
     else
         ( cd "$WTC1122_WT" && bash -c "$cmd" ) >/dev/null 2>&1 || true
@@ -12382,11 +12383,17 @@ _wtc1122_runs() {
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: #1122 bash $want the write: $description"
-        echo -e "       Command: $cmd"
+        # Every line of the command is indented: run.sh print_failures() stops
+        # forwarding a failure block at the first column-0 line, so a bare
+        # multi-line $cmd would drop the Expected: line from the CI log.
+        echo "       Command:"
+        printf '%s\n' "$cmd" | sed 's/^/         | /'
+        echo "       Bash: $BASH_VERSION"
         if [[ $rc -eq 1 ]]; then
-            echo -e "       Expected: bash $want the write line; bash REJECTED the command"
+            echo "       Expected: bash $want the write line; bash REJECTED the command (bash -n)"
+            printf '%s\n' "$syntax_err" | sed 's/^/         bash -n: /'
         else
-            echo -e "       Expected: bash $want the write line; bash $what"
+            echo "       Expected: bash $want the write line; bash $what"
         fi
     fi
 }
