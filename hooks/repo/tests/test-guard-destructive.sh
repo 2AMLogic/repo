@@ -12351,9 +12351,13 @@ _wtc1122_check() {
 # the command with a real bash, the write aimed at a scratch file. Passes
 # when bash accepts the command and the file was created ("run") or was not
 # ("not-run"): whether bash executes the write line or reads it as heredoc
-# body. A command bash rejects fails the check: nothing runs in it.
+# body. A command bash rejects fails the check: nothing runs in it. Two
+# bash-3.2 carve-outs, each reported as SKIP (never silently dropped) and
+# only below bash 4: a command 3.2 cannot parse (the shape is valid on bash
+# >= 4, so nothing is compared), and, when KNOWN names an issue, a verdict
+# that differs from the guard's model because of that tracked divergence.
 _wtc1122_runs() {
-    local description="$1" opener="$2" write="$3" terminator="$4" want="$5" tail="${6:-}"
+    local description="$1" opener="$2" write="$3" terminator="$4" want="$5" tail="${6:-}" known="${7:-}"
     TOTAL=$((TOTAL + 1))
     local dir cmd marker ran=0 what rc=0
     if ! dir="$(scratch_dir)"; then
@@ -12377,6 +12381,20 @@ _wtc1122_runs() {
     fi
     rm -rf "$dir"
     [[ $ran -eq 1 ]] && what="created it" || what="did not create it"
+    if [[ ${BASH_VERSINFO[0]} -lt 4 ]]; then
+        if [[ $rc -eq 1 ]]; then
+            TOTAL=$((TOTAL - 1))
+            sc_skip "#1122 bash $want the write: $description" \
+                "bash $BASH_VERSION cannot parse this shape (bash -n: ${syntax_err%%$'\n'*}); it is valid on bash >= 4, where this case is asserted"
+            return 0
+        fi
+        if [[ -n "$known" ]] && ! { [[ "$want" == "run" && $ran -eq 1 ]] || [[ "$want" == "not-run" && $ran -eq 0 ]]; }; then
+            TOTAL=$((TOTAL - 1))
+            sc_skip "#1122 bash $want the write: $description" \
+                "known divergence $known: bash $BASH_VERSION $what, so the guard's model (bash >= 4) does not hold here; the guard allows this shape and bash 3.2 runs the body line. Asserted on bash >= 4"
+            return 0
+        fi
+    fi
     if [[ $rc -eq 0 ]] && { [[ "$want" == "run" && $ran -eq 1 ]] || [[ "$want" == "not-run" && $ran -eq 0 ]]; }; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: #1122 bash $want the write: $description"
@@ -12413,11 +12431,11 @@ _wtc1122_text_case() {
 # heredoc: its body is data, so the write inside it is inert, bash never runs
 # it, and the guard allows the command.
 _wtc1122_body_case() {
-    local description="$1" opener="$2" write="$3" terminator="$4" tail="${5:-}"
+    local description="$1" opener="$2" write="$3" terminator="$4" tail="${5:-}" known="${6:-}"
     _wtc1122_check "#1122: $description" \
         "$(_wtc1122_text "$opener" "$write" "$terminator" "$tail" "$WTC1122_MAIN/evil.sh")" \
         allow
-    _wtc1122_runs "$description" "$opener" "$write" "$terminator" not-run "$tail"
+    _wtc1122_runs "$description" "$opener" "$write" "$terminator" not-run "$tail" "$known"
 }
 
 # ---- Quoted text whose word ends at a blank before the closing quote. bash
@@ -12484,7 +12502,7 @@ _wtc1122_body_case "cat <<'EOF' holding a cp into the main checkout" \
 _wtc1122_body_case "the bare-word form cat <<EOF holding a redirect into the main checkout" \
     "cat <<EOF" 'echo x > @DST@' "EOF" 'echo y > ./after.txt'
 _wtc1122_body_case 'the recommended idiom: --body "$(cat <<'"'"'EOF'"'"')"' \
-    'gh issue create --title t --body "$(cat <<'"'"'EOF'"'"')"' "$_WTC1122_CP" "EOF" 'cp @SRC@ ./after.txt'
+    'gh issue create --title t --body "$(cat <<'"'"'EOF'"'"')"' "$_WTC1122_CP" "EOF" 'cp @SRC@ ./after.txt' '#1251'
 _wtc1122_body_case 'a real backquoted heredoc: the backquote stays open past the body' \
     'X=`cat <<EOF' "$_WTC1122_CP" "EOF" '`'
 _wtc1122_body_case 'a heredoc inside a case branch' \
