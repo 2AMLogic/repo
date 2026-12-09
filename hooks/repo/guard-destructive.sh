@@ -12335,6 +12335,30 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
+        #
+        # A BACKSLASH-ESCAPED `;` / `&` / `|` AT DEPTH 0 SPLITS HERE ON PURPOSE
+        # (#1152). bash reads the escaped byte as literal text, so
+        #     echo a \| touch <main>/b
+        # is ONE echo that writes nothing. qsplit() emits a boundary for an
+        # unquoted separator byte without consulting bs_escaped() at
+        # substitution depth 0, so the text after it still arrives here as
+        # its own segment -- a phantom `touch` aimed at the main checkout --
+        # and this scan denies the command: a false deny, pinned in the suite
+        # next to its quoted controls.
+        # The reading is kept as the conservative one. No separator byte is
+        # ever dropped from the stream on the strength of a backslash, and
+        # both shared lexers read the byte this way: every scanner that
+        # loads qsplit() -- command_has_shell_segment(),
+        # resolve_stash_cwd(), cmd_has_unproven_cwd_change(), the
+        # tmpfs-scratch and ask-reason parsers -- and ml_segment() behind the
+        # force-op, lifecycle and rm-scope parsers. Honouring the escape in
+        # qsplit() is a deny -> allow movement in all of them at once, so it
+        # is a per-scanner decision, not a local one. Both measured costs of
+        # keeping it are on file: the false deny above (#1152), and a
+        # destination operand cut off into the tail segment when the escaped
+        # byte follows a write command (#1177). Literal separator text
+        # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
+        # is one inert argument to bash and to this scan alike.
         qbuf = qsplit(out_buf)
         hbuf = subst_heads(out_buf, HSEP)
 

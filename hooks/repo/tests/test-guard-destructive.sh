@@ -4974,6 +4974,61 @@ assert_deny_tag 'write-confinement (#293/#582): $(mktemp -d) target rebound afte
 tmp=\$(mktemp -d); tmp=\"\$(pwd)\"; cp rtl/generated.v \"\$tmp/\"" "$WTC_WT" \
     "worktree-write-confinement-unresolved-var"
 
+# ---- #1152: a backslash-escaped `;` / `&` / `|` is read as a command boundary
+# ---- at substitution depth 0, so literal separator text that names a
+# ---- main-checkout path denies a command that writes nothing. The reading is
+# ---- RETAINED -- one qsplit() serves every scanner that loads it, and
+# ---- ml_segment() behind the force-op, lifecycle and rm-scope parsers reads
+# ---- the byte the same way -- so these cases record it rather than fix it.
+# ---- The comment at the outer split in extract_write_targets() says why. ----
+#
+# bash reads the escaped byte as literal text, so each escaped command below
+# is ONE echo. qsplit() still starts a segment at the byte, and the text after
+# it reaches the write scan as a phantom `touch` aimed at the main checkout:
+# a false deny, under the ordinary worktree-write-confinement tag. The quoted
+# spelling of the same text is one inert argument to bash and to the scan
+# alike, so it allows.
+#
+# Each command is built once and used twice: the guard judges the string
+# (verdict AND tag -- assert_deny alone cannot tell the containment deny from
+# the unresolved-variable backstop), then bash RUNS it in the disposable
+# worktree. These six commands are the exception in this file: they also
+# execute -- with the sentinel path spelled out, so a wrong claim about what
+# bash does fails an assertion here instead of passing unnoticed. Both
+# spellings must print the same text and neither may create the sentinel.
+# Only the guard verdicts differ.
+_WTC1152_SENTINEL="wtc-1152-sentinel"
+for _sep1152 in '|' ';' '&'; do
+    _esc_cmd1152="echo a \\$_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL"
+    _quo_cmd1152="echo 'a $_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL'"
+    assert_deny_tag "write-confinement (#1152): escaped \\$_sep1152 before a touch into main denies" \
+        "$_esc_cmd1152" "$WTC_WT" "worktree-write-confinement"
+    assert_allow "write-confinement (#1152): quoted '$_sep1152' is literal text and allows" \
+        "$_quo_cmd1152" "$WTC_WT"
+
+    _lab1152="#1152 (executed): escaped \\$_sep1152 / quoted '$_sep1152'"
+    _want1152="a $_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL"
+    _rc1152=0
+    _esc1152=$(cd "$WTC_WT" && bash -c "$_esc_cmd1152") || _rc1152=$?
+    _sente1152="absent"; [[ -e "$WTC_MAIN/$_WTC1152_SENTINEL" ]] && _sente1152="present"
+    _quo1152=$(cd "$WTC_WT" && bash -c "$_quo_cmd1152") || _rc1152=$?
+    _sentq1152="absent"; [[ -e "$WTC_MAIN/$_WTC1152_SENTINEL" ]] && _sentq1152="present"
+    if [[ "$_rc1152" -eq 0 && "$_esc1152" == "$_want1152" && "$_quo1152" == "$_want1152" ]]; then
+        gi_assert "$_lab1152 print the same text" 0
+    else
+        gi_assert "$_lab1152 print the same text" 1 \
+            "escaped=[$_esc1152] quoted=[$_quo1152] expected=[$_want1152] rc=$_rc1152"
+    fi
+    if [[ "$_sente1152" == "absent" && "$_sentq1152" == "absent" ]]; then
+        gi_assert "$_lab1152: neither creates the sentinel" 0
+    else
+        gi_assert "$_lab1152: neither creates the sentinel" 1 \
+            "after escaped: $_sente1152, after quoted: $_sentq1152 ($WTC_MAIN/$_WTC1152_SENTINEL)"
+    fi
+done
+unset _sep1152 _esc_cmd1152 _quo_cmd1152 _lab1152 _want1152 _rc1152 _esc1152 _quo1152 \
+    _sente1152 _sentq1152 _WTC1152_SENTINEL
+
 # repo#597: a same-command `NAME=$(mktemp -d /tmp/<prefix>.XXXX)` (and the
 # `-t` / literal $TMPDIR-prefix forms) is as proven /tmp-rooted as the plain form.
 _U597="worktree-write-confinement-unresolved-var"
