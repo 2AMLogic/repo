@@ -604,6 +604,15 @@ assert_wc_reason() {  # <description> <cwd> <env-assignments> <command> <needle>
     fi
 }
 _wc_git() { git -c user.email=test@example.com -c user.name=test "$@"; }
+# sc_skip is also defined inside run_part_3 (it is first used there); this
+# file-scope twin lets part 4's #1122 block call it when part 3 did not run
+# (the macOS shard runs parts 1, 2 and 4). SC_SKIP is initialised inside
+# run_part_3, so default it here to stay safe under `set -u`.
+sc_skip() {
+    SKIPPED=$((SKIPPED + 1))
+    echo -e "  ${YELLOW}SKIP${NC}: $1"
+    echo "       ${2:-${SC_SKIP:-}}"
+}
 
 # =========================================================================
 echo ""
