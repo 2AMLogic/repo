@@ -13,6 +13,9 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-08
 
+- **PR #1222**: docs(readme): add 2AM Logic Rig sibling table and update 2AMLogic links
+- **Issue #1178** (closed): test flake: 'export PIPESTATUS cannot supply a directory' fails in test-guard-destructive-force-scope.sh with the asserted verdict in hand
+- **PR #1199**: test: pipe-free, self-diagnosing reason-match assertions in the guard harness
 - **PR #1196**: fix(guard): see an output redirection split by a line continuation in the write scan
 - **Issue #1135** (closed): Document recovery for GitHub Actions startup failures before jobs are created
 - **PR #1146**: docs: add runbook for Actions runs that fail before creating jobs
