@@ -13145,7 +13145,17 @@ extract_write_targets() {
                     arg = toks[j]
                     if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
                         after_i = 0
-                        continue  # BSD sed -i with an empty backup suffix
+                        # BSD sed -i with an empty backup suffix. GNU sed takes
+                        # no separate suffix argument: to it this same token is
+                        # an empty SCRIPT and the next operand is the first file
+                        # edited in place. Consuming it as the suffix alone left
+                        # `sed -i "" <main>/f` with the file in the script slot
+                        # and no target emitted (repo#1109). Counting it as the
+                        # script too makes every operand a file under BOTH
+                        # readings -- the fail-closed union, since under GNU each
+                        # one really is edited in place.
+                        have_script = 1
+                        continue
                     }
                     after_i = 0
                     if (!end_options) {
