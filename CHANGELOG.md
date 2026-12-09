@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.6 (2026-12-09)
+
 - **The worktree write-confinement guard no longer reads a quote after `$$` as an ANSI-C opener in a heredoc delimiter (#1256).** `cat <<$$'EOF'` + `$$EOF` + `cp /tmp/src.txt <main-checkout>/e.sh` + `$EOF` writes into the main checkout from a worktree cwd: bash does quote removal but no expansion on a delimiter, so the delimiter is `$$EOF`, the heredoc closes at line 2 and the `cp` runs. `heredoc_delim_at()` in `_MASKHEREDOC_AWK` opened an ANSI-C span on any `$` followed by a quote, so it read the second dollar of `$$` as the opener, reported the delimiter as `$EOF`, never saw the close at `$$EOF` and masked the `cp` line as the heredoc body, so the write was allowed. It now applies the free-dollar rule #1224 gave `_hd_walk()`: a dollar right after a free dollar pairs with it (`$$` is the PID) and cannot open the span, so an odd run of dollars still opens one and an even run does not, and an escaped, quoted or expanded byte between two dollars leaves the second one free. `cat <<$'EOF'` still reports `EOF` and `cat <<$$$'EOF'` still reports `$$EOF`. 9 new cases in `test-guard-destructive.sh`; 4 failed against the unmodified guard (the deny rows for `<<$$'EOF'` and `<<-$$'EOF'`, each a false allow; the same opener with an inert body, a false deny; and the reader row, which read `$EOF`) and 5 are controls that give the same verdict against both. `sh_words()`, `pcm_bodies()` and `pcm_parens()` carry the same naive test and are not changed here.
 
 ## 0.29.5 (2026-12-09)
