@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.6 (2026-12-09)
+
 - **`resync-installed.sh` names the pin list(s) that actually hold a pin, and its too-old-clone guard sees `.repo/resync-ignore` (#1203).** Follow-up to #1150, which fixed the same class of bug in `install.sh` and `uninstall.sh`. The five `pinned … (repo-owned via …)` report lines (the sync, retired-path, retired-skill, second-writer and Codex-skill sites) spelled out `.claude/skills/repo/resync-ignore` even when the pin came from `.repo/resync-ignore` alone; they now name the list file(s) that exist in the target via `resync_ignore_pin_lists`, joined with `, `. The refusal for a source clone that predates `lib/resync-ignore.sh` only looked at the legacy location, so a consumer pinned solely through `.repo/resync-ignore` was silently overwritten from an old clone; it now refuses (nothing written) when either list is non-empty, and names the offending file(s). Which files are pinned is unchanged. New cases in `test-resync-ignore.sh` (repo-only and both-lists report, `.repo`-only refusal); 9 failed against the unmodified script.
 
 ## 0.29.5 (2026-12-09)
