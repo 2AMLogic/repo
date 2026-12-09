@@ -625,6 +625,39 @@ assert_deny_env "cd <primary>; cd <missing> then commit from a worktree cwd is d
     "cd $PC_REPO; cd $PC_MISS; git commit -m z" "$PC_WT"
 assert_deny_env "cd <primary> && cd <missing>; commit from a worktree cwd is denied" "$AGENT" \
     "cd $PC_REPO && cd $PC_MISS; git commit -m z" "$PC_WT"
+# An ANSI-C word ($'...') takes a backslash-escaped quote as DATA, so its span
+# ends at its last quote and what follows the `;` is a command of its own
+# (2AMLogic/repo#1239). Both PCM lexer copies once closed the span at the
+# escaped quote instead; the real closer then paired with the quote in the
+# trailing echo and swallowed the separators -- and the commit -- between them.
+# PC_ANSI is the word $'a\'b'; PC_TAIL is the echo of one double-quoted quote.
+PC_ANSI="\$'a\\'b'"
+PC_TAIL="echo \"'\""
+pcm_missing_deny "plain assignment control: cd <missing>; commit; echo of a quote is denied" \
+    "X=ab; cd $PC_MISS; git commit -m z; $PC_TAIL" "git commit"
+pcm_missing_deny "ANSI-C word with an escaped quote: cd <missing>; commit; echo of a quote is denied" \
+    "X=$PC_ANSI; cd $PC_MISS; git commit -m z; $PC_TAIL" "git commit"
+pcm_missing_deny "ANSI-C word with an escaped quote: a bare commit; echo of a quote is denied" \
+    "X=$PC_ANSI; git commit -m z; $PC_TAIL" "git commit"
+pcm_missing_deny "ANSI-C word with an escaped quote: a pipe before the commit is denied" \
+    "X=$PC_ANSI; echo hi | git commit -m z; $PC_TAIL" "git commit"
+pcm_missing_deny "ANSI-C word with an escaped quote: an && list before the commit is denied" \
+    "echo $PC_ANSI && git commit -m z" "git commit"
+pcm_missing_deny "ANSI-C word with an escaped quote and blanks: the commit after it is denied" \
+    "X=\$'a b\\'c d'; git commit -m z; $PC_TAIL" "git commit"
+pcm_missing_deny "free dollar: \$\$ then an ANSI-C opener still opens the span" \
+    "X=\$\$$PC_ANSI; git commit -m z; $PC_TAIL" "git commit"
+pcm_missing_deny "free dollar: an escaped dollar then an ANSI-C opener still opens the span" \
+    "X=\\\$$PC_ANSI; git commit -m z; $PC_TAIL" "git commit"
+pcm_missing_deny "ANSI-C word ending in an escaped backslash closes at its next quote: the commit is denied" \
+    "X=\$'a\\\\'; git commit -m z; $PC_TAIL" "git commit"
+assert_allow_env "ANSI-C word with an escaped quote: a read-only git subcommand stays allowed" "$AGENT" \
+    "X=$PC_ANSI; git status; $PC_TAIL" "$PC_REPO"
+assert_allow_env "ANSI-C word with an escaped quote: a commit from a worktree cwd stays allowed" "$AGENT" \
+    "X=$PC_ANSI; git commit -m z; $PC_TAIL" "$PC_WT"
+assert_allow_env "a separator inside the ANSI-C span after an escaped quote is data, not a commit" "$AGENT" \
+    "echo \$'a\\'; git commit -m z'" "$PC_REPO"
+unset PC_ANSI PC_TAIL
 # The same shapes stay allowed inside a worktree: the commit lands there.
 assert_allow_env "cd <missing worktree>; commit from a worktree cwd is allowed" "$AGENT" \
     "cd $PC_MISS; git commit -m z" "$PC_WT"

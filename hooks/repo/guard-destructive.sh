@@ -16618,7 +16618,29 @@ index_mutation_unisolated() {
 # Kept scoped to PCM so Repo Skills' shared _QSPLIT_AWK / _MASKWS_AWK contracts
 # (subst_inner / QS_MARK) remain untouched.
 _PCM_LEX_AWK='
-function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C) {
+# Does the single quote at C[i] OPEN an ANSI-C span (a $ then a quote)?
+# Inside one a backslash escapes the next byte, so an escaped quote is data and
+# does not close the span -- the opposite of a plain single-quoted span, where a
+# backslash is literal. 2AMLogic/repo#1239: a word spelled dollar, quote, a,
+# backslash, quote, b, quote closed its span at the escaped quote, so the real
+# closer opened a new span that paired with a later quote and swallowed the
+# separators between them, hiding a mutating git subcommand.
+# FREE-DOLLAR rule: the run of dollars directly before the quote must be ODD
+# once a leading backslash-escaped dollar is dropped -- $$ is the shell PID and
+# leaves a plain quote behind it, $$$ is a PID then an ANSI-C opener.
+# Self-contained on purpose (see the note above): the shared lexers carry their
+# own copies, and two definitions must never meet under one awk program.
+function pcm_ansi_open(C, i,   k, run, b) {
+    run = 0
+    k = i - 1
+    while (k >= 1 && C[k] == "$") { run++; k-- }
+    if (run == 0) return 0
+    b = 0
+    while (k >= 1 && C[k] == "\\") { b++; k-- }
+    if (b % 2 == 1) run--
+    return (run % 2 == 1)
+}
+function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, ansi) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -16630,13 +16652,14 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
         c = C[i]
         if (c == DQ || c == SQ) {
             qc = c
+            ansi = (qc == SQ && pcm_ansi_open(C, i))   # ANSI-C span: escaped quote is data (#1239)
             ci = 0
             scanfrom = i + 1
             while (1) {
                 ci = 0
                 for (j = scanfrom; j <= n; j++) {
                     if (C[j] != qc) continue
-                    if (qc == DQ) {
+                    if (qc == DQ || ansi) {
                         # ESCAPED CLOSING QUOTE (#8166 -- see the header
                         # comment above for the measured fail-OPEN this
                         # closes and for why the direction is not free).
@@ -16655,7 +16678,8 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
                         # has_live_subst() (#7498) applies -- because any
                         # non-backslash byte resets parity to even.
                         #
-                        # DQ only: inside SINGLE quotes a backslash has no
+                        # DQ and ANSI-C only (#1239): inside a PLAIN single-quoted
+                        # span a backslash has no
                         # escaping power in real bash, so a `'"'"'` really does
                         # close the span and applying parity there would
                         # over-extend it (making live text inert -- the
@@ -16681,7 +16705,11 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
                 # word and any `;`/`&`/`|`/`$(`/backtick embedded inside a
                 # later chained span is judged in the correct (still-quoted)
                 # context rather than treated as if the word already ended.
-                if (qc == SQ && ci + 3 <= n && C[ci + 1] == "\\" && C[ci + 2] == SQ && C[ci + 3] == SQ) {
+                # Not for an ANSI-C span (#1239): there the escaped quote is already
+                # data, so the span ends at this closer and the backslash-quote after
+                # it is a top-level escape the main loop reads, the quote after that
+                # opening an ordinary span.
+                if (qc == SQ && !ansi && ci + 3 <= n && C[ci + 1] == "\\" && C[ci + 2] == SQ && C[ci + 3] == SQ) {
                     scanfrom = ci + 4
                     continue
                 }
@@ -16868,8 +16896,8 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
     out = ""
     n = split(s, C, "")    # C[i] is character i of s (#16267)
     i = 1
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
-    esc = 0    # previous byte was an unescaped backslash (mode 0/2 only, #8025)
+    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C (#1239)
+    esc = 0    # previous byte was an unescaped backslash (mode 0/2/3 only, #8025)
     btick = 0  # inside an unquoted `...` command substitution (#8211)
     while (i <= n) {
         c = C[i]
@@ -16895,6 +16923,8 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
             continue
         }
         if (c == "\\" && mode != 1) {
+            # ANSI-C mode (mode == 3, #1239) does reach here: a backslash escapes
+            # the next byte there, so an escaped quote is data and never a closer.
             # Single-quoted mode (mode == 1) never reaches here: a backslash
             # has no escaping power inside single quotes in real bash, so it
             # must stay a plain literal byte there and must never suppress
@@ -16911,7 +16941,7 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
             # literal data (#8211 -- see the header above for the measured
             # fail-OPEN and for why the direction is not free).
             if (c == "`") { btick = 1 - btick; out = out c; i++; continue }
-            if (c == SQ && !btick) { mode = 1; out = out c; i++; continue }
+            if (c == SQ && !btick) { mode = (pcm_ansi_open(C, i) ? 3 : 1); out = out c; i++; continue }
             if (c == DQ && !btick) { mode = 2; out = out c; i++; continue }
             out = out c
             i++
@@ -16942,6 +16972,17 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
                 }
                 mode = 0; out = out c; i++; continue
             }
+            if (c == " ") { out = out SPMASK; i++; continue }
+            if (c == "\t") { out = out TABMASK; i++; continue }
+            out = out c
+            i++
+            continue
+        }
+        if (mode == 3) {
+            # ANSI-C (#1239): only an UNESCAPED quote ends the span; the esc branch
+            # above has already consumed any backslash-escaped byte as data. No
+            # embedded-apostrophe idiom here -- the escaped quote is inside the span.
+            if (c == SQ) { mode = 0; out = out c; i++; continue }
             if (c == " ") { out = out SPMASK; i++; continue }
             if (c == "\t") { out = out TABMASK; i++; continue }
             out = out c
