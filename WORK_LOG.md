@@ -11,8 +11,20 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-09
+
+- **PR #1142**: fix(guard): count sed -i's empty operand as the script, not only the BSD suffix
+- **PR #1147**: test: add nl: (real-newline) rows to guard equivalence for --body heredocs
+- **Issue #1238** (closed): A VERSION-bumping PR does not sweep pending `## Unreleased` entries into the release heading it cuts
+
 ### 2026-12-08
 
+- **PR #1180**: docs: document how to recover a VERSION bump that main consumed
+- **Issue #1107** (closed): Vendored loom 'never hand-bump VERSION' guidance contradicts this repo's required PR-side bump
+
+- **PR #1222**: docs(readme): add 2AM Logic Rig sibling table and update 2AMLogic links
+- **Issue #1178** (closed): test flake: 'export PIPESTATUS cannot supply a directory' fails in test-guard-destructive-force-scope.sh with the asserted verdict in hand
+- **PR #1199**: test: pipe-free, self-diagnosing reason-match assertions in the guard harness
 - **PR #1196**: fix(guard): see an output redirection split by a line continuation in the write scan
 - **Issue #1135** (closed): Document recovery for GitHub Actions startup failures before jobs are created
 - **PR #1146**: docs: add runbook for Actions runs that fail before creating jobs
