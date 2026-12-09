@@ -204,9 +204,11 @@ pinned in `lib/guard-engine.sh` for the host (Linux x86_64/arm64, macOS arm64),
 checks it against the sha256 pinned there for that target and against the
 release's `SHA256SUMS`, installs it at
 `.claude/skills/repo/bin/loom-guard` and gitignores it. Installing it changes
-nothing on its own; select it with `guards.engine` in `.repo/config.json`
-(consumer-owned, and the only config home a linked install has; a copy-mode
-install may also use `.claude/skills/repo/config.json`) or `REPO_GUARD_ENGINE`:
+nothing on its own; select it with `REPO_GUARD_ENGINE` or `guards.engine` in
+`.claude/skills/repo/config.json` (copy-mode installs). A linked install has no
+such file, and `guards.engine` in `.repo/config.json` is not yet honored by the
+engine switch's trigger scan (#1182), so `REPO_GUARD_ENGINE` is the selector
+that works there today:
 
 - `rust`: the binary answers each call.
 - `shadow`: the bash guard answers without waiting on the binary; a detached

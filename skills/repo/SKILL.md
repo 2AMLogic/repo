@@ -194,6 +194,11 @@ default:
 
 On/off values: `0`/`false`/`no` and `1`/`true`/`yes`.
 
+Exception: `guards.engine` is not yet read from `.repo/config.json` unless
+another tier file also contains the text `"engine"` (the engine switch's
+trigger scan skips `.repo/config.json`, #1182). In a linked install, select the
+engine with `REPO_GUARD_ENGINE`.
+
 | Toggle | Env var (wins) | Legacy env var | Config key | Default |
 |--------|----------------|----------------|------------|---------|
 | Read-only fast path | `REPO_GUARD_READONLY_FASTPATH` | `LOOM_GUARD_READONLY_FASTPATH` | `guards.readOnlyFastPath` (+ extend-only `guards.readOnlyFastPathExtra`) | on |
