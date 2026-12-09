@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.6 (2026-12-09)
+
 - **The destructive-command guard no longer denies text that a `case`-wrapped `--body "$(cat <<'EOF' … )"` heredoc only prints (#1234).** `gh pr comment 1 --body "$(case $f in a) cat <<'EOF'` + a catastrophic command line + `EOF` + `;; esac)"` was denied on the catastrophic tier for the body of the heredoc, which bash prints into the comment and never runs; the same value without the `case` allowed. `mask_flag_cat_heredocs()` in `hooks/repo/guard-destructive.sh` accepted only `<flag> "$(cat ` before the opener and `)` plus the opening quote after the delimiter, so a `case` head and a `;; esac)` tail left the body visible to the raw scan. It now accepts exactly one widening, as a pair: a `case WORD in PATTERN) ` head directly before `cat` (WORD a bare word, `$name` or `${name}`; PATTERN `*` or `|`-separated literal words) and a delimiter-following line of exactly `;; esac)` plus the opening quote. A head without that tail, that tail without the head, a `case $(cmd) in` scrutinee, `;; esac; cmd)`, `;; esac | sh)`, a second arm, an unquoted delimiter and a `$(` in the body all keep their verdict (repo#913, repo#1021). 15 new cases in `test-guard-destructive.sh`; 3 failed against the unmodified guard, all with a false deny, and 12 are controls and safety cases that give the same verdict against both.
 
 ## 0.29.5 (2026-12-09)
