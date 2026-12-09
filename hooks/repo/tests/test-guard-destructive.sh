@@ -4848,7 +4848,9 @@ assert_deny_tag() {
     log="$logdir/decisions.log"
     out=$(make_input "$cmd" "$cwd" | \
         env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
-    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    # `|| decision=""`: non-JSON guard output must record one FAIL (raw output
+    # printed below), not abort the part under `set -euo pipefail` (jq exit 5).
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null) || decision=""
     # `|| got_tag=""`: an allow verdict writes no decision log, and under
     # `set -euo pipefail` the failed `tail` would abort the whole suite
     # instead of recording this one FAIL.
@@ -4863,6 +4865,7 @@ assert_deny_tag() {
         echo -e "       Command: $cmd (cwd: $cwd)"
         echo -e "       Expected: deny / tag '$want_tag'"
         echo -e "       Got: '$decision' / tag '$got_tag'"
+        [[ -z "$decision" ]] && echo -e "       Raw guard output (first 300 bytes): ${out:0:300}"
     fi
 }
 

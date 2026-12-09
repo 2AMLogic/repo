@@ -6844,7 +6844,10 @@ _sql_scan_mask_heredocs() {
         q = (from == 1) ? "" : q0
         for (i = from; i <= n; i++) {
             c = substr(s, i, 1)
-            if (q != SQ && bs_escaped(s, i)) continue
+            # bs_escaped() is nonzero only after a backslash, so ask it only
+            # then: BWK/BSD awk copies a string argument per call, and a call
+            # per byte copied the whole accumulated opener once per byte.
+            if (q != SQ && i > 1 && substr(s, i - 1, 1) == "\\" && bs_escaped(s, i)) continue
             if (c == "<" && substr(s, i + 1, 1) == "<" && r["op"] == 0) { r["op"] = i; r["q"] = (q != "") }
             if (q == SQ) { if (c == SQ) q = ""; continue }
             if (c == "\\") { i++; continue }
