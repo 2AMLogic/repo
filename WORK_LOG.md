@@ -11,8 +11,33 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-08
+
+- **PR #1196**: fix(guard): see an output redirection split by a line continuation in the write scan
+- **Issue #1135** (closed): Document recovery for GitHub Actions startup failures before jobs are created
+- **PR #1146**: docs: add runbook for Actions runs that fail before creating jobs
+- **Issue #1193** (closed): guard: when the closer of a non-arithmetic (( ends its line, bash run from a script file drops the first word of the next line it reads, so `echo cp … <primary>/x` runs the copy (found while fixing #1129)
+- **Issue #1074** (closed): guard: write-confinement allows `cd <worktree> -L; touch x` from outside the worktree (trailing cd option skipped)
+- **PR #1082**: fix(guard): read no cd option after the directory operand
+- **Issue #1023** (closed): guard: digit-delimited and other unrecognized heredoc openers hide the write after the body from worktree confinement (heredoc_delim_at)
+- **PR #1083**: fix(guard): read whole-word heredoc delimiters in the write guard
+- **Issue #880** (closed): Linked install mode: reference implementation (install.sh --host / --link)
+- **PR #884**: feat: add linked install mode (install.sh --host / --link) per INSTALLER-CONTRACT L1-L8
+- **Issue #1075** (closed): guard: quoted command word containing whitespace inverts quote parity in strip_datasink_literals (worktree confinement)
+- **PR #1104**: fix(guard): read the whole shell word before classifying a data sink
+- **Issue #1072** (closed): guard: primary-checkout mutation allows `cd <missing-dir>; git commit` (a failed cd leaves the shell in the primary checkout, the scan adopts the missing directory and drops the record)
+- **PR #1100**: fix(guard): deny primary-checkout mutations after a cd to a directory that is not there
+- **Issue #1163** (closed): guard: a literal 0x02 (STX) in a write target is reported as a space, so the denial names a file that does not exist (SPMASK not escaped)
+- **Issue #1141** (closed): check-main-clean.sh exits 3 on a registered .loom-wt-<n> worktree in the primary checkout; --quarantine then moves stray files yet still fails
+- **PR #1159**: fix: ignore Git-registered linked worktrees in check-main-clean.sh
+- **Issue #1157** (closed): Find what creates .loom-wt-<n> worktrees in the primary checkout root (follow-up to #1141)
+
 ### 2026-12-07
 
+- **Issue #906** (closed): Two guard test suites fail on a clean checkout of main when run locally on macOS
+- **PR #910**: test: isolate guard suites from HOME, git config and worktree state
+- **Issue #971** (closed): install: preserve literal dollar signs when migrating absolute SessionStart hook paths
+- **PR #1029**: fix(install): rewrite absolute SessionStart paths to variable form
 - **Issue #1140** (closed): Closed as not planned after reviewing the missing CI-run signal.
 - **Issue #1138** (closed): Closed as not planned after reviewing PR lease reattachment.
 - **Issue #1132** (closed): Closed as not planned after reviewing the Git version required by the merge-attribution tests.
@@ -373,13 +398,3 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **PR #594**: guard: port Loom read-only fast path pipelines, reserved extras, tiered config (#584)
 - **Issue #584** (closed): Guard: reconcile Loom read-only fast path and configuration precedence
 
-### 2026-10-08
-- **Issue #150** (closed): Guard-decision review: rm-scope-unresolved-var never got its own #3898 review, propose keep-flagged
-- **PR #592**: Guard: reconcile Loom write confinement and managed worktree rules (#582)
-- **PR #591**: Guard: port cargo clean scope while preserving tmpfs target-dir resolution
-- **Issue #583** (closed): Guard: port cargo clean scope while preserving tmpfs target-dir resolution
-- **Issue #582** (closed): Guard: reconcile Loom write confinement and managed worktree rules
-- **PR #588**: Guard: port rm-scope session scratch and same-command resolution (#581)
-- **PR #587**: Guard: port Loom --search/jq --arg masking and gh body @path denies (#580)
-- **Issue #581** (closed): Guard: reconcile Loom rm scope and session scratch allowances
-- **Issue #580** (closed): Guard: port Loom literal masking and gh body-file misuse checks
