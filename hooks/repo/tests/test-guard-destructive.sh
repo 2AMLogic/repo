@@ -7249,6 +7249,123 @@ fi
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #1219: a \${x:-\"…\"} inside an echo argument no longer unbalances the data-sink rewrite ---${NC}"
+# =========================================================================
+#
+# Inside "…" a `${` opens a parameter expansion whose word is lexed afresh: a
+# `"` there opens a NESTED span instead of closing the outer one, so
+# `echo "a${x:-"b <<EOF "}c"` is ONE argument (bash prints `ab <<EOF c`).
+# strip_datasink_literals() paired the quotes without regard for the
+# expansion — subst_depth() counts only `$(` and backticks — redacted `"a${x:-"`
+# and left `b <<EOF ` outside any quote. The rewritten line then carried an
+# UNQUOTED `<<EOF`, the heredoc mask took the later `EOF` line for its
+# terminator and masked the `cp` between them as heredoc body, and a write into
+# the main checkout was ALLOWED. The heredoc reader was right about the text it
+# was given; the fault was the rewrite that handed it that text (dq_close()).
+read -r WTC1219_MAIN WTC1219_WT <<< "$(make_wt_confinement_repo)"
+_NL1219=$'\n'
+
+# ---- AC 1: the reported command denies, naming the cp, with the confinement tag.
+_cmd1219="echo \"a\${x:-\"b <<EOF \"}c\"${_NL1219}cp /tmp/src.txt $WTC1219_MAIN/evil.sh${_NL1219}EOF"
+assert_deny_tag "#1219: echo \"a\${x:-\"b <<EOF \"}c\" + cp into main + EOF denies" \
+    "$_cmd1219" "$WTC1219_WT" "worktree-write-confinement"
+assert_deny_reason_matches "#1219: ...and the deny names the cp destination" \
+    "$_cmd1219" "$WTC1219_MAIN/evil.sh" "$WTC1219_WT"
+# printf is the other data sink, and every other write idiom is seen the same way.
+assert_deny_tag "#1219: printf spelling denies" \
+    "printf '%s' \"a\${x:-\"b <<EOF \"}c\"${_NL1219}cp /tmp/src.txt $WTC1219_MAIN/evil.sh${_NL1219}EOF" \
+    "$WTC1219_WT" "worktree-write-confinement"
+assert_deny_tag "#1219: a > redirect into main after the same prefix denies" \
+    "echo \"a\${x:-\"b <<EOF \"}c\"${_NL1219}echo x > $WTC1219_MAIN/evil.sh${_NL1219}EOF" \
+    "$WTC1219_WT" "worktree-write-confinement"
+assert_deny_tag "#1219: nested \${y:-\${x:-\"…\"}} denies" \
+    "echo \"a\${y:-\${x:-\"b <<EOF \"}}c\"${_NL1219}cp /tmp/src.txt $WTC1219_MAIN/evil.sh${_NL1219}EOF" \
+    "$WTC1219_WT" "worktree-write-confinement"
+# The shape is real bash (the deny is for an executable write, not a syntax error).
+assert_shell_accepts "#1219: the reported shape is real bash" \
+    "echo \"a\${x:-\"b <<EOF \"}c\"${_NL1219}cp /tmp/src.txt /dev/null${_NL1219}EOF"
+
+# ---- AC 2: the same line without the heredoc opener keeps denying.
+assert_deny_tag "#1219: echo \"a\${x:-\"b x \"}c\" + cp into main denies" \
+    "echo \"a\${x:-\"b x \"}c\"${_NL1219}cp /tmp/src.txt $WTC1219_MAIN/evil.sh" \
+    "$WTC1219_WT" "worktree-write-confinement"
+
+# ---- No widened deny: the reported shape aimed INSIDE the worktree still allows.
+assert_allow "#1219: the reported shape with a cp INSIDE the worktree is allowed" \
+    "echo \"a\${x:-\"b <<EOF \"}c\"${_NL1219}cp /tmp/src.txt $WTC1219_WT/ok.sh${_NL1219}EOF" "$WTC1219_WT"
+assert_allow "#1219: a real echo with \${x:-\"…\"} and no write idiom is allowed" \
+    "echo \"a\${x:-\"b <<EOF \"}c\"" "$WTC1219_WT"
+# The value is still inert DATA: a write idiom quoted inside the default is not run.
+assert_allow "#1219: a cp idiom quoted inside the \${…} default is still inert data" \
+    "echo \"a\${x:-\"cp /tmp/a $WTC1219_MAIN/f; rm x\"}c\"" "$WTC1219_WT"
+# ...but a LIVE substitution inside the default is still a command and still seen.
+assert_deny_tag "#1219: a live \$( ) cp inside the \${…} default still denies" \
+    "echo \"a\${x:-\"\$(cp /tmp/src.txt $WTC1219_MAIN/evil.sh)\"}c\"" "$WTC1219_WT" \
+    "worktree-write-confinement"
+# The redaction stops at the span's real close: a write chained after it is seen.
+assert_deny_tag "#1219: a cp chained AFTER the \${x:-\"…\"} argument denies" \
+    "echo \"a\${x:-\"b\"}c\" && cp /tmp/src.txt $WTC1219_MAIN/evil.sh" "$WTC1219_WT" \
+    "worktree-write-confinement"
+
+# ---- AC 3: an inert <<EOF inside a PLAIN quoted echo argument behaves as before.
+assert_allow "#1219: echo \"x <<EOF \" + cp into the worktree + EOF is allowed" \
+    "echo \"x <<EOF \"${_NL1219}cp /tmp/src.txt $WTC1219_WT/ok.sh${_NL1219}EOF" "$WTC1219_WT"
+assert_deny_tag "#1219: echo \"x <<EOF \" + cp into main + EOF denies" \
+    "echo \"x <<EOF \"${_NL1219}cp /tmp/src.txt $WTC1219_MAIN/evil.sh${_NL1219}EOF" "$WTC1219_WT" \
+    "worktree-write-confinement"
+
+# ---- Edge cases: a shape the reader does not model keeps the previous reading.
+# A single quote inside the expansion word is not modelled (dq_close() bails):
+# the old pairing stands, so the chained cp is still seen and still denies.
+assert_shell_accepts "#1219: the single-quote-in-\${…} shape is real bash" \
+    "echo \"a\${x:-'b'}\" && cp /tmp/src.txt /dev/null"
+assert_deny_tag "#1219: a single quote inside \${…} falls back and a chained cp still denies" \
+    "echo \"a\${x:-'b'}\" && cp /tmp/src.txt $WTC1219_MAIN/evil.sh" "$WTC1219_WT" \
+    "worktree-write-confinement"
+
+# ---- AC 4: the rewrite of a data-sink argument WITHOUT an embedded-quote
+# ---- expansion is byte-identical to the pre-#1219 rewrite. Pinned as golden
+# ---- strings produced by the guard BEFORE this change, driving the real
+# ---- function (extracted, since the guard script cannot be sourced).
+_sdl1219() {
+    ( eval "$(sed -n "/^_ESCAPE_AWK='/,/^'\$/p;/^_HASLIVESUBST_AWK='/,/^'\$/p;/^strip_datasink_literals() {/,/^}/p" "$GUARD")"
+      strip_datasink_literals "$1" ) 2>/dev/null
+}
+_assert_sdl1219() {  # <description> <input> <expected-rewrite>
+    local got; got="$(_sdl1219 "$2"; printf x)"; got="${got%x}"
+    TOTAL=$((TOTAL + 1))
+    if [[ "$got" == "$3" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Input:    $2"; echo -e "       Expected: $3"; echo -e "       Got:      $got"
+    fi
+}
+_assert_sdl1219 "#1219 (AC4): a plain quoted echo argument is rewritten as before" \
+    'echo "plain text" && cp /tmp/a /m/f' 'echo "XXXXXXXXXX" && cp /tmp/a /m/f'
+_assert_sdl1219 "#1219 (AC4): an argument with \${x} and no inner quote is rewritten as before" \
+    'echo "a ${x} b" && cp /tmp/a /m/f' 'echo "XXXXXXXX" && cp /tmp/a /m/f'
+_assert_sdl1219 "#1219 (AC4): an argument with \${y:-z} is rewritten as before" \
+    'printf "%s" "${y:-z}" "q"' 'printf "XX" "XXXXXXX" "X"'
+_assert_sdl1219 "#1219 (AC4): an inert <<EOF inside a plain argument is rewritten as before" \
+    'echo "x <<EOF "' 'echo "XXXXXXXX"'
+_assert_sdl1219 "#1219 (AC4): a live \$( ) argument is kept verbatim as before" \
+    'echo "a $(true) b"' 'echo "a $(true) b"'
+_assert_sdl1219 "#1219 (AC4): an unbalanced \${ (not real bash) falls back to the old rewrite" \
+    'echo "a ${ b" "c"' 'echo "XXXXXX" "X"'
+_assert_sdl1219 "#1219 (AC4): a single quote inside \${…} falls back to the old rewrite" \
+    "echo \"a\${x:-'b'}\" && cp /tmp/a /m/f" 'echo "XXXXXXXXXX" && cp /tmp/a /m/f'
+_assert_sdl1219 "#1219: the embedded-quote expansion is blanked as ONE argument" \
+    'echo "a${x:-"b <<EOF "}c"' 'echo "XXXXXXXXXXXXXXXXXX"'
+
+git -C "$WTC1219_MAIN" worktree remove --force "$WTC1219_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1219_MAIN" && "$WTC1219_MAIN" != "/" && -d "$WTC1219_MAIN" ]]; then
+    rm -rf "$WTC1219_MAIN"
+fi
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- Performance check ---${NC}"
 # =========================================================================
 

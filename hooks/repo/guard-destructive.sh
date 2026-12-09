@@ -5379,6 +5379,61 @@ strip_datasink_literals() {
         }
         return j
     }
+    # Close index of the DOUBLE-quoted span opened at `open`, reading a `${…}`
+    # parameter expansion the way bash does (repo#1219); 0 when this reader
+    # cannot say.
+    #
+    # Inside `"…"` a `${` opens an expansion whose WORD is lexed afresh: a `"`
+    # there OPENS A NESTED span rather than closing the outer one, so
+    #
+    #     "a${x:-"b <<EOF "}c"
+    #
+    # is ONE word whose inner `"b <<EOF "` is the default value. The plain
+    # next-quote / same-depth pairing of the main walk (subst_depth() counts
+    # only `$(` and backticks, never `${`) closed the span at the inner `"`,
+    # redacted `"a${x:-"` and left `b <<EOF ` outside any quote — an unquoted
+    # `<<EOF` that the heredoc mask took for a real opener, so it masked the
+    # next lines (a `cp` into the main checkout) as heredoc body.
+    #
+    # The scan keeps a stack of frames, `D` (inside a double-quoted span) and
+    # `P` (inside a `${ … }` word):
+    #   - D: a `"` pops (at the opener-s own substitution depth only — the
+    #        #453 rule, as everywhere else); `${` pushes P;
+    #   - P: a `"` pushes D, a `${` pushes P (`${y:-${x:-"q"}}`), a `}` pops;
+    #   - an ESCAPED byte is neither (bs_escaped()), and a byte at a deeper
+    #     `$(`/backtick depth belongs to the inner shell and is skipped.
+    # A `-v pb=1` side effect (global `pb`) records that a P frame was seen, so
+    # the caller knows the naive pairing is EXPECTED to disagree with this one.
+    #
+    # Bails (returns 0 — the caller then keeps its previous reading, byte for
+    # byte) on anything this reader does not model: a SINGLE quote inside a
+    # `${…}` word (bash keeps it literal in some operators and quotes with it in
+    # others), or a frame still open at the end of the buffer. A span with no
+    # `${` returns exactly the close the same-depth scan finds, so an argument
+    # without a parameter expansion is read as before.
+    function dq_close(s, open, n, sdep,    j, c, sp, st, d) {
+        d = sdep[open]
+        sp = 1; st[1] = "D"; pb = 0
+        for (j = open + 1; j <= n; j++) {
+            if (sdep[j] != d) continue
+            c = substr(s, j, 1)
+            if (bs_escaped(s, j)) continue
+            if (st[sp] == "D") {
+                if (c == DQ) {
+                    sp--
+                    if (sp == 0) return j
+                } else if (c == "$" && substr(s, j + 1, 1) == "{") {
+                    st[++sp] = "P"; pb = 1; j++
+                }
+            } else {
+                if (c == DQ) st[++sp] = "D"
+                else if (c == SQ) return 0
+                else if (c == "$" && substr(s, j + 1, 1) == "{") { st[++sp] = "P"; j++ }
+                else if (c == "}") sp--
+            }
+        }
+        return 0
+    }
     # Is `tok` a query-sink command word at all? (The veto is separate.)
     function is_query_sink(tok) {
         return (tok == "jq" || tok == "grep" || tok == "egrep" || \
@@ -5562,6 +5617,17 @@ strip_datasink_literals() {
                 cn = 0
                 for (j = i + 1; j <= n; j++) {
                     if (C[j] == qc && !(qc == DQ && bs_escaped(s, j))) { cn = j; break }
+                }
+                # A double-quoted value holding a `${…}` expansion is read
+                # whole by dq_close() (repo#1219): a `"` inside the expansion
+                # opens a NESTED span, so the naive next-quote pairing above is
+                # EXPECTED to land on a different `"` there. When dq_close()
+                # saw a `${` and found a balanced close, that close wins and
+                # the agreement check is moot; otherwise (no `${`, or a shape
+                # it does not model) nothing changes.
+                if (qc == DQ) {
+                    dc = dq_close(s, i, n, sdep)
+                    if (dc > 0 && pb) { ci = dc; cn = dc }
                 }
                 if (cn != ci) ci = 0
                 if (ci == 0) {
