@@ -429,6 +429,16 @@ assert_shell_rejects() {
     fi
 }
 
+# sc_skip <description> [reason] — a case this environment cannot exercise:
+# prints SKIP and counts it neither as pass nor as fail. Top level, like
+# assert_allow, because part 3 and part 4 both call it and a part runs alone
+# under --part N (a definition inside run_part_3 is absent under --part 4).
+sc_skip() {
+    SKIPPED=$((SKIPPED + 1))
+    echo -e "  ${YELLOW}SKIP${NC}: $1"
+    echo "       ${2:-${SC_SKIP:-}}"
+}
+
 assert_shell_accepts() {
     local description="$1"
     local cmd="$2"
@@ -9008,14 +9018,6 @@ assert_sc() {  # <allow|deny> <description> <sid> <env-assignments> <command>
         echo -e "       Command: $cmd (sid: ${sid:-none}, env: ${envs:-none})"
         echo -e "       Expected: $want, got: $got"
     fi
-}
-
-# sc_skip <description> [reason] — a case this environment cannot exercise:
-# prints SKIP and counts it neither as pass nor as fail.
-sc_skip() {
-    SKIPPED=$((SKIPPED + 1))
-    echo -e "  ${YELLOW}SKIP${NC}: $1"
-    echo "       ${2:-$SC_SKIP}"
 }
 
 # The scratch root must live OUTSIDE the guard's built-in ephemeral
