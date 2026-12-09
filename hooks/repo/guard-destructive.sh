@@ -10572,12 +10572,21 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
         # the line itself, unless an open quote or escaped newline on an
         # earlier line carried the command into it. Heredoc bodies never
         # feed the tracking -- the i = closeat jump below steps over them.
-        if (!(i in LL_START)) LL_START[i] = i
+        line = lines[i]
+        _hd_line_begin(start[i])
+        if (!(i in LL_START)) {
+            LL_START[i] = i
+            # No continuation put this line inside an earlier logical line,
+            # yet the #1023 tracker carries an open quote or substitution
+            # into it (a `)"` line after a `$(cat <<EOF` body): that state
+            # was opened above lines this walk steps over, so walking from
+            # here would read the closing quote as opening one. Keep the
+            # pre-#1115 reading for it: the body starts on the next line.
+            if (HD_Q_BASE != "" || HD_STK_BASE != "") LL_END[i] = i
+        }
         firstln = LL_START[i]
         if (!(firstln in LL_END)) LL_END[firstln] = _hd_logical_line_end(lines, firstln, nl)
         endln = LL_END[firstln]
-        line = lines[i]
-        _hd_line_begin(start[i])
         off = 1
         while (1) {
             p = index(substr(line, off), "<<")
