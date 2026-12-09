@@ -5673,6 +5673,62 @@ assert_allow 'write-confinement (#1087): single-quoted backticks are a literal f
 rm -rf "$WTC1087_OUT"
 unset WTC1087_OUT
 
+# ---- (c2) #1099: a cp/mv/ln/install destination whose word is cut by a space
+# ---- INSIDE an unquoted `$( ... )` / backtick body. The tokenizer splits on
+# ---- that space, so the last operand used to be the trailing fragment
+# ---- (`<main>)/e.sh`), judged as a sibling-of-main absolute literal, while the
+# ---- real destination root (the substitution) was never judged. bash expands
+# ---- `$(echo <main>)/e.sh` to ONE word, `<main>/e.sh` -- a write into the
+# ---- protected checkout. The whole word must reach the unresolved-target
+# ---- policy. ----
+WTC1099_OUT="$(scratch_dir)"
+WTC1099_TAG="worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1099): cp SRC $(echo <main>)/e.sh denies as root-unknown' \
+    "cd $WTC1099_OUT ; cp $WTC1099_OUT/src.txt \$(echo $WTC_MAIN)/e.sh" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): mv SRC ""$(echo <main>)/e.sh denies as root-unknown' \
+    "cd $WTC1099_OUT ; mv $WTC1099_OUT/src.txt \"\"\$(echo $WTC_MAIN)/e.sh" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): cp SRC `echo <main>`/e.sh denies as root-unknown' \
+    "cd $WTC1099_OUT ; cp $WTC1099_OUT/src.txt \`echo $WTC_MAIN\`/e.sh" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): cp SRC $(echo <main>) (whole word is the substitution) denies' \
+    "cd $WTC1099_OUT ; cp $WTC1099_OUT/src.txt \$(echo $WTC_MAIN)" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): cp SRC $(echo <main>)/e.sh from the worktree cwd denies' \
+    "cp $WTC1099_OUT/src.txt \$(echo $WTC_MAIN)/e.sh" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): ln SRC $(echo <main>)/e.sh denies as root-unknown' \
+    "cd $WTC1099_OUT ; ln $WTC1099_OUT/src.txt \$(echo $WTC_MAIN)/e.sh" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): ln -s SRC $(echo <main>)/e.sh denies as root-unknown' \
+    "cd $WTC1099_OUT ; ln -s $WTC1099_OUT/src.txt \$(echo $WTC_MAIN)/e.sh" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): install SRC $(echo <main>)/e.sh denies as root-unknown' \
+    "cd $WTC1099_OUT ; install $WTC1099_OUT/src.txt \$(echo $WTC_MAIN)/e.sh" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): install -m 755 SRC $(echo <main>)/e.sh denies as root-unknown' \
+    "cd $WTC1099_OUT ; install -m 755 $WTC1099_OUT/src.txt \$(echo $WTC_MAIN)/e.sh" "$WTC_WT" "$WTC1099_TAG"
+assert_deny_tag 'write-confinement (#1099): install -t $(echo <main>) SRC denies as root-unknown' \
+    "cd $WTC1099_OUT ; install -t \$(echo $WTC_MAIN) $WTC1099_OUT/src.txt" "$WTC_WT" "$WTC1099_TAG"
+# Literal controls.
+assert_allow 'write-confinement (#1099): cp SRC <worktree>/lit.txt allows' \
+    "cd $WTC1099_OUT ; cp $WTC1099_OUT/src.txt $WTC_WT/lit-1099.txt" "$WTC_WT"
+assert_allow 'write-confinement (#1099): cp SRC <unrelated>/lit.txt allows' \
+    "cd $WTC1099_OUT ; cp $WTC1099_OUT/src.txt $WTC1099_OUT/lit-1099.txt" "$WTC_WT"
+assert_deny_tag 'write-confinement (#1099): cp SRC <main>/e.sh keeps the literal confinement denial' \
+    "cd $WTC1099_OUT ; cp $WTC1099_OUT/src.txt $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag 'write-confinement (#1099): mv SRC <main>/e.sh keeps the literal confinement denial' \
+    "cd $WTC1099_OUT ; mv $WTC1099_OUT/src.txt $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_allow 'write-confinement (#1099): quoted literal destination containing a space allows' \
+    "cd $WTC1099_OUT ; cp $WTC1099_OUT/src.txt \"$WTC1099_OUT/a b.txt\"" "$WTC_WT"
+assert_allow 'write-confinement (#1099): mv to a quoted literal destination containing a space allows' \
+    "cd $WTC1099_OUT ; mv $WTC1099_OUT/src.txt \"$WTC_WT/a b.txt\"" "$WTC_WT"
+# A computed SOURCE paired with an allowed literal destination keeps its verdict.
+assert_allow 'write-confinement (#1099): cp $(echo <main>)/src.txt <worktree>/lit.txt (computed source) allows' \
+    "cd $WTC1099_OUT ; cp \$(echo $WTC_MAIN)/src.txt $WTC_WT/lit-1099.txt" "$WTC_WT"
+assert_allow 'write-confinement (#1099): mv `echo <main>`/src.txt <unrelated>/lit.txt (computed source) allows' \
+    "cd $WTC1099_OUT ; mv \`echo $WTC_MAIN\`/src.txt $WTC1099_OUT/lit-1099.txt" "$WTC_WT"
+assert_allow 'write-confinement (#1099): ln -s $(echo <main>)/src.txt <worktree>/lit.txt (computed source) allows' \
+    "cd $WTC1099_OUT ; ln -s \$(echo $WTC_MAIN)/src.txt $WTC_WT/lit-1099.txt" "$WTC_WT"
+# A substitution in the FINAL component keeps its known directory.
+assert_allow 'write-confinement (#1099): cp SRC <worktree>/$(echo x).txt (substitution only in the last component) allows' \
+    "cd $WTC1099_OUT ; cp $WTC1099_OUT/src.txt $WTC_WT/\$(echo x).txt" "$WTC_WT"
+rm -rf "$WTC1099_OUT"
+unset WTC1099_OUT WTC1099_TAG
+
 # ---- (d2) The same bar, enforced on the ASSIGNMENT RHS (repo#293 review).
 # ---- The cases above only put the command substitution in the WRITE-TARGET
 # ---- token, which dequote_expandable() refuses. The RHS is the other half:

@@ -11980,6 +11980,101 @@ extract_write_targets() {
             print curcwd SEP "."
         }
     }
+    # subst_open() -- does this word END inside an unclosed command
+    # substitution (#1099)? qsplit()/split() cut a segment at every run of
+    # whitespace, including whitespace INSIDE an unquoted `$( ... )` or
+    # backtick body, but bash keeps that whole expansion in ONE word:
+    # `cp SRC $(echo /p)/e.sh` reaches this scanner as `SRC`, `$(echo`,
+    # `/p)/e.sh`. Reports whether the fragment leaves a `$(`, a nested `(`
+    # under it, or a backtick body open. Quoting is tracked at every depth (a
+    # `)` inside a quoted span inside the body does not close it) and a
+    # backslash escapes the next byte outside single quotes. An unquoted span
+    # that is still open at the end of a fragment is normally already joined
+    # by mask_ws(), so only a substitution can leave one open here.
+    function subst_open(w,   n, i, c, sp, stk, top) {
+        n = length(w); sp = 0; i = 1
+        while (i <= n) {
+            c = substr(w, i, 1)
+            top = (sp > 0) ? stk[sp] : "U"
+            if (top == "S") { if (c == SQ) sp--; i++; continue }
+            if (c == "\\") { i += 2; continue }
+            if (c == BQ) {
+                if (top == "B") sp--; else stk[++sp] = "B"
+                i++; continue
+            }
+            if (top == "D") {
+                if (c == DQ) sp--
+                else if (c == "$" && substr(w, i + 1, 1) == "(") { stk[++sp] = "P"; i++ }
+                i++; continue
+            }
+            if (c == SQ) stk[++sp] = "S"
+            else if (c == DQ) stk[++sp] = "D"
+            else if (c == "$" && substr(w, i + 1, 1) == "(") { stk[++sp] = "P"; i++ }
+            else if (top == "P" && c == "(") stk[++sp] = "P"
+            else if (top == "P" && c == ")") sp--
+            i++
+        }
+        return (sp > 0)
+    }
+    # operand_words() -- rebuild WORDS from toks[1..m] by re-joining the
+    # fragments of one word that subst_open() reports as cut inside a
+    # substitution (#1099). Sets wm/wtoks[] and wsin[]/wsout[] (the
+    # stdin_redir/stdout_redir marks of each word FIRST token) and returns 1
+    # when at least one join happened. A word is never joined across a
+    # segment boundary: toks[] already holds one segment.
+    function operand_words(   j, k, w, joined) {
+        joined = 0; wm = 0
+        delete wtoks; delete wsin; delete wsout
+        j = 1
+        while (j <= m) {
+            w = toks[j]; k = j
+            while (k < m && subst_open(w)) { k++; w = w " " toks[k]; joined = 1 }
+            wm++; wtoks[wm] = w
+            if (j in stdin_redir) wsin[wm] = 1
+            if (j in stdout_redir) wsout[wm] = 1
+            j = k + 1
+        }
+        return joined
+    }
+    # cpmv_targets() -- the cp/mv destination: the LAST operand.
+    function cpmv_targets(   j, nf, nfargs) {
+        nf = 0
+        for (j = 2; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir) continue
+            if (toks[j] ~ /^-/) continue
+            if (toks[j] == "") continue
+            nf++
+            nfargs[nf] = toks[j]
+        }
+        if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
+    }
+    # multi_operand_targets() -- cp/mv/mkdir/touch/ln/install destinations,
+    # judged twice when a word was cut inside a substitution (#1099): first on
+    # the rebuilt WORDS, so the destination reaches the unresolved-target
+    # policy whole (`$(echo <main>)/e.sh` is root-unknown, not the sibling
+    # path `<main>)/e.sh`), then on the raw fragments exactly as before. The
+    # second pass can only ADD a denial, never remove one, so a word this
+    # scanner pairs differently from bash cannot turn an old deny into an allow.
+    function multi_operand_targets(cmd,   j, sm, stoks, ssin, ssout) {
+        if (operand_words()) {
+            sm = m
+            for (j = 1; j <= m; j++) stoks[j] = toks[j]
+            for (j in stdin_redir) ssin[j] = 1
+            for (j in stdout_redir) ssout[j] = 1
+            delete toks; delete stdin_redir; delete stdout_redir
+            m = wm
+            for (j = 1; j <= wm; j++) toks[j] = wtoks[j]
+            for (j in wsin) stdin_redir[j] = 1
+            for (j in wsout) stdout_redir[j] = 1
+            if (cmd == "cp" || cmd == "mv") cpmv_targets(); else creator_targets(cmd)
+            delete toks; delete stdin_redir; delete stdout_redir
+            m = sm
+            for (j = 1; j <= sm; j++) toks[j] = stoks[j]
+            for (j in ssin) stdin_redir[j] = 1
+            for (j in ssout) stdout_redir[j] = 1
+        }
+        if (cmd == "cp" || cmd == "mv") cpmv_targets(); else creator_targets(cmd)
+    }
     function resolve_var_core(tok,   vname, rest, vv) {
         if (substr(tok, 1, 1) != "$") return tok
         if (match(tok, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
@@ -12922,19 +13017,8 @@ extract_write_targets() {
                     # Without an explicit script option, the first operand is the script.
                     for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
-                nf = 0
-                delete nfargs
-                for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir) continue
-                    if (toks[j] ~ /^-/) continue
-                    if (toks[j] == "") continue
-                    nf++
-                    nfargs[nf] = toks[j]
-                }
-                if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
-                creator_targets(toks[1])
+            } else if (toks[1] == "cp" || toks[1] == "mv" || toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
+                multi_operand_targets(toks[1])
             }
 
             # >/>>  redirection — token-boundary detection only (never a
