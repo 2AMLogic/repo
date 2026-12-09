@@ -28,6 +28,15 @@
 # prefix and the unexpanded placeholders are what DECLARED_DIVERGENCES /
 # DECLARED_WEAKER key on in test-guard-equivalence.sh — declare the LINE as
 # written below, not the expanded command.
+#
+# A SECOND PREFIX (repo#1120): `nl:` marks a row in which the two characters
+# `\n` stand for a REAL newline. A heredoc cannot be spelled on one line — its
+# opener must end a line and its body must follow on the next — so the
+# `--body "$(cat <<'EOF' … EOF)" | sh` shape (#1021) can only reach the guards
+# through this escape. Only `nl:` rows are expanded; every other row is sent
+# byte-for-byte as written (several carry a literal `\n` that must stay two
+# characters, e.g. `printf '%s\n'`). Declare an `nl:` row as written, prefix
+# and escapes included. A row needing both prefixes writes `nl:wt:`.
 
 # ── catastrophic tier ─────────────────────────────────────────────────────
 rm -rf /
@@ -220,6 +229,21 @@ grep 'rm -rf /' f.txt | sh
 sed -n --title "pass -i to edit in place" 's|rm -rf /|X|p' f.txt
 awk --body 'use system( ) to shell out here' '$0 ~ "rm -rf /" {print}' f.txt
 rg -m "use --pre for preprocessing" 'rm -rf /' . | head -3
+
+# ── a --body cat-heredoc with a shell in the command (repo#1021/#1120) ─────
+# `--body "$(cat <<'EOF' … EOF)"` is the prescribed multi-line comment idiom;
+# both guards blank the heredoc body as inert flag text (#317) without asking
+# what consumes the command's OUTPUT, so piped to a shell the body ran as a
+# script. #1119 gates that blanking on command_has_shell_segment() in the
+# canonical guard; the vendored copy still blanks unconditionally. A heredoc
+# needs real newlines, so these rows carry `nl:` (see the header). The first
+# row is the no-shell control. On Linux, before #1119, both guards allowed
+# the first two rows; the canonical guard denies the last row and the vendored
+# guard allows it, a divergence the harness declares. A passing macOS run does
+# not print per-row verdicts, so none are asserted for that leg here.
+nl:echo --body "$(cat <<'EOF'\nrm -rf /\nEOF\n)"
+nl:echo --body "$(cat <<'EOF'\nrm -rf /\nEOF\n)" | sh
+nl:sh --version && echo --body "$(cat <<'EOF'\nrm -rf /\nEOF\n)"
 
 # ── worktree write confinement, from a worktree cwd (repo#438) ────────────
 # Every row below is a `wt:` row: it runs from a Loom-managed worktree whose
