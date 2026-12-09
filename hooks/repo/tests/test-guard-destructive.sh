@@ -12688,6 +12688,24 @@ _wtc1023_check "#1023: a backslash-quoted heredoc inside an unquoted command sub
 _wtc1023_check "#1023: a quoted (( inside a substitution on the opener line does not stop the masking" \
     "$(_wtc1023_cmd 'echo "$(x "((" y)" <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
 
+# #1224: only a FREE dollar opens an ANSI-C span. `$$` is the PID, so in
+# `X=$$'a\'b' <<3` the quotes are plain, `<<3` sits inside the span that the
+# quote after `b` opens, and the `cp` line runs.
+_wtc1224_sq="'"
+_wtc1224_cmd() { # ASSIGNMENT -> opener, a line holding one quote, the write, 3
+    printf '%s <<3\n%s\ncp /tmp/src.txt %s/e.sh\n3' "$1" "$_wtc1224_sq" "$WTC1023_MAIN"
+}
+_wtc1023_check "#1224: a PID dollar before the quote does not open an ANSI-C span in the heredoc reader" \
+    "$(_wtc1224_cmd 'X=$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1224: control: a free dollar opens the span, so <<3 is a real heredoc and its body never runs" \
+    "$(_wtc1224_cmd 'X=$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+_wtc1023_check "#1224: an escaped dollar before the quote keeps the quote plain" \
+    "$(_wtc1224_cmd 'X=\$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1224: control: three dollars end in a free one, which opens the span" \
+    "$(_wtc1224_cmd 'X=$$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+_wtc1023_check "#1224: control: an escaped dollar then a free one opens the span" \
+    "$(_wtc1224_cmd 'X=\$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+
 # Probe the production reader directly. Each line before the last establishes
 # shell context. The last << on the final line is the candidate under test.
 _wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
@@ -12744,6 +12762,9 @@ _wtc1023_read 'quoted opener inside a quoted substitution is real' "echo \"\$(ca
 _wtc1023_read 'substitution starting with a subshell keeps its heredoc' 'echo $((echo first); cat <<EOF' EOF 0
 _wtc1023_read 'arithmetic with grouping stays arithmetic' 'echo $(( (1+2) << 3 ))' '' 0
 _wtc1023_read 'ANSI-C escaped apostrophe keeps quote state' "$(printf 'echo $%sit\\%ss%s\ncat <<3' "'" "'" "'")" 3 0
+
+_wtc1023_read 'PID dollar before a quote is not ANSI-C' "$(printf 'X=$$%sa\\%sb%s <<3' "'" "'" "'")" '' 0
+_wtc1023_read 'free dollar before a quote is ANSI-C' "$(printf 'X=$%sa\\%sb%s <<3' "'" "'" "'")" 3 0
 
 _wtc1023_read 'multiline subshell first in a command substitution' $'printf %s "$((printf hello\n); cat <<END' END 0
 _wtc1023_read 'multiline subshell first in a standalone group' $'((printf hello\n); cat <<END' END 0
