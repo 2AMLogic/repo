@@ -868,6 +868,7 @@ while [[ "$s" -lt "$NSUITES" ]]; do
     if [[ "$kind" == "gd4" ]]; then
         gd_pass_sum=0
         gd_fail_sum=0
+        gd_skip_sum=0
         gd_missing=0
         gd_parts_label=""
         for t in "${suite_tasks[@]}"; do
@@ -896,6 +897,9 @@ while [[ "$s" -lt "$NSUITES" ]]; do
             fi
             gd_pass_sum=$((gd_pass_sum + p_pass))
             gd_fail_sum=$((gd_fail_sum + p_fail))
+            # A part that prints no "Skipped:" line contributes 0 (#1260).
+            p_skip="$(suite_count Skipped "$out")"
+            [[ "$p_skip" =~ ^[0-9]+$ ]] && gd_skip_sum=$((gd_skip_sum + p_skip))
         done
         if [[ "$gd_missing" -eq 1 ]]; then
             FAIL=$((FAIL + 1))
@@ -909,6 +913,9 @@ while [[ "$s" -lt "$NSUITES" ]]; do
             FAIL=$((FAIL + gd_fail_sum))
             gd_note="$note"
             [[ "$SHARD_TOTAL" -gt 1 ]] && gd_note="$note (parts $gd_parts_label)"
+            # Same suffix the generic per-suite path appends; note only, so the
+            # pass/fail columns and the breakdown self-check are untouched.
+            [[ "$gd_skip_sum" -gt 0 ]] && gd_note+=" — $gd_skip_sum skipped"
             record_suite "$name" "$gd_pass_sum" "$gd_fail_sum" "$gd_note"
         fi
         s=$((s + 1))
