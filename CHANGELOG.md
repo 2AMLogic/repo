@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.6 (2026-12-09)
+
 - **The installer-side scripts no longer depend on an exported `CDPATH` (#926).** `install.sh`, `uninstall.sh`, `scripts/repo/resync-installed.sh` and `scripts/version.sh` each turn a relative operand into an absolute path with `cd "<dir>" && pwd`. Bash consults `CDPATH` for an operand that begins with none of `/`, `.` or `..`, enters the first same-named directory on that path and echoes the directory it entered, so under a session `CDPATH` the capture came back as that decoy's path, twice, joined by a newline: `install.sh proj` offered to install into `<decoy>/proj`, `uninstall.sh <dir>` searched the decoy for an install, `resync-installed.sh --dry-run --target proj` reported "No Repo Skills install found" for a repo that has one, and `scripts/version.sh` could not open its own `VERSION` file. Each script now clears `CDPATH` right after its `set -o pipefail` line; nothing changes when `CDPATH` is unset or the operand is absolute or `./`-relative. This is the installer-side counterpart of the guard fix in #907, which recorded that other `cd "$var"` uses were not audited. New suite `test-installer-cdpath.sh` (14 cases) exports a decoy `CDPATH` to each script under test and asserts it names the real directory and never the decoy, through non-mutating modes only (`--dry-run`, uninstall.sh's nothing-installed exit, `version.sh print`); 9 of the 14 failed against the unmodified scripts.
 
 ## 0.29.5 (2026-12-09)
