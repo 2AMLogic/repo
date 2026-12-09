@@ -314,6 +314,20 @@ assert_ask() {
     fi
 }
 
+# print_labeled <label> <text>: one `       <label>: <text>` line, with each
+# further line of a multi-line <text> indented under it: run.sh's
+# print_failures drops the rest of a FAIL block at its first column-0 line.
+print_labeled() {
+    printf '       %s: %s\n' "$1" "$2" | sed '1!s/^/                /'
+}
+
+# print_raw <what> <text>: the captured bytes, escaped onto one indented line.
+# The length is a real byte count: ${#var} counts characters in a UTF-8 locale
+# (repo#1198), and wc -c reads to EOF, so this pipe has no early-exit reader.
+print_raw() {
+    printf '       Raw %s (%s bytes): %q\n' "$1" "$(printf %s "$2" | wc -c | tr -d ' ')" "$2"
+}
+
 # Assert the guard asks AND the ask reason matches an extended regex.
 assert_ask_reason_matches() {
     local description="$1"
@@ -322,20 +336,33 @@ assert_ask_reason_matches() {
     local cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "ask with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -347,20 +374,33 @@ assert_deny_reason_matches() {
     local cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: deny with reason matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "deny with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"deny\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -7948,19 +7988,32 @@ echo -e "${YELLOW}--- stash-scope recovery guidance (loom#6076, #6501, #5217, #5
 assert_ask_reason_lacks() {
     local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       ! echo "$reason" | grep -qE "$pattern"; then
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
+    if [[ "$decision_ok" -eq 1 ]] && ! grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason NOT matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "ask with reason NOT matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason matches the forbidden pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 

@@ -11,7 +11,18 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-09
+
+- **PR #1185**: test(repo): fix SIGPIPE false FAIL in work-log self-loop test
+- **Issue #1235** (closed): guard: the PCM lexer's own mask_ws() still splits a word at whitespace inside a braced parameter expansion (#1125 fixed only the shared copy)
+- **PR #1142**: fix(guard): count sed -i's empty operand as the script, not only the BSD suffix
+- **PR #1147**: test: add nl: (real-newline) rows to guard equivalence for --body heredocs
+- **Issue #1238** (closed): A VERSION-bumping PR does not sweep pending `## Unreleased` entries into the release heading it cuts
+
 ### 2026-12-08
+
+- **PR #1180**: docs: document how to recover a VERSION bump that main consumed
+- **Issue #1107** (closed): Vendored loom 'never hand-bump VERSION' guidance contradicts this repo's required PR-side bump
 
 - **PR #1222**: docs(readme): add 2AM Logic Rig sibling table and update 2AMLogic links
 - **Issue #1178** (closed): test flake: 'export PIPESTATUS cannot supply a directory' fails in test-guard-destructive-force-scope.sh with the asserted verdict in hand
