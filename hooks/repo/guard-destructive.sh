@@ -11963,6 +11963,9 @@ extract_write_targets() {
     }
     function encode_directory(s) {
         s = encode_controls(s)
+        # A supplied directory is data: hide its quote bytes from the
+        # quote-removal step that only belongs to parsed shell operands.
+        gsub(/\047/, "\034047", s); gsub(/\042/, "\034042", s)
         gsub(/\n/, "\026", s)
         return s
     }
@@ -12400,6 +12403,10 @@ extract_write_targets() {
                 continue
             }
             if (q != "" && !(q == DQ && d[i] > 0)) {        # inside a quoted word
+                if (c == "\\" && e == "\n" && q == DQ) {        # a line continuation: gone
+                    C[i] = ""; C[i + 1] = ""; i += 2; p = "\\"
+                    continue
+                }
                 if (c == "\\" && e != "" && e != "\n" && q != SQ) { i += 2; p = "\\"; continue }
                 if (q == "A" ? c == SQ : c == q) q = ""
                 i++; p = c
@@ -13229,6 +13236,8 @@ decode_write_field() {
 resolve_write_target_path() {
     local cwd="$1" target="$2"
     strip_target_quoting "$target" && target="$_UNQUOTED_TARGET"
+    # cwd is still the encoded record field: quote bytes of a supplied
+    # directory are escaped, so only syntactic quotes (from `cd`) remain.
     if [[ "$target" == /* ]]; then
         _wraw="$target"
     else
@@ -13236,6 +13245,7 @@ resolve_write_target_path() {
         if [[ "$cwd" == *"'"* || "$cwd" == *'"'* ]]; then
             strip_target_quoting "$cwd" && cwd="$_UNQUOTED_TARGET"
         fi
+        decode_write_field "$cwd" cwd
         _wraw="$cwd/$target"
     fi
     normalize_abs_path "$_wraw" _wabs
@@ -14138,6 +14148,7 @@ if worktree_isolation_guard_enabled && \
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
+        _wcwd_enc="$_wcwd"
         decode_write_field "$_wcwd" _wcwd
         decode_write_field "$_wtarget" _wtarget
 
@@ -14358,7 +14369,7 @@ if worktree_isolation_guard_enabled && \
             fi
         fi
 
-        resolve_write_target_path "$_wcwd" "$_wtarget" || continue
+        resolve_write_target_path "$_wcwd_enc" "$_wtarget" || continue
 
         # Second spelling of the same target: physical, symlink-resolved.
         # normalize_abs_path() is lexical-only, so it keeps a symlinked
@@ -15168,12 +15179,18 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
             _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | head -20)" || _TMPFS_WRITE_TARGETS=""
             while IFS=$'\037' read -r _wcwd _wtarget; do
                 [[ -n "$_wtarget" ]] || continue
+                _wcwd_enc="$_wcwd"
                 decode_write_field "$_wcwd" _wcwd
                 decode_write_field "$_wtarget" _wtarget
                 # repo#600: an unknown cwd still ends in the target-s own
                 # path, which is all the cargo-config suffix test reads.
-                [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _wcwd="/__loom_unknown_cwd__"
-                resolve_write_target_path "${_wcwd:-$_TMPFS_BASE}" "$_wtarget" || continue
+                [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _wcwd="/__loom_unknown_cwd__" _wcwd_enc="/__loom_unknown_cwd__"
+                if [[ -z "$_wcwd_enc" ]]; then
+                    # The base is a literal directory: escape its quote bytes.
+                    _wcwd_enc=${_TMPFS_BASE//\'/$'\034'047}
+                    _wcwd_enc=${_wcwd_enc//\"/$'\034'042}
+                fi
+                resolve_write_target_path "$_wcwd_enc" "$_wtarget" || continue
                 [[ "$_wraw" == /* ]] || continue
                 case "$_wabs" in
                     */.cargo/config.toml|*/.cargo/config) _TMPFS_CARGO_CONFIG_WRITE=1; break ;;

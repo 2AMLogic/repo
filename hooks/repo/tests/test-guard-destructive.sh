@@ -6170,6 +6170,8 @@ for _c1209 in cp mv; do
         $'/nd/one\n/nd/two'
 done
 # The idioms that extract every operand show the whole list.
+_wtc1209_parser "a backslash-newline inside double quotes joins the filename" \
+    "cp /nd/src \"/nd/draft\\${_NL1209}one.txt\"" '"/nd/draftone.txt"'
 _wtc1209_parser "tee: both operands of a line holding a multi-line word" \
     "tee \"/nd/pre${_NL1209}post\" /nd/dst" $'"/nd/pre@post"\n/nd/dst'
 _wtc1209_parser "mkdir: both operands of a line holding a multi-line word" \
@@ -6272,6 +6274,8 @@ _wtc1209_rule "an unterminated heredoc leaves the rest of the buffer as it was" 
     "cat <<EOF${_NL1209}pre\"a${_NL1209}b\" /nd/x" $'cat <<EOF<BR>\npre"a<BR>\nb" /nd/x<BR>'
 _wtc1209_rule "a here-string is no heredoc opener" \
     "cat <<< \"a${_NL1209}b\"${_NL1209}cp c d" $'cat <<< "a<NL>b"<BR>\ncp c d<BR>'
+_wtc1209_rule "a backslash-newline inside double quotes is removed, not marked as data" \
+    "echo \"a\\${_NL1209}b\"${_NL1209}cp c d" $'echo "ab"<BR>\ncp c d<BR>'
 _wtc1209_rule "a << inside quotes is no heredoc opener" \
     "echo \"a << b\"${_NL1209}cp c pre\"d${_NL1209}e\" f" $'echo "a << b"<BR>\ncp c pre"d<NL>e" f<BR>'
 
@@ -6293,6 +6297,13 @@ _wtc1209_record_paths() {
             extract_write_targets "cd '/nd/$name' && tee child" /neutral
             extract_write_targets 'tee child' "/nd/$name"
             printf '%s\0' "/nd/$name" "/nd/$name/child" "/nd/$name/child" >> "$dir/expected"
+        done
+        # A supplied directory is data: its quote bytes survive, and a
+        # syntactic quote from `cd` is still removed.
+        for name in "reader's notes (Sam's)" 'say "hi"'; do
+            extract_write_targets 'tee child' "/nd/$name"
+            extract_write_targets 'tee rel' "/nd/$name"
+            printf '%s\0' "/nd/$name/child" "/nd/$name/rel" >> "$dir/expected"
         done
         # Without && the cwd tracker checks the literal directory on disk.
         extract_write_targets "cd '$cd_dir'; tee child" /neutral
