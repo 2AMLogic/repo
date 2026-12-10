@@ -11967,7 +11967,9 @@ extract_write_targets() {
         return s
     }
     function disk_path(s,   n, a, i, out) {
-        gsub(/\026/, "\n", s)
+        # Split before restoring newlines. BSD awk also splits on newlines
+        # with a one-character separator, which would drop pathname bytes.
+        gsub(/\026/, "\034012", s)
         if (!index(s, "\034")) return s
         n = split(s, a, "\034"); out = a[1]
         for (i = 2; i <= n; i++) out = out byte[substr(a[i], 1, 3)] substr(a[i], 4)

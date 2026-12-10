@@ -6279,7 +6279,7 @@ _wtc1209_rule "a << inside quotes is no heredoc opener" \
 # at the worktree's physical lookup and the scratch guard's config suffix
 # check. NUL terminators let cmp distinguish trailing newlines and records.
 _wtc1209_record_paths() {
-    local dir="$WTC1209_DIR" name consumer status
+    local dir="$WTC1209_DIR" name consumer status detail capture
     local markers=$'\025\026\034026\036\037'
     local cd_dir="$dir/"$'dir\n'"$markers"
     mkdir -p "$dir/hooks/repo" "$cd_dir"
@@ -6321,8 +6321,16 @@ _wtc1209_record_paths() {
             bash "$dir/hooks/repo/guard-destructive.sh" > "$dir/result"
     for consumer in worktree scratch; do
         status=0
-        cmp -s "$dir/expected" "$dir/$consumer" || status=1
-        gi_assert "#1209 $consumer: exact normalized paths for target, cd and initial cwd" "$status"
+        detail=$(cmp "$dir/expected" "$dir/$consumer" 2>&1) || status=$?
+        gi_assert "#1209 $consumer: exact normalized paths for target, cd and initial cwd" "$status" "$detail"
+        if [[ "$status" -ne 0 && -f "$dir/$consumer" ]]; then
+            for capture in expected "$consumer"; do
+                printf '       %s records:\n' "$capture"
+                while IFS= read -r -d '' name; do
+                    printf '         %q\n' "$name"
+                done < "$dir/$capture"
+            done
+        fi
     done
 }
 _wtc1209_record_paths
