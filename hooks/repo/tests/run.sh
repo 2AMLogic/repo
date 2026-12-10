@@ -932,7 +932,7 @@ while [[ "$s" -lt "$NSUITES" ]]; do
     s_note="$note"
 
     if [[ "$kind" == "scrub_forks" ]]; then
-        printf '%s\n' "$out" | grep -q '^SKIP (macOS)' && s_note+=" — macOS whole-suite skip active"
+        grep -q '^SKIP (macOS)' <<< "$out" && s_note+=" — macOS whole-suite skip active"
     elif [[ "$kind" != "equiv" && "$s_skip" =~ ^[0-9]+$ && "$s_skip" -gt 0 ]]; then
         s_note+=" — $s_skip skipped"
     fi
