@@ -377,6 +377,102 @@ assert_contains "handoff.md checks .agents/hooks.json" "$(cat "$HANDOFF_MD")" ".
 assert_contains "handoff.md checks agy --version" "$(cat "$HANDOFF_MD")" "agy --version"
 assert_contains "handoff.md emits agy update" "$(cat "$HANDOFF_MD")" "agy update"
 
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- 6. linked installs (--link): Antigravity hooks, AGENTS.md, references --"
+
+link_into() {  # <target> [install.sh args...] — LINK6_RC / LINK6_OUT
+    local t="$1"; shift
+    LINK6_OUT="$(cd "$t" && HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" --link --root "$LINK_ROOT6" -y "$@" "$t" 2>&1 </dev/null)"
+    LINK6_RC=$?
+}
+
+printf '# Shared Ref v3\n' > "$SRC_REFS/skills/repo/references/shared-guide.md"
+LINK_ROOT6="$SCRATCH/link-root6"
+mkdir -p "$LINK_ROOT6"
+VER6="$(tr -d '[:space:]' <"$SRC_REFS/VERSION")"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" --host --root "$LINK_ROOT6" >/dev/null 2>&1 </dev/null
+assert_eq "--host exits 0 with a source-backed reference" "0" "$?"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" --host --root "$LINK_ROOT6" --activate "$VER6" --channel stable >/dev/null 2>&1 </dev/null
+assert_eq "--activate exits 0" "0" "$?"
+CHAN6="$LINK_ROOT6/repo/versions/$VER6"
+assert_file "host tree carries the Claude reference" "$CHAN6/skills/repo/references/shared-guide.md"
+assert_file "host tree carries the Codex reference" "$CHAN6/codex-skills/repo/references/shared-guide.md"
+
+# 6a. fresh link: hooks wired, AGENTS.md pointer updated, bridge executable
+T_L1="$(new_target agy-link-fresh)"
+printf '# Agents\n' > "$T_L1/AGENTS.md"
+link_into "$T_L1"
+assert_eq "fresh --link exits 0" "0" "$LINK6_RC"
+assert_file "linked install wires .agents/hooks.json" "$T_L1/.agents/hooks.json"
+assert_eq "linked install wires repo-skills-handoff" "true" "$(jq 'has("repo-skills-handoff")' "$T_L1/.agents/hooks.json" 2>/dev/null)"
+assert_eq "linked install wires repo-skills-guard" "true" "$(jq 'has("repo-skills-guard")' "$T_L1/.agents/hooks.json" 2>/dev/null)"
+if [[ -x "$T_L1/.claude/skills/repo/hooks/guard-agy-bridge.sh" ]]; then ok "linked bridge is executable through the link"; else no "linked bridge is executable through the link" "$T_L1"; fi
+assert_contains "linked install adds the AGENTS.md block" "$(cat "$T_L1/AGENTS.md")" "BEGIN REPO-SKILLS"
+assert_contains "linked AGENTS.md block says linked mode" "$(cat "$T_L1/AGENTS.md")" "linked"
+assert_contains "linked install keeps the original AGENTS.md line" "$(cat "$T_L1/AGENTS.md")" "# Agents"
+assert_file "linked install exposes the Claude reference" "$T_L1/.claude/skills/repo/references/shared-guide.md"
+# The Codex link targets the channel's codex-skills parent (the contract's
+# layout: it holds repo/ and every repo-<verb>/), so the umbrella's references
+# sit beside its SKILL.md, one level under the link.
+assert_file "linked install exposes the umbrella SKILL.md" "$T_L1/.agents/skills/repo/repo/SKILL.md"
+assert_file "linked install exposes the Codex reference beside it" "$T_L1/.agents/skills/repo/repo/references/shared-guide.md"
+link_into "$T_L1"
+assert_eq "re-link exits 0" "0" "$LINK6_RC"
+assert_eq "re-link leaves one AGENTS.md block" "1" "$(grep -c 'BEGIN REPO-SKILLS' "$T_L1/AGENTS.md")"
+
+# 6b. copy -> link with --no-guard drops the owned guard entry, keeps unrelated ones
+T_L2="$(new_target agy-link-optout)"
+mkdir -p "$T_L2/.agents"
+printf '{"mine":{"SessionStart":[{"type":"command","command":"./mine.sh"}]}}\n' > "$T_L2/.agents/hooks.json"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L2" >/dev/null 2>&1 </dev/null
+assert_eq "copy install wired the guard first" "true" "$(jq 'has("repo-skills-guard")' "$T_L2/.agents/hooks.json")"
+link_into "$T_L2" --no-guard
+assert_eq "copy -> --link --no-guard exits 0" "0" "$LINK6_RC"
+assert_eq "--link --no-guard removes repo-skills-guard" "false" "$(jq 'has("repo-skills-guard")' "$T_L2/.agents/hooks.json")"
+assert_eq "--link --no-guard keeps repo-skills-handoff" "true" "$(jq 'has("repo-skills-handoff")' "$T_L2/.agents/hooks.json")"
+assert_eq "--link --no-guard preserves unrelated entries" "true" "$(jq 'has("mine")' "$T_L2/.agents/hooks.json")"
+assert_eq "linked metadata reports the guard disabled" "disabled" "$(jq -r '.guardHook' "$T_L2/.repo/install-metadata.json")"
+
+# 6c. copy -> link converts source-backed references; consumer-owned ones still refuse
+T_L3="$(new_target agy-link-convert)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L3" >/dev/null 2>&1 </dev/null
+assert_file "copy install wrote the Claude reference" "$T_L3/.claude/skills/repo/references/shared-guide.md"
+link_into "$T_L3"
+assert_eq "copy -> --link converts shipped references (exit 0)" "0" "$LINK6_RC"
+if [[ -L "$T_L3/.claude/skills/repo" ]]; then ok "converted consumer links .claude/skills/repo"; else no "converted consumer links .claude/skills/repo" "$LINK6_OUT"; fi
+
+T_L4="$(new_target agy-link-foreign)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L4" >/dev/null 2>&1 </dev/null
+printf 'mine\n' > "$T_L4/.claude/skills/repo/references/mine.md"
+link_into "$T_L4"
+if [[ "$LINK6_RC" -ne 0 ]]; then ok "a consumer-owned reference still refuses conversion"; else no "a consumer-owned reference still refuses conversion" "exit 0"; fi
+assert_contains "the refusal names the consumer-owned file" "$LINK6_OUT" "mine.md"
+assert_eq "the refusal leaves the consumer copy untouched" "mine" "$(cat "$T_L4/.claude/skills/repo/references/mine.md")"
+
+# 6d. handoff preflight verifies the ACTIVE command, not a basename
+PF_BLOCK="$SCRATCH/preflight-block.sh"
+sed -n '/^  # Commands of the ENABLED/,/^  git check-ignore/p' "$HANDOFF_MD" | sed 's/^  //' > "$PF_BLOCK"
+T_PF="$(new_target agy-preflight)"
+mkdir -p "$T_PF/.agents" "$T_PF/.claude/skills/repo/hooks"
+printf '.claude/handoff.md\n' > "$T_PF/.gitignore"
+for _f in guard-agy-bridge.sh session-start-handoff.sh; do
+    printf '#!/bin/sh\n' > "$T_PF/.claude/skills/repo/hooks/$_f"; chmod +x "$T_PF/.claude/skills/repo/hooks/$_f"
+done
+preflight() {  # <hooks.json body> -> pass|fail
+    printf '%s\n' "$1" > "$T_PF/.agents/hooks.json"
+    if (cd "$T_PF" && bash -e "$PF_BLOCK") >/dev/null 2>&1; then echo pass; else echo fail; fi
+}
+_cmd='../.claude/skills/repo/hooks/guard-agy-bridge.sh'
+assert_eq "preflight passes for the installer's normal entry" "pass" \
+    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
+assert_eq "preflight fails for a disabled entry" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"enabled":false,"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
+assert_eq "preflight fails for a disabled hook definition" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","enabled":false,"command":"'"$_cmd"'"}]}}')"
+assert_eq "preflight fails when the referenced command is missing" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"./missing/guard-agy-bridge.sh"}]}}')"
+
 echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"

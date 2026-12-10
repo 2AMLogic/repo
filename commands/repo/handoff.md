@@ -51,26 +51,39 @@ Run before followups and reset, and stop on a blocking failure. Everything
 below produces a note; this step proves the note has a reader first. Branch by
 the detected runtime:
 
-- **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):** check `.agents/hooks.json` for
-  `"repo-skills-handoff"` (`SessionStart` invoking `guard-agy-bridge.sh`), verify
-  both `.claude/skills/repo/hooks/guard-agy-bridge.sh` and
-  `.claude/skills/repo/hooks/session-start-handoff.sh` are present and
-  executable, and check `.claude/handoff.md` is gitignored:
+- **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):** the reader is the
+  `"repo-skills-handoff"` entry in `.agents/hooks.json`, so verify that entry
+  itself, not just that a script exists somewhere: it must be enabled (neither
+  the entry nor its `SessionStart` hook carries `"enabled": false`), and its
+  `SessionStart` `command` — which Antigravity runs with working directory
+  `.agents/` — must resolve from there to an executable `guard-agy-bridge.sh`.
+  Also verify the sibling `session-start-handoff.sh` the bridge delegates to is
+  executable, and that `.claude/handoff.md` is gitignored:
 
   ```bash
   test -f .agents/hooks.json && jq -e . .agents/hooks.json >/dev/null
-  jq -e '
-    (.["repo-skills-handoff"].SessionStart // []) | any(.[]?;
-      ((.command // "") | test("guard-agy-bridge\\.sh")))
-  ' .agents/hooks.json
-  test -x .claude/skills/repo/hooks/guard-agy-bridge.sh
+  # Commands of the ENABLED handoff entry (`.enabled != false`, not `// true`:
+  # jq's `//` treats false as absent and would re-enable a disabled entry).
+  AGY_CMDS="$(jq -r '
+    .["repo-skills-handoff"] as $e
+    | select(($e | type) == "object" and $e.enabled != false)
+    | ($e.SessionStart // [])[]?
+    | select(.enabled != false and ((.command // "") | test("guard-agy-bridge\\.sh$")))
+    | .command' .agents/hooks.json)"
+  AGY_OK=false
+  while IFS= read -r c; do
+    [ -n "$c" ] && (cd .agents && test -x "$c") && AGY_OK=true
+  done <<<"$AGY_CMDS"
+  test "$AGY_OK" = true
   test -x .claude/skills/repo/hooks/session-start-handoff.sh
   git check-ignore -q .claude/handoff.md
   ```
 
-  If `.agents/hooks.json` is absent or missing `"repo-skills-handoff"`, or
-  either script is missing/not executable, re-run `./install.sh <repo>` (without
-  `--no-codex`). If `.agents/hooks.json` is invalid JSON, fix it by hand.
+  If `.agents/hooks.json` is absent, the entry is missing or disabled, or its
+  command does not resolve to an executable bridge (for example a stale
+  `./missing/guard-agy-bridge.sh`), or `session-start-handoff.sh` is missing or
+  not executable, re-run `./install.sh <repo>` (without `--no-codex`). If
+  `.agents/hooks.json` is invalid JSON, fix it by hand.
 
 - **Codex CLI:** Codex does not run a `SessionStart` hook for this repo, so no
   hook preflight can succeed automatically. Check `git check-ignore -q .claude/handoff.md`
