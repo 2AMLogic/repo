@@ -6275,22 +6275,57 @@ _wtc1209_rule "a here-string is no heredoc opener" \
 _wtc1209_rule "a << inside quotes is no heredoc opener" \
     "echo \"a << b\"${_NL1209}cp c pre\"d${_NL1209}e\" f" $'echo "a << b"<BR>\ncp c pre"d<NL>e" f<BR>'
 
-# The parser marks an in-word newline with SYN in the record; both consumers
-# in the guard must turn it back into the newline before judging the path.
-_raw1209="$(
-    # shellcheck disable=SC1090
-    source "$WTC1209_LIB"
-    # shellcheck disable=SC2034
-    COMMAND=""
-    extract_write_targets "cp /nd/src \"/nd/pre${_NL1209}post\"" /neutral | od -An -c | tr -s ' \n' ' '
-)"
-case "$_raw1209" in
-    *'p r e 026 p o s t'*) gi_assert "#1209 parser: an in-word newline is emitted as the SYN marker" 0 ;;
-    *) gi_assert "#1209 parser: an in-word newline is emitted as the SYN marker" 1 "got: $_raw1209" ;;
-esac
-_dec1209="$(grep -cF 'restore in-word newlines (#1209)' "$GUARD" || true)"
-gi_assert "#1209 consumers: both record readers restore the newline before path checks" \
-    "$([[ "$_dec1209" == 2 ]] && echo 0 || echo 1)" "decode sites found: $_dec1209"
+# Feed inert parser records into both policy readers, and capture the bytes
+# at the worktree's physical lookup and the scratch guard's config suffix
+# check. NUL terminators let cmp distinguish trailing newlines and records.
+_wtc1209_record_paths() {
+    local dir="$WTC1209_DIR" name consumer status
+    local markers=$'\025\026\034026\036\037'
+    local cd_dir="$dir/"$'dir\n'"$markers"
+    mkdir -p "$dir/hooks/repo" "$cd_dir"
+    : > "$dir/mounts"
+    (
+        # shellcheck disable=SC1090
+        source "$WTC1209_LIB"
+        COMMAND=""
+        for name in $'pre\npost' $'end\n\n' "$markers" "$markers"'\n'; do
+            extract_write_targets "tee '/nd/./$name'" /neutral
+            extract_write_targets "cd '/nd/$name' && tee child" /neutral
+            extract_write_targets 'tee child' "/nd/$name"
+            printf '%s\0' "/nd/$name" "/nd/$name/child" "/nd/$name/child" >> "$dir/expected"
+        done
+        # Without && the cwd tracker checks the literal directory on disk.
+        extract_write_targets "cd '$cd_dir'; tee child" /neutral
+        printf '%s\0' "$cd_dir/child" >> "$dir/expected"
+    ) > "$dir/records"
+
+    awk '
+        /^extract_write_targets\(\) \{$/ {
+            print "extract_write_targets() { cat \"$WTC1209_CAPTURE/records\"; }"
+            skip = 1; next
+        }
+        skip && /^}$/ { skip = 0; next }
+        skip { next }
+        /^    _wt_physical_form\(\) \{$/ {
+            print
+            print "        printf \"%s\\0\" \"$1\" >> \"$WTC1209_CAPTURE/worktree\""
+            next
+        }
+        /^                case "\$_wabs" in/ {
+            print "                printf \"%s\\0\" \"$_wabs\" >> \"$WTC1209_CAPTURE/scratch\""
+        }
+        { print }
+    ' "$GUARD" > "$dir/hooks/repo/guard-destructive.sh"
+    make_input 'printf target-dir > .cargo/config.toml' "$WTC_WT" |
+        env WTC1209_CAPTURE="$dir" REPO_GUARD_MOUNTS_FILE="$dir/mounts" \
+            bash "$dir/hooks/repo/guard-destructive.sh" > "$dir/result"
+    for consumer in worktree scratch; do
+        status=0
+        cmp -s "$dir/expected" "$dir/$consumer" || status=1
+        gi_assert "#1209 $consumer: exact normalized paths for target, cd and initial cwd" "$status"
+    done
+}
+_wtc1209_record_paths
 
 # ---- (c) Legitimate multiline values through the hook -------------------
 assert_allow "#1209: a quoted multi-line value passed to echo stays data" \
@@ -6348,7 +6383,7 @@ _wtc1209_policy "#1209 policy: a parsed destination outside the checkout allows"
     "/tmp/wtc-1209-outside.txt" allow
 
 rm -rf "$WTC1209_DIR"
-unset _raw1209 _dec1209 _v1209 _c1209 _delim1209 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
+unset _v1209 _c1209 _delim1209 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
 
 echo ""
 
