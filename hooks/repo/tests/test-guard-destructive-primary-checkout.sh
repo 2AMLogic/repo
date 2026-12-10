@@ -184,8 +184,10 @@ PC_REPO=$(make_wt_repo_linked)
 
 # Quadratic-cost regression check: 100 KB single-line substitution body took ~26s
 # pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
-# under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
-# regression without flaking under CI load.
+# under both gawk and mawk) vs ~0.35s linear. A 20s cap leaves headroom over the
+# 3.8-10s an unchanged guard has taken on the loaded macOS CI runner (repo#1281;
+# the 10s end is the old cap killing the hook, a floor) and still sits under the
+# ~26s quadratic time, so a quadratic regression keeps failing.
 # Use a monotonic deadline and reap the whole hook pipeline on timeout. The
 # elapsed time and decision are included for both outcomes in the CI log.
 TOTAL=$((TOTAL + 1))
@@ -199,7 +201,7 @@ import time
 
 command = 'echo "$(' + 'a' * 102400 + ')"; git commit -m z'
 payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": sys.argv[2]}).encode()
-limit = 10
+limit = 20
 timed_out = False
 start = time.monotonic()
 with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -222,9 +224,9 @@ print(f"elapsed={elapsed:.3f}s, decision={decision}, timed_out={timed_out}, exit
 sys.exit(0 if hook.returncode == 0 and decision == "deny" and not timed_out and elapsed <= limit else 1)
 PYTHON
 ); then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 20s (#16138): $_pc_100k_result"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 20s (#16138): $_pc_100k_result"
 fi
 if [[ "${1:-}" == --timing-only ]]; then
     rm -rf "$PC_REPO" "$PC_REGISTRY_DIR"
@@ -517,6 +519,283 @@ assert_allow_env "read-only git behind a launcher is allowed" "$AGENT" "timeout 
 assert_allow_env "git commit help behind a launcher is allowed" "$AGENT" "timeout 5 git commit -h" "$PC_REPO"
 assert_allow_env "bash -c carrying git commit stays out of scope (#14973)" "$AGENT" \
     "bash -c 'git commit -m z'" "$PC_REPO"
+
+# --- repo#1072: a cd to a directory that is not there ---
+# bash fails a cd to a directory that is not there and leaves the shell where
+# it was. The tracker adopted the operand regardless, and the consumer drops a
+# record whose cwd does not exist, so from the primary checkout
+# `cd <worktree-typo>; git commit` committed on main and was allowed -- as were
+# the newline and || forms. A plain literal operand is now resolved against the
+# cwd at that point: a directory that is not there makes the cd the no-op it
+# is, and what follows is judged from the directory the cd started in. The &&
+# list joined to the cd never runs: it keeps the directory the cd named (a
+# record against it is dropped, as before), and once that list has ended the
+# shell is still where the cd started.
+pcm_missing_deny() {   # description, command, subcommand as the deny reason names it
+    pc_run "$2" "$PC_REPO" "$AGENT"
+    pc_check deny "$1" "Command: $2 (cwd: $PC_REPO)" "$3 " 'during an agent step'
+}
+PC_MISS="$PC_REPO/.loom/worktrees/issue-999"
+for _pcm_op in ';' '||'; do
+    pcm_missing_deny "cd <missing worktree> $_pcm_op commit from the primary cwd is denied" \
+        "cd $PC_MISS $_pcm_op git commit -m z" "git commit"
+    pcm_missing_deny "cd <absolute missing> $_pcm_op commit from the primary cwd is denied" \
+        "cd /nonexistent-dir-xyz $_pcm_op git commit -m z" "git commit"
+done
+unset _pcm_op
+pcm_missing_deny "newline-separated: cd <missing worktree>, then a commit on the next line, is denied" \
+    "cd $PC_MISS${PC_NL}git commit -m z" "git commit"
+pcm_missing_deny "a silenced cd to <missing worktree> is still a failed cd" \
+    "cd $PC_MISS 2>/dev/null; git commit -m z" "git commit"
+pcm_missing_deny "quoted: cd \"<missing worktree>\"; commit from the primary cwd is denied" \
+    "cd \"$PC_MISS\"; git commit -m z" "git commit"
+pcm_missing_deny "a tilde operand is expanded before the directory is looked up" \
+    "cd ~/nonexistent-dir-xyz; git commit -m z" "git commit"
+pcm_missing_deny "dot segments: cd ./.loom/worktrees/./issue-999 from the primary cwd is denied" \
+    "cd ./.loom/worktrees/./issue-999; git commit -m z" "git commit"
+pcm_missing_deny "a regular file is no directory either" "cd somefile; git commit -m z" "git commit"
+# bash walks `X/..` only when X is a directory: the text may point at the
+# worktree, the cd still fails.
+pcm_missing_deny "a parent step through a directory that is not there is a failed cd" \
+    "cd nonexistent/../.loom/worktrees/issue-1; git commit -m z" "git commit"
+pcm_missing_deny "a parent step through a file is a failed cd" \
+    "cd somefile/../.loom/worktrees/issue-1; git commit -m z" "git commit"
+pcm_missing_deny "the parent of a directory that is not there is not reached either" \
+    "cd /nonexistent-dir-xyz/..; git commit -m z" "git commit"
+assert_allow_env "a parent step through a real directory is taken: .. stays in the worktree" "$AGENT" \
+    "cd ..; git commit -m z" "$PC_WT/src"
+assert_deny_env "a parent step through a real directory is taken: ../.. from the worktree lands in the primary" "$AGENT" \
+    "cd ../..; git commit -m z" "$PC_WT/src"
+assert_allow_env "a failed parent step leaves the commit in the directory it started in" "$AGENT" \
+    "cd ../nope; git commit -m z" "$PC_WT/src"
+pcm_missing_deny "command cd <missing worktree>; commit from the primary cwd is denied" \
+    "command cd $PC_MISS; git commit -m z" "git commit"
+pcm_missing_deny "time cd <missing worktree>; commit from the primary cwd is denied" \
+    "time cd $PC_MISS; git commit -m z" "git commit"
+pcm_missing_deny "( ) group: a failed cd inside it leaves the commit in the primary" \
+    "(cd $PC_MISS; git commit -m z)" "git commit"
+pcm_missing_deny "{ } group: a failed cd inside it leaves the commit in the primary" \
+    "{ cd $PC_MISS; git commit -m z; }" "git commit"
+pc_run "cd ../issue-999; git commit -m z" "$PC_REPO/.loom/worktrees" "$AGENT"
+pc_check deny "parent traversal: cd ../<missing> from a subdirectory of the primary is denied" \
+    "Command: cd ../issue-999; git commit -m z (cwd: $PC_REPO/.loom/worktrees)" 'git commit ' 'during an agent step'
+pcm_missing_deny "switch after a failed cd is denied" "cd $PC_MISS; git switch other" "git switch"
+pcm_missing_deny "checkout -b after a failed cd is denied" "cd $PC_MISS; git checkout -b x" "git checkout"
+pcm_missing_deny "gh pr checkout after a failed cd is denied" "cd $PC_MISS; gh pr checkout 7" "gh pr checkout"
+# The && list of a failed cd never runs; the command after it runs where the cd
+# started.
+pcm_missing_deny "a commit after the && list of a failed cd is denied" \
+    "cd $PC_MISS && echo hi; git commit -m z" "git commit"
+pcm_missing_deny "a commit after || inside the && list of a failed cd is denied" \
+    "cd $PC_MISS && echo hi || git commit -m z" "git commit"
+pcm_missing_deny "a commit on the next line after the && list of a failed cd is denied" \
+    "cd $PC_MISS && echo hi${PC_NL}git commit -m z" "git commit"
+pcm_missing_deny "an absolute cd inside the && list of a failed cd did not run" \
+    "cd $PC_MISS && cd $PC_REPO; git commit -m z" "git commit"
+pcm_missing_deny "a substitution body after a failed cd runs where the cd started" \
+    "echo \"\$(cd $PC_MISS; git commit -m z)\"" "git commit"
+# The directory the cd started in reaches the command after the dead list
+# through every scope that list opens.
+pcm_missing_deny "a heredoc inside the && list of a failed cd: the commit after the delimiter is denied" \
+    "cd $PC_MISS && cat <<EOF${PC_NL}body${PC_NL}EOF${PC_NL}git commit -m z" "git commit"
+pcm_missing_deny "a subshell inside the && list of a failed cd does not carry its directory past it" \
+    "cd $PC_MISS && (echo hi); git commit -m z" "git commit"
+pcm_missing_deny "a pipeline inside the && list of a failed cd does not carry its directory past it" \
+    "cd $PC_MISS && echo hi | cat; git commit -m z" "git commit"
+pcm_missing_deny "a backgrounded && list of a failed cd does not move the next command" \
+    "cd $PC_MISS && echo hi & git commit -m z" "git commit"
+pcm_missing_deny "a failed cd inside the && list of a failed cd does not reset the directory" \
+    "cd $PC_MISS && cd /nonexistent-dir-abc && echo hi; git commit -m z" "git commit"
+pcm_missing_deny "an assignment inside the && list of a failed cd keeps the list marked" \
+    "cd $PC_MISS && x=1; git commit -m z" "git commit"
+pcm_missing_deny "a && list of a failed cd that spans lines ends in the directory the cd started in" \
+    "cd $PC_MISS &&${PC_NL}echo hi${PC_NL}git commit -m z" "git commit"
+pcm_missing_deny "( ) group: the && list of a failed cd inside it is judged the same way" \
+    "(cd $PC_MISS && echo hi; git commit -m z)" "git commit"
+pcm_missing_deny "a failed cd after a read-only command: the commit after its && list is denied" \
+    "echo hi && cd $PC_MISS && echo x; git commit -m z" "git commit"
+assert_allow_env "a && list of a failed cd that spans lines still never runs" "$AGENT" \
+    "cd $PC_MISS &&${PC_NL}git commit -m z" "$PC_REPO"
+assert_allow_env "a failed cd after a read-only command keeps its && verdict" "$AGENT" \
+    "echo hi && cd $PC_MISS && git commit -m z" "$PC_REPO"
+assert_allow_env "the worktree a cd reached survives a second failed cd" "$AGENT" \
+    "cd $PC_MISS; cd $PC_WT; cd $PC_MISS; git commit -m z" "$PC_REPO"
+assert_allow_env "a failed cd inside the && list of a failed cd stays dead" "$AGENT" \
+    "cd $PC_MISS && (cd /nonexistent-dir-abc && x; git commit -m z)" "$PC_REPO"
+# The mirror image: the shell stays in the last directory a cd DID reach.
+assert_deny_env "cd <primary>; cd <missing> then commit from a worktree cwd is denied" "$AGENT" \
+    "cd $PC_REPO; cd $PC_MISS; git commit -m z" "$PC_WT"
+assert_deny_env "cd <primary> && cd <missing>; commit from a worktree cwd is denied" "$AGENT" \
+    "cd $PC_REPO && cd $PC_MISS; git commit -m z" "$PC_WT"
+# The same shapes stay allowed inside a worktree: the commit lands there.
+assert_allow_env "cd <missing worktree>; commit from a worktree cwd is allowed" "$AGENT" \
+    "cd $PC_MISS; git commit -m z" "$PC_WT"
+assert_allow_env "cd <missing worktree> || commit from a worktree cwd is allowed" "$AGENT" \
+    "cd $PC_MISS || git commit -m z" "$PC_WT"
+assert_allow_env "newline-separated: cd <missing worktree>, then a commit from a worktree cwd is allowed" "$AGENT" \
+    "cd $PC_MISS${PC_NL}git commit -m z" "$PC_WT"
+assert_allow_env "the last directory a cd reached is the one the commit is judged in" "$AGENT" \
+    "cd $PC_WT; cd $PC_MISS; git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> && cd <missing>; the commit is judged in the worktree" "$AGENT" \
+    "cd $PC_WT && cd $PC_MISS; git commit -m z" "$PC_REPO"
+assert_allow_env "( ) group: cd <worktree>; cd <missing>; the commit is judged in the worktree" "$AGENT" \
+    "(cd $PC_WT; cd $PC_MISS; git commit -m z)" "$PC_REPO"
+assert_allow_env "a later cd to the worktree replaces the failed one" "$AGENT" \
+    "cd $PC_MISS; cd $PC_WT; git commit -m z" "$PC_REPO"
+assert_allow_env "git -C <worktree> keeps selecting its own directory after a failed cd" "$AGENT" \
+    "cd $PC_MISS; git -C $PC_WT commit -m z" "$PC_REPO"
+# The && list joined to a failed cd never runs: a commit in it keeps its verdict.
+assert_allow_env "control: cd <missing worktree> && commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_MISS && git commit -m z" "$PC_REPO"
+assert_allow_env "control: cd <absolute missing> && commit from the primary cwd is allowed" "$AGENT" \
+    "cd /nonexistent-dir-xyz && git commit -m z" "$PC_REPO"
+assert_allow_env "a commit later in the && list of a failed cd is allowed" "$AGENT" \
+    "cd $PC_MISS && echo hi && git commit -m z" "$PC_REPO"
+assert_allow_env "a substitution inside the && list of a failed cd is allowed" "$AGENT" \
+    "cd $PC_MISS && echo \"\$(git commit -m z)\"" "$PC_REPO"
+assert_allow_env "a subshell opened under the && list of a failed cd is allowed" "$AGENT" \
+    "cd $PC_MISS && (echo hi; git commit -m z)" "$PC_REPO"
+# Controls: a cd that succeeds keeps its verdict.
+assert_allow_env "control: cd <worktree>; commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT; git commit -m z" "$PC_REPO"
+assert_allow_env "control: cd <worktree> && commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_deny_env "control: cd <primary>; commit from a worktree cwd is denied" "$AGENT" \
+    "cd $PC_REPO; git commit -m z" "$PC_WT"
+# A child environment's failed cd moves nothing, as before.
+assert_deny_env "control: a backgrounded cd to <missing worktree> does not move the next command" "$AGENT" \
+    "cd $PC_MISS & git commit -m z" "$PC_REPO"
+assert_deny_env "control: a pipeline element's cd to <missing worktree> does not move the next command" "$AGENT" \
+    "cd $PC_MISS | cat; git commit -m z" "$PC_REPO"
+assert_deny_env "control: a heredoc body's cd to <missing worktree> does not move the next line" "$AGENT" \
+    "cat <<'EOF'${PC_NL}cd $PC_MISS${PC_NL}EOF${PC_NL}git commit -m z" "$PC_REPO"
+# Each deny is this rule's: the decision log carries its tag.
+for _pcm_probe in "cd $PC_MISS; git commit -m z:primary-checkout-mutation:commit" \
+                  "cd $PC_MISS; git switch other:primary-checkout-mutation:switch" \
+                  "cd $PC_MISS; gh pr checkout 7:primary-checkout-mutation:gh-pr-checkout"; do
+    _pcm_cmd="${_pcm_probe%%:*}"
+    _pcm_want="${_pcm_probe#*:}"
+    _pcm_dl="$(mktemp)"
+    pc_run "$_pcm_cmd" "$PC_REPO" "$AGENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_pcm_dl"
+    TOTAL=$((TOTAL + 1))
+    if pc_matches deny && [[ "$(tail -1 "$_pcm_dl" | jq -r '.pattern')" == "$_pcm_want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_pcm_cmd denies with tag $_pcm_want"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_pcm_cmd denies with tag $_pcm_want"
+        echo "       Record: $(cat "$_pcm_dl" 2>/dev/null)"
+    fi
+    rm -f "$_pcm_dl"
+done
+unset _pcm_probe _pcm_cmd _pcm_want _pcm_dl
+
+# --- repo#1137: a cd to a directory the shell cannot enter ---
+# bash needs the search permission to enter a directory, so one that is there
+# without it (mode 000, 444 or 666) fails the cd the way one that is not there
+# does, and the shell stays where it was. The lookup asked only `test -d`,
+# which passes such a directory, so the tracker adopted the operand and the
+# commit after `;`, a newline or `||` was judged in the named directory and
+# dropped: from the primary checkout it committed on main. The directory a cd
+# ends at is now asked for the search permission too (`test -x`). A `..` is
+# still stepped over such a directory, as bash steps over it (bash asks only
+# that the component be a directory), and the commit after it is judged in the
+# directory that step lands in -- the record used to carry the literal
+# `X/..`, which cannot be looked up on disk, and was dropped as well. Skipped
+# as root, which enters any directory there is.
+if [[ "$(id -u)" != "0" ]]; then
+    PC_NE=$(mktemp -d 2>/dev/null || mktemp -d -t repo-pcm-ne)
+    PC_NE=$(cd "$PC_NE" && pwd -P)
+    mkdir "$PC_NE/m000" "$PC_NE/m444" "$PC_NE/m666" "$PC_NE/m111" "$PC_NE/m755" \
+        "$PC_REPO/noperm-1137" "$PC_WT/noperm-1137"
+    chmod 000 "$PC_NE/m000" "$PC_REPO/noperm-1137" "$PC_WT/noperm-1137"
+    chmod 444 "$PC_NE/m444"
+    chmod 666 "$PC_NE/m666"
+    chmod 111 "$PC_NE/m111"
+    chmod 755 "$PC_NE/m755"
+    PC_NE000="$PC_NE/m000"
+    for _pcm_op in ';' '||'; do
+        pcm_missing_deny "cd <mode 000> $_pcm_op commit from the primary cwd is denied" \
+            "cd $PC_NE000 $_pcm_op git commit -m z" "git commit"
+    done
+    unset _pcm_op
+    pcm_missing_deny "newline-separated: cd <mode 000>, then a commit on the next line, is denied" \
+        "cd $PC_NE000${PC_NL}git commit -m z" "git commit"
+    pcm_missing_deny "cd <mode 666>; commit from the primary cwd is denied" \
+        "cd $PC_NE/m666; git commit -m z" "git commit"
+    pcm_missing_deny "cd <mode 444>; commit from the primary cwd is denied" \
+        "cd $PC_NE/m444; git commit -m z" "git commit"
+    pcm_missing_deny "quoted: cd \"<mode 000>\"; commit from the primary cwd is denied" \
+        "cd \"$PC_NE000\"; git commit -m z" "git commit"
+    pcm_missing_deny "a silenced cd to <mode 000> is still a failed cd" \
+        "cd $PC_NE000 2>/dev/null; git commit -m z" "git commit"
+    pcm_missing_deny "switch after a cd to <mode 000> is denied" "cd $PC_NE000; git switch other" "git switch"
+    pcm_missing_deny "checkout -b after a cd to <mode 000> is denied" "cd $PC_NE000; git checkout -b x" "git checkout"
+    pcm_missing_deny "gh pr checkout after a cd to <mode 000> is denied" "cd $PC_NE000; gh pr checkout 7" "gh pr checkout"
+    # The shell stays in the last directory a cd DID reach.
+    assert_deny_env "cd <primary>; cd <mode 000> then commit from a worktree cwd is denied" "$AGENT" \
+        "cd $PC_REPO; cd $PC_NE000; git commit -m z" "$PC_WT"
+    assert_deny_env "cd <primary> && cd <mode 000>; commit from a worktree cwd is denied" "$AGENT" \
+        "cd $PC_REPO && cd $PC_NE000; git commit -m z" "$PC_WT"
+    # A `..` is stepped over a directory without the search permission, as
+    # bash steps over it: the cd lands in that directory's parent, and the
+    # commit after it is judged there.
+    assert_deny_env "a parent step over the primary's <mode 000> directory lands in the primary" "$AGENT" \
+        "cd $PC_REPO/noperm-1137/..; git commit -m z" "$PC_WT/src"
+    assert_deny_env "a parent step over a <mode 000> directory and on into a sibling of it lands there" "$AGENT" \
+        "cd $PC_REPO/noperm-1137/../.loom; git commit -m z" "$PC_WT/src"
+    pcm_missing_deny "a parent step that ends in a directory without the search permission is a failed cd" \
+        "cd $PC_REPO/noperm-1137/../noperm-1137; git commit -m z" "git commit"
+    assert_allow_env "a parent step over a worktree's <mode 000> directory lands in the worktree" "$AGENT" \
+        "cd $PC_WT/noperm-1137/..; git commit -m z" "$PC_REPO"
+    assert_allow_env "a parent step over a <mode 000> directory outside the repository is allowed" "$AGENT" \
+        "cd $PC_NE000/..; git commit -m z" "$PC_REPO"
+    # What follows a parent step is joined onto the directory it landed in.
+    assert_allow_env "an absolute cd after a parent step replaces the directory it landed in" "$AGENT" \
+        "cd $PC_REPO/noperm-1137/..; cd $PC_WT; git commit -m z" "$PC_WT/src"
+    assert_allow_env "a relative cd after a parent step is joined onto the directory it landed in" "$AGENT" \
+        "cd $PC_REPO/noperm-1137/..; cd .loom/worktrees/issue-1; git commit -m z" "$PC_WT/src"
+    # The same shapes stay allowed inside a worktree: the commit lands there.
+    assert_allow_env "cd <mode 000>; commit from a worktree cwd is allowed" "$AGENT" \
+        "cd $PC_NE000; git commit -m z" "$PC_WT"
+    assert_allow_env "cd <mode 000> || commit from a worktree cwd is allowed" "$AGENT" \
+        "cd $PC_NE000 || git commit -m z" "$PC_WT"
+    assert_allow_env "newline-separated: cd <mode 000>, then a commit from a worktree cwd is allowed" "$AGENT" \
+        "cd $PC_NE000${PC_NL}git commit -m z" "$PC_WT"
+    assert_allow_env "the worktree a cd reached survives a cd to <mode 000>" "$AGENT" \
+        "cd $PC_WT; cd $PC_NE000; git commit -m z" "$PC_REPO"
+    # The && list joined to a failed cd never runs.
+    assert_allow_env "control: cd <mode 000> && commit from the primary cwd is allowed" "$AGENT" \
+        "cd $PC_NE000 && git commit -m z" "$PC_REPO"
+    # Controls: bash enters a directory that has the search permission, so the
+    # cd moves the commit out of the primary.
+    assert_allow_env "control: cd <mode 111>; commit from the primary cwd is allowed" "$AGENT" \
+        "cd $PC_NE/m111; git commit -m z" "$PC_REPO"
+    assert_allow_env "control: cd <mode 755>; commit from the primary cwd is allowed" "$AGENT" \
+        "cd $PC_NE/m755; git commit -m z" "$PC_REPO"
+    # Each deny is this rule's: the decision log carries its tag.
+    for _pcm_probe in "cd $PC_NE000; git commit -m z:primary-checkout-mutation:commit" \
+                      "cd $PC_NE000; git switch other:primary-checkout-mutation:switch"; do
+        _pcm_cmd="${_pcm_probe%%:*}"
+        _pcm_want="${_pcm_probe#*:}"
+        _pcm_dl="$(mktemp)"
+        pc_run "$_pcm_cmd" "$PC_REPO" "$AGENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_pcm_dl"
+        TOTAL=$((TOTAL + 1))
+        if pc_matches deny && [[ "$(tail -1 "$_pcm_dl" | jq -r '.pattern')" == "$_pcm_want" ]]; then
+            PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_pcm_cmd denies with tag $_pcm_want"
+        else
+            FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_pcm_cmd denies with tag $_pcm_want"
+            echo "       Record: $(cat "$_pcm_dl" 2>/dev/null)"
+        fi
+        rm -f "$_pcm_dl"
+    done
+    unset _pcm_probe _pcm_cmd _pcm_want _pcm_dl
+    chmod 755 "$PC_NE/m000" "$PC_NE/m444" "$PC_NE/m666" "$PC_NE/m111" \
+        "$PC_REPO/noperm-1137" "$PC_WT/noperm-1137"
+    rmdir "$PC_REPO/noperm-1137" "$PC_WT/noperm-1137"
+    rm -rf "$PC_NE"
+    unset PC_NE PC_NE000
+else
+    echo -e "  ${YELLOW}SKIP${NC}: repo#1137 (a cd to a directory without the search permission) -- root enters any directory"
+fi
 
 # --- #15523 gap 2: a `cd` that is not a cd of the line ---
 # The cwd was one scalar threaded through every segment of every line, so a

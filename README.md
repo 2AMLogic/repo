@@ -4,7 +4,17 @@
 
 Repo is a collection of skills for keeping any git repository healthy and productive — auditing hygiene, tidying clutter, and preparing releases. Skills install into a target repository (the consumer repo) and are invoked from Claude Code as `/repo:<command>`, or from Codex CLI as the `repo` skill (see [Codex packaging](#codex-packaging-agentsskillsrepo)).
 
-**Sibling projects:** [Loom](https://github.com/rjwalters/loom) orchestrates AI development workers around a forge. [Anvil](https://github.com/rjwalters/anvil) orchestrates long-form artifact creation. Repo is the toolbox both of them assume: generic repository hygiene and environment skills that work in any repo. All three can be installed side by side.
+### The 2AM Logic Rig
+
+Five composable tools for agent-driven software and hardware engineering — **[2amlogic.com/rig](https://2amlogic.com/rig)**. All five install side by side in the same repository.
+
+| Tool | Role |
+| :--- | :--- |
+| **[`loom`](https://github.com/2AMLogic/loom)** | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
+| **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
+| **[`squad`](https://github.com/2AMLogic/squad)** | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 58 rules) |
+| **[`repo`](https://github.com/2AMLogic/repo)** *(this repo)* | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
 
 ## Skills
 
@@ -194,8 +204,11 @@ pinned in `lib/guard-engine.sh` for the host (Linux x86_64/arm64, macOS arm64),
 checks it against the sha256 pinned there for that target and against the
 release's `SHA256SUMS`, installs it at
 `.claude/skills/repo/bin/loom-guard` and gitignores it. Installing it changes
-nothing on its own; select it with `guards.engine` in
-`.claude/skills/repo/config.json` or `REPO_GUARD_ENGINE`:
+nothing on its own; select it with `REPO_GUARD_ENGINE` or `guards.engine` in
+`.claude/skills/repo/config.json` (copy-mode installs). A linked install has no
+such file, and `guards.engine` in `.repo/config.json` is not yet honored by the
+engine switch's trigger scan (#1182), so `REPO_GUARD_ENGINE` is the selector
+that works there today:
 
 - `rust`: the binary answers each call.
 - `shadow`: the bash guard answers without waiting on the binary; a detached
@@ -304,6 +317,8 @@ policies/                    Canonical organization preferences (Dependabot-firs
                              /repo:org-policy reads from GitHub — consumer-visible, not installed
 hooks/repo/guard-destructive.sh  PreToolUse guard hook installed to .claude/skills/repo/hooks/
 hooks/repo/session-start-handoff.sh  SessionStart handoff-note hook installed to the same place
+hooks/repo/dispatch.sh     Version-independent, fail-closed hook entry point for the linked install
+                             mode (install.sh --host / --link, INSTALLER-CONTRACT.md L1-L8)
 hooks/repo/tests/run.sh      Test entry point (bash, no framework needed): inline smoke cases
                              plus every delegated suite below. `pnpm test` runs it
 hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLAUDE.md
@@ -313,6 +328,7 @@ hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLA
 commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
+                             linked install (contract L1-L8),
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence
                              (its case table lives in guard-equivalence-cases.txt),

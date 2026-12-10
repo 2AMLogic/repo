@@ -60,6 +60,33 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"   # hooks/repo/tests/lib -> r
 # methodology note).
 GUARD="${LOOM_GUARD_OVERRIDE:-$REPO_ROOT/hooks/repo/guard-destructive.sh}"
 
+# Hermetic git environment (repo#906): the unset list above covers guard
+# toggles, but a dispatched agent session also carries git config overrides in
+# its ENVIRONMENT — spawn-claude.sh injects GIT_CONFIG_COUNT /
+# GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> — and every `git` call made here,
+# by a fixture or by the guard itself, inherits them. With such a pair set, the
+# #9885 fetch-recovery cases in test-guard-destructive-force-scope.sh flip
+# from allow to ask (any key does it, even GIT_CONFIG_COUNT=0), so a run
+# started from a dispatched session reports five failures a clean shell never
+# shows. Drop the pairs the same way the commands/repo/tests/ fixtures do
+# (repo#518).
+# shellcheck source=../../../commands/repo/tests/lib/git-fixture.sh
+. "$REPO_ROOT/commands/repo/tests/lib/git-fixture.sh"
+git_fixture_scrub_env
+# The override trio is not the only inherited GIT_* name that flips those cases
+# (repo#906 review): the guard's plain-fetch recovery (force_plain_fetch_at_start)
+# refuses any GIT_* variable outside a short allowlist, and a dispatched session
+# also exports GIT_EDITOR=true. Drop every GIT_* name the guard would not admit,
+# keeping exactly its allowlist (so deliberate GIT_CONFIG_GLOBAL/SYSTEM=/dev/null
+# suppression survives). Cases that test a GIT_* variable inject it per call.
+for _gd_var in "${!GIT_@}"; do
+    case "$_gd_var" in
+        GIT_PAGER|GIT_TERMINAL_PROMPT|GIT_AUTHOR_*|GIT_COMMITTER_*|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM) ;;
+        *) unset "$_gd_var" ;;
+    esac
+done
+unset _gd_var
+
 # Hermetic default cwd (#7808). The guard resolves REPO_ROOT from the hook
 # input's cwd (git rev-parse --show-toplevel) and reads THAT repo's
 # .loom/config.json for every guards.* toggle. With the checkout as the
@@ -377,12 +404,14 @@ assert_ask_reason_matches() {
     local cwd="${4:-$TEST_REPO}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -390,6 +419,18 @@ assert_ask_reason_matches() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd"
         echo -e "       Expected: ask with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        printf '       Raw reason (%s bytes): %q\n' "${#reason}" "$reason"
+        printf '       Raw output (%s bytes): %q\n' "${#output}" "$output"
         echo -e "       Got: $output"
     fi
 }
@@ -401,12 +442,14 @@ assert_deny_reason_matches() {
     local cwd="${4:-$TEST_REPO}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -414,6 +457,18 @@ assert_deny_reason_matches() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd"
         echo -e "       Expected: deny with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"deny\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        printf '       Raw reason (%s bytes): %q\n' "${#reason}" "$reason"
+        printf '       Raw output (%s bytes): %q\n' "${#output}" "$output"
         echo -e "       Got: $output"
     fi
 }

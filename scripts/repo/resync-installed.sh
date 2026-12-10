@@ -23,6 +23,15 @@
 # These are the same three codes /repo:update-tools already documents for Loom's
 # resync, so a caller can drive either tool with one branch.
 #
+# LINKED CONSUMERS (INSTALLER-CONTRACT.md L7, repo#880) write nothing here. When
+# .repo/install-metadata.json records `"mode": "linked"`, the installed surfaces
+# are symlinks into the machine's link root and the version in force is whatever
+# the channel points at: this script exits 0 with "linked: nothing to refresh"
+# when the consumer's layout_version matches the channel's, 2 when it differs
+# (re-link with `install.sh --link`), and 1 when the channel is missing from the
+# link root. In copy mode, a destination reached through a symlinked parent
+# directory is skipped by name for the same reason — see sync_one().
+#
 # WHAT IT TOUCHES — the pure-copy surface map install.sh writes, plus ONE
 # targeted field edit (not a copy — see the CLAUDE.md entry under OUT OF SCOPE
 # below for the split) it shares with install.sh:
@@ -214,6 +223,43 @@ fi
 SKILL_ROOT="$TARGET/.claude/skills/repo"
 METADATA="$SKILL_ROOT/install-metadata.json"
 SIDECAR="$SKILL_ROOT/.install-local.json"
+
+# ---------------------------------------------------------------------------
+# Linked mode (INSTALLER-CONTRACT.md L7, repo#880). Decided BEFORE the copy-mode
+# metadata is consulted: in a linked consumer .claude/skills/repo is a committed
+# symlink into a channel, so the copy-mode metadata does not exist there — and
+# any write this script made would land in the link root, which is read-only to
+# sessions and shared by every consumer on the machine. There is nothing to
+# refresh: the payload a linked consumer runs IS the channel's version tree, and
+# moving that is `install.sh --host --activate`. Re-linking is the consumer's
+# one action, and only when the SET OF LINKS (layout_version) changed.
+#
+# Writes nothing on any path. Exit 0 = layouts agree ("linked: nothing to
+# refresh"); 2 = they differ (re-link); 1 = the channel is missing from the
+# link root (host-install it first). --dry-run reports identically.
+# ---------------------------------------------------------------------------
+LINKED_METADATA="$TARGET/.repo/install-metadata.json"
+if [[ -f "$LINKED_METADATA" && "$(json_string "$LINKED_METADATA" mode)" == linked ]]; then
+  LINK_ROOT="$(json_string "$LINKED_METADATA" link_root)"
+  LINK_CHANNEL="$(json_string "$LINKED_METADATA" channel)"
+  LINK_LAYOUT="$(json_number "$LINKED_METADATA" layout_version)"
+  [[ -n "$LINK_LAYOUT" ]] || LINK_LAYOUT="(none)"
+  LINK_CHANNEL_HOME="$LINK_ROOT/repo/$LINK_CHANNEL"
+  if [[ -z "$LINK_ROOT" || -z "$LINK_CHANNEL" || ! -e "$LINK_CHANNEL_HOME/VERSION" ]]; then
+    die "Linked consumer, but the channel '$LINK_CHANNEL' is missing from the link root (expected $LINK_CHANNEL_HOME/VERSION).
+        Nothing was written. Host-install it on this machine: install.sh --host --root $(printf %q "${LINK_ROOT:-<link-root>}") --channel $(printf %q "$LINK_CHANNEL")"
+  fi
+  LINK_CHANNEL_LAYOUT="$(tr -d '[:space:]' <"$LINK_CHANNEL_HOME/layout_version" 2>/dev/null)"
+  [[ -n "$LINK_CHANNEL_LAYOUT" ]] || LINK_CHANNEL_LAYOUT="(none)"
+  if [[ "$LINK_LAYOUT" != "$LINK_CHANNEL_LAYOUT" ]]; then
+    echo -e "${RED}✗ Linked consumer: layout_version differs — this repo was linked at $LINK_LAYOUT, channel '$LINK_CHANNEL' on this machine is $LINK_CHANNEL_LAYOUT. Nothing was written.
+  Re-link to adopt the channel's layout: <source>/install.sh --link=$(printf %q "$LINK_CHANNEL") --root $(printf %q "$LINK_ROOT") $(printf %q "$TARGET")${NC}" >&2
+    exit 2
+  fi
+  LINK_CHANNEL_VERSION="$(tr -d '[:space:]' <"$LINK_CHANNEL_HOME/VERSION" 2>/dev/null)"
+  echo -e "${GREEN}✓ linked: nothing to refresh${NC} (linked at layout $LINK_LAYOUT; channel '$LINK_CHANNEL' at $LINK_CHANNEL_HOME is $LINK_CHANNEL_VERSION)"
+  exit 0
+fi
 
 # Same markers install.sh/uninstall.sh use for the CLAUDE.md REPO-SKILLS block
 # (install.sh:68-69, uninstall.sh:21-22) — not hoisted into a shared lib, so
@@ -571,6 +617,23 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   # contract dogfooding depends on.
   if [[ -L "$dst" ]]; then
     N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "symlinked (dev-mode install)"; return
+  fi
+  # A symlinked PARENT (repo#880). The check above covers a destination that is
+  # itself a link; it does not cover a DIRECTORY on the way to the destination
+  # being one. In a linked consumer .claude/skills/repo points into the link
+  # root, so a write "into" it would land in the read-only tree every consumer
+  # on the machine shares — and a resync that can write there is not a refresh
+  # of this repo. Walk every component between the target root and the
+  # destination's directory; any link skips the file, under --dry-run too.
+  if [[ "$2" == */* ]]; then
+    local _rel_dir="${2%/*}" _probe="$TARGET" _comp
+    IFS='/' read -ra _sync_parents <<<"$_rel_dir"
+    for _comp in "${_sync_parents[@]}"; do
+      _probe="$_probe/$_comp"
+      if [[ -L "$_probe" ]]; then
+        N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "symlinked parent (${_probe#"$TARGET"/} is a link)"; return
+      fi
+    done
   fi
 
   if [[ "$DRY_RUN" == true ]]; then
