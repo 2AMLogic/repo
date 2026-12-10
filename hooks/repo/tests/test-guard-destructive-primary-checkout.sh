@@ -184,8 +184,10 @@ PC_REPO=$(make_wt_repo_linked)
 
 # Quadratic-cost regression check: 100 KB single-line substitution body took ~26s
 # pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
-# under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
-# regression without flaking under CI load.
+# under both gawk and mawk) vs ~0.35s linear. A 20s cap leaves headroom over the
+# 3.8-10s an unchanged guard has taken on the loaded macOS CI runner (repo#1281;
+# the 10s end is the old cap killing the hook, a floor) and still sits under the
+# ~26s quadratic time, so a quadratic regression keeps failing.
 # Use a monotonic deadline and reap the whole hook pipeline on timeout. The
 # elapsed time and decision are included for both outcomes in the CI log.
 TOTAL=$((TOTAL + 1))
@@ -199,7 +201,7 @@ import time
 
 command = 'echo "$(' + 'a' * 102400 + ')"; git commit -m z'
 payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": sys.argv[2]}).encode()
-limit = 10
+limit = 20
 timed_out = False
 start = time.monotonic()
 with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -222,9 +224,9 @@ print(f"elapsed={elapsed:.3f}s, decision={decision}, timed_out={timed_out}, exit
 sys.exit(0 if hook.returncode == 0 and decision == "deny" and not timed_out and elapsed <= limit else 1)
 PYTHON
 ); then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 20s (#16138): $_pc_100k_result"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 20s (#16138): $_pc_100k_result"
 fi
 if [[ "${1:-}" == --timing-only ]]; then
     rm -rf "$PC_REPO" "$PC_REGISTRY_DIR"
