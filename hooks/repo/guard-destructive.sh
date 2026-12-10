@@ -11898,7 +11898,8 @@ extract_write_targets() {
     # (`a\>&b` is a literal `>` followed by a background separator, and must
     # stay cut so the command after it is still seen as a command). Anything
     # else is left exactly as qsplit() made it.
-    function rejoin_redir_amp(s,   mk, nl, head, rest, p, n, last, k, c, w) {
+    function rejoin_redir_amp(s,   sq, mk, nl, head, rest, p, n, last, k, c, w) {
+        sq = sprintf("%c", 39)
         mk = sprintf("%c", 5)
         nl = "\n" mk "R"
         head = ""
@@ -11921,6 +11922,23 @@ extract_write_targets() {
                     }
                 }
                 head = head "&"
+                # An adjacent second redirection (`>&2>/dev/null`) must stay a
+                # distinct token, or the output scan (which only recognizes an
+                # operator at the START of a token) loses its destination.
+                # Move the operand word across and put a space before the
+                # next unquoted `>` / `<`.
+                w = ""
+                for (k = 1; k <= length(rest); k++) {
+                    c = substr(rest, k, 1)
+                    if (c == " " || c == "\t" || c == "\n" || c == "\"" || c == sq || c == "\\" || c == "$" || c == "`" || c == "(" || c == mk) break
+                    if (c == ">" || c == "<") {
+                        if (k > 1) {
+                            head = head substr(rest, 1, k - 1) " "
+                            rest = substr(rest, k)
+                        }
+                        break
+                    }
+                }
             } else if (last != ">" && last != "<" && substr(rest, 1, 1) == ">") {
                 head = head " "
             } else {

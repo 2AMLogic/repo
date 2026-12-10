@@ -4819,6 +4819,17 @@ assert_deny_tag "repo#1241 control: cp src >/tmp/z <main>/f denies" \
     "cp /tmp/src.txt >/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
 assert_deny_tag "repo#1241 control: tee <main>/f (no redirect) denies" \
     "tee $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+# Adjacent redirections: the second redirect destination must survive the rejoin.
+assert_deny_tag "repo#1241: echo >&2>main/f denies (adjacent dup + overwrite)" \
+    "echo x >&2>$WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: echo >&2>>main/f denies (adjacent dup + append)" \
+    "echo x >&2>>$WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: echo <&0>main/f denies (adjacent input dup + overwrite)" \
+    "echo x <&0>$WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: echo <&0>>main/f denies (adjacent input dup + append)" \
+    "echo x <&0>>$WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_allow "repo#1241: echo >&2>worktree/f allows (adjacent)" \
+    "echo x >&2>$WTC_WT/ok.sh" "$WTC_WT"
 # The same shapes aimed inside the acting worktree keep allowing.
 assert_allow "repo#1241: tee a>&/tmp/z <worktree>/f allows" \
     "tee a>&/tmp/z $WTC_WT/ok.sh" "$WTC_WT"
