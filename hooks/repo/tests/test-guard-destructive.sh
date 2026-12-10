@@ -5284,6 +5284,66 @@ assert_allow "write-confinement (#625, cwd=worktree): cd <missing> && relative w
 assert_allow "write-confinement (#625, cwd=main): cd <missing> && relative write keeps today's decision" \
     "cd /nonexistent-xyz && echo hi > out.log" "$WTC_MAIN"
 
+# repo#1137: a cd to a directory that is there WITHOUT the search permission
+# fails the same way -- bash cannot enter it -- so a `;`/newline-sequenced
+# relative write lands in the cwd the cd started in. `test -d` passes such a
+# directory, so the target counted as reached and the write was judged against
+# the directory the cd had named: from the worktree,
+# `cd 1137/a/b/c/<mode 000>; echo hi > ../../../out.log` was allowed and wrote
+# into the main checkout, and so did `cd <worktree>/1137/a/b/c/<mode 000>;
+# echo hi > out.log` from the main checkout. Such a cd leaves the cwd unknown
+# now, as a cd to a missing directory does. A directory that has the search
+# permission (mode 111) is still reached. Skipped as root, which enters any
+# directory there is.
+if [[ "$(id -u)" != "0" ]]; then
+    for _c1137 in "$WTC_MAIN" "$WTC_WT"; do
+        mkdir -p "$_c1137/1137/a/b/c/noperm" "$_c1137/1137/a/search-111"
+        chmod 000 "$_c1137/1137/a/b/c/noperm"
+        chmod 111 "$_c1137/1137/a/search-111"
+    done
+    _U1137="worktree-write-confinement-unknown-cwd"
+    for _c1137 in "$WTC_MAIN" "$WTC_WT"; do
+        _w1137="main"; [[ "$_c1137" == "$WTC_WT" ]] && _w1137="worktree"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission>; relative write" \
+            "cd 1137/a/b/c/noperm; echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission> newline relative write" \
+            "cd 1137/a/b/c/noperm"$'\n'"echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission> || relative write" \
+            "cd 1137/a/b/c/noperm || echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): quoted cd <no search permission>; relative write" \
+            "cd '1137/a/b/c/noperm'; echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): absolute cd <no search permission>; relative write" \
+            "cd $_c1137/1137/a/b/c/noperm; echo hi > out.log" "$_c1137" "$_U1137"
+    done
+    # The two writes the shell really performs land in the main checkout. Each
+    # was allowed: the write had been judged against the directory the cd
+    # named, which was in a worktree.
+    assert_deny_tag "write-confinement (#1137, cwd=worktree): cd <no search permission>; relative write that climbs back into main" \
+        "cd 1137/a/b/c/noperm; echo hi > ../../../out.log" "$WTC_WT" "$_U1137"
+    assert_deny_tag "write-confinement (#1137, cwd=main): cd <worktree's no-search-permission dir>; relative write" \
+        "cd $WTC_WT/1137/a/b/c/noperm; echo hi > out.log" "$WTC_MAIN" "$_U1137"
+    # A directory that has the search permission is reached, as before.
+    assert_allow "write-confinement (#1137, cwd=worktree): cd <mode 111>; relative write (existing, enterable)" \
+        "cd 1137/a/search-111; echo hi > out.log" "$WTC_WT"
+    assert_allow "write-confinement (#1137, cwd=worktree): absolute cd <mode 111>; relative write (existing, enterable)" \
+        "cd $WTC_WT/1137/a/search-111; echo hi > out.log" "$WTC_WT"
+    # The && list joined to a failed cd never runs: it keeps today's decision.
+    assert_allow "write-confinement (#1137, cwd=worktree): cd <no search permission> && relative write keeps today's decision" \
+        "cd 1137/a/b/c/noperm && echo hi > out.log" "$WTC_WT"
+    assert_allow "write-confinement (#1137, cwd=main): cd <worktree's no-search-permission dir> && relative write keeps today's decision" \
+        "cd $WTC_WT/1137/a/b/c/noperm && echo hi > out.log" "$WTC_MAIN"
+    # An absolute write needs no cwd: it keeps its decision.
+    assert_allow "write-confinement (#1137, cwd=worktree): absolute write into the worktree after such a cd is allowed" \
+        "cd 1137/a/b/c/noperm; echo hi > $WTC_WT/ok.log" "$WTC_WT"
+    assert_deny_tag "write-confinement (#1137, cwd=worktree): absolute write into main after such a cd is denied" \
+        "cd 1137/a/b/c/noperm; echo hi > $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+    chmod -R u+rwx "$WTC_MAIN/1137" "$WTC_WT/1137"
+    rm -rf "$WTC_MAIN/1137" "$WTC_WT/1137"
+    unset _c1137 _w1137 _U1137
+else
+    echo -e "  ${YELLOW}SKIP${NC}: write-confinement (#1137: a cd to a directory without the search permission) -- root enters any directory"
+fi
+
 # repo#604: a cd behind a leading redirection (`>/dev/null cd X`) and cd
 # options (`cd -P X`, `cd -- X`) were not recognised, so a later RELATIVE write
 # was judged against the stale cwd. The shared recognizer now skips proven
