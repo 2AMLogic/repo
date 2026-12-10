@@ -208,27 +208,27 @@ BIG_DENY="$(decision_json deny "$BIG_REASON")"
 # --- Controls: the old spelling must still trip on this fixture -------------
 
 # The pre-fix conditions, verbatim.
-pipe_form_matches() { echo "$1" | grep -qE "$2"; }
-pipe_form_lacks()   { ! echo "$1" | grep -qE "$2"; }
+pipe_form_matches() { echo "$1" | grep -qE "$2"; }  # loom:pipe-grep-ok
+pipe_form_lacks()   { ! echo "$1" | grep -qE "$2"; }  # loom:pipe-grep-ok
 
 echo "-- controls: the pipe spelling on the >64 KiB fixture --"
 
 rc=0
 pipe_form_matches "$BIG_REASON" "$PATTERN" || rc=$?
 if [[ $rc -ne 0 ]]; then
-    check 0 "control: 'echo | grep -qE' rejects a >64 KiB reason that matches on line 1 (status $rc under pipefail)"
+    check 0 "control: 'echo | grep -qE' rejects a >64 KiB reason that matches on line 1 (status $rc under pipefail)"  # loom:pipe-grep-ok
 else
-    check 1 "control: 'echo | grep -qE' rejects a >64 KiB reason that matches on line 1" \
-        "expected a nonzero status, got 0: the fixture is too small to trip SIGPIPE here, so the PASS cases below prove nothing"
+    DETAIL="expected a nonzero status, got 0: the fixture is too small to trip SIGPIPE here, so the PASS cases below prove nothing"
+    check 1 "control: 'echo | grep -qE' rejects a >64 KiB reason that matches on line 1" "$DETAIL"  # loom:pipe-grep-ok
 fi
 
 rc=0
 pipe_form_lacks "$BIG_REASON" "$PATTERN" || rc=$?
 if [[ $rc -eq 0 ]]; then
-    check 0 "control: the inverted '! echo | grep -qE' accepts a >64 KiB reason holding the forbidden text (the false PASS)"
+    check 0 "control: the inverted '! echo | grep -qE' accepts a >64 KiB reason holding the forbidden text (the false PASS)"  # loom:pipe-grep-ok
 else
-    check 1 "control: the inverted '! echo | grep -qE' accepts a >64 KiB reason holding the forbidden text (the false PASS)" \
-        "expected status 0 (the false PASS), got $rc: the fixture no longer reproduces the race here"
+    DETAIL="expected status 0 (the false PASS), got $rc: the fixture no longer reproduces the race here"
+    check 1 "control: the inverted '! echo | grep -qE' accepts a >64 KiB reason holding the forbidden text (the false PASS)" "$DETAIL"  # loom:pipe-grep-ok
 fi
 
 # --- A >64 KiB reason matching on line 1 -------------------------------------
@@ -276,6 +276,18 @@ run_case "$SMALL_ASK" assert_ask_reason_lacks "small" "git reset --hard" "$PATTE
 expect_verdict FAIL "lacks: a reason with the forbidden text FAILs" "$out"
 expect_in "$out" "Failed condition: the reason matches the forbidden pattern" \
     "lacks: ... and names the forbidden text as the failed condition"
+
+# --- A malformed pattern ------------------------------------------------------
+
+echo "-- a malformed ERE --"
+
+# `grep -qE '(unclosed'` exits 2. The old `! grep -qE` turned that into a PASS
+# for `lacks` without the reason having been checked (#1228).
+MALFORMED="(unclosed"
+
+run_case "$SMALL_ASK" assert_ask_reason_lacks "malformed" "git reset --hard" "$MALFORMED"
+expect_verdict FAIL "lacks: a malformed ERE FAILs, not a vacuous PASS" "$out"
+expect_in "$out" "Failed condition: grep could not evaluate the pattern (exit 2"     "lacks: ... and names the grep error, not a forbidden match"
 
 # --- Wrong decision ----------------------------------------------------------
 
