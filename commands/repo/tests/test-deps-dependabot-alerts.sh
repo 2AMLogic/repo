@@ -289,13 +289,13 @@ else
 JSON
 
     PATCHES="$(jq -r "$FILES_JQ" "$WORKDIR/pr-files.json" 2>"$WORKDIR/jq2.err")"
-    if printf '%s\n' "$PATCHES" | grep -qi 'tar-fs'; then
+    if grep -qi 'tar-fs' <<< "$PATCHES"; then
         ok "covered alert: the probe finds the lockfile-only bump of tar-fs"
     else
         no "covered alert: the probe finds the lockfile-only bump of tar-fs" \
             "probe output: $(printf '%s' "$PATCHES" | tr '\n' ' ' | head -c 200); stderr: $(tr '\n' ' ' <"$WORKDIR/jq2.err")"
     fi
-    if printf '%s\n' "$PATCHES" | grep -qi 'lodash'; then
+    if grep -qi 'lodash' <<< "$PATCHES"; then
         no "uncovered alert: lodash is NOT matched from a non-manifest file" \
             "the probe matched README.md text — the filename filter is too wide, so an unfixed alert would be reported as covered"
     else
@@ -303,7 +303,7 @@ JSON
     fi
     # The fixed-in comparison is what turns a match into coverage: this PR
     # reaches 3.1.1, which is exactly tar-fs's first patched version.
-    if printf '%s\n' "$PATCHES" | grep -q '3\.1\.1'; then
+    if grep -q '3\.1\.1' <<< "$PATCHES"; then
         ok "the probe surfaces the proposed version for the fixed-in comparison"
     else
         no "the probe surfaces the proposed version for the fixed-in comparison" \

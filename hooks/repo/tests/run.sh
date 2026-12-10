@@ -402,6 +402,11 @@ add_suite "test-guard-destructive-reason-assert.sh" \
     "bash" 1 "reason-match assertion helpers" \
     "-- test-guard-destructive-reason-assert.sh (delegated suite) --"
 
+add_suite "test-no-pipe-grep-q.sh" \
+    "$TESTS_DIR/test-no-pipe-grep-q.sh" \
+    "bash" 1 "no quiet-grep pipe in suite code" \
+    "-- no quiet-grep pipe in suite code (delegated suite) --"
+
 add_suite "test-session-start-handoff.sh" \
     "$TESTS_DIR/test-session-start-handoff.sh" \
     "bash" 20 "handoff hook" \
@@ -932,7 +937,7 @@ while [[ "$s" -lt "$NSUITES" ]]; do
     s_note="$note"
 
     if [[ "$kind" == "scrub_forks" ]]; then
-        printf '%s\n' "$out" | grep -q '^SKIP (macOS)' && s_note+=" — macOS whole-suite skip active"
+        grep -q '^SKIP (macOS)' <<< "$out" && s_note+=" — macOS whole-suite skip active"
     elif [[ "$kind" != "equiv" && "$s_skip" =~ ^[0-9]+$ && "$s_skip" -gt 0 ]]; then
         s_note+=" — $s_skip skipped"
     fi
