@@ -740,6 +740,35 @@ assert_allow_env "{ } group: cd <worktree> then a commit after || is allowed" "$
     "{ cd $PC_WT && echo hi; } || git commit -m z" "$PC_REPO"
 assert_deny_env "{ } is the current shell: its cd to <primary> threads too (worktree)" "$AGENT" \
     "{ cd $PC_REPO; }; git commit -m z" "$PC_WT"
+# --- repo#1037: the `)` that closes a `( ... )` group behind an ANSI-C string
+# or a backslash escape ---
+# pcm_parens() advances once in its loop header, and its escape branches
+# advanced again: entering an ANSI-C string stepped onto its first character,
+# which the header then skipped, every pass inside it consumed two characters,
+# and a backslash three. The closing quote and the `)` of the group behind it
+# were stepped over, the group stayed open for the cwd tracker, and its cd
+# went on covering the commands behind it: allowed from the primary, denied
+# from a worktree. Pinned through the verdict (#16469).
+assert_deny_env "( ) group: a plain quoted argument before its close (control)" "$AGENT" \
+    "(cd $PC_WT && printf %s 'ab'); git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group: an ANSI-C argument before its close" "$AGENT" \
+    "(cd $PC_WT && printf %s \$'ab'); git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group: an ANSI-C argument with an escaped quote before its close" "$AGENT" \
+    "(cd $PC_WT && printf %s \$'a\\'b'); git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group: an ANSI-C argument holding a close paren before the real one" "$AGENT" \
+    "(cd $PC_WT && printf %s \$')'); git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group: an escaped backslash inside double quotes before its close" "$AGENT" \
+    "(cd $PC_WT && printf %s \"a\\\\\"); git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group: an escaped blank before its close" "$AGENT" \
+    "(cd $PC_WT && printf %s a\\ ); git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group: an escaped dollar before a quoted argument before its close" "$AGENT" \
+    "(cd $PC_WT && printf %s \\$'ab'); git commit -m z" "$PC_REPO"
+assert_allow_env "( ) group: an ANSI-C argument before its close does not move the commit (worktree)" "$AGENT" \
+    "(cd $PC_REPO && printf %s \$'ab'); git commit -m z" "$PC_WT"
+assert_allow_env "( ) group: an escaped blank before its close does not move the commit (worktree)" "$AGENT" \
+    "(cd $PC_REPO && printf %s a\\ ); git commit -m z" "$PC_WT"
+assert_allow_env "( ) group: an ANSI-C argument before its close in an operator session is untouched" "" \
+    "(cd $PC_WT && printf %s \$'ab'); git commit -m z" "$PC_REPO"
 # A pipeline element runs in a subshell of its own.
 assert_deny_env "pipeline element: a cd to <worktree> does not move a later substitution" "$AGENT" \
     "cd $PC_WT | cat; x=\$(git commit -m z)" "$PC_REPO"

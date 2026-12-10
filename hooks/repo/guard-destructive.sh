@@ -17442,12 +17442,11 @@ resolve_primary_mutations() {
             c = C[i]
             if (mode != 2 && st == SQ) { if (c == SQ) st = ""; continue }
             if (mode != 2 && st == "A") {
-                if (c == "\\") { i += 2; continue }
+                if (c == "\\") { i++; continue }
                 if (c == SQ) st = ""
-                i++
                 continue
             }
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { i++; continue }
             if (c == "`") { j = pcm_close(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
             if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = pcm_close(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
             if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
@@ -17455,7 +17454,7 @@ resolve_primary_mutations() {
                 if (st == DQ) { if (c == DQ) st = ""; continue }
                 if (c == SQ) { st = SQ; continue }
                 if (c == DQ) { st = DQ; continue }
-                if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
+                if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i++; continue }
             }
             if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (c == "(") PCM_PO++
