@@ -36,6 +36,7 @@
 # targeted field edit (not a copy — see the CLAUDE.md entry under OUT OF SCOPE
 # below for the split) it shares with install.sh:
 #   .claude/skills/repo/SKILL.md                        <- skills/repo/SKILL.md
+#   .claude/skills/repo/references/*.md                 <- skills/repo/references/*.md
 #   .claude/skills/repo/hooks/*.sh                      <- hooks/repo/*.sh
 #     (guard-destructive.sh only when install-metadata.json's guardHookInstalled
 #     is true/absent — repo#490: a target that deferred to another tool's guard
@@ -498,6 +499,10 @@ plan() {  # <source-rel> <dest-rel> <exec:0|1> [transform: render|codex-skill|co
 }
 
 plan "skills/repo/SKILL.md"                 ".claude/skills/repo/SKILL.md"                    0
+for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+  [[ -f "$_ref" ]] || continue
+  plan "skills/repo/references/${_ref##*/}" ".claude/skills/repo/references/${_ref##*/}" 0
+done
 # Only planned when the recorded install decision says the guard was actually
 # installed (repo#490) — a target that deferred to another tool's guard at
 # install time (GUARD_HOOK_INSTALLED=false) never had this file, and a resync

@@ -26,7 +26,18 @@
 # it (it refreshes what is installed; it does not adopt new surfaces), so an
 # install still at layout 1 needs the installer re-run to pick it up — which is
 # exactly what the mismatch warning tells the operator.
-REPO_SKILLS_LAYOUT_VERSION=2
+#
+# 2 -> 3 (repo#1144): the install gained a destination directory,
+# `.claude/skills/repo/references/` (the progressive-disclosure appendices the
+# split update-tools, links and followups commands point at). A resync run from
+# an already-installed <=0.29.9 copy does not create a directory it has never
+# seen, so it would report success while the commands point at missing files.
+# That old resync still writes and still reports success (it warns on a layout
+# mismatch and keeps going, by design); what the bump changes is that
+# `/repo:update-tools` compares `layout_version` before trusting a resync exit
+# code, so it selects the installer re-run — which is exactly what the mismatch
+# warning tells the operator.
+REPO_SKILLS_LAYOUT_VERSION=3
 
 # The linked mode's layout (INSTALLER-CONTRACT.md L3, repo#880), versioned
 # SEPARATELY from the copy layout above on purpose: the two modes' on-disk
