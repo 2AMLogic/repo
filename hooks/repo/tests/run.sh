@@ -407,6 +407,11 @@ add_suite "test-no-pipe-grep-q.sh" \
     "bash" 1 "no quiet-grep pipe in suite code" \
     "-- no quiet-grep pipe in suite code (delegated suite) --"
 
+add_suite "test-no-bare-cd-dirname.sh" \
+    "$TESTS_DIR/test-no-bare-cd-dirname.sh" \
+    "bash" 1 "no CDPATH-sensitive dirname lookup in suite code" \
+    "-- no CDPATH-sensitive dirname lookup in suite code (delegated suite) --"
+
 add_suite "test-session-start-handoff.sh" \
     "$TESTS_DIR/test-session-start-handoff.sh" \
     "bash" 20 "handoff hook" \
