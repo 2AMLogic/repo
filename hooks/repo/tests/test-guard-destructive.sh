@@ -6084,6 +6084,328 @@ assert_allow "issue #932: tee with adjacent input redirections writes only stdou
 assert_allow "issue #932: tee with an attached second input redirection allows" \
     "tee<first.txt<$WTC_WT/second.txt" "$WTC_WT"
 
+# =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: a newline inside a word (#1209) ---${NC}"
+# =========================================================================
+#
+# Exercise command and word boundaries on neutral operands. The full hook
+# supplies the legitimate multiline controls. Synthetic parsed targets
+# exercise destination policy independently.
+
+# The production awk sources and the production extract_write_targets(),
+# lifted out of the guard so the parser can be called on its own -- the
+# apply_scan_mask adapter further down is sourced the same way.
+WTC1209_DIR="$(scratch_dir)"
+WTC1209_LIB="$WTC1209_DIR/extract-write-targets.sh"
+for _v1209 in _ESCAPE_AWK _HASLIVESUBST_AWK _QSPLIT_AWK _CDEXPAND_AWK _CDQUOTE_AWK \
+        _CDWORD_AWK _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK; do
+    sed -n "/^${_v1209}='/,/^'\$/p" "$GUARD"
+done > "$WTC1209_LIB"
+sed -n '/^apply_scan_mask() {$/,/^}$/p' "$GUARD" >> "$WTC1209_LIB"
+sed -n '/^extract_write_targets() {$/,/^}$/p' "$GUARD" >> "$WTC1209_LIB"
+WTC1209_NLMASK="$(sed -n '/^    function nlmask(/,/^    }$/p' "$GUARD")"
+_NL1209=$'\n'
+_SYN1209=$'\026'
+_US1209=$'\037'
+
+# _wtc1209_targets COMMAND -> what extract_write_targets() emits for COMMAND
+# with /neutral as the starting cwd: one target per line, SYN shown as @.
+_wtc1209_targets() {
+    local line
+    (
+        # shellcheck disable=SC1090
+        source "$WTC1209_LIB"
+        # shellcheck disable=SC2034 # read by extract_write_targets() for a heredoc
+        COMMAND=""
+        extract_write_targets "$1" /neutral
+    ) | while IFS= read -r line; do
+        line="${line#*$_US1209}"
+        printf '%s\n' "${line//$_SYN1209/@}"
+    done
+}
+
+# _wtc1209_parser DESCRIPTION COMMAND EXPECTED -- EXPECTED is the target
+# list, one target per line.
+_wtc1209_parser() {
+    local got
+    got="$(_wtc1209_targets "$2")" || got="<extract_write_targets failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1209 parser: $1" 0
+    else
+        gi_assert "#1209 parser: $1" 1 \
+            "expected [${3//$_NL1209/ | }], got [${got//$_NL1209/ | }], for: ${2//$_NL1209/<newline>}"
+    fi
+}
+
+# ---- (a) Parser, operand list preserved ---------------------------------
+# The operand after a word that holds a newline is among the extracted
+# targets, for every quoting bash lets span lines.
+for _c1209 in cp mv; do
+    _wtc1209_parser "$_c1209: destination after a word holding a newline in double quotes" \
+        "$_c1209 /nd/src pre\"a${_NL1209}b\" /nd/dst" "/nd/dst"
+    _wtc1209_parser "$_c1209: destination after a word holding a newline in single quotes" \
+        "$_c1209 /nd/src pre'a${_NL1209}b' /nd/dst" "/nd/dst"
+    _wtc1209_parser "$_c1209: destination after a word holding a newline in ANSI-C quotes" \
+        "$_c1209 /nd/src pre\$'a${_NL1209}b' /nd/dst" "/nd/dst"
+    _wtc1209_parser "$_c1209: destination after a word holding a newline in an unquoted braced expansion" \
+        "$_c1209 /nd/src pre\${X:-a${_NL1209}b} /nd/dst" "/nd/dst"
+    _wtc1209_parser "$_c1209: destination after a word holding a newline in the quoted part of a braced expansion" \
+        "$_c1209 /nd/src pre\${X:-\"a${_NL1209}b\"} /nd/dst" "/nd/dst"
+    _wtc1209_parser "$_c1209: destination after a quoted word that runs over three lines" \
+        "$_c1209 /nd/src pre\"a${_NL1209}b${_NL1209}c\" /nd/dst" "/nd/dst"
+    _wtc1209_parser "$_c1209: an escaped quote inside the word does not end it" \
+        "$_c1209 /nd/src pre\"b\\\"c${_NL1209}d\" /nd/dst" "/nd/dst"
+    # The multi-line word is itself the destination: one target, whole.
+    _wtc1209_parser "$_c1209: a destination word holding a newline is one whole target" \
+        "$_c1209 /nd/src \"/nd/pre${_NL1209}post\"" '"/nd/pre@post"'
+    # ---- Parser, real boundaries kept: a raw newline outside any word ends
+    # the segment, and both commands are judged.
+    _wtc1209_parser "$_c1209: a raw newline between two commands keeps both destinations" \
+        "$_c1209 /nd/src /nd/one${_NL1209}$_c1209 /nd/src /nd/two" $'/nd/one\n/nd/two'
+    _wtc1209_parser "$_c1209: the newline after a closed multi-line word is a real boundary" \
+        "$_c1209 /nd/src pre\"a${_NL1209}b\" /nd/one${_NL1209}$_c1209 /nd/src /nd/two" \
+        $'/nd/one\n/nd/two'
+    _wtc1209_parser "$_c1209: the newline after a multi-line braced expansion is a real boundary" \
+        "$_c1209 /nd/src pre\${X:-a${_NL1209}b} /nd/one${_NL1209}$_c1209 /nd/src /nd/two" \
+        $'/nd/one\n/nd/two'
+done
+# The idioms that extract every operand show the whole list.
+_wtc1209_parser "a backslash-newline inside double quotes joins the filename" \
+    "cp /nd/src \"/nd/draft\\${_NL1209}one.txt\"" '"/nd/draftone.txt"'
+_wtc1209_parser "tee: both operands of a line holding a multi-line word" \
+    "tee \"/nd/pre${_NL1209}post\" /nd/dst" $'"/nd/pre@post"\n/nd/dst'
+_wtc1209_parser "mkdir: both operands of a line holding a multi-line word" \
+    "mkdir \"/nd/pre${_NL1209}post\" /nd/dir" $'"/nd/pre@post"\n/nd/dir'
+
+# Bash performs field splitting after choosing the parameter value. Use only
+# positional parameters for the Bash comparison. The extractor sees text.
+_wtc1209_parameter() {
+    local WTC1209_VALUE expected state="$1"
+    local expression='${WTC1209_VALUE:-first
+second}'
+    if [[ "$state" == set ]]; then
+        export WTC1209_VALUE=chosen
+        expected='1 chosen'
+    else
+        unset WTC1209_VALUE
+        expected='2 second'
+    fi
+    set -- ${WTC1209_VALUE:-first
+second}
+    if [[ "$# ${!#}" == "$expected" ]]; then
+        gi_assert "#1209 Bash arguments with the parameter $state" 0
+    else
+        gi_assert "#1209 Bash arguments with the parameter $state" 1 "expected $expected, got $# ${!#}"
+    fi
+    _wtc1209_parser "parameter $state: the last operand stays unresolved" \
+        "cp /nd/src $expression" '${WTC1209_VALUE:-first@second}'
+    _wtc1209_parser "parameter $state: a following literal is the destination" \
+        "cp /nd/src $expression /nd/dst" '/nd/dst'
+}
+_wtc1209_parameter unset
+_wtc1209_parameter set
+_wtc1209_parser "an unresolved last field can lose the word prefix and contains all fallback text" \
+    "mv /nd/src /nd/pre\${X:-one two${_NL1209}three four}" '${X:-one two@three four}'
+
+# ---- (b) The rules of nlmask() ------------------------------------------
+# _wtc1209_mask TEXT -> nlmask() over qsplit()'s output for TEXT, the marks
+# made visible: <NL> is a quoted newline, <PARAM> an unquoted parameter
+# newline, and <BR> a command boundary.
+_wtc1209_mask() {
+    printf '%s\n' "$1" | (
+        # shellcheck disable=SC1090
+        source "$WTC1209_LIB"
+        awk "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_MASKWS_AWK""$WTC1209_NLMASK"'
+            { buf = buf (NR > 1 ? "\n" : "") $0 }
+            END {
+                QS_MARK = 1
+                BRNL = sprintf("%c", 21); SYN = sprintf("%c", 22); ENQ = sprintf("%c", 5)
+                q = unmask_ws(nlmask(qsplit(buf)))
+                gsub(SYN, "<NL>", q); gsub(BRNL, "<PARAM>", q); gsub(ENQ "[A-Z]", "", q)
+                gsub(/\n/, "<BR>\n", q)
+                printf "%s<BR>\n", q
+            }'
+    )
+}
+_wtc1209_rule() { # DESCRIPTION TEXT EXPECTED
+    local got
+    got="$(_wtc1209_mask "$2")" || got="<nlmask failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1209 rule: $1" 0
+    else
+        gi_assert "#1209 rule: $1" 1 "expected [$3], got [$got]"
+    fi
+}
+_wtc1209_rule "a newline inside double quotes is part of the word" \
+    "cp a pre\"b${_NL1209}c\" d" 'cp a pre"b<NL>c" d<BR>'
+_wtc1209_rule "a separator inside an active quoted span still ends the segment, and the quote stays open" \
+    "echo \"a\$(x) ; b\"${_NL1209}cp c d" $'echo "a$(x) <BR>\n b"<BR>\ncp c d<BR>'
+_wtc1209_rule "a newline inside an unquoted braced expansion keeps the expression whole" \
+    "cp a pre\${X:-b${_NL1209}c} d" 'cp a pre${X:-b<PARAM>c} d<BR>'
+_wtc1209_rule "a braced expansion keeps its closing brace after a trailing newline" \
+    "cp a pre\${X:-b c${_NL1209}} d" 'cp a pre${X:-b c<PARAM>} d<BR>'
+_wtc1209_rule "uppercase A inside ANSI-C quotes preserves the inner and outer boundaries" \
+    "printf \$'A${_NL1209}b'${_NL1209}pwd" \
+    "printf \$'A<NL>b'<BR>${_NL1209}pwd<BR>"
+_wtc1209_rule "a hash at a word start comments the line out: its quote opens nothing" \
+    "X=\$(pwd)${_NL1209}cp a b   # it's fine${_NL1209}cp c d" \
+    $'X=$(pwd)<BR>\ncp a b   # it\'s fine<BR>\ncp c d<BR>'
+_wtc1209_rule "an apostrophe outside a comment is a real quote and joins the next line" \
+    "cp a b it's${_NL1209}cp c d" $'cp a b it\'s<NL>cp c d<BR>'
+_wtc1209_rule "a hash inside a word is no comment" \
+    "cp a b#it's${_NL1209}cp c d" $'cp a b#it\'s<NL>cp c d<BR>'
+_wtc1209_rule "a hash attached to a word after an in-word newline is no comment" \
+    "printf 'a${_NL1209}'#x'${_NL1209}y'${_NL1209}pwd" \
+    "printf 'a<NL>'#x'<NL>y'<BR>${_NL1209}pwd<BR>"
+_wtc1209_rule "a hash inside a braced expansion is an ordinary byte" \
+    "cp a pre\${X:-b #c${_NL1209}d} e" 'cp a pre${X:-b #c<PARAM>d} e<BR>'
+for _delim1209 in END "'END'" 'E"N"D' 'E\ND'; do
+    _wtc1209_rule "scanning resumes after the $_delim1209 heredoc terminator" \
+        "cat <<${_delim1209}${_NL1209}text${_NL1209}END${_NL1209}printf 'a${_NL1209}b'${_NL1209}pwd" \
+        "cat <<${_delim1209}<BR>${_NL1209}text<BR>${_NL1209}END<BR>${_NL1209}printf 'a<NL>b'<BR>${_NL1209}pwd<BR>"
+done
+_wtc1209_rule "the lines of a heredoc body are not read: a quote in them joins nothing" \
+    "bash <<'EOF'${_NL1209}echo don't${_NL1209}EOF${_NL1209}cp c d${_NL1209}echo 'done'" \
+    $'bash <<\'EOF\'<BR>\necho don\'t<BR>\nEOF<BR>\ncp c d<BR>\necho \'done\'<BR>'
+_wtc1209_rule "the body starts after the opener's logical line, so a quoted newline still joins" \
+    "cat <<EOF \"a${_NL1209}b\"${_NL1209}body 'x${_NL1209}EOF${_NL1209}cp c d" \
+    $'cat <<EOF "a<NL>b"<BR>\nbody \'x<BR>\nEOF<BR>\ncp c d<BR>'
+_wtc1209_rule "an unterminated heredoc leaves the rest of the buffer as it was" \
+    "cat <<EOF${_NL1209}pre\"a${_NL1209}b\" /nd/x" $'cat <<EOF<BR>\npre"a<BR>\nb" /nd/x<BR>'
+_wtc1209_rule "a here-string is no heredoc opener" \
+    "cat <<< \"a${_NL1209}b\"${_NL1209}cp c d" $'cat <<< "a<NL>b"<BR>\ncp c d<BR>'
+_wtc1209_rule "a backslash-newline inside double quotes is removed, not marked as data" \
+    "echo \"a\\${_NL1209}b\"${_NL1209}cp c d" $'echo "ab"<BR>\ncp c d<BR>'
+_wtc1209_rule "a << inside quotes is no heredoc opener" \
+    "echo \"a << b\"${_NL1209}cp c pre\"d${_NL1209}e\" f" $'echo "a << b"<BR>\ncp c pre"d<NL>e" f<BR>'
+
+# Feed inert parser records into both policy readers, and capture the bytes
+# at the worktree's physical lookup and the scratch guard's config suffix
+# check. NUL terminators let cmp distinguish trailing newlines and records.
+_wtc1209_record_paths() {
+    local dir="$WTC1209_DIR" name consumer status detail capture
+    local markers=$'\025\026\034026\036\037'
+    local cd_dir="$dir/"$'dir\n'"$markers"
+    mkdir -p "$dir/hooks/repo" "$cd_dir"
+    : > "$dir/mounts"
+    (
+        # shellcheck disable=SC1090
+        source "$WTC1209_LIB"
+        COMMAND=""
+        for name in $'pre\npost' $'end\n\n' "$markers" "$markers"'\n'; do
+            extract_write_targets "tee '/nd/./$name'" /neutral
+            extract_write_targets "cd '/nd/$name' && tee child" /neutral
+            extract_write_targets 'tee child' "/nd/$name"
+            printf '%s\0' "/nd/$name" "/nd/$name/child" "/nd/$name/child" >> "$dir/expected"
+        done
+        # A supplied directory is data: its quote bytes survive, and a
+        # syntactic quote from `cd` is still removed.
+        for name in "reader's notes (Sam's)" 'say "hi"'; do
+            extract_write_targets 'tee child' "/nd/$name"
+            extract_write_targets 'tee rel' "/nd/$name"
+            printf '%s\0' "/nd/$name/child" "/nd/$name/rel" >> "$dir/expected"
+        done
+        # Without && the cwd tracker checks the literal directory on disk.
+        extract_write_targets "cd '$cd_dir'; tee child" /neutral
+        printf '%s\0' "$cd_dir/child" >> "$dir/expected"
+    ) > "$dir/records"
+
+    awk '
+        /^extract_write_targets\(\) \{$/ {
+            print "extract_write_targets() { cat \"$WTC1209_CAPTURE/records\"; }"
+            skip = 1; next
+        }
+        skip && /^}$/ { skip = 0; next }
+        skip { next }
+        /^    _wt_physical_form\(\) \{$/ {
+            print
+            print "        printf \"%s\\0\" \"$1\" >> \"$WTC1209_CAPTURE/worktree\""
+            next
+        }
+        /^                case "\$_wabs" in/ {
+            print "                printf \"%s\\0\" \"$_wabs\" >> \"$WTC1209_CAPTURE/scratch\""
+        }
+        { print }
+    ' "$GUARD" > "$dir/hooks/repo/guard-destructive.sh"
+    make_input 'printf target-dir > .cargo/config.toml' "$WTC_WT" |
+        env WTC1209_CAPTURE="$dir" REPO_GUARD_MOUNTS_FILE="$dir/mounts" \
+            bash "$dir/hooks/repo/guard-destructive.sh" > "$dir/result"
+    for consumer in worktree scratch; do
+        status=0
+        detail=$(cmp "$dir/expected" "$dir/$consumer" 2>&1) || status=$?
+        gi_assert "#1209 $consumer: exact normalized paths for target, cd and initial cwd" "$status" "$detail"
+        if [[ "$status" -ne 0 && -f "$dir/$consumer" ]]; then
+            for capture in expected "$consumer"; do
+                printf '       %s records:\n' "$capture"
+                while IFS= read -r -d '' name; do
+                    printf '         %q\n' "$name"
+                done < "$dir/$capture"
+            done
+        fi
+    done
+}
+_wtc1209_record_paths
+
+# ---- (c) Legitimate multiline values through the hook -------------------
+assert_allow "#1209: a quoted multi-line value passed to echo stays data" \
+    "echo \"line one${_NL1209}line two > $WTC_MAIN/evil.sh${_NL1209}line three\"" "$WTC_WT"
+assert_allow "#1209: a single-quoted multi-line value passed to echo stays data" \
+    "echo 'line one${_NL1209}cp /tmp/src.txt $WTC_MAIN/evil.sh${_NL1209}line three'" "$WTC_WT"
+assert_allow "#1209: a quoted multi-line value passed to printf stays data" \
+    "printf '%s\\n' \"line one${_NL1209}tee $WTC_MAIN/evil.sh${_NL1209}line three\"" "$WTC_WT"
+assert_allow "#1209: a quoted multi-line value passed to --body stays data" \
+    "gh issue comment 1209 --body \"line one${_NL1209}cp /tmp/src.txt $WTC_MAIN/evil.sh${_NL1209}line three\"" \
+    "$WTC_WT"
+assert_allow "#1209: a relative redirect after a multi-line quoted value allows" \
+    "echo \"line one${_NL1209}line two\" > out.log" "$WTC_WT"
+
+# ---- (d) Policy, independent of the parser ------------------------------
+# A copy of the guard whose extract_write_targets() prints one synthetic
+# parsed target: everything between the parser and the decision is the
+# production code, and no write idiom has to be spelled to reach it.
+# _wtc1209_policy DESCRIPTION TARGET deny|allow
+_wtc1209_policy() {
+    local got out decision tag
+    local dir stub log
+    dir="$(scratch_dir)"
+    mkdir -p "$dir/hooks/repo" "$dir/hooks/logs"
+    stub="$dir/hooks/repo/guard-destructive.sh"
+    awk -v t="$2" '
+        /^extract_write_targets\(\) \{$/ {
+            print "extract_write_targets() { printf \"%s\\037%s\\n\" \"$2\" \"" t "\"; }"
+            skip = 1; next
+        }
+        skip && /^\}$/ { skip = 0; next }
+        !skip' "$GUARD" > "$stub"
+    log="$dir/decisions.log"
+    out=$(make_input "echo cp x" "$WTC_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" bash "$stub" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null) || decision=""
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$dir"
+    if [[ "$3" == "deny" && "$decision" == "deny" && "$tag" == "worktree-write-confinement" ]]; then
+        got=0
+    elif [[ "$3" == "allow" && -z "$decision" && -z "$tag" ]]; then
+        got=0
+    else
+        got=1
+    fi
+    gi_assert "$1" "$got" "wanted $3 (a deny carries worktree-write-confinement) for target $2, got '$decision' with tag '$tag'"
+}
+_wtc1209_policy "#1209 policy: a parsed destination inside the main checkout denies with the confinement tag" \
+    "$WTC_MAIN/e1209.sh" deny
+_wtc1209_policy "#1209 policy: a parsed destination at the main checkout root denies" \
+    "$WTC_MAIN" deny
+_wtc1209_policy "#1209 policy: a parsed destination inside the acting worktree allows" \
+    "$WTC_WT/ok1209.sh" allow
+_wtc1209_policy "#1209 policy: a parsed destination outside the checkout allows" \
+    "/tmp/wtc-1209-outside.txt" allow
+
+rm -rf "$WTC1209_DIR"
+unset _v1209 _c1209 _delim1209 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
+
+echo ""
+
 # ---- Fail-open: no managed worktree exists anywhere for this repo -> allow,
 # ---- exactly the guard-worktree-paths.sh contract this block mirrors. ----
 WTC_NOWT=$(mktemp -d 2>/dev/null)
