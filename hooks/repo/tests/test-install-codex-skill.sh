@@ -75,6 +75,15 @@ assert_file() {  # <label> <path>
 assert_absent() {  # <label> <path>
     if [[ ! -e "$2" ]]; then ok "$1"; else no "$1" "unexpectedly present: $2"; fi
 }
+# The umbrella references/ directory is current payload (repo#1145): it must
+# hold exactly the shipped guide set (SHIPPED_REFERENCE_NAMES / the source
+# skills/repo/references/*.md) -- no legacy or unpinned entry such as tidy.md.
+SHIPPED_REFS="$(cd "$REPO_ROOT/skills/repo/references" && ls *.md | LC_ALL=C sort)"
+assert_refs_shipped_only() {  # <label> <dir>
+    local got
+    got="$([[ -d "$2" ]] && { cd "$2" && ls -A | LC_ALL=C sort; } || echo ABSENT)"
+    if [[ "$got" == "$SHIPPED_REFS" ]]; then ok "$1"; else no "$1" "expected only the shipped guides in $2, got: $(echo "$got" | tr '\n' ' ')"; fi
+}
 
 # ---------------------------------------------------------------------------
 # Fixture helpers
@@ -156,7 +165,7 @@ assert_eq   "install exits 0" "0" "$RC1"
 assert_file "SKILL.md lands at the Codex-scanned path" "$T1/$CODEX_REL/SKILL.md"
 assert_contains "install reports the Codex SKILL.md" "$OUT1" "Installed $CODEX_REL/SKILL.md"
 assert_contains "install reports the per-command skills" "$OUT1" "per-command Codex skills"
-assert_absent   "no umbrella references/ directory is installed" "$T1/$CODEX_REFS_REL"
+assert_refs_shipped_only "umbrella references/ holds exactly the shipped guides" "$T1/$CODEX_REFS_REL"
 
 CODEX_MD="$T1/$CODEX_REL/SKILL.md"
 NAME="$(fm "$CODEX_MD" name)"
@@ -430,7 +439,7 @@ if [[ -f "$T11/.agents/skills/repo-tidy/SKILL.md" && ! -L "$T11/.agents/skills/r
 else
     no "dev: per-command skill is generated (marked, not symlinked)"
 fi
-assert_absent "dev: no umbrella references/ directory" "$T11/$CODEX_REFS_REL"
+assert_refs_shipped_only "dev: umbrella references/ holds exactly the shipped guides" "$T11/$CODEX_REFS_REL"
 assert_contains "dev: the machine-local Codex surface is gitignored" \
                 "$(cat "$T11/.gitignore" 2>/dev/null)" "$CODEX_REL/"
 install_into "$T11" --dev >/dev/null
@@ -571,7 +580,7 @@ assert_eq       "fresh install: sidecar ignore line present once" \
 # ---------------------------------------------------------------------------
 echo ""
 echo ""
-echo "-- migration: legacy umbrella references/ (repo#676) --"
+echo "-- migration: legacy umbrella references/ entries pruned, shipped guides kept (repo#676, repo#1145) --"
 
 mk_legacy() {  # <target>
     mkdir -p "$1/$CODEX_REFS_REL"; echo old > "$1/$CODEX_REFS_REL/tidy.md"
@@ -580,18 +589,18 @@ T13="$(new_target migrate-install)"
 install_into "$T13" >/dev/null
 mk_legacy "$T13"
 install_into "$T13" >/dev/null
-assert_absent "install removes legacy references/ when SKILL.md is marked" "$T13/$CODEX_REFS_REL"
+assert_refs_shipped_only "install prunes legacy references/ entries when SKILL.md is marked" "$T13/$CODEX_REFS_REL"
 install_into "$T13" >/dev/null
-assert_absent "re-run stays migrated (idempotent)" "$T13/$CODEX_REFS_REL"
+assert_refs_shipped_only "re-run stays migrated (idempotent)" "$T13/$CODEX_REFS_REL"
 
 T14="$(new_target migrate-resync)"
 install_into "$T14" >/dev/null
 mk_legacy "$T14"
 bash "$T14/.claude/skills/repo/scripts/resync-installed.sh" --dry-run --target "$T14" >/dev/null 2>&1
 assert_eq "a legacy references directory is resync drift" "2" "$?"
-assert_file   "resync --dry-run keeps legacy references/" "$T14/$CODEX_REFS_REL/tidy.md"
+assert_file   "resync --dry-run keeps legacy references/tidy.md" "$T14/$CODEX_REFS_REL/tidy.md"
 bash "$T14/.claude/skills/repo/scripts/resync-installed.sh" --target "$T14" >/dev/null 2>&1
-assert_absent "resync removes legacy references/" "$T14/$CODEX_REFS_REL"
+assert_refs_shipped_only "resync prunes legacy references/ entries" "$T14/$CODEX_REFS_REL"
 EXPECT14="$( { echo repo; for v in $VERBS; do echo "repo-$v"; done; } | LC_ALL=C sort)"
 assert_eq "post-migration discovered set is {repo, repo-<verb>...}" "$EXPECT14" "$(ls "$T14/.agents/skills" | LC_ALL=C sort)"
 bash "$T14/.claude/skills/repo/scripts/resync-installed.sh" --dry-run --target "$T14" >/dev/null 2>&1

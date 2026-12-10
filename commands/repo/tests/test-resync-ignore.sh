@@ -82,6 +82,7 @@ new_source() {  # <dir> — build a Repo Skills source clone at <dir>
     cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$dir/"
     cp "$REPO_ROOT"/lib/*.sh "$dir/lib/"
     cp "$REPO_ROOT/skills/repo/SKILL.md" "$dir/skills/repo/"
+    cp -R "$REPO_ROOT/skills/repo/references" "$dir/skills/repo/"
     cp "$REPO_ROOT"/commands/repo/*.md "$dir/commands/repo/"
     cp "$REPO_ROOT"/hooks/repo/*.sh "$dir/hooks/repo/"
     cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$dir/scripts/repo/"
