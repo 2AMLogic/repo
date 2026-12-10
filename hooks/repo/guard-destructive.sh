@@ -11857,7 +11857,60 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    #
+    # A NEWLINE INSIDE A WORD (#1209). qsplit() copies every raw newline of
+    # the buffer verbatim, and `split(…, "\n")` below made each one a segment
+    # boundary -- also one that bash reads as part of a word:
+    #
+    #     cp /tmp/src.txt pre"a
+    #     b" <main>/e.sh
+    #
+    # bash hands cp three operands and writes into the main checkout. The scan
+    # saw `cp /tmp/src.txt pre"a` (last operand: a fragment of the word, not a
+    # protected path) and `b" <main>/e.sh` (no write idiom), so the destination
+    # was never judged and the command was ALLOWED from a managed worktree,
+    # where the same command without the newline denies.
+    #
+    # nlmask() below walks the segmented stream once and rewrites three kinds
+    # of raw newline before any view is split:
+    #   - inside `'…'`, `"…"` or `$'…'`, outside any `$( … )`: SYN. The word
+    #     stays one token; bash reads the newline as part of it.
+    #   - inside an unquoted `${ … }`: a blank. bash splits the WORD there but
+    #     not the command, so the text after the construct is still operands of
+    #     the same command. The `}` that then closes the construct is NAK
+    #     (dropped from tokens below), as bash drops it: `cp s ${X:-a /main}`
+    #     + newline + `}` really copies into /main, and the `}` must not glue
+    #     itself to that path.
+    #   - everywhere else, and always when a separator (ENQ) follows: left
+    #     alone, so a raw newline outside a word still ends the segment.
+    #
+    # WHAT IS DELIBERATELY NOT MERGED. A newline inside `$( … )` or backticks
+    # is a command boundary of the INNER shell: it stays a boundary of this
+    # stream exactly as before (the first command of the substitution is judged
+    # through subst_heads(), each head newline-marked on its own, from an
+    # unquoted start). So is every newline of a heredoc BODY: after a
+    # `<<DELIM` opener (outside quotes; `<<<` is a here-string) the lines up
+    # to the delimiter line are copied unread, with the quote state frozen.
+    # A quote in body text (a live line of an unquoted heredoc, a script fed
+    # to bash) is then never mistaken for one bash opens, which would have
+    # joined later real commands onto the line before them. A delimiter this
+    # walk cannot read whole never matches, so the rest of the buffer simply
+    # keeps its line breaks.
+    # Comments get the same care: an unquoted `#` at a word start runs to the
+    # end of its line and its quotes are text, so
+    # `cp s /main/e.sh   # it's fine` keeps its line break.
+    #
+    # The masked stream feeds all four views (segs/wsegs/gsegs/lsegs), so they
+    # stay byte-aligned, and the process-substitution index is taken from it.
+    # The two placeholder bytes are never restored: SYN stands for a newline
+    # inside a word, NAK is removed from every token right after the split.
+    #
+    # This rationale lives OUTSIDE the awk source string on purpose: the
+    # assembled program is passed as ONE argv element, which Linux caps at
+    # 131,072 bytes (MAX_ARG_STRLEN), and everything inside the quotes counts
+    # (#988). The two notes on resolve_var() that used to open the program sit
+    # below it for the same reason, unchanged.
+    #
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11876,6 +11929,7 @@ extract_write_targets() {
     # unquoted spelling of the identical command has always resolved and
     # allowed). resolve_var() is now the quote-aware entry point and
     # resolve_var_core() is the unchanged resolution itself.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
     function resolve_var(tok,   cand, res) {
         if (substr(tok, 1, 1) == "$") return resolve_var_core(tok)
         cand = dequote_expandable(tok)
@@ -12280,6 +12334,96 @@ extract_write_targets() {
         }
         return out
     }
+    # nlmask(s) -- #1209; rules and reasons: the block before this awk call.
+    # q: open quote (A = ANSI-C); br: open braced expansions; d: subst_depth().
+    function nlmask(s,   C, o, n, i, c, e, p, d, x, q, br, bn, ws, by, hn, hd, ht, t, k, j, u, w, SQ, DQ, NL, ENQ, G) {
+        if (index(s, "\n") == 0) return s
+        SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); NL = sprintf("%c", 22)
+        ENQ = sprintf("%c", 5); G = sprintf("%c", 21)
+        n = split(s, C, ""); subst_depth(s, d, x)
+        o = ""; i = 1; p = ""; q = ""; br = 0; bn = 0; ws = 1; by = 0; hn = 0
+        while (i <= n) {
+            if (by) {        # heredoc body line: data, and the state stays frozen
+                k = index(substr(s, i), "\n"); if (k == 0) k = n - i + 2
+                w = substr(s, i, k - 1)
+                if (ht[1]) sub(/^\t+/, "", w)
+                if (w == hd[1]) {
+                    hn--; for (j = 1; j <= hn; j++) { hd[j] = hd[j + 1]; ht[j] = ht[j + 1] }
+                    if (!hn) by = 0
+                }
+                o = o substr(s, i, k); i += k
+                continue
+            }
+            c = C[i]; e = C[i + 1]
+            if (c == "\n") {        # a separator newline (ENQ follows) is a boundary
+                if (e != ENQ) {
+                    if (q == SQ || q == "A") c = NL
+                    else if (d[i] == 0) {
+                        if (q == DQ) c = NL
+                        else if (br > 0) { c = " "; bn = 1 }
+                        else if (hn > 0) by = 1
+                    }
+                }
+                o = o c; i++; p = c; ws = 1
+                continue
+            }
+            if (c == ENQ) {         # ENQ H: a command from inside a substitution
+                if (e == "H") { q = ""; br = 0; bn = 0; hn = 0 }
+                o = o c e; i += 2; p = e; ws = 1
+                continue
+            }
+            if (q != "" && !(q == DQ && d[i] > 0)) {        # inside a quoted word
+                if (c == "\\" && e != "" && e != "\n" && q != SQ) { o = o c e; i += 2; p = "\\"; continue }
+                if (c == q || (q == "A" && c == SQ)) q = ""
+                o = o c; i++; p = c
+                continue
+            }
+            if (d[i] > 0) { o = o c; i++; p = c; ws = 0; continue }
+            if (c == "\\" && e != "" && e != "\n") { o = o c e; i += 2; p = "\\"; ws = 0; continue }
+            if (c == SQ || c == DQ) { q = c; o = o c; i++; p = c; ws = 0; continue }
+            # A free dollar opens ANSI-C quoting or a braced expansion.
+            if (c == "$" && (e == SQ || e == "{") && p != "$" && !bs_escaped(s, i)) {
+                if (e == SQ) q = "A"; else br++
+                o = o c e; i += 2; p = e; ws = 0
+                continue
+            }
+            if (c == "}" && br > 0) {
+                br--; k = bn; if (!br) bn = 0
+                o = o (k ? G : c); i++; p = c; ws = 0
+                continue
+            }
+            if (c == "#" && ws && !br) {        # a comment: its quotes are text
+                k = index(substr(s, i), "\n")
+                if (k == 0) { o = o substr(s, i); break }
+                o = o substr(s, i, k - 1); i += k - 1
+                continue
+            }
+            # `<<WORD`: the body follows the next real line break. A word this
+            # walk cannot read whole never matches: the rest stays as it was.
+            if (c == "<" && e == "<" && C[i + 2] != "<" && C[i - 1] != "<" && !br) {
+                j = i + 2; w = ""; t = 0
+                if (C[j] == "-") { t = 1; j++ }
+                while (C[j] == " " || C[j] == "\t") j++
+                while (C[j] ~ /^[^ \t\n;&|<>()]$/) {
+                    if (C[j] == "\\" && C[j + 1] != "" && C[j + 1] != "\n") { w = w C[j + 1]; j += 2; continue }
+                    if (C[j] == SQ || C[j] == DQ) {
+                        for (u = j + 1; C[u] != C[j] && C[u] != "\n" && C[u] != ""; u++) {
+                            if (C[j] == DQ && C[u] == "\\") u++
+                        }
+                        if (C[u] == C[j]) { w = w substr(s, j + 1, u - j - 1); j = u + 1; continue }
+                        j = u
+                    }
+                    w = ENQ ENQ; break
+                }
+                hn++; hd[hn] = (w == "" ? ENQ ENQ : w); ht[hn] = t
+                o = o substr(s, i, j - i); i = j; p = "x"; ws = 0
+                continue
+            }
+            ws = (c == " " || c == "\t" || c ~ /^[;&|()<>]$/)
+            o = o c; i++; p = c
+        }
+        return o
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
@@ -12302,6 +12446,7 @@ extract_write_targets() {
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
+        NAKB = sprintf("%c", 21)   # #1209: dropped closing brace, see nlmask()
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12388,6 +12533,8 @@ extract_write_targets() {
         # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
         # is one inert argument to bash and to this scan alike.
         qbuf = qsplit(out_buf)
+        # #1209: mark in-word newlines (nlmask) before any segment is cut.
+        qbuf = nlmask(qbuf)
         hbuf = subst_heads(out_buf, HSEP)
 
         delete seg_ps
@@ -12454,6 +12601,8 @@ extract_write_targets() {
         $0 = qbuf
         nh = split(hbuf, heads, HSEP)
         for (k = 2; k <= nh; k++) {
+            # #1209: the same rule, read from an unquoted start (repo#439).
+            heads[k] = nlmask(heads[k])
             hw = mask_ws(heads[k])
             HM = sprintf("%c", 5) "H"   # substitution head: own subshell
             $0 = $0 "\n" HM heads[k]
@@ -12561,7 +12710,8 @@ extract_write_targets() {
             wseg = substr(wsegs[i], stripped + 1)
             m = split(wseg, toks, /[ \t]+/)
             if (m < 1) continue
-            for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+            # #1209: NAK (the brace nlmask() dropped) never reaches a token.
+            for (j = 1; j <= m; j++) { toks[j] = unmask_ws(toks[j]); gsub(NAKB, "", toks[j]) }
 
             # Quote-aware parallel tokenization (#4245, threaded whole-buffer
             # per #5157 above): mseg is byte-for-byte identical to wseg except
