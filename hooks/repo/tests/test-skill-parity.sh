@@ -99,8 +99,9 @@ for f in "$INSTALL_SH" "$SRC_FOLLOWUPS" "$SRC_SKILL"; do
     fi
 done
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
-trap 'rm -rf "$SCRATCH"' EXIT
+SCRATCH="$(mktemp -d)" && [[ -n "$SCRATCH" ]] || exit 1
+SCRATCH="$(cd -- "$SCRATCH" && pwd -P)" || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
 FAKE_HOME="$SCRATCH/home"
 mkdir -p "$FAKE_HOME"
 

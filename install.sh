@@ -654,12 +654,24 @@ linked_metadata_is_linked() {
 # into settings.json (L6): it names the channel's dispatcher and an event, never
 # a shipped hook file, and when the dispatcher is missing or unexecutable it
 # prints a message naming the link root and the --host command and exits 2 —
-# the one status every harness treats as blocking. A bare missing path is exit
-# 127, which reads as a non-blocking hook error: it fails OPEN.
+# Claude Code uses that status for a blocking hook error. Antigravity
+# PreToolUse needs a JSON deny response from a successful command.
 linked_cmd() {
-  local quoted_path repair message
+  local quoted_path repair message denial
   quoted_path="$(jq -nr --arg path "$LINKED_DISPATCH_PATH" '$path | @sh')"
   printf -v repair 'install.sh --host --root %q --channel %q' "$LINK_ROOT" "$LINK_CHANNEL"
+  if [[ "$1" == agy:* ]]; then
+    message="Repo Skills: $2 is unavailable from the '$LINK_CHANNEL' channel at link root $LINK_ROOT. Check the dispatcher at $LINKED_DISPATCH_PATH. Install the host payload on this machine: $repair"
+    if [[ "$1" == agy:PreToolUse ]]; then
+      denial="$(jq -nc --arg reason "$message" '{decision:"deny",reason:$reason}')"
+      printf 'd=%s; if [ -x "$d" ] && out=$("$d" agy:PreToolUse); then printf "%%s\\n" "$out"; else printf "%%s\\n" %s; fi' \
+        "$quoted_path" "$(jq -nr --arg json "$denial" '$json | @sh')"
+    else
+      printf 'd=%s; if [ -x "$d" ]; then "$d" agy:SessionStart && exit 0; fi; printf "%%s\\n" %s >&2; exit 2' \
+        "$quoted_path" "$(jq -nr --arg msg "$message" '$msg | @sh')"
+    fi
+    return
+  fi
   message="Repo Skills: $2 fails closed — the '$LINK_CHANNEL' channel is missing from link root $LINK_ROOT (no $LINKED_DISPATCH_PATH). Install the host payload on this machine: $repair"
   printf 'd=%s; if [ -x "$d" ]; then exec "$d" %s; else printf "%%s\\n" %s >&2; exit 2; fi' \
     "$quoted_path" "$1" "$(jq -nr --arg msg "$message" '$msg | @sh')"
@@ -1051,7 +1063,9 @@ linked_apply() {
   if [[ "$CODEX" == true ]]; then
     # Antigravity: apply the same resolved guard policy to the owned
     # .agents/hooks.json entries (adds, or drops on --no-guard / deferral).
-    merge_agents_hooks_json "$agy_guard"
+    merge_agents_hooks_json "$agy_guard" \
+      "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
+      "$(linked_cmd agy:SessionStart "the session-start handoff hook")"
     linked_write_agents_md_block
   fi
   linked_warn_gitignored_links
@@ -1357,11 +1371,13 @@ AGY_HOOK_CMD="../${AGY_BRIDGE_INSTALL_REL}"
 # repo-skills-guard when deferred or --no-guard. Commands execute with cwd
 # `.agents/`, so paths resolve relative to `.agents/`. <want-guard> is the caller's
 # resolved policy: copy mode passes GUARD_HOOK_INSTALLED, linked mode the same
-# decision made for its settings.json (policy not disabled, no other guard wired).
+# decision made for its settings.json (policy not disabled, no other guard wired)
+# along with the two channel dispatcher commands.
 # Defined before link_mode runs, which also calls it.
 merge_agents_hooks_json() {
   local want_guard="${1:?merge_agents_hooks_json <want-guard:true|false>}"
-  local hooks_json="$TARGET/.agents/hooks.json" cmd="$AGY_HOOK_CMD" tmp
+  local guard_cmd="${2:-$AGY_HOOK_CMD}" handoff_cmd="${3:-$AGY_HOOK_CMD}"
+  local hooks_json="$TARGET/.agents/hooks.json" tmp
   if ! command -v jq >/dev/null 2>&1; then
     warning "Skipping .agents/hooks.json wiring: jq not found"
     return
@@ -1373,13 +1389,13 @@ merge_agents_hooks_json() {
   mkdir -p "$TARGET/.agents"
   tmp="$(mktemp)"
   if { if [[ -f "$hooks_json" ]]; then cat "$hooks_json"; else printf '{}\n'; fi; } \
-    | jq --arg cmd "$cmd" --argjson want_guard "$want_guard" '
+    | jq --arg guard "$guard_cmd" --arg handoff "$handoff_cmd" --argjson want_guard "$want_guard" '
       .["repo-skills-handoff"] = {
-        "SessionStart": [{"type": "command", "command": $cmd}]
+        "SessionStart": [{"type": "command", "command": $handoff}]
       } |
       if $want_guard then
         .["repo-skills-guard"] = {
-          "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": $cmd}]}]
+          "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": $guard}]}]
         }
       else
         del(.["repo-skills-guard"])

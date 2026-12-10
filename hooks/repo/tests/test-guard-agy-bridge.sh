@@ -23,10 +23,13 @@ source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/assert.s
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/git-fixture.sh"
 git_fixture_scrub_env
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
-trap 'rm -rf "$SCRATCH"' EXIT
+SCRATCH="$(mktemp -d)" && [[ -n "$SCRATCH" ]] || exit 1
+SCRATCH="$(cd -- "$SCRATCH" && pwd -P)" || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
 FAKE_HOME="$SCRATCH/home"
 mkdir -p "$FAKE_HOME"
+HOOK_ENV=(env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG)
+HANDOFF_ENV=("${HOOK_ENV[@]}" -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT)
 
 new_target() {
     local t="$SCRATCH/$1"
@@ -55,6 +58,23 @@ assert_absent() {
 echo "Antigravity CLI (agy) bridge & wiring suite (#1143)"
 echo "=================================================="
 
+# Run the failure from a disposable caller directory. Even a regression in
+# the cleanup trap may only remove this fixture, never the real checkout.
+if [[ "${AGY_SCRATCH_FAILURE_CHILD:-}" != 1 ]]; then
+    mkdir -p "$SCRATCH/failing-bin"
+    printf '#!/bin/sh\necho "simulated scratch allocation failure" >&2\nexit 1\n' >"$SCRATCH/failing-bin/mktemp"
+    chmod +x "$SCRATCH/failing-bin/mktemp"
+    for suite in test-guard-agy-bridge test-install-codex-skill test-skill-parity; do
+        caller="$SCRATCH/caller-$suite"
+        mkdir -p "$caller"
+        : >"$caller/sentinel"
+        (cd "$caller" && AGY_SCRATCH_FAILURE_CHILD=1 \
+            PATH="$SCRATCH/failing-bin:$PATH" bash "$SCRIPT_DIR/$suite.sh") >"$SCRATCH/allocation-$suite.log" 2>&1
+        assert_eq "$suite exits when scratch allocation fails" "1" "$?"
+        assert_file "$suite preserves the caller's sentinel" "$caller/sentinel"
+    done
+fi
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- 1. guard-agy-bridge.sh direct protocol tests --"
@@ -75,7 +95,7 @@ if [[ -x "$BRIDGE" ]]; then
         conversationId: "conv-1",
         hookEventName: "PreToolUse",
         toolCall: { id: "tc-1", name: "run_command", args: { CommandLine: "rm -rf /" } }
-    }' | bash "$BRIDGE" 2>/dev/null)"
+    }' | "${HOOK_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     RC_DENY=$?
     assert_eq "PreToolUse deny exits 0" "0" "$RC_DENY"
     assert_eq "PreToolUse deny emits decision=deny" "deny" "$(printf '%s' "$OUT_DENY" | jq -r '.decision // empty')"
@@ -87,7 +107,7 @@ if [[ -x "$BRIDGE" ]]; then
         conversationId: "conv-2",
         hookEventName: "PreToolUse",
         toolCall: { id: "tc-2", name: "run_command", args: { CommandLine: "git push --force origin feat-x" } }
-    }' | bash "$BRIDGE" 2>/dev/null)"
+    }' | "${HOOK_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     RC_ASK=$?
     assert_eq "PreToolUse ask exits 0" "0" "$RC_ASK"
     assert_eq "PreToolUse ask emits decision=ask" "ask" "$(printf '%s' "$OUT_ASK" | jq -r '.decision // empty')"
@@ -99,7 +119,7 @@ if [[ -x "$BRIDGE" ]]; then
         conversationId: "conv-3",
         hookEventName: "PreToolUse",
         toolCall: { id: "tc-3", name: "run_command", args: { CommandLine: "ls -la" } }
-    }' | bash "$BRIDGE" 2>/dev/null)"
+    }' | "${HOOK_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     RC_ALLOW=$?
     assert_eq "PreToolUse allow exits 0" "0" "$RC_ALLOW"
     assert_eq "PreToolUse allow emits {}" "{}" "$(printf '%s' "$OUT_ALLOW" | jq -c .)"
@@ -127,7 +147,7 @@ if [[ -x "$BRIDGE" ]]; then
         cwd: $w,
         conversationId: "conv-6",
         hookEventName: "SessionStart"
-    }' | bash "$BRIDGE" 2>/dev/null)"
+    }' | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     assert_eq "SessionStart without handoff note emits {}" "{}" "$(printf '%s' "$OUT_SS_EMPTY" | jq -c .)"
 
     # SessionStart with handoff note -> injectSteps systemMessage
@@ -137,7 +157,7 @@ if [[ -x "$BRIDGE" ]]; then
         cwd: $w,
         conversationId: "conv-7",
         hookEventName: "SessionStart"
-    }' | bash "$BRIDGE" 2>/dev/null)"
+    }' | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     RC_SS_NOTE=$?
     assert_eq "SessionStart with handoff note exits 0" "0" "$RC_SS_NOTE"
     assert_contains "SessionStart injects handoff note via systemMessage" \
@@ -408,7 +428,7 @@ link_into() {  # <target> [install.sh args...] — LINK6_RC / LINK6_OUT
 }
 
 printf '# Shared Ref v3\n' > "$SRC_REFS/skills/repo/references/shared-guide.md"
-LINK_ROOT6="$SCRATCH/link-root6"
+LINK_ROOT6="$SCRATCH/Team O'Brien"
 mkdir -p "$LINK_ROOT6"
 VER6="$(tr -d '[:space:]' <"$SRC_REFS/VERSION")"
 HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" --host --root "$LINK_ROOT6" >/dev/null 2>&1 </dev/null
@@ -492,6 +512,56 @@ assert_eq "preflight fails for a disabled hook definition" "fail" \
     "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","enabled":false,"command":"'"$_cmd"'"}]}}')"
 assert_eq "preflight fails when the referenced command is missing" "fail" \
     "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"./missing/guard-agy-bridge.sh"}]}}')"
+
+# Run the exact hook commands from the linked consumer's .agents directory.
+printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
+printf '# Handoff\nNext: verify linked dispatch\n' > "$T_L1/.claude/handoff.md"
+LINK_HOOKS="$T_L1/.agents/hooks.json"
+PRE_CMD="$(jq -r '."repo-skills-guard".PreToolUse[0].hooks[0].command' "$LINK_HOOKS")"
+START_CMD="$(jq -r '."repo-skills-handoff".SessionStart[0].command' "$LINK_HOOKS")"
+PRE_PAYLOAD="$(jq -nc --arg cwd "$T_L1" '{
+    cwd:$cwd, hookEventName:"PreToolUse", toolCall:{name:"run_command", args:{CommandLine:"git status"}}
+}')"
+START_PAYLOAD="$(jq -nc --arg cwd "$T_L1/.agents" '{cwd:$cwd, hookEventName:"SessionStart"}')"
+run_linked_hook() { # <command> <payload>
+    (cd "$T_L1/.agents" && "${HANDOFF_ENV[@]}" sh -c "$1" <<<"$2")
+}
+linked_preflight() {
+    (cd "$T_L1" && bash -e "$PF_BLOCK")
+}
+LINK_ERR="$SCRATCH/linked-hook.err"
+assert_eq "linked guard dispatches a harmless command as Antigravity JSON" "{}" \
+    "$(run_linked_hook "$PRE_CMD" "$PRE_PAYLOAD")"
+LINK_START="$(run_linked_hook "$START_CMD" "$START_PAYLOAD")"
+assert_eq "linked SessionStart exits 0" "0" "$?"
+assert_contains "linked SessionStart injects the note in Antigravity format" \
+    "$(jq -r '.injectSteps[0].systemMessage.systemMessage // empty' <<<"$LINK_START")" "Next: verify linked dispatch"
+linked_preflight
+assert_eq "preflight accepts the installed linked dispatcher" "0" "$?"
+
+LINK_META="$T_L1/.repo/install-metadata.json"
+cp "$LINK_META" "$SCRATCH/link-meta.original"
+jq '.min_version = "999.0.0"' "$SCRATCH/link-meta.original" >"$LINK_META"
+run_linked_hook "$START_CMD" "$START_PAYLOAD" >/dev/null 2>"$LINK_ERR"
+assert_eq "linked SessionStart stops when the channel is older than min_version" "2" "$?"
+assert_contains "the outdated-channel diagnostic names min_version" "$(cat "$LINK_ERR")" "999.0.0"
+linked_preflight >/dev/null 2>"$LINK_ERR"
+assert_eq "preflight rejects an outdated linked channel" "1" "$?"
+assert_contains "preflight surfaces the minimum-version diagnostic" "$(cat "$LINK_ERR")" "999.0.0"
+mv "$SCRATCH/link-meta.original" "$LINK_META"
+
+mv "$LINK_ROOT6/repo/stable" "$LINK_ROOT6/repo/offline"
+LINK_DENIAL="$(run_linked_hook "$PRE_CMD" "$PRE_PAYLOAD" 2>"$LINK_ERR")"
+assert_eq "a missing channel emits a successful Antigravity deny response" "0" "$?"
+assert_eq "a missing channel denies a linked guarded action" "deny" "$(jq -r .decision <<<"$LINK_DENIAL")"
+assert_contains "the Antigravity denial names the link root" "$(jq -r .reason <<<"$LINK_DENIAL")" "$LINK_ROOT6"
+assert_contains "the Antigravity denial names the host repair" "$(jq -r .reason <<<"$LINK_DENIAL")" "install.sh --host"
+run_linked_hook "$START_CMD" "$START_PAYLOAD" >/dev/null 2>"$LINK_ERR"
+assert_eq "linked SessionStart stops when its channel is missing" "2" "$?"
+assert_contains "the missing-channel diagnostic names the link root" "$(cat "$LINK_ERR")" "$LINK_ROOT6"
+linked_preflight >/dev/null 2>&1
+assert_eq "preflight rejects a missing linked channel" "1" "$?"
+mv "$LINK_ROOT6/repo/offline" "$LINK_ROOT6/repo/stable"
 
 echo ""
 echo "========================================="

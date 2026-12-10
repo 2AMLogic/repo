@@ -55,10 +55,11 @@ the detected runtime:
   `"repo-skills-handoff"` entry in `.agents/hooks.json`, so verify that entry
   itself, not just that a script exists somewhere: it must be enabled (neither
   the entry nor its `SessionStart` hook carries `"enabled": false`), and its
-  `SessionStart` `command` — which Antigravity runs with working directory
-  `.agents/` — must resolve from there to an executable `guard-agy-bridge.sh`.
-  Also verify the sibling `session-start-handoff.sh` the bridge delegates to is
-  executable, and that `.claude/handoff.md` is gitignored:
+  `SessionStart` command must reach the handoff hook from `.agents/`.
+  Copy installs use the bridge and its sibling handoff script. Linked
+  installs use the recorded channel's dispatcher to verify the bridge,
+  handoff script, and minimum version. Check that `.claude/handoff.md` is
+  gitignored.
 
   ```bash
   test -f .agents/hooks.json && jq -e . .agents/hooks.json >/dev/null
@@ -68,21 +69,44 @@ the detected runtime:
     .["repo-skills-handoff"] as $e
     | select(($e | type) == "object" and $e.enabled != false)
     | ($e.SessionStart // [])[]?
-    | select(.enabled != false and ((.command // "") | test("guard-agy-bridge\\.sh$")))
-    | .command' .agents/hooks.json)"
+    | select(.enabled != false and .type == "command")
+    | .command | strings' .agents/hooks.json)"
+  AGY_DISPATCH=""
+  if [ -f .repo/install-metadata.json ]; then
+    AGY_DISPATCH="$(jq -r '
+      select(.mode == "linked")
+      | .link_root + "/repo/" + .channel + "/hooks/dispatch.sh"
+    ' .repo/install-metadata.json)"
+  fi
   AGY_OK=false
-  while IFS= read -r c; do
-    [ -n "$c" ] && (cd .agents && test -x "$c") && AGY_OK=true
-  done <<<"$AGY_CMDS"
+  if [ -n "$AGY_DISPATCH" ]; then
+    AGY_QUOTED="$(jq -nr --arg p "$AGY_DISPATCH" '$p | @sh')"
+    # Match the installed dispatcher invocation without evaluating hook commands.
+    AGY_PREFIX="d=$AGY_QUOTED"'; if [ -x "$d" ]; then "$d" agy:SessionStart && exit 0; fi; '
+    while IFS= read -r c; do
+      case "$c" in
+        "$AGY_PREFIX"*)
+          (cd .agents && "$AGY_DISPATCH" agy:SessionStart --check </dev/null) && AGY_OK=true
+          ;;
+      esac
+    done <<<"$AGY_CMDS"
+  else
+    while IFS= read -r c; do
+      case "$c" in
+        */guard-agy-bridge.sh)
+          (cd .agents && test -x "$c" && test -x "${c%/*}/session-start-handoff.sh") && AGY_OK=true
+          ;;
+      esac
+    done <<<"$AGY_CMDS"
+  fi
   test "$AGY_OK" = true
-  test -x .claude/skills/repo/hooks/session-start-handoff.sh
   git check-ignore -q .claude/handoff.md
   ```
 
-  If `.agents/hooks.json` is absent, the entry is missing or disabled, or its
-  command does not resolve to an executable bridge (for example a stale
-  `./missing/guard-agy-bridge.sh`), or `session-start-handoff.sh` is missing or
-  not executable, re-run `./install.sh <repo>` (without `--no-codex`). If
+  If the entry or its command is missing, disabled, or stale, re-run the
+  installer in the consumer's copy or linked mode with `--no-codex` omitted.
+  For a missing or outdated linked channel, repair the host payload or
+  activate a compatible version in the recorded channel. If
   `.agents/hooks.json` is invalid JSON, fix it by hand.
 
 - **Codex CLI:** Codex does not run a `SessionStart` hook for this repo, so no
@@ -294,7 +318,8 @@ reset actually did — any earlier and it is speculative.
    pointer is a *best-effort backup*, not a guarantee the note is read (a live
    handoff has been observed to slip past it). In both Claude Code (via
    `.claude/settings.json`) and Antigravity CLI (via `.agents/hooks.json`
-   invoking `guard-agy-bridge.sh`), the mechanism that actively announces the
+   reaching `guard-agy-bridge.sh` directly or through the linked dispatcher),
+   the mechanism that actively announces the
    note is the `session-start-handoff.sh` **SessionStart hook** — whose
    presence and wiring step 0 has already verified rather than assumed —
    which surfaces the note as session context on startup and resume — the
@@ -358,7 +383,7 @@ to. End by printing an exact, copy-pasteable block for the active runtime:
   agy update
   #   3. Relaunch in this repo (or `agy -c` to resume):
   cd <repo-root> && agy
-  # The .agents/hooks.json SessionStart hook (guard-agy-bridge.sh) announces
+  # The .agents/hooks.json SessionStart hook announces
   # the handoff note to the new session.
   ```
 
