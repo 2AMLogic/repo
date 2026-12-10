@@ -9715,16 +9715,15 @@ function unmask_ws(s) {
 # between the opener line and the delimiter line" is measured from the end of
 # the opener's LOGICAL line, not from its first physical line. A physical line
 # ending in a LINE CONTINUATION -- a newline preceded by an ODD number of
-# backslashes -- has not ended the command: bash removes the pair and reads
-# on, so `cat <<EOF \` + newline + `&& cp … <main>/e.sh` is ONE command whose
-# cp really runs and the heredoc body starts only at the next NON-continued
+# backslashes outside a shell comment -- has not ended the command. Bash removes
+# the pair and reads on, so `cat <<EOF \` + newline + `&& cp … <main>/e.sh`
+# is ONE command whose cp runs. The body starts only at the next NON-continued
 # newline. Starting the masked range at the physical opener line plus one
 # blanked that continuation line out of extract_write_targets() and ALLOWED,
 # from a managed worktree, a write into the main checkout that the same
-# command on one physical line denied. _hd_logical_line_end() below applies
-# the rule the shared ml_segment() lexer already applies
-# (`c == "\n" && hdc > 0 && !bs_escaped(s, i)`) and reuses its bs_escaped()
-# parity helper rather than a second hand-copied count. The terminator search
+# command on one physical line denied. _hd_logical_line_end() checks parity
+# with bs_escaped() and uses the heredoc reader to locate comments, which
+# always end at the physical newline. The terminator search
 # starts at the same boundary: a line the shell still parses as part of the
 # opener command can never be the delimiter line. Physical lines, their
 # newlines and the gh_body start[] offsets are untouched -- only the range
@@ -9881,13 +9880,13 @@ function _hd_assignment_name(prefix) {
 # a prefix available, suppress shifts inside the undecided inner frame. Once
 # its first parenthesis closes, the outer command frame resumes. In a real
 # arithmetic pair the second parenthesis closes that outer frame immediately.
-function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
+function _hd_pair_frames(input, k, outer, offset,   depth, n, c, q, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
     if (HD_INPUT != "") {
         input = HD_INPUT
-        k += HD_OFFSET
+        k += offset
     }
     n = length(input)
     for (; k <= n; k++) {
@@ -9911,16 +9910,16 @@ function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
     }
     return outer "a"
 }
-function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
+function _hd_walk(line, limit, check_comment) {
+    return _hd_walk_from(line, limit, HD_OFFSET, HD_Q_BASE, HD_STK_BASE,
+                         HD_PREFIX_CARRY, HD_PREV_CARRY, check_comment)
+}
+function _hd_walk_from(line, limit, offset, q, stk, prefix, prev, check_comment,   j, c, nc, t, top, start, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
-    q = HD_Q_BASE
-    stk = HD_STK_BASE
     HD_LITERAL = 0
     start = 1
-    prefix = HD_PREFIX_CARRY
-    prev = HD_PREV_CARRY
     HD_NEXT_PREFIX = HD_NEXT_PREV = ""
     for (j = 1; j < limit; j++) {
         c = substr(line, j, 1)
@@ -9953,9 +9952,17 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             q = "A"
         } else if (c == DQ || (c == SQ && q == "")) {
             q = (q == "") ? c : ""
+        } else if (check_comment && c == "$" && nc == "{") {
+            # A hash in a parameter expansion can be word data after a blank.
+            # Skip a complete simple expansion. For unsupported syntax the
+            # lookahead keeps its original continuation boundary.
+            if (!match(substr(line, j), /^[$][{][A-Za-z0-9_ .\/:+=%,@#!\t-]*[}]/)) return -1
+            j += RLENGTH - 1
+            prev = "x"
+            continue
         } else if (c == "$" && nc == "(") {
             if (substr(line, j + 2, 1) == "(") {
-                stk = stk _hd_pair_frames(line, j + 3, q == DQ ? "P" : "p")
+                stk = stk _hd_pair_frames(line, j + 3, q == DQ ? "P" : "p", offset)
                 j += 2
             } else {
                 stk = stk (q == DQ ? "P" : "p")
@@ -9990,7 +9997,7 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             if (c == "(") {
                 if (t == "a" || t == "b") stk = stk "a"
                 else if (nc == "(" && _hd_wordstart(prev)) {
-                    stk = stk _hd_pair_frames(line, j + 2, "g")
+                    stk = stk _hd_pair_frames(line, j + 2, "g", offset)
                     j++
                 }
                 else if (prev == "=" && _hd_assignment_name(prefix substr(line, start, j - 1 - start))) stk = stk "v"
@@ -10015,6 +10022,7 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
     }
     HD_QUOTE = q
     HD_STK = stk
+    return HD_LITERAL
 }
 # These balanced spellings contribute their literal bytes, including blanks.
 # Only accept simple contents. Quoting, command grammar (e.g. case patterns)
@@ -10494,16 +10502,18 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function _hd_logical_line_end(lines, i, nl,   j) {
-    # Index of the last physical line of the LOGICAL line beginning at
-    # lines[i] (never past nl). A physical line whose newline is escaped --
-    # an ODD number of trailing backslashes, the same parity question
-    # ml_segment() asks at the newline byte (`!bs_escaped(s, i)`) -- continues
-    # the logical line; bs_escaped(line, length(line) + 1) asks it of the
-    # position the newline occupies. An EVEN run is a literal backslash
-    # followed by a real newline, so the logical line ends there.
-    j = i
-    while (j < nl && bs_escaped(lines[j], length(lines[j]) + 1)) j++
+function _hd_logical_line_end(lines, start, i, nl,   j, endpos, comment) {
+    for (j = i; j < nl; j++) {
+        endpos = length(lines[j]) + 1
+        if (!bs_escaped(lines[j], endpos)) break
+        if (comment < 0) continue
+        if (j == i) comment = _hd_walk(lines[j], endpos, 1)
+        else comment = _hd_walk_from(lines[j], endpos, start[j], HD_QUOTE, HD_STK,
+                                     HD_NEXT_PREFIX, HD_NEXT_PREV, 1)
+        # At the position past the last byte, only a shell comment can set
+        # HD_LITERAL. Its trailing backslash is part of the comment text.
+        if (comment > 0) break
+    }
     return j
 }
 function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start, bodystart) {
@@ -10532,7 +10542,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             # backslash-continued physical line is still the opener command,
             # never heredoc data, so nothing on it is masked and no such line
             # can close the block.
-            bodystart = _hd_logical_line_end(lines, i, nl) + 1
+            bodystart = _hd_logical_line_end(lines, start, i, nl) + 1
             closeat = 0
             for (j = bodystart; j <= nl; j++) {
                 trimmed = lines[j]

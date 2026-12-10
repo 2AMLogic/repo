@@ -6136,6 +6136,21 @@ assert_allow "issue #1080: a write idiom on a body line after a continued opener
     "cat <<EOF${_LC1080}&& $_CP1080 $WTC_WT/f1080${_NL1080}$_CP1080 $WTC_MAIN/evil.sh${_NL1080}EOF" "$WTC_WT"
 assert_allow "issue #1080: a write idiom in a quoted-delimiter body after a continued opener is still data" \
     "cat <<'EOF'${_LC1080}&& $_CP1080 $WTC_WT/f1080${_NL1080}$_CP1080 $WTC_MAIN/evil.sh${_NL1080}EOF" "$WTC_WT"
+for _delim1080 in DOC "'DOC'"; do
+    assert_allow "issue #1080: a trailing backslash in a comment after <<$_delim1080 leaves the first body line inert" \
+        "cat <<$_delim1080 # note${_LC1080}printf example > $WTC_MAIN/manual.txt${_NL1080}DOC" "$WTC_WT"
+done
+unset _delim1080
+assert_allow "issue #1080: an opener comment on a continued line also ends at the newline" \
+    "cat <<DOC${_LC1080}# note${_LC1080}printf example > $WTC_MAIN/manual.txt${_NL1080}DOC" "$WTC_WT"
+assert_allow "issue #1080: a shell comment after a parameter expansion ends at the newline" \
+    "cat <<DOC \${label:- # text} # note${_LC1080}printf example > $WTC_MAIN/manual.txt${_NL1080}DOC" "$WTC_WT"
+assert_deny_tag "issue #1080: a hash inside a parameter expansion keeps the continuation visible" \
+    "cat <<EOF \${label:- # text}${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1080: a quoted hash keeps the continuation visible" \
+    "cat <<EOF ' # text'${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "issue #1080: a hash joined to the preceding word keeps the continuation visible" \
+    "cat <<EOF word\\${_NL1080}#suffix${_LC1080}&& $_CP1080 $WTC_MAIN/e.sh${_HD1080}EOF" "$WTC_WT" "worktree-write-confinement"
 # An EVEN number of backslashes is a literal backslash and a REAL newline, so
 # the body starts on the next line and stays inert (the ml_segment() parity).
 assert_allow "issue #1080: an escaped backslash before the newline still opens the body" \
