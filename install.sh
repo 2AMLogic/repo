@@ -1588,6 +1588,17 @@ if [[ "$GUARD_POLICY" == disabled ]]; then
 fi
 echo ""
 
+# Dry-run preview of the AGENTS.md block, under manage_agents_md_block's own
+# conditions. It is reachable from BOTH the normal tail and the
+# dest_is_gitignored early exit, so every dry-run arm that precedes either path
+# must call this (not just the non-gitignored one).
+dry_run_agents_md_line() {
+  if [[ "$CODEX_MANAGED" == true && -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] \
+    && ! git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+    echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block)"
+  fi
+}
+
 if [[ "$DRY_RUN" == true ]]; then
   [[ "$DEV" == true ]] && echo "Dev mode: files below are symlinks into $SOURCE_ROOT"
   echo "Template identity: {{REPO_OWNER}}=$REPO_OWNER {{REPO_NAME}}=$REPO_NAME"
@@ -1659,13 +1670,11 @@ if [[ "$DRY_RUN" == true ]]; then
     else
       echo "  $TARGET/CLAUDE.md (skipped — install destination is gitignored)"
     fi
+    dry_run_agents_md_line
   else
     echo "  $TARGET/.gitignore (.claude/skills/repo/.install-local.json entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/.install-local.json entry"))"
     echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block)"
-    if [[ "$CODEX_MANAGED" == true && -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] \
-      && ! git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
-      echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block)"
-    fi
+    dry_run_agents_md_line
   fi
   _dry_run_retired="$(retire_installed_files "$TARGET" true "$CODEX_MANAGED" "$SOURCE_ROOT")"
   if [[ -n "$_dry_run_retired" ]]; then

@@ -291,6 +291,26 @@ else
     ok "--dry-run --no-guard emits no unbound-variable error"
 fi
 
+# --dry-run must announce the AGENTS.md block write in BOTH arms the real run
+# can reach manage_agents_md_block from: the normal tail and the
+# dest_is_gitignored early exit. Pin the wording, not just the path.
+T_DRY_AG="$(new_target agy-dry-agents)"
+printf '%s\n' '# Agents' > "$T_DRY_AG/AGENTS.md"
+DRY_AG_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T_DRY_AG" 2>&1)"
+assert_contains "--dry-run announces the AGENTS.md block (non-gitignored)" "$DRY_AG_OUT" \
+    "AGENTS.md (marker-bounded REPO-SKILLS block)"
+T_DRY_GI="$(new_target agy-dry-gitignored)"
+printf '%s\n' '# Agents' > "$T_DRY_GI/AGENTS.md"
+printf '%s\n' '.claude/commands/' > "$T_DRY_GI/.gitignore"
+DRY_GI_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T_DRY_GI" 2>&1)"
+assert_contains "--dry-run gitignored destination still skips the CLAUDE.md pointer" "$DRY_GI_OUT" \
+    "CLAUDE.md (skipped — install destination is gitignored)"
+assert_contains "--dry-run announces the AGENTS.md block (gitignored destination)" "$DRY_GI_OUT" \
+    "AGENTS.md (marker-bounded REPO-SKILLS block)"
+install_into "$T_DRY_GI" >/dev/null
+assert_contains "gitignored-destination real run writes the block the dry run announced" \
+    "$(cat "$T_DRY_GI/AGENTS.md")" "BEGIN REPO-SKILLS"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- 3. AGENTS.md REPO-SKILLS block management --"
