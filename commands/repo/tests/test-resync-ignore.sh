@@ -45,6 +45,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 RESYNC_SRC="$REPO_ROOT/scripts/repo/resync-installed.sh"
 IGNORE_LIB="$REPO_ROOT/lib/resync-ignore.sh"
 IGNORE_REL=".claude/skills/repo/resync-ignore"
+REPO_IGNORE_REL=".repo/resync-ignore"
 
 # Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains/
 # assert_matches) plus the PASS/FAIL/SKIP/TOTAL counters and color vars are
@@ -203,7 +204,8 @@ run_resync "$T2"
 assert_eq "resync over a pinned file exits 0" "0" "$RS_RC"
 assert_eq "the pinned file is byte-identical after a resync" "$PINNED_BYTES" "$(cksum <"$T2/$SCRUB_DST")"
 assert_contains "the resync report names the file as pinned" "$RS_OUT" "pinned"
-assert_contains "the pinned report line names the pin list" "$RS_OUT" "$IGNORE_REL"
+assert_contains "the pinned report line names the pin list" "$RS_OUT" "repo-owned via $IGNORE_REL"
+assert_not_contains "a legacy-only pin does not name the .repo list" "$RS_OUT" "$REPO_IGNORE_REL"
 assert_matches "the summary counts the pin" "$RS_OUT" '[0-9]+ pinned'
 
 do_install "$SRC" "$T2" --no-codex
@@ -218,6 +220,37 @@ run_resync "$T2"; do_install "$SRC" "$T2" --no-codex; run_resync "$T2"
 assert_eq "the pin holds across an install/resync/install/resync cycle" \
     "$PINNED_BYTES" "$(cksum <"$T2/$SCRUB_DST")"
 if has_local_mark "$T2/$SCRUB_DST"; then ok "the consumer's subsection is still present after four writer passes"; else no "the consumer's subsection is still present after four writer passes"; fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "2b. The pinned report names the pin list(s) that actually hold the pin (repo#1203)"
+# ---------------------------------------------------------------------------
+# Same class of bug as repo#1150 for the other two writers: the pin was honored
+# but the report named the legacy list even when only .repo/resync-ignore existed.
+T2B="$SCRATCH/t2b"; new_target "$T2B"
+do_install "$SRC" "$T2B" --no-codex
+customize "$T2B/$SCRUB_DST"
+mkdir -p "$T2B/.repo"
+printf '%s\n' "$SCRUB_DST" >"$T2B/$REPO_IGNORE_REL"
+T2B_BYTES="$(cksum <"$T2B/$SCRUB_DST")"
+run_resync "$T2B"
+assert_eq "a repo-only pin list: resync exits 0" "0" "$RS_RC"
+assert_eq "a repo-only pin list still pins the file" "$T2B_BYTES" "$(cksum <"$T2B/$SCRUB_DST")"
+assert_contains "a repo-only pin is reported as repo-owned via .repo/resync-ignore" "$RS_OUT" \
+    "repo-owned via $REPO_IGNORE_REL"
+assert_not_contains "a repo-only pin does not name the nonexistent legacy list" "$RS_OUT" "$IGNORE_REL"
+
+printf '%s\n' "$TIDY_DST" >"$T2B/$IGNORE_REL"
+customize "$T2B/$TIDY_DST"
+run_resync "$T2B"
+assert_contains "both lists present: the report names the legacy list" "$RS_OUT" "$IGNORE_REL"
+assert_contains "both lists present: the report names the .repo list" "$RS_OUT" "$REPO_IGNORE_REL"
+assert_contains "both lists present: they are joined with a comma" "$RS_OUT" "$IGNORE_REL, $REPO_IGNORE_REL"
+if has_local_mark "$T2B/$TIDY_DST" && has_local_mark "$T2B/$SCRUB_DST"; then
+    ok "both lists present: entries from both lists stay pinned"
+else
+    no "both lists present: entries from both lists stay pinned"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -429,6 +462,24 @@ do_install "$SRC11" "$T11B" --no-codex
 rm -f "$SRC11/lib/resync-ignore.sh"
 run_resync "$T11B"
 assert_eq "an old clone with no pin list resyncs normally" "0" "$RS_RC"
+
+# The same refusal when the ONLY pin list is the .repo/ one (repo#1203): the
+# guard used to look at the legacy location alone and silently overwrote.
+T11R="$SCRATCH/t11r"; new_target "$T11R"
+do_install "$SRC11" "$T11R" --no-codex 2>/dev/null
+cp "$REPO_ROOT/lib/resync-ignore.sh" "$SRC11/lib/" 2>/dev/null
+do_install "$SRC11" "$T11R" --no-codex
+rm -f "$SRC11/lib/resync-ignore.sh"
+customize "$T11R/$SCRUB_DST"
+mkdir -p "$T11R/.repo"
+printf '%s\n' "$SCRUB_DST" >"$T11R/$REPO_IGNORE_REL"
+T11R_BEFORE="$(tree_fingerprint "$T11R/.claude")"
+run_resync "$T11R"
+assert_eq "a .repo-only pin list with no lib to honor it exits 1" "1" "$RS_RC"
+assert_eq "nothing was written on the .repo-only refusal" "$T11R_BEFORE" "$(tree_fingerprint "$T11R/.claude")"
+assert_contains "the .repo-only refusal names the missing lib" "$RS_OUT" "lib/resync-ignore.sh"
+assert_contains "the .repo-only refusal names the offending pin list" "$RS_OUT" "$REPO_IGNORE_REL"
+if has_local_mark "$T11R/$SCRUB_DST"; then ok "the .repo-pinned file survived the refusal"; else no "the .repo-pinned file survived the refusal"; fi
 
 # ---------------------------------------------------------------------------
 echo ""

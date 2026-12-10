@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-## 0.29.8 (2026-12-10)
-
 - **Installer and resync now ship the shared reference guides (#1145).** `install.sh` and `resync-installed.sh` copy `skills/repo/references/*.md` into `.claude/skills/repo/references/` and `.agents/skills/repo/references/`, and the Codex legacy-references migration keeps them. Also restores the commit-before-tag step in `/repo:release`, independent `--prune`/`--ask` forwarding in `/repo:all`, the Dependabot-verified condition before removing Renovate in `/repo:deps`, and the `## Safety Rules` heading in the umbrella skill.
 
 - **Batch B Repo Skills split under 20 KB with Antigravity MCP and merge checks (#1145).** Refactored `commands/repo/deps.md`, `commands/repo/tidy.md`, `commands/repo/release.md`, `commands/repo/all.md`, and `skills/repo/SKILL.md` so each file stays under 19,000 bytes and 480 lines (keeping generated `.agents/skills/*/SKILL.md` under Antigravity's 24 KB preload cap), moving deep reference material into `skills/repo/references/{all-reference,deps-ecosystems,deps-reference,guard-config,release-reference,tidy-reference}.md`. Extended `/repo:tidy`'s live MCP `dist/` bundle protection to inspect `.agents/mcp_config.json`, `.agents/plugins/*/mcp_config.json`, and `~/.gemini/config/mcp_config.json` (plus `.agents/` coordination root notes), replaced `/repo:deps`' hardcoded `gh pr merge --squash` fallback with an allowed-merge-method query preferring `--merge` when `allow_merge_commit` is enabled, and added Antigravity CLI async background-wait guidance to `deps.md` and `release.md`.
 
+## 0.29.8 (2026-12-10)
+
 - **The root `CLAUDE.md` now says that a one-release changelog offset after a PR-side `VERSION` bump is expected (#1231).** `scripts/version.sh bump` cuts `## Unreleased` as it stands when it runs, so an entry `main` adds afterwards and the branch merges in stays under `## Unreleased` and is documented in the next release's section. "Recovering a consumed VERSION bump" now states that Judges and Doctors do not request a changelog move for it, and separates it from step 3's case, where the PR's own entry sits under a heading `main` has already released and step 3 still applies. Docs only: `CLAUDE.md` is outside the installed surface.
+
+- **`resync-installed.sh` names the pin list(s) that actually hold a pin, and its too-old-clone guard sees `.repo/resync-ignore` (#1203).** Follow-up to #1150, which fixed the same class of bug in `install.sh` and `uninstall.sh`. The five `pinned … (repo-owned via …)` report lines (the sync, retired-path, retired-skill, second-writer and Codex-skill sites) spelled out `.claude/skills/repo/resync-ignore` even when the pin came from `.repo/resync-ignore` alone; they now name the list file(s) that exist in the target via `resync_ignore_pin_lists`, joined with `, `. The refusal for a source clone that predates `lib/resync-ignore.sh` only looked at the legacy location, so a consumer pinned solely through `.repo/resync-ignore` was silently overwritten from an old clone; it now refuses (nothing written) when either list is non-empty, and names the offending file(s). Which files are pinned is unchanged. New cases in `test-resync-ignore.sh` (repo-only and both-lists report, `.repo`-only refusal); 9 failed against the unmodified script.
 
 ## 0.29.7 (2026-12-09)
 
