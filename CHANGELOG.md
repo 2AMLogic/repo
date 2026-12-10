@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.30.0 (2026-12-10)
+
 - **Antigravity CLI (`agy`) hook bridge, `.agents/hooks.json` wiring, `AGENTS.md` marker block, and runtime-aware `/repo:handoff` (#1143).** Added `hooks/repo/guard-agy-bridge.sh` to adapt Antigravity camelCase `PreToolUse` (`run_command`) and `SessionStart` payloads to `guard-destructive.sh` and `session-start-handoff.sh`. `install.sh` and `uninstall.sh` manage `"repo-skills-handoff"` and `"repo-skills-guard"` in `.agents/hooks.json` (preserving unrelated keys, honoring guard opt-out/deferral, and pruning empty `.agents/hooks.json`), copy `skills/repo/references/*.md` when present, and manage the `<!-- BEGIN REPO-SKILLS -->` block in regular-file `AGENTS.md`. `lib/codex-skill.sh` renders `/repo-<verb>` alongside `$repo-<verb>` across `.agents/skills/repo*` and adds `disable-slash-command: true` to the umbrella skill. `commands/repo/handoff.md` detects `ANTIGRAVITY_AGENT=1` alongside Claude Code and Codex.
 
 - **The root `CLAUDE.md` now says that a one-release changelog offset after a PR-side `VERSION` bump is expected (#1231).** `scripts/version.sh bump` cuts `## Unreleased` as it stands when it runs, so an entry `main` adds afterwards and the branch merges in stays under `## Unreleased` and is documented in the next release's section. "Recovering a consumed VERSION bump" now states that Judges and Doctors do not request a changelog move for it, and separates it from step 3's case, where the PR's own entry sits under a heading `main` has already released and step 3 still applies. Docs only: `CLAUDE.md` is outside the installed surface.
