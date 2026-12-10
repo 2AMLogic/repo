@@ -149,6 +149,15 @@ META_BODY="$(cat "$META" 2>/dev/null)"
 for field in '"version"' '"commit"' '"layout_version"'; do
     if [[ "$META_BODY" == *"$field"* ]]; then ok "tracked metadata carries $field"; else no "tracked metadata carries $field"; C5_OK=false; fi
 done
+# repo#1144: the install gained .claude/skills/repo/references/, which an old
+# resync never creates, so the copy layout must be past 2 (the old script then
+# stops at the layout warning and names the installer re-run).
+if [[ "$META_BODY" =~ \"layout_version\":[[:space:]]*([0-9]+) ]] && (( BASH_REMATCH[1] >= 3 )); then
+    ok "copy layout_version is >= 3 (references/ destination, repo#1144)"
+else
+    no "copy layout_version is >= 3 (references/ destination, repo#1144)" "$META_BODY"
+    C5_OK=false
+fi
 for forbidden in '"source"' '"installed_at"' '"last_resync"'; do
     if [[ "$META_BODY" != *"$forbidden"* ]]; then ok "tracked metadata carries no $forbidden"; else no "tracked metadata carries no $forbidden"; C5_OK=false; fi
 done
