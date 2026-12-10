@@ -32,8 +32,11 @@
 # split update-tools, links and followups commands point at). A resync run from
 # an already-installed <=0.29.9 copy does not create a directory it has never
 # seen, so it would report success while the commands point at missing files.
-# The bump makes that old resync stop at the layout warning and name the
-# installer re-run instead.
+# That old resync still writes and still reports success (it warns on a layout
+# mismatch and keeps going, by design); what the bump changes is that
+# `/repo:update-tools` compares `layout_version` before trusting a resync exit
+# code, so it selects the installer re-run — which is exactly what the mismatch
+# warning tells the operator.
 REPO_SKILLS_LAYOUT_VERSION=3
 
 # The linked mode's layout (INSTALLER-CONTRACT.md L3, repo#880), versioned
