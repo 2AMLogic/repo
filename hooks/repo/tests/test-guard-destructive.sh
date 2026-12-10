@@ -12507,6 +12507,119 @@ if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; the
 fi
 echo ""
 
+# =========================================================================
+echo -e "${YELLOW}--- #1304: an escaped quote inside \$'...' does not close the ANSI-C span ---${NC}"
+# =========================================================================
+#
+# In `$'...'` bash reads `\'` as a literal apostrophe: only an UNESCAPED quote
+# closes the span. A reader that closed at the escaped quote took the span's
+# real delimiter for the OPENER of a new one that never closed, so everything
+# after the word was inert quoted data and a `cp` into the main checkout from a
+# worktree was allowed. Three readers did it and each is pinned below:
+#   - mask_ws()/mask_gt()/mask_lt() (lexer rows),
+#   - qsplit() (lexer rows; it lost segments when a later quote existed),
+#   - strip_datasink_literals(), which redacts echo/printf data and turned the
+#     backslash of `\'` into an `X` (the printf/echo policy rows).
+# Operands are neutral placeholders that are only parsed, never executed.
+_q1304="'"
+_src1304() { sed -n "/^$1='/,/^'\$/p" "$GUARD" | sed '1d;$d'; }
+_LIB1304="$(_src1304 _ESCAPE_AWK)
+$(_src1304 _HASLIVESUBST_AWK)
+$(_src1304 _QSPLIT_AWK)
+$(_src1304 _MASKWS_AWK)
+$(_src1304 _MASKGT_AWK)
+$(_src1304 _MASKLT_AWK)"
+_lex1304() { # description, function, input, expected (masks shown as _ G L)
+    local actual status=0
+    actual=$(printf '%s' "$3" | awk "$_LIB1304"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", '"$2"'(buf) }' | tr '\002\001\004' '_GL') || status=$?
+    [[ "$actual" == "$4" ]] || status=1
+    gi_assert "#1304 lexer: $1" "$status" "Input [$3] expected [$4], got [$actual]"
+}
+
+# The word under test spells $'a\' b': the span holds an escaped quote and one
+# operator character. The tail after the real delimiter is OUTSIDE the span.
+_lex1304 "mask_ws: a space after the escaped quote is still inside the span, the tail space is not" \
+    mask_ws "\$${_q1304}a\\${_q1304} b${_q1304} c" "\$${_q1304}a\\${_q1304}_b${_q1304} c"
+_lex1304 "mask_gt: a '>' after the escaped quote is quoted data, the tail '>' is live" \
+    mask_gt "\$${_q1304}a\\${_q1304}>b${_q1304} > f" "\$${_q1304}a\\${_q1304}Gb${_q1304} > f"
+_lex1304 "mask_lt: a '<' after the escaped quote is quoted data, the tail '<' is live" \
+    mask_lt "\$${_q1304}a\\${_q1304}<b${_q1304} < f" "\$${_q1304}a\\${_q1304}Lb${_q1304} < f"
+# Controls: the three spellings the issue names keep their treatment.
+_lex1304 "control: no escape (\$'a>b') masks inside and not after" \
+    mask_gt "\$${_q1304}a>b${_q1304} > f" "\$${_q1304}aGb${_q1304} > f"
+_lex1304 "control: escaped backslash (\$'a\\\\') closes at its own quote" \
+    mask_gt "\$${_q1304}a\\\\${_q1304} > f" "\$${_q1304}a\\\\${_q1304} > f"
+_lex1304 "control: plain '...' keeps the next-quote rule" \
+    mask_gt "${_q1304}its>${_q1304} > f" "${_q1304}itsG${_q1304} > f"
+_lex1304 "control: plain 'a\\' still closes at the backslash-quote (no escapes in '...')" \
+    mask_gt "${_q1304}a\\${_q1304}>b${_q1304} > f" "${_q1304}a\\${_q1304}>b${_q1304} G f"
+# Only a FREE dollar opens the span (#1224): `$$` is the PID, `\$` is literal.
+_lex1304 "control: a PID dollar before the quote does not open an ANSI-C span" \
+    mask_gt "\$\$${_q1304}a\\${_q1304}>b${_q1304} > f" "\$\$${_q1304}a\\${_q1304}>b${_q1304} G f"
+_lex1304 "control: an escaped dollar before the quote does not open an ANSI-C span" \
+    mask_gt "\\\$${_q1304}a\\${_q1304}>b${_q1304} > f" "\\\$${_q1304}a\\${_q1304}>b${_q1304} G f"
+_lex1304 "control: an escaped dollar then a free one opens the span" \
+    mask_gt "\\\$\$${_q1304}a\\${_q1304}>b${_q1304} > f" "\\\$\$${_q1304}a\\${_q1304}Gb${_q1304} > f"
+
+# qsplit(): a LATER quote used to pair with the real delimiter and swallow the
+# separators between them as inert text.
+_lex1304 "qsplit: the separator after \$'it\\'s' stays live when a later quote exists" \
+    qsplit "printf \$${_q1304}it\\${_q1304}s${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}" \
+    "printf \$${_q1304}it\\${_q1304}s${_q1304} "$'\n'" cp a b "$'\n'" echo ${_q1304}z${_q1304}"
+_lex1304 "qsplit: control without an escape segments the same way" \
+    qsplit "printf \$${_q1304}its${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}" \
+    "printf \$${_q1304}its${_q1304} "$'\n'" cp a b "$'\n'" echo ${_q1304}z${_q1304}"
+_lex1304 "qsplit: control with a PID dollar keeps the plain-quote reading (cp stays quoted)" \
+    qsplit "printf \$\$${_q1304}a\\${_q1304}b${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}" \
+    "printf \$\$${_q1304}a\\${_q1304}b${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}"
+
+# Policy rows: from a managed worktree, a copy into the main checkout after such
+# a word is denied for each separator and for echo/printf (data-sink redaction)
+# and non-sink (ls) first commands alike; an unprotected destination allows.
+read -r WTC1304_MAIN WTC1304_WT <<< "$(make_wt_confinement_repo)"
+_w1304_word="\$${_q1304}it\\${_q1304}s${_q1304}"
+for _w1304_first in printf echo ls; do
+    for _w1304_sep in $'\n' ' ; ' ' && '; do
+        case "$_w1304_sep" in $'\n') _w1304_name='newline' ;; ' ; ') _w1304_name=';' ;; *) _w1304_name='&&' ;; esac
+        assert_deny_tag_target "#1304: '$_w1304_first' \$'it\\'s' then '$_w1304_name' then cp into main denies" \
+            "$_w1304_first $_w1304_word$_w1304_sep""cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+            "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+    done
+done
+assert_deny_tag_target "#1304: two escaped quotes (\$'a\\'b\\'c') before the cp still deny" \
+    "printf \$${_q1304}a\\${_q1304}b\\${_q1304}c${_q1304}"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_deny_tag_target "#1304: an intervening command does not restore the deny" \
+    "printf $_w1304_word"$'\n'"echo mid"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_deny_tag_target "#1304: a redirect after the word denies" \
+    "ls $_w1304_word"$'\n'"echo hi > $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_allow "#1304: an unprotected destination after the word allows" \
+    "printf $_w1304_word ; cp /tmp/src.txt /tmp/loom-1304-ok.txt" "$WTC1304_WT"
+assert_allow "#1304: an in-worktree destination after the word allows" \
+    "printf $_w1304_word ; cp /tmp/src.txt $WTC1304_WT/ok.sh" "$WTC1304_WT"
+# Controls keep their verdict (the three spellings from the issue).
+assert_deny_tag_target "#1304 control: \$'its' (no escape) then cp into main denies" \
+    "printf \$${_q1304}its${_q1304}"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_deny_tag_target "#1304 control: \$'a\\\\' (escaped backslash) then cp into main denies" \
+    "printf \$${_q1304}a\\\\${_q1304}"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_deny_tag_target "#1304 control: plain 'its' then cp into main denies" \
+    "printf ${_q1304}its${_q1304}"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_allow "#1304 control: an escaped-quote word that is itself the data stays allowed" \
+    "printf $_w1304_word" "$WTC1304_WT"
+
+git -C "$WTC1304_MAIN" worktree remove --force "$WTC1304_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1304_MAIN" && "$WTC1304_MAIN" != "/" && -d "$WTC1304_MAIN" ]]; then
+    rm -rf "$WTC1304_MAIN"
+fi
+echo ""
+
 }
 
 case "$GD_PART" in
