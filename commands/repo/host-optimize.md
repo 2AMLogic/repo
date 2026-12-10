@@ -171,8 +171,18 @@ answering:
 # target/ sizes across the current repo, loom worktrees, and Antigravity CLI worktrees
 du -sh target 2>/dev/null || true
 for wt in .loom/worktrees/*/ ~/.gemini/antigravity-cli/worktrees/*/; do du -sh "$wt/target" 2>/dev/null || true; done
-# Dead worktrees whose branch/issue is gone but whose target/ lingers
+# Dead worktrees whose branch/issue is gone but whose target/ lingers.
+# `git worktree list` only knows THIS repo's worktrees, so it can prove
+# staleness for .loom/worktrees/* only. The Antigravity root is shared by every
+# repo on the host: a path absent from this listing may be another repo's live
+# worktree. Antigravity candidates are report-only unless their own owner says
+# they are gone (the .git pointer file's gitdir no longer exists).
 git worktree list --porcelain
+for wt in ~/.gemini/antigravity-cli/worktrees/*/; do
+  [ -d "$wt/target" ] || continue
+  gd="$(sed -n 's/^gitdir: //p' "$wt/.git" 2>/dev/null)"
+  if [ -n "$gd" ] && [ ! -e "$gd" ]; then echo "stale (owner gone): $wt"; else echo "owner unproven, report-only: $wt"; fi
+done
 
 # Sibling repos under a bounded roots list (default: the parent dir of this
 # repo, e.g. ~/GitHub/*/target — configurable via a roots list, never a bare
@@ -191,8 +201,9 @@ echo "cross-repo target/ total: $((TOTAL_BYTES / 1024 / 1024)) MiB"
 ```
 
 - **warn**: multi-GB of `target/` under `.loom/worktrees/` or
-  `~/.gemini/antigravity-cli/worktrees/` belonging to worktrees git no longer
-  lists (dead artifacts), a very large main `target/`, or a cross-repo total in
+  `~/.gemini/antigravity-cli/worktrees/` belonging to worktrees proven dead (`.loom/worktrees/` entries this repo's
+  `git worktree list` no longer lists; Antigravity entries only when their
+  `.git` pointer's gitdir is gone; otherwise report as unproven), a very large main `target/`, or a cross-repo total in
   the tens-of-GB range even when no single repo's figure looks alarming on its
   own.
 - **info**: only live-worktree build trees present, and the cross-repo total is
@@ -273,7 +284,7 @@ then list what the apply phase *will* do per tier before doing it.
 | info     | remote access    | SSH on, Screen Sharing on, sleep disabled |
 
 ### Will apply now (safe / default-on)
-- Remove target/ of 4 dead worktrees under .loom/worktrees/ and ~/.gemini/antigravity-cli/worktrees/ (frees ~9.7 GB)
+- Remove target/ of 4 dead worktrees (proven stale: .loom/worktrees/ not in `git worktree list`, or Antigravity worktrees whose owner gitdir is gone) (frees ~9.7 GB)
 - tmutil addexclusion ./target, .loom/worktrees/*/target, and ~/.gemini/antigravity-cli/worktrees/*/target
 - Spotlight: drop .metadata_never_index into those dirs
 - Print Backblaze exclusion instructions (manual — GUI-gated)
@@ -331,11 +342,15 @@ Never run either command from this skill.
 Apply immediately (unless `--ask` or `--audit`), each reported as applied. All
 must be idempotent — re-running skips anything already done.
 
-- **Dead worktree `target/` cleanup.** For each `target/` under
-  `.loom/worktrees/` and `~/.gemini/antigravity-cli/worktrees/` whose worktree
-  git no longer lists, `rm -rf` it (these are regenerable build artifacts of a
-  gone worktree; the [[tidy]] safety posture applies — never touch a live
-  worktree's tree). Re-report bytes freed.
+- **Dead worktree `target/` cleanup.** `rm -rf` the `target/` of a worktree
+  only when it is proven stale against its *owning* repository: a
+  `.loom/worktrees/` entry that this repo's `git worktree list --porcelain` no
+  longer lists, or an `~/.gemini/antigravity-cli/worktrees/` entry whose `.git`
+  pointer file names a `gitdir` that no longer exists. The Antigravity root is
+  shared across repos, so absence from this repo's listing proves nothing there:
+  keep ambiguous candidates report-only (regenerable artifacts, but never touch
+  another repo's live build; the [[tidy]] safety posture applies). Re-report
+  bytes freed.
 - **Time Machine exclusion** (macOS): `tmutil addexclusion` for `./target`,
   each `.loom/worktrees/*/target`, and each
   `~/.gemini/antigravity-cli/worktrees/*/target`. `tmutil isexcluded` first so a

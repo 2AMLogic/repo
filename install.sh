@@ -1494,6 +1494,9 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "  $TARGET/.claude/skills/repo/scripts/repo-org-policy.py"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py"
   echo "  $TARGET/.claude/skills/repo/scripts/resync-installed.sh"
+  for _dry_ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    [[ -f "$_dry_ref" ]] && echo "  $TARGET/.claude/skills/repo/references/$(basename "$_dry_ref")"
+  done
   [[ "$GUARD_POLICY" == disabled ]] \
     || echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash guard hook; idempotent, coexistence-aware)"
   echo "  $TARGET/.claude/settings.json (merge SessionStart→${SESSIONSTART_SOURCES[*]} handoff-note hook; idempotent, coexistence-aware)"

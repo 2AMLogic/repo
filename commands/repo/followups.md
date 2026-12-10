@@ -62,8 +62,9 @@ kicad-tools). Capture title, session context/repro, and acceptance criteria.
     Repo Skills as UNKNOWN:
 
     ```bash
-    grep -oE 'github\.com/[^)/]+/[^)/]+' .claude/skills/repo/SKILL.md .agents/skills/repo/SKILL.md 2>/dev/null | head -1 \
-      || echo "github.com/2AMLogic/repo"
+    SKILL_MD=$(ls .claude/skills/repo/SKILL.md .agents/skills/repo/SKILL.md 2>/dev/null | head -1)
+    SLUG=$([ -n "$SKILL_MD" ] && grep -oE 'github\.com/[^)/]+/[^)/]+' "$SKILL_MD" | head -1)
+    echo "${SLUG:-github.com/2AMLogic/repo}"
     ```
 
   - **Other tools (contract [C6][contract]):** resolve `source` via

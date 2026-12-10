@@ -167,8 +167,11 @@ falls back to resync unless `--confirm-reinstall` is explicitly confirmed):
 git -C <source> pull --ff-only
 # Loom:        <this-repo>/.loom/scripts/resync-installed.sh --dry-run
 #              <this-repo>/.loom/scripts/resync-installed.sh [--output <dir>]
-# Repo Skills: <this-repo>/.claude/skills/repo/scripts/resync-installed.sh --dry-run
-#              <this-repo>/.claude/skills/repo/scripts/resync-installed.sh
+# Repo Skills: <source>/scripts/repo/resync-installed.sh --source <source> --target <this-repo> --dry-run
+#              <source>/scripts/repo/resync-installed.sh --source <source> --target <this-repo>
+#              (the SOURCE's script, not the installed copy: an older installed
+#              resync cannot add files a newer release introduces, e.g. the
+#              skills/repo/references/*.md appendices the commands point at)
 # Anvil:       <source>/scripts/install-anvil.sh <this-repo>
 # kicad-tools: <source>/scripts/install-kct.sh <this-repo>
 # squad:       <source>/scripts/release-install.sh
