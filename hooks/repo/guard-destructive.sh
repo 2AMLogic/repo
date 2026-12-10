@@ -11858,29 +11858,17 @@ extract_write_targets() {
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
     #
-    # A NEWLINE INSIDE A WORD (#1209). qsplit() copies every raw newline of
-    # the buffer verbatim, and `split(…, "\n")` below made each one a segment
-    # boundary -- also one that bash reads as part of a word:
-    #
-    #     cp /tmp/src.txt pre"a
-    #     b" <main>/e.sh
-    #
-    # bash hands cp three operands and writes into the main checkout. The scan
-    # saw `cp /tmp/src.txt pre"a` (last operand: a fragment of the word, not a
-    # protected path) and `b" <main>/e.sh` (no write idiom), so the destination
-    # was never judged and the command was ALLOWED from a managed worktree,
-    # where the same command without the newline denies.
+    # A NEWLINE INSIDE A WORD (#1209). qsplit() preserves raw newlines.
+    # Splitting on every one separates the operands of a single command.
     #
     # nlmask() below walks the segmented stream once and rewrites three kinds
     # of raw newline before any view is split:
     #   - inside `'…'`, `"…"` or `$'…'`, outside any `$( … )`: SYN. The word
     #     stays one token; bash reads the newline as part of it.
-    #   - inside an unquoted `${ … }`: a blank. bash splits the WORD there but
-    #     not the command, so the text after the construct is still operands of
-    #     the same command. The `}` that then closes the construct is NAK
-    #     (dropped from tokens below), as bash drops it: `cp s ${X:-a /main}`
-    #     + newline + `}` really copies into /main, and the `}` must not glue
-    #     itself to that path.
+    #   - inside an unquoted `${ … }`: mark the newline and keep the expansion
+    #     together. Only the shell knows which value it will expand and how
+    #     many fields that value will yield. A following literal operand still
+    #     has its own token.
     #   - everywhere else, and always when a separator (ENQ) follows: left
     #     alone, so a raw newline outside a word still ends the segment.
     #
@@ -11902,16 +11890,16 @@ extract_write_targets() {
     #
     # The masked stream feeds all four views (segs/wsegs/gsegs/lsegs), so they
     # stay byte-aligned, and the process-substitution index is taken from it.
-    # The two placeholder bytes are never restored: SYN stands for a newline
-    # inside a word, NAK is removed from every token right after the split.
+    # SYN stands for a newline inside a word. NAK marks a newline that can
+    # undergo field splitting inside a parameter expansion.
     #
     # This rationale lives OUTSIDE the awk source string on purpose: the
     # assembled program is passed as ONE argv element, which Linux caps at
     # 131,072 bytes (MAX_ARG_STRLEN), and everything inside the quotes counts
-    # (#988). The two notes on resolve_var() that used to open the program sit
-    # below it for the same reason, unchanged.
+    # (#988). The notes on variable resolution live here for the same reason.
     #
-    # Unresolvable cases all return tok UNCHANGED, which is exactly the
+    # Apart from a multiline expansion whose field boundaries are unknown,
+    # unresolvable cases return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
     # can only ever REPLACE a token with a value it actually proved, never
@@ -11929,18 +11917,7 @@ extract_write_targets() {
     # unquoted spelling of the identical command has always resolved and
     # allowed). resolve_var() is now the quote-aware entry point and
     # resolve_var_core() is the unchanged resolution itself.
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
-    function resolve_var(tok,   cand, res) {
-        if (substr(tok, 1, 1) == "$") return resolve_var_core(tok)
-        cand = dequote_expandable(tok)
-        if (cand == "" || substr(cand, 1, 1) != "$") return tok
-        res = resolve_var_core(cand)
-        # Nothing proved => return the ORIGINAL, quote-preserved token, i.e.
-        # byte-identical to the pre-repo#293 verdict for every shape this
-        # cannot resolve.
-        if (res == cand) return tok
-        return res
-    }
+    #
     # dequote_expandable() -- conservative ELIGIBILITY TEST, deliberately NOT a
     # quote parser (repo#293).
     #
@@ -11970,6 +11947,24 @@ extract_write_targets() {
     # variable holds `<main-checkout>/evil.sh` still DENIES (with the ordinary
     # `worktree-write-confinement` tag). This can only ever make an
     # unresolvable target resolvable -- it never relaxes a containment test.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    function resolve_var(tok,   cand, res, pos) {
+        if (index(tok, BRNL)) {
+            # A literal prefix only belongs to the first runtime field.
+            pos = index(tok, "${")
+            gsub(BRNL, sprintf("%c", 22), tok)
+            return pos ? substr(tok, pos) : AMBIG
+        }
+        if (substr(tok, 1, 1) == "$") return resolve_var_core(tok)
+        cand = dequote_expandable(tok)
+        if (cand == "" || substr(cand, 1, 1) != "$") return tok
+        res = resolve_var_core(cand)
+        # Nothing proved => return the ORIGINAL, quote-preserved token, i.e.
+        # byte-identical to the pre-repo#293 verdict for every shape this
+        # cannot resolve.
+        if (res == cand) return tok
+        return res
+    }
     function dequote_expandable(tok,   n, i, c, out, dq) {
         if (index(tok, SQ) > 0) return ""
         if (index(tok, "\\") > 0) return ""
@@ -12336,12 +12331,12 @@ extract_write_targets() {
     }
     # nlmask(s) -- #1209; rules and reasons: the block before this awk call.
     # q: open quote (A = ANSI-C); br: open braced expansions; d: subst_depth().
-    function nlmask(s,   C, o, n, i, c, e, p, d, x, q, br, bn, ws, by, hn, hd, ht, t, k, j, u, w, SQ, DQ, NL, ENQ, G) {
+    function nlmask(s,   C, o, n, i, c, e, p, d, x, q, br, start, multi, boundary, ws, by, hn, hd, ht, t, k, j, u, w, SQ, DQ, NL, ENQ) {
         if (index(s, "\n") == 0) return s
         SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); NL = sprintf("%c", 22)
-        ENQ = sprintf("%c", 5); G = sprintf("%c", 21)
+        ENQ = sprintf("%c", 5)
         n = split(s, C, ""); subst_depth(s, d, x)
-        o = ""; i = 1; p = ""; q = ""; br = 0; bn = 0; ws = 1; by = 0; hn = 0
+        i = 1; p = ""; q = ""; br = 0; ws = 1; by = 0; hn = 0
         while (i <= n) {
             if (by) {        # heredoc body line: data, and the state stays frozen
                 k = index(substr(s, i), "\n"); if (k == 0) k = n - i + 2
@@ -12351,7 +12346,7 @@ extract_write_targets() {
                     hn--; for (j = 1; j <= hn; j++) { hd[j] = hd[j + 1]; ht[j] = ht[j + 1] }
                     if (!hn) by = 0
                 }
-                o = o substr(s, i, k); i += k
+                i += k
                 continue
             }
             c = C[i]; e = C[i + 1]
@@ -12360,42 +12355,54 @@ extract_write_targets() {
                     if (q == SQ || q == "A") c = NL
                     else if (d[i] == 0) {
                         if (q == DQ) c = NL
-                        else if (br > 0) { c = " "; bn = 1 }
+                        else if (br > 0) c = BRNL
                         else if (hn > 0) by = 1
                     }
                 }
-                o = o c; i++; p = c; ws = 1
+                if (br) {
+                    if (c == "\n") boundary = 1
+                    else multi = 1
+                }
+                C[i++] = c; p = c; ws = 1
                 continue
             }
             if (c == ENQ) {         # ENQ H: a command from inside a substitution
-                if (e == "H") { q = ""; br = 0; bn = 0; hn = 0 }
-                o = o c e; i += 2; p = e; ws = 1
+                if (e == "H") { q = ""; br = 0; hn = 0 }
+                i += 2; p = e; ws = 1
                 continue
             }
             if (q != "" && !(q == DQ && d[i] > 0)) {        # inside a quoted word
-                if (c == "\\" && e != "" && e != "\n" && q != SQ) { o = o c e; i += 2; p = "\\"; continue }
-                if (c == q || (q == "A" && c == SQ)) q = ""
-                o = o c; i++; p = c
+                if (c == "\\" && e != "" && e != "\n" && q != SQ) { i += 2; p = "\\"; continue }
+                if (q == "A" ? c == SQ : c == q) q = ""
+                i++; p = c
                 continue
             }
-            if (d[i] > 0) { o = o c; i++; p = c; ws = 0; continue }
-            if (c == "\\" && e != "" && e != "\n") { o = o c e; i += 2; p = "\\"; ws = 0; continue }
-            if (c == SQ || c == DQ) { q = c; o = o c; i++; p = c; ws = 0; continue }
+            if (d[i] > 0) { i++; p = c; ws = 0; continue }
+            if (c == "\\" && e != "" && e != "\n") { i += 2; p = "\\"; ws = 0; continue }
+            if (c == SQ || c == DQ) { q = c; i++; p = c; ws = 0; continue }
             # A free dollar opens ANSI-C quoting or a braced expansion.
             if (c == "$" && (e == SQ || e == "{") && p != "$" && !bs_escaped(s, i)) {
-                if (e == SQ) q = "A"; else br++
-                o = o c e; i += 2; p = e; ws = 0
+                if (e == SQ) q = "A"
+                else if (++br == 1) { start = i; multi = 0; boundary = 0 }
+                i += 2; p = e; ws = 0
                 continue
             }
             if (c == "}" && br > 0) {
-                br--; k = bn; if (!br) bn = 0
-                o = o (k ? G : c); i++; p = c; ws = 0
+                # Reuse mask_ws markers so all views split at the same offsets.
+                # Leave independently segmented inner commands readable.
+                if (--br == 0 && multi && !boundary) {
+                    for (j = start; j < i; j++) {
+                        if (C[j] == " ") C[j] = sprintf("%c", 2)
+                        else if (C[j] == "\t") C[j] = sprintf("%c", 3)
+                    }
+                }
+                i++; p = c; ws = 0
                 continue
             }
             if (c == "#" && ws && !br) {        # a comment: its quotes are text
                 k = index(substr(s, i), "\n")
-                if (k == 0) { o = o substr(s, i); break }
-                o = o substr(s, i, k - 1); i += k - 1
+                if (k == 0) break
+                i += k - 1
                 continue
             }
             # `<<WORD`: the body follows the next real line break. A word this
@@ -12404,24 +12411,31 @@ extract_write_targets() {
                 j = i + 2; w = ""; t = 0
                 if (C[j] == "-") { t = 1; j++ }
                 while (C[j] == " " || C[j] == "\t") j++
+                k = j
                 while (C[j] ~ /^[^ \t\n;&|<>()]$/) {
                     if (C[j] == "\\" && C[j + 1] != "" && C[j + 1] != "\n") { w = w C[j + 1]; j += 2; continue }
                     if (C[j] == SQ || C[j] == DQ) {
                         for (u = j + 1; C[u] != C[j] && C[u] != "\n" && C[u] != ""; u++) {
-                            if (C[j] == DQ && C[u] == "\\") u++
+                            if (C[j] == DQ && C[u] == "\\" && (C[u + 1] ~ /^[$`\\]$/ || C[u + 1] == DQ)) u++
+                            w = w C[u]
                         }
-                        if (C[u] == C[j]) { w = w substr(s, j + 1, u - j - 1); j = u + 1; continue }
-                        j = u
+                        if (C[u] == C[j]) { j = u + 1; continue }
+                        j = u; w = ENQ ENQ; break
                     }
-                    w = ENQ ENQ; break
+                    e = C[j + 1]
+                    if (C[j] == "`" || (C[j] == "$" && (e == SQ || e == DQ || e == "(" || e == "{" || e == "["))) {
+                        w = ENQ ENQ; break
+                    }
+                    w = w C[j++]
                 }
-                hn++; hd[hn] = (w == "" ? ENQ ENQ : w); ht[hn] = t
-                o = o substr(s, i, j - i); i = j; p = "x"; ws = 0
+                hn++; hd[hn] = (j == k ? ENQ ENQ : w); ht[hn] = t
+                i = j; p = "x"; ws = 0
                 continue
             }
             ws = (c == " " || c == "\t" || c ~ /^[;&|()<>]$/)
-            o = o c; i++; p = c
+            i++; p = c
         }
+        for (i = 1; i <= n; i++) o = o C[i]
         return o
     }
     BEGIN {
@@ -12446,7 +12460,7 @@ extract_write_targets() {
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
-        NAKB = sprintf("%c", 21)   # #1209: dropped closing brace, see nlmask()
+        BRNL = sprintf("%c", 21)   # newline inside an unquoted expansion
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12710,8 +12724,7 @@ extract_write_targets() {
             wseg = substr(wsegs[i], stripped + 1)
             m = split(wseg, toks, /[ \t]+/)
             if (m < 1) continue
-            # #1209: NAK (the brace nlmask() dropped) never reaches a token.
-            for (j = 1; j <= m; j++) { toks[j] = unmask_ws(toks[j]); gsub(NAKB, "", toks[j]) }
+            for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
 
             # Quote-aware parallel tokenization (#4245, threaded whole-buffer
             # per #5157 above): mseg is byte-for-byte identical to wseg except

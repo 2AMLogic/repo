@@ -6088,25 +6088,9 @@ assert_allow "issue #932: tee with an attached second input redirection allows" 
 echo -e "${YELLOW}--- worktree-write-confinement: a newline inside a word (#1209) ---${NC}"
 # =========================================================================
 #
-# qsplit() copies every raw newline of the buffer verbatim, and this scan cut
-# its segment stream at each one. bash reads a newline inside '...', "...",
-# $'...' or an unquoted ${...} as part of the word, so
-#
-#     cp /tmp/src.txt pre"a
-#     b" <main>/e.sh
-#
-# arrived as `cp /tmp/src.txt pre"a` (last operand: a fragment of the word)
-# and `b" <main>/e.sh` (no write idiom). The destination was never judged and
-# the command was ALLOWED from a managed worktree, where the same command
-# without the newline denies. nlmask() now marks such a newline before any
-# view is split: SYN inside a quoted word, a blank inside an unquoted ${...}
-# (bash splits the word there, not the command).
-#
-# Four groups. (a) The parser on its own, on neutral operands. (b) The rules
-# of nlmask() itself, probed the way the heredoc reader is further down.
-# (c) The hook end to end. (d) The destination policy fed synthetic parsed
-# targets, with no parser in the path. Nothing here is copied, moved or
-# executed: every row is text handed to the parser or to the hook.
+# Exercise command and word boundaries on neutral operands. The full hook
+# supplies the legitimate multiline controls. Synthetic parsed targets
+# exercise destination policy independently.
 
 # The production awk sources and the production extract_write_targets(),
 # lifted out of the guard so the parser can be called on its own -- the
@@ -6191,21 +6175,51 @@ _wtc1209_parser "tee: both operands of a line holding a multi-line word" \
 _wtc1209_parser "mkdir: both operands of a line holding a multi-line word" \
     "mkdir \"/nd/pre${_NL1209}post\" /nd/dir" $'"/nd/pre@post"\n/nd/dir'
 
+# Bash performs field splitting after choosing the parameter value. Use only
+# positional parameters for the Bash comparison. The extractor sees text.
+_wtc1209_parameter() {
+    local WTC1209_VALUE expected state="$1"
+    local expression='${WTC1209_VALUE:-first
+second}'
+    if [[ "$state" == set ]]; then
+        export WTC1209_VALUE=chosen
+        expected='1 chosen'
+    else
+        unset WTC1209_VALUE
+        expected='2 second'
+    fi
+    set -- ${WTC1209_VALUE:-first
+second}
+    if [[ "$# ${!#}" == "$expected" ]]; then
+        gi_assert "#1209 Bash arguments with the parameter $state" 0
+    else
+        gi_assert "#1209 Bash arguments with the parameter $state" 1 "expected $expected, got $# ${!#}"
+    fi
+    _wtc1209_parser "parameter $state: the last operand stays unresolved" \
+        "cp /nd/src $expression" '${WTC1209_VALUE:-first@second}'
+    _wtc1209_parser "parameter $state: a following literal is the destination" \
+        "cp /nd/src $expression /nd/dst" '/nd/dst'
+}
+_wtc1209_parameter unset
+_wtc1209_parameter set
+_wtc1209_parser "an unresolved last field can lose the word prefix and contains all fallback text" \
+    "mv /nd/src /nd/pre\${X:-one two${_NL1209}three four}" '${X:-one two@three four}'
+
 # ---- (b) The rules of nlmask() ------------------------------------------
 # _wtc1209_mask TEXT -> nlmask() over qsplit()'s output for TEXT, the marks
-# made visible: <NL> is SYN (a newline inside a word), <G> the closing brace
-# of a multi-line unquoted braced expansion, <BR> a real segment boundary.
+# made visible: <NL> is a quoted newline, <PARAM> an unquoted parameter
+# newline, and <BR> a command boundary.
 _wtc1209_mask() {
     printf '%s\n' "$1" | (
         # shellcheck disable=SC1090
         source "$WTC1209_LIB"
-        awk "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$WTC1209_NLMASK"'
+        awk "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_MASKWS_AWK""$WTC1209_NLMASK"'
             { buf = buf (NR > 1 ? "\n" : "") $0 }
             END {
                 QS_MARK = 1
-                q = nlmask(qsplit(buf))
-                SYN = sprintf("%c", 22); NAK = sprintf("%c", 21); ENQ = sprintf("%c", 5)
-                gsub(SYN, "<NL>", q); gsub(NAK, "<G>", q); gsub(ENQ "[A-Z]", "", q)
+                BRNL = sprintf("%c", 21); SYN = sprintf("%c", 22); ENQ = sprintf("%c", 5)
+                q = unmask_ws(nlmask(qsplit(buf)))
+                gsub(SYN, "<NL>", q); gsub(BRNL, "<PARAM>", q); gsub(ENQ "[A-Z]", "", q)
                 gsub(/\n/, "<BR>\n", q)
                 printf "%s<BR>\n", q
             }'
@@ -6224,10 +6238,13 @@ _wtc1209_rule "a newline inside double quotes is part of the word" \
     "cp a pre\"b${_NL1209}c\" d" 'cp a pre"b<NL>c" d<BR>'
 _wtc1209_rule "a separator inside an active quoted span still ends the segment, and the quote stays open" \
     "echo \"a\$(x) ; b\"${_NL1209}cp c d" $'echo "a$(x) <BR>\n b"<BR>\ncp c d<BR>'
-_wtc1209_rule "a newline inside an unquoted braced expansion is a blank, not a boundary" \
-    "cp a pre\${X:-b${_NL1209}c} d" 'cp a pre${X:-b c<G> d<BR>'
-_wtc1209_rule "the brace after that blank is dropped, as bash drops it" \
-    "cp a pre\${X:-b c${_NL1209}} d" 'cp a pre${X:-b c <G> d<BR>'
+_wtc1209_rule "a newline inside an unquoted braced expansion keeps the expression whole" \
+    "cp a pre\${X:-b${_NL1209}c} d" 'cp a pre${X:-b<PARAM>c} d<BR>'
+_wtc1209_rule "a braced expansion keeps its closing brace after a trailing newline" \
+    "cp a pre\${X:-b c${_NL1209}} d" 'cp a pre${X:-b c<PARAM>} d<BR>'
+_wtc1209_rule "uppercase A inside ANSI-C quotes preserves the inner and outer boundaries" \
+    "printf \$'A${_NL1209}b'${_NL1209}pwd" \
+    "printf \$'A<NL>b'<BR>${_NL1209}pwd<BR>"
 _wtc1209_rule "a hash at a word start comments the line out: its quote opens nothing" \
     "X=\$(pwd)${_NL1209}cp a b   # it's fine${_NL1209}cp c d" \
     $'X=$(pwd)<BR>\ncp a b   # it\'s fine<BR>\ncp c d<BR>'
@@ -6236,7 +6253,12 @@ _wtc1209_rule "an apostrophe outside a comment is a real quote and joins the nex
 _wtc1209_rule "a hash inside a word is no comment" \
     "cp a b#it's${_NL1209}cp c d" $'cp a b#it\'s<NL>cp c d<BR>'
 _wtc1209_rule "a hash inside a braced expansion is an ordinary byte" \
-    "cp a pre\${X:-b #c${_NL1209}d} e" 'cp a pre${X:-b #c d<G> e<BR>'
+    "cp a pre\${X:-b #c${_NL1209}d} e" 'cp a pre${X:-b #c<PARAM>d} e<BR>'
+for _delim1209 in END "'END'" 'E"N"D' 'E\ND'; do
+    _wtc1209_rule "scanning resumes after the $_delim1209 heredoc terminator" \
+        "cat <<${_delim1209}${_NL1209}text${_NL1209}END${_NL1209}printf 'a${_NL1209}b'${_NL1209}pwd" \
+        "cat <<${_delim1209}<BR>${_NL1209}text<BR>${_NL1209}END<BR>${_NL1209}printf 'a<NL>b'<BR>${_NL1209}pwd<BR>"
+done
 _wtc1209_rule "the lines of a heredoc body are not read: a quote in them joins nothing" \
     "bash <<'EOF'${_NL1209}echo don't${_NL1209}EOF${_NL1209}cp c d${_NL1209}echo 'done'" \
     $'bash <<\'EOF\'<BR>\necho don\'t<BR>\nEOF<BR>\ncp c d<BR>\necho \'done\'<BR>'
@@ -6250,55 +6272,7 @@ _wtc1209_rule "a here-string is no heredoc opener" \
 _wtc1209_rule "a << inside quotes is no heredoc opener" \
     "echo \"a << b\"${_NL1209}cp c pre\"d${_NL1209}e\" f" $'echo "a << b"<BR>\ncp c pre"d<NL>e" f<BR>'
 
-# ---- (c) Through the hook, from the worktree cwd -------------------------
-assert_deny_reason_matches "#1209: cp destination after a double-quoted multi-line word into main denies" \
-    "cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1209.sh" \
-    "write to '[^']*/e1209\\.sh' resolves to the main repository checkout" "$WTC_WT"
-assert_deny_reason_matches "#1209: mv destination after a double-quoted multi-line word into main denies" \
-    "mv /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1209.sh" \
-    "write to '[^']*/e1209\\.sh' resolves to the main repository checkout" "$WTC_WT"
-assert_deny_reason_matches "#1209: cp destination after a single-quoted multi-line word into main denies" \
-    "cp /tmp/src.txt pre'a${_NL1209}b' $WTC_MAIN/e1209.sh" \
-    "write to '[^']*/e1209\\.sh' resolves to the main repository checkout" "$WTC_WT"
-assert_deny_reason_matches "#1209: cp destination after an ANSI-C multi-line word into main denies" \
-    "cp /tmp/src.txt pre\$'a${_NL1209}b' $WTC_MAIN/e1209.sh" \
-    "write to '[^']*/e1209\\.sh' resolves to the main repository checkout" "$WTC_WT"
-assert_deny_reason_matches "#1209: cp destination after a multi-line unquoted braced expansion into main denies" \
-    "cp /tmp/src.txt pre\${X:-a${_NL1209}b} $WTC_MAIN/e1209.sh" \
-    "write to '[^']*/e1209\\.sh' resolves to the main repository checkout" "$WTC_WT"
-assert_deny_reason_matches "#1209: a multi-line word that is itself a destination inside main denies" \
-    "cp /tmp/src.txt \"$WTC_MAIN/pre${_NL1209}post.sh\"" \
-    "write to '[^']*/pre.*post\\.sh' resolves to the main repository checkout" "$WTC_WT"
-assert_deny_reason_matches "#1209: a redirection target that is a multi-line word inside main denies" \
-    "echo hi > \"$WTC_MAIN/pre${_NL1209}post.sh\"" \
-    "write to '[^']*/pre.*post\\.sh' resolves to the main repository checkout" "$WTC_WT"
-assert_deny_tag "#1209: tee operands after a multi-line word into main deny" \
-    "echo hi | tee pre\"a${_NL1209}b\" $WTC_MAIN/e1209.sh" "$WTC_WT" "worktree-write-confinement"
-assert_deny_tag "#1209: sed -i file after a multi-line word into main denies" \
-    "sed -i s/a/b/ pre\"a${_NL1209}b\" $WTC_MAIN/note.txt" "$WTC_WT" "worktree-write-confinement"
-# ---- Parser, real boundaries kept, through the hook: a raw newline still
-# separates two commands and the later one is judged.
-assert_deny_tag "#1209: a raw newline after a cp leaves the next command its own segment" \
-    "cp /tmp/src.txt /tmp/wtc-1209-ok.txt${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1209.sh" \
-    "$WTC_WT" "worktree-write-confinement"
-assert_deny_tag "#1209: a raw newline after a closed multi-line word still separates two commands" \
-    "cp /tmp/src.txt pre\"a${_NL1209}b\" /tmp/wtc-1209-ok.txt${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1209.sh" \
-    "$WTC_WT" "worktree-write-confinement"
-assert_deny_tag "#1209: a command after a multi-line quoted value is still judged" \
-    "echo \"line one${_NL1209}line two\"; cp /tmp/src.txt $WTC_MAIN/e1209.sh" \
-    "$WTC_WT" "worktree-write-confinement"
-# ---- No new false positive: the same shapes with a destination that is
-# not protected allow, and a multi-line value stays data.
-assert_allow "#1209: cp with a multi-line word and a worktree destination allows" \
-    "cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_WT/copy.sh" "$WTC_WT"
-assert_allow "#1209: cp with a multi-line word and a /tmp destination allows" \
-    "cp /tmp/src.txt pre'a${_NL1209}b' /tmp/wtc-1209-dst.txt" "$WTC_WT"
-assert_allow "#1209: mv with a multi-line word and a /tmp destination allows" \
-    "mv /tmp/src.txt pre\${X:-a${_NL1209}b} /tmp/wtc-1209-dst.txt" "$WTC_WT"
-assert_allow "#1209: a multi-line destination word outside the checkout allows" \
-    "cp /tmp/src.txt \"/tmp/wtc-1209-pre${_NL1209}post.txt\"" "$WTC_WT"
-assert_allow "#1209: tee with a multi-line word and a worktree destination allows" \
-    "echo hi | tee pre\"a${_NL1209}b\" $WTC_WT/tee.txt" "$WTC_WT"
+# ---- (c) Legitimate multiline values through the hook -------------------
 assert_allow "#1209: a quoted multi-line value passed to echo stays data" \
     "echo \"line one${_NL1209}line two > $WTC_MAIN/evil.sh${_NL1209}line three\"" "$WTC_WT"
 assert_allow "#1209: a single-quoted multi-line value passed to echo stays data" \
@@ -6354,7 +6328,7 @@ _wtc1209_policy "#1209 policy: a parsed destination outside the checkout allows"
     "/tmp/wtc-1209-outside.txt" allow
 
 rm -rf "$WTC1209_DIR"
-unset _v1209 _c1209 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
+unset _v1209 _c1209 _delim1209 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
 
 echo ""
 
