@@ -150,8 +150,11 @@ for field in '"version"' '"commit"' '"layout_version"'; do
     if [[ "$META_BODY" == *"$field"* ]]; then ok "tracked metadata carries $field"; else no "tracked metadata carries $field"; C5_OK=false; fi
 done
 # repo#1144: the install gained .claude/skills/repo/references/, which an old
-# resync never creates, so the copy layout must be past 2 (the old script then
-# stops at the layout warning and names the installer re-run).
+# resync never creates, so the copy layout must be past 2. That old resync still
+# writes and still reports success (it warns on a layout mismatch and keeps
+# going, by design); the bump is what makes /repo:update-tools compare
+# layout_version before trusting a resync exit code and select the installer
+# re-run instead.
 if [[ "$META_BODY" =~ \"layout_version\":[[:space:]]*([0-9]+) ]] && (( BASH_REMATCH[1] >= 3 )); then
     ok "copy layout_version is >= 3 (references/ destination, repo#1144)"
 else
