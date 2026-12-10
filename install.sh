@@ -767,7 +767,7 @@ linked_foreign_files() {
     f="${f#./}"
     if [[ -d "$dir/$f" && ! -L "$dir/$f" ]]; then
       case "$rel/$f" in
-        .claude/skills/repo/hooks|.claude/skills/repo/scripts|.claude/skills/repo/logs|.claude/skills/repo/logs/*|"$CODEX_SKILL_REL/references") continue ;;
+        .claude/skills/repo/hooks|.claude/skills/repo/scripts|.claude/skills/repo/logs|.claude/skills/repo/logs/*|.claude/skills/repo/references|"$CODEX_SKILL_REL/references") continue ;;
       esac
     elif [[ -f "$dir/$f" || -L "$dir/$f" ]]; then
       if retired_historical_source_rel "$rel/$f" >/dev/null; then
@@ -780,12 +780,14 @@ linked_foreign_files() {
         .claude/skills/repo)
           case "$f" in
             SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
+            references/*.md)
+              [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/skills/repo/references/${f#references/}" ]] && continue ;;
           esac ;;
         "$CODEX_SKILL_REL")
           case "$f" in
             SKILL.md|install-metadata.json) continue ;;
             references/*.md)
-              [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/commands/repo/${f#references/}" ]] && continue ;;
+              [[ "${f#references/}" != */* && ( -f "$SOURCE_ROOT/commands/repo/${f#references/}" || -f "$SOURCE_ROOT/skills/repo/references/${f#references/}" ) ]] && continue ;;
           esac ;;
         "$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*)
           [[ "$f" == SKILL.md ]] && continue ;;
@@ -1846,6 +1848,16 @@ mkdir -p "$TARGET/.claude/skills/repo"
 install_file "$SOURCE_ROOT/skills/repo/SKILL.md" "$TARGET/.claude/skills/repo/SKILL.md" ".claude/skills/repo/SKILL.md"
 success_installed ".claude/skills/repo/SKILL.md"
 
+# 1b. Shared reference guides (skills/repo/references/*.md). Command and skill
+# bodies point at these paths, so they must ship with the skill, on both
+# runtimes' surfaces (the Codex copy is written in step 3f).
+mkdir -p "$TARGET/.claude/skills/repo/references"
+for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+  _ref_name="$(basename "$_ref")"
+  install_file "$_ref" "$TARGET/.claude/skills/repo/references/$_ref_name" "skills/repo/references/$_ref_name"
+  success_installed ".claude/skills/repo/references/$_ref_name"
+done
+
 # 2. Command files
 # The count reported below is what was actually WRITTEN, not what was selected:
 # a command pinned as repo-owned (C10) is deliberately left alone, and rolling
@@ -2122,6 +2134,22 @@ else
   fi
 
   CODEX_INSTALLED=true
+
+  # Shared reference guides, same payload as the Claude surface (rendered, never
+  # symlinked: the Codex copy is generated like SKILL.md).
+  mkdir -p "$TARGET/$CODEX_REFERENCES_REL"
+  _ref_count=0
+  for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    _ref_name="$(basename "$_ref")"
+    if resync_ignore_is_pinned "$CODEX_REFERENCES_REL/$_ref_name"; then
+      info "Pinned (repo-owned, left alone): $CODEX_REFERENCES_REL/$_ref_name"
+    else
+      render <"$_ref" >"$TARGET/$CODEX_REFERENCES_REL/$_ref_name"
+      assert_no_placeholders "$TARGET/$CODEX_REFERENCES_REL/$_ref_name" "$CODEX_REFERENCES_REL/$_ref_name"
+      _ref_count=$((_ref_count + 1))
+    fi
+  done
+  success "Installed $_ref_count reference guides into $CODEX_REFERENCES_REL/"
 
   # Per-command skills (repo#676): each selected command is also its own
   # `repo-<verb>` skill so Codex lists the verbs individually. Generated (never

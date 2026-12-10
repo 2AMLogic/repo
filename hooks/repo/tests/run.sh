@@ -502,6 +502,11 @@ add_suite "test-resync-ignore.sh" \
     "bash" 54 "C10 repo-owned pins" \
     "-- repo-owned pins / resync-ignore, C10 (delegated suite) --"
 
+add_suite "test-install-references.sh" \
+    "$REPO_TOP/commands/repo/tests/test-install-references.sh" \
+    "bash" 4 "shared reference guides ship" \
+    "-- shared reference guides ship to consumers (delegated suite) --"
+
 add_suite "test-installer-contract.sh" \
     "$REPO_TOP/commands/repo/tests/test-installer-contract.sh" \
     "bash" 40 "contract conformance" \
