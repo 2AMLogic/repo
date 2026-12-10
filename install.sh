@@ -73,6 +73,9 @@
 
 set -euo pipefail
 
+# An exported CDPATH redirects each relative `cd` below to a same-named directory on that path and echoes it into the capture (repo#926).
+unset CDPATH
+
 trap 'echo ""; echo -e "\033[0;34mℹ Installation cancelled\033[0m"; exit 130' SIGINT
 trap 'exit 143' SIGTERM
 
