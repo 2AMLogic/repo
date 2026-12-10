@@ -402,6 +402,11 @@ add_suite "test-guard-destructive-reason-assert.sh" \
     "bash" 1 "reason-match assertion helpers" \
     "-- test-guard-destructive-reason-assert.sh (delegated suite) --"
 
+add_suite "test-no-pipe-grep-q.sh" \
+    "$TESTS_DIR/test-no-pipe-grep-q.sh" \
+    "bash" 1 "no quiet-grep pipe in suite code" \
+    "-- no quiet-grep pipe in suite code (delegated suite) --"
+
 add_suite "test-session-start-handoff.sh" \
     "$TESTS_DIR/test-session-start-handoff.sh" \
     "bash" 20 "handoff hook" \

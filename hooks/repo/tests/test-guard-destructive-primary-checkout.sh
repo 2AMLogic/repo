@@ -184,8 +184,10 @@ PC_REPO=$(make_wt_repo_linked)
 
 # Quadratic-cost regression check: 100 KB single-line substitution body took ~26s
 # pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
-# under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
-# regression without flaking under CI load.
+# under both gawk and mawk) vs ~0.35s linear. A 20s cap leaves headroom over the
+# 3.8-10s an unchanged guard has taken on the loaded macOS CI runner (repo#1281;
+# the 10s end is the old cap killing the hook, a floor) and still sits under the
+# ~26s quadratic time, so a quadratic regression keeps failing.
 # Use a monotonic deadline and reap the whole hook pipeline on timeout. The
 # elapsed time and decision are included for both outcomes in the CI log.
 TOTAL=$((TOTAL + 1))
@@ -199,7 +201,7 @@ import time
 
 command = 'echo "$(' + 'a' * 102400 + ')"; git commit -m z'
 payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": sys.argv[2]}).encode()
-limit = 10
+limit = 20
 timed_out = False
 start = time.monotonic()
 with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -222,9 +224,9 @@ print(f"elapsed={elapsed:.3f}s, decision={decision}, timed_out={timed_out}, exit
 sys.exit(0 if hook.returncode == 0 and decision == "deny" and not timed_out and elapsed <= limit else 1)
 PYTHON
 ); then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 20s (#16138): $_pc_100k_result"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138): $_pc_100k_result"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 20s (#16138): $_pc_100k_result"
 fi
 if [[ "${1:-}" == --timing-only ]]; then
     rm -rf "$PC_REPO" "$PC_REGISTRY_DIR"
@@ -685,6 +687,115 @@ for _pcm_probe in "cd $PC_MISS; git commit -m z:primary-checkout-mutation:commit
     rm -f "$_pcm_dl"
 done
 unset _pcm_probe _pcm_cmd _pcm_want _pcm_dl
+
+# --- repo#1137: a cd to a directory the shell cannot enter ---
+# bash needs the search permission to enter a directory, so one that is there
+# without it (mode 000, 444 or 666) fails the cd the way one that is not there
+# does, and the shell stays where it was. The lookup asked only `test -d`,
+# which passes such a directory, so the tracker adopted the operand and the
+# commit after `;`, a newline or `||` was judged in the named directory and
+# dropped: from the primary checkout it committed on main. The directory a cd
+# ends at is now asked for the search permission too (`test -x`). A `..` is
+# still stepped over such a directory, as bash steps over it (bash asks only
+# that the component be a directory), and the commit after it is judged in the
+# directory that step lands in -- the record used to carry the literal
+# `X/..`, which cannot be looked up on disk, and was dropped as well. Skipped
+# as root, which enters any directory there is.
+if [[ "$(id -u)" != "0" ]]; then
+    PC_NE=$(mktemp -d 2>/dev/null || mktemp -d -t repo-pcm-ne)
+    PC_NE=$(cd "$PC_NE" && pwd -P)
+    mkdir "$PC_NE/m000" "$PC_NE/m444" "$PC_NE/m666" "$PC_NE/m111" "$PC_NE/m755" \
+        "$PC_REPO/noperm-1137" "$PC_WT/noperm-1137"
+    chmod 000 "$PC_NE/m000" "$PC_REPO/noperm-1137" "$PC_WT/noperm-1137"
+    chmod 444 "$PC_NE/m444"
+    chmod 666 "$PC_NE/m666"
+    chmod 111 "$PC_NE/m111"
+    chmod 755 "$PC_NE/m755"
+    PC_NE000="$PC_NE/m000"
+    for _pcm_op in ';' '||'; do
+        pcm_missing_deny "cd <mode 000> $_pcm_op commit from the primary cwd is denied" \
+            "cd $PC_NE000 $_pcm_op git commit -m z" "git commit"
+    done
+    unset _pcm_op
+    pcm_missing_deny "newline-separated: cd <mode 000>, then a commit on the next line, is denied" \
+        "cd $PC_NE000${PC_NL}git commit -m z" "git commit"
+    pcm_missing_deny "cd <mode 666>; commit from the primary cwd is denied" \
+        "cd $PC_NE/m666; git commit -m z" "git commit"
+    pcm_missing_deny "cd <mode 444>; commit from the primary cwd is denied" \
+        "cd $PC_NE/m444; git commit -m z" "git commit"
+    pcm_missing_deny "quoted: cd \"<mode 000>\"; commit from the primary cwd is denied" \
+        "cd \"$PC_NE000\"; git commit -m z" "git commit"
+    pcm_missing_deny "a silenced cd to <mode 000> is still a failed cd" \
+        "cd $PC_NE000 2>/dev/null; git commit -m z" "git commit"
+    pcm_missing_deny "switch after a cd to <mode 000> is denied" "cd $PC_NE000; git switch other" "git switch"
+    pcm_missing_deny "checkout -b after a cd to <mode 000> is denied" "cd $PC_NE000; git checkout -b x" "git checkout"
+    pcm_missing_deny "gh pr checkout after a cd to <mode 000> is denied" "cd $PC_NE000; gh pr checkout 7" "gh pr checkout"
+    # The shell stays in the last directory a cd DID reach.
+    assert_deny_env "cd <primary>; cd <mode 000> then commit from a worktree cwd is denied" "$AGENT" \
+        "cd $PC_REPO; cd $PC_NE000; git commit -m z" "$PC_WT"
+    assert_deny_env "cd <primary> && cd <mode 000>; commit from a worktree cwd is denied" "$AGENT" \
+        "cd $PC_REPO && cd $PC_NE000; git commit -m z" "$PC_WT"
+    # A `..` is stepped over a directory without the search permission, as
+    # bash steps over it: the cd lands in that directory's parent, and the
+    # commit after it is judged there.
+    assert_deny_env "a parent step over the primary's <mode 000> directory lands in the primary" "$AGENT" \
+        "cd $PC_REPO/noperm-1137/..; git commit -m z" "$PC_WT/src"
+    assert_deny_env "a parent step over a <mode 000> directory and on into a sibling of it lands there" "$AGENT" \
+        "cd $PC_REPO/noperm-1137/../.loom; git commit -m z" "$PC_WT/src"
+    pcm_missing_deny "a parent step that ends in a directory without the search permission is a failed cd" \
+        "cd $PC_REPO/noperm-1137/../noperm-1137; git commit -m z" "git commit"
+    assert_allow_env "a parent step over a worktree's <mode 000> directory lands in the worktree" "$AGENT" \
+        "cd $PC_WT/noperm-1137/..; git commit -m z" "$PC_REPO"
+    assert_allow_env "a parent step over a <mode 000> directory outside the repository is allowed" "$AGENT" \
+        "cd $PC_NE000/..; git commit -m z" "$PC_REPO"
+    # What follows a parent step is joined onto the directory it landed in.
+    assert_allow_env "an absolute cd after a parent step replaces the directory it landed in" "$AGENT" \
+        "cd $PC_REPO/noperm-1137/..; cd $PC_WT; git commit -m z" "$PC_WT/src"
+    assert_allow_env "a relative cd after a parent step is joined onto the directory it landed in" "$AGENT" \
+        "cd $PC_REPO/noperm-1137/..; cd .loom/worktrees/issue-1; git commit -m z" "$PC_WT/src"
+    # The same shapes stay allowed inside a worktree: the commit lands there.
+    assert_allow_env "cd <mode 000>; commit from a worktree cwd is allowed" "$AGENT" \
+        "cd $PC_NE000; git commit -m z" "$PC_WT"
+    assert_allow_env "cd <mode 000> || commit from a worktree cwd is allowed" "$AGENT" \
+        "cd $PC_NE000 || git commit -m z" "$PC_WT"
+    assert_allow_env "newline-separated: cd <mode 000>, then a commit from a worktree cwd is allowed" "$AGENT" \
+        "cd $PC_NE000${PC_NL}git commit -m z" "$PC_WT"
+    assert_allow_env "the worktree a cd reached survives a cd to <mode 000>" "$AGENT" \
+        "cd $PC_WT; cd $PC_NE000; git commit -m z" "$PC_REPO"
+    # The && list joined to a failed cd never runs.
+    assert_allow_env "control: cd <mode 000> && commit from the primary cwd is allowed" "$AGENT" \
+        "cd $PC_NE000 && git commit -m z" "$PC_REPO"
+    # Controls: bash enters a directory that has the search permission, so the
+    # cd moves the commit out of the primary.
+    assert_allow_env "control: cd <mode 111>; commit from the primary cwd is allowed" "$AGENT" \
+        "cd $PC_NE/m111; git commit -m z" "$PC_REPO"
+    assert_allow_env "control: cd <mode 755>; commit from the primary cwd is allowed" "$AGENT" \
+        "cd $PC_NE/m755; git commit -m z" "$PC_REPO"
+    # Each deny is this rule's: the decision log carries its tag.
+    for _pcm_probe in "cd $PC_NE000; git commit -m z:primary-checkout-mutation:commit" \
+                      "cd $PC_NE000; git switch other:primary-checkout-mutation:switch"; do
+        _pcm_cmd="${_pcm_probe%%:*}"
+        _pcm_want="${_pcm_probe#*:}"
+        _pcm_dl="$(mktemp)"
+        pc_run "$_pcm_cmd" "$PC_REPO" "$AGENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_pcm_dl"
+        TOTAL=$((TOTAL + 1))
+        if pc_matches deny && [[ "$(tail -1 "$_pcm_dl" | jq -r '.pattern')" == "$_pcm_want" ]]; then
+            PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_pcm_cmd denies with tag $_pcm_want"
+        else
+            FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_pcm_cmd denies with tag $_pcm_want"
+            echo "       Record: $(cat "$_pcm_dl" 2>/dev/null)"
+        fi
+        rm -f "$_pcm_dl"
+    done
+    unset _pcm_probe _pcm_cmd _pcm_want _pcm_dl
+    chmod 755 "$PC_NE/m000" "$PC_NE/m444" "$PC_NE/m666" "$PC_NE/m111" \
+        "$PC_REPO/noperm-1137" "$PC_WT/noperm-1137"
+    rmdir "$PC_REPO/noperm-1137" "$PC_WT/noperm-1137"
+    rm -rf "$PC_NE"
+    unset PC_NE PC_NE000
+else
+    echo -e "  ${YELLOW}SKIP${NC}: repo#1137 (a cd to a directory without the search permission) -- root enters any directory"
+fi
 
 # --- #15523 gap 2: a `cd` that is not a cd of the line ---
 # The cwd was one scalar threaded through every segment of every line, so a
