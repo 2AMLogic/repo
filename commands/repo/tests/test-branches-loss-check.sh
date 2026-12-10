@@ -150,7 +150,7 @@ classify() {
     # -- 5b arm 3: patch-id equivalence. Proven only when the output is non-empty
     #    and EVERY line is '-'. One '+' means a patch that is not in <default>.
     if cherry=$(git -C "$REPO" cherry "$DEFAULT" "$branch" 2>/dev/null); then
-        if [[ -n "$cherry" ]] && ! printf '%s\n' "$cherry" | grep -q '^+'; then
+        if [[ -n "$cherry" ]] && ! grep -q '^+' <<< "$cherry"; then
             echo "SAFE|landed (squash), patch-id equivalent (git cherry)"; return
         fi
     fi
