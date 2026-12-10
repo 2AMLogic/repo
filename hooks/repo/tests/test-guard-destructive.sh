@@ -3388,6 +3388,54 @@ assert_deny "#317 safety: unquoted heredoc delimiter (\$(cat <<EOF ... EOF)) sti
 assert_deny "#317 safety: a real command chained after the heredoc inside \$(...) still denies" \
     "$(printf 'gh pr comment 315 --body "$(cat <<'"'"'EOF'"'"'\nharmless prose\nEOF\n%s\n)"' "$_HD_DANGER")"
 
+# --- #1234: a `case WORD in PATTERN) ` head before `cat`, closed by a
+# `;; esac)` line, is the same inert print as the plain shape. The head and
+# the tail are accepted only as a pair.
+_HD_NL=$'\n'
+_HD_Q="'EOF'"
+# _hd_case <head through `cat <<'EOF'`> <body line> <text before the `)`>
+_hd_case() {
+    printf '%s' "gh pr comment 1 --body \"\$($1${_HD_NL}$2${_HD_NL}EOF${_HD_NL}$3)\""
+}
+_HD_CASEHEAD="case \$f in a) cat <<$_HD_Q"
+
+assert_allow "#1234: case head + ';; esac)' tail, catastrophic line in the body, is allowed" \
+    "f=a; $(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ';; esac')"
+assert_allow "#1234: braced scrutinee and a|b pattern are allowed" \
+    "$(_hd_case "case \${f} in a|b) cat <<$_HD_Q" "$_HD_FORCE" ';;esac')"
+assert_allow "#1234: '*' pattern is allowed" \
+    "$(_hd_case "case x in *) cat <<$_HD_Q" "$_HD_DANGER" ';; esac')"
+assert_allow "#1234: the plain no-case control still allows" \
+    "$(printf 'gh pr comment 1 --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)"' "$_HD_FORCE")"
+
+# A command after the terminator on its line keeps its verdict (repo#913).
+assert_deny "#1234 safety (repo#913): ';; esac; <danger>)' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "harmless prose" ";; esac; $_HD_FORCE")"
+assert_deny "#1234 safety (repo#913): ';; esac | sh)' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ';; esac | sh')"
+# A scrutinee that is a command substitution keeps its verdict.
+assert_deny "#1234 safety: 'case \$(<danger>) in' scrutinee still denies" \
+    "$(_hd_case "case \$($_HD_FORCE) in a) cat <<$_HD_Q" "harmless prose" ';; esac')"
+assert_deny "#1234 safety: 'case \$(true) in' scrutinee with a danger body still denies" \
+    "$(_hd_case "case \$(true) in a) cat <<$_HD_Q" "$_HD_FORCE" ';; esac')"
+# A body piped into a shell keeps its verdict (repo#1021), plain and case-wrapped.
+assert_deny "#1234 safety (repo#1021): cat <<'EOF' | sh still denies" \
+    "$(printf 'cat <<'"'"'EOF'"'"' | sh\n%s\nEOF' "$_HD_FORCE")"
+assert_deny "#1234 safety (repo#1021): case-wrapped cat <<'EOF' | sh still denies" \
+    "$(printf 'case $f in a) cat <<'"'"'EOF'"'"' | sh\n%s\nEOF\n;; esac' "$_HD_FORCE")"
+# Head without the tail, and tail without the head, mask nothing.
+assert_deny "#1234 safety: case head with a plain ')' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" '')"
+assert_deny "#1234 safety: plain head with a ';; esac)' tail still denies" \
+    "$(_hd_case "cat <<$_HD_Q" "$_HD_FORCE" ';; esac')"
+assert_deny "#1234 safety: case head with a second arm in the tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ";; b) $_HD_FORCE;; esac")"
+# Unquoted delimiter and a \$( in the body still deny under a case head.
+assert_deny "#1234 safety: case head with an unquoted delimiter still denies" \
+    "$(_hd_case "case \$f in a) cat <<EOF" "$_HD_FORCE" ';; esac')"
+assert_deny "#1234 safety: case head with a \$( in the body still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "\$($_HD_FORCE)" ';; esac')"
+
 echo ""
 
 # =========================================================================
@@ -4973,6 +5021,61 @@ assert_deny_tag 'write-confinement (#293/#582): $(mktemp -d) target rebound afte
     "cd $WTC_WT
 tmp=\$(mktemp -d); tmp=\"\$(pwd)\"; cp rtl/generated.v \"\$tmp/\"" "$WTC_WT" \
     "worktree-write-confinement-unresolved-var"
+
+# ---- #1152: a backslash-escaped `;` / `&` / `|` is read as a command boundary
+# ---- at substitution depth 0, so literal separator text that names a
+# ---- main-checkout path denies a command that writes nothing. The reading is
+# ---- RETAINED -- one qsplit() serves every scanner that loads it, and
+# ---- ml_segment() behind the force-op, lifecycle and rm-scope parsers reads
+# ---- the byte the same way -- so these cases record it rather than fix it.
+# ---- The comment at the outer split in extract_write_targets() says why. ----
+#
+# bash reads the escaped byte as literal text, so each escaped command below
+# is ONE echo. qsplit() still starts a segment at the byte, and the text after
+# it reaches the write scan as a phantom `touch` aimed at the main checkout:
+# a false deny, under the ordinary worktree-write-confinement tag. The quoted
+# spelling of the same text is one inert argument to bash and to the scan
+# alike, so it allows.
+#
+# Each command is built once and used twice: the guard judges the string
+# (verdict AND tag -- assert_deny alone cannot tell the containment deny from
+# the unresolved-variable backstop), then bash RUNS it in the disposable
+# worktree. These six commands are the exception in this file: they also
+# execute -- with the sentinel path spelled out, so a wrong claim about what
+# bash does fails an assertion here instead of passing unnoticed. Both
+# spellings must print the same text and neither may create the sentinel.
+# Only the guard verdicts differ.
+_WTC1152_SENTINEL="wtc-1152-sentinel"
+for _sep1152 in '|' ';' '&'; do
+    _esc_cmd1152="echo a \\$_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL"
+    _quo_cmd1152="echo 'a $_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL'"
+    assert_deny_tag "write-confinement (#1152): escaped \\$_sep1152 before a touch into main denies" \
+        "$_esc_cmd1152" "$WTC_WT" "worktree-write-confinement"
+    assert_allow "write-confinement (#1152): quoted '$_sep1152' is literal text and allows" \
+        "$_quo_cmd1152" "$WTC_WT"
+
+    _lab1152="#1152 (executed): escaped \\$_sep1152 / quoted '$_sep1152'"
+    _want1152="a $_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL"
+    _rc1152=0
+    _esc1152=$(cd "$WTC_WT" && bash -c "$_esc_cmd1152") || _rc1152=$?
+    _sente1152="absent"; [[ -e "$WTC_MAIN/$_WTC1152_SENTINEL" ]] && _sente1152="present"
+    _quo1152=$(cd "$WTC_WT" && bash -c "$_quo_cmd1152") || _rc1152=$?
+    _sentq1152="absent"; [[ -e "$WTC_MAIN/$_WTC1152_SENTINEL" ]] && _sentq1152="present"
+    if [[ "$_rc1152" -eq 0 && "$_esc1152" == "$_want1152" && "$_quo1152" == "$_want1152" ]]; then
+        gi_assert "$_lab1152 print the same text" 0
+    else
+        gi_assert "$_lab1152 print the same text" 1 \
+            "escaped=[$_esc1152] quoted=[$_quo1152] expected=[$_want1152] rc=$_rc1152"
+    fi
+    if [[ "$_sente1152" == "absent" && "$_sentq1152" == "absent" ]]; then
+        gi_assert "$_lab1152: neither creates the sentinel" 0
+    else
+        gi_assert "$_lab1152: neither creates the sentinel" 1 \
+            "after escaped: $_sente1152, after quoted: $_sentq1152 ($WTC_MAIN/$_WTC1152_SENTINEL)"
+    fi
+done
+unset _sep1152 _esc_cmd1152 _quo_cmd1152 _lab1152 _want1152 _rc1152 _esc1152 _quo1152 \
+    _sente1152 _sentq1152 _WTC1152_SENTINEL
 
 # repo#597: a same-command `NAME=$(mktemp -d /tmp/<prefix>.XXXX)` (and the
 # `-t` / literal $TMPDIR-prefix forms) is as proven /tmp-rooted as the plain form.
@@ -7732,13 +7835,17 @@ echo -e "${YELLOW}--- stash-scope recovery guidance (loom#6076, #6501, #5217, #5
 assert_ask_reason_lacks() {
     local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
-    local output reason decision decision_ok=0
+    local output reason decision decision_ok=0 grep_rc=0 grep_err
     output=$(run_guard "$cmd" "$cwd") || true
     reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
     if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
         decision_ok=1
     fi
-    if [[ "$decision_ok" -eq 1 ]] && ! grep -qE "$pattern" <<<"$reason"; then
+    # Only grep status 1 means "the text is absent". Status 0 is the forbidden
+    # text being present; status 2 is a malformed ERE, which `! grep -qE` would
+    # invert into a PASS without the reason ever having been checked (#1228).
+    grep_err=$(grep -qE "$pattern" <<<"$reason" 2>&1) || grep_rc=$?
+    if [[ "$decision_ok" -eq 1 && "$grep_rc" -eq 1 ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -7753,8 +7860,11 @@ assert_ask_reason_lacks() {
         elif [[ "$decision_ok" -eq 0 ]]; then
             decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
             echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
-        else
+        elif [[ "$grep_rc" -eq 0 ]]; then
             echo "       Failed condition: the reason matches the forbidden pattern"
+        else
+            echo "       Failed condition: grep could not evaluate the pattern (exit $grep_rc; a malformed ERE?)"
+            print_labeled "grep said" "$grep_err"
         fi
         print_raw reason "$reason"
         print_raw output "$output"
