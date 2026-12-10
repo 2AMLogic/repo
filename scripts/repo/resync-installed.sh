@@ -47,7 +47,11 @@
 #   .claude/commands/repo/<cmd>.md                      <- commands/repo/<cmd>.md
 #   .agents/skills/repo/SKILL.md                        <- skills/repo/SKILL.md (Codex form)
 #   .agents/skills/repo-<cmd>/SKILL.md                  <- commands/repo/<cmd>.md (Codex form)
-#   (.agents/skills/repo/references/ is removed: pre-#676 layout, marker-gated)
+#   .claude/skills/repo/references/*.md                 <- skills/repo/references/*.md (when present)
+#   .agents/skills/repo/references/*.md                 <- skills/repo/references/*.md (Codex form, when
+#     present; source-backed files are kept, only unbacked pre-#676 copies are removed, marker-gated)
+#   .claude/skills/repo/hooks/guard-agy-bridge.sh       <- hooks/repo/guard-agy-bridge.sh (covered by hooks/*.sh)
+#   AGENTS.md (REPO-SKILLS block, regular file only)    <- marker-bounded block refresh; symlinks to CLAUDE.md skipped
 #   CLAUDE.md (REPO-SKILLS block, restamped to $VERSION) <- targeted field edit, not a copy
 #
 # The Codex half is refreshed ONLY when it is already installed and carries this
@@ -60,6 +64,11 @@
 # WITH ONE NARROW EXCEPTION for CLAUDE.md's version token (repo#407):
 #   .claude/settings.json  - hook wiring is a JSON merge into a file the consumer
 #                            also owns; re-run install.sh if the wiring is missing
+#   .agents/hooks.json     - the Antigravity (agy) hook wiring is a JSON merge into a
+#                            file the consumer also owns, the same class as
+#                            .claude/settings.json: resync ships guard-agy-bridge.sh
+#                            but does NOT wire it; re-run install.sh if the agy hooks
+#                            are missing (/repo:handoff's step-0 agy preflight reports it)
 #   CLAUDE.md              - the REPO-SKILLS marker block's BOILERPLATE PROSE
 #                            (wording, structure) is install.sh's alone — a full
 #                            block rewrite only ever happens there. Resync DOES

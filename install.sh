@@ -1516,7 +1516,11 @@ if [[ "$DRY_RUN" == true ]]; then
         echo "  $TARGET/$CODEX_REFERENCES_REL/$(basename "$_ref")"
       done
     fi
-    echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$GUARD_HOOK_INSTALLED" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
+    # GUARD_HOOK_INSTALLED is assigned only after this dry-run block exits, so
+    # re-derive it here with the same predicate (policy, then coexistence).
+    _dry_guard=true
+    if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then _dry_guard=false; fi
+    echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$_dry_guard" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
     codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
   fi
   if [[ "$DEV" == true ]]; then

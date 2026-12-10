@@ -275,6 +275,21 @@ DRY_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T_DRY" 2>&1)"
 assert_contains "--dry-run mentions guard-agy-bridge.sh" "$DRY_OUT" "guard-agy-bridge.sh"
 assert_contains "--dry-run mentions .agents/hooks.json" "$DRY_OUT" ".agents/hooks.json"
 assert_absent "--dry-run creates no .agents/hooks.json" "$T_DRY/.agents/hooks.json"
+assert_contains "--dry-run default previews the guard key" "$DRY_OUT" \
+    "merge repo-skills-handoff + repo-skills-guard"
+if [[ "$DRY_OUT" == *"unbound variable"* ]]; then
+    no "--dry-run emits no unbound-variable error" "$DRY_OUT"
+else
+    ok "--dry-run emits no unbound-variable error"
+fi
+DRY_NG_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run --no-guard "$T_DRY" 2>&1)"
+assert_contains "--dry-run --no-guard previews dropping the guard key" "$DRY_NG_OUT" \
+    "merge repo-skills-handoff; drop repo-skills-guard"
+if [[ "$DRY_NG_OUT" == *"unbound variable"* ]]; then
+    no "--dry-run --no-guard emits no unbound-variable error" "$DRY_NG_OUT"
+else
+    ok "--dry-run --no-guard emits no unbound-variable error"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""
