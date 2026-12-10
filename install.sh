@@ -240,6 +240,7 @@ linked_payload_specs() {
   printf 'skills/repo/SKILL.md\tskills/repo/SKILL.md\t0\n'
   printf 'hooks/repo/guard-destructive.sh\tskills/repo/hooks/guard-destructive.sh\t1\n'
   printf 'hooks/repo/session-start-handoff.sh\tskills/repo/hooks/session-start-handoff.sh\t1\n'
+  printf 'hooks/repo/guard-agy-bridge.sh\tskills/repo/hooks/guard-agy-bridge.sh\t1\n'
   printf 'hooks/repo/dispatch.sh\thooks/dispatch.sh\t1\n'
   printf 'scripts/repo/repo-scrub-forks.sh\tskills/repo/scripts/repo-scrub-forks.sh\t1\n'
   printf 'scripts/repo/repo-org-policy.py\tskills/repo/scripts/repo-org-policy.py\t1\n'
@@ -776,7 +777,7 @@ linked_foreign_files() {
           [[ "$f" != */* && "$f" == *.md && -f "$SOURCE_ROOT/commands/repo/$f" ]] && continue ;;
         .claude/skills/repo)
           case "$f" in
-            SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
+            SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|hooks/guard-agy-bridge.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
           esac ;;
         "$CODEX_SKILL_REL")
           case "$f" in

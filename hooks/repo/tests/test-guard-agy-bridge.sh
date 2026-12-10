@@ -355,7 +355,7 @@ assert_absent "uninstall removes .agents/skills/repo/references/" "$T_REFS/.agen
 echo ""
 echo "-- 5. 2AMLogic/repo AGENTS.md and handoff.md checks --"
 
-assert_contains "repo AGENTS.md carries VERSION contributing section" "$(cat "$REPO_AGENTS_MD")" "Contributing: VERSION is the release on"
+assert_contains "repo AGENTS.md carries VERSION recovery section" "$(cat "$REPO_AGENTS_MD")" "VERSION recovery in this repo"
 assert_contains "repo AGENTS.md preserves Loom markers" "$(cat "$REPO_AGENTS_MD")" "<!-- BEGIN LOOM ORCHESTRATION (AGENTS) -->"
 assert_contains "handoff.md detects ANTIGRAVITY_AGENT=1" "$(cat "$HANDOFF_MD")" "ANTIGRAVITY_AGENT=1"
 assert_contains "handoff.md checks .agents/hooks.json" "$(cat "$HANDOFF_MD")" ".agents/hooks.json"
