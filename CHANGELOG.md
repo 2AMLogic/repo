@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.8 (2026-12-10)
+
 - The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
 
 - **The root `CLAUDE.md` now says that a one-release changelog offset after a PR-side `VERSION` bump is expected (#1231).** `scripts/version.sh bump` cuts `## Unreleased` as it stands when it runs, so an entry `main` adds afterwards and the branch merges in stays under `## Unreleased` and is documented in the next release's section. "Recovering a consumed VERSION bump" now states that Judges and Doctors do not request a changelog move for it, and separates it from step 3's case, where the PR's own entry sits under a heading `main` has already released and step 3 still applies. Docs only: `CLAUDE.md` is outside the installed surface.
