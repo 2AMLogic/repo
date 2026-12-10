@@ -5022,6 +5022,72 @@ assert_deny_tag 'write-confinement (#293/#582): $(mktemp -d) target rebound afte
 tmp=\$(mktemp -d); tmp=\"\$(pwd)\"; cp rtl/generated.v \"\$tmp/\"" "$WTC_WT" \
     "worktree-write-confinement-unresolved-var"
 
+# ---- repo#1125: a destination word cut by whitespace INSIDE a braced
+# ---- parameter expansion. bash keeps `${A[0 + 0]}/e.sh` ONE word (the spaces
+# ---- sit in the subscript expression, not between words), so `cp` receives
+# ---- `<main>/e.sh`. mask_ws() masked whitespace only inside quotes, so the
+# ---- tokenizer split the word into `${A[0`, `+` and `0]}/e.sh`; the cp/mv
+# ---- scan judges its LAST operand and allowed the write on the trailing
+# ---- fragment, a relative path in the cwd. The word now reaches the
+# ---- classifier whole and takes the unresolved-variable denial. ----
+_1125_OUT=$(scratch_dir)
+_1125_TAB=$'\t'
+_1125_UV="worktree-write-confinement-unresolved-var"
+assert_deny_tag 'write-confinement (#1125): cp destination cut by a space inside ${A[0 + 0]} denies after a cd' \
+    "A=($WTC_MAIN); cd $_1125_OUT ; cp $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): cp destination cut by a space inside ${A[0 + 0]} denies from the worktree' \
+    "A=($WTC_MAIN); cp $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): mv destination cut by a space inside ${A[0 + 0]} denies after a cd' \
+    "A=($WTC_MAIN); cd $_1125_OUT ; mv $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): mv destination cut by a space inside ${A[0 + 0]} denies from the worktree' \
+    "A=($WTC_MAIN); mv $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a tab inside the subscript cuts the destination the same way' \
+    "A=($WTC_MAIN); cp $_1125_OUT/src.txt \${A[0$_1125_TAB+${_1125_TAB}0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a nested braced expansion keeps the destination whole' \
+    "A=($WTC_MAIN); cp $_1125_OUT/src.txt \${B:-\${A[0 + 0]}}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_allow_env 'write-confinement (#1125): the cut destination allows with REPO_GUARD_WORKTREE_ISOLATION=0' \
+    "REPO_GUARD_WORKTREE_ISOLATION=0" "A=($WTC_MAIN); cp $_1125_OUT/src.txt \${A[0 + 0]}/e.sh" "$WTC_WT"
+# Controls: the verdicts these spellings already had.
+assert_deny_tag 'write-confinement (#1125): quoted "${A[0 + 0]}"/e.sh keeps its denial' \
+    "A=($WTC_MAIN); cd $_1125_OUT ; cp $_1125_OUT/src.txt \"\${A[0 + 0]}\"/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): no-space ${A[0]}/e.sh keeps its denial' \
+    "A=($WTC_MAIN); cd $_1125_OUT ; cp $_1125_OUT/src.txt \${A[0]}/e.sh" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): literal destination into the main checkout keeps the plain tag' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_allow 'write-confinement (#1125): literal destination inside the worktree allows' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt $WTC_WT/copy.txt" "$WTC_WT"
+# A destination INSIDE the braces: bash word-splits the unquoted expansion's
+# result again, so `cp` gets `<out>/src.txt` and `<main>/e.sh`. The token
+# fails closed instead of being judged by its benign literal prefix.
+assert_deny_tag 'write-confinement (#1125): a literal destination inside ${Y:-...} after a cd fails closed' \
+    "cd $_1125_OUT ; cp $_1125_OUT/\${Y:-src.txt $WTC_MAIN/e.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a literal destination inside ${Y:-...} from the worktree fails closed' \
+    "cp $_1125_OUT/\${Y:-src.txt $WTC_MAIN/e3.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): mv with a destination inside ${Y:-...} fails closed' \
+    "cd $_1125_OUT ; mv $_1125_OUT/\${Y:-src.txt $WTC_MAIN/e2.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): ln -s with a destination inside ${Y:-...} fails closed' \
+    "cd $_1125_OUT ; ln -s $_1125_OUT/\${Y:-src.txt $WTC_MAIN/l.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): install with a destination inside ${Y:-...} fails closed' \
+    "cd $_1125_OUT ; install $_1125_OUT/\${Y:-src.txt $WTC_MAIN/i.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a tab-separated destination inside ${Y:-...} fails closed' \
+    "cp $_1125_OUT/\${Y:-src.txt${_1125_TAB}$WTC_MAIN/t.sh}" "$WTC_WT" "$_1125_UV"
+# The fail-closed marker must not be a legal parameter name: a same-command
+# assignment of it would otherwise resolve the marker away and re-allow.
+assert_deny_tag 'write-confinement (#1125): assigning the fail-closed marker name does not cancel the denial' \
+    "LOOM_BRACED_WS=/tmp; cd $_1125_OUT ; cp $_1125_OUT/\${Y:-src.txt $WTC_MAIN/sentinel-bypass.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a destination glued to a braced span fails closed' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt $_1125_OUT/ok\${Y:-x $WTC_MAIN/e.sh}" "$WTC_WT" "$_1125_UV"
+assert_deny_tag 'write-confinement (#1125): a ${A[0 + 0]:+...} word holding the destination fails closed' \
+    "cd $_1125_OUT ; cp $_1125_OUT/\${A[0 + 0]:+src.txt $WTC_MAIN/e4.sh}" "$WTC_WT" "$_1125_UV"
+# The span tracking ends at a quote or backtick, so it can never outlive the
+# word bash ended and merge the real destination into the braced operand.
+# bash hands cp two words in each: the expanded operand, then <main>/e.sh.
+assert_deny_tag 'write-confinement (#1125): a quote inside the braces ends the span, the literal destination is still judged' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt x\${Y:-\"a b\"} $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag 'write-confinement (#1125): a backtick inside double quotes inside the braces does not merge the real destination' \
+    "cd $_1125_OUT ; cp $_1125_OUT/src.txt x\${Y:-\"a\`b\" c\` d\"} $WTC_MAIN/e.sh" "$WTC_WT" "worktree-write-confinement"
+rm -rf "$_1125_OUT"
+
 # ---- #1152: a backslash-escaped `;` / `&` / `|` is read as a command boundary
 # ---- at substitution depth 0, so literal separator text that names a
 # ---- main-checkout path denies a command that writes nothing. The reading is
