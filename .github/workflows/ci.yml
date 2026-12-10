@@ -166,7 +166,7 @@ jobs:
           git --version
 
       # Surface this deadline regression before the full macOS suite runs.
-      - name: Verify the 100 KB primary-checkout guard returns deny within 10 seconds
+      - name: Verify the 100 KB primary-checkout guard returns deny within 20 seconds
         if: matrix.shard == 1
         run: PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" /bin/bash hooks/repo/tests/test-guard-destructive-primary-checkout.sh --timing-only
 

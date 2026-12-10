@@ -8343,7 +8343,8 @@ resolve_stash_cwd() {
                     } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
-                    # repo#625: a cd to a missing directory fails and stays put
+                    # repo#625: a cd to a missing directory, or one bash
+                    # cannot enter (repo#1137), fails and stays put
                     if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
                 }
                 continue
@@ -9196,7 +9197,8 @@ function checked_path(d) {
 # its old directory, so after `cd /missing; cmd` (or newline / ||) the next
 # command runs in the OLD cwd. A cd joined to the next command by && is safe
 # (the next command never runs after a failed cd). Otherwise the target counts
-# as reached only when it exists, checked on the literal path (a relative
+# as reached only when bash can enter it -- a directory that is there, with
+# the search permission (repo#1137) -- checked on the literal path (a relative
 # operand is joined onto base, which must itself be an absolute known cwd).
 # An operand that is not statically decodable is left to the existing
 # unknown/fresh-root handling (returns 0). The path goes to test as a single
@@ -9213,7 +9215,7 @@ function cd_path_missing(d, base,   q, sq) {
     sq = sprintf("%c", 39)
     q = d
     gsub(sq, sq "\\" sq sq, q)
-    return (system("test -d " sq q sq) != 0)
+    return (system("test -d " sq q sq " && test -x " sq q sq) != 0)
 }
 function cmdw_unmask(s) {
     gsub(sprintf("%c", 2), " ", s)
@@ -12744,7 +12746,8 @@ extract_write_targets() {
                     } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
-                    # repo#625: a cd to a missing directory fails and stays put
+                    # repo#625: a cd to a missing directory, or one bash
+                    # cannot enter (repo#1137), fails and stays put
                     if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
                 }
                 continue
@@ -17187,9 +17190,13 @@ primary_checkout_document_only() {
 # gates never runs, so inside that list the directory the cd named stays (a
 # record against it is dropped downstream, as before); the list is marked
 # (PCM_FAIL) with the directory the cd started in, which is where the shell
-# still is once the list has ended. A cd option is not an operand (#1043), and
-# a directory that exists without the search permission bash needs to enter it
-# is still adopted.
+# still is once the list has ended. A cd option is not an operand (#1043).
+# The directory the cd ends at must be one bash can enter (repo#1137): one
+# that exists without the search permission (mode 000, 444, 666) is there, but
+# bash fails the cd the same way, so it is read as that failed cd too. A `..`
+# steps over such a component unchanged -- bash asks only that it be a
+# directory -- and bash changes to the directory the walk ends at; a plain
+# path is tracked as that directory, where the consumer can look it up.
 #
 # HEREDOC BODIES. The hook reads a command line by line, so it must know where
 # a heredoc body starts and ends -- otherwise `x=$(git commit -m z)` written
@@ -17933,6 +17940,15 @@ resolve_primary_mutations() {
         gsub(sq, sq "\\" sq sq, q)
         return system("test -d " sq q sq) != 0
     }
+    # The directory a cd ends at must also be one bash can enter: a directory
+    # that has the search permission (repo#1137). One without it is there, so
+    # `test -d` passes it, yet bash fails the cd all the same.
+    function pcm_dir_unenterable(d,    q, sq) {
+        sq = sprintf("%c", 39)
+        q = d
+        gsub(sq, sq "\\" sq sq, q)
+        return system("test -d " sq q sq " && test -x " sq q sq) != 0
+    }
     # The path of the first m components st[1..m], each below the root.
     function pcm_path(st, m,    out, i) {
         if (m == 0) return "/"
@@ -17941,18 +17957,24 @@ resolve_primary_mutations() {
         return out
     }
 
-    # Whether the tracked cwd c names a directory that is not there, so that
-    # a cd to it fails and leaves the shell where it was (repo#1072). c is the
-    # shell-quoted text cd and -C operands are appended to; only a fully
-    # literal, absolute path is judged, and anything else keeps the existing
-    # handling. The path is walked the way bash walks the operand of a logical
-    # cd: `.` and empty segments are dropped, and `X/..` steps back only when
-    # X is a directory -- otherwise bash fails the cd, whatever lies at the
-    # place the text points to.
-    function pcm_cd_missing(c,    p, n, a, i, m, st) {
+    # Whether the tracked cwd c names a directory the cd cannot end in, so
+    # that the cd fails and leaves the shell where it was: one that is not
+    # there (repo#1072), or one bash has no search permission for
+    # (repo#1137). c is the shell-quoted text cd and -C operands are appended
+    # to; only a fully literal, absolute path is judged, and anything else
+    # keeps the existing handling. The path is walked the way bash walks the
+    # operand of a logical cd: `.` and empty segments are dropped, and `X/..`
+    # steps back only when X is a directory -- otherwise bash fails the cd,
+    # whatever lies at the place the text points to. The search permission is
+    # not asked of a component that `..` steps over: bash asks only that it
+    # be a directory, and changes to the directory the walk ends at.
+    # PCM_CD_LANDED names that directory for the tracker to adopt when the
+    # cd succeeds and the path needs no quoting (the walk runs on the
+    # decoded path; the tracked cwd is shell-quoted text); else it is "".
+    function pcm_cd_missing(c,    p, n, a, i, m, st, landed) {
         p = pcm_word(c, "literal")
         if (p == UNKNOWN || p == "" || substr(p, 1, 1) != "/") return 0
-        if (p !~ /\/\.\.(\/|$)/) return pcm_dir_absent(p)
+        if (p !~ /\/\.\.(\/|$)/) return pcm_dir_unenterable(p)
         n = split(p, a, "/"); m = 0
         for (i = 2; i <= n; i++) {
             if (a[i] == "" || a[i] == ".") continue
@@ -17964,13 +17986,17 @@ resolve_primary_mutations() {
             }
             st[++m] = a[i]
         }
-        return pcm_dir_absent(pcm_path(st, m))
+        landed = pcm_path(st, m)
+        if (pcm_dir_unenterable(landed)) return 1
+        if (landed ~ /^[a-zA-Z0-9_.\/-]+$/) PCM_CD_LANDED = landed
+        return 0
     }
 
     # One command segment, starting in cwd: returns the cwd after it. A cd
     # there leaves PCM_CD_FAILED at 1 when its operand names a directory that
-    # is not there (repo#1072): the returned cwd is then the one it named,
-    # and pcm_text decides which of the two the next command runs in.
+    # is not there or cannot be entered (repo#1072, repo#1137): the returned
+    # cwd is then the one it named, and pcm_text decides which of the two the
+    # next command runs in.
     function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
@@ -18004,10 +18030,15 @@ resolve_primary_mutations() {
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
                 # A plain operand naming a directory that is not there
-                # (repo#1072): bash fails the cd and the shell stays where it
-                # was. A word that starts with `-` is an option, not that
-                # operand; how an option is read is #1043.
+                # (repo#1072) or that bash cannot enter (repo#1137): bash
+                # fails the cd and the shell stays where it was. A word that
+                # starts with `-` is an option, not that operand; how an
+                # option is read is #1043.
+                PCM_CD_LANDED = ""
                 if (toks[2] !~ /^-/ && pcm_cd_missing(cwd)) PCM_CD_FAILED = 1
+                # `X/..`: bash changes to the directory the walk ends at, so
+                # the commit is judged there, not at the literal text.
+                if (PCM_CD_LANDED != "") cwd = PCM_CD_LANDED
             }
             return cwd
         }
@@ -18292,6 +18323,7 @@ resolve_primary_mutations() {
         PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
         PCM_FAIL = sprintf("%c", 29)   # marks the cwd a cd to a missing directory leaves (repo#1072)
         PCM_CD_FAILED = 0
+        PCM_CD_LANDED = ""   # the directory a cd with `..` ends at, when it needs no quoting (repo#1137)
         simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -18536,7 +18568,12 @@ primary_checkout_is_protected() {
 # joined to the cd never runs and keeps its verdict; after that list the
 # mutation is judged from the directory the cd started in -- allowed inside a
 # worktree, denied from the primary. A cd option is still read as it was
-# (#1043).
+# (#1043). The same holds (repo#1137) for <dir> that is there without the
+# search permission bash needs to enter it: the lookup asks `test -x` of the
+# directory the cd ends at as well as `test -d`. And `cd <X>/..;` is judged in
+# the directory bash lands in -- bash steps over X as long as it is a directory,
+# searchable or not -- where the literal text `X/..` could not be looked up at
+# all and the record was dropped.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
