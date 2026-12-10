@@ -186,7 +186,8 @@ for f in skills/repo/hooks/guard-destructive.sh skills/repo/hooks/session-start-
          skills/repo/scripts/resync-installed.sh hooks/dispatch.sh; do
     if [[ -x "$TREE/$f" ]]; then ok "$f is executable in the tree"; else no "$f is executable in the tree"; fi
 done
-if find "$TREE" -name '{{*' | grep -q .; then
+leaks=$(find "$TREE" -name '{{*')
+if [[ -n "$leaks" ]]; then
     no "no template placeholder leaks into a version tree"
 else
     ok "no template placeholder leaks into a version tree"

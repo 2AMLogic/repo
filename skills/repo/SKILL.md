@@ -73,7 +73,13 @@ Installing Repo Skills wires `.claude/skills/repo/hooks/guard-destructive.sh` in
 
 ### Configuring per repo
 
-Resolution order: `REPO_*` env var (wins) → legacy `LOOM_*` env var → `guards.<key>` in `.claude/skills/repo/config.json` → legacy `.loom/config.json` → default (`0`/`false`/`no` and `1`/`true`/`yes`).
+Resolution order: `REPO_*` env var (wins) → legacy `LOOM_*` env var → `guards.<key>` in the first of these config files that defines it → default (`0`/`false`/`no` and `1`/`true`/`yes`):
+
+1. `.repo/config.json` — consumer-owned; the only config home a linked install has (`.claude/skills/repo` is a symlink into the shared version tree there and carries no `config.json`). `install.sh` migrates a copy-mode `config.json` into it.
+2. `.claude/skills/repo/config.json` — copy-mode's own home.
+3. `.loom/config.json` — legacy.
+
+Exception: `guards.engine` is not yet read from `.repo/config.json` unless another tier file also contains the text `"engine"` (the engine switch's trigger scan skips `.repo/config.json`, #1182). In a linked install, select the engine with `REPO_GUARD_ENGINE`.
 
 | Toggle | Env var (wins) | Legacy env var | Config key | Default |
 |--------|----------------|----------------|------------|---------|
@@ -92,7 +98,7 @@ Resolution order: `REPO_*` env var (wins) → legacy `LOOM_*` env var → `guard
 Only an explicit `false` disables on-by-default guards; opt-in guards are the inverse.
 
 ```json
-// .claude/skills/repo/config.json
+// .repo/config.json (or .claude/skills/repo/config.json in copy mode)
 { "guards": { "sqlDdl": false, "cloudCli": true, "forceScope": "protected" } }
 ```
 

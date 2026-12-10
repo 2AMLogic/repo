@@ -5005,6 +5005,13 @@ dequote_inert_spans() {
 #      it keeps this masking pass narrowly scoped to bodies that cannot even
 #      be misread as carrying a substitution, rather than trusting every
 #      caller of this function to reason about heredoc-quoting semantics.
+# One widening of conditions 1 and 4 (#1234), accepted only as a PAIR: a
+# `case WORD in PATTERN) ` head directly before `cat` (WORD a bare word, `$name`
+# or `${name}`; PATTERN `*` or `|`-separated literal words) with the line after
+# the delimiter being exactly `;; esac)` + the opening quote. A head without
+# that tail, or that tail without the head, masks nothing; a `case $(cmd) in`
+# scrutinee never matches the head; `;; esac; cmd)` and `;; esac | sh)` never
+# match the tail, so the body stays visible there (repo#913, repo#1021).
 # Condition 4 is what keeps `--body "$(cat <<'EOF' … EOF` <newline> `rm -rf /`
 # <newline> `)"` denying: bash ends the heredoc at the delimiter line and then
 # genuinely RUNS the following line inside the substitution, so nothing is
@@ -5037,7 +5044,7 @@ strip_literal_text() {
     # load-bearing. Body bytes are replaced 1:1 with "X" so the buffer keeps
     # its byte offsets and line count; the opener line, the delimiter line and
     # everything outside the body are left untouched.
-    function mask_flag_cat_heredocs(s,   lines, nl, i, j, line, pre, oq, delim, dq, closeat, trimmed, body, dashform, dirty) {
+    function mask_flag_cat_heredocs(s,   lines, nl, i, j, line, pre, oq, delim, dq, closeat, trimmed, body, dashform, dirty, casemode, tail) {
         if (index(s, "<<") == 0) return s
         nl = split(s, lines, "\n")
         for (i = 1; i <= nl; i++) {
@@ -5054,7 +5061,18 @@ strip_literal_text() {
             if (delim == "") continue
             # (1) …immediately preceded by <flag> <openquote>$(cat.
             pre = substr(line, 1, RSTART - 1)
-            if (pre !~ /(^|[ \t])(--message|--body|--notes|--title|--comment|-m)[ \t]*=?[ \t]*["'"'"']\$\([ \t]*cat[ \t]+$/) continue
+            casemode = 0
+            if (pre !~ /(^|[ \t])(--message|--body|--notes|--title|--comment|-m)[ \t]*=?[ \t]*["'"'"']\$\([ \t]*cat[ \t]+$/) {
+                # (1b) the ONE widening (#1234): a `case WORD in PATTERN) `
+                # head in front of `cat`. WORD is a bare word, `$name` or
+                # `${name}`; PATTERN is `*` or `|`-separated literal words.
+                # Neither can carry a `$(`, a backtick, a quote, `;`, `&` or a
+                # space-separated command, so a `case $(cmd) in` scrutinee
+                # never matches and keeps its verdict. A case head is masked
+                # only together with the `;; esac)` tail checked in (4).
+                if (pre !~ /(^|[ \t])(--message|--body|--notes|--title|--comment|-m)[ \t]*=?[ \t]*["'"'"']\$\([ \t]*case[ \t]+(\$[A-Za-z_][A-Za-z0-9_]*|\$[{][A-Za-z_][A-Za-z0-9_]*[}]|[A-Za-z0-9_.-]+)[ \t]+in[ \t]+(\*|[A-Za-z0-9_.-]+([|][A-Za-z0-9_.-]+)*)\)[ \t]+cat[ \t]+$/) continue
+                casemode = 1
+            }
             oq = ""
             for (j = length(pre); j >= 1; j--) {
                 if (substr(pre, j, 2) == "$(") { oq = substr(pre, j - 1, 1); break }
@@ -5072,7 +5090,15 @@ strip_literal_text() {
             #     line — `)` + the same opening quote — so nothing chained
             #     after the heredoc inside `$( … )` is masked away.
             if (closeat == nl) continue
-            if (substr(lines[closeat + 1], 1, 2) != ")" oq) continue
+            #     A case head (1b) must close with exactly `;; esac)` + the
+            #     opening quote; a plain head must close with `)` + quote. The
+            #     two never mix, so neither widening stands alone.
+            tail = lines[closeat + 1]
+            if (casemode) {
+                if (tail !~ /^;; ?esac\)/) continue
+                sub(/^;; ?esac/, "", tail)
+            }
+            if (substr(tail, 1, 2) != ")" oq) continue
             # (5) the body must carry no `$(`/backtick on ANY line — a
             #     deliberately conservative floor, see the header comment.
             dirty = 0
@@ -8317,7 +8343,8 @@ resolve_stash_cwd() {
                     } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
-                    # repo#625: a cd to a missing directory fails and stays put
+                    # repo#625: a cd to a missing directory, or one bash
+                    # cannot enter (repo#1137), fails and stays put
                     if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
                 }
                 continue
@@ -9170,7 +9197,8 @@ function checked_path(d) {
 # its old directory, so after `cd /missing; cmd` (or newline / ||) the next
 # command runs in the OLD cwd. A cd joined to the next command by && is safe
 # (the next command never runs after a failed cd). Otherwise the target counts
-# as reached only when it exists, checked on the literal path (a relative
+# as reached only when bash can enter it -- a directory that is there, with
+# the search permission (repo#1137) -- checked on the literal path (a relative
 # operand is joined onto base, which must itself be an absolute known cwd).
 # An operand that is not statically decodable is left to the existing
 # unknown/fresh-root handling (returns 0). The path goes to test as a single
@@ -9187,7 +9215,7 @@ function cd_path_missing(d, base,   q, sq) {
     sq = sprintf("%c", 39)
     q = d
     gsub(sq, sq "\\" sq sq, q)
-    return (system("test -d " sq q sq) != 0)
+    return (system("test -d " sq q sq " && test -x " sq q sq) != 0)
 }
 function cmdw_unmask(s) {
     gsub(sprintf("%c", 2), " ", s)
@@ -9897,6 +9925,8 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
             prev = "x"
             continue
         } else if (c == SQ && q == "" && prev == "$") {
+            # prev is "$" only for a FREE dollar (see the end of the loop):
+            # the second byte of `$$` is the PID, so a quote after it is plain.
             q = "A"
         } else if (c == DQ || (c == SQ && q == "")) {
             q = (q == "") ? c : ""
@@ -9956,7 +9986,9 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
                 prefix = ""; start = j + 1
             }
         }
-        prev = c
+        # A dollar right after a free dollar pairs with it (`$$` is the PID),
+        # so it is not itself free: it cannot open an ANSI-C span.
+        prev = (c == "$" && prev == "$") ? "x" : c
     }
     HD_QUOTE = q
     HD_STK = stk
@@ -12114,7 +12146,7 @@ extract_write_targets() {
     # data -- unlike `$(` and backticks, which still expand inside double
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id) {
+    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, fr, fk) {
         if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
         n = split(s, C, "")
         split("", kind)
@@ -12170,7 +12202,16 @@ extract_write_targets() {
             # Unquoted at current depth.
             if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
                 if (c == "$" && i < n && C[i + 1] == SQ) {
-                    qs[dep] = "A"; i += 2; continue
+                    # Only a FREE dollar opens an ANSI-C span: count the run of
+                    # dollars ending here, drop a leading escaped one, and
+                    # require an odd count (two dollars are the PID, and the
+                    # quote after them is plain).
+                    fr = 1
+                    for (fk = i - 1; fk >= 1 && C[fk] == "$"; fk--) fr++
+                    if (fr > 1 && bs_escaped(s, fk + 1)) fr--
+                    if (fr % 2 == 1) {
+                        qs[dep] = "A"; i += 2; continue
+                    }
                 }
                 if (c == SQ || c == DQ) {
                     qs[dep] = c; i++; continue
@@ -12322,6 +12363,30 @@ extract_write_targets() {
         #
         # The heads are kept in their OWN buffer (hbuf) until masking is done;
         # see the note at wbuf/gbuf below for why.
+        #
+        # A BACKSLASH-ESCAPED `;` / `&` / `|` AT DEPTH 0 SPLITS HERE ON PURPOSE
+        # (#1152). bash reads the escaped byte as literal text, so
+        #     echo a \| touch <main>/b
+        # is ONE echo that writes nothing. qsplit() emits a boundary for an
+        # unquoted separator byte without consulting bs_escaped() at
+        # substitution depth 0, so the text after it still arrives here as
+        # its own segment -- a phantom `touch` aimed at the main checkout --
+        # and this scan denies the command: a false deny, pinned in the suite
+        # next to its quoted controls.
+        # The reading is kept as the conservative one. No separator byte is
+        # ever dropped from the stream on the strength of a backslash, and
+        # both shared lexers read the byte this way: every scanner that
+        # loads qsplit() -- command_has_shell_segment(),
+        # resolve_stash_cwd(), cmd_has_unproven_cwd_change(), the
+        # tmpfs-scratch and ask-reason parsers -- and ml_segment() behind the
+        # force-op, lifecycle and rm-scope parsers. Honouring the escape in
+        # qsplit() is a deny -> allow movement in all of them at once, so it
+        # is a per-scanner decision, not a local one. Both measured costs of
+        # keeping it are on file: the false deny above (#1152), and a
+        # destination operand cut off into the tail segment when the escaped
+        # byte follows a write command (#1177). Literal separator text
+        # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
+        # is one inert argument to bash and to this scan alike.
         qbuf = qsplit(out_buf)
         hbuf = subst_heads(out_buf, HSEP)
 
@@ -12628,7 +12693,8 @@ extract_write_targets() {
                     } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
-                    # repo#625: a cd to a missing directory fails and stays put
+                    # repo#625: a cd to a missing directory, or one bash
+                    # cannot enter (repo#1137), fails and stays put
                     if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
                 }
                 continue
@@ -17063,9 +17129,13 @@ primary_checkout_document_only() {
 # gates never runs, so inside that list the directory the cd named stays (a
 # record against it is dropped downstream, as before); the list is marked
 # (PCM_FAIL) with the directory the cd started in, which is where the shell
-# still is once the list has ended. A cd option is not an operand (#1043), and
-# a directory that exists without the search permission bash needs to enter it
-# is still adopted.
+# still is once the list has ended. A cd option is not an operand (#1043).
+# The directory the cd ends at must be one bash can enter (repo#1137): one
+# that exists without the search permission (mode 000, 444, 666) is there, but
+# bash fails the cd the same way, so it is read as that failed cd too. A `..`
+# steps over such a component unchanged -- bash asks only that it be a
+# directory -- and bash changes to the directory the walk ends at; a plain
+# path is tracked as that directory, where the consumer can look it up.
 #
 # HEREDOC BODIES. The hook reads a command line by line, so it must know where
 # a heredoc body starts and ends -- otherwise `x=$(git commit -m z)` written
@@ -17809,6 +17879,15 @@ resolve_primary_mutations() {
         gsub(sq, sq "\\" sq sq, q)
         return system("test -d " sq q sq) != 0
     }
+    # The directory a cd ends at must also be one bash can enter: a directory
+    # that has the search permission (repo#1137). One without it is there, so
+    # `test -d` passes it, yet bash fails the cd all the same.
+    function pcm_dir_unenterable(d,    q, sq) {
+        sq = sprintf("%c", 39)
+        q = d
+        gsub(sq, sq "\\" sq sq, q)
+        return system("test -d " sq q sq " && test -x " sq q sq) != 0
+    }
     # The path of the first m components st[1..m], each below the root.
     function pcm_path(st, m,    out, i) {
         if (m == 0) return "/"
@@ -17817,18 +17896,24 @@ resolve_primary_mutations() {
         return out
     }
 
-    # Whether the tracked cwd c names a directory that is not there, so that
-    # a cd to it fails and leaves the shell where it was (repo#1072). c is the
-    # shell-quoted text cd and -C operands are appended to; only a fully
-    # literal, absolute path is judged, and anything else keeps the existing
-    # handling. The path is walked the way bash walks the operand of a logical
-    # cd: `.` and empty segments are dropped, and `X/..` steps back only when
-    # X is a directory -- otherwise bash fails the cd, whatever lies at the
-    # place the text points to.
-    function pcm_cd_missing(c,    p, n, a, i, m, st) {
+    # Whether the tracked cwd c names a directory the cd cannot end in, so
+    # that the cd fails and leaves the shell where it was: one that is not
+    # there (repo#1072), or one bash has no search permission for
+    # (repo#1137). c is the shell-quoted text cd and -C operands are appended
+    # to; only a fully literal, absolute path is judged, and anything else
+    # keeps the existing handling. The path is walked the way bash walks the
+    # operand of a logical cd: `.` and empty segments are dropped, and `X/..`
+    # steps back only when X is a directory -- otherwise bash fails the cd,
+    # whatever lies at the place the text points to. The search permission is
+    # not asked of a component that `..` steps over: bash asks only that it
+    # be a directory, and changes to the directory the walk ends at.
+    # PCM_CD_LANDED names that directory for the tracker to adopt when the
+    # cd succeeds and the path needs no quoting (the walk runs on the
+    # decoded path; the tracked cwd is shell-quoted text); else it is "".
+    function pcm_cd_missing(c,    p, n, a, i, m, st, landed) {
         p = pcm_word(c, "literal")
         if (p == UNKNOWN || p == "" || substr(p, 1, 1) != "/") return 0
-        if (p !~ /\/\.\.(\/|$)/) return pcm_dir_absent(p)
+        if (p !~ /\/\.\.(\/|$)/) return pcm_dir_unenterable(p)
         n = split(p, a, "/"); m = 0
         for (i = 2; i <= n; i++) {
             if (a[i] == "" || a[i] == ".") continue
@@ -17840,13 +17925,17 @@ resolve_primary_mutations() {
             }
             st[++m] = a[i]
         }
-        return pcm_dir_absent(pcm_path(st, m))
+        landed = pcm_path(st, m)
+        if (pcm_dir_unenterable(landed)) return 1
+        if (landed ~ /^[a-zA-Z0-9_.\/-]+$/) PCM_CD_LANDED = landed
+        return 0
     }
 
     # One command segment, starting in cwd: returns the cwd after it. A cd
     # there leaves PCM_CD_FAILED at 1 when its operand names a directory that
-    # is not there (repo#1072): the returned cwd is then the one it named,
-    # and pcm_text decides which of the two the next command runs in.
+    # is not there or cannot be entered (repo#1072, repo#1137): the returned
+    # cwd is then the one it named, and pcm_text decides which of the two the
+    # next command runs in.
     function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
         if (seg == "") return cwd
         PCM_WRITES = ""
@@ -17880,10 +17969,15 @@ resolve_primary_mutations() {
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
                 # A plain operand naming a directory that is not there
-                # (repo#1072): bash fails the cd and the shell stays where it
-                # was. A word that starts with `-` is an option, not that
-                # operand; how an option is read is #1043.
+                # (repo#1072) or that bash cannot enter (repo#1137): bash
+                # fails the cd and the shell stays where it was. A word that
+                # starts with `-` is an option, not that operand; how an
+                # option is read is #1043.
+                PCM_CD_LANDED = ""
                 if (toks[2] !~ /^-/ && pcm_cd_missing(cwd)) PCM_CD_FAILED = 1
+                # `X/..`: bash changes to the directory the walk ends at, so
+                # the commit is judged there, not at the literal text.
+                if (PCM_CD_LANDED != "") cwd = PCM_CD_LANDED
             }
             return cwd
         }
@@ -18168,6 +18262,7 @@ resolve_primary_mutations() {
         PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
         PCM_FAIL = sprintf("%c", 29)   # marks the cwd a cd to a missing directory leaves (repo#1072)
         PCM_CD_FAILED = 0
+        PCM_CD_LANDED = ""   # the directory a cd with `..` ends at, when it needs no quoting (repo#1137)
         simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -18412,7 +18507,12 @@ primary_checkout_is_protected() {
 # joined to the cd never runs and keeps its verdict; after that list the
 # mutation is judged from the directory the cd started in -- allowed inside a
 # worktree, denied from the primary. A cd option is still read as it was
-# (#1043).
+# (#1043). The same holds (repo#1137) for <dir> that is there without the
+# search permission bash needs to enter it: the lookup asks `test -x` of the
+# directory the cd ends at as well as `test -d`. And `cd <X>/..;` is judged in
+# the directory bash lands in -- bash steps over X as long as it is a directory,
+# searchable or not -- where the literal text `X/..` could not be looked up at
+# all and the record was dropped.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even

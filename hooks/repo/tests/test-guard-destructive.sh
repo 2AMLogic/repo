@@ -314,6 +314,20 @@ assert_ask() {
     fi
 }
 
+# print_labeled <label> <text>: one `       <label>: <text>` line, with each
+# further line of a multi-line <text> indented under it: run.sh's
+# print_failures drops the rest of a FAIL block at its first column-0 line.
+print_labeled() {
+    printf '       %s: %s\n' "$1" "$2" | sed '1!s/^/                /'
+}
+
+# print_raw <what> <text>: the captured bytes, escaped onto one indented line.
+# The length is a real byte count: ${#var} counts characters in a UTF-8 locale
+# (repo#1198), and wc -c reads to EOF, so this pipe has no early-exit reader.
+print_raw() {
+    printf '       Raw %s (%s bytes): %q\n' "$1" "$(printf %s "$2" | wc -c | tr -d ' ')" "$2"
+}
+
 # Assert the guard asks AND the ask reason matches an extended regex.
 assert_ask_reason_matches() {
     local description="$1"
@@ -322,20 +336,33 @@ assert_ask_reason_matches() {
     local cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "ask with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -347,20 +374,33 @@ assert_deny_reason_matches() {
     local cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
 
-    local output reason
+    local output reason decision decision_ok=0
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
-       echo "$reason" | grep -qE "$pattern"; then
+    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: deny with reason matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "deny with reason matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"deny\" (got: $decision)"
+        else
+            echo "       Failed condition: the reason does not match the pattern"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -3348,6 +3388,54 @@ assert_deny "#317 safety: unquoted heredoc delimiter (\$(cat <<EOF ... EOF)) sti
 assert_deny "#317 safety: a real command chained after the heredoc inside \$(...) still denies" \
     "$(printf 'gh pr comment 315 --body "$(cat <<'"'"'EOF'"'"'\nharmless prose\nEOF\n%s\n)"' "$_HD_DANGER")"
 
+# --- #1234: a `case WORD in PATTERN) ` head before `cat`, closed by a
+# `;; esac)` line, is the same inert print as the plain shape. The head and
+# the tail are accepted only as a pair.
+_HD_NL=$'\n'
+_HD_Q="'EOF'"
+# _hd_case <head through `cat <<'EOF'`> <body line> <text before the `)`>
+_hd_case() {
+    printf '%s' "gh pr comment 1 --body \"\$($1${_HD_NL}$2${_HD_NL}EOF${_HD_NL}$3)\""
+}
+_HD_CASEHEAD="case \$f in a) cat <<$_HD_Q"
+
+assert_allow "#1234: case head + ';; esac)' tail, catastrophic line in the body, is allowed" \
+    "f=a; $(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ';; esac')"
+assert_allow "#1234: braced scrutinee and a|b pattern are allowed" \
+    "$(_hd_case "case \${f} in a|b) cat <<$_HD_Q" "$_HD_FORCE" ';;esac')"
+assert_allow "#1234: '*' pattern is allowed" \
+    "$(_hd_case "case x in *) cat <<$_HD_Q" "$_HD_DANGER" ';; esac')"
+assert_allow "#1234: the plain no-case control still allows" \
+    "$(printf 'gh pr comment 1 --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)"' "$_HD_FORCE")"
+
+# A command after the terminator on its line keeps its verdict (repo#913).
+assert_deny "#1234 safety (repo#913): ';; esac; <danger>)' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "harmless prose" ";; esac; $_HD_FORCE")"
+assert_deny "#1234 safety (repo#913): ';; esac | sh)' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ';; esac | sh')"
+# A scrutinee that is a command substitution keeps its verdict.
+assert_deny "#1234 safety: 'case \$(<danger>) in' scrutinee still denies" \
+    "$(_hd_case "case \$($_HD_FORCE) in a) cat <<$_HD_Q" "harmless prose" ';; esac')"
+assert_deny "#1234 safety: 'case \$(true) in' scrutinee with a danger body still denies" \
+    "$(_hd_case "case \$(true) in a) cat <<$_HD_Q" "$_HD_FORCE" ';; esac')"
+# A body piped into a shell keeps its verdict (repo#1021), plain and case-wrapped.
+assert_deny "#1234 safety (repo#1021): cat <<'EOF' | sh still denies" \
+    "$(printf 'cat <<'"'"'EOF'"'"' | sh\n%s\nEOF' "$_HD_FORCE")"
+assert_deny "#1234 safety (repo#1021): case-wrapped cat <<'EOF' | sh still denies" \
+    "$(printf 'case $f in a) cat <<'"'"'EOF'"'"' | sh\n%s\nEOF\n;; esac' "$_HD_FORCE")"
+# Head without the tail, and tail without the head, mask nothing.
+assert_deny "#1234 safety: case head with a plain ')' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" '')"
+assert_deny "#1234 safety: plain head with a ';; esac)' tail still denies" \
+    "$(_hd_case "cat <<$_HD_Q" "$_HD_FORCE" ';; esac')"
+assert_deny "#1234 safety: case head with a second arm in the tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ";; b) $_HD_FORCE;; esac")"
+# Unquoted delimiter and a \$( in the body still deny under a case head.
+assert_deny "#1234 safety: case head with an unquoted delimiter still denies" \
+    "$(_hd_case "case \$f in a) cat <<EOF" "$_HD_FORCE" ';; esac')"
+assert_deny "#1234 safety: case head with a \$( in the body still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "\$($_HD_FORCE)" ';; esac')"
+
 echo ""
 
 # =========================================================================
@@ -4934,6 +5022,61 @@ assert_deny_tag 'write-confinement (#293/#582): $(mktemp -d) target rebound afte
 tmp=\$(mktemp -d); tmp=\"\$(pwd)\"; cp rtl/generated.v \"\$tmp/\"" "$WTC_WT" \
     "worktree-write-confinement-unresolved-var"
 
+# ---- #1152: a backslash-escaped `;` / `&` / `|` is read as a command boundary
+# ---- at substitution depth 0, so literal separator text that names a
+# ---- main-checkout path denies a command that writes nothing. The reading is
+# ---- RETAINED -- one qsplit() serves every scanner that loads it, and
+# ---- ml_segment() behind the force-op, lifecycle and rm-scope parsers reads
+# ---- the byte the same way -- so these cases record it rather than fix it.
+# ---- The comment at the outer split in extract_write_targets() says why. ----
+#
+# bash reads the escaped byte as literal text, so each escaped command below
+# is ONE echo. qsplit() still starts a segment at the byte, and the text after
+# it reaches the write scan as a phantom `touch` aimed at the main checkout:
+# a false deny, under the ordinary worktree-write-confinement tag. The quoted
+# spelling of the same text is one inert argument to bash and to the scan
+# alike, so it allows.
+#
+# Each command is built once and used twice: the guard judges the string
+# (verdict AND tag -- assert_deny alone cannot tell the containment deny from
+# the unresolved-variable backstop), then bash RUNS it in the disposable
+# worktree. These six commands are the exception in this file: they also
+# execute -- with the sentinel path spelled out, so a wrong claim about what
+# bash does fails an assertion here instead of passing unnoticed. Both
+# spellings must print the same text and neither may create the sentinel.
+# Only the guard verdicts differ.
+_WTC1152_SENTINEL="wtc-1152-sentinel"
+for _sep1152 in '|' ';' '&'; do
+    _esc_cmd1152="echo a \\$_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL"
+    _quo_cmd1152="echo 'a $_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL'"
+    assert_deny_tag "write-confinement (#1152): escaped \\$_sep1152 before a touch into main denies" \
+        "$_esc_cmd1152" "$WTC_WT" "worktree-write-confinement"
+    assert_allow "write-confinement (#1152): quoted '$_sep1152' is literal text and allows" \
+        "$_quo_cmd1152" "$WTC_WT"
+
+    _lab1152="#1152 (executed): escaped \\$_sep1152 / quoted '$_sep1152'"
+    _want1152="a $_sep1152 touch $WTC_MAIN/$_WTC1152_SENTINEL"
+    _rc1152=0
+    _esc1152=$(cd "$WTC_WT" && bash -c "$_esc_cmd1152") || _rc1152=$?
+    _sente1152="absent"; [[ -e "$WTC_MAIN/$_WTC1152_SENTINEL" ]] && _sente1152="present"
+    _quo1152=$(cd "$WTC_WT" && bash -c "$_quo_cmd1152") || _rc1152=$?
+    _sentq1152="absent"; [[ -e "$WTC_MAIN/$_WTC1152_SENTINEL" ]] && _sentq1152="present"
+    if [[ "$_rc1152" -eq 0 && "$_esc1152" == "$_want1152" && "$_quo1152" == "$_want1152" ]]; then
+        gi_assert "$_lab1152 print the same text" 0
+    else
+        gi_assert "$_lab1152 print the same text" 1 \
+            "escaped=[$_esc1152] quoted=[$_quo1152] expected=[$_want1152] rc=$_rc1152"
+    fi
+    if [[ "$_sente1152" == "absent" && "$_sentq1152" == "absent" ]]; then
+        gi_assert "$_lab1152: neither creates the sentinel" 0
+    else
+        gi_assert "$_lab1152: neither creates the sentinel" 1 \
+            "after escaped: $_sente1152, after quoted: $_sentq1152 ($WTC_MAIN/$_WTC1152_SENTINEL)"
+    fi
+done
+unset _sep1152 _esc_cmd1152 _quo_cmd1152 _lab1152 _want1152 _rc1152 _esc1152 _quo1152 \
+    _sente1152 _sentq1152 _WTC1152_SENTINEL
+
 # repo#597: a same-command `NAME=$(mktemp -d /tmp/<prefix>.XXXX)` (and the
 # `-t` / literal $TMPDIR-prefix forms) is as proven /tmp-rooted as the plain form.
 _U597="worktree-write-confinement-unresolved-var"
@@ -5140,6 +5283,66 @@ assert_allow "write-confinement (#625, cwd=worktree): cd <missing> && relative w
     "cd /nonexistent-xyz && echo hi > out.log" "$WTC_WT"
 assert_allow "write-confinement (#625, cwd=main): cd <missing> && relative write keeps today's decision" \
     "cd /nonexistent-xyz && echo hi > out.log" "$WTC_MAIN"
+
+# repo#1137: a cd to a directory that is there WITHOUT the search permission
+# fails the same way -- bash cannot enter it -- so a `;`/newline-sequenced
+# relative write lands in the cwd the cd started in. `test -d` passes such a
+# directory, so the target counted as reached and the write was judged against
+# the directory the cd had named: from the worktree,
+# `cd 1137/a/b/c/<mode 000>; echo hi > ../../../out.log` was allowed and wrote
+# into the main checkout, and so did `cd <worktree>/1137/a/b/c/<mode 000>;
+# echo hi > out.log` from the main checkout. Such a cd leaves the cwd unknown
+# now, as a cd to a missing directory does. A directory that has the search
+# permission (mode 111) is still reached. Skipped as root, which enters any
+# directory there is.
+if [[ "$(id -u)" != "0" ]]; then
+    for _c1137 in "$WTC_MAIN" "$WTC_WT"; do
+        mkdir -p "$_c1137/1137/a/b/c/noperm" "$_c1137/1137/a/search-111"
+        chmod 000 "$_c1137/1137/a/b/c/noperm"
+        chmod 111 "$_c1137/1137/a/search-111"
+    done
+    _U1137="worktree-write-confinement-unknown-cwd"
+    for _c1137 in "$WTC_MAIN" "$WTC_WT"; do
+        _w1137="main"; [[ "$_c1137" == "$WTC_WT" ]] && _w1137="worktree"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission>; relative write" \
+            "cd 1137/a/b/c/noperm; echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission> newline relative write" \
+            "cd 1137/a/b/c/noperm"$'\n'"echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission> || relative write" \
+            "cd 1137/a/b/c/noperm || echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): quoted cd <no search permission>; relative write" \
+            "cd '1137/a/b/c/noperm'; echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): absolute cd <no search permission>; relative write" \
+            "cd $_c1137/1137/a/b/c/noperm; echo hi > out.log" "$_c1137" "$_U1137"
+    done
+    # The two writes the shell really performs land in the main checkout. Each
+    # was allowed: the write had been judged against the directory the cd
+    # named, which was in a worktree.
+    assert_deny_tag "write-confinement (#1137, cwd=worktree): cd <no search permission>; relative write that climbs back into main" \
+        "cd 1137/a/b/c/noperm; echo hi > ../../../out.log" "$WTC_WT" "$_U1137"
+    assert_deny_tag "write-confinement (#1137, cwd=main): cd <worktree's no-search-permission dir>; relative write" \
+        "cd $WTC_WT/1137/a/b/c/noperm; echo hi > out.log" "$WTC_MAIN" "$_U1137"
+    # A directory that has the search permission is reached, as before.
+    assert_allow "write-confinement (#1137, cwd=worktree): cd <mode 111>; relative write (existing, enterable)" \
+        "cd 1137/a/search-111; echo hi > out.log" "$WTC_WT"
+    assert_allow "write-confinement (#1137, cwd=worktree): absolute cd <mode 111>; relative write (existing, enterable)" \
+        "cd $WTC_WT/1137/a/search-111; echo hi > out.log" "$WTC_WT"
+    # The && list joined to a failed cd never runs: it keeps today's decision.
+    assert_allow "write-confinement (#1137, cwd=worktree): cd <no search permission> && relative write keeps today's decision" \
+        "cd 1137/a/b/c/noperm && echo hi > out.log" "$WTC_WT"
+    assert_allow "write-confinement (#1137, cwd=main): cd <worktree's no-search-permission dir> && relative write keeps today's decision" \
+        "cd $WTC_WT/1137/a/b/c/noperm && echo hi > out.log" "$WTC_MAIN"
+    # An absolute write needs no cwd: it keeps its decision.
+    assert_allow "write-confinement (#1137, cwd=worktree): absolute write into the worktree after such a cd is allowed" \
+        "cd 1137/a/b/c/noperm; echo hi > $WTC_WT/ok.log" "$WTC_WT"
+    assert_deny_tag "write-confinement (#1137, cwd=worktree): absolute write into main after such a cd is denied" \
+        "cd 1137/a/b/c/noperm; echo hi > $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+    chmod -R u+rwx "$WTC_MAIN/1137" "$WTC_WT/1137"
+    rm -rf "$WTC_MAIN/1137" "$WTC_WT/1137"
+    unset _c1137 _w1137 _U1137
+else
+    echo -e "  ${YELLOW}SKIP${NC}: write-confinement (#1137: a cd to a directory without the search permission) -- root enters any directory"
+fi
 
 # repo#604: a cd behind a leading redirection (`>/dev/null cd X`) and cd
 # options (`cd -P X`, `cd -- X`) were not recognised, so a later RELATIVE write
@@ -7464,19 +7667,39 @@ echo -e "${YELLOW}--- stash-scope recovery guidance (loom#6076, #6501, #5217, #5
 assert_ask_reason_lacks() {
     local description="$1" cmd="$2" pattern="$3" cwd="${4:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
-    local output reason
+    local output reason decision decision_ok=0 grep_rc=0 grep_err
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
-       ! echo "$reason" | grep -qE "$pattern"; then
+    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
+        decision_ok=1
+    fi
+    # Only grep status 1 means "the text is absent". Status 0 is the forbidden
+    # text being present; status 2 is a malformed ERE, which `! grep -qE` would
+    # invert into a PASS without the reason ever having been checked (#1228).
+    grep_err=$(grep -qE "$pattern" <<<"$reason" 2>&1) || grep_rc=$?
+    if [[ "$decision_ok" -eq 1 && "$grep_rc" -eq 1 ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason NOT matching /$pattern/"
-        echo -e "       Got: $output"
+        print_labeled Command "$cmd"
+        print_labeled Expected "ask with reason NOT matching /$pattern/"
+        if [[ -z "$output" ]]; then
+            echo "       Failed condition: the guard printed no output"
+        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
+            echo "       Failed condition: the captured output is not parseable JSON"
+        elif [[ "$decision_ok" -eq 0 ]]; then
+            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
+            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
+        elif [[ "$grep_rc" -eq 0 ]]; then
+            echo "       Failed condition: the reason matches the forbidden pattern"
+        else
+            echo "       Failed condition: grep could not evaluate the pattern (exit $grep_rc; a malformed ERE?)"
+            print_labeled "grep said" "$grep_err"
+        fi
+        print_raw reason "$reason"
+        print_raw output "$output"
     fi
 }
 
@@ -12151,6 +12374,24 @@ _wtc1023_check "#1023: a backslash-quoted heredoc inside an unquoted command sub
 _wtc1023_check "#1023: a quoted (( inside a substitution on the opener line does not stop the masking" \
     "$(_wtc1023_cmd 'echo "$(x "((" y)" <<3' 'x "' 3 "$WTC1023_MAIN/e.sh")" deny "$WTC1023_MAIN/e.sh"
 
+# #1224: only a FREE dollar opens an ANSI-C span. `$$` is the PID, so in
+# `X=$$'a\'b' <<3` the quotes are plain, `<<3` sits inside the span that the
+# quote after `b` opens, and the `cp` line runs.
+_wtc1224_sq="'"
+_wtc1224_cmd() { # ASSIGNMENT -> opener, a line holding one quote, the write, 3
+    printf '%s <<3\n%s\ncp /tmp/src.txt %s/e.sh\n3' "$1" "$_wtc1224_sq" "$WTC1023_MAIN"
+}
+_wtc1023_check "#1224: a PID dollar before the quote does not open an ANSI-C span in the heredoc reader" \
+    "$(_wtc1224_cmd 'X=$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1224: control: a free dollar opens the span, so <<3 is a real heredoc and its body never runs" \
+    "$(_wtc1224_cmd 'X=$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+_wtc1023_check "#1224: an escaped dollar before the quote keeps the quote plain" \
+    "$(_wtc1224_cmd 'X=\$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" deny "$WTC1023_MAIN/e.sh"
+_wtc1023_check "#1224: control: three dollars end in a free one, which opens the span" \
+    "$(_wtc1224_cmd 'X=$$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+_wtc1023_check "#1224: control: an escaped dollar then a free one opens the span" \
+    "$(_wtc1224_cmd 'X=\$$'"${_wtc1224_sq}"'a\'"${_wtc1224_sq}"'b'"${_wtc1224_sq}")" allow
+
 # Probe the production reader directly. Each line before the last establishes
 # shell context. The last << on the final line is the candidate under test.
 _wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
@@ -12207,6 +12448,9 @@ _wtc1023_read 'quoted opener inside a quoted substitution is real' "echo \"\$(ca
 _wtc1023_read 'substitution starting with a subshell keeps its heredoc' 'echo $((echo first); cat <<EOF' EOF 0
 _wtc1023_read 'arithmetic with grouping stays arithmetic' 'echo $(( (1+2) << 3 ))' '' 0
 _wtc1023_read 'ANSI-C escaped apostrophe keeps quote state' "$(printf 'echo $%sit\\%ss%s\ncat <<3' "'" "'" "'")" 3 0
+
+_wtc1023_read 'PID dollar before a quote is not ANSI-C' "$(printf 'X=$$%sa\\%sb%s <<3' "'" "'" "'")" '' 0
+_wtc1023_read 'free dollar before a quote is ANSI-C' "$(printf 'X=$%sa\\%sb%s <<3' "'" "'" "'")" 3 0
 
 _wtc1023_read 'multiline subshell first in a command substitution' $'printf %s "$((printf hello\n); cat <<END' END 0
 _wtc1023_read 'multiline subshell first in a standalone group' $'((printf hello\n); cat <<END' END 0

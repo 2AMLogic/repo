@@ -16,7 +16,9 @@ PASS=0; FAIL=0
 flat() { tr '\n' ' ' | tr -s ' '; }
 # has <label> <file> <needle> — needle must appear in the whitespace-flattened file
 has() {
-    if flat < "$2" | grep -qF -- "$3"; then
+    local flat_text
+    flat_text=$(flat < "$2")
+    if grep -qF -- "$3" <<< "$flat_text"; then
         PASS=$((PASS + 1)); echo "PASS: $1"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: $1 (missing: $3)"
