@@ -517,6 +517,11 @@ add_suite "test-linked-install.sh" \
     "bash" 149 "linked install L1-L8 conformance" \
     "-- linked install L1-L8 conformance (delegated suite) --"
 
+add_suite "test-installer-cdpath.sh" \
+    "$REPO_TOP/commands/repo/tests/test-installer-cdpath.sh" \
+    "bash" 2 "installer-side CDPATH immunity" \
+    "-- installer-side CDPATH immunity (delegated suite) --"
+
 add_suite "test-repo-scrub-forks.sh" \
     "$REPO_TOP/commands/repo/tests/test-repo-scrub-forks.sh" \
     "scrub_forks" 5 "fork-network sweep" \
