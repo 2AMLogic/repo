@@ -12363,7 +12363,8 @@ extract_write_targets() {
                     if (c == "\n") boundary = 1
                     else multi = 1
                 }
-                C[i++] = c; p = c; ws = 1
+                # Only a real line break starts a word; a marked one is word data.
+                C[i++] = c; p = c; ws = (c == "\n")
                 continue
             }
             if (c == ENQ) {         # ENQ H: a command from inside a substitution
@@ -14067,6 +14068,7 @@ if worktree_isolation_guard_enabled && \
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
+        _wtarget=${_wtarget//$'\026'/$'\n'}   # restore in-word newlines (#1209)
 
         # mask_heredoc_bodies_selective() (#331) stands in for the target of a
         # write-marker interpreter heredoc with a sentinel word. Judge it as
@@ -15134,6 +15136,7 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
             _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | head -20)" || _TMPFS_WRITE_TARGETS=""
             while IFS=$'\037' read -r _wcwd _wtarget; do
                 [[ -n "$_wtarget" ]] || continue
+                _wtarget=${_wtarget//$'\026'/$'\n'}   # restore in-word newlines (#1209)
                 # repo#600: an unknown cwd still ends in the target-s own
                 # path, which is all the cargo-config suffix test reads.
                 [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _wcwd="/__loom_unknown_cwd__"

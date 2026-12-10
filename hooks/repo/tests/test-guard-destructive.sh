@@ -6252,6 +6252,9 @@ _wtc1209_rule "an apostrophe outside a comment is a real quote and joins the nex
     "cp a b it's${_NL1209}cp c d" $'cp a b it\'s<NL>cp c d<BR>'
 _wtc1209_rule "a hash inside a word is no comment" \
     "cp a b#it's${_NL1209}cp c d" $'cp a b#it\'s<NL>cp c d<BR>'
+_wtc1209_rule "a hash attached to a word after an in-word newline is no comment" \
+    "printf 'a${_NL1209}'#x'${_NL1209}y'${_NL1209}pwd" \
+    "printf 'a<NL>'#x'<NL>y'<BR>${_NL1209}pwd<BR>"
 _wtc1209_rule "a hash inside a braced expansion is an ordinary byte" \
     "cp a pre\${X:-b #c${_NL1209}d} e" 'cp a pre${X:-b #c<PARAM>d} e<BR>'
 for _delim1209 in END "'END'" 'E"N"D' 'E\ND'; do
@@ -6271,6 +6274,23 @@ _wtc1209_rule "a here-string is no heredoc opener" \
     "cat <<< \"a${_NL1209}b\"${_NL1209}cp c d" $'cat <<< "a<NL>b"<BR>\ncp c d<BR>'
 _wtc1209_rule "a << inside quotes is no heredoc opener" \
     "echo \"a << b\"${_NL1209}cp c pre\"d${_NL1209}e\" f" $'echo "a << b"<BR>\ncp c pre"d<NL>e" f<BR>'
+
+# The parser marks an in-word newline with SYN in the record; both consumers
+# in the guard must turn it back into the newline before judging the path.
+_raw1209="$(
+    # shellcheck disable=SC1090
+    source "$WTC1209_LIB"
+    # shellcheck disable=SC2034
+    COMMAND=""
+    extract_write_targets "cp /nd/src \"/nd/pre${_NL1209}post\"" /neutral | od -An -c | tr -s ' \n' ' '
+)"
+case "$_raw1209" in
+    *'p r e 026 p o s t'*) gi_assert "#1209 parser: an in-word newline is emitted as the SYN marker" 0 ;;
+    *) gi_assert "#1209 parser: an in-word newline is emitted as the SYN marker" 1 "got: $_raw1209" ;;
+esac
+_dec1209="$(grep -cF 'restore in-word newlines (#1209)' "$GUARD" || true)"
+gi_assert "#1209 consumers: both record readers restore the newline before path checks" \
+    "$([[ "$_dec1209" == 2 ]] && echo 0 || echo 1)" "decode sites found: $_dec1209"
 
 # ---- (c) Legitimate multiline values through the hook -------------------
 assert_allow "#1209: a quoted multi-line value passed to echo stays data" \
@@ -6328,7 +6348,7 @@ _wtc1209_policy "#1209 policy: a parsed destination outside the checkout allows"
     "/tmp/wtc-1209-outside.txt" allow
 
 rm -rf "$WTC1209_DIR"
-unset _v1209 _c1209 _delim1209 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
+unset _raw1209 _dec1209 _v1209 _c1209 _delim1209 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
 
 echo ""
 
