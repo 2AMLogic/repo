@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.10 (2026-12-10)
+## 0.29.11 (2026-12-10)
 
 - **The worktree write-confinement guard preserves command boundaries across multiline arguments (#1209).** Quoted newlines stay in the argument, including in ANSI-C strings. The write-target parser keeps a multiline parameter expansion unresolved and recognizes a literal destination that follows it. Parsing resumes after a heredoc terminator, including when its delimiter combines quoted and unquoted text. A literal `#` attached to a word after a quoted newline no longer starts a comment. Both the worktree and scratch-path checks preserve newlines and literal control bytes in the working directory and destination. A supplied working directory keeps its literal quote characters, and a backslash-newline inside a double-quoted filename joins the name as the shell does.
+
+## 0.29.10 (2026-12-10)
 
 - **Installer and resync now ship the shared reference guides (#1145).** `install.sh` and `resync-installed.sh` copy `skills/repo/references/*.md` into `.claude/skills/repo/references/` and `.agents/skills/repo/references/`, and the Codex legacy-references migration keeps them. Also restores the commit-before-tag step in `/repo:release`, independent `--prune`/`--ask` forwarding in `/repo:all`, the Dependabot-verified condition before removing Renovate in `/repo:deps`, and the `## Safety Rules` heading in the umbrella skill.
 
