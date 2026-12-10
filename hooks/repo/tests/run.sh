@@ -452,6 +452,11 @@ add_suite "test-guard-engine.sh" \
     "bash" 21 "guard engine switch" \
     "-- guard engine switch (delegated suite) --"
 
+add_suite "test-guard-agy-bridge.sh" \
+    "$TESTS_DIR/test-guard-agy-bridge.sh" \
+    "bash" 10 "Antigravity CLI (agy) bridge & wiring" \
+    "-- Antigravity CLI (agy) bridge & wiring (delegated suite) --"
+
 add_suite "test-branches-loss-check.sh" \
     "$REPO_TOP/commands/repo/tests/test-branches-loss-check.sh" \
     "bash" 11 "branches.md loss check" \

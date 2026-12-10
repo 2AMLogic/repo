@@ -6,19 +6,20 @@
 # release at the top of the version tree — <link-root>/repo/versions/<version>/
 # hooks/dispatch.sh — and `install.sh --link` wires THIS path, through the
 # channel, into the consumer's .claude/settings.json for both PreToolUse (Bash)
-# and SessionStart (startup, resume). The wired command names the channel and an
-# event, never a shipped hook file a release might rename.
+# and SessionStart (startup, resume). Antigravity uses the same dispatcher
+# through .agents/hooks.json. The wired commands name the channel and event.
 #
 # =============================================================================
 # STABLE INTERFACE
 # =============================================================================
-# Usage:   dispatch.sh <PreToolUse|SessionStart>     (hook payload on stdin)
+# Usage:   dispatch.sh <PreToolUse|SessionStart>     (Claude payload on stdin)
+#          dispatch.sh <agy:PreToolUse|agy:SessionStart>  (Antigravity payload)
+#          dispatch.sh agy:SessionStart --check      (preflight, no handoff)
 # Exit:    the delegated hook's own status — 0 always for the hooks shipped
 #          today, which fail open by their own contract — EXCEPT that a
-#          missing, unexecutable or too-old channel is exit 2, the one status
-#          every harness treats as BLOCKING (a bare missing path is exit 127,
-#          which Claude Code treats as a non-blocking hook error: it fails
-#          open, so a dangling link would read as "the tool has nothing to say").
+#          missing, unexecutable or too-old channel is exit 2 with a
+#          diagnostic on stderr. The installed Antigravity PreToolUse command
+#          converts a dispatcher failure to its JSON deny response.
 #
 #   PreToolUse    -> ../skills/repo/hooks/guard-destructive.sh   (exec, stdin kept)
 #   SessionStart  -> the min_version check below, then
@@ -41,6 +42,13 @@
 # Nothing here writes to disk. The hooks it delegates to own their logging.
 
 EVENT="${1:-}"
+AGY=false
+case "$EVENT" in
+    agy:PreToolUse|agy:SessionStart)
+        AGY=true
+        EVENT="${EVENT#agy:}"
+        ;;
+esac
 if [[ "$EVENT" != PreToolUse && "$EVENT" != SessionStart ]]; then
     echo "usage: dispatch.sh <PreToolUse|SessionStart>" >&2
     exit 2
@@ -92,25 +100,43 @@ version_older() {
     return 1
 }
 
+HOOK_DIR="$HERE/../skills/repo/hooks"
 if [[ "$EVENT" == PreToolUse ]]; then
-    GUARD="$HERE/../skills/repo/hooks/guard-destructive.sh"
-    if [[ ! -f "$GUARD" ]]; then
-        fail_closed "the destructive-command guard is missing from the channel"
-    fi
-    if [[ ! -x "$GUARD" ]]; then
-        fail_closed "the destructive-command guard in the channel is not executable"
-    fi
-    exec "$GUARD"
+    HOOK="$HOOK_DIR/guard-destructive.sh"
+    DESCRIPTION="the destructive-command guard"
+else
+    HOOK="$HOOK_DIR/session-start-handoff.sh"
+    DESCRIPTION="the session-start handoff hook"
+fi
+if [[ ! -f "$HOOK" ]]; then
+    fail_closed "$DESCRIPTION is missing from the channel"
+fi
+if [[ ! -x "$HOOK" ]]; then
+    fail_closed "$DESCRIPTION in the channel is not executable"
+fi
+if [[ "$AGY" == true ]]; then
+    HOOK="$HOOK_DIR/guard-agy-bridge.sh"
+    [[ -f "$HOOK" && -x "$HOOK" ]] || fail_closed "the Antigravity bridge is missing or not executable"
+    command -v jq >/dev/null 2>&1 || fail_closed "the Antigravity bridge requires jq"
+fi
+if [[ "$EVENT" == PreToolUse ]]; then
+    exec "$HOOK"
 fi
 
 # SessionStart.
-# The consumer root: CLAUDE_PROJECT_DIR (exported by Claude Code to hooks),
-# else the git top level of the payload's cwd. In the common case the payload
-# is never read here and is left on stdin for the handoff hook, untouched.
+# Claude Code exports CLAUDE_PROJECT_DIR. Antigravity supplies a JSON cwd and
+# runs the dispatcher from the consumer's .agents directory.
 CONSUMER_ROOT="${CLAUDE_PROJECT_DIR:-}"
 INPUT=""
 STDIN_CONSUMED=false
-if [[ -z "$CONSUMER_ROOT" || ! -d "$CONSUMER_ROOT" ]]; then
+if [[ "$AGY" == true ]]; then
+    STDIN_CONSUMED=true
+    INPUT="$(cat 2>/dev/null)" || INPUT=""
+    payload_cwd="$(jq -r '.cwd | strings' <<<"$INPUT" 2>/dev/null)" || payload_cwd=""
+    CONSUMER_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" \
+        || CONSUMER_ROOT="$(git -C "${payload_cwd:-.}" rev-parse --show-toplevel 2>/dev/null)" \
+        || CONSUMER_ROOT=""
+elif [[ -z "$CONSUMER_ROOT" || ! -d "$CONSUMER_ROOT" ]]; then
     # CLAUDE_PROJECT_DIR is absent (another harness, or a manual run): the
     # payload has to be read to find the consumer, so buffer it and hand it on.
     STDIN_CONSUMED=true
@@ -132,7 +158,10 @@ if [[ -n "$CONSUMER_ROOT" && -f "$CONSUMER_ROOT/.repo/install-metadata.json" ]];
             "$CONSUMER_ROOT/.repo/install-metadata.json" | head -n1)"
     fi
 fi
-CHANNEL_VERSION="$(tr -d '[:space:]' <"$HERE/../VERSION" 2>/dev/null)" || CHANNEL_VERSION=""
+CHANNEL_VERSION="$(tr -d '[:space:]' 2>/dev/null <"$HERE/../VERSION")" || CHANNEL_VERSION=""
+if [[ "$AGY" == true && -z "$CHANNEL_VERSION" ]]; then
+    fail_closed "the Antigravity channel is missing a readable VERSION"
+fi
 
 if [[ -n "$MIN_VERSION" && -n "$CHANNEL_VERSION" ]] && version_older "$CHANNEL_VERSION" "$MIN_VERSION"; then
     echo "Repo Skills: the '$CHANNEL' channel on this machine is $CHANNEL_VERSION, older than the" >&2
@@ -146,17 +175,11 @@ if [[ -n "$MIN_VERSION" && -n "$CHANNEL_VERSION" ]] && version_older "$CHANNEL_V
     exit 2
 fi
 
-HANDOFF="$HERE/../skills/repo/hooks/session-start-handoff.sh"
-if [[ ! -f "$HANDOFF" ]]; then
-    fail_closed "the session-start handoff hook is missing from the channel"
-fi
-if [[ ! -x "$HANDOFF" ]]; then
-    fail_closed "the session-start handoff hook in the channel is not executable"
-fi
+[[ "$AGY" == true && "${2:-}" == --check ]] && exit 0
 
 if [[ "$STDIN_CONSUMED" == true ]]; then
     # The payload was buffered above to locate the consumer: hand it on.
-    printf '%s' "$INPUT" | "$HANDOFF"
+    printf '%s' "$INPUT" | "$HOOK"
     exit "${PIPESTATUS[1]}"
 fi
-exec "$HANDOFF"
+exec "$HOOK"

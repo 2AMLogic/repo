@@ -1,0 +1,578 @@
+#!/usr/bin/env bash
+# Regression suite for Antigravity CLI (agy) support (2AMLogic/repo#1143):
+#   1. hooks/repo/guard-agy-bridge.sh (PreToolUse + SessionStart protocol bridge)
+#   2. .agents/hooks.json wiring in install.sh and cleanup in uninstall.sh
+#   3. AGENTS.md REPO-SKILLS marker block in install.sh / resync / uninstall
+#   4. skills/repo/references/*.md copy/sync/uninstall when present
+#   5. commands/repo/handoff.md ANTIGRAVITY_AGENT=1 awareness
+#
+# Usage: ./hooks/repo/tests/test-guard-agy-bridge.sh
+# Exit code 0 = all tests pass, 1 = failures detected.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+BRIDGE="$REPO_ROOT/hooks/repo/guard-agy-bridge.sh"
+INSTALL_SH="$REPO_ROOT/install.sh"
+UNINSTALL_SH="$REPO_ROOT/uninstall.sh"
+HANDOFF_MD="$REPO_ROOT/commands/repo/handoff.md"
+REPO_AGENTS_MD="$REPO_ROOT/AGENTS.md"
+
+source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/assert.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/git-fixture.sh"
+git_fixture_scrub_env
+
+SCRATCH="$(mktemp -d)" && [[ -n "$SCRATCH" ]] || exit 1
+SCRATCH="$(cd -- "$SCRATCH" && pwd -P)" || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
+FAKE_HOME="$SCRATCH/home"
+mkdir -p "$FAKE_HOME"
+HOOK_ENV=(env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG)
+HANDOFF_ENV=("${HOOK_ENV[@]}" -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT)
+
+new_target() {
+    local t="$SCRATCH/$1"
+    mkdir -p "$t"
+    git_fixture_init "$t"
+    printf '%s\n' '# scratch' > "$t/README.md"
+    git -C "$t" -c user.email=test@example.com -c user.name='Repo Skills Test' \
+        -c commit.gpgsign=false add README.md >/dev/null
+    git -C "$t" -c user.email=test@example.com -c user.name='Repo Skills Test' \
+        -c commit.gpgsign=false commit -qm "initial" >/dev/null
+    printf '%s' "$t"
+}
+
+install_into() {
+    local t="$1"; shift
+    HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$@" "$t" 2>&1
+}
+
+assert_file() {
+    if [[ -f "$2" ]]; then ok "$1"; else no "$1" "no such file: $2"; fi
+}
+assert_absent() {
+    if [[ ! -e "$2" ]]; then ok "$1"; else no "$1" "unexpectedly present: $2"; fi
+}
+
+echo "Antigravity CLI (agy) bridge & wiring suite (#1143)"
+echo "=================================================="
+
+# Run the failure from a disposable caller directory. Even a regression in
+# the cleanup trap may only remove this fixture, never the real checkout.
+if [[ "${AGY_SCRATCH_FAILURE_CHILD:-}" != 1 ]]; then
+    mkdir -p "$SCRATCH/failing-bin"
+    printf '#!/bin/sh\necho "simulated scratch allocation failure" >&2\nexit 1\n' >"$SCRATCH/failing-bin/mktemp"
+    chmod +x "$SCRATCH/failing-bin/mktemp"
+    for suite in test-guard-agy-bridge test-install-codex-skill test-skill-parity; do
+        caller="$SCRATCH/caller-$suite"
+        mkdir -p "$caller"
+        : >"$caller/sentinel"
+        (cd "$caller" && AGY_SCRATCH_FAILURE_CHILD=1 \
+            PATH="$SCRATCH/failing-bin:$PATH" bash "$SCRIPT_DIR/$suite.sh") >"$SCRATCH/allocation-$suite.log" 2>&1
+        assert_eq "$suite exits when scratch allocation fails" "1" "$?"
+        assert_file "$suite preserves the caller's sentinel" "$caller/sentinel"
+    done
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- 1. guard-agy-bridge.sh direct protocol tests --"
+
+if [[ -x "$BRIDGE" ]]; then
+    ok "guard-agy-bridge.sh exists and is executable"
+else
+    no "guard-agy-bridge.sh exists and is executable" "$BRIDGE"
+fi
+
+# Worktree repo for PreToolUse tests (guard allows safe commands, denies/asks dangerous ones)
+WT_REPO="$(new_target bridge-repo)"
+
+if [[ -x "$BRIDGE" ]]; then
+    # PreToolUse: run_command -> deny (rm -rf /)
+    OUT_DENY="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: { id: "tc-1", name: "run_command", args: { CommandLine: "rm -rf /" } }
+    }' | "${HOOK_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
+    RC_DENY=$?
+    assert_eq "PreToolUse deny exits 0" "0" "$RC_DENY"
+    assert_eq "PreToolUse deny emits decision=deny" "deny" "$(printf '%s' "$OUT_DENY" | jq -r '.decision // empty')"
+    assert_matches "PreToolUse deny includes non-empty reason" "$(printf '%s' "$OUT_DENY" | jq -r '.reason // empty')" '.+'
+
+    # PreToolUse: run_command -> ask (git push --force origin feature-branch)
+    OUT_ASK="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversationId: "conv-2",
+        hookEventName: "PreToolUse",
+        toolCall: { id: "tc-2", name: "run_command", args: { CommandLine: "git push --force origin feat-x" } }
+    }' | "${HOOK_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
+    RC_ASK=$?
+    assert_eq "PreToolUse ask exits 0" "0" "$RC_ASK"
+    assert_eq "PreToolUse ask emits decision=ask" "ask" "$(printf '%s' "$OUT_ASK" | jq -r '.decision // empty')"
+    assert_matches "PreToolUse ask includes non-empty reason" "$(printf '%s' "$OUT_ASK" | jq -r '.reason // empty')" '.+'
+
+    # PreToolUse: run_command -> allow (ls -la)
+    OUT_ALLOW="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversationId: "conv-3",
+        hookEventName: "PreToolUse",
+        toolCall: { id: "tc-3", name: "run_command", args: { CommandLine: "ls -la" } }
+    }' | "${HOOK_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
+    RC_ALLOW=$?
+    assert_eq "PreToolUse allow exits 0" "0" "$RC_ALLOW"
+    assert_eq "PreToolUse allow emits {}" "{}" "$(printf '%s' "$OUT_ALLOW" | jq -c .)"
+
+    # PreToolUse: non-run_command tool (view_file) -> {}
+    OUT_OTHER="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversationId: "conv-4",
+        hookEventName: "PreToolUse",
+        toolCall: { id: "tc-4", name: "view_file", args: { AbsolutePath: "/etc/passwd" } }
+    }' | bash "$BRIDGE" 2>/dev/null)"
+    assert_eq "PreToolUse non-command tool emits {}" "{}" "$(printf '%s' "$OUT_OTHER" | jq -c .)"
+
+    # PreToolUse: empty CommandLine -> {}
+    OUT_EMPTY_CMD="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversationId: "conv-5",
+        hookEventName: "PreToolUse",
+        toolCall: { id: "tc-5", name: "run_command", args: { CommandLine: "" } }
+    }' | bash "$BRIDGE" 2>/dev/null)"
+    assert_eq "PreToolUse empty CommandLine emits {}" "{}" "$(printf '%s' "$OUT_EMPTY_CMD" | jq -c .)"
+
+    # SessionStart without handoff note -> {}
+    OUT_SS_EMPTY="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversationId: "conv-6",
+        hookEventName: "SessionStart"
+    }' | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
+    assert_eq "SessionStart without handoff note emits {}" "{}" "$(printf '%s' "$OUT_SS_EMPTY" | jq -c .)"
+
+    # SessionStart with handoff note -> injectSteps systemMessage
+    mkdir -p "$WT_REPO/.claude"
+    printf '# Handoff\nNext: verify bridge\n' > "$WT_REPO/.claude/handoff.md"
+    OUT_SS_NOTE="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversationId: "conv-7",
+        hookEventName: "SessionStart"
+    }' | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
+    RC_SS_NOTE=$?
+    assert_eq "SessionStart with handoff note exits 0" "0" "$RC_SS_NOTE"
+    assert_contains "SessionStart injects handoff note via systemMessage" \
+        "$(printf '%s' "$OUT_SS_NOTE" | jq -r '.injectSteps[0].systemMessage.systemMessage // empty')" \
+        "Next: verify bridge"
+    rm -f "$WT_REPO/.claude/handoff.md"
+
+    # Malformed stdin -> fail-open {} and exit 0
+    OUT_BAD="$(printf 'not-json' | bash "$BRIDGE" 2>/dev/null)"
+    RC_BAD=$?
+    assert_eq "malformed stdin exits 0" "0" "$RC_BAD"
+    assert_eq "malformed stdin emits {}" "{}" "$(printf '%s' "$OUT_BAD" | jq -c .)"
+
+    # Snake_case wire payloads (hook_event_name / tool_call) -> handled identically
+    OUT_SNAKE_DENY="$(jq -nc --arg w "$WT_REPO" '{
+        cwd: $w,
+        conversation_id: "conv-snake-1",
+        hook_event_name: "PreToolUse",
+        tool_call: { id: "tc-s1", name: "run_command", args: { CommandLine: "rm -rf /" } }
+    }' | bash "$BRIDGE" 2>/dev/null)"
+    assert_eq "PreToolUse snake_case wire payload emits decision=deny" "deny" "$(printf '%s' "$OUT_SNAKE_DENY" | jq -r '.decision // empty')"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- 2. install.sh + uninstall.sh .agents/hooks.json wiring --"
+
+T_HOOKS="$(new_target agy-hooks)"
+mkdir -p "$T_HOOKS/.agents"
+cat > "$T_HOOKS/.agents/hooks.json" <<'EOF'
+{
+  "custom-user-hook": {
+    "PostToolUse": [
+      { "matcher": "run_command", "hooks": [ { "type": "command", "command": "./custom.sh" } ] }
+    ]
+  }
+}
+EOF
+
+install_into "$T_HOOKS" >/dev/null
+assert_eq "install with existing .agents/hooks.json exits 0" "0" "$?"
+assert_file "guard-agy-bridge.sh is installed" "$T_HOOKS/.claude/skills/repo/hooks/guard-agy-bridge.sh"
+if [[ -x "$T_HOOKS/.claude/skills/repo/hooks/guard-agy-bridge.sh" ]]; then
+    ok "installed guard-agy-bridge.sh is executable"
+else
+    no "installed guard-agy-bridge.sh is executable"
+fi
+assert_contains "pre-existing user hook key is preserved" \
+    "$(jq -r '."custom-user-hook".PostToolUse[0].hooks[0].command // empty' "$T_HOOKS/.agents/hooks.json")" \
+    "./custom.sh"
+assert_eq "repo-skills-handoff SessionStart command points relative to .agents/" \
+    "../.claude/skills/repo/hooks/guard-agy-bridge.sh" \
+    "$(jq -r '."repo-skills-handoff".SessionStart[0].command // empty' "$T_HOOKS/.agents/hooks.json")"
+assert_eq "repo-skills-guard PreToolUse matcher is run_command" \
+    "run_command" \
+    "$(jq -r '."repo-skills-guard".PreToolUse[0].matcher // empty' "$T_HOOKS/.agents/hooks.json")"
+assert_eq "repo-skills-guard PreToolUse command points relative to .agents/" \
+    "../.claude/skills/repo/hooks/guard-agy-bridge.sh" \
+    "$(jq -r '."repo-skills-guard".PreToolUse[0].hooks[0].command // empty' "$T_HOOKS/.agents/hooks.json")"
+
+# Verify the relative command resolves from <target>/.agents/ and runs end-to-end
+OUT_REL="$(cd "$T_HOOKS/.agents" && jq -nc --arg w "$T_HOOKS" '{
+    cwd: $w,
+    hookEventName: "PreToolUse",
+    toolCall: { id: "t", name: "run_command", args: { CommandLine: "rm -rf /" } }
+}' | sh -c "$(jq -r '."repo-skills-guard".PreToolUse[0].hooks[0].command' "$T_HOOKS/.agents/hooks.json")" 2>/dev/null)"
+assert_eq "installed bridge executes from .agents/ cwd and denies rm -rf /" \
+    "deny" "$(printf '%s' "$OUT_REL" | jq -r '.decision // empty')"
+
+# Idempotency check
+BEFORE_HOOKS="$(cat "$T_HOOKS/.agents/hooks.json")"
+install_into "$T_HOOKS" >/dev/null
+assert_eq "re-install leaves .agents/hooks.json identical" "$BEFORE_HOOKS" "$(cat "$T_HOOKS/.agents/hooks.json")"
+
+# Uninstall removes only our keys when custom-user-hook is present
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_HOOKS" >/dev/null 2>&1
+assert_file "uninstall keeps .agents/hooks.json when unrelated hooks remain" "$T_HOOKS/.agents/hooks.json"
+assert_eq "uninstall keeps unrelated hook key" "./custom.sh" \
+    "$(jq -r '."custom-user-hook".PostToolUse[0].hooks[0].command // empty' "$T_HOOKS/.agents/hooks.json")"
+assert_eq "uninstall removes repo-skills-handoff" "false" \
+    "$(jq 'has("repo-skills-handoff")' "$T_HOOKS/.agents/hooks.json")"
+assert_eq "uninstall removes repo-skills-guard" "false" \
+    "$(jq 'has("repo-skills-guard")' "$T_HOOKS/.agents/hooks.json")"
+
+# Fresh install + uninstall deletes .agents/hooks.json when it becomes {}
+T_CLEAN="$(new_target agy-clean)"
+install_into "$T_CLEAN" >/dev/null
+assert_file "fresh install creates .agents/hooks.json" "$T_CLEAN/.agents/hooks.json"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_CLEAN" >/dev/null 2>&1
+assert_absent "uninstall deletes .agents/hooks.json when empty" "$T_CLEAN/.agents/hooks.json"
+assert_absent "uninstall prunes empty .agents/ directory" "$T_CLEAN/.agents"
+
+# --no-guard omits repo-skills-guard and removes it if previously wired
+T_NOGUARD="$(new_target agy-noguard)"
+install_into "$T_NOGUARD" >/dev/null
+assert_eq "initial install wires repo-skills-guard" "true" \
+    "$(jq 'has("repo-skills-guard")' "$T_NOGUARD/.agents/hooks.json")"
+install_into "$T_NOGUARD" --no-guard >/dev/null
+assert_eq "--no-guard keeps repo-skills-handoff" "true" \
+    "$(jq 'has("repo-skills-handoff")' "$T_NOGUARD/.agents/hooks.json")"
+assert_eq "--no-guard removes repo-skills-guard from .agents/hooks.json" "false" \
+    "$(jq 'has("repo-skills-guard")' "$T_NOGUARD/.agents/hooks.json")"
+
+# Loom deferral omits repo-skills-guard too
+T_DEFER="$(new_target agy-defer)"
+mkdir -p "$T_DEFER/.claude"
+cat > "$T_DEFER/.claude/settings.json" <<'EOF'
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh" } ] }
+    ]
+  }
+}
+EOF
+install_into "$T_DEFER" >/dev/null
+assert_eq "deferred guard keeps repo-skills-handoff" "true" \
+    "$(jq 'has("repo-skills-handoff")' "$T_DEFER/.agents/hooks.json")"
+assert_eq "deferred guard omits repo-skills-guard" "false" \
+    "$(jq 'has("repo-skills-guard")' "$T_DEFER/.agents/hooks.json")"
+
+# --dev mode installs symlinked bridge and .agents/hooks.json
+T_DEV="$(new_target agy-dev)"
+install_into "$T_DEV" --dev >/dev/null
+if [[ -L "$T_DEV/.claude/skills/repo/hooks/guard-agy-bridge.sh" ]]; then
+    ok "--dev symlinks guard-agy-bridge.sh"
+else
+    no "--dev symlinks guard-agy-bridge.sh"
+fi
+assert_file "--dev wires .agents/hooks.json" "$T_DEV/.agents/hooks.json"
+
+# --dry-run does not create .agents/hooks.json
+T_DRY="$(new_target agy-dry)"
+DRY_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T_DRY" 2>&1)"
+assert_contains "--dry-run mentions guard-agy-bridge.sh" "$DRY_OUT" "guard-agy-bridge.sh"
+assert_contains "--dry-run mentions .agents/hooks.json" "$DRY_OUT" ".agents/hooks.json"
+assert_absent "--dry-run creates no .agents/hooks.json" "$T_DRY/.agents/hooks.json"
+assert_contains "--dry-run default previews the guard key" "$DRY_OUT" \
+    "merge repo-skills-handoff + repo-skills-guard"
+if [[ "$DRY_OUT" == *"unbound variable"* ]]; then
+    no "--dry-run emits no unbound-variable error" "$DRY_OUT"
+else
+    ok "--dry-run emits no unbound-variable error"
+fi
+DRY_NG_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run --no-guard "$T_DRY" 2>&1)"
+assert_contains "--dry-run --no-guard previews dropping the guard key" "$DRY_NG_OUT" \
+    "merge repo-skills-handoff; drop repo-skills-guard"
+if [[ "$DRY_NG_OUT" == *"unbound variable"* ]]; then
+    no "--dry-run --no-guard emits no unbound-variable error" "$DRY_NG_OUT"
+else
+    ok "--dry-run --no-guard emits no unbound-variable error"
+fi
+
+# --dry-run must announce the AGENTS.md block write in BOTH arms the real run
+# can reach manage_agents_md_block from: the normal tail and the
+# dest_is_gitignored early exit. Pin the wording, not just the path.
+T_DRY_AG="$(new_target agy-dry-agents)"
+printf '%s\n' '# Agents' > "$T_DRY_AG/AGENTS.md"
+DRY_AG_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T_DRY_AG" 2>&1)"
+assert_contains "--dry-run announces the AGENTS.md block (non-gitignored)" "$DRY_AG_OUT" \
+    "AGENTS.md (marker-bounded REPO-SKILLS block)"
+T_DRY_GI="$(new_target agy-dry-gitignored)"
+printf '%s\n' '# Agents' > "$T_DRY_GI/AGENTS.md"
+printf '%s\n' '.claude/commands/' > "$T_DRY_GI/.gitignore"
+DRY_GI_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T_DRY_GI" 2>&1)"
+assert_contains "--dry-run gitignored destination still skips the CLAUDE.md pointer" "$DRY_GI_OUT" \
+    "CLAUDE.md (skipped — install destination is gitignored)"
+assert_contains "--dry-run announces the AGENTS.md block (gitignored destination)" "$DRY_GI_OUT" \
+    "AGENTS.md (marker-bounded REPO-SKILLS block)"
+install_into "$T_DRY_GI" >/dev/null
+assert_contains "gitignored-destination real run writes the block the dry run announced" \
+    "$(cat "$T_DRY_GI/AGENTS.md")" "BEGIN REPO-SKILLS"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- 3. AGENTS.md REPO-SKILLS block management --"
+
+# Target without AGENTS.md: install.sh does NOT create AGENTS.md
+assert_absent "target without AGENTS.md: install does not create AGENTS.md" "$T_CLEAN/AGENTS.md"
+
+# Target with regular AGENTS.md: install/resync/uninstall manage the block
+T_AGENTS="$(new_target agy-agents)"
+printf '# Project Agents\n\nExisting notes.\n' > "$T_AGENTS/AGENTS.md"
+install_into "$T_AGENTS" >/dev/null
+assert_contains "AGENTS.md gets BEGIN REPO-SKILLS marker" "$(cat "$T_AGENTS/AGENTS.md")" "<!-- BEGIN REPO-SKILLS -->"
+assert_contains "AGENTS.md gets /repo-<command> guidance" "$(cat "$T_AGENTS/AGENTS.md")" "/repo-<command>"
+assert_contains "AGENTS.md gets \$repo-<command> guidance" "$(cat "$T_AGENTS/AGENTS.md")" '$repo-<command>'
+assert_contains "AGENTS.md points to .agents/skills/repo/SKILL.md" "$(cat "$T_AGENTS/AGENTS.md")" ".agents/skills/repo/SKILL.md"
+assert_contains "AGENTS.md preserves existing prose" "$(cat "$T_AGENTS/AGENTS.md")" "Existing notes."
+
+# resync-installed.sh restamps AGENTS.md version token
+SRC_COPY="$SCRATCH/src-copy"
+mkdir -p "$SRC_COPY/lib" "$SRC_COPY/skills/repo" "$SRC_COPY/commands/repo" "$SRC_COPY/hooks/repo" "$SRC_COPY/scripts/repo"
+cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$SRC_COPY/"
+cp "$REPO_ROOT"/lib/*.sh "$SRC_COPY/lib/"
+cp "$REPO_ROOT/skills/repo/SKILL.md" "$SRC_COPY/skills/repo/"
+cp "$REPO_ROOT"/commands/repo/*.md "$SRC_COPY/commands/repo/"
+cp "$REPO_ROOT"/hooks/repo/*.sh "$SRC_COPY/hooks/repo/"
+cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$SRC_COPY/scripts/repo/"
+chmod +x "$SRC_COPY/install.sh" "$SRC_COPY/uninstall.sh" "$SRC_COPY"/scripts/repo/*.sh "$SRC_COPY"/scripts/repo/*.py
+echo "9.9.9" > "$SRC_COPY/VERSION"
+RESYNC_OUT="$(cd "$T_AGENTS" && HOME="$FAKE_HOME" bash "$T_AGENTS/.claude/skills/repo/scripts/resync-installed.sh" --source "$SRC_COPY" 2>&1)"
+assert_eq "resync exits 0 with AGENTS.md" "0" "$?"
+assert_contains "resync reports syncing AGENTS.md" "$RESYNC_OUT" "synced    AGENTS.md"
+assert_contains "resync updates version in AGENTS.md" "$(cat "$T_AGENTS/AGENTS.md")" "v9.9.9"
+
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_AGENTS" >/dev/null 2>&1
+assert_not_contains "uninstall removes REPO-SKILLS block from AGENTS.md" "$(cat "$T_AGENTS/AGENTS.md")" "<!-- BEGIN REPO-SKILLS -->"
+assert_contains "uninstall preserves existing AGENTS.md prose" "$(cat "$T_AGENTS/AGENTS.md")" "Existing notes."
+
+# AGENTS.md symlinked to CLAUDE.md: only CLAUDE.md is managed (not double-written)
+T_SYM="$(new_target agy-symlink-agents)"
+printf '# Shared Instructions\n' > "$T_SYM/CLAUDE.md"
+ln -s CLAUDE.md "$T_SYM/AGENTS.md"
+OUT_SYM="$(install_into "$T_SYM")"
+assert_contains "symlinked AGENTS.md: CLAUDE.md block updated" "$OUT_SYM" "CLAUDE.md"
+assert_not_contains "symlinked AGENTS.md: AGENTS.md not separately rewritten" "$OUT_SYM" "REPO-SKILLS block in AGENTS.md"
+assert_contains "symlinked AGENTS.md: target carries Claude block" "$(cat "$T_SYM/CLAUDE.md")" ".claude/skills/repo/SKILL.md"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- 4. skills/repo/references/*.md copy/sync/uninstall --"
+
+SRC_REFS="$SCRATCH/src-refs"
+mkdir -p "$SRC_REFS/lib" "$SRC_REFS/skills/repo/references" "$SRC_REFS/commands/repo" "$SRC_REFS/hooks/repo" "$SRC_REFS/scripts/repo"
+cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$SRC_REFS/"
+cp "$REPO_ROOT"/lib/*.sh "$SRC_REFS/lib/"
+cp "$REPO_ROOT/skills/repo/SKILL.md" "$SRC_REFS/skills/repo/"
+cp "$REPO_ROOT"/commands/repo/*.md "$SRC_REFS/commands/repo/"
+cp "$REPO_ROOT"/hooks/repo/*.sh "$SRC_REFS/hooks/repo/"
+cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$SRC_REFS/scripts/repo/"
+chmod +x "$SRC_REFS/install.sh" "$SRC_REFS/uninstall.sh" "$SRC_REFS"/scripts/repo/*.sh "$SRC_REFS"/scripts/repo/*.py
+printf '# Shared Ref v1\n' > "$SRC_REFS/skills/repo/references/shared-guide.md"
+
+T_REFS="$(new_target agy-refs)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_REFS" >/dev/null 2>&1
+assert_file "install copies reference to .claude/skills/repo/references/" "$T_REFS/.claude/skills/repo/references/shared-guide.md"
+assert_file "install copies reference to .agents/skills/repo/references/" "$T_REFS/.agents/skills/repo/references/shared-guide.md"
+
+printf '# Shared Ref v2\n' > "$SRC_REFS/skills/repo/references/shared-guide.md"
+(cd "$T_REFS" && HOME="$FAKE_HOME" bash "$T_REFS/.claude/skills/repo/scripts/resync-installed.sh" --source "$SRC_REFS" >/dev/null 2>&1)
+assert_contains "resync updates .claude reference" "$(cat "$T_REFS/.claude/skills/repo/references/shared-guide.md")" "v2"
+assert_contains "resync updates .agents reference" "$(cat "$T_REFS/.agents/skills/repo/references/shared-guide.md")" "v2"
+
+HOME="$FAKE_HOME" bash "$SRC_REFS/uninstall.sh" -y "$T_REFS" >/dev/null 2>&1
+assert_absent "uninstall removes .claude/skills/repo/references/" "$T_REFS/.claude/skills/repo/references"
+assert_absent "uninstall removes .agents/skills/repo/references/" "$T_REFS/.agents/skills/repo/references"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- 5. 2AMLogic/repo AGENTS.md and handoff.md checks --"
+
+assert_contains "repo AGENTS.md carries VERSION recovery section" "$(cat "$REPO_AGENTS_MD")" "VERSION recovery in this repo"
+assert_contains "repo AGENTS.md preserves Loom markers" "$(cat "$REPO_AGENTS_MD")" "<!-- BEGIN LOOM ORCHESTRATION (AGENTS) -->"
+assert_contains "handoff.md detects ANTIGRAVITY_AGENT=1" "$(cat "$HANDOFF_MD")" "ANTIGRAVITY_AGENT=1"
+assert_contains "handoff.md checks .agents/hooks.json" "$(cat "$HANDOFF_MD")" ".agents/hooks.json"
+assert_contains "handoff.md checks agy --version" "$(cat "$HANDOFF_MD")" "agy --version"
+assert_contains "handoff.md emits agy update" "$(cat "$HANDOFF_MD")" "agy update"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- 6. linked installs (--link): Antigravity hooks, AGENTS.md, references --"
+
+link_into() {  # <target> [install.sh args...] — LINK6_RC / LINK6_OUT
+    local t="$1"; shift
+    LINK6_OUT="$(cd "$t" && HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" --link --root "$LINK_ROOT6" -y "$@" "$t" 2>&1 </dev/null)"
+    LINK6_RC=$?
+}
+
+printf '# Shared Ref v3\n' > "$SRC_REFS/skills/repo/references/shared-guide.md"
+LINK_ROOT6="$SCRATCH/Team O'Brien"
+mkdir -p "$LINK_ROOT6"
+VER6="$(tr -d '[:space:]' <"$SRC_REFS/VERSION")"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" --host --root "$LINK_ROOT6" >/dev/null 2>&1 </dev/null
+assert_eq "--host exits 0 with a source-backed reference" "0" "$?"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" --host --root "$LINK_ROOT6" --activate "$VER6" --channel stable >/dev/null 2>&1 </dev/null
+assert_eq "--activate exits 0" "0" "$?"
+CHAN6="$LINK_ROOT6/repo/versions/$VER6"
+assert_file "host tree carries the Claude reference" "$CHAN6/skills/repo/references/shared-guide.md"
+assert_file "host tree carries the Codex reference" "$CHAN6/codex-skills/repo/references/shared-guide.md"
+
+# 6a. fresh link: hooks wired, AGENTS.md pointer updated, bridge executable
+T_L1="$(new_target agy-link-fresh)"
+printf '# Agents\n' > "$T_L1/AGENTS.md"
+link_into "$T_L1"
+assert_eq "fresh --link exits 0" "0" "$LINK6_RC"
+assert_file "linked install wires .agents/hooks.json" "$T_L1/.agents/hooks.json"
+assert_eq "linked install wires repo-skills-handoff" "true" "$(jq 'has("repo-skills-handoff")' "$T_L1/.agents/hooks.json" 2>/dev/null)"
+assert_eq "linked install wires repo-skills-guard" "true" "$(jq 'has("repo-skills-guard")' "$T_L1/.agents/hooks.json" 2>/dev/null)"
+if [[ -x "$T_L1/.claude/skills/repo/hooks/guard-agy-bridge.sh" ]]; then ok "linked bridge is executable through the link"; else no "linked bridge is executable through the link" "$T_L1"; fi
+assert_contains "linked install adds the AGENTS.md block" "$(cat "$T_L1/AGENTS.md")" "BEGIN REPO-SKILLS"
+assert_contains "linked AGENTS.md block says linked mode" "$(cat "$T_L1/AGENTS.md")" "linked"
+assert_contains "linked install keeps the original AGENTS.md line" "$(cat "$T_L1/AGENTS.md")" "# Agents"
+assert_file "linked install exposes the Claude reference" "$T_L1/.claude/skills/repo/references/shared-guide.md"
+# The Codex link targets the channel's codex-skills parent (the contract's
+# layout: it holds repo/ and every repo-<verb>/), so the umbrella's references
+# sit beside its SKILL.md, one level under the link.
+assert_file "linked install exposes the umbrella SKILL.md" "$T_L1/.agents/skills/repo/repo/SKILL.md"
+assert_file "linked install exposes the Codex reference beside it" "$T_L1/.agents/skills/repo/repo/references/shared-guide.md"
+link_into "$T_L1"
+assert_eq "re-link exits 0" "0" "$LINK6_RC"
+assert_eq "re-link leaves one AGENTS.md block" "1" "$(grep -c 'BEGIN REPO-SKILLS' "$T_L1/AGENTS.md")"
+
+# 6b. copy -> link with --no-guard drops the owned guard entry, keeps unrelated ones
+T_L2="$(new_target agy-link-optout)"
+mkdir -p "$T_L2/.agents"
+printf '{"mine":{"SessionStart":[{"type":"command","command":"./mine.sh"}]}}\n' > "$T_L2/.agents/hooks.json"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L2" >/dev/null 2>&1 </dev/null
+assert_eq "copy install wired the guard first" "true" "$(jq 'has("repo-skills-guard")' "$T_L2/.agents/hooks.json")"
+link_into "$T_L2" --no-guard
+assert_eq "copy -> --link --no-guard exits 0" "0" "$LINK6_RC"
+assert_eq "--link --no-guard removes repo-skills-guard" "false" "$(jq 'has("repo-skills-guard")' "$T_L2/.agents/hooks.json")"
+assert_eq "--link --no-guard keeps repo-skills-handoff" "true" "$(jq 'has("repo-skills-handoff")' "$T_L2/.agents/hooks.json")"
+assert_eq "--link --no-guard preserves unrelated entries" "true" "$(jq 'has("mine")' "$T_L2/.agents/hooks.json")"
+assert_eq "linked metadata reports the guard disabled" "disabled" "$(jq -r '.guardHook' "$T_L2/.repo/install-metadata.json")"
+
+# 6c. copy -> link converts source-backed references; consumer-owned ones still refuse
+T_L3="$(new_target agy-link-convert)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L3" >/dev/null 2>&1 </dev/null
+assert_file "copy install wrote the Claude reference" "$T_L3/.claude/skills/repo/references/shared-guide.md"
+link_into "$T_L3"
+assert_eq "copy -> --link converts shipped references (exit 0)" "0" "$LINK6_RC"
+if [[ -L "$T_L3/.claude/skills/repo" ]]; then ok "converted consumer links .claude/skills/repo"; else no "converted consumer links .claude/skills/repo" "$LINK6_OUT"; fi
+
+T_L4="$(new_target agy-link-foreign)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L4" >/dev/null 2>&1 </dev/null
+printf 'mine\n' > "$T_L4/.claude/skills/repo/references/mine.md"
+link_into "$T_L4"
+if [[ "$LINK6_RC" -ne 0 ]]; then ok "a consumer-owned reference still refuses conversion"; else no "a consumer-owned reference still refuses conversion" "exit 0"; fi
+assert_contains "the refusal names the consumer-owned file" "$LINK6_OUT" "mine.md"
+assert_eq "the refusal leaves the consumer copy untouched" "mine" "$(cat "$T_L4/.claude/skills/repo/references/mine.md")"
+
+# 6d. handoff preflight verifies the ACTIVE command, not a basename
+PF_BLOCK="$SCRATCH/preflight-block.sh"
+sed -n '/^  # Commands of the ENABLED/,/^  git check-ignore/p' "$HANDOFF_MD" | sed 's/^  //' > "$PF_BLOCK"
+T_PF="$(new_target agy-preflight)"
+mkdir -p "$T_PF/.agents" "$T_PF/.claude/skills/repo/hooks"
+printf '.claude/handoff.md\n' > "$T_PF/.gitignore"
+for _f in guard-agy-bridge.sh session-start-handoff.sh; do
+    printf '#!/bin/sh\n' > "$T_PF/.claude/skills/repo/hooks/$_f"; chmod +x "$T_PF/.claude/skills/repo/hooks/$_f"
+done
+preflight() {  # <hooks.json body> -> pass|fail
+    printf '%s\n' "$1" > "$T_PF/.agents/hooks.json"
+    if (cd "$T_PF" && bash -e "$PF_BLOCK") >/dev/null 2>&1; then echo pass; else echo fail; fi
+}
+_cmd='../.claude/skills/repo/hooks/guard-agy-bridge.sh'
+assert_eq "preflight passes for the installer's normal entry" "pass" \
+    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
+assert_eq "preflight fails for a disabled entry" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"enabled":false,"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
+assert_eq "preflight fails for a disabled hook definition" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","enabled":false,"command":"'"$_cmd"'"}]}}')"
+assert_eq "preflight fails when the referenced command is missing" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"./missing/guard-agy-bridge.sh"}]}}')"
+
+# Run the exact hook commands from the linked consumer's .agents directory.
+printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
+printf '# Handoff\nNext: verify linked dispatch\n' > "$T_L1/.claude/handoff.md"
+LINK_HOOKS="$T_L1/.agents/hooks.json"
+PRE_CMD="$(jq -r '."repo-skills-guard".PreToolUse[0].hooks[0].command' "$LINK_HOOKS")"
+START_CMD="$(jq -r '."repo-skills-handoff".SessionStart[0].command' "$LINK_HOOKS")"
+PRE_PAYLOAD="$(jq -nc --arg cwd "$T_L1" '{
+    cwd:$cwd, hookEventName:"PreToolUse", toolCall:{name:"run_command", args:{CommandLine:"git status"}}
+}')"
+START_PAYLOAD="$(jq -nc --arg cwd "$T_L1/.agents" '{cwd:$cwd, hookEventName:"SessionStart"}')"
+run_linked_hook() { # <command> <payload>
+    (cd "$T_L1/.agents" && "${HANDOFF_ENV[@]}" sh -c "$1" <<<"$2")
+}
+linked_preflight() {
+    (cd "$T_L1" && bash -e "$PF_BLOCK")
+}
+LINK_ERR="$SCRATCH/linked-hook.err"
+assert_eq "linked guard dispatches a harmless command as Antigravity JSON" "{}" \
+    "$(run_linked_hook "$PRE_CMD" "$PRE_PAYLOAD")"
+LINK_START="$(run_linked_hook "$START_CMD" "$START_PAYLOAD")"
+assert_eq "linked SessionStart exits 0" "0" "$?"
+assert_contains "linked SessionStart injects the note in Antigravity format" \
+    "$(jq -r '.injectSteps[0].systemMessage.systemMessage // empty' <<<"$LINK_START")" "Next: verify linked dispatch"
+linked_preflight
+assert_eq "preflight accepts the installed linked dispatcher" "0" "$?"
+
+LINK_META="$T_L1/.repo/install-metadata.json"
+cp "$LINK_META" "$SCRATCH/link-meta.original"
+jq '.min_version = "999.0.0"' "$SCRATCH/link-meta.original" >"$LINK_META"
+run_linked_hook "$START_CMD" "$START_PAYLOAD" >/dev/null 2>"$LINK_ERR"
+assert_eq "linked SessionStart stops when the channel is older than min_version" "2" "$?"
+assert_contains "the outdated-channel diagnostic names min_version" "$(cat "$LINK_ERR")" "999.0.0"
+linked_preflight >/dev/null 2>"$LINK_ERR"
+assert_eq "preflight rejects an outdated linked channel" "1" "$?"
+assert_contains "preflight surfaces the minimum-version diagnostic" "$(cat "$LINK_ERR")" "999.0.0"
+mv "$SCRATCH/link-meta.original" "$LINK_META"
+
+mv "$LINK_ROOT6/repo/stable" "$LINK_ROOT6/repo/offline"
+LINK_DENIAL="$(run_linked_hook "$PRE_CMD" "$PRE_PAYLOAD" 2>"$LINK_ERR")"
+assert_eq "a missing channel emits a successful Antigravity deny response" "0" "$?"
+assert_eq "a missing channel denies a linked guarded action" "deny" "$(jq -r .decision <<<"$LINK_DENIAL")"
+assert_contains "the Antigravity denial names the link root" "$(jq -r .reason <<<"$LINK_DENIAL")" "$LINK_ROOT6"
+assert_contains "the Antigravity denial names the host repair" "$(jq -r .reason <<<"$LINK_DENIAL")" "install.sh --host"
+run_linked_hook "$START_CMD" "$START_PAYLOAD" >/dev/null 2>"$LINK_ERR"
+assert_eq "linked SessionStart stops when its channel is missing" "2" "$?"
+assert_contains "the missing-channel diagnostic names the link root" "$(cat "$LINK_ERR")" "$LINK_ROOT6"
+linked_preflight >/dev/null 2>&1
+assert_eq "preflight rejects a missing linked channel" "1" "$?"
+mv "$LINK_ROOT6/repo/offline" "$LINK_ROOT6/repo/stable"
+
+echo ""
+echo "========================================="
+echo "  Total:  $TOTAL"
+printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
+printf "  ${RED}Failed${NC}: %s\n" "$FAIL"
+echo "========================================="
+
+if [[ $FAIL -gt 0 ]]; then
+    printf "\n${RED}TESTS FAILED${NC}\n"
+    exit 1
+fi
+printf "\n${GREEN}ALL TESTS PASSED${NC}\n"
+exit 0

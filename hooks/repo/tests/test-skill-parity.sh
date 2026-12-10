@@ -99,8 +99,9 @@ for f in "$INSTALL_SH" "$SRC_FOLLOWUPS" "$SRC_SKILL"; do
     fi
 done
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
-trap 'rm -rf "$SCRATCH"' EXIT
+SCRATCH="$(mktemp -d)" && [[ -n "$SCRATCH" ]] || exit 1
+SCRATCH="$(cd -- "$SCRATCH" && pwd -P)" || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
 FAKE_HOME="$SCRATCH/home"
 mkdir -p "$FAKE_HOME"
 
@@ -199,13 +200,13 @@ assert_file "Codex's per-command followups skill is installed" "$T1/$CODEX_REL"
 assert_contains "installed SKILL.md's body routes Codex to \$repo-followups" \
     "$(cat "$T1/$CODEX_SKILL_REL")" '`$repo-followups`'
 
-# The Codex file is a rendered form of the command (own frontmatter, a short
-# header, and /repo:<verb> -> $repo-<verb> rewriting), so parity is "the command
-# body, modulo that rewrite, is the tail of the Codex file".
+# The Codex/agy file is a rendered form of the command (own frontmatter, a short
+# header, and /repo:<verb> -> /repo-<verb> rewriting), so parity is "the command
+# body, modulo that rewrite, is the tail of the .agents skill file".
 body_only() { awk 'NR==1&&$0!="---"{print;f=1;next} f{print;next} NR==1{i=1;next} i&&$0=="---"{i=0;s=1;next} i{next} s{print}' "$1"; }
 codex_tail_matches() {  # <claude-file> <codex-file>
     local want n
-    want="$(body_only "$1" | sed -E 's#/repo:([a-z][a-z0-9]*(-[a-z0-9]+)*)#$repo-\1#g')"
+    want="$(body_only "$1" | sed -E 's#/repo:([a-z][a-z0-9]*(-[a-z0-9]+)*)#/repo-\1#g')"
     n="$(printf '%s\n' "$want" | wc -l | tr -d ' ')"
     [[ "$(tail -n "$n" "$2")" == "$want" ]]
 }

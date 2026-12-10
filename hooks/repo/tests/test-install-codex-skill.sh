@@ -58,8 +58,9 @@ for f in "$INSTALL_SH" "$UNINSTALL_SH" "$SRC_SKILL"; do
     fi
 done
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
-trap 'rm -rf "$SCRATCH"' EXIT
+SCRATCH="$(mktemp -d)" && [[ -n "$SCRATCH" ]] || exit 1
+SCRATCH="$(cd -- "$SCRATCH" && pwd -P)" || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
 # install.sh's shell-wrapper step is a strict no-op under -y, but point HOME at
 # the scratch tree anyway so a regression there cannot touch the developer's rc.
 FAKE_HOME="$SCRATCH/home"
@@ -201,15 +202,20 @@ assert_not_contains "Claude-specific 'type' is not passed through"           "$C
 assert_not_contains "Claude-specific 'user-invocable' is not passed through" "$CODEX_FM" "user-invocable:"
 assert_contains     "domain is carried forward under the spec's metadata map" "$CODEX_FM" "metadata:"
 assert_contains     "domain value survives"                                   "$CODEX_FM" "domain: \"repo\""
+assert_contains     "umbrella SKILL.md sets disable-slash-command: true"      "$CODEX_FM" "disable-slash-command: true"
 assert_contains     "the ownership marker is written"  "$(cat "$CODEX_MD")" "$MARKER"
 
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- one canonical procedure body, packaged twice (not duplicated) --"
 
-assert_eq "the Codex body is the canonical SKILL.md body" \
-          "$(body_of "$T1/.claude/skills/repo/SKILL.md")" \
+assert_eq "the Codex body is the canonical SKILL.md body (modulo /repo:<verb> -> /repo-<verb>)" \
+          "$(body_of "$T1/.claude/skills/repo/SKILL.md" | sed -E 's#/repo:([a-z][a-z0-9]*(-[a-z0-9]+)*)#/repo-\1#g')" \
           "$(body_of "$CODEX_MD" | sed '/^## Command skills$/,$d' | sed -e :a -e '/^$/{$d;N;ba' -e '}')"
+assert_contains "umbrella SKILL.md rewrites /repo:<verb> to /repo-<verb>" \
+                "$(cat "$CODEX_MD")" "/repo-scrub"
+assert_not_contains "umbrella SKILL.md leaves no /repo:<verb> in rewritten body" \
+                    "$(cat "$CODEX_MD" | sed '/^## Command skills$/,$d')" "/repo:scrub"
 
 
 # The reference files hold the procedures; SKILL.md points at them. If a verb's
@@ -462,8 +468,13 @@ for d in "$T12"/.agents/skills/*/; do
 done
 assert_eq "every skill: name==dir, valid slug, description, marker, no Claude-only keys" "" "$BAD"
 assert_eq "skill names are unique" "" "$(printf '%s' "$SEEN_NAMES" | sort | uniq -d)"
-assert_contains "cross-references are rewritten to \$repo-<verb>" \
+assert_contains "cross-references are rewritten to /repo-<verb> (and \$repo-<verb> in header)" \
+                "$(cat "$T12/.agents/skills/repo-help/SKILL.md")" '/repo-help'
+assert_contains "per-command header names Codex \$repo-<verb> too" \
                 "$(cat "$T12/.agents/skills/repo-help/SKILL.md")" '$repo-help'
+assert_not_contains "per-command skill does not set disable-slash-command" \
+                    "$(awk 'NR > 1 && /^---$/ { exit } NR > 1 { print }' "$T12/.agents/skills/repo-help/SKILL.md")" \
+                    "disable-slash-command:"
 assert_not_contains "no /repo:<verb> cross-references remain in the body" \
                     "$(sed -n '/^# /,$p' "$T12/.agents/skills/repo-help/SKILL.md")" '/repo:help'
 
