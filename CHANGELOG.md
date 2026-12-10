@@ -2,11 +2,13 @@
 
 ## Unreleased
 
+## 0.29.10 (2026-12-10)
+
+- **The worktree write-confinement guard preserves command boundaries across multiline arguments (#1209).** Quoted newlines stay in the argument, including in ANSI-C strings. The write-target parser keeps a multiline parameter expansion unresolved and recognizes a literal destination that follows it. Parsing resumes after a heredoc terminator, including when its delimiter combines quoted and unquoted text. A literal `#` attached to a word after a quoted newline no longer starts a comment. Both the worktree and scratch-path checks preserve newlines and literal control bytes in the working directory and destination.
+
 ## 0.29.9 (2026-12-10)
 
 - **The installer-side scripts no longer depend on an exported `CDPATH` (#926).** `install.sh`, `uninstall.sh`, `scripts/repo/resync-installed.sh` and `scripts/version.sh` each turn a relative operand into an absolute path with `cd "<dir>" && pwd`. Bash consults `CDPATH` for an operand that begins with none of `/`, `.` or `..`, enters the first same-named directory on that path and echoes the directory it entered, so under a session `CDPATH` the capture came back as that decoy's path, twice, joined by a newline: `install.sh proj` offered to install into `<decoy>/proj`, `uninstall.sh <dir>` searched the decoy for an install, `resync-installed.sh --dry-run --target proj` reported "No Repo Skills install found" for a repo that has one, and `scripts/version.sh` could not open its own `VERSION` file. Each script now clears `CDPATH` right after its `set -o pipefail` line; nothing changes when `CDPATH` is unset or the operand is absolute or `./`-relative. This is the installer-side counterpart of the guard fix in #907, which recorded that other `cd "$var"` uses were not audited. New suite `test-installer-cdpath.sh` (14 cases) exports a decoy `CDPATH` to each script under test and asserts it names the real directory and never the decoy, through non-mutating modes only (`--dry-run`, uninstall.sh's nothing-installed exit, `version.sh print`); 9 of the 14 failed against the unmodified scripts.
-
-- **The worktree write-confinement guard preserves command boundaries across multiline arguments (#1209).** Quoted newlines stay in the argument, including in ANSI-C strings. The write-target parser keeps a multiline parameter expansion unresolved and recognizes a literal destination that follows it. Parsing resumes after a heredoc terminator, including when its delimiter combines quoted and unquoted text. A literal `#` attached to a word after a quoted newline no longer starts a comment, and a destination holding a newline reaches the path checks with its original bytes.
 
 ## 0.29.8 (2026-12-10)
 
