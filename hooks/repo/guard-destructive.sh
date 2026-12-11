@@ -11857,25 +11857,8 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
-    # Unresolvable cases all return tok UNCHANGED, which is exactly the
-    # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
-    # lands in the main checkout). Fail-closed by construction: this function
-    # can only ever REPLACE a token with a value it actually proved, never
-    # make one disappear.
+    # Keep these redirection notes outside the AWK program argument.
     #
-    # QUOTED WRITE TARGETS (repo#293): qsplit() copies quote characters
-    # VERBATIM, so the overwhelmingly common builder spelling of this exact
-    # pattern -- `WORKTREE_ABS="<wt>"; cp x "$WORKTREE_ABS/rtl/y"` -- arrived
-    # here as `"$WORKTREE_ABS/rtl/y"`, failed the `substr(tok,1,1) != "$"`
-    # test on its opening double quote, and was emitted UNRESOLVED. It then
-    # hit the #4921 unresolved-`$` classifier downstream and hard-denied with
-    # the `worktree-write-confinement-unresolved-var` tag -- even though the
-    # variable held a static, worktree-confined literal assigned in the SAME
-    # command that the resolver was already fully capable of proving (the
-    # unquoted spelling of the identical command has always resolved and
-    # allowed). resolve_var() is now the quote-aware entry point and
-    # resolve_var_core() is the unchanged resolution itself.
     # rejoin_redir_amp() -- repo#1241. qsplit() cuts the command at EVERY
     # unquoted `&`, including the one inside a redirection (`>&word`, `<&fd`,
     # `&>file`); it only marks the cut with the kind letter R (a redirection
@@ -11898,6 +11881,35 @@ extract_write_targets() {
     # (`a\>&b` is a literal `>` followed by a background separator, and must
     # stay cut so the command after it is still seen as a command). Anything
     # else is left exactly as qsplit() made it.
+    #
+    # An adjacent second redirection (`>&2>/dev/null`) must stay a
+    # distinct token, or the output scan (which only recognizes an
+    # operator at the START of a token) loses its destination.
+    # Move the operand word across and put a space before the
+    # next unquoted `>` / `<`.
+    #
+    # repo#1241: `>& word` / `2>& 1` (bare). The `>&` and its
+    # operand are a redirection, never operands of the idiom.
+    # repo#1241: `>&word`, `2>&1`, `>&-` (attached).
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    # Unresolvable cases all return tok UNCHANGED, which is exactly the
+    # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
+    # lands in the main checkout). Fail-closed by construction: this function
+    # can only ever REPLACE a token with a value it actually proved, never
+    # make one disappear.
+    #
+    # QUOTED WRITE TARGETS (repo#293): qsplit() copies quote characters
+    # VERBATIM, so the overwhelmingly common builder spelling of this exact
+    # pattern -- `WORKTREE_ABS="<wt>"; cp x "$WORKTREE_ABS/rtl/y"` -- arrived
+    # here as `"$WORKTREE_ABS/rtl/y"`, failed the `substr(tok,1,1) != "$"`
+    # test on its opening double quote, and was emitted UNRESOLVED. It then
+    # hit the #4921 unresolved-`$` classifier downstream and hard-denied with
+    # the `worktree-write-confinement-unresolved-var` tag -- even though the
+    # variable held a static, worktree-confined literal assigned in the SAME
+    # command that the resolver was already fully capable of proving (the
+    # unquoted spelling of the identical command has always resolved and
+    # allowed). resolve_var() is now the quote-aware entry point and
+    # resolve_var_core() is the unchanged resolution itself.
     function rejoin_redir_amp(s,   sq, mk, nl, head, rest, p, n, last, k, c, w) {
         sq = sprintf("%c", 39)
         mk = sprintf("%c", 5)
@@ -11922,11 +11934,6 @@ extract_write_targets() {
                     }
                 }
                 head = head "&"
-                # An adjacent second redirection (`>&2>/dev/null`) must stay a
-                # distinct token, or the output scan (which only recognizes an
-                # operator at the START of a token) loses its destination.
-                # Move the operand word across and put a space before the
-                # next unquoted `>` / `<`.
                 w = ""
                 for (k = 1; k <= length(rest); k++) {
                     c = substr(rest, k, 1)
@@ -12972,12 +12979,9 @@ extract_write_targets() {
                 } else if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
                     stdout_redir[j] = 1
                 } else if (mt ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>&$/) {
-                    # repo#1241: `>& word` / `2>& 1` (bare). The `>&` and its
-                    # operand are a redirection, never operands of the idiom.
                     stdout_redir[j] = 1
                     if (j + 1 <= m && toks[j+1] != "") stdout_redir[j+1] = 1
                 } else if (mt ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>&[^ \t]/) {
-                    # repo#1241: `>&word`, `2>&1`, `>&-` (attached).
                     stdout_redir[j] = 1
                 }
             }
@@ -13014,7 +13018,10 @@ extract_write_targets() {
                         # Short options may be clustered. The first e/f consumes
                         # its script; the first i consumes the attached suffix.
                         if (arg == "--expression" || arg == "--file" || arg ~ /^-[^-ief]*[ef]$/) {
-                            have_script = 1; j++; continue
+                            have_script = 1
+                            j++
+                            while (j <= m && (j in stdin_redir || j in stdout_redir || toks[j] == "")) j++
+                            continue
                         }
                         if (arg ~ /^--(expression|file)=/ || arg ~ /^-[^-ief]*[ef]./) {
                             have_script = 1; continue

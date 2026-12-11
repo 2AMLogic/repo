@@ -4845,6 +4845,23 @@ assert_allow "repo#1241: tee a &>/tmp/z <worktree>/f allows" \
     "tee a &>/tmp/z $WTC_WT/ok.sh" "$WTC_WT"
 assert_allow "repo#1241: cp src <worktree>/f 2>&1 allows" \
     "cp /tmp/src.txt $WTC_WT/ok.sh 2>&1" "$WTC_WT"
+# Redirections between a sed option and its argument belong to the shell.
+assert_allow "repo#1241: sed -i -f skips a redirect before the script file" \
+    "sed -i -f 2>&1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i --file skips a redirect before the script file" \
+    "sed -i --file 2>&1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i -nf skips a redirect before the script file" \
+    "sed -i -nf 2>&1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i -e skips a redirect before the expression" \
+    "sed -i -e 2>&1 p \"$WTC_WT/note.txt\"" "$WTC_MAIN"
+assert_allow "repo#1241: sed -i --expression skips a redirect before the expression" \
+    "sed -i --expression 2>&1 p \"$WTC_WT/note.txt\"" "$WTC_MAIN"
+assert_allow "repo#1241: sed -i -ne skips a redirect before the expression" \
+    "sed -i -ne 2>&1 p \"$WTC_WT/note.txt\"" "$WTC_MAIN"
+assert_allow "repo#1241: sed -i -f skips consecutive redirects and their operands" \
+    "sed -i -f <& 0 2>& 1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_deny_tag "repo#1241 control: sed -i -f still denies editing a main-checkout file" \
+    "sed -i -f 2>&1 \"$WTC_WT/format.sed\" \"$WTC_MAIN/note.txt\"" "$WTC_WT" "$WTC_AMP_TAG"
 # Descriptor redirections on their own keep allowing, and so do the ones that
 # follow a write idiom whose operands are all inside the worktree or /tmp.
 assert_allow "repo#1241 control: ls 2>&1 allows" "ls 2>&1" "$WTC_WT"
