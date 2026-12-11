@@ -123,6 +123,9 @@ unset CARGO_TARGET_DIR
 . "$REPO_ROOT/commands/repo/tests/lib/git-fixture.sh"
 git_fixture_scrub_env
 
+# Only cases that explicitly set CDPATH should exercise search-path lookup (repo#1307).
+unset CDPATH
+
 PASS=0
 FAIL=0
 TOTAL=0
