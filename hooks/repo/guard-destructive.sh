@@ -12094,7 +12094,7 @@ extract_write_targets() {
     # targets like any other. The cd branch used to `continue` past
     # the redirection scan, which let `>MAIN/evil.sh cd /tmp` through. Same
     # mtoks-based operator test as the general scan; called before curcwd moves.
-    function cd_redir_targets(   j, mt, op) {
+    function cd_redir_targets(toks, mtoks, m,   j, mt, op) {
         for (j = 1; j <= m; j++) {
             mt = mtoks[j]
             if (mt == "") continue
@@ -12308,7 +12308,7 @@ extract_write_targets() {
     # write idioms, including substitutions, go through the ordinary scan at
     # each call. Unmatched delimiters retain the existing scan.
     function write_scopes(s,   syntax, at, first, n, c, prefix, d, closer, pos,
-                              name, start, fn, pattern, head, end, mark, from, out, raw, suffix, def_start) {
+                              name, start, fn, pattern, head, end, mark, from, out, raw, suffix, def_start, redirected) {
         if (s !~ /[({]/) return s
         extract_proc_subst(s, syntax, 1)
         n = length(s)
@@ -12376,13 +12376,17 @@ extract_write_targets() {
                     start = at + 1
                     for (; start <= n; start++) if (start in syntax) break
                     suffix = substr(s, at + 1, start - at - 1)
-                    if (suffix ~ /^[ \t]*([0-9]*[<>]|&)/) {
+                    redirected = (suffix ~ /^[ \t]*([0-9]*[<>]|&)/)
+                    if (redirected) {
                         raw = ":" suffix "\n" raw
                         at = start - 1
                     }
                     f_name[++f_count] = fn[d]
                     f_text[f_count] = raw
                     f_subshell[f_count] = (closer[d] == ")")
+                    f_redirect[f_count] = redirected
+                    f_detached[f_count] = (start in syntax && syntax[start] ~ /[|&]/ &&
+                                           substr(s, start + 1, 1) != syntax[start])
                     mark[head[d]] = "\n" MK "D" f_count "\n"
                     end[head[d]] = at
                 } else if (closer[d] == ")") {
@@ -12400,21 +12404,21 @@ extract_write_targets() {
         }
         return out substr(s, from)
     }
-    function save_bindings(state, env_prefix,   key, count) {
+    function save_bindings(state, env_prefix, vars_only,   key, count) {
         if (!env_prefix) for (key in varmap) {
             binding_key[state, ++count] = key
             binding_value[state, count] = varmap[key]
         }
         binding_vars[state] = count
-        for (key in FN) {
+        if (!vars_only) for (key in FN) {
             binding_key[state, ++count] = key
             binding_value[state, count] = FN[key]
         }
         binding_size[state] = count
     }
-    function restore_bindings(state,   j, key) {
+    function restore_bindings(state, vars_only,   j, key) {
         delete varmap
-        delete FN
+        if (!vars_only) delete FN
         for (j = 1; j <= binding_size[state]; j++) {
             key = binding_key[state, j]
             if (j <= binding_vars[state]) varmap[key] = binding_value[state, j]
@@ -12451,6 +12455,68 @@ extract_write_targets() {
         q_state[call] = ++binding_id
         save_bindings(binding_id, env_prefix)
     }
+    function function_alternatives(current, added,   j, ids, n) {
+        n = split(added, ids, " ")
+        for (j = 1; j <= n; j++) {
+            if (!index(" " current " ", " " ids[j] " "))
+                current = (current == "" ? ids[j] : current " " ids[j])
+        }
+        return current
+    }
+    function binding_control_depth(seg, depth) {
+        while (match(seg, /^((if|while|until|for|select|case|then|elif|else|do|fi|done|esac)[ \t]+|\{[ \t]+)/)) {
+            if (seg ~ /^(if|while|until|for|select|case)[ \t]/) return depth + 1
+            if (seg ~ /^(fi|done|esac)[ \t]/) return (depth > 0 ? depth - 1 : 0)
+            seg = substr(seg, RLENGTH + 1)
+        }
+        if (seg ~ /^(if|while|until|for|select|case)$/) return depth + 1
+        if (depth && seg ~ /^(fi|done|esac)$/) return depth - 1
+        return depth
+    }
+    function scan_function_body(id, cwd, level, env_prefix,   vars) {
+        if (id <= 1) return
+        if (level > 32 || q_calls >= 1024) {
+            print UNK SEP "."
+            return
+        }
+        q_calls++
+        # Keep the caller variable policy while sharing its function table.
+        vars = ++binding_id
+        save_bindings(vars, 0, 1)
+        if (env_prefix) delete varmap
+        scan_write_buffer(f_text[id], cwd, level)
+        restore_bindings(vars, 1)
+    }
+    function scan_function_call(ids, cwd, level, env_prefix, optional, detached,
+                                bodies, n, j, id, state, key, alternatives) {
+        n = split(ids, bodies, " ")
+        if (n == 1 && !optional && !detached && !f_subshell[bodies[1]] && !f_redirect[bodies[1]]) {
+            scan_function_body(bodies[1], cwd, level, env_prefix)
+            return
+        }
+        # Each possible body starts with the caller bindings. A skipped call
+        # or a subshell also leaves the caller with its original bindings.
+        if (optional && !detached) for (key in FN) alternatives[key] = FN[key]
+        for (j = 1; j <= n; j++) {
+            id = bodies[j]
+            state = ++binding_id
+            save_bindings(state)
+            if (f_redirect[id] && !detached) {
+                optional = 1
+                for (key in FN)
+                    alternatives[key] = function_alternatives(alternatives[key], FN[key])
+            }
+            scan_function_body(id, cwd, level, env_prefix)
+            if (f_subshell[id]) restore_bindings(state)
+            if (!detached) for (key in FN)
+                alternatives[key] = function_alternatives(alternatives[key], FN[key])
+            if (!f_subshell[id]) restore_bindings(state)
+        }
+        for (key in alternatives) {
+            FN[key] = (key in FN || (!optional && n == 1) ? alternatives[key] : \
+                       function_alternatives(alternatives[key], 1))
+        }
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
         MK = sprintf("%c", 5)
@@ -12485,24 +12551,31 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        # repo#944: process the outer command buffer first, then each queued
-        # `<(...)` / `>(...)` process-substitution body in its own subshell
-        # (inheriting the enclosing segment-s cwd and varmap, with fresh
-        # control-flow state so changes inside one subshell never leak).
-        q_head = 1
-        q_tail = 1
-        q_text[1] = buf
-        q_cwd[1] = startcwd
-        while (q_head <= q_tail) {
-        cur_buf = write_scopes(q_text[q_head])
-        curcwd = q_cwd[q_head]
-        level = q_level[q_head]
-        restore_bindings(q_state[q_head])
+        scan_write_buffer(buf, startcwd, 0)
+        # Deferred process substitutions and unresolved calls use snapshots.
+        for (q_head = 1; q_head <= q_tail; q_head++) {
+            restore_bindings(q_state[q_head])
+            scan_write_buffer(q_text[q_head], q_cwd[q_head], q_level[q_head])
+        }
+    }
+    function scan_write_buffer(text, cwd, level,
+                               saved_cwd, saved_cond, saved_listcd, saved_carry, saved_opaque,
+                               cur_buf, qbuf, out_buf, wbuf, gbuf, lbuf, hbuf, heads, nh, k, hw, HM,
+                               ps_before, ps_owned, has_ps, raw_segs, seg_ps, n_raw, ri, tmp,
+                               n, i, segs, wsegs, gsegs, lsegs, SK, shell_depth, group_first,
+                               outer_segments, head_state, head_functions, key,
+                               shell_cwd, shell_cond, shell_listcd, shell_carry, shell_opaque,
+                               shell_state, shell_control, shell_return, control_depth, may_return,
+                               binding_optional, binding_detached, after, call_functions, call_cwd,
+                               call_env_prefix, function_may_change, pend_unknown) {
+        saved_cwd = curcwd
+        saved_cond = FL_COND
+        saved_listcd = FL_LISTCD
+        saved_carry = FL_CARRY
+        saved_opaque = FL_OPQ
+        cur_buf = write_scopes(text)
+        curcwd = cwd
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
-        shell_depth = group_first = 0
-        q_head++
-
-        delete ps_owned
         ps_before = q_tail
         out_buf = extract_proc_subst(cur_buf, ps_owned)
         has_ps = (q_tail > ps_before)
@@ -12560,7 +12633,6 @@ extract_write_targets() {
         qbuf = qsplit(out_buf)
         hbuf = subst_heads(out_buf, HSEP)
 
-        delete seg_ps
         if (has_ps) {
             n_raw = split(qbuf, raw_segs, "\n")
             for (ri = 1; ri <= n_raw; ri++) {
@@ -12621,17 +12693,17 @@ extract_write_targets() {
         wbuf = mask_ws(qbuf)
         gbuf = mask_gt(wbuf)
         lbuf = mask_lt(wbuf)
-        $0 = qbuf
         nh = split(hbuf, heads, HSEP)
+        if (nh > 1) outer_segments = split(qbuf, segs, "\n")
         for (k = 2; k <= nh; k++) {
             hw = mask_ws(heads[k])
             HM = sprintf("%c", 5) "H"   # substitution head: own subshell
-            $0 = $0 "\n" HM heads[k]
+            qbuf = qbuf "\n" HM heads[k]
             wbuf = wbuf "\n" HM hw
             gbuf = gbuf "\n" HM mask_gt(hw)
             lbuf = lbuf "\n" HM mask_lt(hw)
         }
-        n = split($0, segs, "\n")
+        n = split(qbuf, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
         nlt = split(lbuf, lsegs, "\n")
@@ -12644,6 +12716,17 @@ extract_write_targets() {
             lsegs[i] = flow_unmark(lsegs[i])
         }
         for (i = 1; i <= n; i++) {
+            if (nh > 1 && i <= outer_segments + 1) {
+                # Appended substitution heads have no source position. Keep
+                # the bindings they could have inherited before a replacement.
+                for (key in FN)
+                    head_functions[key] = function_alternatives(head_functions[key], FN[key])
+                if (i > outer_segments) {
+                    head_state = ++binding_id
+                    save_bindings(head_state)
+                    for (key in head_functions) FN[key] = head_functions[key]
+                }
+            }
             seg = segs[i]
             if (SK[i] == "V" && shell_depth) {
                 restore_bindings(shell_state[shell_depth])
@@ -12651,7 +12734,9 @@ extract_write_targets() {
                 FL_COND = shell_cond[shell_depth]
                 FL_LISTCD = shell_listcd[shell_depth]
                 FL_CARRY = shell_carry[shell_depth]
-                FL_OPQ = shell_opaque[shell_depth--]
+                FL_OPQ = shell_opaque[shell_depth]
+                control_depth = shell_control[shell_depth]
+                may_return = shell_return[shell_depth--]
                 continue
             }
             if (SK[i] == "U") {
@@ -12661,9 +12746,12 @@ extract_write_targets() {
                 shell_listcd[shell_depth] = FL_LISTCD
                 shell_carry[shell_depth] = FL_CARRY
                 shell_opaque[shell_depth] = FL_OPQ
+                shell_control[shell_depth] = control_depth
+                shell_return[shell_depth] = may_return
                 shell_state[shell_depth] = ++binding_id
                 save_bindings(binding_id)
                 FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+                control_depth = may_return = 0
                 group_first = i + 1
                 continue
             }
@@ -12673,12 +12761,14 @@ extract_write_targets() {
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
             if (flow_begin(SK[i] == "D" ? "N" : SK[i], seg)) curcwd = UNK
+            kb = FL_EFF
+            if (kb != "H") control_depth = binding_control_depth(seg, control_depth)
+            binding_optional = (control_depth > 0 || FL_OPQ > 0 || may_return || kb ~ /^[AOP]$/)
             if (SK[i] == "D") {
                 id = seg + 0
                 name = f_name[id]
-                # Keep earlier definitions as possibilities when shell
-                # control flow may skip a redefinition.
-                FN[name] = (FN[name] > 1 ? FN[name] " " id : id)
+                if (f_detached[id]) continue
+                FN[name] = (binding_optional ? function_alternatives((name in FN ? FN[name] : 1), id) : id)
                 continue
             }
             if ((i in seg_ps) && seg_ps[i] != "") {
@@ -12691,7 +12781,6 @@ extract_write_targets() {
                     save_bindings(binding_id)
                 }
             }
-            kb = FL_EFF
             if (seg == "") continue
             flow_track(seg)
 
@@ -12704,22 +12793,26 @@ extract_write_targets() {
             cdk = cd_seg_class(cmdseg)
             if (i == group_first && cdk == "cd") cdk = "unknown"
             call_name = ""
+            call_functions = ""
             function_may_change = 0
             if (CDW_CALL != "") {
                 redir = redir_pos(CDW_CALL)
                 call_name = cmdword_static(redir > 1 ? substr(CDW_CALL, 1, redir - 1) : CDW_CALL)
             }
             if (call_name in FN) {
-                n_calls = split(FN[call_name], call_ids, " ")
+                call_functions = FN[call_name]
+                n_calls = split(call_functions, call_ids, " ")
                 # Assignment prefixes apply to the body after the call opens
                 # its redirections. Earlier bindings cannot prove its paths.
                 call_env_prefix = (skip_assign_words(cmdseg) > 1)
                 call_cwd = curcwd
                 cmdword_static(call_cwd)
                 if (kb == "H" || CMDW_UNKNOWN) call_cwd = UNK
+                after = flow_next_kind(SK, i, n)
+                binding_detached = (kb == "H" || after == "P" || after == "B")
+                if (call_env_prefix || gsegs[i] ~ />/ || lsegs[i] ~ /</) binding_optional = 1
                 cdk = ""
                 for (ci = 1; ci <= n_calls; ci++) {
-                    if (call_ids[ci] > 1) queue_function(call_ids[ci], call_cwd, level + 1, call_env_prefix)
                     if (!function_preserves_cwd(call_ids[ci])) cdk = "unknown"
                 }
                 function_may_change = (cdk == "unknown")
@@ -12730,6 +12823,8 @@ extract_write_targets() {
                         if (call_ids[ci] > 1) queue_function(call_ids[ci], UNK, level + 1, 1)
                 }
             }
+            if (kb != "H" && call_functions == "" && (call_name == "return" ||
+                seg ~ /^(builtin|command)[ \t]+return([ \t]|$)/)) may_return = 1
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CDW_ARG : ""
 
@@ -12817,7 +12912,7 @@ extract_write_targets() {
             # inherits the previous, possibly harmless /tmp or `$NAME` one.
             # (cdk / pend_unknown / cdtok were computed above, before the
             # assignment strip.)
-            if (cdk == "cd") cd_redir_targets()
+            if (cdk == "cd") cd_redir_targets(toks, mtoks, m)
             if (cdk != "") {
                 if (flow_cd(kb, flow_next_kind(SK, i, n)) && cdk == "cd") { curcwd = UNK; continue }
             }
@@ -13228,10 +13323,18 @@ extract_write_targets() {
             # repo#600: an unresolvable command word (or a cd behind a group /
             # conditional prefix) leaves every LATER segment with an unknown
             # cwd. Applied after this segment-s own writes were emitted.
+            if (call_functions != "")
+                scan_function_call(call_functions, call_cwd, level + 1, call_env_prefix,
+                                   binding_optional, binding_detached)
             if (pend_unknown) curcwd = UNK
             if (function_may_change) delete varmap
         }
-        }
+        if (head_state) restore_bindings(head_state)
+        curcwd = saved_cwd
+        FL_COND = saved_cond
+        FL_LISTCD = saved_listcd
+        FL_CARRY = saved_carry
+        FL_OPQ = saved_opaque
     }'
     # The combined lexer can exceed Linux's per-argument limit even though the
     # program is valid. Pass the source separately from the command text.

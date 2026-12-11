@@ -11702,6 +11702,19 @@ assert_deny_tag_target '#1054: a function definition redirection opens at invoca
     "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
 assert_allow '#1054: a dormant function does not open its definition redirection' \
     'write_note() { :; } > note.log' "$WTC1054_MAIN"
+assert_allow '#1054: an unconditional definition replaces the previous body' \
+    "$_F1054; write_note() { :; }; write_note" "$WTC1054_MAIN"
+assert_allow '#1054: an ordinary function can replace a binding in its caller' \
+    "$_F1054; setup() { write_note() { :; }; }; setup; write_note" "$WTC1054_MAIN"
+assert_deny_tag_target '#1054: a short-circuited definition preserves the previous body' \
+    "$_F1054; false && write_note() { :; }; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a conditional definition preserves the previous body' \
+    "$_F1054; if false; then write_note() { :; }; fi; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a subshell function cannot replace a binding in its caller' \
+    "$_F1054; setup() ( write_note() { :; }; ); setup; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
 assert_deny_tag '#1054: a brace group still leaves a directory change in the caller' \
     "{ :; cd '$WTC1054_MAIN'; }; : > note.log" "$WTC1054_WT" "$_U1054"
 rm -rf "$WTC1054_MAIN"
