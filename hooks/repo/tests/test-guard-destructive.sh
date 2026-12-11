@@ -12575,6 +12575,23 @@ _lex1304 "qsplit: control with a PID dollar keeps the plain-quote reading (cp st
     qsplit "printf \$\$${_q1304}a\\${_q1304}b${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}" \
     "printf \$\$${_q1304}a\\${_q1304}b${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}"
 
+_q1304_cont=$'\\\n'
+_q1304_pid_tail="${_q1304}a\\${_q1304}"
+_q1304_pid_next="printf ${_q1304}done${_q1304}"
+_q1304_pid_split="printf \$\$$_q1304_pid_tail "$'\n'" $_q1304_pid_next"
+_lex1304 "qsplit: adjacent PID dollars leave the following separator live" \
+    qsplit "printf \$\$$_q1304_pid_tail ; $_q1304_pid_next" "$_q1304_pid_split"
+_lex1304 "qsplit: continued PID dollars leave the following separator live" \
+    qsplit "printf \$${_q1304_cont}\$$_q1304_pid_tail ; $_q1304_pid_next" "$_q1304_pid_split"
+_lex1304 "qsplit: consecutive continuations still join the PID dollars" \
+    qsplit "printf \$${_q1304_cont}${_q1304_cont}\$$_q1304_pid_tail ; $_q1304_pid_next" "$_q1304_pid_split"
+_lex1304 "mask_ws: a continuation between a free dollar and quote still opens an ANSI-C span" \
+    mask_ws "\$${_q1304_cont}${_q1304}a\\${_q1304} b${_q1304} c" \
+    "\$${_q1304_cont}${_q1304}a\\${_q1304}_b${_q1304} c"
+_lex1304 "mask_ws: an escaped backslash does not join the two dollars" \
+    mask_ws "\$\\${_q1304_cont}\$${_q1304}a\\${_q1304} b${_q1304} c" \
+    "\$\\${_q1304_cont}\$${_q1304}a\\${_q1304}_b${_q1304} c"
+
 # Policy rows: from a managed worktree, a copy into the main checkout after such
 # a word is denied for each separator and for echo/printf (data-sink redaction)
 # and non-sink (ls) first commands alike; an unprotected destination allows.

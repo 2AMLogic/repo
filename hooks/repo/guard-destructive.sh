@@ -1851,9 +1851,17 @@ function bs_escaped(s, i,   bs, p) {
     for (p = i - 1; p >= 1 && substr(s, p, 1) == "\\"; p--) bs++
     return (bs % 2)
 }
-function ansi_open(s, i,   k, p) {
-    for (p = i - 1; p >= 1 && substr(s, p, 1) == "$"; p--) k++
-    if (k && bs_escaped(s, p + 1)) k--
+function ansi_open(s, i,   k, p, c) {
+    # Count unescaped dollars in the logical token, not the physical line.
+    for (p = i - 1; p >= 1;) {
+        c = substr(s, p, 1)
+        if (c == "$" && !bs_escaped(s, p)) { k++; p--; continue }
+        if (c == "\n" && p > 1 && substr(s, p - 1, 1) == "\\" && !bs_escaped(s, p - 1)) {
+            p -= 2
+            continue
+        }
+        break
+    }
     return k % 2
 }
 function sq_end(s, i,   a, j, n) {
