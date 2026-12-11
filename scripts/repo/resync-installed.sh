@@ -480,11 +480,20 @@ fi
 # A layout bump means destinations moved or a metadata field changed meaning —
 # things a pure file refresh cannot fix. Warn loudly and keep going (the refresh
 # is still an improvement over stale files) rather than refusing outright.
+#
+# The warning must also survive the run (repo#1306): stamp_metadata keeps the
+# INSTALLED layout_version in the tracked metadata while LAYOUT_DEBT is set, so
+# the next resync warns again until install.sh is re-run and stamps the real
+# layout. Restamping it here would erase the only signal that the installer
+# re-run is still owed.
 INSTALLED_LAYOUT="$(json_number "$METADATA" layout_version)"
+LAYOUT_DEBT=false
 if [[ -n "$INSTALLED_LAYOUT" && "$INSTALLED_LAYOUT" != "$REPO_SKILLS_LAYOUT_VERSION" ]]; then
+  LAYOUT_DEBT=true
   warn "Layout version differs (installed $INSTALLED_LAYOUT, source $REPO_SKILLS_LAYOUT_VERSION):"
   warn "a resync only refreshes file contents. Re-run '$SOURCE_ROOT/install.sh $TARGET' to pick up"
-  warn "moved destinations or changed wiring."
+  warn "moved destinations or changed wiring. The recorded layout_version is intentionally left at"
+  warn "$INSTALLED_LAYOUT so this warning repeats until the installer has been re-run."
 fi
 
 # ---------------------------------------------------------------------------
@@ -1012,10 +1021,26 @@ policy_kept() {
   [[ "$GUARD_POLICY" != disabled ]] || grep -q '"guardHook"' "$1"
 }
 
+
+# keep_layout <staged-file> <layout> — rewrite the staged file's layout_version
+# line to <layout> (repo#1306). Done here, on the staged copy, so the installer's
+# own emitter in lib/metadata.sh is untouched. Portable: no `sed -i`.
+keep_layout() {
+  local staged="$1" layout="$2" tmp
+  [[ -n "$layout" ]] || return 0
+  tmp="$(mktemp "$staged.XXXXXX")" || return 0
+  if sed "s/^\\( *\"layout_version\": \\)[0-9][0-9]*/\\1$layout/" "$staged" >"$tmp"; then
+    mv -f "$tmp" "$staged"
+  else
+    rm -f "$tmp"
+  fi
+}
+
 stamp_metadata() {
-  local tmp
+  local tmp codex_layout
   tmp="$(mktemp "$SKILL_ROOT/.install-metadata.XXXXXX")" || { warn "Could not stage install-metadata.json — version stamp skipped"; return; }
   metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"
+  [[ "$LAYOUT_DEBT" == true ]] && keep_layout "$tmp" "$INSTALLED_LAYOUT"
   if ! policy_kept "$tmp"; then
     rm -f "$tmp"
     warn "$SOURCE_ROOT/lib/metadata.sh cannot record \"guardHook\": \"disabled\" — metadata left as is so the"
@@ -1030,6 +1055,11 @@ stamp_metadata() {
   [[ -n "$CODEX_ROOT" && -f "$CODEX_ROOT/install-metadata.json" ]] || return 0
   tmp="$(mktemp "$CODEX_ROOT/.install-metadata.XXXXXX")" || { warn "Could not stage $CODEX_SKILL_REL/install-metadata.json — version stamp skipped"; return; }
   metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"
+  if [[ "$LAYOUT_DEBT" == true ]]; then
+    # The Codex copy keeps its own recorded layout; fall back to the Claude one.
+    codex_layout="$(json_number "$CODEX_ROOT/install-metadata.json" layout_version)"
+    keep_layout "$tmp" "${codex_layout:-$INSTALLED_LAYOUT}"
+  fi
   policy_kept "$tmp" || { rm -f "$tmp"; return 0; }
   mv -f "$tmp" "$CODEX_ROOT/install-metadata.json" 2>/dev/null \
     || { rm -f "$tmp"; warn "Could not update $CODEX_SKILL_REL/install-metadata.json — version stamp skipped"; }

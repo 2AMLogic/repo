@@ -1703,6 +1703,46 @@ fi
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- repo#1306: a layout_version mismatch keeps warning until install.sh is re-run --"
+LAY_SRC="$SCRATCH/lay-src"; LAY_TGT="$SCRATCH/lay-tgt"
+new_source "$LAY_SRC"; new_target "$LAY_TGT"
+do_install "$LAY_SRC" "$LAY_TGT"
+SRC_LAYOUT="$(sed -n 's/^REPO_SKILLS_LAYOUT_VERSION=\([0-9][0-9]*\).*/\1/p' "$LAY_SRC/lib/metadata.sh")"
+OLD_LAYOUT=$((SRC_LAYOUT - 1))
+LAY_META="$LAY_TGT/.claude/skills/repo/install-metadata.json"
+LAY_CODEX_META="$LAY_TGT/.agents/skills/repo/install-metadata.json"
+layout_of() { sed -n 's/.*"layout_version": *\([0-9][0-9]*\).*/\1/p' "$1"; }
+for m in "$LAY_META" "$LAY_CODEX_META"; do
+    [[ -f "$m" ]] && sed "s/\"layout_version\": *[0-9][0-9]*/\"layout_version\": $OLD_LAYOUT/" "$m" >"$m.new" && mv "$m.new" "$m"
+done
+printf '\nlocal drift\n' >>"$LAY_TGT/.claude/commands/repo/help.md"
+echo "9.9.9" >"$LAY_SRC/VERSION"
+git -C "$LAY_SRC" -c user.email=t@example.com -c user.name=Test commit -qam "bump" >/dev/null 2>&1
+
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_eq "layout mismatch: first resync still exits 0" "0" "$RS_RC"
+assert_contains "layout mismatch: first resync warns" "$RS_OUT" "Layout version differs"
+assert_contains "layout mismatch: warning says the stamp was left unchanged" "$RS_OUT" "intentionally left"
+assert_contains "layout mismatch: contents still refreshed" "$RS_OUT" "synced    .claude/commands/repo/help.md"
+assert_eq "layout mismatch: installed layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_META")"
+assert_contains "layout mismatch: version is still restamped" "$(cat "$LAY_META")" '"version": "9.9.9"'
+if [[ -f "$LAY_CODEX_META" ]]; then
+    assert_eq "layout mismatch: Codex layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+fi
+
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_eq "layout mismatch: second resync exits 0" "0" "$RS_RC"
+assert_contains "layout mismatch: second resync warns again" "$RS_OUT" "Layout version differs"
+assert_eq "layout mismatch: layout_version still kept after two resyncs" "$OLD_LAYOUT" "$(layout_of "$LAY_META")"
+
+do_install "$LAY_SRC" "$LAY_TGT"
+assert_eq "re-running install.sh stamps the source layout" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_not_contains "after install.sh the next resync is silent about layout" "$RS_OUT" "Layout version differs"
+assert_eq "after install.sh the source layout stays stamped" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
