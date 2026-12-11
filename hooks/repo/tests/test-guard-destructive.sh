@@ -4860,6 +4860,14 @@ assert_allow "repo#1241: sed -i -ne skips a redirect before the expression" \
     "sed -i -ne 2>&1 p \"$WTC_WT/note.txt\"" "$WTC_MAIN"
 assert_allow "repo#1241: sed -i -f skips consecutive redirects and their operands" \
     "sed -i -f <& 0 2>& 1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i -f skips a named input dup before the script file" \
+    "sed -i -f {inputfd}<&0 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i -f skips a named input dup with a separate operand" \
+    "sed -i -f {inputfd}<& 0 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -ne skips a named input dup before the expression" \
+    "sed -ne {inputfd}<&0 p \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_deny_tag "repo#1241: tee {fd}<file <main>/f still denies (named fd glued to input file)" \
+    "tee a {fd}<in $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
 assert_deny_tag "repo#1241 control: sed -i -f still denies editing a main-checkout file" \
     "sed -i -f 2>&1 \"$WTC_WT/format.sed\" \"$WTC_MAIN/note.txt\"" "$WTC_WT" "$WTC_AMP_TAG"
 # Descriptor redirections on their own keep allowing, and so do the ones that

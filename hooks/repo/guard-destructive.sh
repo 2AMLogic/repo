@@ -12830,7 +12830,7 @@ extract_write_targets() {
             for (j = 1; j <= m; j++) {
                 gl_p = match(ltoks[j], /<([^(]|$)/)
                 gl_off = 1
-                if (gl_p > 1 && substr(toks[j], 1, gl_p - 1) ~ /[^0-9]/) {
+                if (gl_p > 1 && substr(toks[j], 1, gl_p - 1) ~ /[^0-9]/ && substr(toks[j], 1, gl_p - 1) !~ /^\{[A-Za-z_][A-Za-z0-9_]*\}$/) {   # repo#1241: `{fd}<&` is an fd name, not an operand
                     gl_t[++gl_n] = substr(toks[j], 1, gl_p - 1)
                     gl_m[gl_n] = substr(mtoks[j], 1, gl_p - 1)
                     gl_off = gl_p
@@ -12844,6 +12844,7 @@ extract_write_targets() {
                 while (gl_p > 0) {
                     gl_rl = substr(ltoks[j], gl_off)
                     gl_s = 1
+                    if (match(gl_rl, /^\{[A-Za-z_][A-Za-z0-9_]*\}/)) gl_s = RLENGTH + 1
                     while (substr(gl_rl, gl_s, 1) ~ /[0-9]/) gl_s++
                     while (substr(gl_rl, gl_s, 1) == "<") gl_s++
                     gl_q = match(substr(gl_rl, gl_s), /<([^(]|$)/)
@@ -12923,14 +12924,14 @@ extract_write_targets() {
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
-                if (toks[j] ~ /^[0-9]*(<|<<-?|<<<|<&)$/) {   # repo#1241: `<& fd`
+                if (toks[j] ~ /^([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})(<|<<-?|<<<|<&)$/) {   # repo#1241: `<& fd`
                     stdin_redir[j] = 1
                     for (k = j + 1; k <= m; k++) {
                         if (toks[k] == "") continue
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (toks[j] ~ /^[0-9]*<[^<(]/ || toks[j] ~ /^[0-9]*<<[^ \t]/) {
+                } else if (toks[j] ~ /^([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})<[^<(]/ || toks[j] ~ /^([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})<<[^ \t]/) {
                     # repo#944: exclude `<(...)` (process substitution is a
                     # filename operand like `/dev/fd/63`, not an attached stdin
                     # redirection; `< <(...)` is still consumed by the bare `<`
