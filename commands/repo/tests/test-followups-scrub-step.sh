@@ -101,6 +101,13 @@ for f in "$FOLLOWUPS_MD" "$SCRUB_MD"; do
     fi
 done
 
+# The long per-step detail lives in skills/repo/references/followups-*.md
+# (repo#1230); assert against the command with those guides spliced back in.
+source "$(dirname "${BASH_SOURCE[0]}")/lib/followups-surface.sh"
+SURFACE_TMP="$(mktemp "${TMPDIR:-/tmp}/followups-surface.XXXXXX")"
+trap 'rm -f "$SURFACE_TMP"' EXIT
+build_doc_surface "$FOLLOWUPS_MD" "$REPO_ROOT/skills/repo/references" "$SURFACE_TMP"
+FOLLOWUPS_MD="$SURFACE_TMP"
 FOLLOWUPS="$(cat "$FOLLOWUPS_MD")"
 SCRUB="$(cat "$SCRUB_MD")"
 
