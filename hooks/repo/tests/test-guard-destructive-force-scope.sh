@@ -1743,6 +1743,116 @@ else
     rm -f "$FORCE_16496_MARK"
 fi
 
+echo -e "${YELLOW}--- repo#952: leading sudo options in force-op branch scope ---${NC}"
+assert_ask_env "#952 default(all): bare sudo git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): bare sudo git push --force asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo git push --force origin feature/x" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -n git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -E git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -E git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -nE git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -nE git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo --non-interactive git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo --non-interactive git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo --preserve-env git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo --preserve-env git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo --preserve-env=HOME git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo --preserve-env=HOME git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -u alice git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -u alice git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -ualice git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -ualice git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -nu alice git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -nu alice git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo --user alice git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo --user alice git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo --user=alice git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo --user=alice git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -u git git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -u git git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -p quoted prompt git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" 'sudo -p "Enter password: " git reset --hard HEAD~1' "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -- git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -- git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -n git push --force origin feature/x asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n git push --force origin feature/x" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -E git push --force-with-lease origin feature/x asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -E git push --force-with-lease origin feature/x" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -u alice git push --force origin feature/x asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -u alice git push --force origin feature/x" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -ualice git push -f origin feature/x asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -ualice git push -f origin feature/x" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo --user=alice git push --force origin feature/x asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo --user=alice git push --force origin feature/x" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -n -- git push --force origin feature/x asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n -- git push --force origin feature/x" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo --bogus git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo --bogus git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+
+assert_ask_env "#952 protected(main): sudo -n git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n git reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): sudo -E git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -E git reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): sudo -u alice git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -u alice git reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): sudo --user=alice git push --force origin HEAD asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo --user=alice git push --force origin HEAD" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): sudo -- git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -- git reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): nohup sudo -E git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "nohup sudo -E git reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): sudo -n env git reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n env git reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): sudo cd feature && git reset --hard does not move parent cwd" \
+    "REPO_GUARD_ENGINE=bash" "sudo cd \"$FORCE_PROT_FEATURE\" && git reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): sudo -n cd feature && git reset --hard does not move parent cwd" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n cd \"$FORCE_PROT_FEATURE\" && git reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#952 protected(main): sudo -n export W=feature does not bind parent var" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n export W=\"$FORCE_PROT_FEATURE\"; git -C \"\$W\" reset --hard HEAD~1" "$FORCE_PROT_DEFAULT"
+
+assert_allow_env "#952 protected(feature): sudo -n git reset --hard allows" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_allow_env "#952 protected(feature): sudo -u alice git push --force origin feature/work allows" \
+    "REPO_GUARD_ENGINE=bash" "sudo -u alice git push --force origin feature/work" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(worktree): sudo -n git -C main reset --hard asks" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n git -C \"$FORCE_DETACHED_WT_REPO\" reset --hard HEAD~1" "$FORCE_ATTACHED_WT"
+assert_allow_env "#952 protected(feature): sudo -n git -C unrelated-scratch reset --hard allows" \
+    "REPO_GUARD_ENGINE=bash" "sudo -n git -C \"$FORCE_PROT_DEFAULT\" reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -n continuation reparse with dynamic -C asks" \
+    "REPO_GUARD_ENGINE=bash" 'sudo -n git -C "$(cd /tmp && pwd)" reset --hard HEAD~1' "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): GIT_DIR prefix before sudo -n stays uncertain and asks" \
+    "REPO_GUARD_ENGINE=bash" "GIT_DIR=/tmp/x sudo -n git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo --bogus git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo --bogus git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -Z git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo -Z git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -D main git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo -D \"$FORCE_PROT_DEFAULT\" git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo --chdir=main git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo --chdir=\"$FORCE_PROT_DEFAULT\" git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -R /tmp git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo -R /tmp git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -s git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo -s git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -s quoted git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" 'sudo -s "git reset --hard HEAD~1"' "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -i git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo -i git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -h git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo -h git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo --user= incomplete git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo --user= git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -u -n incomplete git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" "sudo -u -n git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo dynamic option git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" 'sudo "$OPT" git reset --hard HEAD~1' "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -u unquoted var git reset --hard fails closed" \
+    "REPO_GUARD_ENGINE=bash" 'sudo -u $U git reset --hard HEAD~1' "$FORCE_PROT_FEATURE"
+assert_allow_env "#952 protected(feature): sudo --bogus git status allows" \
+    "REPO_GUARD_ENGINE=bash" "sudo --bogus git status" "$FORCE_PROT_FEATURE"
+
 # Clean up force-scope temp repos.
 rm -rf "$FORCE_DETACHED_WT_REPO"
 for _force_dir in "$FORCE_ALL_REPO" "$FORCE_PROT_DEFAULT" "$FORCE_PROT_FEATURE" \
