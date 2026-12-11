@@ -370,13 +370,14 @@ _PENDING_IAM_DELETE_TAG=""
 _WT_PENDING_SUDO_ASK=""
 
 # An unexpected error normally allows the command to avoid hook-error retry loops.
-# Fail closed if the scan stops before offering a pending IAM confirmation.
+# Fail closed if the scan stops before a pending confirmation can be offered.
+# IAM keeps its denial on scan errors even when a sudo ask is also pending.
 trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknown} (exit=$?)"
-      if [[ -n "$_WT_PENDING_SUDO_ASK" ]]; then
-          ask "Command requires confirmation: $COMMAND (could not finish checking a write behind an unresolved sudo prefix)" "worktree-write-confinement-unresolved-sudo"
-      fi
       if [[ -n "$_PENDING_IAM_DELETE_TAG" ]]; then
           deny "BLOCKED: could not finish checking a command that needs confirmation (IAM credential deletion: aws iam delete)" "cloud-delete-incomplete-scan"
+      fi
+      if [[ -n "$_WT_PENDING_SUDO_ASK" ]]; then
+          ask "Command requires confirmation: $COMMAND (could not finish checking a write behind an unresolved sudo prefix)" "worktree-write-confinement-unresolved-sudo"
       fi
       exit 0' ERR
 
@@ -3698,6 +3699,8 @@ parse_force_ops() {
             split("", fo_empty)
             w = sudo_walk_opts(T, m, w, 0, fo_empty, fo_empty)
             if (SUDO_UNDEC) FW_UNDEC = 1
+            else if (SUDO_EDIT) FW_NOTRUN = 1
+            if (SUDO_CWD_UNCERTAIN) FW_SUDO_CWD = 1
             return w
         }
         while (w <= m && !FW_UNDEC) {
@@ -3774,18 +3777,25 @@ parse_force_ops() {
     # fo_unwrap(T, m) -- index of the word the leading wrapper chain of
     # T[1..m] runs (1 when there is no wrapper). FW_CWD is the cwd that
     # word runs in (curcwd, moved by env -C).
-    function fo_unwrap(T, m,   w, ww, wrapped) {
-        FW_UNDEC = 0; FW_NOTRUN = 0; FW_SUDO = 0; FW_CWD = curcwd
-        w = 1; wrapped = 0
+    function fo_unwrap(T, m,   w, ww, wrapper, next_word, fo_empty) {
+        FW_UNDEC = 0; FW_NOTRUN = 0; FW_SUDO = 0; FW_CWD = curcwd; FW_SUDO_CWD = 0
+        w = 1; wrapper = ""
         while (w <= m) {
-            if (wrapped && fo_wassign(T[w])) { w++; continue }
+            if (wrapper == "sudo") {
+                split("", fo_empty)
+                next_word = sudo_next_tok(T, m, w, 0, fo_empty, fo_empty)
+                if (next_word == -1) { FW_UNDEC = 1; return w }
+                w = next_word
+                if (w > m) return w
+            }
+            if (wrapper != "" && fo_wassign(T[w])) { w++; continue }
             ww = cmdword_static(T[w])
             if (CMDW_UNKNOWN) return w
             if (ww != "command" && ww != "env" && ww != "exec" && ww != "nice" && \
                 ww != "nohup" && ww != "time" && ww != "builtin" && ww != "noglob" && \
                 ww != "sudo") return w
             if (ww == "sudo") { fo_env_uncertain(); FW_SUDO = 1 }
-            wrapped = 1
+            wrapper = ww
             w = fo_wopts(T, m, w + 1, ww)
             if (FW_UNDEC || FW_NOTRUN) return w
         }
@@ -4773,7 +4783,7 @@ parse_force_ops() {
             # the repository git will really use.
             # The binding proves the path text. Looking up its checkout and
             # branch requires evidence that is still current at the force op.
-            cpath = (stale_binding || (uses_binding && !fo_plain_use())) ? UNK : proccwd
+            cpath = (FW_SUDO_CWD || stale_binding || (uses_binding && !fo_plain_use())) ? UNK : proccwd
             gdir = ""; wtree = ""
             if (gd_set) gdir = fo_join(proccwd, gd_raw)
             if (wt_set) wtree = fo_join(proccwd, wt_raw)
@@ -9343,8 +9353,16 @@ function flow_track(seg,   w, nm) {
     else if (w ~ /^(esac|\})([ \t]|$)/) { if (FL_OPQ > 0) FL_OPQ-- }
 }
 function unresolved_sudo_cwd() { return sprintf("%c", 14) "LOOM_UNRESOLVED_SUDO_CWD" }
-function sudo_next_tok(T, m, k, use_redir, sr_in, sr_out) {
-    while (k <= m && (T[k] == "" || (use_redir && ((k in sr_in) || (k in sr_out))))) k++
+# The write scanner marks redirections in aligned token arrays. The force
+# scanner has raw shell words and uses cd_redir_skip to find their extent.
+function sudo_next_tok(T, m, k, masked_redir, sr_in, sr_out,   next_word) {
+    while (k <= m) {
+        if (T[k] == "" || (masked_redir && ((k in sr_in) || (k in sr_out)))) { k++; continue }
+        if (masked_redir) break
+        next_word = cd_redir_skip(T, k, m)
+        if (next_word == k || next_word == -1) return next_word
+        k = next_word
+    }
     return k
 }
 function sudo_val_ok(raw, allow_empty_or_dash,   v) {
@@ -9353,35 +9371,40 @@ function sudo_val_ok(raw, allow_empty_or_dash,   v) {
     if (!allow_empty_or_dash && (v == "" || substr(v, 1, 1) == "-")) return 0
     return 1
 }
-function sudo_walk_opts(T, m, w, use_redir, sr_in, sr_out,   o, nj, j, n, c, eq, name, val, nv, sflag, sarg, lflag, larg) {
+function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, j, n, c, eq, name, val, nv, sflag, sarg, lflag, larg) {
+    # Keep the option boundary separate from uncertainty about where it runs.
     SUDO_UNDEC = 0
-    SUDO_UNDEC_KIND = ""
+    SUDO_SHELL = 0
+    SUDO_EDIT = 0
+    SUDO_CWD_UNCERTAIN = 0
     sflag = "ABbEHkNnPS"
-    sarg = "aCcgprTtUu"
+    sarg = "aCcgprTtUuDR"
     lflag = " --askpass --background --bell --set-home --reset-timestamp --no-update --non-interactive --preserve-groups --stdin --preserve-env "
-    larg = " --auth-type --close-from --login-class --group --host --prompt --role --type --command-timeout --other-user --user "
+    larg = " --auth-type --close-from --login-class --group --host --prompt --role --type --command-timeout --other-user --user --chdir --chroot "
     while (w <= m) {
-        if (use_redir) {
-            w = sudo_next_tok(T, m, w, 1, sr_in, sr_out)
-            if (w > m) return w
-        } else {
-            nj = cd_redir_skip(T, w, m)
-            if (nj == -1) { SUDO_UNDEC = 1; return w }
-            if (nj != w) { w = nj; continue }
-        }
+        nv = sudo_next_tok(T, m, w, masked_redir, sr_in, sr_out)
+        if (nv == -1) { SUDO_UNDEC = 1; return w }
+        w = nv
+        if (w > m) return w
         o = cmdword_static(T[w])
         if (CMDW_UNKNOWN && T[w] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return w
         if (CMDW_UNKNOWN) { SUDO_UNDEC = 1; return w }
         if (o == "--") {
-            return use_redir ? sudo_next_tok(T, m, w + 1, 1, sr_in, sr_out) : (w + 1)
+            nv = sudo_next_tok(T, m, w + 1, masked_redir, sr_in, sr_out)
+            if (nv == -1) { SUDO_UNDEC = 1; return w }
+            return nv
         }
         if (o !~ /^-./) return w
         if (substr(o, 1, 2) == "--") {
             eq = index(o, "=")
             name = (eq > 0) ? substr(o, 1, eq - 1) : o
-            if (name == "--shell" || name == "--login") { SUDO_UNDEC = 1; SUDO_UNDEC_KIND = "shell"; return w }
-            if (name == "--edit") { SUDO_UNDEC = 1; SUDO_UNDEC_KIND = "edit"; return w }
-            if (name == "--chdir" || name == "--chroot") { SUDO_UNDEC = 1; SUDO_UNDEC_KIND = "cwd"; return w }
+            if (name == "--shell" || name == "--login") { SUDO_UNDEC = 1; SUDO_SHELL = 1; return w }
+            if (name == "--edit") {
+                SUDO_EDIT = 1
+                if (eq > 0) { SUDO_UNDEC = 1; return w }
+                w++; continue
+            }
+            if (name == "--chdir" || name == "--chroot") SUDO_CWD_UNCERTAIN = 1
             if (eq > 0) {
                 val = substr(o, eq + 1)
                 if (name == "--preserve-env") { w++; continue }
@@ -9394,16 +9417,8 @@ function sudo_walk_opts(T, m, w, use_redir, sr_in, sr_out,   o, nj, j, n, c, eq,
             }
             if (index(lflag, " " name " ")) { w++; continue }
             if (index(larg, " " name " ")) {
-                nv = use_redir ? sudo_next_tok(T, m, w + 1, 1, sr_in, sr_out) : (w + 1)
-                if (!use_redir) {
-                    while (nv <= m) {
-                        nj = cd_redir_skip(T, nv, m)
-                        if (nj == -1) { SUDO_UNDEC = 1; return w }
-                        if (nj == nv) break
-                        nv = nj
-                    }
-                }
-                if (nv > m || !sudo_val_ok(T[nv], name == "--prompt")) { SUDO_UNDEC = 1; return w }
+                nv = sudo_next_tok(T, m, w + 1, masked_redir, sr_in, sr_out)
+                if (nv == -1 || nv > m || !sudo_val_ok(T[nv], name == "--prompt")) { SUDO_UNDEC = 1; return w }
                 w = nv + 1; continue
             }
             SUDO_UNDEC = 1
@@ -9413,28 +9428,20 @@ function sudo_walk_opts(T, m, w, use_redir, sr_in, sr_out,   o, nj, j, n, c, eq,
         for (j = 2; j <= n; j++) {
             c = substr(o, j, 1)
             if (index(sflag, c)) continue
+            if (c == "e") { SUDO_EDIT = 1; continue }
             if (index(sarg, c)) {
+                if (c == "D" || c == "R") SUDO_CWD_UNCERTAIN = 1
                 if (j < n) {
                     if (c != "p" && substr(o, j + 1, 1) == "-") { SUDO_UNDEC = 1; return w }
                     w++
                     break
                 }
-                nv = use_redir ? sudo_next_tok(T, m, w + 1, 1, sr_in, sr_out) : (w + 1)
-                if (!use_redir) {
-                    while (nv <= m) {
-                        nj = cd_redir_skip(T, nv, m)
-                        if (nj == -1) { SUDO_UNDEC = 1; return w }
-                        if (nj == nv) break
-                        nv = nj
-                    }
-                }
-                if (nv > m || !sudo_val_ok(T[nv], c == "p")) { SUDO_UNDEC = 1; return w }
+                nv = sudo_next_tok(T, m, w + 1, masked_redir, sr_in, sr_out)
+                if (nv == -1 || nv > m || !sudo_val_ok(T[nv], c == "p")) { SUDO_UNDEC = 1; return w }
                 w = nv + 1
                 break
             }
-            if (c == "s" || c == "i") SUDO_UNDEC_KIND = "shell"
-            else if (c == "e") SUDO_UNDEC_KIND = "edit"
-            else if (c == "D" || c == "R") SUDO_UNDEC_KIND = "cwd"
+            if (c == "s" || c == "i") SUDO_SHELL = 1
             SUDO_UNDEC = 1
             return w
         }
@@ -12188,26 +12195,19 @@ extract_write_targets() {
         }
         return 0
     }
+    function emit_sudo_edit_targets(start_idx, undec,   j, saw_word, hits) {
+        for (j = start_idx; j <= m; j++) {
+            if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
+            saw_word = 1
+            if (undec && toks[j] ~ /^-/) continue
+            print SUDO_UNDEC_CWD SEP resolve_var(toks[j])
+            hits = 1
+        }
+        if (undec && saw_word && !hits) print SUDO_UNDEC_CWD SEP "__loom_unresolved_sudo_write__"
+    }
     function emit_unresolved_sudo_writes(bad_idx,   j, w, hits, is_shell, np, P, q, has_sed, has_i) {
         hits = 0
-        is_shell = (SUDO_UNDEC_KIND == "shell")
-        if (SUDO_UNDEC_KIND == "edit") {
-            for (j = bad_idx + 1; j <= m; j++) {
-                if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
-                if (toks[j] == "--" || toks[j] ~ /^-/) continue
-                print SUDO_UNDEC_CWD SEP resolve_var(toks[j])
-                hits = 1
-            }
-            if (!hits) {
-                for (j = bad_idx + 1; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir || toks[j] == "" || toks[j] == "--") continue
-                    print SUDO_UNDEC_CWD SEP "__loom_unresolved_sudo_write__"
-                    hits = 1
-                    break
-                }
-            }
-            return
-        }
+        is_shell = SUDO_SHELL
         for (j = bad_idx; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
             w = cmdword_static(toks[j])
@@ -13136,12 +13136,17 @@ extract_write_targets() {
 
             cmd_idx = 1
             sudo_undec = 0
+            sudo_edit = 0
+            sudo_cwd_uncertain = 0
             first_idx = sudo_next_tok(toks, m, 1, 1, stdin_redir, stdout_redir)
             if (first_idx <= m && cmdword_static(toks[first_idx]) == "sudo" && !CMDW_UNKNOWN) {
                 w = first_idx
                 while (w <= m) {
                     w = sudo_walk_opts(toks, m, w + 1, 1, stdin_redir, stdout_redir)
-                    if (SUDO_UNDEC) { sudo_undec = 1; break }
+                    if (SUDO_CWD_UNCERTAIN) sudo_cwd_uncertain = 1
+                    sudo_undec = SUDO_UNDEC
+                    sudo_edit = SUDO_EDIT
+                    if (sudo_undec || sudo_edit) break
                     while (w <= m) {
                         w = sudo_next_tok(toks, m, w, 1, stdin_redir, stdout_redir)
                         if (w > m) break
@@ -13156,11 +13161,15 @@ extract_write_targets() {
                 }
                 cmd_idx = w
             }
-            if (sudo_undec) {
+            if (sudo_edit) {
+                emit_sudo_edit_targets(cmd_idx, sudo_undec)
+            } else if (sudo_undec) {
                 emit_unresolved_sudo_writes(cmd_idx)
             } else if (cmd_idx <= m) {
                 cmd = (cmd_idx > 1) ? cmdword_static(toks[cmd_idx]) : toks[1]
-                if (cmd_idx == 1 || !CMDW_UNKNOWN) emit_write_idiom(cmd, cmd_idx, curcwd)
+                if (cmd_idx == 1 || !CMDW_UNKNOWN) {
+                    emit_write_idiom(cmd, cmd_idx, sudo_cwd_uncertain ? SUDO_UNDEC_CWD : curcwd)
+                }
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -13639,8 +13648,7 @@ if worktree_isolation_guard_enabled && \
      [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]] || \
-     { [[ "$COMMAND_ASK_SCAN" == *"sudo"* ]] && \
-       { [[ "$COMMAND_ASK_SCAN" == *" -e"* ]] || [[ "$COMMAND_ASK_SCAN" == *"--edit"* ]]; }; }; }; then
+     [[ "$COMMAND_ASK_SCAN" =~ s[\"\'\\]*u[\"\'\\]*d[\"\'\\]*o ]]; }; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 

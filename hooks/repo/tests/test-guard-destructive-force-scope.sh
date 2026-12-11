@@ -1776,6 +1776,10 @@ assert_ask_env "#952 default(all): sudo -p quoted prompt git reset --hard asks" 
     "REPO_GUARD_ENGINE=bash" 'sudo -p "Enter password: " git reset --hard HEAD~1' "$FORCE_ALL_REPO"
 assert_ask_env "#952 default(all): sudo -- git reset --hard asks" \
     "REPO_GUARD_ENGINE=bash" "sudo -- git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -- skips input redirection before git" \
+    "REPO_GUARD_ENGINE=bash" "sudo -- < /dev/null git reset --hard HEAD~1" "$FORCE_ALL_REPO"
+assert_ask_env "#952 default(all): sudo -- skips input redirection after an environment assignment" \
+    "REPO_GUARD_ENGINE=bash" "sudo -- FOO=1 < /dev/null git reset --hard HEAD~1" "$FORCE_ALL_REPO"
 assert_ask_env "#952 default(all): sudo -n git push --force origin feature/x asks" \
     "REPO_GUARD_ENGINE=bash" "sudo -n git push --force origin feature/x" "$FORCE_ALL_REPO"
 assert_ask_env "#952 default(all): sudo -E git push --force-with-lease origin feature/x asks" \
@@ -1834,6 +1838,8 @@ assert_ask_env "#952 protected(feature): sudo --chdir=main git reset --hard fail
     "REPO_GUARD_ENGINE=bash" "sudo --chdir=\"$FORCE_PROT_DEFAULT\" git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
 assert_ask_env "#952 protected(feature): sudo -R /tmp git reset --hard fails closed" \
     "REPO_GUARD_ENGINE=bash" "sudo -R /tmp git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_allow_env "#952 protected(feature): sudo --chdir printf treats git words as arguments" \
+    "REPO_GUARD_ENGINE=bash" "sudo --chdir=/tmp printf '%s\\n' git reset --hard" "$FORCE_PROT_FEATURE"
 assert_ask_env "#952 protected(feature): sudo -s git reset --hard fails closed" \
     "REPO_GUARD_ENGINE=bash" "sudo -s git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
 assert_ask_env "#952 protected(feature): sudo -s quoted git reset --hard fails closed" \

@@ -12621,6 +12621,10 @@ assert_952_deny "#952: sudo -- cp into main denies naming target" \
     "sudo -- cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo -n -- cp into main denies naming target" \
     "sudo -n -- cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -- skips input redirection before cp" \
+    "sudo -- < /dev/null cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -- skips input redirection after an environment assignment" \
+    "sudo -- FOO=1 < /dev/null cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
 
 assert_952_deny "#952: sudo -n mv into main denies naming target" \
     "sudo -n mv /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
@@ -12708,6 +12712,12 @@ assert_952_deny "#952: sudo -e editing main file denies naming target" \
     "sudo -e $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo --edit editing main file denies naming target" \
     "sudo --edit $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -ne editing main file denies naming target" \
+    "sudo -ne $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: quoted sudo edit option and -- identify the edit target" \
+    "sudo '-e' -u alice -- $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: split quoted sudo command word still enters the write scan" \
+    "su'do' -ne $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo -h cp into main denies naming target" \
     "sudo -h cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo --user= incomplete cp into main denies naming target" \
@@ -12737,6 +12747,8 @@ assert_952_ask "#952: sudo -s quoted cp command requires confirmation" \
     "sudo -s \"cp /tmp/a $_E952\"" "$WTC952_WT"
 assert_952_ask "#952: sudo -e editing worktree file requires confirmation" \
     "sudo -e $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo edit mode skips the prompt option operand" \
+    "sudo -e -p '$_E952' $WTC952_WT/ok.txt" "$WTC952_WT"
 assert_952_ask "#952: sudo --user= incomplete cp to worktree requires confirmation" \
     "sudo --user= cp /tmp/a $WTC952_WT/ok.txt" "$WTC952_WT"
 assert_952_ask "#952: sudo dynamic option cp to worktree requires confirmation" \
@@ -12750,12 +12762,48 @@ assert_952_allow "#952: sudo --bogus read-only sed without -i allows" \
     "sudo --bogus sed s/a/b/ $_E952" "$WTC952_WT"
 assert_952_allow "#952: sudo -D main echo redirected into worktree allows" \
     "sudo -D $WTC952_MAIN echo hi > $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_allow "#952: sudo --chdir printf treats a write command name as an argument" \
+    "sudo --chdir=/tmp printf '%s\\n' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo -nD with a separate directory skips that operand" \
+    "sudo -nD /tmp printf '%s\\n' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo -R with an attached directory keeps command position" \
+    "sudo -R/tmp printf '%s\\n' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo --chdir pip dry-run treats install as a subcommand" \
+    "sudo --chdir=/tmp pip install --dry-run wheel setuptools" "$WTC952_WT"
+assert_952_deny "#952: sudo --chdir keeps independent shell redirections" \
+    "sudo --chdir=/tmp printf '%s\\n' hello > $_E952" "$WTC952_WT" "$_T952" "$_E952"
 
 git -C "$WTC952_MAIN" worktree remove --force "$WTC952_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC952_MAIN" && "$WTC952_MAIN" != "/" && -d "$WTC952_MAIN" ]]; then
     rm -rf "$WTC952_MAIN"
 fi
 unset WTC952_MAIN WTC952_WT _T952 _E952
+
+# Fire the guard's ERR handler with both pending verdicts set. Stub the
+# reporters so the test observes the first terminal verdict and its rule tag.
+_952_trap_result=$(
+    {
+        sed -n '/^trap .*Unexpected error/,/exit 0.*ERR$/p' "$GUARD"
+        cat <<'EOF'
+log_hook_error() { :; }
+deny() { printf 'deny %s\n' "$2"; exit 0; }
+ask() { printf 'ask %s\n' "$2"; exit 0; }
+COMMAND=fixture
+_PENDING_IAM_DELETE_TAG=1
+_WT_PENDING_SUDO_ASK=1
+false
+EOF
+    } | bash
+) || true
+TOTAL=$((TOTAL + 1))
+if [[ "$_952_trap_result" == "deny cloud-delete-incomplete-scan" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #952: scanner error preserves pending IAM denial"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #952: scanner error preserves pending IAM denial (got '$_952_trap_result')"
+fi
+unset _952_trap_result
 echo ""
 
 # ---------------------------------------------------------------------------
