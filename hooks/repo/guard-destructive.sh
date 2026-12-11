@@ -17227,33 +17227,124 @@ resolve_primary_mutations() {
     # caller built with split(s, C, ""), passed by reference and never
     # rebuilt here: the recursive calls below run on the same s. Not
     # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
-    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
+    #
+    # A `case` pattern list ends in a ")" that closes nothing (#1062), so the
+    # scan follows the `case` constructs it passes through: PCM_CS carries the
+    # state in (the frame a later line resumes), PCM_CSO returns the state at
+    # the end of s -- see pcm_cs_char(). Only a "$(" body is tracked.
+    function pcm_close(s, i, kind, C,    n, c, st, dep, j, r, cs, cmd, inw, ext) {
         n = length(s); st = ""; dep = 0
+        cs = (kind == ")" ? PCM_CS : ""); PCM_CS = ""; cmd = 1; inw = 0; ext = 0
         while (i <= n) {
             c = C[i]
             if (st == SQ) { if (c == SQ) st = ""; i++; continue }
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { inw = 1; cmd = 0; i += 2; continue }
             if (kind == "`") {
-                if (c == "`") return i
+                if (c == "`") { PCM_CSO = ""; return i }
                 i++
                 continue
             }
             if (st == DQ) {
                 if (c == DQ) st = ""
-                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return pcm_open_end(cs); i = j + 1; continue }
+                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return pcm_open_end(cs); i = j + 1; continue }
                 i++
                 continue
             }
+            if (PCM_CSLIVE) {
+                PCM_RCS = cs; PCM_RCMD = cmd; PCM_RINW = inw; PCM_REXT = ext
+                r = pcm_cs_char(C, s, n, i)
+                cs = PCM_RCS; cmd = PCM_RCMD; inw = PCM_RINW; ext = PCM_REXT
+                if (r) { i = r; continue }
+            }
             if (c == SQ) { st = SQ; i++; continue }
             if (c == DQ) { st = DQ; i++; continue }
-            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return pcm_open_end(cs); i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return pcm_open_end(cs); i = j + 1; continue }
             if (c == "(") { dep++; i++; continue }
-            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
+            if (c == ")") { if (dep == 0) { PCM_CSO = cs; return i }; dep--; i++; continue }
             i++
         }
-        return 0
+        return pcm_open_end(cs)
+    }
+    # An unterminated scan: 0 for the caller, the state it ended in for the
+    # frame that carries on.
+    function pcm_open_end(cs) { PCM_CSO = cs; return 0 }
+
+    # The words that put the next word in command position.
+    function pcm_cs_opens(w) { return cmd_is_keyword(w) }
+
+    # The state after the word w. The state is one letter per open `case`,
+    # innermost last:
+    #   S  after `case`, before its `in`
+    #   P  the pattern list: from the `in` or a `;;` up to the ")" that ends it
+    #   B  an arm body, up to `;;` / `;&` / `;;&` or the `esac`
+    # cmd: w is in command position (or at the start of a pattern, in P).
+    function pcm_cs_word(cs, w, cmd,    top) {
+        top = substr(cs, length(cs), 1)
+        if (top == "S") return (w == "in") ? substr(cs, 1, length(cs) - 1) "P" : cs
+        if (cmd && w == "case") return cs "S"
+        if (cmd && w == "esac" && top != "") return substr(cs, 1, length(cs) - 1)
+        return cs
+    }
+
+    # One step of that state machine over the unquoted character at i of s
+    # (C is split(s, C, ""), n its length). The registers travel in
+    # PCM_RCS (the state), PCM_RCMD (command position), PCM_RINW (inside a
+    # word), PCM_REXT (open extglob parens in a pattern): the caller loads
+    # them, calls, and stores them back. Returns the index to resume at when
+    # the step consumed text, 0 when the caller handles the character itself
+    # (quotes, "$", "`", "\", and the "(" / ")" that nest ordinary parens).
+    function pcm_cs_char(C, s, n, i,    c, top, j, w, old) {
+        c = C[i]
+        top = substr(PCM_RCS, length(PCM_RCS), 1)
+        if (c == " " || c == "\t") { PCM_RINW = 0; return i + 1 }
+        if (c == ";") {
+            PCM_RINW = 0
+            if (top == "B" && i < n && (C[i + 1] == ";" || C[i + 1] == "&")) {
+                j = i + 2
+                if (C[i + 1] == ";" && j <= n && C[j] == "&") j++
+                PCM_RCS = substr(PCM_RCS, 1, length(PCM_RCS) - 1) "P"; PCM_RCMD = 1; PCM_REXT = 0
+                return j
+            }
+            PCM_RCMD = (top != "P")
+            return i + 1
+        }
+        if (c == "&" || c == "|") { PCM_RINW = 0; PCM_RCMD = (top != "P"); return i + 1 }
+        if (c == "<" || c == ">") { PCM_RINW = 0; return i + 1 }
+        if (c == "(") {
+            PCM_RINW = 0
+            if (top == "P") {
+                if (PCM_RCMD) PCM_RCMD = 0         # the optional "(" before a pattern
+                else PCM_REXT++                     # `@(a|b)`
+                return i + 1
+            }
+            PCM_RCMD = 1
+            return 0
+        }
+        if (c == ")") {
+            PCM_RINW = 0
+            if (top == "P") {
+                if (PCM_REXT > 0) { PCM_REXT--; return i + 1 }
+                PCM_RCS = substr(PCM_RCS, 1, length(PCM_RCS) - 1) "B"; PCM_RCMD = 1
+                return i + 1
+            }
+            PCM_RCMD = 1
+            return 0
+        }
+        if (c == "\\" || c == SQ || c == DQ || c == "`" || c == "$") { PCM_RINW = 1; PCM_RCMD = 0; return 0 }
+        if (PCM_RINW) return 0
+        # A word starts here: a plain one is judged whole, one that carries a
+        # quote or an expansion is not a keyword.
+        j = i
+        while (j <= n && index(PCM_WDELIM, C[j]) == 0) j++
+        if (j <= n && index(" \t;&|()<>", C[j]) == 0) { PCM_RINW = 1; PCM_RCMD = 0; return j }
+        w = substr(s, i, j - i)
+        old = top
+        PCM_RCS = pcm_cs_word(PCM_RCS, w, PCM_RCMD)
+        top = substr(PCM_RCS, length(PCM_RCS), 1)
+        PCM_RCMD = (top == "P" ? (old == "S") : pcm_cs_opens(w))
+        return j
     }
 
     # Queue, for the lines that follow, the heredoc whose opener starts at the
@@ -17311,11 +17402,25 @@ resolve_primary_mutations() {
     # pcm_close finds each end. Entries are appended from index base (a
     # recursive call for an arithmetic expansion must not overwrite the
     # entries already found). Returns the number of entries.
-    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
+    #
+    # In ordinary command text (mode 1) it also follows the `case` constructs
+    # (#1062): the text from a `case` word to the end of its `in`, and each
+    # pattern list up to its ")", is recorded as a span in PCM_SPA/PCM_SPB
+    # (PCM_SPN of them, reset by the caller) for pcm_text to blank, so the
+    # first command of an arm is a segment of its own. PCM_CSI is the state
+    # the text starts in; the state at its end is left in PCM_CSO.
+    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C, cs, cmd, inw, ext, r, sp, ol, ot) {
         n = split(s, C, ""); i = 1; ne = base   # C[i] is character i of s (#16267)
         # Quote state carries across physical lines at the top level (a
         # multi-line single-quoted argument); a nested scan starts clean.
         st = (top ? PCM_ST : "")
+        cs = ""; cmd = 1; inw = 0; ext = 0; sp = 0
+        if (mode == 1) {
+            cs = PCM_CSI; PCM_CSI = ""
+            ot = substr(cs, length(cs), 1)
+            if (ot == "S" || ot == "P") sp = 1
+            if (st != "") cmd = 0
+        }
         while (i <= n) {
             c = C[i]
             if (mode == 1 && st == SQ) { if (c == SQ) st = ""; i++; continue }
@@ -17326,11 +17431,11 @@ resolve_primary_mutations() {
                 i++
                 continue
             }
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { inw = 1; cmd = 0; i += 2; continue }
             if (mode == 1) {
-                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
-                if (st == "" && c == SQ) { st = SQ; i++; continue }
-                if (c == DQ) { st = (st == DQ) ? "" : DQ; i++; continue }
+                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; inw = 1; cmd = 0; i += 2; continue }
+                if (st == "" && c == SQ) { st = SQ; inw = 1; cmd = 0; i++; continue }
+                if (c == DQ) { st = (st == DQ) ? "" : DQ; inw = 1; cmd = 0; i++; continue }
                 if (st == "" && c == "<" && i + 2 <= n && (C[i] C[i + 1] C[i + 2]) == "<<<") { i += 3; continue }
                 if (st == "" && c == "<" && i + 1 <= n && (C[i] C[i + 1]) == "<<") {
                     ne++
@@ -17346,6 +17451,7 @@ resolve_primary_mutations() {
                 k0 = ne + 1
                 ne = pcm_bodies(substr(s, i + 3, ac - i - 3), 2, B, ne)
                 for (j = k0; j <= ne; j++) { B[j, "o"] += i + 2; B[j, "p"] += i + 2; B[j, "e"] += i + 2 }
+                inw = 1; cmd = 0
                 i = ac + 2
                 continue
             }
@@ -17353,16 +17459,42 @@ resolve_primary_mutations() {
             if (c == "$" && i + 1 <= n && C[i + 1] == "(") { kind = ")"; pfrom = i + 2 }
             else if (c == "`") { kind = "`"; pfrom = i + 1 }
             else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
-            if (kind == "") { i++; continue }
+            if (kind == "") {
+                if (PCM_CSLIVE && mode == 1 && st == "") {
+                    PCM_RCS = cs; PCM_RCMD = cmd; PCM_RINW = inw; PCM_REXT = ext
+                    ol = length(cs); ot = substr(cs, ol, 1)
+                    r = pcm_cs_char(C, s, n, i)
+                    cs = PCM_RCS; cmd = PCM_RCMD; inw = PCM_RINW; ext = PCM_REXT
+                    # Where a span of case syntax begins and ends.
+                    if (length(cs) > ol) sp = i                                  # `case`
+                    else if (ot == "P" && length(cs) == ol && substr(cs, ol, 1) == "B") { pcm_span(sp, i); sp = 0 }   # the ")" ending the patterns
+                    else if (ot == "P" && length(cs) < ol) { pcm_span(sp, i - 1); sp = 0 }                          # an `esac` where a pattern could start
+                    else if (ot == "B" && length(cs) == ol && substr(cs, ol, 1) == "P") sp = r                       # after `;;`
+                    if (r) { i = r; continue }
+                }
+                i++; continue
+            }
             j = pcm_close(s, pfrom, kind, C)
             ne++
             B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
             B[ne, "e"] = (j == 0) ? n + 1 : j
             B[ne, "t"] = (j == 0) ? substr(s, pfrom) : substr(s, pfrom, j - pfrom)
+            B[ne, "s"] = (j == 0 && kind == ")") ? PCM_CSO : ""   # the case state a frame left open resumes in
+            inw = 1; cmd = 0
             i = (j == 0) ? n + 1 : j + 1
         }
         if (top) PCM_ST = st
+        if (mode == 1) {
+            if (sp) pcm_span(sp, n)
+            PCM_CSO = cs
+        }
         return ne
+    }
+
+    # Record the case-syntax span a..b of the text being scanned, if not empty.
+    function pcm_span(a, b) {
+        if (a == 0 || b < a) return
+        PCM_SPN++; PCM_SPA[PCM_SPN] = a; PCM_SPB[PCM_SPN] = b
     }
 
     # t with the characters from..to replaced by blanks, built by doubling so
@@ -18095,12 +18227,21 @@ resolve_primary_mutations() {
     # must therefore stay at 50 or fewer in total: reuse a local before adding
     # one (o holds the segment offsets before the loop, a mark offset in it).
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, run, held) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, run, held, cse) {
         ne = 0
-        if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
+        # The case state the text starts in (#1062); it ends in PCM_TXCS.
+        cse = PCM_CSI; PCM_SPN = 0
+        if (mode != 0 && depth < PCM_MAXD) {
+            ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
+            if (mode == 1) cse = PCM_CSO
+        }
+        PCM_CSI = ""
         t = s
         for (k = 1; k <= ne; k++)
             if (B[k, "k"] == "b") t = pcm_blank(t, B[k, "p"], B[k, "e"] - 1)
+        # `case WORD in` and each pattern list are not command text: the
+        # first command of an arm is the one a segment starts with.
+        for (k = 1; k <= PCM_SPN; k++) t = pcm_blank(t, PCM_SPA[k], PCM_SPB[k])
         n = split(qsplit(t), segs, "\n")
         # qsplit_op is global and a nested scan below calls qsplit again.
         nops = qsplit_nops
@@ -18167,7 +18308,7 @@ resolve_primary_mutations() {
                     # frame the scan of the body opens itself hangs under it).
                     opened = (B[k, "e"] > length(s))
                     f = 0
-                    if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode) }
+                    if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode); PCM_FCS[f] = B[k, "s"] }
                     pcm_enter(depth + 1)
                     subctx = pcm_text(B[k, "t"], run, depth + 1, 1)
                     pcm_leave(depth + 1)
@@ -18231,17 +18372,20 @@ resolve_primary_mutations() {
             nd = d - PC[i]
             ctx = pcm_ctxcut(ctx, (nd < 0 ? 0 : nd))
         }
+        PCM_TXCS = cse
         return ctx
     }
 
     # The line continues a substitution that is still open: its text up to
     # the closing delimiter of the innermost open frame is the body of that
     # frame. Returns what follows the delimiter, for the enclosing context.
-    function pcm_frame(line,    f, j, fmode, C) {
+    function pcm_frame(line,    f, j, fmode, C, cs) {
         while (PCM_CUR > 0 && line != "") {
             f = PCM_CUR
             split(line, C, "")   # pcm_close indexes C (#16267)
+            PCM_CS = PCM_FCS[f]
             j = pcm_close(line, 1, PCM_FK[f], C)
+            cs = PCM_CSO
             # A frame inside an unquoted heredoc body holds shell code: live
             # text, quotes and all. Any other frame may hold a heredoc of its
             # own, whose body lines keep the mode of their delimiter.
@@ -18249,7 +18393,9 @@ resolve_primary_mutations() {
             if (PCM_FM[f] != 2 && PCM_HDI <= PCM_HDN)
                 fmode = (PCM_HDQ[PCM_HDI] ? 0 : 2)
             pcm_enter(PCM_FD[f])
+            PCM_CSI = PCM_FCS[f]
             PCM_FCTX[f] = pcm_text((j == 0 ? line : substr(line, 1, j - 1)), PCM_FCTX[f], PCM_FD[f], fmode)
+            PCM_FCS[f] = cs
             pcm_leave(PCM_FD[f])
             if (j == 0) return ""
             PCM_CUR = PCM_FP[f]
@@ -18284,8 +18430,13 @@ resolve_primary_mutations() {
         PCM_FN = 0      # substitution frames ever opened
         PCM_CUR = 0     # the innermost one still open; 0 = none
         PCM_ST = ""     # quote state at the end of the previous line
+        PCM_WDELIM = " \t;&|()<>" DQ SQ "`$\\"   # ends a plain shell word (pcm_cs_char)
+        PCM_CSLIVE = 0  # a `case` has been seen: the case state is tracked (#1062)
+        PCM_CS = ""; PCM_CSI = ""; PCM_CSO = ""; PCM_TXCS = ""
+        TCS = ""        # the case state at the end of the previous line
     }
     {
+        if (!PCM_CSLIVE && index($0, "case")) PCM_CSLIVE = 1
         # The heredoc queue is textual: a line equal to the current delimiter
         # ends that body whatever else the line is to a substitution still open.
         inhdoc = (PCM_HDI <= PCM_HDN); wadhoc = 0
@@ -18310,7 +18461,9 @@ resolve_primary_mutations() {
             next
         }
         # 3. Ordinary command text.
+        PCM_CSI = TCS
         TCTX = pcm_text(line, TCTX, 0, 1)
+        TCS = PCM_TXCS
     }'
 }
 

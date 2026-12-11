@@ -2704,6 +2704,55 @@ pc_verdict allow "role-runner step: LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 still
 pc_verdict allow "operator session git checkout <branch> (no agent env) is untouched" "git checkout other" "$PC_REPO"
 pc_verdict allow "operator session git switch <branch> (no agent env) is untouched" "git switch other" "$PC_REPO"
 
+# The first command of a `case` arm (#1062). `case WORD in PATTERN)` is syntax,
+# not the command word of its segment, and the ")" that ends a pattern list is
+# not the end of an enclosing `$( ... )`. Only the guard's verdict on each
+# input is checked: nothing here runs the command under test.
+PC_CASE_MISS=(
+    'case $x in *) git commit -m x ;; esac'
+    'echo "$(case $x in *) git commit -m x ;; esac)"'
+    'echo "$(case $x in *) git commit -m x ;;& b) y ;; esac)"'
+    'case $x in *) git commit -m x | cat ;; esac'
+    'echo "$(case $x in *) git switch other ;; esac)"'
+    'echo "$(case $x in *) git checkout other ;; esac)"'
+    $'x="$(case $x in\n  a) y ;;\n  *) git commit -m x ;;\nesac)"'
+)
+for _pc_case in "${PC_CASE_MISS[@]}"; do
+    pc_verdict deny "case arm: ${_pc_case//$'\n'/\\n} is denied in the primary checkout" "$_pc_case" "$PC_REPO" "$AGENT"
+    pc_verdict allow "case arm: ${_pc_case//$'\n'/\\n} is allowed in a linked worktree" "$_pc_case" "$PC_WT" "$AGENT"
+done
+# Controls: the verdicts the arm rule must not move.
+pc_verdict deny "case arm control: a command after ';' in the arm is still denied" \
+    'case $x in *) echo hi; git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm control: a commit after an empty case in a substitution is still denied" \
+    'echo "$(case x in esac)"; git commit -m x' "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm control: quoted mutation text in an arm is allowed" \
+    "case \$x in *) echo 'git commit -m x' ;; esac" "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm control: a read-only git command in an arm is allowed" \
+    'case $x in *) git rev-parse HEAD ;; esac' "$PC_REPO" "$AGENT"
+# Neighbouring shapes of the same rule.
+pc_verdict deny "case arm: the command of a later arm is denied" \
+    'case $x in a) echo; ;; b) git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: a multi-line case at the top level is denied" \
+    $'case $x in\n  a) echo hi ;;\n  *) git switch other ;;\nesac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: a parenthesised pattern list is denied" \
+    'case $x in (a|b) git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: an extglob pattern is denied" \
+    'case $x in @(a|b)) git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: a nested case is denied" \
+    'case $x in a) case $y in b) git commit -m x ;; esac ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: a case in a nested substitution is denied" \
+    'echo "$(echo "$(case $x in *) git commit -m x ;; esac)")"' "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm: a read-only substitution followed by a read-only command is allowed" \
+    'echo "$(case $x in a) echo hi ;; esac)" && git status' "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm: a pattern-shaped quoted word in an arm is allowed" \
+    'case $x in a) echo "a) b" ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm: git checkout main in an arm is allowed" \
+    'case $x in a) git checkout main ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict allow "the word case as an argument opens no case: a read-only git log is allowed" \
+    'git log --grep case --oneline' "$PC_REPO" "$AGENT"
+unset _pc_case
+
 PC_CFG=$(make_wt_repo_linked)
 mkdir -p "$PC_CFG/.loom"
 printf '%s' '{"guards":{"primaryCheckoutMutation":false}}' > "$PC_CFG/.loom/config.json"
