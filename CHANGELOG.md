@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.12 (2026-12-11)
+
 - **The write-confinement guard uses the shell directory where a relative write runs (#1054).** A subshell restores its parent directory on exit. Function bodies are checked at each call with that caller's directory, and relative writes with an unresolved directory fail closed.
 
 ## 0.29.11 (2026-12-11)
