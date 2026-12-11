@@ -12712,6 +12712,12 @@ assert_952_deny "#952: sudo -e editing main file denies naming target" \
     "sudo -e $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo --edit editing main file denies naming target" \
     "sudo --edit $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo decodes edit mode after a dynamic separate user value" \
+    "sudo -u \"\$RUN_AS\" -e $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo decodes edit mode after a dynamic attached user value" \
+    "sudo -nu\"\$RUN_AS\" --edit $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo decodes edit mode after a dynamic long option value" \
+    "sudo \"--user=\$RUN_AS\" --edit $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo -ne editing main file denies naming target" \
     "sudo -ne $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: quoted sudo edit option and -- identify the edit target" \
@@ -12720,6 +12726,8 @@ assert_952_deny "#952: split quoted sudo command word still enters the write sca
     "su'do' -ne $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo -h cp into main denies naming target" \
     "sudo -h cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -h preserves the possible host operand boundary" \
+    "sudo -h host.example cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo --user= incomplete cp into main denies naming target" \
     "sudo --user= cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_deny "#952: sudo -u -n incomplete cp into main denies naming target" \
@@ -12749,6 +12757,12 @@ assert_952_ask "#952: sudo -e editing worktree file requires confirmation" \
     "sudo -e $WTC952_WT/ok.txt" "$WTC952_WT"
 assert_952_ask "#952: sudo edit mode skips the prompt option operand" \
     "sudo -e -p '$_E952' $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo edit with a dynamic prompt keeps its relative target" \
+    'sudo --prompt "$PROMPT" --edit notes.txt' "$WTC952_WT"
+assert_952_ask "#952: sudo shell text with an output redirection requires confirmation" \
+    "sudo -s 'printf hello > $_E952'" "$WTC952_WT"
+assert_952_ask "#952: sudo shell mode checks the command string passed to sh -c" \
+    "sudo -s sh -c 'printf hello > $_E952'" "$WTC952_WT"
 assert_952_ask "#952: sudo --user= incomplete cp to worktree requires confirmation" \
     "sudo --user= cp /tmp/a $WTC952_WT/ok.txt" "$WTC952_WT"
 assert_952_ask "#952: sudo dynamic option cp to worktree requires confirmation" \
@@ -12760,6 +12774,18 @@ assert_952_allow "#952: sudo -u incomplete without protected op allows" \
     "sudo -u" "$WTC952_WT"
 assert_952_allow "#952: sudo --bogus read-only sed without -i allows" \
     "sudo --bogus sed s/a/b/ $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo -s printf keeps write command names in argument position" \
+    "sudo -s printf '%s\\n' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo -s printf keeps quoted output operators as data" \
+    "sudo -s printf '%s\\n' 'a > b'" "$WTC952_WT"
+assert_952_allow "#952: sudo shell text keeps inner quoted output operators as data" \
+    "sudo --login 'printf \"%s\" \"a > b\" touch $_E952'" "$WTC952_WT"
+assert_952_allow "#952: sudo shell mode keeps sh -c positional arguments as data" \
+    "sudo -s sh -c 'printf \"%s\" \"\$1\"' sh 'a > b' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo skips a known option value even when another value is dynamic" \
+    "sudo -u \"\$RUN_AS\" -p touch printf '%s\\n' $_E952" "$WTC952_WT"
+assert_952_deny "#952: sudo -s still checks independent shell redirections" \
+    "sudo -s printf '%s\\n' hello > $_E952" "$WTC952_WT" "$_T952" "$_E952"
 assert_952_allow "#952: sudo -D main echo redirected into worktree allows" \
     "sudo -D $WTC952_MAIN echo hi > $WTC952_WT/ok.txt" "$WTC952_WT"
 assert_952_allow "#952: sudo --chdir printf treats a write command name as an argument" \
