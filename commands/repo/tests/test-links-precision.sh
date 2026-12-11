@@ -89,7 +89,9 @@ if [[ ! -f "$LINKS_MD" ]]; then
     exit 1
 fi
 
-LINKS="$(cat "$LINKS_MD")"
+# The install-template and sibling-repo sections live in shared reference guides
+# (repo#1230, progressive disclosure); the documented text is the command plus those.
+LINKS="$(cat "$LINKS_MD" "$REPO_ROOT"/skills/repo/references/links-*.md)"
 
 # ---------------------------------------------------------------------------
 echo "1. Code spans are stripped before scanning"

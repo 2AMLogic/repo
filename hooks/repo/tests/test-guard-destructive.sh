@@ -4739,6 +4739,38 @@ read -r WTC_MAIN WTC_WT <<< "$(make_wt_confinement_repo)"
 # assertions against it must compare against this resolved form too.
 WTC_MAIN_PHYS="$(cd "$WTC_MAIN" && pwd -P)"
 
+# repo#1311: leave room for ordinary edits before Linux's single-argument cap.
+local -r write_awk_margin=1024
+local page_size arg_limit program_bytes headroom
+page_size=$(getconf PAGESIZE)
+arg_limit=$((32 * page_size))
+# A shell-function shim sees the assembled argv before exec, even if an
+# argument is already too large for the kernel to start an external shim.
+cat > "$WTC_MAIN/measure-awk.bash" <<'AWK_SHIM'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        local LC_ALL=C arg longest=0
+        for arg in "$@"; do
+            if (( ${#arg} > longest )); then longest=${#arg}; fi
+        done
+        printf '%s\n' "$longest" >> "$WRITE_AWK_SIZES"
+    fi
+    command awk "$@"
+}
+AWK_SHIM
+make_input 'cp /tmp/a /tmp/b' "$WTC_WT" |
+    REPO_GUARD_ENGINE=bash BASH_ENV="$WTC_MAIN/measure-awk.bash" \
+    WRITE_AWK_SIZES="$WTC_MAIN/awk-sizes" "$GUARD" >/dev/null
+# With -f, only the short options and filename count towards this limit.
+program_bytes=$(awk '$1 > max { max = $1 } END { print max + 0 }' "$WTC_MAIN/awk-sizes")
+headroom=$((arg_limit - program_bytes))
+if (( headroom < write_awk_margin )); then
+    dl_assert 'extract_write_targets() awk argument headroom' 1 \
+        "bytes=$program_bytes limit=$arg_limit headroom=$headroom required=$write_awk_margin"
+else
+    dl_assert "extract_write_targets() awk argument headroom: $headroom bytes" 0
+fi
+
 # ---- Core deny cases: each write idiom, absolute path into the main checkout,
 # ---- issued from the builder's own worktree cwd (the #4178 escape). ----
 assert_deny "write-confinement: '>' redirect into main checkout denies" \
