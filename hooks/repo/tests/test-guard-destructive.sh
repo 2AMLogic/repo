@@ -11671,6 +11671,17 @@ assert_deny_tag_target '#1054: nested subshells restore the immediate parent' \
     "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
 assert_allow '#1054: a function definition performs no body write' \
     "$_F1054" "$WTC1054_MAIN"
+for _body1054 in $'{\n    : > note.log\n}' $'(\n    : > note.log\n)'; do
+    _def1054=$'function write_note\n'"$_body1054"
+    assert_allow "#1054: a multiline definition with ${_body1054:0:1} stays dormant" \
+        "$_def1054" "$WTC1054_MAIN"
+    assert_deny_tag_target "#1054: a multiline definition with ${_body1054:0:1} runs at invocation" \
+        "$_def1054; cd '$WTC1054_MAIN' && write_note" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+done
+unset _body1054 _def1054
+assert_allow '#1054: blank and comment lines can separate a header from its body' \
+    $'function write_note # header\n\n  # body follows\n  { : > note.log; }' "$WTC1054_MAIN"
 assert_allow '#1054: a dormant function does not change the current directory' \
     $'f() {\ncd /tmp\n}\n: > note.log' "$WTC1054_WT"
 assert_deny_tag_target '#1054: a dormant function leaves the protected directory in effect' \
@@ -11680,6 +11691,17 @@ assert_deny_tag_target '#1054: a function write uses the protected caller direct
     "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
 assert_allow '#1054: two calls from the same managed worktree are allowed' \
     "$_F1054; write_note; write_note" "$WTC1054_WT"
+for _cmd1054 in 'printf hello' "printf '%s' hello" pwd; do
+    assert_allow "#1054: repeated calls to a function using $_cmd1054 keep the caller directory" \
+        "write_note() { $_cmd1054 > note.log; }; write_note; write_note" "$WTC1054_WT"
+done
+unset _cmd1054
+assert_deny_tag '#1054: a shadowed output builtin keeps caller state uncertain' \
+    'pwd() { :; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: printf assigning a variable keeps caller state uncertain' \
+    'write_note() { printf -v result hello > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: printf storing the output count keeps caller state uncertain' \
+    'write_note() { printf %n result > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
 assert_allow '#1054: definition and invocation from a worktree is allowed' \
     "$_F1054; write_note" "$WTC1054_WT"
 assert_deny_tag '#1054: a function called from an unresolved directory fails closed' \

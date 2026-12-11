@@ -11863,7 +11863,7 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK"'
+    write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -12341,11 +12341,18 @@ extract_write_targets() {
                 def_start += RLENGTH
                 prefix = substr(prefix, RLENGTH + 1)
             }
+            # Bash permits newlines and comments between a function header
+            # and its body. Only consume them when a real body opener follows.
+            if (c == "\n" && prefix ~ /^function[ \t]/) {
+                sub(/[ \t]+#.*/, "", prefix)
+                if (match(substr(s, at + 1), /^([ \t]*(#[^\n]*)?\n)*[ \t]*[{(]/))
+                    start = at + RLENGTH
+            }
             if (c == "(" && prefix ~ /^(function[ \t]+)?[A-Za-z_][A-Za-z0-9_.:+@%-]*[ \t]*$/ &&
                 match(substr(s, at), /^\([ \t]*\)[ \t\n]*[{(]/)) {
                 start = at + RLENGTH - 1
                 if (start in syntax) name = prefix
-            } else if ((c == "{" || c == "(") &&
+            } else if (start in syntax && (syntax[start] == "{" || syntax[start] == "(") &&
                        prefix ~ /^function[ \t]+[A-Za-z_][A-Za-z0-9_.:+@%-]*[ \t]*$/) name = prefix
             if (name != "") {
                 sub(/^function[ \t]+/, "", name)
@@ -12432,15 +12439,26 @@ extract_write_targets() {
     # A single literal builtin with simple arguments and redirections leaves
     # the caller cwd and bindings intact. Other bodies can change the caller,
     # so retain the existing unknown-cwd fallback after their invocation.
-    function function_preserves_cwd(id,   body, command) {
+    function function_preserves_cwd(id,   body, command, words, kinds, format) {
         if (f_subshell[id]) return 1
         body = f_text[id]
         sub(/^[ \t\n]+/, "", body)
         sub(/;?[ \t\n]*$/, "", body)
         if (body ~ /[;&|()$\n]/ || index(body, BQ)) return 0
+        if (body ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return 0  # fd allocation can set a variable
         command = body
         sub(/[ \t<>].*$/, "", command)
-        return command ~ /^(:|echo|true|false|cp|mv|ln|mkdir|touch|tee|sed|install|cat)$/ && !(command in FN)
+        if (command in FN) return 0
+        if (command == "printf") {
+            # Only literal output formats preserve bindings. Both -v and
+            # the %n conversion can assign a shell variable.
+            shell_lex(body, words, kinds, 1)
+            if (kinds[2] != "w") return 0
+            format = cmdword_static(words[2])
+            if (CMDW_UNKNOWN || format ~ /^[-~]/) return 0
+            return format ~ /^([^%\\]|\\[abefnrtv\\]|%%|%[-+ #0-9.]*[bcsqdiouxXfFeEgGaA])*$/
+        }
+        return command ~ /^(:|echo|pwd|true|false|cp|mv|ln|mkdir|touch|tee|sed|install|cat)$/
     }
     function queue_function(id, cwd, level, env_prefix,   call) {
         if (level > 32 || q_calls >= 1024) {
