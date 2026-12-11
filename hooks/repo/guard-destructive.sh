@@ -12368,7 +12368,7 @@ extract_write_targets() {
                 first = at + 1
             } else if (d > 0 && ((c == ")" && (closer[d] == ")" || closer[d] == "opaque")) ||
                        (c == "}" && closer[d] == "}" && prefix == "" &&
-                        substr(s, at + 1, 1) ~ /^([ \t\n;|&)<>{]|$)$/))) {
+                        (at == n || substr(s, at + 1, 1) ~ /[ \t\n;|&)<>{]/)))) {
                 if (fn[d] != "") {
                     raw = substr(s, pos[d] + 1, at - pos[d] - 1)
                     # A redirect attached to a definition opens at invocation,
