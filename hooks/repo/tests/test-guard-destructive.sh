@@ -11659,6 +11659,10 @@ assert_deny_tag_target '#1054: a subshell restores the protected parent' \
     "$_S1054" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
 assert_allow '#1054: a subshell restores the managed-worktree parent' \
     "$_S1054" "$WTC1054_WT"
+assert_allow '#1054: a child ending in the primary checkout leaves the worktree parent in effect' \
+    "( :; cd '$WTC1054_MAIN' ); : > parent.log" "$WTC1054_WT"
+assert_deny_tag '#1054: a child directory change does not resolve an unknown parent directory' \
+    'pushd /tmp; ( :; cd /tmp ); : > parent.log' "$WTC1054_WT" "$_U1054"
 assert_deny_tag_target '#1054: nested subshells restore the immediate parent' \
     '( :; cd /tmp; ( :; cd / ); : > inner.log ); : > parent.log' \
     "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
