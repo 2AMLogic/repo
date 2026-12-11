@@ -12662,6 +12662,13 @@ assert_deny_tag_target "#1304 control: plain 'its' then cp into main denies" \
     "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
 assert_allow "#1304 control: an escaped-quote word that is itself the data stays allowed" \
     "printf $_w1304_word" "$WTC1304_WT"
+# A printed $'...' word holding a separator and a literal $(demo) is data:
+# qsplit() consumes the whole span when no marker is supplied.
+_w1304_doc="\$${_q1304}Example; sh prints it\\${_q1304}s \$(demo)${_q1304}"
+_lex1304 "qsplit: a separator and literal \$(demo) inside \$'..' stay inert without a marker" \
+    qsplit "printf $_w1304_doc" "printf $_w1304_doc"
+assert_allow "#1304: printf of an \$'..' word with a separator and \$(demo) is allowed" \
+    "printf '%s\\n' 'DROP TABLE' $_w1304_doc" "$WTC1304_WT"
 
 git -C "$WTC1304_MAIN" worktree remove --force "$WTC1304_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1304_MAIN" && "$WTC1304_MAIN" != "/" && -d "$WTC1304_MAIN" ]]; then

@@ -2429,10 +2429,13 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
-            if (ansi && ansi_marker != "") {
-                # ANSI-C spans have no substitutions. Preserve their boundary
+            if (ansi) {
+                # ANSI-C spans have no substitutions, so a literal `$(` or
+                # backtick inside is data and its separators are inert. Consume
+                # the whole span in BOTH call modes. Only when a caller supplies
+                # a marker is a newline rewritten, to preserve the boundary
                 # across the newline-delimited segment stream used by sh_words.
-                gsub(/\n/, ansi_marker, inner)
+                if (ansi_marker != "") gsub(/\n/, ansi_marker, inner)
                 out = out qc inner qc
                 i = ci + 1
                 continue
