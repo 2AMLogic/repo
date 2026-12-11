@@ -12400,8 +12400,8 @@ extract_write_targets() {
         }
         return out substr(s, from)
     }
-    function save_bindings(state,   key, count) {
-        for (key in varmap) {
+    function save_bindings(state, env_prefix,   key, count) {
+        if (!env_prefix) for (key in varmap) {
             binding_key[state, ++count] = key
             binding_value[state, count] = varmap[key]
         }
@@ -12438,7 +12438,7 @@ extract_write_targets() {
         sub(/[ \t<>].*$/, "", command)
         return command ~ /^(:|echo|true|false|cp|mv|ln|mkdir|touch|tee|sed|install|cat)$/ && !(command in FN)
     }
-    function queue_function(id, cwd, level,   call) {
+    function queue_function(id, cwd, level, env_prefix,   call) {
         if (level > 32 || q_calls >= 1024) {
             print UNK SEP "."
             return
@@ -12449,7 +12449,7 @@ extract_write_targets() {
         q_cwd[call] = cwd
         q_level[call] = level
         q_state[call] = ++binding_id
-        save_bindings(binding_id)
+        save_bindings(binding_id, env_prefix)
     }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -12700,7 +12700,8 @@ extract_write_targets() {
             # recognizer (see COMMAND-WORD RECOGNITION further down). The
             # naive `NAME=[^ \t]*` strip splits `X=$(basename $F) cmd` inside
             # the substitution; skip_assign_words() does not.
-            cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            cmdseg = substr(wsegs[i], origlen - length(seg) + 1)
+            cdk = cd_seg_class(cmdseg)
             if (i == group_first && cdk == "cd") cdk = "unknown"
             call_name = ""
             function_may_change = 0
@@ -12710,12 +12711,15 @@ extract_write_targets() {
             }
             if (call_name in FN) {
                 n_calls = split(FN[call_name], call_ids, " ")
+                # Assignment prefixes apply to the body after the call opens
+                # its redirections. Earlier bindings cannot prove its paths.
+                call_env_prefix = (skip_assign_words(cmdseg) > 1)
                 call_cwd = curcwd
                 cmdword_static(call_cwd)
                 if (kb == "H" || CMDW_UNKNOWN) call_cwd = UNK
                 cdk = ""
                 for (ci = 1; ci <= n_calls; ci++) {
-                    if (call_ids[ci] > 1) queue_function(call_ids[ci], call_cwd, level + 1)
+                    if (call_ids[ci] > 1) queue_function(call_ids[ci], call_cwd, level + 1, call_env_prefix)
                     if (!function_preserves_cwd(call_ids[ci])) cdk = "unknown"
                 }
                 function_may_change = (cdk == "unknown")
@@ -12723,7 +12727,7 @@ extract_write_targets() {
                 for (name in FN) {
                     n_calls = split(FN[name], call_ids, " ")
                     for (ci = 1; ci <= n_calls; ci++)
-                        if (call_ids[ci] > 1) queue_function(call_ids[ci], UNK, level + 1)
+                        if (call_ids[ci] > 1) queue_function(call_ids[ci], UNK, level + 1, 1)
                 }
             }
             pend_unknown = (cdk == "unknown")
