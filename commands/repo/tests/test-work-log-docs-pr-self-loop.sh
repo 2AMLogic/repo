@@ -85,7 +85,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 WORK_LOG="$REPO_ROOT/WORK_LOG.md"
 GUIDE_MD="$REPO_ROOT/.loom/roles/guide.md"

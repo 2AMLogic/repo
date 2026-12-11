@@ -74,6 +74,13 @@ CODEX_SKILL_REL="$CODEX_SKILLS_ROOT_REL/$CODEX_SKILL_SLUG"
 # shellcheck disable=SC2034
 CODEX_REFERENCES_REL="$CODEX_SKILL_REL/references"
 
+# Shared reference guides the umbrella SKILL.md and command skills point at
+# (skills/repo/references/). Unlike the pre-#676 per-verb copies, these are
+# current payload: the legacy-references migration must never treat them as
+# stale. Keep in sync with skills/repo/references/*.md.
+# shellcheck disable=SC2034
+SHIPPED_REFERENCE_NAMES="all-reference.md deps-ecosystems.md deps-reference.md followups-confirmation.md followups-dedup.md followups-filing.md followups-routing.md followups-scrub.md followups-source-confidentiality.md guard-config.md links-install-templates.md links-sibling-repos.md release-reference.md tidy-reference.md"
+
 # Ownership token. `.agents/skills/` is a SHARED, standardized namespace — other
 # tools, and the consumer themselves, legitimately keep skills there — so both
 # the installer and the uninstaller prove a directory is ours before writing over
@@ -188,7 +195,8 @@ codex_migrate_unpinned_references() {
       retained=true
       continue
     fi
-    if [[ "${entry##*/}" == "$keep" || "$entry" != *.md || ( ! -f "$entry" && ! -L "$entry" ) ]]; then
+    if [[ "${entry##*/}" == "$keep" || "$entry" != *.md || ( ! -f "$entry" && ! -L "$entry" ) ]] ||
+       [[ " $SHIPPED_REFERENCE_NAMES " == *" ${entry##*/} "* ]]; then
       retained=true
       continue
     fi

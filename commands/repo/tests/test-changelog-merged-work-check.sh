@@ -30,7 +30,7 @@ check_merged_work_coverage() {
       FILTER='^(feat|fix|security)(\(|:)'
       for sha in $(git log "${last}..HEAD" --format='%H'); do
           subject="$(git log -1 --format='%s' "$sha")"
-          echo "$subject" | grep -Eq "$FILTER" || continue
+          grep -Eq "$FILTER" <<< "$subject" || continue
           # Same grep -oE '#[0-9]+' key the Phase 4 Unreleased-fold dedup
           # uses, applied to the FULL commit message (not just the subject's
           # trailing PR number) — a squash-merge body commonly carries a
@@ -50,7 +50,7 @@ check_merged_work_coverage() {
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 RELEASE_MD="$REPO_ROOT/commands/repo/release.md"
 

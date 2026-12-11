@@ -27,7 +27,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 TESTS_DIR="$SCRIPT_DIR"
 
 source "$SCRIPT_DIR/lib/assert.sh"
