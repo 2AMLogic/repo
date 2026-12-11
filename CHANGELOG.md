@@ -4,7 +4,7 @@
 
 ## 0.29.12 (2026-12-11)
 
-- **The write-confinement guard uses the shell directory where a relative write runs (#1054).** A subshell restores its parent directory on exit. Function bodies are checked at each call with that caller's directory, and relative writes with an unresolved directory fail closed. The write-target scan now reads its awk program from a temporary file instead of `-f /dev/fd/3`, which is not portable to the awk on macOS, and a scan that fails to run denies while a managed worktree exists instead of reading as "no writes".
+- **The write-confinement guard uses the shell directory where a relative write runs (#1054).** A subshell restores its parent directory on exit. Function bodies are checked at each call with that caller's directory, and relative writes with an unresolved directory fail closed. The write-target scan now reads its awk program from a temporary file instead of `-f /dev/fd/3`, which is not portable to the awk on macOS, and a scan that fails to run denies while a managed worktree exists instead of reading as "no writes". Repeated calls to a helper that only prints a positional argument keep the caller directory, and a function whose body is an `if`, `for`, `while`, `until` or `select` command stays dormant until it is called.
 
 ## 0.29.11 (2026-12-11)
 

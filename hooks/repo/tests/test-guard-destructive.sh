@@ -11696,6 +11696,22 @@ for _cmd1054 in 'printf hello' "printf '%s' hello" pwd; do
         "write_note() { $_cmd1054 > note.log; }; write_note; write_note" "$WTC1054_WT"
 done
 unset _cmd1054
+for _cmd1054 in 'printf "%s" "$1"' 'echo "$1"' 'echo $1'; do
+    assert_allow "#1054: repeated calls to a helper using ${_cmd1054%% *} with a positional argument keep the caller directory" \
+        "write_note() { $_cmd1054 > note.log; }; write_note hello; write_note hello" "$WTC1054_WT"
+done
+assert_deny_tag '#1054: a non-positional expansion keeps caller state uncertain' \
+    'write_note() { echo ${x:=1} > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+for _kw1054 in 'if true; then : > note.log; fi' 'for i in 1; do : > note.log; done' \
+    'while true; do : > note.log; done' 'until false; do : > note.log; done' \
+    'select i in a; do : > note.log; done'; do
+    assert_allow "#1054: a definition with body '${_kw1054%% *}' stays dormant" \
+        "write_note() $_kw1054" "$WTC1054_MAIN"
+    assert_deny_tag_target "#1054: a '${_kw1054%% *}' body runs at invocation in the caller directory" \
+        "write_note() $_kw1054; cd '$WTC1054_MAIN' && write_note" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+done
+unset _kw1054
 assert_deny_tag '#1054: a shadowed output builtin keeps caller state uncertain' \
     'pwd() { :; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
 assert_deny_tag '#1054: printf assigning a variable keeps caller state uncertain' \

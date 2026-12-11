@@ -12303,12 +12303,33 @@ extract_write_targets() {
         }
         return out
     }
+    # Return the last index of the compound command that opens at kp (if,
+    # while, until, for or select), or 0 when its closing keyword is missing.
+    function compound_end(s, kp, syntax, n,   j, seg, depth, from, e, seen) {
+        from = kp
+        for (j = kp; j <= n + 1; j++) {
+            if (j <= n && !(j in syntax && syntax[j] ~ /[;\n|&]/)) continue
+            seg = substr(s, from, j - from)
+            sub(/^[ \t\n]+/, "", seg)
+            if (seg != "") {
+                depth = binding_control_depth(seg, depth)
+                if (depth > 0) seen = 1
+                if (seen && depth == 0) {
+                    e = j - 1
+                    while (e > from && substr(s, e, 1) ~ /[ \t\n]/) e--
+                    return e
+                }
+            }
+            from = j + 1
+        }
+        return 0
+    }
     # Mark paired subshell boundaries and replace a complete function
     # definition with a declaration marker. Keep its body as raw text so all
     # write idioms, including substitutions, go through the ordinary scan at
     # each call. Unmatched delimiters retain the existing scan.
     function write_scopes(s,   syntax, at, first, n, c, prefix, d, closer, pos,
-                              name, start, fn, pattern, head, end, mark, from, out, raw, suffix, def_start, redirected) {
+                              name, start, fn, pattern, head, end, mark, from, out, raw, suffix, def_start, redirected, kp, stop) {
         if (s !~ /[({]/) return s
         extract_proc_subst(s, syntax, 1)
         n = length(s)
@@ -12340,6 +12361,39 @@ extract_write_targets() {
             if (match(prefix, /^((if|then|elif|else|while|until|do)[ \t]+)+/)) {
                 def_start += RLENGTH
                 prefix = substr(prefix, RLENGTH + 1)
+            }
+            # A compound command can be a function body: name() if ...; fi.
+            # Defer it whole, and leave unterminated text to the ordinary scan.
+            if (c == "(" && prefix ~ /^(function[ \t]+)?[A-Za-z_][A-Za-z0-9_.:+@%-]*[ \t]*$/ &&
+                match(substr(s, at), /^\([ \t]*\)[ \t\n]*(if|while|until|for|select)[ \t\n]/)) {
+                match(substr(s, at), /^\([ \t]*\)[ \t\n]*/)
+                kp = at + RLENGTH
+                stop = compound_end(s, kp, syntax, n)
+                if (stop > 0) {
+                    name = prefix
+                    sub(/^function[ \t]+/, "", name)
+                    sub(/[ \t]+$/, "", name)
+                    raw = substr(s, kp, stop - kp + 1)
+                    start = stop + 1
+                    for (; start <= n; start++) if (start in syntax) break
+                    suffix = substr(s, stop + 1, start - stop - 1)
+                    redirected = (suffix ~ /^[ \t]*([0-9]*[<>]|&)/)
+                    if (redirected) {
+                        raw = ":" suffix "\n" raw
+                        stop = start - 1
+                    }
+                    f_name[++f_count] = name
+                    f_text[f_count] = raw
+                    f_subshell[f_count] = 0
+                    f_redirect[f_count] = redirected
+                    f_detached[f_count] = (start in syntax && syntax[start] ~ /[|&]/ &&
+                                           substr(s, start + 1, 1) != syntax[start])
+                    mark[def_start] = "\n" MK "D" f_count "\n"
+                    end[def_start] = stop
+                    at = stop
+                    first = at + 1
+                    continue
+                }
             }
             # Bash permits newlines and comments between a function header
             # and its body. Only consume them when a real body opener follows.
@@ -12439,12 +12493,16 @@ extract_write_targets() {
     # A single literal builtin with simple arguments and redirections leaves
     # the caller cwd and bindings intact. Other bodies can change the caller,
     # so retain the existing unknown-cwd fallback after their invocation.
-    function function_preserves_cwd(id,   body, command, words, kinds, format) {
+    function function_preserves_cwd(id,   body, plain, command, words, kinds, format) {
         if (f_subshell[id]) return 1
         body = f_text[id]
         sub(/^[ \t\n]+/, "", body)
         sub(/;?[ \t\n]*$/, "", body)
-        if (body ~ /[;&|()$\n]/ || index(body, BQ)) return 0
+        # A positional read such as "$1" only supplies an argument. Any other
+        # expansion can assign a variable or run a command.
+        plain = body
+        gsub(/\$([0-9]|\{[0-9]\})/, "", plain)
+        if (plain ~ /[;&|()$\n]/ || index(body, BQ)) return 0
         if (body ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return 0  # fd allocation can set a variable
         command = body
         sub(/[ \t<>].*$/, "", command)
