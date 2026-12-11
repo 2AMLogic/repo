@@ -402,6 +402,16 @@ add_suite "test-guard-destructive-reason-assert.sh" \
     "bash" 1 "reason-match assertion helpers" \
     "-- test-guard-destructive-reason-assert.sh (delegated suite) --"
 
+add_suite "test-no-pipe-grep-q.sh" \
+    "$TESTS_DIR/test-no-pipe-grep-q.sh" \
+    "bash" 1 "no quiet-grep pipe in suite code" \
+    "-- no quiet-grep pipe in suite code (delegated suite) --"
+
+add_suite "test-no-bare-cd-dirname.sh" \
+    "$TESTS_DIR/test-no-bare-cd-dirname.sh" \
+    "bash" 1 "no CDPATH-sensitive dirname lookup in suite code" \
+    "-- no CDPATH-sensitive dirname lookup in suite code (delegated suite) --"
+
 add_suite "test-session-start-handoff.sh" \
     "$TESTS_DIR/test-session-start-handoff.sh" \
     "bash" 20 "handoff hook" \
@@ -497,6 +507,11 @@ add_suite "test-resync-ignore.sh" \
     "bash" 54 "C10 repo-owned pins" \
     "-- repo-owned pins / resync-ignore, C10 (delegated suite) --"
 
+add_suite "test-install-references.sh" \
+    "$REPO_TOP/commands/repo/tests/test-install-references.sh" \
+    "bash" 4 "shared reference guides ship" \
+    "-- shared reference guides ship to consumers (delegated suite) --"
+
 add_suite "test-installer-contract.sh" \
     "$REPO_TOP/commands/repo/tests/test-installer-contract.sh" \
     "bash" 40 "contract conformance" \
@@ -506,6 +521,11 @@ add_suite "test-linked-install.sh" \
     "$REPO_TOP/commands/repo/tests/test-linked-install.sh" \
     "bash" 149 "linked install L1-L8 conformance" \
     "-- linked install L1-L8 conformance (delegated suite) --"
+
+add_suite "test-installer-cdpath.sh" \
+    "$REPO_TOP/commands/repo/tests/test-installer-cdpath.sh" \
+    "bash" 2 "installer-side CDPATH immunity" \
+    "-- installer-side CDPATH immunity (delegated suite) --"
 
 add_suite "test-repo-scrub-forks.sh" \
     "$REPO_TOP/commands/repo/tests/test-repo-scrub-forks.sh" \
@@ -932,7 +952,7 @@ while [[ "$s" -lt "$NSUITES" ]]; do
     s_note="$note"
 
     if [[ "$kind" == "scrub_forks" ]]; then
-        printf '%s\n' "$out" | grep -q '^SKIP (macOS)' && s_note+=" — macOS whole-suite skip active"
+        grep -q '^SKIP (macOS)' <<< "$out" && s_note+=" — macOS whole-suite skip active"
     elif [[ "$kind" != "equiv" && "$s_skip" =~ ^[0-9]+$ && "$s_skip" -gt 0 ]]; then
         s_note+=" — $s_skip skipped"
     fi

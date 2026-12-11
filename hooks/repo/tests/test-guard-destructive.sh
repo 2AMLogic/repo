@@ -48,7 +48,7 @@ case "$GD_PART" in
         ;;
 esac
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 GUARD="$REPO_ROOT/hooks/repo/guard-destructive.sh"
 
@@ -3388,6 +3388,54 @@ assert_deny "#317 safety: unquoted heredoc delimiter (\$(cat <<EOF ... EOF)) sti
 assert_deny "#317 safety: a real command chained after the heredoc inside \$(...) still denies" \
     "$(printf 'gh pr comment 315 --body "$(cat <<'"'"'EOF'"'"'\nharmless prose\nEOF\n%s\n)"' "$_HD_DANGER")"
 
+# --- #1234: a `case WORD in PATTERN) ` head before `cat`, closed by a
+# `;; esac)` line, is the same inert print as the plain shape. The head and
+# the tail are accepted only as a pair.
+_HD_NL=$'\n'
+_HD_Q="'EOF'"
+# _hd_case <head through `cat <<'EOF'`> <body line> <text before the `)`>
+_hd_case() {
+    printf '%s' "gh pr comment 1 --body \"\$($1${_HD_NL}$2${_HD_NL}EOF${_HD_NL}$3)\""
+}
+_HD_CASEHEAD="case \$f in a) cat <<$_HD_Q"
+
+assert_allow "#1234: case head + ';; esac)' tail, catastrophic line in the body, is allowed" \
+    "f=a; $(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ';; esac')"
+assert_allow "#1234: braced scrutinee and a|b pattern are allowed" \
+    "$(_hd_case "case \${f} in a|b) cat <<$_HD_Q" "$_HD_FORCE" ';;esac')"
+assert_allow "#1234: '*' pattern is allowed" \
+    "$(_hd_case "case x in *) cat <<$_HD_Q" "$_HD_DANGER" ';; esac')"
+assert_allow "#1234: the plain no-case control still allows" \
+    "$(printf 'gh pr comment 1 --body "$(cat <<'"'"'EOF'"'"'\n%s\nEOF\n)"' "$_HD_FORCE")"
+
+# A command after the terminator on its line keeps its verdict (repo#913).
+assert_deny "#1234 safety (repo#913): ';; esac; <danger>)' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "harmless prose" ";; esac; $_HD_FORCE")"
+assert_deny "#1234 safety (repo#913): ';; esac | sh)' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ';; esac | sh')"
+# A scrutinee that is a command substitution keeps its verdict.
+assert_deny "#1234 safety: 'case \$(<danger>) in' scrutinee still denies" \
+    "$(_hd_case "case \$($_HD_FORCE) in a) cat <<$_HD_Q" "harmless prose" ';; esac')"
+assert_deny "#1234 safety: 'case \$(true) in' scrutinee with a danger body still denies" \
+    "$(_hd_case "case \$(true) in a) cat <<$_HD_Q" "$_HD_FORCE" ';; esac')"
+# A body piped into a shell keeps its verdict (repo#1021), plain and case-wrapped.
+assert_deny "#1234 safety (repo#1021): cat <<'EOF' | sh still denies" \
+    "$(printf 'cat <<'"'"'EOF'"'"' | sh\n%s\nEOF' "$_HD_FORCE")"
+assert_deny "#1234 safety (repo#1021): case-wrapped cat <<'EOF' | sh still denies" \
+    "$(printf 'case $f in a) cat <<'"'"'EOF'"'"' | sh\n%s\nEOF\n;; esac' "$_HD_FORCE")"
+# Head without the tail, and tail without the head, mask nothing.
+assert_deny "#1234 safety: case head with a plain ')' tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" '')"
+assert_deny "#1234 safety: plain head with a ';; esac)' tail still denies" \
+    "$(_hd_case "cat <<$_HD_Q" "$_HD_FORCE" ';; esac')"
+assert_deny "#1234 safety: case head with a second arm in the tail still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "$_HD_FORCE" ";; b) $_HD_FORCE;; esac")"
+# Unquoted delimiter and a \$( in the body still deny under a case head.
+assert_deny "#1234 safety: case head with an unquoted delimiter still denies" \
+    "$(_hd_case "case \$f in a) cat <<EOF" "$_HD_FORCE" ';; esac')"
+assert_deny "#1234 safety: case head with a \$( in the body still denies" \
+    "$(_hd_case "$_HD_CASEHEAD" "\$($_HD_FORCE)" ';; esac')"
+
 echo ""
 
 # =========================================================================
@@ -4666,6 +4714,38 @@ read -r WTC_MAIN WTC_WT <<< "$(make_wt_confinement_repo)"
 # assertions against it must compare against this resolved form too.
 WTC_MAIN_PHYS="$(cd "$WTC_MAIN" && pwd -P)"
 
+# repo#1311: leave room for ordinary edits before Linux's single-argument cap.
+local -r write_awk_margin=1024
+local page_size arg_limit program_bytes headroom
+page_size=$(getconf PAGESIZE)
+arg_limit=$((32 * page_size))
+# A shell-function shim sees the assembled argv before exec, even if an
+# argument is already too large for the kernel to start an external shim.
+cat > "$WTC_MAIN/measure-awk.bash" <<'AWK_SHIM'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        local LC_ALL=C arg longest=0
+        for arg in "$@"; do
+            if (( ${#arg} > longest )); then longest=${#arg}; fi
+        done
+        printf '%s\n' "$longest" >> "$WRITE_AWK_SIZES"
+    fi
+    command awk "$@"
+}
+AWK_SHIM
+make_input 'cp /tmp/a /tmp/b' "$WTC_WT" |
+    REPO_GUARD_ENGINE=bash BASH_ENV="$WTC_MAIN/measure-awk.bash" \
+    WRITE_AWK_SIZES="$WTC_MAIN/awk-sizes" "$GUARD" >/dev/null
+# With -f, only the short options and filename count towards this limit.
+program_bytes=$(awk '$1 > max { max = $1 } END { print max + 0 }' "$WTC_MAIN/awk-sizes")
+headroom=$((arg_limit - program_bytes))
+if (( headroom < write_awk_margin )); then
+    dl_assert 'extract_write_targets() awk argument headroom' 1 \
+        "bytes=$program_bytes limit=$arg_limit headroom=$headroom required=$write_awk_margin"
+else
+    dl_assert "extract_write_targets() awk argument headroom: $headroom bytes" 0
+fi
+
 # ---- Core deny cases: each write idiom, absolute path into the main checkout,
 # ---- issued from the builder's own worktree cwd (the #4178 escape). ----
 assert_deny "write-confinement: '>' redirect into main checkout denies" \
@@ -5235,6 +5315,66 @@ assert_allow "write-confinement (#625, cwd=worktree): cd <missing> && relative w
     "cd /nonexistent-xyz && echo hi > out.log" "$WTC_WT"
 assert_allow "write-confinement (#625, cwd=main): cd <missing> && relative write keeps today's decision" \
     "cd /nonexistent-xyz && echo hi > out.log" "$WTC_MAIN"
+
+# repo#1137: a cd to a directory that is there WITHOUT the search permission
+# fails the same way -- bash cannot enter it -- so a `;`/newline-sequenced
+# relative write lands in the cwd the cd started in. `test -d` passes such a
+# directory, so the target counted as reached and the write was judged against
+# the directory the cd had named: from the worktree,
+# `cd 1137/a/b/c/<mode 000>; echo hi > ../../../out.log` was allowed and wrote
+# into the main checkout, and so did `cd <worktree>/1137/a/b/c/<mode 000>;
+# echo hi > out.log` from the main checkout. Such a cd leaves the cwd unknown
+# now, as a cd to a missing directory does. A directory that has the search
+# permission (mode 111) is still reached. Skipped as root, which enters any
+# directory there is.
+if [[ "$(id -u)" != "0" ]]; then
+    for _c1137 in "$WTC_MAIN" "$WTC_WT"; do
+        mkdir -p "$_c1137/1137/a/b/c/noperm" "$_c1137/1137/a/search-111"
+        chmod 000 "$_c1137/1137/a/b/c/noperm"
+        chmod 111 "$_c1137/1137/a/search-111"
+    done
+    _U1137="worktree-write-confinement-unknown-cwd"
+    for _c1137 in "$WTC_MAIN" "$WTC_WT"; do
+        _w1137="main"; [[ "$_c1137" == "$WTC_WT" ]] && _w1137="worktree"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission>; relative write" \
+            "cd 1137/a/b/c/noperm; echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission> newline relative write" \
+            "cd 1137/a/b/c/noperm"$'\n'"echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): cd <no search permission> || relative write" \
+            "cd 1137/a/b/c/noperm || echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): quoted cd <no search permission>; relative write" \
+            "cd '1137/a/b/c/noperm'; echo hi > out.log" "$_c1137" "$_U1137"
+        assert_deny_tag "write-confinement (#1137, cwd=$_w1137): absolute cd <no search permission>; relative write" \
+            "cd $_c1137/1137/a/b/c/noperm; echo hi > out.log" "$_c1137" "$_U1137"
+    done
+    # The two writes the shell really performs land in the main checkout. Each
+    # was allowed: the write had been judged against the directory the cd
+    # named, which was in a worktree.
+    assert_deny_tag "write-confinement (#1137, cwd=worktree): cd <no search permission>; relative write that climbs back into main" \
+        "cd 1137/a/b/c/noperm; echo hi > ../../../out.log" "$WTC_WT" "$_U1137"
+    assert_deny_tag "write-confinement (#1137, cwd=main): cd <worktree's no-search-permission dir>; relative write" \
+        "cd $WTC_WT/1137/a/b/c/noperm; echo hi > out.log" "$WTC_MAIN" "$_U1137"
+    # A directory that has the search permission is reached, as before.
+    assert_allow "write-confinement (#1137, cwd=worktree): cd <mode 111>; relative write (existing, enterable)" \
+        "cd 1137/a/search-111; echo hi > out.log" "$WTC_WT"
+    assert_allow "write-confinement (#1137, cwd=worktree): absolute cd <mode 111>; relative write (existing, enterable)" \
+        "cd $WTC_WT/1137/a/search-111; echo hi > out.log" "$WTC_WT"
+    # The && list joined to a failed cd never runs: it keeps today's decision.
+    assert_allow "write-confinement (#1137, cwd=worktree): cd <no search permission> && relative write keeps today's decision" \
+        "cd 1137/a/b/c/noperm && echo hi > out.log" "$WTC_WT"
+    assert_allow "write-confinement (#1137, cwd=main): cd <worktree's no-search-permission dir> && relative write keeps today's decision" \
+        "cd $WTC_WT/1137/a/b/c/noperm && echo hi > out.log" "$WTC_MAIN"
+    # An absolute write needs no cwd: it keeps its decision.
+    assert_allow "write-confinement (#1137, cwd=worktree): absolute write into the worktree after such a cd is allowed" \
+        "cd 1137/a/b/c/noperm; echo hi > $WTC_WT/ok.log" "$WTC_WT"
+    assert_deny_tag "write-confinement (#1137, cwd=worktree): absolute write into main after such a cd is denied" \
+        "cd 1137/a/b/c/noperm; echo hi > $WTC_MAIN/evil.sh" "$WTC_WT" "worktree-write-confinement"
+    chmod -R u+rwx "$WTC_MAIN/1137" "$WTC_WT/1137"
+    rm -rf "$WTC_MAIN/1137" "$WTC_WT/1137"
+    unset _c1137 _w1137 _U1137
+else
+    echo -e "  ${YELLOW}SKIP${NC}: write-confinement (#1137: a cd to a directory without the search permission) -- root enters any directory"
+fi
 
 # repo#604: a cd behind a leading redirection (`>/dev/null cd X`) and cd
 # options (`cd -P X`, `cd -- X`) were not recognised, so a later RELATIVE write

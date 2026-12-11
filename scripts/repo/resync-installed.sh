@@ -132,6 +132,9 @@
 
 set -uo pipefail
 
+# An exported CDPATH redirects each relative `cd` below to a same-named directory on that path and echoes it into the capture (repo#926).
+unset CDPATH
+
 RED=''; GREEN=''; BLUE=''; YELLOW=''; NC=''
 if [[ -t 1 ]]; then
   RED='\033[0;31m'; GREEN='\033[0;32m'; BLUE='\033[0;34m'; YELLOW='\033[1;33m'; NC='\033[0m'
@@ -390,8 +393,13 @@ if [[ -f "$SOURCE_ROOT/lib/resync-ignore.sh" ]]; then
   # shellcheck source=../../lib/resync-ignore.sh
   source "$SOURCE_ROOT/lib/resync-ignore.sh"
   resync_ignore_load "$TARGET"
-elif [[ -s "$TARGET/.claude/skills/repo/resync-ignore" ]]; then
-  die "$TARGET/.claude/skills/repo/resync-ignore declares repo-owned paths, but $SOURCE_ROOT/lib/resync-ignore.sh
+elif [[ -s "$TARGET/.claude/skills/repo/resync-ignore" || -s "$TARGET/.repo/resync-ignore" ]]; then
+  # The lib is absent here, so both pin-list locations are spelled literally.
+  _old_pin_lists=""
+  for _old_pin_rel in .claude/skills/repo/resync-ignore .repo/resync-ignore; do
+    [[ -s "$TARGET/$_old_pin_rel" ]] && _old_pin_lists+="${_old_pin_lists:+, }$TARGET/$_old_pin_rel"
+  done
+  die "$_old_pin_lists declares repo-owned paths, but $SOURCE_ROOT/lib/resync-ignore.sh
        is missing — that clone predates the pin list and would overwrite every pinned file.
        Pull that clone (or pass --source /path/to/a/current/repo-skills) and retry. Nothing was written."
 else
@@ -401,6 +409,17 @@ else
   resync_ignore_is_pinned() { return 1; }
   resync_ignore_warn_dead_pins() { return 0; }
 fi
+
+# The pin list(s) a `pinned` report line names — the file(s) that actually exist
+# in the target, joined with ", " (same wording source as install.sh's
+# diagnostics). Computed once; falls back to the legacy path when none exists.
+RESYNC_PIN_LISTS_TXT=""
+if declare -F resync_ignore_pin_lists >/dev/null; then
+  while IFS= read -r _pin_list_rel; do
+    [[ -n "$_pin_list_rel" ]] && RESYNC_PIN_LISTS_TXT+="${RESYNC_PIN_LISTS_TXT:+, }$_pin_list_rel"
+  done < <(resync_ignore_pin_lists "$TARGET")
+fi
+[[ -n "$RESYNC_PIN_LISTS_TXT" ]] || RESYNC_PIN_LISTS_TXT="$RESYNC_IGNORE_REL"
 
 # The CLAUDE.md marker-block surgery primitive (repo#38) — the only sanctioned
 # way to touch the REPO-SKILLS block, shared with install.sh/uninstall.sh.
@@ -479,6 +498,10 @@ plan() {  # <source-rel> <dest-rel> <exec:0|1> [transform: render|codex-skill|co
 }
 
 plan "skills/repo/SKILL.md"                 ".claude/skills/repo/SKILL.md"                    0
+for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+  [[ -f "$_ref" ]] || continue
+  plan "skills/repo/references/$(basename "$_ref")" ".claude/skills/repo/references/$(basename "$_ref")" 0
+done
 # Only planned when the recorded install decision says the guard was actually
 # installed (repo#490) — a target that deferred to another tool's guard at
 # install time (GUARD_HOOK_INSTALLED=false) never had this file, and a resync
@@ -541,6 +564,10 @@ if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKIL
     die "The source cannot safely migrate local Codex references. Update the source clone and retry."
   fi
   plan "skills/repo/SKILL.md" "$CODEX_SKILL_REL/SKILL.md" 0 codex-skill
+  for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    [[ -f "$_ref" ]] || continue
+    plan "skills/repo/references/$(basename "$_ref")" "$CODEX_REFERENCES_REL/$(basename "$_ref")" 0
+  done
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
     # Per-command skills (repo#676). A repo-<verb> dir someone else authored
@@ -590,7 +617,7 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   # retired" a clean `pinned` line rather than a confusing `skipped (no
   # counterpart in source)` one.
   if resync_ignore_is_pinned "$2"; then
-    N_PINNED=$((N_PINNED + 1)); report "pinned" "$YELLOW" "$2" "repo-owned via $RESYNC_IGNORE_REL"; return
+    N_PINNED=$((N_PINNED + 1)); report "pinned" "$YELLOW" "$2" "repo-owned via $RESYNC_PIN_LISTS_TXT"; return
   fi
 
   if [[ ! -f "$src" ]]; then
@@ -818,14 +845,14 @@ if declare -F retire_owned_installed_files >/dev/null; then
     if [[ -e "$TARGET/$_retired_rel" || -L "$TARGET/$_retired_rel" ]] && resync_ignore_is_pinned "$_retired_rel"; then
       N_PINNED=$((N_PINNED + 1))
       RETIRED_PATHS+=("$_retired_rel")
-      report "pinned" "$YELLOW" "$_retired_rel" "repo-owned via $RESYNC_IGNORE_REL"
+      report "pinned" "$YELLOW" "$_retired_rel" "repo-owned via $RESYNC_PIN_LISTS_TXT"
     fi
   done
   if [[ "$CODEX_MANAGED" == true ]]; then
     _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
     if codex_skill_is_managed "$TARGET/$_retired_skill" --include-pinned && resync_ignore_is_pinned "$_retired_skill"; then
       N_PINNED=$((N_PINNED + 1))
-      report "pinned" "$YELLOW" "$_retired_skill" "repo-owned via $RESYNC_IGNORE_REL"
+      report "pinned" "$YELLOW" "$_retired_skill" "repo-owned via $RESYNC_PIN_LISTS_TXT"
     fi
   fi
   _retired_status=0
@@ -863,7 +890,7 @@ report_codex_removal() {
 report_legacy_reference() {
   if [[ "$1" == pinned ]]; then
     N_PINNED=$((N_PINNED + 1))
-    report "pinned" "$YELLOW" "$2" "repo-owned via $RESYNC_IGNORE_REL"
+    report "pinned" "$YELLOW" "$2" "repo-owned via $RESYNC_PIN_LISTS_TXT"
   else
     report_codex_removal "$2" "pre-#676 layout; now the repo-<verb> skills"
   fi
@@ -892,7 +919,7 @@ if [[ -n "$CODEX_ROOT" ]]; then
     _skill_rel="${_d#"$TARGET"/}/SKILL.md"
     if resync_ignore_is_pinned "$_skill_rel"; then
       N_PINNED=$((N_PINNED + 1))
-      report "pinned" "$YELLOW" "$_skill_rel" "repo-owned via $RESYNC_IGNORE_REL"
+      report "pinned" "$YELLOW" "$_skill_rel" "repo-owned via $RESYNC_PIN_LISTS_TXT"
       continue
     fi
     if [[ "$DRY_RUN" != true ]] && ! rm -rf -- "$_d"; then
