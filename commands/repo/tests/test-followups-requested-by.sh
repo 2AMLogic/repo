@@ -36,12 +36,12 @@ set -uo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-FOLLOWUPS_MD="$REPO_ROOT/commands/repo/followups.md"
+RAW_FOLLOWUPS_MD="$REPO_ROOT/commands/repo/followups.md"
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 
-if [[ ! -f "$FOLLOWUPS_MD" ]]; then
-    echo "FATAL: required file not found at $FOLLOWUPS_MD" >&2
+if [[ ! -f "$RAW_FOLLOWUPS_MD" ]]; then
+    echo "FATAL: required file not found at $RAW_FOLLOWUPS_MD" >&2
     exit 1
 fi
 if ! command -v jq >/dev/null 2>&1; then
@@ -55,9 +55,9 @@ trap 'rm -rf "$WORK"' EXIT
 # The long per-step detail lives in skills/repo/references/followups-*.md
 # (repo#1230); assert against the command with those guides spliced back in.
 source "$(dirname "${BASH_SOURCE[0]}")/lib/followups-surface.sh"
-SURFACE_TMP="$WORK/followups-surface.md"
-build_doc_surface "$FOLLOWUPS_MD" "$REPO_ROOT/skills/repo/references" "$SURFACE_TMP"
-FOLLOWUPS_MD="$SURFACE_TMP"
+GUIDES="$REPO_ROOT/skills/repo/references"
+FOLLOWUPS_MD="$WORK/followups-surface.md"
+build_doc_surface "$RAW_FOLLOWUPS_MD" "$GUIDES" "$FOLLOWUPS_MD"
 FOLLOWUPS="$(cat "$FOLLOWUPS_MD")"
 
 # step5 <file> — the "### 5." section up to "## Safety Rules".
@@ -75,6 +75,37 @@ fenced() {
 flat() { tr '\n' ' ' | tr -s ' '; }
 
 MARKER_TEMPLATE='<!-- loom:requested-by login=<login> via=<session|agent> -->'
+
+# These rules must be visible before the reader opens any reference guide.
+RAW_STEP4="$(awk '/^### 4\. /{on=1} /^### 5\. /{on=0} on' "$RAW_FOLLOWUPS_MD" | unfenced | flat)"
+RAW_STEP5="$(step5 "$RAW_FOLLOWUPS_MD" | unfenced)"
+assert_matches "raw followups has the Safety Rules heading" "$(unfenced < "$RAW_FOLLOWUPS_MD")" '^## Safety Rules$'
+assert_contains "raw step 4 requires explicit approval" "$RAW_STEP4" \
+    'Present the full proposal and get explicit approval before touching any repo.'
+assert_contains "raw step 4 stops on dry-run" "$RAW_STEP4" \
+    'If `--dry-run` was passed, stop here — file nothing.'
+assert_contains "raw step 4 requires a separate override for each held row" "$RAW_STEP4" \
+    'filing a held row needs a separate, explicit per-run override naming that row.'
+assert_contains "raw step 5 requires literal scratch paths" "$(flat <<< "$RAW_STEP5")" \
+    'Use a literal, spelled-out scratch path — never a shell variable — as the `>` redirect target and the `--input` argument.'
+
+# Check each deliberately shared fragment against the same wording on both sides.
+requester='**Attribute the requester.** Every newly filed issue body MUST end with exactly one requested-by marker, written into the scratch body before the payload is built, for this-repo and upstream targets alike:'
+filing_prose="$(unfenced < "$GUIDES/followups-filing.md")"
+assert_contains "raw step 5 states the shared requester requirement" "$(flat <<< "$RAW_STEP5")" "$requester"
+assert_contains "filing guide states the shared requester requirement" "$(flat <<< "$filing_prose")" "$requester"
+assert_contains "raw step 5 gives the shared marker template" "$RAW_STEP5" "\`$MARKER_TEMPLATE\`"
+assert_contains "filing guide gives the shared marker template" "$filing_prose" "\`$MARKER_TEMPLATE\`"
+
+contract='[contract]: https://github.com/2AMLogic/repo/blob/main/INSTALLER-CONTRACT.md'
+for doc in "$RAW_FOLLOWUPS_MD" "$GUIDES/followups-routing.md"; do
+    assert_eq "${doc##*/} gives the shared routing contract definition" "$contract" \
+        "$(sed -n 's/^[[:blank:]]*\(\[contract\]:.*\)/\1/p' "$doc")"
+done
+held_clause='a plain "yes" to the table is not an override'
+assert_contains "raw step 4 states the shared plain-yes clause" "$RAW_STEP4" "$held_clause"
+assert_contains "confirmation guide states the shared plain-yes clause" \
+    "$(flatten "$GUIDES/followups-confirmation.md")" "$held_clause"
 
 # check_requirement <file> — silent; echoes the number of missing prose
 # requirements in step 5 (outside fences). 0 means the contract is stated.
@@ -162,14 +193,10 @@ CHECK_CMD="$(printf '%s\n' "$STEP5_CODE" | grep -E "^awk .*loom:requested-by" | 
 assert_contains "the marker check is inside the recipe's code block" "$CHECK_CMD" "awk "
 assert_contains "the marker check reads the literal scratch path" "$CHECK_CMD" "/tmp/followup-body.md"
 assert_not_contains "the marker check uses no shell-variable path" "$CHECK_CMD" '$BODY'
-assert_contains "dry-run still stops before filing" "$(flat < "$FOLLOWUPS_MD")" \
-    'If `--dry-run` was passed, stop here — file nothing.'
 assert_contains "the marker is shown in the step 4 preview" "$STEP5_PROSE" \
     "Show it in step 4's body preview"
 assert_contains "the marker is appended after the scrub" "$STEP5_PROSE" "appended after step 3b's scrub"
 assert_contains "payload labels stay empty" "$FOLLOWUPS" "'{title: \$t, body: \$b, labels: []}'"
-assert_contains "literal scratch-path rule intact" "$FOLLOWUPS" \
-    "**Use a literal, spelled-out scratch path — never a"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -240,6 +267,10 @@ done
 echo "https://github.com/example/example/issues/1"
 EOF
 chmod +x "$WORK/bin/gh"
+if [[ ! -x "$WORK/bin/gh" || "$(PATH="$WORK/bin:$PATH" command -v gh)" != "$WORK/bin/gh" ]]; then
+    echo "FATAL: fixture gh cannot run; set TMPDIR to an executable directory" >&2
+    exit 1
+fi
 
 JQ_CMD="$(printf '%s\n' "$STEP5_CODE" | grep -A1 -E '^jq -n --arg t "<title>" --rawfile b' | tr -d '\\\n' | tr -s ' ')"
 POST_CMD="$(printf '%s\n' "$STEP5_CODE" | grep -E '^gh api --method POST "repos/<slug>/issues" --input' | head -1)"
@@ -310,7 +341,7 @@ echo "6. Mutation guard: removing or fencing the requirement fails the check"
 # ---------------------------------------------------------------------------
 
 # Removed: drop the requirement paragraph from step 5.
-grep -vF "Every newly filed issue body MUST end with exactly" "$FOLLOWUPS_MD" > "$WORK/removed.md"
+awk '/^\*\*Attribute the requester\.\*\*/{drop=1} /^$/{drop=0} !drop' "$FOLLOWUPS_MD" > "$WORK/removed.md"
 r="$(check_requirement "$WORK/removed.md")"
 if [[ "$r" -gt 0 ]]; then ok "removing the requirement fails the contract check"; else no "removing the requirement fails the contract check" "missing=0"; fi
 
