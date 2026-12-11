@@ -11,8 +11,143 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-11
+
+- **Issue #1175** (closed): Guard test coverage and reliability
+- **PR #1326**: test: scan standalone guard awk fragments for apostrophes
+- **Issue #1276** (closed): Guard test coverage and reliability
+- **PR #1323**: test: cover run.sh gd4 aggregation of guard suite pass, fail, and skip counts
+- **PR #1265**: fix(tests): show the guard suite's skipped count in the run.sh breakdown row
+- **Issue #1307** (closed): Shell guard parsing and enforcement
+- **PR #1320**: test: isolate guard suites from inherited CDPATH
+- **Issue #1316** (closed): tests: pin the inline gates in commands/repo/{followups,links}.md so the guide splice cannot hide a move
+- **PR #1318**: test: pin inline followups and links rules to their commands
+- **Issue #1309** (closed): Limit fixtures exclusions to directories below each shell lint scan root
+- **PR #1317**: test: prune fixtures/ below the scan root in the shell-lint suites
+- **Issue #1300** (closed): 65 test suites still resolve SCRIPT_DIR through a CDPATH-sensitive cd
+- **PR #1308**: test: clear CDPATH in suite SCRIPT_DIR lookups and lint the idiom
+- **Issue #1311** (closed): Guard performance and parser limits
+- **PR #1313**: test(guard): check the write scanner's awk argument headroom
+- **Issue #1230** (closed): skills: three generated per-verb Codex skills still exceed Antigravity's 24,000-byte preload cap (update-tools, followups, links)
+- **PR #1315**: refactor(skills): split followups and links under the 24KB skill cap
+- **Issue #1243** (closed): Shell guard parsing and enforcement
+
+### 2026-12-10
+
+- **Issue #1294** (closed): Shell guard parsing and enforcement
+- **Issue #1145** (closed): refactor(skills): split oversized Batch B Repo Skills <20KB and add Antigravity MCP/merge checks
+- **PR #1153**: refactor(skills): split Batch B skills <20KB and protect agy MCP dirs
+- **Issue #1127** (closed): Shell guard parsing and enforcement
+- **Issue #1090** (closed): Shell guard parsing and enforcement
+- **Issue #1291** (closed): Make the installer CDPATH regression suite runnable by bare relative path
+- **PR #1301**: test: clear CDPATH in the installer CDPATH suite's SCRIPT_DIR lookup
+- **Issue #1231** (closed): CHANGELOG: a PR-side bump that predates main's new ## Unreleased entries leaves them documented one release late
+- **Issue #1167** (closed): Guard test coverage and reliability
+- **Issue #1120** (closed): Shell guard parsing and enforcement
+- **Issue #1109** (closed): Shell guard parsing and enforcement
+- **Issue #1108** (closed): Shell guard parsing and enforcement
+- **Issue #1126** (closed): Shell guard parsing and enforcement
+- **Issue #1256** (closed): Shell guard parsing and enforcement
+- **Issue #1186** (closed): Shell guard parsing and enforcement
+- **Issue #1168** (closed): Shell guard parsing and enforcement
+- **Issue #1076** (closed): Shell guard parsing and enforcement
+- **Issue #1045** (closed): Shell guard parsing and enforcement
+- **Issue #1021** (closed): Shell guard parsing and enforcement
+- **Issue #1015** (closed): Shell guard parsing and enforcement
+- **Issue #977** (closed): Guard performance and parser limits
+- **Issue #966** (closed): Shell guard parsing and enforcement
+- **Issue #956** (closed): Shell guard parsing and enforcement
+- **Issue #926** (closed): Make install.sh, uninstall.sh, resync-installed.sh and version.sh immune to an exported CDPATH
+- **PR #929**: fix(installer): clear CDPATH before resolving relative paths
+- **Issue #1099** (closed): Shell guard parsing and enforcement
+- **Issue #1080** (closed): Shell guard parsing and enforcement
+- **Issue #1298** (closed): Shell guard parsing and enforcement
+- **Issue #1266** (closed): Guard performance and parser limits
+- **Issue #1219** (closed): Shell guard parsing and enforcement
+- **Issue #986** (closed): Shell guard parsing and enforcement
+- **Issue #1069** (closed): Shell guard parsing and enforcement
+- **Issue #1244** (closed): Shell guard parsing and enforcement
+- **Issue #963** (closed): Shell guard parsing and enforcement
+- **Issue #1183** (closed): Shell guard parsing and enforcement
+- **Issue #1218** (closed): Shell guard parsing and enforcement
+- **Issue #947** (closed): Shell guard parsing and enforcement
+- **Issue #893** (closed): Shell guard parsing and enforcement
+- **Issue #959** (closed): Shell guard parsing and enforcement
+- **Issue #935** (closed): Shell guard parsing and enforcement
+- **Issue #1156** (closed): Shell guard parsing and enforcement
+- **Issue #1057** (closed): Shell guard parsing and enforcement
+- **Issue #1056** (closed): Exercise the parser budget in the closed-substitution control
+- **Issue #1058** (closed): Shell guard parsing and enforcement
+- **Issue #1149** (closed): Shell guard parsing and enforcement
+- **Issue #1188** (closed): Shell guard parsing and enforcement
+- **Issue #1213** (closed): Shell guard parsing and enforcement
+- **Issue #1270** (closed): Shell guard parsing and enforcement
+- **Issue #1273** (closed): Shell guard parsing and enforcement
+- **Issue #1272** (closed): Shell guard parsing and enforcement
+- **Issue #1239** (closed): Shell guard parsing and enforcement
+- **Issue #1226** (closed): Shell guard parsing and enforcement
+- **Issue #1225** (closed): Shell guard parsing and enforcement
+- **Issue #1217** (closed): Shell guard parsing and enforcement
+- **Issue #1182** (closed): Shell guard parsing and enforcement
+- **Issue #1179** (closed): Shell guard parsing and enforcement
+- **Issue #1169** (closed): Shell guard parsing and enforcement
+- **Issue #1118** (closed): Shell guard parsing and enforcement
+- **Issue #1114** (closed): Shell guard parsing and enforcement
+- **Issue #1103** (closed): Shell guard parsing and enforcement
+- **Issue #1094** (closed): Shell guard parsing and enforcement
+- **Issue #1088** (closed): Shell guard parsing and enforcement
+- **Issue #1078** (closed): Shell guard parsing and enforcement
+- **Issue #1064** (closed): Shell guard parsing and enforcement
+- **Issue #1059** (closed): Guard test coverage and reliability
+- **Issue #1049** (closed): Shell guard parsing and enforcement
+- **Issue #1043** (closed): Shell guard parsing and enforcement
+- **Issue #1040** (closed): Shell guard parsing and enforcement
+- **Issue #1038** (closed): Shell guard parsing and enforcement
+- **Issue #1025** (closed): Shell guard parsing and enforcement
+- **Issue #1283** (closed): Guard performance and parser limits
+- **Issue #1012** (closed): Shell guard parsing and enforcement
+- **PR #1287**: ci: rename the 100 KB guard timing step to say 20 seconds
+- **Issue #1009** (closed): Shell guard parsing and enforcement
+- **Issue #1005** (closed): Shell guard parsing and enforcement
+- **Issue #1002** (closed): Shell guard parsing and enforcement
+- **Issue #991** (closed): Shell guard parsing and enforcement
+- **Issue #990** (closed): Shell guard parsing and enforcement
+- **Issue #988** (closed): Shell guard parsing and enforcement
+- **Issue #982** (closed): Shell guard parsing and enforcement
+- **Issue #968** (closed): Shell guard parsing and enforcement
+- **Issue #955** (closed): Shell guard parsing and enforcement
+- **Issue #953** (closed): Shell guard parsing and enforcement
+- **Issue #946** (closed): Shell guard parsing and enforcement
+- **Issue #945** (closed): Shell guard parsing and enforcement
+- **Issue #943** (closed): Shell guard parsing and enforcement
+- **Issue #942** (closed): Shell guard parsing and enforcement
+- **Issue #941** (closed): Shell guard parsing and enforcement
+- **Issue #936** (closed): Shell guard parsing and enforcement
+- **Issue #916** (closed): Shell guard parsing and enforcement
+- **Issue #1203** (closed): resync-installed.sh pin report says "repo-owned via .claude/skills/repo/resync-ignore" regardless of which pin list held the pin
+- **PR #1249**: fix: resync-installed.sh names the real pin list(s); too-old-clone guard covers .repo/resync-ignore
+- **Issue #1281** (closed): Guard test coverage and reliability
+- **PR #1284**: test: raise the 100 KB primary-checkout guard timing cap to 20s
+- **Issue #1137** (closed): Shell guard parsing and enforcement
+- **PR #1206**: fix(guard): read a cd into a directory without the search permission as a failed cd
+- **PR #1286**: docs: declare the one-release changelog offset after a PR-side bump expected
+- **Issue #1279** (closed): Guard test coverage and reliability
+- **PR #1285**: test: guard suites against quiet-grep pipes under pipefail
+- **Issue #1261** (closed): test flake: test-branches-loss-check.sh 'its tag carries the PR number and merge date' false FAIL from SIGPIPE in classify() arm 3
+- **PR #1262**: fix(test): here-string for cherry '+' check in loss-check suite (SIGPIPE flake)
+- **Issue #973** (closed): Shell guard parsing and enforcement
+- **Issue #1271** (closed): test flake class: four live `printf | grep -q` sites remain under pipefail (repo#466 class), two of which fail as false PASS
+- **PR #1278**: test: remove eight '| grep -q' pipes under pipefail (repo#466 class)
+- **Issue #1245** (closed): Shell guard parsing and enforcement
+- **PR #1259**: docs: name .repo/config.json as the first guards config home
+
 ### 2026-12-09
 
+- **Issue #1234** (closed): Shell guard parsing and enforcement
+- **PR #1254**: fix(guard): mask a case-wrapped --body heredoc body
+- **Issue #989** (closed): Shell guard parsing and enforcement
+- **Issue #1084** (closed): Shell guard parsing and enforcement
+- **Issue #1275** (closed): Shell guard parsing and enforcement
 - **Issue #1124** (closed): guard: #1021's shell-segment gate false-denies a prescribed gh pr comment --body heredoc whose body line starts with a shell word
 - **Issue #1170** (closed): guard: an assembled flag still hides from the text scans in a quoted operand, behind a wrapper, in git -C/reset, and from the rm protected-path tier (#1038 follow-up)
 - **PR #1257**: test: assert_ask_reason_lacks fails on a malformed ERE (#1228)
@@ -399,27 +534,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #579** (closed): Guard: upstream Loom's vendored-only guard functions so Loom can re-vendor in full and pick up the tmpfs refusal
 - **PR #618**: repo-remote: opt-in AWS Spot launch via REPO_REMOTE_MARKET (#616)
 - **Issue #616** (closed): repo-remote: optional Spot launch (one-time, terminate on interruption/shutdown)
-
-### 2026-10-11
-- **PR #614**: guard: resolve git -C paths with whitespace for force ops (#608)
-- **Issue #608** (closed): guard: git -C with a whitespace path fails open for force ops under forceScope: protected
-- **PR #610**: guard: cwd trackers follow control flow conservatively (#601)
-- **Issue #601** (closed): guard: cwd trackers ignore control flow (short-circuit cd, pushd, eval, functions, case arms)
-
-### 2026-10-10
-- **PR #606**: guard: force-op scratch exemption knows the whole repository family (#602)
-- **Issue #602** (closed): guard: force-op scratch exemption treats the main checkout as outside known roots from a worktree cwd
-- **PR #607**: policies: 2AMLogic preset turns the Dependency Dashboard off
-- **PR #605**: policies: add the 2AMLogic organization override
-- **PR #603**: fix(guard): recognise disguised cd spellings in the cwd trackers (#600)
-- **Issue #600** (closed): guard: cwd tracker misses quoted/escaped cd spellings (c''d, c\d, "c"d, ${C:-c}d)
-- **PR #599**: guard: same-command mktemp /tmp template is proven /tmp-rooted for write-confinement (#597)
-- **Issue #597** (closed): Write-confinement: treat same-command NAME=$(mktemp -d /tmp/<prefix>.XXXX) as proven /tmp-rooted
-
-### 2026-10-09
-- **Issue #159** (closed): T1 item 11: declare ties[] in the array supply spec, re-run klt erc, and cite the ERC and LVS reports together
-- **PR #595**: Guard: reconcile Loom environment, service, stash and index rules (#585)
-- **Issue #585** (closed): Guard: reconcile Loom environment service stash and index rules
-- **PR #594**: guard: port Loom read-only fast path pipelines, reserved extras, tiered config (#584)
-- **Issue #584** (closed): Guard: reconcile Loom read-only fast path and configuration precedence
 

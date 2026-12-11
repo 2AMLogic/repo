@@ -2,6 +2,29 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-11
+- **PR #614**: guard: resolve git -C paths with whitespace for force ops (#608)
+- **Issue #608** (closed): guard: git -C with a whitespace path fails open for force ops under forceScope: protected
+- **PR #610**: guard: cwd trackers follow control flow conservatively (#601)
+- **Issue #601** (closed): guard: cwd trackers ignore control flow (short-circuit cd, pushd, eval, functions, case arms)
+
+### 2026-10-10
+- **PR #606**: guard: force-op scratch exemption knows the whole repository family (#602)
+- **Issue #602** (closed): guard: force-op scratch exemption treats the main checkout as outside known roots from a worktree cwd
+- **PR #607**: policies: 2AMLogic preset turns the Dependency Dashboard off
+- **PR #605**: policies: add the 2AMLogic organization override
+- **PR #603**: fix(guard): recognise disguised cd spellings in the cwd trackers (#600)
+- **Issue #600** (closed): guard: cwd tracker misses quoted/escaped cd spellings (c''d, c\d, "c"d, ${C:-c}d)
+- **PR #599**: guard: same-command mktemp /tmp template is proven /tmp-rooted for write-confinement (#597)
+- **Issue #597** (closed): Write-confinement: treat same-command NAME=$(mktemp -d /tmp/<prefix>.XXXX) as proven /tmp-rooted
+
+### 2026-10-09
+- **Issue #159** (closed): T1 item 11: declare ties[] in the array supply spec, re-run klt erc, and cite the ERC and LVS reports together
+- **PR #595**: Guard: reconcile Loom environment, service, stash and index rules (#585)
+- **Issue #585** (closed): Guard: reconcile Loom environment service stash and index rules
+- **PR #594**: guard: port Loom read-only fast path pipelines, reserved extras, tiered config (#584)
+- **Issue #584** (closed): Guard: reconcile Loom read-only fast path and configuration precedence
+
 ### 2026-10-08
 - **Issue #150** (closed): Guard-decision review: rm-scope-unresolved-var never got its own #3898 review, propose keep-flagged
 - **PR #592**: Guard: reconcile Loom write confinement and managed worktree rules (#582)
