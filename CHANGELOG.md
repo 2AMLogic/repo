@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The write-confinement guard uses the shell directory where a relative write runs (#1054).** A subshell restores its parent directory on exit. Function bodies are checked at each call with that caller's directory, and relative writes with an unresolved directory fail closed.
+
 ## 0.29.11 (2026-12-11)
 
 - **`/repo:followups` and `/repo:links` split under Antigravity's 24 KB preload cap (#1230).** The generated per-verb Codex skills `repo-followups` (41,499 bytes) and `repo-links` (25,658 bytes) exceeded the 24,000-byte `/skill` preload cap. `commands/repo/followups.md` (now ~21.9 KB) keeps the numbered workflow, every confirmation gate, the dry-run stop, the single-write rule and `## Safety Rules` inline and moves the per-step detail into `skills/repo/references/followups-{routing,dedup,scrub,source-confidentiality,confirmation,filing}.md`; `commands/repo/links.md` (now ~12.6 KB) moves the opt-in install-template and sibling-repo sections into `skills/repo/references/links-{install-templates,sibling-repos}.md`. Each step points at its guide ("Read before running this step") on both `.claude/` and `.agents/` installs. Moved text is verbatim; behavior is unchanged. The new guides are registered in `SHIPPED_REFERENCE_NAMES` so the Codex legacy-references migration keeps them, and the followups/links tests now assert against the command with its guides spliced back in (`tests/lib/followups-surface.sh`). `/repo:update-tools` is tracked in #1248.

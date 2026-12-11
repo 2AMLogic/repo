@@ -8915,8 +8915,10 @@ function cd_operand(toks, j, m,   p, w, nj, opts, nopd, raw, physical, done, ci,
     if (opts) CDW_LEAD = 1
     return 1
 }
-function cd_word_class(toks, m, start,   j, w, pre, cls) {
+function cd_word_class(toks, m, start,   j, w, pre, cls, bypass) {
     CDW_IDX = 0
+    CDW_CALL = ""
+    CDW_DYNAMIC = 0
     CDW_ARG = ""
     CDW_LEAD = 0
     CDW_REDIR = 0
@@ -8932,6 +8934,7 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
             w == "else" || w == "do" || w == "while" || w == "until" || \
             w == "time" || w == "builtin" || w == "command") {
             pre = 1
+            if (w == "builtin" || w == "command") bypass = 1
             j++
             if (w == "time" && j <= m && toks[j] == "-p") j++
             if (w == "command") {
@@ -8949,6 +8952,7 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     if (j > m) return ""
     if (w ~ /^[A-Za-z_][A-Za-z0-9_.:+@%-]*\(\)/ || (j < m && toks[j + 1] ~ /^\(\)/)) return "unknown"
     cls = cmdword_static(w)
+    if (!bypass) { CDW_DYNAMIC = CMDW_UNKNOWN; CDW_CALL = w }
     if (CMDW_UNKNOWN) return "unknown"
     if (cls == "pushd" || cls == "popd" || cls == "eval" || cls == "source" || \
         cls == "." || cls == "case" || cls == "function" || (cls in FN)) return "unknown"
@@ -9043,6 +9047,8 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ) 
 # the operand is CDW_ARG.
 function cd_seg_class(mseg,   off, cm, j) {
     split("", CT)
+    CDW_CALL = ""
+    CDW_DYNAMIC = 0
     off = skip_assign_words(mseg)
     if (off > length(mseg)) return ""
     cm = split(substr(mseg, off), CT, /[ \t]+/)
@@ -11853,11 +11859,11 @@ extract_write_targets() {
     # guard's separate, older qsplit() copy — the two must not both define a
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
-    local write_scan="$1"
+    local write_scan="$1" write_awk
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -12146,8 +12152,8 @@ extract_write_targets() {
     # data -- unlike `$(` and backticks, which still expand inside double
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
-    function extract_proc_subst(s, ps_owned,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, fr, fk) {
-        if (index(s, "<(") == 0 && index(s, ">(") == 0) return s
+    function extract_proc_subst(s, ps_owned, syntax,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, fr, fk, comment) {
+        if (!syntax && index(s, "<(") == 0 && index(s, ">(") == 0) return s
         n = split(s, C, "")
         split("", kind)
         split("", qs)
@@ -12200,6 +12206,23 @@ extract_write_targets() {
                 continue
             }
             # Unquoted at current depth.
+            # The scope pass reuses this quote/substitution walk. Its offsets
+            # refer only to punctuation in the enclosing shell.
+            if (syntax && !bs_escaped(s, i)) {
+                if (c == "$" && C[i + 1] == "{") {
+                    dep++; kind[dep] = "C"; qs[dep] = ""; i += 2; continue
+                }
+                if (c == "}" && dep > 0 && kind[dep] == "C") { dep--; i++; continue }
+            }
+            if (syntax && dep == 0) {
+                if (comment && c == "\n") comment = 0
+                if (comment) { i++; continue }
+                if (c == "#" && (i == 1 || C[i - 1] ~ /[ \t\n;|&()<>]/) && !bs_escaped(s, i)) {
+                    comment = 1; i++; continue
+                }
+                if (c ~ /[(){};\n|&]/ && !bs_escaped(s, i) &&
+                    !(c == "&" && (C[i - 1] ~ /[<>]/ || C[i + 1] == ">"))) ps_owned[i] = c
+            }
             if ((c == SQ || c == DQ || c == "$" || c == BQ || c == "<" || c == ">" || c == "(" || c == ")") && !bs_escaped(s, i)) {
                 if (c == "$" && i < n && C[i + 1] == SQ) {
                     # Only a FREE dollar opens an ANSI-C span: count the run of
@@ -12225,6 +12248,7 @@ extract_write_targets() {
                     i++; continue
                 }
                 if ((c == "<" || c == ">") && i < n && C[i + 1] == "(") {
+                    if (syntax) { dep++; kind[dep] = "P"; qs[dep] = ""; i += 2; continue }
                     dep++; kind[dep] = "S"; qs[dep] = ""
                     if (ps_dep == 0) {
                         out = out substr(s, out_start, i - out_start)
@@ -12247,7 +12271,6 @@ extract_write_targets() {
                             id = ++q_tail
                             q_text[id] = ps_body
                             q_cwd[id] = curcwd
-                            q_vm_n[id] = 0
                             ps_owned[id] = 1
                             out = out ps_op "(" PSMARK id PSMARK ")"
                         } else {
@@ -12262,6 +12285,7 @@ extract_write_targets() {
             }
             i++
         }
+        if (syntax) return
         # Unclosed `<(` or `>(`: fail closed by queuing whatever was captured.
         if (ps_dep > 0) {
             ps_body = substr(s, ps_start)
@@ -12269,7 +12293,6 @@ extract_write_targets() {
                 id = ++q_tail
                 q_text[id] = ps_body
                 q_cwd[id] = curcwd
-                q_vm_n[id] = 0
                 ps_owned[id] = 1
                 out = out ps_op "(" PSMARK id PSMARK ")"
             } else {
@@ -12280,8 +12303,158 @@ extract_write_targets() {
         }
         return out
     }
+    # Mark paired subshell boundaries and replace a complete function
+    # definition with a declaration marker. Keep its body as raw text so all
+    # write idioms, including substitutions, go through the ordinary scan at
+    # each call. Unmatched delimiters retain the existing scan.
+    function write_scopes(s,   syntax, at, first, n, c, prefix, d, closer, pos,
+                              name, start, fn, pattern, head, end, mark, from, out, raw, suffix, def_start) {
+        if (s !~ /[({]/) return s
+        extract_proc_subst(s, syntax, 1)
+        n = length(s)
+        first = from = 1
+        for (at = 1; at <= n; at++) {
+            if (!(at in syntax)) continue
+            c = syntax[at]
+            prefix = substr(s, first, at - first)
+            match(prefix, /^[ \t]*/)
+            def_start = first + RLENGTH
+            prefix = substr(prefix, RLENGTH + 1)
+            # A case pattern ends in a parenthesis in the current shell.
+            if (closer[d] == "esac" && prefix ~ /^esac[ \t]*$/) d--
+            else if (!(closer[d] == "esac" && pattern[d]) && prefix ~ /^case[ \t]/) {
+                closer[++d] = "esac"
+                pattern[d] = 1
+            }
+            if (closer[d] == "esac") {
+                if (pattern[d]) {
+                    if (c == ")") { pattern[d] = 0; first = at + 1 }
+                    if (c == "\n") first = at + 1
+                    continue
+                }
+                if (c == ";" && substr(s, at + 1, 1) ~ /[;&]/) pattern[d] = 1
+            }
+
+            name = ""
+            start = at
+            if (match(prefix, /^((if|then|elif|else|while|until|do)[ \t]+)+/)) {
+                def_start += RLENGTH
+                prefix = substr(prefix, RLENGTH + 1)
+            }
+            if (c == "(" && prefix ~ /^(function[ \t]+)?[A-Za-z_][A-Za-z0-9_.:+@%-]*[ \t]*$/ &&
+                match(substr(s, at), /^\([ \t]*\)[ \t\n]*[{(]/)) {
+                start = at + RLENGTH - 1
+                if (start in syntax) name = prefix
+            } else if ((c == "{" || c == "(") &&
+                       prefix ~ /^function[ \t]+[A-Za-z_][A-Za-z0-9_.:+@%-]*[ \t]*$/) name = prefix
+            if (name != "") {
+                sub(/^function[ \t]+/, "", name)
+                sub(/[ \t]+$/, "", name)
+                at = start
+                c = syntax[at]
+            }
+
+            if (c == "(" || (c == "{" && (name != "" || prefix == "") &&
+                              substr(s, at + 1, 1) ~ /[ \t\n(<>]/)) {
+                closer[++d] = (c == "(" ? ")" : "}")
+                pos[d] = at
+                fn[d] = name
+                head[d] = def_start
+                # Array assignments and arithmetic parentheses are not shell
+                # scopes. Balance them without marking their delimiters.
+                if (name == "" && c == "(" &&
+                    (prefix !~ /^((!|if|then|elif|else|while|until|do|time|coproc)[ \t]+)*$/ ||
+                     substr(s, at + 1, 1) == "(" || closer[d - 1] == "opaque")) closer[d] = "opaque"
+                first = at + 1
+            } else if (d > 0 && ((c == ")" && (closer[d] == ")" || closer[d] == "opaque")) ||
+                       (c == "}" && closer[d] == "}" && prefix == "" &&
+                        substr(s, at + 1, 1) ~ /^([ \t\n;|&)<>{]|$)$/))) {
+                if (fn[d] != "") {
+                    raw = substr(s, pos[d] + 1, at - pos[d] - 1)
+                    # A redirect attached to a definition opens at invocation,
+                    # before the body runs. Include it in the deferred text.
+                    start = at + 1
+                    for (; start <= n; start++) if (start in syntax) break
+                    suffix = substr(s, at + 1, start - at - 1)
+                    if (suffix ~ /^[ \t]*([0-9]*[<>]|&)/) {
+                        raw = ":" suffix "\n" raw
+                        at = start - 1
+                    }
+                    f_name[++f_count] = fn[d]
+                    f_text[f_count] = raw
+                    f_subshell[f_count] = (closer[d] == ")")
+                    mark[head[d]] = "\n" MK "D" f_count "\n"
+                    end[head[d]] = at
+                } else if (closer[d] == ")") {
+                    mark[pos[d]] = "\n" MK "U" "\n"
+                    mark[at] = "\n" MK "V" "\n"
+                }
+                d--
+                first = at + 1
+            } else if (c ~ /[;\n|&]/) first = at + 1
+        }
+        for (at = 1; at <= n; at++) if (at in mark) {
+            out = out substr(s, from, at - from) mark[at]
+            if (at in end && end[at] >= at) at = end[at]
+            from = at + 1
+        }
+        return out substr(s, from)
+    }
+    function save_bindings(state,   key, count) {
+        for (key in varmap) {
+            binding_key[state, ++count] = key
+            binding_value[state, count] = varmap[key]
+        }
+        binding_vars[state] = count
+        for (key in FN) {
+            binding_key[state, ++count] = key
+            binding_value[state, count] = FN[key]
+        }
+        binding_size[state] = count
+    }
+    function restore_bindings(state,   j, key) {
+        delete varmap
+        delete FN
+        for (j = 1; j <= binding_size[state]; j++) {
+            key = binding_key[state, j]
+            if (j <= binding_vars[state]) varmap[key] = binding_value[state, j]
+            else FN[key] = binding_value[state, j]
+            delete binding_key[state, j]
+            delete binding_value[state, j]
+        }
+        delete binding_size[state]
+        delete binding_vars[state]
+    }
+    # A single literal builtin with simple arguments and redirections leaves
+    # the caller cwd and bindings intact. Other bodies can change the caller,
+    # so retain the existing unknown-cwd fallback after their invocation.
+    function function_preserves_cwd(id,   body, command) {
+        if (f_subshell[id]) return 1
+        body = f_text[id]
+        sub(/^[ \t\n]+/, "", body)
+        sub(/;?[ \t\n]*$/, "", body)
+        if (body ~ /[;&|()$\n]/ || index(body, BQ)) return 0
+        command = body
+        sub(/[ \t<>].*$/, "", command)
+        return command ~ /^(:|echo|true|false|cp|mv|ln|mkdir|touch|tee|sed|install|cat)$/ && !(command in FN)
+    }
+    function queue_function(id, cwd, level,   call) {
+        if (level > 32 || q_calls >= 1024) {
+            print UNK SEP "."
+            return
+        }
+        q_calls++
+        call = ++q_tail
+        q_text[call] = f_text[id]
+        q_cwd[call] = cwd
+        q_level[call] = level
+        q_state[call] = ++binding_id
+        save_bindings(binding_id)
+    }
     BEGIN {
         SEP = sprintf("%c", 31)
+        MK = sprintf("%c", 5)
+        f_count = 1   # flow_track() uses 1 for a definition it only knows by name.
         # subst_heads() head delimiter (repo#439): RS, a byte no shell command
         # carries as a separator, so one head is told from the next even when
         # a head holds an embedded newline.
@@ -12320,16 +12493,13 @@ extract_write_targets() {
         q_tail = 1
         q_text[1] = buf
         q_cwd[1] = startcwd
-        q_vm_n[1] = 0
         while (q_head <= q_tail) {
-        cur_buf = q_text[q_head]
+        cur_buf = write_scopes(q_text[q_head])
         curcwd = q_cwd[q_head]
-        delete varmap
-        vm_n = q_vm_n[q_head]
-        for (vk = 1; vk <= vm_n; vk++) {
-            varmap[q_vm_k[q_head, vk]] = q_vm_v[q_head, vk]
-        }
+        level = q_level[q_head]
+        restore_bindings(q_state[q_head])
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        shell_depth = group_first = 0
         q_head++
 
         delete ps_owned
@@ -12475,24 +12645,50 @@ extract_write_targets() {
         }
         for (i = 1; i <= n; i++) {
             seg = segs[i]
+            if (SK[i] == "V" && shell_depth) {
+                restore_bindings(shell_state[shell_depth])
+                curcwd = shell_cwd[shell_depth]
+                FL_COND = shell_cond[shell_depth]
+                FL_LISTCD = shell_listcd[shell_depth]
+                FL_CARRY = shell_carry[shell_depth]
+                FL_OPQ = shell_opaque[shell_depth--]
+                continue
+            }
+            if (SK[i] == "U") {
+                if (flow_begin("N", "(")) curcwd = UNK
+                shell_cwd[++shell_depth] = curcwd
+                shell_cond[shell_depth] = FL_COND
+                shell_listcd[shell_depth] = FL_LISTCD
+                shell_carry[shell_depth] = FL_CARRY
+                shell_opaque[shell_depth] = FL_OPQ
+                shell_state[shell_depth] = ++binding_id
+                save_bindings(binding_id)
+                FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+                group_first = i + 1
+                continue
+            }
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
             # repo#601: control-flow context (see flow_begin in _CDWORD_AWK).
-            if (flow_begin(SK[i], seg)) curcwd = UNK
+            if (flow_begin(SK[i] == "D" ? "N" : SK[i], seg)) curcwd = UNK
+            if (SK[i] == "D") {
+                id = seg + 0
+                name = f_name[id]
+                # Keep earlier definitions as possibilities when shell
+                # control flow may skip a redefinition.
+                FN[name] = (FN[name] > 1 ? FN[name] " " id : id)
+                continue
+            }
             if ((i in seg_ps) && seg_ps[i] != "") {
                 n_sp = split(seg_ps[i], sp_ids, " ")
                 for (sj = 1; sj <= n_sp; sj++) {
                     pid = sp_ids[sj] + 0
                     q_cwd[pid] = curcwd
-                    vm_n = 0
-                    for (vk in varmap) {
-                        vm_n++
-                        q_vm_k[pid, vm_n] = vk
-                        q_vm_v[pid, vm_n] = varmap[vk]
-                    }
-                    q_vm_n[pid] = vm_n
+                    q_level[pid] = level + 1
+                    q_state[pid] = ++binding_id
+                    save_bindings(binding_id)
                 }
             }
             kb = FL_EFF
@@ -12505,6 +12701,31 @@ extract_write_targets() {
             # naive `NAME=[^ \t]*` strip splits `X=$(basename $F) cmd` inside
             # the substitution; skip_assign_words() does not.
             cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            if (i == group_first && cdk == "cd") cdk = "unknown"
+            call_name = ""
+            function_may_change = 0
+            if (CDW_CALL != "") {
+                redir = redir_pos(CDW_CALL)
+                call_name = cmdword_static(redir > 1 ? substr(CDW_CALL, 1, redir - 1) : CDW_CALL)
+            }
+            if (call_name in FN) {
+                n_calls = split(FN[call_name], call_ids, " ")
+                call_cwd = curcwd
+                cmdword_static(call_cwd)
+                if (kb == "H" || CMDW_UNKNOWN) call_cwd = UNK
+                cdk = ""
+                for (ci = 1; ci <= n_calls; ci++) {
+                    if (call_ids[ci] > 1) queue_function(call_ids[ci], call_cwd, level + 1)
+                    if (!function_preserves_cwd(call_ids[ci])) cdk = "unknown"
+                }
+                function_may_change = (cdk == "unknown")
+            } else if (CDW_DYNAMIC || call_name ~ /^(eval|source|\.|trap)$/) {
+                for (name in FN) {
+                    n_calls = split(FN[name], call_ids, " ")
+                    for (ci = 1; ci <= n_calls; ci++)
+                        if (call_ids[ci] > 1) queue_function(call_ids[ci], UNK, level + 1)
+                }
+            }
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CDW_ARG : ""
 
@@ -13004,9 +13225,13 @@ extract_write_targets() {
             # conditional prefix) leaves every LATER segment with an unknown
             # cwd. Applied after this segment-s own writes were emitted.
             if (pend_unknown) curcwd = UNK
+            if (function_may_change) delete varmap
         }
         }
     }'
+    # The combined lexer can exceed Linux's per-argument limit even though the
+    # program is valid. Pass the source separately from the command text.
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f /dev/fd/3 3<<< "$write_awk"
 }
 
 # =============================================================================
@@ -13901,7 +14126,7 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | awk '!seen[$0]++')
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 

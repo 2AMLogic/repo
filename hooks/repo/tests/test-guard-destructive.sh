@@ -5198,8 +5198,14 @@ for _c597 in "$WTC_MAIN" "$WTC_WT"; do
         'D=$(mktemp -d /tmp/p.XXXX) && cd $D && echo hi > $OLDPWD/out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): export binding status is not mktemp's" \
         'export D=$(mktemp -d /tmp/p.XXXX) && cd $D && echo hi > out.log' "$_c597"
-    assert_deny "write-confinement (#597, cwd=$_w597): binding inside a subshell group" \
-        '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' "$_c597"
+    if [[ "$_c597" == "$WTC_WT" ]]; then
+        assert_allow 'write-confinement (#597): a child binding leaves the worktree parent in effect' \
+            '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' "$_c597"
+    else
+        assert_deny_tag 'write-confinement (#597): a child binding leaves the protected parent in effect' \
+            '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' \
+            "$_c597" 'worktree-write-confinement'
+    fi
     assert_deny "write-confinement (#597, cwd=$_w597): quoted cd \"\$D\" in a ; chain (empty D stays put)" \
         'D=$(mktemp -d /tmp/p.XXXX); cd "$D"; echo hi > out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): sourced script after cd \$D" \
@@ -5636,8 +5642,6 @@ for _c601 in "$WTC_MAIN" "$WTC_WT"; do
         'cd /tmp && true; echo hi > out.log' "$_c601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): cd /tmp && true || redirect" \
         'cd /tmp && true || echo hi > out.log' "$_c601" "$_U601"
-    assert_deny_tag "write-confinement (#601, cwd=$_w601): multi-line function body then redirect" \
-        "f() {${_NL601}cd /tmp${_NL601}}${_NL601}echo hi > out.log" "$_c601" "$_U601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): cd inside a multi-line case arm then redirect" \
         "case x in${_NL601}x)${_NL601}cd /tmp${_NL601};;${_NL601}esac${_NL601}echo hi > out.log" "$_c601" "$_U601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): an absolute cd inside a later case arm cannot clear unknown" \
@@ -11644,6 +11648,57 @@ assert_deny_tag_target() {
         echo -e "       Got: '$decision' / tag '$got_tag' / ctx '$got_ctx'"
     fi
 }
+
+# The commands in the #1054 fixture are passed to the hook as text.
+read -r WTC1054_MAIN WTC1054_WT <<< "$(make_wt_confinement_repo)"
+_T1054=worktree-write-confinement
+_U1054=worktree-write-confinement-unknown-cwd
+_S1054='( true; cd /tmp; : > child.log ); : > parent.log'
+_F1054='write_note() { : > note.log; }'
+assert_deny_tag_target '#1054: a subshell restores the protected parent' \
+    "$_S1054" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow '#1054: a subshell restores the managed-worktree parent' \
+    "$_S1054" "$WTC1054_WT"
+assert_deny_tag_target '#1054: nested subshells restore the immediate parent' \
+    '( :; cd /tmp; ( :; cd / ); : > inner.log ); : > parent.log' \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow '#1054: a function definition performs no body write' \
+    "$_F1054" "$WTC1054_MAIN"
+assert_allow '#1054: a dormant function does not change the current directory' \
+    $'f() {\ncd /tmp\n}\n: > note.log' "$WTC1054_WT"
+assert_deny_tag_target '#1054: a dormant function leaves the protected directory in effect' \
+    $'f() {\ncd /tmp\n}\n: > note.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a function write uses the protected caller directory' \
+    "cd /tmp && $_F1054 && cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: two calls from the same managed worktree are allowed' \
+    "$_F1054; write_note; write_note" "$WTC1054_WT"
+assert_allow '#1054: definition and invocation from a worktree is allowed' \
+    "$_F1054; write_note" "$WTC1054_WT"
+assert_deny_tag '#1054: a function called from an unresolved directory fails closed' \
+    "$_F1054; cd \"\$TARGET_DIR\" && write_note" "$WTC1054_WT" "$_U1054"
+assert_deny_tag_target '#1054: a safe invocation cannot determine a later invocation' \
+    "$_F1054; write_note; cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a function called inside a subshell uses the child directory' \
+    "$_F1054; ( :; cd '$WTC1054_MAIN' && write_note )" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: a function called in a safe child does not write into the parent' \
+    "$_F1054; ( :; cd '$WTC1054_WT' && write_note )" "$WTC1054_MAIN"
+assert_deny_tag_target '#1054: a definition inside a subshell uses the call directory' \
+    "( :; cd /tmp && $_F1054 && cd '$WTC1054_MAIN' && write_note )" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a subshell output redirection uses the parent directory' \
+    '( :; cd /tmp ) > parent.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_deny_tag_target '#1054: a function definition redirection opens at invocation' \
+    "write_note() { :; } > note.log; cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: a dormant function does not open its definition redirection' \
+    'write_note() { :; } > note.log' "$WTC1054_MAIN"
+assert_deny_tag '#1054: a brace group still leaves a directory change in the caller' \
+    "{ :; cd '$WTC1054_MAIN'; }; : > note.log" "$WTC1054_WT" "$_U1054"
+rm -rf "$WTC1054_MAIN"
+unset WTC1054_MAIN WTC1054_WT _T1054 _U1054 _S1054 _F1054
 
 # ---- (a) The reported reproduction rows (issue #944): every inner write
 # ---- idiom denies with worktree-write-confinement naming the exact path.
