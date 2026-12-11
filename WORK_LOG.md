@@ -13,6 +13,17 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-09
 
+- **Issue #1124** (closed): guard: #1021's shell-segment gate false-denies a prescribed gh pr comment --body heredoc whose body line starts with a shell word
+- **Issue #1170** (closed): guard: an assembled flag still hides from the text scans in a quoted operand, behind a wrapper, in git -C/reset, and from the rm protected-path tier (#1038 follow-up)
+- **PR #1257**: test: assert_ask_reason_lacks fails on a malformed ERE (#1228)
+- **Issue #1228** (closed): guard test helpers: assert_ask_reason_lacks passes vacuously on a malformed ERE (grep exits 2, the ! inverts it)
+- **PR #1200**: test(guard): pin the escaped-separator false deny in the write scan
+- **Issue #1152** (closed): guard: a backslash-escaped separator is read as a command boundary at depth 0, so a no-write echo into the primary checkout denies (payload spelling allows)
+- **Issue #1258** (closed): guard-destructive: dq_close() is quadratic on many unbalanced ${ spans in a data-sink argument (0.30s -> 14.2s at 14KB)
+- **PR #1252**: fix(guard): open an ANSI-C span only after a free dollar in the heredoc reader
+- **Issue #1224** (closed): guard: the heredoc reader opens an ANSI-C span after $$, so X=$$'a\'b' <<3 masks a real write into the main checkout (worktree confinement)
+- **PR #1229**: test: pipe-free, self-diagnosing reason assertions in guard monolith
+- **Issue #1198** (closed): test flake class: test-guard-destructive.sh keeps its own pipefail-exposed echo | grep -q reason assertions (same shape as #1178)
 - **PR #1185**: test(repo): fix SIGPIPE false FAIL in work-log self-loop test
 - **Issue #1235** (closed): guard: the PCM lexer's own mask_ws() still splits a word at whitespace inside a braced parameter expansion (#1125 fixed only the shared copy)
 - **PR #1142**: fix(guard): count sed -i's empty operand as the script, not only the BSD suffix
