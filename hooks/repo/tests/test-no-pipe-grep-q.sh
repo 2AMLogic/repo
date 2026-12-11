@@ -79,9 +79,12 @@ scan() {
 }
 
 # suite_files <tests-root>... -> the *.sh files under each root, fixtures/
-# excluded, sorted.
+# directories below a root excluded, sorted. Pruned during traversal, not by
+# a path test: `-not -path '*/fixtures/*'` would also match a checkout that
+# lives under a directory named fixtures, and enumerate nothing. -mindepth 1
+# keeps a root that is itself named fixtures from being pruned.
 suite_files() {
-    find "$@" -type f -name '*.sh' -not -path '*/fixtures/*' | sort
+    find "$@" -mindepth 1 -type d -name fixtures -prune -o -type f -name '*.sh' -print | sort
 }
 
 # suite_hits <tests-root>... -> scan output for every suite file under the roots.
@@ -176,7 +179,7 @@ sed 's/PIPE/|/g' > "$TREE/hooks/repo/tests/test-bites.sh" <<'EOF'
 ok "a case that passes while its input stays small"
 echo "$subject" PIPE grep -q "$needle"
 EOF
-sed 's/PIPE/|/g' > "$TREE/hooks/repo/tests/fixtures/retired.sh.txt" <<'EOF'
+sed 's/PIPE/|/g' > "$TREE/hooks/repo/tests/fixtures/retired.sh" <<'EOF'
 echo "$subject" PIPE grep -q "$needle"
 EOF
 OUT="$( (check_tree "$TREE") 2>&1 )"
@@ -184,7 +187,7 @@ STATUS=$?
 assert_eq "lint bites: an unmarked pipe in a new suite file fails the tree check (exit 1)" "1" "$STATUS"
 assert_contains "lint bites: the FAIL case names the file and its line, repo-relative" "$OUT" "hooks/repo/tests/test-bites.sh:2:"
 assert_not_contains "lint bites: the clean suite beside it is not named" "$OUT" "test-clean.sh:"
-assert_not_contains "fixtures/ text is not scanned" "$OUT" "retired.sh.txt"
+assert_not_contains "fixtures/ text is not scanned" "$OUT" "retired.sh"
 
 sed 's/PIPE/|/g' > "$TREE/hooks/repo/tests/test-bites.sh" <<'EOF'
 echo "$subject" PIPE grep -q "$needle"   # loom:pipe-grep-ok
@@ -201,6 +204,23 @@ echo '# a clean helper' > "$TREE/hooks/repo/tests/lib/helper.sh"
 OUT="$( (check_tree "$TREE") 2>&1 )"
 STATUS=$?
 assert_eq "a marked line passes the tree check (exit 0)" "0" "$STATUS"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- enumeration ignores fixtures/ in a checkout's own ancestors --"
+# ---------------------------------------------------------------------------
+UNDER="$SCRATCH/fixtures/checkout"
+mkdir -p "$UNDER/hooks/repo/tests/fixtures"
+echo '# a clean suite' > "$UNDER/hooks/repo/tests/test-clean.sh"
+echo '# retired' > "$UNDER/hooks/repo/tests/fixtures/retired.sh"
+UNDER_FILES="$(suite_files "$UNDER/hooks/repo/tests")"
+assert_eq "a checkout under a fixtures/ ancestor still enumerates its suite files" "1" "$(count_lines "$UNDER_FILES")"
+assert_contains "the file is the suite, not the nested fixture" "$UNDER_FILES" "test-clean.sh"
+assert_not_contains "a fixtures/ directory below the root is still pruned there" "$UNDER_FILES" "retired.sh"
+ROOT_FIXTURES="$SCRATCH/roots/fixtures"
+mkdir -p "$ROOT_FIXTURES"
+echo '# a clean suite' > "$ROOT_FIXTURES/test-in-root.sh"
+assert_contains "a scan root that is itself named fixtures is not pruned" "$(suite_files "$ROOT_FIXTURES")" "test-in-root.sh"
 
 # ---------------------------------------------------------------------------
 echo ""
