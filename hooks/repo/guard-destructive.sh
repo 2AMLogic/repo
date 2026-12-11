@@ -13337,8 +13337,19 @@ extract_write_targets() {
         FL_OPQ = saved_opaque
     }'
     # The combined lexer can exceed Linux's per-argument limit even though the
-    # program is valid. Pass the source separately from the command text.
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f /dev/fd/3 3<<< "$write_awk"
+    # program is valid. Pass the source as a plain program file: `awk -f
+    # /dev/fd/N` is not portable to BSD/one-true-awk. Any failure to run the
+    # scan returns non-zero so the caller can fail closed instead of reading
+    # empty output as "this command writes nothing".
+    local write_prog write_rc=0
+    write_prog=$(mktemp "${TMPDIR:-/tmp}/loom-guard-awk.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$write_awk" > "$write_prog"; then
+        rm -f "$write_prog"
+        return 1
+    fi
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f "$write_prog" || write_rc=$?
+    rm -f "$write_prog"
+    return "$write_rc"
 }
 
 # =============================================================================
@@ -14233,7 +14244,15 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | awk '!seen[$0]++')
+    # A failed scan (no temp file, awk error) is not "no writes": with a
+    # managed worktree present it must deny rather than leave the hook silent.
+    _WRITE_SCAN_OUT=""
+    _WRITE_SCAN_RC=0
+    _WRITE_SCAN_OUT=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _WRITE_SCAN_RC=$?
+    if [[ "$_WRITE_SCAN_RC" -ne 0 ]] && _wt_isolation_in_play; then
+        deny "BLOCKED: the Bash-tool write-target scan failed (exit ${_WRITE_SCAN_RC}), so this guard cannot tell where this command writes, and a Loom-managed worktree exists in this repository ('${_WT_MAIN_ROOT}'). Write confinement fails closed when the scan cannot run. Retry the command; if it keeps failing, report it. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-scan-failed" "$(_wt_confinement_context "")"
+    fi
+    WRITE_TARGETS=$(printf '%s\n' "$_WRITE_SCAN_OUT" | awk '!seen[$0]++')
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 

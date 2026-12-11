@@ -11717,6 +11717,24 @@ assert_deny_tag_target '#1054: a subshell function cannot replace a binding in i
     "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
 assert_deny_tag '#1054: a brace group still leaves a directory change in the caller' \
     "{ :; cd '$WTC1054_MAIN'; }; : > note.log" "$WTC1054_WT" "$_U1054"
+# A write-scan awk that cannot run must deny, not leave the hook silent.
+_SHIM1054=$(mktemp -d)
+REAL_AWK1054=$(command -v awk)
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in startcwd=*) exit 2;; esac; done\nexec "%s" "$@"\n' \
+    "$REAL_AWK1054" > "$_SHIM1054/awk"
+chmod +x "$_SHIM1054/awk"
+TOTAL=$((TOTAL + 1))
+_OUT1054=$(make_input ": > note.log" "$WTC1054_WT" | PATH="$_SHIM1054:$PATH" "$GUARD" 2>&1) || true
+if [[ "$(jq -r '.hookSpecificOutput.permissionDecision // ""' <<< "$_OUT1054" 2>/dev/null)" == deny ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1054: a failed write-scan awk fails closed"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1054: a failed write-scan awk fails closed"
+    echo -e "       Got: '$_OUT1054'"
+fi
+rm -rf "$_SHIM1054"
+unset _SHIM1054 REAL_AWK1054 _OUT1054
 rm -rf "$WTC1054_MAIN"
 unset WTC1054_MAIN WTC1054_WT _T1054 _U1054 _S1054 _F1054
 
