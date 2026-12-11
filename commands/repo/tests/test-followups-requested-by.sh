@@ -52,6 +52,12 @@ fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/followups-requested-by.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
+# The long per-step detail lives in skills/repo/references/followups-*.md
+# (repo#1230); assert against the command with those guides spliced back in.
+source "$(dirname "${BASH_SOURCE[0]}")/lib/followups-surface.sh"
+SURFACE_TMP="$WORK/followups-surface.md"
+build_doc_surface "$FOLLOWUPS_MD" "$REPO_ROOT/skills/repo/references" "$SURFACE_TMP"
+FOLLOWUPS_MD="$SURFACE_TMP"
 FOLLOWUPS="$(cat "$FOLLOWUPS_MD")"
 
 # step5 <file> — the "### 5." section up to "## Safety Rules".
@@ -310,7 +316,7 @@ if [[ "$r" -gt 0 ]]; then ok "removing the requirement fails the contract check"
 
 # Fenced: wrap the whole "Attribute the requester" block in a code fence.
 awk -v f="$FENCE" '
-    /^\*\*Attribute the requester\.\*\*/ { print f; inblk=1 }
+    /^\*\*Attribute the requester\.\*\*/ && !inblk { print f; inblk=1 }
     inblk && /^Print the resulting issue URLs/ { print f; inblk=0 }
     { print }
 ' "$FOLLOWUPS_MD" > "$WORK/fenced.md"
