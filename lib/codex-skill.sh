@@ -79,7 +79,7 @@ CODEX_REFERENCES_REL="$CODEX_SKILL_REL/references"
 # current payload: the legacy-references migration must never treat them as
 # stale. Keep in sync with skills/repo/references/*.md.
 # shellcheck disable=SC2034
-SHIPPED_REFERENCE_NAMES="all-reference.md deps-ecosystems.md deps-reference.md guard-config.md release-reference.md tidy-reference.md"
+SHIPPED_REFERENCE_NAMES="all-reference.md deps-ecosystems.md deps-reference.md followups-confirmation.md followups-dedup.md followups-filing.md followups-routing.md followups-scrub.md followups-source-confidentiality.md guard-config.md links-install-templates.md links-sibling-repos.md release-reference.md tidy-reference.md"
 
 # Ownership token. `.agents/skills/` is a SHARED, standardized namespace — other
 # tools, and the consumer themselves, legitimately keep skills there — so both
