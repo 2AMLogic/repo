@@ -12798,6 +12798,14 @@ assert_952_allow "#952: sudo --chdir pip dry-run treats install as a subcommand"
     "sudo --chdir=/tmp pip install --dry-run wheel setuptools" "$WTC952_WT"
 assert_952_deny "#952: sudo --chdir keeps independent shell redirections" \
     "sudo --chdir=/tmp printf '%s\\n' hello > $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_allow "#952: sudo -l only queries policy for a write command" \
+    "sudo -l touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo --list only queries policy for a write command" \
+    "sudo --list -- touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: grouped sudo -nll only queries policy for a write command" \
+    "sudo -nll touch $_E952" "$WTC952_WT"
+assert_952_deny "#952: sudo policy queries still check independent shell redirections" \
+    "sudo --list touch $_E952 > $_E952" "$WTC952_WT" "$_T952" "$_E952"
 
 git -C "$WTC952_MAIN" worktree remove --force "$WTC952_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC952_MAIN" && "$WTC952_MAIN" != "/" && -d "$WTC952_MAIN" ]]; then

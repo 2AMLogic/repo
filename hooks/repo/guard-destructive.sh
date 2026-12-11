@@ -3698,9 +3698,13 @@ parse_force_ops() {
         if (wr == "sudo") {
             split("", fo_empty)
             w = sudo_walk_opts(T, m, w, 0, fo_empty, fo_empty)
-            if (SUDO_UNDEC) FW_UNDEC = 1
+            if (SUDO_LIST) FW_NOTRUN = 1
+            else if (SUDO_UNDEC) FW_SUDO_UNDEC = 1
             else if (SUDO_EDIT) FW_NOTRUN = 1
             if (SUDO_CWD_UNCERTAIN) FW_SUDO_CWD = 1
+            if (SUDO_SHELL) FW_SUDO_SHELL = 1
+            FW_SUDO_MAY_TAKE_VALUE = SUDO_OPTION_MAY_TAKE_VALUE
+            FW_SUDO_START = w
             return w
         }
         while (w <= m && !FW_UNDEC) {
@@ -3757,13 +3761,13 @@ parse_force_ops() {
         }
         return w
     }
-    # fo_undec_hit(T, m) -- fail-closed test for an undecodable wrapper: some
-    # decodable word of T[1..m], read whitespace-split (env -S takes the
+    # fo_undec_hit(T, m, first) -- fail-closed test for an undecodable wrapper: some
+    # decodable word starting at first, read whitespace-split (env -S takes the
     # whole command as ONE word), is push or reset, and some piece is a
     # push or reset force flag.
-    function fo_undec_hit(T, m,   j, w, np, P, q, hs, hf) {
+    function fo_undec_hit(T, m, first,   j, w, np, P, q, hs, hf) {
         hs = 0; hf = 0
-        for (j = 1; j <= m; j++) {
+        for (j = first; j <= m; j++) {
             w = cmdword_static(T[j])
             if (CMDW_UNKNOWN) continue
             np = split(w, P, /[ \t\n]+/)
@@ -3774,11 +3778,45 @@ parse_force_ops() {
         }
         return (hs && hf)
     }
+    # A known executable receives ordinary arguments as data. Explicit shell
+    # code, unresolved command positions, and opaque command runners still
+    # need the conservative force check.
+    function fo_sudo_undec_hit(T, m, first,   cmd, j, opt, code, empty) {
+        if (first > m) return 0
+        cmd = cmdword_static(T[first])
+        if (CMDW_UNKNOWN) return fo_undec_hit(T, m, first)
+        if (cmd ~ /(^|\/)(sh|bash|dash|ash|ksh|zsh)$/) {
+            for (j = first + 1; j <= m; j++) {
+                j = sudo_next_tok(T, m, j, 0, empty, empty)
+                if (j == -1) return fo_undec_hit(T, m, first)
+                if (j > m) return 0
+                opt = cmdword_static(T[j])
+                if (CMDW_UNKNOWN) return fo_undec_hit(T, m, first)
+                if (opt == "--" || opt !~ /^-/) break
+                if (opt ~ /^-[a-zA-Z]*c[a-zA-Z]*$/) {
+                    j = sudo_next_tok(T, m, j + 1, 0, empty, empty)
+                    if (j == -1) return fo_undec_hit(T, m, first)
+                    if (j > m) return 0
+                    code = cmdword_static(T[j])
+                    # Keep arguments available to a command string that can
+                    # expand them. A literal command string is its own span.
+                    return fo_undec_hit(T, (CMDW_UNKNOWN || code ~ /^-|[$`]/) ? m : j, j)
+                }
+                if (opt !~ /^-[aefhiklmnprstuvxBCDHP]+$/) return fo_undec_hit(T, m, first)
+            }
+            return fo_undec_hit(T, m, first)
+        }
+        if (cmd ~ /(^|\/)(git|eval|source|\.|xargs|busybox|timeout|doas|flock|setsid|ionice|stdbuf|unbuffer)$/)
+            return fo_undec_hit(T, m, first)
+        if (FW_SUDO_SHELL && cmd ~ /[ \t\n;|&<>]/) return fo_undec_hit(T, first, first)
+        return 0
+    }
     # fo_unwrap(T, m) -- index of the word the leading wrapper chain of
     # T[1..m] runs (1 when there is no wrapper). FW_CWD is the cwd that
     # word runs in (curcwd, moved by env -C).
     function fo_unwrap(T, m,   w, ww, wrapper, next_word, fo_empty) {
         FW_UNDEC = 0; FW_NOTRUN = 0; FW_SUDO = 0; FW_CWD = curcwd; FW_SUDO_CWD = 0
+        FW_SUDO_UNDEC = 0; FW_SUDO_SHELL = 0; FW_SUDO_START = 1; FW_SUDO_MAY_TAKE_VALUE = 0
         w = 1; wrapper = ""
         while (w <= m) {
             if (wrapper == "sudo") {
@@ -3788,7 +3826,7 @@ parse_force_ops() {
                 w = next_word
                 if (w > m) return w
             }
-            if (wrapper != "" && fo_wassign(T[w])) { w++; continue }
+            if (wrapper != "" && fo_wassign(T[w])) { FW_SUDO_MAY_TAKE_VALUE = 0; w++; continue }
             ww = cmdword_static(T[w])
             if (CMDW_UNKNOWN) return w
             if (ww != "command" && ww != "env" && ww != "exec" && ww != "nice" && \
@@ -4661,11 +4699,18 @@ parse_force_ops() {
             if (FW_SUDO) fo_prefix_stable = 0
             if (FW_NOTRUN) continue
             if (FW_UNDEC) {
-                if (fo_undec_hit(T, m)) print FO_UNDEC SEP "@HEAD@"
+                if (fo_undec_hit(T, m, FW_SUDO_START)) print FO_UNDEC SEP "@HEAD@"
                 fo_clear_vars()     # what runs here is unknown: it may assign
                 continue
             }
             if (fs > m) continue
+            if (FW_SUDO_MAY_TAKE_VALUE) {
+                alt = sudo_next_tok(T, m, fs + 1, 0, fo_no_redirs, fo_no_redirs)
+                if (alt != -1 && fo_sudo_undec_hit(T, m, alt)) {
+                    print FO_UNDEC SEP "@HEAD@"
+                    continue
+                }
+            }
             if (fs > 1) {
                 for (q = fs; q <= m; q++) T[q - fs + 1] = T[q]
                 m = m - fs + 1
@@ -4675,17 +4720,34 @@ parse_force_ops() {
                 # An undecodable command word (`$G reset --hard`) may be git:
                 # fail closed when a decoded push/reset word AND a force flag
                 # follow it.
-                if (fo_any_sub(T, 2, m) && fo_any_force(T, 2, m)) print FO_UNDEC SEP "@HEAD@"
+                if (FW_SUDO_UNDEC ? fo_undec_hit(T, m, 1) : (fo_any_sub(T, 2, m) && fo_any_force(T, 2, m)))
+                    print FO_UNDEC SEP "@HEAD@"
                 fo_clear_vars()     # or anything else, a function included
                 continue
             }
-            if (gw != "git") {
+            if (gw != "git" && !(FW_SUDO_UNDEC && gw ~ /\/git$/)) {
+                if (FW_SUDO_UNDEC && fo_sudo_undec_hit(T, m, 1)) print FO_UNDEC SEP "@HEAD@"
                 # loom#6152: an external command cannot touch the variables of
                 # THIS shell, but shell builtins and compound constructs can, so
                 # each is modelled conservatively -- a value the shell may have
                 # changed or shadowed is never trusted afterwards.
                 if (!FW_SUDO) fo_check_rebind(T, m, seg, fo_fonly)
                 continue
+            }
+            if (FW_SUDO_UNDEC) {
+                # The calling shell handles redirects before Git sees argv.
+                # Keep the command and its actual operands for the force scan.
+                nargs = 1
+                for (q = 2; q <= m; q++) {
+                    q = sudo_next_tok(T, m, q, 0, fo_no_redirs, fo_no_redirs)
+                    if (q == -1 || q > m) break
+                    T[++nargs] = T[q]
+                }
+                if (q == -1) {
+                    if (fo_undec_hit(T, m, 1)) print FO_UNDEC SEP "@HEAD@"
+                    continue
+                }
+                m = nargs
             }
             # Walk the global options between `git` and the subcommand with
             # their real arity (git.c handle_options): -C, -c, --git-dir,
@@ -4813,6 +4875,7 @@ parse_force_ops() {
                 # the update by itself, so it is a force signal with no flag.
                 for (p = 2; p <= np; p++) if (!posunk[p] && substr(pos[p], 1, 1) == "+") force = 1
                 if (!force) continue
+                if (FW_SUDO_UNDEC) { print FO_UNDEC SEP "@HEAD@"; continue }
                 # pos[1] is the remote; pos[2..np] are refspecs. Emit ONE line per
                 # positional refspec so a protected branch in ANY refspec position
                 # (not just the first) reaches the per-line check in the caller. A
@@ -4860,6 +4923,7 @@ parse_force_ops() {
                     if (rt == "") rt = T[j]
                 }
                 if (hard) {
+                    if (FW_SUDO_UNDEC) { print FO_UNDEC SEP "@HEAD@"; continue }
                     if (rt == "") rt = "HEAD"
                     print cpath SEP "@HEAD@" SEP rt SEP gdir SEP wtree
                 }
@@ -9373,6 +9437,7 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
     SUDO_UNDEC = 0
     SUDO_SHELL = 0
     SUDO_EDIT = 0
+    SUDO_LIST = 0
     SUDO_CWD_UNCERTAIN = 0
     SUDO_OPTION_MAY_TAKE_VALUE = 0
     sflag = "ABbEHkNnPS"
@@ -9416,6 +9481,11 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
                 if (eq > 0) SUDO_UNDEC = 1
                 w++; continue
             }
+            if (name == "--list" && !eq) {
+                # An unresolved earlier option may have consumed this flag.
+                if (!SUDO_UNDEC) SUDO_LIST = 1
+                w++; continue
+            }
             if (name == "--chdir" || name == "--chroot") SUDO_CWD_UNCERTAIN = 1
             if (eq > 0) {
                 val = substr(o, eq + 1)
@@ -9431,6 +9501,7 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
             for (j = 2; j <= n; j++) {
                 c = substr(o, j, 1)
                 if (index(sflag, c)) continue
+                if (c == "l") { if (!SUDO_UNDEC) SUDO_LIST = 1; continue }
                 if (c == "e") { SUDO_EDIT = 1; continue }
                 if (c == "s" || c == "i") { SUDO_UNDEC = SUDO_SHELL = 1; continue }
                 if (index(sarg, c)) break
@@ -13150,6 +13221,7 @@ extract_write_targets() {
             cmd_idx = 1
             sudo_undec = 0
             sudo_edit = 0
+            sudo_list = 0
             sudo_shell = 0
             sudo_cwd_uncertain = 0
             sudo_maybe_value = 0
@@ -13162,8 +13234,9 @@ extract_write_targets() {
                     if (SUDO_UNDEC) sudo_undec = 1
                     if (SUDO_SHELL) sudo_shell = 1
                     sudo_edit = SUDO_EDIT
+                    sudo_list = SUDO_LIST
                     sudo_maybe_value = SUDO_OPTION_MAY_TAKE_VALUE
-                    if (sudo_edit) break
+                    if (sudo_edit || sudo_list) break
                     before_assignments = w
                     while (w <= m) {
                         w = sudo_next_tok(toks, m, w, 1, stdin_redir, stdout_redir)
@@ -13180,9 +13253,9 @@ extract_write_targets() {
                 }
                 cmd_idx = w
             }
-            if (sudo_edit) {
+            if (!sudo_list && sudo_edit) {
                 emit_sudo_edit_targets(cmd_idx)
-            } else if (cmd_idx <= m) {
+            } else if (!sudo_list && cmd_idx <= m) {
                 cmd = (cmd_idx > 1) ? cmdword_static(toks[cmd_idx]) : toks[1]
                 cmd_dynamic = (cmd_idx > 1 && CMDW_UNKNOWN)
                 wrote_target = 0

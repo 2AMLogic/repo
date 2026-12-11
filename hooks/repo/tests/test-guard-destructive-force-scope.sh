@@ -1842,6 +1842,8 @@ assert_allow_env "#952 protected(feature): sudo --chdir printf treats git words 
     "REPO_GUARD_ENGINE=bash" "sudo --chdir=/tmp printf '%s\\n' git reset --hard" "$FORCE_PROT_FEATURE"
 assert_ask_env "#952 protected(feature): sudo -s git reset --hard fails closed" \
     "REPO_GUARD_ENGINE=bash" "sudo -s git reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
+assert_ask_env "#952 protected(feature): sudo -s Git force check skips shell redirections" \
+    "REPO_GUARD_ENGINE=bash" "sudo -s git < /dev/null reset --hard HEAD~1" "$FORCE_PROT_FEATURE"
 assert_ask_env "#952 protected(feature): sudo -s quoted git reset --hard fails closed" \
     "REPO_GUARD_ENGINE=bash" 'sudo -s "git reset --hard HEAD~1"' "$FORCE_PROT_FEATURE"
 assert_ask_env "#952 protected(feature): sudo -i git reset --hard fails closed" \
@@ -1858,6 +1860,19 @@ assert_ask_env "#952 protected(feature): sudo -u unquoted var git reset --hard f
     "REPO_GUARD_ENGINE=bash" 'sudo -u $U git reset --hard HEAD~1' "$FORCE_PROT_FEATURE"
 assert_allow_env "#952 protected(feature): sudo --bogus git status allows" \
     "REPO_GUARD_ENGINE=bash" "sudo --bogus git status" "$FORCE_PROT_FEATURE"
+
+for force_repo in "$FORCE_ALL_REPO" "$FORCE_PROT_FEATURE"; do
+    assert_allow_env "#952: unresolved sudo user keeps prompt text out of the force scan" \
+        "REPO_GUARD_ENGINE=bash" 'sudo -u "$RUN_AS" -p "reset --hard" id' "$force_repo"
+    assert_allow_env "#952: sudo shell mode keeps printf arguments out of the force scan" \
+        "REPO_GUARD_ENGINE=bash" 'sudo -s printf "%s\n" "git reset --hard"' "$force_repo"
+    assert_allow_env "#952: sudo shell mode keeps arguments after sh -c out of the force scan" \
+        "REPO_GUARD_ENGINE=bash" 'sudo -s sh -c "printf %s" sh "git reset --hard"' "$force_repo"
+    assert_allow_env "#952: sudo -l only queries policy for a Git force operation" \
+        "REPO_GUARD_ENGINE=bash" "sudo -l git reset --hard HEAD~1" "$force_repo"
+    assert_allow_env "#952: sudo --list only queries policy for a Git force operation" \
+        "REPO_GUARD_ENGINE=bash" "sudo --list -- git reset --hard HEAD~1" "$force_repo"
+done
 
 # Clean up force-scope temp repos.
 rm -rf "$FORCE_DETACHED_WT_REPO"
