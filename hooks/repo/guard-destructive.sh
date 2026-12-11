@@ -6338,8 +6338,11 @@ ALWAYS_BLOCK_PATTERNS=(
     # full raw command, including quoted/heredoc text, so a `gh repo delete`
     # that a shell would actually execute (leading, sudo-prefixed, or after a
     # separator) still denies (#3553).
-    '(^|[;&|[:space:]])gh repo delete'
-    '(^|[;&|[:space:]])gh repo archive'
+    # The words are separated by `[[:space:]]+`, not one literal blank, so a
+    # doubled blank or a tab between them (an ordinary typo the shell still
+    # runs) denies too (#1303).
+    '(^|[;&|[:space:]])gh[[:space:]]+repo[[:space:]]+delete'
+    '(^|[;&|[:space:]])gh[[:space:]]+repo[[:space:]]+archive'
 
     # Force push to main/master (various flag forms)
     'git push --force origin main'

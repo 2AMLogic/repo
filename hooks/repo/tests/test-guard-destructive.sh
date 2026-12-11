@@ -3027,6 +3027,31 @@ assert_deny "Regression: gh repo delete after && still denied" \
 assert_deny "Regression: sudo gh repo archive still denied" \
     "sudo gh repo archive acme/widgets"
 
+# A run of blanks or a tab between the words is still the same command to the
+# shell, so the catastrophic anchors must not need exactly one blank (#1303).
+assert_deny "#1303: gh repo delete with two blanks after gh" \
+    "gh  repo delete acme/widgets --yes"
+assert_deny "#1303: gh repo delete with two blanks after repo" \
+    "gh repo  delete acme/widgets --yes"
+assert_deny "#1303: gh repo delete with a tab after gh" \
+    $'gh\trepo delete acme/widgets'
+assert_deny "#1303: gh repo delete with a tab after repo" \
+    $'gh repo\tdelete acme/widgets'
+assert_deny "#1303: gh repo delete with three blanks after gh" \
+    "gh   repo delete acme/widgets"
+assert_deny "#1303: gh repo archive with two blanks after gh" \
+    "gh  repo archive acme/widgets"
+assert_deny "#1303: gh repo archive with two blanks after repo" \
+    "gh repo  archive acme/widgets"
+assert_deny "#1303: gh repo archive with tabs between every word" \
+    $'gh\trepo\tarchive acme/widgets'
+assert_deny "#1303: doubled-blank gh repo delete after && still denied" \
+    "cd /tmp && gh  repo delete acme/widgets --yes"
+assert_allow "#1303: doubled-blank gh repo delete as echo text stays data" \
+    'echo "run gh  repo delete acme/widgets later"'
+assert_allow "#1303: single-blank gh repo delete as echo text stays data" \
+    'echo "run gh repo delete acme/widgets later"'
+
 # Cloud infra destruction. `aws ec2 terminate-instances` is now a toggle-gated
 # ask, not a deny (#3593); the genuinely catastrophic aws forms still deny.
 assert_ask "Regression: aws ec2 terminate-instances now asks not denies (#3593)" \
