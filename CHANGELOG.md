@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.11 (2026-12-11)
+
+- **The bash guard's catastrophic tier now denies `gh repo delete` and `gh repo archive` when the words are separated by more than one blank, or by a tab (#1303).** The two `ALWAYS_BLOCK_PATTERNS` entries joined `gh`, `repo` and the verb with one literal blank, so `gh  repo delete o/r --yes`, `gh repo  delete o/r`, `gh<TAB>repo delete o/r` and the same shapes of `gh repo archive` were allowed although the shell runs each of them as the same command. Each separator is now `[[:space:]]+`. Nothing else changed: the command-position anchor and the data-sink handling are untouched, so `echo "run gh  repo delete o/r later"` still allows. The ask-tier anchors (`kubectl delete`, `sky down`, `git clean -fd` and so on) have the same one-blank shape and are left for a separate issue. 11 new rows in `test-guard-destructive.sh` (part 1); the 8 deny rows allowed against the unmodified hook.
+
 ## 0.29.10 (2026-12-10)
 
 - **Installer and resync now ship the shared reference guides (#1145).** `install.sh` and `resync-installed.sh` copy `skills/repo/references/*.md` into `.claude/skills/repo/references/` and `.agents/skills/repo/references/`, and the Codex legacy-references migration keeps them. Also restores the commit-before-tag step in `/repo:release`, independent `--prune`/`--ask` forwarding in `/repo:all`, the Dependabot-verified condition before removing Renovate in `/repo:deps`, and the `## Safety Rules` heading in the umbrella skill.
