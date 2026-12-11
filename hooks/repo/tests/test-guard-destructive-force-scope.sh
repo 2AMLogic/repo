@@ -17,7 +17,7 @@
 
 set -euo pipefail
 # shellcheck source=tests/hooks/lib/guard-destructive-harness.sh
-. "$(cd "$(dirname "$0")" && pwd)/lib/guard-destructive-harness.sh"
+. "$(CDPATH= cd "$(dirname "$0")" && pwd)/lib/guard-destructive-harness.sh"
 
 echo -e "${YELLOW}--- Force-op branch scope (guards.forceScope / LOOM_FORCE_SCOPE) (#3674) ---${NC}"
 # =========================================================================

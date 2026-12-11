@@ -40,7 +40,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 RESYNC_SRC="$REPO_ROOT/scripts/repo/resync-installed.sh"
 IGNORE_LIB="$REPO_ROOT/lib/resync-ignore.sh"
