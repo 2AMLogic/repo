@@ -12542,6 +12542,153 @@ if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; the
 fi
 echo ""
 
+# ---------------------------------------------------------------------------
+# repo#1175: standalone awk fragments in the guard stay apostrophe-free.
+#
+# guard-destructive.sh keeps its lexers in single-quoted awk programs. An
+# apostrophe anywhere inside one, even in an awk comment, ends the shell string
+# early and re-pairs every later quote in the file. `bash -n` still passes, so
+# only this source-level scan names the fragment and line at fault.
+#
+# Covered shape (all fragments below): an opener line holding exactly
+# NAME=' (nothing after the quote), interior lines, then a closer line holding
+# only a quote. Every interior line must be apostrophe-free.
+#
+# To cover a new fragment, confirm it has that shape and add its name to
+# _AWK_APOS_FRAGMENTS. Do not add fragments built by concatenation or with
+# quote splices (_INDEXMUT_AWK, _ML_QSPLIT_AWK, _MASKHEREDOC_AWK,
+# _PCM_LEX_AWK): the scanner reports their opener as not standalone.
+# ---------------------------------------------------------------------------
+_AWK_APOS_FRAGMENTS=(
+    _ESCAPE_AWK _HASLIVESUBST_AWK _QSPLIT_AWK _MKTEMP_REBIND_AWK
+    _SAMECMD_ORDER_AWK _CDEXPAND_AWK _CDQUOTE_AWK _CDWORD_AWK
+    _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK _MASKHEREDOC_UNQUOTED_AWK
+    _CMDWORD_AWK _SHELL_WORDS_AWK _SHELL_LEX_AWK _SH_WORDS_AWK
+)
+
+# awk_fragment_apostrophe_scan <source-file> <fragment-name>...
+# Prints one NAME:LINE: diagnostic per problem and returns 1 if any; silent and
+# 0 when every named fragment is present, closed and apostrophe-free. A named
+# assignment (listed or not) that begins before the open fragment's closer
+# means the closer is missing. This awk program is itself single-quoted, so it
+# must stay apostrophe-free too.
+awk_fragment_apostrophe_scan() {
+    local src="$1" out
+    shift
+    out=$(awk -v q="'" -v names="$*" '
+        BEGIN {
+            n = split(names, want, " ")
+            for (i = 1; i <= n; i++) listed[want[i]] = 1
+        }
+        match($0, /^[[:space:]]*(local[[:space:]]+|readonly[[:space:]]+)?_[A-Z0-9_]+_AWK=/) {
+            head = substr($0, RSTART, RLENGTH)
+            sub(/^[[:space:]]*(local[[:space:]]+|readonly[[:space:]]+)?/, "", head)
+            sub(/=$/, "", head)
+            if (cur != "") {
+                print cur ":" start ": no closing delimiter before " head " at line " NR
+                cur = ""
+            }
+            if (head in listed) {
+                seen[head] = 1
+                if ($0 ~ ("^" head "=" q "[[:space:]]*$")) {
+                    cur = head
+                    start = NR
+                } else {
+                    print head ":" NR ": opener is not a standalone " head "=<quote> line"
+                }
+            }
+            next
+        }
+        cur != "" {
+            if ($0 ~ ("^[[:space:]]*" q "[[:space:]]*$")) cur = ""
+            else if (index($0, q)) print cur ":" NR ": apostrophe inside the single-quoted awk program"
+        }
+        END {
+            if (cur != "") print cur ":" start ": no closing delimiter before end of file"
+            for (i = 1; i <= n; i++)
+                if (!(want[i] in seen)) print want[i] ": assignment not found (expected a line " want[i] "=<quote> on its own)"
+        }
+    ' "$src")
+    [[ -z "$out" ]] && return 0
+    printf '%s\n' "$out"
+    return 1
+}
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$GUARD" "${_AWK_APOS_FRAGMENTS[@]}") || _ap_rc=$?
+gi_assert "#1175: ${#_AWK_APOS_FRAGMENTS[@]} standalone awk fragments in guard-destructive.sh are apostrophe-free" \
+    "$_ap_rc" "$_ap_out"
+
+# Scanner self-checks on disposable fixtures (one failure mode each).
+_AP_DIR=$(mktemp -d)
+cat >"$_AP_DIR/clean" <<'FX'
+_FX_ONE_AWK='
+# a clean comment
+BEGIN { x = 1 }
+ '
+_FX_TWO_AWK='
+BEGIN { y = 2 }
+'
+FX
+cat >"$_AP_DIR/apostrophe" <<'FX'
+_FX_ONE_AWK='
+# an apostrophe in a comment
+# it's the culprit
+BEGIN { x = 1 }
+'
+_FX_TWO_AWK='
+BEGIN { y = 2 }
+'
+FX
+cat >"$_AP_DIR/missing" <<'FX'
+_FX_ONE_AWK='
+BEGIN { x = 1 }
+'
+FX
+cat >"$_AP_DIR/unclosed-then-next" <<'FX'
+_FX_ONE_AWK='
+BEGIN { x = 1 }
+_FX_TWO_AWK='
+BEGIN { y = 2 }
+'
+FX
+cat >"$_AP_DIR/unclosed-eof" <<'FX'
+_FX_ONE_AWK='
+BEGIN { x = 1 }
+FX
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/clean" _FX_ONE_AWK _FX_TWO_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -eq 0 && -z "$_ap_out" ]] && _ap_ok=0
+gi_assert "#1175 scanner: clean fixture passes silently" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/apostrophe" _FX_ONE_AWK _FX_TWO_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -ne 0 && "$_ap_out" == "_FX_ONE_AWK:3: apostrophe"* && "$_ap_out" != *$'\n'* ]] && _ap_ok=0
+gi_assert "#1175 scanner: apostrophe in an awk comment names the fragment and line" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/missing" _FX_ONE_AWK _FX_TWO_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -ne 0 && "$_ap_out" == "_FX_TWO_AWK: assignment not found"* ]] && _ap_ok=0
+gi_assert "#1175 scanner: a missing listed assignment is named" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/unclosed-then-next" _FX_ONE_AWK _FX_TWO_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -ne 0 && "$_ap_out" == "_FX_ONE_AWK:1: no closing delimiter before _FX_TWO_AWK at line 3" ]] && _ap_ok=0
+gi_assert "#1175 scanner: an unclosed fragment is reported against itself, not the next one" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/unclosed-eof" _FX_ONE_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -ne 0 && "$_ap_out" == "_FX_ONE_AWK:1: no closing delimiter before end of file" ]] && _ap_ok=0
+gi_assert "#1175 scanner: an unclosed final fragment is reported at end of file" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+rm -rf "$_AP_DIR"
+echo ""
+
 }
 
 case "$GD_PART" in
