@@ -12558,26 +12558,14 @@ extract_write_targets() {
             scan_write_buffer(q_text[q_head], q_cwd[q_head], q_level[q_head])
         }
     }
-    function scan_write_buffer(text, cwd, level,
-                               saved_cwd, saved_cond, saved_listcd, saved_carry, saved_opaque,
-                               cur_buf, qbuf, out_buf, wbuf, gbuf, lbuf, hbuf, heads, nh, k, hw, HM,
-                               ps_before, ps_owned, has_ps, raw_segs, seg_ps, n_raw, ri, tmp,
-                               n, i, segs, wsegs, gsegs, lsegs, SK, shell_depth, group_first,
-                               outer_segments, head_state, head_functions, key,
-                               shell_cwd, shell_cond, shell_listcd, shell_carry, shell_opaque,
-                               shell_state, shell_control, shell_return, control_depth, may_return,
-                               binding_optional, binding_detached, after, call_functions, call_cwd,
-                               call_env_prefix, function_may_change, pend_unknown) {
-        saved_cwd = curcwd
-        saved_cond = FL_COND
-        saved_listcd = FL_LISTCD
-        saved_carry = FL_CARRY
-        saved_opaque = FL_OPQ
-        cur_buf = write_scopes(text)
-        curcwd = cwd
-        FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+    # Prepare the parallel segment views in caller-owned arrays before scanning.
+    # BSD awk counts both declared parameters and supplied arguments against a
+    # 50-slot limit, so keep temporary lexer state out of the recursive call.
+    function prepare_write_buffer(text, views, seg_ps,
+                                  qbuf, out_buf, wbuf, gbuf, lbuf, hbuf, heads, nh, k, hw, HM,
+                                  ps_before, ps_owned, has_ps, raw_segs, n_raw, ri, tmp, pid, first_head) {
         ps_before = q_tail
-        out_buf = extract_proc_subst(cur_buf, ps_owned)
+        out_buf = extract_proc_subst(text, ps_owned)
         has_ps = (q_tail > ps_before)
         # repo#1108: a line continuation inside an output redirection is
         # replaced by its same-line spelling before any text path below reads
@@ -12694,7 +12682,8 @@ extract_write_targets() {
         gbuf = mask_gt(wbuf)
         lbuf = mask_lt(wbuf)
         nh = split(hbuf, heads, HSEP)
-        if (nh > 1) outer_segments = split(qbuf, segs, "\n")
+        first_head = 0
+        if (nh > 1) first_head = split(qbuf, raw_segs, "\n") + 1
         for (k = 2; k <= nh; k++) {
             hw = mask_ws(heads[k])
             HM = sprintf("%c", 5) "H"   # substitution head: own subshell
@@ -12703,10 +12692,33 @@ extract_write_targets() {
             gbuf = gbuf "\n" HM mask_gt(hw)
             lbuf = lbuf "\n" HM mask_lt(hw)
         }
-        n = split(qbuf, segs, "\n")
-        nw = split(wbuf, wsegs, "\n")
-        ng = split(gbuf, gsegs, "\n")
-        nlt = split(lbuf, lsegs, "\n")
+        views["text"] = qbuf
+        views["words"] = wbuf
+        views["gt"] = gbuf
+        views["lt"] = lbuf
+        return first_head
+    }
+    function scan_write_buffer(text, cwd, level,
+                               saved_cwd, saved_cond, saved_listcd, saved_carry, saved_opaque,
+                               views, seg_ps, first_head, n, i, segs, wsegs, gsegs, lsegs, SK,
+                               shell_depth, group_first, head_state, head_functions, key,
+                               shell_cwd, shell_cond, shell_listcd, shell_carry, shell_opaque,
+                               shell_state, shell_control, shell_return, control_depth, may_return,
+                               binding_optional, binding_detached, after, call_functions, call_cwd,
+                               call_env_prefix, function_may_change, pend_unknown) {
+        saved_cwd = curcwd
+        saved_cond = FL_COND
+        saved_listcd = FL_LISTCD
+        saved_carry = FL_CARRY
+        saved_opaque = FL_OPQ
+        text = write_scopes(text)
+        curcwd = cwd
+        FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+        first_head = prepare_write_buffer(text, views, seg_ps)
+        n = split(views["text"], segs, "\n")
+        split(views["words"], wsegs, "\n")
+        split(views["gt"], gsegs, "\n")
+        split(views["lt"], lsegs, "\n")
         # repo#601: peel the separator-kind markers off all four parallel
         # views (same length by construction, so they stay aligned).
         for (i = 1; i <= n; i++) {
@@ -12716,12 +12728,12 @@ extract_write_targets() {
             lsegs[i] = flow_unmark(lsegs[i])
         }
         for (i = 1; i <= n; i++) {
-            if (nh > 1 && i <= outer_segments + 1) {
+            if (i <= first_head) {
                 # Appended substitution heads have no source position. Keep
                 # the bindings they could have inherited before a replacement.
                 for (key in FN)
                     head_functions[key] = function_alternatives(head_functions[key], FN[key])
-                if (i > outer_segments) {
+                if (i == first_head) {
                     head_state = ++binding_id
                     save_bindings(head_state)
                     for (key in head_functions) FN[key] = head_functions[key]
