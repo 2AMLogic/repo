@@ -251,6 +251,69 @@ record_suite() {
     [[ "$3" =~ ^[0-9]+$ ]] && SUITE_FAIL_SUM=$((SUITE_FAIL_SUM + $3))
 }
 
+# gd4_aggregate_suite <name> <path> <note> <task-index>...
+#
+# Folds the parts of the sharded guard suite (test-guard-destructive.sh) into
+# ONE breakdown row: task status and raw output are read from
+# $RUN_TMP/task-<t>.{rc,out}, the Passed/Failed/Skipped counts are parsed and
+# summed, PASS/FAIL are advanced, and record_suite is called. A MISSING part
+# discards the partial totals and records the "not found" row instead. Kept as
+# a function so commands/repo/tests/test-run-sh-failure-output.sh can drive
+# this exact code with fixture task files (#1276) -- there is no copy to drift.
+gd4_aggregate_suite() {
+    local name="$1" path="$2" note="$3"
+    shift 3
+    local gd_pass_sum=0 gd_fail_sum=0 gd_skip_sum=0 gd_missing=0
+    local gd_parts_label="" gd_note t part rc out p_pass p_fail p_skip
+    for t in "$@"; do
+        part="${T_PART[$t]}"
+        [[ -n "$gd_parts_label" ]] && gd_parts_label="${gd_parts_label},"
+        gd_parts_label="${gd_parts_label}${part}"
+        rc="$(cat "$RUN_TMP/task-${t}.rc" 2>/dev/null || echo 1)"
+        if [[ "$rc" == "MISSING" ]]; then
+            gd_missing=1
+            break
+        fi
+        out="$(cat "$RUN_TMP/task-${t}.out" 2>/dev/null || true)"
+        p_pass="$(suite_count Passed "$out")"
+        p_fail="$(suite_count Failed "$out")"
+        if ! [[ "$p_pass" =~ ^[0-9]+$ && "$p_fail" =~ ^[0-9]+$ ]]; then
+            p_pass=0
+            p_fail=1
+            printf '  FAIL %-52s -> part %s: no parseable summary (exit %s); output tail follows\n' \
+                "$name" "$part" "$rc"
+            strip_ansi "$out" | tail -30 | sed 's/^/    /'
+        elif [[ "$rc" -ne 0 || "$p_fail" -ne 0 ]]; then
+            [[ "$p_fail" -eq 0 ]] && p_fail=1
+            printf '  FAIL %-52s -> part %s: %s pass, %s fail (exit %s); failures follow\n' \
+                "$name" "$part" "$p_pass" "$p_fail" "$rc"
+            print_failures "$out"
+        fi
+        gd_pass_sum=$((gd_pass_sum + p_pass))
+        gd_fail_sum=$((gd_fail_sum + p_fail))
+        # A part that prints no "Skipped:" line contributes 0 (#1260).
+        p_skip="$(suite_count Skipped "$out")"
+        [[ "$p_skip" =~ ^[0-9]+$ ]] && gd_skip_sum=$((gd_skip_sum + p_skip))
+    done
+    if [[ "$gd_missing" -eq 1 ]]; then
+        FAIL=$((FAIL + 1))
+        record_suite "$name" 0 1 "not found"
+        printf '  FAIL %-52s -> not found at %s\n' "$name" "$path"
+    else
+        if [[ "$gd_fail_sum" -eq 0 ]]; then
+            printf '  ok   %-52s -> %s cases pass\n' "$name" "$gd_pass_sum"
+        fi
+        PASS=$((PASS + gd_pass_sum))
+        FAIL=$((FAIL + gd_fail_sum))
+        gd_note="$note"
+        [[ "$SHARD_TOTAL" -gt 1 ]] && gd_note="$note (parts $gd_parts_label)"
+        # Same suffix the generic per-suite path appends; note only, so the
+        # pass/fail columns and the breakdown self-check are untouched.
+        [[ "$gd_skip_sum" -gt 0 ]] && gd_note+=" — $gd_skip_sum skipped"
+        record_suite "$name" "$gd_pass_sum" "$gd_fail_sum" "$gd_note"
+    fi
+}
+
 echo "guard-destructive.sh test suite (jobs=$JOBS, shard=$SHARD_IDX/$SHARD_TOTAL)"
 echo "==============================="
 
@@ -886,58 +949,7 @@ while [[ "$s" -lt "$NSUITES" ]]; do
     echo "$hdr"
 
     if [[ "$kind" == "gd4" ]]; then
-        gd_pass_sum=0
-        gd_fail_sum=0
-        gd_skip_sum=0
-        gd_missing=0
-        gd_parts_label=""
-        for t in "${suite_tasks[@]}"; do
-            part="${T_PART[$t]}"
-            [[ -n "$gd_parts_label" ]] && gd_parts_label="${gd_parts_label},"
-            gd_parts_label="${gd_parts_label}${part}"
-            rc="$(cat "$RUN_TMP/task-${t}.rc" 2>/dev/null || echo 1)"
-            if [[ "$rc" == "MISSING" ]]; then
-                gd_missing=1
-                break
-            fi
-            out="$(cat "$RUN_TMP/task-${t}.out" 2>/dev/null || true)"
-            p_pass="$(suite_count Passed "$out")"
-            p_fail="$(suite_count Failed "$out")"
-            if ! [[ "$p_pass" =~ ^[0-9]+$ && "$p_fail" =~ ^[0-9]+$ ]]; then
-                p_pass=0
-                p_fail=1
-                printf '  FAIL %-52s -> part %s: no parseable summary (exit %s); output tail follows\n' \
-                    "$name" "$part" "$rc"
-                strip_ansi "$out" | tail -30 | sed 's/^/    /'
-            elif [[ "$rc" -ne 0 || "$p_fail" -ne 0 ]]; then
-                [[ "$p_fail" -eq 0 ]] && p_fail=1
-                printf '  FAIL %-52s -> part %s: %s pass, %s fail (exit %s); failures follow\n' \
-                    "$name" "$part" "$p_pass" "$p_fail" "$rc"
-                print_failures "$out"
-            fi
-            gd_pass_sum=$((gd_pass_sum + p_pass))
-            gd_fail_sum=$((gd_fail_sum + p_fail))
-            # A part that prints no "Skipped:" line contributes 0 (#1260).
-            p_skip="$(suite_count Skipped "$out")"
-            [[ "$p_skip" =~ ^[0-9]+$ ]] && gd_skip_sum=$((gd_skip_sum + p_skip))
-        done
-        if [[ "$gd_missing" -eq 1 ]]; then
-            FAIL=$((FAIL + 1))
-            record_suite "$name" 0 1 "not found"
-            printf '  FAIL %-52s -> not found at %s\n' "$name" "$path"
-        else
-            if [[ "$gd_fail_sum" -eq 0 ]]; then
-                printf '  ok   %-52s -> %s cases pass\n' "$name" "$gd_pass_sum"
-            fi
-            PASS=$((PASS + gd_pass_sum))
-            FAIL=$((FAIL + gd_fail_sum))
-            gd_note="$note"
-            [[ "$SHARD_TOTAL" -gt 1 ]] && gd_note="$note (parts $gd_parts_label)"
-            # Same suffix the generic per-suite path appends; note only, so the
-            # pass/fail columns and the breakdown self-check are untouched.
-            [[ "$gd_skip_sum" -gt 0 ]] && gd_note+=" — $gd_skip_sum skipped"
-            record_suite "$name" "$gd_pass_sum" "$gd_fail_sum" "$gd_note"
-        fi
+        gd4_aggregate_suite "$name" "$path" "$note" "${suite_tasks[@]}"
         s=$((s + 1))
         continue
     fi
