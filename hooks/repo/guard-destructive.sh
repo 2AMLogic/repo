@@ -12490,23 +12490,43 @@ extract_write_targets() {
         delete binding_size[state]
         delete binding_vars[state]
     }
-    # A single literal builtin with simple arguments and redirections leaves
-    # the caller cwd and bindings intact. Other bodies can change the caller,
-    # so retain the existing unknown-cwd fallback after their invocation.
-    function function_preserves_cwd(id,   body, plain, command, words, kinds, format) {
+    function function_preserves_cwd(ids, depth, checked,   bodies, n, j, id) {
+        if (depth > 32) return 0
+        n = split(ids, bodies, " ")
+        for (j = 1; j <= n; j++) {
+            id = bodies[j] + 0
+            if (id <= 1) return 0
+            if (!(id in checked)) {
+                # A cycle cannot prove that the caller state is preserved.
+                checked[id] = 0
+                checked[id] = body_preserves_cwd(id, depth, checked)
+            }
+            if (!checked[id]) return 0
+        }
+        return n > 0
+    }
+    # A single known command with simple arguments and redirections can
+    # preserve the caller cwd and bindings, including through delegation.
+    function body_preserves_cwd(id, depth, checked,   body, plain, command, words, kinds, format, pass) {
         if (f_subshell[id]) return 1
         body = f_text[id]
         sub(/^[ \t\n]+/, "", body)
         sub(/;?[ \t\n]*$/, "", body)
-        # A positional read such as "$1" only supplies an argument. Any other
-        # expansion can assign a variable or run a command.
+        # Positional and special parameters only supply argument text. Mask
+        # their simple reads, then read-only modifiers with literal operands
+        # or already-masked nested reads. Leave assignments, arithmetic,
+        # substitutions and complex quoting for the conservative check.
         plain = body
-        gsub(/\$([0-9]|\{[0-9]\})/, "", plain)
+        gsub(/\$[0-9@*#?$!-]|\$\{#?([0-9]+|[@*#?$!-])\}/, "x", plain)
+        for (pass = 0; pass < 32; pass++) {
+            if (!gsub(/\$\{([0-9]+|[@*#?$!-])(:?[-+?]|##?|%%?|\/\/?|\^\^?|,,?)[^{}$\\\047";&|()<>\n]*\}/,
+                      "x", plain)) break
+        }
         if (plain ~ /[;&|()$\n]/ || index(body, BQ)) return 0
         if (body ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return 0  # fd allocation can set a variable
         command = body
         sub(/[ \t<>].*$/, "", command)
-        if (command in FN) return 0
+        if (command in FN) return function_preserves_cwd(FN[command], depth + 1, checked)
         if (command == "printf") {
             # Only literal output formats preserve bindings. Both -v and
             # the %n conversion can assign a shell variable.
@@ -12889,7 +12909,6 @@ extract_write_targets() {
             }
             if (call_name in FN) {
                 call_functions = FN[call_name]
-                n_calls = split(call_functions, call_ids, " ")
                 # Assignment prefixes apply to the body after the call opens
                 # its redirections. Earlier bindings cannot prove its paths.
                 call_env_prefix = (skip_assign_words(cmdseg) > 1)
@@ -12899,10 +12918,7 @@ extract_write_targets() {
                 after = flow_next_kind(SK, i, n)
                 binding_detached = (kb == "H" || after == "P" || after == "B")
                 if (call_env_prefix || gsegs[i] ~ />/ || lsegs[i] ~ /</) binding_optional = 1
-                cdk = ""
-                for (ci = 1; ci <= n_calls; ci++) {
-                    if (!function_preserves_cwd(call_ids[ci])) cdk = "unknown"
-                }
+                cdk = function_preserves_cwd(call_functions, level + 1) ? "" : "unknown"
                 function_may_change = (cdk == "unknown")
             } else if (CDW_DYNAMIC || call_name ~ /^(eval|source|\.|trap)$/) {
                 for (name in FN) {

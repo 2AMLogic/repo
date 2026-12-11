@@ -11691,15 +11691,28 @@ assert_deny_tag_target '#1054: a function write uses the protected caller direct
     "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
 assert_allow '#1054: two calls from the same managed worktree are allowed' \
     "$_F1054; write_note; write_note" "$WTC1054_WT"
+assert_allow '#1054: repeated calls to a delegating helper keep the caller directory' \
+    "$_F1054; log_note() { write_note; }; log_note; log_note" "$WTC1054_WT"
+assert_allow '#1054: repeated calls through a chain of helpers keep the caller directory' \
+    "$_F1054; log_note() { write_note; }; report() { log_note; }; report; report" "$WTC1054_WT"
+assert_allow '#1054: a delegate keeps the caller directory when every possible body preserves it' \
+    "$_F1054; if true; then write_note() { echo hi > note.log; }; fi; log_note() { write_note; }; log_note; log_note" \
+    "$WTC1054_WT"
+assert_deny_tag '#1054: a delegate keeps caller state uncertain when a possible body changes it' \
+    "$_F1054; if true; then write_note() { cd /tmp; }; fi; log_note() { write_note; }; log_note; : > note.log" \
+    "$WTC1054_WT" "$_U1054"
 for _cmd1054 in 'printf hello' "printf '%s' hello" pwd; do
     assert_allow "#1054: repeated calls to a function using $_cmd1054 keep the caller directory" \
         "write_note() { $_cmd1054 > note.log; }; write_note; write_note" "$WTC1054_WT"
 done
-unset _cmd1054
-for _cmd1054 in 'printf "%s" "$1"' 'echo "$1"' 'echo $1'; do
-    assert_allow "#1054: repeated calls to a helper using ${_cmd1054%% *} with a positional argument keep the caller directory" \
-        "write_note() { $_cmd1054 > note.log; }; write_note hello; write_note hello" "$WTC1054_WT"
+for _cmd1054 in 'printf "%s" "$1"' 'echo "$1"' 'echo $1' \
+    'echo "$@"' 'echo "$*"' 'echo $@' 'echo "$#"' 'echo "$-"' 'echo "${10}"' \
+    'echo "${1:-x}"' 'echo "${1:-${2:-x}}"' 'echo "${1//a/b}"' \
+    'printf "%s" "$@"' 'printf "%s\n" "$@"'; do
+    assert_allow "#1054: repeated calls to a helper using $_cmd1054 keep the caller directory" \
+        "write_note() { $_cmd1054 > note.log; }; write_note a; write_note b" "$WTC1054_WT"
 done
+unset _cmd1054
 assert_deny_tag '#1054: a non-positional expansion keeps caller state uncertain' \
     'write_note() { echo ${x:=1} > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
 for _kw1054 in 'if true; then : > note.log; fi' 'for i in 1; do : > note.log; done' \
@@ -11712,8 +11725,12 @@ for _kw1054 in 'if true; then : > note.log; fi' 'for i in 1; do : > note.log; do
         "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
 done
 unset _kw1054
-assert_deny_tag '#1054: a shadowed output builtin keeps caller state uncertain' \
-    'pwd() { :; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_allow '#1054: a shadowed output builtin can preserve the caller directory' \
+    'pwd() { :; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT"
+assert_deny_tag '#1054: a shadowed output builtin that changes cwd keeps caller state uncertain' \
+    'pwd() { cd /tmp; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: an expanded printf format keeps caller state uncertain' \
+    'write_note() { printf "$@" > note.log; }; write_note hello; write_note hello' "$WTC1054_WT" "$_U1054"
 assert_deny_tag '#1054: printf assigning a variable keeps caller state uncertain' \
     'write_note() { printf -v result hello > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
 assert_deny_tag '#1054: printf storing the output count keeps caller state uncertain' \
