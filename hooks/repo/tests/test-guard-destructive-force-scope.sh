@@ -16,8 +16,12 @@
 # Usage: ./tests/hooks/test-guard-destructive-force-scope.sh
 
 set -euo pipefail
+
+# Only cases that explicitly set CDPATH should exercise search-path lookup (repo#1307).
+unset CDPATH
+
 # shellcheck source=tests/hooks/lib/guard-destructive-harness.sh
-. "$(cd "$(dirname "$0")" && pwd)/lib/guard-destructive-harness.sh"
+. "$(CDPATH= cd "$(dirname "$0")" && pwd)/lib/guard-destructive-harness.sh"
 
 echo -e "${YELLOW}--- Force-op branch scope (guards.forceScope / LOOM_FORCE_SCOPE) (#3674) ---${NC}"
 # =========================================================================

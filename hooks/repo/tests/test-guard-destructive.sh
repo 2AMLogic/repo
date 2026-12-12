@@ -48,7 +48,7 @@ case "$GD_PART" in
         ;;
 esac
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 GUARD="$REPO_ROOT/hooks/repo/guard-destructive.sh"
 
@@ -122,6 +122,9 @@ unset CARGO_TARGET_DIR
 # shellcheck source=../../../commands/repo/tests/lib/git-fixture.sh
 . "$REPO_ROOT/commands/repo/tests/lib/git-fixture.sh"
 git_fixture_scrub_env
+
+# Only cases that explicitly set CDPATH should exercise search-path lookup (repo#1307).
+unset CDPATH
 
 PASS=0
 FAIL=0
@@ -5311,8 +5314,14 @@ for _c597 in "$WTC_MAIN" "$WTC_WT"; do
         'D=$(mktemp -d /tmp/p.XXXX) && cd $D && echo hi > $OLDPWD/out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): export binding status is not mktemp's" \
         'export D=$(mktemp -d /tmp/p.XXXX) && cd $D && echo hi > out.log' "$_c597"
-    assert_deny "write-confinement (#597, cwd=$_w597): binding inside a subshell group" \
-        '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' "$_c597"
+    if [[ "$_c597" == "$WTC_WT" ]]; then
+        assert_allow 'write-confinement (#597): a child binding leaves the worktree parent in effect' \
+            '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' "$_c597"
+    else
+        assert_deny_tag 'write-confinement (#597): a child binding leaves the protected parent in effect' \
+            '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' \
+            "$_c597" 'worktree-write-confinement'
+    fi
     assert_deny "write-confinement (#597, cwd=$_w597): quoted cd \"\$D\" in a ; chain (empty D stays put)" \
         'D=$(mktemp -d /tmp/p.XXXX); cd "$D"; echo hi > out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): sourced script after cd \$D" \
@@ -5749,8 +5758,6 @@ for _c601 in "$WTC_MAIN" "$WTC_WT"; do
         'cd /tmp && true; echo hi > out.log' "$_c601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): cd /tmp && true || redirect" \
         'cd /tmp && true || echo hi > out.log' "$_c601" "$_U601"
-    assert_deny_tag "write-confinement (#601, cwd=$_w601): multi-line function body then redirect" \
-        "f() {${_NL601}cd /tmp${_NL601}}${_NL601}echo hi > out.log" "$_c601" "$_U601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): cd inside a multi-line case arm then redirect" \
         "case x in${_NL601}x)${_NL601}cd /tmp${_NL601};;${_NL601}esac${_NL601}echo hi > out.log" "$_c601" "$_U601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): an absolute cd inside a later case arm cannot clear unknown" \
@@ -11758,6 +11765,147 @@ assert_deny_tag_target() {
     fi
 }
 
+# The commands in the #1054 fixture are passed to the hook as text.
+read -r WTC1054_MAIN WTC1054_WT <<< "$(make_wt_confinement_repo)"
+_T1054=worktree-write-confinement
+_U1054=worktree-write-confinement-unknown-cwd
+_S1054='( true; cd /tmp; : > child.log ); : > parent.log'
+_F1054='write_note() { : > note.log; }'
+assert_deny_tag_target '#1054: a subshell restores the protected parent' \
+    "$_S1054" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow '#1054: a subshell restores the managed-worktree parent' \
+    "$_S1054" "$WTC1054_WT"
+assert_allow '#1054: a child ending in the primary checkout leaves the worktree parent in effect' \
+    "( :; cd '$WTC1054_MAIN' ); : > parent.log" "$WTC1054_WT"
+assert_deny_tag '#1054: a child directory change does not resolve an unknown parent directory' \
+    'pushd /tmp; ( :; cd /tmp ); : > parent.log' "$WTC1054_WT" "$_U1054"
+assert_deny_tag_target '#1054: nested subshells restore the immediate parent' \
+    '( :; cd /tmp; ( :; cd / ); : > inner.log ); : > parent.log' \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow '#1054: a function definition performs no body write' \
+    "$_F1054" "$WTC1054_MAIN"
+for _body1054 in $'{\n    : > note.log\n}' $'(\n    : > note.log\n)'; do
+    _def1054=$'function write_note\n'"$_body1054"
+    assert_allow "#1054: a multiline definition with ${_body1054:0:1} stays dormant" \
+        "$_def1054" "$WTC1054_MAIN"
+    assert_deny_tag_target "#1054: a multiline definition with ${_body1054:0:1} runs at invocation" \
+        "$_def1054; cd '$WTC1054_MAIN' && write_note" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+done
+unset _body1054 _def1054
+assert_allow '#1054: blank and comment lines can separate a header from its body' \
+    $'function write_note # header\n\n  # body follows\n  { : > note.log; }' "$WTC1054_MAIN"
+assert_allow '#1054: a dormant function does not change the current directory' \
+    $'f() {\ncd /tmp\n}\n: > note.log' "$WTC1054_WT"
+assert_deny_tag_target '#1054: a dormant function leaves the protected directory in effect' \
+    $'f() {\ncd /tmp\n}\n: > note.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a function write uses the protected caller directory' \
+    "cd /tmp && $_F1054 && cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: two calls from the same managed worktree are allowed' \
+    "$_F1054; write_note; write_note" "$WTC1054_WT"
+assert_allow '#1054: repeated calls to a delegating helper keep the caller directory' \
+    "$_F1054; log_note() { write_note; }; log_note; log_note" "$WTC1054_WT"
+assert_allow '#1054: repeated calls through a chain of helpers keep the caller directory' \
+    "$_F1054; log_note() { write_note; }; report() { log_note; }; report; report" "$WTC1054_WT"
+assert_allow '#1054: a delegate keeps the caller directory when every possible body preserves it' \
+    "$_F1054; if true; then write_note() { echo hi > note.log; }; fi; log_note() { write_note; }; log_note; log_note" \
+    "$WTC1054_WT"
+assert_deny_tag '#1054: a delegate keeps caller state uncertain when a possible body changes it' \
+    "$_F1054; if true; then write_note() { cd /tmp; }; fi; log_note() { write_note; }; log_note; : > note.log" \
+    "$WTC1054_WT" "$_U1054"
+for _cmd1054 in 'printf hello' "printf '%s' hello" pwd; do
+    assert_allow "#1054: repeated calls to a function using $_cmd1054 keep the caller directory" \
+        "write_note() { $_cmd1054 > note.log; }; write_note; write_note" "$WTC1054_WT"
+done
+for _cmd1054 in 'printf "%s" "$1"' 'echo "$1"' 'echo $1' \
+    'echo "$@"' 'echo "$*"' 'echo $@' 'echo "$#"' 'echo "$-"' 'echo "${10}"' \
+    'echo "${1:-x}"' 'echo "${1:-${2:-x}}"' 'echo "${1//a/b}"' \
+    'printf "%s" "$@"' 'printf "%s\n" "$@"'; do
+    assert_allow "#1054: repeated calls to a helper using $_cmd1054 keep the caller directory" \
+        "write_note() { $_cmd1054 > note.log; }; write_note a; write_note b" "$WTC1054_WT"
+done
+unset _cmd1054
+assert_deny_tag '#1054: a non-positional expansion keeps caller state uncertain' \
+    'write_note() { echo ${x:=1} > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+for _kw1054 in 'if true; then : > note.log; fi' 'for i in 1; do : > note.log; done' \
+    'while true; do : > note.log; done' 'until false; do : > note.log; done' \
+    'select i in a; do : > note.log; done'; do
+    assert_allow "#1054: a definition with body '${_kw1054%% *}' stays dormant" \
+        "write_note() $_kw1054" "$WTC1054_MAIN"
+    assert_deny_tag_target "#1054: a '${_kw1054%% *}' body runs at invocation in the caller directory" \
+        "write_note() $_kw1054; cd '$WTC1054_MAIN' && write_note" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+done
+unset _kw1054
+assert_allow '#1054: a shadowed output builtin can preserve the caller directory' \
+    'pwd() { :; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT"
+assert_deny_tag '#1054: a shadowed output builtin that changes cwd keeps caller state uncertain' \
+    'pwd() { cd /tmp; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: an expanded printf format keeps caller state uncertain' \
+    'write_note() { printf "$@" > note.log; }; write_note hello; write_note hello' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: printf assigning a variable keeps caller state uncertain' \
+    'write_note() { printf -v result hello > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: printf storing the output count keeps caller state uncertain' \
+    'write_note() { printf %n result > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_allow '#1054: definition and invocation from a worktree is allowed' \
+    "$_F1054; write_note" "$WTC1054_WT"
+assert_deny_tag '#1054: a function called from an unresolved directory fails closed' \
+    "$_F1054; cd \"\$TARGET_DIR\" && write_note" "$WTC1054_WT" "$_U1054"
+assert_deny_tag_target '#1054: a safe invocation cannot determine a later invocation' \
+    "$_F1054; write_note; cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a function called inside a subshell uses the child directory' \
+    "$_F1054; ( :; cd '$WTC1054_MAIN' && write_note )" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: a function called in a safe child does not write into the parent' \
+    "$_F1054; ( :; cd '$WTC1054_WT' && write_note )" "$WTC1054_MAIN"
+assert_deny_tag_target '#1054: a definition inside a subshell uses the call directory' \
+    "( :; cd /tmp && $_F1054 && cd '$WTC1054_MAIN' && write_note )" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a subshell output redirection uses the parent directory' \
+    '( :; cd /tmp ) > parent.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_deny_tag_target '#1054: a function definition redirection opens at invocation' \
+    "write_note() { :; } > note.log; cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: a dormant function does not open its definition redirection' \
+    'write_note() { :; } > note.log' "$WTC1054_MAIN"
+assert_allow '#1054: an unconditional definition replaces the previous body' \
+    "$_F1054; write_note() { :; }; write_note" "$WTC1054_MAIN"
+assert_allow '#1054: an ordinary function can replace a binding in its caller' \
+    "$_F1054; setup() { write_note() { :; }; }; setup; write_note" "$WTC1054_MAIN"
+assert_deny_tag_target '#1054: a short-circuited definition preserves the previous body' \
+    "$_F1054; false && write_note() { :; }; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a conditional definition preserves the previous body' \
+    "$_F1054; if false; then write_note() { :; }; fi; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a subshell function cannot replace a binding in its caller' \
+    "$_F1054; setup() ( write_note() { :; }; ); setup; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag '#1054: a brace group still leaves a directory change in the caller' \
+    "{ :; cd '$WTC1054_MAIN'; }; : > note.log" "$WTC1054_WT" "$_U1054"
+# A write-scan awk that cannot run must deny, not leave the hook silent.
+_SHIM1054=$(mktemp -d)
+REAL_AWK1054=$(command -v awk)
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in startcwd=*) exit 2;; esac; done\nexec "%s" "$@"\n' \
+    "$REAL_AWK1054" > "$_SHIM1054/awk"
+chmod +x "$_SHIM1054/awk"
+TOTAL=$((TOTAL + 1))
+_OUT1054=$(make_input ": > note.log" "$WTC1054_WT" | PATH="$_SHIM1054:$PATH" "$GUARD" 2>&1) || true
+if [[ "$(jq -r '.hookSpecificOutput.permissionDecision // ""' <<< "$_OUT1054" 2>/dev/null)" == deny ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1054: a failed write-scan awk fails closed"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1054: a failed write-scan awk fails closed"
+    echo -e "       Got: '$_OUT1054'"
+fi
+rm -rf "$_SHIM1054"
+unset _SHIM1054 REAL_AWK1054 _OUT1054
+rm -rf "$WTC1054_MAIN"
+unset WTC1054_MAIN WTC1054_WT _T1054 _U1054 _S1054 _F1054
+
 # ---- (a) The reported reproduction rows (issue #944): every inner write
 # ---- idiom denies with worktree-write-confinement naming the exact path.
 assert_deny_tag_target "#944: 'cat <(cp /tmp/src.txt <main>/evil.sh)' denies naming real path" \
@@ -12650,6 +12798,153 @@ git -C "$WTC1023_MAIN" worktree remove --force "$WTC1023_WT" >/dev/null 2>&1 || 
 if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; then
     rm -rf "$WTC1023_MAIN"
 fi
+echo ""
+
+# ---------------------------------------------------------------------------
+# repo#1175: standalone awk fragments in the guard stay apostrophe-free.
+#
+# guard-destructive.sh keeps its lexers in single-quoted awk programs. An
+# apostrophe anywhere inside one, even in an awk comment, ends the shell string
+# early and re-pairs every later quote in the file. `bash -n` still passes, so
+# only this source-level scan names the fragment and line at fault.
+#
+# Covered shape (all fragments below): an opener line holding exactly
+# NAME=' (nothing after the quote), interior lines, then a closer line holding
+# only a quote. Every interior line must be apostrophe-free.
+#
+# To cover a new fragment, confirm it has that shape and add its name to
+# _AWK_APOS_FRAGMENTS. Do not add fragments built by concatenation or with
+# quote splices (_INDEXMUT_AWK, _ML_QSPLIT_AWK, _MASKHEREDOC_AWK,
+# _PCM_LEX_AWK): the scanner reports their opener as not standalone.
+# ---------------------------------------------------------------------------
+_AWK_APOS_FRAGMENTS=(
+    _ESCAPE_AWK _HASLIVESUBST_AWK _QSPLIT_AWK _MKTEMP_REBIND_AWK
+    _SAMECMD_ORDER_AWK _CDEXPAND_AWK _CDQUOTE_AWK _CDWORD_AWK
+    _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK _MASKHEREDOC_UNQUOTED_AWK
+    _CMDWORD_AWK _SHELL_WORDS_AWK _SHELL_LEX_AWK _SH_WORDS_AWK
+)
+
+# awk_fragment_apostrophe_scan <source-file> <fragment-name>...
+# Prints one NAME:LINE: diagnostic per problem and returns 1 if any; silent and
+# 0 when every named fragment is present, closed and apostrophe-free. A named
+# assignment (listed or not) that begins before the open fragment's closer
+# means the closer is missing. This awk program is itself single-quoted, so it
+# must stay apostrophe-free too.
+awk_fragment_apostrophe_scan() {
+    local src="$1" out
+    shift
+    out=$(awk -v q="'" -v names="$*" '
+        BEGIN {
+            n = split(names, want, " ")
+            for (i = 1; i <= n; i++) listed[want[i]] = 1
+        }
+        match($0, /^[[:space:]]*(local[[:space:]]+|readonly[[:space:]]+)?_[A-Z0-9_]+_AWK=/) {
+            head = substr($0, RSTART, RLENGTH)
+            sub(/^[[:space:]]*(local[[:space:]]+|readonly[[:space:]]+)?/, "", head)
+            sub(/=$/, "", head)
+            if (cur != "") {
+                print cur ":" start ": no closing delimiter before " head " at line " NR
+                cur = ""
+            }
+            if (head in listed) {
+                seen[head] = 1
+                if ($0 ~ ("^" head "=" q "[[:space:]]*$")) {
+                    cur = head
+                    start = NR
+                } else {
+                    print head ":" NR ": opener is not a standalone " head "=<quote> line"
+                }
+            }
+            next
+        }
+        cur != "" {
+            if ($0 ~ ("^[[:space:]]*" q "[[:space:]]*$")) cur = ""
+            else if (index($0, q)) print cur ":" NR ": apostrophe inside the single-quoted awk program"
+        }
+        END {
+            if (cur != "") print cur ":" start ": no closing delimiter before end of file"
+            for (i = 1; i <= n; i++)
+                if (!(want[i] in seen)) print want[i] ": assignment not found (expected a line " want[i] "=<quote> on its own)"
+        }
+    ' "$src")
+    [[ -z "$out" ]] && return 0
+    printf '%s\n' "$out"
+    return 1
+}
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$GUARD" "${_AWK_APOS_FRAGMENTS[@]}") || _ap_rc=$?
+gi_assert "#1175: ${#_AWK_APOS_FRAGMENTS[@]} standalone awk fragments in guard-destructive.sh are apostrophe-free" \
+    "$_ap_rc" "$_ap_out"
+
+# Scanner self-checks on disposable fixtures (one failure mode each).
+_AP_DIR=$(mktemp -d)
+cat >"$_AP_DIR/clean" <<'FX'
+_FX_ONE_AWK='
+# a clean comment
+BEGIN { x = 1 }
+ '
+_FX_TWO_AWK='
+BEGIN { y = 2 }
+'
+FX
+cat >"$_AP_DIR/apostrophe" <<'FX'
+_FX_ONE_AWK='
+# an apostrophe in a comment
+# it's the culprit
+BEGIN { x = 1 }
+'
+_FX_TWO_AWK='
+BEGIN { y = 2 }
+'
+FX
+cat >"$_AP_DIR/missing" <<'FX'
+_FX_ONE_AWK='
+BEGIN { x = 1 }
+'
+FX
+cat >"$_AP_DIR/unclosed-then-next" <<'FX'
+_FX_ONE_AWK='
+BEGIN { x = 1 }
+_FX_TWO_AWK='
+BEGIN { y = 2 }
+'
+FX
+cat >"$_AP_DIR/unclosed-eof" <<'FX'
+_FX_ONE_AWK='
+BEGIN { x = 1 }
+FX
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/clean" _FX_ONE_AWK _FX_TWO_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -eq 0 && -z "$_ap_out" ]] && _ap_ok=0
+gi_assert "#1175 scanner: clean fixture passes silently" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/apostrophe" _FX_ONE_AWK _FX_TWO_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -ne 0 && "$_ap_out" == "_FX_ONE_AWK:3: apostrophe"* && "$_ap_out" != *$'\n'* ]] && _ap_ok=0
+gi_assert "#1175 scanner: apostrophe in an awk comment names the fragment and line" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/missing" _FX_ONE_AWK _FX_TWO_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -ne 0 && "$_ap_out" == "_FX_TWO_AWK: assignment not found"* ]] && _ap_ok=0
+gi_assert "#1175 scanner: a missing listed assignment is named" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/unclosed-then-next" _FX_ONE_AWK _FX_TWO_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -ne 0 && "$_ap_out" == "_FX_ONE_AWK:1: no closing delimiter before _FX_TWO_AWK at line 3" ]] && _ap_ok=0
+gi_assert "#1175 scanner: an unclosed fragment is reported against itself, not the next one" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+_ap_rc=0; _ap_out=$(awk_fragment_apostrophe_scan "$_AP_DIR/unclosed-eof" _FX_ONE_AWK) || _ap_rc=$?
+_ap_ok=1
+[[ "$_ap_rc" -ne 0 && "$_ap_out" == "_FX_ONE_AWK:1: no closing delimiter before end of file" ]] && _ap_ok=0
+gi_assert "#1175 scanner: an unclosed final fragment is reported at end of file" \
+    "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
+
+rm -rf "$_AP_DIR"
 echo ""
 
 }

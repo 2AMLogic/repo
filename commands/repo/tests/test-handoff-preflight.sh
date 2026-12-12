@@ -109,7 +109,7 @@
 
 set -uo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+REPO_ROOT="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/git-fixture.sh"
 git_fixture_scrub_env

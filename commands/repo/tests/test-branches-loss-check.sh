@@ -40,7 +40,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BRANCHES_MD="$REPO_ROOT/commands/repo/branches.md"
 RESET_MD="$REPO_ROOT/commands/repo/reset.md"
