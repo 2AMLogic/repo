@@ -12388,7 +12388,7 @@ extract_write_targets() {
             if (j in stdin_redir || j in stdout_redir) continue
             word = toks[j]
             if (word == "") continue
-            count = expand_brace_operand(word, words, 64)
+            count = expand_brace_operand(word, words, MAX_BRACE_ARGS)
             if (count < 0) {
                 # Exceeding the argument work bound leaves the syntax
                 # unclassified. It does not establish a destination count.
@@ -12416,11 +12416,19 @@ extract_write_targets() {
         word = write_args[j]
         return index(word, "-") && word !~ /^[A-Za-z0-9_.\/~]/
     }
+    function write_option(word,   literal) {
+        if (!index(word, "-") || !(index(word, SQ) || index(word, DQ) || index(word, "\\"))) return word
+        literal = cmdword_static(word)
+        # The parser can pass these literal bytes through even for an attached
+        # directory value. Other spellings keep their original quoting.
+        return literal ~ /^-[-A-Za-z0-9_.\/=+]+$/ ? literal : word
+    }
     function tee_targets(n,   j, word, dd) {
         for (j = 1; j <= n; j++) {
             word = write_args[j]
             if (!dd) {
                 if (may_hide_write_option(j)) check_brace_scan(arg_scan[j])
+                word = write_option(word)
                 if (word == "--") { dd = 1; continue }
                 if (word ~ /^-./) continue
             }
@@ -12440,6 +12448,7 @@ extract_write_targets() {
             after_i = 0
             if (!dd) {
                 if (may_hide_write_option(j)) check_brace_scan(arg_scan[j])
+                arg = write_option(arg)
                 if (arg == "--") { dd = 1; continue }
                 # The first e/f in a cluster consumes the script. The first
                 # i consumes any attached backup suffix.
@@ -12476,7 +12485,10 @@ extract_write_targets() {
                 " target-directory suffix "
         for (j = 1; j <= n; j++) {
             t = write_args[j]
-            if (!dd && may_hide_write_option(j)) check_brace_scan(arg_scan[j])
+            if (!dd) {
+                if (may_hide_write_option(j)) check_brace_scan(arg_scan[j])
+                t = write_option(t)
+            }
             if (!dd && t == "--") { dd = 1; continue }
             if (!dd && t ~ /^--[^=]+$/) {
                 name = substr(t, 3)
@@ -12815,6 +12827,7 @@ extract_write_targets() {
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
         MAX_TARGETS = 20
         MAX_BRACE = 8
+        MAX_BRACE_ARGS = 64
         emitted_targets = 0
         curcwd = startcwd
         UNK = unknown_cwd()

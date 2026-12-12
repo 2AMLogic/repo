@@ -6937,6 +6937,7 @@ while IFS='|' read -r _opt1034_cmd _opt1034_explicit _opt1034_grouped; do
 done <<'EOF'
 tee|-a /tmp/dest|{-a,/tmp/dest}
 tee|-a -- -dest|{-a,--,-dest}
+tee|"-a" "--" -dest|{"-a","--",-dest}
 touch -r|/tmp/ref -c /tmp/dest|{/tmp/ref,-c,/tmp/dest}
 touch --reference|/tmp/ref -c /tmp/dest|{/tmp/ref,-c,/tmp/dest}
 touch -r|/tmp/ref -d now /tmp/dest|{/tmp/ref,-d,now,/tmp/dest}
@@ -6950,6 +6951,7 @@ sed -i.bak -e|p -n /tmp/dest|{p,-n,/tmp/dest}
 sed -i.bak --expression|p -- -dest|{p,--,-dest}
 sed -i.bak|p -n /tmp/dest|{p,-n,/tmp/dest}
 sed|p -i.bak /tmp/dest|{p,-i.bak,/tmp/dest}
+sed|p "-i.bak" /tmp/dest|{p,"-i.bak",/tmp/dest}
 EOF
 assert_allow "#1034: tee allows eight destinations grouped with options and an option terminator" \
     'tee {-a,--,/tmp/s1,/tmp/s2,/tmp/s3,/tmp/s4,/tmp/s5,/tmp/s6,/tmp/s7,/tmp/s8}' "$WTC_WT"
