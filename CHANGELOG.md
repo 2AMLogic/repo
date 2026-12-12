@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.13 (2026-12-12)
+
 - **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
 
 ## 0.29.12 (2026-12-11)
