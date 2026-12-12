@@ -545,6 +545,11 @@ add_suite "test-early-sync-switch.sh" \
     "bash" 15 "early sync-and-switch gate" \
     "-- early sync-and-switch eligibility (delegated suite) --"
 
+add_suite "test-antigravity-discovery.sh" \
+    "$REPO_TOP/commands/repo/tests/test-antigravity-discovery.sh" \
+    "bash" 2 "Antigravity worktree and command discovery" \
+    "-- Antigravity worktree and command discovery (delegated suite) --"
+
 add_suite "test-tidy-keep-tiers.sh" \
     "$REPO_TOP/commands/repo/tests/test-tidy-keep-tiers.sh" \
     "bash" 3 "tidy KEEP sub-cases" \
