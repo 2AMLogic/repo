@@ -1784,6 +1784,65 @@ run_resync "$LAY_TGT" --source "$LAY_SRC"
 assert_not_contains "after install.sh the next resync is silent about layout" "$RS_OUT" "Layout version differs"
 assert_eq "after install.sh the source layout stays stamped" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
 
+# Make the metadata reader fail for one installed file, even when tests run as root.
+LAY_READ_BIN="$SCRATCH/lay-read-bin"
+mkdir -p "$LAY_READ_BIN"
+LAY_READER="$(command -v jq || command -v sed)"
+export LAY_READER
+cat >"$LAY_READ_BIN/${LAY_READER##*/}" <<'EOF'
+#!/bin/sh
+for arg do
+    [ "$arg" != "${UNREADABLE_META:-}" ] || exit 1
+    case "$arg" in
+        "${PARTIAL_READ_DIR:-}"/.install-metadata.*.*) "$LAY_READER" "$@"; exit 1 ;;
+    esac
+done
+exec "$LAY_READER" "$@"
+EOF
+chmod +x "$LAY_READ_BIN/${LAY_READER##*/}"
+echo "9.9.10" >"$LAY_SRC/VERSION"
+for surface in .claude .agents; do
+    lay_read_tgt="$SCRATCH/lay-read-${surface#.}"
+    cp -R "$LAY_TGT" "$lay_read_tgt"
+    rel="$surface/skills/repo/install-metadata.json"
+    sibling=.claude
+    [[ "$surface" == .claude ]] && sibling=.agents
+    # Only the unreadable copy is behind. Its sibling cannot supply its layout.
+    old_meta="$SCRATCH/old-${surface#.}.json"
+    sed "s/\"layout_version\": $SRC_LAYOUT/\"layout_version\": $OLD_LAYOUT/" "$LAY_TGT/$rel" >"$old_meta"
+    cp "$old_meta" "$lay_read_tgt/$rel"
+    UNREADABLE_META="$lay_read_tgt/$rel" PATH="$LAY_READ_BIN:$PATH" run_resync "$lay_read_tgt" --source "$LAY_SRC"
+    assert_eq "unreadable $surface layout: content resync exits 0" 0 "$RS_RC"
+    assert_contains "unreadable $surface layout: warns for the skipped file" "$RS_OUT" \
+        "Could not determine layout_version for $rel"
+    cmp -s "$old_meta" "$lay_read_tgt/$rel"
+    assert_eq "unreadable $surface layout: installed bytes preserved" 0 "$?"
+    assert_contains "unreadable $surface layout: readable sibling refreshed" \
+        "$(cat "$lay_read_tgt/$sibling/skills/repo/install-metadata.json")" '"version": "9.9.10"'
+    run_resync "$lay_read_tgt" --source "$LAY_SRC"
+    assert_contains "readable again: warns about the original $surface layout" "$RS_OUT" \
+        "Layout version differs ($rel records $OLD_LAYOUT,"
+    assert_eq "readable again: old $surface layout retained" "$OLD_LAYOUT" "$(layout_of "$lay_read_tgt/$rel")"
+done
+
+# A readable legacy Codex stamp can borrow the Claude layout only when it is known.
+legacy_tgt="$SCRATCH/lay-legacy"
+cp -R "$LAY_TGT" "$legacy_tgt"
+legacy_claude="$legacy_tgt/.claude/skills/repo/install-metadata.json"
+legacy_codex="$legacy_tgt/.agents/skills/repo/install-metadata.json"
+cp "$SCRATCH/old-claude.json" "$legacy_claude"
+sed '/"layout_version":/d' "$LAY_CODEX_META" >"$legacy_codex"
+cp "$legacy_codex" "$SCRATCH/legacy-codex.json"
+UNREADABLE_META="$legacy_claude" PATH="$LAY_READ_BIN:$PATH" run_resync "$legacy_tgt" --source "$LAY_SRC"
+cmp -s "$SCRATCH/legacy-codex.json" "$legacy_codex"
+assert_eq "legacy Codex stamp waits for a readable Claude layout" 0 "$?"
+# A parser can emit the expected number before reporting a failed staged read.
+PARTIAL_READ_DIR="${legacy_codex%/*}" PATH="$LAY_READ_BIN:$PATH" run_resync "$legacy_tgt" --source "$LAY_SRC"
+cmp -s "$SCRATCH/legacy-codex.json" "$legacy_codex"
+assert_eq "failed staged verification preserves the installed bytes" 0 "$?"
+run_resync "$legacy_tgt" --source "$LAY_SRC"
+assert_eq "legacy Codex stamp inherits the readable Claude layout" "$OLD_LAYOUT" "$(layout_of "$legacy_codex")"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "========================================="

@@ -194,7 +194,7 @@ json_bool() {  # <file> <key> -> true|false, or empty
 }
 
 json_number() {  # <file> <key> -> numeric value, or empty
-  [[ -f "$1" ]] || return 0
+  [[ -f "$1" ]] || return 1
   if have_jq; then
     jq -r --arg k "$2" 'if (.[$k]? | type) == "number" then (.[$k] | tostring) else empty end' "$1" 2>/dev/null
   else
@@ -570,22 +570,26 @@ if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKIL
 fi
 
 # A partial reinstall can leave the managed copies at different layouts.
-# Warn for each mismatch and pass its recorded value to the metadata writer.
-layout_to_preserve() {
-  local metadata="$1" layout
-  layout="$(json_number "$metadata" layout_version)"
-  layout="${layout:-${2:-}}"  # A legacy Codex copy can predate the layout field.
-  [[ -n "$layout" && "$layout" != "$REPO_SKILLS_LAYOUT_VERSION" ]] || return 0
-  warn "Layout version differs (${metadata#"$TARGET"/} records $layout, source $REPO_SKILLS_LAYOUT_VERSION)."
-  warn "A resync only refreshes file contents. Re-run '$SOURCE_ROOT/install.sh $TARGET' to pick up"
-  warn "moved destinations or changed wiring. The recorded layout_version is intentionally left at $layout."
+# Use the legacy fallback only if the metadata was read and had no layout.
+layout_for_stamp() {
+  local metadata="$1" legacy_layout="$2" layout
+  if ! layout="$(json_number "$metadata" layout_version)" || [[ -z "${layout:-$legacy_layout}" ]]; then
+    warn "Could not determine layout_version for ${metadata#"$TARGET"/} — version stamp skipped"
+    return 1
+  fi
+  layout="${layout:-$legacy_layout}"
+  if [[ "$layout" != "$REPO_SKILLS_LAYOUT_VERSION" ]]; then
+    warn "Layout version differs (${metadata#"$TARGET"/} records $layout, source $REPO_SKILLS_LAYOUT_VERSION)."
+    warn "A resync only refreshes file contents. Re-run '$SOURCE_ROOT/install.sh $TARGET' to pick up"
+    warn "moved destinations or changed wiring. The recorded layout_version is intentionally left at $layout."
+  fi
   printf '%s\n' "$layout"
 }
 
-CLAUDE_LAYOUT_TO_KEEP="$(layout_to_preserve "$METADATA")"
-CODEX_LAYOUT_TO_KEEP=""
+CLAUDE_LAYOUT="$(layout_for_stamp "$METADATA" "$REPO_SKILLS_LAYOUT_VERSION")" || CLAUDE_LAYOUT=""
+CODEX_LAYOUT=""
 if [[ -n "$CODEX_ROOT" && -f "$CODEX_ROOT/install-metadata.json" ]]; then
-  CODEX_LAYOUT_TO_KEEP="$(layout_to_preserve "$CODEX_ROOT/install-metadata.json" "$CLAUDE_LAYOUT_TO_KEEP")"
+  CODEX_LAYOUT="$(layout_for_stamp "$CODEX_ROOT/install-metadata.json" "$CLAUDE_LAYOUT")" || CODEX_LAYOUT=""
 fi
 
 # Deferred self-update: this script is one of the files it refreshes, so it goes
@@ -1025,10 +1029,11 @@ policy_kept() {
 # line to <layout> (repo#1306). Done here, on the staged copy, so the installer's
 # own emitter in lib/metadata.sh is untouched. Portable: no `sed -i`.
 keep_layout() {
-  local staged="$1" layout="$2" tmp
+  local staged="$1" layout="$2" tmp staged_layout
   tmp="$(mktemp "$staged.XXXXXX")" || return 1
   if sed "s/^\\( *\"layout_version\": \\)[0-9][0-9]*/\\1$layout/" "$staged" >"$tmp" &&
-     [[ "$(json_number "$tmp" layout_version)" == "$layout" ]] &&
+     staged_layout="$(json_number "$tmp" layout_version)" &&
+     [[ "$staged_layout" == "$layout" ]] &&
      mv -f "$tmp" "$staged"; then
     return 0
   fi
@@ -1036,7 +1041,7 @@ keep_layout() {
   return 1
 }
 
-stamp_metadata() {  # <installed metadata path> <layout to preserve, or empty>
+stamp_metadata() {  # <installed metadata path> <known layout>
   local dest="$1" layout="$2" tmp rel
   rel="${dest#"$TARGET"/}"
   tmp="$(mktemp "${dest%/*}/.install-metadata.XXXXXX")" || { warn "Could not stage $rel — version stamp skipped"; return; }
@@ -1045,7 +1050,7 @@ stamp_metadata() {  # <installed metadata path> <layout to preserve, or empty>
     warn "Could not write staged $rel — version stamp skipped"
     return
   fi
-  if [[ -n "$layout" ]] && ! keep_layout "$tmp" "$layout"; then
+  if [[ "$layout" != "$REPO_SKILLS_LAYOUT_VERSION" ]] && ! keep_layout "$tmp" "$layout"; then
     rm -f "$tmp"
     warn "Could not preserve layout_version in $rel — version stamp skipped"
     return
@@ -1072,9 +1077,9 @@ stamp_sidecar() {
 CHANGED=$((N_CREATED + N_UPDATED + N_RETIRED + N_REMOVED + N_RETIRED_COMMANDS))
 
 if [[ "$DRY_RUN" != true && "$N_FAILED" -eq 0 ]]; then
-  stamp_metadata "$METADATA" "$CLAUDE_LAYOUT_TO_KEEP"
-  if [[ -n "$CODEX_ROOT" && -f "$CODEX_ROOT/install-metadata.json" ]]; then
-    stamp_metadata "$CODEX_ROOT/install-metadata.json" "$CODEX_LAYOUT_TO_KEEP"
+  [[ -n "$CLAUDE_LAYOUT" ]] && stamp_metadata "$METADATA" "$CLAUDE_LAYOUT"
+  if [[ -n "$CODEX_LAYOUT" && -f "$CODEX_ROOT/install-metadata.json" ]]; then
+    stamp_metadata "$CODEX_ROOT/install-metadata.json" "$CODEX_LAYOUT"
   fi
   stamp_sidecar
 fi
