@@ -921,10 +921,9 @@ linked_write_claude_md_block() {
     echo "$MARKER_BEGIN"
     echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) installed in **linked"
     echo "mode** — general repository hygiene and environment commands invoked as \`/repo:<command>\`."
-    echo "\`.claude/commands/repo\`, \`.claude/skills/repo\` and \`.agents/skills/repo\` are committed symlinks"
-    echo "into the \`$LINK_CHANNEL\` channel of this machine's link root, so the version in force is"
-    echo "whatever that channel points at and nothing here changes per release. Run \`/repo:help\` for"
-    echo "the command list. Managed by \`install.sh --link\` — edit outside the markers only."
+    echo "The \`.claude/commands/repo\` symlink points into the \`$LINK_CHANNEL\` channel of this"
+    echo "machine's link root. The active channel determines the installed version."
+    echo "Run \`/repo:help\` for the command list. Managed by \`install.sh --link\` — edit outside the markers only."
     echo "$MARKER_END"
   } >"$block_file"
   if [[ -f "$claude_md" ]] && grep -qF "$MARKER_BEGIN" "$claude_md"; then
@@ -945,16 +944,16 @@ linked_write_claude_md_block() {
   return 0
 }
 
-# linked_write_agents_md_block — the AGENTS.md twin of the CLAUDE.md pointer,
-# stating NO version (L8). Same conditions as copy mode's manage_agents_md_block:
-# only an existing regular file that is not CLAUDE.md, and not when the Codex
-# surface is hidden by .gitignore.
+# Check the link itself. Git cannot resolve a pathspec inside a symlink.
+linked_agents_pointer_visible() {
+  [[ -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] &&
+    ! git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL" 2>/dev/null
+}
+
 linked_write_agents_md_block() {
   local agents_md="$TARGET/AGENTS.md" block_file
-  [[ "$CODEX" == true ]] || return 0
-  [[ -f "$agents_md" && ! -L "$agents_md" ]] || return 0
-  [[ ! "$TARGET/CLAUDE.md" -ef "$agents_md" ]] || return 0
-  if git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+  if ! linked_agents_pointer_visible; then
+    clear_agents_md_block
     return 0
   fi
   block_file="$(mktemp)"
@@ -1053,7 +1052,7 @@ linked_apply() {
     success "Wrote .repo/install-metadata.json (mode: linked, channel: $LINK_CHANNEL, min_version: $LINKED_MIN_VERSION)"
   fi
 
-  if git -C "$TARGET" check-ignore -q .claude/commands/repo/help.md 2>/dev/null; then
+  if git -C "$TARGET" check-ignore -q .claude/commands/repo 2>/dev/null; then
     warning "Install destination (.claude/commands) is gitignored in $TARGET; skipping the CLAUDE.md"
     warning "pointer block (a committed pointer to uncommitted links is not what you want). The"
     warning "/repo:* commands still work in-session."
@@ -1063,6 +1062,7 @@ linked_apply() {
   if [[ "$CODEX" == true ]]; then
     # Antigravity: apply the same resolved guard policy to the owned
     # .agents/hooks.json entries (adds, or drops on --no-guard / deferral).
+    remove_agents_local_ignore "$TARGET"
     merge_agents_hooks_json true "$agy_guard" \
       "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
       "$(linked_cmd agy:SessionStart "the session-start handoff hook")"
@@ -1164,15 +1164,18 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
       echo "  (switching copy → linked: removes the copied .claude/commands/repo/, .claude/skills/repo/, $CODEX_SKILL_REL/ and the managed $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ directories and their copy-mode settings.json entries; moves config.json and logs/ to .repo/)"
     fi
-    if git -C "$TARGET" check-ignore -q .claude/commands/repo/help.md 2>/dev/null; then
+    if git -C "$TARGET" check-ignore -q .claude/commands/repo 2>/dev/null; then
       echo "  $TARGET/CLAUDE.md (pointer skipped — install destination is gitignored)"
     else
       echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block; states no version)"
     fi
     if [[ "$CODEX" == true ]]; then
+      remove_agents_local_ignore "$TARGET" true
       echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$GUARD_POLICY" != disabled ]] && echo " + repo-skills-guard unless another guard is wired" || echo "; drop repo-skills-guard"); idempotent)"
-      if [[ -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" ]]; then
+      if linked_agents_pointer_visible; then
         echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block; states no version)"
+      else
+        clear_agents_md_block
       fi
     else
       clear_agents_wiring
@@ -1431,8 +1434,8 @@ merge_agents_hooks_json() {
   fi
 }
 
-clear_agents_wiring() {
-  local hooks_json="$TARGET/.agents/hooks.json" agents_md="$TARGET/AGENTS.md"
+clear_agents_hooks() {
+  local hooks_json="$TARGET/.agents/hooks.json"
   if [[ -f "$hooks_json" ]] &&
      jq -e 'type == "object" and (has("repo-skills-guard") or has("repo-skills-handoff"))' \
        "$hooks_json" >/dev/null 2>&1; then
@@ -1442,6 +1445,56 @@ clear_agents_wiring() {
       merge_agents_hooks_json false false
     fi
   fi
+}
+
+# Antigravity has one workspace hooks file. Only add machine-local commands
+# to an ignored file, or protect a new file before writing any commands to it.
+prepare_local_agents_hooks() {
+  local hooks="$TARGET/.agents/hooks.json" ignore="$TARGET/.agents/.gitignore"
+  git -C "$TARGET" check-ignore -q .agents/hooks.json 2>/dev/null && return 0
+
+  # Preserve a shared config (including untracked consumer entries) and any
+  # existing .agents/.gitignore. Only create our private pair on unused paths.
+  [[ ! -L "$TARGET/.agents" && ! -L "$ignore" && ! -L "$hooks" ]] || return 1
+  [[ -z "$(git -C "$TARGET" ls-files -- .agents/hooks.json .agents/.gitignore 2>/dev/null)" ]] || return 1
+  if [[ -e "$ignore" ]]; then
+    # Outside a Git worktree, check-ignore cannot recognize a previous install.
+    [[ -f "$ignore" ]] && cmp -s "$ignore" <(agents_local_ignore_contents)
+    return
+  fi
+  if [[ -e "$hooks" ]]; then
+    agents_hooks_only_owned "$hooks" || return 1
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "  $ignore (keep Repo Skills hooks local)"
+  else
+    mkdir -p "$TARGET/.agents" || return 1
+    (set -o noclobber; agents_local_ignore_contents > "$ignore")
+  fi
+}
+
+configure_copy_agents_hooks() {
+  local guard="$1" hooks="$TARGET/.agents/hooks.json"
+  local -a scripts=("$AGY_BRIDGE_INSTALL_REL" "$SESSIONSTART_HOOK_INSTALL_REL")
+  if [[ "$guard" == true ]]; then scripts+=("$HOOK_INSTALL_REL"); fi
+  if [[ "$DEV" == true ]] || git -C "$TARGET" check-ignore -- "${scripts[@]}" >/dev/null 2>&1; then
+    if ! prepare_local_agents_hooks; then
+      warning "Skipping local Antigravity hooks in shareable .agents/hooks.json. To share the hooks, use a copy install with trackable hook scripts. For private hooks, Git must ignore .agents/hooks.json."
+      clear_agents_hooks
+      return 0
+    fi
+  else
+    remove_agents_local_ignore "$TARGET" "$DRY_RUN"
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "  $hooks (merge repo-skills-handoff$([[ "$guard" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
+  else
+    merge_agents_hooks_json true "$guard"
+  fi
+}
+
+clear_agents_md_block() {
+  local agents_md="$TARGET/AGENTS.md"
   if [[ -f "$agents_md" && ! -L "$agents_md" && ! "$TARGET/CLAUDE.md" -ef "$agents_md" ]] &&
      grep -qF "$MARKER_BEGIN" "$agents_md"; then
     if [[ "$DRY_RUN" == true ]]; then
@@ -1453,6 +1506,12 @@ clear_agents_wiring() {
       warning "Could not safely remove the REPO-SKILLS block from $agents_md: $CLAUDE_MD_BLOCK_ERROR"
     fi
   fi
+}
+
+clear_agents_wiring() {
+  clear_agents_hooks
+  remove_agents_local_ignore "$TARGET" "$DRY_RUN"
+  clear_agents_md_block
 }
 
 write_markdown_marker_block() {  # <md-file> <label> <block-file>
@@ -1715,7 +1774,7 @@ if [[ "$DRY_RUN" == true ]]; then
     # re-derive it here with the same predicate (policy, then coexistence).
     _dry_guard=true
     if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then _dry_guard=false; fi
-    echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$_dry_guard" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
+    configure_copy_agents_hooks "$_dry_guard"
     codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
   fi
   if [[ "$CODEX_MANAGED" != true ]]; then
@@ -2420,7 +2479,7 @@ else
     >"$CODEX_SKILL_DIR/install-metadata.json"
   success "Wrote $CODEX_SKILL_REL/install-metadata.json"
 
-  merge_agents_hooks_json true "$GUARD_HOOK_INSTALLED"
+  configure_copy_agents_hooks "$GUARD_HOOK_INSTALLED"
   CODEX_HINT=" In Antigravity CLI (\`agy\`) invoke \`/repo-help\`; in Codex CLI use \`\$repo-help\` (or \`/skills\`)."
 fi
 if [[ "$CODEX_INSTALLED" != true ]]; then

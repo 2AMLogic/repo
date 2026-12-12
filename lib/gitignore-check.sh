@@ -107,3 +107,29 @@ warn_gitignored_payload() {
   "$emit" "absolute filesystem paths) would commit it instead of fixing anything."
   return 0
 }
+
+# A fresh machine-local Antigravity install can keep both files out of Git
+# without adding a repository-wide ignore rule for teammates.
+agents_local_ignore_contents() {
+  printf '%s\n' '# Repo Skills machine-local Antigravity hooks' '/hooks.json' '/.gitignore'
+}
+
+agents_hooks_only_owned() {
+  jq -se 'length == 1 and (.[0] | type == "object" and length > 0 and
+          (del(.["repo-skills-handoff", "repo-skills-guard"]) == {}))' "$1" >/dev/null 2>&1
+}
+
+remove_agents_local_ignore() {
+  local target="$1" hooks="$1/.agents/hooks.json" ignore="$1/.agents/.gitignore"
+  [[ -f "$ignore" && ! -L "$ignore" ]] && cmp -s "$ignore" <(agents_local_ignore_contents) || return 0
+  # A consumer may have added private hooks since installation. Keep them private.
+  if [[ -e "$hooks" ]] && ! agents_hooks_only_owned "$hooks"; then
+    return 0
+  fi
+  git -C "$target" ls-files --error-unmatch -- .agents/.gitignore >/dev/null 2>&1 && return 0
+  if [[ "${2:-false}" == true ]]; then
+    echo "  $ignore (remove Repo Skills' local hook ignore rules)"
+  else
+    rm -f -- "$ignore"
+  fi
+}

@@ -289,6 +289,71 @@ else
 fi
 assert_file "--dev wires .agents/hooks.json" "$T_DEV/.agents/hooks.json"
 
+# Stage exactly what a teammate would receive, then inspect a fresh clone.
+clone_visible_files() {
+    local target="$1"
+    git -C "$target" add -A &&
+        git -C "$target" -c user.name=Test -c user.email=test@example.com \
+            -c commit.gpgsign=false commit -qm install &&
+        git clone -q "$target" "${2:-$target-clone}"
+}
+
+for mode in dev ignored-copy; do
+    args=()
+    if [[ "$mode" == dev ]]; then
+        private="$T_DEV"
+        args=(--dev)
+    else
+        private="$(new_target agy-ignored-copy)"
+        printf '/.claude/\n' > "$private/.gitignore"
+        install_into "$private" >/dev/null
+    fi
+    assert_eq "$mode wires both hooks locally" true \
+        "$(jq 'has("repo-skills-handoff") and has("repo-skills-guard")' "$private/.agents/hooks.json")"
+    clone_visible_files "$private" || exit 1
+    assert_absent "$mode clone has no machine-local hook configuration" "$private-clone/.agents/hooks.json"
+    assert_absent "$mode clone has no machine-local bridge" "$private-clone/.claude/skills/repo/hooks/guard-agy-bridge.sh"
+
+    shared="$(new_target "agy-tracked-$mode")"
+    mkdir -p "$shared/.agents"
+    printf '%s\n' '{"mine":{"SessionStart":[{"command":"echo hello"}]}}' > "$shared/.agents/hooks.json"
+    git -C "$shared" add .agents/hooks.json
+    [[ "$mode" == dev ]] || printf '/.claude/\n' > "$shared/.gitignore"
+    install_into "$shared" ${args[@]+"${args[@]}"} >/dev/null
+    assert_eq "$mode preserves the tracked hook file byte for byte" "" \
+        "$(git -C "$shared" diff -- .agents/hooks.json)"
+    clone_visible_files "$shared" || exit 1
+    assert_eq "$mode clone keeps only the consumer's hook" '["mine"]' \
+        "$(jq -c 'keys' "$shared-clone/.agents/hooks.json")"
+done
+
+# An existing shared configuration may still contain keys from a copy install.
+# Turning that payload private must remove those keys without hiding the file.
+T_SWITCH="$(new_target agy-private-switch)"
+mkdir -p "$T_SWITCH/.agents"
+printf '{"mine":{}}\n' > "$T_SWITCH/.agents/hooks.json"
+install_into "$T_SWITCH" >/dev/null
+git -C "$T_SWITCH" add .agents/hooks.json
+printf '/.claude/\n' > "$T_SWITCH/.gitignore"
+PRIVATE_PREVIEW="$(install_into "$T_SWITCH" --dry-run)"
+assert_contains "dry run previews clearing shared hooks for a local payload" "$PRIVATE_PREVIEW" "drop repo-skills-guard and repo-skills-handoff"
+install_into "$T_SWITCH" >/dev/null
+assert_eq "shared config loses only stale machine-local commands" '{"mine":{}}' "$(jq -c . "$T_SWITCH/.agents/hooks.json")"
+
+# Restore the ignored-copy fixture's shareable payload. Its config should
+# travel with the bridge again, and a clone must be able to execute the hook.
+T_PUBLIC="$SCRATCH/agy-ignored-copy"
+printf '.claude/handoff.md\n' > "$T_PUBLIC/.gitignore"
+install_into "$T_PUBLIC" >/dev/null
+assert_absent "shareable copy releases its private ignore file" "$T_PUBLIC/.agents/.gitignore"
+clone_visible_files "$T_PUBLIC" "$T_PUBLIC-public" || exit 1
+public_hook="$(jq -r '.["repo-skills-handoff"].SessionStart[0].command' "$T_PUBLIC-public/.agents/hooks.json")"
+public_result="$(cd "$T_PUBLIC-public/.agents" && printf '%s\n' '{"hookEventName":"SessionStart"}' | "$public_hook")"
+assert_eq "fresh copy clone can run the configured handoff" '{}' "$public_result"
+
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_DEV" >/dev/null 2>&1
+assert_absent "uninstall cleans up its local hook ignore file" "$T_DEV/.agents/.gitignore"
+
 # --dry-run does not create .agents/hooks.json
 T_DRY="$(new_target agy-dry)"
 DRY_OUT="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T_DRY" 2>&1)"
@@ -486,6 +551,26 @@ link_into "$T_L1"
 assert_eq "re-link exits 0" "0" "$LINK6_RC"
 assert_eq "re-link leaves one AGENTS.md block" "1" "$(grep -c 'BEGIN REPO-SKILLS' "$T_L1/AGENTS.md")"
 
+T_HIDDEN_LINK="$(new_target agy-hidden-link)"
+printf '# Consumer instructions\n' > "$T_HIDDEN_LINK/AGENTS.md"
+printf '/.agents/skills/repo\n' > "$T_HIDDEN_LINK/.gitignore"
+link_into "$T_HIDDEN_LINK" --dry-run
+assert_eq "preview of ignored skill link succeeds" 0 "$LINK6_RC"
+assert_not_contains "preview omits the pointer to an ignored link" "$LINK6_OUT" "AGENTS.md (marker-bounded"
+link_into "$T_HIDDEN_LINK"
+assert_eq "install with an ignored skill link succeeds" 0 "$LINK6_RC"
+assert_eq "install leaves the consumer's instructions intact for an ignored link" \
+    '# Consumer instructions' "$(cat "$T_HIDDEN_LINK/AGENTS.md")"
+
+# Reinstalling after a policy change must retire an earlier committed pointer.
+: > "$T_HIDDEN_LINK/.gitignore"
+link_into "$T_HIDDEN_LINK"
+printf '/.agents/skills/repo\n' > "$T_HIDDEN_LINK/.gitignore"
+link_into "$T_HIDDEN_LINK" --dry-run
+assert_contains "preview reports removing a now-hidden pointer" "$LINK6_OUT" "remove marker-bounded REPO-SKILLS block"
+link_into "$T_HIDDEN_LINK"
+assert_not_contains "re-link removes the stale pointer" "$(cat "$T_HIDDEN_LINK/AGENTS.md")" "BEGIN REPO-SKILLS"
+
 # 6b. copy -> link with --no-guard drops the owned guard entry, keeps unrelated ones
 T_L2="$(new_target agy-link-optout)"
 mkdir -p "$T_L2/.agents"
@@ -562,6 +647,10 @@ _cmd='../.claude/skills/repo/hooks/guard-agy-bridge.sh'
 _wiring='{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}'
 assert_eq "preflight passes for the installer's normal entry" "pass" \
     "$(preflight "$_wiring")"
+assert_eq "preflight accepts the default command type" "pass" \
+    "$(preflight "$(jq 'del(.["repo-skills-handoff"].SessionStart[0].type)' <<<"$_wiring")")"
+assert_eq "preflight rejects an unsupported handler type" "fail" \
+    "$(preflight "$(jq '.["repo-skills-handoff"].SessionStart[0].type = "other"' <<<"$_wiring")")"
 assert_eq "preflight fails with no reader even when the note is ignored" "fail" "$(preflight '{}')"
 assert_eq "preflight fails for a disabled entry" "fail" \
     "$(preflight '{"repo-skills-handoff":{"enabled":false,"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"

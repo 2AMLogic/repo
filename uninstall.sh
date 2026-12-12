@@ -40,6 +40,7 @@ source "$SOURCE_ROOT/lib/shell-wrapper.sh"
 # that carries no Repo Skills marker is someone else's and is never deleted here.
 # shellcheck source=lib/codex-skill.sh
 source "$SOURCE_ROOT/lib/codex-skill.sh"
+source "$SOURCE_ROOT/lib/gitignore-check.sh"
 source "$SOURCE_ROOT/lib/linked-install.sh"
 
 # The C10 repo-owned pin list (repo#511). Uninstall DOES remove a pinned path —
@@ -410,6 +411,7 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
 remove_agents_hooks_json
+remove_agents_local_ignore "$TARGET"
 rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
 
 # Remove the settings.json hook entry BEFORE pruning empty .claude dirs, so the

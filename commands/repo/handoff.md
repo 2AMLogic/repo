@@ -69,7 +69,7 @@ the detected runtime:
       .["repo-skills-handoff"] as $e
       | select(($e | type) == "object" and $e.enabled != false)
       | ($e.SessionStart // [])[]?
-      | select(.enabled != false and .type == "command")
+      | select(.enabled != false and (has("type") == false or .type == "command"))
       | .command | strings' .agents/hooks.json)" || exit 1
     AGY_DISPATCH=""
     if [ -f .repo/install-metadata.json ]; then
@@ -104,6 +104,8 @@ the detected runtime:
 
   If the entry or its command is missing, disabled, or stale, re-run the
   installer in the consumer's copy or linked mode with `--no-codex` omitted.
+  If the installer skipped local hooks because the workspace shares its hook
+  configuration, make the copy-installed hook scripts trackable and reinstall.
   For a missing or outdated linked channel, repair the host payload or
   activate a compatible version in the recorded channel. If
   `.agents/hooks.json` is invalid JSON, fix it by hand.
