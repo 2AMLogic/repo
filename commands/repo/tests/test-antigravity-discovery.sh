@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Exercise the published host audit and help recipes against real worktrees
-# and both installer layouts (repo#1144).
+# Exercise the published host audit, help and browser recipes in consumer
+# worktrees and installs (repo#1144).
 set -euo pipefail
 test_dir="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$test_dir/../../.." && pwd)"
@@ -68,7 +68,11 @@ install_fixture() {
 }
 install_fixture --host --root "$scratch/link root" --channel stable
 install_fixture --link --root "$scratch/link root" -y "$scratch/linked"
+foreign="$scratch/copy/.agents/skills/repo-decide/SKILL.md"
+mkdir -p "$(dirname "$foreign")"
+printf '%s\n' '---' 'name: repo-decide' 'description: Personal decision journal' '---' >"$foreign"
 install_fixture -y "$scratch/copy"
+assert_contains "copy install preserves the user-owned decide skill" "$(cat "$foreign")" 'Personal decision journal'
 
 for mode in copy linked; do
     consumer="$scratch/$mode"
@@ -82,9 +86,11 @@ for mode in copy linked; do
             "$consumer/$surface/skills/repo/references/host-optimize-worktrees.md"
     done
     sed -n '/^skill_root=/,/^```$/ { /^```$/!p; }' "$help" >"$scratch/list.sh"
-    files="$(cd "$consumer" && bash "$scratch/list.sh")"
-    # All verbs in this unfiltered install also have a Claude command file.
+    files="$(cd "$consumer" && bash -e "$scratch/list.sh")"
+    # Claude has every selected command. Only the copy-mode Agents namespace
+    # has a user-owned skill occupying the decide path.
     expected="$(for file in "$consumer"/.claude/commands/repo/*.md; do
+        if [[ "$mode" == copy && "${file##*/}" == decide.md ]]; then continue; fi
         basename "$file" .md
     done | LC_ALL=C sort)"
     verbs="$(sed -n 's|.*/repo-\([^/]*\)/SKILL.md$|\1|p' <<<"$files" | LC_ALL=C sort)"
@@ -105,6 +111,35 @@ linked_help="$scratch/linked/.agents/skills/repo/repo-help/SKILL.md"
 sed -n '/^version_file=/,/^```$/ { /^```$/!p; }' "$linked_help" >"$scratch/version.sh"
 assert_eq "linked help reads the active channel version" "$(cat "$root/VERSION")" \
     "$(cd "$scratch/linked" && bash "$scratch/version.sh")"
+
+browser="$scratch/copy/.agents/skills/repo-browser/SKILL.md"
+awk '/^### 2\. Official skill presence/ {step=1}
+     step && /^```/ {if (code) exit; code=1; next}
+     code {print}' "$browser" >"$scratch/browser.sh"
+check_browser() {
+    local layout="$1" fixture="$scratch/browser-$1" surface file output
+    local expected=()
+    shift
+    mkdir -p "$fixture"
+    for surface in "$@"; do
+        file="$surface/skills/browser-use/SKILL.md"
+        mkdir -p "$fixture/${file%/*}"
+        touch "$fixture/$file"
+        expected+=("$file")
+    done
+    if [[ $# == 0 ]]; then expected+=("Browser Use skill missing"); fi
+    expected+=("browser-use skill list")
+    if output="$(cd "$fixture" && bash -ec 'browser-use() { echo "browser-use $*"; }; source "$1"' _ "$scratch/browser.sh")"; then
+        assert_eq "$layout browser probe reports presence and reaches the CLI check" \
+            "$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)" "$(LC_ALL=C sort <<<"$output")"
+    else
+        no "$layout browser probe exited before completing the checks"
+    fi
+}
+check_browser claude-only .claude
+check_browser agents-only .agents
+check_browser both .claude .agents
+check_browser neither
 
 printf '  Total:  %s\n  Passed: %s\n  Failed: %s\n' "$TOTAL" "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -26,7 +26,7 @@ commands.
 Work from the consumer repository root. In Claude Code, list the readable
 `.claude/commands/repo/*.md` files. In Antigravity CLI (`/repo-<verb>`), in
 Codex (`$repo-<verb>`), or when the Claude command directory is absent, list
-the installed skill files with this recipe:
+only the skill files that carry the installer's ownership marker.
 
 ```bash
 skill_root=.agents/skills
@@ -35,7 +35,9 @@ if [ "$(jq -r '.mode' "$receipt" 2>/dev/null)" = linked ]; then
   skill_root=.agents/skills/repo
 fi
 for file in "$skill_root"/repo-*/SKILL.md; do
-  [ -f "$file" ] && [ -r "$file" ] && printf '%s\n' "$file"
+  if [ -f "$file" ] && [ -r "$file" ] && grep -qF '<!-- repo-skills:codex-managed -->' "$file"; then
+    printf '%s\n' "$file"
+  fi
 done
 ```
 

@@ -63,8 +63,19 @@ Browser Use ships first-party SKILL.md bundles and maintains them upstream;
 **vendor nothing**. Check where agents look:
 
 ```bash
-ls .claude/skills/browser-use/SKILL.md .agents/skills/browser-use/SKILL.md 2>/dev/null
-command -v browser-use >/dev/null && browser-use skill list 2>/dev/null
+found=false
+for skill in .claude/skills/browser-use/SKILL.md .agents/skills/browser-use/SKILL.md; do
+  if [ -f "$skill" ]; then
+    printf '%s\n' "$skill"
+    found=true
+  fi
+done
+if [ "$found" = false ]; then
+  printf '%s\n' 'Browser Use skill missing'
+fi
+if command -v browser-use >/dev/null; then
+  browser-use skill list 2>/dev/null
+fi
 ```
 
 Missing is a normal state, not an error — the official install is
