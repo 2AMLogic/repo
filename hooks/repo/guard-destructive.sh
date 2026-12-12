@@ -11846,6 +11846,33 @@ fi
 # file's broader "ambiguity never widens a deny" contract is about not
 # inventing NEW denies; preserving an EXISTING one is the conservative side.)
 # =============================================================================
+# Shared completion-status contract between extract_write_targets() and its
+# consumers (repo#1034). Status rides on the extractor exit code, out of band
+# from target records on stdout, so no filename can impersonate an incomplete
+# scan and unexpected extractor failures remain distinct from a complete empty
+# scan.
+_WT_SCAN_RC_TARGET_LIMIT=20
+_WT_SCAN_RC_BRACE_LIMIT=21
+_WT_SCAN_RC_BRACE_UNSUPPORTED=22
+
+write_target_scan_failure_detail() {
+    local _rc="$1"
+    case "$_rc" in
+        "$_WT_SCAN_RC_TARGET_LIMIT")
+            printf '%s' "command exceeds the 20-target write-scan limit"
+            ;;
+        "$_WT_SCAN_RC_BRACE_LIMIT")
+            printf '%s' "a brace-expanded write operand exceeds the 8-destination per-operand expansion limit"
+            ;;
+        "$_WT_SCAN_RC_BRACE_UNSUPPORTED")
+            printf '%s' "a brace-expanded write operand uses syntax outside the bounded static expander"
+            ;;
+        *)
+            printf '%s' "write-target extractor failed unexpectedly (exit ${_rc})"
+            ;;
+    esac
+}
+
 extract_write_targets() {
     # Reuses THIS file's own _ESCAPE_AWK/_QSPLIT_AWK (defined above, shared
     # with parse_force_ops()/extract_rm_targets()/command_has_shell_segment()
@@ -11857,7 +11884,7 @@ extract_write_targets() {
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -11950,13 +11977,371 @@ extract_write_targets() {
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution, brace expansion and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
-    function creator_targets(cmd,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
+    function find_active_brace(w, br,   n, i, c, nx, q, lvl, kind, par, qs, j, d, jc, jnx, jq, jlvl, jkind, jpar, jqs, com_n, seg_start, body, closed) {
+        if (index(w, "{") == 0) return 0
+        n = length(w)
+        lvl = 0
+        split("", kind); split("", par); split("", qs)
+        qs[0] = ""
+        i = 1
+        while (i <= n) {
+            c = substr(w, i, 1)
+            nx = (i < n) ? substr(w, i + 1, 1) : ""
+            q = qs[lvl]
+            if (q == SQ) {
+                if (c == SQ) qs[lvl] = ""
+                i++; continue
+            }
+            if (q == "A") {
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) qs[lvl] = ""
+                i++; continue
+            }
+            if (c == "\\") { i += 2; continue }
+            if (c == BQ && lvl > 0 && kind[lvl] == "B") {
+                qs[lvl] = ""; lvl--; i++; continue
+            }
+            if (q == DQ) {
+                if (c == DQ) { qs[lvl] = ""; i++; continue }
+                if (c == "$" && (nx == "(" || nx == "{")) {
+                    lvl++; qs[lvl] = ""; par[lvl] = 0
+                    kind[lvl] = (nx == "(") ? "P" : "C"
+                    i += 2; continue
+                }
+                if (c == BQ) {
+                    lvl++; qs[lvl] = ""; par[lvl] = 0; kind[lvl] = "B"
+                    i++; continue
+                }
+                i++; continue
+            }
+            if (lvl > 0) {
+                if (kind[lvl] == "P") {
+                    if (c == "(") { par[lvl]++; i++; continue }
+                    if (c == ")") {
+                        if (par[lvl] > 0) par[lvl]--
+                        else { qs[lvl] = ""; lvl-- }
+                        i++; continue
+                    }
+                } else if (kind[lvl] == "C") {
+                    if (c == "{") { par[lvl]++; i++; continue }
+                    if (c == "}") {
+                        if (par[lvl] > 0) par[lvl]--
+                        else { qs[lvl] = ""; lvl-- }
+                        i++; continue
+                    }
+                }
+                if (c == "$" && nx == SQ) { qs[lvl] = "A"; i += 2; continue }
+                if (c == SQ || c == DQ) { qs[lvl] = c; i++; continue }
+                if (c == "$" && (nx == "(" || nx == "{")) {
+                    lvl++; qs[lvl] = ""; par[lvl] = 0
+                    kind[lvl] = (nx == "(") ? "P" : "C"
+                    i += 2; continue
+                }
+                if (c == BQ) {
+                    lvl++; qs[lvl] = ""; par[lvl] = 0; kind[lvl] = "B"
+                    i++; continue
+                }
+                i++; continue
+            }
+            if (c == "$" && nx == SQ) { qs[0] = "A"; i += 2; continue }
+            if (c == SQ || c == DQ) { qs[0] = c; i++; continue }
+            if (c == "$" && (nx == "(" || nx == "{")) {
+                lvl++; qs[lvl] = ""; par[lvl] = 0
+                kind[lvl] = (nx == "(") ? "P" : "C"
+                i += 2; continue
+            }
+            if (c == BQ) {
+                lvl++; qs[lvl] = ""; par[lvl] = 0; kind[lvl] = "B"
+                i++; continue
+            }
+            if (c == "{") {
+                d = 0
+                jlvl = 0
+                split("", jkind); split("", jpar); split("", jqs)
+                jqs[0] = ""
+                com_n = 0
+                seg_start = i + 1
+                closed = 0
+                j = i + 1
+                while (j <= n) {
+                    jc = substr(w, j, 1)
+                    jnx = (j < n) ? substr(w, j + 1, 1) : ""
+                    jq = jqs[jlvl]
+                    if (jq == SQ) {
+                        if (jc == SQ) jqs[jlvl] = ""
+                        j++; continue
+                    }
+                    if (jq == "A") {
+                        if (jc == "\\") { j += 2; continue }
+                        if (jc == SQ) jqs[jlvl] = ""
+                        j++; continue
+                    }
+                    if (jc == "\\") { j += 2; continue }
+                    if (jc == BQ && jlvl > 0 && jkind[jlvl] == "B") {
+                        jqs[jlvl] = ""; jlvl--; j++; continue
+                    }
+                    if (jq == DQ) {
+                        if (jc == DQ) { jqs[jlvl] = ""; j++; continue }
+                        if (jc == "$" && (jnx == "(" || jnx == "{")) {
+                            jlvl++; jqs[jlvl] = ""; jpar[jlvl] = 0
+                            jkind[jlvl] = (jnx == "(") ? "P" : "C"
+                            j += 2; continue
+                        }
+                        if (jc == BQ) {
+                            jlvl++; jqs[jlvl] = ""; jpar[jlvl] = 0; jkind[jlvl] = "B"
+                            j++; continue
+                        }
+                        j++; continue
+                    }
+                    if (jlvl > 0) {
+                        if (jkind[jlvl] == "P") {
+                            if (jc == "(") { jpar[jlvl]++; j++; continue }
+                            if (jc == ")") {
+                                if (jpar[jlvl] > 0) jpar[jlvl]--
+                                else { jqs[jlvl] = ""; jlvl-- }
+                                j++; continue
+                            }
+                        } else if (jkind[jlvl] == "C") {
+                            if (jc == "{") { jpar[jlvl]++; j++; continue }
+                            if (jc == "}") {
+                                if (jpar[jlvl] > 0) jpar[jlvl]--
+                                else { jqs[jlvl] = ""; jlvl-- }
+                                j++; continue
+                            }
+                        }
+                        if (jc == "$" && jnx == SQ) { jqs[jlvl] = "A"; j += 2; continue }
+                        if (jc == SQ || jc == DQ) { jqs[jlvl] = jc; j++; continue }
+                        if (jc == "$" && (jnx == "(" || jnx == "{")) {
+                            jlvl++; jqs[jlvl] = ""; jpar[jlvl] = 0
+                            jkind[jlvl] = (jnx == "(") ? "P" : "C"
+                            j += 2; continue
+                        }
+                        if (jc == BQ) {
+                            jlvl++; jqs[jlvl] = ""; jpar[jlvl] = 0; jkind[jlvl] = "B"
+                            j++; continue
+                        }
+                        j++; continue
+                    }
+                    if (jc == "$" && jnx == SQ) { jqs[0] = "A"; j += 2; continue }
+                    if (jc == SQ || jc == DQ) { jqs[0] = jc; j++; continue }
+                    if (jc == "$" && (jnx == "(" || jnx == "{")) {
+                        jlvl++; jqs[jlvl] = ""; jpar[jlvl] = 0
+                        jkind[jlvl] = (jnx == "(") ? "P" : "C"
+                        j += 2; continue
+                    }
+                    if (jc == BQ) {
+                        jlvl++; jqs[jlvl] = ""; jpar[jlvl] = 0; jkind[jlvl] = "B"
+                        j++; continue
+                    }
+                    if (jc == "{") { d++; j++; continue }
+                    if (jc == "}") {
+                        if (d == 0) {
+                            closed = j
+                            break
+                        }
+                        d--; j++; continue
+                    }
+                    if (jc == "," && d == 0) {
+                        com_n++
+                        if (com_n <= MAX_BRACE) br[com_n] = substr(w, seg_start, j - seg_start)
+                        seg_start = j + 1
+                        j++; continue
+                    }
+                    j++
+                }
+                if (closed > 0) {
+                    if (com_n > 0) {
+                        com_n++
+                        if (com_n <= MAX_BRACE) br[com_n] = substr(w, seg_start, closed - seg_start)
+                        br["open"] = i
+                        br["close"] = closed
+                        br["n"] = com_n
+                        return 1
+                    }
+                    body = substr(w, i + 1, closed - i - 1)
+                    if (body ~ /^-?[0-9]+\.\.-?[0-9]+(\.\.-?[0-9]+)?$/ || body ~ /^[A-Za-z]\.\.[A-Za-z](\.\.-?[0-9]+)?$/) {
+                        return 2
+                    }
+                }
+                i++; continue
+            }
+            i++
+        }
+        return 0
+    }
+    function expand_brace_operand(tok, out_words,   cur, nxt, cur_n, nxt_n, pass, wi, w, kind, br, pre, suf, k, changed) {
+        split("", out_words)
+        if (index(tok, "{") == 0) {
+            out_words[1] = tok
+            return 1
+        }
+        cur_n = 1
+        cur[1] = tok
+        for (pass = 1; pass <= 16; pass++) {
+            changed = 0
+            nxt_n = 0
+            split("", nxt)
+            for (wi = 1; wi <= cur_n; wi++) {
+                w = cur[wi]
+                split("", br)
+                kind = find_active_brace(w, br)
+                if (kind == 2) return -2
+                if (kind == 0) {
+                    nxt[++nxt_n] = w
+                    continue
+                }
+                if (nxt_n + br["n"] + (cur_n - wi) > MAX_BRACE) return -1
+                pre = substr(w, 1, br["open"] - 1)
+                suf = substr(w, br["close"] + 1)
+                for (k = 1; k <= br["n"]; k++) {
+                    nxt[++nxt_n] = pre br[k] suf
+                }
+                changed = 1
+            }
+            cur_n = nxt_n
+            split("", cur)
+            for (wi = 1; wi <= cur_n; wi++) cur[wi] = nxt[wi]
+            if (!changed) break
+        }
+        if (changed) return -2
+        for (wi = 1; wi <= cur_n; wi++) out_words[wi] = cur[wi]
+        return cur_n
+    }
+    function emit_one(tok) {
+        if (tok == "") return
+        if (emitted_targets >= MAX_TARGETS) exit 20
+        emitted_targets++
+        print curcwd SEP resolve_var(tok)
+    }
+    function emit_target(tok,   words, nw, wi) {
+        if (tok == "") return
+        nw = expand_brace_operand(tok, words)
+        if (nw == -1) exit 21
+        if (nw == -2) exit 22
+        for (wi = 1; wi <= nw; wi++) {
+            emit_one(words[wi])
+        }
+    }
+    function emit_single_operand_last(tok,   words, nw, wi, last) {
+        if (tok == "" || index(tok, "{") == 0) return 0
+        nw = expand_brace_operand(tok, words)
+        if (nw == -1) exit 21
+        if (nw == -2) exit 22
+        if (nw < 2) return 0
+        last = ""
+        for (wi = 1; wi <= nw; wi++) {
+            if (words[wi] != "") last = words[wi]
+        }
+        if (last != "") emit_one(last)
+        return 1
+    }
+    function assign_word_end(s,   n, i, eqp, c, nx, lvl, qs, par, kind, q, pdep, in_arr) {
+        AW_ARRAY = 0
+        if (!match(s, /^[A-Za-z_][A-Za-z0-9_]*(\+)?=/)) return 0
+        eqp = RLENGTH
+        if (substr(s, eqp - 1, 2) == "+=") AW_ARRAY = 1
+        n = length(s)
+        i = eqp + 1
+        in_arr = 0
+        pdep = 0
+        if (i <= n && substr(s, i, 1) == "(") {
+            AW_ARRAY = 1
+            in_arr = 1
+            pdep = 1
+            i++
+        }
+        lvl = 0
+        split("", qs)
+        split("", par)
+        split("", kind)
+        qs[0] = ""
+        while (i <= n) {
+            c = substr(s, i, 1)
+            nx = (i < n) ? substr(s, i + 1, 1) : ""
+            q = qs[lvl]
+            if (q == SQ) {
+                if (c == SQ) qs[lvl] = ""
+                i++; continue
+            }
+            if (q == "A") {
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) qs[lvl] = ""
+                i++; continue
+            }
+            if (c == "\\") { i += 2; continue }
+            if (c == BQ && lvl > 0 && kind[lvl] == "B") {
+                qs[lvl] = ""
+                lvl--
+                i++; continue
+            }
+            if (q == DQ) {
+                if (c == DQ) { qs[lvl] = ""; i++; continue }
+                if (c == "$" && (nx == "(" || nx == "{")) {
+                    lvl++; qs[lvl] = ""; par[lvl] = 0
+                    kind[lvl] = (nx == "(") ? "P" : "C"
+                    i += 2; continue
+                }
+                if (c == BQ) {
+                    lvl++; qs[lvl] = ""; par[lvl] = 0; kind[lvl] = "B"
+                    i++; continue
+                }
+                i++; continue
+            }
+            if (lvl == 0) {
+                if (in_arr) {
+                    if (c == "(") { pdep++; i++; continue }
+                    if (c == ")") {
+                        pdep--
+                        i++
+                        if (pdep == 0) break
+                        continue
+                    }
+                } else {
+                    if (c == " " || c == "\t" || c == ">" || c == "<") break
+                }
+            } else {
+                if (kind[lvl] == "P") {
+                    if (c == "(") { par[lvl]++; i++; continue }
+                    if (c == ")") {
+                        if (par[lvl] > 0) par[lvl]--
+                        else { qs[lvl] = ""; lvl-- }
+                        i++; continue
+                    }
+                } else if (kind[lvl] == "C") {
+                    if (c == "{") { par[lvl]++; i++; continue }
+                    if (c == "}") {
+                        if (par[lvl] > 0) par[lvl]--
+                        else { qs[lvl] = ""; lvl-- }
+                        i++; continue
+                    }
+                }
+            }
+            if (c == "$" && nx == SQ) {
+                qs[lvl] = "A"; i += 2; continue
+            }
+            if (c == SQ || c == DQ) {
+                qs[lvl] = c; i++; continue
+            }
+            if (c == "$" && (nx == "(" || nx == "{")) {
+                lvl++; qs[lvl] = ""; par[lvl] = 0
+                kind[lvl] = (nx == "(") ? "P" : "C"
+                i += 2; continue
+            }
+            if (c == BQ) {
+                lvl++; qs[lvl] = ""; par[lvl] = 0; kind[lvl] = "B"
+                i++; continue
+            }
+            i++
+        }
+        return i
+    }
+    function creator_targets(cmd, cmd_idx,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
                 " mode owner group suffix target-directory strip-program "
         nf = 0; tdir = ""; hasd = 0; dd = 0
-        for (j = 2; j <= m; j++) {
+        for (j = cmd_idx + 1; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir) continue
             t = toks[j]
             if (t == "") continue
@@ -11999,13 +12384,15 @@ extract_write_targets() {
             ops[nf] = t
         }
         if (cmd == "mkdir" || cmd == "touch" || (cmd == "install" && hasd)) {
-            for (j = 1; j <= nf; j++) print curcwd SEP resolve_var(ops[j])
+            for (j = 1; j <= nf; j++) emit_target(ops[j])
         } else if (tdir != "") {
-            print curcwd SEP resolve_var(tdir)
+            emit_target(tdir)
         } else if (nf >= 2) {
-            print curcwd SEP resolve_var(ops[nf])
-        } else if (nf == 1 && cmd == "ln") {
-            print curcwd SEP "."
+            emit_target(ops[nf])
+        } else if (nf == 1) {
+            if (!emit_single_operand_last(ops[1]) && cmd == "ln") {
+                emit_one(".")
+            }
         }
     }
     function resolve_var_core(tok,   vname, rest, vv) {
@@ -12094,14 +12481,14 @@ extract_write_targets() {
             if (mt == "") continue
             if (mt ~ /^[0-9]*>>?$/) {
                 if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                    print curcwd SEP resolve_var(toks[j+1])
+                    emit_target(toks[j+1])
                 }
                 continue
             }
             if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
                 op = toks[j]
                 sub(/^[0-9]*>>?/, "", op)
-                if (op != "") print curcwd SEP resolve_var(op)
+                if (op != "") emit_target(op)
             }
         }
     }
@@ -12299,6 +12686,9 @@ extract_write_targets() {
         # (see record_assign). The leading "$" is load-bearing: it routes into
         # the existing unresolved-chain refusal inside resolve_var().
         AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
+        MAX_TARGETS = 20
+        MAX_BRACE = 8
+        emitted_targets = 0
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
@@ -12525,11 +12915,22 @@ extract_write_targets() {
                 }
             }
             segprefix = 0
-            while (match(seg, /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/)) {
-                assignword = substr(seg, 1, RLENGTH)
-                seg = substr(seg, RLENGTH + 1)
-                sub(/[ \t]+$/, "", assignword)
-                record_assign(assignword)
+            while (1) {
+                aw_end = assign_word_end(seg)
+                if (aw_end <= 0) break
+                assignword = substr(seg, 1, aw_end - 1)
+                seg = substr(seg, aw_end)
+                sub(/^[ \t]+/, "", seg)
+                if (AW_ARRAY) {
+                    aw_eq = index(assignword, "=")
+                    if (aw_eq >= 2) {
+                        aw_name = substr(assignword, 1, aw_eq - 1)
+                        sub(/\+$/, "", aw_name)
+                        varmap[aw_name] = AMBIG
+                    }
+                } else {
+                    record_assign(assignword)
+                }
                 segprefix = 1
             }
             # A segment that was NOTHING but assignments writes nothing.
@@ -12903,16 +13304,23 @@ extract_write_targets() {
                 }
             }
 
-            if (toks[1] == "tee") {
-                for (j = 2; j <= m; j++) {
+            cmd_idx = 0
+            for (j = 1; j <= m; j++) {
+                if (toks[j] == "" || (j in stdin_redir) || (j in stdout_redir)) continue
+                cmd_idx = j
+                break
+            }
+
+            if (cmd_idx > 0 && toks[cmd_idx] == "tee") {
+                for (j = cmd_idx + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
-                    print curcwd SEP resolve_var(toks[j])
+                    emit_target(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (cmd_idx > 0 && toks[cmd_idx] == "sed") {
                 has_i = have_script = end_options = after_i = nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = cmd_idx + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
                     arg = toks[j]
                     if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
@@ -12949,21 +13357,22 @@ extract_write_targets() {
                 }
                 if (has_i) {
                     # Without an explicit script option, the first operand is the script.
-                    for (j = (have_script ? 1 : 2); j <= nf; j++) print curcwd SEP resolve_var(nfargs[j])
+                    for (j = (have_script ? 1 : 2); j <= nf; j++) emit_target(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (cmd_idx > 0 && (toks[cmd_idx] == "cp" || toks[cmd_idx] == "mv")) {
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = cmd_idx + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir) continue
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var(nfargs[nf])
-            } else if (toks[1] == "mkdir" || toks[1] == "touch" || toks[1] == "ln" || toks[1] == "install") {
-                creator_targets(toks[1])
+                if (nf >= 2) emit_target(nfargs[nf])
+                else if (nf == 1) emit_single_operand_last(nfargs[1])
+            } else if (cmd_idx > 0 && (toks[cmd_idx] == "mkdir" || toks[cmd_idx] == "touch" || toks[cmd_idx] == "ln" || toks[cmd_idx] == "install")) {
+                creator_targets(toks[cmd_idx], cmd_idx)
             }
 
             # >/>>  redirection — token-boundary detection only (never a
@@ -12981,7 +13390,7 @@ extract_write_targets() {
                     # Bare operator token. Dup-to-fd (`> &1`) is recognized by
                     # the NEXT token starting with `&` and excluded.
                     if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                        print curcwd SEP resolve_var(toks[j+1])
+                        emit_target(toks[j+1])
                     }
                     continue
                 }
@@ -12989,7 +13398,7 @@ extract_write_targets() {
                     # Attached form (`>file`, `2>file`, `>>file`).
                     op = toks[j]
                     sub(/^[0-9]*>>?/, "", op)
-                    if (op != "") print curcwd SEP resolve_var(op)
+                    if (op != "") emit_target(op)
                     continue
                 }
                 # repo#785 / repo#944: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is
@@ -13006,7 +13415,7 @@ extract_write_targets() {
             if (pend_unknown) curcwd = UNK
         }
         }
-    }'
+    }')
 }
 
 # =============================================================================
@@ -13901,7 +14310,15 @@ if worktree_isolation_guard_enabled && \
         return 0
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    _wt_scan_rc=0
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _wt_scan_rc=$?
+    if [[ "$_wt_scan_rc" -ne 0 ]]; then
+        if _wt_isolation_in_play; then
+            _wt_scan_detail=$(write_target_scan_failure_detail "$_wt_scan_rc")
+            deny "BLOCKED: Bash-tool write-target scan was incomplete (${_wt_scan_detail}), so this guard cannot verify that every write stays outside the main repository checkout ('${_WT_MAIN_ROOT}') while a Loom-managed worktree exists in this repository. Incomplete write scans fail closed (repo#1034). Split the command into smaller steps with literal destinations (at most 20 write targets per command and 8 brace-expanded destinations per operand) inside your issue worktree ($(_wt_worktree_hint)) or a spelled-out /tmp path. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context)"
+        fi
+        WRITE_TARGETS=""
+    fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
@@ -14968,7 +15385,12 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
         if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* ]] && \
            printf '%s' "$COMMAND_NO_COMMENT" | grep -qE '(\.cargo/config(\.toml)?|config\.toml)'; then
             _TMPFS_CARGO_CONFIG_WRITE=""
-            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" | head -20)" || _TMPFS_WRITE_TARGETS=""
+            _tmpfs_scan_rc=0
+            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE")" || _tmpfs_scan_rc=$?
+            if [[ "$_tmpfs_scan_rc" -ne 0 ]]; then
+                _tmpfs_scan_detail=$(write_target_scan_failure_detail "$_tmpfs_scan_rc")
+                deny "BLOCKED: write-target scan for Cargo config tmpfs scratch detection was incomplete (${_tmpfs_scan_detail}), so this guard cannot verify whether the command writes a RAM-backed target-dir into a Cargo config file (.cargo/config.toml). Incomplete write scans fail closed (repo#1034). Split the command into smaller steps with literal destinations (at most 20 write targets per command and 8 brace-expanded destinations per operand). Set guards.tmpfsScratch:false in .claude/skills/repo/config.json if this host deliberately builds in RAM." "tmpfs-scratch-dir:write-target-scan"
+            fi
             while IFS=$'\037' read -r _wcwd _wtarget; do
                 [[ -n "$_wtarget" ]] || continue
                 # repo#600: an unknown cwd still ends in the target-s own

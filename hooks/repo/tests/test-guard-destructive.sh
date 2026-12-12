@@ -6631,6 +6631,195 @@ if [[ -n "$WTC331_MAIN" && "$WTC331_MAIN" != "/" && -d "$WTC331_MAIN" ]]; then
     rm -rf "$WTC331_MAIN"
 fi
 
+# =========================================================================
+# repo#1034: assignment-adjacent redirections, array assignment prefixes,
+# bounded static brace expansion, and shared incomplete-scan contract
+# =========================================================================
+
+assert_wt1034_deny() {
+    local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_substr="$5" want_no_target="${6:-0}"
+    if [[ $# -ge 6 ]]; then shift 6; else shift 5; fi
+    TOTAL=$((TOTAL + 1))
+    local log_dir log_file output decision got_tag got_reason got_ctx ok=1
+    log_dir=$(scratch_dir)
+    log_file="$log_dir/decisions.log"
+    output=$(make_input "$cmd" "$cwd" \
+        | env REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log_file" \
+              "$@" "$GUARD" 2>&1 || true)
+    decision=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || echo "allow")
+    got_reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null || true)
+    got_tag=$(tail -1 "$log_file" 2>/dev/null | jq -r '.pattern // empty' 2>/dev/null || true)
+    got_ctx=$(tail -1 "$log_file" 2>/dev/null | jq -r '.context // empty' 2>/dev/null || true)
+    rm -rf "$log_dir"
+    if [[ "$decision" != "deny" || "$got_tag" != "$want_tag" || "$got_reason" != *"$want_substr"* ]]; then
+        ok=0
+    fi
+    if [[ "$want_no_target" == "1" && "$got_ctx" == *"target="* ]]; then
+        ok=0
+    fi
+    if [[ "$ok" -eq 1 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected: deny / tag '$want_tag' / reason contains '$want_substr' (no_target=$want_no_target)"
+        echo -e "       Got: '$decision' / tag '$got_tag' / ctx='$got_ctx' / reason='$got_reason'"
+    fi
+}
+
+# Family 1: assignment-adjacent redirections
+assert_wt1034_deny "#1034: glued redirect on assignment word denies with path diagnostic" \
+    "X=a>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued redirect on assignment word before cp denies" \
+    "X=a>$WTC_MAIN/g cp /tmp/a /tmp/b" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued append redirect on assignment word denies" \
+    "X=a>>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued redirect on quoted-space assignment word denies" \
+    "X='a b'>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued redirect on array assignment denies" \
+    "X=(a b)>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued redirect on export assignment denies" \
+    "export X=a>$WTC_MAIN/g" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: permitted glued redirect on assignment still checks following cp destination" \
+    "X=a>/tmp/g cp /tmp/a $WTC_MAIN/b" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/b"
+
+assert_allow "#1034: glued redirect on assignment to /tmp allows" \
+    "X=a>/tmp/g true" "$WTC_WT"
+assert_allow "#1034: glued redirect on assignment to /tmp before cp to /tmp allows" \
+    "X=a>/tmp/g cp /tmp/a /tmp/b" "$WTC_WT"
+assert_allow "#1034: glued redirect on assignment into acting worktree allows" \
+    "X=a>$WTC_WT/g true" "$WTC_WT"
+assert_allow "#1034: quoted > inside assignment value is data, not a redirection" \
+    "X=\"a>$WTC_MAIN/g\" true" "$WTC_WT"
+assert_allow "#1034: escaped > inside assignment value is literal, not a redirection" \
+    "X=a\\>$WTC_MAIN/g true" "$WTC_WT"
+
+# Family 2: array assignment prefixes
+assert_wt1034_deny "#1034: array assignment prefix before cp into main denies" \
+    "X=(a b) cp /tmp/src.txt $WTC_MAIN/arrdest" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/arrdest"
+assert_wt1034_deny "#1034: array assignment containing quoted paren before tee into main denies" \
+    "X=(a \"b ) c\") tee $WTC_MAIN/arrdest" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/arrdest"
+assert_wt1034_deny "#1034: array append assignment prefix before cp into main denies" \
+    "X+=(a b) cp /tmp/src.txt $WTC_MAIN/arrdest" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/arrdest"
+assert_wt1034_deny "#1034: multiple array assignment prefixes before mkdir into main denies" \
+    "X=(a b) Y=(c d) mkdir $WTC_MAIN/arrdir" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/arrdir"
+
+assert_allow "#1034: array assignment prefix before cp to /tmp allows" \
+    "X=(a b) cp /tmp/a /tmp/b" "$WTC_WT"
+assert_allow "#1034: array assignment prefix before cp into acting worktree allows" \
+    "X=(a b) cp /tmp/src.txt $WTC_WT/arrdest" "$WTC_WT"
+assert_deny_tag "#1034: array assignment poisons variable rather than resolving as literal" \
+    'X=(a b); echo x > $X/evil.sh' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+
+# Family 3: supported brace-expanded destinations + controls
+assert_wt1034_deny "#1034: cp with brace destination hitting main denies" \
+    "cp /tmp/src.txt {a,$WTC_MAIN/b}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/b"
+assert_wt1034_deny "#1034: tee with brace destination hitting main denies" \
+    "tee {/tmp/x,$WTC_MAIN/y}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/y"
+assert_wt1034_deny "#1034: mkdir with brace destination hitting main denies" \
+    "mkdir {a,$WTC_MAIN/d}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/d"
+assert_wt1034_deny "#1034: touch with brace destination hitting main denies" \
+    "touch {/tmp/x,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_wt1034_deny "#1034: sed -i with brace destination hitting main denies" \
+    "sed -i s/a/b/ {/tmp/x,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_wt1034_deny "#1034: cp single brace operand expanding to two operands denies" \
+    "cp {/tmp/src.txt,$WTC_MAIN/single}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/single"
+assert_wt1034_deny "#1034: nested comma brace within 8 hitting main denies" \
+    "mkdir {/tmp/a,{/tmp/b,$WTC_MAIN/nested}}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/nested"
+assert_wt1034_deny "#1034: Cartesian comma brace within 8 hitting main denies" \
+    "touch {$WTC_WT,$WTC_MAIN}/{c,d}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/c"
+
+assert_allow "#1034: cp with brace destination into acting worktree and /tmp allows" \
+    "cp /tmp/src.txt {a,/tmp/b}" "$WTC_WT"
+assert_allow "#1034: tee with brace destinations in /tmp and acting worktree allows" \
+    "tee {/tmp/x,$WTC_WT/y}" "$WTC_WT"
+assert_allow "#1034: mkdir with brace destinations in acting worktree and /tmp allows" \
+    "mkdir {$WTC_WT/d1,/tmp/d2}" "$WTC_WT"
+assert_allow "#1034: brace in cp source operand only allows" \
+    "cp /tmp/{src1,src2} /tmp/dst" "$WTC_WT"
+
+# Quoted-literal and non-brace controls
+assert_allow "#1034: double-quoted brace stays literal inside acting worktree" \
+    "cp /tmp/src.txt \"{a,$WTC_MAIN/b}\"" "$WTC_WT"
+assert_allow "#1034: single-quoted brace stays literal inside acting worktree" \
+    "cp /tmp/src.txt '{a,/etc/b}'" "$WTC_WT"
+assert_allow "#1034: double-quoted range brace stays literal" \
+    'touch "/tmp/{1..100}"' "$WTC_WT"
+assert_allow "#1034: single-quoted range brace stays literal" \
+    "touch '/tmp/{1..100}'" "$WTC_WT"
+assert_allow "#1034: escaped range brace stays literal" \
+    'touch /tmp/\{1..100\}' "$WTC_WT"
+assert_allow "#1034: single-element brace without comma or range stays literal" \
+    'touch /tmp/{single}' "$WTC_WT"
+assert_allow "#1034: parameter expansion braces are not misread as brace expansion" \
+    'V=/tmp/x; touch "${V}/ok"' "$WTC_WT"
+
+# Per-operand 8-destination bound and unhandled brace syntax
+assert_allow "#1034: brace operand at 8 permitted destinations allows" \
+    "touch /tmp/b{1,2,3,4,5,6,7,8}" "$WTC_WT"
+assert_wt1034_deny "#1034: brace operand at 8 destinations with 8th in main denies with path" \
+    "touch {/tmp/b1,/tmp/b2,/tmp/b3,/tmp/b4,/tmp/b5,/tmp/b6,/tmp/b7,$WTC_MAIN/b8}" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/b8"
+assert_wt1034_deny "#1034: brace operand exceeding 8 destinations denies as incomplete scan" \
+    "touch /tmp/b{1,2,3,4,5,6,7,8,9}" "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
+assert_wt1034_deny "#1034: Cartesian brace exceeding 8 destinations denies as incomplete scan" \
+    "touch /tmp/{a,b,c}/{1,2,3}" "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
+assert_wt1034_deny "#1034: numeric sequence brace expression denies as incomplete scan" \
+    "touch /tmp/{1..10}" "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: character sequence brace expression denies as incomplete scan" \
+    "mkdir $WTC_WT/{a..z}" "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_allow "#1034: filename cannot impersonate incomplete-scan status" \
+    "touch /tmp/__loom_incomplete_scan__" "$WTC_WT"
+
+# Aggregate 20-target boundary (worktree consumer)
+_wt1034_18=""
+for _i1034 in $(seq 1 18); do _wt1034_18+=" /tmp/t${_i1034}"; done
+_wt1034_19="${_wt1034_18} /tmp/t19"
+_wt1034_20="${_wt1034_19} /tmp/t20"
+
+assert_allow "#1034: complete scan of 19 permitted targets allows" \
+    "touch${_wt1034_19}" "$WTC_WT"
+assert_wt1034_deny "#1034: complete scan of 19 targets with 19th in main denies with path" \
+    "touch${_wt1034_18} $WTC_MAIN/t19" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/t19"
+assert_allow "#1034: complete scan of 20 permitted targets allows" \
+    "touch${_wt1034_20}" "$WTC_WT"
+assert_wt1034_deny "#1034: complete scan of 20 targets with 20th in main denies with path" \
+    "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/t20"
+assert_wt1034_deny "#1034: 21 targets exceeds 20-target aggregate limit and denies as incomplete scan" \
+    "touch${_wt1034_20} /tmp/t21" "$WTC_WT" \
+    "worktree-write-confinement" "20-target" 1
+assert_wt1034_deny "#1034: full 20-target budget followed by incomplete brace expansion denies" \
+    "touch${_wt1034_20} /tmp/{1..10}" "$WTC_WT" \
+    "worktree-write-confinement" "incomplete" 1
+assert_allow "#1034: empty complete scan continues normally" \
+    "cat $WTC_MAIN/README.md" "$WTC_WT"
+assert_allow "#1034: no-worktree repo keeps fail-open policy past 20 targets" \
+    "touch${_wt1034_20} /tmp/t21" "$WTC_NOWT"
+
+# Unexpected extractor failure (worktree consumer)
+_wt1034_err_shim=$(scratch_dir)/awk-fail.bash
+cat > "$_wt1034_err_shim" <<'AWK_ERR_SHIM'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        return 2
+    fi
+    command awk "$@"
+}
+AWK_ERR_SHIM
+assert_wt1034_deny "#1034: unexpected extractor error denies as incomplete scan in worktree consumer" \
+    "echo hi > /tmp/ok" "$WTC_WT" \
+    "worktree-write-confinement" "failed unexpectedly (exit 2)" 1 \
+    BASH_ENV="$_wt1034_err_shim"
+rm -rf "$(dirname "$_wt1034_err_shim")"
+
 # Clean up this section's temp repos/worktrees.
 git -C "$WTC_MAIN" worktree remove --force "$WTC_WT" >/dev/null 2>&1 || true
 git -C "$WTC_TOGGLE_OFF_MAIN" worktree remove --force "$WTC_TOGGLE_OFF_WT" >/dev/null 2>&1 || true
@@ -8800,6 +8989,84 @@ assert_tmpfs_allow "#462: REPO_GUARD_TMPFS_SCRATCH=0 opts out of the ambient-con
 # into RAM that wasn't already there.
 assert_tmpfs_allow "#462: an ambient export under the cwd's own RAM mount is exempt" \
     "cargo build" "/dev/shm/scratch-repo" CARGO_TARGET_DIR=/dev/shm/scratch-repo/target
+
+# --- repo#1034: Cargo config write-target scan boundary and incomplete-scan contract ---
+
+assert_tmpfs1034_deny() {
+    local description="$1" cmd="$2" want_tag="$3" want_substr="$4"
+    shift 4
+    TOTAL=$((TOTAL + 1))
+    local log_dir log_file output decision got_tag got_reason
+    log_dir=$(scratch_dir)
+    log_file="$log_dir/decisions.log"
+    output=$(run_guard_tmpfs "$cmd" "$TMPFS_CWD" \
+        REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log_file" "$@")
+    decision=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || echo "allow")
+    got_reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null || true)
+    got_tag=$(tail -1 "$log_file" 2>/dev/null | jq -r '.pattern // empty' 2>/dev/null || true)
+    rm -rf "$log_dir"
+    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" && "$got_reason" == *"$want_substr"* ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny / tag '$want_tag' / reason contains '$want_substr'"
+        echo -e "       Got: '$decision' / tag '$got_tag' / reason='$got_reason'"
+    fi
+}
+
+_t1034_18=""
+for _ti1034 in $(seq 1 18); do _t1034_18+=" /home/u/repo/n${_ti1034}.txt"; done
+_t1034_19="${_t1034_18} /home/u/repo/n19.txt"
+_t1034_20="${_t1034_19} /home/u/repo/n20.txt"
+
+assert_tmpfs_allow "#1034 tmpfs: complete scan of 19 non-config targets keeps allow" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_19}"
+assert_tmpfs1034_deny "#1034 tmpfs: complete scan of 19 targets with 19th being .cargo/config.toml denies" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_18} .cargo/config.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: complete scan of 20 non-config targets keeps allow" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_20}"
+assert_tmpfs1034_deny "#1034 tmpfs: complete scan of 20 targets with 20th being .cargo/config.toml denies" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} .cargo/config.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: complete scan of 20 targets with 20th .cargo/config.toml on disk allows" \
+    "echo 'target-dir = \"/home/u/target\"' | tee${_t1034_19} .cargo/config.toml"
+assert_tmpfs1034_deny "#1034 tmpfs: brace destination expanding to .cargo/config.toml denies" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee {/home/u/repo/a.txt,.cargo/config.toml}" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: quoted literal brace mentioning .cargo/config.toml allows" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee '{/home/u/repo/a.txt,.cargo/config.toml}'"
+
+assert_tmpfs1034_deny "#1034 tmpfs: 21 targets exceeds 20-target limit and denies before target loop" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_20} /home/u/repo/n21.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "20-target"
+assert_tmpfs1034_deny "#1034 tmpfs: brace operand over 8 destinations denies before target loop" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee /home/u/repo/n{1,2,3,4,5,6,7,8,9}.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "8-destination"
+assert_tmpfs1034_deny "#1034 tmpfs: unhandled sequence brace denies before target loop" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee /home/u/repo/{1..10}.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "bounded static expander"
+assert_tmpfs1034_deny "#1034 tmpfs: full 20-target budget followed by incomplete brace expansion denies" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_20} /home/u/repo/{1..10}.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "incomplete"
+
+_t1034_err_shim=$(scratch_dir)/tmpfs-awk-fail.bash
+cat > "$_t1034_err_shim" <<'TMPFS_AWK_ERR_SHIM'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        return 2
+    fi
+    command awk "$@"
+}
+TMPFS_AWK_ERR_SHIM
+assert_tmpfs1034_deny "#1034 tmpfs: unexpected extractor error denies with target-scan diagnostic" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' > /home/u/repo/notes.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "failed unexpectedly (exit 2)" \
+    BASH_ENV="$_t1034_err_shim"
+rm -rf "$(dirname "$_t1034_err_shim")"
 
 rm -rf "$TMPFS_CFG" "$TMPFS_EMPTY_CARGO_HOME"
 rm -f "$TMPFS_FIXTURE_MOUNTS"
