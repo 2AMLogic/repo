@@ -27,7 +27,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MONOLITH="$SCRIPT_DIR/test-guard-destructive.sh"
 RUN_SH="$SCRIPT_DIR/run.sh"
 NL=$'\n'
