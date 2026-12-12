@@ -11975,7 +11975,7 @@ extract_write_targets() {
     #           operand creates a link in the cwd.
     #   install -d: every operand; else -t DIR, else the LAST operand.
     # Best effort, not a shell parser: abbreviated long options, command
-    # substitution, brace expansion and glob operands are not understood; an
+    # substitution and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
     function find_active_brace(w, br,   n, i, c, nx, q, lvl, kind, par, qs, j, d, jc, jnx, jq, jlvl, jkind, jpar, jqs, com_n, seg_start, body, closed) {
         if (index(w, "{") == 0) return 0
@@ -12159,7 +12159,7 @@ extract_write_targets() {
                         return 1
                     }
                     body = substr(w, i + 1, closed - i - 1)
-                    if (body ~ /^-?[0-9]+\.\.-?[0-9]+(\.\.-?[0-9]+)?$/ || body ~ /^[A-Za-z]\.\.[A-Za-z](\.\.-?[0-9]+)?$/) {
+                    if (body ~ /^[+-]?[0-9]+\.\.[+-]?[0-9]+(\.\.[+-]?[0-9]+)?$/ || body ~ /^[A-Za-z]\.\.[A-Za-z](\.\.[+-]?[0-9]+)?$/) {
                         return 2
                     }
                 }
@@ -12213,43 +12213,55 @@ extract_write_targets() {
         emitted_targets++
         print curcwd SEP resolve_var(tok)
     }
-    function emit_target(tok,   words, nw, wi) {
-        if (tok == "") return
+    function expand_write_operand(tok, words,   nw) {
         nw = expand_brace_operand(tok, words)
         if (nw == -1) exit 21
         if (nw == -2) exit 22
+        return nw
+    }
+    function emit_target(tok,   words, nw, wi) {
+        if (tok == "") return
+        nw = expand_write_operand(tok, words)
         for (wi = 1; wi <= nw; wi++) {
             emit_one(words[wi])
         }
     }
-    function emit_single_operand_last(tok,   words, nw, wi, last) {
-        if (tok == "" || index(tok, "{") == 0) return 0
-        nw = expand_brace_operand(tok, words)
-        if (nw == -1) exit 21
-        if (nw == -2) exit 22
-        if (nw < 2) return 0
-        last = ""
-        for (wi = 1; wi <= nw; wi++) {
-            if (words[wi] != "") last = words[wi]
+    # cp, mv, ln and install use the final word after brace expansion. Walk
+    # backward past empty alternatives until we have a destination and a
+    # source. A token containing any other character supplies a source
+    # without expanding its braces (e.g. src{1..100}).
+    function emit_last_destination(cmd, ops, n,   j, words, nw, wi, last) {
+        for (j = n; j >= 1; j--) {
+            if (last != "" && ops[j] ~ /[^,{}]/) {
+                emit_one(last)
+                return
+            }
+            nw = expand_write_operand(ops[j], words)
+            for (wi = nw; wi >= 1; wi--) {
+                if (words[wi] == "") continue
+                if (last != "") {
+                    emit_one(last)
+                    return
+                }
+                last = words[wi]
+            }
         }
-        if (last != "") emit_one(last)
-        return 1
+        # A single expanded ln operand creates a link in the current directory.
+        if (cmd == "ln" && last != "") emit_one(".")
     }
-    function assign_word_end(s,   n, i, eqp, c, nx, lvl, qs, par, kind, q, pdep, in_arr) {
+    function assign_word_end(s,   eqp, in_arr) {
         AW_ARRAY = 0
         if (!match(s, /^[A-Za-z_][A-Za-z0-9_]*(\+)?=/)) return 0
         eqp = RLENGTH
-        if (substr(s, eqp - 1, 2) == "+=") AW_ARRAY = 1
+        in_arr = (substr(s, eqp + 1, 1) == "(")
+        AW_ARRAY = in_arr || substr(s, eqp - 1, 2) == "+="
+        return write_word_end(s, eqp + 1 + in_arr, in_arr)
+    }
+    # End offset of a shell word, or of a compound assignment whose opening
+    # paren was already consumed. Quotes and substitutions keep their blanks.
+    function write_word_end(s, i, in_arr,   n, c, nx, lvl, qs, par, kind, q, pdep) {
         n = length(s)
-        i = eqp + 1
-        in_arr = 0
-        pdep = 0
-        if (i <= n && substr(s, i, 1) == "(") {
-            AW_ARRAY = 1
-            in_arr = 1
-            pdep = 1
-            i++
-        }
+        pdep = in_arr
         lvl = 0
         split("", qs)
         split("", par)
@@ -12335,6 +12347,47 @@ extract_write_targets() {
         }
         return i
     }
+    # Consuming a prefix redirection does not end the assignment prefix.
+    # Keep its write operand for the same scan that emits later redirections.
+    # Use the parallel masks to distinguish an operator from quoted data.
+    function strip_write_prefix(seg, gseg, lseg,   rest, aw_end, word, name, offset, op, pos, after, end) {
+        split("", prefix_targets)
+        prefix_target_count = 0
+        segprefix = 0
+        rest = seg
+        while (1) {
+            sub(/^[ \t]+/, "", rest)
+            aw_end = assign_word_end(rest)
+            if (aw_end > 0) {
+                word = substr(rest, 1, aw_end - 1)
+                if (AW_ARRAY) {
+                    name = substr(word, 1, index(word, "=") - 1)
+                    sub(/\+$/, "", name)
+                    varmap[name] = AMBIG
+                } else {
+                    record_assign(word)
+                }
+                rest = substr(rest, aw_end)
+                segprefix = 1
+                continue
+            }
+            if (!match(rest, /^[0-9]*(<<<|<<-|<<|<>|<|>>|>)/)) break
+            op = substr(rest, 1, RLENGTH)
+            after = substr(rest, RLENGTH + 1)
+            if (substr(after, 1, 1) == "(") break
+            offset = length(seg) - length(rest)
+            pos = offset + match(op, /[<>]/)
+            if (substr(op, RSTART, 1) == "<") {
+                if (substr(lseg, pos, 1) != "<") break
+            } else if (substr(gseg, pos, 1) != ">") break
+            sub(/^[ \t]+/, "", after)
+            end = write_word_end(after, 1, 0)
+            if (end <= 1) break
+            if (op !~ /</) prefix_targets[++prefix_target_count] = substr(after, 1, end - 1)
+            rest = substr(after, end)
+        }
+        return rest
+    }
     function creator_targets(cmd, cmd_idx,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
@@ -12387,12 +12440,8 @@ extract_write_targets() {
             for (j = 1; j <= nf; j++) emit_target(ops[j])
         } else if (tdir != "") {
             emit_target(tdir)
-        } else if (nf >= 2) {
-            emit_target(ops[nf])
-        } else if (nf == 1) {
-            if (!emit_single_operand_last(ops[1]) && cmd == "ln") {
-                emit_one(".")
-            }
+        } else {
+            emit_last_destination(cmd, ops, nf)
         }
     }
     function resolve_var_core(tok,   vname, rest, vv) {
@@ -12470,12 +12519,12 @@ extract_write_targets() {
     # as well — that costs a resolution this guard was never entitled to make,
     # and re-deriving "which `$` would bash expand" in a third place is exactly
     # the drift the mark_expandable_dollars() header warns is itself a bypass.
-    # repo#604: the redirections of a cd segment (`>F cd X`, `cd X >F`,
-    # `2>F cd X`) open their targets in the PRE-cd cwd, so they are write
-    # targets like any other. The cd branch used to `continue` past
-    # the redirection scan, which let `>MAIN/evil.sh cd /tmp` through. Same
-    # mtoks-based operator test as the general scan; called before curcwd moves.
-    function cd_redir_targets(   j, mt, op) {
+    # Emit prefix redirects and scan the remaining tokens for >/>>. Use
+    # mtoks[] to identify real operators and toks[] for the original targets.
+    # For cd this runs before curcwd moves, since the shell opens the redirects
+    # in the pre-cd directory (repo#604).
+    function emit_redirection_targets(   j, mt, op) {
+        for (j = 1; j <= prefix_target_count; j++) emit_target(prefix_targets[j])
         for (j = 1; j <= m; j++) {
             mt = mtoks[j]
             if (mt == "") continue
@@ -12903,48 +12952,26 @@ extract_write_targets() {
             # #4914 review). Recorded into varmap for LATER write targets in
             # this same command. A leading declaration keyword
             # (export/readonly/declare/typeset/local) and its flags are
-            # stripped first, then EVERY leading `NAME=value` word is
-            # consumed. Whatever remains is the real command for the segment,
-            # still scanned for write idioms below (the `A=1 cmd …` env-var
-            # prefix shape), so recognizing an assignment never causes a
-            # command in the same segment to be skipped.
+            # stripped first, then the complete assignment/redirection
+            # prefix is consumed before scanning for write idioms.
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            segprefix = 0
-            while (1) {
-                aw_end = assign_word_end(seg)
-                if (aw_end <= 0) break
-                assignword = substr(seg, 1, aw_end - 1)
-                seg = substr(seg, aw_end)
-                sub(/^[ \t]+/, "", seg)
-                if (AW_ARRAY) {
-                    aw_eq = index(assignword, "=")
-                    if (aw_eq >= 2) {
-                        aw_name = substr(assignword, 1, aw_eq - 1)
-                        sub(/\+$/, "", aw_name)
-                        varmap[aw_name] = AMBIG
-                    }
-                } else {
-                    record_assign(assignword)
-                }
-                segprefix = 1
+            stripped = origlen - length(seg)
+            seg = strip_write_prefix(seg, substr(gsegs[i], stripped + 1), substr(lsegs[i], stripped + 1))
+            if (seg == "") {
+                m = 0
+                emit_redirection_targets()
+                continue
             }
-            # A segment that was NOTHING but assignments writes nothing.
-            # Anything left over keeps flowing into the command scan below
-            # (a redirection is honoured even on a declaration statement —
-            # `export FOO > f` really does truncate `f`), so consuming an
-            # assignment can never make a real write idiom disappear.
-            if (seg == "") continue
 
             # wsegs[i]/gsegs[i] are byte-for-byte identical in LENGTH to the
             # unstripped segs[i] (masking only ever substitutes one byte for
-            # one byte, never adds/removes any) -- `stripped` is the number of
-            # leading bytes the three sub() calls above just removed from the
-            # (unmasked) seg, so re-applying that same byte count via substr()
+            # one byte, never adds/removes any). Re-applying the number of
+            # leading bytes removed from the (unmasked) seg via substr()
             # keeps wseg/mseg positionally aligned with the stripped seg
             # regardless of whether those leading bytes were literal
             # whitespace or (on a mid-quote continuation segment) already
@@ -12993,7 +13020,7 @@ extract_write_targets() {
             # inherits the previous, possibly harmless /tmp or `$NAME` one.
             # (cdk / pend_unknown / cdtok were computed above, before the
             # assignment strip.)
-            if (cdk == "cd") cd_redir_targets()
+            if (cdk == "cd") emit_redirection_targets()
             if (cdk != "") {
                 if (flow_cd(kb, flow_next_kind(SK, i, n)) && cdk == "cd") { curcwd = UNK; continue }
             }
@@ -13369,46 +13396,12 @@ extract_write_targets() {
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) emit_target(nfargs[nf])
-                else if (nf == 1) emit_single_operand_last(nfargs[1])
+                emit_last_destination(toks[cmd_idx], nfargs, nf)
             } else if (cmd_idx > 0 && (toks[cmd_idx] == "mkdir" || toks[cmd_idx] == "touch" || toks[cmd_idx] == "ln" || toks[cmd_idx] == "install")) {
                 creator_targets(toks[cmd_idx], cmd_idx)
             }
 
-            # >/>>  redirection — token-boundary detection only (never a
-            # mid-token char scan), so scanning stays anchored to whitespace
-            # boundaries rather than manufacturing a target out of a `>`
-            # sitting inside an already-multi-char token. The MATCH test reads
-            # mtoks[] (quote-masked, #4245) so a `>` that is only quoted DATA
-            # can never match as an operator; the actual target text is still
-            # read from the ORIGINAL toks[] (unmasked) once a real operator is
-            # confirmed.
-            for (j = 1; j <= m; j++) {
-                mt = mtoks[j]
-                if (mt == "") continue
-                if (mt ~ /^[0-9]*>>?$/) {
-                    # Bare operator token. Dup-to-fd (`> &1`) is recognized by
-                    # the NEXT token starting with `&` and excluded.
-                    if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                        emit_target(toks[j+1])
-                    }
-                    continue
-                }
-                if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
-                    # Attached form (`>file`, `2>file`, `>>file`).
-                    op = toks[j]
-                    sub(/^[0-9]*>>?/, "", op)
-                    if (op != "") emit_target(op)
-                    continue
-                }
-                # repo#785 / repo#944: `>(cmd)` / `2>(cmd)` / `>>(cmd)` is
-                # process substitution, not a redirect to a file named `(cmd)`,
-                # so the attached-form test above excludes it. Its inner
-                # command (tee, cp, mv, sed -i, mkdir, >, ...) is judged as
-                # its own segment stream via extract_proc_subst() above. (A
-                # bare `>` followed by a separate `(x)` token is still judged
-                # as written by the bare-operator branch above.)
-            }
+            emit_redirection_targets()
             # repo#600: an unresolvable command word (or a cd behind a group /
             # conditional prefix) leaves every LATER segment with an unknown
             # cwd. Applied after this segment-s own writes were emitted.
@@ -14313,9 +14306,9 @@ if worktree_isolation_guard_enabled && \
     _wt_scan_rc=0
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _wt_scan_rc=$?
     if [[ "$_wt_scan_rc" -ne 0 ]]; then
-        if _wt_isolation_in_play; then
+        if _wt_isolation_in_play || _wt_pin_valid; then
             _wt_scan_detail=$(write_target_scan_failure_detail "$_wt_scan_rc")
-            deny "BLOCKED: Bash-tool write-target scan was incomplete (${_wt_scan_detail}), so this guard cannot verify that every write stays outside the main repository checkout ('${_WT_MAIN_ROOT}') while a Loom-managed worktree exists in this repository. Incomplete write scans fail closed (repo#1034). Split the command into smaller steps with literal destinations (at most 20 write targets per command and 8 brace-expanded destinations per operand) inside your issue worktree ($(_wt_worktree_hint)) or a spelled-out /tmp path. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context)"
+            deny "BLOCKED: Bash-tool write-target scan was incomplete (${_wt_scan_detail}), so this guard cannot verify every destination against main-checkout and peer-worktree protections for '${_WT_MAIN_ROOT}'. Incomplete write scans fail closed (repo#1034). Split the command into smaller steps with literal destinations (at most 20 write targets per command and 8 brace-expanded destinations per operand) inside your issue worktree ($(_wt_worktree_hint)) or a spelled-out /tmp path. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context)"
         fi
         WRITE_TARGETS=""
     fi
