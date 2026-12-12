@@ -13,6 +13,9 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-11
 
+- **PR #1332**: fix: repoint builder.md probe protocol link at the canonical skill
+- **Issue #1330** (closed): Dangling link: pinned .loom/roles/builder.md points at probe-protocol.md, removed by the v0.20.108 resync
+- **Issue #1280** (closed): CHANGELOG 0.29.7 entry says 39 new guard test cases; the diff adds 35 (#1241 / PR #1255)
 - **Issue #1175** (closed): Guard test coverage and reliability
 - **PR #1326**: test: scan standalone guard awk fragments for apostrophes
 - **Issue #1276** (closed): Guard test coverage and reliability
