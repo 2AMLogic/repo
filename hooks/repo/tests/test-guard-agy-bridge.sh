@@ -54,6 +54,9 @@ assert_file() {
 assert_absent() {
     if [[ ! -e "$2" ]]; then ok "$1"; else no "$1" "unexpectedly present: $2"; fi
 }
+file_mode() {
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
 
 echo "Antigravity CLI (agy) bridge & wiring suite (#1143)"
 echo "=================================================="
@@ -196,9 +199,11 @@ cat > "$T_HOOKS/.agents/hooks.json" <<'EOF'
   }
 }
 EOF
+chmod 0640 "$T_HOOKS/.agents/hooks.json"
 
 install_into "$T_HOOKS" >/dev/null
 assert_eq "install with existing .agents/hooks.json exits 0" "0" "$?"
+assert_eq "install preserves the existing hook file mode" "640" "$(file_mode "$T_HOOKS/.agents/hooks.json")"
 assert_file "guard-agy-bridge.sh is installed" "$T_HOOKS/.claude/skills/repo/hooks/guard-agy-bridge.sh"
 if [[ -x "$T_HOOKS/.claude/skills/repo/hooks/guard-agy-bridge.sh" ]]; then
     ok "installed guard-agy-bridge.sh is executable"
@@ -233,8 +238,10 @@ install_into "$T_HOOKS" >/dev/null
 assert_eq "re-install leaves .agents/hooks.json identical" "$BEFORE_HOOKS" "$(cat "$T_HOOKS/.agents/hooks.json")"
 
 # Uninstall removes only our keys when custom-user-hook is present
+chmod 0640 "$T_HOOKS/.agents/hooks.json"
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_HOOKS" >/dev/null 2>&1
 assert_file "uninstall keeps .agents/hooks.json when unrelated hooks remain" "$T_HOOKS/.agents/hooks.json"
+assert_eq "uninstall preserves the existing hook file mode" "640" "$(file_mode "$T_HOOKS/.agents/hooks.json")"
 assert_eq "uninstall keeps unrelated hook key" "./custom.sh" \
     "$(jq -r '."custom-user-hook".PostToolUse[0].hooks[0].command // empty' "$T_HOOKS/.agents/hooks.json")"
 assert_eq "uninstall removes repo-skills-handoff" "false" \
@@ -319,13 +326,14 @@ assert_eq "deferred guard omits repo-skills-guard" "false" \
 
 # --dev mode installs symlinked bridge and .agents/hooks.json
 T_DEV="$(new_target agy-dev)"
-install_into "$T_DEV" --dev >/dev/null
+DEV_OUT="$(install_into "$T_DEV" --dev)"
 if [[ -L "$T_DEV/.claude/skills/repo/hooks/guard-agy-bridge.sh" ]]; then
     ok "--dev symlinks guard-agy-bridge.sh"
 else
     no "--dev symlinks guard-agy-bridge.sh"
 fi
 assert_file "--dev wires .agents/hooks.json" "$T_DEV/.agents/hooks.json"
+assert_not_contains "--dev keeps the local hook configuration out of the C9 warning" "$DEV_OUT" ".agents/hooks.json  <-"
 
 # Stage exactly what a teammate would receive, then inspect a fresh clone.
 clone_visible_files() {
@@ -344,7 +352,9 @@ for mode in dev ignored-copy; do
     else
         private="$(new_target agy-ignored-copy)"
         printf '/.claude/\n' > "$private/.gitignore"
-        install_into "$private" >/dev/null
+        PRIVATE_OUT="$(install_into "$private")"
+        assert_not_contains "private copy keeps the local hook configuration out of the C9 warning" \
+            "$PRIVATE_OUT" ".agents/hooks.json  <-"
     fi
     assert_eq "$mode wires both hooks locally" true \
         "$(jq 'has("repo-skills-handoff") and has("repo-skills-guard")' "$private/.agents/hooks.json")"
@@ -617,6 +627,26 @@ link_into "$T_L1"
 assert_eq "re-link exits 0" "0" "$LINK6_RC"
 assert_eq "re-link leaves one AGENTS.md block" "1" "$(grep -c 'BEGIN REPO-SKILLS' "$T_L1/AGENTS.md")"
 
+for mode in copy linked; do
+    target="$(new_target "agy-ignored-config-$mode")"
+    printf '%s\n' '/.agents/hooks.json' > "$target/.gitignore"
+    if [[ "$mode" == linked ]]; then
+        link_into "$target"
+        rc="$LINK6_RC"
+        output="$LINK6_OUT"
+    else
+        output="$(install_into "$target")"
+        rc=$?
+    fi
+    assert_eq "$mode install with ignored hook wiring succeeds" "0" "$rc"
+    assert_contains "$mode warns about the ignored hook file and its rule" \
+        "$output" ".agents/hooks.json  <- .gitignore:1:/.agents/hooks.json"
+    assert_eq "$mode leaves the consumer's ignore rule intact" "/.agents/hooks.json" "$(sed -n '1p' "$target/.gitignore")"
+    clone_visible_files "$target" || exit 1
+    assert_file "$mode clone gets the bridge" "$target-clone/.claude/skills/repo/hooks/guard-agy-bridge.sh"
+    assert_absent "$mode clone lacks the ignored wiring" "$target-clone/.agents/hooks.json"
+done
+
 T_HIDDEN_LINK="$(new_target agy-hidden-link)"
 printf '# Consumer instructions\n' > "$T_HIDDEN_LINK/AGENTS.md"
 printf '/.agents/skills/repo\n' > "$T_HIDDEN_LINK/.gitignore"
@@ -713,6 +743,10 @@ _cmd='../.claude/skills/repo/hooks/guard-agy-bridge.sh'
 _wiring='{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}'
 assert_eq "preflight passes for the installer's normal entry" "pass" \
     "$(preflight "$_wiring")"
+assert_eq "preflight rejects a second JSON object after the hook configuration" "fail" \
+    "$(preflight "$_wiring"$'\n''{}')"
+assert_eq "preflight rejects an extra JSON value before the hook configuration" "fail" \
+    "$(preflight 'null'$'\n'"$_wiring")"
 assert_eq "preflight accepts the default command type" "pass" \
     "$(preflight "$(jq 'del(.["repo-skills-handoff"].SessionStart[0].type)' <<<"$_wiring")")"
 assert_eq "preflight rejects an unsupported handler type" "fail" \
@@ -755,6 +789,9 @@ assert_eq "preflight accepts the installed linked dispatcher" "0" "$?"
 
 LINK_META="$T_L1/.repo/install-metadata.json"
 cp "$LINK_META" "$SCRATCH/link-meta.original"
+printf '{}\n' >>"$LINK_META"
+linked_preflight >/dev/null 2>"$LINK_ERR"
+assert_eq "preflight rejects linked metadata with a second JSON object" "1" "$?"
 jq '.min_version = "999.0.0"' "$SCRATCH/link-meta.original" >"$LINK_META"
 run_linked_hook "$START_CMD" "$START_PAYLOAD" >/dev/null 2>"$LINK_ERR"
 assert_eq "linked SessionStart stops when the channel is older than min_version" "2" "$?"

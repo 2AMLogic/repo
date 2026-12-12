@@ -52,10 +52,9 @@ below produces a note; this step proves the note has a reader first. Branch by
 the detected runtime:
 
 - **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):** the reader is the
-  `"repo-skills-handoff"` entry in `.agents/hooks.json`, so verify that entry
-  itself, not just that a script exists somewhere: it must be enabled (neither
-  the entry nor its `SessionStart` hook carries `"enabled": false`), and its
-  `SessionStart` command must reach the handoff hook from `.agents/`.
+  `"repo-skills-handoff"` entry in `.agents/hooks.json`. Verify that the file
+  contains one JSON object, that the entry and its `SessionStart` hook are
+  enabled, and that the command reaches the handoff hook from `.agents/`.
   Copy installs use the bridge and its sibling handoff script. Linked
   installs use the recorded channel's dispatcher to verify the bridge,
   handoff script, and minimum version. Check that `.claude/handoff.md` is
@@ -65,16 +64,19 @@ the detected runtime:
   (
     git check-ignore -q .claude/handoff.md || exit 1
     # Select enabled entries explicitly because jq's // treats false as absent.
-    AGY_CMDS="$(jq -r '
-      .["repo-skills-handoff"] as $e
+    AGY_CMDS="$(jq -sre '
+      select(length == 1 and (.[0] | type == "object"))
+      | .[0]["repo-skills-handoff"] as $e
       | select(($e | type) == "object" and $e.enabled != false)
       | ($e.SessionStart // [])[]?
       | select(.enabled != false and (has("type") == false or .type == "command"))
       | .command | strings' .agents/hooks.json)" || exit 1
     AGY_DISPATCH=""
     if [ -f .repo/install-metadata.json ]; then
-      AGY_DISPATCH="$(jq -r '
-        select(.mode == "linked")
+      AGY_DISPATCH="$(jq -sr '
+        if length == 1 and (.[0] | type == "object") then .[0]
+        else error("install metadata must contain one JSON object") end
+        | select(.mode == "linked")
         | .link_root + "/repo/" + .channel + "/hooks/dispatch.sh"
       ' .repo/install-metadata.json)" || exit 1
     fi
@@ -108,7 +110,7 @@ the detected runtime:
   configuration, make the copy-installed hook scripts trackable and reinstall.
   For a missing or outdated linked channel, repair the host payload or
   activate a compatible version in the recorded channel. If
-  `.agents/hooks.json` is invalid JSON, fix it by hand.
+  `.agents/hooks.json` fails validation, correct it to contain one JSON object.
 
 - **Codex CLI:** Codex does not run a `SessionStart` hook for this repo, so no
   hook preflight can succeed automatically. Check `git check-ignore -q .claude/handoff.md`

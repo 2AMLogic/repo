@@ -1063,7 +1063,7 @@ linked_apply() {
     # Antigravity: apply the same resolved guard policy to the owned
     # .agents/hooks.json entries (adds, or drops on --no-guard / deferral).
     remove_agents_local_ignore "$TARGET"
-    merge_agents_hooks_json true "$agy_guard" \
+    merge_agents_hooks_json true "$agy_guard" shareable \
       "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
       "$(linked_cmd agy:SessionStart "the session-start handoff hook")"
     linked_write_agents_md_block
@@ -1386,11 +1386,12 @@ AGY_HOOK_CMD="../${AGY_BRIDGE_INSTALL_REL}"
 # `.agents/`, so paths resolve relative to `.agents/`. <want-guard> is the caller's
 # resolved policy: copy mode passes GUARD_HOOK_INSTALLED, linked mode the same
 # decision made for its settings.json (policy not disabled, no other guard wired)
-# along with the two channel dispatcher commands.
+# along with the two channel dispatcher commands. The sharing mode determines
+# whether Git ignoring the hook file is expected.
 # Defined before link_mode runs, which also calls it.
 merge_agents_hooks_json() {
-  local want_handoff="$1" want_guard="$2"
-  local guard_cmd="${3:-$AGY_HOOK_CMD}" handoff_cmd="${4:-$AGY_HOOK_CMD}"
+  local want_handoff="$1" want_guard="$2" sharing="${3:-local}"
+  local guard_cmd="${4:-$AGY_HOOK_CMD}" handoff_cmd="${5:-$AGY_HOOK_CMD}"
   local hooks_json="$TARGET/.agents/hooks.json" hooks='{}' tmp
   if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
   if ! command -v jq >/dev/null 2>&1; then
@@ -1402,7 +1403,10 @@ merge_agents_hooks_json() {
     return
   fi
   mkdir -p "$TARGET/.agents"
-  tmp="$(mktemp)"
+  if ! tmp="$(mktemp "$TARGET/.agents/.hooks.XXXXXX")"; then
+    warning "Could not stage an update to $hooks_json"
+    return 0
+  fi
   if jq --arg guard "$guard_cmd" --arg handoff "$handoff_cmd" \
         --argjson want_handoff "$want_handoff" --argjson want_guard "$want_guard" '
       if $want_handoff then
@@ -1426,9 +1430,15 @@ merge_agents_hooks_json() {
     elif [[ "$want_handoff" == false ]] && jq -e 'length == 0' "$tmp" >/dev/null; then
       rm -f "$tmp" "$hooks_json"
       success "Removed .agents/hooks.json (no remaining hooks)"
-    else
-      mv "$tmp" "$hooks_json"
+    elif agents_hooks_replace "$tmp" "$hooks_json"; then
       success "Updated Repo Skills hooks in .agents/hooks.json"
+    else
+      rm -f "$tmp"
+      warning "Failed to replace $hooks_json — left unchanged"
+      return 0
+    fi
+    if [[ "$sharing" == shareable ]] && git -C "$TARGET" check-ignore -q .agents/hooks.json 2>/dev/null; then
+      warn_gitignored_payload "$TARGET" "$hooks_json"
     fi
   else
     rm -f "$tmp"
@@ -1475,11 +1485,12 @@ prepare_local_agents_hooks() {
 }
 
 configure_copy_agents_hooks() {
-  local guard="$1" hooks="$TARGET/.agents/hooks.json"
+  local guard="$1" hooks="$TARGET/.agents/hooks.json" sharing=shareable
   if agents_hooks_skip_symlink "$hooks"; then return 0; fi
   local -a scripts=("$AGY_BRIDGE_INSTALL_REL" "$SESSIONSTART_HOOK_INSTALL_REL")
   if [[ "$guard" == true ]]; then scripts+=("$HOOK_INSTALL_REL"); fi
   if [[ "$DEV" == true ]] || git -C "$TARGET" check-ignore -- "${scripts[@]}" >/dev/null 2>&1; then
+    sharing=local
     if ! prepare_local_agents_hooks; then
       warning "Skipping local Antigravity hooks in shareable .agents/hooks.json. To share the hooks, use a copy install with trackable hook scripts. For private hooks, Git must ignore .agents/hooks.json."
       clear_agents_hooks
@@ -1491,7 +1502,7 @@ configure_copy_agents_hooks() {
   if [[ "$DRY_RUN" == true ]]; then
     echo "  $hooks (merge repo-skills-handoff$([[ "$guard" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
   else
-    merge_agents_hooks_json true "$guard"
+    merge_agents_hooks_json true "$guard" "$sharing"
   fi
 }
 

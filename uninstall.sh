@@ -236,14 +236,19 @@ remove_agents_hooks_json() {
     return 0
   }
   agents_hooks_has_owned_entries <<<"$hooks" || return 0
-  tmp="$(mktemp)"
+  if ! tmp="$(mktemp "$TARGET/.agents/.hooks.XXXXXX")"; then
+    warning "Could not stage cleanup of $hooks_json"
+    return 0
+  fi
   if jq 'del(.["repo-skills-guard"], .["repo-skills-handoff"])' <<<"$hooks" >"$tmp"; then
     if jq -e 'length == 0' "$tmp" >/dev/null 2>&1; then
       rm -f "$tmp" "$hooks_json"
       success "Removed .agents/hooks.json (no remaining hooks)"
-    else
-      mv "$tmp" "$hooks_json"
+    elif agents_hooks_replace "$tmp" "$hooks_json"; then
       success "Removed Repo Skills hooks from .agents/hooks.json"
+    else
+      rm -f "$tmp"
+      warning "Failed to replace $hooks_json — left unchanged"
     fi
   else
     rm -f "$tmp"

@@ -17,9 +17,9 @@
 # Shared by install.sh and scripts/repo/resync-installed.sh (C7 SHOULD run the
 # same sweep after a refresh) so the check has exactly one implementation.
 
-# warn_gitignored_payload <target-abs> <dir>...
+# warn_gitignored_payload <target-abs> <path>...
 #
-# Every regular file under the given (absolute) directories is checked in ONE
+# The given regular files and files under the given directories are checked in ONE
 # `git check-ignore --stdin -v` invocation (not one call per file). A match is
 # reported via whichever of `warning` (install.sh) or `warn`
 # (resync-installed.sh) the caller has defined — never via a hard failure, and
@@ -51,7 +51,7 @@
 warn_gitignored_payload() {
   local target="$1"
   shift
-  local -a dirs=("$@")
+  local -a roots=("$@")
 
   local emit
   if declare -f warning >/dev/null 2>&1; then
@@ -67,9 +67,9 @@ warn_gitignored_payload() {
   git -C "$target" rev-parse --git-dir >/dev/null 2>&1 || return 0
 
   local -a files=()
-  local d f rel
-  for d in "${dirs[@]}"; do
-    [[ -d "$d" ]] || continue
+  local root f rel
+  for root in "${roots[@]}"; do
+    [[ -e "$root" ]] || continue
     while IFS= read -r f; do
       rel="${f#"$target"/}"
       case "$rel" in
@@ -80,7 +80,7 @@ warn_gitignored_payload() {
         */bin/loom-guard) continue ;;
       esac
       files+=("$rel")
-    done < <(find "$d" -type f 2>/dev/null)
+    done < <(find "$root" -type f 2>/dev/null)
   done
   [[ ${#files[@]} -gt 0 ]] || return 0
 
@@ -124,6 +124,19 @@ agents_hooks_skip_symlink() {
 agents_hooks_read_object() {
   [[ -f "$1" && ! -L "$1" ]] || return 1
   jq -cse 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$1" 2>/dev/null
+}
+
+# Publish the staged file with a same-directory rename. Keep the access
+# mode of an existing configuration, including its group permissions.
+agents_hooks_replace() {
+  local tmp="$1" hooks="$2" mode
+  [[ ! -L "$hooks" ]] || return 1
+  if [[ -e "$hooks" ]]; then
+    [[ -f "$hooks" ]] || return 1
+    mode="$(stat -c '%a' "$hooks" 2>/dev/null || stat -f '%Lp' "$hooks")" || return 1
+    chmod "$mode" "$tmp" || return 1
+  fi
+  mv -f "$tmp" "$hooks"
 }
 
 agents_hooks_has_owned_entries() {
