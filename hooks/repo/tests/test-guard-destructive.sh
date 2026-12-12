@@ -6734,6 +6734,11 @@ else
 fi
 rm -rf "$_wt1034_scan_dir"
 
+assert_deny_tag "#1034: temporary assignment after a redirect cannot resolve a command operand" \
+    'A=1 >/tmp/log DEST=/tmp/path cp /tmp/source "$DEST"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow "#1034: standalone assignment after a redirect resolves a later command operand" \
+    '> /tmp/log DEST=/tmp; touch "$DEST/scratch"' "$WTC_WT"
+
 assert_allow "#1034: glued redirect on assignment to /tmp allows" \
     "X=a>/tmp/g true" "$WTC_WT"
 assert_allow "#1034: glued redirect on assignment to /tmp before cp to /tmp allows" \

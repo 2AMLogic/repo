@@ -12347,10 +12347,19 @@ extract_write_targets() {
         }
         return i
     }
+    function record_write_assignment(word, array_assignment,   name) {
+        if (!array_assignment) {
+            record_assign(word)
+            return
+        }
+        name = substr(word, 1, index(word, "=") - 1)
+        sub(/\+$/, "", name)
+        varmap[name] = AMBIG
+    }
     # Consuming a prefix redirection does not end the assignment prefix.
     # Keep its write operand for the same scan that emits later redirections.
     # Use the parallel masks to distinguish an operator from quoted data.
-    function strip_write_prefix(seg, gseg, lseg,   rest, aw_end, word, name, offset, op, pos, after, end) {
+    function strip_write_prefix(seg, gseg, lseg,   rest, aw_end, word, offset, op, pos, after, end, saw_redir, pending, pending_array, n, j) {
         split("", prefix_targets)
         prefix_target_count = 0
         segprefix = 0
@@ -12360,12 +12369,11 @@ extract_write_targets() {
             aw_end = assign_word_end(rest)
             if (aw_end > 0) {
                 word = substr(rest, 1, aw_end - 1)
-                if (AW_ARRAY) {
-                    name = substr(word, 1, index(word, "=") - 1)
-                    sub(/\+$/, "", name)
-                    varmap[name] = AMBIG
+                if (saw_redir) {
+                    pending[++n] = word
+                    pending_array[n] = AW_ARRAY
                 } else {
-                    record_assign(word)
+                    record_write_assignment(word, AW_ARRAY)
                 }
                 rest = substr(rest, aw_end)
                 segprefix = 1
@@ -12385,6 +12393,14 @@ extract_write_targets() {
             if (end <= 1) break
             if (op !~ /</) prefix_targets[++prefix_target_count] = substr(after, 1, end - 1)
             rest = substr(after, end)
+            saw_redir = 1
+        }
+        # Bash expands command arguments and redirection operands using the
+        # surrounding shell values before applying temporary
+        # assignments. Record the newly recognized bindings only when the
+        # prefix itself is the whole statement.
+        if (rest == "") {
+            for (j = 1; j <= n; j++) record_write_assignment(pending[j], pending_array[j])
         }
         return rest
     }
