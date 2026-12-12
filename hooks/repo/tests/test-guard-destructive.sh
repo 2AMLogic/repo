@@ -148,6 +148,31 @@ make_input() {
     }'
 }
 
+# The extractor reads both a streamed awk program and command text on stdin.
+# Drain both inputs before simulating an error so the fixture does not race
+# either writer. Real awk errors can include a diagnostic on stderr.
+write_extractor_error_shim() {
+    cat > "$1" <<'AWK_ERR_SHIM'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        cat "${!#}" - >/dev/null || return 1
+        printf '%s\n' 'awk: simulated write-target extractor error' >&2
+        return 2
+    fi
+    command awk "$@"
+}
+AWK_ERR_SHIM
+}
+
+is_extractor_denial() {
+    jq -se --arg expected_reason "$2" '
+        length == 1 and (.[0].hookSpecificOutput |
+            .hookEventName == "PreToolUse" and
+            .permissionDecision == "deny" and
+            (.permissionDecisionReason | contains($expected_reason)))
+    ' <<< "$1" >/dev/null
+}
+
 # Run the guard and capture output + exit code
 run_guard() {
     local cmd="$1"
@@ -6640,18 +6665,15 @@ assert_wt1034_deny() {
     local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_substr="$5" want_no_target="${6:-0}"
     if [[ $# -ge 6 ]]; then shift 6; else shift 5; fi
     TOTAL=$((TOTAL + 1))
-    local log_dir log_file output decision got_tag got_reason got_ctx ok=1
+    local log_dir log_file output got_tag got_ctx ok=1
     log_dir=$(scratch_dir)
     log_file="$log_dir/decisions.log"
     output=$(make_input "$cmd" "$cwd" \
         | env REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log_file" \
-              "$@" "$GUARD" 2>&1 || true)
-    decision=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || echo "allow")
-    got_reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null || true)
+              "$@" "$GUARD" 2>"$log_dir/stderr" || true)
     got_tag=$(tail -1 "$log_file" 2>/dev/null | jq -r '.pattern // empty' 2>/dev/null || true)
     got_ctx=$(tail -1 "$log_file" 2>/dev/null | jq -r '.context // empty' 2>/dev/null || true)
-    rm -rf "$log_dir"
-    if [[ "$decision" != "deny" || "$got_tag" != "$want_tag" || "$got_reason" != *"$want_substr"* ]]; then
+    if [[ "$got_tag" != "$want_tag" ]] || ! is_extractor_denial "$output" "$want_substr"; then
         ok=0
     fi
     if [[ "$want_no_target" == "1" && "$got_ctx" == *"target="* ]]; then
@@ -6665,8 +6687,11 @@ assert_wt1034_deny() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd (cwd: $cwd)"
         echo -e "       Expected: deny / tag '$want_tag' / reason contains '$want_substr' (no_target=$want_no_target)"
-        echo -e "       Got: '$decision' / tag '$got_tag' / ctx='$got_ctx' / reason='$got_reason'"
+        printf '       Got tag %s / context %s\n' "$got_tag" "$got_ctx"
+        printf '       Hook stdout: %s\n' "$output"
+        printf '       Hook stderr: %s\n' "$(cat "$log_dir/stderr")"
     fi
+    rm -rf "$log_dir"
 }
 
 # Family 1: assignment-adjacent redirections
@@ -6806,14 +6831,7 @@ assert_allow "#1034: no-worktree repo keeps fail-open policy past 20 targets" \
 
 # Unexpected extractor failure (worktree consumer)
 _wt1034_err_shim=$(scratch_dir)/awk-fail.bash
-cat > "$_wt1034_err_shim" <<'AWK_ERR_SHIM'
-awk() {
-    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
-        return 2
-    fi
-    command awk "$@"
-}
-AWK_ERR_SHIM
+write_extractor_error_shim "$_wt1034_err_shim"
 assert_wt1034_deny "#1034: unexpected extractor error denies as incomplete scan in worktree consumer" \
     "echo hi > /tmp/ok" "$WTC_WT" \
     "worktree-write-confinement" "failed unexpectedly (exit 2)" 1 \
@@ -8600,13 +8618,17 @@ TMPFS_EMPTY_CARGO_HOME="$(mktemp -d)"
 # assignments the case needs. run_guard_env() above takes only ONE env
 # assignment, and every case here needs at least the fixture path.
 run_guard_tmpfs() {
+    run_guard_tmpfs_stdout "$@" 2>&1
+}
+
+run_guard_tmpfs_stdout() {
     local cmd="$1"; local cwd="${2:-$TMPFS_CWD}"
     shift                                   # drop cmd
     [[ $# -gt 0 ]] && shift                 # drop cwd, when one was passed
     make_input "$cmd" "$cwd" \
         | env REPO_GUARD_MOUNTS_FILE="$TMPFS_FIXTURE_MOUNTS" \
               CARGO_HOME="$TMPFS_EMPTY_CARGO_HOME" \
-              "$@" "$GUARD" 2>&1 || true
+              "$@" "$GUARD" || true
 }
 
 # assert_tmpfs_deny <description> <command> [cwd] [extra env...]
@@ -8996,16 +9018,14 @@ assert_tmpfs1034_deny() {
     local description="$1" cmd="$2" want_tag="$3" want_substr="$4"
     shift 4
     TOTAL=$((TOTAL + 1))
-    local log_dir log_file output decision got_tag got_reason
+    local log_dir log_file output got_tag
     log_dir=$(scratch_dir)
     log_file="$log_dir/decisions.log"
-    output=$(run_guard_tmpfs "$cmd" "$TMPFS_CWD" \
-        REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log_file" "$@")
-    decision=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || echo "allow")
-    got_reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null || true)
+    output=$(run_guard_tmpfs_stdout "$cmd" "$TMPFS_CWD" \
+        REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log_file" \
+        "$@" 2>"$log_dir/stderr")
     got_tag=$(tail -1 "$log_file" 2>/dev/null | jq -r '.pattern // empty' 2>/dev/null || true)
-    rm -rf "$log_dir"
-    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" && "$got_reason" == *"$want_substr"* ]]; then
+    if [[ "$got_tag" == "$want_tag" ]] && is_extractor_denial "$output" "$want_substr"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -9013,8 +9033,11 @@ assert_tmpfs1034_deny() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd"
         echo -e "       Expected: deny / tag '$want_tag' / reason contains '$want_substr'"
-        echo -e "       Got: '$decision' / tag '$got_tag' / reason='$got_reason'"
+        printf '       Got tag %s\n' "$got_tag"
+        printf '       Hook stdout: %s\n' "$output"
+        printf '       Hook stderr: %s\n' "$(cat "$log_dir/stderr")"
     fi
+    rm -rf "$log_dir"
 }
 
 _t1034_18=""
@@ -9054,14 +9077,7 @@ assert_tmpfs1034_deny "#1034 tmpfs: full 20-target budget followed by incomplete
     "tmpfs-scratch-dir:write-target-scan" "incomplete"
 
 _t1034_err_shim=$(scratch_dir)/tmpfs-awk-fail.bash
-cat > "$_t1034_err_shim" <<'TMPFS_AWK_ERR_SHIM'
-awk() {
-    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
-        return 2
-    fi
-    command awk "$@"
-}
-TMPFS_AWK_ERR_SHIM
+write_extractor_error_shim "$_t1034_err_shim"
 assert_tmpfs1034_deny "#1034 tmpfs: unexpected extractor error denies with target-scan diagnostic" \
     "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' > /home/u/repo/notes.txt" \
     "tmpfs-scratch-dir:write-target-scan" "failed unexpectedly (exit 2)" \
