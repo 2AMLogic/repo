@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.13 (2026-12-12)
+
 - **A `layout_version` mismatch in `resync-installed.sh` no longer erases its own warning (#1306).** When the installed `layout_version` differed from the source's, a copy-mode resync warned once, refreshed file contents, and then restamped the tracked `install-metadata.json` (and the Codex copy) with the source's layout, so every later resync saw matching layouts and stayed silent even though the installer re-run was still owed. The resync now keeps the installed `layout_version` while the layouts differ (`version` and `commit` still update, exit codes unchanged), the warning says the stamp was intentionally left alone, and it repeats on each resync until `install.sh` is re-run and stamps the real layout. Matching layouts produce byte-identical metadata as before. New cases in `test-resync-installed.sh` cover two consecutive mismatched resyncs, the Codex copy, and the silent resync after an installer re-run.
 
 ## 0.29.12 (2026-12-11)
