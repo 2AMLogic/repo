@@ -14,7 +14,8 @@ Catches broken links from reorganization, renames, and deletions.
 
 This is the cross-reference layer of [[docs]]. Use it directly when that's all
 you want to check; use [[docs]] for the full documentation sweep. Deep worked
-examples live in `.claude/skills/repo/references/links-reference.md`.
+examples live in `.claude/skills/repo/references/links-reference.md`
+or `.agents/skills/repo/references/links-reference.md`.
 
 ## Usage
 
@@ -56,8 +57,8 @@ Normalize `dirname(F)/P` (base 1) and `P` (base 2) lexically — collapse `.`
 and `..` without touching the filesystem, never `realpath`/`readlink -f` — and
 check whether the normalized result still begins with `..`. Escaping candidates
 skip bases 1 and 2 even if a file happens to exist there on disk and fall
-through to the sibling-repo base below; resolving symlinks
-(`realpath`/`readlink -f`) would deport an in-repo symlinked directory by
+through to the sibling-repo base below;
+resolving symlinks (`realpath`/`readlink -f`) would deport an in-repo symlinked directory by
 mistake.
 
 Report the link only when missing under **both**. State which
@@ -114,61 +115,7 @@ name the upstream repo that owns the file, and say the fix belongs there.
 A template tree is the original a repo *sends* (`defaults/`, skeletons), whose
 links are addressed to the installed destination.
 
-### The declaration
-
-Read the mapping from `.repo/link-roots.json` (tree → destination prefix,
-where `""` means the destination root):
-
-```json
-{
-  "defaults/.loom": "",
-  "defaults/docs": ".loom/docs",
-  "defaults/.claude/commands/loom": ".claude/commands/loom"
-}
-```
-
-**Absent the file — or given an empty object — nothing in this section runs and
-resolution is exactly the two-base rule above.** No tree is ever treated as a
-template by inference from its name (`defaults/`, `template/`, `skeleton/`).
-
-### Resolution order
-
-For target `P` in file `F`, try in order (bases 1–2 restricted to non-escaping
-candidates):
-
-1. **In place** — `dirname(F)/P`.
-2. **Repo root** — `P`.
-3. **Install mapping** — only when `F` sits under a declared template tree:
-   - **Forward.** Pick the longest declared prefix `T` of `F` (destination `D`).
-     The file's installed path is `D/relpath(F, T)`. Resolve `P` against that
-     installed directory (and destination root) to get installed target `Q`.
-   - **Reverse.** Map `Q` back to `T'/relpath(Q, D')` (or `T'` when `D' == Q`) —
-     map it back to find what would be installed there —
-     for each matching `D'`, **longest `D'` first**, plus literal `Q`. The link
-     resolves if **any** candidate exists on disk; an absent candidate is
-     skipped and the search continues.
-
-In `repo#208`, `defaults/.loom/CLAUDE.md` → `.loom/docs/troubleshooting.md`
-mapped forward (`defaults/.loom -> ""`) and reverse (`.loom/docs -> defaults/docs`)
-to source `defaults/docs/troubleshooting.md`. All 22 findings in that run were
-this shape. Longest-first reverse ordering is an **attribution** rule, not a
-correctness one; the verdict-changing longest-prefix rule is the **forward** step's.
-See `links-reference.md` for the full walkthrough.
-
-### It adds a base; it never deletes a finding
-
-A link missing under all three bases is still reported with every base named:
-`| 88 | .loom/docs/gone.md | MISSING (in place, repo root, and via defaults/.loom -> <dest root>) |`.
-
-### Report what the mapping did
-
-Any run loading `.repo/link-roots.json` prints the mapping table
-whether or not there were findings, flagging declared trees that are not
-directories or that resolved **0** links across files containing relative links.
-Per-link disclosure reads **resolved via install mapping (`defaults/.loom` ->
-`<dest root>`, source `defaults/docs/troubleshooting.md`)**.
-The mapping named is the **forward** one; the source is the reverse candidate.
-Fixes inside a template tree are editable and must be written in **destination** coordinates.
+**Read before running this section:** `.claude/skills/repo/references/links-install-templates.md` (or `.agents/skills/repo/references/links-install-templates.md`) — the `.repo/link-roots.json` declaration, the three-base resolution order, how the mapping is reported, and how to fix a link inside a template tree. If `.repo/link-roots.json` is absent or `{}`, nothing in this section runs and resolution is exactly the two-base rule above; no tree is ever treated as a template by inference from its name, and no finding is suppressed by default.
 
 ## Sibling-repo relative links
 
@@ -176,61 +123,12 @@ A relative link that resolves **outside the repo root** can cite a sibling
 checkout in a multi-repo workspace (see `links-reference.md` for the table and
 full rationale).
 
-### The declaration
-
-Read `.repo/link-siblings.json` — a **different** file from `link-roots.json`,
-using the same flat-map **shape** as `link-roots.json`:
-
-```json
-{
-  "notes": "../notes",
-  "kicad-tools": "../kicad-tools",
-  "archive": "../notes/archive"
-}
-```
-
-Nested locations like `"archive": "../notes/archive"` work directly (the old
-`parent`/`siblings` shape could not express at all). **Absent the file — or
-given an empty object — nothing in this section runs and
-out-of-repo links are handled exactly as they are today.**
-No sibling is ever inferred from a directory name or shape.
-
-### Resolution order
-
-Bases 1–2 (and base 3) resolve only candidates that stay inside the repo
-toplevel; resolving symlinks (`realpath`/`readlink -f`) would deport an in-repo
-symlinked directory by mistake. An escaping candidate (`..` after lexical
-normalization) reaches this fourth base:
-
-1. Recompute lexical `Q = norm(dirname(F)/P)`.
-2. Match `Q` against normalized declared locations and
-   pick the sibling whose location is the **longest** path-prefix of `Q` (so a
-   target that actually belongs to a longer, absent nested sibling reports
-   unverifiable rather than a false `MISSING`).
-3. If the matched location directory exists on disk: exists →
-   `resolved via sibling repo <name>`; missing → `MISSING (sibling <name> present, file not found)`.
-4. If the matched location does not exist on disk: report
-   `sibling repo not present — unverifiable` (distinct from `MISSING` — same
-   different failure modes discipline as [[update-tools]] step 3; folding
-   "sibling absent" into `MISSING` would create permanent false positives, and
-   Never fold the third row into the first two).
-
-### It adds a base; it never deletes a finding
-
-A link missing under all bases is reported normally; an unused or unreferenced
-declared sibling is reported as a question, not silently ignored.
-
-### Worked example
-
-`workspace/repo-a/docs/strategy.md` linking `../../notes/sessions/2026-07-30.md`
-with `{"notes": "../notes"}`: present + file exists → `resolved via sibling repo`;
-present + file gone → `MISSING (sibling `notes` present, file not found)`;
-checkout absent → `sibling repo not present — unverifiable` — not a false positive.
+**Read before running this section:** `.claude/skills/repo/references/links-sibling-repos.md` (or `.agents/skills/repo/references/links-sibling-repos.md`) — the `.repo/link-siblings.json` declaration, the fourth resolution base, the distinct `sibling repo not present — unverifiable` status, and the worked example. Absent that file, behavior is unchanged: siblings are never inferred from a directory's name or shape, and a link missing under every base is still reported.
 
 ## Interaction
 
-Group findings by source file, fuzzy-matching unambiguous fixes (and proposing
-under `--ask`).
+Group findings by source file. Fix unambiguous matches and report ambiguous
+or missing targets. Under `--ask`, propose every fix and confirm before editing.
 
 ### Precision is itself a finding
 

@@ -150,6 +150,14 @@ hooks/guard-destructive-generic.sh
 #     sibling).
 #  3. `defaults/roles/builder.md` + `defaults/roles/builder-worktree.md` — the
 #     "If it exits 3" guidance.
+#  4. Preserve the working protocol link in `roles/builder.md`'s "Terminal Probe
+#     Protocol" section (repo#1330). The v0.20.108 resync removed
+#     `roles/probe-protocol.md`, so this repo's copy points at
+#     `../../.agents/skills/loom-probe-protocol/SKILL.md` instead. Before
+#     deleting this stanza, confirm the upstream `builder.md` links to a
+#     destination that exists; if it still names `probe-protocol.md`, carry
+#     the re-pointed link upstream too, or the resync reintroduces a dangling
+#     link.
 # Once those merge and a `chore: resync installed Loom surfaces` commit lands
 # copies carrying the fix, DELETE this stanza and let the four files resync
 # normally again.

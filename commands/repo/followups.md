@@ -16,7 +16,8 @@ Mining a private session and publishing into a public repo is a
 visibility boundary crossing, so every cross-repo candidate is scrubbed at
 authoring time against [[scrub]]'s detection classes before it is proposed — see step 3b.
 Extended routing and REST notes live in
-`.claude/skills/repo/references/followups-reference.md`.
+`.claude/skills/repo/references/followups-reference.md`
+or `.agents/skills/repo/references/followups-reference.md`.
 
 ## Usage
 
@@ -38,141 +39,121 @@ kicad-tools). Capture title, session context/repro, and acceptance criteria.
 
 ### 2. Build the target-routing table
 
-- **This repo** (`origin`): `git config --get remote.origin.url` → `owner/repo`.
-- **Upstream tool repos**: sweep for metadata (same as `/repo:update-tools` step 1):
+Every candidate has to land in *some* repo. Build the routing table by reusing
+`/repo:update-tools`' discovery — do **not** hardcode a repo list.
 
-  ```bash
-  find . -maxdepth 4 -name "install-metadata.json" \
-    -not -path "*/node_modules/*" -not -path "*/.venv/*" 2>/dev/null
-  ```
+- **This repo** (`origin`): follow-ups about the Repo Skills commands
+  themselves, or whatever code/docs live in the current repo. Derive its slug
+  with `git config --get remote.origin.url`.
+- **Upstream tool repos**: discover installed tools exactly as
+  `/repo:update-tools` step 1 does — sweep for `install-metadata.json`, resolve
+  each tool's local source clone **sidecar-first** in the order that is
+  normative in the [tool-package installer contract][contract] (requirement
+  **C6**), and derive the GitHub slug from that clone's `origin` remote. Repo
+  Skills' own root resolves by a self-target short-circuit and is never UNKNOWN.
 
-  **Deduplicate `.agents/skills/<tool>/` mirrors:** if both
-  `.claude/skills/<tool>/install-metadata.json` and
-  `.agents/skills/<tool>/install-metadata.json` exist for the same `<tool>`,
-  treat `.claude/skills/<tool>/install-metadata.json` as primary. The
-  `.agents/skills/<tool>/` copy is a C5 tracked mirror that intentionally
-  carries no `.install-local.json` sidecar (do not emit a false `repo#96`
-  `sidecar missing` warning on an `.agents/` mirror alone).
+  Match `.claude/skills/<tool>/install-metadata.json` and
+  `.agents/skills/<tool>/install-metadata.json` by tool. Use the Claude copy
+  first when both exist. The Agents C5 mirror intentionally omits the local
+  sidecar. Run the Repo Skills self-target and squad release rules on either
+  root before reporting an unknown target.
 
-  - **Self-target short-circuit (Repo Skills):** when the metadata path is
-    `.claude/skills/repo/install-metadata.json` or
-    `.agents/skills/repo/install-metadata.json`, read the slug directly from
-    `.claude/skills/repo/SKILL.md` or `.agents/skills/repo/SKILL.md` (fallback
-    `github.com/2AMLogic/repo`) and skip the sidecar ladder — never surface
-    Repo Skills as UNKNOWN:
+  [contract]: https://github.com/2AMLogic/repo/blob/main/INSTALLER-CONTRACT.md
+- **Unresolvable targets** are marked **UNKNOWN** and surfaced for the user to
+  name a slug, per the safety rules; a candidate that doesn't clearly belong to
+  any discovered repo is surfaced for a target decision — never dropped, never
+  guessed.
 
-    ```bash
-    SKILL_MD=$(ls .claude/skills/repo/SKILL.md .agents/skills/repo/SKILL.md 2>/dev/null | head -1)
-    SLUG=$([ -n "$SKILL_MD" ] && grep -oE 'github\.com/[^)/]+/[^)/]+' "$SKILL_MD" | head -1)
-    echo "${SLUG:-github.com/2AMLogic/repo}"
-    ```
+**Read before running this step:** `.claude/skills/repo/references/followups-routing.md` (or `.agents/skills/repo/references/followups-routing.md`) — the discovery commands, the
+self-target short-circuit, the per-tool exceptions (kicad-tools, squad, Loom)
+and the C6 signature check.
 
-  - **Other tools (contract [C6][contract]):** resolve `source` via
-    **sidecar → legacy inline → unknown**, then derive the slug via
-    `git -C <source> config --get remote.origin.url`. Read key variants
-    (`version`/`loom_version`/`anvil_version`/`kct_version`).
-    - **kicad-tools** (`.kct/install-metadata.json`): `source_mode: "path"` uses
-      `source_ref` as `<source>`; `"git"` reads the slug straight off `source_ref`.
-    - **squad** (`.claude/skills/squad/install-metadata.json` or
-      `.agents/skills/squad/install-metadata.json`): when the sidecar `source`
-      has no git remote and metadata names `package: @rjwalters/squad`, resolve
-      from a recorded repo URL or the known-package map (`@rjwalters/squad` →
-      `2AMLogic/squad`), stating it is inferred (never assume npm scope equals
-      GitHub owner).
-    - **Loom** (`.loom/`): sidecar is plain-text `.loom/loom-source-path`.
-  - **Unresolvable targets:** mark **UNKNOWN** and surface to the user (never
-    guess). If `install-metadata.json` (outside an `.agents/` C5 mirror) has no
-    sidecar or legacy fields, append C6's repo#96 suggestion (`"sidecar missing
-    but install-metadata.json present — …"`). See `followups-reference.md`.
-
-[contract]: https://github.com/2AMLogic/repo/blob/main/INSTALLER-CONTRACT.md
-
-Honor `--here` (this repo only) and `--repo <tool>` (one discovered tool).
+Honor scope flags: `--here` keeps only this-repo targets; `--repo <tool>`
+restricts to a single discovered tool.
 
 ### 3. Dedup against existing open issues
 
-Query the **REST search** endpoint (never `gh issue list --search`):
+Before proposing to file, check each target repo for issues that already cover
+the candidate so nothing is re-filed. Query the **REST search** endpoint, not
+`gh issue list --search`:
 
 ```bash
 gh api "search/issues?q=repo:<slug>+state:open+<key+terms>&per_page=30" \
   --jq '.items[] | "#\(.number) [\(if .pull_request then "PR" else "issue" end)] \(.title) \(.html_url)"'
 ```
 
-**A dedup query MUST carry the match type, not only the URL.** The
-`[\(if .pull_request then "PR" else "issue" end)]` expression (testing
-`pull_request`, present only on pull requests) is load-bearing; if you write
-your own `--jq`, it **must** emit the type as well as `html_url` — printing only
-`#number title` is not a valid dedup query for this step (a live run closed an
-approved PR as a "duplicate" issue in repo#515).
+**A dedup query MUST carry the match type** (`PR` or `issue`), not only the
+URL — the `--jq` above does; a hand-rolled query that prints only `#number
+title` is not a valid dedup query for this step (repo#515). Pull requests are
+deliberately in scope: an open PR covering a candidate is a stronger dedup
+signal than an open issue. Never narrow the search with `+is:issue`.
 
-**Pull requests are deliberately in scope.** `search/issues` returns issues and
-PRs; do not narrow with `+is:issue` — an open PR covering a candidate is a
-**stronger** dedup signal than an open issue. Every classification names the
-match type — there is no type-less near-match:
+**Read before running this step:** `.claude/skills/repo/references/followups-dedup.md` (or `.agents/skills/repo/references/followups-dedup.md`) — why PRs are in scope, why REST search
+rather than `gh issue list --search`, the forge type check, and why an
+implementing PR is never a duplicate.
 
-- **New** — no match: `NEW`.
-- **Near-match on an issue** — flag with number and URL (`near #N (issue)`);
-  user chooses file anyway, skip, or comment.
-- **Near-match on a pull request** — work is **in flight**: `in flight: #N (PR)`,
-  never as a "duplicate", and never with the word *duplicate* attached to a PR
-  number at all.
+Terms go into `q` as `+`-joined tokens; URL-encode anything that isn't
+alphanumeric, and quote the whole URL so the shell leaves it alone.
 
-**Verify the type before you write a number into a row.** For any number from
-outside the query above, check:
+Classify each candidate against its target repo's open issues **and pull
+requests** (the search returns both, per the note above). **Every
+classification names the match type** — there is no type-less near-match:
+
+- **New** — no match; propose to file. Reported as `NEW`.
+- **Near-match on an issue** — a similar *issue* exists; **flag it for the
+  user** with the existing issue's number and URL and let them choose: file
+  anyway, skip, or comment on the existing one. Reported as
+  `near #N (issue)`. Never silently file over it or silently drop it.
+- **Near-match on a pull request** — the match is a PR, so the work is already
+  **in flight**. Reported as `in flight: #N (PR)` — never as a "duplicate",
+  and never with the word *duplicate* attached to a PR number at all. A PR
+  match argues *more* strongly for skip-or-comment than an issue match does.
+  Commenting works either way (`POST /issues/<n>/comments` accepts a PR
+  number), but on a PR the comment lands in that PR's conversation rather than
+  on a standalone issue, so confirm that's what the user wants.
+
+**Verify the type before you write a number into a row** whenever it reaches
+this step from anywhere but the search output above:
 
 ```bash
 gh api "repos/<slug>/issues/<n>" --jq '.pull_request != null'   # true => it is a PR
 ```
 
-`gh issue view <n>` is **not** a type check, and `gh issue close` / `gh issue
-comment` both act on a PR number without warning (`Closed issue …`, repo#515).
-**An implementation is not a duplicate.** If one item lists the other in
-`closingIssuesReferences`, report it as `in flight`, never as a duplicate of the
-thing it implements.
+`gh issue view <n>` is **not** a type check. A PR that implements an issue is
+`in flight`, never a duplicate of it.
 
 ### 3b. Scrub cross-repo candidates before they are proposed
 
-Filing is the point of no return: per [[scrub]], an issue body is only
-`removable-by-deletion` (`userContentEdits`) and a PR comment is `permanent`. In
-a live run (2026-08-11) un-scrubbed drafts leaked consumer slugs and counts, so
-scrub here before step 4.
+Candidates are mined from a **private working session**; every target that is
+not this repo is someone else's repo, usually a **public** one. Filing is the
+point of no return — an issue body is only `removable-by-deletion` and a PR
+comment is `permanent` (per [[scrub]]) — so the scrub happens here, at authoring
+time, before the set is proposed in step 4.
 
-**Scope: every candidate whose target repo is not this repo.** `--here`
-**skips this step entirely** (crosses no boundary); `--repo <tool>` is still cross-repo and is in scope;
-any UNKNOWN target enters scope once the user names a slug for it. Resolve each
-distinct target's visibility once:
+**Scope: every candidate whose target repo is not this repo.** That is each
+upstream target from step 2, plus any UNKNOWN once the user names a slug for
+it. `--here` keeps only this-repo targets and therefore **skips this step
+entirely** — filing into the repo the session is already working in crosses no
+boundary. A `--repo <tool>` run is still cross-repo and is in scope.
+
+Resolve each distinct target's visibility once, and carry it into step 4's
+`Vis` column:
 
 ```bash
 gh repo view <slug> --json visibility --jq '.visibility | ascii_downcase'
 ```
 
-**Reuse [[scrub]]'s detection classes — do not restate them here** (two copies drift).
-Check every draft against [[scrub]]'s **Detection classes** table —
-credentials, cloud resource IDs, identity, affiliated entities (reading
-`.repo/scrub.toml`), network topology — and rewrite findings before step 4.
-Also scrub three session-specific draft classes:
+Read every candidate's title and body against [[scrub]]'s **Detection classes**
+table (do not restate it here) plus three session-specific classes — consumer
+identity, environment fingerprint, session identifiers — and **rewrite** a
+finding before the draft is shown. The bar follows the target's visibility:
+**public** is the full bar, **private** a lower one, and **unknown** is treated
+as **public** (fail closed). A candidate that cannot be written without a
+sensitive value is **not quietly dropped and not filed as drafted** — carry it
+into step 4 marked `HOLD — needs redaction` and let the user decide.
 
-| Session-specific class | Examples | Rewrite as |
-|---|---|---|
-| Consumer identity | org/repo slug and aliases, branch/worktree names, machine paths (`/Users/<name>/…`, `/home/<name>/…`), hostnames, account names | `"a consumer repo"`; repo-relative path |
-| Environment fingerprint | fleet/pool/agent counts, token-pool size, per-session operational counts, host-identifying timings | drop, or go qualitative |
-| Session identifiers | session/run/sweep IDs, agent/terminal names, transcript paths, private-repo issue/PR numbers | drop |
-
-**Bar by target visibility:** **public** (full bar — world-readable and permanent),
-**private** (lower bar, not an exemption — credentials and third-party identity
-never travel), **unknown** (treated as **public** — Fail closed).
-
-**Preferred citation style for a public target: point at the value, never quote
-it** (same posture [[scrub]] takes). Cite `path:line` the receiving
-maintainer can open; for a consumer-only file, name its **role**:
-
-```
-Prefer:  the fallback path is hardcoded at scripts/spawn.sh:212 rather than read from config
-Avoid:   the fallback path is hardcoded as "/Users/<name>/work/<org>-infra/bin/spawn"
-```
-
-Mark any candidate that cannot be drafted without a sensitive value `HOLD —
-needs redaction` for step 4.
+**Read before running this step:** `.claude/skills/repo/references/followups-scrub.md` (or `.agents/skills/repo/references/followups-scrub.md`) — the session-specific class table, the
+bar by visibility, the preferred cite-don't-quote style, and the rationale.
 
 ### 3c. Detect source-repo confidentiality
 
@@ -193,50 +174,62 @@ keyword scan above never sets block mode on its own; only an explicit
 true`. Only a **missing** `CLAUDE.md` (along with missing `AGENTS.md` and
 `GEMINI.md`) produces no signal and does not warn.
 
+**Read before running this step:** `.claude/skills/repo/references/followups-source-confidentiality.md` (or `.agents/skills/repo/references/followups-source-confidentiality.md`) — the phrase list, the `.repo/scrub.toml`
+opt-ins and why the keyword scan never sets block mode.
+
 ### 4. Report the proposed set and confirm
 
-If step 3c set `source-looks-confidential = true` and any row's `Vis` is
-`public` or `unknown`, print this advisory warning above the table (additive to the `Vis` column, not
-a replacement — **purely advisory** in the default case and boolean `true` case:
-it never blocks filing and never auto-redacts):
+Present the full proposal and get explicit approval before touching any repo.
 
-```
-⚠️  SOURCE REPO LOOKS CONFIDENTIAL — filing to a PUBLIC repo below. This
-    repo's instruction file carries a confidentiality/pre-disclosure signal
-    (step 3c); the body of any row marked `public` will be publicly visible
-    once filed. Advisory only — review before approving, filing is not blocked.
+**Source-repo gate (from step 3c).** If `source-looks-confidential` is set,
+print a distinct, louder `⚠️  SOURCE REPO LOOKS CONFIDENTIAL` warning immediately
+above the table whenever at least one row's `Vis` is `public` or `unknown` —
+advisory only: filing is not blocked. If `source-block-mode` is set, replace it
+with a `🔒 SOURCE FIREWALL ACTIVE` hold instead: every `public`/`unknown` row is
+marked `HOLD — source firewall` and is **not** filed by approving the set — a
+plain "yes" to the table is not an override; filing a held row needs a separate,
+explicit per-run override naming that row. A row targeting this repo, or whose
+`Vis` is `private`, is never held. `--dry-run` still stops before any filing,
+block mode included. With no signal, or every row `private`, show the table
+alone.
 
-FOLLOW-UPS FROM THIS SESSION
-============================
-| # | Target repo        | Vis     | Title                              | Dedup                    |
-|---|--------------------|---------|------------------------------------|--------------------------|
-| 1 | 2AMLogic/repo      | public  | orphans check misses nested dirs   | NEW                      |
-| 2 | 2AMLogic/loom      | public  | worktree.sh fails on detached HEAD | near #217 (issue)        |
-| 3 | 2AMLogic/repo      | public  | followups dedup also matches PRs   | in flight: #99 (PR)      |
-| 4 | 2AMLogic/anvil     | public  | (docs gap) …                       | NEW                      |
-| 5 | UNKNOWN            | unknown | kicad-tools DRC false positive     | ask — no slug            |
-```
+**Read before presenting the table:** `.claude/skills/repo/references/followups-confirmation.md` (or `.agents/skills/repo/references/followups-confirmation.md`) — the exact warning and hold
+templates, the example tables (the `Vis` and `Dedup` columns, with the Hold
+column in block mode) and the advisory-vs-block rationale.
 
-If step 3c set `source-block-mode = true` (`source_confidential = "block"`),
-replace that warning with a hold instead: every `public`/`unknown` row gets
-`HOLD — source firewall` (the convention step 3b
-already uses for `HOLD — needs redaction`), and that row is **not** filed by
-the ordinary confirmation — filing it requires a
-separate, explicit per-run override naming the row(s); a plain `"yes"` to the
-table is not an override. A row targeting this repo or with `Vis` `private` is never held.
-
-Show scrubbed body previews, dedup status, and `Vis` (The `Vis` column is step 3b's resolved visibility,
-and step 3c reuses 3b's already-resolved `Vis`).
-**A match cell always states the type** (`near #N (issue)` or `in flight: #N
-(PR)`, never a bare `near #N`, which led a live run to propose closing an
-approved PR as a duplicate issue in repo#515). This table proposes filings, not
-actions on existing items. **If `--dry-run` was passed, stop here — file
+For each proposed issue show the target repo, its visibility, title, a body
+preview (context / repro / suggested acceptance criteria), and dedup status.
+Then confirm which to file. **If `--dry-run` was passed, stop here — file
 nothing.**
+
+The `Vis` column is step 3b's resolved visibility — `public`, `private`, or
+`unknown` — and it is what tells the user (and anyone reading the transcript
+later) which scrub bar each row was held to. Show the **scrubbed** body in the
+preview, note which rows were rewritten, and mark any `HOLD — needs redaction`
+row so an unscrubbable candidate is decided on rather than skimmed past. A row
+targeting this repo still shows its visibility but carries no scrub obligation
+(step 3b skips it) — say so rather than leaving the cell blank.
+
+The `Dedup` column carries step 3's classification: `NEW`, a match, or `ask`
+for an unresolved target. **A match cell always states the type** — step 3
+searches open issues *and* open pull requests on purpose, so the cell is
+`near #N (issue)` or `in flight: #N (PR)` (rows 2 and 3 of the example table in
+the confirmation guide), never a bare
+`near #N` and never the word "duplicate" against a PR number. A PR match means
+the work is already in flight, which usually changes the user's choice; a
+type-less cell is what let a live run propose closing an approved PR as a
+duplicate issue (repo#515).
+
+**This table proposes filings, not actions on existing items.** A match row
+records what exists and hands the decision to the user; it is never a
+"close #N" / "relabel #N" instruction, and approving the table never authorizes
+one. See safety rule 9.
 
 ### 5. File the approved issues
 
-Write each body to a literal scratch path (**Use a literal, spelled-out scratch path — never a
-shell variable** as `>` target or `--input`) and POST over REST:
+For each approved, non-UNKNOWN candidate, write the body to a scratch file and
+POST it through REST. **Use a literal, spelled-out scratch path — never a
+shell variable — as the `>` redirect target and the `--input` argument.**
 
 ```bash
 # 1. Write the issue body to a literal scratch path (not a heredoc):
@@ -278,6 +271,10 @@ unfiled. Attribution never bypasses step 4. The marker is appended after step
 3b's scrub; Show it in step 4's body preview. **Only the real marker counts:**
 a marker inside a fenced example does not attribute anything, and any existing
 marker outside a fence is stripped before appending. Comments carry no marker.
+
+**Read before running this step:** `.claude/skills/repo/references/followups-filing.md` (or `.agents/skills/repo/references/followups-filing.md`) — how to resolve `login` and `via`, the
+marker's exact placement rules, and why the body goes through `jq --rawfile`
+over REST rather than a heredoc.
 
 Print the resulting issue URLs. For user-approved comments on matches, use REST with
 literal paths and **Re-check the type immediately before posting**:
