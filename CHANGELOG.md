@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.13 (2026-12-12)
+
+- **The bash guard's catastrophic tier now denies `gh repo delete` and `gh repo archive` when the words are separated by more than one blank, or by a tab (#1303).** The two `ALWAYS_BLOCK_PATTERNS` entries joined `gh`, `repo` and the verb with one literal blank, so `gh  repo delete o/r --yes`, `gh repo  delete o/r`, `gh<TAB>repo delete o/r` and the same shapes of `gh repo archive` were allowed although the shell runs each of them as the same command. Each separator is now `[[:space:]]+`. Nothing else changed: the command-position anchor and the data-sink handling are untouched, so `echo "run gh  repo delete o/r later"` still allows. The ask-tier anchors (`kubectl delete`, `sky down`, `git clean -fd` and so on) have the same one-blank shape and are left for a separate issue. 11 new rows in `test-guard-destructive.sh` (part 1); the 8 deny rows allowed against the unmodified hook.
+
 ## 0.29.12 (2026-12-11)
 
 - **The write-confinement guard uses the shell directory where a relative write runs (#1054).** A subshell restores its parent directory on exit. Function bodies are checked at each call with that caller's directory, and relative writes with an unresolved directory fail closed. The write-target scan now reads its awk program from a temporary file instead of `-f /dev/fd/3`, which is not portable to the awk on macOS, and a scan that fails to run denies while a managed worktree exists instead of reading as "no writes". Repeated calls to a helper that only prints a positional argument keep the caller directory, and a function whose body is an `if`, `for`, `while`, `until` or `select` command stays dormant until it is called.
