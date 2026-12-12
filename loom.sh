@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 START_DAEMON="$SCRIPT_DIR/.loom/scripts/start-daemon.sh"
 
 if [[ ! -x "$START_DAEMON" ]]; then

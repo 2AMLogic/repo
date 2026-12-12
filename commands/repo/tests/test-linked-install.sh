@@ -722,6 +722,18 @@ assert_contains "dispatch.sh names the wired channel" "$DF_OUT" "channel:     st
 assert_contains "dispatch.sh names the channel's host payload" "$DF_OUT" "host payload: $ROOT/repo/stable"
 assert_contains "dispatch.sh prints a remediation for the wired channel" "$DF_OUT" "--channel stable"
 
+DF_CD_OK_RC="$(cd "$ROOT" && echo '{}' | CDPATH=. bash repo/stable/hooks/dispatch.sh PreToolUse >/dev/null 2>&1; echo $?)"
+assert_eq "dispatch.sh invoked by relative path under CDPATH=. delegates normally (exit 0)" "0" "$DF_CD_OK_RC"
+mkdir -p "$SCRATCH/dispatch-decoy/repo/stable/hooks"
+DF_DECOY_RC="$(cd "$ROOT" && echo '{}' | CDPATH="$SCRATCH/dispatch-decoy" bash repo/stable/hooks/dispatch.sh PreToolUse >/dev/null 2>&1; echo $?)"
+assert_eq "dispatch.sh invoked by relative path under decoy CDPATH delegates normally (exit 0)" "0" "$DF_DECOY_RC"
+chmod -x "$GUARD_IN_CHAN"
+DF_CD_OUT="$(cd "$ROOT" && echo '{}' | CDPATH=. bash repo/stable/hooks/dispatch.sh PreToolUse 2>&1)"; DF_CD_RC=$?
+chmod +x "$GUARD_IN_CHAN"
+assert_eq "dispatch.sh with an unexecutable guard under CDPATH=. exits 2" "2" "$DF_CD_RC"
+assert_contains "dispatch.sh under CDPATH=. still names the wired channel" "$DF_CD_OUT" "channel:     stable"
+assert_contains "dispatch.sh under CDPATH=. still names the host payload" "$DF_CD_OUT" "host payload: $ROOT/repo/stable"
+
 # dispatch.sh itself fails closed on a bad invocation.
 D_OUT="$(bash "$ROOT/repo/stable/hooks/dispatch.sh" 2>&1)"; D_RC=$?
 assert_eq "dispatch.sh with no event exits 2" "2" "$D_RC"

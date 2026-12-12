@@ -48,7 +48,7 @@ fi
 
 # HERE is the channel's hooks/ directory as invoked (logical path, so messages
 # name the channel rather than the version tree behind it).
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || HERE=""
+HERE="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || HERE=""
 if [[ -z "$HERE" ]]; then
     echo "Repo Skills: cannot locate the channel's hooks directory (dispatch.sh invoked from a path that no longer resolves)." >&2
     echo "Re-install the host payload: install.sh --host --channel <channel>" >&2

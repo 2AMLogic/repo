@@ -11584,6 +11584,40 @@ else
     echo -e "       Got context: ${_c907_ctx:-<empty>}"
 fi
 
+_c1339_real="$CDP907_BASE/hook-host"
+_c1339_decoy="$CDP907_BASE/hook-decoy"
+mkdir -p "$_c1339_real/.claude/skills/repo/hooks" "$_c1339_decoy/.claude/skills/repo/hooks" "$CDP907_WT/sub"
+cp "$GUARD" "$_c1339_real/.claude/skills/repo/hooks/guard-destructive.sh"
+(
+    unset REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE
+    cd "$_c1339_real" || exit 1
+    make_input 'echo hi > out.log' "$CDP907_MAIN" \
+        | CDPATH=. REPO_GUARD_DECISION_LOG=1 bash .claude/skills/repo/hooks/guard-destructive.sh >/dev/null 2>&1 || true
+)
+TOTAL=$((TOTAL + 1))
+if [[ -f "$_c1339_real/.claude/skills/repo/logs/guard-decisions.log" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1339: relative guard invocation with CDPATH=. writes default guard-decisions.log under real SCRIPT_DIR"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1339: relative guard invocation with CDPATH=. writes default guard-decisions.log under real SCRIPT_DIR"
+fi
+rm -rf "$_c1339_real/.claude/skills/repo/logs"
+(
+    unset REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE
+    cd "$_c1339_real" || exit 1
+    make_input 'echo hi > out.log' "$CDP907_MAIN" \
+        | CDPATH="$_c1339_decoy" REPO_GUARD_DECISION_LOG=1 bash .claude/skills/repo/hooks/guard-destructive.sh >/dev/null 2>&1 || true
+)
+TOTAL=$((TOTAL + 1))
+if [[ -f "$_c1339_real/.claude/skills/repo/logs/guard-decisions.log" && ! -e "$_c1339_decoy/.claude/skills/repo/logs/guard-decisions.log" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1339: relative guard invocation with decoy CDPATH logs to real directory, not decoy"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1339: relative guard invocation with decoy CDPATH logs to real directory, not decoy"
+fi
+
 # -- stash scope: cwd is the main checkout, so the recovery ask is the
 # -- MAIN-checkout one --
 assert_wc ask "#907: 'git stash pop' in the main checkout asks with CDPATH=." \
@@ -11607,6 +11641,10 @@ assert_wc ask "#907: a detached MAIN checkout's 'git reset --hard origin/main' a
 git -C "$CDP907_WT" checkout -q --detach >/dev/null 2>&1 || true
 assert_wc allow "#907: a detached managed worktree's recovery reset still allows with CDPATH=." \
     "$CDP907_WT" "$_c907_protected CDPATH=." 'git reset --hard origin/feature/issue-1'
+assert_wc ask "#1339: inherited CDPATH remains visible to the guard's force-scope cd uncertainty check" \
+    "$CDP907_WT" "$_c907_protected CDPATH=$_c1339_decoy" 'cd sub && git reset --hard origin/feature/issue-1'
+assert_wc allow "#1339: force-scope relative-cd inside worktree allows when CDPATH is unset" \
+    "$CDP907_WT" "-u CDPATH $_c907_protected" 'cd sub && git reset --hard origin/feature/issue-1'
 
 git -C "$CDP907_MAIN" worktree remove --force "$CDP907_WT" >/dev/null 2>&1 || true
 rm -rf "$CDP907_BASE"
