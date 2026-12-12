@@ -9293,6 +9293,13 @@ assert_tmpfs1034_deny "#1034 tmpfs: quoting a brace alternative preserves the sa
     "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
 assert_tmpfs_allow "#1034 tmpfs: apostrophes in a literal filename keep it distinct from config.toml" \
     "echo 'target-dir = \"/dev/shm/x\"' | tee \".cargo/'config.toml'\""
+assert_tmpfs_allow "#1034 tmpfs: a double-quoted backslash before c is part of the filename" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee \".cargo/\\config.toml\""
+assert_tmpfs_allow "#1034 tmpfs: a brace alternative preserves a double-quoted backslash before c" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee {notes,\".cargo/\\config.toml\"}"
+assert_tmpfs1034_deny "#1034 tmpfs: an unquoted backslash before c still names the real config.toml" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee .cargo/\\config.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
 assert_tmpfs_allow "#1034 tmpfs: apostrophes in a variable filename keep it distinct from config.toml" \
     "cfg=\".cargo/'config.toml'\"; echo 'target-dir = \"/dev/shm/x\"' | tee \"\$cfg\""
 assert_tmpfs_allow "#1034 tmpfs: a brace alternative preserves apostrophes from a variable" \

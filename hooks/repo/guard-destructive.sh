@@ -8505,9 +8505,16 @@ _scan_token_quoting() {
             '"')
                 if [[ $in_d -eq 1 ]]; then in_d=0; else in_d=1; fi ;;
             '\')
-                # Escapes the NEXT character (a trailing backslash is dropped).
                 i=$((i + 1))
-                [[ $i -lt $n ]] && _stq_out+="${tok:i:1}" ;;
+                c="${tok:i:1}"
+                case "$c" in
+                    $'\n') ;;  # A line continuation contributes no bytes.
+                    '$'|'`'|'"'|'\') _stq_out+="$c" ;;
+                    *)
+                        # Double quotes preserve a backslash before any other byte.
+                        [[ $in_d -eq 0 ]] || _stq_out+='\'
+                        _stq_out+="$c" ;;
+                esac ;;
             '$')
                 if [[ -n "$dollar" ]]; then _stq_out+="$dollar"; else _stq_out+="$c"; fi ;;
             '`')
