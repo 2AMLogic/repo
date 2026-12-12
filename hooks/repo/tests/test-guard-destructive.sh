@@ -6940,6 +6940,12 @@ tee|-a -- -dest|{-a,--,-dest}
 tee|"-a" "--" -dest|{"-a","--",-dest}
 touch -r|/tmp/ref -c /tmp/dest|{/tmp/ref,-c,/tmp/dest}
 touch --reference|/tmp/ref -c /tmp/dest|{/tmp/ref,-c,/tmp/dest}
+touch|--reference="/tmp/ref file" /tmp/dest|{"--reference=/tmp/ref file",/tmp/dest}
+touch|"--reference=/tmp/ref file" /tmp/dest|{'--reference=/tmp/ref file',/tmp/dest}
+touch|--date="2026-12-12 00:00" /tmp/dest|{"--date=2026-12-12 00:00",/tmp/dest}
+touch|-r"/tmp/ref file" /tmp/dest|{"-r/tmp/ref file",/tmp/dest}
+ln|--target-directory="/tmp/dest dir" /tmp/src|{"--target-directory=/tmp/dest dir",/tmp/src}
+ln|"-t""/tmp/dest dir" /tmp/src|{"-t/tmp/dest dir",/tmp/src}
 touch -r|/tmp/ref -d now /tmp/dest|{/tmp/ref,-d,now,/tmp/dest}
 mkdir -m|755 -p /tmp/dest|{755,-p,/tmp/dest}
 mkdir --mode|755 -- -dest|{755,--,-dest}
@@ -6953,6 +6959,12 @@ sed -i.bak|p -n /tmp/dest|{p,-n,/tmp/dest}
 sed|p -i.bak /tmp/dest|{p,-i.bak,/tmp/dest}
 sed|p "-i.bak" /tmp/dest|{p,"-i.bak",/tmp/dest}
 EOF
+assert_wt1034_deny "#1034: quoted --target-directory value with spaces reaches path policy" \
+    "ln {\"--target-directory=$WTC_MAIN/dest dir\",/tmp/src}" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/dest dir"
+assert_wt1034_deny "#1034: quoted -t value with spaces reaches path policy" \
+    "ln {\"-t$WTC_MAIN/dest dir\",/tmp/src}" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/dest dir"
 assert_allow "#1034: tee allows eight destinations grouped with options and an option terminator" \
     'tee {-a,--,/tmp/s1,/tmp/s2,/tmp/s3,/tmp/s4,/tmp/s5,/tmp/s6,/tmp/s7,/tmp/s8}' "$WTC_WT"
 assert_wt1034_deny "#1034: tee still denies nine destinations grouped with an option" \

@@ -8726,17 +8726,27 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
-function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
+function cmdword_static(tok, option_values,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
     CMDW_UNKNOWN = 0
+    CMDW_OPTION_VALUE = ""
     if (tok == "[" || tok == "[[") return tok
     out = ""
     in_s = 0
     in_d = 0
     n = length(tok)
-    for (i = 1; i <= n; i++) {
+    for (i = 1; i <= n + 1; i++) {
+        # Option callers can stop at a long-option equals sign or a short
+        # flag that takes a value. Reopen any quote that spans the boundary
+        # so the untouched value can still be interpreted as a shell word.
+        if (option_values != "" && (out ~ /^--[A-Za-z0-9-]+=$/ ||
+            (out ~ /^-[A-Za-z0-9]+$/ && index(option_values, substr(out, length(out)))))) {
+            CMDW_OPTION_VALUE = (in_s ? SQ : (in_d ? DQ : "")) substr(tok, i)
+            return out
+        }
+        if (i > n) break
         c = substr(tok, i, 1)
         if (in_s) {
             if (c == SQ) in_s = 0
@@ -12416,11 +12426,21 @@ extract_write_targets() {
         word = write_args[j]
         return index(word, "-") && word !~ /^[A-Za-z0-9_.\/~]/
     }
-    function write_option(word,   literal) {
+    function write_option(word, short_values,   literal, value, decoded_value) {
         if (!index(word, "-") || !(index(word, SQ) || index(word, DQ) || index(word, "\\"))) return word
-        literal = cmdword_static(word)
-        # The parser can pass these literal bytes through even for an attached
-        # directory value. Other spellings keep their original quoting.
+        literal = cmdword_static(word, "=" short_values)
+        value = CMDW_OPTION_VALUE
+        if (value != "") {
+            # Keep the conservative raw-token handling when an expansion
+            # could supply additional arguments.
+            decoded_value = cmdword_static(value)
+            if (CMDW_UNKNOWN) return word
+            # An empty quoted suffix supplies no bytes to a short flag.
+            if (decoded_value == "") return literal
+            # An attached value cannot undergo leading tilde expansion.
+            if (substr(value, 1, 1) == "~") value = "\\" value
+            return literal value
+        }
         return literal ~ /^-[-A-Za-z0-9_.\/=+]+$/ ? literal : word
     }
     function tee_targets(n,   j, word, dd) {
@@ -12448,7 +12468,7 @@ extract_write_targets() {
             after_i = 0
             if (!dd) {
                 if (may_hide_write_option(j)) check_brace_scan(arg_scan[j])
-                arg = write_option(arg)
+                arg = write_option(arg, "ief")
                 if (arg == "--") { dd = 1; continue }
                 # The first e/f in a cluster consumes the script. The first
                 # i consumes any attached backup suffix.
@@ -12487,7 +12507,7 @@ extract_write_targets() {
             t = write_args[j]
             if (!dd) {
                 if (may_hide_write_option(j)) check_brace_scan(arg_scan[j])
-                t = write_option(t)
+                t = write_option(t, shortv)
             }
             if (!dd && t == "--") { dd = 1; continue }
             if (!dd && t ~ /^--[^=]+$/) {
