@@ -12359,7 +12359,7 @@ extract_write_targets() {
     # Consuming a prefix redirection does not end the assignment prefix.
     # Keep its write operand for the same scan that emits later redirections.
     # Use the parallel masks to distinguish an operator from quoted data.
-    function strip_write_prefix(seg, gseg, lseg,   rest, aw_end, word, offset, op, pos, after, end, saw_redir, pending, pending_array, n, j) {
+    function strip_write_prefix(seg, gseg, lseg, decl,   rest, aw_end, word, offset, op, pos, after, end, saw_redir, pending, pending_array, n, j) {
         split("", prefix_targets)
         prefix_target_count = 0
         segprefix = 0
@@ -12375,7 +12375,15 @@ extract_write_targets() {
                 segprefix = 1
                 continue
             }
-            if (!match(rest, /^[0-9]*(<<<|<<-|<<|<>|<|>>|>)/)) break
+            if (!match(rest, /^[0-9]*(<<<|<<-|<<|<>|<|>>|>)/)) {
+                # A declaration builtin keeps consuming operands (bare names,
+                # flags already stripped): none of them is a command word.
+                if (decl && rest != "") {
+                    end = write_word_end(rest, 1, 0)
+                    if (end > 1) { rest = substr(rest, end); continue }
+                }
+                break
+            }
             op = substr(rest, 1, RLENGTH)
             after = substr(rest, RLENGTH + 1)
             if (substr(after, 1, 1) == "(") break
@@ -12400,7 +12408,18 @@ extract_write_targets() {
         }
         return rest
     }
-    function creator_targets(cmd, cmd_idx,   nw, dwords, tdir_sep, j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
+    # Value of an option that consumes a separate argument. Bash expands braces
+    # first, so only the first word is the value; the rest are ordinary operands
+    # (left in EXTRA[1..EXTRA_N]).
+    function opt_value(tok,   words, nw, q) {
+        EXTRA_N = 0
+        if (index(tok, "{") == 0) return tok
+        nw = expand_write_operand(tok, words)
+        if (nw < 1) return tok
+        for (q = 2; q <= nw; q++) EXTRA[++EXTRA_N] = words[q]
+        return words[1]
+    }
+    function creator_targets(cmd, cmd_idx,   nw, xi, dwords, tdir_sep, j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
@@ -12416,7 +12435,11 @@ extract_write_targets() {
                 if (index(longv, " " name " ") > 0) {
                     k = j + 1
                     while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
-                    if (k <= m && name == "target-directory") { tdir = toks[k]; tdir_sep = 1 }
+                    if (k <= m) {
+                        val = opt_value(toks[k])
+                        if (name == "target-directory") { tdir = val; tdir_sep = 1 }
+                        for (xi = 1; xi <= EXTRA_N; xi++) ops[++nf] = EXTRA[xi]
+                    }
                     j = k
                 }
                 continue
@@ -12435,7 +12458,11 @@ extract_write_targets() {
                         } else {
                             k = j + 1
                             while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
-                            val = (k <= m) ? toks[k] : ""
+                            val = ""
+                            if (k <= m) {
+                                val = opt_value(toks[k])
+                                for (xi = 1; xi <= EXTRA_N; xi++) ops[++nf] = EXTRA[xi]
+                            }
                             j = k
                         }
                         if (c == "t" && (cmd == "ln" || cmd == "install")) { tdir = val; tdir_sep = (rest == "") }
@@ -12975,14 +13002,16 @@ extract_write_targets() {
             # (export/readonly/declare/typeset/local) and its flags are
             # stripped first, then the complete assignment/redirection
             # prefix is consumed before scanning for write idioms.
+            decl_kw = 0
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+                decl_kw = 1
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
             stripped = origlen - length(seg)
-            seg = strip_write_prefix(seg, substr(gsegs[i], stripped + 1), substr(lsegs[i], stripped + 1))
+            seg = strip_write_prefix(seg, substr(gsegs[i], stripped + 1), substr(lsegs[i], stripped + 1), decl_kw)
             if (seg == "") {
                 m = 0
                 emit_redirection_targets()
@@ -13391,7 +13420,14 @@ extract_write_targets() {
                         # Short options may be clustered. The first e/f consumes
                         # its script; the first i consumes the attached suffix.
                         if (arg == "--expression" || arg == "--file" || arg ~ /^-[^-ief]*[ef]$/) {
-                            have_script = 1; j++; continue
+                            have_script = 1
+                            k = j + 1
+                            while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
+                            if (k <= m) {
+                                opt_value(toks[k])
+                                for (xi = 1; xi <= EXTRA_N; xi++) nfargs[++nf] = EXTRA[xi]
+                            }
+                            j = k; continue
                         }
                         if (arg ~ /^--(expression|file)=/ || arg ~ /^-[^-ief]*[ef]./) {
                             have_script = 1; continue

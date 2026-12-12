@@ -6875,6 +6875,22 @@ assert_allow "#1034: B+=suffix prefix does not change an earlier binding" \
     'B=/tmp/one; B+=suffix true; touch "$B/file"' "$WTC_WT"
 assert_allow "#1034: B+=(one two) prefix does not change an earlier binding" \
     'B=/tmp/one; B+=(one two) true; touch "$B/file"' "$WTC_WT"
+for _d1034 in export readonly declare typeset local; do
+    assert_allow "#1034: $_d1034 with a bare name keeps assignments for later scratch writes" \
+        "$_d1034 REVIEW_DIR=/tmp PATH; touch \"\$REVIEW_DIR/marker\"" "$WTC_WT"
+done
+assert_allow "#1034: export with a bare name before an assignment keeps the assignment" \
+    'export PATH REVIEW_DIR=/tmp; touch "$REVIEW_DIR/marker"' "$WTC_WT"
+assert_wt1034_deny "#1034: touch -r grouped brace words keep later destinations (explicit form)" \
+    "touch -r /tmp/ref $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_wt1034_deny "#1034: touch -r grouped brace words keep later destinations (grouped form)" \
+    "touch -r {/tmp/ref,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_wt1034_deny "#1034: mkdir -m grouped brace words keep later destinations" \
+    "mkdir -m {755,$WTC_MAIN/d}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/d"
+assert_wt1034_deny "#1034: sed -i -e grouped brace words keep later files" \
+    "sed -i -e {s/a/b/,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_allow "#1034: touch -r grouped words count only the destination at exact 20" \
+    "touch${_wt1034_18}; touch -r {/tmp/ref,/tmp/dest}" "$WTC_WT"
 assert_wt1034_deny "#1034: complete scan of 20 targets with 20th in main denies with path" \
     "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
     "worktree-write-confinement" "$WTC_MAIN/t20"
