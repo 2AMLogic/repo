@@ -11959,24 +11959,6 @@ extract_write_targets() {
         if (dq % 2 != 0) return ""
         return out
     }
-    # creator_targets() -- destination extraction for the directory/file
-    # CREATORS mkdir, touch, ln and install (#693, owner ruling option 1 on
-    # the #692 case-E5 review). It reads the segment tokens (toks[]/m and the
-    # stdin_redir/stdout_redir marks) as globals, like the tee/sed/cp/mv
-    # branches, and prints one "cwd SEP target" line per CREATED path so the
-    # downstream containment loop is reused unchanged. Only the path being
-    # created is a write: ln referents, touch -r/-d/-t values, install
-    # sources and every option value (-m MODE, -o OWNER, -S SUFFIX, ...) are
-    # read-only data and are never printed.
-    #   mkdir   every operand.
-    #   touch   every operand.
-    #   ln      -t DIR / --target-directory DIR, else the LAST operand (the
-    #           link, or the directory that receives the links); a lone
-    #           operand creates a link in the cwd.
-    #   install -d: every operand; else -t DIR, else the LAST operand.
-    # Best effort, not a shell parser: abbreviated long options, command
-    # substitution and glob operands are not understood; an
-    # unresolved $VAR operand still fails closed in the shell layer.
     function find_active_brace(w, br, limit,   n, i, c, nx, q, lvl, kind, par, qs, j, d, jc, jnx, jq, jlvl, jkind, jpar, jqs, part_n, nonempty, nonempty_n, part, k, seg_start, body, closed) {
         if (index(w, "{") == 0) return 0
         n = length(w)
@@ -12233,29 +12215,6 @@ extract_write_targets() {
             emit_one(words[wi])
         }
     }
-    # cp, mv, ln and install use the final word after brace expansion. Walk
-    # backward past empty alternatives until we have a destination and a
-    # source. A token containing any other character supplies a source
-    # without expanding its braces (e.g. src{1..100}).
-    function emit_last_destination(cmd, ops, n,   j, words, nw, wi, last) {
-        for (j = n; j >= 1; j--) {
-            if (last != "" && ops[j] ~ /[^,{}]/) {
-                emit_one(last)
-                return
-            }
-            nw = expand_write_operand(ops[j], words)
-            for (wi = nw; wi >= 1; wi--) {
-                if (words[wi] == "") continue
-                if (last != "") {
-                    emit_one(last)
-                    return
-                }
-                last = words[wi]
-            }
-        }
-        # A single expanded ln operand creates a link in the current directory.
-        if (cmd == "ln" && last != "") emit_one(".")
-    }
     function assign_word_end(s,   eqp, in_arr) {
         AW_ARRAY = 0
         if (!match(s, /^[A-Za-z_][A-Za-z0-9_]*(\+)?=/)) return 0
@@ -12415,43 +12374,121 @@ extract_write_targets() {
         }
         return rest
     }
-    # A separate option value consumes the first actual word. Allow one extra
-    # expansion word for the value, since the remaining words can be targets.
-    # Return the raw index so the caller resumes after the consumed operand.
-    function read_option_value(j, words,   k, count) {
-        split("", words)
-        count = 0
-        for (k = j + 1; k <= m; k++) {
-            if (toks[k] == "" || k in stdin_redir || k in stdout_redir) continue
-            count = expand_brace_operand(toks[k], words, MAX_BRACE + 1)
-            if (count != 0) break
-        }
-        words["count"] = count
-        return k
-    }
-    function creator_targets(cmd, cmd_idx,   xi, words, tdir_sep, j, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
-        shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
-        longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
-                (cmd == "ln") ? " target-directory suffix " : \
-                " mode owner group suffix target-directory strip-program "
-        nf = 0; tdir = ""; hasd = 0; dd = 0; tdir_sep = 0
+    # Keep the original token index so the per-operand limit can count actual
+    # destinations after options, option values and read-only operands are
+    # classified. Expansion work has its own bound, independent of writes.
+    # Keep an opaque word on failure so a parser can still identify later
+    # options and defer the failure when the opaque word is read-only.
+    function read_write_args(cmd_idx,   j, count, word, words, k, n) {
+        split("", write_args)
+        split("", arg_origin)
+        split("", arg_scan)
+        split("", arg_writes)
         for (j = cmd_idx + 1; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir) continue
-            t = toks[j]
-            if (t == "") continue
+            word = toks[j]
+            if (word == "") continue
+            count = expand_brace_operand(word, words, 64)
+            if (count < 0) {
+                # Exceeding the argument work bound leaves the syntax
+                # unclassified. It does not establish a destination count.
+                arg_scan[n + 1] = -2
+                count = 1
+                words[1] = word
+            }
+            for (k = 1; k <= count; k++) {
+                write_args[++n] = words[k]
+                arg_origin[n] = j
+            }
+        }
+        return n
+    }
+    function emit_write_arg(j,   origin) {
+        check_brace_scan(arg_scan[j])
+        origin = arg_origin[j]
+        if (++arg_writes[origin] > MAX_BRACE) exit 21
+        emit_one(write_args[j])
+    }
+    # An unresolved group with a fixed, ordinary non-option prefix can
+    # only supply non-options. A dash elsewhere in that word is path data.
+    function may_hide_write_option(j,   word) {
+        if (!arg_scan[j]) return 0
+        word = write_args[j]
+        return index(word, "-") && word !~ /^[A-Za-z0-9_.\/~]/
+    }
+    function tee_targets(n,   j, word, dd) {
+        for (j = 1; j <= n; j++) {
+            word = write_args[j]
+            if (!dd) {
+                if (may_hide_write_option(j)) check_brace_scan(arg_scan[j])
+                if (word == "--") { dd = 1; continue }
+                if (word ~ /^-./) continue
+            }
+            emit_write_arg(j)
+        }
+    }
+    function sed_targets(n,   j, arg, has_i, after_i, dd, have_script, nf, files, scan) {
+        for (j = 1; j <= n; j++) {
+            arg = write_args[j]
+            if (after_i && (arg == SQ SQ || arg == DQ DQ)) {
+                after_i = 0
+                # BSD treats this as the empty backup suffix. GNU treats
+                # it as the script, so conservatively keep subsequent files.
+                have_script = 1
+                continue
+            }
+            after_i = 0
+            if (!dd) {
+                if (may_hide_write_option(j)) check_brace_scan(arg_scan[j])
+                if (arg == "--") { dd = 1; continue }
+                # The first e/f in a cluster consumes the script. The first
+                # i consumes any attached backup suffix.
+                if (arg == "--expression" || arg == "--file" || arg ~ /^-[^-ief]*[ef]$/) {
+                    have_script = 1
+                    if (++j <= n && arg_scan[j]) {
+                        if (may_hide_write_option(j)) check_brace_scan(arg_scan[j])
+                        scan = arg_scan[j]
+                    }
+                    continue
+                }
+                if (arg ~ /^--(expression|file)=/ || arg ~ /^-[^-ief]*[ef]./) {
+                    have_script = 1; continue
+                }
+                if (arg ~ /^--in-place(=|$)/ || arg ~ /^-[^-ief]*i/) {
+                    has_i = 1; after_i = (arg == "-i"); continue
+                }
+                if (arg ~ /^-./) continue
+            }
+            files[++nf] = j
+        }
+        if (!has_i) return
+        check_brace_scan(scan)
+        if (!have_script && nf > 0) check_brace_scan(arg_scan[files[1]])
+        for (j = have_script ? 1 : 2; j <= nf; j++) emit_write_arg(files[j])
+    }
+    # mkdir, touch and install -d write to every positional operand. Copy,
+    # move, link and regular install write to the target directory option or
+    # the last positional operand. A lone ln operand creates a link in cwd.
+    function creator_targets(cmd, n,   j, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
+        shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "install") ? "mogSt" : "tS"
+        longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
+                (cmd == "install") ? " mode owner group suffix target-directory strip-program " : \
+                " target-directory suffix "
+        for (j = 1; j <= n; j++) {
+            t = write_args[j]
+            if (!dd && may_hide_write_option(j)) check_brace_scan(arg_scan[j])
             if (!dd && t == "--") { dd = 1; continue }
             if (!dd && t ~ /^--[^=]+$/) {
                 name = substr(t, 3)
+                if (cmd == "install" && name == "directory") hasd = 1
                 if (index(longv, " " name " ") > 0) {
-                    j = read_option_value(j, words)
-                    check_brace_scan(words["count"])
-                    if (name == "target-directory" && j <= m) { tdir = words[1]; tdir_sep = 1 }
-                    for (xi = 2; xi <= words["count"]; xi++) ops[++nf] = words[xi]
+                    check_brace_scan(arg_scan[++j])
+                    if (name == "target-directory") tdir = write_args[j]
                 }
                 continue
             }
             if (!dd && t ~ /^--[^=]+=/) {
-                if (t ~ /^--target-directory=/) { tdir = substr(t, index(t, "=") + 1); tdir_sep = 0 }
+                if (t ~ /^--target-directory=/) tdir = substr(t, index(t, "=") + 1)
                 continue
             }
             if (!dd && t ~ /^-[^-]/) {
@@ -12462,28 +12499,27 @@ extract_write_targets() {
                         if (rest != "") {
                             val = rest
                         } else {
-                            j = read_option_value(j, words)
-                            check_brace_scan(words["count"])
-                            val = words[1]
-                            for (xi = 2; xi <= words["count"]; xi++) ops[++nf] = words[xi]
+                            check_brace_scan(arg_scan[++j])
+                            val = write_args[j]
                         }
-                        if (c == "t" && (cmd == "ln" || cmd == "install")) { tdir = val; tdir_sep = (rest == "") }
+                        if (c == "t" && cmd != "touch") tdir = val
                         break
                     }
                     if (c == "d" && cmd == "install") hasd = 1
                 }
                 continue
             }
-            nf++
-            ops[nf] = t
+            ops[++nf] = j
         }
         if (cmd == "mkdir" || cmd == "touch" || (cmd == "install" && hasd)) {
-            for (j = 1; j <= nf; j++) emit_target(ops[j])
+            for (j = 1; j <= nf; j++) emit_write_arg(ops[j])
         } else if (tdir != "") {
-            if (tdir_sep) emit_one(tdir)
-            else emit_target(tdir)
-        } else {
-            emit_last_destination(cmd, ops, nf)
+            emit_one(tdir)
+        } else if (nf > 1) {
+            emit_write_arg(ops[nf])
+        } else if (nf == 1) {
+            check_brace_scan(arg_scan[ops[nf]])
+            if (cmd == "ln") emit_one(".")
         }
     }
     function resolve_var_core(tok,   vname, rest, vv) {
@@ -13382,81 +13418,16 @@ extract_write_targets() {
                 break
             }
 
-            if (cmd_idx > 0 && toks[cmd_idx] == "tee") {
-                for (j = cmd_idx + 1; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir) continue
-                    if (toks[j] == "" || toks[j] ~ /^-/) continue
-                    emit_target(toks[j])
+            if (cmd_idx > 0) {
+                cmd = toks[cmd_idx]
+                if (cmd == "tee") {
+                    tee_targets(read_write_args(cmd_idx))
+                } else if (cmd == "sed") {
+                    sed_targets(read_write_args(cmd_idx))
+                } else if (cmd == "cp" || cmd == "mv" || cmd == "mkdir" || cmd == "touch" ||
+                           cmd == "ln" || cmd == "install") {
+                    creator_targets(cmd, read_write_args(cmd_idx))
                 }
-            } else if (cmd_idx > 0 && toks[cmd_idx] == "sed") {
-                has_i = have_script = end_options = after_i = nf = sed_scan = 0
-                delete nfargs
-                for (j = cmd_idx + 1; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
-                    arg = toks[j]
-                    if (after_i && (arg == sprintf("%c%c", 39, 39) || arg == sprintf("%c%c", 34, 34))) {
-                        after_i = 0
-                        # BSD sed -i with an empty backup suffix. GNU sed takes
-                        # no separate suffix argument: to it this same token is
-                        # an empty SCRIPT and the next operand is the first file
-                        # edited in place. Consuming it as the suffix alone left
-                        # `sed -i "" <main>/f` with the file in the script slot
-                        # and no target emitted (repo#1109). Counting it as the
-                        # script too makes every operand a file under BOTH
-                        # readings -- the fail-closed union, since under GNU each
-                        # one really is edited in place.
-                        have_script = 1
-                        continue
-                    }
-                    after_i = 0
-                    if (!end_options) {
-                        if (arg == "--") { end_options = 1; continue }
-                        # Short options may be clustered. The first e/f consumes
-                        # its script; the first i consumes the attached suffix.
-                        if (arg == "--expression" || arg == "--file" || arg ~ /^-[^-ief]*[ef]$/) {
-                            have_script = 1
-                            j = read_option_value(j, brace_words)
-                            if (brace_words["count"] < 0 && sed_scan == 0) sed_scan = brace_words["count"]
-                            for (xi = 2; xi <= brace_words["count"]; xi++) nfargs[++nf] = brace_words[xi]
-                            continue
-                        }
-                        if (arg ~ /^--(expression|file)=/ || arg ~ /^-[^-ief]*[ef]./) {
-                            have_script = 1; continue
-                        }
-                        if (arg ~ /^--in-place(=|$)/ || arg ~ /^-[^-ief]*i/) {
-                            has_i = 1; after_i = (arg == "-i"); continue
-                        }
-                        if (arg ~ /^-./) continue
-                    }
-                    nfargs[++nf] = arg
-                }
-                if (has_i) {
-                    # Only in-place edits spend the write budget. An option
-                    # that enables them can follow an explicit script.
-                    check_brace_scan(sed_scan)
-                    for (j = 1; j <= nf; j++) {
-                        if (have_script) {
-                            emit_target(nfargs[j])
-                        } else {
-                            count = check_brace_scan(expand_brace_operand(nfargs[j], brace_words, MAX_BRACE + 1))
-                            if (count > 0) have_script = 1
-                            for (xi = 2; xi <= count; xi++) emit_one(brace_words[xi])
-                        }
-                    }
-                }
-            } else if (cmd_idx > 0 && (toks[cmd_idx] == "cp" || toks[cmd_idx] == "mv")) {
-                nf = 0
-                delete nfargs
-                for (j = cmd_idx + 1; j <= m; j++) {
-                    if (j in stdin_redir || j in stdout_redir) continue
-                    if (toks[j] ~ /^-/) continue
-                    if (toks[j] == "") continue
-                    nf++
-                    nfargs[nf] = toks[j]
-                }
-                emit_last_destination(toks[cmd_idx], nfargs, nf)
-            } else if (cmd_idx > 0 && (toks[cmd_idx] == "mkdir" || toks[cmd_idx] == "touch" || toks[cmd_idx] == "ln" || toks[cmd_idx] == "install")) {
-                creator_targets(toks[cmd_idx], cmd_idx)
             }
 
             emit_redirection_targets()

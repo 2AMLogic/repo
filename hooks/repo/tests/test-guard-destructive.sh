@@ -6923,6 +6923,39 @@ assert_wt1034_deny "#1034: sed with nine files and one positional script exceeds
 assert_wt1034_deny "#1034: late sed in-place option still requires the write-target bound" \
     "sed -e {$_sed1034_nine} -i.bak" "$WTC_WT" \
     "worktree-write-confinement" "8-destination" 1
+
+# Feed equivalent explicit and grouped argv to the guard. These commands are
+# test input strings, and every destination is scratch.
+while IFS='|' read -r _opt1034_cmd _opt1034_explicit _opt1034_grouped; do
+    for _opt1034_args in "$_opt1034_explicit" "$_opt1034_grouped"; do
+        assert_allow "#1034: $_opt1034_cmd $_opt1034_args counts one destination at 20" \
+            "touch${_wt1034_19}; $_opt1034_cmd $_opt1034_args" "$WTC_WT"
+        assert_wt1034_deny "#1034: $_opt1034_cmd $_opt1034_args still denies a 21st destination" \
+            "touch${_wt1034_20}; $_opt1034_cmd $_opt1034_args" "$WTC_WT" \
+            "worktree-write-confinement" "20-target" 1
+    done
+done <<'EOF'
+tee|-a /tmp/dest|{-a,/tmp/dest}
+tee|-a -- -dest|{-a,--,-dest}
+touch -r|/tmp/ref -c /tmp/dest|{/tmp/ref,-c,/tmp/dest}
+touch --reference|/tmp/ref -c /tmp/dest|{/tmp/ref,-c,/tmp/dest}
+touch -r|/tmp/ref -d now /tmp/dest|{/tmp/ref,-d,now,/tmp/dest}
+mkdir -m|755 -p /tmp/dest|{755,-p,/tmp/dest}
+mkdir --mode|755 -- -dest|{755,--,-dest}
+install -d -m|755 -v /tmp/dest|{755,-v,/tmp/dest}
+ln|-f -- /tmp/src -dest|{-f,--,/tmp/src,-dest}
+cp|-f -- /tmp/src -dest|{-f,--,/tmp/src,-dest}
+mv|-f -- /tmp/src -dest|{-f,--,/tmp/src,-dest}
+sed -i.bak -e|p -n /tmp/dest|{p,-n,/tmp/dest}
+sed -i.bak --expression|p -- -dest|{p,--,-dest}
+sed -i.bak|p -n /tmp/dest|{p,-n,/tmp/dest}
+sed|p -i.bak /tmp/dest|{p,-i.bak,/tmp/dest}
+EOF
+assert_allow "#1034: tee allows eight destinations grouped with options and an option terminator" \
+    'tee {-a,--,/tmp/s1,/tmp/s2,/tmp/s3,/tmp/s4,/tmp/s5,/tmp/s6,/tmp/s7,/tmp/s8}' "$WTC_WT"
+assert_wt1034_deny "#1034: tee still denies nine destinations grouped with an option" \
+    'tee {-a,/tmp/s1,/tmp/s2,/tmp/s3,/tmp/s4,/tmp/s5,/tmp/s6,/tmp/s7,/tmp/s8,/tmp/s9}' "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
 assert_wt1034_deny "#1034: complete scan of 20 targets with 20th in main denies with path" \
     "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
     "worktree-write-confinement" "$WTC_MAIN/t20"
