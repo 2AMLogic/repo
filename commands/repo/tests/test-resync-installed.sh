@@ -26,7 +26,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 RESYNC_SRC="$REPO_ROOT/scripts/repo/resync-installed.sh"
 CONTRACT="$REPO_ROOT/INSTALLER-CONTRACT.md"
@@ -68,6 +68,7 @@ new_source() {  # <dir> — build a Repo Skills source clone at <dir>
     cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$dir/"
     cp "$REPO_ROOT"/lib/*.sh "$dir/lib/"
     cp "$REPO_ROOT/skills/repo/SKILL.md" "$dir/skills/repo/"
+    cp -R "$REPO_ROOT/skills/repo/references" "$dir/skills/repo/"
     cp "$REPO_ROOT"/commands/repo/*.md "$dir/commands/repo/"
     cp "$REPO_ROOT"/hooks/repo/*.sh "$dir/hooks/repo/"
     cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$dir/scripts/repo/"
@@ -1683,7 +1684,7 @@ if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
     assert_eq "v0.25.11 resync apply matches dry-run path set" "$V25_DRY_PATHS" "$(extract_retired_paths "$RS_OUT")"
     assert_eq "v0.25.11 resync apply matches dry-run count" "$V25_DRY_COUNT" "$(extract_retired_count "$RS_OUT")"
     for f in .claude/commands/repo/remote.md .claude/skills/repo/scripts/repo-remote.sh \
-             .agents/skills/repo/references .agents/skills/repo-remote; do
+             .agents/skills/repo/references/remote.md .agents/skills/repo-remote; do
         if [[ -e "$V25_RS/$f" ]]; then no "v0.25.11 resync removed $f"; else ok "v0.25.11 resync removed $f"; fi
     done
     run_resync "$V25_RS" --dry-run --source "$RSRC"
@@ -1693,7 +1694,7 @@ if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
     do_install "$SRC_V2511" "$V25_IN"
     do_install "$RSRC" "$V25_IN"
     for f in .claude/commands/repo/remote.md .claude/skills/repo/scripts/repo-remote.sh \
-             .agents/skills/repo/references .agents/skills/repo-remote; do
+             .agents/skills/repo/references/remote.md .agents/skills/repo-remote; do
         if [[ -e "$V25_IN/$f" ]]; then no "v0.25.11 reinstall removed $f"; else ok "v0.25.11 reinstall removed $f"; fi
     done
 else

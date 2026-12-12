@@ -2023,19 +2023,16 @@ mkdir -p "$TARGET/.claude/skills/repo"
 install_file "$SOURCE_ROOT/skills/repo/SKILL.md" "$TARGET/.claude/skills/repo/SKILL.md" ".claude/skills/repo/SKILL.md"
 success_installed ".claude/skills/repo/SKILL.md"
 
-if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
-  shopt -s nullglob
-  REF_FILES=("$SOURCE_ROOT"/skills/repo/references/*.md)
-  shopt -u nullglob
-  if [[ ${#REF_FILES[@]} -gt 0 ]]; then
-    mkdir -p "$TARGET/.claude/skills/repo/references"
-    for ref_src in "${REF_FILES[@]}"; do
-      ref_name="$(basename "$ref_src")"
-      install_file "$ref_src" "$TARGET/.claude/skills/repo/references/$ref_name" ".claude/skills/repo/references/$ref_name"
-      success_installed ".claude/skills/repo/references/$ref_name"
-    done
-  fi
-fi
+# 1b. Shared reference guides (skills/repo/references/*.md). Command and skill
+# bodies point at these paths, so they must ship with the skill, on both
+# runtimes' surfaces (the Codex copy is written in step 3f).
+for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+  [[ -f "$_ref" ]] || continue
+  mkdir -p "$TARGET/.claude/skills/repo/references"
+  _ref_name="$(basename "$_ref")"
+  install_file "$_ref" "$TARGET/.claude/skills/repo/references/$_ref_name" "skills/repo/references/$_ref_name"
+  success_installed ".claude/skills/repo/references/$_ref_name"
+done
 
 # 2. Command files
 # The count reported below is what was actually WRITTEN, not what was selected:
@@ -2319,6 +2316,23 @@ else
 
   CODEX_INSTALLED=true
 
+  # Shared reference guides, same payload as the Claude surface (rendered, never
+  # symlinked: the Codex copy is generated like SKILL.md).
+  _ref_count=0
+  for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    [[ -f "$_ref" ]] || continue
+    mkdir -p "$TARGET/$CODEX_REFERENCES_REL"
+    _ref_name="$(basename "$_ref")"
+    if resync_ignore_is_pinned "$CODEX_REFERENCES_REL/$_ref_name"; then
+      info "Pinned (repo-owned, left alone): $CODEX_REFERENCES_REL/$_ref_name"
+    else
+      render <"$_ref" >"$TARGET/$CODEX_REFERENCES_REL/$_ref_name"
+      assert_no_placeholders "$TARGET/$CODEX_REFERENCES_REL/$_ref_name" "$CODEX_REFERENCES_REL/$_ref_name"
+      _ref_count=$((_ref_count + 1))
+    fi
+  done
+  success "Installed $_ref_count reference guides into $CODEX_REFERENCES_REL/"
+
   # Per-command skills (repo#676): each selected command is also its own
   # `repo-<verb>` skill so Codex lists the verbs individually. Generated (never
   # symlinked) like SKILL.md. Ownership is per directory: a `repo-<verb>` dir
@@ -2361,20 +2375,6 @@ else
     "$GUARD_POLICY" "$TAG" \
     >"$CODEX_SKILL_DIR/install-metadata.json"
   success "Wrote $CODEX_SKILL_REL/install-metadata.json"
-
-  if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
-    shopt -s nullglob
-    CODEX_REF_FILES=("$SOURCE_ROOT"/skills/repo/references/*.md)
-    shopt -u nullglob
-    if [[ ${#CODEX_REF_FILES[@]} -gt 0 ]]; then
-      mkdir -p "$TARGET/$CODEX_REFERENCES_REL"
-      for ref_src in "${CODEX_REF_FILES[@]}"; do
-        ref_name="$(basename "$ref_src")"
-        install_file "$ref_src" "$TARGET/$CODEX_REFERENCES_REL/$ref_name" "$CODEX_REFERENCES_REL/$ref_name"
-        success_installed "$CODEX_REFERENCES_REL/$ref_name"
-      done
-    fi
-  fi
 
   merge_agents_hooks_json "$GUARD_HOOK_INSTALLED"
   CODEX_HINT=" In Antigravity CLI (\`agy\`) invoke \`/repo-help\`; in Codex CLI use \`\$repo-help\` (or \`/skills\`)."

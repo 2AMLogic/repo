@@ -1185,7 +1185,7 @@ proceed exactly as above — this is normal, not an error. Full etiquette
 
 When you receive a probe command, respond with: `AGENT:Builder:<brief-task>` — e.g. `AGENT:Builder:implementing-issue-456`.
 
-**The full probe protocol** (format, per-role examples, task-description conventions, and rationale) **lives in [`probe-protocol.md`](probe-protocol.md).**
+**The full probe protocol** (format, per-role examples, task-description conventions, and rationale) **lives in [Terminal Probe Protocol](../../.agents/skills/loom-probe-protocol/SKILL.md).**
 
 ## Completion
 
