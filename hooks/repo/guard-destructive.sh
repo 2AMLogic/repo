@@ -8726,7 +8726,18 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
-function cmdword_static(tok, option_values, quoted_scalars,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
+# A double-quoted scalar default with a literal fallback occupies one word
+# even when its value is unknown. A short option also needs a nonempty
+# suffix to prove it has an attached value.
+function quoted_default_length(tail, attached_to,   start, fallback) {
+    if (!match(tail, /^\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+):?-/)) return 0
+    start = RLENGTH
+    fallback = substr(tail, start + 1)
+    if (!match(fallback, /^[^{}$"\\`]*\}/) || index(substr(fallback, 1, RLENGTH), sprintf("%c", 39))) return 0
+    if (attached_to !~ /=$/ && (RLENGTH == 1 || substr(tail, start - 1, 2) != ":-")) return 0
+    return start + RLENGTH
+}
+function cmdword_static(tok, option_values, attached_to,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -8756,12 +8767,19 @@ function cmdword_static(tok, option_values, quoted_scalars,   n, i, c, nc, out, 
         if (in_d) {
             if (c == DQ) { in_d = 0; continue }
             if (c == "$") {
-                if (quoted_scalars) {
+                if (attached_to != "") {
                     # Quoted simple parameters, including positional and
                     # special scalar parameters, stay in the same argument.
-                    if (match(substr(tok, i), /^\$(\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[!*?#$-])\}|[A-Za-z_][A-Za-z0-9_]*|[0-9!*?#$-])/)) {
-                        out = out substr(tok, i, RLENGTH)
-                        i += RLENGTH - 1
+                    # Keep the expansion text opaque even when its count is known.
+                    tail = substr(tok, i)
+                    if (match(tail, /^\$(\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[!*?#$-])\}|[A-Za-z_][A-Za-z0-9_]*|[0-9!*?#$-])/)) {
+                        span = RLENGTH
+                    } else {
+                        span = quoted_default_length(tail, attached_to)
+                    }
+                    if (span) {
+                        out = out substr(tail, 1, span)
+                        i += span - 1
                         continue
                     }
                     # A dollar without an expansion introducer is literal.
@@ -12450,7 +12468,7 @@ extract_write_targets() {
         if (value != "") {
             # Keep the conservative raw-token handling when an expansion
             # could supply additional arguments.
-            decoded_value = cmdword_static(value, "", 1)
+            decoded_value = cmdword_static(value, "", literal)
             if (CMDW_UNKNOWN) return word
             # An empty quoted suffix supplies no bytes to a short flag.
             if (decoded_value == "") return literal

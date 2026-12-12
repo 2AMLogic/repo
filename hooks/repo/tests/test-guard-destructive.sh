@@ -6743,6 +6743,16 @@ else
     dl_assert '#1034: quoted directory options emit their expanded paths' 1 \
         "Extractor output differed from the records above"
 fi
+make_input 'ln {"--target-directory=${dir:-/tmp/fallback}",/tmp/src}' "$WTC_WT" |
+    env REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_scan_dir/capture.bash" \
+        WRITE_SCAN_OUTPUT="$_wt1034_scan_dir/actual" "$GUARD" >/dev/null
+printf '%s\037%s\n' "$WTC_WT" '"${dir:-/tmp/fallback}"' > "$_wt1034_scan_dir/expected"
+if diff -u "$_wt1034_scan_dir/expected" "$_wt1034_scan_dir/actual"; then
+    dl_assert '#1034: quoted directory defaults reach path policy in their original form' 0
+else
+    dl_assert '#1034: quoted directory defaults reach path policy in their original form' 1 \
+        "Extractor output differed from the record above"
+fi
 rm -rf "$_wt1034_scan_dir"
 
 assert_deny_tag "#1034: temporary assignment after a redirect cannot resolve a command operand" \
@@ -6985,6 +6995,13 @@ tee|--output-error="$1" /tmp/dest|{"--output-error=$1",/tmp/dest}|set -- warn;
 sed -i.bak -e p|--expression="$1" /tmp/dest|{"--expression=$1",/tmp/dest}|set -- "s/a/a/";
 mkdir|--mode="$1" /tmp/dest|{"--mode=$1",/tmp/dest}|set -- 755;
 install -d|--mode="$1" /tmp/dest|{"--mode=$1",/tmp/dest}|set -- 755;
+touch|--reference="${ref:-stamp}" /tmp/dest|{"--reference=${ref:-stamp}",/tmp/dest}
+touch|"--reference=${ref:-stamp}" /tmp/dest|{"--reference=${ref-stamp}",/tmp/dest}
+touch|-r"${ref:-ref file}" /tmp/dest|{"-r${ref:-ref file}",/tmp/dest}
+tee|"--output-error=${mode:-warn}" /tmp/dest|{"--output-error=${mode:-warn}",/tmp/dest}
+sed -i.bak -e p|"--expression=${script:-s/a/a/}" /tmp/dest|{"--expression=${script:-s/a/a/}",/tmp/dest}
+mkdir|"--mode=${perm:-755}" /tmp/dest|{"--mode=${perm:-755}",/tmp/dest}
+install -d|"--mode=${perm:-755}" /tmp/dest|{"--mode=${perm:-755}",/tmp/dest}
 EOF
 assert_allow '#1034: touch "--reference=$1" /tmp/dest counts one destination at 20' \
     "set -- \"/tmp/ref file\"; touch${_wt1034_19}; touch \"--reference=\$1\" /tmp/dest" "$WTC_WT"
@@ -6994,7 +7011,7 @@ assert_wt1034_deny '#1034: touch "--reference=$1" /tmp/dest still denies a 21st 
 assert_wt1034_deny '#1034: quoted positional parameter list stays unclassified' \
     "touch${_wt1034_19}; touch \"--reference=\$@\" /tmp/dest" "$WTC_WT" \
     "worktree-write-confinement" "20-target" 1
-for _opt1034_list in '$@' '${@}' '${refs[@]}'; do
+for _opt1034_list in '$@' '${@}' '${refs[@]}' '${ref:-$@}'; do
     assert_wt1034_deny "#1034: quoted list $_opt1034_list stays unclassified" \
         "touch${_wt1034_19}; touch {\"--reference=$_opt1034_list\",/tmp/dest}" "$WTC_WT" \
         "worktree-write-confinement" "20-target" 1
@@ -9255,6 +9272,9 @@ assert_tmpfs_allow "#1034 tmpfs: complete scan of 20 non-config targets keeps al
     "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_20}"
 assert_tmpfs1034_deny "#1034 tmpfs: complete scan of 20 targets with 20th being .cargo/config.toml denies" \
     "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} .cargo/config.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs1034_deny "#1034 tmpfs: quoted option with a scalar default leaves the config as the 20th target" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} {\"--output-error=\${mode:-warn}\",.cargo/config.toml}" \
     "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
 assert_tmpfs_allow "#1034 tmpfs: complete scan of 20 targets with 20th .cargo/config.toml on disk allows" \
     "echo 'target-dir = \"/home/u/target\"' | tee${_t1034_19} .cargo/config.toml"
