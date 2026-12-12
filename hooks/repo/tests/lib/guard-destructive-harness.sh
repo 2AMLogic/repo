@@ -44,7 +44,7 @@ unset LOOM_FORCE_SCOPE LOOM_DEFAULT_BRANCH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
       REPO_GUARD_SCRATCH_ROOT REPO_GUARD_TMPFS_SCRATCH REPO_GUARD_INSTALLED_FILE_WRITES \
       REPO_GUARD_ENGINE REPO_GUARD_BIN
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"   # hooks/repo/tests/lib -> repo root
 # $LOOM_GUARD_OVERRIDE (#8217) points the whole corpus at a DIFFERENT guard
 # binary for one run. Its only purpose is the differential sweep every
