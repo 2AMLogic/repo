@@ -12369,12 +12369,8 @@ extract_write_targets() {
             aw_end = assign_word_end(rest)
             if (aw_end > 0) {
                 word = substr(rest, 1, aw_end - 1)
-                if (saw_redir) {
-                    pending[++n] = word
-                    pending_array[n] = AW_ARRAY
-                } else {
-                    record_write_assignment(word, AW_ARRAY)
-                }
+                pending[++n] = word
+                pending_array[n] = AW_ARRAY
                 rest = substr(rest, aw_end)
                 segprefix = 1
                 continue
@@ -12404,12 +12400,12 @@ extract_write_targets() {
         }
         return rest
     }
-    function creator_targets(cmd, cmd_idx,   j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
+    function creator_targets(cmd, cmd_idx,   nw, dwords, tdir_sep, j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
                 " mode owner group suffix target-directory strip-program "
-        nf = 0; tdir = ""; hasd = 0; dd = 0
+        nf = 0; tdir = ""; hasd = 0; dd = 0; tdir_sep = 0
         for (j = cmd_idx + 1; j <= m; j++) {
             if (j in stdin_redir || j in stdout_redir) continue
             t = toks[j]
@@ -12420,13 +12416,13 @@ extract_write_targets() {
                 if (index(longv, " " name " ") > 0) {
                     k = j + 1
                     while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
-                    if (k <= m && name == "target-directory") tdir = toks[k]
+                    if (k <= m && name == "target-directory") { tdir = toks[k]; tdir_sep = 1 }
                     j = k
                 }
                 continue
             }
             if (!dd && t ~ /^--[^=]+=/) {
-                if (t ~ /^--target-directory=/) tdir = substr(t, index(t, "=") + 1)
+                if (t ~ /^--target-directory=/) { tdir = substr(t, index(t, "=") + 1); tdir_sep = 0 }
                 continue
             }
             if (!dd && t ~ /^-[^-]/) {
@@ -12442,7 +12438,7 @@ extract_write_targets() {
                             val = (k <= m) ? toks[k] : ""
                             j = k
                         }
-                        if (c == "t" && (cmd == "ln" || cmd == "install")) tdir = val
+                        if (c == "t" && (cmd == "ln" || cmd == "install")) { tdir = val; tdir_sep = (rest == "") }
                         break
                     }
                     if (c == "d" && cmd == "install") hasd = 1
@@ -12455,7 +12451,16 @@ extract_write_targets() {
         if (cmd == "mkdir" || cmd == "touch" || (cmd == "install" && hasd)) {
             for (j = 1; j <= nf; j++) emit_target(ops[j])
         } else if (tdir != "") {
-            emit_target(tdir)
+            if (tdir_sep) {
+                # A separate option argument consumes exactly one expanded
+                # word; later words from the same brace list are sources.
+                nw = expand_write_operand(tdir, dwords)
+                for (j = 1; j <= nw; j++) {
+                    if (dwords[j] != "") { emit_one(dwords[j]); break }
+                }
+            } else {
+                emit_target(tdir)
+            }
         } else {
             emit_last_destination(cmd, ops, nf)
         }

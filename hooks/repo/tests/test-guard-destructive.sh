@@ -6863,6 +6863,18 @@ assert_allow "#1034: complete scan of 20 permitted targets allows" \
     "touch${_wt1034_20}" "$WTC_WT"
 assert_allow "#1034: move counts one destination after expanding its final token" \
     "touch${_wt1034_19}; mv /tmp/source {/tmp/read-one,/tmp/read-two,/tmp/dest}" "$WTC_WT"
+for _c1034 in ln install; do
+    for _o1034 in "-t" "--target-directory"; do
+        assert_allow "#1034: $_c1034 $_o1034 consumes one brace word at exact 20-target budget" \
+            "touch${_wt1034_19}; $_c1034 $_o1034 /tmp/{dest,source}" "$WTC_WT"
+    done
+done
+assert_wt1034_deny "#1034: ln -t brace destination in main still denies" \
+    "ln -t $WTC_MAIN/{dest,source}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/dest"
+assert_allow "#1034: B+=suffix prefix does not change an earlier binding" \
+    'B=/tmp/one; B+=suffix true; touch "$B/file"' "$WTC_WT"
+assert_allow "#1034: B+=(one two) prefix does not change an earlier binding" \
+    'B=/tmp/one; B+=(one two) true; touch "$B/file"' "$WTC_WT"
 assert_wt1034_deny "#1034: complete scan of 20 targets with 20th in main denies with path" \
     "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
     "worktree-write-confinement" "$WTC_MAIN/t20"
