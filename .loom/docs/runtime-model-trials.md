@@ -250,11 +250,11 @@ environment this adapter was built in, so the read/edit/test canary against a
 real model — #8561's last acceptance criterion — was **not** run, and no
 receipt of one was fabricated. It is tracked in **#8606**; the receipt it must
 produce has the same shape as
-[`native-harness-canary-2026-09-19.json`](https://github.com/rjwalters/loom/blob/main/docs/experiments/native-harness-canary-2026-09-19.json).
+[`native-harness-canary-2026-09-19.json`](https://github.com/2AMLogic/loom/blob/main/docs/experiments/native-harness-canary-2026-09-19.json).
 
 What *was* done instead is a **credential-free harness probe** of the real
 2.0.2 binary, recorded verbatim in
-[`docs/experiments/kimi-harness-probe-2026-09-22.json`](https://github.com/rjwalters/loom/blob/main/docs/experiments/kimi-harness-probe-2026-09-22.json):
+[`docs/experiments/kimi-harness-probe-2026-09-22.json`](https://github.com/2AMLogic/loom/blob/main/docs/experiments/kimi-harness-probe-2026-09-22.json):
 every claim this section makes about the CLI's flag surface, env family,
 model-selection routes and exit codes is an observation in that file. It is
 deliberately *not* filed as a canary — it proves the adapter targets the CLI
@@ -456,24 +456,44 @@ launch-configuration bug.
 *Pattern provenance.* Each entry in the classifier's table records whether it
 was captured from real harness output or transcribed from provider
 documentation. The captured `provider.auth`/401 event above is real (OpenCode
-2.0.10, `run --format json`, observed 2026-09-20); **no live Z.ai coding-plan
-*exhaustion* string has been captured yet**, so those rows remain documented
-shapes and a unit test keeps that labelling honest. Fold each new capture in
-as it is observed.
+2.0.10, `run --format json`, observed 2026-09-20). So are the three Z.ai
+coding-plan refusals the fleet met on 2026-11-16 through OpenCode 1.18.31
+(#12395): provider code `1310`, *Weekly/Monthly Limit Exhausted* — the weekly
+cap; `1308`, *Usage limit reached for 5 hour* — the 5-hour window, both
+classified `exhausted`; and `1302`, *Rate limit reached for requests*,
+classified `rate-limited`. The sanitized events are committed under
+`docs/experiments/` as
+`zai-exhaustion-capture-opencode-{exhausted,rate-limited}-2026-11-16.txt`,
+and a unit test asserts each JSON line there is byte-for-byte the tested
+constant, so the two cannot drift apart. The generic exhaustion rows
+(`insufficient balance`, `quota exceeded`, …) remain documented shapes, and a
+unit test keeps that labelling honest. Fold each new capture in as it is
+observed.
 
 *Reset-aligned cooldowns (#11286).* An automatic mark (log ingest, in-run
 watch, or the egress proxy) lasts until, in order: a reset instant the
 provider printed (a JSON `reset_at`-style field, `retry-after`, or a prose
-`… will reset at <timestamp>`; a timezone-less timestamp is read as UTC, the
-late side for providers east of UTC); else, for an exhaustion, the account's
+`… will reset at <timestamp>`); else, for an exhaustion, the account's
 declared plan window — `api-keys limit <provider> <name> --exhaustion-window
 7d` for a weekly-capped Z.ai seat; else the old defaults (6 h exhausted, 60 s
 rate-limited). A parsed instant in the past or more than 8 days out is
-ignored. These shapes are generic HTTP conventions, **not** captures from a
-real exhausted Z.ai seat — the tests that exercise them are labelled
-synthetic. `--plan-token-limit <tokens>` declares the plan's allowance per
-window; it is exported (`loom.pool.plan_token_limit`) for the dashboard's
-utilization figure and is not enforced.
+ignored. A timezone-less timestamp is read as UTC — the late side for
+providers east of UTC — unless the event proves its own wall clock: the real
+Z.ai events stamp the reset in the provider's clock, **UTC+8**, which the
+response itself attests (its `x-log-id` opens with the request time in that
+clock while its `date` header gives the same instant in GMT). Read that way
+the weekly `1310` reset (`2026-11-17 01:52:07`) is 17:52:07Z the same day,
+about an hour after the 16:49:39Z refusal, and the 5-hour `1308` reset
+(`19:09:58`) is 11:09:58Z, under three minutes after the 11:07:07Z refusal;
+read as UTC, each would have held the seat eight hours past its reset. The
+`1302` rate limit names no reset and keeps the **60 s** default; **6 h**
+applies only to an exhaustion with neither a usable reset nor a configured
+window. The three Z.ai events are live captures; the other reset shapes
+(RFC 3339 instants, epoch fields, `retry-after`) are generic HTTP
+conventions whose tests are labelled synthetic. `--plan-token-limit <tokens>`
+declares the plan's allowance per window; it is exported
+(`loom.pool.plan_token_limit`) for the dashboard's utilization figure and is
+not enforced.
 
 *Model-class scoping.* `--model-class <model-id>` (e.g. `glm-5.3-flash`, an
 `#effort` suffix is stripped) scopes a mark to one allowance, mirroring the
@@ -494,6 +514,16 @@ and no cooldown. A pool whose every account is at its cap fails closed at `78`
 with a diagnostic naming the cap. An account with no declared cap is
 unbounded, exactly as before #8424.
 
+A cap can also be declared in config —
+`runtimes.apiKeyLimits.<provider>.<account>.maxConcurrent`, with
+`exhaustionWindowSecs` beside it (#14932) — so a metered key's spend governor
+is reviewable and survives a rebuilt host. It is read from the calling
+workspace's resolved config; with both sources declaring a limit the stricter
+(smaller) cap wins and the config window wins; a malformed block withholds
+that provider's accounts like an unreadable `.limits.json`. `api-keys list`
+reports each limit's source. Full contract:
+[`configuring-resources.md`](configuring-resources.md) § Layer 4.
+
 In-flight holds are counted as one lease file per live spawn under
 `<provider>/.inflight/<account>/`, keyed on the spawning PID — which, because
 the spawn `exec`s, *is* the harness's PID for the whole run, so a lease is
@@ -503,6 +533,16 @@ default 4h). Unlike `.disabled`/`.bad_accounts.json`/`.limits.json` — which
 encode operator decisions and therefore fail *closed* — an unusable lease
 store degrades **open** and the spawn proceeds uncapped: a broken counter
 directory must not become an outage.
+
+A role draw checks the same cap before it picks, and a dispatching role tick
+also **reserves** the slot it picks (#14983): one file under
+`<provider>/.reserved/`, written under the same lock the selection counts
+under. A tick admits several runs of a role before any of them has started,
+and without the hold every one of those draws saw the last slot free. The
+launch's own selection ignores reservations and retires one when it takes its
+lease; a reservation no launch takes stops counting when the daemon that wrote
+it exits or after `LOOM_API_KEY_RESERVATION_STALE_SECS` (default 120). Sweep
+and phase dispatch do not reserve. This store degrades open too.
 
 **Syncing from an external secret source (#8511).** Everything above is a
 *per-host* registry an operator populates by running `add` on that host. That
@@ -815,7 +855,7 @@ A metered key is one credential shared across every fleet host, so no per-host
 mechanism can bound its aggregate spend; the decision on how that ceiling is
 imposed (provider-side hard ceiling first, observability-backend aggregation as a
 scoped fallback) is recorded in
-[`ADR-0020`](https://github.com/rjwalters/loom/blob/main/docs/adr/0020-fleet-metered-spend-ceiling.md).
+[`ADR-0020`](https://github.com/2AMLogic/loom/blob/main/docs/adr/0020-fleet-metered-spend-ceiling.md).
 
 **Kimi keeps its usage off the stdout stream entirely (issue #8564).** Unlike Pi
 and OpenCode, `kimi --output-format stream-json` carries **no** token counters:
@@ -869,7 +909,7 @@ Sources: [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-age
 [Z.ai OpenCode setup](https://docs.z.ai/devpack/tool/opencode),
 [OpenCode CLI](https://opencode.ai/docs/cli/).
 
-The [2026-09-19 canary receipt](https://github.com/rjwalters/loom/blob/main/docs/experiments/native-harness-canary-2026-09-19.json)
+The [2026-09-19 canary receipt](https://github.com/2AMLogic/loom/blob/main/docs/experiments/native-harness-canary-2026-09-19.json)
 records CLI versions, observed model/provider IDs, token counters, event hashes
 and independent results. Pi passed; OpenCode initially selected the wrong
 working directory under stale `PWD`, then passed after explicit directory
