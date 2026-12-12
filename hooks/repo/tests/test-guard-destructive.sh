@@ -6414,7 +6414,7 @@ assert_allow "#1209: a relative redirect after a multi-line quoted value allows"
 # _wtc1209_policy DESCRIPTION TARGET deny|allow
 _wtc1209_policy() {
     local got out decision tag
-    local dir stub log
+    local dir stub log exit_code=0
     dir="$(scratch_dir)"
     mkdir -p "$dir/hooks/repo" "$dir/hooks/logs"
     stub="$dir/hooks/repo/guard-destructive.sh"
@@ -6426,19 +6426,22 @@ _wtc1209_policy() {
         skip && /^\}$/ { skip = 0; next }
         !skip' "$GUARD" > "$stub"
     log="$dir/decisions.log"
-    out=$(make_input "echo cp x" "$WTC_WT" | \
-        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" bash "$stub" 2>&1) || true
-    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null) || decision=""
+    out="$dir/output"
+    make_input "echo cp x" "$WTC_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" bash "$stub" > "$out" 2>&1 || exit_code=$?
+    decision=$(jq -r '.hookSpecificOutput.permissionDecision // ""' "$out" 2>/dev/null) || decision=""
     tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
-    rm -rf "$dir"
-    if [[ "$3" == "deny" && "$decision" == "deny" && "$tag" == "worktree-write-confinement" ]]; then
+    if [[ "$exit_code" -ne 0 ]]; then
+        got=1
+    elif [[ "$3" == "deny" && "$decision" == "deny" && "$tag" == "worktree-write-confinement" ]]; then
         got=0
-    elif [[ "$3" == "allow" && -z "$decision" && -z "$tag" ]]; then
+    elif [[ "$3" == "allow" && ! -s "$out" && -z "$tag" ]]; then
         got=0
     else
         got=1
     fi
-    gi_assert "$1" "$got" "wanted $3 (a deny carries worktree-write-confinement) for target $2, got '$decision' with tag '$tag'"
+    gi_assert "$1" "$got" "wanted $3 for target $2, got exit $exit_code, $(wc -c < "$out") output bytes, decision '$decision' and tag '$tag'"
+    rm -rf "$dir"
 }
 _wtc1209_policy "#1209 policy: a parsed destination inside the main checkout denies with the confinement tag" \
     "$WTC_MAIN/e1209.sh" deny
