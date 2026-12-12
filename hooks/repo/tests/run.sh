@@ -28,7 +28,7 @@
 
 set -uo pipefail
 
-TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TESTS_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_TOP="$(cd "$TESTS_DIR/../../.." && pwd)"
 HOOK="$TESTS_DIR/../guard-destructive.sh"
 
