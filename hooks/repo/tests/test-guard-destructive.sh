@@ -172,6 +172,31 @@ is_extractor_denial() {
     ' <<< "$1" >/dev/null
 }
 
+# Exercise the real function-scan limits after the scanner emits the fixture
+# paths, without depending on the host awk's own recursion capacity.
+write_function_scan_limit_shim() {
+    cat > "$1" <<'AWK_LIMIT_SHIM'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        local scan_function level=1 calls=0
+        case "$WRITE_SCAN_DISPATCH" in
+            queued) scan_function=queue_function ;;
+            immediate) scan_function=scan_function_body ;;
+            *) return 2 ;;
+        esac
+        case "$WRITE_SCAN_FUNCTION_LIMIT" in
+            nesting) level=33 ;;
+            calls) calls=1024 ;;
+            *) return 2 ;;
+        esac
+        printf '\nEND { q_calls = %d; %s(2, startcwd, %d, 0) }\n' \
+            "$calls" "$scan_function" "$level" >> "${!#}" || return 2
+    fi
+    command awk "$@"
+}
+AWK_LIMIT_SHIM
+}
+
 # Run the guard and capture output + exit code
 run_guard() {
     local cmd="$1"
@@ -7043,6 +7068,19 @@ assert_wt1034_deny "#1034: 21 targets exceeds 20-target aggregate limit and deni
 assert_wt1034_deny "#1034: full 20-target budget followed by incomplete brace expansion denies" \
     "touch${_wt1034_20} /tmp/{1..10}" "$WTC_WT" \
     "worktree-write-confinement" "incomplete" 1
+_wt1034_limit_shim=$(scratch_dir)/function-scan-limit.bash
+write_function_scan_limit_shim "$_wt1034_limit_shim"
+for _dispatch1034 in queued immediate; do
+    assert_wt1034_deny "#1034: $_dispatch1034 function nesting limit denies before path checks" \
+        "touch $WTC_MAIN/t20" "$WTC_WT" \
+        "worktree-write-confinement" "32-level function nesting limit" 1 \
+        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
+    assert_wt1034_deny "#1034: $_dispatch1034 function call limit denies at a full target budget" \
+        "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
+        "worktree-write-confinement" "1024-function-call limit" 1 \
+        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
+done
+rm -rf "$(dirname "$_wt1034_limit_shim")"
 assert_allow "#1034: empty complete scan continues normally" \
     "cat $WTC_MAIN/README.md" "$WTC_WT"
 assert_allow "#1034: no-worktree repo keeps fail-open policy past 20 targets" \
@@ -9338,6 +9376,19 @@ assert_tmpfs1034_deny "#1034 tmpfs: signed sequence brace denies before target l
 assert_tmpfs1034_deny "#1034 tmpfs: full 20-target budget followed by incomplete brace expansion denies" \
     "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_20} /home/u/repo/{1..10}.txt" \
     "tmpfs-scratch-dir:write-target-scan" "incomplete"
+_t1034_limit_shim=$(scratch_dir)/function-scan-limit.bash
+write_function_scan_limit_shim "$_t1034_limit_shim"
+for _dispatch1034 in queued immediate; do
+    assert_tmpfs1034_deny "#1034 tmpfs: $_dispatch1034 function call limit denies before path checks" \
+        "echo 'target-dir = \"/dev/shm/x\"' > .cargo/config.toml" \
+        "tmpfs-scratch-dir:write-target-scan" "1024-function-call limit" \
+        BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
+    assert_tmpfs1034_deny "#1034 tmpfs: $_dispatch1034 function nesting limit denies at a full target budget" \
+        "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} .cargo/config.toml" \
+        "tmpfs-scratch-dir:write-target-scan" "32-level function nesting limit" \
+        BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
+done
+rm -rf "$(dirname "$_t1034_limit_shim")"
 
 _t1034_err_shim=$(scratch_dir)/tmpfs-awk-fail.bash
 write_extractor_error_shim "$_t1034_err_shim"

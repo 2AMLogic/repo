@@ -11916,6 +11916,8 @@ fi
 _WT_SCAN_RC_TARGET_LIMIT=20
 _WT_SCAN_RC_BRACE_LIMIT=21
 _WT_SCAN_RC_BRACE_UNSUPPORTED=22
+_WT_SCAN_RC_FUNCTION_DEPTH=23
+_WT_SCAN_RC_FUNCTION_CALLS=24
 
 write_target_scan_failure_detail() {
     local _rc="$1"
@@ -11928,6 +11930,12 @@ write_target_scan_failure_detail() {
             ;;
         "$_WT_SCAN_RC_BRACE_UNSUPPORTED")
             printf '%s' "a brace-expanded write operand uses syntax outside the bounded static expander"
+            ;;
+        "$_WT_SCAN_RC_FUNCTION_DEPTH")
+            printf '%s' "command exceeds the 32-level function nesting limit"
+            ;;
+        "$_WT_SCAN_RC_FUNCTION_CALLS")
+            printf '%s' "command exceeds the 1024-function-call limit"
             ;;
         *)
             printf '%s' "write-target extractor failed unexpectedly (exit ${_rc})"
@@ -13149,12 +13157,15 @@ extract_write_targets() {
         }
         return command ~ /^(:|echo|pwd|true|false|cp|mv|ln|mkdir|touch|tee|sed|install|cat)$/
     }
-    function queue_function(id, cwd, level, env_prefix,   call) {
-        if (level > 32 || q_calls >= 1024) {
-            print UNK SEP "."
-            return
-        }
+    function reserve_function_scan(level) {
+        # Match the shared Bash scan statuses above. A skipped body makes
+        # the entire target list incomplete for both consumers.
+        if (level > 32) exit 23
+        if (q_calls >= 1024) exit 24
         q_calls++
+    }
+    function queue_function(id, cwd, level, env_prefix,   call) {
+        reserve_function_scan(level)
         call = ++q_tail
         q_text[call] = f_text[id]
         q_cwd[call] = cwd
@@ -13182,11 +13193,7 @@ extract_write_targets() {
     }
     function scan_function_body(id, cwd, level, env_prefix,   vars) {
         if (id <= 1) return
-        if (level > 32 || q_calls >= 1024) {
-            print UNK SEP "."
-            return
-        }
-        q_calls++
+        reserve_function_scan(level)
         # Keep the caller variable policy while sharing its function table.
         vars = ++binding_id
         save_bindings(vars, 0, 1)
