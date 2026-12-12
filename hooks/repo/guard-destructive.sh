@@ -11929,11 +11929,14 @@ extract_write_targets() {
     # guard's separate, older qsplit() copy — the two must not both define a
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
+    # The shell-word format protects expanded assignment bytes for a caller
+    # that will remove shell quoting from the destination.
     local write_scan="$1"
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v write_value_format="${3:-raw}" \
+        -f <(printf '%s' "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKGT_AWK""$_MASKLT_AWK""$_MASKWS_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
@@ -12690,7 +12693,7 @@ extract_write_targets() {
             }
         }
     }
-    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
+    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2, literal, encoded, i, c) {
         eqpos = index(word, "=")
         if (eqpos < 2) return
         vname = substr(word, 1, eqpos - 1)
@@ -12700,12 +12703,29 @@ extract_write_targets() {
             varmap[vname] = AMBIG
             return
         }
-        vlen = length(vval)
-        if (vlen >= 2) {
-            c1 = substr(vval, 1, 1)
-            c2 = substr(vval, vlen, 1)
-            if ((c1 == DQ && c2 == DQ) || (c1 == SQ && c2 == SQ)) {
-                vval = substr(vval, 2, vlen - 2)
+        # Cargo removes shell quoting from each destination. Decode the
+        # assignment first, then escape any literal quotes and backslashes
+        # so they survive quote removal after variable substitution.
+        if (write_value_format == "shell-word") {
+            literal = cmdword_static(vval)
+            if (!CMDW_UNKNOWN) {
+                for (i = 1; i <= length(literal); i++) {
+                    c = substr(literal, i, 1)
+                    if (c == SQ || c == DQ || c == "\\") encoded = encoded "\\"
+                    encoded = encoded c
+                }
+            }
+        }
+        if (encoded != "") {
+            vval = encoded
+        } else {
+            vlen = length(vval)
+            if (vlen >= 2) {
+                c1 = substr(vval, 1, 1)
+                c2 = substr(vval, vlen, 1)
+                if ((c1 == DQ && c2 == DQ) || (c1 == SQ && c2 == SQ)) {
+                    vval = substr(vval, 2, vlen - 2)
+                }
             }
         }
         if ((vname in varmap) && varmap[vname] != vval) {
@@ -15484,7 +15504,7 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
                 "$COMMAND_NO_COMMENT" == *'{'*'}'* ) ]]; then
             _TMPFS_CARGO_CONFIG_WRITE=""
             _tmpfs_scan_rc=0
-            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE")" || _tmpfs_scan_rc=$?
+            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" shell-word)" || _tmpfs_scan_rc=$?
             if [[ "$_tmpfs_scan_rc" -ne 0 ]]; then
                 _tmpfs_scan_detail=$(write_target_scan_failure_detail "$_tmpfs_scan_rc")
                 deny "BLOCKED: write-target scan for Cargo config tmpfs scratch detection was incomplete (${_tmpfs_scan_detail}), so this guard cannot verify whether the command writes a RAM-backed target-dir into a Cargo config file (.cargo/config.toml). Incomplete write scans fail closed (repo#1034). Split the command into smaller steps with literal destinations (at most 20 write targets per command and 8 brace-expanded destinations per operand). Set guards.tmpfsScratch:false in .claude/skills/repo/config.json if this host deliberately builds in RAM." "tmpfs-scratch-dir:write-target-scan"
@@ -15494,8 +15514,8 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
                 # repo#600: an unknown cwd still ends in the target's own
                 # path, which is all the cargo-config suffix test reads.
                 [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _wcwd="/__loom_unknown_cwd__"
-                # Expanded operands retain shell quotes. Compare the path
-                # after quote removal, as the worktree consumer does.
+                # Remove source quoting while preserving filename bytes
+                # supplied by a variable.
                 _wabs="$_wtarget"
                 strip_target_quoting "$_wtarget" && _wabs="$_UNQUOTED_TARGET"
                 [[ -n "$_wabs" ]] || continue

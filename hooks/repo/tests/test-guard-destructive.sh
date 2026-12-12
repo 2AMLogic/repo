@@ -9291,6 +9291,15 @@ assert_tmpfs1034_deny "#1034 tmpfs: brace destination expanding to .cargo/config
 assert_tmpfs1034_deny "#1034 tmpfs: quoting a brace alternative preserves the same config destination" \
     "echo 'target-dir = \"/dev/shm/x\"' | tee {/home/u/repo/a.txt,.cargo/\"config.toml\"}" \
     "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: apostrophes in a literal filename keep it distinct from config.toml" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee \".cargo/'config.toml'\""
+assert_tmpfs_allow "#1034 tmpfs: apostrophes in a variable filename keep it distinct from config.toml" \
+    "cfg=\".cargo/'config.toml'\"; echo 'target-dir = \"/dev/shm/x\"' | tee \"\$cfg\""
+assert_tmpfs_allow "#1034 tmpfs: a brace alternative preserves apostrophes from a variable" \
+    "cfg=\".cargo/'config.toml'\"; echo 'target-dir = \"/dev/shm/x\"' | tee {notes,\"\$cfg\"}"
+assert_tmpfs1034_deny "#1034 tmpfs: shell quotes in an assignment still write to the real config.toml" \
+    "cfg=.cargo/\"config.toml\"; echo 'target-dir = \"/dev/shm/x\"' | tee \"\$cfg\"" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
 assert_tmpfs1034_deny "#1034 tmpfs: brace expansion can assemble a config basename" \
     "echo 'target-dir = \"/dev/shm/x\"' | tee .cargo/con{fig,fig.local}.toml" \
     "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
