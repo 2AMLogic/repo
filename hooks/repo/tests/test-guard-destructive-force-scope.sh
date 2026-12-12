@@ -1868,6 +1868,18 @@ for force_repo in "$FORCE_ALL_REPO" "$FORCE_PROT_FEATURE"; do
         "REPO_GUARD_ENGINE=bash" 'sudo -s printf "%s\n" "git reset --hard"' "$force_repo"
     assert_allow_env "#952: sudo shell mode keeps arguments after sh -c out of the force scan" \
         "REPO_GUARD_ENGINE=bash" 'sudo -s sh -c "printf %s" sh "git reset --hard"' "$force_repo"
+    assert_allow_env "#952: sudo -s sh -c literal printf keeps force text as output" \
+        "REPO_GUARD_ENGINE=bash" "sudo -s sh -c 'printf %s git reset --hard'" "$force_repo"
+    assert_allow_env "#952: sudo -i bash -c literal echo keeps force text as output" \
+        "REPO_GUARD_ENGINE=bash" "sudo -i bash -c 'echo git push --force'" "$force_repo"
+    assert_ask_env "#952: sudo -s sh -c literal git force operation still asks" \
+        "REPO_GUARD_ENGINE=bash" "sudo -s sh -c 'git reset --hard HEAD~1'" "$force_repo"
+    assert_allow_env "#952: sudo quoted -u value then -l only queries a Git force operation" \
+        "REPO_GUARD_ENGINE=bash" 'sudo -u "$RUN_AS" -l git reset --hard HEAD~1' "$force_repo"
+    assert_allow_env "#952: sudo quoted -U value then --list only queries a Git force operation" \
+        "REPO_GUARD_ENGINE=bash" 'sudo -U "$ACCOUNT" --list git reset --hard HEAD~1' "$force_repo"
+    assert_allow_env "#952: sudo quoted -p value then -nl only queries a Git force operation" \
+        "REPO_GUARD_ENGINE=bash" 'sudo -p "$PROMPT" -nl git reset --hard HEAD~1' "$force_repo"
     assert_allow_env "#952: sudo -l only queries policy for a Git force operation" \
         "REPO_GUARD_ENGINE=bash" "sudo -l git reset --hard HEAD~1" "$force_repo"
     assert_allow_env "#952: sudo --list only queries policy for a Git force operation" \

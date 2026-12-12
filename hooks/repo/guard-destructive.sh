@@ -3781,7 +3781,7 @@ parse_force_ops() {
     # A known executable receives ordinary arguments as data. Explicit shell
     # code, unresolved command positions, and opaque command runners still
     # need the conservative force check.
-    function fo_sudo_undec_hit(T, m, first,   cmd, j, opt, code, empty) {
+    function fo_sudo_undec_hit(T, m, first,   cmd, j, opt, code, empty, cw) {
         if (first > m) return 0
         cmd = cmdword_static(T[first])
         if (CMDW_UNKNOWN) return fo_undec_hit(T, m, first)
@@ -3800,6 +3800,12 @@ parse_force_ops() {
                     code = cmdword_static(T[j])
                     # Keep arguments available to a command string that can
                     # expand them. A literal command string is its own span.
+                    if (!CMDW_UNKNOWN && code !~ /^-|[$`;|&<>(){}"\\\n]|\047/) {
+                        # A literal simple command string: only its first word
+                        # holds command position. Later words are its data.
+                        split(code, cw, /[ \t]+/)
+                        if (cw[1] != "" && cw[1] !~ /=/ && cw[1] !~ /(^|\/)(git|eval|source|\.|xargs|busybox|timeout|doas|flock|setsid|ionice|stdbuf|unbuffer|sudo|env|command|exec|nice|nohup|time|builtin|noglob|sh|bash|dash|ash|ksh|zsh)$/) return 0
+                    }
                     return fo_undec_hit(T, (CMDW_UNKNOWN || code ~ /^-|[$`]/) ? m : j, j)
                 }
                 if (opt !~ /^-[aefhiklmnprstuvxBCDHP]+$/) return fo_undec_hit(T, m, first)
@@ -9435,6 +9441,7 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
     # Keep walking when the option arity is known and its value is not.
     # A literal prefix can identify an option with an attached expansion.
     SUDO_UNDEC = 0
+    SUDO_BOUNDARY_UNDEC = 0
     SUDO_SHELL = 0
     SUDO_EDIT = 0
     SUDO_LIST = 0
@@ -9446,14 +9453,14 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
     larg = " --auth-type --close-from --login-class --group --host --prompt --role --type --command-timeout --other-user --user --chdir --chroot "
     while (w <= m) {
         nv = sudo_next_tok(T, m, w, masked_redir, sr_in, sr_out)
-        if (nv == -1) { SUDO_UNDEC = 1; return w }
+        if (nv == -1) { SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1; return w }
         w = nv
         if (w > m) return w
         o = cmdword_static(T[w], 1)
         dynamic = CMDW_UNKNOWN
         if (dynamic && T[w] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return w
         if (dynamic) {
-            SUDO_UNDEC = 1
+            SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
             if (o == "" || o == "-") {
                 if (SUDO_EDIT || SUDO_SHELL) return w
                 SUDO_OPTION_MAY_TAKE_VALUE = 1
@@ -9463,7 +9470,7 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
         if (!dynamic && o == "--") {
             SUDO_OPTION_MAY_TAKE_VALUE = 0
             nv = sudo_next_tok(T, m, w + 1, masked_redir, sr_in, sr_out)
-            if (nv == -1) { SUDO_UNDEC = 1; return w }
+            if (nv == -1) { SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1; return w }
             return nv
         }
         if (o !~ /^-./) return w
@@ -9473,39 +9480,39 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
             name = (eq > 0) ? substr(o, 1, eq - 1) : o
             if (dynamic && !eq) { w++; continue }
             if (name == "--shell" || name == "--login") {
-                SUDO_UNDEC = SUDO_SHELL = 1
+                SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = SUDO_SHELL = 1
                 w++; continue
             }
             if (name == "--edit") {
                 SUDO_EDIT = 1
-                if (eq > 0) SUDO_UNDEC = 1
+                if (eq > 0) SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
                 w++; continue
             }
             if (name == "--list" && !eq) {
                 # An unresolved earlier option may have consumed this flag.
-                if (!SUDO_UNDEC) SUDO_LIST = 1
+                if (!SUDO_BOUNDARY_UNDEC) SUDO_LIST = 1
                 w++; continue
             }
             if (name == "--chdir" || name == "--chroot") SUDO_CWD_UNCERTAIN = 1
             if (eq > 0) {
                 val = substr(o, eq + 1)
                 if (name != "--preserve-env" && (!index(larg, " " name " ") ||
-                    (name != "--prompt" && (val == "" || substr(val, 1, 1) == "-")))) SUDO_UNDEC = 1
+                    (name != "--prompt" && (val == "" || substr(val, 1, 1) == "-")))) SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
                 w++; continue
             }
             if (index(lflag, " " name " ")) { w++; continue }
-            if (!index(larg, " " name " ")) { SUDO_UNDEC = 1; w++; continue }
+            if (!index(larg, " " name " ")) { SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1; w++; continue }
             allow_dash = (name == "--prompt")
         } else {
             n = length(o)
             for (j = 2; j <= n; j++) {
                 c = substr(o, j, 1)
                 if (index(sflag, c)) continue
-                if (c == "l") { if (!SUDO_UNDEC) SUDO_LIST = 1; continue }
+                if (c == "l") { if (!SUDO_BOUNDARY_UNDEC) SUDO_LIST = 1; continue }
                 if (c == "e") { SUDO_EDIT = 1; continue }
-                if (c == "s" || c == "i") { SUDO_UNDEC = SUDO_SHELL = 1; continue }
+                if (c == "s" || c == "i") { SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = SUDO_SHELL = 1; continue }
                 if (index(sarg, c)) break
-                SUDO_UNDEC = 1
+                SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
                 if (c == "h" && j == n && !dynamic) SUDO_OPTION_MAY_TAKE_VALUE = 1
                 break
             }
@@ -9513,14 +9520,18 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
             if (c == "D" || c == "R") SUDO_CWD_UNCERTAIN = 1
             allow_dash = (c == "p")
             if (j < n || dynamic) {
-                if (!allow_dash && substr(o, j + 1, 1) == "-") SUDO_UNDEC = 1
+                if (!allow_dash && substr(o, j + 1, 1) == "-") SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
                 w++; continue
             }
         }
         nv = sudo_next_tok(T, m, w + 1, masked_redir, sr_in, sr_out)
-        if (nv == -1 || nv > m) { SUDO_UNDEC = 1; return m + 1 }
+        if (nv == -1 || nv > m) { SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1; return m + 1 }
         val = cmdword_static(T[nv])
-        if (CMDW_UNKNOWN || (!allow_dash && (val == "" || substr(val, 1, 1) == "-"))) SUDO_UNDEC = 1
+        if (CMDW_UNKNOWN && T[nv] ~ /^"[^"]*"$/) {
+            # A fully double-quoted word is exactly one operand: its value is
+            # unknown, but the option boundary is not.
+            SUDO_UNDEC = 1
+        } else if (CMDW_UNKNOWN || (!allow_dash && (val == "" || substr(val, 1, 1) == "-"))) SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
         w = nv + 1
     }
     return w

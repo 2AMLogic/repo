@@ -12806,6 +12806,14 @@ assert_952_allow "#952: grouped sudo -nll only queries policy for a write comman
     "sudo -nll touch $_E952" "$WTC952_WT"
 assert_952_deny "#952: sudo policy queries still check independent shell redirections" \
     "sudo --list touch $_E952 > $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_allow "#952: sudo list after a quoted -u value only queries policy" \
+    'sudo -u "$RUN_AS" -l touch '"$_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo --list after a quoted -U value only queries policy" \
+    'sudo -U "$ACCOUNT" --list touch '"$_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo grouped -nl after a quoted -p value only queries policy" \
+    'sudo -p "$PROMPT" -nl touch '"$_E952" "$WTC952_WT"
+assert_952_deny "#952: sudo quoted option value still checks calling-shell redirections" \
+    'sudo -u "$RUN_AS" -l touch '"$_E952 > $_E952" "$WTC952_WT" "$_T952" "$_E952"
 
 git -C "$WTC952_MAIN" worktree remove --force "$WTC952_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC952_MAIN" && "$WTC952_MAIN" != "/" && -d "$WTC952_MAIN" ]]; then
