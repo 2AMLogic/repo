@@ -8755,14 +8755,24 @@ function cmdword_static(tok, option_values, quoted_scalars,   n, i, c, nc, out, 
         }
         if (in_d) {
             if (c == DQ) { in_d = 0; continue }
-            # In an attached option value, a double-quoted scalar reference
-            # stays in the same argument. Preserve it without evaluating it.
-            if (quoted_scalars && c == "$" && match(substr(tok, i), /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
-                out = out substr(tok, i, RLENGTH)
-                i += RLENGTH - 1
-                continue
+            if (c == "$") {
+                if (quoted_scalars) {
+                    # Quoted simple parameters, including positional and
+                    # special scalar parameters, stay in the same argument.
+                    if (match(substr(tok, i), /^\$(\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[!*?#$-])\}|[A-Za-z_][A-Za-z0-9_]*|[0-9!*?#$-])/)) {
+                        out = out substr(tok, i, RLENGTH)
+                        i += RLENGTH - 1
+                        continue
+                    }
+                    # A dollar without an expansion introducer is literal.
+                    # Keep list and other unclassified expansions opaque.
+                    nc = substr(tok, i + 1, 1)
+                    if (nc == "" || !index("@{([", nc)) { out = out c; continue }
+                }
+                CMDW_UNKNOWN = 1
+                return ""
             }
-            if (c == "$" || c == BQ) { CMDW_UNKNOWN = 1; return "" }
+            if (c == BQ) { CMDW_UNKNOWN = 1; return "" }
             if (c == "\\") {
                 if (i == n) { CMDW_UNKNOWN = 1; return "" }
                 nc = substr(tok, i + 1, 1)

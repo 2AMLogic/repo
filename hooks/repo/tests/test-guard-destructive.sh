@@ -6977,10 +6977,28 @@ sed -i.bak -e p|--expression="$script" /tmp/dest|{"--expression=$script",/tmp/de
 sed -e p|-i"$suffix" /tmp/dest|{"-i$suffix",/tmp/dest}|suffix=.bak;
 mkdir|--mode="$perm" /tmp/dest|{"--mode=$perm",/tmp/dest}|perm=755;
 install -d|"--mode=$perm" /tmp/dest|{"--mode=$perm",/tmp/dest}|perm=755;
+touch|--reference="$1" /tmp/dest|{"--reference=$1",/tmp/dest}|set -- "/tmp/ref file";
+touch|--reference="${10}" /tmp/dest|{"--reference=${10}",/tmp/dest}|set -- a b c d e f g h i "/tmp/ref file";
+touch|--reference="$*" /tmp/dest|{"--reference=${*}",/tmp/dest}|set -- /tmp/ref file;
+touch|--reference="/tmp/price$" /tmp/dest|{"--reference=/tmp/price$",/tmp/dest}
+tee|--output-error="$1" /tmp/dest|{"--output-error=$1",/tmp/dest}|set -- warn;
+sed -i.bak -e p|--expression="$1" /tmp/dest|{"--expression=$1",/tmp/dest}|set -- "s/a/a/";
+mkdir|--mode="$1" /tmp/dest|{"--mode=$1",/tmp/dest}|set -- 755;
+install -d|--mode="$1" /tmp/dest|{"--mode=$1",/tmp/dest}|set -- 755;
 EOF
+assert_allow '#1034: touch "--reference=$1" /tmp/dest counts one destination at 20' \
+    "set -- \"/tmp/ref file\"; touch${_wt1034_19}; touch \"--reference=\$1\" /tmp/dest" "$WTC_WT"
+assert_wt1034_deny '#1034: touch "--reference=$1" /tmp/dest still denies a 21st destination' \
+    "set -- \"/tmp/ref file\"; touch${_wt1034_20}; touch \"--reference=\$1\" /tmp/dest" "$WTC_WT" \
+    "worktree-write-confinement" "20-target" 1
 assert_wt1034_deny '#1034: quoted positional parameter list stays unclassified' \
     "touch${_wt1034_19}; touch \"--reference=\$@\" /tmp/dest" "$WTC_WT" \
     "worktree-write-confinement" "20-target" 1
+for _opt1034_list in '$@' '${@}' '${refs[@]}'; do
+    assert_wt1034_deny "#1034: quoted list $_opt1034_list stays unclassified" \
+        "touch${_wt1034_19}; touch {\"--reference=$_opt1034_list\",/tmp/dest}" "$WTC_WT" \
+        "worktree-write-confinement" "20-target" 1
+done
 assert_wt1034_deny "#1034: quoted --target-directory value with spaces reaches path policy" \
     "ln {\"--target-directory=$WTC_MAIN/dest dir\",/tmp/src}" "$WTC_WT" \
     "worktree-write-confinement" "$WTC_MAIN/dest dir"
