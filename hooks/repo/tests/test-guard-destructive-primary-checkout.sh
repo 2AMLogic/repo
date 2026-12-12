@@ -15,6 +15,9 @@
 
 set -euo pipefail
 
+# Only cases that explicitly set CDPATH should exercise search-path lookup (repo#1307).
+unset CDPATH
+
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 GUARD="${LOOM_GUARD_OVERRIDE:-$REPO_ROOT/hooks/repo/guard-destructive.sh}"

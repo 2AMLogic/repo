@@ -1,32 +1,35 @@
 #!/usr/bin/env bash
 # Guard test: no suite may resolve its own directory with a bare
-# `cd "$(dirname "$0")"` — the CDPATH class of repo#1291.
+# `cd "$(dirname "$0")"` or `cd "$(dirname "${BASH_SOURCE[0]}")"` — the
+# CDPATH class of repo#1291.
 #
-# WHY THIS FILE EXISTS (repo#1300): bash consults CDPATH for a cd operand that
-# begins with none of `/`, `.` or `..`. It enters the first same-named directory
-# on that path AND echoes the directory it entered, so with `CDPATH=.` exported
-# and a suite invoked by bare relative path
+# WHY THIS FILE EXISTS (repo#1300, repo#1302): bash consults CDPATH for a cd
+# operand that begins with none of `/`, `.` or `..`. It enters the first
+# same-named directory on that path AND echoes the directory it entered, so
+# with `CDPATH=.` exported and a suite invoked by bare relative path
 # (`bash commands/repo/tests/test-foo.sh`) the capture comes back as two
 # copies of the path joined by a newline, the `cd "$SCRIPT_DIR/../.."` on the
 # next line fails, and every path derived from the root is wrong. 52 suites
-# carried the bare lookup: 51 failed that way and the 52nd happened to pass
-# from the repository root with an empty one. Each now clears CDPATH for that
-# one command, as test-installer-cdpath.sh does (repo#1291). The `./` and
+# carried the bare `"$0"` lookup (repo#1300), and the runner, five standalone
+# suites, and a shared harness carried the same lookup spelled with
+# `"${BASH_SOURCE[0]}"` (repo#1302). Each now clears CDPATH for that one
+# command, as test-installer-cdpath.sh does (repo#1291). The `./` and
 # absolute-path invocation forms never consult CDPATH, and
 # hooks/repo/tests/run.sh registers every suite by absolute path, so only a
-# developer running one suite by hand from a shell with an exported CDPATH
-# sees it. This suite fails the run that introduces the next site.
+# developer running the runner or a suite by hand from a shell with an
+# exported CDPATH sees it. This suite fails the run that introduces the next
+# site.
 #
 # The fix it asks for is command-local, `CDPATH= cd "<dir>"`, and changes
 # nothing when CDPATH is unused.
 #
 # Scope: every *.sh under commands/repo/tests/ and hooks/repo/tests/ — the
-# suites, the runner and their lib/ helpers. Not scanned:
+# suites, the runner and their lib/ helpers. Flags `cd` with a `dirname`
+# operand applied to `$0` or `${BASH_SOURCE[0]}` (with or without a parent
+# suffix such as `/../../..`). Not scanned:
 #   - fixtures/ — test data, not suite logic
-#   - the same lookup with another operand, such as
-#     `$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)` — the runner and several
-#     suites still carry it; repo#1302 tracks that sweep with the widening of
-#     this pattern
+#   - other `dirname` operands not derived from the script's own path (such as
+#     `$GUARD`)
 #
 # A matching line is skipped when it is a comment — the suites describe the
 # old spelling in prose. The check is line-based: a `cd` that is neither the
@@ -55,13 +58,14 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # (repo#307).
 source "$SCRIPT_DIR/../../../commands/repo/tests/lib/assert.sh"
 
-# A cd whose operand starts with the dirname of "$0", quoted in either style
-# or not at all, behind any cd options — with nothing before the cd, so no
+# A cd whose operand starts with the dirname of "$0" or "${BASH_SOURCE[0]}",
+# quoted in either style or not at all (with or without a parent suffix such
+# as /../../..), behind any cd options — with nothing before the cd, so no
 # command-local CDPATH= assignment. The lookup is either the first command of
 # a command substitution (first pattern) or the first word of its line
 # (second pattern).
 # shellcheck disable=SC2016
-CD_DIRNAME_OPERAND='[[:space:]]+["'"'"']?\$\(dirname[[:space:]]+["'"'"']?\$0["'"'"']?'
+CD_DIRNAME_OPERAND='[[:space:]]+["'"'"']?\$\(dirname[[:space:]]+["'"'"']?(\$0|\$[{]BASH_SOURCE\[0\][}])["'"'"']?'
 CD_OPTIONS='([[:space:]]+(--[A-Za-z]*|-[A-Za-z]+))*'
 CAPTURE_CD_RE='\$\([[:space:]]*cd'"$CD_OPTIONS$CD_DIRNAME_OPERAND"
 LINE_START_CD_RE='^[[:space:]]*cd'"$CD_OPTIONS$CD_DIRNAME_OPERAND"
@@ -114,7 +118,7 @@ check_tree() {
     fi
     no "CDPATH-sensitive dirname lookup in suite code: with CDPATH exported and a bare relative invocation the capture comes back doubled and the suite cannot find its root" \
 "$hits
-fix: clear CDPATH for that one command — \`SCRIPT_DIR=\"\$(CDPATH= cd \"\$(dirname \"\$0\")\" && pwd)\"\` — as test-installer-cdpath.sh does (repo#1291)."
+fix: clear CDPATH for that one command — \`SCRIPT_DIR=\"\$(CDPATH= cd \"\$(dirname \"\$0\")\" && pwd)\"\` or \`SCRIPT_DIR=\"\$(CDPATH= cd \"\$(dirname \"\${BASH_SOURCE[0]}\")\" && pwd)\"\` — as test-installer-cdpath.sh does (repo#1291)."
     return 1
 }
 
@@ -171,9 +175,13 @@ DIR="$(@CD@ -- "$(dirname "$0")" && pwd)"
 DIR="$(@CD@ -P "$(dirname "$0")" && pwd)"
 @CD@ "$(dirname "$0")"
     @CD@ "$(dirname "$0")"
+TESTS_DIR="$(@CD@ "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(@CD@ "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+@CD@ "$(dirname "${BASH_SOURCE[0]}")"
+    @CD@ "$(dirname "${BASH_SOURCE[0]}")/../../.."
 EOF
 HITS="$(scan "$BITES")"
-assert_eq "lint bites: each of the 10 bare lines is reported once" "10" "$(count_lines "$HITS")"
+assert_eq "lint bites: each of the 14 bare lines is reported once" "14" "$(count_lines "$HITS")"
 assert_matches "lint bites: the repo's idiom is flagged with its line number" "$HITS" 'bites\.sh:1:[[:space:]]*SCRIPT_DIR='
 assert_matches "lint bites: the lookup is flagged under any variable name" "$HITS" 'bites\.sh:2:[[:space:]]*ROOT='
 assert_matches "lint bites: a lookup sourcing a helper inline is flagged" "$HITS" 'bites\.sh:3:[[:space:]]*\. '
@@ -184,6 +192,10 @@ assert_matches "lint bites: the -- form is flagged" "$HITS" 'bites\.sh:7:'
 assert_matches "lint bites: the -P form is flagged" "$HITS" 'bites\.sh:8:'
 assert_matches "lint bites: an uncaptured cd at the top level is flagged" "$HITS" 'bites\.sh:9:[[:space:]]*cd'
 assert_matches "lint bites: a cd opening a continuation line is flagged" "$HITS" 'bites\.sh:10:[[:space:]]*cd'
+assert_matches "lint bites: a bare BASH_SOURCE[0] capture is flagged" "$HITS" 'bites\.sh:11:[[:space:]]*TESTS_DIR='
+assert_matches "lint bites: a bare BASH_SOURCE[0] capture with parent suffix is flagged" "$HITS" 'bites\.sh:12:[[:space:]]*REPO_ROOT='
+assert_matches "lint bites: an uncaptured cd with BASH_SOURCE[0] is flagged" "$HITS" 'bites\.sh:13:[[:space:]]*cd'
+assert_matches "lint bites: an indented uncaptured cd with BASH_SOURCE[0] and parent suffix is flagged" "$HITS" 'bites\.sh:14:[[:space:]]*cd'
 assert_contains "lint bites: the hit quotes the offending line" "$HITS" '/lib/harness.sh'
 
 # ---------------------------------------------------------------------------
@@ -193,15 +205,20 @@ SAFE="$SCRATCH/safe.sh"
 cat > "$SAFE" <<'EOF'
 # cd "$(dirname "$0")" is the shape this suite is about
     # An indented comment is prose too: cd "$(dirname "$0")" there is fine.
+# cd "$(dirname "${BASH_SOURCE[0]}")" in a comment is prose too.
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 SCRIPT_DIR="$( CDPATH= cd "$(dirname "$0")" && pwd )"
 DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 DIR="$(CDPATH= cd '$(dirname "$0")' && pwd)"
+TESTS_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
+ln -s "$(cd "$(dirname "$GUARD")" && pwd)/$(basename "$GUARD")" "$DST"
 EOF
-assert_eq "comments, the CDPATH= form, absolute operands and a lookup without cd pass" "" "$(scan "$SAFE")"
+assert_eq "comments, the CDPATH= form, non-script operands and lookups without cd pass" "" "$(scan "$SAFE")"
 
 # ---------------------------------------------------------------------------
 echo "-- the tree check fails on a suite that carries the lookup --"
@@ -216,6 +233,7 @@ SCRIPT_DIR="$(@CD@ "$(dirname "$0")" && pwd)"
 EOF
 write_fixture "$TREE/hooks/repo/tests/fixtures/retired.sh" <<'EOF'
 SCRIPT_DIR="$(@CD@ "$(dirname "$0")" && pwd)"
+ROOT="$(@CD@ "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 EOF
 OUT="$( (check_tree "$TREE") 2>&1 )"
 STATUS=$?
@@ -243,9 +261,19 @@ STATUS=$?
 assert_eq "lint bites: a lib/ helper is scanned as well (exit 1)" "1" "$STATUS"
 assert_contains "lint bites: the helper is named" "$OUT" "hooks/repo/tests/lib/helper.sh:1:"
 
+write_fixture "$TREE/hooks/repo/tests/lib/helper.sh" <<'EOF'
+REPO_ROOT="$(@CD@ "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+EOF
+OUT="$( (check_tree "$TREE") 2>&1 )"
+STATUS=$?
+assert_eq "lint bites: a BASH_SOURCE[0] lookup with parent suffix fails the tree check (exit 1)" "1" "$STATUS"
+assert_contains "lint bites: the BASH_SOURCE[0] helper hit is named" "$OUT" "hooks/repo/tests/lib/helper.sh:1:"
+
 cat > "$TREE/hooks/repo/tests/lib/helper.sh" <<'EOF'
 # cd "$(dirname "$0")" in prose is not a lookup
+# cd "$(dirname "${BASH_SOURCE[0]}")" in prose is not a lookup
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 EOF
 OUT="$( (check_tree "$TREE") 2>&1 )"
 STATUS=$?
