@@ -8726,7 +8726,7 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
-function cmdword_static(tok, option_values,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
+function cmdword_static(tok, option_values, quoted_scalars,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -8755,6 +8755,13 @@ function cmdword_static(tok, option_values,   n, i, c, nc, out, in_s, in_d, SQ, 
         }
         if (in_d) {
             if (c == DQ) { in_d = 0; continue }
+            # In an attached option value, a double-quoted scalar reference
+            # stays in the same argument. Preserve it without evaluating it.
+            if (quoted_scalars && c == "$" && match(substr(tok, i), /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+                out = out substr(tok, i, RLENGTH)
+                i += RLENGTH - 1
+                continue
+            }
             if (c == "$" || c == BQ) { CMDW_UNKNOWN = 1; return "" }
             if (c == "\\") {
                 if (i == n) { CMDW_UNKNOWN = 1; return "" }
@@ -12433,7 +12440,7 @@ extract_write_targets() {
         if (value != "") {
             # Keep the conservative raw-token handling when an expansion
             # could supply additional arguments.
-            decoded_value = cmdword_static(value)
+            decoded_value = cmdword_static(value, "", 1)
             if (CMDW_UNKNOWN) return word
             # An empty quoted suffix supplies no bytes to a short flag.
             if (decoded_value == "") return literal

@@ -6732,6 +6732,17 @@ else
     dl_assert '#1034: assignments interleaved with redirections retain all write records' 1 \
         "Extractor output differed from the records above"
 fi
+make_input 'dir="/tmp/dest dir"; ln "--target-directory=$dir" /tmp/src; ln {"-t${dir}/links",/tmp/src}' "$WTC_WT" |
+    env REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_scan_dir/capture.bash" \
+        WRITE_SCAN_OUTPUT="$_wt1034_scan_dir/actual" "$GUARD" >/dev/null
+printf '%s\037%s\n' "$WTC_WT" '/tmp/dest dir' "$WTC_WT" '/tmp/dest dir/links' \
+    > "$_wt1034_scan_dir/expected"
+if diff -u "$_wt1034_scan_dir/expected" "$_wt1034_scan_dir/actual"; then
+    dl_assert '#1034: quoted directory options emit their expanded paths' 0
+else
+    dl_assert '#1034: quoted directory options emit their expanded paths' 1 \
+        "Extractor output differed from the records above"
+fi
 rm -rf "$_wt1034_scan_dir"
 
 assert_deny_tag "#1034: temporary assignment after a redirect cannot resolve a command operand" \
@@ -6926,12 +6937,12 @@ assert_wt1034_deny "#1034: late sed in-place option still requires the write-tar
 
 # Feed equivalent explicit and grouped argv to the guard. These commands are
 # test input strings, and every destination is scratch.
-while IFS='|' read -r _opt1034_cmd _opt1034_explicit _opt1034_grouped; do
+while IFS='|' read -r _opt1034_cmd _opt1034_explicit _opt1034_grouped _opt1034_setup; do
     for _opt1034_args in "$_opt1034_explicit" "$_opt1034_grouped"; do
         assert_allow "#1034: $_opt1034_cmd $_opt1034_args counts one destination at 20" \
-            "touch${_wt1034_19}; $_opt1034_cmd $_opt1034_args" "$WTC_WT"
+            "${_opt1034_setup}touch${_wt1034_19}; $_opt1034_cmd $_opt1034_args" "$WTC_WT"
         assert_wt1034_deny "#1034: $_opt1034_cmd $_opt1034_args still denies a 21st destination" \
-            "touch${_wt1034_20}; $_opt1034_cmd $_opt1034_args" "$WTC_WT" \
+            "${_opt1034_setup}touch${_wt1034_20}; $_opt1034_cmd $_opt1034_args" "$WTC_WT" \
             "worktree-write-confinement" "20-target" 1
     done
 done <<'EOF'
@@ -6958,7 +6969,18 @@ sed -i.bak --expression|p -- -dest|{p,--,-dest}
 sed -i.bak|p -n /tmp/dest|{p,-n,/tmp/dest}
 sed|p -i.bak /tmp/dest|{p,-i.bak,/tmp/dest}
 sed|p "-i.bak" /tmp/dest|{p,"-i.bak",/tmp/dest}
+touch|--reference="$ref" /tmp/dest|{"--reference=$ref",/tmp/dest}|ref="/tmp/ref file";
+touch|-r"${ref}" /tmp/dest|{"-r${ref}",/tmp/dest}|ref="/tmp/ref file";
+touch|"--date=$date" /tmp/dest|{"--date=$date",/tmp/dest}|date="2026-12-12 00:00";
+tee|--output-error="$mode" /tmp/dest|{"--output-error=$mode",/tmp/dest}|mode=warn;
+sed -i.bak -e p|--expression="$script" /tmp/dest|{"--expression=$script",/tmp/dest}|script="s/a/a/";
+sed -e p|-i"$suffix" /tmp/dest|{"-i$suffix",/tmp/dest}|suffix=.bak;
+mkdir|--mode="$perm" /tmp/dest|{"--mode=$perm",/tmp/dest}|perm=755;
+install -d|"--mode=$perm" /tmp/dest|{"--mode=$perm",/tmp/dest}|perm=755;
 EOF
+assert_wt1034_deny '#1034: quoted positional parameter list stays unclassified' \
+    "touch${_wt1034_19}; touch \"--reference=\$@\" /tmp/dest" "$WTC_WT" \
+    "worktree-write-confinement" "20-target" 1
 assert_wt1034_deny "#1034: quoted --target-directory value with spaces reaches path policy" \
     "ln {\"--target-directory=$WTC_MAIN/dest dir\",/tmp/src}" "$WTC_WT" \
     "worktree-write-confinement" "$WTC_MAIN/dest dir"
