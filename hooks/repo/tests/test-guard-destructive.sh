@@ -5201,8 +5201,14 @@ for _c597 in "$WTC_MAIN" "$WTC_WT"; do
         'D=$(mktemp -d /tmp/p.XXXX) && cd $D && echo hi > $OLDPWD/out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): export binding status is not mktemp's" \
         'export D=$(mktemp -d /tmp/p.XXXX) && cd $D && echo hi > out.log' "$_c597"
-    assert_deny "write-confinement (#597, cwd=$_w597): binding inside a subshell group" \
-        '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' "$_c597"
+    if [[ "$_c597" == "$WTC_WT" ]]; then
+        assert_allow 'write-confinement (#597): a child binding leaves the worktree parent in effect' \
+            '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' "$_c597"
+    else
+        assert_deny_tag 'write-confinement (#597): a child binding leaves the protected parent in effect' \
+            '(D=$(mktemp -d /tmp/p.XXXX) && cd $D && true) && echo hi > out.log' \
+            "$_c597" 'worktree-write-confinement'
+    fi
     assert_deny "write-confinement (#597, cwd=$_w597): quoted cd \"\$D\" in a ; chain (empty D stays put)" \
         'D=$(mktemp -d /tmp/p.XXXX); cd "$D"; echo hi > out.log' "$_c597"
     assert_deny "write-confinement (#597, cwd=$_w597): sourced script after cd \$D" \
@@ -5639,8 +5645,6 @@ for _c601 in "$WTC_MAIN" "$WTC_WT"; do
         'cd /tmp && true; echo hi > out.log' "$_c601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): cd /tmp && true || redirect" \
         'cd /tmp && true || echo hi > out.log' "$_c601" "$_U601"
-    assert_deny_tag "write-confinement (#601, cwd=$_w601): multi-line function body then redirect" \
-        "f() {${_NL601}cd /tmp${_NL601}}${_NL601}echo hi > out.log" "$_c601" "$_U601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): cd inside a multi-line case arm then redirect" \
         "case x in${_NL601}x)${_NL601}cd /tmp${_NL601};;${_NL601}esac${_NL601}echo hi > out.log" "$_c601" "$_U601"
     assert_deny_tag "write-confinement (#601, cwd=$_w601): an absolute cd inside a later case arm cannot clear unknown" \
@@ -11647,6 +11651,147 @@ assert_deny_tag_target() {
         echo -e "       Got: '$decision' / tag '$got_tag' / ctx '$got_ctx'"
     fi
 }
+
+# The commands in the #1054 fixture are passed to the hook as text.
+read -r WTC1054_MAIN WTC1054_WT <<< "$(make_wt_confinement_repo)"
+_T1054=worktree-write-confinement
+_U1054=worktree-write-confinement-unknown-cwd
+_S1054='( true; cd /tmp; : > child.log ); : > parent.log'
+_F1054='write_note() { : > note.log; }'
+assert_deny_tag_target '#1054: a subshell restores the protected parent' \
+    "$_S1054" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow '#1054: a subshell restores the managed-worktree parent' \
+    "$_S1054" "$WTC1054_WT"
+assert_allow '#1054: a child ending in the primary checkout leaves the worktree parent in effect' \
+    "( :; cd '$WTC1054_MAIN' ); : > parent.log" "$WTC1054_WT"
+assert_deny_tag '#1054: a child directory change does not resolve an unknown parent directory' \
+    'pushd /tmp; ( :; cd /tmp ); : > parent.log' "$WTC1054_WT" "$_U1054"
+assert_deny_tag_target '#1054: nested subshells restore the immediate parent' \
+    '( :; cd /tmp; ( :; cd / ); : > inner.log ); : > parent.log' \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow '#1054: a function definition performs no body write' \
+    "$_F1054" "$WTC1054_MAIN"
+for _body1054 in $'{\n    : > note.log\n}' $'(\n    : > note.log\n)'; do
+    _def1054=$'function write_note\n'"$_body1054"
+    assert_allow "#1054: a multiline definition with ${_body1054:0:1} stays dormant" \
+        "$_def1054" "$WTC1054_MAIN"
+    assert_deny_tag_target "#1054: a multiline definition with ${_body1054:0:1} runs at invocation" \
+        "$_def1054; cd '$WTC1054_MAIN' && write_note" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+done
+unset _body1054 _def1054
+assert_allow '#1054: blank and comment lines can separate a header from its body' \
+    $'function write_note # header\n\n  # body follows\n  { : > note.log; }' "$WTC1054_MAIN"
+assert_allow '#1054: a dormant function does not change the current directory' \
+    $'f() {\ncd /tmp\n}\n: > note.log' "$WTC1054_WT"
+assert_deny_tag_target '#1054: a dormant function leaves the protected directory in effect' \
+    $'f() {\ncd /tmp\n}\n: > note.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a function write uses the protected caller directory' \
+    "cd /tmp && $_F1054 && cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: two calls from the same managed worktree are allowed' \
+    "$_F1054; write_note; write_note" "$WTC1054_WT"
+assert_allow '#1054: repeated calls to a delegating helper keep the caller directory' \
+    "$_F1054; log_note() { write_note; }; log_note; log_note" "$WTC1054_WT"
+assert_allow '#1054: repeated calls through a chain of helpers keep the caller directory' \
+    "$_F1054; log_note() { write_note; }; report() { log_note; }; report; report" "$WTC1054_WT"
+assert_allow '#1054: a delegate keeps the caller directory when every possible body preserves it' \
+    "$_F1054; if true; then write_note() { echo hi > note.log; }; fi; log_note() { write_note; }; log_note; log_note" \
+    "$WTC1054_WT"
+assert_deny_tag '#1054: a delegate keeps caller state uncertain when a possible body changes it' \
+    "$_F1054; if true; then write_note() { cd /tmp; }; fi; log_note() { write_note; }; log_note; : > note.log" \
+    "$WTC1054_WT" "$_U1054"
+for _cmd1054 in 'printf hello' "printf '%s' hello" pwd; do
+    assert_allow "#1054: repeated calls to a function using $_cmd1054 keep the caller directory" \
+        "write_note() { $_cmd1054 > note.log; }; write_note; write_note" "$WTC1054_WT"
+done
+for _cmd1054 in 'printf "%s" "$1"' 'echo "$1"' 'echo $1' \
+    'echo "$@"' 'echo "$*"' 'echo $@' 'echo "$#"' 'echo "$-"' 'echo "${10}"' \
+    'echo "${1:-x}"' 'echo "${1:-${2:-x}}"' 'echo "${1//a/b}"' \
+    'printf "%s" "$@"' 'printf "%s\n" "$@"'; do
+    assert_allow "#1054: repeated calls to a helper using $_cmd1054 keep the caller directory" \
+        "write_note() { $_cmd1054 > note.log; }; write_note a; write_note b" "$WTC1054_WT"
+done
+unset _cmd1054
+assert_deny_tag '#1054: a non-positional expansion keeps caller state uncertain' \
+    'write_note() { echo ${x:=1} > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+for _kw1054 in 'if true; then : > note.log; fi' 'for i in 1; do : > note.log; done' \
+    'while true; do : > note.log; done' 'until false; do : > note.log; done' \
+    'select i in a; do : > note.log; done'; do
+    assert_allow "#1054: a definition with body '${_kw1054%% *}' stays dormant" \
+        "write_note() $_kw1054" "$WTC1054_MAIN"
+    assert_deny_tag_target "#1054: a '${_kw1054%% *}' body runs at invocation in the caller directory" \
+        "write_note() $_kw1054; cd '$WTC1054_MAIN' && write_note" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+done
+unset _kw1054
+assert_allow '#1054: a shadowed output builtin can preserve the caller directory' \
+    'pwd() { :; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT"
+assert_deny_tag '#1054: a shadowed output builtin that changes cwd keeps caller state uncertain' \
+    'pwd() { cd /tmp; }; write_note() { pwd > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: an expanded printf format keeps caller state uncertain' \
+    'write_note() { printf "$@" > note.log; }; write_note hello; write_note hello' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: printf assigning a variable keeps caller state uncertain' \
+    'write_note() { printf -v result hello > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_deny_tag '#1054: printf storing the output count keeps caller state uncertain' \
+    'write_note() { printf %n result > note.log; }; write_note; write_note' "$WTC1054_WT" "$_U1054"
+assert_allow '#1054: definition and invocation from a worktree is allowed' \
+    "$_F1054; write_note" "$WTC1054_WT"
+assert_deny_tag '#1054: a function called from an unresolved directory fails closed' \
+    "$_F1054; cd \"\$TARGET_DIR\" && write_note" "$WTC1054_WT" "$_U1054"
+assert_deny_tag_target '#1054: a safe invocation cannot determine a later invocation' \
+    "$_F1054; write_note; cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a function called inside a subshell uses the child directory' \
+    "$_F1054; ( :; cd '$WTC1054_MAIN' && write_note )" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: a function called in a safe child does not write into the parent' \
+    "$_F1054; ( :; cd '$WTC1054_WT' && write_note )" "$WTC1054_MAIN"
+assert_deny_tag_target '#1054: a definition inside a subshell uses the call directory' \
+    "( :; cd /tmp && $_F1054 && cd '$WTC1054_MAIN' && write_note )" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a subshell output redirection uses the parent directory' \
+    '( :; cd /tmp ) > parent.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_deny_tag_target '#1054: a function definition redirection opens at invocation' \
+    "write_note() { :; } > note.log; cd '$WTC1054_MAIN' && write_note" \
+    "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_allow '#1054: a dormant function does not open its definition redirection' \
+    'write_note() { :; } > note.log' "$WTC1054_MAIN"
+assert_allow '#1054: an unconditional definition replaces the previous body' \
+    "$_F1054; write_note() { :; }; write_note" "$WTC1054_MAIN"
+assert_allow '#1054: an ordinary function can replace a binding in its caller' \
+    "$_F1054; setup() { write_note() { :; }; }; setup; write_note" "$WTC1054_MAIN"
+assert_deny_tag_target '#1054: a short-circuited definition preserves the previous body' \
+    "$_F1054; false && write_note() { :; }; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a conditional definition preserves the previous body' \
+    "$_F1054; if false; then write_note() { :; }; fi; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag_target '#1054: a subshell function cannot replace a binding in its caller' \
+    "$_F1054; setup() ( write_note() { :; }; ); setup; write_note" \
+    "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
+assert_deny_tag '#1054: a brace group still leaves a directory change in the caller' \
+    "{ :; cd '$WTC1054_MAIN'; }; : > note.log" "$WTC1054_WT" "$_U1054"
+# A write-scan awk that cannot run must deny, not leave the hook silent.
+_SHIM1054=$(mktemp -d)
+REAL_AWK1054=$(command -v awk)
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in startcwd=*) exit 2;; esac; done\nexec "%s" "$@"\n' \
+    "$REAL_AWK1054" > "$_SHIM1054/awk"
+chmod +x "$_SHIM1054/awk"
+TOTAL=$((TOTAL + 1))
+_OUT1054=$(make_input ": > note.log" "$WTC1054_WT" | PATH="$_SHIM1054:$PATH" "$GUARD" 2>&1) || true
+if [[ "$(jq -r '.hookSpecificOutput.permissionDecision // ""' <<< "$_OUT1054" 2>/dev/null)" == deny ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1054: a failed write-scan awk fails closed"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1054: a failed write-scan awk fails closed"
+    echo -e "       Got: '$_OUT1054'"
+fi
+rm -rf "$_SHIM1054"
+unset _SHIM1054 REAL_AWK1054 _OUT1054
+rm -rf "$WTC1054_MAIN"
+unset WTC1054_MAIN WTC1054_WT _T1054 _U1054 _S1054 _F1054
 
 # ---- (a) The reported reproduction rows (issue #944): every inner write
 # ---- idiom denies with worktree-write-confinement naming the exact path.
