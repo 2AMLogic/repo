@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-11T09:40:58Z (snapshot; compare against live labels)_
+_Generated: 2026-12-12T20:58:54Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -17,6 +17,9 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306) *(held: blocked)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: blocked)*
 - **#1319**: fix: primary-checkout guard reads the first command of a case arm *(held: blocked)*
+- **#1329**: chore: refresh generated .loom surfaces from Loom v0.20.108 *(held: blocked)*
+- **#1335**: fix(guard): close assignment, array, and brace write-scan gaps *(held: blocked)*
+- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: blocked)*
 
 ## Very Important
 
@@ -28,44 +31,44 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 `loom:important`; taken before unlabelled work.
 
-- **#1054**: Guard relative writes using the parent directory after subshells and the caller directory for functions
 - **#1106**: guard: a reserved word or wrapper in front of a shell or ssh hides it from command_has_shell_segment()
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#1324**: Refresh generated .loom surfaces from Loom v0.20.108
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-_None._
+- **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again — PR #1312 (`loom:blocked`, `loom:pr`)
 
 ## In Progress
 
 Issues currently being built (`loom:building`).
 
-- **#1054**: Guard relative writes using the parent directory after subshells and the caller directory for functions
+- **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
+- **#1034**: guard: three allow shapes on the bash guard (glued redirect on an assignment word, array assignment prefix, brace in operand position) (worktree confinement)
 - **#1062**: guard: the primary-checkout scan does not see the first command of a case arm, so case $x in *) git commit -m x ;; esac is allowed in the primary checkout during an agent step
 - **#1125**: guard: a cp/mv destination cut by a space inside a braced parameter expansion (${A[0 + 0]}/e.sh) is judged by its trailing fragment
 - **#1143**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
 - **#1144**: fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
 - **#1150**: Pin-list diagnostics name .claude/skills/repo/resync-ignore even when the pin came from .repo/resync-ignore
-- **#1175**: guard tests: check apostrophes in standalone awk fragments
 - **#1209**: guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement)
+- **#1233**: Verify Rust guard confinement for case clauses in process substitutions
 - **#1241**: guard: a `>&` redirect among a write idiom's arguments cuts its remaining operands off, so the destination is never judged (`tee a>&/tmp/z <primary>/evil.sh`, `cp … >&/tmp/z <primary>/x`) (worktree confinement)
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed
 - **#1304**: guard: an escaped quote inside $'…' leaves the quote state open, so every later write idiom is invisible (worktree confinement)
+- **#1324**: Refresh generated .loom surfaces from Loom v0.20.108
+- **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1165**: fix(guard): keep a cp/mv destination whole inside a braced expansion
-- **#1322**: fix(guard): track relative writes by shell execution directory
-- **#1326**: test: scan standalone guard awk fragments for apostrophes
 
 ## Approved (Awaiting Merge)
 
@@ -80,6 +83,10 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306) *(held: blocked)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: blocked)*
 - **#1319**: fix: primary-checkout guard reads the first command of a case arm *(held: blocked)*
+- **#1329**: chore: refresh generated .loom surfaces from Loom v0.20.108 *(held: blocked)*
+- **#1335**: fix(guard): close assignment, array, and brace write-scan gaps *(held: blocked)*
+- **#1336**: test: verify pinned loom-guard confinement for case in procsubs
+- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: blocked)*
 
 ## Proposed
 
@@ -94,7 +101,7 @@ Issues carrying `loom:curated`.
 - **#940**: guard: >| clobber-override redirection into the main checkout is not seen as a write (worktree confinement) *(curated)*
 - **#948**: guard: a spaced `>` comparison inside `[[ ]]`, `(( ))` or `$(( ))` is read as a redirection (false worktree-write-confinement deny) *(curated)*
 - **#949**: guard: `V=/x && cat > FILE <<'EOF'` leaves the heredoc body visible to the write scan (false worktree-write-confinement deny) *(curated)*
-- **#952**: guard: a leading sudo with options hides the command from both scanners (sudo -n cp … <main>/x, sudo -n git reset --hard) *(curated)*
+- **#952**: Apply Repo Skills guard policies to commands behind leading sudo options *(curated)*
 - **#957**: Guard: track the working directory after a literal cd in subshells and brace groups *(curated)*
 - **#967**: guard: an escaped quote inside a single-quoted span INSIDE a live $( ) leaves the substitution open to the walk — echo "$(echo 'a\' ; cp … <primary>/x)" allows the write (worktree confinement) *(curated)*
 - **#974**: guard: an interpreter-fed heredoc inside a command substitution (V=$(bash <<'EOF') is classified as an inert sink, so a main-checkout write in its body allows *(curated)*
@@ -111,10 +118,9 @@ Issues carrying `loom:curated`.
 - **#1026**: guard-destructive: the rm-target scanner's exit status is discarded behind `| head -20` (the repo#988 pattern) *(curated)*
 - **#1028**: guard: an apostrophe inside a nested double-quoted string of a closed "$( )" leaves the rest of the command inside single quotes for mask_ws() — echo "$(echo "it's")" ; cp … <primary>/e.sh allows the write (worktree confinement) *(curated)*
 - **#1030**: guard: an interpreter-fed heredoc is still masked behind a process substitution, a redirection-first word, a mid-word ")" or coproc (found while fixing #996) *(curated)*
-- **#1034**: guard: allow shapes adjacent to the #1012 command-position fix (glued redirect on an assignment word, array assignment prefix, brace in operand position, wrapper after a blank-bearing assignment) (worktree confinement) *(curated)*
+- **#1034**: guard: three allow shapes on the bash guard (glued redirect on an assignment word, array assignment prefix, brace in operand position) (worktree confinement) *(curated)*
 - **#1037**: Count the closing subshell parenthesis after an ANSI-C quoted argument in pcm_parens *(curated)*
 - **#1048**: guard: a separator inside a double-quoted string that carries a substitution becomes a command boundary, so a later relative write false-denies with unknown-cwd — echo "$(date) ; x" ; echo y > out.log *(curated)*
-- **#1054**: Guard relative writes using the parent directory after subshells and the caller directory for functions *(curated)*
 - **#1061**: guard: primary-checkout mutation allows `cd <worktree> </missing; git commit` (a failed redirection open skips the cd, the scan still adopts its directory) *(curated)*
 - **#1062**: guard: the primary-checkout scan does not see the first command of a case arm, so case $x in *) git commit -m x ;; esac is allowed in the primary checkout during an agent step *(curated)*
 - **#1079**: guard: awk strip_cd_quoting() still walks quoting flat, so a cd argument holding a nested-quoted substitution is classed relative (false deny once #1028's masking fix lands) *(curated)*
@@ -130,23 +136,23 @@ Issues carrying `loom:curated`.
 - **#1150**: Pin-list diagnostics name .claude/skills/repo/resync-ignore even when the pin came from .repo/resync-ignore *(curated)*
 - **#1164**: guard: a separator inside a braced parameter expansion ends the cp/mv segment, so the destination after it is never judged (worktree confinement) *(curated)*
 - **#1166**: guard: a second heredoc opened on the same line is never masked, so its inert body false-denies (cat <<'A' ; cat <<'B' denies on second_target) (worktree confinement) *(curated)*
-- **#1175**: guard tests: check apostrophes in standalone awk fragments *(curated)*
 - **#1177**: guard: a backslash-escaped separator before the destination operand of a write command cuts the destination off — `touch /tmp/a \; <primary>/f`, `mkdir -p /tmp/d \; <primary>/f`, `tee /tmp/o \; <primary>/f` allow (worktree confinement) *(curated)*
 - **#1191**: guard: a cp/mv/dd destination holding a substitution with a spaced nested double-quoted string is allowed from a worktree cwd even when its root is the main checkout *(curated)*
 - **#1209**: guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement) *(curated)*
 - **#1212**: guard: the catastrophic anchor misses a verb split by a backslash (\gh repo delete o/r) and a quoted verb one layer deeper behind a wrapper (bash -c '"gh" repo delete o/r') *(curated)*
-- **#1233**: guard: a case inside a process substitution hides the write after its pattern paren (cat <(case $f in a) cp … <main>/evil.sh;; esac) allows) *(curated)*
+- **#1233**: Verify Rust guard confinement for case clauses in process substitutions *(curated)*
 - **#1241**: guard: a `>&` redirect among a write idiom's arguments cuts its remaining operands off, so the destination is never judged (`tee a>&/tmp/z <primary>/evil.sh`, `cp … >&/tmp/z <primary>/x`) (worktree confinement) *(curated)*
 - **#1248**: skills: split update-tools under Antigravity's 24,000-byte cap and add per-verb size check *(curated)*
 - **#1251**: guard: on bash 3.2 a $( … ) closing on the heredoc opener line ends the heredoc, so mask_heredoc_bodies() masks lines bash executes (--body "$(cat <<'EOF')" is fail-open on macOS system bash) *(curated)*
 - **#1260**: tests: run.sh's guard-suite aggregation drops the Skipped count, so skipped guard cases are invisible in CI *(curated)*
-- **#1280**: CHANGELOG 0.29.7 entry says 39 new guard test cases; the diff adds 35 (#1241 / PR #1255) *(curated)*
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)*
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209) *(curated)*
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed *(curated)*
 - **#1304**: guard: an escaped quote inside $'…' leaves the quote state open, so every later write idiom is invisible (worktree confinement) *(curated)*
 - **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again *(curated)*
 - **#1324**: Refresh generated .loom surfaces from Loom v0.20.108 *(curated)*
+- **#1331**: Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path *(curated)*
+- **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -160,15 +166,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 9 |
+| Operator merge-risk holds | 12 |
 | Very important | 1 |
-| Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 32 |
-| PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 9 |
-| Curated | 62 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 14 |
+| Held, no other bucket | 34 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 13 |
+| Curated | 61 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

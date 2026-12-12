@@ -13,8 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-12
 
-- **PR #1338**: test: clear CDPATH in BASH_SOURCE lookups and widen dirname lint
 - **PR #1322**: fix(guard): track relative writes by shell execution directory
+- **PR #1338**: test: clear CDPATH in BASH_SOURCE lookups and widen dirname lint
 - **Issue #1302** (closed): Fix CDPATH-sensitive BASH_SOURCE lookups in the shell test runner and suites
 - **Issue #1096** (closed): Port the worktree write-target limit and scan checks from #1066 to the vendored guard
 - **Issue #1054** (closed): Guard relative writes using the parent directory after subshells and the caller directory for functions
