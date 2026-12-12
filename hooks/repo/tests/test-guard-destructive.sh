@@ -10688,7 +10688,7 @@ unset _cwd626 _w626 _p626 _sep
 for _w633 in 'command' 'command -p' 'command --' 'env' 'env --' 'env -i' 'env -u X' 'env FOO=1' \
              'env -i FOO=1' 'exec' 'exec -a name' 'exec -cl' 'nice' 'nice -n 5' 'nice -5' \
              'nice --adjustment=3' 'nohup' 'nohup --' 'time' 'time -p' 'builtin' 'noglob' \
-             'nohup env' 'env nohup nice' 'sudo env' 'command env -i nohup'; do
+             'nohup env' 'env nohup nice' 'sudo env' 'nohup sudo -E' 'command env -i nohup'; do
     assert_fo612 ask force-op:protected "repo#633 protected on main: $_w633 git reset --hard asks" \
         "$P612" "$F612_MAIN" "$_w633 git reset --hard"
     assert_fo612 ask force-op:protected "repo#633 protected on main: $_w633 git push --force origin HEAD asks" \
@@ -10720,7 +10720,7 @@ done
 # Undecodable wrapper words fail closed.
 for _c633 in 'env --frobnicate git reset --hard' 'env -S "git reset" --hard' 'env -Z git reset --hard' \
              'command -x git reset --hard' 'nohup --frob git reset --hard' 'exec --frob git reset --hard' \
-             'nice --frob git reset --hard' 'time --frob git reset --hard' 'nohup sudo -E git reset --hard' \
+             'nice --frob git reset --hard' 'time --frob git reset --hard' 'nohup sudo --frob git reset --hard' \
              'env $OPT git reset --hard' 'command "$O" git push --force origin HEAD'; do
     assert_fo612 ask force-op:undecodable "repo#633: $_c633 asks (undecodable wrapper)" "$P612" "$F612_FEAT" "$_c633"
 done
@@ -12540,6 +12540,312 @@ git -C "$WTC1023_MAIN" worktree remove --force "$WTC1023_WT" >/dev/null 2>&1 || 
 if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; then
     rm -rf "$WTC1023_MAIN"
 fi
+echo ""
+
+echo -e "${YELLOW}--- repo#952: leading sudo options in worktree write-confinement ---${NC}"
+read -r WTC952_MAIN WTC952_WT <<< "$(make_wt_confinement_repo)"
+_T952="worktree-write-confinement"
+_E952="$WTC952_MAIN/evil.sh"
+
+assert_952_deny() {
+    local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_target="${5:-}"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason got_tag got_ctx ok=1
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$cwd" | \
+        env REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || got_tag=""
+    got_ctx=$(tail -1 "$log" 2>/dev/null | jq -r '.context // ""' 2>/dev/null) || got_ctx=""
+    rm -rf "$logdir"
+    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]]; then
+        if [[ -z "$want_target" ]] || \
+           { { [[ "$got_ctx" == *" target=${want_target}" ]] || [[ "$got_ctx" == *" target=${want_target} "* ]]; } && \
+             [[ "$reason" == *"$want_target"* ]]; }; then
+            ok=0
+        fi
+    fi
+    if [[ "$ok" -eq 0 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected: deny / tag '$want_tag' / target '${want_target:-any}'"
+        echo -e "       Got: '$decision' / tag '$got_tag' / ctx '$got_ctx'"
+    fi
+}
+
+assert_952_ask() {
+    local description="$1" cmd="$2" cwd="$3"
+    assert_ask_env "$description" "REPO_GUARD_ENGINE=bash" "$cmd" "$cwd"
+}
+
+assert_952_allow() {
+    local description="$1" cmd="$2" cwd="$3"
+    assert_allow_env "$description" "REPO_GUARD_ENGINE=bash" "$cmd" "$cwd"
+}
+
+assert_952_deny "#952: bare sudo cp into main denies naming target" \
+    "sudo cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n cp into main denies naming target" \
+    "sudo -n cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -E cp into main denies naming target" \
+    "sudo -E cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -H cp into main denies naming target" \
+    "sudo -H cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -nE clustered flags cp into main denies naming target" \
+    "sudo -nE cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -u alice cp into main denies naming target" \
+    "sudo -u alice cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -ualice attached user cp into main denies naming target" \
+    "sudo -ualice cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -nu alice clustered flag+user cp into main denies naming target" \
+    "sudo -nu alice cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -nualice clustered flag+attached user cp into main denies naming target" \
+    "sudo -nualice cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo --user alice cp into main denies naming target" \
+    "sudo --user alice cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo --user=alice cp into main denies naming target" \
+    "sudo --user=alice cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo --non-interactive cp into main denies naming target" \
+    "sudo --non-interactive cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo --preserve-env cp into main denies naming target" \
+    "sudo --preserve-env cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo --preserve-env=HOME,PATH cp into main denies naming target" \
+    "sudo --preserve-env=HOME,PATH cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -- cp into main denies naming target" \
+    "sudo -- cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n -- cp into main denies naming target" \
+    "sudo -n -- cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -- skips input redirection before cp" \
+    "sudo -- < /dev/null cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -- skips input redirection after an environment assignment" \
+    "sudo -- FOO=1 < /dev/null cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+
+assert_952_deny "#952: sudo -n mv into main denies naming target" \
+    "sudo -n mv /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n tee into main with redirect denies naming target" \
+    "sudo -n tee $_E952 >/dev/null" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -u alice sed -i into main denies naming target" \
+    "sudo -u alice sed -i s/a/b/ $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -E touch into main denies naming target" \
+    "sudo -E touch $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n mkdir into main denies naming target" \
+    "sudo -n mkdir $WTC952_MAIN/newdir" "$WTC952_WT" "$_T952" "$WTC952_MAIN/newdir"
+assert_952_deny "#952: sudo -n ln -s into main denies naming target" \
+    "sudo -n ln -s /tmp/a $WTC952_MAIN/link" "$WTC952_WT" "$_T952" "$WTC952_MAIN/link"
+assert_952_deny "#952: sudo -n install into main denies naming target" \
+    "sudo -n install -m 755 /tmp/a $WTC952_MAIN/bin" "$WTC952_WT" "$_T952" "$WTC952_MAIN/bin"
+
+assert_952_deny "#952: quoted sudo and options still deny cp into main" \
+    "\"sudo\" \"-n\" -u \"alice\" cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n FOO=1 cp into main denies naming target" \
+    "sudo -n FOO=1 cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: chained sudo -n sudo -u alice cp into main denies naming target" \
+    "sudo -n sudo -u alice cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -p quoted prompt with spaces cp into main denies naming target" \
+    "sudo -p \"Enter password: \" cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -p quoted prompt containing '>' cp into main denies naming target" \
+    "sudo -p \"a > b\" cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n with leading redirect before cp into main denies naming target" \
+    "sudo -n >/dev/null cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: leading redirect before sudo -n cp into main denies naming target" \
+    ">/dev/null sudo -n cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n cp into main with trailing stdin redirect denies naming target" \
+    "sudo -n cp /tmp/a $_E952 < /tmp/in" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n cp to worktree with shell redirect to main denies redirect target" \
+    "sudo -n cp /tmp/a $WTC952_WT/ok.txt > $WTC952_MAIN/redir.log" "$WTC952_WT" "$_T952" "$WTC952_MAIN/redir.log"
+assert_952_deny "#952: sudo -H pip install with shell redirect to main denies redirect target" \
+    "sudo -H pip install x > $WTC952_MAIN/redir.log" "$WTC952_WT" "$_T952" "$WTC952_MAIN/redir.log"
+
+assert_952_allow "#952: sudo -n cp inside managed worktree allows" \
+    "sudo -n cp /tmp/a $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_allow "#952: sudo -u alice cp to relative path in managed worktree allows" \
+    "sudo -u alice cp /tmp/a ok.txt" "$WTC952_WT"
+assert_952_allow "#952: sudo -n tee to /tmp with >/dev/null allows" \
+    "sudo -n tee /tmp/sudo952-out.txt >/dev/null" "$WTC952_WT"
+assert_952_allow "#952: sudo -H pip install x allows" \
+    "sudo -H pip install x" "$WTC952_WT"
+assert_952_allow "#952: sudo -E npm install -g x allows" \
+    "sudo -E npm install -g x" "$WTC952_WT"
+assert_952_allow "#952: sudo -u alice make install allows" \
+    "sudo -u alice make install" "$WTC952_WT"
+assert_952_allow "#952: sudo -ualice make install allows" \
+    "sudo -ualice make install" "$WTC952_WT"
+assert_952_allow "#952: sudo --user=alice pip install x allows" \
+    "sudo --user=alice pip install x" "$WTC952_WT"
+assert_952_allow "#952: sudo -p quoted prompt pip install x allows" \
+    "sudo -p \"Enter password: \" pip install x" "$WTC952_WT"
+assert_952_allow "#952: sudo -p quoted '>' pip install x allows" \
+    "sudo -p \"a > b\" pip install x" "$WTC952_WT"
+assert_952_allow "#952: sudo -- pip install x allows" \
+    "sudo -- pip install x" "$WTC952_WT"
+assert_952_allow "#952: sudo -n pip install x redirecting into worktree allows" \
+    "sudo -n pip install x > $WTC952_WT/pip.log" "$WTC952_WT"
+
+assert_952_deny "#952: sudo cd worktree does not change parent shell cwd" \
+    "sudo cd $WTC952_WT; echo hi > evil.sh" "$WTC952_MAIN" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -n cd worktree does not change parent shell cwd" \
+    "sudo -n cd $WTC952_WT; echo hi > evil.sh" "$WTC952_MAIN" "$_T952" "$_E952"
+assert_952_deny "#952: sudo export OUT=/tmp does not bind parent shell var" \
+    "sudo export OUT=/tmp; echo hi > \"\$OUT/evil.sh\"" "$WTC952_WT" "worktree-write-confinement-unresolved-var"
+assert_952_deny "#952: sudo -n export OUT=/tmp does not bind parent shell var" \
+    "sudo -n export OUT=/tmp; echo hi > \"\$OUT/evil.sh\"" "$WTC952_WT" "worktree-write-confinement-unresolved-var"
+assert_952_deny "#952: sudo -n OUT=/tmp cp does not bind parent shell var" \
+    "sudo -n OUT=/tmp cp /tmp/a \"\$OUT/evil.sh\"" "$WTC952_WT" "worktree-write-confinement-unresolved-var"
+
+assert_952_deny "#952: sudo --bogus cp into main denies naming target" \
+    "sudo --bogus cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -Z cp into main denies naming target" \
+    "sudo -Z cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -D /tmp cp into absolute main path denies naming target" \
+    "sudo -D /tmp cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -s cp into main denies naming target" \
+    "sudo -s cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -i cp into main denies naming target" \
+    "sudo -i cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -e editing main file denies naming target" \
+    "sudo -e $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo --edit editing main file denies naming target" \
+    "sudo --edit $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo decodes edit mode after a dynamic separate user value" \
+    "sudo -u \"\$RUN_AS\" -e $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo decodes edit mode after a dynamic attached user value" \
+    "sudo -nu\"\$RUN_AS\" --edit $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo decodes edit mode after a dynamic long option value" \
+    "sudo \"--user=\$RUN_AS\" --edit $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -ne editing main file denies naming target" \
+    "sudo -ne $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: quoted sudo edit option and -- identify the edit target" \
+    "sudo '-e' -u alice -- $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: split quoted sudo command word still enters the write scan" \
+    "su'do' -ne $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -h cp into main denies naming target" \
+    "sudo -h cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -h preserves the possible host operand boundary" \
+    "sudo -h host.example cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo --user= incomplete cp into main denies naming target" \
+    "sudo --user= cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo -u -n incomplete cp into main denies naming target" \
+    "sudo -u -n cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo dynamic option cp into main denies naming target" \
+    "sudo \"\$OPT\" cp /tmp/a $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_deny "#952: sudo --bogus with shell redirect to main denies naming target" \
+    "sudo --bogus echo hi > $_E952" "$WTC952_WT" "$_T952" "$_E952"
+
+assert_952_ask "#952: sudo --bogus cp to worktree requires confirmation" \
+    "sudo --bogus cp /tmp/a $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo -Z cp to worktree requires confirmation" \
+    "sudo -Z cp /tmp/a $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo -D main cp relative target requires confirmation" \
+    "sudo -D $WTC952_MAIN cp /tmp/a evil.sh" "$WTC952_WT"
+assert_952_ask "#952: sudo -D /tmp cp relative target requires confirmation" \
+    "sudo -D /tmp cp /tmp/a ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo --chdir=main cp relative target requires confirmation" \
+    "sudo --chdir=$WTC952_MAIN cp /tmp/a evil.sh" "$WTC952_WT"
+assert_952_ask "#952: sudo -R /tmp cp to worktree path requires confirmation" \
+    "sudo -R /tmp cp /tmp/a $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo -i cp relative target requires confirmation" \
+    "sudo -i cp /tmp/a ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo -s quoted cp command requires confirmation" \
+    "sudo -s \"cp /tmp/a $_E952\"" "$WTC952_WT"
+assert_952_ask "#952: sudo -e editing worktree file requires confirmation" \
+    "sudo -e $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo edit mode skips the prompt option operand" \
+    "sudo -e -p '$_E952' $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo edit with a dynamic prompt keeps its relative target" \
+    'sudo --prompt "$PROMPT" --edit notes.txt' "$WTC952_WT"
+assert_952_ask "#952: sudo shell text with an output redirection requires confirmation" \
+    "sudo -s 'printf hello > $_E952'" "$WTC952_WT"
+assert_952_ask "#952: sudo shell mode checks the command string passed to sh -c" \
+    "sudo -s sh -c 'printf hello > $_E952'" "$WTC952_WT"
+assert_952_ask "#952: sudo --user= incomplete cp to worktree requires confirmation" \
+    "sudo --user= cp /tmp/a $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_ask "#952: sudo dynamic option cp to worktree requires confirmation" \
+    "sudo \"\$OPT\" cp /tmp/a $WTC952_WT/ok.txt" "$WTC952_WT"
+
+assert_952_allow "#952: sudo --bogus ls without protected op allows" \
+    "sudo --bogus ls /tmp" "$WTC952_WT"
+assert_952_allow "#952: sudo -u incomplete without protected op allows" \
+    "sudo -u" "$WTC952_WT"
+assert_952_allow "#952: sudo --bogus read-only sed without -i allows" \
+    "sudo --bogus sed s/a/b/ $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo -s printf keeps write command names in argument position" \
+    "sudo -s printf '%s\\n' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo -s printf keeps quoted output operators as data" \
+    "sudo -s printf '%s\\n' 'a > b'" "$WTC952_WT"
+assert_952_allow "#952: sudo shell text keeps inner quoted output operators as data" \
+    "sudo --login 'printf \"%s\" \"a > b\" touch $_E952'" "$WTC952_WT"
+assert_952_allow "#952: sudo shell mode keeps sh -c positional arguments as data" \
+    "sudo -s sh -c 'printf \"%s\" \"\$1\"' sh 'a > b' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo skips a known option value even when another value is dynamic" \
+    "sudo -u \"\$RUN_AS\" -p touch printf '%s\\n' $_E952" "$WTC952_WT"
+assert_952_deny "#952: sudo -s still checks independent shell redirections" \
+    "sudo -s printf '%s\\n' hello > $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_allow "#952: sudo -D main echo redirected into worktree allows" \
+    "sudo -D $WTC952_MAIN echo hi > $WTC952_WT/ok.txt" "$WTC952_WT"
+assert_952_allow "#952: sudo --chdir printf treats a write command name as an argument" \
+    "sudo --chdir=/tmp printf '%s\\n' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo -nD with a separate directory skips that operand" \
+    "sudo -nD /tmp printf '%s\\n' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo -R with an attached directory keeps command position" \
+    "sudo -R/tmp printf '%s\\n' touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo --chdir pip dry-run treats install as a subcommand" \
+    "sudo --chdir=/tmp pip install --dry-run wheel setuptools" "$WTC952_WT"
+assert_952_deny "#952: sudo --chdir keeps independent shell redirections" \
+    "sudo --chdir=/tmp printf '%s\\n' hello > $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_allow "#952: sudo -l only queries policy for a write command" \
+    "sudo -l touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo --list only queries policy for a write command" \
+    "sudo --list -- touch $_E952" "$WTC952_WT"
+assert_952_allow "#952: grouped sudo -nll only queries policy for a write command" \
+    "sudo -nll touch $_E952" "$WTC952_WT"
+assert_952_deny "#952: sudo policy queries still check independent shell redirections" \
+    "sudo --list touch $_E952 > $_E952" "$WTC952_WT" "$_T952" "$_E952"
+assert_952_allow "#952: sudo list after a quoted -u value only queries policy" \
+    'sudo -u "$RUN_AS" -l touch '"$_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo --list after a quoted -U value only queries policy" \
+    'sudo -U "$ACCOUNT" --list touch '"$_E952" "$WTC952_WT"
+assert_952_allow "#952: sudo grouped -nl after a quoted -p value only queries policy" \
+    'sudo -p "$PROMPT" -nl touch '"$_E952" "$WTC952_WT"
+assert_952_deny "#952: sudo quoted option value still checks calling-shell redirections" \
+    'sudo -u "$RUN_AS" -l touch '"$_E952 > $_E952" "$WTC952_WT" "$_T952" "$_E952"
+
+git -C "$WTC952_MAIN" worktree remove --force "$WTC952_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC952_MAIN" && "$WTC952_MAIN" != "/" && -d "$WTC952_MAIN" ]]; then
+    rm -rf "$WTC952_MAIN"
+fi
+unset WTC952_MAIN WTC952_WT _T952 _E952
+
+# Fire the guard's ERR handler with both pending verdicts set. Stub the
+# reporters so the test observes the first terminal verdict and its rule tag.
+_952_trap_result=$(
+    {
+        sed -n '/^trap .*Unexpected error/,/exit 0.*ERR$/p' "$GUARD"
+        cat <<'EOF'
+log_hook_error() { :; }
+deny() { printf 'deny %s\n' "$2"; exit 0; }
+ask() { printf 'ask %s\n' "$2"; exit 0; }
+COMMAND=fixture
+_PENDING_IAM_DELETE_TAG=1
+_WT_PENDING_SUDO_ASK=1
+false
+EOF
+    } | bash
+) || true
+TOTAL=$((TOTAL + 1))
+if [[ "$_952_trap_result" == "deny cloud-delete-incomplete-scan" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #952: scanner error preserves pending IAM denial"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #952: scanner error preserves pending IAM denial (got '$_952_trap_result')"
+fi
+unset _952_trap_result
 echo ""
 
 # ---------------------------------------------------------------------------
