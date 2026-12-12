@@ -12687,6 +12687,119 @@ if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; the
 fi
 echo ""
 
+# =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: trailing comment parsing & ambiguity (#1189) ---${NC}"
+# =========================================================================
+eval "$(sed -n '/^strip_shell_comments() {/,/^}/p' "$GUARD")"
+
+_wtc1189_parse_check() {
+    local desc="$1" input="$2" want_out="$3" want_rc="$4"
+    local got_out got_rc=0
+    got_out=$(strip_shell_comments "$input") || got_rc=$?
+    local ok=0
+    [[ "$got_out" == "$want_out" && "$got_rc" -eq "$want_rc" ]] || ok=1
+    gi_assert "#1189 parser: $desc" "$ok" "Expected rc=$want_rc out=[$want_out], got rc=$got_rc out=[$got_out]"
+}
+
+_wtc1189_parse_check 'ordinary outer trailing comment' \
+    'echo hi # trailing' 'echo hi ' 0
+_wtc1189_parse_check 'single-quoted hash preserved' \
+    "echo 'a # b' # trailing" "echo 'a # b' " 0
+_wtc1189_parse_check 'double-quoted hash preserved' \
+    'echo "a # b" # trailing' 'echo "a # b" ' 0
+_wtc1189_parse_check 'escaped hash preserved' \
+    'echo a \# b # trailing' 'echo a \# b ' 0
+_wtc1189_parse_check 'balanced command substitution preserves body and strips outer comment' \
+    'echo $(printf "x#y") # "c"' 'echo $(printf "x#y") ' 0
+_wtc1189_parse_check 'balanced process substitution <( preserves body and strips outer comment' \
+    'cat <(echo "x#y") # "c"' 'cat <(echo "x#y") ' 0
+_wtc1189_parse_check 'balanced process substitution >( preserves body and strips outer comment' \
+    'echo hi >(cat) # "c"' 'echo hi >(cat) ' 0
+_wtc1189_parse_check 'balanced parameter expansion ${ preserves body and strips outer comment' \
+    'echo ${x#prefix} # "c"' 'echo ${x#prefix} ' 0
+_wtc1189_parse_check 'balanced backticks preserve body and strip outer comment' \
+    'echo `printf hi` # "c"' 'echo `printf hi` ' 0
+_wtc1189_parse_check 'heredoc preserves body hash and strips outer comments' \
+    $'cat <<EOF # opener\n# body hash\nEOF\necho done # "c"' \
+    $'cat <<EOF \n# body hash\nEOF\necho done ' 0
+_wtc1189_parse_check 'tab-stripped heredoc preserves body and strips trailing comment' \
+    $'cat <<-EOF\n\t# body hash\n\tEOF\necho done # "c"' \
+    $'cat <<-EOF\n\t# body hash\n\tEOF\necho done ' 0
+_wtc1189_parse_check 'unterminated command substitution signals ambiguity' \
+    'echo $(printf hi # "c"' 'echo $(printf hi # "c"' 2
+_wtc1189_parse_check 'unterminated parameter expansion signals ambiguity' \
+    'echo ${x # "c"' 'echo ${x # "c"' 2
+_wtc1189_parse_check 'unterminated heredoc signals ambiguity' \
+    $'cat <<EOF\n# body' $'cat <<EOF\n# body' 2
+_wtc1189_parse_check 'unclosed quote signals ambiguity' \
+    'echo "unclosed # text' 'echo "unclosed # text' 2
+
+read -r WTC1189_MAIN WTC1189_WT <<< "$(make_wt_confinement_repo)"
+WTC1189_MAIN_PHYS="$(cd "$WTC1189_MAIN" && pwd -P)"
+
+_wtc1189_guard_check() {
+    local desc="$1" cmd="$2" want="$3" want_tag="${4:-}" want_substr="${5:-}"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason tag
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$WTC1189_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$logdir"
+    if [[ "$want" == "allow" ]]; then
+        if [[ -z "$decision" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $desc"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: $desc (expected allow, got $decision / tag '$tag' / $reason)"
+        fi
+        return 0
+    fi
+    local substr_phys="${want_substr/#$WTC1189_MAIN/$WTC1189_MAIN_PHYS}"
+    if [[ "$decision" == "deny" && "$tag" == "$want_tag" ]] && \
+       { [[ -z "$want_substr" ]] || [[ "$reason" == *"$want_substr"* ]] || [[ "$reason" == *"$substr_phys"* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $desc (expected deny/$want_tag naming '$want_substr', got '$decision'/'$tag'/$reason)"
+    fi
+}
+
+_wtc1189_guard_check '#1189: heredoc followed by primary-checkout write and trailing comment denies' \
+    $'cat <<EOF\nbody\nEOF\ncp /tmp/src.txt '"$WTC1189_MAIN/z"$' # "c"' \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: process substitution <( followed by primary-checkout write and trailing comment denies' \
+    "cat <(echo hi) && cp /tmp/src.txt $WTC1189_MAIN/z # \"c\"" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: process substitution >( followed by primary-checkout write and trailing comment denies' \
+    "echo hi >(cat) && cp /tmp/src.txt $WTC1189_MAIN/z # \"c\"" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: parameter expansion ${ followed by primary-checkout write and trailing comment denies' \
+    "echo \${x:-a} && cp /tmp/src.txt $WTC1189_MAIN/z # \"c\"" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: command substitution $( followed by primary-checkout write and trailing comment denies' \
+    "echo \$(id) && cp /tmp/src.txt $WTC1189_MAIN/z # \"c\"" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+
+_wtc1189_guard_check '#1189: confirmed in-worktree write with balanced syntax and trailing comment allows' \
+    "echo \${x:-a} && cp /tmp/src.txt $WTC1189_WT/z # \"c\"" allow
+_wtc1189_guard_check '#1189: ambiguous possible write denies with ambiguity diagnostic' \
+    "echo \$(printf hi && echo x > /tmp/out # \"c\"" \
+    deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
+_wtc1189_guard_check '#1189: read-only control with ambiguous syntax allows' \
+    'echo "unclosed # text' allow
+
+git -C "$WTC1189_MAIN" worktree remove --force "$WTC1189_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1189_MAIN" && "$WTC1189_MAIN" != "/" && -d "$WTC1189_MAIN" ]]; then
+    rm -rf "$WTC1189_MAIN"
+fi
+echo ""
+
 # ---------------------------------------------------------------------------
 # repo#1175: standalone awk fragments in the guard stay apostrophe-free.
 #

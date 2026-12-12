@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
+
 ## 0.29.12 (2026-12-11)
 
 - **The write-confinement guard uses the shell directory where a relative write runs (#1054).** A subshell restores its parent directory on exit. Function bodies are checked at each call with that caller's directory, and relative writes with an unresolved directory fail closed. The write-target scan now reads its awk program from a temporary file instead of `-f /dev/fd/3`, which is not portable to the awk on macOS, and a scan that fails to run denies while a managed worktree exists instead of reading as "no writes". Repeated calls to a helper that only prints a positional argument keep the caller directory, and a function whose body is an `if`, `for`, `while`, `until` or `select` command stays dormant until it is called.

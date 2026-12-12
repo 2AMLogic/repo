@@ -6580,40 +6580,252 @@ done
 # retain the remaining input when nested shell syntax makes the boundary
 # uncertain. The scanner runs only when a hash is present.
 # =============================================================================
-if [[ "$COMMAND" == *"#"* ]]; then
-    # A quoted hash belongs to its argument. Losing the rest of that line
-    # can hide a subsequent write. Keep ambiguous nested shell input intact.
-    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk '
+strip_shell_comments() {
+    printf '%s' "$1" | awk '
+        function scan_balanced(s, pos, open_ch, close_ch,    n, i, depth, q, c, two) {
+            n = length(s)
+            depth = 1
+            q = ""
+            for (i = pos; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (q != sq && c == "\\") {
+                    i++
+                    continue
+                }
+                if (q != "") {
+                    if (c == q) q = ""
+                    continue
+                }
+                if (c == sq || c == "\"") {
+                    q = c
+                    continue
+                }
+                if (c == "`") {
+                    i = scan_backtick(s, i + 1)
+                    if (i == 0) return 0
+                    continue
+                }
+                two = substr(s, i, 2)
+                if (open_ch != "{" && two == "${") {
+                    i = scan_balanced(s, i + 2, "{", "}")
+                    if (i == 0) return 0
+                    continue
+                }
+                if (open_ch == "{" && (two == "$(" || two == "<(" || two == ">(")) {
+                    i = scan_balanced(s, i + 2, "(", ")")
+                    if (i == 0) return 0
+                    continue
+                }
+                if (c == open_ch) {
+                    depth++
+                } else if (c == close_ch) {
+                    depth--
+                    if (depth == 0) return i
+                }
+            }
+            return 0
+        }
+        function scan_backtick(s, pos,    n, i, c) {
+            n = length(s)
+            for (i = pos; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") {
+                    i++
+                    continue
+                }
+                if (c == "`") return i
+            }
+            return 0
+        }
+        function parse_heredoc_delim(s, pos,    n, i, c, q, delim) {
+            n = length(s)
+            i = pos
+            while (i <= n && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
+            if (i > n) return 0
+            q = ""
+            delim = ""
+            while (i <= n) {
+                c = substr(s, i, 1)
+                if (q == "" && c ~ /[ \t\n;|&<>()]/) break
+                if (q != sq && c == "\\") {
+                    if (i + 1 <= n) {
+                        delim = delim substr(s, i + 1, 1)
+                        i += 2
+                        continue
+                    }
+                    return 0
+                }
+                if (q != "") {
+                    if (c == q) { q = ""; i++; continue }
+                    delim = delim c
+                    i++
+                    continue
+                }
+                if (c == sq || c == "\"") {
+                    q = c
+                    i++
+                    continue
+                }
+                delim = delim c
+                i++
+            }
+            if (q != "" || delim == "") return 0
+            hd_parsed_delim = delim
+            return i - 1
+        }
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
-            for (i = 1; i <= length(buf); i++) {
+            n = length(buf)
+            quote = ""
+            boundary = 1
+            ambiguous = 0
+            hd_head = 1
+            hd_tail = 0
+            out = ""
+            for (i = 1; i <= n; i++) {
                 c = substr(buf, i, 1)
                 if (quote != sq && c == "\\") {
-                    out = out substr(buf, i, 2)
-                    i++
+                    if (i + 1 <= n) {
+                        out = out substr(buf, i, 2)
+                        i++
+                    } else {
+                        out = out c
+                    }
                     boundary = 0
                     continue
                 }
-                if (quote != sq && (c == "`" || substr(buf, i, 2) ~ /^(\$\(|<<|<\(|>\()$/)) {
-                    printf "%s%s", out, substr(buf, i)
-                    exit
+                if (quote != sq && c == "`") {
+                    end_i = scan_backtick(buf, i + 1)
+                    if (end_i == 0) {
+                        ambiguous = 1
+                        out = out substr(buf, i)
+                        break
+                    }
+                    out = out substr(buf, i, end_i - i + 1)
+                    i = end_i
+                    boundary = 0
+                    continue
+                }
+                two = substr(buf, i, 2)
+                if (quote != sq && (two == "$(" || two == "<(" || two == ">(")) {
+                    end_i = scan_balanced(buf, i + 2, "(", ")")
+                    if (end_i == 0) {
+                        ambiguous = 1
+                        out = out substr(buf, i)
+                        break
+                    }
+                    out = out substr(buf, i, end_i - i + 1)
+                    i = end_i
+                    boundary = 0
+                    continue
+                }
+                if (quote != sq && two == "${") {
+                    end_i = scan_balanced(buf, i + 2, "{", "}")
+                    if (end_i == 0) {
+                        ambiguous = 1
+                        out = out substr(buf, i)
+                        break
+                    }
+                    out = out substr(buf, i, end_i - i + 1)
+                    i = end_i
+                    boundary = 0
+                    continue
+                }
+                if (quote == "" && two == "<<" && substr(buf, i, 3) != "<<<") {
+                    strip_tabs = 0
+                    dpos = i + 2
+                    if (substr(buf, dpos, 1) == "-") {
+                        strip_tabs = 1
+                        dpos++
+                    }
+                    end_i = parse_heredoc_delim(buf, dpos)
+                    if (end_i == 0) {
+                        ambiguous = 1
+                        out = out substr(buf, i)
+                        break
+                    }
+                    hd_tail++
+                    hd_delim[hd_tail] = hd_parsed_delim
+                    hd_strip[hd_tail] = strip_tabs
+                    out = out substr(buf, i, end_i - i + 1)
+                    i = end_i
+                    boundary = 0
+                    continue
                 }
                 if (quote != "") {
                     if (c == quote) quote = ""
-                } else if (c == sq || c == "\"") {
-                    quote = c
-                } else if (c == "#" && (i == 1 || boundary)) {
-                    while (i <= length(buf) && substr(buf, i, 1) != "\n") i++
-                    if (i <= length(buf)) out = out "\n"
-                    boundary = 1
+                    out = out c
+                    boundary = 0
                     continue
                 }
-                boundary = (quote == "" && c ~ /[ \t\n]/)
+                if (c == sq || c == "\"") {
+                    quote = c
+                    out = out c
+                    boundary = 0
+                    continue
+                }
+                if (c == "#" && (i == 1 || boundary)) {
+                    while (i <= n && substr(buf, i, 1) != "\n") i++
+                    if (i <= n) {
+                        c = "\n"
+                    } else {
+                        break
+                    }
+                }
                 out = out c
+                boundary = (c ~ /[ \t\n]/)
+                if (c == "\n" && hd_head <= hd_tail) {
+                    while (hd_head <= hd_tail) {
+                        want = hd_delim[hd_head]
+                        st = hd_strip[hd_head]
+                        hd_head++
+                        matched = 0
+                        while (i < n) {
+                            line_start = i + 1
+                            nl = index(substr(buf, line_start), "\n")
+                            if (nl > 0) {
+                                next_i = line_start + nl - 1
+                                line = substr(buf, line_start, nl - 1)
+                                out = out line "\n"
+                                i = next_i
+                            } else {
+                                line = substr(buf, line_start)
+                                out = out line
+                                i = n
+                            }
+                            chk = line
+                            if (st) sub(/^\t+/, "", chk)
+                            if (chk == want) {
+                                matched = 1
+                                break
+                            }
+                        }
+                        if (!matched) {
+                            ambiguous = 1
+                            break
+                        }
+                    }
+                    boundary = 1
+                    if (ambiguous) break
+                }
             }
+            if (quote != "" || hd_head <= hd_tail) ambiguous = 1
             printf "%s", out
-        }') || COMMAND_NO_COMMENT="$COMMAND"
+            exit (ambiguous ? 2 : 0)
+        }'
+}
+
+COMMAND_COMMENT_AMBIGUOUS=0
+if [[ "$COMMAND" == *"#"* ]]; then
+    _csc_rc=0
+    COMMAND_NO_COMMENT=$(strip_shell_comments "$COMMAND") || _csc_rc=$?
+    if [[ "$_csc_rc" -eq 2 ]]; then
+        COMMAND_COMMENT_AMBIGUOUS=1
+    elif [[ "$_csc_rc" -ne 0 ]]; then
+        COMMAND_NO_COMMENT="$COMMAND"
+        COMMAND_COMMENT_AMBIGUOUS=1
+    fi
 else
     COMMAND_NO_COMMENT="$COMMAND"
 fi
@@ -14738,6 +14950,18 @@ if worktree_isolation_guard_enabled && \
             deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir/touch/ln/install — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement" "$(_wt_confinement_context "$_wabs" "$_wabsp")"
         fi
     done <<< "$WRITE_TARGETS"
+
+    _wt_command_has_possible_write() {
+        local _cmd="$1"
+        if [[ "$_cmd" == *">"* ]]; then
+            return 0
+        fi
+        printf '%s' "$_cmd" | grep -qE '(^|[^[:alnum:]_])(cp|mv|tee|sed|mkdir|touch|ln|install|dd|truncate|patch|chmod|chown|rm|tar|unzip|python|python3|perl|ruby|node)([^[:alnum:]_]|$)'
+    }
+
+    if [[ "${COMMAND_COMMENT_AMBIGUOUS:-0}" -eq 1 ]] && _wt_isolation_in_play && _wt_command_has_possible_write "$COMMAND"; then
+        deny "BLOCKED: comment parsing could not classify the full command unambiguously, leaving a possible write whose target cannot be confirmed inside the permitted worktree, and a Loom-managed worktree exists in this repository ('${_WT_MAIN_ROOT}'). Write confinement fails closed on ambiguous comment/syntax boundaries (#1189). Simplify or properly terminate the shell syntax, or run the command without trailing comments. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-ambiguous-comment" "$(_wt_confinement_context "")"
+    fi
 fi
 
 # =============================================================================
