@@ -114,14 +114,31 @@ agents_local_ignore_contents() {
   printf '%s\n' '# Repo Skills machine-local Antigravity hooks' '/hooks.json' '/.gitignore'
 }
 
+agents_hooks_skip_symlink() {
+  [[ -L "$1" ]] || return 1
+  warning "Skipping .agents/hooks.json: $1 is a symlink"
+}
+
+# Slurp before selecting the object. A stream of JSON values could otherwise
+# pass a check whose exit status reflects only the last value.
+agents_hooks_read_object() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  jq -cse 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$1" 2>/dev/null
+}
+
+agents_hooks_has_owned_entries() {
+  jq -e 'has("repo-skills-handoff") or has("repo-skills-guard")' >/dev/null
+}
+
 agents_hooks_only_owned() {
-  jq -se 'length == 1 and (.[0] | type == "object" and length > 0 and
-          (del(.["repo-skills-handoff", "repo-skills-guard"]) == {}))' "$1" >/dev/null 2>&1
+  agents_hooks_read_object "$1" |
+    jq -e 'length > 0 and (del(.["repo-skills-handoff", "repo-skills-guard"]) == {})' >/dev/null
 }
 
 remove_agents_local_ignore() {
   local target="$1" hooks="$1/.agents/hooks.json" ignore="$1/.agents/.gitignore"
   [[ -f "$ignore" && ! -L "$ignore" ]] && cmp -s "$ignore" <(agents_local_ignore_contents) || return 0
+  [[ ! -L "$hooks" ]] || return 0
   # A consumer may have added private hooks since installation. Keep them private.
   if [[ -e "$hooks" ]] && ! agents_hooks_only_owned "$hooks"; then
     return 0

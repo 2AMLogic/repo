@@ -250,6 +250,44 @@ HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_CLEAN" >/dev/null 2>&1
 assert_absent "uninstall deletes .agents/hooks.json when empty" "$T_CLEAN/.agents/hooks.json"
 assert_absent "uninstall prunes empty .agents/ directory" "$T_CLEAN/.agents"
 
+# A stream of JSON objects is not a hook configuration. In particular,
+# deleting Repo Skills keys from the last object can leave it empty even
+# though the first object contained consumer hooks.
+T_INVALID_HOOKS="$(new_target agy-invalid-hooks)"
+install_into "$T_INVALID_HOOKS" >/dev/null
+printf '%s\n' '{"mine":{}}' '{"repo-skills-handoff":{}}' '' >"$SCRATCH/invalid-hooks.json"
+cp "$SCRATCH/invalid-hooks.json" "$T_INVALID_HOOKS/.agents/hooks.json"
+INVALID_INSTALL_OUT="$(install_into "$T_INVALID_HOOKS")"
+assert_contains "install diagnoses a hook file with multiple JSON objects" "$INVALID_INSTALL_OUT" "must contain one JSON object"
+INVALID_UNINSTALL_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_INVALID_HOOKS" 2>&1)"
+assert_contains "uninstall diagnoses a hook file with multiple JSON objects" "$INVALID_UNINSTALL_OUT" "must contain one JSON object"
+if cmp -s "$SCRATCH/invalid-hooks.json" "$T_INVALID_HOOKS/.agents/hooks.json"; then
+    ok "install and uninstall preserve every byte of an invalid hook file"
+else
+    no "install and uninstall preserve every byte of an invalid hook file" "$INVALID_UNINSTALL_OUT"
+fi
+cp "$SCRATCH/invalid-hooks.json" "$T_INVALID_HOOKS/.agents/hooks.json"
+INVALID_UNINSTALL_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_INVALID_HOOKS" 2>&1)"
+assert_contains "an invalid hook file alone does not identify an installation" "$INVALID_UNINSTALL_OUT" "No Repo Skills install found"
+
+T_HOOK_LINK="$(new_target agy-hook-link)"
+mkdir -p "$T_HOOK_LINK/.agents" "$T_HOOK_LINK/config"
+printf '%s\n' '{"mine":{}}' >"$T_HOOK_LINK/config/agy.json"
+ln -s ../config/agy.json "$T_HOOK_LINK/.agents/hooks.json"
+git -C "$T_HOOK_LINK" add .agents/hooks.json config/agy.json
+HOOK_LINK_OUT="$(install_into "$T_HOOK_LINK")"
+assert_contains "install diagnoses a symlinked hook file" "$HOOK_LINK_OUT" "is a symlink"
+assert_eq "install preserves the tracked hook symlink and its target" "" \
+    "$(git -C "$T_HOOK_LINK" diff -- .agents/hooks.json config/agy.json)"
+
+ln -sfn ../config/agy.json "$T_HOOK_LINK/.agents/hooks.json"
+printf '%s\n' '{"mine":{},"repo-skills-handoff":{}}' >"$T_HOOK_LINK/config/agy.json"
+git -C "$T_HOOK_LINK" add config/agy.json
+HOOK_LINK_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_HOOK_LINK" 2>&1)"
+assert_contains "uninstall diagnoses a symlinked hook file" "$HOOK_LINK_OUT" "is a symlink"
+assert_eq "uninstall preserves the tracked hook symlink and its target" "" \
+    "$(git -C "$T_HOOK_LINK" diff -- .agents/hooks.json config/agy.json)"
+
 # --no-guard omits repo-skills-guard and removes it if previously wired
 T_NOGUARD="$(new_target agy-noguard)"
 install_into "$T_NOGUARD" >/dev/null
@@ -432,6 +470,34 @@ assert_contains "resync updates version in AGENTS.md" "$(cat "$T_AGENTS/AGENTS.m
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_AGENTS" >/dev/null 2>&1
 assert_not_contains "uninstall removes REPO-SKILLS block from AGENTS.md" "$(cat "$T_AGENTS/AGENTS.md")" "<!-- BEGIN REPO-SKILLS -->"
 assert_contains "uninstall preserves existing AGENTS.md prose" "$(cat "$T_AGENTS/AGENTS.md")" "Existing notes."
+
+for mode in ignored-copy dev; do
+    target="$(new_target "agy-private-pointer-$mode")"
+    printf '# Project instructions\n' >"$target/AGENTS.md"
+    install_into "$target" >/dev/null
+    printf 'Keep this trailing instruction.\n' >>"$target/AGENTS.md"
+    before="$(cat "$target/AGENTS.md")"
+    assert_contains "$mode starts with an installed pointer" "$before" "BEGIN REPO-SKILLS"
+
+    args=()
+    if [[ "$mode" == dev ]]; then
+        args=(--dev)
+    else
+        printf '\n/.agents/skills/\n' >>"$target/.gitignore"
+    fi
+    preview="$(install_into "$target" --dry-run ${args[@]+"${args[@]}"})"
+    assert_contains "$mode preview lists stale pointer removal" "$preview" \
+        'AGENTS.md (remove marker-bounded REPO-SKILLS block)'
+    assert_eq "$mode preview preserves AGENTS.md" "$before" "$(cat "$target/AGENTS.md")"
+
+    install_into "$target" ${args[@]+"${args[@]}"} >/dev/null
+    clone_visible_files "$target" || exit 1
+    assert_absent "$mode clone has no private umbrella skill" "$target-clone/.agents/skills/repo/SKILL.md"
+    clone_agents="$(cat "$target-clone/AGENTS.md")"
+    assert_not_contains "$mode clone has no stale pointer" "$clone_agents" '.agents/skills/repo/SKILL.md'
+    assert_contains "$mode clone keeps instructions preceding the block" "$clone_agents" '# Project instructions'
+    assert_contains "$mode clone keeps instructions following the block" "$clone_agents" 'Keep this trailing instruction.'
+done
 
 # AGENTS.md symlinked to CLAUDE.md: only CLAUDE.md is managed (not double-written)
 T_SYM="$(new_target agy-symlink-agents)"

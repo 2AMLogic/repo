@@ -944,15 +944,15 @@ linked_write_claude_md_block() {
   return 0
 }
 
-# Check the link itself. Git cannot resolve a pathspec inside a symlink.
-linked_agents_pointer_visible() {
+agents_pointer_visible() {
   [[ -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] &&
-    ! git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL" 2>/dev/null
+    ! git -C "$TARGET" check-ignore -q "$1" 2>/dev/null
 }
 
 linked_write_agents_md_block() {
   local agents_md="$TARGET/AGENTS.md" block_file
-  if ! linked_agents_pointer_visible; then
+  # Check the link itself. Git cannot resolve a pathspec inside a symlink.
+  if ! agents_pointer_visible "$CODEX_SKILL_REL"; then
     clear_agents_md_block
     return 0
   fi
@@ -1171,8 +1171,10 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     fi
     if [[ "$CODEX" == true ]]; then
       remove_agents_local_ignore "$TARGET" true
-      echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$GUARD_POLICY" != disabled ]] && echo " + repo-skills-guard unless another guard is wired" || echo "; drop repo-skills-guard"); idempotent)"
-      if linked_agents_pointer_visible; then
+      if ! agents_hooks_skip_symlink "$TARGET/.agents/hooks.json"; then
+        echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$GUARD_POLICY" != disabled ]] && echo " + repo-skills-guard unless another guard is wired" || echo "; drop repo-skills-guard"); idempotent)"
+      fi
+      if agents_pointer_visible "$CODEX_SKILL_REL"; then
         echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block; states no version)"
       else
         clear_agents_md_block
@@ -1389,19 +1391,19 @@ AGY_HOOK_CMD="../${AGY_BRIDGE_INSTALL_REL}"
 merge_agents_hooks_json() {
   local want_handoff="$1" want_guard="$2"
   local guard_cmd="${3:-$AGY_HOOK_CMD}" handoff_cmd="${4:-$AGY_HOOK_CMD}"
-  local hooks_json="$TARGET/.agents/hooks.json" tmp
+  local hooks_json="$TARGET/.agents/hooks.json" hooks='{}' tmp
+  if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
   if ! command -v jq >/dev/null 2>&1; then
     warning "Skipping .agents/hooks.json wiring: jq not found"
     return
   fi
-  if [[ -f "$hooks_json" ]] && ! jq -se 'length == 1 and (.[0] | type == "object")' "$hooks_json" >/dev/null 2>&1; then
+  if [[ -e "$hooks_json" ]] && ! hooks="$(agents_hooks_read_object "$hooks_json")"; then
     warning "Skipping .agents/hooks.json wiring: $hooks_json must contain one JSON object"
     return
   fi
   mkdir -p "$TARGET/.agents"
   tmp="$(mktemp)"
-  if { if [[ -f "$hooks_json" ]]; then cat "$hooks_json"; else printf '{}\n'; fi; } \
-    | jq --arg guard "$guard_cmd" --arg handoff "$handoff_cmd" \
+  if jq --arg guard "$guard_cmd" --arg handoff "$handoff_cmd" \
         --argjson want_handoff "$want_handoff" --argjson want_guard "$want_guard" '
       if $want_handoff then
         .["repo-skills-handoff"] = {
@@ -1417,7 +1419,7 @@ merge_agents_hooks_json() {
       else
         del(.["repo-skills-guard"])
       end
-    ' >"$tmp"; then
+    ' <<<"$hooks" >"$tmp"; then
     if [[ -f "$hooks_json" ]] && cmp -s "$tmp" "$hooks_json"; then
       rm -f "$tmp"
       info ".agents/hooks.json already up to date (no change)"
@@ -1436,9 +1438,8 @@ merge_agents_hooks_json() {
 
 clear_agents_hooks() {
   local hooks_json="$TARGET/.agents/hooks.json"
-  if [[ -f "$hooks_json" ]] &&
-     jq -e 'type == "object" and (has("repo-skills-guard") or has("repo-skills-handoff"))' \
-       "$hooks_json" >/dev/null 2>&1; then
+  if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
+  if agents_hooks_read_object "$hooks_json" | agents_hooks_has_owned_entries 2>/dev/null; then
     if [[ "$DRY_RUN" == true ]]; then
       echo "  $hooks_json (drop repo-skills-guard and repo-skills-handoff)"
     else
@@ -1475,6 +1476,7 @@ prepare_local_agents_hooks() {
 
 configure_copy_agents_hooks() {
   local guard="$1" hooks="$TARGET/.agents/hooks.json"
+  if agents_hooks_skip_symlink "$hooks"; then return 0; fi
   local -a scripts=("$AGY_BRIDGE_INSTALL_REL" "$SESSIONSTART_HOOK_INSTALL_REL")
   if [[ "$guard" == true ]]; then scripts+=("$HOOK_INSTALL_REL"); fi
   if [[ "$DEV" == true ]] || git -C "$TARGET" check-ignore -- "${scripts[@]}" >/dev/null 2>&1; then
@@ -1707,17 +1709,6 @@ if [[ "$GUARD_POLICY" == disabled ]]; then
 fi
 echo ""
 
-# Dry-run preview of the AGENTS.md block, under manage_agents_md_block's own
-# conditions. It is reachable from BOTH the normal tail and the
-# dest_is_gitignored early exit, so every dry-run arm that precedes either path
-# must call this (not just the non-gitignored one).
-dry_run_agents_md_line() {
-  if [[ "$CODEX_MANAGED" == true && -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] \
-    && ! git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
-    echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block)"
-  fi
-}
-
 if [[ "$DRY_RUN" == true ]]; then
   [[ "$DEV" == true ]] && echo "Dev mode: files below are symlinks into $SOURCE_ROOT"
   echo "Template identity: {{REPO_OWNER}}=$REPO_OWNER {{REPO_NAME}}=$REPO_NAME"
@@ -1792,11 +1783,16 @@ if [[ "$DRY_RUN" == true ]]; then
     else
       echo "  $TARGET/CLAUDE.md (skipped — install destination is gitignored)"
     fi
-    dry_run_agents_md_line
   else
     echo "  $TARGET/.gitignore (.claude/skills/repo/.install-local.json entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/.install-local.json entry"))"
     echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block)"
-    dry_run_agents_md_line
+  fi
+  if [[ "$CODEX_MANAGED" == true ]]; then
+    if [[ "$DEV" != true ]] && agents_pointer_visible "$CODEX_SKILL_REL/SKILL.md"; then
+      echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block)"
+    else
+      clear_agents_md_block
+    fi
   fi
   _dry_run_retired="$(retire_installed_files "$TARGET" true "$CODEX_MANAGED" "$SOURCE_ROOT")"
   if [[ -n "$_dry_run_retired" ]]; then
@@ -2596,6 +2592,7 @@ if [[ "$DEV" == true ]]; then
     success "Added $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ to .gitignore"
   fi
   reconcile_orphaned_block
+  if [[ "$CODEX_INSTALLED" == true ]]; then clear_agents_md_block; fi
   echo ""
   success "Repo Skills v$VERSION dev-installed (symlinked). Edits to source are live. Try /repo:help in Claude Code.$CODEX_HINT"
   exit 0
@@ -2654,9 +2651,8 @@ run_gitignore_sweep() {
 manage_agents_md_block() {
   local agents_md="$TARGET/AGENTS.md" block_file
   [[ "$CODEX_INSTALLED" == true ]] || return 0
-  [[ -f "$agents_md" && ! -L "$agents_md" ]] || return 0
-  [[ ! "$CLAUDE_MD" -ef "$agents_md" ]] || return 0
-  if git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+  if ! agents_pointer_visible "$CODEX_SKILL_REL/SKILL.md"; then
+    clear_agents_md_block
     return 0
   fi
   block_file="$(mktemp)"

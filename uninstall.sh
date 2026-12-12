@@ -224,21 +224,20 @@ CODEX_CMD_OURS="$(codex_command_dirs managed)"
 CODEX_CMD_FOREIGN="$(codex_command_dirs foreign)"
 
 agents_hooks_has_ours() {
-  [[ -f "$TARGET/.agents/hooks.json" ]] && command -v jq >/dev/null 2>&1 \
-    && jq -e 'has("repo-skills-guard") or has("repo-skills-handoff")' "$TARGET/.agents/hooks.json" >/dev/null 2>&1
+  agents_hooks_read_object "$TARGET/.agents/hooks.json" | agents_hooks_has_owned_entries 2>/dev/null
 }
 
 remove_agents_hooks_json() {
-  local hooks_json="$TARGET/.agents/hooks.json" tmp
-  [[ -f "$hooks_json" ]] || return 0
+  local hooks_json="$TARGET/.agents/hooks.json" hooks tmp
+  [[ -e "$hooks_json" && ! -L "$hooks_json" ]] || return 0
   command -v jq >/dev/null 2>&1 || return 0
-  jq -e . "$hooks_json" >/dev/null 2>&1 || {
-    warning "Skipping .agents/hooks.json cleanup: $hooks_json is not valid JSON"
+  hooks="$(agents_hooks_read_object "$hooks_json")" || {
+    warning "Skipping .agents/hooks.json cleanup: $hooks_json must contain one JSON object"
     return 0
   }
-  jq -e 'has("repo-skills-guard") or has("repo-skills-handoff")' "$hooks_json" >/dev/null 2>&1 || return 0
+  agents_hooks_has_owned_entries <<<"$hooks" || return 0
   tmp="$(mktemp)"
-  if jq 'del(.["repo-skills-guard"], .["repo-skills-handoff"])' "$hooks_json" >"$tmp"; then
+  if jq 'del(.["repo-skills-guard"], .["repo-skills-handoff"])' <<<"$hooks" >"$tmp"; then
     if jq -e 'length == 0' "$tmp" >/dev/null 2>&1; then
       rm -f "$tmp" "$hooks_json"
       success "Removed .agents/hooks.json (no remaining hooks)"
@@ -256,6 +255,7 @@ agents_md_has_separate_block() {
     && grep -qF "$MARKER_BEGIN" "$TARGET/AGENTS.md" 2>/dev/null
 }
 
+agents_hooks_skip_symlink "$TARGET/.agents/hooks.json" || true
 [[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] || agents_hooks_has_ours || agents_md_has_separate_block \
   || [[ "$LINKED" == true ]] \
   || { info "No Repo Skills install found in $TARGET"; exit 0; }
