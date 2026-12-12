@@ -11977,7 +11977,7 @@ extract_write_targets() {
     # Best effort, not a shell parser: abbreviated long options, command
     # substitution and glob operands are not understood; an
     # unresolved $VAR operand still fails closed in the shell layer.
-    function find_active_brace(w, br,   n, i, c, nx, q, lvl, kind, par, qs, j, d, jc, jnx, jq, jlvl, jkind, jpar, jqs, com_n, seg_start, body, closed) {
+    function find_active_brace(w, br, limit,   n, i, c, nx, q, lvl, kind, par, qs, j, d, jc, jnx, jq, jlvl, jkind, jpar, jqs, part_n, nonempty, nonempty_n, part, k, seg_start, body, closed) {
         if (index(w, "{") == 0) return 0
         n = length(w)
         lvl = 0
@@ -12059,7 +12059,7 @@ extract_write_targets() {
                 jlvl = 0
                 split("", jkind); split("", jpar); split("", jqs)
                 jqs[0] = ""
-                com_n = 0
+                part_n = nonempty_n = 0
                 seg_start = i + 1
                 closed = 0
                 j = i + 1
@@ -12134,28 +12134,33 @@ extract_write_targets() {
                         j++; continue
                     }
                     if (jc == "{") { d++; j++; continue }
-                    if (jc == "}") {
-                        if (d == 0) {
+                    if (jc == "}" && d > 0) {
+                        d--; j++; continue
+                    }
+                    if ((jc == "," || jc == "}") && d == 0) {
+                        part = substr(w, seg_start, j - seg_start)
+                        if (++part_n <= limit) br[part_n] = part
+                        if (i == 1 && part != "" && ++nonempty_n <= limit) nonempty[nonempty_n] = part
+                        if (jc == "}") {
                             closed = j
                             break
                         }
-                        d--; j++; continue
-                    }
-                    if (jc == "," && d == 0) {
-                        com_n++
-                        if (com_n <= MAX_BRACE) br[com_n] = substr(w, seg_start, j - seg_start)
                         seg_start = j + 1
                         j++; continue
                     }
                     j++
                 }
                 if (closed > 0) {
-                    if (com_n > 0) {
-                        com_n++
-                        if (com_n <= MAX_BRACE) br[com_n] = substr(w, seg_start, closed - seg_start)
+                    if (part_n > 1) {
+                        # A bare empty alternative vanishes only when nothing
+                        # surrounds the list. Quote bytes preserve empty words.
+                        if (i == 1 && closed == n) {
+                            part_n = nonempty_n
+                            for (k = 1; k <= part_n && k <= limit; k++) br[k] = nonempty[k]
+                        }
                         br["open"] = i
                         br["close"] = closed
-                        br["n"] = com_n
+                        br["n"] = part_n
                         return 1
                     }
                     body = substr(w, i + 1, closed - i - 1)
@@ -12169,7 +12174,7 @@ extract_write_targets() {
         }
         return 0
     }
-    function expand_brace_operand(tok, out_words,   cur, nxt, cur_n, nxt_n, pass, wi, w, kind, br, pre, suf, k, changed) {
+    function expand_brace_operand(tok, out_words, limit,   cur, nxt, cur_n, nxt_n, pass, wi, w, kind, br, pre, suf, k, changed) {
         split("", out_words)
         if (index(tok, "{") == 0) {
             out_words[1] = tok
@@ -12184,13 +12189,13 @@ extract_write_targets() {
             for (wi = 1; wi <= cur_n; wi++) {
                 w = cur[wi]
                 split("", br)
-                kind = find_active_brace(w, br)
+                kind = find_active_brace(w, br, limit)
                 if (kind == 2) return -2
                 if (kind == 0) {
                     nxt[++nxt_n] = w
                     continue
                 }
-                if (nxt_n + br["n"] + (cur_n - wi) > MAX_BRACE) return -1
+                if (nxt_n + br["n"] + (cur_n - wi) > limit) return -1
                 pre = substr(w, 1, br["open"] - 1)
                 suf = substr(w, br["close"] + 1)
                 for (k = 1; k <= br["n"]; k++) {
@@ -12213,11 +12218,13 @@ extract_write_targets() {
         emitted_targets++
         print curcwd SEP resolve_var(tok)
     }
-    function expand_write_operand(tok, words,   nw) {
-        nw = expand_brace_operand(tok, words)
+    function check_brace_scan(nw) {
         if (nw == -1) exit 21
         if (nw == -2) exit 22
         return nw
+    }
+    function expand_write_operand(tok, words) {
+        return check_brace_scan(expand_brace_operand(tok, words, MAX_BRACE))
     }
     function emit_target(tok,   words, nw, wi) {
         if (tok == "") return
@@ -12408,18 +12415,21 @@ extract_write_targets() {
         }
         return rest
     }
-    # Value of an option that consumes a separate argument. Bash expands braces
-    # first, so only the first word is the value; the rest are ordinary operands
-    # (left in EXTRA[1..EXTRA_N]).
-    function opt_value(tok,   words, nw, q) {
-        EXTRA_N = 0
-        if (index(tok, "{") == 0) return tok
-        nw = expand_write_operand(tok, words)
-        if (nw < 1) return tok
-        for (q = 2; q <= nw; q++) EXTRA[++EXTRA_N] = words[q]
-        return words[1]
+    # A separate option value consumes the first actual word. Allow one extra
+    # expansion word for the value, since the remaining words can be targets.
+    # Return the raw index so the caller resumes after the consumed operand.
+    function read_option_value(j, words,   k, count) {
+        split("", words)
+        count = 0
+        for (k = j + 1; k <= m; k++) {
+            if (toks[k] == "" || k in stdin_redir || k in stdout_redir) continue
+            count = expand_brace_operand(toks[k], words, MAX_BRACE + 1)
+            if (count != 0) break
+        }
+        words["count"] = count
+        return k
     }
-    function creator_targets(cmd, cmd_idx,   nw, xi, dwords, tdir_sep, j, k, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
+    function creator_targets(cmd, cmd_idx,   xi, words, tdir_sep, j, p, t, c, rest, val, name, nf, ops, tdir, hasd, dd, shortv, longv) {
         shortv = (cmd == "mkdir") ? "m" : (cmd == "touch") ? "rdt" : (cmd == "ln") ? "tS" : "mogSt"
         longv = (cmd == "mkdir") ? " mode " : (cmd == "touch") ? " reference date time " : \
                 (cmd == "ln") ? " target-directory suffix " : \
@@ -12433,14 +12443,10 @@ extract_write_targets() {
             if (!dd && t ~ /^--[^=]+$/) {
                 name = substr(t, 3)
                 if (index(longv, " " name " ") > 0) {
-                    k = j + 1
-                    while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
-                    if (k <= m) {
-                        val = opt_value(toks[k])
-                        if (name == "target-directory") { tdir = val; tdir_sep = 1 }
-                        for (xi = 1; xi <= EXTRA_N; xi++) ops[++nf] = EXTRA[xi]
-                    }
-                    j = k
+                    j = read_option_value(j, words)
+                    check_brace_scan(words["count"])
+                    if (name == "target-directory" && j <= m) { tdir = words[1]; tdir_sep = 1 }
+                    for (xi = 2; xi <= words["count"]; xi++) ops[++nf] = words[xi]
                 }
                 continue
             }
@@ -12456,14 +12462,10 @@ extract_write_targets() {
                         if (rest != "") {
                             val = rest
                         } else {
-                            k = j + 1
-                            while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
-                            val = ""
-                            if (k <= m) {
-                                val = opt_value(toks[k])
-                                for (xi = 1; xi <= EXTRA_N; xi++) ops[++nf] = EXTRA[xi]
-                            }
-                            j = k
+                            j = read_option_value(j, words)
+                            check_brace_scan(words["count"])
+                            val = words[1]
+                            for (xi = 2; xi <= words["count"]; xi++) ops[++nf] = words[xi]
                         }
                         if (c == "t" && (cmd == "ln" || cmd == "install")) { tdir = val; tdir_sep = (rest == "") }
                         break
@@ -12478,16 +12480,8 @@ extract_write_targets() {
         if (cmd == "mkdir" || cmd == "touch" || (cmd == "install" && hasd)) {
             for (j = 1; j <= nf; j++) emit_target(ops[j])
         } else if (tdir != "") {
-            if (tdir_sep) {
-                # A separate option argument consumes exactly one expanded
-                # word; later words from the same brace list are sources.
-                nw = expand_write_operand(tdir, dwords)
-                for (j = 1; j <= nw; j++) {
-                    if (dwords[j] != "") { emit_one(dwords[j]); break }
-                }
-            } else {
-                emit_target(tdir)
-            }
+            if (tdir_sep) emit_one(tdir)
+            else emit_target(tdir)
         } else {
             emit_last_destination(cmd, ops, nf)
         }
@@ -13395,7 +13389,7 @@ extract_write_targets() {
                     emit_target(toks[j])
                 }
             } else if (cmd_idx > 0 && toks[cmd_idx] == "sed") {
-                has_i = have_script = end_options = after_i = nf = 0
+                has_i = have_script = end_options = after_i = nf = sed_scan = 0
                 delete nfargs
                 for (j = cmd_idx + 1; j <= m; j++) {
                     if (j in stdin_redir || j in stdout_redir || toks[j] == "") continue
@@ -13421,13 +13415,10 @@ extract_write_targets() {
                         # its script; the first i consumes the attached suffix.
                         if (arg == "--expression" || arg == "--file" || arg ~ /^-[^-ief]*[ef]$/) {
                             have_script = 1
-                            k = j + 1
-                            while (k <= m && (toks[k] == "" || (k in stdin_redir) || (k in stdout_redir))) k++
-                            if (k <= m) {
-                                opt_value(toks[k])
-                                for (xi = 1; xi <= EXTRA_N; xi++) nfargs[++nf] = EXTRA[xi]
-                            }
-                            j = k; continue
+                            j = read_option_value(j, brace_words)
+                            if (brace_words["count"] < 0 && sed_scan == 0) sed_scan = brace_words["count"]
+                            for (xi = 2; xi <= brace_words["count"]; xi++) nfargs[++nf] = brace_words[xi]
+                            continue
                         }
                         if (arg ~ /^--(expression|file)=/ || arg ~ /^-[^-ief]*[ef]./) {
                             have_script = 1; continue
@@ -13440,8 +13431,18 @@ extract_write_targets() {
                     nfargs[++nf] = arg
                 }
                 if (has_i) {
-                    # Without an explicit script option, the first operand is the script.
-                    for (j = (have_script ? 1 : 2); j <= nf; j++) emit_target(nfargs[j])
+                    # Only in-place edits spend the write budget. An option
+                    # that enables them can follow an explicit script.
+                    check_brace_scan(sed_scan)
+                    for (j = 1; j <= nf; j++) {
+                        if (have_script) {
+                            emit_target(nfargs[j])
+                        } else {
+                            count = check_brace_scan(expand_brace_operand(nfargs[j], brace_words, MAX_BRACE + 1))
+                            if (count > 0) have_script = 1
+                            for (xi = 2; xi <= count; xi++) emit_one(brace_words[xi])
+                        }
+                    }
                 }
             } else if (cmd_idx > 0 && (toks[cmd_idx] == "cp" || toks[cmd_idx] == "mv")) {
                 nf = 0

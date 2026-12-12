@@ -6890,7 +6890,39 @@ assert_wt1034_deny "#1034: mkdir -m grouped brace words keep later destinations"
 assert_wt1034_deny "#1034: sed -i -e grouped brace words keep later files" \
     "sed -i -e {s/a/b/,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
 assert_allow "#1034: touch -r grouped words count only the destination at exact 20" \
-    "touch${_wt1034_18}; touch -r {/tmp/ref,/tmp/dest}" "$WTC_WT"
+    "touch${_wt1034_19}; touch -r {/tmp/ref,/tmp/dest}" "$WTC_WT"
+for _args1034 in '/tmp/ref /tmp/dest' '{,/tmp/ref,/tmp/dest}' '{,} /tmp/ref /tmp/dest'; do
+    assert_allow "#1034: touch -r consumes the first actual word in $_args1034" \
+        "touch${_wt1034_19}; touch -r $_args1034" "$WTC_WT"
+done
+for _args1034 in 'p /tmp/s1 /tmp/s2' '{p,/tmp/s1,/tmp/s2}' '{,p,/tmp/s1,/tmp/s2}' '{,} p /tmp/s1 /tmp/s2'; do
+    assert_allow "#1034: sed positional script in $_args1034 leaves two files at exact 20" \
+        "touch${_wt1034_18}; sed -i.bak $_args1034" "$WTC_WT"
+    assert_wt1034_deny "#1034: sed positional script in $_args1034 leaves two files over budget" \
+        "touch${_wt1034_19}; sed -i.bak $_args1034" "$WTC_WT" \
+        "worktree-write-confinement" "20-target" 1
+done
+for _args1034 in '"" /tmp/s1 /tmp/s2' '{"",/tmp/s1,/tmp/s2}'; do
+    assert_wt1034_deny "#1034: sed script option in $_args1034 consumes the quoted empty word" \
+        "touch${_wt1034_19}; sed -i.bak -e $_args1034" "$WTC_WT" \
+        "worktree-write-confinement" "20-target" 1
+done
+_sed1034_eight='p,/tmp/s1,/tmp/s2,/tmp/s3,/tmp/s4,/tmp/s5,/tmp/s6,/tmp/s7,/tmp/s8'
+_sed1034_nine="$_sed1034_eight,/tmp/s9"
+assert_allow "#1034: read-only sed explicit inputs use no write budget" \
+    "touch${_wt1034_19}; sed -n -e ${_sed1034_nine//,/ }; touch /tmp/dest" "$WTC_WT"
+assert_allow "#1034: read-only sed grouped inputs use no write budget" \
+    "touch${_wt1034_19}; sed -n -e {$_sed1034_nine}; touch /tmp/dest" "$WTC_WT"
+assert_allow "#1034: sed with eight files and one script fits the destination bound" \
+    "sed -i.bak {$_sed1034_eight}" "$WTC_WT"
+assert_allow "#1034: sed with a separate script option and eight grouped files fits the destination bound" \
+    "sed -i.bak -e {$_sed1034_eight}" "$WTC_WT"
+assert_wt1034_deny "#1034: sed with nine files and one positional script exceeds the destination bound" \
+    "sed -i.bak {$_sed1034_nine}" "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
+assert_wt1034_deny "#1034: late sed in-place option still requires the write-target bound" \
+    "sed -e {$_sed1034_nine} -i.bak" "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
 assert_wt1034_deny "#1034: complete scan of 20 targets with 20th in main denies with path" \
     "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
     "worktree-write-confinement" "$WTC_MAIN/t20"
