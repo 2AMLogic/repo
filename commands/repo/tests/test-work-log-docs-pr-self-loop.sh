@@ -88,7 +88,13 @@ set -uo pipefail
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 WORK_LOG="$REPO_ROOT/WORK_LOG.md"
-GUIDE_MD="$REPO_ROOT/.loom/roles/guide.md"
+# Loom v0.20.108 moved the Guide's document-maintenance block (the docs-PR
+# filter, update_work_log() and refresh_docs_pr_exclude_from_origin()) out of
+# guide.md into the sibling guide-documents.md. Prefer the sibling; fall back
+# to guide.md so the suite works on both sides of that resync.
+GUIDE_MD="$REPO_ROOT/.loom/roles/guide-documents.md"
+[[ -f "$GUIDE_MD" ]] || GUIDE_MD="$REPO_ROOT/.loom/roles/guide.md"
+GUIDE_BASENAME="$(basename "$GUIDE_MD")"
 
 # Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains/
 # assert_matches) plus the PASS/FAIL/SKIP/TOTAL counters and color vars are
@@ -439,7 +445,7 @@ else
             mkdir -p "$SEED_DIR/.loom/roles"
             {
                 printf "GUIDE_DOCS_PR_EXCLUDE='%s'\n" "$1"
-            } > "$SEED_DIR/.loom/roles/guide.md"
+            } > "$SEED_DIR/.loom/roles/$GUIDE_BASENAME"
             git -C "$SEED_DIR" -c user.email=test@example.com -c user.name=test add -A
             git -C "$SEED_DIR" -c user.email=test@example.com -c user.name=test commit -q -m seed
             git -C "$SEED_DIR" branch -M main
@@ -455,7 +461,7 @@ else
             git_fixture_init "$LOCAL_DIR"
             git -C "$LOCAL_DIR" remote add origin "$2"
             mkdir -p "$LOCAL_DIR/.loom/roles"
-            : > "$LOCAL_DIR/.loom/roles/guide.md"
+            : > "$LOCAL_DIR/.loom/roles/$GUIDE_BASENAME"
             (cd "$LOCAL_DIR" \
                 && GUIDE_DOCS_PR_EXCLUDE="$1" \
                 && source "$FUNC_FILE" \
