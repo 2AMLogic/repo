@@ -6997,6 +6997,8 @@ mkdir|--mode="$1" /tmp/dest|{"--mode=$1",/tmp/dest}|set -- 755;
 install -d|--mode="$1" /tmp/dest|{"--mode=$1",/tmp/dest}|set -- 755;
 touch|--reference="${ref:-stamp}" /tmp/dest|{"--reference=${ref:-stamp}",/tmp/dest}
 touch|"--reference=${ref:-stamp}" /tmp/dest|{"--reference=${ref-stamp}",/tmp/dest}
+touch|--reference="${ref:-$scratchref}" /tmp/dest|{"--reference=${ref:-$scratchref}",/tmp/dest}|scratchref="/tmp/stamp file";
+touch|"--reference=${ref:-$scratchref}" /tmp/dest|{"--reference=${ref-${scratchref}}",/tmp/dest}|scratchref="/tmp/stamp file";
 touch|-r"${ref:-ref file}" /tmp/dest|{"-r${ref:-ref file}",/tmp/dest}
 tee|"--output-error=${mode:-warn}" /tmp/dest|{"--output-error=${mode:-warn}",/tmp/dest}
 sed -i.bak -e p|"--expression=${script:-s/a/a/}" /tmp/dest|{"--expression=${script:-s/a/a/}",/tmp/dest}
@@ -7011,7 +7013,7 @@ assert_wt1034_deny '#1034: touch "--reference=$1" /tmp/dest still denies a 21st 
 assert_wt1034_deny '#1034: quoted positional parameter list stays unclassified' \
     "touch${_wt1034_19}; touch \"--reference=\$@\" /tmp/dest" "$WTC_WT" \
     "worktree-write-confinement" "20-target" 1
-for _opt1034_list in '$@' '${@}' '${refs[@]}' '${ref:-$@}'; do
+for _opt1034_list in '$@' '${@}' '${refs[@]}' '${ref:-$@}' '${ref:-${refs[@]}}'; do
     assert_wt1034_deny "#1034: quoted list $_opt1034_list stays unclassified" \
         "touch${_wt1034_19}; touch {\"--reference=$_opt1034_list\",/tmp/dest}" "$WTC_WT" \
         "worktree-write-confinement" "20-target" 1
@@ -9275,6 +9277,9 @@ assert_tmpfs1034_deny "#1034 tmpfs: complete scan of 20 targets with 20th being 
     "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
 assert_tmpfs1034_deny "#1034 tmpfs: quoted option with a scalar default leaves the config as the 20th target" \
     "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} {\"--output-error=\${mode:-warn}\",.cargo/config.toml}" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs1034_deny "#1034 tmpfs: quoted option with a scalar fallback reference leaves the config as the 20th target" \
+    "fallback=warn; echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} {\"--output-error=\${mode:-\$fallback}\",.cargo/config.toml}" \
     "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
 assert_tmpfs_allow "#1034 tmpfs: complete scan of 20 targets with 20th .cargo/config.toml on disk allows" \
     "echo 'target-dir = \"/home/u/target\"' | tee${_t1034_19} .cargo/config.toml"

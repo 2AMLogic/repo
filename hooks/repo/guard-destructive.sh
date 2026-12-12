@@ -8726,15 +8726,19 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
-# A double-quoted scalar default with a literal fallback occupies one word
-# even when its value is unknown. A short option also needs a nonempty
-# suffix to prove it has an attached value.
+# In double quotes, literal text and simple named scalars in a default
+# stay in one argument. A short option also needs a provably nonempty
+# suffix to distinguish an attached value from a separate operand.
 function quoted_default_length(tail, attached_to,   start, fallback) {
     if (!match(tail, /^\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+):?-/)) return 0
     start = RLENGTH
     fallback = substr(tail, start + 1)
-    if (!match(fallback, /^[^{}$"\\`]*\}/) || index(substr(fallback, 1, RLENGTH), sprintf("%c", 39))) return 0
-    if (attached_to !~ /=$/ && (RLENGTH == 1 || substr(tail, start - 1, 2) != ":-")) return 0
+    if (attached_to ~ /=$/) {
+        if (!match(fallback, /^([^{}$"\\`]|\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))*\}/)) return 0
+    } else {
+        if (substr(tail, start - 1, 2) != ":-" || !match(fallback, /^[^{}$"\\`]+\}/)) return 0
+    }
+    if (index(substr(fallback, 1, RLENGTH), sprintf("%c", 39))) return 0
     return start + RLENGTH
 }
 function cmdword_static(tok, option_values, attached_to,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span) {
