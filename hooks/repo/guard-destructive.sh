@@ -15476,8 +15476,12 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
         # below (COMMAND_ASK_SCAN's own literal-text redaction plays no part
         # in extract_write_targets()'s quote-awareness, which is independent
         # of it).
-        if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* ]] && \
-           printf '%s' "$COMMAND_NO_COMMENT" | grep -qE '(\.cargo/config(\.toml)?|config\.toml)'; then
+        # A brace expansion can assemble the config basename. Keep brace
+        # candidates in the pre-check and let the extracted paths decide.
+        if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* && \
+              ( "$COMMAND_NO_COMMENT" == *".cargo/config"* || \
+                "$COMMAND_NO_COMMENT" == *"config.toml"* || \
+                "$COMMAND_NO_COMMENT" == *'{'*'}'* ) ]]; then
             _TMPFS_CARGO_CONFIG_WRITE=""
             _tmpfs_scan_rc=0
             _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE")" || _tmpfs_scan_rc=$?
@@ -15487,10 +15491,14 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
             fi
             while IFS=$'\037' read -r _wcwd _wtarget; do
                 [[ -n "$_wtarget" ]] || continue
-                # repo#600: an unknown cwd still ends in the target-s own
+                # repo#600: an unknown cwd still ends in the target's own
                 # path, which is all the cargo-config suffix test reads.
                 [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _wcwd="/__loom_unknown_cwd__"
+                # Expanded operands retain shell quotes. Compare the path
+                # after quote removal, as the worktree consumer does.
                 _wabs="$_wtarget"
+                strip_target_quoting "$_wtarget" && _wabs="$_UNQUOTED_TARGET"
+                [[ -n "$_wabs" ]] || continue
                 [[ "$_wabs" != /* ]] && _wabs="${_wcwd:-$_TMPFS_BASE}/$_wabs"
                 [[ "$_wabs" == /* ]] || continue
                 _wabs="$(normalize_abs_path "$_wabs")"

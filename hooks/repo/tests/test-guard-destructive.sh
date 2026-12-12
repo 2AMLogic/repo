@@ -6793,6 +6793,8 @@ assert_wt1034_deny "#1034: cp with brace destination hitting main denies" \
     "cp /tmp/src.txt {a,$WTC_MAIN/b}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/b"
 assert_wt1034_deny "#1034: tee with brace destination hitting main denies" \
     "tee {/tmp/x,$WTC_MAIN/y}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/y"
+assert_wt1034_deny "#1034: quoting a brace alternative preserves the same worktree destination" \
+    "tee {/tmp/x,\"$WTC_MAIN/y\"}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/y"
 assert_wt1034_deny "#1034: mkdir with brace destination hitting main denies" \
     "mkdir {a,$WTC_MAIN/d}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/d"
 assert_wt1034_deny "#1034: touch with brace destination hitting main denies" \
@@ -9286,6 +9288,14 @@ assert_tmpfs_allow "#1034 tmpfs: complete scan of 20 targets with 20th .cargo/co
 assert_tmpfs1034_deny "#1034 tmpfs: brace destination expanding to .cargo/config.toml denies" \
     "echo 'target-dir = \"/dev/shm/x\"' | tee {/home/u/repo/a.txt,.cargo/config.toml}" \
     "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs1034_deny "#1034 tmpfs: quoting a brace alternative preserves the same config destination" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee {/home/u/repo/a.txt,.cargo/\"config.toml\"}" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs1034_deny "#1034 tmpfs: brace expansion can assemble a config basename" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee .cargo/con{fig,fig.local}.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: brace expansion producing only other basenames allows" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee .cargo/con{fig.sample,fig.local}.toml"
 assert_tmpfs_allow "#1034 tmpfs: quoted literal brace mentioning .cargo/config.toml allows" \
     "echo 'target-dir = \"/dev/shm/x\"' | tee '{/home/u/repo/a.txt,.cargo/config.toml}'"
 assert_tmpfs1034_deny "#1034 tmpfs: assignment after a redirect still scans the config destination" \
