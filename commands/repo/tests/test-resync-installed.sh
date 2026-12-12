@@ -1715,10 +1715,42 @@ layout_of() { sed -n 's/.*"layout_version": *\([0-9][0-9]*\).*/\1/p' "$1"; }
 for m in "$LAY_META" "$LAY_CODEX_META"; do
     [[ -f "$m" ]] && sed "s/\"layout_version\": *[0-9][0-9]*/\"layout_version\": $OLD_LAYOUT/" "$m" >"$m.new" && mv "$m.new" "$m"
 done
-printf '\nlocal drift\n' >>"$LAY_TGT/.claude/commands/repo/help.md"
 echo "9.9.9" >"$LAY_SRC/VERSION"
 git -C "$LAY_SRC" -c user.email=t@example.com -c user.name=Test commit -qam "bump" >/dev/null 2>&1
 
+# Fail the Claude rewrite's temp allocation and the Codex rewrite's sed.
+# Neither failure may publish even part of the new release metadata.
+LAY_BIN="$SCRATCH/lay-bin"
+mkdir -p "$LAY_BIN"
+LAY_MKTEMP="$(command -v mktemp)"
+LAY_SED="$(command -v sed)"
+export LAY_MKTEMP LAY_SED
+cat >"$LAY_BIN/mktemp" <<'EOF'
+#!/bin/sh
+case "$1" in */.claude/skills/repo/.install-metadata.*.XXXXXX) exit 1 ;; esac
+exec "$LAY_MKTEMP" "$@"
+EOF
+cat >"$LAY_BIN/sed" <<'EOF'
+#!/bin/sh
+case "${2:-}" in */.agents/skills/repo/.install-metadata.*) exit 1 ;; esac
+exec "$LAY_SED" "$@"
+EOF
+chmod +x "$LAY_BIN/mktemp" "$LAY_BIN/sed"
+LAY_FAIL_TGT="$SCRATCH/lay-fail-tgt"
+cp -R "$LAY_TGT" "$LAY_FAIL_TGT"
+PATH="$LAY_BIN:$PATH" run_resync "$LAY_FAIL_TGT" --source "$LAY_SRC"
+assert_eq "layout staging failure: content resync still exits 0" "0" "$RS_RC"
+for surface in .claude .agents; do
+    meta_rel="$surface/skills/repo/install-metadata.json"
+    assert_contains "layout staging failure: warns for $surface" "$RS_OUT" \
+        "Could not preserve layout_version in $meta_rel"
+    cmp -s "$LAY_TGT/$meta_rel" "$LAY_FAIL_TGT/$meta_rel"
+    assert_eq "layout staging failure: $surface metadata stays byte-identical" 0 "$?"
+done
+run_resync "$LAY_FAIL_TGT" --source "$LAY_SRC"
+assert_contains "layout staging failure: the next resync still warns" "$RS_OUT" "Layout version differs"
+
+printf '\nlocal drift\n' >>"$LAY_TGT/.claude/commands/repo/help.md"
 run_resync "$LAY_TGT" --source "$LAY_SRC"
 assert_eq "layout mismatch: first resync still exits 0" "0" "$RS_RC"
 assert_contains "layout mismatch: first resync warns" "$RS_OUT" "Layout version differs"
@@ -1726,17 +1758,28 @@ assert_contains "layout mismatch: warning says the stamp was left unchanged" "$R
 assert_contains "layout mismatch: contents still refreshed" "$RS_OUT" "synced    .claude/commands/repo/help.md"
 assert_eq "layout mismatch: installed layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_META")"
 assert_contains "layout mismatch: version is still restamped" "$(cat "$LAY_META")" '"version": "9.9.9"'
-if [[ -f "$LAY_CODEX_META" ]]; then
-    assert_eq "layout mismatch: Codex layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
-fi
+assert_eq "layout mismatch: Codex layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+assert_contains "layout mismatch: Codex version is still restamped" "$(cat "$LAY_CODEX_META")" '"version": "9.9.9"'
 
 run_resync "$LAY_TGT" --source "$LAY_SRC"
 assert_eq "layout mismatch: second resync exits 0" "0" "$RS_RC"
 assert_contains "layout mismatch: second resync warns again" "$RS_OUT" "Layout version differs"
 assert_eq "layout mismatch: layout_version still kept after two resyncs" "$OLD_LAYOUT" "$(layout_of "$LAY_META")"
 
+do_install "$LAY_SRC" "$LAY_TGT" --no-codex
+assert_eq "Claude-only reinstall updates Claude" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+assert_eq "Claude-only reinstall leaves Codex behind" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+for pass in 1 2; do
+    run_resync "$LAY_TGT" --source "$LAY_SRC"
+    assert_eq "Claude-only reinstall: resync $pass exits 0" "0" "$RS_RC"
+    assert_contains "Claude-only reinstall: resync $pass warns for Codex" "$RS_OUT" "Layout version differs (.agents/skills/repo/install-metadata.json"
+    assert_eq "Claude-only reinstall: resync $pass keeps Claude current" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+    assert_eq "Claude-only reinstall: resync $pass keeps the old Codex layout" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+done
+
 do_install "$LAY_SRC" "$LAY_TGT"
 assert_eq "re-running install.sh stamps the source layout" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+assert_eq "re-running install.sh stamps the Codex layout" "$SRC_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
 run_resync "$LAY_TGT" --source "$LAY_SRC"
 assert_not_contains "after install.sh the next resync is silent about layout" "$RS_OUT" "Layout version differs"
 assert_eq "after install.sh the source layout stays stamped" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
