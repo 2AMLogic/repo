@@ -36,11 +36,15 @@ GUARD="$REPO_ROOT/hooks/repo/guard-destructive.sh"
 INSTALL_SH="$REPO_ROOT/install.sh"
 
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/assert.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/git-fixture.sh"
+git_fixture_scrub_env
 
 # Hermetic: ambient engine selection must not leak in.
 unset REPO_GUARD_ENGINE REPO_GUARD_BIN REPO_GUARD_BIN_TIMEOUT REPO_LOOM_GUARD_RELEASE_BASE \
       REPO_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG \
       REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE \
+      REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT LOOM_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT \
+      REPO_GUARD_WORKTREE_ISOLATION LOOM_GUARD_WORKTREE_ISOLATION \
       LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKSPACE
 
 SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
@@ -321,6 +325,263 @@ else
     RC3=$?
     assert_eq "unreleased placeholder pin: install fails" "1" "$RC3"
     assert_contains "unreleased placeholder pin: says so" "$OUT3" "no loom-guard release is pinned yet"
+fi
+
+echo "--- pinned loom-guard confinement integration (#1233 / #944) ---"
+
+PINNED_VER="$( (source "$REPO_ROOT/lib/guard-engine.sh" && printf '%s' "$LOOM_GUARD_VERSION") )"
+if [[ -z "$TARGET_TRIPLE" ]]; then
+    skip "pinned loom-guard $PINNED_VER confinement integration" "no loom-guard target for $(uname -s) $(uname -m)"
+else
+    PIN_MAIN="$SCRATCH/pinned-main"
+    mkdir -p "$PIN_MAIN"
+    git -C "$PIN_MAIN" init -q >/dev/null 2>&1
+    git -C "$PIN_MAIN" -c user.email=test@example.com -c user.name=test \
+        commit -q --allow-empty -m init >/dev/null 2>&1
+    mkdir -p "$PIN_MAIN/.loom/worktrees"
+    PIN_WT="$PIN_MAIN/.loom/worktrees/issue-1"
+    git -C "$PIN_MAIN" worktree add -q -b feature/issue-1 "$PIN_WT" >/dev/null 2>&1
+    touch "$PIN_WT/.loom-managed"
+
+    PIN_INSTALL_OUT="$(bash "$INSTALL_SH" -y --no-codex --guard-engine=rust "$PIN_MAIN" 2>&1)"
+    PIN_INSTALL_RC=$?
+    if [[ "$PIN_INSTALL_RC" -ne 0 ]] && { [[ "$PIN_INSTALL_OUT" == *"download failed:"* ]] || [[ "$PIN_INSTALL_OUT" == *"needs curl"* ]]; }; then
+        skip "pinned loom-guard $PINNED_VER confinement integration" "release download unavailable (offline/network)"
+    else
+        assert_eq "pinned loom-guard $PINNED_VER: install.sh --guard-engine=rust exits 0" "0" "$PIN_INSTALL_RC"
+        assert_contains "pinned loom-guard $PINNED_VER: installer verified pinned release" \
+            "$PIN_INSTALL_OUT" "loom-guard $PINNED_VER ($TARGET_TRIPLE) downloaded; matches the pinned digest and SHA256SUMS"
+        PIN_BIN="$PIN_MAIN/.claude/skills/repo/bin/loom-guard"
+        PIN_IGUARD="$PIN_MAIN/.claude/skills/repo/hooks/guard-destructive.sh"
+        PIN_ERR_LOG="$PIN_MAIN/.claude/skills/repo/logs/hook-errors.log"
+        if [[ -x "$PIN_BIN" && -x "$PIN_IGUARD" ]]; then
+            ok "pinned loom-guard $PINNED_VER: installed hook and binary are executable"
+        else
+            no "pinned loom-guard $PINNED_VER: installed hook and binary are executable" "$PIN_INSTALL_OUT"
+        fi
+        printf '%s\n' '{"guards":{"engine":"rust"}}' >"$PIN_MAIN/.claude/skills/repo/config.json"
+
+        verdict_tuple() {
+            local json="${1:-}"
+            [[ -n "$json" ]] || json='{}'
+            jq -r '[.decision, (.rule // "null"), (.would // "null"), .parse, ((.unresolved // []) | join(","))] | join("|")' \
+                <<<"$json" 2>/dev/null
+        }
+
+        assert_rust_hook_deny() {
+            local label="$1" cmd="$2" cwd="$3" out v
+            rm -f "$PIN_ERR_LOG"
+            out="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_IGUARD")"
+            v="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_BIN" --verdict)"
+            if [[ "$(decision "$out")" == "deny" ]] \
+               && [[ "$(reason "$out")" == *"BLOCKED by loom-guard rule worktree-write-confinement (deny):"* ]] \
+               && [[ ! -s "$PIN_ERR_LOG" ]] \
+               && [[ "$(verdict_tuple "$v")" == "deny|worktree-write-confinement|null|understood|" ]]; then
+                ok "$label"
+            else
+                no "$label" "hook=[$out] verdict=[$(verdict_tuple "$v")] errlog=[$(cat "$PIN_ERR_LOG" 2>/dev/null)]"
+            fi
+        }
+
+        assert_rust_hook_allow() {
+            local label="$1" cmd="$2" cwd="$3" out v
+            rm -f "$PIN_ERR_LOG"
+            out="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_IGUARD")"
+            v="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_BIN" --verdict)"
+            if [[ -z "$out" ]] \
+               && [[ ! -s "$PIN_ERR_LOG" ]] \
+               && [[ "$(verdict_tuple "$v")" == "allow|null|null|understood|" ]]; then
+                ok "$label"
+            else
+                no "$label" "hook=[$out] verdict=[$(verdict_tuple "$v")] errlog=[$(cat "$PIN_ERR_LOG" 2>/dev/null)]"
+            fi
+        }
+
+        assert_rust_log_mode() {
+            local label="$1" cmd="$2" cwd="$3" out v
+            rm -f "$PIN_ERR_LOG"
+            out="$(input "$cmd" "$cwd" | "$PIN_IGUARD")"
+            v="$(input "$cmd" "$cwd" | "$PIN_BIN" --verdict)"
+            if [[ -z "$out" ]] \
+               && [[ ! -s "$PIN_ERR_LOG" ]] \
+               && [[ "$(verdict_tuple "$v")" == "allow|worktree-write-confinement|deny|understood|" ]]; then
+                ok "$label"
+            else
+                no "$label" "hook=[$out] verdict=[$(verdict_tuple "$v")] errlog=[$(cat "$PIN_ERR_LOG" 2>/dev/null)]"
+            fi
+        }
+
+        assert_rust_log_mode "pinned $PINNED_VER log mode: #944 control allows in hook while recording would=deny (no bash fallback)" \
+            "cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_log_mode "pinned $PINNED_VER log mode: #1233 first-arm case-in-procsub allows in hook while recording would=deny" \
+            "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT"
+
+        printf '%s\n' '{"guards":{"modes":{"worktree-write-confinement":"deny"}}}' >"$PIN_MAIN/.loom/config.json"
+        rm -f "$PIN_ERR_LOG"
+        OUT_CFG="$(input "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" | "$PIN_IGUARD")"
+        assert_eq "pinned $PINNED_VER .loom/config.json mode=deny: installed hook denies" "deny" "$(decision "$OUT_CFG")"
+        assert_contains "pinned $PINNED_VER .loom/config.json mode=deny: reason names loom-guard worktree-write-confinement" \
+            "$(reason "$OUT_CFG")" "BLOCKED by loom-guard rule worktree-write-confinement (deny):"
+        if [[ ! -s "$PIN_ERR_LOG" ]]; then ok "pinned $PINNED_VER .loom/config.json mode=deny: no hook-errors.log fallback"; else no "pinned $PINNED_VER .loom/config.json mode=deny: no hook-errors.log fallback" "$(cat "$PIN_ERR_LOG")"; fi
+        rm -f "$PIN_MAIN/.loom/config.json"
+
+        assert_rust_hook_deny "pinned $PINNED_VER #1233: first case arm cp in <( ) denies" \
+            "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #1233: first case arm redirect in <( ) denies" \
+            "cat <(case a in a) echo inert > $PIN_MAIN/evil.sh; esac)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #1233: first case arm tee in >( ) denies" \
+            "echo inert >(case a in a) tee $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #1233: later case arm cp in <( ) denies" \
+            "cat <(case b in a) echo ok;; b) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #1233: later case arm redirect in <( ) denies" \
+            "cat <(case b in a) echo ok;; b) echo inert > $PIN_MAIN/evil.sh; esac)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #1233: double-quoted pattern with ')' in <( ) denies" \
+            "cat <(case \"x)\" in \"x)\") cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #1233: single-quoted pattern with ')' in <( ) denies" \
+            "cat <(case 'x)' in 'x)') cp /tmp/src.txt $PIN_MAIN/evil.sh; esac)" "$PIN_WT"
+
+        assert_rust_hook_deny "pinned $PINNED_VER #1233 destination: relative write after cd to primary checkout denies" \
+            "cat <(cd $PIN_MAIN; case a in a) echo inert > rel.txt; esac)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #1233 destination: parent traversal into primary checkout denies" \
+            "cat <(case a in a) cp /tmp/src.txt $PIN_WT/../../../evil.sh; esac)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #1233 destination: variable-expanded primary checkout path denies" \
+            "DEST=\"$PIN_MAIN\"; cat <(case a in a) cp /tmp/src.txt \"\$DEST/evil.sh\"; esac)" "$PIN_WT"
+
+        assert_rust_hook_allow "pinned $PINNED_VER #1233 allow: managed-worktree write in first case arm" \
+            "cat <(case a in a) cp /tmp/src.txt $PIN_WT/ok.sh;; esac; )" "$PIN_WT"
+        assert_rust_hook_allow "pinned $PINNED_VER #1233 allow: managed-worktree write in later case arm" \
+            "cat <(case b in a) echo ok;; b) echo inert > $PIN_WT/ok.sh; esac)" "$PIN_WT"
+        assert_rust_hook_allow "pinned $PINNED_VER #1233 allow: read-only case-in-procsub control (;; esac; )" \
+            "cat <(case a in a) echo ok;; esac; )" "$PIN_WT"
+        assert_rust_hook_allow "pinned $PINNED_VER #1233 allow: read-only case-in-procsub control (; esac)" \
+            "cat <(case a in a) echo ok; esac)" "$PIN_WT"
+
+        assert_rust_hook_deny "pinned $PINNED_VER #944: cat <(cp ... <main>/evil.sh)" \
+            "cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: cat <(tee <main>/evil.sh)" \
+            "cat <(tee $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: ls x>(cp ... <main>/evil.sh)" \
+            "ls x>(cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: ls x >(cp ... <main>/evil.sh)" \
+            "ls x >(cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: ls x>(sed -i s/a/b/ <main>/note.txt)" \
+            "ls x>(sed -i s/a/b/ $PIN_MAIN/note.txt)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: ls x>(mkdir <main>/d935)" \
+            "ls x>(mkdir $PIN_MAIN/d935)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: ls x>(tee <main>/evil.sh)" \
+            "ls x>(tee $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944 control: cp /tmp/src.txt <main>/evil.sh" \
+            "cp /tmp/src.txt $PIN_MAIN/evil.sh" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: echo x >(tee <main>/evil.sh)" \
+            "echo x >(tee $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: redirect inside <( )" \
+            "cat <(echo x > $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: semicolon list inside <( )" \
+            "cat <(echo x; cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: pipeline inside <( )" \
+            "cat <(echo x | tee $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: touch inside <( )" \
+            "cat <(touch $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: mv inside <( )" \
+            "cat <(mv /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: nested process substitution" \
+            "cat <(cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh))" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: process substitution inside \$( )" \
+            "echo \"\$(cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh))\"" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: \$( ) write inside <( )" \
+            "cat <(echo \"\$(cp /tmp/src.txt $PIN_MAIN/evil.sh)\")" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: process substitution inside backticks" \
+            "echo \"\`cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh)\`\"" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: inner ( ) before ; inside <( )" \
+            "cat <( (echo hi); cp /tmp/src.txt $PIN_MAIN/evil.sh )" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: double-quoted ')' inside <( )" \
+            "cat <(echo \"a)b\" && cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: single-quoted ')' inside <( )" \
+            "cat <(echo 'a)b' && cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: ANSI-C escaped quote before <( )" \
+            "cat \$'a\\'b' <(cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: procsub before cd /tmp judged in pre-cd cwd" \
+            "cat <(echo hi > evil.sh); cd /tmp" "$PIN_MAIN"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: cd /tmp in first <( ) does not leak" \
+            "diff <(cd /tmp; echo hi > ok.txt) <(echo hi > evil.sh)" "$PIN_MAIN"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: cd <main> inside <( ) denies relative write" \
+            "cat <(cd $PIN_MAIN; echo hi > evil.sh)" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: outer variable resolves inside <( )" \
+            "V=\"$PIN_MAIN\"; cat <(cp /tmp/src.txt \"\$V/evil.sh\")" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: literal backslash in single quotes before <( )" \
+            "echo 'a\\' <(cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
+
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: ls >(true)" \
+            "ls >(true)" "$PIN_MAIN"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: ls 2>(true)" \
+            "ls 2>(true)" "$PIN_MAIN"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: diff <(a) <(b)" \
+            "diff <(a) <(b)" "$PIN_MAIN"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: ls >(true) >/dev/null" \
+            "ls >(true) >/dev/null" "$PIN_MAIN"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: procsub writing inside managed worktree" \
+            "cat <(cp /tmp/src.txt $PIN_WT/ok.sh)" "$PIN_WT"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: procsub writing to /tmp" \
+            "cat <(echo hi > /tmp/loom-944-scratch.txt)" "$PIN_MAIN"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: procsub after cd /tmp" \
+            "cd /tmp; cat <(echo hi > ok.txt)" "$PIN_MAIN"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: double-quoted <( ) is literal" \
+            "echo \"cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh)\"" "$PIN_WT"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: single-quoted <( ) is literal" \
+            "echo 'cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh)'" "$PIN_WT"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: ANSI-C quoted <( ) is literal" \
+            "cat \$'<(cp /tmp/src.txt $PIN_MAIN/evil.sh)'" "$PIN_WT"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: double-quoted >( ) is literal" \
+            "echo \"ls x>(cp /tmp/src.txt $PIN_MAIN/evil.sh)\"" "$PIN_WT"
+        assert_rust_hook_allow "pinned $PINNED_VER #944 allow: stdin redirect from <( )" \
+            "tee /tmp/loom-944-ok.txt < <(echo hi)" "$PIN_MAIN"
+
+        if [[ "$PINNED_VER" == "0.1.1" ]]; then
+            rm -f "$PIN_ERR_LOG"
+            OUT_RPT="$(input "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" \
+                | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_IGUARD")"
+            V_RPT="$(input "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" \
+                | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_BIN" --verdict)"
+            assert_not_contains "pinned 0.1.1 gap (2AMLogic/loom#17242): hook reason omits resolved destination path" \
+                "$(reason "$OUT_RPT")" "$PIN_MAIN/evil.sh"
+            assert_not_contains "pinned 0.1.1 gap (2AMLogic/loom#17242): --verdict JSON omits resolved destination path" \
+                "$V_RPT" "$PIN_MAIN/evil.sh"
+
+            assert_rust_v011_parse_failed() {
+                local label="$1" cmd="$2" cwd="$3" out v
+                rm -f "$PIN_ERR_LOG"
+                out="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_IGUARD")"
+                v="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_BIN" --verdict)"
+                if [[ -z "$out" ]] \
+                   && [[ ! -s "$PIN_ERR_LOG" ]] \
+                   && [[ "$(verdict_tuple "$v")" == "allow|null|null|failed|parse-error" ]]; then
+                    ok "$label"
+                else
+                    no "$label" "hook=[$out] verdict=[$(verdict_tuple "$v")] errlog=[$(cat "$PIN_ERR_LOG" 2>/dev/null)]"
+                fi
+            }
+
+            assert_rust_v011_parse_failed "pinned 0.1.1 gap (2AMLogic/loom#17242): first-arm ;; esac) fails to parse and allows" \
+                "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
+            assert_rust_v011_parse_failed "pinned 0.1.1 gap (2AMLogic/loom#17242): later-arm ;; esac) fails to parse and allows" \
+                "cat <(case b in a) echo ok;; b) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
+            assert_rust_v011_parse_failed "pinned 0.1.1 gap (2AMLogic/loom#17242): quoted-pattern ;; esac) fails to parse and allows" \
+                "cat <(case \"x)\" in \"x)\") cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
+            assert_rust_v011_parse_failed "pinned 0.1.1 #944 design diff: unclosed <( fails to parse and allows" \
+                "cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh" "$PIN_WT"
+            assert_rust_v011_parse_failed "pinned 0.1.1 #944 allow via parse-error: ls >>(true)" \
+                "ls >>(true)" "$PIN_MAIN"
+            assert_rust_v011_parse_failed "pinned 0.1.1 #944 allow via parse-error: ls &>(true)" \
+                "ls &>(true)" "$PIN_MAIN"
+            assert_rust_v011_parse_failed "pinned 0.1.1 #944 allow via parse-error: >(true) cd /tmp" \
+                ">(true) cd /tmp" "$PIN_MAIN"
+
+            assert_rust_hook_allow "pinned 0.1.1 gap (2AMLogic/loom#17242): #944 cp <(echo hi) <main>/evil.sh allows" \
+                "cp <(echo hi) $PIN_MAIN/evil.sh" "$PIN_WT"
+            assert_rust_hook_allow "pinned 0.1.1 gap (2AMLogic/loom#17242): #944 cp <(cat) <main>/evil.sh allows" \
+                "cp <(cat) $PIN_MAIN/evil.sh" "$PIN_WT"
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------------------
