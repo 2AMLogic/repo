@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.12 (2026-12-11)
+
+- The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
+
 ## 0.29.11 (2026-12-11)
 
 - **`/repo:followups` and `/repo:links` split under Antigravity's 24 KB preload cap (#1230).** The generated per-verb Codex skills `repo-followups` (41,499 bytes) and `repo-links` (25,658 bytes) exceeded the 24,000-byte `/skill` preload cap. `commands/repo/followups.md` (now ~21.9 KB) keeps the numbered workflow, every confirmation gate, the dry-run stop, the single-write rule and `## Safety Rules` inline and moves the per-step detail into `skills/repo/references/followups-{routing,dedup,scrub,source-confidentiality,confirmation,filing}.md`; `commands/repo/links.md` (now ~12.6 KB) moves the opt-in install-template and sibling-repo sections into `skills/repo/references/links-{install-templates,sibling-repos}.md`. Each step points at its guide ("Read before running this step") on both `.claude/` and `.agents/` installs. Moved text is verbatim; behavior is unchanged. The new guides are registered in `SHIPPED_REFERENCE_NAMES` so the Codex legacy-references migration keeps them, and the followups/links tests now assert against the command with its guides spliced back in (`tests/lib/followups-surface.sh`). `/repo:update-tools` is tracked in #1248.

@@ -548,6 +548,104 @@ assert_contains "SKILL.md documents the pin list for consumers" "$SKILL_TXT" \
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "14. Two pin-list locations — every diagnostic names the real file(s),"
+echo "    and a path pinned in both lists is listed once"
+# ---------------------------------------------------------------------------
+# #884 added `.repo/resync-ignore`, read as ONE list with the legacy
+# `.claude/skills/repo/resync-ignore`. The copy-mode --dry-run heading, the
+# "pinned but absent" hint and uninstall's warning each spelled out the legacy
+# path regardless of where the pins came from, and the loader kept a path
+# pinned in both files twice (#1150).
+REPO_IGNORE_REL=".repo/resync-ignore"
+DEAD_DST=".claude/commands/repo/nowhere.md"
+
+pin_repo() {  # <target> <line>... — append entries to the target's .repo pin list
+    local tgt="$1"; shift
+    mkdir -p "$tgt/.repo"
+    printf '%s\n' "$@" >>"$tgt/$REPO_IGNORE_REL"
+}
+
+DRY_OUT=""; DRY_RC=0
+dry_run_install() {  # <target> — copy-mode --dry-run output in DRY_OUT, status in DRY_RC
+    DRY_OUT="$( cd "$1" && HOME="$FAKE_HOME" bash "$SRC/install.sh" --dry-run "$1" 2>&1 </dev/null )"
+    DRY_RC=$?
+}
+
+UN_OUT=""
+uninstall_declined() {  # <target> — uninstall.sh output, answering n at the prompt, in UN_OUT
+    UN_OUT="$( cd "$1" && HOME="$FAKE_HOME" bash "$SRC/uninstall.sh" "$1" 2>&1 <<<"n" )"
+}
+
+dry_run_pin_block() {  # <dry-run output> — the paths under the pin heading, in order
+    awk '/^Pinned as repo-owned in/{ f = 1; next } f && /^  \./ { print; next } f { exit }' <<<"$1"
+}
+
+for case_name in legacy repo both; do
+    legacy_pins=(); repo_pins=()
+    expected_lists="$IGNORE_REL"             # the file(s) every diagnostic must name
+    expected_entries=("$SCRUB_DST" "$DEAD_DST")
+    live_pins=("$SCRUB_DST")
+    absent_rel=""                            # the other location, which must NOT be named
+    case "$case_name" in
+        legacy) legacy_pins=("$SCRUB_DST" "$DEAD_DST"); absent_rel="$REPO_IGNORE_REL" ;;
+        repo)   repo_pins=("$SCRUB_DST" "$DEAD_DST"); expected_lists="$REPO_IGNORE_REL"; absent_rel="$IGNORE_REL" ;;
+        both)   legacy_pins=("$SCRUB_DST" "$DEAD_DST")
+                repo_pins=("$SCRUB_DST" "$DEAD_DST" "$TIDY_DST")
+                expected_lists="$IGNORE_REL $REPO_IGNORE_REL"
+                expected_entries=("$SCRUB_DST" "$DEAD_DST" "$TIDY_DST")
+                live_pins=("$SCRUB_DST" "$TIDY_DST") ;;
+    esac
+
+    # First install into a pinned consumer: the "pinned but absent" hint.
+    TA="$SCRATCH/t14-$case_name-first"; new_target "$TA"
+    [[ "${#legacy_pins[@]}" -gt 0 ]] && pin "$TA" "${legacy_pins[@]}"
+    [[ "${#repo_pins[@]}" -gt 0 ]] && pin_repo "$TA" "${repo_pins[@]}"
+    LOADED="$( source "$IGNORE_LIB"; resync_ignore_load "$TA"
+               printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"} )"
+    assert_eq "$case_name: the loader holds each parsed entry once, legacy file first" \
+        "$(printf '%s\n' "${expected_entries[@]}")" "$LOADED"
+    do_install "$SRC" "$TA" --no-codex
+    assert_eq "$case_name: a first install with pins exits 0" "0" "$IN_RC"
+    assert_contains "$case_name: the pinned-but-absent hint names the real list(s)" "$IN_OUT" \
+        "remove the entry from $expected_lists if you want the shipped copy back."
+    assert_eq "$case_name: a pin that matches nothing is reported once" "1" \
+        "$(grep -cF "pin had no effect: '$DEAD_DST'" <<<"$IN_OUT")"
+    if [[ -n "$absent_rel" ]]; then
+        assert_not_contains "$case_name: the hint does not name a list that does not exist" "$IN_OUT" "$absent_rel"
+    fi
+
+    # An installed consumer: the --dry-run heading and uninstall's warning.
+    TB="$SCRATCH/t14-$case_name-installed"; new_target "$TB"
+    do_install "$SRC" "$TB" --no-codex
+    for p in "${live_pins[@]}"; do customize "$TB/$p"; done
+    [[ "${#legacy_pins[@]}" -gt 0 ]] && pin "$TB" "${legacy_pins[@]}"
+    [[ "${#repo_pins[@]}" -gt 0 ]] && pin_repo "$TB" "${repo_pins[@]}"
+    dry_run_install "$TB"
+    assert_eq "$case_name: --dry-run exits 0" "0" "$DRY_RC"
+    assert_contains "$case_name: the --dry-run heading names the real list(s)" "$DRY_OUT" \
+        "Pinned as repo-owned in $expected_lists — NOT written (C10):"
+    assert_eq "$case_name: --dry-run lists each pin once, first-seen order" \
+        "$(printf '  %s\n' "${expected_entries[@]}")" "$(dry_run_pin_block "$DRY_OUT")"
+    uninstall_declined "$TB"
+    assert_contains "$case_name: uninstall names the real list(s) before removing" "$UN_OUT" \
+        "This repo declares paths repo-owned in $expected_lists. Uninstall removes"
+    assert_contains "$case_name: answering n cancels the uninstall" "$UN_OUT" "Uninstall cancelled"
+    for p in "${expected_entries[@]}"; do
+        assert_eq "$case_name: uninstall lists $p once" "1" "$(grep -cF "⚠   $p" <<<"$UN_OUT")"
+    done
+    if [[ -n "$absent_rel" ]]; then
+        assert_not_contains "$case_name: --dry-run does not name a list that does not exist" "$DRY_OUT" "$absent_rel"
+        assert_not_contains "$case_name: uninstall does not name a list that does not exist" "$UN_OUT" "$absent_rel"
+    fi
+    do_install "$SRC" "$TB" --no-codex
+    assert_eq "$case_name: a reinstall over the pins exits 0" "0" "$IN_RC"
+    for p in "${live_pins[@]}"; do
+        if has_local_mark "$TB/$p"; then ok "$case_name: the pin still protects $p"; else no "$case_name: the pin still protects $p"; fi
+    done
+done
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
