@@ -928,6 +928,8 @@ report_codex_removal() {
 }
 
 report_legacy_reference() {
+  # The orphan scan also visits references/. Exclude paths already reported here.
+  RETIRED_PATHS+=("$2")
   if [[ "$1" == pinned ]]; then
     N_PINNED=$((N_PINNED + 1))
     report "pinned" "$YELLOW" "$2" "repo-owned via $RESYNC_PIN_LISTS_TXT"

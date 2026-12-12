@@ -1302,8 +1302,10 @@ BEFORE="$(tree_fingerprint "$UM_TGT")"
 run_resync "$UM_TGT" --dry-run
 assert_eq "local reference + sibling: dry-run detects migration drift" "2" "$RS_RC"
 assert_eq "local reference + sibling: dry-run writes nothing" "$BEFORE" "$(tree_fingerprint "$UM_TGT")"
-assert_contains "local reference + sibling: dry-run drops legacy sibling" "$RS_OUT" ".agents/skills/repo/references/tidy.md"
-assert_not_contains "local reference + sibling: dry-run does not drop local remote.md" "$RS_OUT" "references/remote.md"
+assert_contains "local reference + sibling: dry-run drops legacy sibling" "$RS_OUT" "would drop .agents/skills/repo/references/tidy.md"
+assert_not_contains "local reference + sibling: dry-run does not drop local remote.md" "$RS_OUT" "would drop .agents/skills/repo/references/remote.md"
+assert_eq "local reference + sibling: only the local reference is listed under left alone" \
+    ".agents/skills/repo/references/remote.md" "$(extract_left_alone_paths "$RS_OUT")"
 run_resync "$UM_TGT" --quiet --dry-run
 assert_eq "local reference + sibling: quiet preview exits 2" "2" "$RS_RC"
 assert_contains "local reference + sibling: quiet preview reports drift" "$RS_OUT" "Drift found"
