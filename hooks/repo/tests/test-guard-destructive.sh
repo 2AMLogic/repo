@@ -6346,6 +6346,13 @@ _wtc1209_record_paths() {
             extract_write_targets 'tee rel' "/nd/$name"
             printf '%s\0' "/nd/$name/child" "/nd/$name/rel" >> "$dir/expected"
         done
+        # A relative cd into an existing child of a quoted directory: the
+        # disk lookup must restore the quote bytes of the supplied cwd.
+        for name in "reader's notes" 'say "hi"'; do
+            mkdir -p "$dir/q/$name/child"
+            extract_write_targets 'cd child; tee rel' "$dir/q/$name"
+            printf '%s\0' "$dir/q/$name/child/rel" >> "$dir/expected"
+        done
         # Without && the cwd tracker checks the literal directory on disk.
         extract_write_targets "cd '$cd_dir'; tee child" /neutral
         printf '%s\0' "$cd_dir/child" >> "$dir/expected"

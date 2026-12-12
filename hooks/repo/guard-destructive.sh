@@ -12806,6 +12806,10 @@ extract_write_targets() {
             c = sprintf("%c", i); code = sprintf("%03o", i)
             octal[c] = code; byte[code] = c
         }
+        # encode_directory() also hides the quote bytes; disk_path() must
+        # restore them or an existing directory with a quote in its name
+        # is looked up under a different name.
+        byte["047"] = sprintf("%c", 39); byte["042"] = sprintf("%c", 34)
         startcwd = encode_directory(ENVIRON["WRITE_START_CWD"])
         home = encode_directory(ENVIRON["HOME"])
         SEP = sprintf("%c", 31)
