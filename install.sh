@@ -1063,10 +1063,12 @@ linked_apply() {
   if [[ "$CODEX" == true ]]; then
     # Antigravity: apply the same resolved guard policy to the owned
     # .agents/hooks.json entries (adds, or drops on --no-guard / deferral).
-    merge_agents_hooks_json "$agy_guard" \
+    merge_agents_hooks_json true "$agy_guard" \
       "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
       "$(linked_cmd agy:SessionStart "the session-start handoff hook")"
     linked_write_agents_md_block
+  else
+    clear_agents_wiring
   fi
   linked_warn_gitignored_links
   return 0
@@ -1113,6 +1115,10 @@ link_mode() {
      || [[ ! -x "$LINKED_CHANNEL_HOME/skills/repo/hooks/guard-destructive.sh" ]] \
      || [[ ! -x "$LINKED_CHANNEL_HOME/skills/repo/hooks/session-start-handoff.sh" ]]; then
     error "channel '$LINK_CHANNEL' at $LINKED_CHANNEL_HOME predates linked mode (no executable hooks/dispatch.sh and hooks) — re-host it from a source that carries linked mode: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
+  fi
+  if [[ "$CODEX" == true ]] &&
+     ! "$LINKED_DISPATCH_PATH" agy:SessionStart --check-channel </dev/null; then
+    error "channel '$LINK_CHANNEL' at $LINKED_CHANNEL_HOME cannot run the Antigravity hooks. Re-host it from a release with Antigravity support: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
   fi
 
   echo ""
@@ -1168,6 +1174,8 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
       if [[ -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" ]]; then
         echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block; states no version)"
       fi
+    else
+      clear_agents_wiring
     fi
     exit 0
   fi
@@ -1367,32 +1375,38 @@ AGY_HOOK_CMD="../${AGY_BRIDGE_INSTALL_REL}"
 
 # Idempotently wire repo-skills-handoff (SessionStart) and, when our guard is
 # installed, repo-skills-guard (PreToolUse) into <target>/.agents/hooks.json
-# for Antigravity CLI (agy). Preserves all unrelated keys; removes
-# repo-skills-guard when deferred or --no-guard. Commands execute with cwd
+# for Antigravity CLI (agy). Preserves all unrelated keys; removes both
+# entries if the surface is skipped, or just the guard if disabled or deferred.
+# Commands execute with cwd
 # `.agents/`, so paths resolve relative to `.agents/`. <want-guard> is the caller's
 # resolved policy: copy mode passes GUARD_HOOK_INSTALLED, linked mode the same
 # decision made for its settings.json (policy not disabled, no other guard wired)
 # along with the two channel dispatcher commands.
 # Defined before link_mode runs, which also calls it.
 merge_agents_hooks_json() {
-  local want_guard="${1:?merge_agents_hooks_json <want-guard:true|false>}"
-  local guard_cmd="${2:-$AGY_HOOK_CMD}" handoff_cmd="${3:-$AGY_HOOK_CMD}"
+  local want_handoff="$1" want_guard="$2"
+  local guard_cmd="${3:-$AGY_HOOK_CMD}" handoff_cmd="${4:-$AGY_HOOK_CMD}"
   local hooks_json="$TARGET/.agents/hooks.json" tmp
   if ! command -v jq >/dev/null 2>&1; then
     warning "Skipping .agents/hooks.json wiring: jq not found"
     return
   fi
-  if [[ -f "$hooks_json" ]] && ! jq -e . "$hooks_json" >/dev/null 2>&1; then
-    warning "Skipping .agents/hooks.json wiring: $hooks_json is not valid JSON (wire it by hand)"
+  if [[ -f "$hooks_json" ]] && ! jq -se 'length == 1 and (.[0] | type == "object")' "$hooks_json" >/dev/null 2>&1; then
+    warning "Skipping .agents/hooks.json wiring: $hooks_json must contain one JSON object"
     return
   fi
   mkdir -p "$TARGET/.agents"
   tmp="$(mktemp)"
   if { if [[ -f "$hooks_json" ]]; then cat "$hooks_json"; else printf '{}\n'; fi; } \
-    | jq --arg guard "$guard_cmd" --arg handoff "$handoff_cmd" --argjson want_guard "$want_guard" '
-      .["repo-skills-handoff"] = {
-        "SessionStart": [{"type": "command", "command": $handoff}]
-      } |
+    | jq --arg guard "$guard_cmd" --arg handoff "$handoff_cmd" \
+        --argjson want_handoff "$want_handoff" --argjson want_guard "$want_guard" '
+      if $want_handoff then
+        .["repo-skills-handoff"] = {
+          "SessionStart": [{"type": "command", "command": $handoff}]
+        }
+      else
+        del(.["repo-skills-handoff"])
+      end |
       if $want_guard then
         .["repo-skills-guard"] = {
           "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": $guard}]}]
@@ -1404,13 +1418,40 @@ merge_agents_hooks_json() {
     if [[ -f "$hooks_json" ]] && cmp -s "$tmp" "$hooks_json"; then
       rm -f "$tmp"
       info ".agents/hooks.json already up to date (no change)"
+    elif [[ "$want_handoff" == false ]] && jq -e 'length == 0' "$tmp" >/dev/null; then
+      rm -f "$tmp" "$hooks_json"
+      success "Removed .agents/hooks.json (no remaining hooks)"
     else
       mv "$tmp" "$hooks_json"
-      success "Wired Repo Skills hooks into .agents/hooks.json"
+      success "Updated Repo Skills hooks in .agents/hooks.json"
     fi
   else
     rm -f "$tmp"
     warning "Failed to update $hooks_json — left unchanged"
+  fi
+}
+
+clear_agents_wiring() {
+  local hooks_json="$TARGET/.agents/hooks.json" agents_md="$TARGET/AGENTS.md"
+  if [[ -f "$hooks_json" ]] &&
+     jq -e 'type == "object" and (has("repo-skills-guard") or has("repo-skills-handoff"))' \
+       "$hooks_json" >/dev/null 2>&1; then
+    if [[ "$DRY_RUN" == true ]]; then
+      echo "  $hooks_json (drop repo-skills-guard and repo-skills-handoff)"
+    else
+      merge_agents_hooks_json false false
+    fi
+  fi
+  if [[ -f "$agents_md" && ! -L "$agents_md" && ! "$TARGET/CLAUDE.md" -ef "$agents_md" ]] &&
+     grep -qF "$MARKER_BEGIN" "$agents_md"; then
+    if [[ "$DRY_RUN" == true ]]; then
+      echo "  $agents_md (remove marker-bounded REPO-SKILLS block)"
+    elif claude_md_block_rewrite "$agents_md" "$MARKER_BEGIN" "$MARKER_END"; then
+      info "Backed up AGENTS.md to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
+      success "Removed REPO-SKILLS block from AGENTS.md"
+    else
+      warning "Could not safely remove the REPO-SKILLS block from $agents_md: $CLAUDE_MD_BLOCK_ERROR"
+    fi
   fi
 }
 
@@ -1676,6 +1717,9 @@ if [[ "$DRY_RUN" == true ]]; then
     if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then _dry_guard=false; fi
     echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$_dry_guard" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
     codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
+  fi
+  if [[ "$CODEX_MANAGED" != true ]]; then
+    clear_agents_wiring
   fi
   if [[ "$DEV" == true ]]; then
     echo "  $TARGET/.gitignore (.claude/ entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/ entry"); CLAUDE.md skipped in dev mode)"
@@ -2376,8 +2420,11 @@ else
     >"$CODEX_SKILL_DIR/install-metadata.json"
   success "Wrote $CODEX_SKILL_REL/install-metadata.json"
 
-  merge_agents_hooks_json "$GUARD_HOOK_INSTALLED"
+  merge_agents_hooks_json true "$GUARD_HOOK_INSTALLED"
   CODEX_HINT=" In Antigravity CLI (\`agy\`) invoke \`/repo-help\`; in Codex CLI use \`\$repo-help\` (or \`/skills\`)."
+fi
+if [[ "$CODEX_INSTALLED" != true ]]; then
+  clear_agents_wiring
 fi
 
 # Every payload destination has now been offered to the C10 pin list, so any

@@ -62,45 +62,44 @@ the detected runtime:
   gitignored.
 
   ```bash
-  test -f .agents/hooks.json && jq -e . .agents/hooks.json >/dev/null
-  # Commands of the ENABLED handoff entry (`.enabled != false`, not `// true`:
-  # jq's `//` treats false as absent and would re-enable a disabled entry).
-  AGY_CMDS="$(jq -r '
-    .["repo-skills-handoff"] as $e
-    | select(($e | type) == "object" and $e.enabled != false)
-    | ($e.SessionStart // [])[]?
-    | select(.enabled != false and .type == "command")
-    | .command | strings' .agents/hooks.json)"
-  AGY_DISPATCH=""
-  if [ -f .repo/install-metadata.json ]; then
-    AGY_DISPATCH="$(jq -r '
-      select(.mode == "linked")
-      | .link_root + "/repo/" + .channel + "/hooks/dispatch.sh"
-    ' .repo/install-metadata.json)"
-  fi
-  AGY_OK=false
-  if [ -n "$AGY_DISPATCH" ]; then
-    AGY_QUOTED="$(jq -nr --arg p "$AGY_DISPATCH" '$p | @sh')"
-    # Match the installed dispatcher invocation without evaluating hook commands.
-    AGY_PREFIX="d=$AGY_QUOTED"'; if [ -x "$d" ]; then "$d" agy:SessionStart && exit 0; fi; '
-    while IFS= read -r c; do
-      case "$c" in
-        "$AGY_PREFIX"*)
-          (cd .agents && "$AGY_DISPATCH" agy:SessionStart --check </dev/null) && AGY_OK=true
-          ;;
-      esac
-    done <<<"$AGY_CMDS"
-  else
-    while IFS= read -r c; do
-      case "$c" in
-        */guard-agy-bridge.sh)
-          (cd .agents && test -x "$c" && test -x "${c%/*}/session-start-handoff.sh") && AGY_OK=true
-          ;;
-      esac
-    done <<<"$AGY_CMDS"
-  fi
-  test "$AGY_OK" = true
-  git check-ignore -q .claude/handoff.md
+  (
+    git check-ignore -q .claude/handoff.md || exit 1
+    # Select enabled entries explicitly because jq's // treats false as absent.
+    AGY_CMDS="$(jq -r '
+      .["repo-skills-handoff"] as $e
+      | select(($e | type) == "object" and $e.enabled != false)
+      | ($e.SessionStart // [])[]?
+      | select(.enabled != false and .type == "command")
+      | .command | strings' .agents/hooks.json)" || exit 1
+    AGY_DISPATCH=""
+    if [ -f .repo/install-metadata.json ]; then
+      AGY_DISPATCH="$(jq -r '
+        select(.mode == "linked")
+        | .link_root + "/repo/" + .channel + "/hooks/dispatch.sh"
+      ' .repo/install-metadata.json)" || exit 1
+    fi
+    if [ -n "$AGY_DISPATCH" ]; then
+      AGY_QUOTED="$(jq -nr --arg p "$AGY_DISPATCH" '$p | @sh')" || exit 1
+      # Match the installed dispatcher invocation without evaluating hook commands.
+      AGY_PREFIX="d=$AGY_QUOTED"'; if [ -x "$d" ]; then "$d" agy:SessionStart && exit 0; fi; '
+      while IFS= read -r c; do
+        case "$c" in
+          "$AGY_PREFIX"*)
+            (cd .agents && "$AGY_DISPATCH" agy:SessionStart --check </dev/null) && exit 0
+            ;;
+        esac
+      done <<<"$AGY_CMDS"
+    else
+      while IFS= read -r c; do
+        case "$c" in
+          */guard-agy-bridge.sh)
+            (cd .agents && test -x "$c" && test -x "${c%/*}/session-start-handoff.sh") && exit 0
+            ;;
+        esac
+      done <<<"$AGY_CMDS"
+    fi
+    exit 1
+  )
   ```
 
   If the entry or its command is missing, disabled, or stale, re-run the

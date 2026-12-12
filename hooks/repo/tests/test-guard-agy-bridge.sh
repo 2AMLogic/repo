@@ -11,7 +11,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BRIDGE="$REPO_ROOT/hooks/repo/guard-agy-bridge.sh"
 INSTALL_SH="$REPO_ROOT/install.sh"
@@ -439,6 +439,31 @@ CHAN6="$LINK_ROOT6/repo/versions/$VER6"
 assert_file "host tree carries the Claude reference" "$CHAN6/skills/repo/references/shared-guide.md"
 assert_file "host tree carries the Codex reference" "$CHAN6/codex-skills/repo/references/shared-guide.md"
 
+# The 0.29.12 channel used the same layout but had only the Claude events.
+# Model that payload without fetching release history in shallow CI checkouts.
+OLD_CHAN="$LINK_ROOT6/repo/versions/0.29.12"
+cp -R "$CHAN6" "$OLD_CHAN"
+printf '0.29.12\n' > "$OLD_CHAN/VERSION"
+rm "$OLD_CHAN/skills/repo/hooks/guard-agy-bridge.sh"
+cat > "$OLD_CHAN/hooks/dispatch.sh" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    PreToolUse|SessionStart) exit 0 ;;
+esac
+echo "usage: dispatch.sh <PreToolUse|SessionStart>" >&2
+exit 2
+EOF
+ln -s versions/0.29.12 "$LINK_ROOT6/repo/previous"
+T_OLD="$(new_target agy-link-previous)"
+link_into "$T_OLD" --link=previous
+assert_eq "linking to the preceding release with Antigravity enabled fails" "1" "$LINK6_RC"
+assert_contains "the refusal explains how to re-host with Antigravity support" "$LINK6_OUT" \
+    "Re-host it from a release with Antigravity support: install.sh --host"
+assert_eq "the incompatible link leaves the fresh consumer unchanged" "" "$(git -C "$T_OLD" status --porcelain)"
+link_into "$T_OLD" --link=previous --no-codex
+assert_eq "the preceding release still supports a link without Antigravity wiring" "0" "$LINK6_RC"
+assert_absent "the compatible Claude-only link writes no Antigravity hooks" "$T_OLD/.agents/hooks.json"
+
 # 6a. fresh link: hooks wired, AGENTS.md pointer updated, bridge executable
 T_L1="$(new_target agy-link-fresh)"
 printf '# Agents\n' > "$T_L1/AGENTS.md"
@@ -474,6 +499,35 @@ assert_eq "--link --no-guard keeps repo-skills-handoff" "true" "$(jq 'has("repo-
 assert_eq "--link --no-guard preserves unrelated entries" "true" "$(jq 'has("mine")' "$T_L2/.agents/hooks.json")"
 assert_eq "linked metadata reports the guard disabled" "disabled" "$(jq -r '.guardHook' "$T_L2/.repo/install-metadata.json")"
 
+install_in_mode() {
+    local mode="$1" target="$2"
+    shift 2
+    if [[ "$mode" == linked ]]; then
+        link_into "$target" "$@"
+        return "$LINK6_RC"
+    fi
+    HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$@" "$target" >/dev/null
+}
+OTHER_HOOKS='{"mine":{"SessionStart":[{"type":"command","command":"./mine.sh"}]}}'
+for before in copy linked; do
+    for after in copy linked; do
+        transition="$before -> $after"
+        T_OPT="$(new_target "agy-optout-$before-$after")"
+        mkdir -p "$T_OPT/.agents"
+        printf '%s\n' "$OTHER_HOOKS" > "$T_OPT/.agents/hooks.json"
+        printf '# Consumer instructions\n' > "$T_OPT/AGENTS.md"
+        install_in_mode "$before" "$T_OPT"
+        assert_eq "$transition starts with owned hooks wired" "true" \
+            "$(jq 'has("repo-skills-guard") and has("repo-skills-handoff")' "$T_OPT/.agents/hooks.json")"
+        install_in_mode "$after" "$T_OPT" --no-codex --no-guard
+        assert_eq "$transition honors the combined opt-out" "0" "$?"
+        assert_eq "$transition removes both owned hooks and preserves the consumer entry" "$OTHER_HOOKS" \
+            "$(jq -c . "$T_OPT/.agents/hooks.json")"
+        assert_eq "$transition removes the stale pointer and preserves consumer instructions" \
+            "# Consumer instructions" "$(cat "$T_OPT/AGENTS.md")"
+    done
+done
+
 # 6c. copy -> link converts source-backed references; consumer-owned ones still refuse
 T_L3="$(new_target agy-link-convert)"
 HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L3" >/dev/null 2>&1 </dev/null
@@ -492,7 +546,8 @@ assert_eq "the refusal leaves the consumer copy untouched" "mine" "$(cat "$T_L4/
 
 # 6d. handoff preflight verifies the ACTIVE command, not a basename
 PF_BLOCK="$SCRATCH/preflight-block.sh"
-sed -n '/^  # Commands of the ENABLED/,/^  git check-ignore/p' "$HANDOFF_MD" | sed 's/^  //' > "$PF_BLOCK"
+awk '/^  ```bash$/ { block = 1; next } block && /^  ```$/ { exit } block { print substr($0, 3) }' \
+    "$HANDOFF_MD" > "$PF_BLOCK"
 T_PF="$(new_target agy-preflight)"
 mkdir -p "$T_PF/.agents" "$T_PF/.claude/skills/repo/hooks"
 printf '.claude/handoff.md\n' > "$T_PF/.gitignore"
@@ -501,17 +556,21 @@ for _f in guard-agy-bridge.sh session-start-handoff.sh; do
 done
 preflight() {  # <hooks.json body> -> pass|fail
     printf '%s\n' "$1" > "$T_PF/.agents/hooks.json"
-    if (cd "$T_PF" && bash -e "$PF_BLOCK") >/dev/null 2>&1; then echo pass; else echo fail; fi
+    if (cd "$T_PF" && bash "$PF_BLOCK") >/dev/null 2>&1; then echo pass; else echo fail; fi
 }
 _cmd='../.claude/skills/repo/hooks/guard-agy-bridge.sh'
+_wiring='{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}'
 assert_eq "preflight passes for the installer's normal entry" "pass" \
-    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
+    "$(preflight "$_wiring")"
+assert_eq "preflight fails with no reader even when the note is ignored" "fail" "$(preflight '{}')"
 assert_eq "preflight fails for a disabled entry" "fail" \
     "$(preflight '{"repo-skills-handoff":{"enabled":false,"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
 assert_eq "preflight fails for a disabled hook definition" "fail" \
     "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","enabled":false,"command":"'"$_cmd"'"}]}}')"
 assert_eq "preflight fails when the referenced command is missing" "fail" \
     "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"./missing/guard-agy-bridge.sh"}]}}')"
+: > "$T_PF/.gitignore"
+assert_eq "preflight fails with a reader if the note is not ignored" "fail" "$(preflight "$_wiring")"
 
 # Run the exact hook commands from the linked consumer's .agents directory.
 printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
@@ -527,7 +586,7 @@ run_linked_hook() { # <command> <payload>
     (cd "$T_L1/.agents" && "${HANDOFF_ENV[@]}" sh -c "$1" <<<"$2")
 }
 linked_preflight() {
-    (cd "$T_L1" && bash -e "$PF_BLOCK")
+    (cd "$T_L1" && bash "$PF_BLOCK")
 }
 LINK_ERR="$SCRATCH/linked-hook.err"
 assert_eq "linked guard dispatches a harmless command as Antigravity JSON" "{}" \

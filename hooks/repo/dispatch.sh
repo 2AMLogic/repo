@@ -15,6 +15,7 @@
 # Usage:   dispatch.sh <PreToolUse|SessionStart>     (Claude payload on stdin)
 #          dispatch.sh <agy:PreToolUse|agy:SessionStart>  (Antigravity payload)
 #          dispatch.sh agy:SessionStart --check      (preflight, no handoff)
+#          dispatch.sh agy:SessionStart --check-channel (link-time host check)
 # Exit:    the delegated hook's own status — 0 always for the hooks shipped
 #          today, which fail open by their own contract — EXCEPT that a
 #          missing, unexecutable or too-old channel is exit 2 with a
@@ -124,6 +125,14 @@ if [[ "$EVENT" == PreToolUse ]]; then
 fi
 
 # SessionStart.
+CHANNEL_VERSION="$(tr -d '[:space:]' 2>/dev/null <"$HERE/../VERSION")" || CHANNEL_VERSION=""
+if [[ "$AGY" == true ]]; then
+    [[ -n "$CHANNEL_VERSION" ]] || fail_closed "the Antigravity channel is missing a readable VERSION"
+    # The installer is validating the new channel, independently of any
+    # consumer metadata from a previous link.
+    [[ "${2:-}" == --check-channel ]] && exit 0
+fi
+
 # Claude Code exports CLAUDE_PROJECT_DIR. Antigravity supplies a JSON cwd and
 # runs the dispatcher from the consumer's .agents directory.
 CONSUMER_ROOT="${CLAUDE_PROJECT_DIR:-}"
@@ -158,11 +167,6 @@ if [[ -n "$CONSUMER_ROOT" && -f "$CONSUMER_ROOT/.repo/install-metadata.json" ]];
             "$CONSUMER_ROOT/.repo/install-metadata.json" | head -n1)"
     fi
 fi
-CHANNEL_VERSION="$(tr -d '[:space:]' 2>/dev/null <"$HERE/../VERSION")" || CHANNEL_VERSION=""
-if [[ "$AGY" == true && -z "$CHANNEL_VERSION" ]]; then
-    fail_closed "the Antigravity channel is missing a readable VERSION"
-fi
-
 if [[ -n "$MIN_VERSION" && -n "$CHANNEL_VERSION" ]] && version_older "$CHANNEL_VERSION" "$MIN_VERSION"; then
     echo "Repo Skills: the '$CHANNEL' channel on this machine is $CHANNEL_VERSION, older than the" >&2
     echo "minimum this repository is known to work with ($MIN_VERSION, recorded in" >&2
