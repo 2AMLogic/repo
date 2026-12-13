@@ -329,6 +329,104 @@ fi
 
 echo "--- pinned loom-guard confinement integration (#1233 / #944) ---"
 
+RUST_DENY_VERDICT='deny|worktree-write-confinement|null|understood|'
+
+verdict_tuple() {
+    jq -ers '
+        select(length == 1) | .[0] | objects |
+        [.decision, (.rule // "null"), (.would // "null"), .parse, ((.unresolved // []) | join(","))] |
+        join("|")
+    ' <<<"$1" 2>/dev/null
+}
+
+assert_rust_verdict() {
+    local label="$1" cmd="$2" cwd="$3" expected="$4" omitted_path="${5:-}"
+    local payload hook_output hook_status verdict_json verdict_status actual hook_reason=""
+    rm -f "$PIN_ERR_LOG"
+    if ! payload="$(input "$cmd" "$cwd")"; then
+        no "$label" "could not encode the PreToolUse payload"
+        return
+    fi
+
+    hook_output="$("$PIN_IGUARD" <<<"$payload")"
+    hook_status=$?
+    verdict_json="$("$PIN_BIN" --verdict <<<"$payload")"
+    verdict_status=$?
+    if [[ "$hook_status" -ne 0 || "$verdict_status" -ne 0 ]]; then
+        no "$label" "installed hook exit=$hook_status, verdict reader exit=$verdict_status"
+        return
+    fi
+
+    if ! actual="$(verdict_tuple "$verdict_json")" || [[ "$actual" != "$expected" ]]; then
+        no "$label" "expected verdict [$expected], got [$verdict_json]"
+        return
+    fi
+    if [[ -s "$PIN_ERR_LOG" ]]; then
+        no "$label" "unexpected hook-errors.log: $(cat "$PIN_ERR_LOG")"
+        return
+    fi
+
+    if [[ "$expected" == "$RUST_DENY_VERDICT" ]]; then
+        if ! hook_reason="$(jq -ers '
+            select(length == 1) | .[0].hookSpecificOutput |
+            select(.hookEventName == "PreToolUse" and .permissionDecision == "deny") |
+            .permissionDecisionReason | strings
+        ' <<<"$hook_output" 2>/dev/null)" \
+           || [[ "$hook_reason" != "BLOCKED by loom-guard rule worktree-write-confinement (deny):"* ]]; then
+            no "$label" "expected a loom-guard denial, got hook output [$hook_output]"
+            return
+        fi
+    elif [[ -n "$hook_output" ]]; then
+        no "$label" "expected silent allow, got hook output [$hook_output]"
+        return
+    fi
+
+    if [[ -n "$omitted_path" && ( "$hook_reason" == *"$omitted_path"* || "$verdict_json" == *"$omitted_path"* ) ]]; then
+        no "$label" "unexpected resolved destination [$omitted_path] in hook reason [$hook_reason] or verdict [$verdict_json]"
+        return
+    fi
+    ok "$label"
+}
+
+assert_rust_hook_deny() {
+    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict "$1" "$2" "$3" "$RUST_DENY_VERDICT"
+}
+
+assert_rust_hook_allow() {
+    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict "$1" "$2" "$3" 'allow|null|null|understood|'
+}
+
+assert_rust_log_mode() {
+    assert_rust_verdict "$1" "$2" "$3" 'allow|worktree-write-confinement|deny|understood|'
+}
+
+assert_rust_v011_parse_failed() {
+    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict "$1" "$2" "$3" 'allow|null|null|failed|parse-error'
+}
+
+# Exercise the failure checks even when the pinned release is unavailable.
+# Keep the intentional failures out of the suite's counters.
+printf '#!/bin/sh\ncat >/dev/null\nexit 2\n' >"$SCRATCH/status-failing-hook"
+cat >"$SCRATCH/status-verdict" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"decision":"allow","rule":null,"would":null,"parse":"understood","unresolved":[]}'
+exit "${STATUS_CONTROL_VERDICT_EXIT:-0}"
+EOF
+chmod +x "$SCRATCH/status-failing-hook" "$SCRATCH/status-verdict"
+STATUS_CONTROL_OUT="$(
+    PIN_BIN="$SCRATCH/status-verdict"
+    PIN_ERR_LOG="$SCRATCH/status-control.log"
+    PIN_IGUARD="$SCRATCH/status-failing-hook" STATUS_CONTROL_VERDICT_EXIT=0 \
+        assert_rust_hook_allow "silent hook failure" "pwd" "$REPO"
+    PIN_IGUARD="$SCRATCH/bin-allow/loom-guard" STATUS_CONTROL_VERDICT_EXIT=3 \
+        assert_rust_hook_allow "verdict reader failure" "pwd" "$REPO"
+)"
+assert_contains "pinned assertion rejects a silent hook failure with a successful verdict reader" \
+    "$STATUS_CONTROL_OUT" "installed hook exit=2, verdict reader exit=0"
+assert_contains "pinned assertion rejects a failed verdict reader even when it prints the expected verdict" \
+    "$STATUS_CONTROL_OUT" "installed hook exit=0, verdict reader exit=3"
+
 PINNED_VER="$( (source "$REPO_ROOT/lib/guard-engine.sh" && printf '%s' "$LOOM_GUARD_VERSION") )"
 if [[ -z "$TARGET_TRIPLE" ]]; then
     skip "pinned loom-guard $PINNED_VER confinement integration" "no loom-guard target for $(uname -s) $(uname -m)"
@@ -361,68 +459,14 @@ else
         fi
         printf '%s\n' '{"guards":{"engine":"rust"}}' >"$PIN_MAIN/.claude/skills/repo/config.json"
 
-        verdict_tuple() {
-            local json="${1:-}"
-            [[ -n "$json" ]] || json='{}'
-            jq -r '[.decision, (.rule // "null"), (.would // "null"), .parse, ((.unresolved // []) | join(","))] | join("|")' \
-                <<<"$json" 2>/dev/null
-        }
-
-        assert_rust_hook_deny() {
-            local label="$1" cmd="$2" cwd="$3" out v
-            rm -f "$PIN_ERR_LOG"
-            out="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_IGUARD")"
-            v="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_BIN" --verdict)"
-            if [[ "$(decision "$out")" == "deny" ]] \
-               && [[ "$(reason "$out")" == *"BLOCKED by loom-guard rule worktree-write-confinement (deny):"* ]] \
-               && [[ ! -s "$PIN_ERR_LOG" ]] \
-               && [[ "$(verdict_tuple "$v")" == "deny|worktree-write-confinement|null|understood|" ]]; then
-                ok "$label"
-            else
-                no "$label" "hook=[$out] verdict=[$(verdict_tuple "$v")] errlog=[$(cat "$PIN_ERR_LOG" 2>/dev/null)]"
-            fi
-        }
-
-        assert_rust_hook_allow() {
-            local label="$1" cmd="$2" cwd="$3" out v
-            rm -f "$PIN_ERR_LOG"
-            out="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_IGUARD")"
-            v="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_BIN" --verdict)"
-            if [[ -z "$out" ]] \
-               && [[ ! -s "$PIN_ERR_LOG" ]] \
-               && [[ "$(verdict_tuple "$v")" == "allow|null|null|understood|" ]]; then
-                ok "$label"
-            else
-                no "$label" "hook=[$out] verdict=[$(verdict_tuple "$v")] errlog=[$(cat "$PIN_ERR_LOG" 2>/dev/null)]"
-            fi
-        }
-
-        assert_rust_log_mode() {
-            local label="$1" cmd="$2" cwd="$3" out v
-            rm -f "$PIN_ERR_LOG"
-            out="$(input "$cmd" "$cwd" | "$PIN_IGUARD")"
-            v="$(input "$cmd" "$cwd" | "$PIN_BIN" --verdict)"
-            if [[ -z "$out" ]] \
-               && [[ ! -s "$PIN_ERR_LOG" ]] \
-               && [[ "$(verdict_tuple "$v")" == "allow|worktree-write-confinement|deny|understood|" ]]; then
-                ok "$label"
-            else
-                no "$label" "hook=[$out] verdict=[$(verdict_tuple "$v")] errlog=[$(cat "$PIN_ERR_LOG" 2>/dev/null)]"
-            fi
-        }
-
         assert_rust_log_mode "pinned $PINNED_VER log mode: #944 control allows in hook while recording would=deny (no bash fallback)" \
             "cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh)" "$PIN_WT"
         assert_rust_log_mode "pinned $PINNED_VER log mode: #1233 first-arm case-in-procsub allows in hook while recording would=deny" \
             "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT"
 
         printf '%s\n' '{"guards":{"modes":{"worktree-write-confinement":"deny"}}}' >"$PIN_MAIN/.loom/config.json"
-        rm -f "$PIN_ERR_LOG"
-        OUT_CFG="$(input "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" | "$PIN_IGUARD")"
-        assert_eq "pinned $PINNED_VER .loom/config.json mode=deny: installed hook denies" "deny" "$(decision "$OUT_CFG")"
-        assert_contains "pinned $PINNED_VER .loom/config.json mode=deny: reason names loom-guard worktree-write-confinement" \
-            "$(reason "$OUT_CFG")" "BLOCKED by loom-guard rule worktree-write-confinement (deny):"
-        if [[ ! -s "$PIN_ERR_LOG" ]]; then ok "pinned $PINNED_VER .loom/config.json mode=deny: no hook-errors.log fallback"; else no "pinned $PINNED_VER .loom/config.json mode=deny: no hook-errors.log fallback" "$(cat "$PIN_ERR_LOG")"; fi
+        assert_rust_verdict "pinned $PINNED_VER .loom/config.json mode=deny: hook and verdict reader deny" \
+            "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" "$RUST_DENY_VERDICT"
         rm -f "$PIN_MAIN/.loom/config.json"
 
         assert_rust_hook_deny "pinned $PINNED_VER #1233: first case arm cp in <( ) denies" \
@@ -537,29 +581,9 @@ else
             "tee /tmp/loom-944-ok.txt < <(echo hi)" "$PIN_MAIN"
 
         if [[ "$PINNED_VER" == "0.1.1" ]]; then
-            rm -f "$PIN_ERR_LOG"
-            OUT_RPT="$(input "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" \
-                | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_IGUARD")"
-            V_RPT="$(input "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" \
-                | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_BIN" --verdict)"
-            assert_not_contains "pinned 0.1.1 gap (2AMLogic/loom#17242): hook reason omits resolved destination path" \
-                "$(reason "$OUT_RPT")" "$PIN_MAIN/evil.sh"
-            assert_not_contains "pinned 0.1.1 gap (2AMLogic/loom#17242): --verdict JSON omits resolved destination path" \
-                "$V_RPT" "$PIN_MAIN/evil.sh"
-
-            assert_rust_v011_parse_failed() {
-                local label="$1" cmd="$2" cwd="$3" out v
-                rm -f "$PIN_ERR_LOG"
-                out="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_IGUARD")"
-                v="$(input "$cmd" "$cwd" | REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny "$PIN_BIN" --verdict)"
-                if [[ -z "$out" ]] \
-                   && [[ ! -s "$PIN_ERR_LOG" ]] \
-                   && [[ "$(verdict_tuple "$v")" == "allow|null|null|failed|parse-error" ]]; then
-                    ok "$label"
-                else
-                    no "$label" "hook=[$out] verdict=[$(verdict_tuple "$v")] errlog=[$(cat "$PIN_ERR_LOG" 2>/dev/null)]"
-                fi
-            }
+            REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict \
+                "pinned 0.1.1 gap (2AMLogic/loom#17242): hook reason and verdict omit resolved destination path" \
+                "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" "$RUST_DENY_VERDICT" "$PIN_MAIN/evil.sh"
 
             assert_rust_v011_parse_failed "pinned 0.1.1 gap (2AMLogic/loom#17242): first-arm ;; esac) fails to parse and allows" \
                 "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
