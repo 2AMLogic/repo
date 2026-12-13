@@ -6573,8 +6573,8 @@ for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
 done
 
 # =============================================================================
-# COMMENT-STRIPPED WORKING COPY - used ONLY for the ASK-word and SQL DDL/DML
-# matches below, never for the catastrophic ALWAYS_BLOCK scan.
+# COMMENT-STRIPPED WORKING COPY - used by the checks below the catastrophic
+# ALWAYS_BLOCK scan.
 #
 # Strip comments at unquoted word boundaries. Preserve quoted hash signs and
 # retain the remaining input when nested shell syntax makes the boundary
@@ -6586,22 +6586,35 @@ strip_shell_comments() {
     # Awk consumes the last record separator. Supply one so that a final
     # blank heredoc terminator in the command survives buffer reconstruction.
     printf '%s\n' "$1" | LC_ALL=C awk '
-        function scan_balanced(s, pos, open_ch, close_ch,    n, i, depth, q, c, two) {
+        function scan_arithmetic(s, pos,    end_i) {
+            end_i = scan_balanced(s, pos, "(", 1)
+            if (!end_i) return 0
+            # Without a second closing parenthesis, use shell group syntax.
+            while (substr(s, end_i + 1, 2) == "\\\n") end_i += 2
+            return substr(s, end_i + 1, 1) == ")" ? end_i + 1 : 0
+        }
+        function scan_substitution(s, pos, op,    end_i) {
+            if (op == "$(" && substr(s, pos, 1) == "(") {
+                end_i = scan_arithmetic(s, pos + 1)
+                if (end_i) return end_i
+            }
+            return scan_balanced(s, pos, "(", 0)
+        }
+        function scan_balanced(s, pos, open_ch, arithmetic,    n, i, depth, q, c, two, end_i, pending, count) {
             n = length(s)
             depth = 1
-            q = ""
             for (i = pos; i <= n; i++) {
                 c = substr(s, i, 1)
-                if (q != sq && c == "\\") {
+                if (q == sq) {
+                    if (c == sq) q = ""
+                    continue
+                }
+                if (c == "\\" && (q == "" || substr(s, i + 1, 1) ~ /[\\"$`\n]/)) {
                     i++
                     continue
                 }
-                if (q != "") {
-                    if (c == q) q = ""
-                    continue
-                }
-                if (c == sq || c == "\"") {
-                    q = c
+                if (c == "\"" || (q == "" && c == sq)) {
+                    q = (q == "" ? c : "")
                     continue
                 }
                 if (c == "`") {
@@ -6610,21 +6623,53 @@ strip_shell_comments() {
                     continue
                 }
                 two = substr(s, i, 2)
-                if (open_ch != "{" && two == "${") {
-                    i = scan_balanced(s, i + 2, "{", "}")
+                if (two == "${") {
+                    i = scan_balanced(s, i + 2, "{", 0)
                     if (i == 0) return 0
                     continue
                 }
-                if (open_ch == "{" && (two == "$(" || two == "<(" || two == ">(")) {
-                    i = scan_balanced(s, i + 2, "(", ")")
+                if (two == "$(" || (q == "" && (two == "<(" || two == ">("))) {
+                    i = scan_substitution(s, i + 2, two)
                     if (i == 0) return 0
                     continue
                 }
-                if (c == open_ch) {
+                if (q != "") continue
+                if (open_ch == "{") {
+                    # Only an explicit parameter expansion opens a new level.
+                    if (c == "}") return i
+                    continue
+                }
+                if (!arithmetic) {
+                    # A substitution can open its own heredocs. Skip their
+                    # bodies before looking for quotes or closing parentheses.
+                    if (substr(s, i, 3) == "<<<") {
+                        i += 2
+                        continue
+                    }
+                    if (two == "<<") {
+                        i = queue_heredoc(s, i, pending, ++count)
+                        if (!i) return 0
+                        continue
+                    }
+                    if (c == "\n" && count) {
+                        i = scan_heredoc_bodies(s, i, pending, count)
+                        if (!i) return 0
+                        count = 0
+                        continue
+                    }
+                    if (two == "((") {
+                        end_i = scan_arithmetic(s, i + 2)
+                        if (end_i) {
+                            i = end_i
+                            continue
+                        }
+                    }
+                }
+                if (c == "(") {
                     depth++
-                } else if (c == close_ch) {
+                } else if (c == ")") {
                     depth--
-                    if (depth == 0) return i
+                    if (depth == 0) return count ? 0 : i
                 }
             }
             return 0
@@ -6641,8 +6686,11 @@ strip_shell_comments() {
             }
             return 0
         }
-        function parse_heredoc_delim(s, pos,    n, i, c, nc, q, delim) {
+        function queue_heredoc(s, opener, pending, slot,    pos, n, i, c, nc, q, delim, quoted, part, close_at) {
             n = length(s)
+            pos = opener + 2
+            pending[slot, "tabs"] = (substr(s, pos, 1) == "-")
+            if (pending[slot, "tabs"]) pos++
             while (pos <= n) {
                 if (substr(s, pos, 2) == "\\\n") pos += 2
                 else if (substr(s, pos, 1) ~ /[ \t]/) pos++
@@ -6665,6 +6713,7 @@ strip_shell_comments() {
                     # In double quotes, backslash is literal before ordinary bytes.
                     if (q == "\"" && nc !~ /[\\"$`]/) delim = delim c
                     delim = delim nc
+                    quoted = 1
                     i += 2
                     continue
                 }
@@ -6674,8 +6723,21 @@ strip_shell_comments() {
                     i++
                     continue
                 }
+                if (c == "$" && substr(s, i + 1, 1) == sq) {
+                    close_at = index(substr(s, i + 2), sq)
+                    if (!close_at) return 0
+                    part = substr(s, i + 2, close_at - 1)
+                    # Leave ANSI-C escapes ambiguous instead of guessing at
+                    # the bytes Bash would decode in the delimiter.
+                    if (index(part, "\\")) return 0
+                    delim = delim part
+                    quoted = 1
+                    i += close_at + 2
+                    continue
+                }
                 if (c == sq || c == "\"") {
                     q = c
+                    quoted = 1
                     i++
                     continue
                 }
@@ -6683,8 +6745,36 @@ strip_shell_comments() {
                 i++
             }
             if (q != "" || i == pos) return 0
-            hd_parsed_delim = delim
+            pending[slot] = delim
+            pending[slot, "quoted"] = quoted
             return i - 1
+        }
+        function scan_heredoc_bodies(s, pos, pending, count,    n, slot, nl, line, joined, matched) {
+            n = length(s)
+            for (slot = 1; slot <= count; slot++) {
+                matched = 0
+                joined = ""
+                while (pos < n) {
+                    nl = index(substr(s, pos + 1), "\n")
+                    line = nl ? substr(s, pos + 1, nl - 1) : substr(s, pos + 1)
+                    pos = nl ? pos + nl : n
+                    # In an unquoted heredoc, an unescaped backslash
+                    # joins the next physical line before delimiter matching.
+                    if (nl && !pending[slot, "quoted"] && match(line, /\\+$/) && RLENGTH % 2) {
+                        joined = joined substr(line, 1, length(line) - 1)
+                        continue
+                    }
+                    line = joined line
+                    joined = ""
+                    if (pending[slot, "tabs"]) sub(/^\t+/, "", line)
+                    if (line == pending[slot]) {
+                        matched = 1
+                        break
+                    }
+                }
+                if (!matched) return 0
+            }
+            return pos
         }
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
@@ -6693,8 +6783,7 @@ strip_shell_comments() {
             quote = ""
             boundary = 1
             ambiguous = 0
-            hd_head = 1
-            hd_tail = 0
+            count = 0
             out = ""
             for (i = 1; i <= n; i++) {
                 c = substr(buf, i, 1)
@@ -6722,7 +6811,7 @@ strip_shell_comments() {
                 }
                 two = substr(buf, i, 2)
                 if ((quote != sq && two == "$(") || (quote == "" && (two == "<(" || two == ">("))) {
-                    end_i = scan_balanced(buf, i + 2, "(", ")")
+                    end_i = scan_substitution(buf, i + 2, two)
                     if (end_i == 0) {
                         ambiguous = 1
                         out = out substr(buf, i)
@@ -6734,7 +6823,7 @@ strip_shell_comments() {
                     continue
                 }
                 if (quote != sq && two == "${") {
-                    end_i = scan_balanced(buf, i + 2, "{", "}")
+                    end_i = scan_balanced(buf, i + 2, "{", 0)
                     if (end_i == 0) {
                         ambiguous = 1
                         out = out substr(buf, i)
@@ -6745,6 +6834,15 @@ strip_shell_comments() {
                     boundary = 0
                     continue
                 }
+                if (quote == "" && two == "((") {
+                    end_i = scan_arithmetic(buf, i + 2)
+                    if (end_i) {
+                        out = out substr(buf, i, end_i - i + 1)
+                        i = end_i
+                        boundary = 1
+                        continue
+                    }
+                }
                 if (quote == "" && substr(buf, i, 3) == "<<<") {
                     out = out "<<<"
                     i += 2
@@ -6752,21 +6850,12 @@ strip_shell_comments() {
                     continue
                 }
                 if (quote == "" && two == "<<") {
-                    strip_tabs = 0
-                    dpos = i + 2
-                    if (substr(buf, dpos, 1) == "-") {
-                        strip_tabs = 1
-                        dpos++
-                    }
-                    end_i = parse_heredoc_delim(buf, dpos)
+                    end_i = queue_heredoc(buf, i, pending, ++count)
                     if (end_i == 0) {
                         ambiguous = 1
                         out = out substr(buf, i)
                         break
                     }
-                    hd_tail++
-                    hd_delim[hd_tail] = hd_parsed_delim
-                    hd_strip[hd_tail] = strip_tabs
                     out = out substr(buf, i, end_i - i + 1)
                     i = end_i
                     boundary = 0
@@ -6794,42 +6883,19 @@ strip_shell_comments() {
                 }
                 out = out c
                 boundary = (c ~ /[ \t\n]/)
-                if (c == "\n" && hd_head <= hd_tail) {
-                    while (hd_head <= hd_tail) {
-                        want = hd_delim[hd_head]
-                        st = hd_strip[hd_head]
-                        hd_head++
-                        matched = 0
-                        while (i < n) {
-                            line_start = i + 1
-                            nl = index(substr(buf, line_start), "\n")
-                            if (nl > 0) {
-                                next_i = line_start + nl - 1
-                                line = substr(buf, line_start, nl - 1)
-                                out = out line "\n"
-                                i = next_i
-                            } else {
-                                line = substr(buf, line_start)
-                                out = out line
-                                i = n
-                            }
-                            chk = line
-                            if (st) sub(/^\t+/, "", chk)
-                            if (chk == want) {
-                                matched = 1
-                                break
-                            }
-                        }
-                        if (!matched) {
-                            ambiguous = 1
-                            break
-                        }
+                if (c == "\n" && count) {
+                    end_i = scan_heredoc_bodies(buf, i, pending, count)
+                    if (!end_i) {
+                        ambiguous = 1
+                        out = out substr(buf, i + 1)
+                        break
                     }
-                    boundary = 1
-                    if (ambiguous) break
+                    out = out substr(buf, i + 1, end_i - i)
+                    i = end_i
+                    count = 0
                 }
             }
-            if (quote != "" || hd_head <= hd_tail) ambiguous = 1
+            if (quote != "" || count) ambiguous = 1
             printf "%s", out
             exit (ambiguous ? 2 : 0)
         }'

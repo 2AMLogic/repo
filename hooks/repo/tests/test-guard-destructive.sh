@@ -12755,6 +12755,20 @@ _wtc1189_parse_check 'double-quoted heredoc delimiter removes a special backslas
 _wtc1189_parse_check 'continued delimiter drops the backslash-newline pair' \
     $'cat <<\\\n "A\\\nB"\n# body\nAB\necho done # note' \
     $'cat <<\\\n "A\\\nB"\n# body\nAB\necho done ' 0
+_wtc1189_parse_check 'quoted heredoc does not join physical lines' \
+    $'cat <<"EOF"\nE\\\nOF\n# body\nEOF\nprintf done # note' \
+    $'cat <<"EOF"\nE\\\nOF\n# body\nEOF\nprintf done ' 0
+_wtc1189_parse_check 'heredoc line ending in an escaped backslash does not continue' \
+    $'cat <<EOF\nbody\\\\\nEOF\nprintf done # note' \
+    $'cat <<EOF\nbody\\\\\nEOF\nprintf done ' 0
+_wtc1189_parse_check 'nested substitutions consume their own pending heredocs' \
+    $'printf "%s" "$(cat <<OUTER "$(cat <<INNER\n) # inner body\nINNER\n)"\n) # outer body\nOUTER\n)" # note' \
+    $'printf "%s" "$(cat <<OUTER "$(cat <<INNER\n) # inner body\nINNER\n)"\n) # outer body\nOUTER\n)" ' 0
+_wtc1189_parse_check 'arithmetic expansion preserves shifts and strips the trailing comment' \
+    'printf "%s" "$(( (8 << 1) >> 1 ))" # note' \
+    'printf "%s" "$(( (8 << 1) >> 1 ))" ' 0
+_wtc1189_parse_check 'nested shell groups do not require an arithmetic closer' \
+    '((echo ready); echo done) # note' '((echo ready); echo done) ' 0
 _wtc1189_parse_check 'unterminated command substitution signals ambiguity' \
     'echo $(printf hi # "c"' 'echo $(printf hi # "c"' 2
 _wtc1189_parse_check 'unterminated parameter expansion signals ambiguity' \
@@ -12833,6 +12847,23 @@ _wtc1189_guard_check '#1189: write verb in here-string data allows' \
     'cat <<< touch # note' allow
 _wtc1189_guard_check '#1189: a confirmed comment before ambiguous syntax is inert' \
     $'cat README.md # touch\necho "unclosed' allow
+
+_wtc1189_read_only() {
+    local desc="$1" command="$2" comment="${3:-note}"
+    _wtc1189_parse_check "$desc" "$command# $comment" "$command" 0
+    _wtc1189_guard_check "#1189: $desc allows" "$command# $comment" allow
+}
+
+_wtc1189_read_only 'heredoc body apostrophe inside a quoted command substitution' \
+    $'printf \'%s\' "$(cat <<\'DOC\'\nIt\'s ready.\nDOC\n)" ' 'format for sed'
+_wtc1189_read_only 'arithmetic command with left and right shifts' \
+    '(( (8 << 1) >> 1 )) ' arithmetic
+_wtc1189_read_only 'continued terminator in an unquoted heredoc' \
+    $'cat <<EOF\ndata\nE\\\nOF\nprintf done ' 'format for sed'
+_wtc1189_read_only 'ANSI-C quoted heredoc delimiter' \
+    $'cat <<$\'EOF\'\n> a quotation\nEOF\nprintf done '
+_wtc1189_read_only 'literal opening brace in a parameter default' \
+    'printf '\''%s'\'' "${v:-{}" ' 'format for sed'
 
 git -C "$WTC1189_MAIN" worktree remove --force "$WTC1189_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1189_MAIN" && "$WTC1189_MAIN" != "/" && -d "$WTC1189_MAIN" ]]; then
