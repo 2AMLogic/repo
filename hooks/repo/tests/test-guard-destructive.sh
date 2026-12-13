@@ -11899,7 +11899,28 @@ for _list1331 in 't IFS notes && echo done' 't IFS notes || true' 't IFS notes |
 done
 assert_allow '#1331: unrelated assignment and input redirect preserve IFS for literal filenames' \
     'prefix=notes; t() { touch "$*"; }; t IFS index </dev/null' "$WTC1054_WT"
-unset _operand1331 _space1331 _cmd1331 _target1331 _targets1331 _list1331
+
+# The guard sees only the caller. Bash also sees the separator in settings.sh.
+printf '%s\n' 'IFS=-' > "$WTC1054_MAIN/settings.sh"
+_probe1331='touch() { printf "%s\n" "$1"; }; '
+for _operand1331 in '"$*"' '"${*}.txt"' '$1' '$@' '$*'; do
+    _cmd1331="t() { touch $_operand1331; }; t draft-notes final"
+    _target1331=$(bash -c "$_probe1331$_cmd1331")
+    assert_deny_tag_target "#1331: default IFS gives Bash's first target for $_operand1331" \
+        "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+    for _source1331 in source .; do
+        _call1331="$_source1331 ./settings.sh; $_cmd1331"
+        _sourced1331=$(cd "$WTC1054_MAIN" && bash -c "$_probe1331$_call1331")
+        if [[ "$_sourced1331" == "$_target1331" ]]; then
+            echo "Fixture error: $_source1331 did not change Bash's first target for $_operand1331" >&2
+            exit 1
+        fi
+        assert_deny_tag_target "#1331: $_source1331 leaves $_operand1331 unresolved (Bash got $_sourced1331)" \
+            "$_call1331" "$WTC1054_MAIN" "$_V1331" "$_operand1331"
+    done
+done
+unset _operand1331 _space1331 _cmd1331 _target1331 _targets1331 _list1331 \
+      _probe1331 _source1331 _call1331 _sourced1331
 
 assert_deny_tag_target '#1331: literal main target via touch "$1" names resolved path' \
     "t() { touch \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"

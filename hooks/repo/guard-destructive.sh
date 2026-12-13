@@ -11859,9 +11859,7 @@ extract_write_targets() {
     # guard's separate, older qsplit() copy — the two must not both define a
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
-    local write_scan="$1" write_awk mentions_ifs=0
-    # Data masking can hide a builtin operand, including the name in printf -v.
-    [[ "$COMMAND_NO_COMMENT" == *IFS* ]] && mentions_ifs=1
+    local write_scan="$1" write_awk
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
@@ -12783,9 +12781,9 @@ extract_write_targets() {
         }
         return 0
     }
-    # If the input mentions IFS, prove the commands preserve it. Follow the
-    # definitions already identified by write_scopes(). A literal operand
-    # can contain even "IFS=...", while an assignment or read can bind IFS.
+    # A sourced file or other opaque command can change IFS without naming
+    # it in the caller. Prove that commands and their function bodies
+    # preserve IFS before using the default separator for joining or splitting.
     function commands_preserve_ifs(s, functions, in_body,   words, kinds, n, i, w, value, at_cmd, id, prev) {
         if (s ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return 0
         if (!in_body) split("", functions)
@@ -13275,7 +13273,7 @@ extract_write_targets() {
         saved_carry = FL_CARRY
         saved_opaque = FL_OPQ
         text = write_scopes(text)
-        if (level == 0) default_ifs = (!mentions_ifs || commands_preserve_ifs(text))
+        if (level == 0) default_ifs = (f_count > 1 && commands_preserve_ifs(text))
         curcwd = cwd
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
         first_head = prepare_write_buffer(text, views, seg_ps)
@@ -13919,7 +13917,7 @@ extract_write_targets() {
         rm -f "$write_prog"
         return 1
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v mentions_ifs="$mentions_ifs" -f "$write_prog" || write_rc=$?
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f "$write_prog" || write_rc=$?
     rm -f "$write_prog"
     return "$write_rc"
 }
