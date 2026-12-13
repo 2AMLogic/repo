@@ -11,8 +11,31 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-13
+
+- **Issue #911** (closed): Vendored guard copies still resolve the main-checkout root through a CDPATH-sensitive cd (re-vendor after #907)
+- **Issue #1325** (closed): Port checkout-root resolution fix into the pinned Loom guard
+- **PR #1344**: fix: clear CDPATH in pinned generic guard root lookups
+- **Issue #1349** (closed): followups & update-tools: fall back to Loom's tracked loom_source_remote URL when .loom/loom-source-path is stale
+- **PR #1351**: fix: resolve Loom's GitHub remote when its local clone is missing
+
+### 2026-12-12
+
+- **Issue #1251** (closed): guard: Bash 3.2 heredoc masking at a command-substitution boundary
+- **Issue #985** (closed): guard: force-op scan does not see git inside compound commands (case arms, loops, subshells, function bodies, command substitutions)
+- **Issue #1324** (closed): Refresh generated .loom surfaces from Loom v0.20.108
+- **PR #1329**: chore: refresh generated .loom surfaces from Loom v0.20.108
+- **PR #1322**: fix(guard): track relative writes by shell execution directory
+- **PR #1338**: test: clear CDPATH in BASH_SOURCE lookups and widen dirname lint
+- **Issue #1302** (closed): Fix CDPATH-sensitive BASH_SOURCE lookups in the shell test runner and suites
+- **Issue #1096** (closed): Port the worktree write-target limit and scan checks from #1066 to the vendored guard
+- **Issue #1054** (closed): Guard relative writes using the parent directory after subshells and the caller directory for functions
+
 ### 2026-12-11
 
+- **PR #1332**: fix: repoint builder.md probe protocol link at the canonical skill
+- **Issue #1330** (closed): Dangling link: pinned .loom/roles/builder.md points at probe-protocol.md, removed by the v0.20.108 resync
+- **Issue #1280** (closed): CHANGELOG 0.29.7 entry says 39 new guard test cases; the diff adds 35 (#1241 / PR #1255)
 - **Issue #1175** (closed): Guard test coverage and reliability
 - **PR #1326**: test: scan standalone guard awk fragments for apostrophes
 - **Issue #1276** (closed): Guard test coverage and reliability
@@ -523,15 +546,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #612** (closed): guard: quoted git subcommand/flags and --git-dir/--work-tree hide force ops from parse_force_ops
 - **PR #611**: guard: cwd trackers see a cd behind a leading redirection and cd options (#604)
 - **Issue #604** (closed): guard: cwd trackers miss a cd behind a leading redirection (>/dev/null cd X) and cd options (cd -P/-- X)
-
-### 2026-10-12
-- **PR #621**: chore(deps): adopt Renovate via the rjwalters/.github preset
-- **PR #620**: fix(repo-remote): per-caller SSH ingress marker so one host can't revoke another's rule (loom#11616)
-- **PR #560**: feat(install): persisted --no-guard opt-out for destructive guard hook
-- **Issue #557** (closed): install.sh: per-repo opt-out so a reinstall does not re-wire the guard-destructive PreToolUse hook
-- **PR #624**: org-policy check-app: report Renovate on personal accounts from activity evidence
-- **Issue #623** (closed): org-policy check-app: report Renovate installation from behavioral evidence on personal accounts instead of a bare UNKNOWN
-- **Issue #579** (closed): Guard: upstream Loom's vendored-only guard functions so Loom can re-vendor in full and pick up the tmpfs refusal
-- **PR #618**: repo-remote: opt-in AWS Spot launch via REPO_REMOTE_MARKET (#616)
-- **Issue #616** (closed): repo-remote: optional Spot launch (one-time, terminate on interruption/shutdown)
 

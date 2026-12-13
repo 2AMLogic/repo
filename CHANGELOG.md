@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.29.14 (2026-12-13)
+
+- **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
+
+## 0.29.13 (2026-12-13)
+
+- `/repo:followups` and `/repo:update-tools` use Loom's verified GitHub remote from install metadata when the local source clone is missing. The update report identifies stale sidecar paths and shows unknown commit drift alongside the GitHub version comparison (#1349).
+
+## 0.29.12 (2026-12-11)
+
+- **The write-confinement guard uses the shell directory where a relative write runs (#1054).** A subshell restores its parent directory on exit. Function bodies are checked at each call with that caller's directory, and relative writes with an unresolved directory fail closed. The write-target scan now reads its awk program from a temporary file instead of `-f /dev/fd/3`, which is not portable to the awk on macOS, and a scan that fails to run denies while a managed worktree exists instead of reading as "no writes". Repeated calls to a helper that only prints a positional argument keep the caller directory, and a function whose body is an `if`, `for`, `while`, `until` or `select` command stays dormant until it is called.
+
 ## 0.29.11 (2026-12-11)
 
 - **`/repo:followups` and `/repo:links` split under Antigravity's 24 KB preload cap (#1230).** The generated per-verb Codex skills `repo-followups` (41,499 bytes) and `repo-links` (25,658 bytes) exceeded the 24,000-byte `/skill` preload cap. `commands/repo/followups.md` (now ~21.9 KB) keeps the numbered workflow, every confirmation gate, the dry-run stop, the single-write rule and `## Safety Rules` inline and moves the per-step detail into `skills/repo/references/followups-{routing,dedup,scrub,source-confidentiality,confirmation,filing}.md`; `commands/repo/links.md` (now ~12.6 KB) moves the opt-in install-template and sibling-repo sections into `skills/repo/references/links-{install-templates,sibling-repos}.md`. Each step points at its guide ("Read before running this step") on both `.claude/` and `.agents/` installs. Moved text is verbatim; behavior is unchanged. The new guides are registered in `SHIPPED_REFERENCE_NAMES` so the Codex legacy-references migration keeps them, and the followups/links tests now assert against the command with its guides spliced back in (`tests/lib/followups-surface.sh`). `/repo:update-tools` is tracked in #1248.

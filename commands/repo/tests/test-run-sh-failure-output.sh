@@ -37,9 +37,9 @@ set -uo pipefail
 # repo test suites — see lib/assert.sh (repo#307).
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 
-REPO_TOP="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+REPO_TOP="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 RUN_SH="$REPO_TOP/hooks/repo/tests/run.sh"
-ASSERT_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
+ASSERT_SH="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 # ---------------------------------------------------------------------------
 echo "-- helper extraction from run.sh (source of truth, never a copy) --"
