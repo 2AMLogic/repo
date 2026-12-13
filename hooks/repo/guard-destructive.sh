@@ -6806,10 +6806,7 @@ strip_shell_comments() {
             introducer = "if|then|elif|else|while|until|do|!|[{]|time([ \t]+-p([ \t]+--)?)?"
             name = "[A-Za-z_][A-Za-z_0-9]*"
             conditional_prefix = "^[ \t]*((" introducer "|function[ \t]+" name "|coproc([ \t]+" name ")?)[ \t]+)*$"
-            literal = "(" sq "[^" sq "\n]*" sq "|\"[^\"\\\\$`\n]*\"|[[:alnum:]_./:%+-]+)"
-            format = "(" sq "%s" sq "|\"%s\"|%s)"
-            printer = "^[ \t]*(echo|printf[ \t]+" format ")([ \t]+" literal ")*[ \t]*$"
-            command_start = keep_from = 1
+            command_start = unresolved_start = 1
             n = length(buf)
             quote = ""
             boundary = 1
@@ -6817,6 +6814,8 @@ strip_shell_comments() {
             out = ""
             for (i = 1; i <= n; i++) {
                 c = substr(buf, i, 1)
+                if (awaiting_pipe_rhs && c !~ /[ \t\n]/ && !(c == "#" && boundary) &&
+                    substr(buf, i, 2) != "\\\n") awaiting_pipe_rhs = 0
                 if (quote != sq && c == "\\") {
                     if (substr(buf, i + 1, 1) != "\n") boundary = 0
                     if (i + 1 <= n) {
@@ -6943,15 +6942,22 @@ strip_shell_comments() {
                     boundary = 1
                     continue
                 }
+                list_end = 0
                 if (!conditional && c ~ /[;&|()\n]/) {
-                    # Omit only a complete literal printer from the possible-write
-                    # scan. Keep commands on both sides, including the separator.
-                    # Piped output, expansions and other printf formats stay intact.
-                    if ((c ~ /[;&\n]/ || two == "||") && substr(out, command_start) ~ printer) {
-                        evidence = evidence substr(out, keep_from, command_start - keep_from)
-                        keep_from = length(out) + 1
+                    # The normal target scan gets the entire command. Only a
+                    # completed list element can be set aside for the separate
+                    # ambiguity check. A pipe still binds the next command, and
+                    # a pending heredoc still belongs to its opening command.
+                    if (c == "(") group_depth++
+                    if (c == ")" && group_depth) group_depth--
+                    list_end = !group_depth && !awaiting_pipe_rhs && (c ~ /[;&\n]/ || two == "||")
+                    if (c == "|" && two != "||") awaiting_pipe_rhs = 1
+                    if (two == "||" || two == "&&" || two == "|&") {
+                        out = out c
+                        c = substr(buf, ++i, 1)
                     }
                     command_start = length(out) + 2
+                    if (list_end && !count) unresolved_start = command_start
                 }
                 out = out c
                 boundary = (c ~ /[ \t\n]/ || (!conditional && c ~ /[;&|()]/))
@@ -6963,6 +6969,7 @@ strip_shell_comments() {
                     }
                     out = out substr(buf, i + 1, end_i - i)
                     command_start = length(out) + 1
+                    if (list_end) unresolved_start = command_start
                     i = end_i
                     count = 0
                 }
@@ -6971,7 +6978,7 @@ strip_shell_comments() {
             out = out substr(buf, i)
             # Frame the full command by byte length. Only an ambiguous scan
             # needs the second copy. The final bit preserves trailing newlines.
-            printf "%d\n%s%s%d", length(out), out, (ambiguous ? evidence substr(out, keep_from) : ""), ambiguous
+            printf "%d\n%s%s%d", length(out), out, (ambiguous ? substr(out, unresolved_start) : ""), ambiguous
         }'
 }
 

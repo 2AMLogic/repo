@@ -12942,6 +12942,17 @@ _wtc1189_read_only 'ANSI-C quoted argument inside command substitution' \
     "printf '%s' \"\$(printf '%s' \$'it\\'s ready')\" " 'format for sed'
 
 _wtc1189_ambiguous_heredoc=$'cat <<$\'E\\x4fF\' # note\nready\nEOF'
+_wtc1189_guard_check '#1189: a completed read-only search before an ambiguous heredoc allows' \
+    "grep -F sed README.md; $_wtc1189_ambiguous_heredoc" allow
+_wtc1189_guard_check '#1189: a completed worktree write before an ambiguous heredoc allows' \
+    "touch $WTC1189_WT/scratch.txt; $_wtc1189_ambiguous_heredoc" allow
+_wtc1189_guard_check '#1189: a completed primary-checkout write still names its destination' \
+    "touch $WTC1189_MAIN/scratch.txt; $_wtc1189_ambiguous_heredoc" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/scratch.txt"
+_wtc1189_guard_check '#1189: a resolved worktree write cannot clear an ambiguous possible write' \
+    "touch $WTC1189_WT/scratch.txt; echo \$(printf hi && echo x > /tmp/out # note" \
+    deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
+
 for _wtc1189_text in ready '>' sed; do
     _wtc1189_command="printf '%s' '$_wtc1189_text'; $_wtc1189_ambiguous_heredoc"
     _wtc1189_parse_check "escaped heredoc delimiter after literal [$_wtc1189_text]" \
@@ -12955,23 +12966,27 @@ done
 _wtc1189_guard_check '#1189: literal printer between logical operators allows' \
     "pwd && printf '%s' 'sed' || $_wtc1189_ambiguous_heredoc" allow
 
-_wtc1189_ok=0
-prepare_comment_scan "printf '%s' 'révision >'; $_wtc1189_ambiguous_heredoc"
-[[ "$COMMAND_COMMENT_WRITE_SCAN" == "; $_wtc1189_ambiguous_heredoc" ]] || _wtc1189_ok=1
-gi_assert '#1189 caller: literal printer with UTF-8 data is omitted from the write scan' "$_wtc1189_ok"
-
-_wtc1189_ok=0
-prepare_comment_scan "pwd; printf %s 'sed'; cat README.md; echo '>'; $_wtc1189_ambiguous_heredoc"
-[[ "$COMMAND_COMMENT_WRITE_SCAN" == "pwd;; cat README.md;; $_wtc1189_ambiguous_heredoc" ]] || _wtc1189_ok=1
-gi_assert '#1189 caller: keeps commands between literal printers and the unclassified suffix' "$_wtc1189_ok"
-
-for _wtc1189_prefix in 'printf -v label "%s" ready;' 'printf "%n" label;' 'printf "%s" "$label";' \
-    'pwd; printf "%s" "sed" | cat;'; do
+for _wtc1189_prefix in "printf '%s' 'révision >';" "pwd; printf %s 'sed'; cat README.md; echo '>';" \
+    'printf -v label "%s" ready;' 'printf "%n" label;' 'printf "%s" "$label";' \
+    'pwd; printf "%s" "sed" | cat;' '(grep -F sed README.md);'; do
     _wtc1189_command="$_wtc1189_prefix $_wtc1189_ambiguous_heredoc"
     _wtc1189_ok=0
     prepare_comment_scan "$_wtc1189_command"
-    [[ "$COMMAND_COMMENT_WRITE_SCAN" == "$_wtc1189_command" ]] || _wtc1189_ok=1
-    gi_assert "#1189 caller: preserves command evidence for $_wtc1189_prefix" "$_wtc1189_ok"
+    [[ "$COMMAND_NO_COMMENT" == "$_wtc1189_command" &&
+       "$COMMAND_COMMENT_WRITE_SCAN" == " $_wtc1189_ambiguous_heredoc" ]] || _wtc1189_ok=1
+    gi_assert "#1189 caller: destination checks keep the completed prefix $_wtc1189_prefix" "$_wtc1189_ok"
+done
+
+# These commands have no confirmed list boundary before the ambiguity.
+for _wtc1189_command in "printf '%s' sed | $_wtc1189_ambiguous_heredoc" \
+    $'printf %s sed |& # pipe comment\n'"$_wtc1189_ambiguous_heredoc" \
+    $'cat <<DOC |\nbody\nDOC\n'"$_wtc1189_ambiguous_heredoc" \
+    $'cat <<DOC\n# unterminated body' "(pwd; $_wtc1189_ambiguous_heredoc"; do
+    _wtc1189_ok=0
+    prepare_comment_scan "$_wtc1189_command"
+    [[ "$COMMAND_COMMENT_AMBIGUOUS" == 1 &&
+       "$COMMAND_COMMENT_WRITE_SCAN" == "$COMMAND_NO_COMMENT" ]] || _wtc1189_ok=1
+    gi_assert '#1189 caller: keeps the complete pipeline, group or pending heredoc when ambiguous' "$_wtc1189_ok"
 done
 
 git -C "$WTC1189_MAIN" worktree remove --force "$WTC1189_WT" >/dev/null 2>&1 || true
