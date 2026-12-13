@@ -4,9 +4,15 @@
 node_modules
 __pycache__/
 
-# Loom-installed Claude Code config (settings.json, agents/, commands/loom/) plus
-# Repo Skills dev-mode symlinks — machine-local, refreshed by install; do not commit
-.claude/
+# Loom-installed Claude Code config (settings.json, agents/) plus Repo Skills
+# dev-mode symlinks — machine-local, refreshed by install; do not commit.
+# The exception is .claude/commands/loom/: a Claude-runtime Loom step resolves
+# `/loom:<role>` from this checkout, so the role commands are tracked like in
+# every other fleet repo and kept current by the Loom resync (#1352).
+.claude/*
+!.claude/commands/
+.claude/commands/*
+!.claude/commands/loom/
 
 # Per-repo local environment config (may hold secrets; never commit)
 .env

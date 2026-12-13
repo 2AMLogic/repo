@@ -165,3 +165,9 @@ scripts/check-main-clean.sh
 scripts/tests/test-check-main-clean-linked-worktree.sh
 roles/builder.md
 roles/builder-worktree.md
+# The tracked Claude command copies of the two pinned role files (#1352). They
+# carry the same text as the pinned roles above, with one difference: the
+# probe-protocol link in commands/loom/builder.md has one more `../` because
+# the file sits one directory deeper. Delete these two lines with the stanza.
+commands/loom/builder.md
+commands/loom/builder-worktree.md
