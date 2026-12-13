@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.13 (2026-12-13)
+
+- **`resync-installed.sh` refuses to run when `.claude/skills/repo/install-metadata.json` is unreadable or unparseable (#1345).** Previously, an unreadable or invalid primary metadata file caused every field lookup (`filtered`, `guardHook`, `guardHookInstalled`, `commands`) to come back empty and fall back to older-install defaults, widening filtered `--skills=` installs, re-adding `guard-destructive.sh` on `--no-guard` installs, and overwriting the Codex metadata copy. `resync-installed.sh` now checks readability (and single-JSON-object parseability when `jq` is present, or non-empty content without `jq`) immediately after checking file existence, exiting 1 with a message naming the file before planning, writing, or restamping anything. Readable metadata—including legacy stamps that omit `filtered` or `guardHook*`—retains its existing behaviour. New regression cases in `commands/repo/tests/test-resync-installed.sh` cover unreadable metadata (with and without `jq`, skipped as root), invalid/empty/non-object JSON, legacy stamps, and readable Claude with unreadable Codex metadata.
+
 ## 0.29.12 (2026-12-11)
 
 - **The write-confinement guard uses the shell directory where a relative write runs (#1054).** A subshell restores its parent directory on exit. Function bodies are checked at each call with that caller's directory, and relative writes with an unresolved directory fail closed. The write-target scan now reads its awk program from a temporary file instead of `-f /dev/fd/3`, which is not portable to the awk on macOS, and a scan that fails to run denies while a managed worktree exists instead of reading as "no writes". Repeated calls to a helper that only prints a positional argument keep the caller directory, and a function whose body is an `if`, `for`, `while`, `until` or `select` command stays dormant until it is called.
