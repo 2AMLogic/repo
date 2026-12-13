@@ -12966,6 +12966,16 @@ _wtc1189_read_only 'nested conditional glob with a hash alternative' \
     "printf '%s' \"\$( $_wtc1189_cond_glob )\" " 'format for sed'
 _wtc1189_read_only 'process-substituted conditional with a hash alternative' \
     "cat <( $_wtc1189_cond_regex ) " 'format for sed'
+_wtc1189_read_only 'case starts a function body inside a command substitution' \
+    "printf '%s' \"\$(f() { $_wtc1189_case; }; f)\" " 'format for sed'
+_wtc1189_read_only 'conditional starts a function body inside a command substitution' \
+    "printf '%s' \"\$(f() { $_wtc1189_cond_regex; }; f)\" " 'format for sed'
+_wtc1189_read_only 'conditional starts a function body inside an input process substitution' \
+    "cat <(f ( ) { $_wtc1189_cond_regex; }; f) " 'format for sed'
+_wtc1189_read_only 'conditional starts a function body inside an output process substitution' \
+    "printf '%s' >(function f() { $_wtc1189_cond_glob; }; f) " 'format for sed'
+_wtc1189_parse_check 'empty extended glob does not introduce a case command' \
+    'echo "$(printf %s @() case esac)" # note' 'echo "$(printf %s @() case esac)" ' 0
 _wtc1189_parse_check 'comment after a nested conditional closes is still a comment' \
     'echo "$( [[ a == a ]] # ) note
 printf x)" # outer' 'echo "$( [[ a == a ]] # ) note

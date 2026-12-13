@@ -6601,6 +6601,17 @@ strip_shell_comments() {
             }
             return scan_balanced(s, pos, "(", 0)
         }
+        function function_parameters_end(s, pos, cmd_start,    end_i, prefix) {
+            if (!match(substr(s, pos), /^\(([ \t]|\\\n)*\)/)) return 0
+            end_i = pos + RLENGTH - 1
+            prefix = substr(s, cmd_start, pos - cmd_start)
+            gsub(/\\\n/, "", prefix)
+            # Adjacent assignment or glob syntax gives () a different role.
+            if (prefix ~ /[=*+?@!]$/ || !match(prefix, /[^ \t;&|()<>]+[ \t]*$/)) return 0
+            prefix = substr(prefix, 1, RSTART - 1)
+            sub(/(^|[ \t])function[ \t]+$/, " ", prefix)
+            return conditional_position(prefix) ? end_i : 0
+        }
         # Each case owns its pattern terminators until esac. Only recognize the
         # two keywords as whole, unquoted words in their reserved positions.
         function case_word(s, start, end_at, cmd_start, depth, cases,    level, word) {
@@ -6726,6 +6737,14 @@ strip_shell_comments() {
                         if (cases[level] == "body" && (two == ";;" || two == ";&")) {
                             cases[level] = "first"
                             i += (substr(s, i, 3) == ";;&" ? 2 : 1)
+                            cmd_start = i + 1
+                            continue
+                        }
+                    }
+                    if (c == "(" && !cond && cases[level] != "pattern") {
+                        end_i = function_parameters_end(s, i, cmd_start)
+                        if (end_i) {
+                            i = end_i
                             cmd_start = i + 1
                             continue
                         }
