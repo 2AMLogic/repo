@@ -2344,7 +2344,10 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
     }
     return res
 }
-function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi) {
+# If prefix_end is supplied, count complete segments from that source prefix
+# before appending any synthetic substitution segments. A value past the end
+# includes the final segment even when it has no terminating separator.
+function qsplit(s, ansi_marker, prefix_end,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi, prefix) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2352,10 +2355,15 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
     cmt = 0                  # a shell COMMENT is open (read by the QS_CONT walk, repo#1108)
+    QS_PREFIX_SEGMENTS = 0
     subst_depth(s, sdep, sq) # byte -> enclosing `$( … )`/backtick depth (#436)
     i = 1
     pi = 0
     while (i <= n) {
+        if (prefix_end && i == prefix_end + 1) {
+            prefix = out
+            QS_PREFIX_SEGMENTS = gsub(/\n/, "", prefix)
+        }
         # repo#1108: a comment ends at the next physical newline, wherever the
         # walk met it (also inside a span it copies verbatim), so the comment
         # state the QS_CONT walk keeps cannot outlive its line.
@@ -2497,6 +2505,10 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             (i == 1 || substr(s, i - 1, 1) ~ /[ \t\n;&|()<>]/)) cmt = 1
         out = out c
         i++
+    }
+    if (prefix_end && prefix_end >= n) {
+        prefix = out
+        QS_PREFIX_SEGMENTS = gsub(/\n/, "", prefix) + (prefix_end > n)
     }
     return out subst_inner(s, sdep, sq)
 }
@@ -10894,7 +10906,7 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 # consumers can also request redirection operators ("r") to skip their operands.
 # The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
 _SHELL_LEX_AWK='
-function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c, cur, q, cnt, op, C) {
+function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end,   n, i, c, cur, q, cnt, op, C) {
     n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
     while (i <= n) {
         c = C[i]
@@ -10939,6 +10951,7 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators,   n, i, c
             }
             else { tok[cnt] = c; i++ }
             typ[cnt] = "s"
+            sep_end[cnt] = i - 1
             continue
         }
         cur = cur c; i++
@@ -12781,31 +12794,35 @@ extract_write_targets() {
         }
         return 0
     }
-    # A sourced file or other opaque command can change IFS without naming
-    # it in the caller. Prove that commands and their function bodies
-    # preserve IFS before using the default separator for joining or splitting.
-    function commands_preserve_ifs(s, functions, in_body,   words, kinds, n, i, w, value, at_cmd, id, prev) {
-        if (s ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return 0
+    # A sourced file or other opaque command can change IFS without naming it.
+    # Return the last complete separator before uncertainty, or length(s)+1
+    # when the whole list and its known function bodies preserve IFS.
+    function ifs_preserving_prefix(s, functions, in_body,   words, kinds, ends, n, i, w, value, at_cmd, id, prev, safe_end) {
         if (!in_body) split("", functions)
         split("", words)
         split("", kinds)
-        n = shell_lex(s, words, kinds, 1)
+        split("", ends)
+        n = shell_lex(s, words, kinds, 1, 0, 0, ends)
         at_cmd = 1
+        safe_end = 0
         for (i = 1; i <= n; i++) {
             w = words[i]
-            if (substr(w, 1, 1) == "#") return 0
+            if (substr(w, 1, 1) == "#") return safe_end
             if (kinds[i] == "s") {
                 # Check both sides of a conditional list or pipeline. Each
                 # command must preserve IFS even if it might never execute.
-                if (w != ";" && w != "\n" && w != "&&" && w != "||" && w != "|") return 0
+                if (w != ";" && w != "\n" && w != "&&" && w != "||" && w != "|") return safe_end
+                if (substr(s, safe_end + 1, ends[i] - safe_end) ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return safe_end
+                safe_end = ends[i]
                 at_cmd = 1
             } else if (kinds[i] == "r") {
-                if (w ~ /^<</ || kinds[++i] != "w") return 0
+                if (w ~ /^<</ || kinds[++i] != "w") return safe_end
                 cmdword_static(words[i])
-                if (CMDW_UNKNOWN) return 0
+                if (CMDW_UNKNOWN) return safe_end
             } else if (at_cmd && substr(w, 1, 2) == MK "D") {
                 id = substr(w, 3) + 0
-                if (in_body || !(id in f_text) || !commands_preserve_ifs(f_text[id], functions, 1)) return 0
+                if (in_body || !(id in f_text) ||
+                    ifs_preserving_prefix(f_text[id], functions, 1) <= length(f_text[id])) return safe_end
                 # A skipped or piped definition need not bind its name in
                 # this shell. write_scopes wraps its marker in newlines.
                 prev = i - 1
@@ -12813,22 +12830,23 @@ extract_write_targets() {
                 if (!f_detached[id] && words[prev] != "&&" && words[prev] != "||" && words[prev] != "|")
                     functions[f_name[id]] = 1
             } else if (at_cmd && w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
-                if (w ~ /^IFS=/) return 0
+                if (w ~ /^IFS=/) return safe_end
                 cmdword_static(w)
-                if (CMDW_UNKNOWN) return 0
+                if (CMDW_UNKNOWN) return safe_end
             } else if (at_cmd) {
                 value = cmdword_static(w)
-                if (CMDW_UNKNOWN || (!(value in functions) && !binding_preserving_command(value))) return 0
+                if (CMDW_UNKNOWN || (!(value in functions) && !binding_preserving_command(value))) return safe_end
                 at_cmd = 0
             } else {
                 # Simple parameter reads do not assign. Leave computed
                 # words, including assignment expansions, uncertain.
                 gsub(/\$([1-9@*]|[A-Za-z_][A-Za-z0-9_]*)|\$\{([0-9]+|[@*]|[A-Za-z_][A-Za-z0-9_]*)\}/, "x", w)
                 cmdword_static(w)
-                if (CMDW_UNKNOWN) return 0
+                if (CMDW_UNKNOWN) return safe_end
             }
         }
-        return 1
+        if (substr(s, safe_end + 1) ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return safe_end
+        return length(s) + 1
     }
     function substitute_call_args(body, args, argc, env_prefix,
                                   ifs_ok, C, n, i, c, dep, kind, qs, par, inq, out, comment, at_ws, wa, rest, k, all_uq, param_len) {
@@ -13114,6 +13132,7 @@ extract_write_targets() {
     END {
         scan_write_buffer(buf, startcwd, 0)
         # Deferred process substitutions and unresolved calls use snapshots.
+        default_ifs = 0
         for (q_head = 1; q_head <= q_tail; q_head++) {
             restore_bindings(q_state[q_head])
             scan_write_buffer(q_text[q_head], q_cwd[q_head], q_level[q_head])
@@ -13122,9 +13141,9 @@ extract_write_targets() {
     # Prepare the parallel segment views in caller-owned arrays before scanning.
     # BSD awk counts both declared parameters and supplied arguments against a
     # 50-slot limit, so keep temporary lexer state out of the recursive call.
-    function prepare_write_buffer(text, views, seg_ps,
+    function prepare_write_buffer(text, views, seg_ps, prove_ifs,
                                   qbuf, out_buf, wbuf, gbuf, lbuf, hbuf, heads, nh, k, hw, HM,
-                                  ps_before, ps_owned, has_ps, raw_segs, n_raw, ri, tmp, pid, first_head) {
+                                  ps_before, ps_owned, has_ps, raw_segs, n_raw, ri, tmp, pid, first_head, ifs_end) {
         ps_before = q_tail
         out_buf = extract_proc_subst(text, ps_owned)
         has_ps = (q_tail > ps_before)
@@ -13179,7 +13198,9 @@ extract_write_targets() {
         # byte follows a write command (#1177). Literal separator text
         # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
         # is one inert argument to bash and to this scan alike.
-        qbuf = qsplit(out_buf)
+        ifs_end = prove_ifs ? ifs_preserving_prefix(out_buf) : 0
+        qbuf = qsplit(out_buf, "", ifs_end)
+        views["ifs_segments"] = QS_PREFIX_SEGMENTS
         hbuf = subst_heads(out_buf, HSEP)
 
         if (has_ps) {
@@ -13273,10 +13294,9 @@ extract_write_targets() {
         saved_carry = FL_CARRY
         saved_opaque = FL_OPQ
         text = write_scopes(text)
-        if (level == 0) default_ifs = (f_count > 1 && commands_preserve_ifs(text))
         curcwd = cwd
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
-        first_head = prepare_write_buffer(text, views, seg_ps)
+        first_head = prepare_write_buffer(text, views, seg_ps, level == 0 && f_count > 1)
         n = split(views["text"], segs, "\n")
         split(views["words"], wsegs, "\n")
         split(views["gt"], gsegs, "\n")
@@ -13290,6 +13310,7 @@ extract_write_targets() {
             lsegs[i] = flow_unmark(lsegs[i])
         }
         for (i = 1; i <= n; i++) {
+            if (level == 0) default_ifs = (i <= views["ifs_segments"])
             if (i <= first_head) {
                 # Appended substitution heads have no source position. Keep
                 # the bindings they could have inherited before a replacement.

@@ -11918,9 +11918,20 @@ for _operand1331 in '"$*"' '"${*}.txt"' '$1' '$@' '$*'; do
         assert_deny_tag_target "#1331: $_source1331 leaves $_operand1331 unresolved (Bash got $_sourced1331)" \
             "$_call1331" "$WTC1054_MAIN" "$_V1331" "$_operand1331"
     done
+    for _adjacent1331 in 'printf done >/dev/null' 'IFS=-'; do
+        _call1331="$_cmd1331; $_adjacent1331"
+        _target1331=$(bash -c "$_probe1331$_call1331")
+        assert_allow "#1331: later $_adjacent1331 preserves the worktree target for $_operand1331" \
+            "$_call1331" "$WTC1054_WT"
+        assert_deny_tag_target "#1331: later $_adjacent1331 names Bash's first target for $_operand1331" \
+            "$_call1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+        _call1331="$_adjacent1331; $_cmd1331"
+        assert_deny_tag_target "#1331: earlier $_adjacent1331 leaves $_operand1331 unresolved" \
+            "$_call1331" "$WTC1054_MAIN" "$_V1331" "$_operand1331"
+    done
 done
 unset _operand1331 _space1331 _cmd1331 _target1331 _targets1331 _list1331 \
-      _probe1331 _source1331 _call1331 _sourced1331
+      _probe1331 _source1331 _call1331 _sourced1331 _adjacent1331
 
 assert_deny_tag_target '#1331: literal main target via touch "$1" names resolved path' \
     "t() { touch \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
