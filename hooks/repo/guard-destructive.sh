@@ -6795,13 +6795,24 @@ strip_shell_comments() {
             }
             return pos
         }
+        # Only skip completed, standalone echo or printf %s commands with
+        # literal arguments. Other printf formats and options can assign variables.
+        function literal_print_prefix(s,    literal, format, printer, bytes) {
+            literal = "(" sq "[^" sq "\n]*" sq "|\"[^\"\\\\$`\n]*\"|[[:alnum:]_./:%+-]+)"
+            format = "(" sq "%s" sq "|\"%s\"|%s)"
+            printer = "^[ \t\n]*(echo|printf[ \t]+" format ")([ \t]+" literal ")*[ \t]*[;\n]"
+            while (match(s, printer)) {
+                bytes += RLENGTH
+                s = substr(s, RLENGTH + 1)
+            }
+            return bytes + 0
+        }
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
             n = length(buf)
             quote = ""
             boundary = 1
-            ambiguous = 0
             count = 0
             out = ""
             for (i = 1; i <= n; i++) {
@@ -6825,11 +6836,7 @@ strip_shell_comments() {
                 }
                 if ((quote != sq && c == "`") || (quote == "" && two == "$" sq)) {
                     end_i = scan_escaped_quote(buf, c == "`" ? i : i + 1)
-                    if (end_i == 0) {
-                        ambiguous = 1
-                        out = out substr(buf, i)
-                        break
-                    }
+                    if (!end_i) break
                     out = out substr(buf, i, end_i - i + 1)
                     i = end_i
                     boundary = 0
@@ -6837,11 +6844,7 @@ strip_shell_comments() {
                 }
                 if ((quote != sq && two == "$(") || (quote == "" && (two == "<(" || two == ">("))) {
                     end_i = scan_substitution(buf, i + 2, two)
-                    if (end_i == 0) {
-                        ambiguous = 1
-                        out = out substr(buf, i)
-                        break
-                    }
+                    if (!end_i) break
                     out = out substr(buf, i, end_i - i + 1)
                     i = end_i
                     boundary = 0
@@ -6849,17 +6852,13 @@ strip_shell_comments() {
                 }
                 if (quote != sq && two == "${") {
                     end_i = scan_balanced(buf, i + 2, "{", 0)
-                    if (end_i == 0) {
-                        ambiguous = 1
-                        out = out substr(buf, i)
-                        break
-                    }
+                    if (!end_i) break
                     out = out substr(buf, i, end_i - i + 1)
                     i = end_i
                     boundary = 0
                     continue
                 }
-                if (quote == "" && two == "((") {
+                if (quote == "" && !conditional && !glob_depth && two == "((") {
                     end_i = scan_arithmetic(buf, i + 2)
                     if (end_i) {
                         out = out substr(buf, i, end_i - i + 1)
@@ -6868,19 +6867,15 @@ strip_shell_comments() {
                         continue
                     }
                 }
-                if (quote == "" && substr(buf, i, 3) == "<<<") {
+                if (quote == "" && !conditional && !glob_depth && substr(buf, i, 3) == "<<<") {
                     out = out "<<<"
                     i += 2
                     boundary = 1
                     continue
                 }
-                if (quote == "" && two == "<<") {
+                if (quote == "" && !conditional && !glob_depth && two == "<<") {
                     end_i = queue_heredoc(buf, i, pending, ++count)
-                    if (end_i == 0) {
-                        ambiguous = 1
-                        out = out substr(buf, i)
-                        break
-                    }
+                    if (!end_i) break
                     out = out substr(buf, i, end_i - i + 1)
                     i = end_i
                     boundary = 0
@@ -6898,7 +6893,40 @@ strip_shell_comments() {
                     boundary = 0
                     continue
                 }
-                if (c == "#" && (i == 1 || boundary)) {
+                # A conditional owns its operators through its closing token.
+                # A closing token can also be the operand of a pattern comparison.
+                next_ch = substr(buf, i + 2, 1)
+                if (!glob_depth && boundary && two == "[[" && next_ch ~ /[ \t\n]/) {
+                    conditional = 1
+                    out = out two
+                    i++
+                    boundary = 0
+                    continue
+                }
+                if (!glob_depth && conditional && boundary && two == "]]" &&
+                    (next_ch == "" || next_ch ~ /[ \t\n;&|()<>]/) &&
+                    out !~ /(^|[ \t\n])(=~|==|!=|=|<|>)[ \t\n]+$/) {
+                    conditional = 0
+                    out = out two
+                    i++
+                    boundary = 0
+                    continue
+                }
+                if (two ~ /^[?*+@!]\($/) {
+                    glob_depth++
+                    out = out two
+                    i++
+                    boundary = 0
+                    continue
+                }
+                if (glob_depth) {
+                    if (c == "(") glob_depth++
+                    if (c == ")") glob_depth--
+                    out = out c
+                    boundary = 0
+                    continue
+                }
+                if (c == "#" && boundary) {
                     while (i <= n && substr(buf, i, 1) != "\n") i++
                     if (i <= n) {
                         c = "\n"
@@ -6907,19 +6935,11 @@ strip_shell_comments() {
                     }
                 }
                 out = out c
-                # Regexes, subscripts and extended globs can contain literal
-                # operators. Without parsing their grammar, the last possible
-                # closer is a conservative bound on where operators resume.
-                if (c == "[" && (two == "[[" || !boundary) && i > bracket_end)
-                    bracket_end = match(substr(buf, i + 1), /^.*[]]/) ? i + RLENGTH : n
-                if (two ~ /^[?*+@!]\($/ && i > glob_end)
-                    glob_end = match(substr(buf, i + 2), /^.*[)]/) ? i + 1 + RLENGTH : n
-                boundary = (c ~ /[ \t\n]/ || (i > bracket_end && i > glob_end && c ~ /[;&|]/))
+                boundary = (c ~ /[ \t\n]/ || (!conditional && c ~ /[;&|()]/))
                 if (c == "\n" && count) {
                     end_i = scan_heredoc_bodies(buf, i, pending, count)
                     if (!end_i) {
-                        ambiguous = 1
-                        out = out substr(buf, i + 1)
+                        i++
                         break
                     }
                     out = out substr(buf, i + 1, end_i - i)
@@ -6927,21 +6947,28 @@ strip_shell_comments() {
                     count = 0
                 }
             }
-            if (quote != "" || count) ambiguous = 1
-            # A completed scan carries its ambiguity bit after the last
-            # byte. This also protects trailing newlines in shell capture.
-            printf "%s%d", out, ambiguous
+            ambiguous = (i <= n || quote != "" || count || conditional || glob_depth)
+            # Only the classified prefix can establish a standalone printer.
+            # Keep the full text for every other consumer. The completion bit
+            # protects trailing newlines in the shell capture.
+            prefix_bytes = ambiguous ? literal_print_prefix(out) : 0
+            printf "%d\n%s%s%d", prefix_bytes, out, substr(buf, i), ambiguous
         }'
 }
 
 prepare_comment_scan() {
-    local result
+    local result prefix_bytes
     COMMAND_NO_COMMENT="$1"
+    COMMAND_COMMENT_WRITE_SCAN="$1"
     COMMAND_COMMENT_AMBIGUOUS=0
     [[ "$1" == *"#"* ]] || return 0
-    if result=$(strip_shell_comments "$1") && [[ "$result" == *[01] ]]; then
-        COMMAND_NO_COMMENT=${result%?}
+    if result=$(strip_shell_comments "$1") && [[ "$result" == *$'\n'*[01] ]] &&
+        prefix_bytes=${result%%$'\n'*} && [[ "$prefix_bytes" =~ ^(0|[1-9][0-9]*)$ ]]; then
         COMMAND_COMMENT_AMBIGUOUS=${result: -1}
+        result=${result#*$'\n'}
+        COMMAND_NO_COMMENT=${result%?}
+        local LC_ALL=C
+        COMMAND_COMMENT_WRITE_SCAN=${COMMAND_NO_COMMENT:prefix_bytes}
     else
         COMMAND_COMMENT_AMBIGUOUS=1
     fi
@@ -15078,7 +15105,7 @@ if worktree_isolation_guard_enabled && \
         printf '%s' "$_cmd" | grep -qE '(^|[^[:alnum:]_])(cp|mv|tee|sed|mkdir|touch|ln|install|dd|truncate|patch|chmod|chown|rm|tar|unzip|python|python3|perl|ruby|node)([^[:alnum:]_]|$)'
     }
 
-    if [[ "${COMMAND_COMMENT_AMBIGUOUS:-0}" -eq 1 ]] && _wt_isolation_in_play && _wt_command_has_possible_write "$COMMAND_NO_COMMENT"; then
+    if [[ "${COMMAND_COMMENT_AMBIGUOUS:-0}" -eq 1 ]] && _wt_isolation_in_play && _wt_command_has_possible_write "$COMMAND_COMMENT_WRITE_SCAN"; then
         deny "BLOCKED: comment parsing could not classify the full command unambiguously, leaving a possible write whose target cannot be confirmed inside the permitted worktree, and a Loom-managed worktree exists in this repository ('${_WT_MAIN_ROOT}'). Write confinement fails closed on ambiguous comment/syntax boundaries (#1189). Simplify or properly terminate the shell syntax, or run the command without trailing comments. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-ambiguous-comment" "$(_wt_confinement_context "")"
     fi
 fi

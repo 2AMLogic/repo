@@ -12696,20 +12696,21 @@ _wtc1189_parse_check() {
     local desc="$1" input="$2" want_out="$3" want_ambiguous="$4"
     local result rc=0 ok=0
     result=$(strip_shell_comments "$input") || rc=$?
-    [[ "$rc" == 0 && "$result" == "$want_out$want_ambiguous" ]] || ok=1
+    [[ "$rc" == 0 && "$result" == *$'\n'* && "${result#*$'\n'}" == "$want_out$want_ambiguous" ]] || ok=1
     gi_assert "#1189 parser: $desc" "$ok" \
         "Expected [$want_out] followed by $want_ambiguous, got status $rc and [$result]"
 }
 
 # The hook must retain the full input on scanner failure, even if awk wrote
 # partial output ending in what looks like a valid completion bit.
-for _wtc1189_partial in '' 'partial0'; do
+for _wtc1189_partial in '' $'0\npartial0'; do
     _wtc1189_ok=0
     (
         awk() { printf '%s' "$_wtc1189_partial"; return 2; }
         original=$'printf ready # note\n'
         prepare_comment_scan "$original"
-        [[ "$COMMAND_NO_COMMENT" == "$original" && "$COMMAND_COMMENT_AMBIGUOUS" == 1 ]]
+        [[ "$COMMAND_NO_COMMENT" == "$original" && "$COMMAND_COMMENT_WRITE_SCAN" == "$original" &&
+            "$COMMAND_COMMENT_AMBIGUOUS" == 1 ]]
     ) || _wtc1189_ok=1
     gi_assert "#1189 caller: scanner error with output [$_wtc1189_partial] retains the command" "$_wtc1189_ok"
 done
@@ -12892,6 +12893,16 @@ _wtc1189_read_only 'comment immediately after a semicolon' \
     'printf ready;' "editor's note for sed"
 _wtc1189_read_only 'separator after a completed conditional pattern' \
     '[[ ready =~ ready|#tag ]];' "editor's note for sed"
+_wtc1189_read_only 'closing bracket in a comment after a conditional' \
+    '[[ -n ready ]];' "editor's note for sed [optional]"
+_wtc1189_read_only 'a later conditional has its own closing brackets' \
+    '[[ -n ready ]];' "editor's note for sed" $'\n[[ -n done ]]'
+_wtc1189_read_only 'unmatched opening bracket is a plain argument' \
+    'printf %s ready[;' "editor's note for sed"
+_wtc1189_read_only 'closing parentheses in a comment after an extended glob' \
+    'printf %s @(ready|@(done|#tag));' "editor's note for sed (optional)"
+_wtc1189_read_only 'closing subshell parenthesis starts a comment boundary' \
+    '(printf ready)' "editor's note for sed"
 _wtc1189_read_only 'comment immediately after a logical operator' \
     'printf ready &&' "editor's note for sed" $'\nprintf done'
 _wtc1189_read_only 'comment immediately after a pipe' \
@@ -12904,6 +12915,28 @@ _wtc1189_read_only 'escaped apostrophe in an ANSI-C quoted argument' \
     "printf '%s' \$'it\\'s ready' " 'format for sed'
 _wtc1189_read_only 'ANSI-C quoted argument inside command substitution' \
     "printf '%s' \"\$(printf '%s' \$'it\\'s ready')\" " 'format for sed'
+
+_wtc1189_ambiguous_heredoc=$'cat <<$\'E\\x4fF\' # note\nready\nEOF'
+for _wtc1189_text in ready '>' sed; do
+    _wtc1189_command="printf '%s' '$_wtc1189_text'; $_wtc1189_ambiguous_heredoc"
+    _wtc1189_parse_check "escaped heredoc delimiter after literal [$_wtc1189_text]" \
+        "$_wtc1189_command" "$_wtc1189_command" 1
+    _wtc1189_guard_check "#1189: literal [$_wtc1189_text] before ambiguous heredoc allows" \
+        "$_wtc1189_command" allow
+done
+
+_wtc1189_ok=0
+prepare_comment_scan "printf '%s' 'révision >'; $_wtc1189_ambiguous_heredoc"
+[[ "$COMMAND_COMMENT_WRITE_SCAN" == " $_wtc1189_ambiguous_heredoc" ]] || _wtc1189_ok=1
+gi_assert '#1189 caller: classified prefix length counts UTF-8 bytes' "$_wtc1189_ok"
+
+for _wtc1189_prefix in 'printf -v label "%s" ready;' 'printf "%n" label;' 'printf "%s" "$label";'; do
+    _wtc1189_command="$_wtc1189_prefix $_wtc1189_ambiguous_heredoc"
+    _wtc1189_ok=0
+    prepare_comment_scan "$_wtc1189_command"
+    [[ "$COMMAND_COMMENT_WRITE_SCAN" == "$_wtc1189_command" ]] || _wtc1189_ok=1
+    gi_assert "#1189 caller: preserves command evidence for $_wtc1189_prefix" "$_wtc1189_ok"
+done
 
 git -C "$WTC1189_MAIN" worktree remove --force "$WTC1189_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1189_MAIN" && "$WTC1189_MAIN" != "/" && -d "$WTC1189_MAIN" ]]; then
