@@ -224,14 +224,14 @@ CODEX_CMD_OURS="$(codex_command_dirs managed)"
 CODEX_CMD_FOREIGN="$(codex_command_dirs foreign)"
 
 agents_hooks_has_ours() {
-  agents_hooks_read_object "$TARGET/.agents/hooks.json" | agents_hooks_has_owned_entries 2>/dev/null
+  agents_json_read_object "$TARGET/.agents/hooks.json" | agents_hooks_has_owned_entries 2>/dev/null
 }
 
 remove_agents_hooks_json() {
   local hooks_json="$TARGET/.agents/hooks.json" hooks tmp
   [[ -e "$hooks_json" && ! -L "$hooks_json" ]] || return 0
   command -v jq >/dev/null 2>&1 || return 0
-  hooks="$(agents_hooks_read_object "$hooks_json")" || {
+  hooks="$(agents_json_read_object "$hooks_json")" || {
     warning "Skipping .agents/hooks.json cleanup: $hooks_json must contain one JSON object"
     return 0
   }
@@ -244,7 +244,7 @@ remove_agents_hooks_json() {
     if jq -e 'length == 0' "$tmp" >/dev/null 2>&1; then
       rm -f "$tmp" "$hooks_json"
       success "Removed .agents/hooks.json (no remaining hooks)"
-    elif agents_hooks_replace "$tmp" "$hooks_json"; then
+    elif agents_json_replace "$tmp" "$hooks_json"; then
       success "Removed Repo Skills hooks from .agents/hooks.json"
     else
       rm -f "$tmp"
@@ -272,6 +272,7 @@ if [[ "$LINKED" == true ]]; then
     [[ -n "$_ll" ]] || continue
     echo "  $_ll (symlink -> $(readlink "$TARGET/$_ll" 2>/dev/null || echo '?'))"
   done < <(linked_links_present)
+  linked_agents_manifest "$TARGET" false true || true
   [[ -f "$LINKED_METADATA" ]] && echo "  .repo/install-metadata.json (linked-mode metadata; other .repo/ files stay)"
   if [[ -n "$LINKED_ROOT" ]]; then
     echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
@@ -416,6 +417,9 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
 remove_agents_hooks_json
+if [[ "$LINKED" == true ]]; then
+  linked_agents_manifest "$TARGET" false || true
+fi
 remove_agents_local_ignore "$TARGET"
 rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
 

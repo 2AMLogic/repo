@@ -950,7 +950,7 @@ agents_pointer_visible() {
 }
 
 linked_write_agents_md_block() {
-  local agents_md="$TARGET/AGENTS.md" block_file
+  local agy_discovery="$1" agents_md="$TARGET/AGENTS.md" block_file
   # Check the link itself. Git cannot resolve a pathspec inside a symlink.
   if ! agents_pointer_visible "$CODEX_SKILL_REL"; then
     clear_agents_md_block
@@ -960,11 +960,13 @@ linked_write_agents_md_block() {
   {
     echo "$MARKER_BEGIN"
     echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) installed in **linked"
-    echo "mode** — general repository hygiene and environment workflows invoked as \`/repo-<command>\`"
-    echo "in Antigravity CLI (\`agy\`) or \`\$repo-<command>\` in Codex CLI. \`.agents/skills/repo\` is a"
-    echo "committed symlink into the \`$LINK_CHANNEL\` channel of this machine's link root, so the version"
-    echo "in force is whatever that channel points at. Run \`/repo-help\` (\`\$repo-help\` in Codex) for the"
-    echo "command list. Managed by \`install.sh --link\` — edit outside the markers only."
+    echo "mode** for repository hygiene and environment workflows."
+    echo "In Codex CLI, use \`\$repo-<command>\`. Run \`\$repo-help\` for the command list."
+    if [[ "$agy_discovery" == true ]]; then
+      echo "In Antigravity CLI (\`agy\`), use \`/repo-<command>\`. Run \`/repo-help\` for the command list."
+    fi
+    echo "\`.agents/skills/repo\` is a committed symlink into the \`$LINK_CHANNEL\` channel of this machine's link root."
+    echo "The active channel determines the installed version. Managed by \`install.sh --link\` — edit outside the markers only."
     echo "$MARKER_END"
   } >"$block_file"
   write_markdown_marker_block "$agents_md" "AGENTS.md" "$block_file"
@@ -990,7 +992,8 @@ linked_warn_gitignored_links() {
 
 # Prepare settings before replacing any payload. Publish them once the links exist.
 linked_apply() {
-  local previous_dispatch="$1" rel sub p d m guard_cmd handoff_cmd meta_tmp staged agy_guard=false
+  local previous_dispatch="$1" rel sub p d m guard_cmd handoff_cmd meta_tmp staged
+  local agy_guard=false agy_discovery=false
   mkdir -p "$TARGET/.claude"
   staged="$(mktemp "$TARGET/.claude/.settings.XXXXXX")"
   trap "rm -f -- $(printf '%q' "$staged")" EXIT
@@ -1028,7 +1031,11 @@ linked_apply() {
   while IFS=$'\t' read -r rel sub; do
     p="$TARGET/$rel"
     if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then
-      if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then rm -f -- "$p"; info "Removed $rel (--no-codex)"; fi
+      if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then
+        linked_agents_manifest "$TARGET" false || true
+        rm -f -- "$p"
+        info "Removed $rel (--no-codex)"
+      fi
       continue
     fi
     if [[ -L "$p" ]]; then
@@ -1066,7 +1073,13 @@ linked_apply() {
     merge_agents_hooks_json true "$agy_guard" shareable \
       "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
       "$(linked_cmd agy:SessionStart "the session-start handoff hook")"
-    linked_write_agents_md_block
+    if linked_agents_manifest "$TARGET" true; then
+      warn_gitignored_payload "$TARGET" "$TARGET/$LINKED_AGENTS_MANIFEST_REL"
+      if ! git -C "$TARGET" check-ignore -q "$LINKED_AGENTS_MANIFEST_REL" 2>/dev/null; then
+        agy_discovery=true
+      fi
+    fi
+    linked_write_agents_md_block "$agy_discovery"
   else
     clear_agents_wiring
   fi
@@ -1170,6 +1183,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
       echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block; states no version)"
     fi
     if [[ "$CODEX" == true ]]; then
+      linked_agents_manifest "$TARGET" true true || true
       remove_agents_local_ignore "$TARGET" true
       if ! agents_hooks_skip_symlink "$TARGET/.agents/hooks.json"; then
         echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$GUARD_POLICY" != disabled ]] && echo " + repo-skills-guard unless another guard is wired" || echo "; drop repo-skills-guard"); idempotent)"
@@ -1180,6 +1194,9 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
         clear_agents_md_block
       fi
     else
+      if linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null 2>&1; then
+        linked_agents_manifest "$TARGET" false true || true
+      fi
       clear_agents_wiring
     fi
     exit 0
@@ -1198,6 +1215,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
 # never touched — the links are removed as links.
 linked_to_copy_switch() {
   local rel sub
+  linked_agents_manifest "$TARGET" false || true
   linked_unwire_settings "$SETTINGS_JSON" "$LINKED_DISPATCH_PATH"
   while IFS=$'\t' read -r rel sub; do
     if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then
@@ -1398,7 +1416,7 @@ merge_agents_hooks_json() {
     warning "Skipping .agents/hooks.json wiring: jq not found"
     return
   fi
-  if [[ -e "$hooks_json" ]] && ! hooks="$(agents_hooks_read_object "$hooks_json")"; then
+  if [[ -e "$hooks_json" ]] && ! hooks="$(agents_json_read_object "$hooks_json")"; then
     warning "Skipping .agents/hooks.json wiring: $hooks_json must contain one JSON object"
     return
   fi
@@ -1430,7 +1448,7 @@ merge_agents_hooks_json() {
     elif [[ "$want_handoff" == false ]] && jq -e 'length == 0' "$tmp" >/dev/null; then
       rm -f "$tmp" "$hooks_json"
       success "Removed .agents/hooks.json (no remaining hooks)"
-    elif agents_hooks_replace "$tmp" "$hooks_json"; then
+    elif agents_json_replace "$tmp" "$hooks_json"; then
       success "Updated Repo Skills hooks in .agents/hooks.json"
     else
       rm -f "$tmp"
@@ -1449,7 +1467,7 @@ merge_agents_hooks_json() {
 clear_agents_hooks() {
   local hooks_json="$TARGET/.agents/hooks.json"
   if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
-  if agents_hooks_read_object "$hooks_json" | agents_hooks_has_owned_entries 2>/dev/null; then
+  if agents_json_read_object "$hooks_json" | agents_hooks_has_owned_entries 2>/dev/null; then
     if [[ "$DRY_RUN" == true ]]; then
       echo "  $hooks_json (drop repo-skills-guard and repo-skills-handoff)"
     else
@@ -1726,6 +1744,7 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "Would write:"
   if [[ "$TARGET_IS_LINKED" == true ]]; then
     echo "  (switching linked → copy: removes the symlinks .claude/commands/repo, .claude/skills/repo, $CODEX_SKILL_REL, the .repo/install-metadata.json linked metadata and the linked settings.json entries)"
+    linked_agents_manifest "$TARGET" false true || true
   fi
   echo "  $TARGET/.claude/skills/repo/SKILL.md"
   echo "  $TARGET/.claude/skills/repo/install-metadata.json"

@@ -125,7 +125,7 @@ if [[ -x "$BRIDGE" ]]; then
     }' | "${HOOK_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     RC_ALLOW=$?
     assert_eq "PreToolUse allow exits 0" "0" "$RC_ALLOW"
-    assert_eq "PreToolUse allow emits {}" "{}" "$(printf '%s' "$OUT_ALLOW" | jq -c .)"
+    assert_eq "PreToolUse allow emits decision=allow" '{"decision":"allow"}' "$(printf '%s' "$OUT_ALLOW" | jq -c .)"
 
     # PreToolUse: non-run_command tool (view_file) -> {}
     OUT_OTHER="$(jq -nc --arg w "$WT_REPO" '{
@@ -144,6 +144,9 @@ if [[ -x "$BRIDGE" ]]; then
         toolCall: { id: "tc-5", name: "run_command", args: { CommandLine: "" } }
     }' | bash "$BRIDGE" 2>/dev/null)"
     assert_eq "PreToolUse empty CommandLine emits {}" "{}" "$(printf '%s' "$OUT_EMPTY_CMD" | jq -c .)"
+    BAD_COMMAND='{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":42}}}'
+    assert_eq "PreToolUse non-string CommandLine emits {}" "{}" \
+        "$(printf '%s' "$BAD_COMMAND" | bash "$BRIDGE")"
 
     # SessionStart without handoff note -> {}
     OUT_SS_EMPTY="$(jq -nc --arg w "$WT_REPO" '{
@@ -608,6 +611,9 @@ assert_absent "the compatible Claude-only link writes no Antigravity hooks" "$T_
 # 6a. fresh link: hooks wired, AGENTS.md pointer updated, bridge executable
 T_L1="$(new_target agy-link-fresh)"
 printf '# Agents\n' > "$T_L1/AGENTS.md"
+link_into "$T_L1" --dry-run
+assert_contains "linked dry run previews Antigravity discovery" "$LINK6_OUT" "register linked Repo Skills for Antigravity discovery"
+assert_absent "linked dry run creates no discovery manifest" "$T_L1/.agents/skills.json"
 link_into "$T_L1"
 assert_eq "fresh --link exits 0" "0" "$LINK6_RC"
 assert_file "linked install wires .agents/hooks.json" "$T_L1/.agents/hooks.json"
@@ -616,6 +622,7 @@ assert_eq "linked install wires repo-skills-guard" "true" "$(jq 'has("repo-skill
 if [[ -x "$T_L1/.claude/skills/repo/hooks/guard-agy-bridge.sh" ]]; then ok "linked bridge is executable through the link"; else no "linked bridge is executable through the link" "$T_L1"; fi
 assert_contains "linked install adds the AGENTS.md block" "$(cat "$T_L1/AGENTS.md")" "BEGIN REPO-SKILLS"
 assert_contains "linked AGENTS.md block says linked mode" "$(cat "$T_L1/AGENTS.md")" "linked"
+assert_contains "linked AGENTS.md advertises the discoverable Antigravity help" "$(cat "$T_L1/AGENTS.md")" '/repo-help'
 assert_contains "linked install keeps the original AGENTS.md line" "$(cat "$T_L1/AGENTS.md")" "# Agents"
 assert_file "linked install exposes the Claude reference" "$T_L1/.claude/skills/repo/references/shared-guide.md"
 # The Codex link targets the channel's codex-skills parent (the contract's
@@ -626,6 +633,15 @@ assert_file "linked install exposes the Codex reference beside it" "$T_L1/.agent
 link_into "$T_L1"
 assert_eq "re-link exits 0" "0" "$LINK6_RC"
 assert_eq "re-link leaves one AGENTS.md block" "1" "$(grep -c 'BEGIN REPO-SKILLS' "$T_L1/AGENTS.md")"
+clone_visible_files "$T_L1" || exit 1
+discovery_path="$(jq -r '.entries[].path' "$T_L1-clone/.agents/skills.json")"
+assert_eq "re-link leaves one discovery entry for the linked parent" ".agents/skills/repo" "$discovery_path"
+# Antigravity scans each manifest entry's directory one level deep.
+for skill in repo-help repo-handoff; do
+    skill_md="$T_L1-clone/$discovery_path/$skill/SKILL.md"
+    assert_file "linked clone discovers /$skill through the manifest" "$skill_md"
+    assert_contains "discovered /$skill has the expected command name" "$(sed -n '2p' "$skill_md")" "name: $skill"
+done
 
 for mode in copy linked; do
     target="$(new_target "agy-ignored-config-$mode")"
@@ -671,6 +687,9 @@ assert_not_contains "re-link removes the stale pointer" "$(cat "$T_HIDDEN_LINK/A
 T_L2="$(new_target agy-link-optout)"
 mkdir -p "$T_L2/.agents"
 printf '{"mine":{"SessionStart":[{"type":"command","command":"./mine.sh"}]}}\n' > "$T_L2/.agents/hooks.json"
+OTHER_SKILLS='{"entries":[{"path":"tools/skills"}],"exclude":["retired-skill"]}'
+printf '%s\n' "$OTHER_SKILLS" > "$T_L2/.agents/skills.json"
+chmod 0640 "$T_L2/.agents/skills.json"
 HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L2" >/dev/null 2>&1 </dev/null
 assert_eq "copy install wired the guard first" "true" "$(jq 'has("repo-skills-guard")' "$T_L2/.agents/hooks.json")"
 link_into "$T_L2" --no-guard
@@ -679,6 +698,12 @@ assert_eq "--link --no-guard removes repo-skills-guard" "false" "$(jq 'has("repo
 assert_eq "--link --no-guard keeps repo-skills-handoff" "true" "$(jq 'has("repo-skills-handoff")' "$T_L2/.agents/hooks.json")"
 assert_eq "--link --no-guard preserves unrelated entries" "true" "$(jq 'has("mine")' "$T_L2/.agents/hooks.json")"
 assert_eq "linked metadata reports the guard disabled" "disabled" "$(jq -r '.guardHook' "$T_L2/.repo/install-metadata.json")"
+assert_eq "linked discovery preserves consumer entries and other fields" "$OTHER_SKILLS" \
+    "$(jq -c 'del(.entries[1])' "$T_L2/.agents/skills.json")"
+assert_eq "linked discovery preserves the manifest permissions" "640" "$(file_mode "$T_L2/.agents/skills.json")"
+HOME="$FAKE_HOME" bash "$SRC_REFS/uninstall.sh" -y "$T_L2" >/dev/null
+assert_eq "linked uninstall removes only the Repo Skills discovery entry" "$OTHER_SKILLS" \
+    "$(jq -c . "$T_L2/.agents/skills.json")"
 
 install_in_mode() {
     local mode="$1" target="$2"
@@ -706,6 +731,7 @@ for before in copy linked; do
             "$(jq -c . "$T_OPT/.agents/hooks.json")"
         assert_eq "$transition removes the stale pointer and preserves consumer instructions" \
             "# Consumer instructions" "$(cat "$T_OPT/AGENTS.md")"
+        assert_absent "$transition leaves no managed discovery manifest after opting out" "$T_OPT/.agents/skills.json"
     done
 done
 
@@ -778,7 +804,7 @@ linked_preflight() {
     (cd "$T_L1" && bash "$PF_BLOCK")
 }
 LINK_ERR="$SCRATCH/linked-hook.err"
-assert_eq "linked guard dispatches a harmless command as Antigravity JSON" "{}" \
+assert_eq "linked guard dispatches a harmless command as Antigravity JSON" '{"decision":"allow"}' \
     "$(run_linked_hook "$PRE_CMD" "$PRE_PAYLOAD")"
 LINK_START="$(run_linked_hook "$START_CMD" "$START_PAYLOAD")"
 assert_eq "linked SessionStart exits 0" "0" "$?"

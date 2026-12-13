@@ -121,22 +121,22 @@ agents_hooks_skip_symlink() {
 
 # Slurp before selecting the object. A stream of JSON values could otherwise
 # pass a check whose exit status reflects only the last value.
-agents_hooks_read_object() {
+agents_json_read_object() {
   [[ -f "$1" && ! -L "$1" ]] || return 1
   jq -cse 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$1" 2>/dev/null
 }
 
 # Publish the staged file with a same-directory rename. Keep the access
 # mode of an existing configuration, including its group permissions.
-agents_hooks_replace() {
-  local tmp="$1" hooks="$2" mode
-  [[ ! -L "$hooks" ]] || return 1
-  if [[ -e "$hooks" ]]; then
-    [[ -f "$hooks" ]] || return 1
-    mode="$(stat -c '%a' "$hooks" 2>/dev/null || stat -f '%Lp' "$hooks")" || return 1
+agents_json_replace() {
+  local tmp="$1" dest="$2" mode
+  [[ ! -L "$dest" ]] || return 1
+  if [[ -e "$dest" ]]; then
+    [[ -f "$dest" ]] || return 1
+    mode="$(stat -c '%a' "$dest" 2>/dev/null || stat -f '%Lp' "$dest")" || return 1
     chmod "$mode" "$tmp" || return 1
   fi
-  mv -f "$tmp" "$hooks"
+  mv -f "$tmp" "$dest"
 }
 
 agents_hooks_has_owned_entries() {
@@ -144,7 +144,7 @@ agents_hooks_has_owned_entries() {
 }
 
 agents_hooks_only_owned() {
-  agents_hooks_read_object "$1" |
+  agents_json_read_object "$1" |
     jq -e 'length > 0 and (del(.["repo-skills-handoff", "repo-skills-guard"]) == {})' >/dev/null
 }
 

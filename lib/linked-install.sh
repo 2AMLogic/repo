@@ -6,6 +6,54 @@ linked_link_specs() {
   printf '%s\tcodex-skills\n' "$CODEX_SKILL_REL"
 }
 
+# Antigravity's default scan stops at the linked parent. Its manifest scans the
+# children of that parent, so new skills become discoverable on channel updates.
+LINKED_AGENTS_MANIFEST_REL=.agents/skills.json
+
+linked_agents_manifest() {  # <consumer-root> <enable:true|false> [dry-run]
+  local target="$1" enable="$2" dry_run="${3:-false}"
+  local manifest="$target/$LINKED_AGENTS_MANIFEST_REL" current='{}' updated tmp
+  if [[ -e "$manifest" || -L "$manifest" ]]; then
+    if ! current="$(agents_json_read_object "$manifest")"; then
+      warning "Skipping $LINKED_AGENTS_MANIFEST_REL: expected a regular file containing one JSON object"
+      return 1
+    fi
+  elif [[ "$enable" == false ]]; then
+    return 0
+  fi
+  if ! updated="$(jq -ce --arg path "$CODEX_SKILL_REL" --argjson enable "$enable" '
+    select((has("entries") | not) or (.entries | type == "array")) |
+    {path: $path} as $entry |
+    if $enable then
+      if ((.entries // []) | index($entry)) == null then .entries += [$entry] else . end
+    elif ((.entries // []) | index($entry)) != null then
+      .entries -= [$entry] | if .entries == [] then del(.entries) else . end
+    else . end
+  ' <<<"$current")"; then
+    warning "Skipping $LINKED_AGENTS_MANIFEST_REL: entries must be an array"
+    return 1
+  fi
+  [[ "$updated" != "$current" ]] || return 0
+  if [[ "$dry_run" == true ]]; then
+    if [[ "$enable" == true ]]; then
+      echo "  $manifest (register linked Repo Skills for Antigravity discovery)"
+    else
+      echo "  $manifest (remove linked Repo Skills discovery entry)"
+    fi
+    return 0
+  fi
+  if [[ "$updated" == '{}' ]]; then
+    rm -f -- "$manifest" || return 1
+  elif ! tmp="$(mktemp "$target/.agents/.skills.XXXXXX")"; then
+    warning "Could not stage an update to $manifest"
+    return 1
+  elif ! jq . <<<"$updated" >"$tmp" || ! agents_json_replace "$tmp" "$manifest"; then
+    rm -f -- "$tmp"
+    warning "Failed to update $manifest — left unchanged"
+    return 1
+  fi
+}
+
 # When a linked uninstall leaves real directories at copy-install paths, keep
 # its removal policy after the links and install metadata are gone. Otherwise
 # the next invocation cannot distinguish those directories from a copy install.

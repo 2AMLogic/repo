@@ -47,18 +47,27 @@ if [[ "$EVENT" == "PreToolUse" ]] || [[ -z "$EVENT" && -n "$TOOL_NAME" ]]; then
     printf '{}\n'
     exit 0
   fi
-  CMD="$(printf '%s' "$INPUT" | jq -r '.toolCall.args.CommandLine // .tool_call.args.CommandLine // empty' 2>/dev/null)" || CMD=""
+  CMD="$(printf '%s' "$INPUT" | jq -rs '
+    select(length == 1) | .[0] |
+    (.toolCall.args.CommandLine // .tool_call.args.CommandLine) | strings
+  ' 2>/dev/null)" || CMD=""
   if [[ -z "$CMD" || ! -x "$SCRIPT_DIR/guard-destructive.sh" ]]; then
     printf '{}\n'
     exit 0
   fi
-  GUARD_OUT="$(jq -cn --arg cwd "$CWD" --arg cmd "$CMD" \
+  if ! GUARD_OUT="$(jq -cn --arg cwd "$CWD" --arg cmd "$CMD" \
     '{cwd:$cwd, hook_event_name:"PreToolUse", tool_name:"Bash", tool_input:{command:$cmd}}' \
-    | "$SCRIPT_DIR/guard-destructive.sh" 2>/dev/null)" || GUARD_OUT=""
+    | "$SCRIPT_DIR/guard-destructive.sh" 2>/dev/null)"; then
+    printf '{}\n'
+    exit 0
+  fi
   DECISION="$(printf '%s' "$GUARD_OUT" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)" || DECISION=""
   if [[ "$DECISION" == "deny" || "$DECISION" == "ask" ]]; then
     REASON="$(printf '%s' "$GUARD_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)" || REASON=""
     jq -cn --arg d "$DECISION" --arg r "$REASON" '{decision:$d, reason:$r}'
+  elif [[ -z "$GUARD_OUT" ]]; then
+    # The Claude guard signals allow with a successful exit and no output.
+    printf '{"decision":"allow"}\n'
   else
     printf '{}\n'
   fi
