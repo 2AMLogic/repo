@@ -33,7 +33,7 @@ TESTS_DIR="$SCRIPT_DIR"
 source "$SCRIPT_DIR/lib/assert.sh"
 source "$SCRIPT_DIR/lib/git-fixture.sh"
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 TRAILER='Loom-Story: rjwalters/repo#4242'
