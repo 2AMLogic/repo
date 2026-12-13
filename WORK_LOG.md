@@ -13,6 +13,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-12
 
+- **Issue #1251** (closed): guard: Bash 3.2 heredoc masking at a command-substitution boundary
+- **Issue #985** (closed): guard: force-op scan does not see git inside compound commands (case arms, loops, subshells, function bodies, command substitutions)
+- **Issue #1324** (closed): Refresh generated .loom surfaces from Loom v0.20.108
+- **PR #1329**: chore: refresh generated .loom surfaces from Loom v0.20.108
 - **PR #1322**: fix(guard): track relative writes by shell execution directory
 - **PR #1338**: test: clear CDPATH in BASH_SOURCE lookups and widen dirname lint
 - **Issue #1302** (closed): Fix CDPATH-sensitive BASH_SOURCE lookups in the shell test runner and suites
