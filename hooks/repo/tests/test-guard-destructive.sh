@@ -12696,9 +12696,10 @@ _wtc1189_parse_check() {
     local desc="$1" input="$2" want_out="$3" want_ambiguous="$4"
     local result rc=0 ok=0
     result=$(strip_shell_comments "$input") || rc=$?
-    [[ "$rc" == 0 && "$result" == *$'\n'* && "${result#*$'\n'}" == "$want_out$want_ambiguous" ]] || ok=1
+    local LC_ALL=C
+    [[ "$rc" == 0 && "$result" == "${#want_out}"$'\n'"$want_out"*"$want_ambiguous" ]] || ok=1
     gi_assert "#1189 parser: $desc" "$ok" \
-        "Expected [$want_out] followed by $want_ambiguous, got status $rc and [$result]"
+        "Expected command [$want_out] and ambiguity $want_ambiguous, got status $rc and [$result]"
 }
 
 # The hook must retain the full input on scanner failure, even if awk wrote
@@ -12862,6 +12863,20 @@ _wtc1189_guard_check '#1189: ambiguous possible write denies with ambiguity diag
     deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
 _wtc1189_guard_check '#1189: read-only control with ambiguous syntax allows' \
     'echo "unclosed # text' allow
+# Inject a scanner failure with harmless input. The retained text matches the
+# possible-write classifier even though it has no ordinary write-target trigger.
+cat > "$WTC1189_MAIN/comment-scan-error.bash" <<'EOF'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" strip_shell_comments "* ]]; then return 2; fi
+    command awk "$@"
+}
+EOF
+BASH_ENV="$WTC1189_MAIN/comment-scan-error.bash" _wtc1189_guard_check \
+    '#1189: ambiguity independently enters write confinement' \
+    ': # chmod' deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
+BASH_ENV="$WTC1189_MAIN/comment-scan-error.bash" _wtc1189_guard_check \
+    '#1189: a resolved target takes precedence over scanner ambiguity' \
+    "touch $WTC1189_MAIN/z # note" deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
 _wtc1189_guard_check '#1189: quoted >( search text allows' \
     'grep -F ">(" README.md # note' allow
 _wtc1189_guard_check '#1189: quoted <( search text allows' \
@@ -12899,6 +12914,16 @@ _wtc1189_read_only 'a later conditional has its own closing brackets' \
     '[[ -n ready ]];' "editor's note for sed" $'\n[[ -n done ]]'
 _wtc1189_read_only 'unmatched opening bracket is a plain argument' \
     'printf %s ready[;' "editor's note for sed"
+_wtc1189_read_only 'double bracket search argument is literal' \
+    'grep -F [[ README.md;' "author's note for sed"
+_wtc1189_read_only 'double bracket after a quoted separator is still an argument' \
+    'printf "%s;" [[ value;' "author's note for sed"
+_wtc1189_read_only 'conditional after a logical operator and a reserved word' \
+    'pwd && if [[ ready =~ ready|#tag ]]; then :; fi;' "author's note for sed"
+_wtc1189_read_only 'conditional in a function body' \
+    'function check { [[ ready =~ ready|#tag ]]; };' "author's note for sed"
+_wtc1189_parse_check 'a redirection operand cannot open a conditional' \
+    "printf ready >| [[ ;# author's note" "printf ready >| [[ ;" 0
 _wtc1189_read_only 'closing parentheses in a comment after an extended glob' \
     'printf %s @(ready|@(done|#tag));' "editor's note for sed (optional)"
 _wtc1189_read_only 'closing subshell parenthesis starts a comment boundary' \
@@ -12923,14 +12948,25 @@ for _wtc1189_text in ready '>' sed; do
         "$_wtc1189_command" "$_wtc1189_command" 1
     _wtc1189_guard_check "#1189: literal [$_wtc1189_text] before ambiguous heredoc allows" \
         "$_wtc1189_command" allow
+    _wtc1189_guard_check "#1189: literal [$_wtc1189_text] in a later command allows" \
+        "pwd; $_wtc1189_command" allow
 done
+
+_wtc1189_guard_check '#1189: literal printer between logical operators allows' \
+    "pwd && printf '%s' 'sed' || $_wtc1189_ambiguous_heredoc" allow
 
 _wtc1189_ok=0
 prepare_comment_scan "printf '%s' 'révision >'; $_wtc1189_ambiguous_heredoc"
-[[ "$COMMAND_COMMENT_WRITE_SCAN" == " $_wtc1189_ambiguous_heredoc" ]] || _wtc1189_ok=1
-gi_assert '#1189 caller: classified prefix length counts UTF-8 bytes' "$_wtc1189_ok"
+[[ "$COMMAND_COMMENT_WRITE_SCAN" == "; $_wtc1189_ambiguous_heredoc" ]] || _wtc1189_ok=1
+gi_assert '#1189 caller: literal printer with UTF-8 data is omitted from the write scan' "$_wtc1189_ok"
 
-for _wtc1189_prefix in 'printf -v label "%s" ready;' 'printf "%n" label;' 'printf "%s" "$label";'; do
+_wtc1189_ok=0
+prepare_comment_scan "pwd; printf %s 'sed'; cat README.md; echo '>'; $_wtc1189_ambiguous_heredoc"
+[[ "$COMMAND_COMMENT_WRITE_SCAN" == "pwd;; cat README.md;; $_wtc1189_ambiguous_heredoc" ]] || _wtc1189_ok=1
+gi_assert '#1189 caller: keeps commands between literal printers and the unclassified suffix' "$_wtc1189_ok"
+
+for _wtc1189_prefix in 'printf -v label "%s" ready;' 'printf "%n" label;' 'printf "%s" "$label";' \
+    'pwd; printf "%s" "sed" | cat;'; do
     _wtc1189_command="$_wtc1189_prefix $_wtc1189_ambiguous_heredoc"
     _wtc1189_ok=0
     prepare_comment_scan "$_wtc1189_command"

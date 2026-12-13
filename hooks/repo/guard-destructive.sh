@@ -6795,21 +6795,21 @@ strip_shell_comments() {
             }
             return pos
         }
-        # Only skip completed, standalone echo or printf %s commands with
-        # literal arguments. Other printf formats and options can assign variables.
-        function literal_print_prefix(s,    literal, format, printer, bytes) {
-            literal = "(" sq "[^" sq "\n]*" sq "|\"[^\"\\\\$`\n]*\"|[[:alnum:]_./:%+-]+)"
-            format = "(" sq "%s" sq "|\"%s\"|%s)"
-            printer = "^[ \t\n]*(echo|printf[ \t]+" format ")([ \t]+" literal ")*[ \t]*[;\n]"
-            while (match(s, printer)) {
-                bytes += RLENGTH
-                s = substr(s, RLENGTH + 1)
-            }
-            return bytes + 0
+        function conditional_position(prefix) {
+            gsub(/\\\n/, "", prefix)
+            return prefix ~ conditional_prefix
         }
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
+            # Reserved words that introduce a command without a control operator.
+            introducer = "if|then|elif|else|while|until|do|!|[{]|time([ \t]+-p([ \t]+--)?)?"
+            name = "[A-Za-z_][A-Za-z_0-9]*"
+            conditional_prefix = "^[ \t]*((" introducer "|function[ \t]+" name "|coproc([ \t]+" name ")?)[ \t]+)*$"
+            literal = "(" sq "[^" sq "\n]*" sq "|\"[^\"\\\\$`\n]*\"|[[:alnum:]_./:%+-]+)"
+            format = "(" sq "%s" sq "|\"%s\"|%s)"
+            printer = "^[ \t]*(echo|printf[ \t]+" format ")([ \t]+" literal ")*[ \t]*$"
+            command_start = keep_from = 1
             n = length(buf)
             quote = ""
             boundary = 1
@@ -6896,7 +6896,9 @@ strip_shell_comments() {
                 # A conditional owns its operators through its closing token.
                 # A closing token can also be the operand of a pattern comparison.
                 next_ch = substr(buf, i + 2, 1)
-                if (!glob_depth && boundary && two == "[[" && next_ch ~ /[ \t\n]/) {
+                if (!conditional && !glob_depth && boundary && two == "[[" &&
+                    (next_ch == "" || next_ch ~ /[ \t\n;&|()<>]/) &&
+                    conditional_position(substr(out, command_start))) {
                     conditional = 1
                     out = out two
                     i++
@@ -6934,6 +6936,23 @@ strip_shell_comments() {
                         break
                     }
                 }
+                # These redirections contain a byte that can also separate commands.
+                if (!conditional && (two == ">&" || two == "<&" || two == ">|" || two == "&>")) {
+                    out = out two
+                    i++
+                    boundary = 1
+                    continue
+                }
+                if (!conditional && c ~ /[;&|()\n]/) {
+                    # Omit only a complete literal printer from the possible-write
+                    # scan. Keep commands on both sides, including the separator.
+                    # Piped output, expansions and other printf formats stay intact.
+                    if ((c ~ /[;&\n]/ || two == "||") && substr(out, command_start) ~ printer) {
+                        evidence = evidence substr(out, keep_from, command_start - keep_from)
+                        keep_from = length(out) + 1
+                    }
+                    command_start = length(out) + 2
+                }
                 out = out c
                 boundary = (c ~ /[ \t\n]/ || (!conditional && c ~ /[;&|()]/))
                 if (c == "\n" && count) {
@@ -6943,32 +6962,37 @@ strip_shell_comments() {
                         break
                     }
                     out = out substr(buf, i + 1, end_i - i)
+                    command_start = length(out) + 1
                     i = end_i
                     count = 0
                 }
             }
             ambiguous = (i <= n || quote != "" || count || conditional || glob_depth)
-            # Only the classified prefix can establish a standalone printer.
-            # Keep the full text for every other consumer. The completion bit
-            # protects trailing newlines in the shell capture.
-            prefix_bytes = ambiguous ? literal_print_prefix(out) : 0
-            printf "%d\n%s%s%d", prefix_bytes, out, substr(buf, i), ambiguous
+            out = out substr(buf, i)
+            # Frame the full command by byte length. Only an ambiguous scan
+            # needs the second copy. The final bit preserves trailing newlines.
+            printf "%d\n%s%s%d", length(out), out, (ambiguous ? evidence substr(out, keep_from) : ""), ambiguous
         }'
 }
 
 prepare_comment_scan() {
-    local result prefix_bytes
+    local result command_bytes
     COMMAND_NO_COMMENT="$1"
     COMMAND_COMMENT_WRITE_SCAN="$1"
     COMMAND_COMMENT_AMBIGUOUS=0
     [[ "$1" == *"#"* ]] || return 0
     if result=$(strip_shell_comments "$1") && [[ "$result" == *$'\n'*[01] ]] &&
-        prefix_bytes=${result%%$'\n'*} && [[ "$prefix_bytes" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        command_bytes=${result%%$'\n'*} && [[ "$command_bytes" =~ ^(0|[1-9][0-9]*)$ ]]; then
         COMMAND_COMMENT_AMBIGUOUS=${result: -1}
         result=${result#*$'\n'}
-        COMMAND_NO_COMMENT=${result%?}
+        result=${result%?}
         local LC_ALL=C
-        COMMAND_COMMENT_WRITE_SCAN=${COMMAND_NO_COMMENT:prefix_bytes}
+        COMMAND_NO_COMMENT=${result:0:command_bytes}
+        if (( COMMAND_COMMENT_AMBIGUOUS )); then
+            COMMAND_COMMENT_WRITE_SCAN=${result:command_bytes}
+        else
+            COMMAND_COMMENT_WRITE_SCAN=$COMMAND_NO_COMMENT
+        fi
     else
         COMMAND_COMMENT_AMBIGUOUS=1
     fi
@@ -14242,7 +14266,8 @@ _wt_dist_scratch_path() {
 }
 
 if worktree_isolation_guard_enabled && \
-   { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
+   { [[ "$COMMAND_COMMENT_AMBIGUOUS" -eq 1 ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
