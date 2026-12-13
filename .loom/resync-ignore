@@ -131,7 +131,7 @@ hooks/guard-destructive-generic.sh
 #
 # COST OF THIS PIN, STATED PLAINLY
 #
-# These four files are now repo-owned: `resync-installed.sh` and the
+# These six files are now repo-owned: `resync-installed.sh` and the
 # installer's clean sweep will never refresh them from upstream again, so
 # upstream fixes to the contamination backstop and to the builder role prompts
 # stop arriving here automatically.
@@ -152,22 +152,20 @@ hooks/guard-destructive-generic.sh
 #     "If it exits 3" guidance.
 #  4. Preserve the working protocol link in `roles/builder.md`'s "Terminal Probe
 #     Protocol" section (repo#1330). The v0.20.108 resync removed
-#     `roles/probe-protocol.md`, so this repo's copy points at
-#     `../../.agents/skills/loom-probe-protocol/SKILL.md` instead. Before
+#     `roles/probe-protocol.md`, so both Builder copies use the repository-root
+#     link `/.agents/skills/loom-probe-protocol/SKILL.md`. Before
 #     deleting this stanza, confirm the upstream `builder.md` links to a
 #     destination that exists; if it still names `probe-protocol.md`, carry
 #     the re-pointed link upstream too, or the resync reintroduces a dangling
 #     link.
 # Once those merge and a `chore: resync installed Loom surfaces` commit lands
-# copies carrying the fix, DELETE this stanza and let the four files resync
+# copies carrying the fix, DELETE this stanza and let the six files resync
 # normally again.
 scripts/check-main-clean.sh
 scripts/tests/test-check-main-clean-linked-worktree.sh
 roles/builder.md
 roles/builder-worktree.md
-# The tracked Claude command copies of the two pinned role files (#1352). They
-# carry the same text as the pinned roles above, with one difference: the
-# probe-protocol link in commands/loom/builder.md has one more `../` because
-# the file sits one directory deeper. Delete these two lines with the stanza.
+# Keep these Claude commands byte-identical to the pinned roles above (#1352).
+# Retire the command and role pins together.
 commands/loom/builder.md
 commands/loom/builder-worktree.md

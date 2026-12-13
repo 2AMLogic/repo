@@ -9,10 +9,12 @@ __pycache__/
 # The exception is .claude/commands/loom/: a Claude-runtime Loom step resolves
 # `/loom:<role>` from this checkout, so the role commands are tracked like in
 # every other fleet repo and kept current by the Loom resync (#1352).
-.claude/*
-!.claude/commands/
-.claude/commands/*
-!.claude/commands/loom/
+.claude/
+!/.claude/
+/.claude/*
+!/.claude/commands/
+/.claude/commands/*
+!/.claude/commands/loom/
 
 # Per-repo local environment config (may hold secrets; never commit)
 .env
