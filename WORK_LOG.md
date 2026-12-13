@@ -11,6 +11,14 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-13
+
+- **Issue #911** (closed): Vendored guard copies still resolve the main-checkout root through a CDPATH-sensitive cd (re-vendor after #907)
+- **Issue #1325** (closed): Port checkout-root resolution fix into the pinned Loom guard
+- **PR #1344**: fix: clear CDPATH in pinned generic guard root lookups
+- **Issue #1349** (closed): followups & update-tools: fall back to Loom's tracked loom_source_remote URL when .loom/loom-source-path is stale
+- **PR #1351**: fix: resolve Loom's GitHub remote when its local clone is missing
+
 ### 2026-12-12
 
 - **Issue #1251** (closed): guard: Bash 3.2 heredoc masking at a command-substitution boundary
