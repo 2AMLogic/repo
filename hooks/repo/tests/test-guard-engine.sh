@@ -43,7 +43,15 @@ unset REPO_GUARD_ENGINE REPO_GUARD_BIN REPO_GUARD_BIN_TIMEOUT REPO_LOOM_GUARD_RE
       REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE \
       LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKSPACE
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+if ! SCRATCH_RAW="$(mktemp -d)" || [[ -z "$SCRATCH_RAW" || ! -d "$SCRATCH_RAW" ]]; then
+    echo "FATAL: failed to allocate scratch directory (mktemp -d)" >&2
+    exit 1
+fi
+if ! SCRATCH="$(CDPATH='' cd -- "$SCRATCH_RAW" && pwd -P)" || [[ -z "$SCRATCH" ]]; then
+    rm -rf -- "$SCRATCH_RAW" 2>/dev/null || true
+    echo "FATAL: failed to canonicalize scratch directory: $SCRATCH_RAW" >&2
+    exit 1
+fi
 trap 'rm -rf "$SCRATCH"' EXIT
 
 # A command the bash guard asks about (force op, forceScope default "all").
