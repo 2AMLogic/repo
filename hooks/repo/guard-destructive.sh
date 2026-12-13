@@ -6583,7 +6583,9 @@ done
 strip_shell_comments() {
     # Shell delimiters are ASCII. Use the C locale so macOS awk can compare
     # individual UTF-8 bytes and copy them through unchanged.
-    printf '%s' "$1" | LC_ALL=C awk '
+    # Awk consumes the last record separator. Supply one so that a final
+    # blank heredoc terminator in the command survives buffer reconstruction.
+    printf '%s\n' "$1" | LC_ALL=C awk '
         function scan_balanced(s, pos, open_ch, close_ch,    n, i, depth, q, c, two) {
             n = length(s)
             depth = 1
@@ -6639,23 +6641,32 @@ strip_shell_comments() {
             }
             return 0
         }
-        function parse_heredoc_delim(s, pos,    n, i, c, q, delim) {
+        function parse_heredoc_delim(s, pos,    n, i, c, nc, q, delim) {
             n = length(s)
+            while (pos <= n) {
+                if (substr(s, pos, 2) == "\\\n") pos += 2
+                else if (substr(s, pos, 1) ~ /[ \t]/) pos++
+                else break
+            }
             i = pos
-            while (i <= n && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
-            if (i > n) return 0
+            if (i > n || substr(s, i, 1) == "#") return 0
             q = ""
             delim = ""
             while (i <= n) {
                 c = substr(s, i, 1)
                 if (q == "" && c ~ /[ \t\n;|&<>()]/) break
                 if (q != sq && c == "\\") {
-                    if (i + 1 <= n) {
-                        delim = delim substr(s, i + 1, 1)
+                    if (i == n) return 0
+                    nc = substr(s, i + 1, 1)
+                    if (nc == "\n") {
                         i += 2
                         continue
                     }
-                    return 0
+                    # In double quotes, backslash is literal before ordinary bytes.
+                    if (q == "\"" && nc !~ /[\\"$`]/) delim = delim c
+                    delim = delim nc
+                    i += 2
+                    continue
                 }
                 if (q != "") {
                     if (c == q) { q = ""; i++; continue }
@@ -6671,7 +6682,7 @@ strip_shell_comments() {
                 delim = delim c
                 i++
             }
-            if (q != "" || delim == "") return 0
+            if (q != "" || i == pos) return 0
             hd_parsed_delim = delim
             return i - 1
         }
@@ -6710,7 +6721,7 @@ strip_shell_comments() {
                     continue
                 }
                 two = substr(buf, i, 2)
-                if (quote != sq && (two == "$(" || two == "<(" || two == ">(")) {
+                if ((quote != sq && two == "$(") || (quote == "" && (two == "<(" || two == ">("))) {
                     end_i = scan_balanced(buf, i + 2, "(", ")")
                     if (end_i == 0) {
                         ambiguous = 1
@@ -6734,7 +6745,13 @@ strip_shell_comments() {
                     boundary = 0
                     continue
                 }
-                if (quote == "" && two == "<<" && substr(buf, i, 3) != "<<<") {
+                if (quote == "" && substr(buf, i, 3) == "<<<") {
+                    out = out "<<<"
+                    i += 2
+                    boundary = 1
+                    continue
+                }
+                if (quote == "" && two == "<<") {
                     strip_tabs = 0
                     dpos = i + 2
                     if (substr(buf, dpos, 1) == "-") {
@@ -14961,7 +14978,7 @@ if worktree_isolation_guard_enabled && \
         printf '%s' "$_cmd" | grep -qE '(^|[^[:alnum:]_])(cp|mv|tee|sed|mkdir|touch|ln|install|dd|truncate|patch|chmod|chown|rm|tar|unzip|python|python3|perl|ruby|node)([^[:alnum:]_]|$)'
     }
 
-    if [[ "${COMMAND_COMMENT_AMBIGUOUS:-0}" -eq 1 ]] && _wt_isolation_in_play && _wt_command_has_possible_write "$COMMAND"; then
+    if [[ "${COMMAND_COMMENT_AMBIGUOUS:-0}" -eq 1 ]] && _wt_isolation_in_play && _wt_command_has_possible_write "$COMMAND_NO_COMMENT"; then
         deny "BLOCKED: comment parsing could not classify the full command unambiguously, leaving a possible write whose target cannot be confirmed inside the permitted worktree, and a Loom-managed worktree exists in this repository ('${_WT_MAIN_ROOT}'). Write confinement fails closed on ambiguous comment/syntax boundaries (#1189). Simplify or properly terminate the shell syntax, or run the command without trailing comments. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-ambiguous-comment" "$(_wt_confinement_context "")"
     fi
 fi

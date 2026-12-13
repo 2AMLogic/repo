@@ -12694,8 +12694,11 @@ eval "$(sed -n '/^strip_shell_comments() {/,/^}/p' "$GUARD")"
 
 _wtc1189_parse_check() {
     local desc="$1" input="$2" want_out="$3" want_rc="$4"
-    local got_out got_rc=0
-    got_out=$(strip_shell_comments "$input") || got_rc=$?
+    # Retain final newlines through command substitution for empty delimiters.
+    local result got_out got_rc
+    result=$(strip_shell_comments "$input" && printf '|0' || printf '|%d' "$?")
+    got_out=${result%|*}
+    got_rc=${result##*|}
     local ok=0
     [[ "$got_out" == "$want_out" && "$got_rc" -eq "$want_rc" ]] || ok=1
     gi_assert "#1189 parser: $desc" "$ok" "Expected rc=$want_rc out=[$want_out], got rc=$got_rc out=[$got_out]"
@@ -12715,6 +12718,16 @@ _wtc1189_parse_check 'balanced process substitution <( preserves body and strips
     'cat <(echo "x#y") # "c"' 'cat <(echo "x#y") ' 0
 _wtc1189_parse_check 'balanced process substitution >( preserves body and strips outer comment' \
     'echo hi >(cat) # "c"' 'echo hi >(cat) ' 0
+_wtc1189_parse_check 'double-quoted >( is search text' \
+    'grep -F ">(" README.md # note' 'grep -F ">(" README.md ' 0
+_wtc1189_parse_check 'double-quoted <( is search text' \
+    'grep -F "<(" README.md # note' 'grep -F "<(" README.md ' 0
+_wtc1189_parse_check 'command substitution is still active inside double quotes' \
+    'echo "$(printf hi" # note' 'echo "$(printf hi" # note' 2
+_wtc1189_parse_check 'here-string operator and data precede an outer comment' \
+    'cat <<< status # touch' 'cat <<< status ' 0
+_wtc1189_parse_check 'attached here-string data is preserved' \
+    'cat <<<"touch # data" # note' 'cat <<<"touch # data" ' 0
 _wtc1189_parse_check 'balanced parameter expansion ${ preserves body and strips outer comment' \
     'echo ${x#prefix} # "c"' 'echo ${x#prefix} ' 0
 _wtc1189_parse_check 'balanced backticks preserve body and strip outer comment' \
@@ -12725,6 +12738,23 @@ _wtc1189_parse_check 'heredoc preserves body hash and strips outer comments' \
 _wtc1189_parse_check 'tab-stripped heredoc preserves body and strips trailing comment' \
     $'cat <<-EOF\n\t# body hash\n\tEOF\necho done # "c"' \
     $'cat <<-EOF\n\t# body hash\n\tEOF\necho done ' 0
+_wtc1189_parse_check 'quoted empty heredoc delimiter matches a blank line' \
+    "cat <<''"$'\n# body\n\necho done # note' "cat <<''"$'\n# body\n\necho done ' 0
+_wtc1189_parse_check 'quoted empty delimiter on the final blank line' \
+    $'cat <<""\n\n' $'cat <<""\n\n' 0
+_wtc1189_parse_check 'missing heredoc delimiter stays ambiguous' \
+    $'cat << \n\necho done # note' $'cat << \n\necho done # note' 2
+_wtc1189_parse_check 'a comment cannot supply a missing delimiter' \
+    $'cat << # note\n#\necho done # note' $'cat << # note\n#\necho done # note' 2
+_wtc1189_parse_check 'double-quoted heredoc delimiter retains an ordinary backslash' \
+    $'cat <<"A\\B"\n# body\nA\\B\necho done # note' \
+    $'cat <<"A\\B"\n# body\nA\\B\necho done ' 0
+_wtc1189_parse_check 'double-quoted heredoc delimiter removes a special backslash' \
+    $'cat <<"A\\$B"\n# body\nA$B\necho done # note' \
+    $'cat <<"A\\$B"\n# body\nA$B\necho done ' 0
+_wtc1189_parse_check 'continued delimiter drops the backslash-newline pair' \
+    $'cat <<\\\n "A\\\nB"\n# body\nAB\necho done # note' \
+    $'cat <<\\\n "A\\\nB"\n# body\nAB\necho done ' 0
 _wtc1189_parse_check 'unterminated command substitution signals ambiguity' \
     'echo $(printf hi # "c"' 'echo $(printf hi # "c"' 2
 _wtc1189_parse_check 'unterminated parameter expansion signals ambiguity' \
@@ -12740,22 +12770,22 @@ WTC1189_MAIN_PHYS="$(cd "$WTC1189_MAIN" && pwd -P)"
 _wtc1189_guard_check() {
     local desc="$1" cmd="$2" want="$3" want_tag="${4:-}" want_substr="${5:-}"
     TOTAL=$((TOTAL + 1))
-    local logdir log out decision reason tag
+    local logdir log out decision reason tag guard_rc=0
     logdir=$(mktemp -d 2>/dev/null)
     log="$logdir/decisions.log"
     out=$(make_input "$cmd" "$WTC1189_WT" | \
-        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || guard_rc=$?
     decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
     reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
     tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
     rm -rf "$logdir"
     if [[ "$want" == "allow" ]]; then
-        if [[ -z "$decision" ]]; then
+        if [[ "$guard_rc" -eq 0 && -z "$decision" ]]; then
             PASS=$((PASS + 1))
             echo -e "  ${GREEN}PASS${NC}: $desc"
         else
             FAIL=$((FAIL + 1))
-            echo -e "  ${RED}FAIL${NC}: $desc (expected allow, got $decision / tag '$tag' / $reason)"
+            echo -e "  ${RED}FAIL${NC}: $desc (expected allow, got exit $guard_rc / $decision / tag '$tag' / $reason)"
         fi
         return 0
     fi
@@ -12793,6 +12823,16 @@ _wtc1189_guard_check '#1189: ambiguous possible write denies with ambiguity diag
     deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
 _wtc1189_guard_check '#1189: read-only control with ambiguous syntax allows' \
     'echo "unclosed # text' allow
+_wtc1189_guard_check '#1189: quoted >( search text allows' \
+    'grep -F ">(" README.md # note' allow
+_wtc1189_guard_check '#1189: quoted <( search text allows' \
+    'grep -F "<(" README.md # note' allow
+_wtc1189_guard_check '#1189: write verb in a comment after a here-string allows' \
+    'cat <<< status # touch' allow
+_wtc1189_guard_check '#1189: write verb in here-string data allows' \
+    'cat <<< touch # note' allow
+_wtc1189_guard_check '#1189: a confirmed comment before ambiguous syntax is inert' \
+    $'cat README.md # touch\necho "unclosed' allow
 
 git -C "$WTC1189_MAIN" worktree remove --force "$WTC1189_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1189_MAIN" && "$WTC1189_MAIN" != "/" && -d "$WTC1189_MAIN" ]]; then
