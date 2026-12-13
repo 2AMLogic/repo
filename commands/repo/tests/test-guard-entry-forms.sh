@@ -18,7 +18,7 @@ source "$SCRIPT_DIR/lib/assert.sh"
 source "$SCRIPT_DIR/lib/git-fixture.sh"
 git_fixture_scrub_env
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 FAKE_HOME="$SCRATCH/home"; mkdir -p "$FAKE_HOME"
 

@@ -118,15 +118,7 @@ the pipe (a control, a quoted string) carries the marker \`# loom:pipe-grep-ok\`
 # count_lines <text> -> how many non-empty lines the text has.
 count_lines() { printf '%s\n' "$1" | sed '/^$/d' | wc -l | tr -d ' '; }
 
-if ! SCRATCH_RAW="$(mktemp -d)" || [[ -z "$SCRATCH_RAW" || ! -d "$SCRATCH_RAW" ]]; then
-    echo "FATAL: failed to allocate scratch directory (mktemp -d)" >&2
-    exit 1
-fi
-if ! SCRATCH="$(CDPATH='' cd -- "$SCRATCH_RAW" && pwd -P)" || [[ -z "$SCRATCH" ]]; then
-    rm -rf -- "$SCRATCH_RAW" 2>/dev/null || true
-    echo "FATAL: failed to canonicalize scratch directory: $SCRATCH_RAW" >&2
-    exit 1
-fi
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 echo "no-pipe-grep-q lint test suite"
