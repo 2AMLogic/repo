@@ -11859,7 +11859,9 @@ extract_write_targets() {
     # guard's separate, older qsplit() copy — the two must not both define a
     # `qsplit()` under the same awk source variable, and this file's version
     # is the more advanced of the two (rjwalters/repo#188).
-    local write_scan="$1" write_awk
+    local write_scan="$1" write_awk mentions_ifs=0
+    # Data masking can hide a builtin operand, including the name in printf -v.
+    [[ "$COMMAND_NO_COMMENT" == *IFS* ]] && mentions_ifs=1
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
     fi
@@ -12536,6 +12538,9 @@ extract_write_targets() {
             if (CMDW_UNKNOWN || format ~ /^[-~]/) return 0
             return format ~ /^([^%\\]|\\[abefnrtv\\]|%%|%[-+ #0-9.]*[bcsqdiouxXfFeEgGaA])*$/
         }
+        return binding_preserving_command(command)
+    }
+    function binding_preserving_command(command) {
         return command ~ /^(:|echo|pwd|true|false|cp|mv|ln|mkdir|touch|tee|sed|install|cat)$/
     }
     function queue_function(id, cwd, level, env_prefix,   call) {
@@ -12728,6 +12733,9 @@ extract_write_targets() {
     }
     function format_arg(val,   pre, rest) {
         if (val == "") return SQ SQ
+        # A numeric expansion is an operand even when a redirection follows.
+        # Preserve that distinction for the next shell_lex() pass.
+        if (val ~ /^[0-9]+$/) return sq_quote(val)
         if (val ~ /^[A-Za-z0-9_\/.:@%+-]+$/) return val
         if (match(val, /^(--[A-Za-z0-9_-]+=|-[A-Za-z0-9-]+)/)) {
             pre = substr(val, 1, RLENGTH)
@@ -12775,11 +12783,53 @@ extract_write_targets() {
         }
         return 0
     }
+    # If the input mentions IFS, prove the commands preserve it. Follow the
+    # definitions already identified by write_scopes(). A literal operand
+    # can contain even "IFS=...", while an assignment or read can bind IFS.
+    function commands_preserve_ifs(s, functions, in_body,   words, kinds, n, i, w, value, at_cmd, id) {
+        if (s ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return 0
+        if (!in_body) split("", functions)
+        split("", words)
+        split("", kinds)
+        n = shell_lex(s, words, kinds, 1)
+        at_cmd = 1
+        for (i = 1; i <= n; i++) {
+            w = words[i]
+            if (substr(w, 1, 1) == "#") return 0
+            if (kinds[i] == "s") {
+                if (w != ";" && w != "\n") return 0
+                at_cmd = 1
+            } else if (kinds[i] == "r") {
+                if (w ~ /^<</ || kinds[++i] != "w") return 0
+                cmdword_static(words[i])
+                if (CMDW_UNKNOWN) return 0
+            } else if (at_cmd && substr(w, 1, 2) == MK "D") {
+                id = substr(w, 3) + 0
+                if (in_body || !(id in f_text) || !commands_preserve_ifs(f_text[id], functions, 1)) return 0
+                functions[f_name[id]] = 1
+            } else if (at_cmd && w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                if (w ~ /^IFS=/) return 0
+                cmdword_static(w)
+                if (CMDW_UNKNOWN) return 0
+            } else if (at_cmd) {
+                value = cmdword_static(w)
+                if (CMDW_UNKNOWN || (!(value in functions) && !binding_preserving_command(value))) return 0
+                at_cmd = 0
+            } else {
+                # Simple parameter reads do not assign. Leave computed
+                # words, including assignment expansions, uncertain.
+                gsub(/\$([1-9@*]|[A-Za-z_][A-Za-z0-9_]*)|\$\{([0-9]+|[@*]|[A-Za-z_][A-Za-z0-9_]*)\}/, "x", w)
+                cmdword_static(w)
+                if (CMDW_UNKNOWN) return 0
+            }
+        }
+        return 1
+    }
     function substitute_call_args(body, args, argc, env_prefix,
                                   ifs_ok, C, n, i, c, dep, kind, qs, par, inq, out, comment, at_ws, wa, rest, k, all_uq, param_len) {
         if (argc < 0 || index(body, "$") == 0) return body
         if (!body_allows_arg_subst(body)) return body
-        ifs_ok = (!env_prefix && index(buf, "IFS") == 0)
+        ifs_ok = (!env_prefix && default_ifs)
         all_uq = (argc >= 1 && ifs_ok)
         if (all_uq) {
             for (k = 1; k <= argc; k++) {
@@ -13218,6 +13268,7 @@ extract_write_targets() {
         saved_carry = FL_CARRY
         saved_opaque = FL_OPQ
         text = write_scopes(text)
+        if (level == 0) default_ifs = (!mentions_ifs || commands_preserve_ifs(text))
         curcwd = cwd
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
         first_head = prepare_write_buffer(text, views, seg_ps)
@@ -13861,7 +13912,7 @@ extract_write_targets() {
         rm -f "$write_prog"
         return 1
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -f "$write_prog" || write_rc=$?
+    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" -v mentions_ifs="$mentions_ifs" -f "$write_prog" || write_rc=$?
     rm -f "$write_prog"
     return "$write_rc"
 }

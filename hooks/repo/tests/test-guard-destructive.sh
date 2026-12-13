@@ -11869,7 +11869,28 @@ for _operand1331 in '"$$1"' '"$$@"' '"$$*"'; do
     assert_deny_tag_target "#1331: $_operand1331 keeps the PID expansion unresolved" \
         "t() { touch $_operand1331; }; t file" "$WTC1054_WT" "$_V1331" "$_operand1331"
 done
-unset _operand1331 _cmd1331 _target1331 _targets1331
+
+# A digit from an expansion is a filename even immediately before '<'.
+for _operand1331 in '"$1"' '$1' '"$@"' '"$*"'; do
+    for _space1331 in '' ' '; do
+        _cmd1331='inner() { touch "$1"; }; outer() { inner '"$_operand1331${_space1331}"'</dev/null; }; outer 02'
+        _target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+        assert_allow "#1331: numeric $_operand1331 with '${_space1331}<' in the worktree" \
+            "$_cmd1331" "$WTC1054_WT"
+        assert_deny_tag_target "#1331: numeric $_operand1331 with '${_space1331}<' names Bash's target" \
+            "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+    done
+done
+for _operand1331 in 'IFS notes' '"IFS=:" notes' 'motIFS notes'; do
+    _cmd1331='t() { touch "$*"; }; t '"$_operand1331"
+    _target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+    assert_allow "#1331: literal $_operand1331 in the worktree" "$_cmd1331" "$WTC1054_WT"
+    assert_deny_tag_target "#1331: literal $_operand1331 names Bash's joined filename" \
+        "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+done
+assert_allow '#1331: unrelated assignment and input redirect preserve IFS for literal filenames' \
+    'prefix=notes; t() { touch "$*"; }; t IFS index </dev/null' "$WTC1054_WT"
+unset _operand1331 _space1331 _cmd1331 _target1331 _targets1331
 
 assert_deny_tag_target '#1331: literal main target via touch "$1" names resolved path' \
     "t() { touch \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
@@ -11972,6 +11993,12 @@ assert_deny_tag '#1331: unquoted empty $2 refuses substitution and fails closed'
     "cpy() { cp /tmp/src.txt \"\$1\" \$2; }; cpy $WTC1054_MAIN/evil.sh \"\"" "$WTC1054_WT" "$_V1331"
 assert_deny_tag '#1331: custom IFS keeps multi-arg "$*" fail-closed' \
     "IFS=/; t() { touch \"\$*\"; }; t \"\" \"${WTC1054_MAIN#/}\" evil.sh" "$WTC1054_WT" "$_V1331"
+for _binding1331 in 'export IFS=:' 'IFS+=:' 'read -r IFS' 'printf -v "IFS" %s :' \
+                    'for IFS in x; do :; done'; do
+    assert_deny_tag "#1331: $_binding1331 keeps the separator unresolved" \
+        "$_binding1331; "'t() { touch "$*"; }; t a b' "$WTC1054_WT" "$_V1331"
+done
+unset _binding1331
 
 IFS=$'\t' read -r WTC1331_SPACED_MAIN WTC1331_SPACED_WT <<< "$(make_wt_confinement_repo_spaced)"
 assert_deny_tag_target '#1331: literal spaced main target names exact resolved path' \
