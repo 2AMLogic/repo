@@ -12995,9 +12995,29 @@ _wtc1189_parse_check 'hex-escaped delimiter still requires its exact terminator'
 _wtc1189_read_only 'octal escape and escaped quote in a delimiter fragment' \
     $'cat <<E$\'\\117\\\'\'F\nready\nEO\'F\nprintf done ' 'touch base'
 
-# NUL cannot be represented in the scanned shell string. Keep the valid
-# heredoc and its completed prefixes on the conservative ambiguity path.
-_wtc1189_ambiguous_heredoc=$'cat <<$\'EOF\\0\' # note\nready\nEOF'
+_wtc1189_escaped_heredoc() {
+    local kind="$1" header="$2" terminator="$3"
+    _wtc1189_read_only "$kind delimiter with a write verb in the header comment" \
+        "$header" 'format for sed' $'\nready\n'"$terminator"
+    _wtc1189_read_only "$kind delimiter with a write verb in the quoted body" \
+        "$header" note $'\nUse sed for formatting\n'"$terminator"
+}
+_wtc1189_escaped_heredoc NUL "cat <<\$'EOF\\0' " EOF
+# Bash 3.2 keeps the Unicode escape literally. Use the shell's own terminator.
+_wtc1189_escaped_heredoc Unicode "cat <<\$'E\\u004fF' " $'E\u004fF'
+_wtc1189_read_only 'a NUL truncates only its quoted delimiter fragment' \
+    "cat <<E\$'\\x00ignored'OF " 'format for sed' $'\nready\nEOF'
+_wtc1189_read_only 'a NUL can produce an empty quoted delimiter' \
+    "cat <<\$'\\000' " 'format for sed' $'\nready\n\nprintf done'
+_wtc1189_read_only 'long Unicode escape in a quoted delimiter' \
+    "cat <<\$'\\U0001f642' " 'format for sed' $'\nready\n\U0001f642'
+_wtc1189_guard_check '#1189: an unresolved write after a NUL-terminated fragment still denies' \
+    $'cat <<$\'EOF\\0\' # note\nUse sed for formatting\nEOF\ntouch "unclosed' \
+    deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
+
+# A missing terminator keeps the heredoc and unfinished pipelines on the
+# ambiguity path even after valid escaped delimiters can be resolved.
+_wtc1189_ambiguous_heredoc=$'cat <<EOF\n# note\nready'
 _wtc1189_guard_check '#1189: a completed read-only search before an ambiguous heredoc allows' \
     "grep -F sed README.md; $_wtc1189_ambiguous_heredoc" allow
 _wtc1189_guard_check '#1189: a completed worktree write before an ambiguous heredoc allows' \

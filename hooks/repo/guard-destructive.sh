@@ -6586,7 +6586,17 @@ strip_shell_comments() {
     # Awk consumes the last record separator. Supply one so that a final
     # blank heredoc terminator in the command survives buffer reconstruction.
     local message_locale=${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}
-    printf '%s\n' "$1" | LC_ALL=C awk -v message_locale="$message_locale" '
+    local ctype_locale=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}} unicode_mode=ascii sample
+    if [[ $'\u0041' != A ]]; then
+        unicode_mode=literal
+    elif [[ $ctype_locale == C || $ctype_locale == POSIX ]]; then
+        unicode_mode=c
+    else
+        printf -v sample '%b' '\u00e9'
+        if [[ $sample == $'\xc3\xa9' ]]; then unicode_mode=utf8; fi
+    fi
+    printf '%s\n' "$1" | LC_ALL=C awk -v message_locale="$message_locale" \
+        -v unicode_mode="$unicode_mode" '
         function scan_arithmetic(s, pos,    end_i) {
             end_i = scan_balanced(s, pos, "(", 1)
             if (!end_i) return 0
@@ -6782,18 +6792,40 @@ strip_shell_comments() {
             }
             return 0
         }
-        # Decode byte escapes in an ANSI-C quoted delimiter without evaluating
-        # shell input. Return empty on unsupported escapes (including NUL).
-        function ansi_delimiter(part,    out, i, c, start, limit, base, value, digit) {
+        # awk runs in the C locale. Encode a Unicode escape in the shell
+        # locale without changing the byte offsets used by the scanner.
+        function unicode_char(value,    lead, count, tail) {
+            if (value < 128) return sprintf("%c", value)
+            if (value > 1114111 || (value >= 55296 && value <= 57343)) return ""
+            if (unicode_mode == "c")
+                return sprintf(value <= 65535 ? "\\u%04X" : "\\U%08X", value)
+            if (unicode_mode != "utf8") return ""
+            if (value <= 2047) { lead = 192; count = 1 }
+            else if (value <= 65535) { lead = 224; count = 2 }
+            else { lead = 240; count = 3 }
+            while (count--) {
+                tail = sprintf("%c", 128 + value % 64) tail
+                value = int(value / 64)
+            }
+            return sprintf("%c", lead + value) tail
+        }
+        # An empty decoded fragment is valid. Report success separately so
+        # it can be concatenated with the rest of the delimiter word.
+        function ansi_delimiter(part, decoded,    out, i, c, start, limit, base, value, digit, unicode) {
             for (i = 1; i <= length(part); i++) {
                 c = substr(part, i, 1)
                 if (c == "\\") {
                     c = substr(part, ++i, 1)
-                    if (c == "x" || c ~ /^[0-7]$/) {
-                        if (c == "x") {
+                    unicode = (c == "u" || c == "U")
+                    if (unicode && unicode_mode == "literal") {
+                        out = out "\\" c
+                        continue
+                    }
+                    if (unicode || c == "x" || c ~ /^[0-7]$/) {
+                        if (unicode || c == "x") {
                             base = 16
                             i++
-                            limit = i + 2
+                            limit = i + (c == "U" ? 8 : c == "u" ? 4 : 2)
                         } else {
                             base = 8
                             limit = i + 3
@@ -6806,15 +6838,20 @@ strip_shell_comments() {
                             value = value * base + digit
                             i++
                         }
-                        if (i == start || value == 0 || value > 255) return ""
+                        if (i == start) return 0
                         i--
-                        c = sprintf("%c", value)
+                        if (!unicode) value %= 256
+                        # Bash truncates this quoted fragment at its first NUL.
+                        if (value == 0) break
+                        c = unicode ? unicode_char(value) : sprintf("%c", value)
+                        if (c == "") return 0
                     } else if (c in ansi_control) c = ansi_control[c]
-                    else if (c != "\\" && c != sq && c != "\"" && c != "?") return ""
+                    else if (c != "\\" && c != sq && c != "\"" && c != "?") return 0
                 }
                 out = out c
             }
-            return out
+            decoded["value"] = out
+            return 1
         }
         function queue_heredoc(s, opener, pending, slot,    pos, n, i, c, nc, q, delim, quoted, part, decoded, close_at) {
             n = length(s)
@@ -6862,9 +6899,8 @@ strip_shell_comments() {
                     close_at = scan_escaped_quote(s, i + 1)
                     if (!close_at) return 0
                     part = substr(s, i + 2, close_at - i - 2)
-                    decoded = ansi_delimiter(part)
-                    if (length(part) && !length(decoded)) return 0
-                    delim = delim decoded
+                    if (!ansi_delimiter(part, decoded)) return 0
+                    delim = delim decoded["value"]
                     quoted = 1
                     i = close_at + 1
                     continue
