@@ -6581,7 +6581,9 @@ done
 # uncertain. The scanner runs only when a hash is present.
 # =============================================================================
 strip_shell_comments() {
-    printf '%s' "$1" | awk '
+    # Shell delimiters are ASCII. Use the C locale so macOS awk can compare
+    # individual UTF-8 bytes and copy them through unchanged.
+    printf '%s' "$1" | LC_ALL=C awk '
         function scan_balanced(s, pos, open_ch, close_ch,    n, i, depth, q, c, two) {
             n = length(s)
             depth = 1
