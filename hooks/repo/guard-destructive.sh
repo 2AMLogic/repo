@@ -12776,7 +12776,7 @@ extract_write_targets() {
         return 0
     }
     function substitute_call_args(body, args, argc, env_prefix,
-                                  ifs_ok, C, n, i, c, dep, kind, qs, par, inq, out, comment, at_ws, wa, rest, k, all_uq) {
+                                  ifs_ok, C, n, i, c, dep, kind, qs, par, inq, out, comment, at_ws, wa, rest, k, all_uq, param_len) {
         if (argc < 0 || index(body, "$") == 0) return body
         if (!body_allows_arg_subst(body)) return body
         ifs_ok = (!env_prefix && index(buf, "IFS") == 0)
@@ -12842,6 +12842,30 @@ extract_write_targets() {
                 if (c == "\\") { out = out c (i < n ? C[i + 1] : ""); i += 2; continue }
                 if (c == SQ) qs[dep] = ""
                 out = out c; i++; continue
+            }
+            if (c == "$" && !comment) {
+                param_len = 0
+                if (C[i + 1] == "$") {
+                    # The PID expansion owns both dollars, including inside double quotes.
+                    out = out "$$"
+                    param_len = 2
+                } else if (match(substr(body, i), /^\$[A-Za-z_][A-Za-z0-9_]*/)) {
+                    param_len = RLENGTH
+                    rest = substr(body, i + param_len)
+                    sub(/^"+/, "", rest)
+                    if (match_pos_param(rest)) {
+                        # Keep the variable name delimited when positional substitution
+                        # or the write-target scanner removes intervening quotes.
+                        out = out "${" substr(body, i + 1, param_len - 1) "}"
+                    } else {
+                        param_len = 0
+                    }
+                }
+                if (param_len) {
+                    if (inq == "" && at_ws) { at_ws = 0; wa[dep] = 0 }
+                    i += param_len
+                    continue
+                }
             }
             if (inq == DQ) {
                 if (c == "\\") { out = out c (i < n ? C[i + 1] : ""); i += 2; continue }
@@ -12922,7 +12946,6 @@ extract_write_targets() {
             }
             if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; out = out c; i++; continue }
             if (c == "$") {
-                if (i < n && C[i + 1] == "$") { out = out "$$"; i += 2; continue }
                 if (i < n && C[i + 1] == SQ) { qs[dep] = "A"; out = out "$" SQ; i += 2; continue }
                 if (i + 2 <= n && C[i + 1] == "(" && C[i + 2] == "(") {
                     dep++; kind[dep] = "M"; qs[dep] = ""; par[dep] = 0

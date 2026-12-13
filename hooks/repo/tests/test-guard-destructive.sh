@@ -11845,6 +11845,32 @@ assert_allow '#1331: two-digit braced positional ${10}' \
 assert_allow '#1331: literal safe arg with fd-dup redirection on call' \
     't() { touch "$1"; }; t a 2>&1' "$WTC1054_WT"
 
+# Compare the guard target with the operands Bash sends to a print-only touch.
+for _operand1331 in '"$prefix$1"' '"$prefix${1}"' '$prefix$1' '$prefix"$1"' \
+                    '"$prefix"$1' '"$prefix$@"' '"$prefix$*"'; do
+    _cmd1331="prefix='$WTC1054_MAIN/work_'; t() { touch $_operand1331; }; t file"
+    _target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+    assert_deny_tag_target "#1331: adjacent expansions in $_operand1331 name Bash's target" \
+        "$_cmd1331" "$WTC1054_WT" "$_T1054" "$_target1331"
+done
+_cmd1331="prefix='$WTC1054_MAIN/work_'; "'t() { touch "$prefix${1}suffix"; }; t ""'
+_target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+assert_deny_tag_target '#1331: an empty positional argument keeps the suffix separate from the variable name' \
+    "$_cmd1331" "$WTC1054_WT" "$_T1054" "$_target1331"
+_cmd1331='prefix=work_; t() { touch "$prefix$@"; }; '"t file '$WTC1054_MAIN/second'"
+_targets1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+assert_deny_tag_target '#1331: "$prefix$@" keeps the second operand separate' \
+    "$_cmd1331" "$WTC1054_WT" "$_T1054" "${_targets1331#*$'\n'}"
+_cmd1331="prefix='$WTC1054_MAIN/work_'; "'t() { touch "$prefix$*"; }; t file second'
+_target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+assert_deny_tag_target '#1331: "$prefix$*" joins multiple arguments into one operand' \
+    "$_cmd1331" "$WTC1054_WT" "$_T1054" "$_target1331"
+for _operand1331 in '"$$1"' '"$$@"' '"$$*"'; do
+    assert_deny_tag_target "#1331: $_operand1331 keeps the PID expansion unresolved" \
+        "t() { touch $_operand1331; }; t file" "$WTC1054_WT" "$_V1331" "$_operand1331"
+done
+unset _operand1331 _cmd1331 _target1331 _targets1331
+
 assert_deny_tag_target '#1331: literal main target via touch "$1" names resolved path' \
     "t() { touch \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
 assert_deny_tag_target '#1331: literal main target via touch "${1}" names resolved path' \
