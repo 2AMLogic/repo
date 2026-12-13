@@ -1,6 +1,6 @@
 # `/repo:followups` Reference — Target routing (step 2)
 
-Moved verbatim from `commands/repo/followups.md` (step 2). Read this before running that step.
+Read this before running step 2 of `commands/repo/followups.md`.
 
 Every candidate has to land in *some* repo. Build the routing table by reusing
 `/repo:update-tools`' discovery — do **not** hardcode a repo list.
@@ -14,8 +14,8 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
 
 - **Upstream tool repos**: discover installed tools exactly as
   `/repo:update-tools` step 1 does — sweep for their metadata files, then
-  resolve each tool's local source clone **sidecar-first**, and derive a
-  GitHub slug from that clone's `origin` remote.
+  resolve each tool's local source clone **sidecar-first**. Use its `origin`
+  when available and apply the tool-specific rules below.
 
   ```bash
   # a. Find installed-tool metadata (same sweep /repo:update-tools step 1 uses)
@@ -85,30 +85,28 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   absent or names another package, it stays UNKNOWN. Full detail:
   `/repo:update-tools` step 1.
 
-  **Loom's sidecar is named differently, but still conforms to C6's ladder.**
-  Where C6 step 1 names the sidecar `<tool-root>/.install-local.json`, Loom's
-  actual sidecar is the plain-text `.loom/loom-source-path` (a single path,
-  not JSON) — check that file, not `.install-local.json`, when resolving
-  Loom's source clone here. Full detail: `/repo:update-tools` step 1.
+  **Loom.** Follow `/repo:update-tools` step 1. Check the plain-text
+  `.loom/loom-source-path`, the legacy inline source, then the primary
+  checkout's sidecar in a linked worktree. If none supplies a usable clone,
+  use the tracked `.loom/install-metadata.json` field `loom_source_remote`.
+  Apply step 1's GitHub URL and `gh api repos/<owner>/<repo> --jq .full_name`
+  checks and route to the returned canonical slug. A missing or unverifiable
+  target stays UNKNOWN.
 
-  Then derive the slug from the resolved clone's remote:
+  For a resolved local clone, read its origin and verify the slug as in
+  `/repo:update-tools` step 2:
 
   ```bash
   git -C <source> config --get remote.origin.url   # → owner/repo for gh --repo
   ```
 
-  `install-metadata.json` (tracked) is JSON, and key names vary by tool
-  (`version` vs `loom_version` / `anvil_version` / `kct_version`, etc.) — read
-  whichever variant is present, same as `/repo:update-tools`. Neither the
-  tracked metadata nor the sidecar stores an `owner/repo` slug directly for
-  Loom / Anvil — it is always derived from the source clone's `origin` remote.
-  kicad-tools' `source_ref` in `"git"` mode and Repo Skills' self-target
-  short-circuit above are the two exceptions, since each already has the full
-  GitHub URL available to parse without a source clone.
+  Read the tool's own field names from tracked `install-metadata.json`
+  (`version`, `loom_version`, `anvil_version`, `kct_version`, etc.), as in
+  `/repo:update-tools`.
 
-- **Unresolvable targets.** If a tool's source clone is unknown (no sidecar, no
-  legacy field) there is no local remote to read — mark that follow-up
-  **UNKNOWN** and surface it for the user to name a slug, per the safety rules.
+- **Unresolvable targets.** If neither local discovery nor the applicable
+  tool-specific rule resolves the target, mark that follow-up **UNKNOWN**
+  and surface it for the user to name a slug, per the safety rules.
   Likewise, if a candidate doesn't clearly belong to any discovered repo,
   surface it for a target decision rather than dropping it or guessing. Repo
   Skills itself never reaches this branch — the self-target short-circuit above
@@ -118,8 +116,8 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   **Signature check** (contract **C6**, "the repo#96 signature"): when
   `install-metadata.json` exists but neither a sidecar nor legacy inline fields
   do, that is also what a previously *tracked* sidecar leaves behind once it is
-  untracked upstream. Still mark the target UNKNOWN — there is no path to read —
-  but append C6's distinct suggestion (`"sidecar missing but
+  untracked upstream. Keep any target resolved above and append C6's distinct
+  suggestion (`"sidecar missing but
   install-metadata.json present — …"`) rather than treating it identically to a
   fresh clone, which gets no such suggestion. This is the same handling
   `/repo:update-tools` step 1 applies, and both follow C6 rather than each other.
