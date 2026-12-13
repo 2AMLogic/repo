@@ -12786,7 +12786,7 @@ extract_write_targets() {
     # If the input mentions IFS, prove the commands preserve it. Follow the
     # definitions already identified by write_scopes(). A literal operand
     # can contain even "IFS=...", while an assignment or read can bind IFS.
-    function commands_preserve_ifs(s, functions, in_body,   words, kinds, n, i, w, value, at_cmd, id) {
+    function commands_preserve_ifs(s, functions, in_body,   words, kinds, n, i, w, value, at_cmd, id, prev) {
         if (s ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return 0
         if (!in_body) split("", functions)
         split("", words)
@@ -12797,7 +12797,9 @@ extract_write_targets() {
             w = words[i]
             if (substr(w, 1, 1) == "#") return 0
             if (kinds[i] == "s") {
-                if (w != ";" && w != "\n") return 0
+                # Check both sides of a conditional list or pipeline. Each
+                # command must preserve IFS even if it might never execute.
+                if (w != ";" && w != "\n" && w != "&&" && w != "||" && w != "|") return 0
                 at_cmd = 1
             } else if (kinds[i] == "r") {
                 if (w ~ /^<</ || kinds[++i] != "w") return 0
@@ -12806,7 +12808,12 @@ extract_write_targets() {
             } else if (at_cmd && substr(w, 1, 2) == MK "D") {
                 id = substr(w, 3) + 0
                 if (in_body || !(id in f_text) || !commands_preserve_ifs(f_text[id], functions, 1)) return 0
-                functions[f_name[id]] = 1
+                # A skipped or piped definition need not bind its name in
+                # this shell. write_scopes wraps its marker in newlines.
+                prev = i - 1
+                while (prev > 0 && words[prev] == "\n") prev--
+                if (!f_detached[id] && words[prev] != "&&" && words[prev] != "||" && words[prev] != "|")
+                    functions[f_name[id]] = 1
             } else if (at_cmd && w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
                 if (w ~ /^IFS=/) return 0
                 cmdword_static(w)

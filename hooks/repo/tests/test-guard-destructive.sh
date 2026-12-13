@@ -11888,9 +11888,18 @@ for _operand1331 in 'IFS notes' '"IFS=:" notes' 'motIFS notes'; do
     assert_deny_tag_target "#1331: literal $_operand1331 names Bash's joined filename" \
         "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
 done
+for _list1331 in 't IFS notes && echo done' 't IFS notes || true' 't IFS notes | cat' \
+                 'true && t IFS notes' 'false || t IFS notes' 'echo input | t IFS notes'; do
+    _cmd1331='t() { touch "$*"; }; '"$_list1331"
+    # Capture only the touch operand. Other commands in the list can write to stdout.
+    _target1331=$(bash -c 'touch() { printf "%s\n" "$@" >&3; }; '"$_cmd1331" 3>&1 >/dev/null)
+    assert_allow "#1331: $_list1331 preserves the literal worktree filename" "$_cmd1331" "$WTC1054_WT"
+    assert_deny_tag_target "#1331: $_list1331 names Bash's joined filename" \
+        "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+done
 assert_allow '#1331: unrelated assignment and input redirect preserve IFS for literal filenames' \
     'prefix=notes; t() { touch "$*"; }; t IFS index </dev/null' "$WTC1054_WT"
-unset _operand1331 _space1331 _cmd1331 _target1331 _targets1331
+unset _operand1331 _space1331 _cmd1331 _target1331 _targets1331 _list1331
 
 assert_deny_tag_target '#1331: literal main target via touch "$1" names resolved path' \
     "t() { touch \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
@@ -11994,6 +12003,8 @@ assert_deny_tag '#1331: unquoted empty $2 refuses substitution and fails closed'
 assert_deny_tag '#1331: custom IFS keeps multi-arg "$*" fail-closed' \
     "IFS=/; t() { touch \"\$*\"; }; t \"\" \"${WTC1054_MAIN#/}\" evil.sh" "$WTC1054_WT" "$_V1331"
 for _binding1331 in 'export IFS=:' 'IFS+=:' 'read -r IFS' 'printf -v "IFS" %s :' \
+                    'true && IFS=:' 'false || IFS=:' 'echo value | read -r IFS' \
+                    'false && read() { :; }; read -r IFS' 'read() { :; } | cat; read -r IFS' \
                     'for IFS in x; do :; done'; do
     assert_deny_tag "#1331: $_binding1331 keeps the separator unresolved" \
         "$_binding1331; "'t() { touch "$*"; }; t a b' "$WTC1054_WT" "$_V1331"
