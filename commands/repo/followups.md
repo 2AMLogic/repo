@@ -66,8 +66,10 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   `/repo:update-tools` step 1 does — sweep for `install-metadata.json`, resolve
   each tool's local source clone **sidecar-first** in the order that is
   normative in the [tool-package installer contract][contract] (requirement
-  **C6**), and derive the GitHub slug from that clone's `origin` remote. Repo
-  Skills' own root resolves by a self-target short-circuit and is never UNKNOWN.
+  **C6**), and derive the GitHub slug from that clone's `origin` remote.
+  When Loom's local lookup yields no clone, use the canonical GitHub slug
+  verified from `loom_source_remote` in `/repo:update-tools` step 1.
+  Repo Skills' own root resolves by a self-target short-circuit and is never UNKNOWN.
 
   [contract]: https://github.com/2AMLogic/repo/blob/main/INSTALLER-CONTRACT.md
 - **Unresolvable targets** are marked **UNKNOWN** and surfaced for the user to
