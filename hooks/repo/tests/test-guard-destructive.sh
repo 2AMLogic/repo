@@ -12941,7 +12941,35 @@ _wtc1189_read_only 'escaped apostrophe in an ANSI-C quoted argument' \
 _wtc1189_read_only 'ANSI-C quoted argument inside command substitution' \
     "printf '%s' \"\$(printf '%s' \$'it\\'s ready')\" " 'format for sed'
 
-_wtc1189_ambiguous_heredoc=$'cat <<$\'E\\x4fF\' # note\nready\nEOF'
+_wtc1189_case=$'case x in x) printf \'%s\' "it\'s ready";; esac'
+_wtc1189_read_only 'case arm in a quoted command substitution' \
+    "printf '%s' \"\$($_wtc1189_case)\" " 'touch base'
+_wtc1189_read_only 'case arm in a nested substitution' \
+    "cat <(printf '%s' \"\$($_wtc1189_case)\") " 'touch base'
+_wtc1189_read_only 'nested cases with a parenthesized pattern and fallthrough' \
+    $'echo "$(case x in (x|y) case y in y) printf "it\'s ready";;& z) :;; esac;& *) :;; esac)" ' 'touch base'
+_wtc1189_read_only 'case and esac as ordinary command arguments' \
+    'echo "$(printf %s case esac)" ' 'touch base'
+_wtc1189_read_only 'case with a keyword as a pattern alternative and body comment' \
+    $'echo "$(case "$x" in x|esac) # ) in prose\nprintf "it\'s ready"; esac)" ' 'touch base'
+_wtc1189_parse_check 'unterminated case stays ambiguous' \
+    'echo "$(case x in x) printf ready)" # note' 'echo "$(case x in x) printf ready)" # note' 1
+
+_wtc1189_hex_header="cat <<\$'E\\x4fF'"
+_wtc1189_read_only 'write verb in a header comment after a hex-escaped delimiter' \
+    "$_wtc1189_hex_header " 'touch base' $'\nready\nEOF'
+_wtc1189_quoted_body="$_wtc1189_hex_header"$'\n# Use sed for this example\nEOF'
+_wtc1189_parse_check 'hex-escaped delimiter preserves quoted body bytes' \
+    "$_wtc1189_quoted_body" "$_wtc1189_quoted_body" 0
+_wtc1189_guard_check '#1189: write verb in a quoted heredoc body allows' "$_wtc1189_quoted_body" allow
+_wtc1189_parse_check 'hex-escaped delimiter still requires its exact terminator' \
+    "$_wtc1189_hex_header"$' # note\nready\nEO' "$_wtc1189_hex_header"$' \nready\nEO' 1
+_wtc1189_read_only 'octal escape and escaped quote in a delimiter fragment' \
+    $'cat <<E$\'\\117\\\'\'F\nready\nEO\'F\nprintf done ' 'touch base'
+
+# NUL cannot be represented in the scanned shell string. Keep the valid
+# heredoc and its completed prefixes on the conservative ambiguity path.
+_wtc1189_ambiguous_heredoc=$'cat <<$\'EOF\\0\' # note\nready\nEOF'
 _wtc1189_guard_check '#1189: a completed read-only search before an ambiguous heredoc allows' \
     "grep -F sed README.md; $_wtc1189_ambiguous_heredoc" allow
 _wtc1189_guard_check '#1189: a completed worktree write before an ambiguous heredoc allows' \
@@ -12955,7 +12983,7 @@ _wtc1189_guard_check '#1189: a resolved worktree write cannot clear an ambiguous
 
 for _wtc1189_text in ready '>' sed; do
     _wtc1189_command="printf '%s' '$_wtc1189_text'; $_wtc1189_ambiguous_heredoc"
-    _wtc1189_parse_check "escaped heredoc delimiter after literal [$_wtc1189_text]" \
+    _wtc1189_parse_check "unresolved heredoc delimiter after literal [$_wtc1189_text]" \
         "$_wtc1189_command" "$_wtc1189_command" 1
     _wtc1189_guard_check "#1189: literal [$_wtc1189_text] before ambiguous heredoc allows" \
         "$_wtc1189_command" allow

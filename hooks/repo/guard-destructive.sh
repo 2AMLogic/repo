@@ -6601,11 +6601,53 @@ strip_shell_comments() {
             }
             return scan_balanced(s, pos, "(", 0)
         }
-        function scan_balanced(s, pos, open_ch, arithmetic,    n, i, depth, q, c, two, end_i, pending, count) {
+        # Each case owns its pattern terminators until esac. Only recognize the
+        # two keywords as whole, unquoted words in their reserved positions.
+        function case_word(s, start, end_at, cmd_start, depth, cases,    level, word) {
+            level = cases["level"]
+            word = substr(s, start, end_at - start)
+            gsub(/\\\n/, "", word)
+            if (cases[level] == "subject") cases[level] = "in"
+            else if (cases[level] == "in") {
+                if (word != "in") return 0
+                cases[level] = "first"
+            } else if (cases[level] == "first") {
+                if (word == "esac") cases["level"]--
+                else cases[level] = "pattern"
+            } else if (cases[level] != "pattern" && (word == "case" || word == "esac") &&
+                       conditional_position(substr(s, cmd_start, start - cmd_start))) {
+                if (word == "case") {
+                    level = ++cases["level"]
+                    cases[level] = "subject"
+                    cases[level, "depth"] = depth
+                } else if (level && cases[level, "depth"] == depth) cases["level"]--
+            }
+            return 1
+        }
+        function scan_balanced(s, pos, open_ch, arithmetic,    n, i, depth, q, c, two, end_i, pending, count,
+                               shell_body, cmd_start, word_start, level, cases) {
             n = length(s)
             depth = 1
+            shell_body = (open_ch == "(" && !arithmetic)
+            cmd_start = pos
             for (i = pos; i <= n; i++) {
                 c = substr(s, i, 1)
+                two = substr(s, i, 2)
+                if (shell_body && q == "") {
+                    if (two == "\\\n") { i++; continue }
+                    # Leave comments in the returned span. Their prose has no
+                    # bearing on which parenthesis terminates a substitution.
+                    if (!word_start && c == "#") {
+                        while (i < n && substr(s, i + 1, 1) != "\n") i++
+                        continue
+                    }
+                    if (c ~ /[ \t\n;&|()<>]/ && two != "<(" && two != ">(") {
+                        if (word_start) {
+                            if (!case_word(s, word_start, i, cmd_start, depth, cases)) return 0
+                            word_start = 0
+                        }
+                    } else if (!word_start) word_start = i
+                }
                 if (q == sq) {
                     if (c == sq) q = ""
                     continue
@@ -6618,7 +6660,6 @@ strip_shell_comments() {
                     q = (q == "" ? c : "")
                     continue
                 }
-                two = substr(s, i, 2)
                 if (two == "$$") {
                     i++
                     continue
@@ -6660,8 +6701,30 @@ strip_shell_comments() {
                         i = scan_heredoc_bodies(s, i, pending, count)
                         if (!i) return 0
                         count = 0
+                        cmd_start = i + 1
                         continue
                     }
+                    if (two == ">&" || two == "<&" || two == ">|" || two == "&>") { i++; continue }
+                    level = cases["level"]
+                    if (level && depth == cases[level, "depth"]) {
+                        if (cases[level] == "first" && c == "(") {
+                            cases[level] = "pattern"
+                            continue
+                        }
+                        if (c == ")") {
+                            if (cases[level] != "pattern") return 0
+                            cases[level] = "body"
+                            cmd_start = i + 1
+                            continue
+                        }
+                        if (cases[level] == "body" && (two == ";;" || two == ";&")) {
+                            cases[level] = "first"
+                            i += (substr(s, i, 3) == ";;&" ? 2 : 1)
+                            cmd_start = i + 1
+                            continue
+                        }
+                    }
+                    if (c ~ /[;&|(\n]/) cmd_start = i + 1
                     if (two == "((") {
                         end_i = scan_arithmetic(s, i + 2)
                         if (end_i) {
@@ -6694,7 +6757,41 @@ strip_shell_comments() {
             }
             return 0
         }
-        function queue_heredoc(s, opener, pending, slot,    pos, n, i, c, nc, q, delim, quoted, part, close_at) {
+        # Decode byte escapes in an ANSI-C quoted delimiter without evaluating
+        # shell input. Return empty on unsupported escapes (including NUL).
+        function ansi_delimiter(part,    out, i, c, start, limit, base, value, digit) {
+            for (i = 1; i <= length(part); i++) {
+                c = substr(part, i, 1)
+                if (c == "\\") {
+                    c = substr(part, ++i, 1)
+                    if (c == "x" || c ~ /^[0-7]$/) {
+                        if (c == "x") {
+                            base = 16
+                            i++
+                            limit = i + 2
+                        } else {
+                            base = 8
+                            limit = i + 3
+                        }
+                        start = i
+                        value = 0
+                        while (i < limit && i <= length(part)) {
+                            digit = index("0123456789abcdef", tolower(substr(part, i, 1))) - 1
+                            if (digit < 0 || digit >= base) break
+                            value = value * base + digit
+                            i++
+                        }
+                        if (i == start || value == 0 || value > 255) return ""
+                        i--
+                        c = sprintf("%c", value)
+                    } else if (c in ansi_control) c = ansi_control[c]
+                    else if (c != "\\" && c != sq && c != "\"" && c != "?") return ""
+                }
+                out = out c
+            }
+            return out
+        }
+        function queue_heredoc(s, opener, pending, slot,    pos, n, i, c, nc, q, delim, quoted, part, decoded, close_at) {
             n = length(s)
             pos = opener + 2
             pending[slot, "tabs"] = (substr(s, pos, 1) == "-")
@@ -6737,15 +6834,14 @@ strip_shell_comments() {
                     continue
                 }
                 if (c == "$" && substr(s, i + 1, 1) == sq) {
-                    close_at = index(substr(s, i + 2), sq)
+                    close_at = scan_escaped_quote(s, i + 1)
                     if (!close_at) return 0
-                    part = substr(s, i + 2, close_at - 1)
-                    # Leave ANSI-C escapes ambiguous instead of guessing at
-                    # the bytes Bash would decode in the delimiter.
-                    if (index(part, "\\")) return 0
-                    delim = delim part
+                    part = substr(s, i + 2, close_at - i - 2)
+                    decoded = ansi_delimiter(part)
+                    if (length(part) && !length(decoded)) return 0
+                    delim = delim decoded
                     quoted = 1
-                    i += close_at + 2
+                    i = close_at + 1
                     continue
                 }
                 if (c == "$" && substr(s, i + 1, 1) == "\"") {
@@ -6802,6 +6898,14 @@ strip_shell_comments() {
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
+            ansi_control["a"] = sprintf("%c", 7)
+            ansi_control["b"] = "\b"
+            ansi_control["e"] = ansi_control["E"] = sprintf("%c", 27)
+            ansi_control["f"] = "\f"
+            ansi_control["n"] = "\n"
+            ansi_control["r"] = "\r"
+            ansi_control["t"] = "\t"
+            ansi_control["v"] = sprintf("%c", 11)
             # Reserved words that introduce a command without a control operator.
             introducer = "if|then|elif|else|while|until|do|!|[{]|time([ \t]+-p([ \t]+--)?)?"
             name = "[A-Za-z_][A-Za-z_0-9]*"
