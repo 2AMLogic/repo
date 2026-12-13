@@ -13001,19 +13001,30 @@ _wtc1189_escaped_heredoc() {
         "$header" 'format for sed' $'\nready\n'"$terminator"
     _wtc1189_read_only "$kind delimiter with a write verb in the quoted body" \
         "$header" note $'\nUse sed for formatting\n'"$terminator"
+    _wtc1189_guard_check "#1189: unresolved write after $kind delimiter denies" \
+        "$header"$'# note\nready\n'"$terminator"$'\ntouch "unclosed' \
+        deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
 }
 _wtc1189_escaped_heredoc NUL "cat <<\$'EOF\\0' " EOF
 # Bash 3.2 keeps the Unicode escape literally. Use the shell's own terminator.
 _wtc1189_escaped_heredoc Unicode "cat <<\$'E\\u004fF' " $'E\u004fF'
+# Compare the source spelling in the header with the actual terminator bytes.
+for _wtc1189_escape in '\q' '\x' '\u' '\U'; do
+    _wtc1189_escaped_heredoc "literal $_wtc1189_escape" \
+        "cat <<\$'END$_wtc1189_escape' " "END$_wtc1189_escape"
+done
+_wtc1189_escaped_heredoc 'control Z' "cat <<\$'END\\cZ' " $'END\032'
+_wtc1189_escaped_heredoc 'control NUL' "cat <<\$'END\\c@ignored' " END
+_wtc1189_escaped_heredoc 'control question mark' "cat <<\$'END\\c?' " $'END\c?'
+_wtc1189_escaped_heredoc 'trailing control prefix' "cat <<\$'END\\c' " $'END\c'
+_wtc1189_escaped_heredoc 'control backslash' "cat <<\$'END\\c\\\\t' " $'END\c\\t'
+_wtc1189_escaped_heredoc 'braced hex' "cat <<\$'END\\x{12345a}' " ENDZ
 _wtc1189_read_only 'a NUL truncates only its quoted delimiter fragment' \
     "cat <<E\$'\\x00ignored'OF " 'format for sed' $'\nready\nEOF'
 _wtc1189_read_only 'a NUL can produce an empty quoted delimiter' \
     "cat <<\$'\\000' " 'format for sed' $'\nready\n\nprintf done'
 _wtc1189_read_only 'long Unicode escape in a quoted delimiter' \
     "cat <<\$'\\U0001f642' " 'format for sed' $'\nready\n\U0001f642'
-_wtc1189_guard_check '#1189: an unresolved write after a NUL-terminated fragment still denies' \
-    $'cat <<$\'EOF\\0\' # note\nUse sed for formatting\nEOF\ntouch "unclosed' \
-    deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
 
 # A missing terminator keeps the heredoc and unfinished pipelines on the
 # ambiguity path even after valid escaped delimiters can be resolved.

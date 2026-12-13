@@ -6595,8 +6595,10 @@ strip_shell_comments() {
         printf -v sample '%b' '\u00e9'
         if [[ $sample == $'\xc3\xa9' ]]; then unicode_mode=utf8; fi
     fi
-    printf '%s\n' "$1" | LC_ALL=C awk -v message_locale="$message_locale" \
-        -v unicode_mode="$unicode_mode" '
+    # Bash releases differ on a trailing \c, \c? and how many backslashes
+    # \c\\ consumes. Take these fixed samples from the shell running the hook.
+    printf '%s\n' "$1" | LC_ALL=C ANSI_CONTROL_END=$'\c' ANSI_CONTROL_SLASH=$'\c\\' \
+        awk -v message_locale="$message_locale" -v unicode_mode="$unicode_mode" -v control_question=$'\c?' '
         function scan_arithmetic(s, pos,    end_i) {
             end_i = scan_balanced(s, pos, "(", 1)
             if (!end_i) return 0
@@ -6811,7 +6813,7 @@ strip_shell_comments() {
         }
         # An empty decoded fragment is valid. Report success separately so
         # it can be concatenated with the rest of the delimiter word.
-        function ansi_delimiter(part, decoded,    out, i, c, start, limit, base, value, digit, unicode) {
+        function ansi_delimiter(part, decoded,    out, i, c, start, limit, base, value, digit, unicode, braced) {
             for (i = 1; i <= length(part); i++) {
                 c = substr(part, i, 1)
                 if (c == "\\") {
@@ -6822,10 +6824,12 @@ strip_shell_comments() {
                         continue
                     }
                     if (unicode || c == "x" || c ~ /^[0-7]$/) {
+                        braced = (c == "x" && substr(part, i + 1, 1) == "{")
                         if (unicode || c == "x") {
                             base = 16
                             i++
                             limit = i + (c == "U" ? 8 : c == "u" ? 4 : 2)
+                            if (braced) { i++; limit = length(part) + 1 }
                         } else {
                             base = 8
                             limit = i + 3
@@ -6836,17 +6840,36 @@ strip_shell_comments() {
                             digit = index("0123456789abcdef", tolower(substr(part, i, 1))) - 1
                             if (digit < 0 || digit >= base) break
                             value = value * base + digit
+                            if (braced) value %= 256
                             i++
                         }
-                        if (i == start) return 0
+                        if (i == start && !braced) {
+                            out = out "\\" c
+                            i--
+                            continue
+                        }
+                        if (braced && substr(part, i, 1) == "}") i++
                         i--
                         if (!unicode) value %= 256
                         # Bash truncates this quoted fragment at its first NUL.
                         if (value == 0) break
                         c = unicode ? unicode_char(value) : sprintf("%c", value)
                         if (c == "") return 0
+                    } else if (c == "c" && i < length(part)) {
+                        c = substr(part, ++i, 1)
+                        if (c == "?") c = control_question
+                        else {
+                            if (c == "\\" && length(ENVIRON["ANSI_CONTROL_SLASH"]) == 1 && substr(part, i + 1, 1) == "\\") i++
+                            # POSIX awk has no ord(). Find the byte and use
+                            # its low five bits for the control character.
+                            for (value = 1; value < 256; value++)
+                                if (sprintf("%c", value) == c) break
+                            value %= 32
+                            if (value == 0) break
+                            c = sprintf("%c", value)
+                        }
                     } else if (c in ansi_control) c = ansi_control[c]
-                    else if (c != "\\" && c != sq && c != "\"" && c != "?") return 0
+                    else if (c != "\\" && c != sq && c != "\"" && c != "?") c = "\\" c
                 }
                 out = out c
             }
@@ -6959,6 +6982,7 @@ strip_shell_comments() {
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
+            ansi_control["c"] = ENVIRON["ANSI_CONTROL_END"]
             ansi_control["a"] = sprintf("%c", 7)
             ansi_control["b"] = "\b"
             ansi_control["e"] = ansi_control["E"] = sprintf("%c", 27)
