@@ -12569,7 +12569,389 @@ extract_write_targets() {
         if (depth && seg ~ /^(fi|done|esac)$/) return depth - 1
         return depth
     }
-    function scan_function_body(id, cwd, level, env_prefix,   vars) {
+    function has_ctrl_byte(s,   i, n) {
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            if (index(CTRL_CHARS, substr(s, i, 1)) > 0) return 1
+        }
+        return 0
+    }
+    function build_call_seg(segs, SK, i, n,   s, r) {
+        if (SK[i] == "R") return ""
+        s = segs[i]
+        sub(/^[ \t]+/, "", s)
+        sub(/^sudo[ \t]+/, "", s)
+        sub(/^[ \t]+/, "", s)
+        for (r = i + 1; r <= n && SK[r] == "R"; r++) s = s "&" segs[r]
+        return s
+    }
+    function extract_call_args(call_seg, call_name, out_args,   words, kinds, nw, k, w, val, argc) {
+        split("", out_args)
+        split("", words)
+        split("", kinds)
+        if (call_seg == "") return -1
+        nw = shell_lex(call_seg, words, kinds, 1)
+        if (nw < 1) return -1
+        k = 1
+        while (k <= nw) {
+            if (kinds[k] == "r") {
+                if (k + 1 > nw || kinds[k + 1] != "w") return -1
+                k += 2
+                continue
+            }
+            if (kinds[k] != "w") return -1
+            w = words[k]
+            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { k++; continue }
+            if (w == "!" || w == "{" || w == "if" || w == "then" || w == "elif" || \
+                w == "else" || w == "do" || w == "while" || w == "until" || w == "time") {
+                k++
+                if (w == "time" && k <= nw && kinds[k] == "w" && words[k] == "-p") k++
+                continue
+            }
+            break
+        }
+        if (k > nw || kinds[k] != "w") return -1
+        if (cmdword_static(words[k]) != call_name || CMDW_UNKNOWN) return -1
+        k++
+        argc = 0
+        while (k <= nw) {
+            if (kinds[k] == "r") {
+                if (k + 1 > nw || kinds[k + 1] != "w") return -1
+                k += 2
+                continue
+            }
+            if (kinds[k] != "w") return -1
+            w = words[k]
+            if (substr(w, 1, 1) == "#") break
+            if (substr(w, 1, 1) == "~") return -1
+            val = cmdword_static(w)
+            if (CMDW_UNKNOWN) return -1
+            if (has_ctrl_byte(val)) return -1
+            out_args[++argc] = val
+            k++
+        }
+        return argc
+    }
+    function cmds_safe(s,   words, kinds, nw, k, w, cmd, in_cmd) {
+        split("", words)
+        split("", kinds)
+        nw = shell_lex(s, words, kinds, 1)
+        in_cmd = 1
+        k = 1
+        while (k <= nw) {
+            if (kinds[k] == "s") { in_cmd = 1; k++; continue }
+            if (kinds[k] == "r") {
+                k += (k + 1 <= nw && kinds[k + 1] == "w") ? 2 : 1
+                continue
+            }
+            w = words[k]
+            if (substr(w, 1, 1) == "#") {
+                while (k <= nw && !(kinds[k] == "s" && words[k] == "\n")) k++
+                continue
+            }
+            if (!in_cmd) { k++; continue }
+            if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { k++; continue }
+            if (w == "!" || w == "{" || w == "}" || w == "if" || w == "then" || \
+                w == "elif" || w == "else" || w == "fi" || w == "do" || w == "done" || \
+                w == "while" || w == "until") {
+                k++
+                continue
+            }
+            if (w == "case" || w == "esac") return 0
+            if (w == "for" || w == "select") {
+                if (k + 1 <= nw && kinds[k + 1] == "s" && words[k + 1] == "(") return 0
+                k++
+                while (k <= nw && kinds[k] != "s") k++
+                continue
+            }
+            if (k + 1 <= nw && kinds[k + 1] == "s" && words[k + 1] == "(") return 0
+            cmd = cmdword_static(w)
+            if (CMDW_UNKNOWN) return 0
+            if (cmd ~ /^(shift|set|eval|source|\.|trap|alias|shopt|function)$/) return 0
+            if (cmd == "time") {
+                k++
+                if (k <= nw && kinds[k] == "w" && (words[k] == "-p" || words[k] == "--")) k++
+                continue
+            }
+            if (cmd == "builtin") {
+                k++
+                if (k <= nw && kinds[k] == "w" && words[k] == "--") k++
+                continue
+            }
+            if (cmd == "command") {
+                k++
+                while (k <= nw && kinds[k] == "w" && words[k] ~ /^-/) {
+                    if (words[k] == "--") { k++; break }
+                    if (words[k] ~ /[vV]/) { in_cmd = 0; break }
+                    k++
+                }
+                continue
+            }
+            if (cmd == "exec") {
+                k++
+                while (k <= nw && kinds[k] == "w" && words[k] ~ /^-/) {
+                    if (words[k] == "--") { k++; break }
+                    if (words[k] == "-a") k++
+                    k++
+                }
+                continue
+            }
+            in_cmd = 0
+            k++
+        }
+        return 1
+    }
+    function body_allows_arg_subst(body,   heads, nh, k, sdep, sq, inner, isegs, ni) {
+        if (!cmds_safe(body)) return 0
+        if (index(body, "$(") > 0 || index(body, BQ) > 0) {
+            nh = split(subst_heads(body, HSEP), heads, HSEP)
+            for (k = 2; k <= nh; k++) {
+                if (!cmds_safe(heads[k])) return 0
+            }
+            split("", sdep)
+            split("", sq)
+            subst_depth(body, sdep, sq)
+            inner = subst_inner(body, sdep, sq)
+            if (inner != "") {
+                ni = split(inner, isegs, "\n")
+                for (k = 1; k <= ni; k++) {
+                    if (isegs[k] != "" && !cmds_safe(isegs[k])) return 0
+                }
+            }
+        }
+        return 1
+    }
+    function sq_quote(val,   q) {
+        q = val
+        gsub(SQ, SQ DQ SQ DQ SQ, q)
+        return SQ q SQ
+    }
+    function format_arg(val,   pre, rest) {
+        if (val == "") return SQ SQ
+        if (val ~ /^[A-Za-z0-9_\/.:@%+-]+$/) return val
+        if (match(val, /^(--[A-Za-z0-9_-]+=|-[A-Za-z0-9-]+)/)) {
+            pre = substr(val, 1, RLENGTH)
+            rest = substr(val, RLENGTH + 1)
+            if (rest == "") return pre
+            return pre sq_quote(rest)
+        }
+        return sq_quote(val)
+    }
+    function dq_embed(val) {
+        if (val == "") return ""
+        if (index(val, DQ) == 0 && index(val, "\\") == 0 && index(val, "$") == 0 && index(val, BQ) == 0)
+            return val
+        return DQ sq_quote(val) DQ
+    }
+    function unquoted_arg_safe(val) {
+        return val != "" && val !~ /[ \t\n*?]/ && index(val, "[") == 0
+    }
+    function join_args_space(args, argc,   k, res) {
+        res = args[1]
+        for (k = 2; k <= argc; k++) res = res " " args[k]
+        return res
+    }
+    function format_all_args(args, argc,   k, res) {
+        res = format_arg(args[1])
+        for (k = 2; k <= argc; k++) res = res " " format_arg(args[k])
+        return res
+    }
+    function match_pos_param(s,   c2, idx) {
+        PP_KIND = ""
+        PP_IDX = 0
+        PP_LEN = 0
+        if (substr(s, 1, 1) != "$") return 0
+        c2 = substr(s, 2, 1)
+        if (c2 ~ /^[1-9]$/) { PP_KIND = "N"; PP_IDX = c2 + 0; PP_LEN = 2; return 1 }
+        if (c2 == "@" || c2 == "*") { PP_KIND = c2; PP_LEN = 2; return 1 }
+        if (c2 == "{") {
+            if (match(s, /^\$\{[0-9]+\}/)) {
+                idx = substr(s, 3, RLENGTH - 3) + 0
+                if (idx >= 1) { PP_KIND = "N"; PP_IDX = idx; PP_LEN = RLENGTH; return 1 }
+                return 0
+            }
+            if (substr(s, 1, 4) == "${@}") { PP_KIND = "@"; PP_LEN = 4; return 1 }
+            if (substr(s, 1, 4) == "${*}") { PP_KIND = "*"; PP_LEN = 4; return 1 }
+        }
+        return 0
+    }
+    function substitute_call_args(body, args, argc, env_prefix,
+                                  ifs_ok, C, n, i, c, dep, kind, qs, par, inq, out, comment, at_ws, wa, rest, k, all_uq) {
+        if (argc < 0 || index(body, "$") == 0) return body
+        if (!body_allows_arg_subst(body)) return body
+        ifs_ok = (!env_prefix && index(buf, "IFS") == 0)
+        all_uq = (argc >= 1 && ifs_ok)
+        if (all_uq) {
+            for (k = 1; k <= argc; k++) {
+                if (!unquoted_arg_safe(args[k])) { all_uq = 0; break }
+            }
+        }
+        n = split(body, C, "")
+        split("", kind)
+        split("", qs)
+        split("", par)
+        split("", wa)
+        qs[0] = ""
+        wa[0] = 0
+        dep = 0
+        comment = 0
+        at_ws = 1
+        out = ""
+        i = 1
+        while (i <= n) {
+            c = C[i]
+            inq = qs[dep]
+            if (dep > 0 && kind[dep] == "B") {
+                if (c == "\\") { out = out c (i < n ? C[i + 1] : ""); i += 2; continue }
+                if (c == BQ) dep--
+                out = out c; i++; continue
+            }
+            if (dep > 0 && kind[dep] == "M") {
+                if (c == "(") par[dep]++
+                else if (c == ")") {
+                    if (par[dep] > 0) par[dep]--
+                    else if (i < n && C[i + 1] == ")") { dep--; out = out "))"; i += 2; continue }
+                    else dep--
+                }
+                out = out c; i++; continue
+            }
+            if (dep > 0 && kind[dep] == "C") {
+                if (inq == SQ) {
+                    if (c == SQ) qs[dep] = ""
+                    out = out c; i++; continue
+                }
+                if (inq == DQ) {
+                    if (c == "\\") { out = out c (i < n ? C[i + 1] : ""); i += 2; continue }
+                    if (c == DQ) qs[dep] = ""
+                    out = out c; i++; continue
+                }
+                if (c == "\\") { out = out c (i < n ? C[i + 1] : ""); i += 2; continue }
+                if (c == SQ || c == DQ) { qs[dep] = c; out = out c; i++; continue }
+                if (c == "$" && i < n && C[i + 1] == "{") {
+                    dep++; kind[dep] = "C"; qs[dep] = ""
+                    out = out "${"; i += 2; continue
+                }
+                if (c == "}") { dep--; out = out c; i++; continue }
+                out = out c; i++; continue
+            }
+            if (inq == SQ) {
+                if (c == SQ) qs[dep] = ""
+                out = out c; i++; continue
+            }
+            if (inq == "A") {
+                if (c == "\\") { out = out c (i < n ? C[i + 1] : ""); i += 2; continue }
+                if (c == SQ) qs[dep] = ""
+                out = out c; i++; continue
+            }
+            if (inq == DQ) {
+                if (c == "\\") { out = out c (i < n ? C[i + 1] : ""); i += 2; continue }
+                if (c == DQ) { qs[dep] = ""; out = out c; i++; continue }
+                if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; out = out c; i++; continue }
+                if (c == "$") {
+                    if (i + 2 <= n && C[i + 1] == "(" && C[i + 2] == "(") {
+                        dep++; kind[dep] = "M"; qs[dep] = ""; par[dep] = 0
+                        out = out "$(("; i += 3; continue
+                    }
+                    if (i < n && C[i + 1] == "(") {
+                        dep++; kind[dep] = "P"; qs[dep] = ""; at_ws = 1; wa[dep] = 0
+                        out = out "$("; i += 2; continue
+                    }
+                    if (match_pos_param(substr(body, i))) {
+                        if (PP_KIND == "N" && PP_IDX <= argc) {
+                            out = out dq_embed(args[PP_IDX])
+                        } else if (PP_KIND == "@" && argc == 1) {
+                            out = out dq_embed(args[1])
+                        } else if (PP_KIND == "@" && argc >= 2 && !wa[dep]) {
+                            out = out dq_embed(args[1]) DQ
+                            for (k = 2; k < argc; k++) out = out " " format_arg(args[k])
+                            out = out " " DQ dq_embed(args[argc])
+                        } else if (PP_KIND == "*" && argc == 1) {
+                            out = out dq_embed(args[1])
+                        } else if (PP_KIND == "*" && argc >= 2 && ifs_ok) {
+                            out = out dq_embed(join_args_space(args, argc))
+                        } else {
+                            out = out substr(body, i, PP_LEN)
+                        }
+                        i += PP_LEN; continue
+                    }
+                    if (i < n && C[i + 1] == "{") {
+                        dep++; kind[dep] = "C"; qs[dep] = ""
+                        out = out "${"; i += 2; continue
+                    }
+                }
+                out = out c; i++; continue
+            }
+            if (comment) {
+                if (c == "\n") { comment = 0; at_ws = 1; wa[dep] = 0 }
+                out = out c; i++; continue
+            }
+            if (c == "\\") {
+                at_ws = 0
+                out = out c (i < n ? C[i + 1] : "")
+                i += 2; continue
+            }
+            if (c ~ /[ \t\n;|&()<>]/) {
+                at_ws = 1; wa[dep] = 0
+                if (dep > 0 && (kind[dep] == "P" || kind[dep] == "p")) {
+                    if (c == "(") { dep++; kind[dep] = "p"; qs[dep] = ""; wa[dep] = 0 }
+                    else if (c == ")") dep--
+                }
+                out = out c; i++; continue
+            }
+            if (at_ws && c == "#") { comment = 1; out = out c; i++; continue }
+            if (at_ws) {
+                wa[dep] = (substr(body, i) ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/ ? 1 : 0)
+                at_ws = 0
+            }
+            if (c == SQ) { qs[dep] = SQ; out = out c; i++; continue }
+            if (c == DQ) {
+                rest = substr(body, i + 1)
+                if (match_pos_param(rest) && substr(rest, PP_LEN + 1, 1) == DQ) {
+                    if (PP_KIND == "N" && PP_IDX <= argc) {
+                        out = out format_arg(args[PP_IDX])
+                    } else if (PP_KIND == "@" && argc >= 1 && !(wa[dep] && argc >= 2)) {
+                        out = out format_all_args(args, argc)
+                    } else if (PP_KIND == "*" && (argc == 1 || (argc >= 2 && ifs_ok))) {
+                        out = out format_arg(argc == 1 ? args[1] : join_args_space(args, argc))
+                    } else {
+                        out = out substr(body, i, PP_LEN + 2)
+                    }
+                    i += PP_LEN + 2; continue
+                }
+                qs[dep] = DQ; out = out c; i++; continue
+            }
+            if (c == BQ) { dep++; kind[dep] = "B"; qs[dep] = ""; out = out c; i++; continue }
+            if (c == "$") {
+                if (i < n && C[i + 1] == "$") { out = out "$$"; i += 2; continue }
+                if (i < n && C[i + 1] == SQ) { qs[dep] = "A"; out = out "$" SQ; i += 2; continue }
+                if (i + 2 <= n && C[i + 1] == "(" && C[i + 2] == "(") {
+                    dep++; kind[dep] = "M"; qs[dep] = ""; par[dep] = 0
+                    out = out "$(("; i += 3; continue
+                }
+                if (i < n && C[i + 1] == "(") {
+                    dep++; kind[dep] = "P"; qs[dep] = ""; at_ws = 1; wa[dep] = 0
+                    out = out "$("; i += 2; continue
+                }
+                if (match_pos_param(substr(body, i))) {
+                    if (PP_KIND == "N" && PP_IDX <= argc && ifs_ok && unquoted_arg_safe(args[PP_IDX])) {
+                        out = out format_arg(args[PP_IDX])
+                    } else if ((PP_KIND == "@" || PP_KIND == "*") && all_uq && !(wa[dep] && argc >= 2)) {
+                        out = out format_all_args(args, argc)
+                    } else {
+                        out = out substr(body, i, PP_LEN)
+                    }
+                    i += PP_LEN; continue
+                }
+                if (i < n && C[i + 1] == "{") {
+                    dep++; kind[dep] = "C"; qs[dep] = ""
+                    out = out "${"; i += 2; continue
+                }
+            }
+            out = out c; i++
+        }
+        return out
+    }
+    function scan_function_body(id, cwd, level, env_prefix, call_args, call_argc,   vars, body) {
         if (id <= 1) return
         if (level > 32 || q_calls >= 1024) {
             print UNK SEP "."
@@ -12580,14 +12962,17 @@ extract_write_targets() {
         vars = ++binding_id
         save_bindings(vars, 0, 1)
         if (env_prefix) delete varmap
-        scan_write_buffer(f_text[id], cwd, level)
+        body = (call_argc >= 0 ? substitute_call_args(f_text[id], call_args, call_argc, env_prefix) : f_text[id])
+        scan_write_buffer(body, cwd, level)
         restore_bindings(vars, 1)
     }
-    function scan_function_call(ids, cwd, level, env_prefix, optional, detached,
-                                bodies, n, j, id, state, key, alternatives) {
+    function scan_function_call(ids, cwd, level, env_prefix, optional, detached, call_name, call_seg,
+                                bodies, n, j, id, state, key, alternatives, call_args, call_argc) {
+        split("", call_args)
+        call_argc = extract_call_args(call_seg, call_name, call_args)
         n = split(ids, bodies, " ")
         if (n == 1 && !optional && !detached && !f_subshell[bodies[1]] && !f_redirect[bodies[1]]) {
-            scan_function_body(bodies[1], cwd, level, env_prefix)
+            scan_function_body(bodies[1], cwd, level, env_prefix, call_args, call_argc)
             return
         }
         # Each possible body starts with the caller bindings. A skipped call
@@ -12602,7 +12987,7 @@ extract_write_targets() {
                 for (key in FN)
                     alternatives[key] = function_alternatives(alternatives[key], FN[key])
             }
-            scan_function_body(id, cwd, level, env_prefix)
+            scan_function_body(id, cwd, level, env_prefix, call_args, call_argc)
             if (f_subshell[id]) restore_bindings(state)
             if (!detached) for (key in FN)
                 alternatives[key] = function_alternatives(alternatives[key], FN[key])
@@ -12637,6 +13022,8 @@ extract_write_targets() {
         curcwd = startcwd
         UNK = unknown_cwd()
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
+        CTRL_CHARS = ""
+        for (ci_b = 1; ci_b <= 31; ci_b++) if (ci_b != 9) CTRL_CHARS = CTRL_CHARS sprintf("%c", ci_b)
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12800,7 +13187,7 @@ extract_write_targets() {
                                shell_depth, group_first, head_state, head_functions, key,
                                shell_cwd, shell_cond, shell_listcd, shell_carry, shell_opaque,
                                shell_state, shell_control, shell_return, control_depth, may_return,
-                               binding_optional, binding_detached, after, call_functions, call_cwd,
+                               binding_optional, binding_detached, after, call_name, call_functions, call_cwd,
                                call_env_prefix, function_may_change, pend_unknown) {
         saved_cwd = curcwd
         saved_cond = FL_COND
@@ -13429,7 +13816,7 @@ extract_write_targets() {
             # cwd. Applied after this segment-s own writes were emitted.
             if (call_functions != "")
                 scan_function_call(call_functions, call_cwd, level + 1, call_env_prefix,
-                                   binding_optional, binding_detached)
+                                   binding_optional, binding_detached, call_name, build_call_seg(segs, SK, i, n))
             if (pend_unknown) curcwd = UNK
             if (function_may_change) delete varmap
         }

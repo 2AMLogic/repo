@@ -11790,6 +11790,169 @@ else
 fi
 rm -rf "$_SHIM1054"
 unset _SHIM1054 REAL_AWK1054 _OUT1054
+
+_V1331=worktree-write-confinement-unresolved-var
+assert_allow '#1331: literal safe arg via touch "$1"' \
+    't() { touch "$1"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via touch "${1}"' \
+    't() { touch "${1}"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via touch "$@"' \
+    't() { touch "$@"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via touch -- "$1"' \
+    't() { touch -- "$1"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe args via cp "$1" "$2"' \
+    'cpy() { cp "$1" "$2"; }; cpy a b' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via mkdir -p "$1"' \
+    'mk() { mkdir -p "$1"; }; mk d1' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via tee "$1"' \
+    'tee2() { tee "$1"; }; tee2 a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via sed -i s/a/b/ "$1"' \
+    'fx() { sed -i s/a/b/ "$1"; }; fx a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via touch "$*"' \
+    't() { touch "$*"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe multi-arg via touch "$*"' \
+    't() { touch "$*"; }; t a b' "$WTC1054_WT"
+assert_allow '#1331: literal safe multi-arg via touch "$@"' \
+    't() { touch "$@"; }; t a b' "$WTC1054_WT"
+assert_allow '#1331: literal safe unquoted arg via touch $1' \
+    't() { touch $1; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via redirect > "$1"' \
+    't() { echo hi > "$1"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg embedded in double-quoted path' \
+    't() { touch "sub/$1.txt"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg as root directory component in "$1/sub.txt"' \
+    't() { touch "$1/sub.txt"; }; t dir' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg as mid directory component in "sub/$1/file.txt"' \
+    't() { touch "sub/$1/file.txt"; }; t dir' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg assigned to local variable in body' \
+    't() { local dst="$1"; touch "$dst"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: single-quoted metacharacter arg stays literal inside quotes' \
+    "t() { touch \"\$1\"; }; t 'a; touch $WTC1054_MAIN/evil.sh'" "$WTC1054_WT"
+assert_allow '#1331: literal safe arg with space preserved inside quotes' \
+    't() { touch "$1"; }; t "a b"' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg with apostrophe preserved' \
+    "t() { touch \"\$1\"; }; t \"a'b\"" "$WTC1054_WT"
+assert_allow '#1331: single-quoted dollar arg stays literal inside double quotes' \
+    "t() { touch \"\$1\"; }; t '\$FOO'" "$WTC1054_WT"
+assert_allow '#1331: repeated safe calls keep worktree cwd' \
+    't() { touch "$1"; }; t a; t b' "$WTC1054_WT"
+assert_allow '#1331: delegated literal arg via wrapper "$1"' \
+    't() { touch "$1"; }; w() { t "$1"; }; w a' "$WTC1054_WT"
+assert_allow '#1331: delegated literal arg via wrapper "$@"' \
+    't() { touch "$1"; }; w() { t "$@"; }; w a' "$WTC1054_WT"
+assert_allow '#1331: two-digit braced positional ${10}' \
+    't() { touch "${10}"; }; t 1 2 3 4 5 6 7 8 9 a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg with fd-dup redirection on call' \
+    't() { touch "$1"; }; t a 2>&1' "$WTC1054_WT"
+
+assert_deny_tag_target '#1331: literal main target via touch "$1" names resolved path' \
+    "t() { touch \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via touch "${1}" names resolved path' \
+    "t() { touch \"\${1}\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via touch "$@" names resolved path' \
+    "t() { touch \"\$@\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main second arg via touch "$@" names resolved path' \
+    "t() { touch \"\$@\"; }; t a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via touch -- "$1" names resolved path' \
+    "t() { touch -- \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via cp "$1" "$2" names resolved path' \
+    "cpy() { cp \"\$1\" \"\$2\"; }; cpy a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via mkdir -p "$1" names resolved path' \
+    "mk() { mkdir -p \"\$1\"; }; mk $WTC1054_MAIN/d1" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/d1"
+assert_deny_tag_target '#1331: literal main target via tee "$1" names resolved path' \
+    "tee2() { tee \"\$1\"; }; tee2 $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via sed -i s/a/b/ "$1" names resolved path' \
+    "fx() { sed -i s/a/b/ \"\$1\"; }; fx $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via redirect > "$1" names resolved path' \
+    "t() { echo hi > \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main prefix in "$1/evil.sh" names resolved path' \
+    "t() { touch \"\$1/evil.sh\"; }; t $WTC1054_MAIN" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target assigned to local variable names resolved path' \
+    "t() { local dst=\"\$1\"; touch \"\$dst\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: second call with main target is not masked by first safe call' \
+    "t() { touch \"\$1\"; }; t a; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: delegated main target via wrapper names resolved path' \
+    "t() { touch \"\$1\"; }; w() { t \"\$1\"; }; w $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: relative literal arg from main checkout names main target' \
+    't() { touch "$1"; }; t a' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/a"
+assert_deny_tag_target '#1331: relative traversal out of worktree names main target' \
+    't() { touch "$1"; }; t ../../../evil.sh' "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: option-like literal -i to sed stays an option' \
+    "fx() { sed \"\$1\" s/a/b/ \"\$2\"; }; fx -i $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: option-like literal -t to ln stays target directory' \
+    "ln2() { ln \"\$1\" \"\$2\" \"\$3\"; }; ln2 -t $WTC1054_MAIN a" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN"
+assert_deny_tag_target '#1331: trailing option-like literal -r to cp does not displace destination' \
+    "cpy() { cp \"\$1\" \"\$2\" \"\$3\"; }; cpy a $WTC1054_MAIN/evil.sh -r" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main arg after 2>&1 redirection is still collected' \
+    "cpy() { cp \"\$1\" \"\$2\"; }; cpy a 2>&1 $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: unbraced $10 expands as ${1}0 not ${10}' \
+    "t() { touch \"\$10\"; }; t $WTC1054_MAIN/evil" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil0"
+assert_deny_tag_target '#1331: nested function definition keeps its own positional $1' \
+    "outer() { inner() { touch \"\$1\"; }; inner $WTC1054_MAIN/evil.sh; }; outer a" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+
+assert_deny_tag '#1331: variable argument stays unresolved-var' \
+    't() { touch "$1"; }; t "$x"' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: command substitution argument stays unresolved-var' \
+    't() { touch "$1"; }; t "$(pwd)"' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: backtick argument stays unresolved-var' \
+    't() { touch "$1"; }; t `pwd`' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: loop variable argument stays unresolved-var' \
+    't() { touch "$1"; }; for f in a b; do t "$f"; done' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: forwarded top-level "$@" stays unresolved-var' \
+    't() { touch "$1"; }; t "$@"' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: forwarded "$@" from unresolved wrapper stays unresolved-var' \
+    't() { touch "$1"; }; w() { t "$@"; }; w "$x"' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: glob * argument stays unresolved-var' \
+    't() { touch "$1"; }; t *.txt' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: glob ? argument stays unresolved-var' \
+    't() { touch "$1"; }; t a?' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: glob bracket argument stays unresolved-var' \
+    't() { touch "$1"; }; t [ab]' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: brace expansion argument stays unresolved-var' \
+    't() { touch "$1"; }; t {a,b}' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: tilde argument stays unresolved-var' \
+    't() { touch "$1"; }; t ~/a' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: OLDPWD tilde argument stays unresolved-var' \
+    't() { touch "$1"; }; t ~-/evil.sh' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: mixed non-literal and literal arguments stay unresolved-var' \
+    'cpy() { cp "$1" "$2"; }; cpy $x b' "$WTC1054_WT" "$_V1331"
+
+assert_deny_tag '#1331: missing second argument ($2 unset) fails closed' \
+    'cpy() { cp "$1" "$2"; }; cpy a' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: missing first argument ($1 unset) fails closed' \
+    't() { touch "$1"; }; t' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: out-of-range positional $2 fails closed' \
+    't() { touch "$2"; }; t a' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: zero arguments to "$@" fails closed' \
+    't() { touch "$@"; }; t' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: zero arguments to "$*" fails closed' \
+    't() { touch "$*"; }; t' "$WTC1054_WT" "$_V1331"
+
+assert_deny_tag '#1331: body calling shift refuses substitution and fails closed' \
+    "f() { shift; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: body calling set -- refuses substitution and fails closed' \
+    "f() { set -- $WTC1054_MAIN/evil.sh; touch \"\$1\"; }; f a" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: body calling builtin shift refuses substitution and fails closed' \
+    "f() { builtin shift; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: body calling quoted shift refuses substitution and fails closed' \
+    "f() { \"shift\"; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: body calling eval refuses substitution and fails closed' \
+    "f() { eval 'shift'; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: unquoted $1 with space refuses substitution and fails closed' \
+    "cpy() { cp a \$1; }; cpy \"b $WTC1054_MAIN/evil.sh\"" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: unquoted $1 with glob refuses substitution and fails closed' \
+    "t() { touch \$1; }; t \"$WTC1054_MAIN/*\"" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: unquoted empty $2 refuses substitution and fails closed' \
+    "cpy() { cp /tmp/src.txt \"\$1\" \$2; }; cpy $WTC1054_MAIN/evil.sh \"\"" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: custom IFS keeps multi-arg "$*" fail-closed' \
+    "IFS=/; t() { touch \"\$*\"; }; t \"\" \"${WTC1054_MAIN#/}\" evil.sh" "$WTC1054_WT" "$_V1331"
+
+IFS=$'\t' read -r WTC1331_SPACED_MAIN WTC1331_SPACED_WT <<< "$(make_wt_confinement_repo_spaced)"
+assert_deny_tag_target '#1331: literal spaced main target names exact resolved path' \
+    "t() { touch \"\$1\"; }; t '$WTC1331_SPACED_MAIN/evil.sh'" "$WTC1331_SPACED_WT" "$_T1054" "$WTC1331_SPACED_MAIN/evil.sh"
+rm -rf "$(dirname "$WTC1331_SPACED_MAIN")"
+unset WTC1331_SPACED_MAIN WTC1331_SPACED_WT _V1331
+
 rm -rf "$WTC1054_MAIN"
 unset WTC1054_MAIN WTC1054_WT _T1054 _U1054 _S1054 _F1054
 
