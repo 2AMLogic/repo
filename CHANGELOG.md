@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.13 (2026-12-12)
-
 - The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
+
+## 0.29.13 (2026-12-13)
+
+- `/repo:followups` and `/repo:update-tools` use Loom's verified GitHub remote from install metadata when the local source clone is missing. The update report identifies stale sidecar paths and shows unknown commit drift alongside the GitHub version comparison (#1349).
 
 ## 0.29.12 (2026-12-11)
 

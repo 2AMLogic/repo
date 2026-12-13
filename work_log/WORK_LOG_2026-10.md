@@ -2,6 +2,17 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-12
+- **PR #621**: chore(deps): adopt Renovate via the rjwalters/.github preset
+- **PR #620**: fix(repo-remote): per-caller SSH ingress marker so one host can't revoke another's rule (loom#11616)
+- **PR #560**: feat(install): persisted --no-guard opt-out for destructive guard hook
+- **Issue #557** (closed): install.sh: per-repo opt-out so a reinstall does not re-wire the guard-destructive PreToolUse hook
+- **PR #624**: org-policy check-app: report Renovate on personal accounts from activity evidence
+- **Issue #623** (closed): org-policy check-app: report Renovate installation from behavioral evidence on personal accounts instead of a bare UNKNOWN
+- **Issue #579** (closed): Guard: upstream Loom's vendored-only guard functions so Loom can re-vendor in full and pick up the tmpfs refusal
+- **PR #618**: repo-remote: opt-in AWS Spot launch via REPO_REMOTE_MARKET (#616)
+- **Issue #616** (closed): repo-remote: optional Spot launch (one-time, terminate on interruption/shutdown)
+
 ### 2026-10-11
 - **PR #614**: guard: resolve git -C paths with whitespace for force ops (#608)
 - **Issue #608** (closed): guard: git -C with a whitespace path fails open for force ops under forceScope: protected
