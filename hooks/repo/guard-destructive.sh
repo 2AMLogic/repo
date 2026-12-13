@@ -6585,7 +6585,8 @@ strip_shell_comments() {
     # individual UTF-8 bytes and copy them through unchanged.
     # Awk consumes the last record separator. Supply one so that a final
     # blank heredoc terminator in the command survives buffer reconstruction.
-    printf '%s\n' "$1" | LC_ALL=C awk '
+    local message_locale=${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}
+    printf '%s\n' "$1" | LC_ALL=C awk -v message_locale="$message_locale" '
         function scan_arithmetic(s, pos,    end_i) {
             end_i = scan_balanced(s, pos, "(", 1)
             if (!end_i) return 0
@@ -6617,12 +6618,16 @@ strip_shell_comments() {
                     q = (q == "" ? c : "")
                     continue
                 }
-                if (c == "`") {
-                    i = scan_backtick(s, i + 1)
+                two = substr(s, i, 2)
+                if (two == "$$") {
+                    i++
+                    continue
+                }
+                if (c == "`" || (q == "" && two == "$" sq)) {
+                    i = scan_escaped_quote(s, c == "`" ? i : i + 1)
                     if (i == 0) return 0
                     continue
                 }
-                two = substr(s, i, 2)
                 if (two == "${") {
                     i = scan_balanced(s, i + 2, "{", 0)
                     if (i == 0) return 0
@@ -6674,15 +6679,18 @@ strip_shell_comments() {
             }
             return 0
         }
-        function scan_backtick(s, pos,    n, i, c) {
+        # Both backticks and ANSI-C strings allow a backslash to quote
+        # their closing byte. Copy the span without interpreting its data.
+        function scan_escaped_quote(s, opener,    n, i, c, closer) {
             n = length(s)
-            for (i = pos; i <= n; i++) {
+            closer = substr(s, opener, 1)
+            for (i = opener + 1; i <= n; i++) {
                 c = substr(s, i, 1)
                 if (c == "\\") {
                     i++
                     continue
                 }
-                if (c == "`") return i
+                if (c == closer) return i
             }
             return 0
         }
@@ -6723,6 +6731,11 @@ strip_shell_comments() {
                     i++
                     continue
                 }
+                if (substr(s, i, 2) == "$$") {
+                    delim = delim "$$"
+                    i += 2
+                    continue
+                }
                 if (c == "$" && substr(s, i + 1, 1) == sq) {
                     close_at = index(substr(s, i + 2), sq)
                     if (!close_at) return 0
@@ -6734,6 +6747,12 @@ strip_shell_comments() {
                     quoted = 1
                     i += close_at + 2
                     continue
+                }
+                if (c == "$" && substr(s, i + 1, 1) == "\"") {
+                    # Outside the C locale the delimiter may be translated.
+                    if (message_locale !~ /^(C([.][Uu][Tt][Ff]-?8)?|POSIX)$/) return 0
+                    i++
+                    c = "\""
                 }
                 if (c == sq || c == "\"") {
                     q = c
@@ -6788,17 +6807,24 @@ strip_shell_comments() {
             for (i = 1; i <= n; i++) {
                 c = substr(buf, i, 1)
                 if (quote != sq && c == "\\") {
+                    if (substr(buf, i + 1, 1) != "\n") boundary = 0
                     if (i + 1 <= n) {
                         out = out substr(buf, i, 2)
                         i++
                     } else {
                         out = out c
                     }
+                    continue
+                }
+                two = substr(buf, i, 2)
+                if (quote != sq && two == "$$") {
+                    out = out two
+                    i++
                     boundary = 0
                     continue
                 }
-                if (quote != sq && c == "`") {
-                    end_i = scan_backtick(buf, i + 1)
+                if ((quote != sq && c == "`") || (quote == "" && two == "$" sq)) {
+                    end_i = scan_escaped_quote(buf, c == "`" ? i : i + 1)
                     if (end_i == 0) {
                         ambiguous = 1
                         out = out substr(buf, i)
@@ -6809,7 +6835,6 @@ strip_shell_comments() {
                     boundary = 0
                     continue
                 }
-                two = substr(buf, i, 2)
                 if ((quote != sq && two == "$(") || (quote == "" && (two == "<(" || two == ">("))) {
                     end_i = scan_substitution(buf, i + 2, two)
                     if (end_i == 0) {
@@ -6882,7 +6907,14 @@ strip_shell_comments() {
                     }
                 }
                 out = out c
-                boundary = (c ~ /[ \t\n]/)
+                # Regexes, subscripts and extended globs can contain literal
+                # operators. Without parsing their grammar, the last possible
+                # closer is a conservative bound on where operators resume.
+                if (c == "[" && (two == "[[" || !boundary) && i > bracket_end)
+                    bracket_end = match(substr(buf, i + 1), /^.*[]]/) ? i + RLENGTH : n
+                if (two ~ /^[?*+@!]\($/ && i > glob_end)
+                    glob_end = match(substr(buf, i + 2), /^.*[)]/) ? i + 1 + RLENGTH : n
+                boundary = (c ~ /[ \t\n]/ || (i > bracket_end && i > glob_end && c ~ /[;&|]/))
                 if (c == "\n" && count) {
                     end_i = scan_heredoc_bodies(buf, i, pending, count)
                     if (!end_i) {
@@ -6896,24 +6928,26 @@ strip_shell_comments() {
                 }
             }
             if (quote != "" || count) ambiguous = 1
-            printf "%s", out
-            exit (ambiguous ? 2 : 0)
+            # A completed scan carries its ambiguity bit after the last
+            # byte. This also protects trailing newlines in shell capture.
+            printf "%s%d", out, ambiguous
         }'
 }
 
-COMMAND_COMMENT_AMBIGUOUS=0
-if [[ "$COMMAND" == *"#"* ]]; then
-    _csc_rc=0
-    COMMAND_NO_COMMENT=$(strip_shell_comments "$COMMAND") || _csc_rc=$?
-    if [[ "$_csc_rc" -eq 2 ]]; then
-        COMMAND_COMMENT_AMBIGUOUS=1
-    elif [[ "$_csc_rc" -ne 0 ]]; then
-        COMMAND_NO_COMMENT="$COMMAND"
+prepare_comment_scan() {
+    local result
+    COMMAND_NO_COMMENT="$1"
+    COMMAND_COMMENT_AMBIGUOUS=0
+    [[ "$1" == *"#"* ]] || return 0
+    if result=$(strip_shell_comments "$1") && [[ "$result" == *[01] ]]; then
+        COMMAND_NO_COMMENT=${result%?}
+        COMMAND_COMMENT_AMBIGUOUS=${result: -1}
+    else
         COMMAND_COMMENT_AMBIGUOUS=1
     fi
-else
-    COMMAND_NO_COMMENT="$COMMAND"
-fi
+}
+
+prepare_comment_scan "$COMMAND"
 
 # =============================================================================
 # ASK-TIER WORKING COPY (#3756) — comment-stripped AND literal-text redacted.

@@ -12690,28 +12690,52 @@ echo ""
 # =========================================================================
 echo -e "${YELLOW}--- worktree-write-confinement: trailing comment parsing & ambiguity (#1189) ---${NC}"
 # =========================================================================
-eval "$(sed -n '/^strip_shell_comments() {/,/^}/p' "$GUARD")"
+eval "$(sed -n '/^strip_shell_comments() {/,/^}/p; /^prepare_comment_scan() {/,/^}/p' "$GUARD")"
 
 _wtc1189_parse_check() {
-    local desc="$1" input="$2" want_out="$3" want_rc="$4"
-    # Retain final newlines through command substitution for empty delimiters.
-    local result got_out got_rc
-    result=$(strip_shell_comments "$input" && printf '|0' || printf '|%d' "$?")
-    got_out=${result%|*}
-    got_rc=${result##*|}
-    local ok=0
-    [[ "$got_out" == "$want_out" && "$got_rc" -eq "$want_rc" ]] || ok=1
-    gi_assert "#1189 parser: $desc" "$ok" "Expected rc=$want_rc out=[$want_out], got rc=$got_rc out=[$got_out]"
+    local desc="$1" input="$2" want_out="$3" want_ambiguous="$4"
+    local result rc=0 ok=0
+    result=$(strip_shell_comments "$input") || rc=$?
+    [[ "$rc" == 0 && "$result" == "$want_out$want_ambiguous" ]] || ok=1
+    gi_assert "#1189 parser: $desc" "$ok" \
+        "Expected [$want_out] followed by $want_ambiguous, got status $rc and [$result]"
 }
+
+# The hook must retain the full input on scanner failure, even if awk wrote
+# partial output ending in what looks like a valid completion bit.
+for _wtc1189_partial in '' 'partial0'; do
+    _wtc1189_ok=0
+    (
+        awk() { printf '%s' "$_wtc1189_partial"; return 2; }
+        original=$'printf ready # note\n'
+        prepare_comment_scan "$original"
+        [[ "$COMMAND_NO_COMMENT" == "$original" && "$COMMAND_COMMENT_AMBIGUOUS" == 1 ]]
+    ) || _wtc1189_ok=1
+    gi_assert "#1189 caller: scanner error with output [$_wtc1189_partial] retains the command" "$_wtc1189_ok"
+done
 
 _wtc1189_parse_check 'ordinary outer trailing comment' \
     'echo hi # trailing' 'echo hi ' 0
+_wtc1189_parse_check 'comment-only command has a completed empty result' \
+    '# trailing' '' 0
 _wtc1189_parse_check 'single-quoted hash preserved' \
     "echo 'a # b' # trailing" "echo 'a # b' " 0
 _wtc1189_parse_check 'double-quoted hash preserved' \
     'echo "a # b" # trailing' 'echo "a # b" ' 0
 _wtc1189_parse_check 'escaped hash preserved' \
     'echo a \# b # trailing' 'echo a \# b ' 0
+_wtc1189_parse_check 'escaped separator does not start a comment' \
+    'printf %s ready\;#tag # note' 'printf %s ready\;#tag ' 0
+_wtc1189_parse_check 'continued word does not start a comment' \
+    $'printf %s ready\\\n#tag # note' $'printf %s ready\\\n#tag ' 0
+_wtc1189_parse_check 'regex alternation keeps its hash operand' \
+    '[[ ready =~ ready|#tag ]] # note' '[[ ready =~ ready|#tag ]] ' 0
+_wtc1189_parse_check 'pattern alternation keeps its hash operand' \
+    'printf %s @(ready|#tag) # note' 'printf %s @(ready|#tag) ' 0
+_wtc1189_parse_check 'quote following the PID expansion is an ordinary single quote' \
+    "printf %s \$\$'data\\' # note" "printf %s \$\$'data\\' " 0
+_wtc1189_parse_check 'paired dollars stay literal in the heredoc delimiter' \
+    $'cat <<$$"DOC"\nready\n$$DOC\nprintf done # note' $'cat <<$$"DOC"\nready\n$$DOC\nprintf done ' 0
 _wtc1189_parse_check 'balanced command substitution preserves body and strips outer comment' \
     'echo $(printf "x#y") # "c"' 'echo $(printf "x#y") ' 0
 _wtc1189_parse_check 'balanced process substitution <( preserves body and strips outer comment' \
@@ -12723,7 +12747,7 @@ _wtc1189_parse_check 'double-quoted >( is search text' \
 _wtc1189_parse_check 'double-quoted <( is search text' \
     'grep -F "<(" README.md # note' 'grep -F "<(" README.md ' 0
 _wtc1189_parse_check 'command substitution is still active inside double quotes' \
-    'echo "$(printf hi" # note' 'echo "$(printf hi" # note' 2
+    'echo "$(printf hi" # note' 'echo "$(printf hi" # note' 1
 _wtc1189_parse_check 'here-string operator and data precede an outer comment' \
     'cat <<< status # touch' 'cat <<< status ' 0
 _wtc1189_parse_check 'attached here-string data is preserved' \
@@ -12743,9 +12767,9 @@ _wtc1189_parse_check 'quoted empty heredoc delimiter matches a blank line' \
 _wtc1189_parse_check 'quoted empty delimiter on the final blank line' \
     $'cat <<""\n\n' $'cat <<""\n\n' 0
 _wtc1189_parse_check 'missing heredoc delimiter stays ambiguous' \
-    $'cat << \n\necho done # note' $'cat << \n\necho done # note' 2
+    $'cat << \n\necho done # note' $'cat << \n\necho done # note' 1
 _wtc1189_parse_check 'a comment cannot supply a missing delimiter' \
-    $'cat << # note\n#\necho done # note' $'cat << # note\n#\necho done # note' 2
+    $'cat << # note\n#\necho done # note' $'cat << # note\n#\necho done # note' 1
 _wtc1189_parse_check 'double-quoted heredoc delimiter retains an ordinary backslash' \
     $'cat <<"A\\B"\n# body\nA\\B\necho done # note' \
     $'cat <<"A\\B"\n# body\nA\\B\necho done ' 0
@@ -12770,13 +12794,13 @@ _wtc1189_parse_check 'arithmetic expansion preserves shifts and strips the trail
 _wtc1189_parse_check 'nested shell groups do not require an arithmetic closer' \
     '((echo ready); echo done) # note' '((echo ready); echo done) ' 0
 _wtc1189_parse_check 'unterminated command substitution signals ambiguity' \
-    'echo $(printf hi # "c"' 'echo $(printf hi # "c"' 2
+    'echo $(printf hi # "c"' 'echo $(printf hi # "c"' 1
 _wtc1189_parse_check 'unterminated parameter expansion signals ambiguity' \
-    'echo ${x # "c"' 'echo ${x # "c"' 2
+    'echo ${x # "c"' 'echo ${x # "c"' 1
 _wtc1189_parse_check 'unterminated heredoc signals ambiguity' \
-    $'cat <<EOF\n# body' $'cat <<EOF\n# body' 2
+    $'cat <<EOF\n# body' $'cat <<EOF\n# body' 1
 _wtc1189_parse_check 'unclosed quote signals ambiguity' \
-    'echo "unclosed # text' 'echo "unclosed # text' 2
+    'echo "unclosed # text' 'echo "unclosed # text' 1
 
 read -r WTC1189_MAIN WTC1189_WT <<< "$(make_wt_confinement_repo)"
 WTC1189_MAIN_PHYS="$(cd "$WTC1189_MAIN" && pwd -P)"
@@ -12849,9 +12873,9 @@ _wtc1189_guard_check '#1189: a confirmed comment before ambiguous syntax is iner
     $'cat README.md # touch\necho "unclosed' allow
 
 _wtc1189_read_only() {
-    local desc="$1" command="$2" comment="${3:-note}"
-    _wtc1189_parse_check "$desc" "$command# $comment" "$command" 0
-    _wtc1189_guard_check "#1189: $desc allows" "$command# $comment" allow
+    local desc="$1" command="$2" comment="${3:-note}" following="${4:-}"
+    _wtc1189_parse_check "$desc" "$command# $comment$following" "$command$following" 0
+    _wtc1189_guard_check "#1189: $desc allows" "$command# $comment$following" allow
 }
 
 _wtc1189_read_only 'heredoc body apostrophe inside a quoted command substitution' \
@@ -12864,6 +12888,22 @@ _wtc1189_read_only 'ANSI-C quoted heredoc delimiter' \
     $'cat <<$\'EOF\'\n> a quotation\nEOF\nprintf done '
 _wtc1189_read_only 'literal opening brace in a parameter default' \
     'printf '\''%s'\'' "${v:-{}" ' 'format for sed'
+_wtc1189_read_only 'comment immediately after a semicolon' \
+    'printf ready;' "editor's note for sed"
+_wtc1189_read_only 'separator after a completed conditional pattern' \
+    '[[ ready =~ ready|#tag ]];' "editor's note for sed"
+_wtc1189_read_only 'comment immediately after a logical operator' \
+    'printf ready &&' "editor's note for sed" $'\nprintf done'
+_wtc1189_read_only 'comment immediately after a pipe' \
+    'printf ready |' "editor's note for sed" $'\ncat'
+_wtc1189_read_only 'continued blank before a comment' \
+    $'printf ready \\\n' "editor's note for sed"
+LC_ALL=C _wtc1189_read_only 'locale-quoted heredoc delimiter' \
+    $'cat <<$"DOC"\nready\nDOC\nprintf done ' "editor's note for sed"
+_wtc1189_read_only 'escaped apostrophe in an ANSI-C quoted argument' \
+    "printf '%s' \$'it\\'s ready' " 'format for sed'
+_wtc1189_read_only 'ANSI-C quoted argument inside command substitution' \
+    "printf '%s' \"\$(printf '%s' \$'it\\'s ready')\" " 'format for sed'
 
 git -C "$WTC1189_MAIN" worktree remove --force "$WTC1189_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1189_MAIN" && "$WTC1189_MAIN" != "/" && -d "$WTC1189_MAIN" ]]; then
