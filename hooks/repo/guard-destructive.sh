@@ -6625,7 +6625,7 @@ strip_shell_comments() {
             return 1
         }
         function scan_balanced(s, pos, open_ch, arithmetic,    n, i, depth, q, c, two, end_i, pending, count,
-                               shell_body, cmd_start, word_start, level, cases) {
+                               shell_body, cmd_start, word_start, level, cases, cond, cword) {
             n = length(s)
             depth = 1
             shell_body = (open_ch == "(" && !arithmetic)
@@ -6637,12 +6637,18 @@ strip_shell_comments() {
                     if (two == "\\\n") { i++; continue }
                     # Leave comments in the returned span. Their prose has no
                     # bearing on which parenthesis terminates a substitution.
-                    if (!word_start && c == "#") {
+                    # Inside [[ ]] only whitespace precedes a comment; a `#` after
+                    # `|`, `(` or `@(` belongs to a pattern alternative.
+                    if (!word_start && c == "#" && !(cond && substr(s, i - 1, 1) !~ /[ \t\n]/)) {
                         while (i < n && substr(s, i + 1, 1) != "\n") i++
                         continue
                     }
                     if (c ~ /[ \t\n;&|()<>]/ && two != "<(" && two != ">(") {
                         if (word_start) {
+                            cword = substr(s, word_start, i - word_start)
+                            if (cword == "[[" && !cond &&
+                                conditional_position(substr(s, cmd_start, word_start - cmd_start))) cond = 1
+                            else if (cword == "]]") cond = 0
                             if (!case_word(s, word_start, i, cmd_start, depth, cases)) return 0
                             word_start = 0
                         }

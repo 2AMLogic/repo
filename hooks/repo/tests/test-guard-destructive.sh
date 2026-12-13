@@ -12952,6 +12952,24 @@ _wtc1189_read_only 'case and esac as ordinary command arguments' \
     'echo "$(printf %s case esac)" ' 'touch base'
 _wtc1189_read_only 'case with a keyword as a pattern alternative and body comment' \
     $'echo "$(case "$x" in x|esac) # ) in prose\nprintf "it\'s ready"; esac)" ' 'touch base'
+_wtc1189_cond_regex='[[ ready =~ ready|#tag ]] && printf ready'
+_wtc1189_cond_glob='[[ b == @(a|#tag|b) ]] && printf ready'
+_wtc1189_parse_check 'nested conditional regex keeps its hash alternative' \
+    "printf '%s' \"\$( $_wtc1189_cond_regex )\" # format for sed" "printf '%s' \"\$( $_wtc1189_cond_regex )\" " 0
+_wtc1189_parse_check 'nested conditional glob keeps its hash alternative' \
+    "printf '%s' \"\$( $_wtc1189_cond_glob )\" # format for sed" "printf '%s' \"\$( $_wtc1189_cond_glob )\" " 0
+_wtc1189_parse_check 'process-substituted conditional keeps its hash alternative' \
+    "cat <( $_wtc1189_cond_regex ) # format for sed" "cat <( $_wtc1189_cond_regex ) " 0
+_wtc1189_read_only 'nested conditional regex with a hash alternative' \
+    "printf '%s' \"\$( $_wtc1189_cond_regex )\" " 'format for sed'
+_wtc1189_read_only 'nested conditional glob with a hash alternative' \
+    "printf '%s' \"\$( $_wtc1189_cond_glob )\" " 'format for sed'
+_wtc1189_read_only 'process-substituted conditional with a hash alternative' \
+    "cat <( $_wtc1189_cond_regex ) " 'format for sed'
+_wtc1189_parse_check 'comment after a nested conditional closes is still a comment' \
+    'echo "$( [[ a == a ]] # ) note
+printf x)" # outer' 'echo "$( [[ a == a ]] # ) note
+printf x)" ' 0
 _wtc1189_parse_check 'unterminated case stays ambiguous' \
     'echo "$(case x in x) printf ready)" # note' 'echo "$(case x in x) printf ready)" # note' 1
 
