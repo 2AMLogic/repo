@@ -13,6 +13,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-13
 
+- **Issue #1359** (closed): Scratch allocation still unchecked in 30 further shell test suites
+- **PR #1360**: test: share checked scratch allocator across 33 shell test suites
+- **Issue #1355** (closed): Stop shell lint suites before cleanup when scratch allocation fails
+- **PR #1358**: test: check mktemp allocation before trap in shell test suites
 - **PR #1346**: fix(guard): strip outer trailing comments after nested syntax and fail closed on ambiguity
 - **Issue #1189** (closed): guard: enforce worktree confinement when trailing comment parsing is ambiguous
 - **Issue #911** (closed): Vendored guard copies still resolve the main-checkout root through a CDPATH-sensitive cd (re-vendor after #907)
