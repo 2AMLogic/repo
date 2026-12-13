@@ -12794,11 +12794,25 @@ extract_write_targets() {
         }
         return 0
     }
-    # A sourced file or other opaque command can change IFS without naming it.
-    # Return the last complete separator before uncertainty, or length(s)+1
-    # when the whole list and its known function bodies preserve IFS.
-    function ifs_preserving_prefix(s, functions, in_body,   words, kinds, ends, n, i, w, value, at_cmd, id, prev, safe_end) {
-        if (!in_body) split("", functions)
+    function functions_preserve_ifs(ids, functions, checked, depth,   bodies, n, j, id) {
+        if (depth > 32) return 0
+        n = split(ids, bodies, " ")
+        for (j = 1; j <= n; j++) {
+            id = bodies[j] + 0
+            if (id <= 1) return 0
+            if (!(id in checked)) {
+                checked[id] = 0  # A recursive call cannot prove preservation.
+                checked[id] = ifs_preserving_prefix(f_text[id], functions, checked, depth) > length(f_text[id])
+            }
+            if (!checked[id]) return 0
+        }
+        return n > 0
+    }
+    # Return the last complete separator before IFS becomes uncertain. A
+    # definition binds a name without executing its body. A call expands its
+    # arguments first, then its body can affect the next command.
+    function ifs_preserving_prefix(s, functions, checked, depth, scoped,
+                                   words, kinds, ends, n, i, w, value, at_cmd, id, prev, safe_end, called) {
         split("", words)
         split("", kinds)
         split("", ends)
@@ -12814,6 +12828,8 @@ extract_write_targets() {
                 if (w != ";" && w != "\n" && w != "&&" && w != "||" && w != "|") return safe_end
                 if (substr(s, safe_end + 1, ends[i] - safe_end) ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return safe_end
                 safe_end = ends[i]
+                if (called != "" && !functions_preserve_ifs(called, functions, checked, depth + 1)) return safe_end
+                called = ""
                 at_cmd = 1
             } else if (kinds[i] == "r") {
                 if (w ~ /^<</ || kinds[++i] != "w") return safe_end
@@ -12821,14 +12837,16 @@ extract_write_targets() {
                 if (CMDW_UNKNOWN) return safe_end
             } else if (at_cmd && substr(w, 1, 2) == MK "D") {
                 id = substr(w, 3) + 0
-                if (in_body || !(id in f_text) ||
-                    ifs_preserving_prefix(f_text[id], functions, 1) <= length(f_text[id])) return safe_end
+                if (!scoped || !(id in f_text)) return safe_end
                 # A skipped or piped definition need not bind its name in
                 # this shell. write_scopes wraps its marker in newlines.
                 prev = i - 1
                 while (prev > 0 && words[prev] == "\n") prev--
-                if (!f_detached[id] && words[prev] != "&&" && words[prev] != "||" && words[prev] != "|")
-                    functions[f_name[id]] = 1
+                if (!f_detached[id]) {
+                    w = words[prev]
+                    functions[f_name[id]] = (w == "&&" || w == "||" || w == "|" ? 1 : id)
+                    delete checked
+                }
             } else if (at_cmd && w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
                 if (w ~ /^IFS=/) return safe_end
                 cmdword_static(w)
@@ -12836,6 +12854,7 @@ extract_write_targets() {
             } else if (at_cmd) {
                 value = cmdword_static(w)
                 if (CMDW_UNKNOWN || (!(value in functions) && !binding_preserving_command(value))) return safe_end
+                if (value in functions) called = functions[value]
                 at_cmd = 0
             } else {
                 # Simple parameter reads do not assign. Leave computed
@@ -12846,14 +12865,19 @@ extract_write_targets() {
             }
         }
         if (substr(s, safe_end + 1) ~ /\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/) return safe_end
+        # Recursive effect checks include the final call; a scan of the
+        # current list only needs the state when its arguments expand.
+        if (depth && called != "" && !functions_preserve_ifs(called, functions, checked, depth + 1)) return safe_end
         return length(s) + 1
     }
-    function substitute_call_args(body, args, argc, env_prefix,
-                                  ifs_ok, C, n, i, c, dep, kind, qs, par, inq, out, comment, at_ws, wa, rest, k, all_uq, param_len) {
+    function substitute_call_args(body, args, argc, known_ifs,
+                                  ifs_end, checked, ifs_ok, C, n, i, c, dep, kind, qs, par, inq, out, comment,
+                                  at_ws, wa, rest, k, all_uq, param_len) {
         if (argc < 0 || index(body, "$") == 0) return body
         if (!body_allows_arg_subst(body)) return body
-        ifs_ok = (!env_prefix && default_ifs)
-        all_uq = (argc >= 1 && ifs_ok)
+        split("", checked)
+        ifs_end = known_ifs ? ifs_preserving_prefix(body, FN, checked, 0) : 0
+        all_uq = (argc >= 1 && ifs_end > 0)
         if (all_uq) {
             for (k = 1; k <= argc; k++) {
                 if (!unquoted_arg_safe(args[k])) { all_uq = 0; break }
@@ -12872,6 +12896,7 @@ extract_write_targets() {
         out = ""
         i = 1
         while (i <= n) {
+            ifs_ok = (i <= ifs_end)
             c = C[i]
             inq = qs[dep]
             if (dep > 0 && kind[dep] == "B") {
@@ -13031,7 +13056,7 @@ extract_write_targets() {
                 if (match_pos_param(substr(body, i))) {
                     if (PP_KIND == "N" && PP_IDX <= argc && ifs_ok && unquoted_arg_safe(args[PP_IDX])) {
                         out = out format_arg(args[PP_IDX])
-                    } else if ((PP_KIND == "@" || PP_KIND == "*") && all_uq && !(wa[dep] && argc >= 2)) {
+                    } else if ((PP_KIND == "@" || PP_KIND == "*") && ifs_ok && all_uq && !(wa[dep] && argc >= 2)) {
                         out = out format_all_args(args, argc)
                     } else {
                         out = out substr(body, i, PP_LEN)
@@ -13047,7 +13072,7 @@ extract_write_targets() {
         }
         return out
     }
-    function scan_function_body(id, cwd, level, env_prefix, call_args, call_argc,   vars, body) {
+    function scan_function_body(id, cwd, level, env_prefix, call_args, call_argc, known_ifs,   vars, body) {
         if (id <= 1) return
         if (level > 32 || q_calls >= 1024) {
             print UNK SEP "."
@@ -13057,18 +13082,21 @@ extract_write_targets() {
         # Keep the caller variable policy while sharing its function table.
         vars = ++binding_id
         save_bindings(vars, 0, 1)
-        if (env_prefix) delete varmap
-        body = (call_argc >= 0 ? substitute_call_args(f_text[id], call_args, call_argc, env_prefix) : f_text[id])
-        scan_write_buffer(body, cwd, level)
+        if (env_prefix) {
+            delete varmap
+            known_ifs = 0
+        }
+        body = (call_argc >= 0 ? substitute_call_args(f_text[id], call_args, call_argc, known_ifs) : f_text[id])
+        scan_write_buffer(body, cwd, level, known_ifs)
         restore_bindings(vars, 1)
     }
-    function scan_function_call(ids, cwd, level, env_prefix, optional, detached, call_name, call_seg,
+    function scan_function_call(ids, cwd, level, env_prefix, optional, detached, call_name, call_seg, known_ifs,
                                 bodies, n, j, id, state, key, alternatives, call_args, call_argc) {
         split("", call_args)
         call_argc = extract_call_args(call_seg, call_name, call_args)
         n = split(ids, bodies, " ")
         if (n == 1 && !optional && !detached && !f_subshell[bodies[1]] && !f_redirect[bodies[1]]) {
-            scan_function_body(bodies[1], cwd, level, env_prefix, call_args, call_argc)
+            scan_function_body(bodies[1], cwd, level, env_prefix, call_args, call_argc, known_ifs)
             return
         }
         # Each possible body starts with the caller bindings. A skipped call
@@ -13083,7 +13111,7 @@ extract_write_targets() {
                 for (key in FN)
                     alternatives[key] = function_alternatives(alternatives[key], FN[key])
             }
-            scan_function_body(id, cwd, level, env_prefix, call_args, call_argc)
+            scan_function_body(id, cwd, level, env_prefix, call_args, call_argc, known_ifs)
             if (f_subshell[id]) restore_bindings(state)
             if (!detached) for (key in FN)
                 alternatives[key] = function_alternatives(alternatives[key], FN[key])
@@ -13130,12 +13158,11 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        scan_write_buffer(buf, startcwd, 0)
+        scan_write_buffer(buf, startcwd, 0, 1)
         # Deferred process substitutions and unresolved calls use snapshots.
-        default_ifs = 0
         for (q_head = 1; q_head <= q_tail; q_head++) {
             restore_bindings(q_state[q_head])
-            scan_write_buffer(q_text[q_head], q_cwd[q_head], q_level[q_head])
+            scan_write_buffer(q_text[q_head], q_cwd[q_head], q_level[q_head], 0)
         }
     }
     # Prepare the parallel segment views in caller-owned arrays before scanning.
@@ -13143,7 +13170,8 @@ extract_write_targets() {
     # 50-slot limit, so keep temporary lexer state out of the recursive call.
     function prepare_write_buffer(text, views, seg_ps, prove_ifs,
                                   qbuf, out_buf, wbuf, gbuf, lbuf, hbuf, heads, nh, k, hw, HM,
-                                  ps_before, ps_owned, has_ps, raw_segs, n_raw, ri, tmp, pid, first_head, ifs_end) {
+                                  ps_before, ps_owned, has_ps, raw_segs, n_raw, ri, tmp, pid, first_head, ifs_end,
+                                  functions, checked, name) {
         ps_before = q_tail
         out_buf = extract_proc_subst(text, ps_owned)
         has_ps = (q_tail > ps_before)
@@ -13198,7 +13226,12 @@ extract_write_targets() {
         # byte follows a write command (#1177). Literal separator text
         # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
         # is one inert argument to bash and to this scan alike.
-        ifs_end = prove_ifs ? ifs_preserving_prefix(out_buf) : 0
+        if (prove_ifs) {
+            split("", functions)
+            split("", checked)
+            for (name in FN) functions[name] = FN[name]
+            ifs_end = ifs_preserving_prefix(out_buf, functions, checked, 0, 1)
+        }
         qbuf = qsplit(out_buf, "", ifs_end)
         views["ifs_segments"] = QS_PREFIX_SEGMENTS
         hbuf = subst_heads(out_buf, HSEP)
@@ -13280,7 +13313,7 @@ extract_write_targets() {
         views["lt"] = lbuf
         return first_head
     }
-    function scan_write_buffer(text, cwd, level,
+    function scan_write_buffer(text, cwd, level, known_ifs,
                                saved_cwd, saved_cond, saved_listcd, saved_carry, saved_opaque,
                                views, seg_ps, first_head, n, i, segs, wsegs, gsegs, lsegs, SK,
                                shell_depth, group_first, head_state, head_functions, key,
@@ -13296,7 +13329,7 @@ extract_write_targets() {
         text = write_scopes(text)
         curcwd = cwd
         FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
-        first_head = prepare_write_buffer(text, views, seg_ps, level == 0 && f_count > 1)
+        first_head = prepare_write_buffer(text, views, seg_ps, known_ifs && f_count > 1)
         n = split(views["text"], segs, "\n")
         split(views["words"], wsegs, "\n")
         split(views["gt"], gsegs, "\n")
@@ -13310,7 +13343,6 @@ extract_write_targets() {
             lsegs[i] = flow_unmark(lsegs[i])
         }
         for (i = 1; i <= n; i++) {
-            if (level == 0) default_ifs = (i <= views["ifs_segments"])
             if (i <= first_head) {
                 # Appended substitution heads have no source position. Keep
                 # the bindings they could have inherited before a replacement.
@@ -13916,7 +13948,8 @@ extract_write_targets() {
             # cwd. Applied after this segment-s own writes were emitted.
             if (call_functions != "")
                 scan_function_call(call_functions, call_cwd, level + 1, call_env_prefix,
-                                   binding_optional, binding_detached, call_name, build_call_seg(segs, SK, i, n))
+                                   binding_optional, binding_detached, call_name, build_call_seg(segs, SK, i, n),
+                                   i <= views["ifs_segments"])
             if (pend_unknown) curcwd = UNK
             if (function_may_change) delete varmap
         }

@@ -11928,10 +11928,42 @@ for _operand1331 in '"$*"' '"${*}.txt"' '$1' '$@' '$*'; do
         _call1331="$_adjacent1331; $_cmd1331"
         assert_deny_tag_target "#1331: earlier $_adjacent1331 leaves $_operand1331 unresolved" \
             "$_call1331" "$WTC1054_MAIN" "$_V1331" "$_operand1331"
+
+        _call1331="t() { touch $_operand1331; $_adjacent1331; }; t draft-notes final"
+        _target1331=$(bash -c "$_probe1331$_call1331")
+        assert_allow "#1331: later $_adjacent1331 in the body preserves $_operand1331 in the worktree" \
+            "$_call1331" "$WTC1054_WT"
+        assert_deny_tag_target "#1331: later $_adjacent1331 in the body names Bash's target for $_operand1331" \
+            "$_call1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+        _call1331="t() { $_adjacent1331; touch $_operand1331; }; t draft-notes final"
+        _earlier1331=$(bash -c "$_probe1331$_call1331")
+        if [[ "$_adjacent1331" == IFS=- && "$_earlier1331" == "$_target1331" ]]; then
+            echo "Fixture error: earlier IFS assignment did not change Bash's target for $_operand1331" >&2
+            exit 1
+        fi
+        assert_deny_tag_target "#1331: earlier $_adjacent1331 in the body leaves $_operand1331 unresolved (Bash got $_earlier1331)" \
+            "$_call1331" "$WTC1054_MAIN" "$_V1331" "$_operand1331"
     done
 done
+_cmd1331='settings() { IFS=-; }; t() { touch "$*"; }; '
+_call1331="${_cmd1331}t draft notes"
+_target1331=$(bash -c "$_probe1331$_call1331")
+assert_allow '#1331: uncalled helper preserves the worktree filename' "$_call1331" "$WTC1054_WT"
+assert_deny_tag_target '#1331: uncalled helper preserves Bash’s joined filename' \
+    "$_call1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+assert_deny_tag_target '#1331: calling the settings helper first keeps the separator unresolved' \
+    "${_cmd1331}settings; t draft notes" "$WTC1054_MAIN" "$_V1331" '"$*"'
+
+_cmd1331='inner() { touch "$*"; }; outer() { inner "$@"; IFS=-; }; outer draft notes'
+_target1331=$(bash -c "$_probe1331$_cmd1331")
+assert_allow '#1331: a nested call inherits the separator before a later assignment' "$_cmd1331" "$WTC1054_WT"
+assert_deny_tag_target '#1331: a nested call preserves Bash’s joined filename' \
+    "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+assert_deny_tag_target '#1331: a nested call after an assignment keeps the separator unresolved' \
+    'inner() { touch "$*"; }; outer() { IFS=-; inner "$@"; }; outer draft notes' \
+    "$WTC1054_MAIN" "$_V1331" '"$*"'
 unset _operand1331 _space1331 _cmd1331 _target1331 _targets1331 _list1331 \
-      _probe1331 _source1331 _call1331 _sourced1331 _adjacent1331
+      _probe1331 _source1331 _call1331 _sourced1331 _adjacent1331 _earlier1331
 
 assert_deny_tag_target '#1331: literal main target via touch "$1" names resolved path' \
     "t() { touch \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
