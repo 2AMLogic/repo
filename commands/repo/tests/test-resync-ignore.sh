@@ -254,6 +254,41 @@ fi
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "2c. A source clone that predates the shared formatter still names the real list(s)"
+# ---------------------------------------------------------------------------
+# resync_ignore_pin_lists_txt() (repo#1289) is younger than
+# resync_ignore_pin_lists(): a consumer can run a current
+# scripts/repo/resync-installed.sh against a `--source` clone that ships the
+# list but not the formatter. Falling back to the legacy path there would
+# reopen the #1203 misreport for a `.repo`-only consumer, so the script joins
+# the old lib's list itself.
+SRC_OLDFMT="$SCRATCH/source-oldfmt"; new_source "$SRC_OLDFMT"
+sed '/^resync_ignore_pin_lists_txt()/,/^}/d' "$SRC_OLDFMT/lib/resync-ignore.sh" >"$SCRATCH/oldfmt-lib.sh"
+mv "$SCRATCH/oldfmt-lib.sh" "$SRC_OLDFMT/lib/resync-ignore.sh"
+assert_eq "fixture: the old clone's lib has no shared formatter" "0" \
+    "$(grep -c '^resync_ignore_pin_lists_txt()' "$SRC_OLDFMT/lib/resync-ignore.sh")"
+assert_contains "fixture: the old clone's lib still names the pin lists" \
+    "$(cat "$SRC_OLDFMT/lib/resync-ignore.sh")" 'resync_ignore_pin_lists()'
+T2C="$SCRATCH/t2c"; new_target "$T2C"
+do_install "$SRC" "$T2C" --no-codex
+customize "$T2C/$SCRUB_DST"
+mkdir -p "$T2C/.repo"
+printf '%s\n' "$SCRUB_DST" >"$T2C/$REPO_IGNORE_REL"
+T2C_BYTES="$(cksum <"$T2C/$SCRUB_DST")"
+run_resync "$T2C" --source "$SRC_OLDFMT"
+assert_eq "a formatter-less source clone: resync exits 0" "0" "$RS_RC"
+assert_eq "a formatter-less source clone: the pin still holds" "$T2C_BYTES" "$(cksum <"$T2C/$SCRUB_DST")"
+assert_contains "a formatter-less source clone: a .repo-only pin is still reported via .repo/resync-ignore" "$RS_OUT" \
+    "repo-owned via $REPO_IGNORE_REL"
+assert_not_contains "a formatter-less source clone: the legacy list is not named for a .repo-only pin" "$RS_OUT" \
+    "$IGNORE_REL"
+printf '%s\n' "$TIDY_DST" >"$T2C/$IGNORE_REL"
+run_resync "$T2C" --source "$SRC_OLDFMT"
+assert_contains "a formatter-less source clone: both lists are still joined with a comma" "$RS_OUT" \
+    "$IGNORE_REL, $REPO_IGNORE_REL"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "3. A pin is scoped — unpinned siblings still get refreshed"
 # ---------------------------------------------------------------------------
 # The failure this guards: implementing the pin as an early `return` in the wrong
@@ -531,6 +566,16 @@ for f in "$REPO_ROOT/install.sh" "$RESYNC_SRC"; do
 done
 assert_contains "the pin path is declared once, in the lib" "$(cat "$IGNORE_LIB")" \
     'RESYNC_IGNORE_REL=".claude/skills/repo/resync-ignore"'
+# The pin-list NAMES have one implementation too (repo#1289): every writer
+# renders them through the lib's shared formatter, and none joins the
+# newline-separated resync_ignore_pin_lists() output itself.
+for f in "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$RESYNC_SRC"; do
+    label="$(basename "$f")"
+    assert_contains "$label names the pin list(s) through the shared formatter" "$(cat "$f")" \
+        "resync_ignore_pin_lists_txt"
+    assert_eq "$label does not join the pin list itself" "0" \
+        "$(grep -c "resync_ignore_pin_lists.*tr '\\\\n'" "$f")"
+done
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -582,7 +627,7 @@ dry_run_pin_block() {  # <dry-run output> — the paths under the pin heading, i
 
 for case_name in legacy repo both; do
     legacy_pins=(); repo_pins=()
-    expected_lists="$IGNORE_REL"             # the file(s) every diagnostic must name
+    expected_lists="$IGNORE_REL"             # the file(s) every diagnostic must name, ", "-joined
     expected_entries=("$SCRUB_DST" "$DEAD_DST")
     live_pins=("$SCRUB_DST")
     absent_rel=""                            # the other location, which must NOT be named
@@ -591,7 +636,7 @@ for case_name in legacy repo both; do
         repo)   repo_pins=("$SCRUB_DST" "$DEAD_DST"); expected_lists="$REPO_IGNORE_REL"; absent_rel="$IGNORE_REL" ;;
         both)   legacy_pins=("$SCRUB_DST" "$DEAD_DST")
                 repo_pins=("$SCRUB_DST" "$DEAD_DST" "$TIDY_DST")
-                expected_lists="$IGNORE_REL $REPO_IGNORE_REL"
+                expected_lists="$IGNORE_REL, $REPO_IGNORE_REL"
                 expected_entries=("$SCRUB_DST" "$DEAD_DST" "$TIDY_DST")
                 live_pins=("$SCRUB_DST" "$TIDY_DST") ;;
     esac
