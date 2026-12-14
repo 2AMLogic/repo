@@ -3,12 +3,11 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-14T16:43:46Z (snapshot; compare against live labels)_
+_Generated: 2026-12-14T22:43:27Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#1202**: fix: name the real pin-list file in install and uninstall diagnostics *(held: champion merge-risk hold)*
 - **#1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241) *(held: champion merge-risk hold)*
 - **#1299**: fix(guard): keep a write command whole across a newline inside a word *(held: champion merge-risk hold)*
 - **#1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open *(held: champion merge-risk hold)*
@@ -54,7 +53,6 @@ Issues currently being built (`loom:building`).
 - **#1125**: guard: a cp/mv destination cut by a space inside a braced parameter expansion (${A[0 + 0]}/e.sh) is judged by its trailing fragment
 - **#1143**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
 - **#1144**: fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
-- **#1150**: Pin-list diagnostics name .claude/skills/repo/resync-ignore even when the pin came from .repo/resync-ignore
 - **#1209**: guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement)
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
 - **#1241**: guard: a `>&` redirect among a write idiom's arguments cuts its remaining operands off, so the destination is never judged (`tee a>&/tmp/z <primary>/evil.sh`, `cp … >&/tmp/z <primary>/x`) (worktree confinement)
@@ -75,7 +73,6 @@ PRs waiting on Judge (`loom:review-requested`).
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1202**: fix: name the real pin-list file in install and uninstall diagnostics — closes #1150 *(held: champion merge-risk hold)*
 - **#1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241) — closes #1241 *(held: champion merge-risk hold)*
 - **#1299**: fix(guard): keep a write command whole across a newline inside a word — closes #1209 *(held: champion merge-risk hold)*
 - **#1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open — closes #1304 *(held: champion merge-risk hold)*
@@ -131,7 +128,6 @@ Issues carrying `loom:curated`.
 - **#1129**: guard: a heredoc opener right after `((` has its body masked although bash executes those lines, hiding the write (found reviewing PR #1083) *(curated)* *(held)*
 - **#1134**: guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed *(curated)* *(held)*
 - **#1139**: guard: the write-target tokenizer walks a quoted ${ … } default flat — following arguments merge into one target, a space inside the default cuts the destination, and an echo redirect's tail is masked *(curated)* *(held)*
-- **#1150**: Pin-list diagnostics name .claude/skills/repo/resync-ignore even when the pin came from .repo/resync-ignore *(curated)*
 - **#1164**: guard: a separator inside a braced parameter expansion ends the cp/mv segment, so the destination after it is never judged (worktree confinement) *(curated)* *(held)*
 - **#1166**: guard: a second heredoc opened on the same line is never masked, so its inert body false-denies (cat <<'A' ; cat <<'B' denies on second_target) (worktree confinement) *(curated)* *(held)*
 - **#1177**: guard: a backslash-escaped separator before the destination operand of a write command cuts the destination off — `touch /tmp/a \; <primary>/f`, `mkdir -p /tmp/d \; <primary>/f`, `tee /tmp/o \; <primary>/f` allow (worktree confinement) *(curated)* *(held)*
@@ -163,15 +159,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 11 |
+| Operator merge-risk holds | 10 |
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 15 |
-| Held, no other bucket | 32 |
+| In Progress (`loom:building`) | 14 |
+| Held, no other bucket | 31 |
 | PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 11 |
-| Curated | 59 |
+| Approved PRs awaiting merge | 10 |
+| Curated | 58 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
