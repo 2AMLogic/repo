@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-13T18:17:52Z (snapshot; compare against live labels)_
+_Generated: 2026-12-14T16:43:46Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -19,7 +19,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
 - **#1348**: fix: refuse resync when Claude metadata is unreadable or invalid *(held: champion merge-risk hold)*
 - **#1350**: fix(guard): substitute literal call arguments in function body scans *(held: champion merge-risk hold)*
-- **#1353**: fix: track .claude/commands/loom so Claude-runtime Loom steps can run here *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -32,7 +31,6 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#1106**: guard: a reserved word or wrapper in front of a shell or ssh hides it from command_has_shell_segment() *(held)*
-- **#1352**: Claude-runtime steps do nothing here: .claude/commands/loom is gitignored and missing on most hosts
 
 ## Ready
 
@@ -65,7 +63,6 @@ Issues currently being built (`loom:building`).
 - **#1331**: Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope)
 - **#1345**: Resync widens a filtered install when the Claude metadata cannot be read
-- **#1352**: Claude-runtime steps do nothing here: .claude/commands/loom is gitignored and missing on most hosts
 
 ## PRs Awaiting Review
 
@@ -89,7 +86,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
 - **#1348**: fix: refuse resync when Claude metadata is unreadable or invalid — closes #1345 *(held: champion merge-risk hold)*
 - **#1350**: fix(guard): substitute literal call arguments in function body scans — closes #1331 *(held: champion merge-risk hold)*
-- **#1353**: fix: track .claude/commands/loom so Claude-runtime Loom steps can run here — closes #1352 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -154,7 +150,6 @@ Issues carrying `loom:curated`.
 - **#1331**: Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path *(curated)*
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope) *(curated)*
 - **#1345**: Resync widens a filtered install when the Claude metadata cannot be read *(curated)*
-- **#1355**: Stop shell lint suites before cleanup when scratch allocation fails *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -168,15 +163,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 12 |
+| Operator merge-risk holds | 11 |
 | Very important | 0 |
-| Important | 2 |
+| Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 16 |
+| In Progress (`loom:building`) | 15 |
 | Held, no other bucket | 32 |
 | PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 12 |
-| Curated | 60 |
+| Approved PRs awaiting merge | 11 |
+| Curated | 59 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-13
 
+- **Issue #1352** (closed): Claude-runtime steps do nothing here: .claude/commands/loom is gitignored and missing on most hosts
+- **PR #1353**: fix: track .claude/commands/loom so Claude-runtime Loom steps can run here
 - **Issue #1359** (closed): Scratch allocation still unchecked in 30 further shell test suites
 - **PR #1360**: test: share checked scratch allocator across 33 shell test suites
 - **Issue #1355** (closed): Stop shell lint suites before cleanup when scratch allocation fails
