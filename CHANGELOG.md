@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.16 (2026-12-14)
+
 - Every pin-list diagnostic now spells the pin-list file names the same way. With pins in both `.claude/skills/repo/resync-ignore` and `.repo/resync-ignore`, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint, the `--link` refusal and `uninstall.sh`'s warning joined the two names with a space, while `resync-installed.sh`'s `pinned … (repo-owned via …)` lines joined them with `, ` and its comment claimed the two shared one wording source. The join now lives in one function, `resync_ignore_pin_lists_txt()` in `lib/resync-ignore.sh`, and all three scripts call it, so each reads `.claude/skills/repo/resync-ignore, .repo/resync-ignore`. A `--source` clone that ships `resync_ignore_pin_lists()` but predates the new function still gets an accurate `pinned` line. Which files are read as pin lists is unchanged. The `both`-lists cases in `test-resync-ignore.sh` now assert the `, ` spelling, with new cases for a formatter-less source clone and a structural check that no writer joins the list itself, plus the `--link` refusal's spelling in `test-linked-install.sh`; 8 and 1 failed there against the unmodified scripts (#1289).
 
 ## 0.29.15 (2026-12-13)
