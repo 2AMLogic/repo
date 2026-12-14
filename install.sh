@@ -73,6 +73,9 @@
 
 set -euo pipefail
 
+# An exported CDPATH redirects each relative `cd` below to a same-named directory on that path and echoes it into the capture (repo#926).
+unset CDPATH
+
 trap 'echo ""; echo -e "\033[0;34mℹ Installation cancelled\033[0m"; exit 130' SIGINT
 trap 'exit 143' SIGTERM
 
@@ -764,7 +767,7 @@ linked_foreign_files() {
     f="${f#./}"
     if [[ -d "$dir/$f" && ! -L "$dir/$f" ]]; then
       case "$rel/$f" in
-        .claude/skills/repo/hooks|.claude/skills/repo/scripts|.claude/skills/repo/logs|.claude/skills/repo/logs/*|"$CODEX_SKILL_REL/references") continue ;;
+        .claude/skills/repo/hooks|.claude/skills/repo/scripts|.claude/skills/repo/logs|.claude/skills/repo/logs/*|.claude/skills/repo/references|"$CODEX_SKILL_REL/references") continue ;;
       esac
     elif [[ -f "$dir/$f" || -L "$dir/$f" ]]; then
       if retired_historical_source_rel "$rel/$f" >/dev/null; then
@@ -777,12 +780,14 @@ linked_foreign_files() {
         .claude/skills/repo)
           case "$f" in
             SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
+            references/*.md)
+              [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/skills/repo/references/${f#references/}" ]] && continue ;;
           esac ;;
         "$CODEX_SKILL_REL")
           case "$f" in
             SKILL.md|install-metadata.json) continue ;;
             references/*.md)
-              [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/commands/repo/${f#references/}" ]] && continue ;;
+              [[ "${f#references/}" != */* && ( -f "$SOURCE_ROOT/commands/repo/${f#references/}" || -f "$SOURCE_ROOT/skills/repo/references/${f#references/}" ) ]] && continue ;;
           esac ;;
         "$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*)
           [[ "$f" == SKILL.md ]] && continue ;;
@@ -1519,7 +1524,8 @@ if [[ "$DRY_RUN" == true ]]; then
     while IFS=$'\t' read -r _v _p; do echo "  $TARGET/$_p"; done <<<"$_dry_run_retired"
   fi
   if resync_ignore_active; then
-    echo "Pinned as repo-owned in $RESYNC_IGNORE_REL — NOT written (C10):"
+    _dry_run_pin_lists="$(resync_ignore_pin_lists "$TARGET" | tr '\n' ' ')"
+    echo "Pinned as repo-owned in ${_dry_run_pin_lists% } — NOT written (C10):"
     while IFS= read -r _dry_run_pin; do
       [[ -n "$_dry_run_pin" ]] && echo "  $_dry_run_pin"
     done < <(printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})
@@ -1583,7 +1589,7 @@ done <<<"$_retired_output"
 # on which writer ran is the bug this list exists to fix (repo#511).
 INSTALL_FILE_SKIPPED=false
 install_file() {  # <source-abs> <dest-abs> <label>
-  local rel="${2#"$TARGET"/}" _d
+  local rel="${2#"$TARGET"/}" _d _pin_lists
   INSTALL_FILE_SKIPPED=false
   # Copy mode must never write THROUGH a link: a symlinked parent between the
   # target and the destination leads into a shared version tree (L1, L4).
@@ -1600,7 +1606,8 @@ install_file() {  # <source-abs> <dest-abs> <label>
       info "Pinned (repo-owned, left alone): $rel"
     else
       warning "Pinned (repo-owned) but absent: $rel — nothing provides this file now;"
-      warning "remove the entry from $RESYNC_IGNORE_REL if you want the shipped copy back."
+      _pin_lists="$(resync_ignore_pin_lists "$TARGET" | tr '\n' ' ')"
+      warning "remove the entry from ${_pin_lists% } if you want the shipped copy back."
     fi
     return 0
   fi
@@ -1840,6 +1847,16 @@ fi
 mkdir -p "$TARGET/.claude/skills/repo"
 install_file "$SOURCE_ROOT/skills/repo/SKILL.md" "$TARGET/.claude/skills/repo/SKILL.md" ".claude/skills/repo/SKILL.md"
 success_installed ".claude/skills/repo/SKILL.md"
+
+# 1b. Shared reference guides (skills/repo/references/*.md). Command and skill
+# bodies point at these paths, so they must ship with the skill, on both
+# runtimes' surfaces (the Codex copy is written in step 3f).
+mkdir -p "$TARGET/.claude/skills/repo/references"
+for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+  _ref_name="$(basename "$_ref")"
+  install_file "$_ref" "$TARGET/.claude/skills/repo/references/$_ref_name" "skills/repo/references/$_ref_name"
+  success_installed ".claude/skills/repo/references/$_ref_name"
+done
 
 # 2. Command files
 # The count reported below is what was actually WRITTEN, not what was selected:
@@ -2117,6 +2134,22 @@ else
   fi
 
   CODEX_INSTALLED=true
+
+  # Shared reference guides, same payload as the Claude surface (rendered, never
+  # symlinked: the Codex copy is generated like SKILL.md).
+  mkdir -p "$TARGET/$CODEX_REFERENCES_REL"
+  _ref_count=0
+  for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    _ref_name="$(basename "$_ref")"
+    if resync_ignore_is_pinned "$CODEX_REFERENCES_REL/$_ref_name"; then
+      info "Pinned (repo-owned, left alone): $CODEX_REFERENCES_REL/$_ref_name"
+    else
+      render <"$_ref" >"$TARGET/$CODEX_REFERENCES_REL/$_ref_name"
+      assert_no_placeholders "$TARGET/$CODEX_REFERENCES_REL/$_ref_name" "$CODEX_REFERENCES_REL/$_ref_name"
+      _ref_count=$((_ref_count + 1))
+    fi
+  done
+  success "Installed $_ref_count reference guides into $CODEX_REFERENCES_REL/"
 
   # Per-command skills (repo#676): each selected command is also its own
   # `repo-<verb>` skill so Codex lists the verbs individually. Generated (never

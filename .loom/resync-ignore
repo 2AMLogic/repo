@@ -131,7 +131,7 @@ hooks/guard-destructive-generic.sh
 #
 # COST OF THIS PIN, STATED PLAINLY
 #
-# These four files are now repo-owned: `resync-installed.sh` and the
+# These pinned files are now repo-owned: `resync-installed.sh` and the
 # installer's clean sweep will never refresh them from upstream again, so
 # upstream fixes to the contamination backstop and to the builder role prompts
 # stop arriving here automatically.
@@ -150,10 +150,23 @@ hooks/guard-destructive-generic.sh
 #     sibling).
 #  3. `defaults/roles/builder.md` + `defaults/roles/builder-worktree.md` — the
 #     "If it exits 3" guidance.
+#  4. Preserve the working protocol link in `roles/builder.md`'s "Terminal Probe
+#     Protocol" section (repo#1330). The v0.20.108 resync removed
+#     `roles/probe-protocol.md`, so both Builder copies use the repository-root
+#     link `/.agents/skills/loom-probe-protocol/SKILL.md`. Before retiring
+#     these pins, verify both upstream Builder prompts link to a protocol
+#     file that survives a resync.
 # Once those merge and a `chore: resync installed Loom surfaces` commit lands
-# copies carrying the fix, DELETE this stanza and let the four files resync
+# copies carrying the fix, DELETE this stanza and let the files resync
 # normally again.
 scripts/check-main-clean.sh
 scripts/tests/test-check-main-clean-linked-worktree.sh
 roles/builder.md
 roles/builder-worktree.md
+# Keep these Claude commands byte-identical to the pinned roles above (#1352).
+# Retire the command, role and protocol pins together.
+commands/loom/builder.md
+commands/loom/builder-worktree.md
+# v0.20.108 retires this generated skill. Pin it with the Builder prompts
+# so their shared probe-protocol link still resolves after resync (#1330).
+agents-skills/loom-probe-protocol/SKILL.md

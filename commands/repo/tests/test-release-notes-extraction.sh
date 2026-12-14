@@ -30,7 +30,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 RELEASE_MD="$REPO_ROOT/commands/repo/release.md"
 
@@ -44,7 +44,7 @@ if [[ ! -f "$RELEASE_MD" ]]; then
     exit 1
 fi
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 # ---------------------------------------------------------------------------

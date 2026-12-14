@@ -72,7 +72,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 CMD_DIR="$REPO_ROOT/commands/repo"
 
@@ -89,7 +89,32 @@ if [[ ! -f "$LINKS_MD" ]]; then
     exit 1
 fi
 
-LINKS="$(cat "$LINKS_MD")"
+# The install-template and sibling-repo sections live in shared reference guides
+# (repo#1230, progressive disclosure); the documented text is the command plus those.
+RAW_LINKS="$(cat "$LINKS_MD")"
+LINKS="$RAW_LINKS
+$(cat "$REPO_ROOT"/skills/repo/references/links-*.md)"
+
+# A rule delegated to a guide still appears in LINKS. Check the inline rules
+# in the command itself, tying each opt-in policy to its own pointer paragraph.
+pointer_paragraph() {
+    awk -v RS='' -v guide="$1" '
+        /^\*\*Read before/ && index($0, guide) { gsub(/[[:space:]]+/, " "); print }
+    ' <<< "$RAW_LINKS"
+}
+install_pointer="$(pointer_paragraph 'links-install-templates.md')"
+sibling_pointer="$(pointer_paragraph 'links-sibling-repos.md')"
+assert_contains "install-template pointer forbids inference" "$install_pointer" \
+    'no tree is ever treated as a template by inference from its name'
+assert_contains "install-template pointer preserves findings" "$install_pointer" \
+    'no finding is suppressed by default.'
+assert_contains "sibling-repo pointer forbids inference" "$sibling_pointer" \
+    "siblings are never inferred from a directory's name or shape"
+assert_contains "sibling-repo pointer reports missing links" "$sibling_pointer" \
+    'a link missing under every base is still reported.'
+interaction="$(sed -n '/^## Interaction$/,/^### /p' <<< "$RAW_LINKS" | tr '\n' ' ' | tr -s ' ')"
+assert_contains "raw links requires confirmation under --ask" "$interaction" \
+    'Under `--ask`, propose every fix and confirm before editing.'
 
 # ---------------------------------------------------------------------------
 echo "1. Code spans are stripped before scanning"
@@ -107,11 +132,13 @@ echo ""
 echo "2. Two-base resolution"
 # ---------------------------------------------------------------------------
 
-assert_contains "both bases documented" "$LINKS" \
-    "Resolve against two bases"
-assert_contains "a finding requires failing both" "$LINKS" \
+markdown_links="$(sed -n '/^### 1\. Markdown Links$/,/^### 2\. /p' <<< "$RAW_LINKS" | tr '\n' ' ' | tr -s ' ')"
+assert_contains "both bases documented inline" "$markdown_links" \
+    "Resolve against two bases, and only report a link that fails both."
+assert_contains "a finding requires failing both" "$markdown_links" \
     "missing under **both**"
-assert_contains "the repo root is one of the bases" "$LINKS" "the repo root"
+assert_contains "both resolution bases are named inline" "$markdown_links" \
+    "1. the directory of the file containing the link 2. the repo root"
 assert_contains "the resolving base is stated when non-obvious" "$LINKS" \
     "base resolved it when the answer"
 assert_contains "the 28-finding incident is recorded" "$LINKS" \

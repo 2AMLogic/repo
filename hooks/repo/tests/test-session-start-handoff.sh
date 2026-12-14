@@ -20,7 +20,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 HOOK="$REPO_ROOT/hooks/repo/session-start-handoff.sh"
 INSTALL_SH="$REPO_ROOT/install.sh"
@@ -45,7 +45,7 @@ fi
 # `git rev-parse --show-toplevel` reports /private/var/folders/..., and the hook
 # emits git's answer. Without `pwd -P` here every path assertion below would
 # compare the two spellings and fail.
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 # ---------------------------------------------------------------------------

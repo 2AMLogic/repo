@@ -29,7 +29,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains/
@@ -43,7 +43,7 @@ scan() {
     grep -nE -- '\$[0-9]|\$ARGUMENTS' "$@" || true
 }
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 echo "no-positional-params lint test suite"

@@ -117,6 +117,24 @@ calls for a bump. Its passing says nothing about a bump being due or committed.
    (CI diffs the PR's base and head the same way), which should print
    `VERSION was bumped`.
 
+**A one-release documentation offset is expected, not a defect (#1231).**
+`scripts/version.sh bump` cuts `## Unreleased` as it stands when the bump
+runs, so a PR-side bump absorbs only the entries already there. An entry `main`
+adds under `## Unreleased` afterwards, and which the branch then merges in,
+stays under `## Unreleased` above the branch's own new heading, and the next
+bump documents it under the next release. The release that tags the branch's
+`VERSION` therefore carries that change in its tree but not in its notes, by
+one release. No gate reports this (`scripts/version.sh check`,
+`scripts/check-changelog-version.sh` and
+`scripts/check-installed-surface-version-bump.sh` all pass), and Judges and
+Doctors do not request a changelog move for it.
+
+This is not step 3's case, and step 3 still applies unchanged to that case. The
+two differ in whose entry it is and where it sits: step 3 is about the PR's
+*own* entry sitting under a heading `main` has *already released*, where it is
+documented in no release at all. An entry `main` brought stays where `main`
+put it; the PR's own entry never goes under a released heading.
+
 ## CI red with no job to name (`startup_failure`)
 
 When a Judge meets a red Actions run that created no job, or zero check-runs at

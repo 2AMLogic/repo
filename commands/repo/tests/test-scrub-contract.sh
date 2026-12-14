@@ -40,7 +40,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 CMD_DIR="$REPO_ROOT/commands/repo"
 
@@ -346,7 +346,7 @@ assert_contains "SQL DDL scan input is seeded from the redacted working copy" "$
 assert_contains "SQL DDL heredoc masking derives from the redacted working copy" "$GUARD_TXT" \
     '_SQL_SCAN=$(_sql_scan_mask_heredocs "$COMMAND_ASK_SCAN")'
 assert_contains "SQL DDL scans the redacted working copy" "$GUARD_TXT" \
-    'echo "$_SQL_SCAN" | grep -qiE "$SQL_DDL_PATTERN"'
+    'echo "$_SQL_SCAN" | grep -qiE "$SQL_DDL_PATTERN"'  # loom:pipe-grep-ok
 # Exercise the cloud scan even for grep, which normally takes the read-only fast path.
 # The hook allows silently and emits a JSON decision when it asks or denies.
 assert_cloud_decision() {

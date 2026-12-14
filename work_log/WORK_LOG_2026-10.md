@@ -2,6 +2,69 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-13
+- **Issue #140** (closed): README: embed the fleet burndown chart (one line)
+- **PR #651**: fix(guard): anchor scratch-clone exemption family on CLAUDE_PROJECT_DIR (#635)
+- **PR #650**: Dependabot: render dependabot.yml from the org policy
+- **PR #648**: Remove Renovate config: Dependabot takes over
+- **PR #647**: Dependabot: render dependabot.yml from the org policy
+- **PR #646**: policy: the rjwalters account moves to Dependabot
+- **PR #645**: fix(guard): qualified and +refspec force pushes to the protected branch (#634)
+- **PR #644**: fix(org-policy): no Renovate App line after a dependabot apply (2AMLogic/2am#4351)
+- **PR #643**: fix(guard): look through command/env/nohup wrappers for force ops (#633)
+- **PR #642**: feat(org-policy): provider dependabot (2AMLogic/2am#4351)
+- **PR #641**: feat(repo-remote): stable name, alias cleanup on terminate, prune (#628)
+- **PR #640**: fix(guard): judge force-op reset by the --work-tree it rewrites (#632)
+- **PR #639**: fix(guard): treat zsh directory-stack cd (+N/-N, ~+/~-) as unknown cwd (#626)
+- **PR #631**: fix(guard): cd to a missing directory leaves the cwd unknown (#625)
+- **PR #630**: repo-remote: require a per-user GitHub App token (device flow) for attach (#627)
+- **PR #615**: guard: decode quoted force-op words and model --git-dir/--work-tree (#612)
+- **Issue #635** (closed): guard: the scratch-clone exemption allows a force op aimed at the main checkout from an unrelated clone
+- **Issue #634** (closed): guard: qualified or +refspec force pushes to the protected branch (HEAD:refs/heads/<branch>) are not recognized
+- **Issue #633** (closed): guard: force ops behind command/env/nohup wrappers (command git reset --hard) are not parsed
+- **Issue #632** (closed): guard: git --work-tree <main> from a worktree rewrites the protected checkout and is allowed
+- **Issue #628** (closed): repo-remote: make it reliable & declarative — GC stale ssh-config aliases, consistent host naming, additive SG, sourced creds
+- **Issue #627** (closed): repo:remote: require a per-user GitHub App user access token (device flow) for VM sessions
+- **Issue #626** (closed): guard: zsh cd +N / -N (directory stack) and pushd/popd are misread as relative paths
+- **Issue #625** (closed): guard: a ;-chained write after a cd to a missing directory lands in the protected checkout
+- **Issue #612** (closed): guard: quoted git subcommand/flags and --git-dir/--work-tree hide force ops from parse_force_ops
+- **PR #611**: guard: cwd trackers see a cd behind a leading redirection and cd options (#604)
+- **Issue #604** (closed): guard: cwd trackers miss a cd behind a leading redirection (>/dev/null cd X) and cd options (cd -P/-- X)
+
+### 2026-10-12
+- **PR #621**: chore(deps): adopt Renovate via the rjwalters/.github preset
+- **PR #620**: fix(repo-remote): per-caller SSH ingress marker so one host can't revoke another's rule (loom#11616)
+- **PR #560**: feat(install): persisted --no-guard opt-out for destructive guard hook
+- **Issue #557** (closed): install.sh: per-repo opt-out so a reinstall does not re-wire the guard-destructive PreToolUse hook
+- **PR #624**: org-policy check-app: report Renovate on personal accounts from activity evidence
+- **Issue #623** (closed): org-policy check-app: report Renovate installation from behavioral evidence on personal accounts instead of a bare UNKNOWN
+- **Issue #579** (closed): Guard: upstream Loom's vendored-only guard functions so Loom can re-vendor in full and pick up the tmpfs refusal
+- **PR #618**: repo-remote: opt-in AWS Spot launch via REPO_REMOTE_MARKET (#616)
+- **Issue #616** (closed): repo-remote: optional Spot launch (one-time, terminate on interruption/shutdown)
+
+### 2026-10-11
+- **PR #614**: guard: resolve git -C paths with whitespace for force ops (#608)
+- **Issue #608** (closed): guard: git -C with a whitespace path fails open for force ops under forceScope: protected
+- **PR #610**: guard: cwd trackers follow control flow conservatively (#601)
+- **Issue #601** (closed): guard: cwd trackers ignore control flow (short-circuit cd, pushd, eval, functions, case arms)
+
+### 2026-10-10
+- **PR #606**: guard: force-op scratch exemption knows the whole repository family (#602)
+- **Issue #602** (closed): guard: force-op scratch exemption treats the main checkout as outside known roots from a worktree cwd
+- **PR #607**: policies: 2AMLogic preset turns the Dependency Dashboard off
+- **PR #605**: policies: add the 2AMLogic organization override
+- **PR #603**: fix(guard): recognise disguised cd spellings in the cwd trackers (#600)
+- **Issue #600** (closed): guard: cwd tracker misses quoted/escaped cd spellings (c''d, c\d, "c"d, ${C:-c}d)
+- **PR #599**: guard: same-command mktemp /tmp template is proven /tmp-rooted for write-confinement (#597)
+- **Issue #597** (closed): Write-confinement: treat same-command NAME=$(mktemp -d /tmp/<prefix>.XXXX) as proven /tmp-rooted
+
+### 2026-10-09
+- **Issue #159** (closed): T1 item 11: declare ties[] in the array supply spec, re-run klt erc, and cite the ERC and LVS reports together
+- **PR #595**: Guard: reconcile Loom environment, service, stash and index rules (#585)
+- **Issue #585** (closed): Guard: reconcile Loom environment service stash and index rules
+- **PR #594**: guard: port Loom read-only fast path pipelines, reserved extras, tiered config (#584)
+- **Issue #584** (closed): Guard: reconcile Loom read-only fast path and configuration precedence
+
 ### 2026-10-08
 - **Issue #150** (closed): Guard-decision review: rm-scope-unresolved-var never got its own #3898 review, propose keep-flagged
 - **PR #592**: Guard: reconcile Loom write confinement and managed worktree rules (#582)

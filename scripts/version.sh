@@ -40,6 +40,9 @@
 # contain. Re-run without `--tag` and tag your own commit once you have made it.
 set -euo pipefail
 
+# An exported CDPATH redirects each relative `cd` below to a same-named directory on that path and echoes it into the capture (repo#926).
+unset CDPATH
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION_FILE="$ROOT/VERSION"
 PKG_FILE="$ROOT/package.json"

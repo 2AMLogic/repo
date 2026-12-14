@@ -9,7 +9,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 CHECK="$REPO_ROOT/scripts/check-changelog-version.sh"
 VERSION_SH="$REPO_ROOT/scripts/version.sh"
@@ -22,7 +22,7 @@ for f in "$CHECK" "$VERSION_SH"; do
     [[ -f "$f" ]] || { echo "FATAL: $f not found" >&2; exit 1; }
 done
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH" 2>/dev/null || true' EXIT
 export GIT_AUTHOR_NAME="test" GIT_AUTHOR_EMAIL="test@example.com"
 export GIT_COMMITTER_NAME="test" GIT_COMMITTER_EMAIL="test@example.com"
