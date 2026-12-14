@@ -11,6 +11,11 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-14
+
+- **PR #1202**: fix: name the real pin-list file in install and uninstall diagnostics
+- **Issue #1150** (closed): Pin-list diagnostics name .claude/skills/repo/resync-ignore even when the pin came from .repo/resync-ignore
+
 ### 2026-12-13
 
 - **Issue #1352** (closed): Claude-runtime steps do nothing here: .claude/commands/loom is gitignored and missing on most hosts
@@ -511,18 +516,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #669** (closed): VERSION has moved to 0.24.x but there are no tags or releases since v0.16.1
 - **PR #665**: repo-remote: REPO_REMOTE_NAME overrides the box name
 - **Issue #664** (closed): repo-remote: allow overriding the box NAME (REPO_REMOTE_NAME / --name) so one checkout can drive a second dedicated box (e.g. a fit box separate from the build/test box)
-
-### 2026-10-14
-- **PR #662**: chore: bump version to 0.24.0 for Dependabot default flip (#654)
-- **PR #661**: docs: Dependabot-first commands and docs flip (#656)
-- **PR #660**: feat(org-policy): Renovate only behind explicit opt-in (#655)
-- **Issue #656** (closed): Dependabot default 4/5: commands and docs flip to Dependabot-first (#638)
-- **Issue #655** (closed): Dependabot default 3/5: repo-org-policy.py stops publishing Renovate by default (#638)
-- **Issue #654** (closed): Dependabot default 5/5: VERSION bump for provider default flip (#638)
-- **Issue #636** (closed): /repo:deps: Renovate setup must end active — detect Mend Silent mode (no Dependency Dashboard) and request mode=full
-- **Issue #622** (closed): Finish Dependabot→Renovate migration: disable Dependabot PR generation
-- **PR #658**: Dependabot default 2/5: Dependabot validator + CI job (#638)
-- **PR #657**: Dependabot default 1/5: policy model (provider=dependabot, cooldown) (#638)
-- **Issue #653** (closed): Dependabot default 2/5: Dependabot validator + CI job (#638)
-- **Issue #652** (closed): Dependabot default 1/5: policy model (provider=dependabot, cooldown) (#638)
 
