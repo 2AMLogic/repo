@@ -9314,11 +9314,11 @@ function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
 # In double quotes, literal text and simple named scalars in a default
 # stay in one argument. A short option also needs a provably nonempty
 # suffix to distinguish an attached value from a separate operand.
-function quoted_default_length(tail, attached_to,   start, fallback) {
+function quoted_default_length(tail, may_be_empty,   start, fallback) {
     if (!match(tail, /^\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+):?-/)) return 0
     start = RLENGTH
     fallback = substr(tail, start + 1)
-    if (attached_to ~ /=$/) {
+    if (may_be_empty) {
         if (!match(fallback, /^([^{}$"\\`]|\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))*\}/)) return 0
     } else {
         if (substr(tail, start - 1, 2) != ":-" || !match(fallback, /^[^{}$"\\`]+\}/)) return 0
@@ -9326,7 +9326,9 @@ function quoted_default_length(tail, attached_to,   start, fallback) {
     if (index(substr(fallback, 1, RLENGTH), sprintf("%c", 39))) return 0
     return start + RLENGTH
 }
-function cmdword_static(tok, option_values, attached_to,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span) {
+# The file_operand probe needs only a fixed non-option prefix. A glob or
+# quoted scalar after such a prefix cannot introduce a separate option.
+function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -9356,7 +9358,7 @@ function cmdword_static(tok, option_values, attached_to,   n, i, c, nc, out, in_
         if (in_d) {
             if (c == DQ) { in_d = 0; continue }
             if (c == "$") {
-                if (attached_to != "") {
+                if (attached_to != "" || (file_operand && out ~ /^[A-Za-z0-9_.\/]/)) {
                     # Quoted simple parameters, including positional and
                     # special scalar parameters, stay in the same argument.
                     # Keep the expansion text opaque even when its count is known.
@@ -9364,7 +9366,7 @@ function cmdword_static(tok, option_values, attached_to,   n, i, c, nc, out, in_
                     if (match(tail, /^\$(\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[!*?#$-])\}|[A-Za-z_][A-Za-z0-9_]*|[0-9!*?#$-])/)) {
                         span = RLENGTH
                     } else {
-                        span = quoted_default_length(tail, attached_to)
+                        span = quoted_default_length(tail, file_operand || attached_to ~ /=$/)
                     }
                     if (span) {
                         out = out substr(tail, 1, span)
@@ -9401,7 +9403,12 @@ function cmdword_static(tok, option_values, attached_to,   n, i, c, nc, out, in_
             out = out nc
             continue
         }
-        if (c == "$" || c == BQ || c == "*" || c == "?" || c == "[" || c == "{") {
+        if (c == "*" || c == "?" || c == "[") {
+            if (!file_operand || out !~ /^[A-Za-z0-9_.\/]/) {
+                CMDW_UNKNOWN = 1
+                return ""
+            }
+        } else if (c == "$" || c == BQ || c == "{") {
             CMDW_UNKNOWN = 1
             return ""
         }
@@ -13072,17 +13079,16 @@ extract_write_targets() {
         if (++arg_writes[origin] > MAX_BRACE) exit 21
         emit_one(write_args[j])
     }
-    # An incomplete operand can be read-only if all its words are static
-    # non-options. Its original scan status still applies at a destination.
+    # An opaque range can be read-only if none of its words can be an
+    # option. Its original scan status still applies at a destination.
     function may_hide_write_option(j,   word, words, n, k, literal) {
         if (!arg_scan[j]) return 0
         word = write_args[j]
-        if (!index(word, "-") || word ~ /^[A-Za-z0-9_.\/~]/) return 0
-        if (!index(word, "..")) return 1
+        if (!index(word, "..")) return index(word, "-") && word !~ /^[A-Za-z0-9_.\/~]/
         n = expand_brace_operand(word, words, MAX_BRACE_ARGS, 1)
         if (n < 0) return 1
         for (k = 1; k <= n; k++) {
-            literal = cmdword_static(words[k])
+            literal = cmdword_static(words[k], "", "", 1)
             if (CMDW_UNKNOWN || literal ~ /^-/) return 1
         }
         return 0

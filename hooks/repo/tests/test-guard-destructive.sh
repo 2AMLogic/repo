@@ -6964,16 +6964,29 @@ assert_allow "#1034: read-only sed explicit inputs use no write budget" \
     "touch${_wt1034_19}; sed -n -e ${_sed1034_nine//,/ }; touch /tmp/dest" "$WTC_WT"
 assert_allow "#1034: read-only sed grouped inputs use no write budget" \
     "touch${_wt1034_19}; sed -n -e {$_sed1034_nine}; touch /tmp/dest" "$WTC_WT"
-for _args1034 in 'a-log b-log c-log' '{a..c}-log' '1-log 3-log' '{+1..+3..+2}-log' \
-    '2024-01.log 2024-02.log 2025-01.log 2025-02.log' '{2024..2025}-{01..02}.log' \
-    '{2024,2025}-{01..02}.log' '{2024..2025}-{01,02}.log'; do
+while IFS='|' read -r _args1034 _setup1034; do
     assert_allow "#1034: read-only sed accepts $_args1034 as filenames" \
-        "sed -n p $_args1034" "$WTC_WT"
+        "${_setup1034}sed -n p $_args1034" "$WTC_WT"
     for _c1034 in cp mv ln install; do
         assert_allow "#1034: $_c1034 accepts $_args1034 as sources for a scratch destination" \
-            "$_c1034 $_args1034 /tmp/scratch-dest" "$WTC_WT"
+            "${_setup1034}$_c1034 $_args1034 /tmp/scratch-dest" "$WTC_WT"
     done
-done
+done <<'EOF'
+a-log b-log c-log
+{a..c}-log
+1-log 3-log
+{+1..+3..+2}-log
+2024-01.log 2024-02.log 2025-01.log 2025-02.log
+{2024..2025}-{01..02}.log
+{2024,2025}-{01..02}.log
+{2024..2025}-{01,02}.log
+2024-*.log 2025-*.log
+{2024..2025}-*.log
+2024-[01]?.log 2025-[01]?.log
+{2024..2025}-[01]?.log
+2024-"$month".log 2025-"$month".log|month=Apr;
+{2024..2025}-"$month".log|month=Apr;
+EOF
 assert_wt1034_deny "#1034: sed still denies an unsupported in-place destination range" \
     'sed -i.bak p {a..c}-log' "$WTC_WT" \
     "worktree-write-confinement" "bounded static expander" 1
@@ -6988,6 +7001,18 @@ assert_wt1034_deny "#1034: grouped months do not conceal an option-capable year 
     "worktree-write-confinement" "bounded static expander" 1
 assert_wt1034_deny "#1034: grouped dates with a word-splitting suffix need a complete scan" \
     'sed -n p {2024..2025}-{01..02}$suffix' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a fixed filename prefix does not prevent unquoted splitting" \
+    'sed -n p year{2024..2025}$month.log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a quoted list can still add arguments after a range" \
+    'set -- Apr May; cp {2024..2025}-"$@".log /tmp/scratch-dest' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a glob suffix does not resolve an in-place destination" \
+    'sed -i.bak p {2024..2025}-*.log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a quoted scalar suffix does not resolve a copy destination" \
+    'month=Apr; cp /tmp/src {2024..2025}-"$month".log' "$WTC_WT" \
     "worktree-write-confinement" "bounded static expander" 1
 assert_allow "#1034: sed with eight files and one script fits the destination bound" \
     "sed -i.bak {$_sed1034_eight}" "$WTC_WT"
