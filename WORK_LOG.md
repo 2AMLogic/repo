@@ -13,6 +13,7 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-14
 
+- **Issue #1125** (closed): Guard handling of spaces in braced parameter expansions (closed as not planned)
 - **PR #1202**: fix: name the real pin-list file in install and uninstall diagnostics
 - **Issue #1150** (closed): Pin-list diagnostics name .claude/skills/repo/resync-ignore even when the pin came from .repo/resync-ignore
 
@@ -510,10 +511,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-10-16
 - **PR #667**: fix(install): rewrite a symlinked CLAUDE.md through the link, not over it
-
-### 2026-10-15
-- **PR #671**: feat: tag and release each VERSION bump on main, record tag in install metadata
-- **Issue #669** (closed): VERSION has moved to 0.24.x but there are no tags or releases since v0.16.1
-- **PR #665**: repo-remote: REPO_REMOTE_NAME overrides the box name
-- **Issue #664** (closed): repo-remote: allow overriding the box NAME (REPO_REMOTE_NAME / --name) so one checkout can drive a second dedicated box (e.g. a fit box separate from the build/test box)
 
