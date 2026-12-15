@@ -2,13 +2,15 @@
 
 ## Unreleased
 
+## 0.29.16 (2026-12-15)
+
+- **The write-confinement guard substitutes literal call arguments into function bodies before scanning them (#1331).** When every argument at a function call site is a plain shell literal (no `$`, backtick, glob, brace expansion, or leading unquoted `~`) and the function body does not mutate positional parameters (`shift`, `set`, `eval`, `source`, `.`, `trap`, nested function definitions, or dynamic command words), `extract_write_targets()` rewrites `$1`..`$9`, `${N}`, `"$@"`/`"${@}"` and `"$*"`/`"${*}"` (preserving shell quoting, argument boundaries, and option-like prefixes) before scanning the body in the caller's directory. A helper writing to `"$1"` or `"$@"` with a safe in-worktree literal now allows, while a literal main-checkout target denies as `worktree-write-confinement` naming the resolved path. Non-literal arguments, unset positional references, custom-`IFS` multi-arg `"$*"`, and unsafe unquoted expansions keep failing closed as `worktree-write-confinement-unresolved-var`.
+
 ## 0.29.15 (2026-12-13)
 
 - The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
 
 ## 0.29.14 (2026-12-13)
-
-- **The write-confinement guard substitutes literal call arguments into function bodies before scanning them (#1331).** When every argument at a function call site is a plain shell literal (no `$`, backtick, glob, brace expansion, or leading unquoted `~`) and the function body does not mutate positional parameters (`shift`, `set`, `eval`, `source`, `.`, `trap`, nested function definitions, or dynamic command words), `extract_write_targets()` rewrites `$1`..`$9`, `${N}`, `"$@"`/`"${@}"` and `"$*"`/`"${*}"` (preserving shell quoting, argument boundaries, and option-like prefixes) before scanning the body in the caller's directory. A helper writing to `"$1"` or `"$@"` with a safe in-worktree literal now allows, while a literal main-checkout target denies as `worktree-write-confinement` naming the resolved path. Non-literal arguments, unset positional references, custom-`IFS` multi-arg `"$*"`, and unsafe unquoted expansions keep failing closed as `worktree-write-confinement-unresolved-var`.
 
 - **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
 
