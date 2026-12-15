@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.16 (2026-12-15)
+
+- **The Bash destructive-command guard now catches assignment-adjacent redirections, writes after array assignment prefixes, and bounded brace-expanded destinations, with a shared incomplete-scan contract (#1034).** `extract_write_targets()` in `hooks/repo/guard-destructive.sh` now walks assignment words cleanly across quotes, array compound assignments (`X=(a b)` / `X+=(a b)`), and unquoted redirection boundaries (`X=a>path`), expands comma-list brace destination operands up to 8 destinations per operand, enforces a 20-target aggregate scan budget across all operands/redirections/segments, and uses the portable awk program file from #1054 to stay well below Linux's per-argument limit. Both consumers (worktree write confinement and Cargo config tmpfs scratch detection) drop their `head -20` truncation and fail closed before interpreting targets whenever the extractor returns an incomplete-scan status (20 = target limit, 21 = per-operand brace limit, 22 = unsupported brace syntax such as ranges) or fails unexpectedly, with diagnostics identifying the scan failure/bound rather than a resolved path. 67 new cases in `hooks/repo/tests/test-guard-destructive.sh` (33 failed against the unmodified guard).
+
 ## 0.29.15 (2026-12-13)
 
 - The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
