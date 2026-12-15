@@ -2,9 +2,19 @@
 
 ## Unreleased
 
-## 0.29.13 (2026-12-12)
-
 - **The worktree write-confinement guard judges the operands that follow a `>&` / `<&` / `&>` redirection on a write idiom (#1241).** `qsplit()` cuts the command at every unquoted `&`, including the one inside a redirection, so `tee a>&/tmp/z <main-checkout>/evil.sh` reached the write scan as `tee a>` and `/tmp/z <main-checkout>/evil.sh`: the command word and flags stayed in the first fragment, the second fragment's command word was `/tmp/z`, and no `tee` / `cp` / `mv` / `sed -i` / `mkdir` / `touch` recognizer ever judged the remaining operands as destinations. bash runs exactly `tee a <main-checkout>/evil.sh` with stdout dup-ed, so each of `tee a>&/tmp/z`, `tee a >& /tmp/z`, `cp /tmp/src.txt >&/tmp/z`, `sed -i s/a/b/ >&/tmp/z` and `mkdir >&/tmp/z` followed by a main-checkout path wrote there from a worktree cwd and was allowed; the `>` spelling of every one already denied. The same cut hid the operands behind `2>&1`, `>&2`, `<&0`, `<& 0`, `{fd}>&1` and `&>file`. The write scan now rejoins a redirection ampersand with its segment before masking and tokenizing (a space goes in front of `>&` when the glued word is not a descriptor, so `a>&/tmp/z` keeps `a` as an operand), and treats `>&`, `>&word`, `2>&1` and a bare `<&` as redirections rather than idiom operands. An escaped `\>` followed by `&` is a literal plus a real separator and stays cut, so the command after it is still seen. The same shapes aimed at the acting worktree, and the descriptor controls (`ls 2>&1`, `ls >&2`, `ls 2>&-`, `exec 3>&1`, `ls &> /dev/null`), keep allowing. Not changed: the `>&word` operand itself (#943, PR #1019) and a redirection glued to a non-descriptor word (`echo hi>file`). An adjacent second redirection (`>&2>file`, `<&0>>file`) is kept as its own token, so its destination is still judged. When a redirection appears between a `sed` option and its separate script argument, the write scan skips the redirection before consuming the argument.
+
+## 0.29.15 (2026-12-13)
+
+- The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
+
+## 0.29.14 (2026-12-13)
+
+- **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
+
+## 0.29.13 (2026-12-13)
+
+- `/repo:followups` and `/repo:update-tools` use Loom's verified GitHub remote from install metadata when the local source clone is missing. The update report identifies stale sidecar paths and shows unknown commit drift alongside the GitHub version comparison (#1349).
 
 ## 0.29.12 (2026-12-11)
 
