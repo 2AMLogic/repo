@@ -13098,6 +13098,14 @@ extract_write_targets() {
                     (("HOME" in varmap) && varmap["HOME"] !~ /^\//)) return 1
                 candidate = substr(candidate, 2)
             }
+            # A leading quoted scalar stays one word. When its static value
+            # is absolute, the word starts with a slash, so it is no option.
+            if (match(candidate, /^"\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"/)) {
+                literal = substr(candidate, 2, RLENGTH - 2)
+                gsub(/[${}]/, "", literal)
+                literal = (literal in varmap) ? varmap[literal] : (literal == "HOME" ? home : "")
+                if (literal ~ /^\// && literal !~ /[$`]/) candidate = "/" substr(candidate, RLENGTH + 1)
+            }
             literal = cmdword_static(candidate, "", "", 1)
             if (CMDW_UNKNOWN || literal ~ /^-/) return 1
         }

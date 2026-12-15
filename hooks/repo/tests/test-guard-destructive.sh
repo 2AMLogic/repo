@@ -6994,6 +6994,9 @@ a-log b-log c-log
 @logs/access.log.{1..3}*
 '@'logs/2024-"$month".log '@'logs/2025-"$month".log|month=Apr;
 '@'logs/{2024..2025}-"$month".log|month=Apr;
+"$logdir"/access.log.1 "$logdir"/access.log.2 "$logdir"/access.log.3|logdir=/tmp/logs;
+"$logdir"/access.log.{1..3}|logdir=/tmp/logs;
+"${logdir}"/access.log.{1..3}|logdir=/tmp/logs;
 EOF
 assert_wt1034_deny "#1034: sed still denies an unsupported in-place destination range" \
     'sed -i.bak p {a..c}-log' "$WTC_WT" \
