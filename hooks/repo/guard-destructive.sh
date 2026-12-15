@@ -12808,7 +12808,7 @@ extract_write_targets() {
         }
         return 0
     }
-    function expand_brace_operand(tok, out_words, limit,   cur, nxt, cur_n, nxt_n, pass, wi, w, kind, br, pre, suf, k, changed) {
+    function expand_brace_operand(tok, out_words, limit, probe_options,   cur, nxt, cur_n, nxt_n, pass, wi, w, kind, br, body, pre, suf, k, changed) {
         split("", out_words)
         if (index(tok, "{") == 0) {
             out_words[1] = tok
@@ -12824,7 +12824,18 @@ extract_write_targets() {
                 w = cur[wi]
                 split("", br)
                 kind = find_active_brace(w, br, limit)
-                if (kind == 2) return -2
+                if (kind == 2) {
+                    if (!probe_options) return -2
+                    # For option detection only, preserve whether a range
+                    # can start with a dash. Mixed-case ranges can produce
+                    # shell punctuation, so leave those unresolved.
+                    body = substr(w, br["open"] + 1, br["close"] - br["open"] - 1)
+                    if (body ~ /^([a-z]\.\.[a-z]|[A-Z]\.\.[A-Z])/) br[1] = "x"
+                    else if (body ~ /^\+?[0-9]+\.\.\+?[0-9]/) br[1] = "0"
+                    else if (body ~ /^[+-]?[0-9]/) br[1] = "-1"
+                    else return -2
+                    br["n"] = 1
+                }
                 if (kind == 0) {
                     nxt[++nxt_n] = w
                     continue
@@ -13061,20 +13072,20 @@ extract_write_targets() {
         if (++arg_writes[origin] > MAX_BRACE) exit 21
         emit_one(write_args[j])
     }
-    # A leading range can also prove a non-option prefix without expanding
-    # the range. Keep the incomplete scan status for any write destination.
-    function may_hide_write_option(j,   word, br, body) {
+    # An incomplete operand can be read-only if all its words are static
+    # non-options. Its original scan status still applies at a destination.
+    function may_hide_write_option(j,   word, words, n, k, literal) {
         if (!arg_scan[j]) return 0
         word = write_args[j]
         if (!index(word, "-") || word ~ /^[A-Za-z0-9_.\/~]/) return 0
-        if (find_active_brace(word, br, 1) != 2 || br["open"] != 1) return 1
-        # Require a static suffix so it cannot introduce additional words.
-        cmdword_static(substr(word, br["close"] + 1))
-        if (CMDW_UNKNOWN) return 1
-        # Same-case letter ranges and nonnegative numeric endpoints give
-        # every expanded word a leading letter or digit.
-        body = substr(word, 2, br["close"] - 2)
-        return body !~ /^([a-z]\.\.[a-z]|[A-Z]\.\.[A-Z]|\+?[0-9]+\.\.\+?[0-9])/
+        if (!index(word, "..")) return 1
+        n = expand_brace_operand(word, words, MAX_BRACE_ARGS, 1)
+        if (n < 0) return 1
+        for (k = 1; k <= n; k++) {
+            literal = cmdword_static(words[k])
+            if (CMDW_UNKNOWN || literal ~ /^-/) return 1
+        }
+        return 0
     }
     function write_option(word, short_values,   literal, value, decoded_value) {
         if (!index(word, "-") || !(index(word, SQ) || index(word, DQ) || index(word, "\\"))) return word
