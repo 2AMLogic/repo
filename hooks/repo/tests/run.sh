@@ -475,6 +475,11 @@ add_suite "test-no-bare-cd-dirname.sh" \
     "bash" 1 "no CDPATH-sensitive dirname lookup in suite code" \
     "-- no CDPATH-sensitive dirname lookup in suite code (delegated suite) --"
 
+add_suite "test-scratch-alloc-failure.sh" \
+    "$TESTS_DIR/test-scratch-alloc-failure.sh" \
+    "bash" 1 "scratch allocation failure exits before cleanup" \
+    "-- scratch allocation failure regression (delegated suite) --"
+
 add_suite "test-session-start-handoff.sh" \
     "$TESTS_DIR/test-session-start-handoff.sh" \
     "bash" 20 "handoff hook" \

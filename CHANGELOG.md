@@ -2,9 +2,19 @@
 
 ## Unreleased
 
-## 0.29.13 (2026-12-12)
-
 - **The destructive-command guard no longer loses a later write after an ANSI-C word that holds an escaped quote (#1304).** In `$'it\'s'` bash reads `\'` as a literal apostrophe and only an unescaped quote closes the span. Four readers closed it at the escaped quote instead, so the real closing quote opened a new span that ran to the end of the buffer and every write idiom after it, such as a `cp` into the main checkout from a worktree, was inert quoted text and was allowed. `mask_ws()`, `mask_gt()`, `mask_lt()` and `qsplit()` now close the span at its real delimiter through one shared `sq_end()` / `ansi_open()` pair, and `strip_datasink_literals()` no longer turns the escaping backslash of an `echo`/`printf` argument into an `X`. Only a free dollar opens the span (`$$'…'` and `\$'…'` stay plain quotes), and a plain `'…'` is unchanged.
+
+## 0.29.15 (2026-12-13)
+
+- The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
+
+## 0.29.14 (2026-12-13)
+
+- **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
+
+## 0.29.13 (2026-12-13)
+
+- `/repo:followups` and `/repo:update-tools` use Loom's verified GitHub remote from install metadata when the local source clone is missing. The update report identifies stale sidecar paths and shows unknown commit drift alongside the GitHub version comparison (#1349).
 
 ## 0.29.12 (2026-12-11)
 
