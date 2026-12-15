@@ -287,7 +287,8 @@ fi
 resync_ignore_load "$TARGET"
 if resync_ignore_active; then
   echo ""
-  warning "This repo declares paths repo-owned in $RESYNC_IGNORE_REL. Uninstall removes"
+  _pin_lists="$(resync_ignore_pin_lists "$TARGET" | tr '\n' ' ')"
+  warning "This repo declares paths repo-owned in ${_pin_lists% }. Uninstall removes"
   warning "them along with everything else — a pin protects a file from a REFRESH, not from a"
   warning "deliberate uninstall. Copy anything you still want out first:"
   while IFS= read -r _pin; do

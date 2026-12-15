@@ -2,9 +2,19 @@
 
 ## Unreleased
 
-## 0.29.13 (2026-12-12)
-
 - **The bash guard's catastrophic tier now denies `gh repo delete` and `gh repo archive` when the words are separated by more than one blank, or by a tab (#1303).** The two `ALWAYS_BLOCK_PATTERNS` entries joined `gh`, `repo` and the verb with one literal blank, so `gh  repo delete o/r --yes`, `gh repo  delete o/r`, `gh<TAB>repo delete o/r` and the same shapes of `gh repo archive` were allowed although the shell runs each of them as the same command. Each separator is now `[[:space:]]+`. Nothing else changed: the command-position anchor and the data-sink handling are untouched, so `echo "run gh  repo delete o/r later"` still allows. The ask-tier anchors (`kubectl delete`, `sky down`, `git clean -fd` and so on) have the same one-blank shape and are left for a separate issue. 11 new rows in `test-guard-destructive.sh` (part 1); the 8 deny rows allowed against the unmodified hook.
+
+## 0.29.15 (2026-12-13)
+
+- The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
+
+## 0.29.14 (2026-12-13)
+
+- **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
+
+## 0.29.13 (2026-12-13)
+
+- `/repo:followups` and `/repo:update-tools` use Loom's verified GitHub remote from install metadata when the local source clone is missing. The update report identifies stale sidecar paths and shows unknown commit drift alongside the GitHub version comparison (#1349).
 
 ## 0.29.12 (2026-12-11)
 
