@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.16 (2026-12-15)
+
 - **`resync-installed.sh` refuses to run when `.claude/skills/repo/install-metadata.json` is unreadable or unparseable (#1345).** Previously, an unreadable or invalid primary metadata file caused every field lookup (`filtered`, `guardHook`, `guardHookInstalled`, `commands`) to come back empty and fall back to older-install defaults, widening filtered `--skills=` installs, re-adding `guard-destructive.sh` on `--no-guard` installs, and overwriting the Codex metadata copy. `resync-installed.sh` now checks readability (and single-JSON-object parseability when `jq` is present, or non-empty content without `jq`) immediately after checking file existence, exiting 1 with a message naming the file before planning, writing, or restamping anything. Readable metadata—including legacy stamps that omit `filtered` or `guardHook*`—retains its existing behaviour. New regression cases in `commands/repo/tests/test-resync-installed.sh` cover unreadable metadata (with and without `jq`, skipped as root), invalid/empty/non-object JSON, legacy stamps, and readable Claude with unreadable Codex metadata.
 
 ## 0.29.15 (2026-12-13)
