@@ -6965,10 +6965,10 @@ assert_allow "#1034: read-only sed explicit inputs use no write budget" \
 assert_allow "#1034: read-only sed grouped inputs use no write budget" \
     "touch${_wt1034_19}; sed -n -e {$_sed1034_nine}; touch /tmp/dest" "$WTC_WT"
 while IFS='|' read -r _args1034 _setup1034; do
-    assert_allow "#1034: read-only sed accepts $_args1034 as filenames" \
+    assert_allow "#1034: ${_setup1034}sed accepts $_args1034 as read-only filenames" \
         "${_setup1034}sed -n p $_args1034" "$WTC_WT"
     for _c1034 in cp mv ln install; do
-        assert_allow "#1034: $_c1034 accepts $_args1034 as sources for a scratch destination" \
+        assert_allow "#1034: ${_setup1034}$_c1034 accepts $_args1034 as sources for a scratch destination" \
             "${_setup1034}$_c1034 $_args1034 /tmp/scratch-dest" "$WTC_WT"
     done
 done <<'EOF'
@@ -6997,7 +6997,27 @@ a-log b-log c-log
 "$logdir"/access.log.1 "$logdir"/access.log.2 "$logdir"/access.log.3|logdir=/tmp/logs;
 "$logdir"/access.log.{1..3}|logdir=/tmp/logs;
 "${logdir}"/access.log.{1..3}|logdir=/tmp/logs;
+"$logdir/access.log."{1..3}|logdir=/tmp/logs;
+"${logdir}/access.log."{1..3}|logdir=/tmp/logs;
+"$logdir"/access.log.1 "$logdir"/access.log.2 "$logdir"/access.log.3|logdir=logs;
+"$logdir"/access.log.{1..3}|logdir=logs;
+"$logdir/access.log."{1..3}|logdir=logs;
+"${logdir}/access.log."{1..3}|logdir=logs;
+"${logdir}/access.log."{1..3}|logdir="log files";
+"${logdir}/access.log."{1..3}|logdir=""logs;
 EOF
+assert_wt1034_deny "#1034: a dash-leading scalar can still start an option" \
+    'logdir=-logs; sed -n p "$logdir/access.log."{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: an ambiguous scalar has no known filename prefix" \
+    'logdir=logs; logdir=other; sed -n p "$logdir/access.log."{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a bound scalar prefix still checks the suffix for word splitting" \
+    'logdir=logs; sed -n p "$logdir/access.log."{1..3}$suffix' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a quoted list can add arguments in the same quote as a bound scalar" \
+    'logdir=logs; sed -n p "$logdir/$@."{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
 assert_wt1034_deny "#1034: sed still denies an unsupported in-place destination range" \
     'sed -i.bak p {a..c}-log' "$WTC_WT" \
     "worktree-write-confinement" "bounded static expander" 1

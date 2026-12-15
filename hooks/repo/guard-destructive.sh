@@ -9329,7 +9329,7 @@ function quoted_default_length(tail, may_be_empty,   start, fallback) {
 # The file_operand probe needs only a fixed decoded prefix that begins with
 # a character other than a dash. A glob or quoted scalar after that prefix
 # cannot produce an option.
-function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span) {
+function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span, name) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -9359,11 +9359,22 @@ function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c
         if (in_d) {
             if (c == DQ) { in_d = 0; continue }
             if (c == "$") {
+                # The first byte of a quoted scalar is data. Keep the quote
+                # state and scan the remaining input for multiword expansions.
+                tail = substr(tok, i)
+                if (file_operand && out == "" && match(tail, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+                    span = RLENGTH
+                    name = substr(tail, 2, span - 1)
+                    gsub(/[{}]/, "", name)
+                    if (name in varmap) {
+                        if (varmap[name] != AMBIG) out = varmap[name, "first"]
+                    } else if (name == "HOME" && home ~ /^\//) out = "/"
+                    if (out != "") { i += span - 1; continue }
+                }
                 if (attached_to != "" || (file_operand && out ~ /^[^-]/)) {
                     # Quoted simple parameters, including positional and
                     # special scalar parameters, stay in the same argument.
                     # Keep the expansion text opaque even when its count is known.
-                    tail = substr(tok, i)
                     if (match(tail, /^\$(\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[!*?#$-])\}|[A-Za-z_][A-Za-z0-9_]*|[0-9!*?#$-])/)) {
                         span = RLENGTH
                     } else {
@@ -13098,14 +13109,6 @@ extract_write_targets() {
                     (("HOME" in varmap) && varmap["HOME"] !~ /^\//)) return 1
                 candidate = substr(candidate, 2)
             }
-            # A leading quoted scalar stays one word. When its static value
-            # is absolute, the word starts with a slash, so it is no option.
-            if (match(candidate, /^"\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"/)) {
-                literal = substr(candidate, 2, RLENGTH - 2)
-                gsub(/[${}]/, "", literal)
-                literal = (literal in varmap) ? varmap[literal] : (literal == "HOME" ? home : "")
-                if (literal ~ /^\// && literal !~ /[$`]/) candidate = "/" substr(candidate, RLENGTH + 1)
-            }
             literal = cmdword_static(candidate, "", "", 1)
             if (CMDW_UNKNOWN || literal ~ /^-/) return 1
         }
@@ -13336,7 +13339,7 @@ extract_write_targets() {
             }
         }
     }
-    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2, literal, encoded, i, c) {
+    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2, literal, encoded, i, c, first) {
         eqpos = index(word, "=")
         if (eqpos < 2) return
         vname = substr(word, 1, eqpos - 1)
@@ -13346,17 +13349,19 @@ extract_write_targets() {
             varmap[vname] = AMBIG
             return
         }
-        # Cargo removes shell quoting from each destination. Decode the
-        # assignment first, then escape any literal quotes and backslashes
-        # so they survive quote removal after variable substitution.
-        if (write_value_format == "shell-word") {
-            literal = cmdword_static(vval)
-            if (!CMDW_UNKNOWN) {
-                for (i = 1; i <= length(literal); i++) {
-                    c = substr(literal, i, 1)
-                    if (c == SQ || c == DQ || c == "\\") encoded = encoded "\\"
-                    encoded = encoded c
-                }
+        # Capture the decoded first byte before applying path quoting. An
+        # unquoted leading tilde depends on shell expansion, while a plain
+        # leading byte stays fixed even when the rest cannot be decoded.
+        literal = cmdword_static(vval)
+        if (!CMDW_UNKNOWN && vval !~ /^~/) first = substr(literal, 1, 1)
+        else if (vval ~ /^[[:alnum:]_.\/@+-]/) first = substr(vval, 1, 1)
+        # Cargo removes shell quoting after substitution. Protect literal
+        # quotes and backslashes in the value it will consume.
+        if (write_value_format == "shell-word" && !CMDW_UNKNOWN) {
+            for (i = 1; i <= length(literal); i++) {
+                c = substr(literal, i, 1)
+                if (c == SQ || c == DQ || c == "\\") encoded = encoded "\\"
+                encoded = encoded c
             }
         }
         if (encoded != "") {
@@ -13375,6 +13380,10 @@ extract_write_targets() {
             varmap[vname] = AMBIG
             return
         }
+        # The first-byte entry travels with the other scoped bindings. Two
+        # spellings that compare equal as paths must also agree on that byte.
+        if ((vname in varmap) && varmap[vname, "first"] != first) first = ""
+        varmap[vname, "first"] = first
         varmap[vname] = vval
     }
     # repo#944: extract every outermost live `<(...)` / `>(...)` process
