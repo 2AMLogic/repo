@@ -43,7 +43,7 @@ scan() {
     grep -nE -- '\$[0-9]|\$ARGUMENTS' "$@" || true
 }
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 echo "no-positional-params lint test suite"
