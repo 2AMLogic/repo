@@ -12797,6 +12797,8 @@ extract_write_targets() {
                     }
                     body = substr(w, i + 1, closed - i - 1)
                     if (body ~ /^[+-]?[0-9]+\.\.[+-]?[0-9]+(\.\.[+-]?[0-9]+)?$/ || body ~ /^[A-Za-z]\.\.[A-Za-z](\.\.[+-]?[0-9]+)?$/) {
+                        br["open"] = i
+                        br["close"] = closed
                         return 2
                     }
                 }
@@ -13059,12 +13061,20 @@ extract_write_targets() {
         if (++arg_writes[origin] > MAX_BRACE) exit 21
         emit_one(write_args[j])
     }
-    # An unresolved group with a fixed, ordinary non-option prefix can
-    # only supply non-options. A dash elsewhere in that word is path data.
-    function may_hide_write_option(j,   word) {
+    # A leading range can also prove a non-option prefix without expanding
+    # the range. Keep the incomplete scan status for any write destination.
+    function may_hide_write_option(j,   word, br, body) {
         if (!arg_scan[j]) return 0
         word = write_args[j]
-        return index(word, "-") && word !~ /^[A-Za-z0-9_.\/~]/
+        if (!index(word, "-") || word ~ /^[A-Za-z0-9_.\/~]/) return 0
+        if (find_active_brace(word, br, 1) != 2 || br["open"] != 1) return 1
+        # Require a static suffix so it cannot introduce additional words.
+        cmdword_static(substr(word, br["close"] + 1))
+        if (CMDW_UNKNOWN) return 1
+        # Same-case letter ranges and nonnegative numeric endpoints give
+        # every expanded word a leading letter or digit.
+        body = substr(word, 2, br["close"] - 2)
+        return body !~ /^([a-z]\.\.[a-z]|[A-Z]\.\.[A-Z]|\+?[0-9]+\.\.\+?[0-9])/
     }
     function write_option(word, short_values,   literal, value, decoded_value) {
         if (!index(word, "-") || !(index(word, SQ) || index(word, DQ) || index(word, "\\"))) return word
