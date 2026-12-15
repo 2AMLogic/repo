@@ -2,9 +2,19 @@
 
 ## Unreleased
 
+- **`resync-installed.sh` refuses to run when `.claude/skills/repo/install-metadata.json` is unreadable or unparseable (#1345).** Previously, an unreadable or invalid primary metadata file caused every field lookup (`filtered`, `guardHook`, `guardHookInstalled`, `commands`) to come back empty and fall back to older-install defaults, widening filtered `--skills=` installs, re-adding `guard-destructive.sh` on `--no-guard` installs, and overwriting the Codex metadata copy. `resync-installed.sh` now checks readability (and single-JSON-object parseability when `jq` is present, or non-empty content without `jq`) immediately after checking file existence, exiting 1 with a message naming the file before planning, writing, or restamping anything. Readable metadata—including legacy stamps that omit `filtered` or `guardHook*`—retains its existing behaviour. New regression cases in `commands/repo/tests/test-resync-installed.sh` cover unreadable metadata (with and without `jq`, skipped as root), invalid/empty/non-object JSON, legacy stamps, and readable Claude with unreadable Codex metadata.
+
+## 0.29.15 (2026-12-13)
+
+- The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
+
+## 0.29.14 (2026-12-13)
+
+- **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
+
 ## 0.29.13 (2026-12-13)
 
-- **`resync-installed.sh` refuses to run when `.claude/skills/repo/install-metadata.json` is unreadable or unparseable (#1345).** Previously, an unreadable or invalid primary metadata file caused every field lookup (`filtered`, `guardHook`, `guardHookInstalled`, `commands`) to come back empty and fall back to older-install defaults, widening filtered `--skills=` installs, re-adding `guard-destructive.sh` on `--no-guard` installs, and overwriting the Codex metadata copy. `resync-installed.sh` now checks readability (and single-JSON-object parseability when `jq` is present, or non-empty content without `jq`) immediately after checking file existence, exiting 1 with a message naming the file before planning, writing, or restamping anything. Readable metadata—including legacy stamps that omit `filtered` or `guardHook*`—retains its existing behaviour. New regression cases in `commands/repo/tests/test-resync-installed.sh` cover unreadable metadata (with and without `jq`, skipped as root), invalid/empty/non-object JSON, legacy stamps, and readable Claude with unreadable Codex metadata.
+- `/repo:followups` and `/repo:update-tools` use Loom's verified GitHub remote from install metadata when the local source clone is missing. The update report identifies stale sidecar paths and shows unknown commit drift alongside the GitHub version comparison (#1349).
 
 ## 0.29.12 (2026-12-11)
 

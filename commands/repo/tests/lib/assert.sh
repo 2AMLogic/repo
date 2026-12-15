@@ -84,3 +84,17 @@ assert_matches() {  # <label> <haystack> <ere>
 # test-tidy-keep-tiers.sh, test-verify-fix-persistence.sh, and
 # test-early-sync-switch.sh.
 flatten() { tr '\n' ' ' < "$1" | tr -s ' '; }
+
+alloc_scratch() {
+    local raw canon
+    if ! raw="$(mktemp -d)" || [[ -z "$raw" || ! -d "$raw" ]]; then
+        echo "FATAL: failed to allocate scratch directory (mktemp -d)" >&2
+        return 1
+    fi
+    if ! canon="$(CDPATH='' cd -- "$raw" && pwd -P)" || [[ -z "$canon" || ! -d "$canon" ]]; then
+        rm -rf -- "$raw" 2>/dev/null || true
+        echo "FATAL: failed to canonicalize scratch directory: $raw" >&2
+        return 1
+    fi
+    printf '%s\n' "$canon"
+}
