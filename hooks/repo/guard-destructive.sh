@@ -9326,8 +9326,9 @@ function quoted_default_length(tail, may_be_empty,   start, fallback) {
     if (index(substr(fallback, 1, RLENGTH), sprintf("%c", 39))) return 0
     return start + RLENGTH
 }
-# The file_operand probe needs only a fixed non-option prefix. A glob or
-# quoted scalar after such a prefix cannot introduce a separate option.
+# The file_operand probe needs only a fixed decoded prefix that begins with
+# a character other than a dash. A glob or quoted scalar after that prefix
+# cannot produce an option.
 function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -9358,7 +9359,7 @@ function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c
         if (in_d) {
             if (c == DQ) { in_d = 0; continue }
             if (c == "$") {
-                if (attached_to != "" || (file_operand && out ~ /^[A-Za-z0-9_.\/]/)) {
+                if (attached_to != "" || (file_operand && out ~ /^[^-]/)) {
                     # Quoted simple parameters, including positional and
                     # special scalar parameters, stay in the same argument.
                     # Keep the expansion text opaque even when its count is known.
@@ -9404,11 +9405,11 @@ function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c
             continue
         }
         if (c == "*" || c == "?" || c == "[") {
-            if (!file_operand || out !~ /^[A-Za-z0-9_.\/]/) {
+            if (!file_operand || out !~ /^[^-]/) {
                 CMDW_UNKNOWN = 1
                 return ""
             }
-        } else if (c == "$" || c == BQ || c == "{") {
+        } else if (c == "$" || c == BQ || c == "{" || (file_operand && c == "(")) {
             CMDW_UNKNOWN = 1
             return ""
         }
@@ -13081,14 +13082,23 @@ extract_write_targets() {
     }
     # An opaque range can be read-only if none of its words can be an
     # option. Its original scan status still applies at a destination.
-    function may_hide_write_option(j,   word, words, n, k, literal) {
+    function may_hide_write_option(j,   word, words, n, k, candidate, literal) {
         if (!arg_scan[j]) return 0
         word = write_args[j]
         if (!index(word, "..")) return index(word, "-") && word !~ /^[A-Za-z0-9_.\/~]/
         n = expand_brace_operand(word, words, MAX_BRACE_ARGS, 1)
         if (n < 0) return 1
         for (k = 1; k <= n; k++) {
-            literal = cmdword_static(words[k], "", "", 1)
+            candidate = words[k]
+            if (substr(candidate, 1, 1) == "~") {
+                # Only the current-user slash form with an absolute home
+                # proves a slash prefix. Quoted and escaped tildes go
+                # through ordinary quote removal as literal characters.
+                if (substr(candidate, 1, 2) != "~/" || home !~ /^\// ||
+                    (("HOME" in varmap) && varmap["HOME"] !~ /^\//)) return 1
+                candidate = substr(candidate, 2)
+            }
+            literal = cmdword_static(candidate, "", "", 1)
             if (CMDW_UNKNOWN || literal ~ /^-/) return 1
         }
         return 0

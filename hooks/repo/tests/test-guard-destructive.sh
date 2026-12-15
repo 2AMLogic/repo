@@ -6986,6 +6986,14 @@ a-log b-log c-log
 {2024..2025}-[01]?.log
 2024-"$month".log 2025-"$month".log|month=Apr;
 {2024..2025}-"$month".log|month=Apr;
+~/logs/access.log.1* ~/logs/access.log.2* ~/logs/access.log.3*
+~/logs/access.log.{1..3}*
+~/logs/2024-"$month".log ~/logs/2025-"$month".log|month=Apr;
+~/logs/{2024..2025}-"$month".log|month=Apr;
+@logs/access.log.1* @logs/access.log.2* @logs/access.log.3*
+@logs/access.log.{1..3}*
+'@'logs/2024-"$month".log '@'logs/2025-"$month".log|month=Apr;
+'@'logs/{2024..2025}-"$month".log|month=Apr;
 EOF
 assert_wt1034_deny "#1034: sed still denies an unsupported in-place destination range" \
     'sed -i.bak p {a..c}-log' "$WTC_WT" \
@@ -7013,6 +7021,12 @@ assert_wt1034_deny "#1034: a glob suffix does not resolve an in-place destinatio
     "worktree-write-confinement" "bounded static expander" 1
 assert_wt1034_deny "#1034: a quoted scalar suffix does not resolve a copy destination" \
     'month=Apr; cp /tmp/src {2024..2025}-"$month".log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a home-relative glob suffix does not resolve an in-place destination" \
+    'sed -i.bak p ~/logs/access.log.{1..3}*' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a punctuation prefix does not make a quoted list scalar" \
+    'set -- Apr May; cp @logs/{2024..2025}-"$@".log /tmp/scratch-dest' "$WTC_WT" \
     "worktree-write-confinement" "bounded static expander" 1
 assert_allow "#1034: sed with eight files and one script fits the destination bound" \
     "sed -i.bak {$_sed1034_eight}" "$WTC_WT"
