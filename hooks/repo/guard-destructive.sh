@@ -9326,10 +9326,15 @@ function quoted_default_length(tail, may_be_empty,   start, fallback) {
     if (index(substr(fallback, 1, RLENGTH), sprintf("%c", 39))) return 0
     return start + RLENGTH
 }
+function known_scalar_first(name) {
+    if (name in varmap) return varmap[name, "first"]
+    return (name == "HOME" && home ~ /^\//) ? "/" : ""
+}
 # The file_operand probe needs only a fixed decoded prefix that begins with
 # a character other than a dash. A glob or quoted scalar after that prefix
-# cannot produce an option.
-function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span, name) {
+# cannot produce an option. An assignment RHS supplies a scalar value, so
+# assignment_prefix can stop decoding as soon as its first character is known.
+function cmdword_static(tok, option_values, attached_to, file_operand, assignment_prefix,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, tail, span, name) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -9341,6 +9346,7 @@ function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c
     in_d = 0
     n = length(tok)
     for (i = 1; i <= n + 1; i++) {
+        if (assignment_prefix && out != "") return substr(out, 1, 1)
         # Option callers can stop at a long-option equals sign or a short
         # flag that takes a value. Reopen any quote that spans the boundary
         # so the untouched value can still be interpreted as a shell word.
@@ -9356,21 +9362,22 @@ function cmdword_static(tok, option_values, attached_to, file_operand,   n, i, c
             else out = out c
             continue
         }
+        if (c == "$" && out == "" && (assignment_prefix || (in_d && file_operand))) {
+            tail = substr(tok, i)
+            if (match(tail, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+                span = RLENGTH
+                name = substr(tail, 2, span - 1)
+                gsub(/[{}]/, "", name)
+                out = known_scalar_first(name)
+                # Keep scanning the rest of a file operand for expansions
+                # that could introduce more arguments.
+                if (out != "") { i += span - 1; continue }
+            }
+        }
         if (in_d) {
             if (c == DQ) { in_d = 0; continue }
             if (c == "$") {
-                # The first byte of a quoted scalar is data. Keep the quote
-                # state and scan the remaining input for multiword expansions.
                 tail = substr(tok, i)
-                if (file_operand && out == "" && match(tail, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
-                    span = RLENGTH
-                    name = substr(tail, 2, span - 1)
-                    gsub(/[{}]/, "", name)
-                    if (name in varmap) {
-                        if (varmap[name] != AMBIG) out = varmap[name, "first"]
-                    } else if (name == "HOME" && home ~ /^\//) out = "/"
-                    if (out != "") { i += span - 1; continue }
-                }
                 if (attached_to != "" || (file_operand && out ~ /^[^-]/)) {
                     # Quoted simple parameters, including positional and
                     # special scalar parameters, stay in the same argument.
@@ -13002,6 +13009,7 @@ extract_write_targets() {
         }
         name = substr(word, 1, index(word, "=") - 1)
         sub(/\+$/, "", name)
+        delete varmap[name, "first"]
         varmap[name] = AMBIG
     }
     # Consuming a prefix redirection does not end the assignment prefix.
@@ -13105,8 +13113,7 @@ extract_write_targets() {
                 # Only the current-user slash form with an absolute home
                 # proves a slash prefix. Quoted and escaped tildes go
                 # through ordinary quote removal as literal characters.
-                if (substr(candidate, 1, 2) != "~/" || home !~ /^\// ||
-                    (("HOME" in varmap) && varmap["HOME"] !~ /^\//)) return 1
+                if (substr(candidate, 1, 2) != "~/" || known_scalar_first("HOME") != "/") return 1
                 candidate = substr(candidate, 2)
             }
             literal = cmdword_static(candidate, "", "", 1)
@@ -13344,17 +13351,21 @@ extract_write_targets() {
         if (eqpos < 2) return
         vname = substr(word, 1, eqpos - 1)
         vval = substr(word, eqpos + 1)
-        # Non-static RHS -> poison, never store. Checked on the raw value.
+        # A scalar can have a provable prefix even if its exact path is
+        # unknown. Store that first character only for option classification.
+        if (vval ~ /^~/) {
+            if (vval ~ /^~(\/|$)/ && known_scalar_first("HOME") == "/") first = "/"
+        } else {
+            first = substr(cmdword_static(vval, "", "", 0, 1), 1, 1)
+        }
+        # An expandable RHS still cannot supply an exact write target.
         if (index(vval, BQ) > 0 || index(vval, "$") > 0) {
+            if (vname in varmap) first = ""
+            varmap[vname, "first"] = first
             varmap[vname] = AMBIG
             return
         }
-        # Capture the decoded first byte before applying path quoting. An
-        # unquoted leading tilde depends on shell expansion, while a plain
-        # leading byte stays fixed even when the rest cannot be decoded.
         literal = cmdword_static(vval)
-        if (!CMDW_UNKNOWN && vval !~ /^~/) first = substr(literal, 1, 1)
-        else if (vval ~ /^[[:alnum:]_.\/@+-]/) first = substr(vval, 1, 1)
         # Cargo removes shell quoting after substitution. Protect literal
         # quotes and backslashes in the value it will consume.
         if (write_value_format == "shell-word" && !CMDW_UNKNOWN) {
@@ -13377,6 +13388,7 @@ extract_write_targets() {
             }
         }
         if ((vname in varmap) && varmap[vname] != vval) {
+            delete varmap[vname, "first"]
             varmap[vname] = AMBIG
             return
         }

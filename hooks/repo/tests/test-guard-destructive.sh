@@ -7005,12 +7005,24 @@ a-log b-log c-log
 "${logdir}/access.log."{1..3}|logdir=logs;
 "${logdir}/access.log."{1..3}|logdir="log files";
 "${logdir}/access.log."{1..3}|logdir=""logs;
+~/logs/access.log.{1..3}
+"$logdir"/access.log.{1..3}|logdir=~/logs;
+"$HOME/logs/access.log."{1..3}
+"$logdir/access.log."{1..3}|logdir="$HOME/logs";
+"${logdir}/access.log."{1..3}|logdir=${HOME}/logs;
+"/tmp/$USER/logs/access.log."{1..3}
+"$logdir"/access.log.1 "$logdir"/access.log.2 "$logdir"/access.log.3|logdir="/tmp/$USER/logs";
+"$logdir"/access.log.{1..3}|logdir="/tmp/$USER/logs";
+"$logdir/access.log."{1..3}|logdir=/tmp/$USER/logs;
 EOF
 assert_wt1034_deny "#1034: a dash-leading scalar can still start an option" \
     'logdir=-logs; sed -n p "$logdir/access.log."{1..3}' "$WTC_WT" \
     "worktree-write-confinement" "bounded static expander" 1
 assert_wt1034_deny "#1034: an ambiguous scalar has no known filename prefix" \
     'logdir=logs; logdir=other; sed -n p "$logdir/access.log."{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: an array reassignment discards the previous scalar prefix" \
+    'logdir=/tmp/logs; logdir=(logs); sed -n p "$logdir/access.log."{1..3}' "$WTC_WT" \
     "worktree-write-confinement" "bounded static expander" 1
 assert_wt1034_deny "#1034: a bound scalar prefix still checks the suffix for word splitting" \
     'logdir=logs; sed -n p "$logdir/access.log."{1..3}$suffix' "$WTC_WT" \
@@ -7026,6 +7038,9 @@ assert_wt1034_deny "#1034: copy still denies a source range that could supply op
     "worktree-write-confinement" "bounded static expander" 1
 assert_wt1034_deny "#1034: copy still checks a grouped date destination" \
     'cp /tmp/src {2024..2025}-{01..02}.log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a dynamic scalar prefix does not resolve a copy destination" \
+    'logdir="/tmp/$USER/logs"; cp /tmp/src "$logdir"/access.log.{1..3}' "$WTC_WT" \
     "worktree-write-confinement" "bounded static expander" 1
 assert_wt1034_deny "#1034: grouped months do not conceal an option-capable year group" \
     'sed -n p {-2024,2025}-{01..02}.log' "$WTC_WT" \
