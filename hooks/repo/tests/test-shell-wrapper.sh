@@ -46,7 +46,7 @@ done
 # Resolve to a PHYSICAL path (macOS mktemp -d hands back /var/folders/..., a
 # symlink to /private/var/folders/...) so md5/diff comparisons never trip on
 # the two spellings of the same path.
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 # ---------------------------------------------------------------------------
