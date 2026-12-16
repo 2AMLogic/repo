@@ -13,6 +13,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-16
 
+- **PR #1364**: fix: spell the pin-list file names the same way in every diagnostic
+- **Issue #1289** (closed): Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source
+- **PR #1335**: fix(guard): close assignment, array, and brace write-scan gaps
+- **Issue #1034** (closed): guard: three allow shapes on the bash guard (glued redirect on an assignment word, array assignment prefix, brace in operand position) (worktree confinement)
 - **PR #1348**: fix: refuse resync when Claude metadata is unreadable or invalid
 - **Issue #1345** (closed): Resync widens a filtered install when the Claude metadata cannot be read
 - **PR #1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open
