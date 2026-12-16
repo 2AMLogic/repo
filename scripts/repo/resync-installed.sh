@@ -290,6 +290,21 @@ if [[ ! -f "$METADATA" ]]; then
        resync refreshes an existing install; run <source>/install.sh '$TARGET' to install it first."
 fi
 
+if [[ ! -r "$METADATA" ]] || ! cat "$METADATA" >/dev/null 2>&1; then
+  die "Cannot read $METADATA — refusing to resync with default install options.
+       Nothing was written. Fix permissions on .claude/skills/repo/install-metadata.json or re-run <source>/install.sh '$TARGET'."
+fi
+
+if have_jq; then
+  if ! jq -se 'length == 1 and (.[0] | type == "object")' "$METADATA" >/dev/null 2>&1; then
+    die "Cannot parse $METADATA as a JSON object — refusing to resync with default install options.
+       Nothing was written. Repair .claude/skills/repo/install-metadata.json or re-run <source>/install.sh '$TARGET'."
+  fi
+elif ! grep -q '[^[:space:]]' "$METADATA" 2>/dev/null; then
+  die "Cannot parse $METADATA (file is empty) — refusing to resync with default install options.
+       Nothing was written. Repair .claude/skills/repo/install-metadata.json or re-run <source>/install.sh '$TARGET'."
+fi
+
 # ---------------------------------------------------------------------------
 # Resolve the source clone (contract C6 order: sidecar -> legacy inline).
 # ---------------------------------------------------------------------------
