@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.16 (2026-12-16)
+
+- **The worktree write-confinement guard preserves command boundaries across multiline arguments (#1209).** Quoted newlines stay in the argument, including in ANSI-C strings. The write-target parser keeps a multiline parameter expansion unresolved and recognizes a literal destination that follows it. Parsing resumes after a heredoc terminator, including when its delimiter combines quoted and unquoted text. A literal `#` attached to a word after a quoted newline no longer starts a comment. Both the worktree and scratch-path checks preserve newlines and literal control bytes in the working directory and destination. A supplied working directory keeps its literal quote characters, and a backslash-newline inside a double-quoted filename joins the name as the shell does.
+
 ## 0.29.15 (2026-12-13)
 
 - The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
