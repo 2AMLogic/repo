@@ -13,10 +13,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-16
 
-- **PR #1364**: Use consistent pin-list file names in diagnostics
-- **Issue #1289** (closed): Pin-list diagnostics use different separators across install, uninstall, and resync
-- **PR #1335**: Fix guard write scanning for assignments, arrays, and braces
-- **Issue #1034** (closed): Guard write-scan gaps for assignments, arrays, and braces
+- **PR #1364**: fix: spell the pin-list file names the same way in every diagnostic
+- **Issue #1289** (closed): Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source
+- **PR #1335**: fix(guard): close assignment, array, and brace write-scan gaps
+- **Issue #1034** (closed): guard: three allow shapes on the bash guard (glued redirect on an assignment word, array assignment prefix, brace in operand position) (worktree confinement)
 - **PR #1348**: Refuse resync when Claude metadata is unreadable or invalid
 - **Issue #1345** (closed): Resync widens a filtered install when Claude metadata cannot be read
 - **PR #1310**: Fix guard quote tracking after an escaped quote in ANSI-C quoting
