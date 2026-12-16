@@ -17,12 +17,12 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #1289** (closed): Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source
 - **PR #1335**: fix(guard): close assignment, array, and brace write-scan gaps
 - **Issue #1034** (closed): guard: three allow shapes on the bash guard (glued redirect on an assignment word, array assignment prefix, brace in operand position) (worktree confinement)
-- **PR #1348**: Refuse resync when Claude metadata is unreadable or invalid
-- **Issue #1345** (closed): Resync widens a filtered install when Claude metadata cannot be read
-- **PR #1310**: Fix guard quote tracking after an escaped quote in ANSI-C quoting
-- **Issue #1304** (closed): An escaped quote in ANSI-C quoting prevents the guard from scanning later writes
-- **PR #1290**: Fix guard scanning of write-command operands after a file descriptor redirect
-- **Issue #1241** (closed): Guard skipped write-command operands after a file descriptor redirect
+- **PR #1348**: fix: refuse resync when Claude metadata is unreadable or invalid
+- **Issue #1345** (closed): Resync widens a filtered install when the Claude metadata cannot be read
+- **PR #1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open
+- **Issue #1304** (closed): guard: an escaped quote inside $'…' leaves the quote state open, so every later write idiom is invisible (worktree confinement)
+- **PR #1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241)
+- **Issue #1241** (closed): [title redacted]
 
 ### 2026-12-14
 
