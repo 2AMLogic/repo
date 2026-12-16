@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.17 (2026-12-16)
+## 0.29.18 (2026-12-16)
 
 - **`resync-installed.sh` refuses to run when `.claude/skills/repo/install-metadata.json` is unreadable or unparseable (#1345).** Previously, an unreadable or invalid primary metadata file caused every field lookup (`filtered`, `guardHook`, `guardHookInstalled`, `commands`) to come back empty and fall back to older-install defaults, widening filtered `--skills=` installs, re-adding `guard-destructive.sh` on `--no-guard` installs, and overwriting the Codex metadata copy. `resync-installed.sh` now checks readability (and single-JSON-object parseability when `jq` is present, or non-empty content without `jq`) immediately after checking file existence, exiting 1 with a message naming the file before planning, writing, or restamping anything. Readable metadata—including legacy stamps that omit `filtered` or `guardHook*`—retains its existing behaviour. New regression cases in `commands/repo/tests/test-resync-installed.sh` cover unreadable metadata (with and without `jq`, skipped as root), invalid/empty/non-object JSON, legacy stamps, and readable Claude with unreadable Codex metadata.
+
+## 0.29.17 (2026-12-16)
 
 - **The destructive-command guard no longer loses a later write after an ANSI-C word that holds an escaped quote (#1304).** In `$'it\'s'` bash reads `\'` as a literal apostrophe and only an unescaped quote closes the span. Four readers closed it at the escaped quote instead, so the real closing quote opened a new span that ran to the end of the buffer and every write idiom after it, such as a `cp` into the main checkout from a worktree, was inert quoted text and was allowed. `mask_ws()`, `mask_gt()`, `mask_lt()` and `qsplit()` now close the span at its real delimiter through one shared `sq_end()` / `ansi_open()` pair, and `strip_datasink_literals()` no longer turns the escaping backslash of an `echo`/`printf` argument into an `X`. Only a free dollar opens the span (`$$'…'` and `\$'…'` stay plain quotes), and a plain `'…'` is unchanged.
 
