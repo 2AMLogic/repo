@@ -3,15 +3,13 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-15T04:00:50Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T05:17:04Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241) *(held: champion merge-risk hold)*
-- **#1299**: fix(guard): keep a write command whole across a newline inside a word *(held: champion merge-risk hold)*
 - **#1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open *(held: champion merge-risk hold)*
-- **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306) *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: champion merge-risk hold)*
 - **#1319**: fix: primary-checkout guard reads the first command of a case arm *(held: champion merge-risk hold)*
 - **#1335**: fix(guard): close assignment, array, and brace write-scan gaps *(held: champion merge-risk hold)*
@@ -42,7 +40,7 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again — open PR #1312 (held)
+- **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again — open PR #1312 (in review)
 
 ## In Progress
 
@@ -67,6 +65,7 @@ Issues currently being built (`loom:building`).
 
 PRs waiting on Judge (`loom:review-requested`).
 
+- **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306)
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
 
 ## Approved (Awaiting Merge)
@@ -74,9 +73,7 @@ PRs waiting on Judge (`loom:review-requested`).
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241) — closes #1241 *(held: champion merge-risk hold)*
-- **#1299**: fix(guard): keep a write command whole across a newline inside a word — closes #1209 *(held: champion merge-risk hold)*
 - **#1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open — closes #1304 *(held: champion merge-risk hold)*
-- **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306) — closes #1306 *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303 *(held: champion merge-risk hold)*
 - **#1319**: fix: primary-checkout guard reads the first command of a case arm — closes #1062 *(held: champion merge-risk hold)*
 - **#1335**: fix(guard): close assignment, array, and brace write-scan gaps — closes #1034 *(held: champion merge-risk hold)*
@@ -160,14 +157,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 11 |
+| Operator merge-risk holds | 9 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 14 |
 | Held, no other bucket | 32 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 11 |
+| PRs awaiting review | 2 |
+| Approved PRs awaiting merge | 9 |
 | Curated | 58 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
