@@ -128,7 +128,7 @@ count_lines() { printf '%s\n' "$1" | sed '/^$/d' | wc -l | tr -d ' '; }
 # write_fixture <file> -> stdin with @CD@ replaced by cd, written to <file>.
 write_fixture() { sed 's/@CD@/cd/g' > "$1"; }
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 echo "no-bare-cd-dirname lint test suite"
