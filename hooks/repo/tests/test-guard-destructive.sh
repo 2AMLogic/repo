@@ -6218,6 +6218,11 @@ _wtc1209_parser "tee: both operands of a line holding a multi-line word" \
 _wtc1209_parser "mkdir: both operands of a line holding a multi-line word" \
     "mkdir \"/nd/pre${_NL1209}post\" /nd/dir" $'"/nd/pre@post"\n/nd/dir'
 
+# Use the heredoc mask byte in a neutral operand so the emitted record
+# exposes its encoded size. The following line checks the command boundary.
+_wtc1209_parser "heredoc mask bytes stay compact beside a reserved byte" \
+    $'tee /nd/\027\027\026\027\ntee /nd/after' $'/nd/\027\027\034026\027\n/nd/after'
+
 # Bash performs field splitting after choosing the parameter value. Use only
 # positional parameters for the Bash comparison. The extractor sees text.
 _wtc1209_parameter() {
@@ -6325,7 +6330,7 @@ _wtc1209_rule "a << inside quotes is no heredoc opener" \
 # check. NUL terminators let cmp distinguish trailing newlines and records.
 _wtc1209_record_paths() {
     local dir="$WTC1209_DIR" name consumer status detail capture
-    local markers=$'\025\026\034026\036\037'
+    local markers=$'\025\026\027\034026\036\037'
     local cd_dir="$dir/"$'dir\n'"$markers"
     mkdir -p "$dir/hooks/repo" "$cd_dir"
     : > "$dir/mounts"

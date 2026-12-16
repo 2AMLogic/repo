@@ -12532,13 +12532,15 @@ extract_write_targets() {
     # `worktree-write-confinement` tag). This can only ever make an
     # unresolvable target resolvable -- it never relaxes a containment test.
     write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK"'
-    function encode_controls(s,   out, c) {
-        while (match(s, /[\001-\010\013-\037]/)) {
-            c = substr(s, RSTART, 1)
-            out = out substr(s, 1, RSTART - 1) "\034" octal[c]
-            s = substr(s, RSTART + 1)
-        }
-        return out s
+    function encode_controls(s,   c) {
+        # ETB (octal 027) is ordinary data to the write parser. Leave it
+        # byte-for-byte intact in masked heredocs and in literal pathnames.
+        if (s !~ encoded_controls) return s
+        # Escape FS before introducing it in any other replacement. Each
+        # pass handles all occurrences without copying the tail per byte.
+        gsub(/\034/, "\034034", s)
+        for (c in control_escape) gsub(c, control_escape[c], s)
+        return s
     }
     function encode_directory(s) {
         s = encode_controls(s)
@@ -13380,9 +13382,12 @@ extract_write_targets() {
         }
     }
     BEGIN {
+        encoded_controls = "[\001-\010\013-\026\030-\037]"
         for (i = 1; i <= 31; i++) {
             c = sprintf("%c", i); code = sprintf("%03o", i)
-            octal[c] = code; byte[code] = c
+            byte[code] = c
+            if (c ~ encoded_controls && c != "\034")
+                control_escape[c] = "\034" code
         }
         # encode_directory() also hides the quote bytes; disk_path() must
         # restore them or an existing directory with a quote in its name
@@ -14239,7 +14244,7 @@ extract_write_targets() {
 }
 
 # =============================================================================
-# The write parser quotes literal control bytes as FS + three octal digits
+# The write parser quotes reserved control bytes as FS + three octal digits
 # before introducing its own markers. SYN in a record is an in-word newline.
 # Decode after splitting. printf -v also preserves a trailing newline.
 decode_write_field() {
