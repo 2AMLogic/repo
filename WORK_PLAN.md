@@ -3,20 +3,14 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T05:17:04Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T06:45:41Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241) *(held: champion merge-risk hold)*
-- **#1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open *(held: champion merge-risk hold)*
-- **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: champion merge-risk hold)*
+- **#1299**: fix(guard): keep a write command whole across a newline inside a word *(held: champion merge-risk hold)*
+- **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306) *(held: champion merge-risk hold)*
 - **#1319**: fix: primary-checkout guard reads the first command of a case arm *(held: champion merge-risk hold)*
-- **#1335**: fix(guard): close assignment, array, and brace write-scan gaps *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
-- **#1348**: fix: refuse resync when Claude metadata is unreadable or invalid *(held: champion merge-risk hold)*
-- **#1350**: fix(guard): substitute literal call arguments in function body scans *(held: champion merge-risk hold)*
-- **#1364**: fix: spell the pin-list file names the same way in every diagnostic *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -40,7 +34,7 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again — open PR #1312 (in review)
+- **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again — open PR #1312 (held)
 
 ## In Progress
 
@@ -53,34 +47,33 @@ Issues currently being built (`loom:building`).
 - **#1144**: fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
 - **#1209**: guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement)
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
-- **#1241**: guard: a `>&` redirect among a write idiom's arguments cuts its remaining operands off, so the destination is never judged (`tee a>&/tmp/z <primary>/evil.sh`, `cp … >&/tmp/z <primary>/x`) (worktree confinement)
 - **#1289**: Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed
-- **#1304**: guard: an escaped quote inside $'…' leaves the quote state open, so every later write idiom is invisible (worktree confinement)
 - **#1331**: Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope)
+- **#1343**: guard: four repo#1241 notes in extract_write_targets() describe code ~1500 lines away, and the merge that updated the branch dropped the line explaining their placement
 - **#1345**: Resync widens a filtered install when the Claude metadata cannot be read
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306)
+- **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
+- **#1348**: fix: refuse resync when Claude metadata is unreadable or invalid
+- **#1350**: fix(guard): substitute literal call arguments in function body scans
+- **#1369**: docs(guard): move redirect comments beside the code they describe
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241) — closes #1241 *(held: champion merge-risk hold)*
-- **#1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open — closes #1304 *(held: champion merge-risk hold)*
-- **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303 *(held: champion merge-risk hold)*
+- **#1299**: fix(guard): keep a write command whole across a newline inside a word — closes #1209 *(held: champion merge-risk hold)*
+- **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306) — closes #1306 *(held: champion merge-risk hold)*
 - **#1319**: fix: primary-checkout guard reads the first command of a case arm — closes #1062 *(held: champion merge-risk hold)*
-- **#1335**: fix(guard): close assignment, array, and brace write-scan gaps — closes #1034 *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
-- **#1348**: fix: refuse resync when Claude metadata is unreadable or invalid — closes #1345 *(held: champion merge-risk hold)*
-- **#1350**: fix(guard): substitute literal call arguments in function body scans — closes #1331 *(held: champion merge-risk hold)*
-- **#1364**: fix: spell the pin-list file names the same way in every diagnostic — closes #1289 *(held: champion merge-risk hold)*
+- **#1335**: fix(guard): close assignment, array, and brace write-scan gaps — closes #1034
+- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339
+- **#1364**: fix: spell the pin-list file names the same way in every diagnostic — closes #1289
 
 ## Proposed
 
@@ -132,17 +125,16 @@ Issues carrying `loom:curated`.
 - **#1209**: guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement) *(curated)*
 - **#1212**: guard: the catastrophic anchor misses a verb split by a backslash (\gh repo delete o/r) and a quoted verb one layer deeper behind a wrapper (bash -c '"gh" repo delete o/r') *(curated)* *(held)*
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions *(curated)*
-- **#1241**: guard: a `>&` redirect among a write idiom's arguments cuts its remaining operands off, so the destination is never judged (`tee a>&/tmp/z <primary>/evil.sh`, `cp … >&/tmp/z <primary>/x`) (worktree confinement) *(curated)*
 - **#1248**: skills: split update-tools under Antigravity's 24,000-byte cap and add per-verb size check *(curated)* *(held)*
 - **#1260**: tests: run.sh's guard-suite aggregation drops the Skipped count, so skipped guard cases are invisible in CI *(curated)* *(held)*
 - **#1289**: Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source *(curated)*
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)* *(held)*
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209) *(curated)* *(held)*
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed *(curated)*
-- **#1304**: guard: an escaped quote inside $'…' leaves the quote state open, so every later write idiom is invisible (worktree confinement) *(curated)*
 - **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again *(curated)*
 - **#1331**: Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path *(curated)*
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope) *(curated)*
+- **#1343**: guard: four repo#1241 notes in extract_write_targets() describe code ~1500 lines away, and the merge that updated the branch dropped the line explaining their placement *(curated)*
 - **#1345**: Resync widens a filtered install when the Claude metadata cannot be read *(curated)*
 
 ## Proposed (Architect / Hermit)
@@ -157,15 +149,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 9 |
+| Operator merge-risk holds | 3 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 14 |
+| In Progress (`loom:building`) | 13 |
 | Held, no other bucket | 32 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 9 |
-| Curated | 58 |
+| PRs awaiting review | 5 |
+| Approved PRs awaiting merge | 6 |
+| Curated | 57 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
