@@ -2,6 +2,9 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-16
+- **PR #667**: fix(install): rewrite a symlinked CLAUDE.md through the link, not over it
+
 ### 2026-10-15
 - **PR #671**: feat: tag and release each VERSION bump on main, record tag in install metadata
 - **Issue #669** (closed): VERSION has moved to 0.24.x but there are no tags or releases since v0.16.1

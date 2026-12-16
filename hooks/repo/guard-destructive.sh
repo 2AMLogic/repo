@@ -1851,6 +1851,26 @@ function bs_escaped(s, i,   bs, p) {
     for (p = i - 1; p >= 1 && substr(s, p, 1) == "\\"; p--) bs++
     return (bs % 2)
 }
+function ansi_open(s, i,   k, p, c) {
+    # Count unescaped dollars in the logical token, not the physical line.
+    for (p = i - 1; p >= 1;) {
+        c = substr(s, p, 1)
+        if (c == "$" && !bs_escaped(s, p)) { k++; p--; continue }
+        if (c == "\n" && p > 1 && substr(s, p - 1, 1) == "\\" && !bs_escaped(s, p - 1)) {
+            p -= 2
+            continue
+        }
+        break
+    }
+    return k % 2
+}
+function sq_end(s, i,   a, j, n) {
+    a = ansi_open(s, i)
+    n = length(s)
+    for (j = i + 1; j <= n; j++)
+        if (substr(s, j, 1) == "\047" && !(a && bs_escaped(s, j))) return j
+    return 0
+}
 # subst_depth(s, d) — fill d[i] with the number of `$( … )`/backtick command
 # substitutions enclosing byte i of s (#436).
 #
@@ -2382,7 +2402,7 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
         if ((c == DQ || c == SQ) && !bs_escaped(s, i)) {
             qc = c
             ci = 0
-            ansi = ansi_marker != "" && qc == SQ && i > 1 && substr(s, i - 1, 1) == "$" && !bs_escaped(s, i - 1)
+            ansi = qc == SQ && ansi_open(s, i)
             # …and a backslash-escaped `"` is not a CLOSE either (#548). Inside
             # `"…"` bash reads `\"` as a literal quote and the span runs on, so
             # ending it there made the following REAL close open a bogus span:
@@ -2410,9 +2430,12 @@ function qsplit(s, ansi_marker,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, ac
             }
             inner = substr(s, i + 1, ci - i - 1)
             if (ansi) {
-                # ANSI-C spans have no substitutions. Preserve their boundary
+                # ANSI-C spans have no substitutions, so a literal `$(` or
+                # backtick inside is data and its separators are inert. Consume
+                # the whole span in BOTH call modes. Only when a caller supplies
+                # a marker is a newline rewritten, to preserve the boundary
                 # across the newline-delimited segment stream used by sh_words.
-                gsub(/\n/, ansi_marker, inner)
+                if (ansi_marker != "") gsub(/\n/, ansi_marker, inner)
                 out = out qc inner qc
                 i = ci + 1
                 continue
@@ -5590,6 +5613,8 @@ strip_datasink_literals() {
                     if (C[j] == qc && !(qc == DQ && bs_escaped(s, j))) { cn = j; break }
                 }
                 if (cn != ci) ci = 0
+                # An ANSI-C span is not closed by its escaped quote (#1304).
+                if (qc == SQ) ci = sq_end(s, i)
                 if (ci == 0) {
                     # Unterminated quote: copy the rest verbatim, never redact.
                     out = out substr(s, i); i = n + 1; continue
@@ -10011,7 +10036,7 @@ cmd_has_unproven_cwd_change() {
 # mis-indexes.
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
+function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK, ce) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted ">" (never a real char)
@@ -10032,16 +10057,15 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
                 i++; continue
             }
             # An escaped quote is literal text, not an opener (#548).
-            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
+            if (c == SQ && !bs_escaped(s, i)) { mode = 1; ce = sq_end(s, i); out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
             out = out c
             i++
             continue
         }
         if (mode == 1) {
-            # Single-quoted: only the matching quote ends the span, escaped or
-            # not -- a backslash between S...S is an ordinary literal byte.
-            if (c == SQ) { mode = 0; out = out c; i++; continue }
+            # Single-quoted: sq_end() found the close (ANSI-C aware, #1304).
+            if (i == ce) { mode = 0; out = out c; i++; continue }
             out = out (c == ">" ? MASK : c)
             i++
             continue
@@ -10080,7 +10104,7 @@ function mask_gt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # positions and splits into identically positioned tokens.
 # =============================================================================
 _MASKLT_AWK='
-function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
+function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK, ce) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 4)   # EOT -- placeholder for a literal "<" (never a real char)
@@ -10101,16 +10125,15 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
                 i++; continue
             }
             # An escaped quote is literal text, not an opener (#548).
-            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
+            if (c == SQ && !bs_escaped(s, i)) { mode = 1; ce = sq_end(s, i); out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
             out = out (c == "<" && bs_escaped(s, i) ? MASK : c)
             i++
             continue
         }
         if (mode == 1) {
-            # Single-quoted: only the matching quote ends the span, escaped or
-            # not -- a backslash between S...S is an ordinary literal byte.
-            if (c == SQ) { mode = 0; out = out c; i++; continue }
+            # Single-quoted: sq_end() found the close (ANSI-C aware, #1304).
+            if (i == ce) { mode = 0; out = out c; i++; continue }
             out = out (c == "<" ? MASK : c)
             i++
             continue
@@ -10173,7 +10196,7 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK) {
 # parse_force_ops()) is untouched.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
+function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, ce) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
@@ -10193,16 +10216,15 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK) {
                 i++; continue
             }
             # An escaped quote is literal text, not an opener (#548).
-            if (c == SQ && !bs_escaped(s, i)) { mode = 1; out = out c; i++; continue }
+            if (c == SQ && !bs_escaped(s, i)) { mode = 1; ce = sq_end(s, i); out = out c; i++; continue }
             if (c == DQ && !bs_escaped(s, i)) { mode = 2; out = out c; i++; continue }
             out = out c
             i++
             continue
         }
         if (mode == 1) {
-            # Single-quoted: only the matching quote ends the span, escaped or
-            # not -- a backslash between S...S is an ordinary literal byte.
-            if (c == SQ) { mode = 0; out = out c; i++; continue }
+            # Single-quoted: sq_end() found the close (ANSI-C aware, #1304).
+            if (i == ce) { mode = 0; out = out c; i++; continue }
             if (c == " ") { out = out SPMASK; i++; continue }
             if (c == "\t") { out = out TABMASK; i++; continue }
             out = out c
