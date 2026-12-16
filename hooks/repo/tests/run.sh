@@ -650,6 +650,11 @@ add_suite "test-release-notes-extraction.sh" \
     "bash" 1 "release.md Phase 6 notes-extraction check" \
     "-- release.md notes-extraction check (delegated suite) --"
 
+add_suite "test-release-push-atomic.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-push-atomic.sh" \
+    "bash" 3 "release.md Phase 6 atomic branch+tag push" \
+    "-- release.md atomic branch+tag push (delegated suite) --"
+
 add_suite "test-work-log-docs-pr-self-loop.sh" \
     "$REPO_TOP/commands/repo/tests/test-work-log-docs-pr-self-loop.sh" \
     "bash" 2 "WORK_LOG.md docs-PR self-loop contract" \
