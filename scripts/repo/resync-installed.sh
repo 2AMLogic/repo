@@ -426,10 +426,16 @@ else
 fi
 
 # The pin list(s) a `pinned` report line names — the file(s) that actually exist
-# in the target, joined with ", " (same wording source as install.sh's
-# diagnostics). Computed once; falls back to the legacy path when none exists.
+# in the target, joined with ", " by the lib's ONE shared formatter
+# (resync_ignore_pin_lists_txt), the same function install.sh's and
+# uninstall.sh's diagnostics call. Computed once. A `--source` clone older than
+# that formatter still ships resync_ignore_pin_lists(), so its list is joined
+# here the same way rather than misreported; with neither, fall back to the
+# legacy path.
 RESYNC_PIN_LISTS_TXT=""
-if declare -F resync_ignore_pin_lists >/dev/null; then
+if declare -F resync_ignore_pin_lists_txt >/dev/null; then
+  RESYNC_PIN_LISTS_TXT="$(resync_ignore_pin_lists_txt "$TARGET")"
+elif declare -F resync_ignore_pin_lists >/dev/null; then
   while IFS= read -r _pin_list_rel; do
     [[ -n "$_pin_list_rel" ]] && RESYNC_PIN_LISTS_TXT+="${RESYNC_PIN_LISTS_TXT:+, }$_pin_list_rel"
   done < <(resync_ignore_pin_lists "$TARGET")
