@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.18 (2026-12-16)
+## 0.29.19 (2026-12-16)
 
 - **The bash guard's catastrophic tier now denies `gh repo delete` and `gh repo archive` when the words are separated by more than one blank, or by a tab (#1303).** The two `ALWAYS_BLOCK_PATTERNS` entries joined `gh`, `repo` and the verb with one literal blank, so `gh  repo delete o/r --yes`, `gh repo  delete o/r`, `gh<TAB>repo delete o/r` and the same shapes of `gh repo archive` were allowed although the shell runs each of them as the same command. Each separator is now `[[:space:]]+`. Nothing else changed: the command-position anchor and the data-sink handling are untouched, so `echo "run gh  repo delete o/r later"` still allows. The ask-tier anchors (`kubectl delete`, `sky down`, `git clean -fd` and so on) have the same one-blank shape and are left for a separate issue. Part 1 of `test-guard-destructive.sh` adds 11 cases. The original hook allowed all nine cases that now expect a denial.
+
+## 0.29.18 (2026-12-16)
 
 - **`resync-installed.sh` refuses to run when `.claude/skills/repo/install-metadata.json` is unreadable or unparseable (#1345).** Previously, an unreadable or invalid primary metadata file caused every field lookup (`filtered`, `guardHook`, `guardHookInstalled`, `commands`) to come back empty and fall back to older-install defaults, widening filtered `--skills=` installs, re-adding `guard-destructive.sh` on `--no-guard` installs, and overwriting the Codex metadata copy. `resync-installed.sh` now checks readability (and single-JSON-object parseability when `jq` is present, or non-empty content without `jq`) immediately after checking file existence, exiting 1 with a message naming the file before planning, writing, or restamping anything. Readable metadata—including legacy stamps that omit `filtered` or `guardHook*`—retains its existing behaviour. New regression cases in `commands/repo/tests/test-resync-installed.sh` cover unreadable metadata (with and without `jq`, skipped as root), invalid/empty/non-object JSON, legacy stamps, and readable Claude with unreadable Codex metadata.
 
