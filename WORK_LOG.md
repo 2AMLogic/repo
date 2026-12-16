@@ -13,6 +13,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-16
 
+- **PR #1348**: Refuse resync when Claude metadata is unreadable or invalid
+- **Issue #1345** (closed): Resync widens a filtered install when Claude metadata cannot be read
+- **PR #1310**: Fix guard quote tracking after an escaped quote in ANSI-C quoting
+- **Issue #1304** (closed): An escaped quote in ANSI-C quoting prevents the guard from scanning later writes
 - **PR #1290**: Fix guard scanning of write-command operands after a file descriptor redirect
 - **Issue #1241** (closed): Guard skipped write-command operands after a file descriptor redirect
 
