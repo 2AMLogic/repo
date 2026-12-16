@@ -11,6 +11,11 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-16
+
+- **PR #1290**: Fix guard scanning of write-command operands after a file descriptor redirect
+- **Issue #1241** (closed): Guard skipped write-command operands after a file descriptor redirect
+
 ### 2026-12-14
 
 - **Issue #1125** (closed): Guard handling of spaces in braced parameter expansions (closed as not planned)
@@ -508,7 +513,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-10-18
 - **PR #687**: chore(loom): resync vendored Loom to v0.19.1180
-
-### 2026-10-16
-- **PR #667**: fix(install): rewrite a symlinked CLAUDE.md through the link, not over it
 
