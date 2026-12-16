@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.21 (2026-12-16)
+
 - **`/repo:release` Phase 6 pushes the release branch and its tag as one atomic push (#1379).** The block pushed the branch with `--follow-tags` and then pushed the tag on its own when `ls-remote` did not find it, and nothing tied the second push to the first: when the branch push was rejected because the remote had advanced, the block went on, the tag push succeeded, and the block exited 0, so a tag-triggered release workflow could publish a commit the release branch never accepted. The same shape exited 0 when the remote already held a different `v$NEW`, after pushing the branch. Phase 6 now runs `git push --atomic origin "$(git symbolic-ref --short HEAD)" "refs/tags/v$NEW"` and exits 1 with an `ERROR:` line when it fails, before the Release is created; a refused branch keeps the tag unpublished and a refused tag keeps the branch unpublished. The explicit refspec carries lightweight and annotated tags alike, so the `--follow-tags` push and the `ls-remote` probe are gone. A remote without the `atomic` capability (GitHub advertises it) now fails the push instead of receiving two. New suite `commands/repo/tests/test-release-push-atomic.sh` lifts the published block out of `release.md` and runs it against a local bare remote (42 cases); 21 failed against the unmodified block.
 
 ## 0.29.20 (2026-12-16)
