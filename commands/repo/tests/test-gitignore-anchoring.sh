@@ -61,7 +61,7 @@ for f in "$GITIGNORE_MD" "$AUDIT_MD"; do
     fi
 done
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 # ---------------------------------------------------------------------------

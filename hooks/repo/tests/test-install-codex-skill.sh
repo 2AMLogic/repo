@@ -58,7 +58,7 @@ for f in "$INSTALL_SH" "$UNINSTALL_SH" "$SRC_SKILL"; do
     fi
 done
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 # install.sh's shell-wrapper step is a strict no-op under -y, but point HOME at
 # the scratch tree anyway so a regression there cannot touch the developer's rc.
