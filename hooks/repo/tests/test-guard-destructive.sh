@@ -6836,6 +6836,8 @@ assert_wt1034_deny() {
 }
 
 # Family 1: assignment-adjacent redirections
+assert_allow "#1034: leading descriptor duplication permits a scratch write from main" \
+    "A=1 2>&1 tee /tmp/out" "$WTC_MAIN"
 assert_wt1034_deny "#1034: glued redirect on assignment word denies with path diagnostic" \
     "X=a>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
 assert_wt1034_deny "#1034: glued redirect on assignment word before cp denies" \
@@ -6862,6 +6864,16 @@ awk() {
     fi
 }
 AWK_CAPTURE
+make_input 'A=1 2>& 1 B=2 {fd}<& 0 >&"2" >&1- >& /tmp/log C=3 tee /tmp/out' "$WTC_WT" |
+    env REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_scan_dir/capture.bash" \
+        WRITE_SCAN_OUTPUT="$_wt1034_scan_dir/actual" "$GUARD" >/dev/null
+printf '%s\037%s\n' "$WTC_WT" /tmp/out "$WTC_WT" /tmp/log > "$_wt1034_scan_dir/expected"
+if diff -u "$_wt1034_scan_dir/expected" "$_wt1034_scan_dir/actual"; then
+    dl_assert '#1034: descriptor prefixes preserve assignments and file redirections' 0
+else
+    dl_assert '#1034: descriptor prefixes preserve assignments and file redirections' 1 \
+        "Extractor output differed from the records above"
+fi
 make_input 'A=1>/tmp/one B=(two words) < /tmp/input C=3 2>> "/tmp/two words" D=4 cp /tmp/source /tmp/dest' "$WTC_WT" |
     env REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_scan_dir/capture.bash" \
         WRITE_SCAN_OUTPUT="$_wt1034_scan_dir/actual" "$GUARD" >/dev/null

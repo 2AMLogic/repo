@@ -13091,7 +13091,7 @@ extract_write_targets() {
     # Consuming a prefix redirection does not end the assignment prefix.
     # Keep its write operand for the same scan that emits later redirections.
     # Use the parallel masks to distinguish an operator from quoted data.
-    function strip_write_prefix(seg, gseg, lseg, decl,   rest, aw_end, word, offset, op, pos, after, end, saw_redir, pending, pending_array, n, j) {
+    function strip_write_prefix(seg, gseg, lseg, decl,   rest, aw_end, word, offset, op, pos, after, end, pending, pending_array, n, j) {
         split("", prefix_targets)
         prefix_target_count = 0
         segprefix = 0
@@ -13107,7 +13107,7 @@ extract_write_targets() {
                 segprefix = 1
                 continue
             }
-            if (!match(rest, /^[0-9]*(<<<|<<-|<<|<>|<|>>|>)/)) {
+            if (!match(rest, /^([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})(<<<|<<-|<<|<>|<&|<|>>|>&|>)/)) {
                 # A declaration builtin keeps consuming operands (bare names,
                 # flags already stripped): none of them is a command word.
                 if (decl && rest != "") {
@@ -13127,9 +13127,16 @@ extract_write_targets() {
             sub(/^[ \t]+/, "", after)
             end = write_word_end(after, 1, 0)
             if (end <= 1) break
-            if (op !~ /</) prefix_targets[++prefix_target_count] = substr(after, 1, end - 1)
+            word = substr(after, 1, end - 1)
             rest = substr(after, end)
-            saw_redir = 1
+            if (op ~ /</) continue
+            if (op ~ />&$/) {
+                # Only stdout can open a filename with >&word. A descriptor
+                # number, a close, or an unquoted numeric move opens no file.
+                if (op != ">&" && op !~ /^0*1>&$/) continue
+                if (word ~ /^[0-9]+-$/ || cmdword_static(word) ~ /^([0-9]+|-)$/) continue
+            }
+            prefix_targets[++prefix_target_count] = word
         }
         # Bash expands command arguments and redirection operands using the
         # surrounding shell values before applying temporary
