@@ -2,9 +2,19 @@
 
 ## Unreleased
 
-## 0.29.13 (2026-12-12)
-
 - **The primary-checkout guard now sees the first command of a `case` arm (#1062).** In an agent step, `case $x in *) git commit -m x ;; esac` (and the same arm inside `$( … )`, behind a pipe, with `git switch` / `git checkout <branch>`, after `;;&`, or spread over several lines) was allowed in the primary checkout: the segment scan took `case` for the command word, so nothing was recorded, and inside a `$( … )` the `)` that ends a pattern list was taken for the end of the substitution, so a later line was read as quoted text. `resolve_primary_mutations()` now follows the `case` constructs it passes through (one state letter per open `case`: after the word, in a pattern list, in an arm body), carries that state across lines at the top level and in each open `$( … )` frame, treats the pattern-list `)` as syntax rather than a closer, and blanks `case WORD in` and each pattern list so the arm's first command is a segment of its own and goes through the usual command and cwd checks. The later arms, nested `case`, `(a|b)` and extglob patterns follow the same rule. Quoted mutation text in an arm, read-only git in an arm and `git checkout main` stay allowed, and a linked worktree is unaffected. The tracker is off until a `case` word appears in the command. New cases in `test-guard-destructive-primary-checkout.sh` check only the guard's verdict (nothing runs the command under test); the seven reported inputs failed against the unmodified guard.
+
+## 0.29.15 (2026-12-13)
+
+- The pin-list diagnostics now name the file the pins actually came from. With pins in `.repo/resync-ignore` only, the copy-mode `install.sh --dry-run` "Pinned as repo-owned in …" heading, the "remove the entry from …" hint and `uninstall.sh`'s warning all said `.claude/skills/repo/resync-ignore`, pointing the operator at a file that might not exist. Each now names the pin-list file(s) that exist, and a path pinned in both files is listed once: `lib/resync-ignore.sh` keeps each distinct parsed entry once, first-seen order, legacy file first. The unused per-entry source lookup is gone (#1150).
+
+## 0.29.14 (2026-12-13)
+
+- **Enforce worktree confinement when trailing comment parsing is ambiguous (#1189).** `strip_shell_comments()` in `hooks/repo/guard-destructive.sh` now tracks balanced command/process substitutions (`$(...)`, `<(...)`, `>(...)`), parameter expansions (`${...}`), backticks, and heredoc bodies while stripping confirmed outer trailing comments, and returns an explicit ambiguity signal when comment/syntax boundaries cannot be classified. When ambiguity leaves a possible write unclassified in a repository with a managed worktree, the guard fails closed with `worktree-write-confinement-ambiguous-comment` while preserving resolved-target denials and existing allow cases. Added defensive parser and confinement tests in `hooks/repo/tests/test-guard-destructive.sh`.
+
+## 0.29.13 (2026-12-13)
+
+- `/repo:followups` and `/repo:update-tools` use Loom's verified GitHub remote from install metadata when the local source clone is missing. The update report identifies stale sidecar paths and shows unknown commit drift alongside the GitHub version comparison (#1349).
 
 ## 0.29.12 (2026-12-11)
 
