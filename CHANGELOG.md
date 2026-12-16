@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.17 (2026-12-16)
+## 0.29.18 (2026-12-16)
 
 - **The write-confinement guard substitutes literal call arguments into function bodies before scanning them (#1331).** When every argument at a function call site is a plain shell literal (no `$`, backtick, glob, brace expansion, or leading unquoted `~`) and the function body does not mutate positional parameters (`shift`, `set`, `eval`, `source`, `.`, `trap`, nested function definitions, or dynamic command words), `extract_write_targets()` rewrites `$1`..`$9`, `${N}`, `"$@"`/`"${@}"` and `"$*"`/`"${*}"` (preserving shell quoting, argument boundaries, and option-like prefixes) before scanning the body in the caller's directory. A helper writing to `"$1"` or `"$@"` with a safe in-worktree literal now allows, while a literal main-checkout target denies as `worktree-write-confinement` naming the resolved path. Non-literal arguments, unset positional references, custom-`IFS` multi-arg `"$*"`, and unsafe unquoted expansions keep failing closed as `worktree-write-confinement-unresolved-var`.
+
+## 0.29.17 (2026-12-16)
 
 - **The destructive-command guard no longer loses a later write after an ANSI-C word that holds an escaped quote (#1304).** In `$'it\'s'` bash reads `\'` as a literal apostrophe and only an unescaped quote closes the span. Four readers closed it at the escaped quote instead, so the real closing quote opened a new span that ran to the end of the buffer and every write idiom after it, such as a `cp` into the main checkout from a worktree, was inert quoted text and was allowed. `mask_ws()`, `mask_gt()`, `mask_lt()` and `qsplit()` now close the span at its real delimiter through one shared `sq_end()` / `ansi_open()` pair, and `strip_datasink_literals()` no longer turns the escaping backslash of an `echo`/`printf` argument into an `X`. Only a free dollar opens the span (`$$'…'` and `\$'…'` stay plain quotes), and a plain `'…'` is unchanged.
 
