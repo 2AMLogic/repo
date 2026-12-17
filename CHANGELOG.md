@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.22 (2026-12-17)
+
 - The README and the installed guard reference now describe Loom's guard selection as the dispatcher performs it. Both said the Repo Skills guard is `exec`ed once it passes a version probe and the `worktree-write-confinement` probe, and the README concluded that it therefore runs in every Loom-managed repo. The dispatcher requires a readable copy that passes all four probes — the `repo#29` version marker, Bash-tool write confinement, masking of `gh --search` and `jq --arg`/`--argjson` values, and the `gh-comment-body-literal-at` `--body @path` deny — and otherwise runs its vendored `guard-destructive-generic.sh` when that copy is readable. Both passages say so and no longer claim the selection currently holds. `test-scrub-contract.sh` exercises the dispatcher with each named probe instead of checking for one marker (#1383).
 
 ## 0.29.21 (2026-12-16)
