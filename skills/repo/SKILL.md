@@ -63,9 +63,11 @@ skills, auth, and optional cloud credits, asking before local installs or upgrad
 
 ## Destructive-command guard (PreToolUse hook)
 
-By default, the installer registers the Repo Skills guard (`.claude/skills/repo/hooks/guard-destructive.sh`) under the `Bash` PreToolUse matcher in `.claude/settings.json`. If another tool already has a destructive-command guard registered there, the installer keeps that guard, skips installing its own, and removes any stale Repo Skills guard script or symlink and its matching hook entry.
+To see which commands run, check the `Bash` matcher under `hooks.PreToolUse` in `.claude/settings.json`. The installer defers to another tool's hook when its registered Bash command contains `guard-destructive.sh`. A command such as `./hooks/safety-check.sh` can run alongside the Repo Skills guard.
 
-Check `guardHookInstalled` in `.claude/skills/repo/install-metadata.json` for the installer’s decision. Both deferral and an explicit `--no-guard` opt-out record `false`. Opting out leaves any earlier wiring in place. To see which command is registered, check the `Bash` matcher under `hooks.PreToolUse` in `.claude/settings.json`.
+**Copy installs (default).** The installer normally registers `.claude/skills/repo/hooks/guard-destructive.sh`. When it defers, it keeps the other hook, skips installing its own guard, and removes any stale Repo Skills guard script or symlink and its matching hook entry. Check `guardHookInstalled` in `.claude/skills/repo/install-metadata.json` for the installer's decision. Both deferral and `--no-guard` record `false`. A copy-mode opt-out leaves any earlier guard script and wiring in place.
+
+**Linked installs (`--link`).** The installer normally registers a Bash command that invokes the channel's `hooks/dispatch.sh`. Deferral or `--link --no-guard` removes any previous Repo Skills Bash dispatcher entry and preserves other tools' hooks. Linked installs record the opt-out as `"guardHook": "disabled"` in `.repo/install-metadata.json` and omit `guardHookInstalled`.
 
 When the Repo Skills guard runs, it applies these rules.
 
