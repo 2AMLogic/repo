@@ -63,13 +63,19 @@ skills, auth, and optional cloud credits, asking before local installs or upgrad
 
 ## Destructive-command guard (PreToolUse hook)
 
-Installing Repo Skills wires `.claude/skills/repo/hooks/guard-destructive.sh` into `.claude/settings.json` as the canonical PreToolUse `Bash` guard (rjwalters/repo#30). It:
+By default, the installer registers the Repo Skills guard (`.claude/skills/repo/hooks/guard-destructive.sh`) under the `Bash` PreToolUse matcher in `.claude/settings.json`. If another tool already has a destructive-command guard registered there, the installer keeps that guard, skips installing its own, and removes any stale Repo Skills guard script or symlink and its matching hook entry.
+
+Check `guardHookInstalled` in `.claude/skills/repo/install-metadata.json` for the installer’s decision. Both deferral and an explicit `--no-guard` opt-out record `false`. Opting out leaves any earlier wiring in place. To see which command is registered, check the `Bash` matcher under `hooks.PreToolUse` in `.claude/settings.json`.
+
+When the Repo Skills guard runs, it applies these rules.
 
 - **Blocks** catastrophic operations: `rm -rf` on `/`/`$HOME`/system dirs (lexically normalized), out-of-repo `rm` targets (`rmScope`), force-push to `main`/`master`, fork bombs, `curl … | sh`, `gh repo delete`/`archive`, `docker system prune`, cloud destruction (`aws s3 rb`, `aws cloudformation delete-stack`, `az … delete`, `gcloud … delete`), lifecycle commands (`halt`/`reboot`/`poweroff`/`shutdown`/`init 0|6`), SQL DDL/DML (`DROP`/`TRUNCATE`/`DELETE` without `WHERE`), and build/scratch dirs pointing onto `tmpfs`/`ramfs` (`tmpfsScratch`, explicit and ambient).
 - **Asks** on risky-but-legitimate ops: `git push --force` / `git reset --hard` (`forceScope`), `git clean -fd`, `git stash pop|drop|clear` (`stashScope`), un-isolated `git read-tree`, mutating cloud verbs (`aws ec2 run|terminate|stop-…`, `aws s3 cp|rm|sync`, `docker rm|stop|…`), `aws iam delete`, `kubectl delete`, `gh release delete`, credential reads (`cat ~/.ssh/…`).
 - **Allows** scoped deletes (`rm -rf node_modules`, `/tmp` subpaths) and read-only commands (`git status`, `ls`, `grep`, …) via fast path.
 
-**Deferral by other tooling is conditional, and as of 0.9.0 it holds** (rjwalters/repo#168, #188): Loom's `.loom/hooks/guard-destructive.sh` dispatcher `exec`s this canonical guard when it passes both the version probe and the `worktree-write-confinement` capability probe — a **single marker that switches which guard runs entirely**. For bare `aws iam delete-role`, both copies now ask (#914). This guard denies `az … delete` and `gcloud … delete` by default; the vendored guard asks.
+**Deferral by other tooling is conditional.** When Loom's `.loom/hooks/guard-destructive.sh` dispatcher is registered, it runs the canonical Repo Skills guard only if that file is readable and passes all four probes. It checks for the `repo#29` version marker, `worktree-write-confinement`, masking of both `gh --search` and `jq --arg`/`--argjson` values, and `gh-comment-body-literal-at`. If the canonical file is missing, unreadable, or fails any probe, Loom runs its vendored `guard-destructive-generic.sh` if readable.
+
+This selection switches which guard runs entirely. For bare `aws iam delete-role`, both copies now ask (#914). The Repo Skills guard denies `az … delete` and `gcloud … delete` by default. The vendored guard asks.
 
 ### Configuring per repo
 
