@@ -56,6 +56,9 @@ README_MD="$REPO_ROOT/README.md"
 # shared across the repo test suites — see lib/assert.sh (repo#307).
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 
+SCRATCH="$(alloc_scratch)" || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
+
 for f in "$SCRUB_MD" "$ALL_MD" "$TIDY_MD" "$SKILL_MD" "$GUARD_CONFIG_MD" "$README_MD"; do
     if [[ ! -f "$f" ]]; then
         echo "FATAL: required file not found at $f" >&2
@@ -352,8 +355,6 @@ assert_selection_doc "guard-config.md" "$GUARD_CONFIG_TXT"
 GUARD_SH="$REPO_ROOT/hooks/repo/guard-destructive.sh"
 DISPATCHER_SH="$REPO_ROOT/.loom/hooks/guard-destructive.sh"
 if [[ -f "$DISPATCHER_SH" ]]; then
-    SCRATCH="$(alloc_scratch)" || exit 1
-    trap 'rm -rf "$SCRATCH"' EXIT
     mkdir -p "$SCRATCH/hooks" "$SCRATCH/bare" "$SCRATCH/present/.claude/skills/repo/hooks"
     cp "$DISPATCHER_SH" "$SCRATCH/hooks/guard-destructive.sh"
     cp "$DISPATCHER_SH" "$SCRATCH/bare/guard-destructive.sh"

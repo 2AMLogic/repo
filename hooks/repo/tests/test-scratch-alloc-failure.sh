@@ -40,6 +40,7 @@ MIGRATED_SUITES=(
     commands/repo/tests/test-repo-scrub-forks.sh
     commands/repo/tests/test-resync-ignore.sh
     commands/repo/tests/test-resync-installed.sh
+    commands/repo/tests/test-scrub-contract.sh
     commands/repo/tests/test-tidy-keep-tiers.sh
     commands/repo/tests/test-tidy-mcp-dist-demotion.sh
     commands/repo/tests/test-tidy-scan-batching.sh
