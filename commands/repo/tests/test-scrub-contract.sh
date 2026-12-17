@@ -55,6 +55,9 @@ README_MD="$REPO_ROOT/README.md"
 # shared across the repo test suites — see lib/assert.sh (repo#307).
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 
+SCRATCH="$(alloc_scratch)" || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
+
 for f in "$SCRUB_MD" "$ALL_MD" "$TIDY_MD" "$SKILL_MD" "$README_MD"; do
     if [[ ! -f "$f" ]]; then
         echo "FATAL: required file not found at $f" >&2
@@ -368,6 +371,54 @@ assert_contains "force-op parse reads the redacted working copy" "$GUARD_TXT" \
 # The symlinked-ancestor half of the #4495 class.
 assert_contains "write confinement resolves a physical spelling" "$GUARD_TXT" \
     "_wt_physical_form"
+
+# The capability marker alone does not make Loom run this guard (repo#1384).
+# `.loom/hooks/guard-destructive.sh` execs an installed copy only when the
+# copy's source passes five probes, and one of them greps for the
+# `gh-comment-body-literal-at` decision tag as a single literal. From v0.27.6 to
+# v0.29.21 gh_options() built that tag at runtime from the subcommand
+# (`"gh-" verb "-body-literal-at"`), so the --body @path rule still denied while
+# the probe failed and a Loom-managed repo silently ran the vendored guard.
+# Nothing compared the dispatcher's probes with this file; the runs below do.
+#
+# The tracked dispatcher runs against a copy of the real guard in a scratch
+# project root, and the guard it exec'd is read from its xtrace. The trace names
+# the selected file, so no command that the two guards judge differently has to
+# run. The two fallback cases show the trace reporting the vendored guard, so
+# the selection case cannot pass vacuously. The project is built in the scratch
+# directory allocated at the top of the file: it is allocated before any check
+# runs, so a failed allocation stops the suite with nothing reported
+# (hooks/repo/tests/test-scratch-alloc-failure.sh).
+DISPATCHER_SH="$REPO_ROOT/.loom/hooks/guard-destructive.sh"
+VENDORED_SH="$REPO_ROOT/.loom/hooks/guard-destructive-generic.sh"
+if [[ -f "$DISPATCHER_SH" && -f "$VENDORED_SH" ]]; then
+    DISPATCH_PROJECT="$SCRATCH/project"
+    INSTALLED_GUARD="$DISPATCH_PROJECT/.claude/skills/repo/hooks/guard-destructive.sh"
+    mkdir -p "${INSTALLED_GUARD%/*}"
+    DISPATCH_PAYLOAD='{"tool_name":"Bash","tool_input":{"command":"ls"},"cwd":"/"}'
+    # dispatched_guard <project root> -> the guard file the dispatcher exec'd.
+    # The decision log is off so neither guard writes outside the scratch directory.
+    dispatched_guard() {
+        local trace
+        trace="$(cd "$SCRATCH" && PS4='+ ' LOOM_PROJECT_ROOT="$1" \
+            LOOM_GUARD_DECISION_LOG=0 REPO_GUARD_DECISION_LOG=0 \
+            bash -x "$DISPATCHER_SH" 2>&1 >/dev/null <<< "$DISPATCH_PAYLOAD")"
+        sed -nE 's/^[+]+ exec bash (.*)$/\1/p' <<< "$trace"
+    }
+    cp "$GUARD_SH" "$INSTALLED_GUARD"
+    assert_eq "Loom's dispatcher selects an installed copy of the real guard" \
+        "$INSTALLED_GUARD" "$(dispatched_guard "$DISPATCH_PROJECT")"
+    # The same copy without the lines carrying the tag is what v0.27.6 to
+    # v0.29.21 installed.
+    grep -vF -- 'gh-comment-body-literal-at' "$GUARD_SH" > "$INSTALLED_GUARD"
+    assert_eq "Loom's dispatcher falls back when the installed copy lacks the comment decision tag" \
+        "$VENDORED_SH" "$(dispatched_guard "$DISPATCH_PROJECT")"
+    assert_eq "Loom's dispatcher falls back when no copy is installed" "$VENDORED_SH" \
+        "$(dispatched_guard "$SCRATCH/uninstalled")"
+else
+    skip "Loom's dispatcher selects an installed copy of the real guard" \
+        "dispatcher or vendored guard not installed under $REPO_ROOT/.loom/hooks"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""
