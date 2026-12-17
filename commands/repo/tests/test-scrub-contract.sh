@@ -380,23 +380,21 @@ assert_contains "write confinement resolves a physical spelling" "$GUARD_TXT" \
 # (`"gh-" verb "-body-literal-at"`), so the --body @path rule still denied while
 # the probe failed and a Loom-managed repo silently ran the vendored guard.
 # Nothing compared the dispatcher's probes with this file; the runs below do.
-#
-# Both the dispatcher and the Bash it execs read BASH_ENV before running
-# their script. The second Bash reports the selected guard's pathname ($0).
 DISPATCHER_SH="$REPO_ROOT/.loom/hooks/guard-destructive.sh"
 VENDORED_SH="$REPO_ROOT/.loom/hooks/guard-destructive-generic.sh"
 if [[ -f "$DISPATCHER_SH" && -f "$VENDORED_SH" ]]; then
     DISPATCH_PROJECT="$SCRATCH/project with spaces"
     INSTALLED_GUARD="$DISPATCH_PROJECT/.claude/skills/repo/hooks/guard-destructive.sh"
-    mkdir -p "${INSTALLED_GUARD%/*}"
-    cat > "$SCRATCH/report-guard.sh" <<'SH'
-if [[ "$0" != "$TEST_DISPATCHER" ]]; then
-    printf '%s\n' "$0"
-    exit 0
-fi
+    mkdir -p "${INSTALLED_GUARD%/*}" "$SCRATCH/bin"
+    # Start the dispatcher with the real Bash. Its 'exec bash' finds this
+    # recorder on PATH and passes the selected guard as the first argument.
+    cat > "$SCRATCH/bin/bash" <<'SH'
+#!/bin/sh
+printf '%s\n' "$1"
 SH
+    chmod +x "$SCRATCH/bin/bash"
     dispatched_guard() {
-        TEST_DISPATCHER="$DISPATCHER_SH" LOOM_PROJECT_ROOT="$1" BASH_ENV="$SCRATCH/report-guard.sh" \
+        LOOM_PROJECT_ROOT="$1" PATH="$SCRATCH/bin:$PATH" \
             "$BASH" "$DISPATCHER_SH" </dev/null
     }
     cp "$GUARD_SH" "$INSTALLED_GUARD"
