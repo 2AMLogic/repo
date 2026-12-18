@@ -178,6 +178,12 @@ write_function_scan_limit_shim() {
     cat > "$1" <<'AWK_LIMIT_SHIM'
 awk() {
     if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        # A trailing awk assignment takes effect after BEGIN and before the
+        # first record. This exercises the real accounting with short filenames.
+        if [[ "$WRITE_SCAN_FUNCTION_LIMIT" == expansion ]]; then
+            command awk "$@" expansion_left="$WRITE_SCAN_EXPANSION_LIMIT"
+            return
+        fi
         local scan_function level=1 calls=0
         case "$WRITE_SCAN_DISPATCH" in
             queued) scan_function=queue_function ;;
@@ -7307,6 +7313,35 @@ for _dispatch1034 in queued immediate; do
         "worktree-write-confinement" "1024-function-call limit" 1 \
         BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
 done
+# The allowance covers the original body plus its generated argument text.
+# Check both sides of the boundary with ordinary filenames and a tiny limit.
+check_arg_expansion_boundary() {
+    local operand="$1" args="$2" generated="$3"
+    local body=" touch $operand; " cmd limit
+    cmd="t() {${body}}; t $args"
+    limit=$((${#body} + generated))
+    REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion \
+        WRITE_SCAN_EXPANSION_LIMIT="$limit" assert_allow_silent "#1331: $operand fits the exact expansion limit ($args)" "$cmd" "$WTC_WT"
+    assert_wt1034_deny "#1331: $operand exceeds the expansion limit by one ($args)" "$cmd" "$WTC_WT" \
+        "worktree-write-confinement" "function argument expansion limit" 1 \
+        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT="$((limit - 1))"
+}
+check_arg_expansion_boundary '"$1"' 'note' 4
+check_arg_expansion_boundary '"x$1"' 'note' 4
+check_arg_expansion_boundary '"x$1"' "'\$name'" 9  # close and reopen the double quotes around a quoted literal
+check_arg_expansion_boundary '$1' 'note' 4
+check_arg_expansion_boundary '"$@"' 'a b' 3
+check_arg_expansion_boundary '$@' 'a b' 3
+check_arg_expansion_boundary '"x$@"' 'a b c' 7
+check_arg_expansion_boundary '"$*"' 'a b' 8  # raw join plus single-quoted result
+check_arg_expansion_boundary '"x$*"' 'a b' 6  # raw join plus embedded result
+check_arg_expansion_boundary '"$1"' "\"a'b\"" 9  # two delimiters and four extra quote characters
+for _calls1331 in 't word; t word' 'u() { t "$1"; }; u word'; do
+    assert_wt1034_deny "#1331: $_calls1331 shares one expansion limit across calls" \
+        't() { touch "$1"; }; '"$_calls1331" "$WTC_WT" \
+        "worktree-write-confinement" "function argument expansion limit" 1 \
+        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT=17
+done
 rm -rf "$(dirname "$_wt1034_limit_shim")"
 assert_allow "#1034: empty complete scan continues normally" \
     "cat $WTC_MAIN/README.md" "$WTC_WT"
@@ -9615,6 +9650,10 @@ for _dispatch1034 in queued immediate; do
         "tmpfs-scratch-dir:write-target-scan" "32-level function nesting limit" \
         BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
 done
+assert_tmpfs1034_deny "#1331 tmpfs: argument expansion exhaustion discards earlier write records" \
+    'echo "target-dir = /tmp/build" > .cargo/config.toml; t() { touch "$1"; }; t note' \
+    "tmpfs-scratch-dir:write-target-scan" "function argument expansion limit" \
+    BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT=16
 rm -rf "$(dirname "$_t1034_limit_shim")"
 
 _t1034_err_shim=$(scratch_dir)/tmpfs-awk-fail.bash
