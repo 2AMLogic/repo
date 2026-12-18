@@ -11749,7 +11749,13 @@ gh_literal_body_rule() {
                 if (sub(/^body=/, "", value) && path_value(value)) return "gh-api-rawfield-body-literal-at"
                 continue
             }
-            if (value == "@-" || value ~ /^@[\/.~]/) return "gh-" verb "-body-literal-at"
+            if (value == "@-" || value ~ /^@[\/.~]/) {
+                # The comment tag is spelled out rather than built from `verb`:
+                # the Loom dispatcher runs an installed copy of this guard only
+                # when its source contains that tag as one literal (repo#1384).
+                if (verb == "comment") return "gh-comment-body-literal-at"
+                return "gh-" verb "-body-literal-at"
+            }
             # Only an active expansion can supply a variable. Quoting the
             # dollar in single quotes or escaping it supplies literal text.
             if (!separate) {
