@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.23 (2026-12-18)
-
 - **A `layout_version` mismatch in `resync-installed.sh` no longer erases its own warning (#1306).** When the installed `layout_version` differed from the source's, a copy-mode resync warned once, refreshed file contents, and then restamped the tracked `install-metadata.json` (and the Codex copy) with the source's layout, so every later resync saw matching layouts and stayed silent even though the installer re-run was still owed. The resync now keeps the installed `layout_version` while the layouts differ (`version` and `commit` still update, exit codes unchanged), the warning says the stamp was intentionally left alone, and it repeats on each resync until `install.sh` is re-run and stamps the real layout. Matching layouts produce byte-identical metadata as before. New cases in `test-resync-installed.sh` cover two consecutive mismatched resyncs, the Codex copy, and the silent resync after an installer re-run.
+
+## 0.29.23 (2026-12-17)
+
+- **Loom's dispatcher selects the shipped destructive-command guard again (#1384).** Loom's `.loom/hooks/guard-destructive.sh` runs an installed copy of `hooks/repo/guard-destructive.sh` only when the copy's source passes five probes, and one of them greps for the `gh-comment-body-literal-at` decision tag as a single literal. From v0.27.6 (84c897ca) through v0.29.22, `gh_options()` assembled that tag at runtime from the GitHub subcommand (`"gh-" verb "-body-literal-at"`), so the `gh pr comment`/`gh issue comment --body @path` rule denied exactly as before while the probe failed, and a Loom-managed repo with an affected Repo Skills release, on a Loom install whose dispatcher carries that probe, ran Loom's vendored guard instead of the one this repo ships. The direct comment-path denial now returns `gh-comment-body-literal-at` as a literal; verdicts and the other decision tags are unchanged. `commands/repo/tests/test-scrub-contract.sh` runs the tracked dispatcher against a copy of the real guard in a scratch project and records the guard pathname passed to `exec bash`, with fallback cases for a copy lacking the tag and for no installed copy; the selection case failed against the unmodified guard.
 
 ## 0.29.22 (2026-12-17)
 
