@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.23 (2026-12-18)
-
 - **The write-confinement guard substitutes literal call arguments into function bodies before scanning them (#1331).** When every argument at a function call site is a plain shell literal (no `$`, backtick, glob, brace expansion, or leading unquoted `~`) and the function body does not mutate positional parameters (`shift`, `set`, `eval`, `source`, `.`, `trap`, nested function definitions, or dynamic command words), `extract_write_targets()` rewrites `$1`..`$9`, `${N}`, `"$@"`/`"${@}"` and `"$*"`/`"${*}"` (preserving shell quoting, argument boundaries, and option-like prefixes) before scanning the body in the caller's directory. A helper writing to `"$1"` or `"$@"` with a safe in-worktree literal now allows, while a literal main-checkout target denies as `worktree-write-confinement` naming the resolved path. Non-literal arguments, unset positional references, custom-`IFS` multi-arg `"$*"`, and unsafe unquoted expansions keep failing closed as `worktree-write-confinement-unresolved-var`.
+
+## 0.29.23 (2026-12-17)
+
+- **Loom's dispatcher selects the shipped destructive-command guard again (#1384).** Loom's `.loom/hooks/guard-destructive.sh` runs an installed copy of `hooks/repo/guard-destructive.sh` only when the copy's source passes five probes, and one of them greps for the `gh-comment-body-literal-at` decision tag as a single literal. From v0.27.6 (84c897ca) through v0.29.22, `gh_options()` assembled that tag at runtime from the GitHub subcommand (`"gh-" verb "-body-literal-at"`), so the `gh pr comment`/`gh issue comment --body @path` rule denied exactly as before while the probe failed, and a Loom-managed repo with an affected Repo Skills release, on a Loom install whose dispatcher carries that probe, ran Loom's vendored guard instead of the one this repo ships. The direct comment-path denial now returns `gh-comment-body-literal-at` as a literal; verdicts and the other decision tags are unchanged. `commands/repo/tests/test-scrub-contract.sh` runs the tracked dispatcher against a copy of the real guard in a scratch project and records the guard pathname passed to `exec bash`, with fallback cases for a copy lacking the tag and for no installed copy; the selection case failed against the unmodified guard.
 
 ## 0.29.22 (2026-12-17)
 
