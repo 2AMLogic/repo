@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.29.22 (2026-12-17)
+
+- The installed Repo Skills guide explains how to identify the registered destructive-command guard after installation and how Loom chooses between the Repo Skills guard and its vendored copy (#1381).
+
 ## 0.29.21 (2026-12-16)
 
-- **The bash guard's catastrophic tier now denies `gh repo delete` and `gh repo archive` when the words are separated by more than one blank, or by a tab (#1303).** The two `ALWAYS_BLOCK_PATTERNS` entries joined `gh`, `repo` and the verb with one literal blank, so `gh  repo delete o/r --yes`, `gh repo  delete o/r`, `gh<TAB>repo delete o/r` and the same shapes of `gh repo archive` were allowed although the shell runs each of them as the same command. Each separator is now `[[:space:]]+`. Nothing else changed: the command-position anchor and the data-sink handling are untouched, so `echo "run gh  repo delete o/r later"` still allows. The ask-tier anchors (`kubectl delete`, `sky down`, `git clean -fd` and so on) have the same one-blank shape and are left for a separate issue. Part 1 of `test-guard-destructive.sh` adds 11 cases. The original hook allowed all nine cases that now expect a denial.
+- **`/repo:release` Phase 6 pushes the release branch and its tag as one atomic push (#1379).** The block pushed the branch with `--follow-tags` and then pushed the tag on its own when `ls-remote` did not find it, and nothing tied the second push to the first: when the branch push was rejected because the remote had advanced, the block went on, the tag push succeeded, and the block exited 0, so a tag-triggered release workflow could publish a commit the release branch never accepted. The same shape exited 0 when the remote already held a different `v$NEW`, after pushing the branch. Phase 6 now runs `git push --atomic origin "$(git symbolic-ref --short HEAD)" "refs/tags/v$NEW"` and exits 1 with an `ERROR:` line when it fails, before the Release is created; a refused branch keeps the tag unpublished and a refused tag keeps the branch unpublished. The explicit refspec carries lightweight and annotated tags alike, so the `--follow-tags` push and the `ls-remote` probe are gone. A remote without the `atomic` capability (GitHub advertises it) now fails the push instead of receiving two. New suite `commands/repo/tests/test-release-push-atomic.sh` lifts the published block out of `release.md` and runs it against a local bare remote (42 cases); 21 failed against the unmodified block.
 
 ## 0.29.20 (2026-12-16)
 
