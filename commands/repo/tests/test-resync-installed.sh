@@ -299,6 +299,153 @@ assert_file "the filtered install keeps the commands it did install" "$FTGT/.cla
 assert_contains "an unfiltered install records filtered:false" \
     "$(cat "$TGT/.claude/skills/repo/install-metadata.json")" '"filtered": false'
 
+echo ""
+echo "-- repo#1345: unreadable or unparseable Claude metadata refuses resync --"
+UR_NOJQ_BIN="$SCRATCH/ur-nojq-bin"
+mkdir -p "$UR_NOJQ_BIN"
+for _ur_tool in bash sh git cat sed awk grep head tail tr sort uniq paste cmp chmod mkdir mktemp mv rm rmdir cp dirname basename date find cut wc env id readlink ls ln stat diff comm xargs tee touch uname pwd sha256sum shasum openssl; do
+    _ur_path="$(command -v "$_ur_tool" 2>/dev/null || true)"
+    [[ -n "$_ur_path" && -x "$_ur_path" ]] && ln -s "$_ur_path" "$UR_NOJQ_BIN/$_ur_tool"
+done
+
+ur_run_installed() {
+    local tgt="$1"; shift
+    RS_OUT="$( cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/.claude/skills/repo/scripts/resync-installed.sh" "$@" 2>&1 )"
+    RS_RC=$?
+}
+
+ur_list_commands() {
+    ( cd "$1/.claude/commands/repo" && ls -1 | LC_ALL=C sort )
+}
+
+if [[ "$(id -u)" -eq 0 ]]; then
+    skip "unreadable Claude metadata refuses resync (chmod 000)" "running as root"
+    skip "unreadable Codex metadata does not fail resync (chmod 000)" "running as root"
+else
+    UR_TGT="$SCRATCH/tgt-unreadable-meta"
+    new_target "$UR_TGT"
+    do_install "$SRC" "$UR_TGT" --skills=help --no-guard
+    UR_META="$UR_TGT/.claude/skills/repo/install-metadata.json"
+    UR_CMETA="$UR_TGT/.agents/skills/repo/install-metadata.json"
+    sed 's/"layout_version": *[0-9][0-9]*/"layout_version": 1/' "$UR_META" >"$UR_META.new" && mv "$UR_META.new" "$UR_META"
+    cp "$UR_META" "$SCRATCH/ur-claude-before.json"
+    cp "$UR_CMETA" "$SCRATCH/ur-codex-before.json"
+    assert_eq "unreadable meta fixture starts with only help.md" "help.md" "$(ur_list_commands "$UR_TGT")"
+
+    chmod 000 "$UR_META"
+    ur_run_installed "$UR_TGT" --quiet
+    assert_eq "unreadable Claude metadata: installed resync --quiet exits 1" "1" "$RS_RC"
+    assert_contains "unreadable Claude metadata: error names the unreadable file" \
+        "$RS_OUT" ".claude/skills/repo/install-metadata.json"
+    assert_eq "unreadable Claude metadata: command dir still holds only help.md" \
+        "help.md" "$(ur_list_commands "$UR_TGT")"
+    if [[ ! -e "$UR_TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
+        ok "unreadable Claude metadata: guard-destructive.sh was not added"
+    else
+        no "unreadable Claude metadata: guard-destructive.sh was not added"
+    fi
+    cmp -s "$SCRATCH/ur-codex-before.json" "$UR_CMETA"
+    assert_eq "unreadable Claude metadata: Codex metadata stays byte-identical" "0" "$?"
+    assert_contains "unreadable Claude metadata: Codex metadata keeps filtered:true" "$(cat "$UR_CMETA")" '"filtered": true'
+    assert_contains "unreadable Claude metadata: Codex metadata keeps guardHook:disabled" "$(cat "$UR_CMETA")" '"guardHook": "disabled"'
+    assert_contains "unreadable Claude metadata: Codex metadata keeps guardHookInstalled:false" "$(cat "$UR_CMETA")" '"guardHookInstalled": false'
+
+    RS_OUT="$( cd "$UR_TGT" && HOME="$FAKE_HOME" PATH="$UR_NOJQ_BIN" bash "$UR_TGT/.claude/skills/repo/scripts/resync-installed.sh" --quiet 2>&1 )"
+    RS_RC=$?
+    assert_eq "unreadable Claude metadata without jq: exits 1" "1" "$RS_RC"
+    assert_contains "unreadable Claude metadata without jq: error names the unreadable file" \
+        "$RS_OUT" ".claude/skills/repo/install-metadata.json"
+    assert_eq "unreadable Claude metadata without jq: command dir still holds only help.md" \
+        "help.md" "$(ur_list_commands "$UR_TGT")"
+    if [[ ! -e "$UR_TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
+        ok "unreadable Claude metadata without jq: guard-destructive.sh was not added"
+    else
+        no "unreadable Claude metadata without jq: guard-destructive.sh was not added"
+    fi
+    cmp -s "$SCRATCH/ur-codex-before.json" "$UR_CMETA"
+    assert_eq "unreadable Claude metadata without jq: Codex metadata stays byte-identical" "0" "$?"
+
+    chmod 644 "$UR_META"
+    cmp -s "$SCRATCH/ur-claude-before.json" "$UR_META"
+    assert_eq "unreadable Claude metadata: Claude metadata itself stayed byte-identical" "0" "$?"
+    ur_run_installed "$UR_TGT" --quiet
+    assert_eq "restored Claude metadata: installed resync exits 0" "0" "$RS_RC"
+    assert_contains "restored Claude metadata: layout warning still fires" "$RS_OUT" "Layout version differs"
+    assert_eq "restored Claude metadata: command dir stays filtered to help.md" \
+        "help.md" "$(ur_list_commands "$UR_TGT")"
+    if [[ ! -e "$UR_TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
+        ok "restored Claude metadata: guard-destructive.sh stays absent"
+    else
+        no "restored Claude metadata: guard-destructive.sh stays absent"
+    fi
+
+    UR_CODEX_TGT="$SCRATCH/tgt-unreadable-codex"
+    new_target "$UR_CODEX_TGT"
+    do_install "$SRC" "$UR_CODEX_TGT"
+    chmod 000 "$UR_CODEX_TGT/.agents/skills/repo/install-metadata.json"
+    ur_run_installed "$UR_CODEX_TGT" --quiet
+    assert_eq "readable Claude + unreadable Codex metadata: resync still exits 0" "0" "$RS_RC"
+    chmod 644 "$UR_CODEX_TGT/.agents/skills/repo/install-metadata.json" 2>/dev/null || true
+fi
+
+UR_BAD_TGT="$SCRATCH/tgt-invalid-meta"
+new_target "$UR_BAD_TGT"
+do_install "$SRC" "$UR_BAD_TGT" --skills=help --no-guard
+UR_BAD_META="$UR_BAD_TGT/.claude/skills/repo/install-metadata.json"
+UR_BAD_CMETA="$UR_BAD_TGT/.agents/skills/repo/install-metadata.json"
+cp "$UR_BAD_CMETA" "$SCRATCH/ur-bad-codex-before.json"
+
+if command -v jq >/dev/null 2>&1; then
+    for _ur_case in syntax empty array; do
+        case "$_ur_case" in
+            syntax) printf '{not valid json\n' >"$UR_BAD_META" ;;
+            empty)  : >"$UR_BAD_META" ;;
+            array)  printf '[]\n' >"$UR_BAD_META" ;;
+        esac
+        ur_run_installed "$UR_BAD_TGT" --quiet
+        assert_eq "invalid Claude metadata ($_ur_case): installed resync --quiet exits 1" "1" "$RS_RC"
+        assert_contains "invalid Claude metadata ($_ur_case): error names the metadata file" \
+            "$RS_OUT" ".claude/skills/repo/install-metadata.json"
+        assert_eq "invalid Claude metadata ($_ur_case): command dir still holds only help.md" \
+            "help.md" "$(ur_list_commands "$UR_BAD_TGT")"
+        if [[ ! -e "$UR_BAD_TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
+            ok "invalid Claude metadata ($_ur_case): guard-destructive.sh was not added"
+        else
+            no "invalid Claude metadata ($_ur_case): guard-destructive.sh was not added"
+        fi
+        cmp -s "$SCRATCH/ur-bad-codex-before.json" "$UR_BAD_CMETA"
+        assert_eq "invalid Claude metadata ($_ur_case): Codex metadata stays byte-identical" "0" "$?"
+    done
+else
+    skip "syntactically invalid Claude metadata refuses resync" "jq not on PATH"
+fi
+
+: >"$UR_BAD_META"
+RS_OUT="$( cd "$UR_BAD_TGT" && HOME="$FAKE_HOME" PATH="$UR_NOJQ_BIN" bash "$UR_BAD_TGT/.claude/skills/repo/scripts/resync-installed.sh" --quiet 2>&1 )"
+RS_RC=$?
+assert_eq "empty Claude metadata without jq: exits 1" "1" "$RS_RC"
+assert_contains "empty Claude metadata without jq: error names the metadata file" \
+    "$RS_OUT" ".claude/skills/repo/install-metadata.json"
+cmp -s "$SCRATCH/ur-bad-codex-before.json" "$UR_BAD_CMETA"
+assert_eq "empty Claude metadata without jq: Codex metadata stays byte-identical" "0" "$?"
+
+UR_LEG_TGT="$SCRATCH/tgt-legacy-fields"
+new_target "$UR_LEG_TGT"
+do_install "$SRC" "$UR_LEG_TGT"
+UR_LEG_META="$UR_LEG_TGT/.claude/skills/repo/install-metadata.json"
+grep -v -E '"(filtered|guardHookInstalled|guardHook)"' "$UR_LEG_META" >"$UR_LEG_META.new" && mv "$UR_LEG_META.new" "$UR_LEG_META"
+rm -f "$UR_LEG_TGT/.claude/commands/repo/brandnew.md" "$UR_LEG_TGT/.claude/skills/repo/hooks/guard-destructive.sh"
+ur_run_installed "$UR_LEG_TGT" --quiet
+assert_eq "legacy metadata lacking filtered and guardHook*: resync exits 0" "0" "$RS_RC"
+assert_file "legacy metadata lacking filtered: defaults to unfiltered commands" \
+    "$UR_LEG_TGT/.claude/commands/repo/brandnew.md"
+assert_file "legacy metadata lacking guardHook*: defaults to refreshing guard" \
+    "$UR_LEG_TGT/.claude/skills/repo/hooks/guard-destructive.sh"
+
+RS_OUT="$( cd "$UR_LEG_TGT" && HOME="$FAKE_HOME" PATH="$UR_NOJQ_BIN" bash "$UR_LEG_TGT/.claude/skills/repo/scripts/resync-installed.sh" --quiet 2>&1 )"
+RS_RC=$?
+assert_eq "readable metadata without jq: resync exits 0" "0" "$RS_RC"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- a deferred guard install (guardHookInstalled:false) is NOT re-added (repo#490) --"
