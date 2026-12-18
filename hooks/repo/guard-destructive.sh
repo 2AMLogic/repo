@@ -12621,16 +12621,6 @@ extract_write_targets() {
     # (`a\>&b` is a literal `>` followed by a background separator, and must
     # stay cut so the command after it is still seen as a command). Anything
     # else is left exactly as qsplit() made it.
-    #
-    # An adjacent second redirection (`>&2>/dev/null`) must stay a
-    # distinct token, or the output scan (which only recognizes an
-    # operator at the START of a token) loses its destination.
-    # Move the operand word across and put a space before the
-    # next unquoted `>` / `<`.
-    #
-    # repo#1241: `>& word` / `2>& 1` (bare). The `>&` and its
-    # operand are a redirection, never operands of the idiom.
-    # repo#1241: `>&word`, `2>&1`, `>&-` (attached).
     write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK"'
     # Unresolvable cases all return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
@@ -12679,6 +12669,11 @@ extract_write_targets() {
                     }
                 }
                 head = head "&"
+                # An adjacent second redirection (`>&2>/dev/null`) must stay a
+                # distinct token, or the output scan (which only recognizes an
+                # operator at the START of a token) loses its destination.
+                # Move the operand word across and put a space before the
+                # next unquoted `>` / `<`.
                 w = ""
                 for (k = 1; k <= length(rest); k++) {
                     c = substr(rest, k, 1)
@@ -15241,9 +15236,12 @@ extract_write_targets() {
                 } else if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
                     stdout_redir[j] = 1
                 } else if (mt ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>&$/) {
+                    # repo#1241: `>& word` / `2>& 1` (bare). The `>&` and its
+                    # operand are a redirection, never operands of the idiom.
                     stdout_redir[j] = 1
                     if (j + 1 <= m && toks[j+1] != "") stdout_redir[j+1] = 1
                 } else if (mt ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>&[^ \t]/) {
+                    # repo#1241: `>&word`, `2>&1`, `>&-` (attached).
                     stdout_redir[j] = 1
                 }
             }
