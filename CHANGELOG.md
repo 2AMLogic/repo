@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.23 (2026-12-18)
-
 - **Shipped hooks, `loom.sh` and `scripts/check-changelog-version.sh` no longer depend on an exported `CDPATH` (#1339).** `hooks/repo/dispatch.sh`, `hooks/repo/session-start-handoff.sh`, `hooks/repo/guard-destructive.sh`, `loom.sh` and `scripts/check-changelog-version.sh` each resolved their own script directory with a bare `cd "$(dirname ...)"` capture. Under an exported `CDPATH` (such as `CDPATH=.` or a directory holding a same-named sibling) and a bare relative invocation, Bash entered the match and echoed it onto stdout, doubling the captured path across two lines: `scripts/check-changelog-version.sh` silently exited via `(no CHANGELOG.md - skipping)` instead of verifying the changelog heading, `dispatch.sh` failed closed with empty channel and host-payload diagnostics, and `session-start-handoff.sh`, `guard-destructive.sh` and `loom.sh` derived broken sibling paths. Each of the five lookups now uses command-local `CDPATH= cd`, preserving inherited `CDPATH` for the rest of each script (including the guard's later force-scope `CDPATH` checks) while keeping quoting, output and failure handling unchanged. Added 19 regression assertions across `test-changelog-version-heading.sh`, `test-linked-install.sh`, `test-session-start-handoff.sh` and `test-guard-destructive.sh`; 12 failed against the unmodified scripts and 7 are controls (including `--root` and inherited-`CDPATH` preservation).
+
+## 0.29.23 (2026-12-17)
+
+- **Loom's dispatcher selects the shipped destructive-command guard again (#1384).** Loom's `.loom/hooks/guard-destructive.sh` runs an installed copy of `hooks/repo/guard-destructive.sh` only when the copy's source passes five probes, and one of them greps for the `gh-comment-body-literal-at` decision tag as a single literal. From v0.27.6 (84c897ca) through v0.29.22, `gh_options()` assembled that tag at runtime from the GitHub subcommand (`"gh-" verb "-body-literal-at"`), so the `gh pr comment`/`gh issue comment --body @path` rule denied exactly as before while the probe failed, and a Loom-managed repo with an affected Repo Skills release, on a Loom install whose dispatcher carries that probe, ran Loom's vendored guard instead of the one this repo ships. The direct comment-path denial now returns `gh-comment-body-literal-at` as a literal; verdicts and the other decision tags are unchanged. `commands/repo/tests/test-scrub-contract.sh` runs the tracked dispatcher against a copy of the real guard in a scratch project and records the guard pathname passed to `exec bash`, with fallback cases for a copy lacking the tag and for no installed copy; the selection case failed against the unmodified guard.
 
 ## 0.29.22 (2026-12-17)
 
