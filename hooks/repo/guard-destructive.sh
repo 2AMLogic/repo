@@ -6366,18 +6366,23 @@ ALWAYS_BLOCK_PATTERNS=(
     '(^|[;&|[:space:]])gh repo delete'
     '(^|[;&|[:space:]])gh repo archive'
 
-    # Force push to main/master (various flag forms)
-    'git push --force origin main'
-    'git push --force origin master'
-    'git push -f origin main'
-    'git push -f origin master'
-    'git push --force-with-lease origin main'
-    'git push --force-with-lease origin master'
+    # Force push to main/master (various flag forms). The words of each entry
+    # are joined by `[[:blank:]]+` — a run of blanks or a tab, which the shell
+    # treats as the same word break — so `git push --force  origin main` denies
+    # like its single-blank spelling instead of falling through to the force-op
+    # ask (#1392). A newline separates commands, not words, and is deliberately
+    # outside the class.
+    'git push[[:blank:]]+--force[[:blank:]]+origin[[:blank:]]+main'
+    'git push[[:blank:]]+--force[[:blank:]]+origin[[:blank:]]+master'
+    'git push[[:blank:]]+-f[[:blank:]]+origin[[:blank:]]+main'
+    'git push[[:blank:]]+-f[[:blank:]]+origin[[:blank:]]+master'
+    'git push[[:blank:]]+--force-with-lease[[:blank:]]+origin[[:blank:]]+main'
+    'git push[[:blank:]]+--force-with-lease[[:blank:]]+origin[[:blank:]]+master'
     # repo#634: qualified (refs/heads/<b>) and `+`-forced spellings of the same
     # push. Anchored on the end of the refspec so `+main:other` or
     # `refs/heads/main-x` do not match.
-    'git push (--force|-f|--force-with-lease)(=[^[:space:]]*)? origin \+?([^[:space:]:]*:)?refs/heads/(main|master)([[:space:];&|]|$)'
-    'git push ((--force|-f|--force-with-lease)(=[^[:space:]]*)? )?origin \+([^[:space:]:]*:)?(refs/heads/)?(main|master)([[:space:];&|]|$)'
+    'git push[[:blank:]]+(--force|-f|--force-with-lease)(=[^[:space:]]*)?[[:blank:]]+origin[[:blank:]]+\+?([^[:space:]:]*:)?refs/heads/(main|master)([[:space:];&|]|$)'
+    'git push[[:blank:]]+((--force|-f|--force-with-lease)(=[^[:space:]]*)?[[:blank:]]+)?origin[[:blank:]]+\+([^[:space:]:]*:)?(refs/heads/)?(main|master)([[:space:];&|]|$)'
 
     # Filesystem destruction — anchored to a *real* root/home target so that a
     # scoped path like `rm -rf /tmp/x` no longer trips the catastrophic rule,
@@ -6444,11 +6449,16 @@ ALWAYS_BLOCK_PATTERNS=(
     # blocks (an ask nobody can answer is rejected — the fleet evidence is on
     # issue #914). Mass object/bucket deletion and stack teardown stay here.
     'aws s3 rm.*--recursive'
-    'aws s3 rb'
-    'aws cloudformation delete-stack'
+    # The words of the two entries below, and of `docker system prune` further
+    # down, are joined by `[[:blank:]]+` — a run of blanks or a tab, which the
+    # shell treats as the same word break — so `aws s3  rb s3://bucket` denies
+    # like `aws s3 rb s3://bucket` (#1392). A newline separates commands, not
+    # words, and is deliberately outside the class.
+    'aws[[:blank:]]+s3[[:blank:]]+rb'
+    'aws[[:blank:]]+cloudformation[[:blank:]]+delete-stack'
 
     # Docker mass destruction
-    'docker system prune'
+    'docker[[:blank:]]+system[[:blank:]]+prune'
 
     # NOTE: system-lifecycle commands (halt/reboot/poweroff/shutdown/init 0/
     # init 6) are deliberately NOT in this raw substring scan. Even the
