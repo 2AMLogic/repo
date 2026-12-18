@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-## 0.29.23 (2026-12-18)
+## 0.29.23 (2026-12-17)
 
-- **The bash guard's catastrophic tier now denies `gh repo delete` and `gh repo archive` when the words are separated by more than one blank, or by a tab (#1303).** The two `ALWAYS_BLOCK_PATTERNS` entries joined `gh`, `repo` and the verb with one literal blank, so `gh  repo delete o/r --yes`, `gh repo  delete o/r`, `gh<TAB>repo delete o/r` and the same shapes of `gh repo archive` were allowed although the shell runs each of them as the same command. Each separator is now `[[:space:]]+`. Nothing else changed: the command-position anchor and the data-sink handling are untouched, so `echo "run gh  repo delete o/r later"` still allows. The ask-tier anchors (`kubectl delete`, `sky down`, `git clean -fd` and so on) have the same one-blank shape and are left for a separate issue. Part 1 of `test-guard-destructive.sh` adds 11 cases. The original hook allowed all nine cases that now expect a denial.
+- **Loom's dispatcher selects the shipped destructive-command guard again (#1384).** Loom's `.loom/hooks/guard-destructive.sh` runs an installed copy of `hooks/repo/guard-destructive.sh` only when the copy's source passes five probes, and one of them greps for the `gh-comment-body-literal-at` decision tag as a single literal. From v0.27.6 (84c897ca) through v0.29.22, `gh_options()` assembled that tag at runtime from the GitHub subcommand (`"gh-" verb "-body-literal-at"`), so the `gh pr comment`/`gh issue comment --body @path` rule denied exactly as before while the probe failed, and a Loom-managed repo with an affected Repo Skills release, on a Loom install whose dispatcher carries that probe, ran Loom's vendored guard instead of the one this repo ships. The direct comment-path denial now returns `gh-comment-body-literal-at` as a literal; verdicts and the other decision tags are unchanged. `commands/repo/tests/test-scrub-contract.sh` runs the tracked dispatcher against a copy of the real guard in a scratch project and records the guard pathname passed to `exec bash`, with fallback cases for a copy lacking the tag and for no installed copy; the selection case failed against the unmodified guard.
 
 ## 0.29.22 (2026-12-17)
 
