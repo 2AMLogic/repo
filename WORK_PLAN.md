@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T09:30:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-18T17:13:59Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -15,6 +15,9 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
 - **#1350**: fix(guard): substitute literal call arguments in function body scans *(held: champion merge-risk hold)*
 - **#1369**: docs(guard): move redirect comments beside the code they describe *(held: champion merge-risk hold)*
+- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore *(held: champion merge-risk hold)*
+- **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: champion merge-risk hold)*
+- **#1386**: fix(guard): keep the comment body tag literal for Loom's dispatcher *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -54,6 +57,9 @@ Issues currently being built (`loom:building`).
 - **#1331**: Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope)
 - **#1343**: guard: four repo#1241 notes in extract_write_targets() describe code ~1500 lines away, and the merge that updated the branch dropped the line explaining their placement
+- **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper
+- **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
+- **#1384**: Restore Loom dispatcher selection of the Repo Skills guard
 
 ## PRs Awaiting Review
 
@@ -72,6 +78,9 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
 - **#1350**: fix(guard): substitute literal call arguments in function body scans — closes #1331 *(held: champion merge-risk hold)*
 - **#1369**: docs(guard): move redirect comments beside the code they describe — closes #1343 *(held: champion merge-risk hold)*
+- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377 *(held: champion merge-risk hold)*
+- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: champion merge-risk hold)*
+- **#1386**: fix(guard): keep the comment body tag literal for Loom's dispatcher — closes #1384 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -131,6 +140,9 @@ Issues carrying `loom:curated`.
 - **#1331**: Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path *(curated)*
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope) *(curated)*
 - **#1343**: guard: four repo#1241 notes in extract_write_targets() describe code ~1500 lines away, and the merge that updated the branch dropped the line explaining their placement *(curated)*
+- **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper *(curated)*
+- **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
+- **#1384**: Restore Loom dispatcher selection of the Repo Skills guard *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -144,15 +156,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 7 |
+| Operator merge-risk holds | 10 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
+| In Progress (`loom:building`) | 13 |
 | Held, no other bucket | 32 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 7 |
-| Curated | 54 |
+| Approved PRs awaiting merge | 10 |
+| Curated | 57 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
