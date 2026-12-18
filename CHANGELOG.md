@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.23 (2026-12-18)
+
+- **Shipped hooks, `loom.sh` and `scripts/check-changelog-version.sh` no longer depend on an exported `CDPATH` (#1339).** `hooks/repo/dispatch.sh`, `hooks/repo/session-start-handoff.sh`, `hooks/repo/guard-destructive.sh`, `loom.sh` and `scripts/check-changelog-version.sh` each resolved their own script directory with a bare `cd "$(dirname ...)"` capture. Under an exported `CDPATH` (such as `CDPATH=.` or a directory holding a same-named sibling) and a bare relative invocation, Bash entered the match and echoed it onto stdout, doubling the captured path across two lines: `scripts/check-changelog-version.sh` silently exited via `(no CHANGELOG.md - skipping)` instead of verifying the changelog heading, `dispatch.sh` failed closed with empty channel and host-payload diagnostics, and `session-start-handoff.sh`, `guard-destructive.sh` and `loom.sh` derived broken sibling paths. Each of the five lookups now uses command-local `CDPATH= cd`, preserving inherited `CDPATH` for the rest of each script (including the guard's later force-scope `CDPATH` checks) while keeping quoting, output and failure handling unchanged. Added 19 regression assertions across `test-changelog-version-heading.sh`, `test-linked-install.sh`, `test-session-start-handoff.sh` and `test-guard-destructive.sh`; 12 failed against the unmodified scripts and 7 are controls (including `--root` and inherited-`CDPATH` preservation).
+
 ## 0.29.22 (2026-12-17)
 
 - The installed Repo Skills guide explains how to identify the registered destructive-command guard after installation and how Loom chooses between the Repo Skills guard and its vendored copy (#1381).
