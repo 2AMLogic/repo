@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.24 (2026-12-18)
+
 - **The write-confinement guard substitutes literal call arguments into function bodies before scanning them (#1331).** When every argument at a function call site is a plain shell literal (no `$`, backtick, glob, brace expansion, or leading unquoted `~`) and the function body does not mutate positional parameters (`shift`, `set`, `eval`, `source`, `.`, `trap`, nested function definitions, or dynamic command words), `extract_write_targets()` rewrites `$1`..`$9`, `${N}`, `"$@"`/`"${@}"` and `"$*"`/`"${*}"` (preserving shell quoting, argument boundaries, and option-like prefixes) before scanning the body in the caller's directory. A helper writing to `"$1"` or `"$@"` with a safe in-worktree literal now allows, while a literal main-checkout target denies as `worktree-write-confinement` naming the resolved path. Non-literal arguments, unset positional references, custom-`IFS` multi-arg `"$*"`, and unsafe unquoted expansions keep failing closed as `worktree-write-confinement-unresolved-var`.
 
 ## 0.29.23 (2026-12-17)
