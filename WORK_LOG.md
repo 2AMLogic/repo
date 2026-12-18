@@ -11,6 +11,13 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #1382**: docs: explain guard installation and Loom dispatcher selection
+- **Issue #1381** (closed): SKILL.md still claims the guard hook is wired after install.sh defers (and names two probes, not four)
+- **PR #1380**: fix(release): push release branch and tag atomically in Phase 6
+- **Issue #1379** (closed): release: Phase 6 masks a rejected branch push when the tag push succeeds
+
 ### 2026-12-16
 
 - **PR #1374**: docs: restore canonical forge titles in six WORK_LOG records
@@ -520,7 +527,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **PR #690**: fix(guard): inert git-search and jq string args no longer trip DELETE-without-WHERE (#688)
 - **PR #682**: docs: add remote-exec provenance requirement/owner/gap map
 - **Issue #688** (closed): Guard: DELETE-without-WHERE scan denies inert git-search and jq string arguments
-
-### 2026-10-18
-- **PR #687**: chore(loom): resync vendored Loom to v0.19.1180
 
