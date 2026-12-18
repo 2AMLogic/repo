@@ -431,6 +431,45 @@ assert_contains "force-op parse reads the redacted working copy" "$GUARD_TXT" \
 assert_contains "write confinement resolves a physical spelling" "$GUARD_TXT" \
     "_wt_physical_form"
 
+# The capability marker alone does not make Loom run this guard (repo#1384).
+# `.loom/hooks/guard-destructive.sh` execs an installed copy only when the
+# copy's source passes five probes, and one of them greps for the
+# `gh-comment-body-literal-at` decision tag as a single literal. From v0.27.6
+# through v0.29.22 gh_options() built that tag at runtime from the subcommand
+# (`"gh-" verb "-body-literal-at"`), so the --body @path rule still denied while
+# the probe failed and a Loom-managed repo silently ran the vendored guard.
+# Nothing compared the dispatcher's probes with this file; the runs below do.
+DISPATCHER_SH="$REPO_ROOT/.loom/hooks/guard-destructive.sh"
+VENDORED_SH="$REPO_ROOT/.loom/hooks/guard-destructive-generic.sh"
+if [[ -f "$DISPATCHER_SH" && -f "$VENDORED_SH" ]]; then
+    DISPATCH_PROJECT="$SCRATCH/project with spaces"
+    INSTALLED_GUARD="$DISPATCH_PROJECT/.claude/skills/repo/hooks/guard-destructive.sh"
+    mkdir -p "${INSTALLED_GUARD%/*}" "$SCRATCH/bin"
+    # Start the dispatcher with the real Bash. Its 'exec bash' finds this
+    # recorder on PATH and passes the selected guard as the first argument.
+    cat > "$SCRATCH/bin/bash" <<'SH'
+#!/bin/sh
+printf '%s\n' "$1"
+SH
+    chmod +x "$SCRATCH/bin/bash"
+    dispatched_guard() {
+        LOOM_PROJECT_ROOT="$1" PATH="$SCRATCH/bin:$PATH" \
+            "$BASH" "$DISPATCHER_SH" </dev/null
+    }
+    cp "$GUARD_SH" "$INSTALLED_GUARD"
+    assert_eq "Loom's dispatcher selects an installed copy of the real guard" \
+        "$INSTALLED_GUARD" "$(dispatched_guard "$DISPATCH_PROJECT")"
+    # Model the missing source literal in v0.27.6 through v0.29.22.
+    grep -vF -- 'gh-comment-body-literal-at' "$GUARD_SH" > "$INSTALLED_GUARD"
+    assert_eq "Loom's dispatcher falls back when the installed copy lacks the comment decision tag" \
+        "$VENDORED_SH" "$(dispatched_guard "$DISPATCH_PROJECT")"
+    assert_eq "Loom's dispatcher falls back when no copy is installed" "$VENDORED_SH" \
+        "$(dispatched_guard "$SCRATCH/uninstalled")"
+else
+    skip "Loom's dispatcher selects an installed copy of the real guard" \
+        "dispatcher or vendored guard not installed under $REPO_ROOT/.loom/hooks"
+fi
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "11. Repo-local check extension point (repo#511)"
