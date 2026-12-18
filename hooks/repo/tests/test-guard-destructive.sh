@@ -12880,8 +12880,14 @@ assert_deny_tag '#1331: body calling builtin shift refuses substitution and fail
     "f() { builtin shift; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
 assert_deny_tag '#1331: body calling quoted shift refuses substitution and fails closed' \
     "f() { \"shift\"; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
-assert_deny_tag '#1331: body calling eval refuses substitution and fails closed' \
-    "f() { eval 'shift'; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
+# A bare eval queues every visible function, including f. The incomplete-scan
+# denial takes precedence over the unresolved operand when f is scanned again.
+assert_deny_reason_matches '#1331: bare eval in a helper fails closed on an incomplete scan' \
+    "f() { eval 'shift'; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" \
+    'write-target scan was incomplete' "$WTC1054_WT"
+assert_deny_tag_target '#1331: builtin eval leaves the positional write target unresolved' \
+    "f() { builtin eval 'shift'; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" \
+    "$WTC1054_WT" "$_V1331" '"$1"'
 assert_deny_tag '#1331: unquoted $1 with space refuses substitution and fails closed' \
     "cpy() { cp a \$1; }; cpy \"b $WTC1054_MAIN/evil.sh\"" "$WTC1054_WT" "$_V1331"
 assert_deny_tag '#1331: unquoted $1 with glob refuses substitution and fails closed' \
