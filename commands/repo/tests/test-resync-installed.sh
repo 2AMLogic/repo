@@ -1931,13 +1931,21 @@ run_resync "$LAY_TGT" --source "$LAY_SRC"
 assert_not_contains "after install.sh the next resync is silent about layout" "$RS_OUT" "Layout version differs"
 assert_eq "after install.sh the source layout stays stamped" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
 
-# Make the metadata reader fail for one installed file, even when tests run as root.
+# Fail only the layout lookup so the whole-file preflight can validate the metadata.
 LAY_READ_BIN="$SCRATCH/lay-read-bin"
 mkdir -p "$LAY_READ_BIN"
 LAY_READER="$(command -v jq || command -v sed)"
 export LAY_READER
 cat >"$LAY_READ_BIN/${LAY_READER##*/}" <<'EOF'
 #!/bin/sh
+# jq takes the key as an argument. sed embeds the quoted key in its expression.
+layout_query=false
+for arg do
+    case "$arg" in
+        layout_version|s/*'"layout_version"'*) layout_query=true ;;
+    esac
+done
+[ "$layout_query" = true ] || exec "$LAY_READER" "$@"
 for arg do
     [ "$arg" != "${UNREADABLE_META:-}" ] || exit 1
     case "$arg" in
