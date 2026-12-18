@@ -11,6 +11,13 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-18
+
+- **PR #1386**: fix(guard): keep the comment body tag literal for Loom's dispatcher
+- **Issue #1384** (closed): Restore Loom dispatcher selection of the Repo Skills guard
+- **PR #1369**: docs(guard): move redirect comments beside the code they describe
+- **Issue #1343** (closed): guard: four repo#1241 notes in extract_write_targets() describe code ~1500 lines away, and the merge that updated the branch dropped the line explaining their placement
+
 ### 2026-12-17
 
 - **PR #1382**: docs: explain guard installation and Loom dispatcher selection
