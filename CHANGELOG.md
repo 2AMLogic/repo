@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-## 0.29.23 (2026-12-17)
+## 0.29.24 (2026-12-18)
 
 - The README and the installed guard reference now describe Loom's guard selection as the dispatcher performs it. Both said the Repo Skills guard is `exec`ed once it passes a version probe and the `worktree-write-confinement` probe, and the README concluded that it therefore runs in every Loom-managed repo. The dispatcher requires a readable copy that passes all four probes — the `repo#29` version marker, Bash-tool write confinement, masking of `gh --search` and `jq --arg`/`--argjson` values, and the `gh-comment-body-literal-at` `--body @path` deny — and otherwise runs its vendored `guard-destructive-generic.sh` when that copy is readable. Both passages say so and no longer claim the selection currently holds. `test-scrub-contract.sh` exercises the dispatcher with each named probe instead of checking for one marker (#1383).
+
+## 0.29.23 (2026-12-17)
+
 - **Loom's dispatcher selects the shipped destructive-command guard again (#1384).** Loom's `.loom/hooks/guard-destructive.sh` runs an installed copy of `hooks/repo/guard-destructive.sh` only when the copy's source passes five probes, and one of them greps for the `gh-comment-body-literal-at` decision tag as a single literal. From v0.27.6 (84c897ca) through v0.29.22, `gh_options()` assembled that tag at runtime from the GitHub subcommand (`"gh-" verb "-body-literal-at"`), so the `gh pr comment`/`gh issue comment --body @path` rule denied exactly as before while the probe failed, and a Loom-managed repo with an affected Repo Skills release, on a Loom install whose dispatcher carries that probe, ran Loom's vendored guard instead of the one this repo ships. The direct comment-path denial now returns `gh-comment-body-literal-at` as a literal; verdicts and the other decision tags are unchanged. `commands/repo/tests/test-scrub-contract.sh` runs the tracked dispatcher against a copy of the real guard in a scratch project and records the guard pathname passed to `exec bash`, with fallback cases for a copy lacking the tag and for no installed copy; the selection case failed against the unmodified guard.
 
 ## 0.29.22 (2026-12-17)
