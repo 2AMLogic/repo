@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-16
 
+- **PR #1374**: docs: restore canonical forge titles in six WORK_LOG records
+- **Issue #1373** (closed): Restore canonical titles in six WORK_LOG records
 - **PR #1364**: fix: spell the pin-list file names the same way in every diagnostic
 - **Issue #1289** (closed): Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source
 - **PR #1335**: fix(guard): close assignment, array, and brace write-scan gaps
