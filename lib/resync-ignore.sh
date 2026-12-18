@@ -141,6 +141,22 @@ resync_ignore_pin_lists() {
   return 0
 }
 
+# resync_ignore_pin_lists_txt <target-abs> — the same list as ONE line, the
+# names joined with ", ": the single spelling of the pin-list names that every
+# operator-facing diagnostic uses (install.sh's linked-mode refusal, --dry-run
+# heading and pinned-but-absent hint, uninstall.sh's warning, and
+# resync-installed.sh's `pinned` report lines). Prints nothing when no
+# pin-list file exists there; a caller that needs a fallback names it itself.
+resync_ignore_pin_lists_txt() {
+  local target="$1" rel txt=""
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    txt+="${txt:+, }$rel"
+  done < <(resync_ignore_pin_lists "$target")
+  [[ -n "$txt" ]] && printf '%s\n' "$txt"
+  return 0
+}
+
 # resync_ignore_active — true when at least one pin was loaded. Lets a caller
 # say something different when the list exists but this source clone is too old
 # to honor it.

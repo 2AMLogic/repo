@@ -475,6 +475,8 @@ link_install "$C_PIN3" --link --root "$ROOT" -y
 assert_eq "--link refuses a consumer with pins in both lists (exit 1)" "1" "$LINK_RC"
 assert_contains "the refusal names the legacy pin list (both lists)" "$LINK_OUT" ".claude/skills/repo/resync-ignore"
 assert_contains "the refusal names the .repo pin list (both lists)" "$LINK_OUT" ".repo/resync-ignore"
+assert_contains "the refusal joins both lists with a comma, like every other pin-list diagnostic" "$LINK_OUT" \
+    "Pins, from .claude/skills/repo/resync-ignore, .repo/resync-ignore:"
 assert_eq "the refusal lists a pin held in both lists once" "1" "$(grep -cF "    .claude/commands/repo/scrub.md" <<<"$LINK_OUT")"
 assert_contains "the refusal names the distinct .repo pin" "$LINK_OUT" "    .claude/commands/repo/tidy.md"
 if [[ -L "$C_PIN3/.claude/skills/repo" ]]; then no "a refused link leaves the both-lists consumer unlinked"; else ok "a refused link leaves the both-lists consumer unlinked"; fi

@@ -11,10 +11,27 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #1382**: docs: explain guard installation and Loom dispatcher selection
+- **Issue #1381** (closed): SKILL.md still claims the guard hook is wired after install.sh defers (and names two probes, not four)
+- **PR #1380**: fix(release): push release branch and tag atomically in Phase 6
+- **Issue #1379** (closed): release: Phase 6 masks a rejected branch push when the tag push succeeds
+
 ### 2026-12-16
 
-- **PR #1290**: Fix guard scanning of write-command operands after a file descriptor redirect
-- **Issue #1241** (closed): Guard skipped write-command operands after a file descriptor redirect
+- **PR #1374**: docs: restore canonical forge titles in six WORK_LOG records
+- **Issue #1373** (closed): Restore canonical titles in six WORK_LOG records
+- **PR #1364**: fix: spell the pin-list file names the same way in every diagnostic
+- **Issue #1289** (closed): Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source
+- **PR #1335**: fix(guard): close assignment, array, and brace write-scan gaps
+- **Issue #1034** (closed): guard: three allow shapes on the bash guard (glued redirect on an assignment word, array assignment prefix, brace in operand position) (worktree confinement)
+- **PR #1348**: fix: refuse resync when Claude metadata is unreadable or invalid
+- **Issue #1345** (closed): Resync widens a filtered install when the Claude metadata cannot be read
+- **PR #1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open
+- **Issue #1304** (closed): guard: an escaped quote inside $'…' leaves the quote state open, so every later write idiom is invisible (worktree confinement)
+- **PR #1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241)
+- **Issue #1241** (closed): [title redacted]
 
 ### 2026-12-14
 
@@ -510,7 +527,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **PR #690**: fix(guard): inert git-search and jq string args no longer trip DELETE-without-WHERE (#688)
 - **PR #682**: docs: add remote-exec provenance requirement/owner/gap map
 - **Issue #688** (closed): Guard: DELETE-without-WHERE scan denies inert git-search and jq string arguments
-
-### 2026-10-18
-- **PR #687**: chore(loom): resync vendored Loom to v0.19.1180
 

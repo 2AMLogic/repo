@@ -2,6 +2,9 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-18
+- **PR #687**: chore(loom): resync vendored Loom to v0.19.1180
+
 ### 2026-10-16
 - **PR #667**: fix(install): rewrite a symlinked CLAUDE.md through the link, not over it
 
