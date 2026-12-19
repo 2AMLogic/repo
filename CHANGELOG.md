@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.26 (2026-12-19)
+
 - **The bash guard's catastrophic tier now denies `aws s3 rb`, `aws cloudformation delete-stack`, `docker system prune` and the explicit force-push forms to `main`/`master` when their words are separated by a run of blanks or by a tab (#1392).** These `ALWAYS_BLOCK_PATTERNS` entries joined their words with one literal blank, so `aws s3  rb s3://bucket`, `aws<TAB>cloudformation<TAB>delete-stack --stack-name x` and `docker system  prune` were allowed, and `git push --force  origin main` fell from the hard deny to the toggle-gated force-op ask, although the shell runs each of them as the same command as its single-blank spelling. With `guards.forceScope` set to `off` that ask is skipped as well, so the doubled-blank push was allowed outright. The entries now accept runs of ASCII spaces and tabs between words. Unicode spaces remain part of a filename in UTF-8 locales. A newline separates commands, not words, and stays outside the class, so a phrase split across a line break is still read as two commands. Nothing else changed: the entries keep their anchors and the data-sink redaction still runs before the scan, so `echo "run aws  s3 rb s3://bucket later"` still allows, and `aws s3 rm … --recursive` is not touched. Guard tests cover ASCII separators and a read-only filename containing Unicode em spaces.
 
 ## 0.29.25 (2026-12-19)
