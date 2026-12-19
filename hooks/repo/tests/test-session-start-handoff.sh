@@ -762,6 +762,39 @@ fi
 LOGIG_STATUS="$(git -C "$LOGIG" status --porcelain 2>&1 | grep -F '.claude/skills/repo/logs' || true)"
 assert_eq "logs dir: leaves git status clean with no consumer .gitignore rule" "" "$LOGIG_STATUS"
 
+echo ""
+echo "-- repo#1339: bare relative invocation under exported CDPATH --"
+CDH_REAL="$SCRATCH/cdpath-handoff-real"
+CDH_DECOY="$SCRATCH/cdpath-handoff-decoy"
+mkdir -p "$CDH_REAL/.claude/skills/repo/hooks" "$CDH_DECOY/.claude/skills/repo/hooks"
+git init -q "$CDH_REAL" 2>/dev/null
+cp "$HOOK" "$CDH_REAL/.claude/skills/repo/hooks/session-start-handoff.sh"
+(
+    cd "$CDH_REAL" || exit 1
+    jq -nc --arg w "$CDH_REAL" '{cwd:$w, source:"startup"}' \
+        | CDPATH=. LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT="$SCRATCH/no-such-root-1339" \
+          bash .claude/skills/repo/hooks/session-start-handoff.sh >/dev/null 2>&1
+)
+if [[ -f "$CDH_REAL/.claude/skills/repo/logs/hook-errors.log" ]]; then
+    ok "CDPATH=.: relative invocation writes hook-errors.log in the real logs directory"
+else
+    no "CDPATH=.: relative invocation writes hook-errors.log in the real logs directory" \
+        "$(ls -a "$CDH_REAL/.claude/skills/repo" 2>&1)"
+fi
+rm -rf "$CDH_REAL/.claude/skills/repo/logs"
+(
+    cd "$CDH_REAL" || exit 1
+    jq -nc --arg w "$CDH_REAL" '{cwd:$w, source:"startup"}' \
+        | CDPATH="$CDH_DECOY" LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT="$SCRATCH/no-such-root-1339" \
+          bash .claude/skills/repo/hooks/session-start-handoff.sh >/dev/null 2>&1
+)
+if [[ -f "$CDH_REAL/.claude/skills/repo/logs/hook-errors.log" && ! -e "$CDH_DECOY/.claude/skills/repo/logs/hook-errors.log" ]]; then
+    ok "decoy CDPATH: relative invocation writes hook-errors.log in real directory, not decoy"
+else
+    no "decoy CDPATH: relative invocation writes hook-errors.log in real directory, not decoy" \
+        "real=$(ls -a "$CDH_REAL/.claude/skills/repo" 2>&1) decoy=$(ls -a "$CDH_DECOY/.claude/skills/repo" 2>&1)"
+fi
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "========================================="

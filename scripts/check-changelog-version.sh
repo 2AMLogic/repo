@@ -15,7 +15,7 @@
 # Exit: 0 ok / no CHANGELOG.md / no VERSION; 1 missing heading; 2 usage.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(CDPATH= cd "$(dirname "$0")/.." && pwd)"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --root) ROOT="${2:?--root needs a directory}"; shift 2 ;;
