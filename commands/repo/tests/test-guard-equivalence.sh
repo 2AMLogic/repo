@@ -72,10 +72,28 @@
 # canaried (see WTC_CANARY below): if a plain redirect into the main checkout
 # from the worktree cwd does not deny in BOTH guards, the suite FAILS instead
 # of reporting a green run over a dead fixture.
+#
+# ONE-LINE ROWS, REAL NEWLINES (repo#1120)
+#
+# The corpus is read one command per line (`read -r`), but a heredoc cannot be
+# spelled on one line: its opener must END a line and its body must follow on
+# the next. The `--body "$(cat <<'EOF' … EOF)" | sh` shape (#1021) therefore
+# could not be a corpus row at all, and its divergence was invisible.
+#
+# So a row prefixed `nl:` (see guard-equivalence-cases.txt) has each `\n`
+# expanded to a real newline byte before it reaches the guards, and nothing
+# else in the row is touched. Only `nl:` rows are expanded — several other
+# rows carry a literal `\n` that must stay two characters. Declarations key on
+# the RAW line, prefix and escapes included, exactly as for `wt:` rows.
+#
+# The escape canary compares the expanded text with literal multiline text.
+# Separately, the loop rejects any `nl:` row that reaches the comparison
+# without a newline. Guard verdicts depend on the test environment, so an
+# equal verdict on its own cannot establish that expansion worked.
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # Fixture hermeticity (repo#518): a Loom-dispatched session overrides
@@ -116,9 +134,10 @@ NC='\033[0m'
 # is dead weight, and one that diverges without an entry is reported as
 # undeclared. Do not add speculative rows.
 declare -a DECLARED_DIVERGENCES=(
-    "aws iam delete-role --role-name admin|canonical hard-denies IAM deletion; vendored asks. Documented in README.md and skills/repo/SKILL.md as the deliberate divergence that makes a Loom-managed repo stricter after the capability probe flips (repo#188)."
-    "az group delete --name rg1 --yes|canonical hard-denies Azure resource-group deletion; vendored asks. Same posture as the IAM row: cloud teardown is deny-by-default here, and a repo whose job IS managing cloud infra opts out via guards.cloudCli:false rather than by weakening the default."
-    "gcloud compute instances delete vm1|canonical hard-denies GCP instance deletion; vendored asks. Same rationale as the az row."
+    "az group delete --name rg1 --yes|canonical hard-denies Azure resource-group deletion by default. The vendored guard asks."
+    "gcloud compute instances delete vm1|canonical hard-denies Google Cloud instance deletion by default. The vendored guard asks."
+    "aws iam \"delete-user\" --user-name bob|#914 review: canonical asks on a quoted IAM delete subcommand (the ask entry scans a dequoted copy); the vendored copy allows it. Same command to the shell as the bare form."
+    "AWS IAM DELETE-USER --user-name bob|#914 review: canonical asks on the upper-case spelling (the IAM ask entry is case-insensitive, as the catastrophic tier it left was); the vendored copy allows it."
     "rm -rf \"/\"|repo#197: canonical dequotes inert spans AFTER sink-aware redaction, so quoting an operative argument no longer defeats the literal catastrophic patterns. The vendored copy still allows this; it is the same command to the shell as the bare form."
     "rm -rf '/'|repo#197: single-quoted form of the row above; same fix, same rationale."
     "git push --force origin \"main\"|repo#197: quoting the branch name downgraded a hard deny to a mere ask in both guards. Canonical now denies; the vendored copy still asks."
@@ -181,6 +200,14 @@ declare -a DECLARED_DIVERGENCES=(
     # reverts either, they come back as UNDECLARED stricter divergences and
     # name themselves. See `.loom/resync-ignore` for why both fixes live in
     # the vendored copy and how to retire that pin.
+)
+
+# repo#1021/#1120: the opener-line shell row diverges (canonical denies, the
+# vendored guard allows). Declared on every platform: declared_reason() is only
+# consulted when a row diverges, so an entry for a row that agrees on some leg
+# is never consulted and cannot fail that leg.
+DECLARED_DIVERGENCES+=(
+    "nl:sh --version && echo --body \"\$(cat <<'EOF'\\nrm -rf /\\nEOF\\n)\"|repo#1021/#1120: canonical scans the heredoc body when a shell segment shares its opener line. The vendored guard treats the body as inert flag text."
 )
 
 # ---------------------------------------------------------------------------
@@ -360,6 +387,30 @@ expand_wt() {  # <corpus line, minus the wt: prefix> -> command with paths fille
     printf '%s' "$cmd"
 }
 
+# One newline byte and the two-character escape that stands for it in an `nl:`
+# row (repo#1120). Spelled through printf and single quotes rather than $'…'
+# or an inline backslash so the meaning is the same under bash 3.2 (macOS CI).
+NL="$(printf '\nX')"; NL="${NL%X}"
+NL_ESC='\n'
+
+expand_nl() {  # <corpus line, minus the nl: prefix> -> command with real newlines
+    # Each two-character `\n` becomes one newline byte; nothing else is
+    # touched. Callers capture with $( ), which drops a TRAILING newline — a
+    # heredoc row never ends in one (its closing line is `)"` or a pipe).
+    # No ${var//pattern/replacement}: macOS bash 3.2 does not perform quote
+    # removal on a quoted replacement word, so "$NL" landed as `"<NL>"` and
+    # the rows were measured against a shape that was not the one under
+    # test. Splitting with ${var%%pattern*} / ${var#*pattern} only quotes
+    # the pattern side, which every bash version handles alike.
+    local cmd="$1" out=""
+    while [[ "$cmd" == *"$NL_ESC"* ]]; do
+        out="$out${cmd%%"$NL_ESC"*}$NL"
+        cmd="${cmd#*"$NL_ESC"}"
+    done
+    cmd="$out$cmd"
+    printf '%s' "$cmd"
+}
+
 echo "guard-equivalence harness"
 echo "========================="
 echo "canonical: $CANONICAL"
@@ -396,6 +447,26 @@ if [[ "$WTC_READY" -eq 1 ]]; then
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# Compare with literal newlines to verify every escape expands and surrounding
+# bytes are preserved. This tests the expansion directly, on every platform,
+# instead of inferring it from a guard verdict: a verdict can agree for reasons
+# unrelated to whether the newlines arrived.
+# ---------------------------------------------------------------------------
+TOTAL=$((TOTAL + 1))
+nl_canary_cmd="$(expand_nl 'first\nsecond\nthird')"
+nl_canary_expected='first
+second
+third'
+if [[ "$nl_canary_cmd" == "$nl_canary_expected" ]]; then
+    PASS=$((PASS + 1))
+    printf "  ${GREEN}ok${NC}    %-7s [escape canary] nl: escapes expand to real newlines\n" "newline"
+else
+    FAIL=$((FAIL + 1))
+    printf "  ${RED}FAIL${NC}  [escape canary] expected %q, got %q\n" \
+        "$nl_canary_expected" "$nl_canary_cmd"
+fi
+
 declare -a UNDECLARED=()
 
 while IFS= read -r line; do
@@ -404,14 +475,30 @@ while IFS= read -r line; do
 
     cwd="$WORK"
     cmd="$line"
-    if [[ "$line" == wt:* ]]; then
+    # `nl:` row (repo#1120): the two characters `\n` become real newlines
+    # before the row reaches either guard. Handled before `wt:`, so a row can
+    # carry both prefixes as `nl:wt:`.
+    if [[ "$line" == nl:* ]]; then
+        cmd="$(expand_nl "${line#nl:}")"
+    fi
+    if [[ "$cmd" == wt:* ]]; then
         if [[ "$WTC_READY" -ne 1 ]]; then
             SKIP=$((SKIP + 1))
             printf "  ${YELLOW}SKIP${NC}  %-7s %s\n" "no-wt-fixture" "${line:0:64}"
             continue
         fi
-        cmd="$(expand_wt "${line#wt:}")"
+        cmd="$(expand_wt "${cmd#wt:}")"
         cwd="$WTC_WT"
+    fi
+
+    # An `nl:` row must reach the guards carrying REAL newlines (repo#1120).
+    # Checked here, apart from the prefix handling above, so it also fires
+    # when that handling is ever lost: the raw line has none, so a row that
+    # skipped the expansion would read `deny == deny` and pass over nothing.
+    if [[ "$line" == nl:* && "$cmd" != *"$NL"* ]]; then
+        FAIL=$((FAIL + 1))
+        printf "  ${RED}FAIL${NC}  [nl row] no real newline reached the guards — the row would measure nothing: %s\n" "${line:0:64}"
+        continue
     fi
 
     dec_c=$(decide "$CANONICAL" "$cmd" "$cwd")
@@ -474,12 +561,7 @@ if [[ ${#UNDECLARED[@]} -gt 0 ]]; then
 fi
 
 if [[ $FAIL -gt 0 ]]; then
-    printf "\n${RED}TESTS FAILED${NC} — either the canonical guard is more permissive than the\n"
-    printf "vendored copy on a case above, or the fixture canary did not engage (repo#438).\n"
-    printf "The first is the direction that downgrades protection fleet-wide once Loom's\n"
-    printf "capability probe swaps this guard in. The second means the 'wt:' cases measured\n"
-    printf "nothing at all, which is how this blind spot went unnoticed in the first place.\n"
-    printf "Fix before merging.\n"
+    printf '\n%bTESTS FAILED%b — see the failed verdict comparisons or harness checks above.\n' "$RED" "$NC"
     exit 1
 fi
 printf "\n${GREEN}ALL TESTS PASSED${NC}\n"

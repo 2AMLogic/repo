@@ -28,6 +28,52 @@
 # exactly what the mismatch warning tells the operator.
 REPO_SKILLS_LAYOUT_VERSION=2
 
+# The linked mode's layout (INSTALLER-CONTRACT.md L3, repo#880), versioned
+# SEPARATELY from the copy layout above on purpose: the two modes' on-disk
+# shapes evolve independently, so sharing one counter would make a linked
+# consumer warn about a copy-layout change it never had, and vice versa.
+#
+# Bumped only when the SET OF LINKS changes — a link added, renamed or
+# removed. Adding, renaming or removing a shipped FILE never bumps it: under
+# a link the file arrives with the channel pointer, which is the whole point
+# of the mode. A linked consumer's `.repo/install-metadata.json` records the
+# value it was linked at, and resync-installed.sh compares it with the
+# channel's `layout_version` file (L7) to decide between "nothing to refresh"
+# and "re-link".
+#
+# 1 (repo#880): `.claude/commands/repo`, `.claude/skills/repo` and
+# `.agents/skills/repo` are directory symlinks into the channel.
+REPO_SKILLS_LINKED_LAYOUT_VERSION=1
+
+# metadata_linked_json <link_root> <channel> <min_version> [guard_hook_policy]
+#
+# The TRACKED file of a LINKED consumer, written to the repo-owned
+# `.repo/install-metadata.json` (L5) because every directory a copy install
+# keeps it in is a symlink there. Shape, from the contract:
+#   mode           "linked"
+#   link_root      the link root the links were written for
+#   channel        the channel the links name
+#   layout_version REPO_SKILLS_LINKED_LAYOUT_VERSION
+#   min_version    the oldest tool version this repo is known to work with
+# and `"guardHook": "disabled"` only when the operator opted out (--no-guard),
+# same policy-vs-outcome rule as metadata_tracked_json.
+#
+# It deliberately records NEITHER `version` NOR `commit`: the version in force
+# is whatever the channel points at on this machine, read at runtime from
+# <link_root>/<channel>/VERSION, so a copy of it here would go stale on the
+# next --activate. `link_root` is the one absolute path allowed in a tracked
+# file — the contract fixes it as identical on every machine that opens the
+# repo (the committed links embed it anyway). No C6 sidecar exists in linked
+# mode: there is no source clone to point at.
+metadata_linked_json() {
+  local link_root="$1" channel="$2" min_version="$3" guard_hook_policy="${4:-}"
+  jq -n --arg root "$link_root" --arg channel "$channel" --arg min "$min_version" \
+    --argjson layout "$REPO_SKILLS_LINKED_LAYOUT_VERSION" --arg policy "$guard_hook_policy" '
+    {mode:"linked", link_root:$root, channel:$channel, layout_version:$layout}
+    + (if $policy == "disabled" then {guardHook:$policy} else {} end)
+    + {min_version:$min}'
+}
+
 # metadata_tracked_json <version> <commit> <dev> <filtered> <commands-newline-list> [guard_hook_installed] [guard_hook_policy] [tag]
 #
 # The TRACKED file. Every field here is a property of the release + the selected

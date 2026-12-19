@@ -26,7 +26,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 RESYNC_SRC="$REPO_ROOT/scripts/repo/resync-installed.sh"
 CONTRACT="$REPO_ROOT/INSTALLER-CONTRACT.md"
@@ -49,7 +49,7 @@ if [[ ! -f "$RESYNC_SRC" ]]; then
     exit 1
 fi
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 # ---------------------------------------------------------------------------
@@ -68,6 +68,7 @@ new_source() {  # <dir> — build a Repo Skills source clone at <dir>
     cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$dir/"
     cp "$REPO_ROOT"/lib/*.sh "$dir/lib/"
     cp "$REPO_ROOT/skills/repo/SKILL.md" "$dir/skills/repo/"
+    cp -R "$REPO_ROOT/skills/repo/references" "$dir/skills/repo/"
     cp "$REPO_ROOT"/commands/repo/*.md "$dir/commands/repo/"
     cp "$REPO_ROOT"/hooks/repo/*.sh "$dir/hooks/repo/"
     cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$dir/scripts/repo/"
@@ -297,6 +298,153 @@ fi
 assert_file "the filtered install keeps the commands it did install" "$FTGT/.claude/commands/repo/reset.md"
 assert_contains "an unfiltered install records filtered:false" \
     "$(cat "$TGT/.claude/skills/repo/install-metadata.json")" '"filtered": false'
+
+echo ""
+echo "-- repo#1345: unreadable or unparseable Claude metadata refuses resync --"
+UR_NOJQ_BIN="$SCRATCH/ur-nojq-bin"
+mkdir -p "$UR_NOJQ_BIN"
+for _ur_tool in bash sh git cat sed awk grep head tail tr sort uniq paste cmp chmod mkdir mktemp mv rm rmdir cp dirname basename date find cut wc env id readlink ls ln stat diff comm xargs tee touch uname pwd sha256sum shasum openssl; do
+    _ur_path="$(command -v "$_ur_tool" 2>/dev/null || true)"
+    [[ -n "$_ur_path" && -x "$_ur_path" ]] && ln -s "$_ur_path" "$UR_NOJQ_BIN/$_ur_tool"
+done
+
+ur_run_installed() {
+    local tgt="$1"; shift
+    RS_OUT="$( cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/.claude/skills/repo/scripts/resync-installed.sh" "$@" 2>&1 )"
+    RS_RC=$?
+}
+
+ur_list_commands() {
+    ( cd "$1/.claude/commands/repo" && ls -1 | LC_ALL=C sort )
+}
+
+if [[ "$(id -u)" -eq 0 ]]; then
+    skip "unreadable Claude metadata refuses resync (chmod 000)" "running as root"
+    skip "unreadable Codex metadata does not fail resync (chmod 000)" "running as root"
+else
+    UR_TGT="$SCRATCH/tgt-unreadable-meta"
+    new_target "$UR_TGT"
+    do_install "$SRC" "$UR_TGT" --skills=help --no-guard
+    UR_META="$UR_TGT/.claude/skills/repo/install-metadata.json"
+    UR_CMETA="$UR_TGT/.agents/skills/repo/install-metadata.json"
+    sed 's/"layout_version": *[0-9][0-9]*/"layout_version": 1/' "$UR_META" >"$UR_META.new" && mv "$UR_META.new" "$UR_META"
+    cp "$UR_META" "$SCRATCH/ur-claude-before.json"
+    cp "$UR_CMETA" "$SCRATCH/ur-codex-before.json"
+    assert_eq "unreadable meta fixture starts with only help.md" "help.md" "$(ur_list_commands "$UR_TGT")"
+
+    chmod 000 "$UR_META"
+    ur_run_installed "$UR_TGT" --quiet
+    assert_eq "unreadable Claude metadata: installed resync --quiet exits 1" "1" "$RS_RC"
+    assert_contains "unreadable Claude metadata: error names the unreadable file" \
+        "$RS_OUT" ".claude/skills/repo/install-metadata.json"
+    assert_eq "unreadable Claude metadata: command dir still holds only help.md" \
+        "help.md" "$(ur_list_commands "$UR_TGT")"
+    if [[ ! -e "$UR_TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
+        ok "unreadable Claude metadata: guard-destructive.sh was not added"
+    else
+        no "unreadable Claude metadata: guard-destructive.sh was not added"
+    fi
+    cmp -s "$SCRATCH/ur-codex-before.json" "$UR_CMETA"
+    assert_eq "unreadable Claude metadata: Codex metadata stays byte-identical" "0" "$?"
+    assert_contains "unreadable Claude metadata: Codex metadata keeps filtered:true" "$(cat "$UR_CMETA")" '"filtered": true'
+    assert_contains "unreadable Claude metadata: Codex metadata keeps guardHook:disabled" "$(cat "$UR_CMETA")" '"guardHook": "disabled"'
+    assert_contains "unreadable Claude metadata: Codex metadata keeps guardHookInstalled:false" "$(cat "$UR_CMETA")" '"guardHookInstalled": false'
+
+    RS_OUT="$( cd "$UR_TGT" && HOME="$FAKE_HOME" PATH="$UR_NOJQ_BIN" bash "$UR_TGT/.claude/skills/repo/scripts/resync-installed.sh" --quiet 2>&1 )"
+    RS_RC=$?
+    assert_eq "unreadable Claude metadata without jq: exits 1" "1" "$RS_RC"
+    assert_contains "unreadable Claude metadata without jq: error names the unreadable file" \
+        "$RS_OUT" ".claude/skills/repo/install-metadata.json"
+    assert_eq "unreadable Claude metadata without jq: command dir still holds only help.md" \
+        "help.md" "$(ur_list_commands "$UR_TGT")"
+    if [[ ! -e "$UR_TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
+        ok "unreadable Claude metadata without jq: guard-destructive.sh was not added"
+    else
+        no "unreadable Claude metadata without jq: guard-destructive.sh was not added"
+    fi
+    cmp -s "$SCRATCH/ur-codex-before.json" "$UR_CMETA"
+    assert_eq "unreadable Claude metadata without jq: Codex metadata stays byte-identical" "0" "$?"
+
+    chmod 644 "$UR_META"
+    cmp -s "$SCRATCH/ur-claude-before.json" "$UR_META"
+    assert_eq "unreadable Claude metadata: Claude metadata itself stayed byte-identical" "0" "$?"
+    ur_run_installed "$UR_TGT" --quiet
+    assert_eq "restored Claude metadata: installed resync exits 0" "0" "$RS_RC"
+    assert_contains "restored Claude metadata: layout warning still fires" "$RS_OUT" "Layout version differs"
+    assert_eq "restored Claude metadata: command dir stays filtered to help.md" \
+        "help.md" "$(ur_list_commands "$UR_TGT")"
+    if [[ ! -e "$UR_TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
+        ok "restored Claude metadata: guard-destructive.sh stays absent"
+    else
+        no "restored Claude metadata: guard-destructive.sh stays absent"
+    fi
+
+    UR_CODEX_TGT="$SCRATCH/tgt-unreadable-codex"
+    new_target "$UR_CODEX_TGT"
+    do_install "$SRC" "$UR_CODEX_TGT"
+    chmod 000 "$UR_CODEX_TGT/.agents/skills/repo/install-metadata.json"
+    ur_run_installed "$UR_CODEX_TGT" --quiet
+    assert_eq "readable Claude + unreadable Codex metadata: resync still exits 0" "0" "$RS_RC"
+    chmod 644 "$UR_CODEX_TGT/.agents/skills/repo/install-metadata.json" 2>/dev/null || true
+fi
+
+UR_BAD_TGT="$SCRATCH/tgt-invalid-meta"
+new_target "$UR_BAD_TGT"
+do_install "$SRC" "$UR_BAD_TGT" --skills=help --no-guard
+UR_BAD_META="$UR_BAD_TGT/.claude/skills/repo/install-metadata.json"
+UR_BAD_CMETA="$UR_BAD_TGT/.agents/skills/repo/install-metadata.json"
+cp "$UR_BAD_CMETA" "$SCRATCH/ur-bad-codex-before.json"
+
+if command -v jq >/dev/null 2>&1; then
+    for _ur_case in syntax empty array; do
+        case "$_ur_case" in
+            syntax) printf '{not valid json\n' >"$UR_BAD_META" ;;
+            empty)  : >"$UR_BAD_META" ;;
+            array)  printf '[]\n' >"$UR_BAD_META" ;;
+        esac
+        ur_run_installed "$UR_BAD_TGT" --quiet
+        assert_eq "invalid Claude metadata ($_ur_case): installed resync --quiet exits 1" "1" "$RS_RC"
+        assert_contains "invalid Claude metadata ($_ur_case): error names the metadata file" \
+            "$RS_OUT" ".claude/skills/repo/install-metadata.json"
+        assert_eq "invalid Claude metadata ($_ur_case): command dir still holds only help.md" \
+            "help.md" "$(ur_list_commands "$UR_BAD_TGT")"
+        if [[ ! -e "$UR_BAD_TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
+            ok "invalid Claude metadata ($_ur_case): guard-destructive.sh was not added"
+        else
+            no "invalid Claude metadata ($_ur_case): guard-destructive.sh was not added"
+        fi
+        cmp -s "$SCRATCH/ur-bad-codex-before.json" "$UR_BAD_CMETA"
+        assert_eq "invalid Claude metadata ($_ur_case): Codex metadata stays byte-identical" "0" "$?"
+    done
+else
+    skip "syntactically invalid Claude metadata refuses resync" "jq not on PATH"
+fi
+
+: >"$UR_BAD_META"
+RS_OUT="$( cd "$UR_BAD_TGT" && HOME="$FAKE_HOME" PATH="$UR_NOJQ_BIN" bash "$UR_BAD_TGT/.claude/skills/repo/scripts/resync-installed.sh" --quiet 2>&1 )"
+RS_RC=$?
+assert_eq "empty Claude metadata without jq: exits 1" "1" "$RS_RC"
+assert_contains "empty Claude metadata without jq: error names the metadata file" \
+    "$RS_OUT" ".claude/skills/repo/install-metadata.json"
+cmp -s "$SCRATCH/ur-bad-codex-before.json" "$UR_BAD_CMETA"
+assert_eq "empty Claude metadata without jq: Codex metadata stays byte-identical" "0" "$?"
+
+UR_LEG_TGT="$SCRATCH/tgt-legacy-fields"
+new_target "$UR_LEG_TGT"
+do_install "$SRC" "$UR_LEG_TGT"
+UR_LEG_META="$UR_LEG_TGT/.claude/skills/repo/install-metadata.json"
+grep -v -E '"(filtered|guardHookInstalled|guardHook)"' "$UR_LEG_META" >"$UR_LEG_META.new" && mv "$UR_LEG_META.new" "$UR_LEG_META"
+rm -f "$UR_LEG_TGT/.claude/commands/repo/brandnew.md" "$UR_LEG_TGT/.claude/skills/repo/hooks/guard-destructive.sh"
+ur_run_installed "$UR_LEG_TGT" --quiet
+assert_eq "legacy metadata lacking filtered and guardHook*: resync exits 0" "0" "$RS_RC"
+assert_file "legacy metadata lacking filtered: defaults to unfiltered commands" \
+    "$UR_LEG_TGT/.claude/commands/repo/brandnew.md"
+assert_file "legacy metadata lacking guardHook*: defaults to refreshing guard" \
+    "$UR_LEG_TGT/.claude/skills/repo/hooks/guard-destructive.sh"
+
+RS_OUT="$( cd "$UR_LEG_TGT" && HOME="$FAKE_HOME" PATH="$UR_NOJQ_BIN" bash "$UR_LEG_TGT/.claude/skills/repo/scripts/resync-installed.sh" --quiet 2>&1 )"
+RS_RC=$?
+assert_eq "readable metadata without jq: resync exits 0" "0" "$RS_RC"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1084,6 +1232,82 @@ for writer in resync reinstall; do
     fi
 done
 
+# Regression: a customized legacy Codex reference pinned in EITHER pin-list
+# location (.claude/skills/repo/resync-ignore or .repo/resync-ignore) must
+# survive both resync and reinstall (dry-run and apply), while an unpinned
+# sibling still migrates. Also verify codex_skill_is_managed honors pins from
+# either list when --include-pinned is not passed.
+PIN_LEGACY_REF=.agents/skills/repo/references/tidy.md
+UNPIN_LEGACY_REF=.agents/skills/repo/references/help.md
+PIN_LEGACY_BODY="custom local tidy reference"
+for pin_list in .claude/skills/repo/resync-ignore .repo/resync-ignore; do
+    pin_tag="${pin_list//\//-}"
+    for writer in resync reinstall; do
+        LTGT="$SCRATCH/codex-legacy-pin-$pin_tag-$writer"; new_target "$LTGT"
+        do_install "$RSRC" "$LTGT"
+        mkdir -p "$LTGT/.agents/skills/repo/references" "$(dirname "$LTGT/$pin_list")"
+        printf '%s\n' "$PIN_LEGACY_BODY" >"$LTGT/$PIN_LEGACY_REF"
+        printf 'unpinned legacy help\n' >"$LTGT/$UNPIN_LEGACY_REF"
+        printf '%s\n' "$PIN_LEGACY_REF" >"$LTGT/$pin_list"
+        if [[ "$writer" == resync ]]; then
+            run_resync "$LTGT" --dry-run
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run sees unpinned sibling drift" "2" "$RS_RC"
+            assert_contains "legacy ref pin ($pin_list/$writer): dry-run reports 1 pinned" "$RS_OUT" "1 pinned"
+            assert_not_contains "legacy ref pin ($pin_list/$writer): dry-run records a live pin" "$RS_OUT" "pin had no effect"
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run excludes pinned ref and parent from removals" "" \
+                "$(grep -Ei '(would drop|removed)[[:space:]]+[^ ]*/references/(tidy\.md)?([[:space:]]|$)' <<<"$RS_OUT")"
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run preserves customized bytes" \
+                "$PIN_LEGACY_BODY" "$(cat "$LTGT/$PIN_LEGACY_REF" 2>/dev/null || true)"
+            run_resync "$LTGT"
+            assert_eq "legacy ref pin ($pin_list/$writer): apply exits 0" "0" "$RS_RC"
+            assert_contains "legacy ref pin ($pin_list/$writer): apply reports 1 pinned" "$RS_OUT" "1 pinned"
+            assert_not_contains "legacy ref pin ($pin_list/$writer): apply records a live pin" "$RS_OUT" "pin had no effect"
+        else
+            IN_DRY_RC=0
+            IN_DRY_OUT="$(cd "$LTGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" --dry-run "$LTGT" 2>&1)" || IN_DRY_RC=$?
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run exits 0" "0" "$IN_DRY_RC"
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run excludes pinned ref and parent from removals" "" \
+                "$(grep -Ei 'removes[[:space:]]+[^ ]*/references/(tidy\.md)?([[:space:]]|$)' <<<"$IN_DRY_OUT")"
+            assert_eq "legacy ref pin ($pin_list/$writer): dry-run preserves customized bytes" \
+                "$PIN_LEGACY_BODY" "$(cat "$LTGT/$PIN_LEGACY_REF" 2>/dev/null || true)"
+            IN_APP_RC=0
+            IN_APP_OUT="$(cd "$LTGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y "$LTGT" 2>&1)" || IN_APP_RC=$?
+            assert_eq "legacy ref pin ($pin_list/$writer): apply exits 0" "0" "$IN_APP_RC"
+            assert_not_contains "legacy ref pin ($pin_list/$writer): apply records a live pin" "$IN_APP_OUT" "pin had no effect"
+        fi
+        assert_file "legacy ref pin ($pin_list/$writer): customized reference survives" "$LTGT/$PIN_LEGACY_REF"
+        assert_eq "legacy ref pin ($pin_list/$writer): customized bytes intact" \
+            "$PIN_LEGACY_BODY" "$(cat "$LTGT/$PIN_LEGACY_REF" 2>/dev/null || true)"
+        if [[ -e "$LTGT/$UNPIN_LEGACY_REF" ]]; then
+            no "legacy ref pin ($pin_list/$writer): unpinned sibling migrated"
+        else
+            ok "legacy ref pin ($pin_list/$writer): unpinned sibling migrated"
+        fi
+    done
+
+    # Also verify codex_skill_is_managed and directory-pin protection directly
+    # with each pin-list location.
+    MTGT="$SCRATCH/codex-managed-pin-$pin_tag"; new_target "$MTGT"
+    do_install "$RSRC" "$MTGT"
+    mkdir -p "$MTGT/.agents/skills/repo/references" "$(dirname "$MTGT/$pin_list")"
+    printf '%s\n' ".agents/skills/repo-help/SKILL.md" ".agents/skills/repo/references/" >"$MTGT/$pin_list"
+    if ( source "$RSRC/lib/resync-ignore.sh"; source "$RSRC/lib/codex-skill.sh"
+         resync_ignore_load "$MTGT"
+         ! codex_skill_is_managed "$MTGT/.agents/skills/repo-help/SKILL.md" \
+         && codex_skill_is_managed "$MTGT/.agents/skills/repo-help/SKILL.md" --include-pinned ); then
+        ok "codex_skill_is_managed honors pinned command skill from $pin_list"
+    else
+        no "codex_skill_is_managed honors pinned command skill from $pin_list"
+    fi
+    run_resync "$MTGT"
+    assert_eq "pinned references dir ($pin_list): resync exits 0" "0" "$RS_RC"
+    if [[ -d "$MTGT/.agents/skills/repo/references" ]]; then
+        ok "pinned references dir ($pin_list): directory preserved by resync"
+    else
+        no "pinned references dir ($pin_list): directory preserved by resync"
+    fi
+done
+
 # --dev install: a retired symlink pointing to its historical source destination
 # goes (leaving any target file untouched); a foreign or non-historical symlink
 # is preserved (#890).
@@ -1607,7 +1831,7 @@ if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
     assert_eq "v0.25.11 resync apply matches dry-run path set" "$V25_DRY_PATHS" "$(extract_retired_paths "$RS_OUT")"
     assert_eq "v0.25.11 resync apply matches dry-run count" "$V25_DRY_COUNT" "$(extract_retired_count "$RS_OUT")"
     for f in .claude/commands/repo/remote.md .claude/skills/repo/scripts/repo-remote.sh \
-             .agents/skills/repo/references .agents/skills/repo-remote; do
+             .agents/skills/repo/references/remote.md .agents/skills/repo-remote; do
         if [[ -e "$V25_RS/$f" ]]; then no "v0.25.11 resync removed $f"; else ok "v0.25.11 resync removed $f"; fi
     done
     run_resync "$V25_RS" --dry-run --source "$RSRC"
@@ -1617,12 +1841,162 @@ if git -C "$REPO_ROOT" cat-file -e 'v0.26.1^{commit}' 2>/dev/null && \
     do_install "$SRC_V2511" "$V25_IN"
     do_install "$RSRC" "$V25_IN"
     for f in .claude/commands/repo/remote.md .claude/skills/repo/scripts/repo-remote.sh \
-             .agents/skills/repo/references .agents/skills/repo-remote; do
+             .agents/skills/repo/references/remote.md .agents/skills/repo-remote; do
         if [[ -e "$V25_IN/$f" ]]; then no "v0.25.11 reinstall removed $f"; else ok "v0.25.11 reinstall removed $f"; fi
     done
 else
     skip "real v0.26.1 / v0.25.11 upgrade matrix" "shallow checkout lacks v0.26.1/v0.25.11 tags"
 fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- repo#1306: a layout_version mismatch keeps warning until install.sh is re-run --"
+LAY_SRC="$SCRATCH/lay-src"; LAY_TGT="$SCRATCH/lay-tgt"
+new_source "$LAY_SRC"; new_target "$LAY_TGT"
+do_install "$LAY_SRC" "$LAY_TGT"
+SRC_LAYOUT="$(sed -n 's/^REPO_SKILLS_LAYOUT_VERSION=\([0-9][0-9]*\).*/\1/p' "$LAY_SRC/lib/metadata.sh")"
+OLD_LAYOUT=$((SRC_LAYOUT - 1))
+LAY_META="$LAY_TGT/.claude/skills/repo/install-metadata.json"
+LAY_CODEX_META="$LAY_TGT/.agents/skills/repo/install-metadata.json"
+layout_of() { sed -n 's/.*"layout_version": *\([0-9][0-9]*\).*/\1/p' "$1"; }
+for m in "$LAY_META" "$LAY_CODEX_META"; do
+    [[ -f "$m" ]] && sed "s/\"layout_version\": *[0-9][0-9]*/\"layout_version\": $OLD_LAYOUT/" "$m" >"$m.new" && mv "$m.new" "$m"
+done
+echo "9.9.9" >"$LAY_SRC/VERSION"
+git -C "$LAY_SRC" -c user.email=t@example.com -c user.name=Test commit -qam "bump" >/dev/null 2>&1
+
+# Fail the Claude rewrite's temp allocation and the Codex rewrite's sed.
+# Neither failure may publish even part of the new release metadata.
+LAY_BIN="$SCRATCH/lay-bin"
+mkdir -p "$LAY_BIN"
+LAY_MKTEMP="$(command -v mktemp)"
+LAY_SED="$(command -v sed)"
+export LAY_MKTEMP LAY_SED
+cat >"$LAY_BIN/mktemp" <<'EOF'
+#!/bin/sh
+case "$1" in */.claude/skills/repo/.install-metadata.*.XXXXXX) exit 1 ;; esac
+exec "$LAY_MKTEMP" "$@"
+EOF
+cat >"$LAY_BIN/sed" <<'EOF'
+#!/bin/sh
+case "${2:-}" in */.agents/skills/repo/.install-metadata.*) exit 1 ;; esac
+exec "$LAY_SED" "$@"
+EOF
+chmod +x "$LAY_BIN/mktemp" "$LAY_BIN/sed"
+LAY_FAIL_TGT="$SCRATCH/lay-fail-tgt"
+cp -R "$LAY_TGT" "$LAY_FAIL_TGT"
+PATH="$LAY_BIN:$PATH" run_resync "$LAY_FAIL_TGT" --source "$LAY_SRC"
+assert_eq "layout staging failure: content resync still exits 0" "0" "$RS_RC"
+for surface in .claude .agents; do
+    meta_rel="$surface/skills/repo/install-metadata.json"
+    assert_contains "layout staging failure: warns for $surface" "$RS_OUT" \
+        "Could not preserve layout_version in $meta_rel"
+    cmp -s "$LAY_TGT/$meta_rel" "$LAY_FAIL_TGT/$meta_rel"
+    assert_eq "layout staging failure: $surface metadata stays byte-identical" 0 "$?"
+done
+run_resync "$LAY_FAIL_TGT" --source "$LAY_SRC"
+assert_contains "layout staging failure: the next resync still warns" "$RS_OUT" "Layout version differs"
+
+printf '\nlocal drift\n' >>"$LAY_TGT/.claude/commands/repo/help.md"
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_eq "layout mismatch: first resync still exits 0" "0" "$RS_RC"
+assert_contains "layout mismatch: first resync warns" "$RS_OUT" "Layout version differs"
+assert_contains "layout mismatch: warning says the stamp was left unchanged" "$RS_OUT" "intentionally left"
+assert_contains "layout mismatch: contents still refreshed" "$RS_OUT" "synced    .claude/commands/repo/help.md"
+assert_eq "layout mismatch: installed layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_META")"
+assert_contains "layout mismatch: version is still restamped" "$(cat "$LAY_META")" '"version": "9.9.9"'
+assert_eq "layout mismatch: Codex layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+assert_contains "layout mismatch: Codex version is still restamped" "$(cat "$LAY_CODEX_META")" '"version": "9.9.9"'
+
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_eq "layout mismatch: second resync exits 0" "0" "$RS_RC"
+assert_contains "layout mismatch: second resync warns again" "$RS_OUT" "Layout version differs"
+assert_eq "layout mismatch: layout_version still kept after two resyncs" "$OLD_LAYOUT" "$(layout_of "$LAY_META")"
+
+do_install "$LAY_SRC" "$LAY_TGT" --no-codex
+assert_eq "Claude-only reinstall updates Claude" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+assert_eq "Claude-only reinstall leaves Codex behind" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+for pass in 1 2; do
+    run_resync "$LAY_TGT" --source "$LAY_SRC"
+    assert_eq "Claude-only reinstall: resync $pass exits 0" "0" "$RS_RC"
+    assert_contains "Claude-only reinstall: resync $pass warns for Codex" "$RS_OUT" "Layout version differs (.agents/skills/repo/install-metadata.json"
+    assert_eq "Claude-only reinstall: resync $pass keeps Claude current" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+    assert_eq "Claude-only reinstall: resync $pass keeps the old Codex layout" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+done
+
+do_install "$LAY_SRC" "$LAY_TGT"
+assert_eq "re-running install.sh stamps the source layout" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+assert_eq "re-running install.sh stamps the Codex layout" "$SRC_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_not_contains "after install.sh the next resync is silent about layout" "$RS_OUT" "Layout version differs"
+assert_eq "after install.sh the source layout stays stamped" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+
+# Fail only the layout lookup so the whole-file preflight can validate the metadata.
+LAY_READ_BIN="$SCRATCH/lay-read-bin"
+mkdir -p "$LAY_READ_BIN"
+LAY_READER="$(command -v jq || command -v sed)"
+export LAY_READER
+cat >"$LAY_READ_BIN/${LAY_READER##*/}" <<'EOF'
+#!/bin/sh
+# jq takes the key as an argument. sed embeds the quoted key in its expression.
+layout_query=false
+for arg do
+    case "$arg" in
+        layout_version|s/*'"layout_version"'*) layout_query=true ;;
+    esac
+done
+[ "$layout_query" = true ] || exec "$LAY_READER" "$@"
+for arg do
+    [ "$arg" != "${UNREADABLE_META:-}" ] || exit 1
+    case "$arg" in
+        "${PARTIAL_READ_DIR:-}"/.install-metadata.*.*) "$LAY_READER" "$@"; exit 1 ;;
+    esac
+done
+exec "$LAY_READER" "$@"
+EOF
+chmod +x "$LAY_READ_BIN/${LAY_READER##*/}"
+echo "9.9.10" >"$LAY_SRC/VERSION"
+for surface in .claude .agents; do
+    lay_read_tgt="$SCRATCH/lay-read-${surface#.}"
+    cp -R "$LAY_TGT" "$lay_read_tgt"
+    rel="$surface/skills/repo/install-metadata.json"
+    sibling=.claude
+    [[ "$surface" == .claude ]] && sibling=.agents
+    # Only the unreadable copy is behind. Its sibling cannot supply its layout.
+    old_meta="$SCRATCH/old-${surface#.}.json"
+    sed "s/\"layout_version\": $SRC_LAYOUT/\"layout_version\": $OLD_LAYOUT/" "$LAY_TGT/$rel" >"$old_meta"
+    cp "$old_meta" "$lay_read_tgt/$rel"
+    UNREADABLE_META="$lay_read_tgt/$rel" PATH="$LAY_READ_BIN:$PATH" run_resync "$lay_read_tgt" --source "$LAY_SRC"
+    assert_eq "unreadable $surface layout: content resync exits 0" 0 "$RS_RC"
+    assert_contains "unreadable $surface layout: warns for the skipped file" "$RS_OUT" \
+        "Could not determine layout_version for $rel"
+    cmp -s "$old_meta" "$lay_read_tgt/$rel"
+    assert_eq "unreadable $surface layout: installed bytes preserved" 0 "$?"
+    assert_contains "unreadable $surface layout: readable sibling refreshed" \
+        "$(cat "$lay_read_tgt/$sibling/skills/repo/install-metadata.json")" '"version": "9.9.10"'
+    run_resync "$lay_read_tgt" --source "$LAY_SRC"
+    assert_contains "readable again: warns about the original $surface layout" "$RS_OUT" \
+        "Layout version differs ($rel records $OLD_LAYOUT,"
+    assert_eq "readable again: old $surface layout retained" "$OLD_LAYOUT" "$(layout_of "$lay_read_tgt/$rel")"
+done
+
+# A readable legacy Codex stamp can borrow the Claude layout only when it is known.
+legacy_tgt="$SCRATCH/lay-legacy"
+cp -R "$LAY_TGT" "$legacy_tgt"
+legacy_claude="$legacy_tgt/.claude/skills/repo/install-metadata.json"
+legacy_codex="$legacy_tgt/.agents/skills/repo/install-metadata.json"
+cp "$SCRATCH/old-claude.json" "$legacy_claude"
+sed '/"layout_version":/d' "$LAY_CODEX_META" >"$legacy_codex"
+cp "$legacy_codex" "$SCRATCH/legacy-codex.json"
+UNREADABLE_META="$legacy_claude" PATH="$LAY_READ_BIN:$PATH" run_resync "$legacy_tgt" --source "$LAY_SRC"
+cmp -s "$SCRATCH/legacy-codex.json" "$legacy_codex"
+assert_eq "legacy Codex stamp waits for a readable Claude layout" 0 "$?"
+# A parser can emit the expected number before reporting a failed staged read.
+PARTIAL_READ_DIR="${legacy_codex%/*}" PATH="$LAY_READ_BIN:$PATH" run_resync "$legacy_tgt" --source "$LAY_SRC"
+cmp -s "$SCRATCH/legacy-codex.json" "$legacy_codex"
+assert_eq "failed staged verification preserves the installed bytes" 0 "$?"
+run_resync "$legacy_tgt" --source "$LAY_SRC"
+assert_eq "legacy Codex stamp inherits the readable Claude layout" "$OLD_LAYOUT" "$(layout_of "$legacy_codex")"
 
 # ---------------------------------------------------------------------------
 echo ""

@@ -11,6 +11,316 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-19
+
+- **PR #1312**: fix: keep installed layout_version on resync layout mismatch (#1306)
+- **Issue #1306** (closed): A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again
+
+### 2026-12-18
+
+- **PR #1386**: fix(guard): keep the comment body tag literal for Loom's dispatcher
+- **Issue #1384** (closed): Restore Loom dispatcher selection of the Repo Skills guard
+- **PR #1369**: docs(guard): move redirect comments beside the code they describe
+- **Issue #1343** (closed): guard: four repo#1241 notes in extract_write_targets() describe code ~1500 lines away, and the merge that updated the branch dropped the line explaining their placement
+
+### 2026-12-17
+
+- **PR #1382**: docs: explain guard installation and Loom dispatcher selection
+- **Issue #1381** (closed): SKILL.md still claims the guard hook is wired after install.sh defers (and names two probes, not four)
+- **PR #1380**: fix(release): push release branch and tag atomically in Phase 6
+- **Issue #1379** (closed): release: Phase 6 masks a rejected branch push when the tag push succeeds
+
+### 2026-12-16
+
+- **PR #1374**: docs: restore canonical forge titles in six WORK_LOG records
+- **Issue #1373** (closed): Restore canonical titles in six WORK_LOG records
+- **PR #1364**: fix: spell the pin-list file names the same way in every diagnostic
+- **Issue #1289** (closed): Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source
+- **PR #1335**: fix(guard): close assignment, array, and brace write-scan gaps
+- **Issue #1034** (closed): guard: three allow shapes on the bash guard (glued redirect on an assignment word, array assignment prefix, brace in operand position) (worktree confinement)
+- **PR #1348**: fix: refuse resync when Claude metadata is unreadable or invalid
+- **Issue #1345** (closed): Resync widens a filtered install when the Claude metadata cannot be read
+- **PR #1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open
+- **Issue #1304** (closed): guard: an escaped quote inside $'…' leaves the quote state open, so every later write idiom is invisible (worktree confinement)
+- **PR #1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241)
+- **Issue #1241** (closed): [title redacted]
+
+### 2026-12-14
+
+- **Issue #1125** (closed): Guard handling of spaces in braced parameter expansions (closed as not planned)
+- **PR #1202**: fix: name the real pin-list file in install and uninstall diagnostics
+- **Issue #1150** (closed): Pin-list diagnostics name .claude/skills/repo/resync-ignore even when the pin came from .repo/resync-ignore
+
+### 2026-12-13
+
+- **Issue #1352** (closed): Claude-runtime steps do nothing here: .claude/commands/loom is gitignored and missing on most hosts
+- **PR #1353**: fix: track .claude/commands/loom so Claude-runtime Loom steps can run here
+- **Issue #1359** (closed): Scratch allocation still unchecked in 30 further shell test suites
+- **PR #1360**: test: share checked scratch allocator across 33 shell test suites
+- **Issue #1355** (closed): Stop shell lint suites before cleanup when scratch allocation fails
+- **PR #1358**: test: check mktemp allocation before trap in shell test suites
+- **PR #1346**: fix(guard): strip outer trailing comments after nested syntax and fail closed on ambiguity
+- **Issue #1189** (closed): guard: enforce worktree confinement when trailing comment parsing is ambiguous
+- **Issue #911** (closed): Vendored guard copies still resolve the main-checkout root through a CDPATH-sensitive cd (re-vendor after #907)
+- **Issue #1325** (closed): Port checkout-root resolution fix into the pinned Loom guard
+- **PR #1344**: fix: clear CDPATH in pinned generic guard root lookups
+- **Issue #1349** (closed): followups & update-tools: fall back to Loom's tracked loom_source_remote URL when .loom/loom-source-path is stale
+- **PR #1351**: fix: resolve Loom's GitHub remote when its local clone is missing
+
+### 2026-12-12
+
+- **Issue #1251** (closed): guard: Bash 3.2 heredoc masking at a command-substitution boundary
+- **Issue #985** (closed): guard: force-op scan does not see git inside compound commands (case arms, loops, subshells, function bodies, command substitutions)
+- **Issue #1324** (closed): Refresh generated .loom surfaces from Loom v0.20.108
+- **PR #1329**: chore: refresh generated .loom surfaces from Loom v0.20.108
+- **PR #1322**: fix(guard): track relative writes by shell execution directory
+- **PR #1338**: test: clear CDPATH in BASH_SOURCE lookups and widen dirname lint
+- **Issue #1302** (closed): Fix CDPATH-sensitive BASH_SOURCE lookups in the shell test runner and suites
+- **Issue #1096** (closed): Port the worktree write-target limit and scan checks from #1066 to the vendored guard
+- **Issue #1054** (closed): Guard relative writes using the parent directory after subshells and the caller directory for functions
+
+### 2026-12-11
+
+- **PR #1332**: fix: repoint builder.md probe protocol link at the canonical skill
+- **Issue #1330** (closed): Dangling link: pinned .loom/roles/builder.md points at probe-protocol.md, removed by the v0.20.108 resync
+- **Issue #1280** (closed): CHANGELOG 0.29.7 entry says 39 new guard test cases; the diff adds 35 (#1241 / PR #1255)
+- **Issue #1175** (closed): Guard test coverage and reliability
+- **PR #1326**: test: scan standalone guard awk fragments for apostrophes
+- **Issue #1276** (closed): Guard test coverage and reliability
+- **PR #1323**: test: cover run.sh gd4 aggregation of guard suite pass, fail, and skip counts
+- **PR #1265**: fix(tests): show the guard suite's skipped count in the run.sh breakdown row
+- **Issue #1307** (closed): Shell guard parsing and enforcement
+- **PR #1320**: test: isolate guard suites from inherited CDPATH
+- **Issue #1316** (closed): tests: pin the inline gates in commands/repo/{followups,links}.md so the guide splice cannot hide a move
+- **PR #1318**: test: pin inline followups and links rules to their commands
+- **Issue #1309** (closed): Limit fixtures exclusions to directories below each shell lint scan root
+- **PR #1317**: test: prune fixtures/ below the scan root in the shell-lint suites
+- **Issue #1300** (closed): 65 test suites still resolve SCRIPT_DIR through a CDPATH-sensitive cd
+- **PR #1308**: test: clear CDPATH in suite SCRIPT_DIR lookups and lint the idiom
+- **Issue #1311** (closed): Guard performance and parser limits
+- **PR #1313**: test(guard): check the write scanner's awk argument headroom
+- **Issue #1230** (closed): skills: three generated per-verb Codex skills still exceed Antigravity's 24,000-byte preload cap (update-tools, followups, links)
+- **PR #1315**: refactor(skills): split followups and links under the 24KB skill cap
+- **Issue #1243** (closed): Shell guard parsing and enforcement
+
+### 2026-12-10
+
+- **Issue #1294** (closed): Shell guard parsing and enforcement
+- **Issue #1145** (closed): refactor(skills): split oversized Batch B Repo Skills <20KB and add Antigravity MCP/merge checks
+- **PR #1153**: refactor(skills): split Batch B skills <20KB and protect agy MCP dirs
+- **Issue #1127** (closed): Shell guard parsing and enforcement
+- **Issue #1090** (closed): Shell guard parsing and enforcement
+- **Issue #1291** (closed): Make the installer CDPATH regression suite runnable by bare relative path
+- **PR #1301**: test: clear CDPATH in the installer CDPATH suite's SCRIPT_DIR lookup
+- **Issue #1231** (closed): CHANGELOG: a PR-side bump that predates main's new ## Unreleased entries leaves them documented one release late
+- **Issue #1167** (closed): Guard test coverage and reliability
+- **Issue #1120** (closed): Shell guard parsing and enforcement
+- **Issue #1109** (closed): Shell guard parsing and enforcement
+- **Issue #1108** (closed): Shell guard parsing and enforcement
+- **Issue #1126** (closed): Shell guard parsing and enforcement
+- **Issue #1256** (closed): Shell guard parsing and enforcement
+- **Issue #1186** (closed): Shell guard parsing and enforcement
+- **Issue #1168** (closed): Shell guard parsing and enforcement
+- **Issue #1076** (closed): Shell guard parsing and enforcement
+- **Issue #1045** (closed): Shell guard parsing and enforcement
+- **Issue #1021** (closed): Shell guard parsing and enforcement
+- **Issue #1015** (closed): Shell guard parsing and enforcement
+- **Issue #977** (closed): Guard performance and parser limits
+- **Issue #966** (closed): Shell guard parsing and enforcement
+- **Issue #956** (closed): Shell guard parsing and enforcement
+- **Issue #926** (closed): Make install.sh, uninstall.sh, resync-installed.sh and version.sh immune to an exported CDPATH
+- **PR #929**: fix(installer): clear CDPATH before resolving relative paths
+- **Issue #1099** (closed): Shell guard parsing and enforcement
+- **Issue #1080** (closed): Shell guard parsing and enforcement
+- **Issue #1298** (closed): Shell guard parsing and enforcement
+- **Issue #1266** (closed): Guard performance and parser limits
+- **Issue #1219** (closed): Shell guard parsing and enforcement
+- **Issue #986** (closed): Shell guard parsing and enforcement
+- **Issue #1069** (closed): Shell guard parsing and enforcement
+- **Issue #1244** (closed): Shell guard parsing and enforcement
+- **Issue #963** (closed): Shell guard parsing and enforcement
+- **Issue #1183** (closed): Shell guard parsing and enforcement
+- **Issue #1218** (closed): Shell guard parsing and enforcement
+- **Issue #947** (closed): Shell guard parsing and enforcement
+- **Issue #893** (closed): Shell guard parsing and enforcement
+- **Issue #959** (closed): Shell guard parsing and enforcement
+- **Issue #935** (closed): Shell guard parsing and enforcement
+- **Issue #1156** (closed): Shell guard parsing and enforcement
+- **Issue #1057** (closed): Shell guard parsing and enforcement
+- **Issue #1056** (closed): Exercise the parser budget in the closed-substitution control
+- **Issue #1058** (closed): Shell guard parsing and enforcement
+- **Issue #1149** (closed): Shell guard parsing and enforcement
+- **Issue #1188** (closed): Shell guard parsing and enforcement
+- **Issue #1213** (closed): Shell guard parsing and enforcement
+- **Issue #1270** (closed): Shell guard parsing and enforcement
+- **Issue #1273** (closed): Shell guard parsing and enforcement
+- **Issue #1272** (closed): Shell guard parsing and enforcement
+- **Issue #1239** (closed): Shell guard parsing and enforcement
+- **Issue #1226** (closed): Shell guard parsing and enforcement
+- **Issue #1225** (closed): Shell guard parsing and enforcement
+- **Issue #1217** (closed): Shell guard parsing and enforcement
+- **Issue #1182** (closed): Shell guard parsing and enforcement
+- **Issue #1179** (closed): Shell guard parsing and enforcement
+- **Issue #1169** (closed): Shell guard parsing and enforcement
+- **Issue #1118** (closed): Shell guard parsing and enforcement
+- **Issue #1114** (closed): Shell guard parsing and enforcement
+- **Issue #1103** (closed): Shell guard parsing and enforcement
+- **Issue #1094** (closed): Shell guard parsing and enforcement
+- **Issue #1088** (closed): Shell guard parsing and enforcement
+- **Issue #1078** (closed): Shell guard parsing and enforcement
+- **Issue #1064** (closed): Shell guard parsing and enforcement
+- **Issue #1059** (closed): Guard test coverage and reliability
+- **Issue #1049** (closed): Shell guard parsing and enforcement
+- **Issue #1043** (closed): Shell guard parsing and enforcement
+- **Issue #1040** (closed): Shell guard parsing and enforcement
+- **Issue #1038** (closed): Shell guard parsing and enforcement
+- **Issue #1025** (closed): Shell guard parsing and enforcement
+- **Issue #1283** (closed): Guard performance and parser limits
+- **Issue #1012** (closed): Shell guard parsing and enforcement
+- **PR #1287**: ci: rename the 100 KB guard timing step to say 20 seconds
+- **Issue #1009** (closed): Shell guard parsing and enforcement
+- **Issue #1005** (closed): Shell guard parsing and enforcement
+- **Issue #1002** (closed): Shell guard parsing and enforcement
+- **Issue #991** (closed): Shell guard parsing and enforcement
+- **Issue #990** (closed): Shell guard parsing and enforcement
+- **Issue #988** (closed): Shell guard parsing and enforcement
+- **Issue #982** (closed): Shell guard parsing and enforcement
+- **Issue #968** (closed): Shell guard parsing and enforcement
+- **Issue #955** (closed): Shell guard parsing and enforcement
+- **Issue #953** (closed): Shell guard parsing and enforcement
+- **Issue #946** (closed): Shell guard parsing and enforcement
+- **Issue #945** (closed): Shell guard parsing and enforcement
+- **Issue #943** (closed): Shell guard parsing and enforcement
+- **Issue #942** (closed): Shell guard parsing and enforcement
+- **Issue #941** (closed): Shell guard parsing and enforcement
+- **Issue #936** (closed): Shell guard parsing and enforcement
+- **Issue #916** (closed): Shell guard parsing and enforcement
+- **Issue #1203** (closed): resync-installed.sh pin report says "repo-owned via .claude/skills/repo/resync-ignore" regardless of which pin list held the pin
+- **PR #1249**: fix: resync-installed.sh names the real pin list(s); too-old-clone guard covers .repo/resync-ignore
+- **Issue #1281** (closed): Guard test coverage and reliability
+- **PR #1284**: test: raise the 100 KB primary-checkout guard timing cap to 20s
+- **Issue #1137** (closed): Shell guard parsing and enforcement
+- **PR #1206**: fix(guard): read a cd into a directory without the search permission as a failed cd
+- **PR #1286**: docs: declare the one-release changelog offset after a PR-side bump expected
+- **Issue #1279** (closed): Guard test coverage and reliability
+- **PR #1285**: test: guard suites against quiet-grep pipes under pipefail
+- **Issue #1261** (closed): test flake: test-branches-loss-check.sh 'its tag carries the PR number and merge date' false FAIL from SIGPIPE in classify() arm 3
+- **PR #1262**: fix(test): here-string for cherry '+' check in loss-check suite (SIGPIPE flake)
+- **Issue #973** (closed): Shell guard parsing and enforcement
+- **Issue #1271** (closed): test flake class: four live `printf | grep -q` sites remain under pipefail (repo#466 class), two of which fail as false PASS
+- **PR #1278**: test: remove eight '| grep -q' pipes under pipefail (repo#466 class)
+- **Issue #1245** (closed): Shell guard parsing and enforcement
+- **PR #1259**: docs: name .repo/config.json as the first guards config home
+
+### 2026-12-09
+
+- **Issue #1234** (closed): Shell guard parsing and enforcement
+- **PR #1254**: fix(guard): mask a case-wrapped --body heredoc body
+- **Issue #989** (closed): Shell guard parsing and enforcement
+- **Issue #1084** (closed): Shell guard parsing and enforcement
+- **Issue #1275** (closed): Shell guard parsing and enforcement
+- **Issue #1124** (closed): guard: #1021's shell-segment gate false-denies a prescribed gh pr comment --body heredoc whose body line starts with a shell word
+- **Issue #1170** (closed): guard: an assembled flag still hides from the text scans in a quoted operand, behind a wrapper, in git -C/reset, and from the rm protected-path tier (#1038 follow-up)
+- **PR #1257**: test: assert_ask_reason_lacks fails on a malformed ERE (#1228)
+- **Issue #1228** (closed): guard test helpers: assert_ask_reason_lacks passes vacuously on a malformed ERE (grep exits 2, the ! inverts it)
+- **PR #1200**: test(guard): pin the escaped-separator false deny in the write scan
+- **Issue #1152** (closed): guard: a backslash-escaped separator is read as a command boundary at depth 0, so a no-write echo into the primary checkout denies (payload spelling allows)
+- **Issue #1258** (closed): guard-destructive: dq_close() is quadratic on many unbalanced ${ spans in a data-sink argument (0.30s -> 14.2s at 14KB)
+- **PR #1252**: fix(guard): open an ANSI-C span only after a free dollar in the heredoc reader
+- **Issue #1224** (closed): guard: the heredoc reader opens an ANSI-C span after $$, so X=$$'a\'b' <<3 masks a real write into the main checkout (worktree confinement)
+- **PR #1229**: test: pipe-free, self-diagnosing reason assertions in guard monolith
+- **Issue #1198** (closed): test flake class: test-guard-destructive.sh keeps its own pipefail-exposed echo | grep -q reason assertions (same shape as #1178)
+- **PR #1185**: test(repo): fix SIGPIPE false FAIL in work-log self-loop test
+- **Issue #1235** (closed): guard: the PCM lexer's own mask_ws() still splits a word at whitespace inside a braced parameter expansion (#1125 fixed only the shared copy)
+- **PR #1142**: fix(guard): count sed -i's empty operand as the script, not only the BSD suffix
+- **PR #1147**: test: add nl: (real-newline) rows to guard equivalence for --body heredocs
+- **Issue #1238** (closed): A VERSION-bumping PR does not sweep pending `## Unreleased` entries into the release heading it cuts
+
+### 2026-12-08
+
+- **PR #1180**: docs: document how to recover a VERSION bump that main consumed
+- **Issue #1107** (closed): Vendored loom 'never hand-bump VERSION' guidance contradicts this repo's required PR-side bump
+
+- **PR #1222**: docs(readme): add 2AM Logic Rig sibling table and update 2AMLogic links
+- **Issue #1178** (closed): test flake: 'export PIPESTATUS cannot supply a directory' fails in test-guard-destructive-force-scope.sh with the asserted verdict in hand
+- **PR #1199**: test: pipe-free, self-diagnosing reason-match assertions in the guard harness
+- **PR #1196**: fix(guard): see an output redirection split by a line continuation in the write scan
+- **Issue #1135** (closed): Document recovery for GitHub Actions startup failures before jobs are created
+- **PR #1146**: docs: add runbook for Actions runs that fail before creating jobs
+- **Issue #1193** (closed): guard: when the closer of a non-arithmetic (( ends its line, bash run from a script file drops the first word of the next line it reads, so `echo cp … <primary>/x` runs the copy (found while fixing #1129)
+- **Issue #1074** (closed): guard: write-confinement allows `cd <worktree> -L; touch x` from outside the worktree (trailing cd option skipped)
+- **PR #1082**: fix(guard): read no cd option after the directory operand
+- **Issue #1023** (closed): guard: digit-delimited and other unrecognized heredoc openers hide the write after the body from worktree confinement (heredoc_delim_at)
+- **PR #1083**: fix(guard): read whole-word heredoc delimiters in the write guard
+- **Issue #880** (closed): Linked install mode: reference implementation (install.sh --host / --link)
+- **PR #884**: feat: add linked install mode (install.sh --host / --link) per INSTALLER-CONTRACT L1-L8
+- **Issue #1075** (closed): guard: quoted command word containing whitespace inverts quote parity in strip_datasink_literals (worktree confinement)
+- **PR #1104**: fix(guard): read the whole shell word before classifying a data sink
+- **Issue #1072** (closed): guard: primary-checkout mutation allows `cd <missing-dir>; git commit` (a failed cd leaves the shell in the primary checkout, the scan adopts the missing directory and drops the record)
+- **PR #1100**: fix(guard): deny primary-checkout mutations after a cd to a directory that is not there
+- **Issue #1163** (closed): guard: a literal 0x02 (STX) in a write target is reported as a space, so the denial names a file that does not exist (SPMASK not escaped)
+- **Issue #1141** (closed): check-main-clean.sh exits 3 on a registered .loom-wt-<n> worktree in the primary checkout; --quarantine then moves stray files yet still fails
+- **PR #1159**: fix: ignore Git-registered linked worktrees in check-main-clean.sh
+- **Issue #1157** (closed): Find what creates .loom-wt-<n> worktrees in the primary checkout root (follow-up to #1141)
+
+### 2026-12-07
+
+- **Issue #906** (closed): Two guard test suites fail on a clean checkout of main when run locally on macOS
+- **PR #910**: test: isolate guard suites from HOME, git config and worktree state
+- **Issue #971** (closed): install: preserve literal dollar signs when migrating absolute SessionStart hook paths
+- **PR #1029**: fix(install): rewrite absolute SessionStart paths to variable form
+- **Issue #1140** (closed): Closed as not planned after reviewing the missing CI-run signal.
+- **Issue #1138** (closed): Closed as not planned after reviewing PR lease reattachment.
+- **Issue #1132** (closed): Closed as not planned after reviewing the Git version required by the merge-attribution tests.
+- **Issue #1093** (closed): Closed as not planned after reviewing arithmetic expansion handling in the guard.
+- **Issue #1091** (closed): Resolved incorrect scope and collision handling in the installed-surface version-bump checks.
+- **PR #1105**: fix: scope a commit's no-surface-change marker to the paths that commit changes
+- **Issue #1131** (closed): Closed as not planned after reviewing duplicate PreToolUse entries.
+- **Issue #769** (closed): Restored version headings in the changelog.
+- **PR #1130**: Parallelize the test runner and shard macOS CI.
+- **PR #1121**: Pin the optional Rust guard engine to `loom-guard` 0.1.1.
+- **PR #1117**: Add opt-in Rust and shadow guard modes and the installer flag.
+- **PR #1102**: Deny write targets rooted at a backtick substitution.
+- **Issue #1087** (closed): Resolve the guard's backtick-substitution write-target gap.
+
+### 2026-12-06
+
+- **PR #984**: docs: re-observe loom's installer-contract cells at a819d3f
+- **Issue #917** (closed): Fixed guard handling for tee commands with heredocs.
+- **PR #1067**: Record the Loom C9 runtime-log observation.
+- **Issue #816** (closed): Re-observe Loom's installer-contract cells.
+- **PR #1068**: Report failed scratch allocations in guard test fixtures.
+- **Issue #1027** (closed): Improve diagnostics for guard test fixture allocation failures.
+- **PR #1010**: Select the system Git in plain-fetch force-scope test fixtures.
+- **Issue #978** (closed): Isolate plain-fetch fixtures from the active Git binary.
+- **PR #937**: Preserve write targets adjacent to input redirections.
+- **Issue #932** (closed): Preserve write targets adjacent to input redirections.
+- **PR #924**: Support stdin comment writers and apostrophes in comment bodies.
+- **Issue #921** (closed): Allow supported comment writers in the primary-checkout guard.
+
+- **Issue #1001** (closed): Closed as not planned after Bash argument checks showed the reported command did not write to the named destination.
+- **PR #770**: Backfill CHANGELOG version headings, generate a dated heading on version bumps, and check the current heading in CI.
+- **Issue #908** (closed): Verified the #910 guard-suite fix on macOS with a temporary home directory and the dispatched session’s Git settings.
+- **Issue #676** (closed): Verified that Codex CLI discovers and invokes the installed per-command Repo skills.
+- **Issue #914** (closed): Recorded unattended confirmation behavior and the operator’s decision on AWS IAM deletion.
+- **PR #919**: Require confirmation for AWS IAM deletion.
+- **Issue #773** (closed): Recent Champion merges resolved the concern that workers could no longer merge PRs.
+- **Issue #944** (closed): Check commands inside process substitutions for worktree confinement
+- **PR #951**: fix(guard): judge process substitution inner commands as segments
+
+### 2026-12-05
+
+- **PR #931**: fix(guard): exclude heredoc/here-string operators from write targets
+- **Issue #927** (closed): Refresh docs/ROADMAP.md: /repo:remote removal shipped (PR #766), 23 commands, guard port, linked install in flight
+- **PR #928**: docs: refresh ROADMAP to main @ e4c83b5 (VERSION 0.27.11)
+- **Issue #922** (closed): .loom/account-ranking.codex (loom-daemon state) is not gitignored, so check-main-clean.sh reports the main checkout as dirty (exit 3)
+- **PR #925**: chore: ignore .loom/account-ranking.* daemon state
+- **Issue #909** (closed): guard: #9885 worktree recovery asks when GIT_CONFIG_COUNT is exported, as every dispatched session does
+- **PR #920**: fix(guard): key-screen GIT_CONFIG env pairs in the plain-fetch proof
+- **Issue #907** (closed): Resolve the primary checkout consistently when CDPATH is inherited
+- **PR #912**: fix(guard): empty CDPATH when resolving the main-checkout root
+- **PR #900**: feat(guard): port primary-checkout mutation guard and behavioural suite
+
 ### 2026-12-03
 
 - **PR #887**: fix(guard): resolve proven managed-worktree paths in force-operation checks
@@ -225,126 +535,3 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **PR #686**: docs(update-tools): use Loom's recognized resync commit subject for Loom updates
 - **Issue #683** (closed): update-tools: the Loom commit subject it prescribes isn't recognized by Loom's resync guard, so later resyncs block pristine files
 
-### 2026-10-19
-- **PR #690**: fix(guard): inert git-search and jq string args no longer trip DELETE-without-WHERE (#688)
-- **PR #682**: docs: add remote-exec provenance requirement/owner/gap map
-- **Issue #688** (closed): Guard: DELETE-without-WHERE scan denies inert git-search and jq string arguments
-
-### 2026-10-18
-- **PR #687**: chore(loom): resync vendored Loom to v0.19.1180
-
-### 2026-10-16
-- **PR #667**: fix(install): rewrite a symlinked CLAUDE.md through the link, not over it
-
-### 2026-10-15
-- **PR #671**: feat: tag and release each VERSION bump on main, record tag in install metadata
-- **Issue #669** (closed): VERSION has moved to 0.24.x but there are no tags or releases since v0.16.1
-- **PR #665**: repo-remote: REPO_REMOTE_NAME overrides the box name
-- **Issue #664** (closed): repo-remote: allow overriding the box NAME (REPO_REMOTE_NAME / --name) so one checkout can drive a second dedicated box (e.g. a fit box separate from the build/test box)
-
-### 2026-10-14
-- **PR #662**: chore: bump version to 0.24.0 for Dependabot default flip (#654)
-- **PR #661**: docs: Dependabot-first commands and docs flip (#656)
-- **PR #660**: feat(org-policy): Renovate only behind explicit opt-in (#655)
-- **Issue #656** (closed): Dependabot default 4/5: commands and docs flip to Dependabot-first (#638)
-- **Issue #655** (closed): Dependabot default 3/5: repo-org-policy.py stops publishing Renovate by default (#638)
-- **Issue #654** (closed): Dependabot default 5/5: VERSION bump for provider default flip (#638)
-- **Issue #636** (closed): /repo:deps: Renovate setup must end active — detect Mend Silent mode (no Dependency Dashboard) and request mode=full
-- **Issue #622** (closed): Finish Dependabot→Renovate migration: disable Dependabot PR generation
-- **PR #658**: Dependabot default 2/5: Dependabot validator + CI job (#638)
-- **PR #657**: Dependabot default 1/5: policy model (provider=dependabot, cooldown) (#638)
-- **Issue #653** (closed): Dependabot default 2/5: Dependabot validator + CI job (#638)
-- **Issue #652** (closed): Dependabot default 1/5: policy model (provider=dependabot, cooldown) (#638)
-
-### 2026-10-13
-- **Issue #140** (closed): README: embed the fleet burndown chart (one line)
-- **PR #651**: fix(guard): anchor scratch-clone exemption family on CLAUDE_PROJECT_DIR (#635)
-- **PR #650**: Dependabot: render dependabot.yml from the org policy
-- **PR #648**: Remove Renovate config: Dependabot takes over
-- **PR #647**: Dependabot: render dependabot.yml from the org policy
-- **PR #646**: policy: the rjwalters account moves to Dependabot
-- **PR #645**: fix(guard): qualified and +refspec force pushes to the protected branch (#634)
-- **PR #644**: fix(org-policy): no Renovate App line after a dependabot apply (2AMLogic/2am#4351)
-- **PR #643**: fix(guard): look through command/env/nohup wrappers for force ops (#633)
-- **PR #642**: feat(org-policy): provider dependabot (2AMLogic/2am#4351)
-- **PR #641**: feat(repo-remote): stable name, alias cleanup on terminate, prune (#628)
-- **PR #640**: fix(guard): judge force-op reset by the --work-tree it rewrites (#632)
-- **PR #639**: fix(guard): treat zsh directory-stack cd (+N/-N, ~+/~-) as unknown cwd (#626)
-- **PR #631**: fix(guard): cd to a missing directory leaves the cwd unknown (#625)
-- **PR #630**: repo-remote: require a per-user GitHub App token (device flow) for attach (#627)
-- **PR #615**: guard: decode quoted force-op words and model --git-dir/--work-tree (#612)
-- **Issue #635** (closed): guard: the scratch-clone exemption allows a force op aimed at the main checkout from an unrelated clone
-- **Issue #634** (closed): guard: qualified or +refspec force pushes to the protected branch (HEAD:refs/heads/<branch>) are not recognized
-- **Issue #633** (closed): guard: force ops behind command/env/nohup wrappers (command git reset --hard) are not parsed
-- **Issue #632** (closed): guard: git --work-tree <main> from a worktree rewrites the protected checkout and is allowed
-- **Issue #628** (closed): repo-remote: make it reliable & declarative — GC stale ssh-config aliases, consistent host naming, additive SG, sourced creds
-- **Issue #627** (closed): repo:remote: require a per-user GitHub App user access token (device flow) for VM sessions
-- **Issue #626** (closed): guard: zsh cd +N / -N (directory stack) and pushd/popd are misread as relative paths
-- **Issue #625** (closed): guard: a ;-chained write after a cd to a missing directory lands in the protected checkout
-- **Issue #612** (closed): guard: quoted git subcommand/flags and --git-dir/--work-tree hide force ops from parse_force_ops
-- **PR #611**: guard: cwd trackers see a cd behind a leading redirection and cd options (#604)
-- **Issue #604** (closed): guard: cwd trackers miss a cd behind a leading redirection (>/dev/null cd X) and cd options (cd -P/-- X)
-
-### 2026-10-12
-- **PR #621**: chore(deps): adopt Renovate via the rjwalters/.github preset
-- **PR #620**: fix(repo-remote): per-caller SSH ingress marker so one host can't revoke another's rule (loom#11616)
-- **PR #560**: feat(install): persisted --no-guard opt-out for destructive guard hook
-- **Issue #557** (closed): install.sh: per-repo opt-out so a reinstall does not re-wire the guard-destructive PreToolUse hook
-- **PR #624**: org-policy check-app: report Renovate on personal accounts from activity evidence
-- **Issue #623** (closed): org-policy check-app: report Renovate installation from behavioral evidence on personal accounts instead of a bare UNKNOWN
-- **Issue #579** (closed): Guard: upstream Loom's vendored-only guard functions so Loom can re-vendor in full and pick up the tmpfs refusal
-- **PR #618**: repo-remote: opt-in AWS Spot launch via REPO_REMOTE_MARKET (#616)
-- **Issue #616** (closed): repo-remote: optional Spot launch (one-time, terminate on interruption/shutdown)
-
-### 2026-10-11
-- **PR #614**: guard: resolve git -C paths with whitespace for force ops (#608)
-- **Issue #608** (closed): guard: git -C with a whitespace path fails open for force ops under forceScope: protected
-- **PR #610**: guard: cwd trackers follow control flow conservatively (#601)
-- **Issue #601** (closed): guard: cwd trackers ignore control flow (short-circuit cd, pushd, eval, functions, case arms)
-
-### 2026-10-10
-- **PR #606**: guard: force-op scratch exemption knows the whole repository family (#602)
-- **Issue #602** (closed): guard: force-op scratch exemption treats the main checkout as outside known roots from a worktree cwd
-- **PR #607**: policies: 2AMLogic preset turns the Dependency Dashboard off
-- **PR #605**: policies: add the 2AMLogic organization override
-- **PR #603**: fix(guard): recognise disguised cd spellings in the cwd trackers (#600)
-- **Issue #600** (closed): guard: cwd tracker misses quoted/escaped cd spellings (c''d, c\d, "c"d, ${C:-c}d)
-- **PR #599**: guard: same-command mktemp /tmp template is proven /tmp-rooted for write-confinement (#597)
-- **Issue #597** (closed): Write-confinement: treat same-command NAME=$(mktemp -d /tmp/<prefix>.XXXX) as proven /tmp-rooted
-
-### 2026-10-09
-- **Issue #159** (closed): T1 item 11: declare ties[] in the array supply spec, re-run klt erc, and cite the ERC and LVS reports together
-- **PR #595**: Guard: reconcile Loom environment, service, stash and index rules (#585)
-- **Issue #585** (closed): Guard: reconcile Loom environment service stash and index rules
-- **PR #594**: guard: port Loom read-only fast path pipelines, reserved extras, tiered config (#584)
-- **Issue #584** (closed): Guard: reconcile Loom read-only fast path and configuration precedence
-
-### 2026-10-08
-- **Issue #150** (closed): Guard-decision review: rm-scope-unresolved-var never got its own #3898 review, propose keep-flagged
-- **PR #592**: Guard: reconcile Loom write confinement and managed worktree rules (#582)
-- **PR #591**: Guard: port cargo clean scope while preserving tmpfs target-dir resolution
-- **Issue #583** (closed): Guard: port cargo clean scope while preserving tmpfs target-dir resolution
-- **Issue #582** (closed): Guard: reconcile Loom write confinement and managed worktree rules
-- **PR #588**: Guard: port rm-scope session scratch and same-command resolution (#581)
-- **PR #587**: Guard: port Loom --search/jq --arg masking and gh body @path denies (#580)
-- **Issue #581** (closed): Guard: reconcile Loom rm scope and session scratch allowances
-- **Issue #580** (closed): Guard: port Loom literal masking and gh body-file misuse checks
-
-### 2026-10-07
-- **PR #576**: fix(optimize-ci): cache false positives for version keys and shared matrix caches
-- **Issue #574** (closed): optimize-ci: false positives for version-keyed caches and matrix legs that share one cache
-- **PR #575**: optimize-ci: per-workflow run sampling with true totals and job spread
-- **Issue #573** (closed): optimize-ci: default run sample is far too small on busy repos, and bursty workflow_run workflows crowd it out
-- **PR #571**: feat(remote): per-session GitHub credentials via repo-remote attach (#565)
-- **PR #569**: optimize-ci: cover push-only default-branch workflows; measure overlap and heavy main suites
-- **Issue #566** (closed): optimize-ci: cover push-only default-branch workflows, and measure default-branch overlap and scheduled batching of heavy main suites
-- **PR #567**: feat(remote): optional SSM Session Manager transport for AWS
-- **Issue #564** (closed): repo-remote: optional SSM Session Manager transport (instance profile at launch, no inbound :22)
-### 2026-10-06
-- **PR #563**: fix(repo-remote): pin IMDSv2 hop-limit-1 metadata options on AWS launch
-- **Issue #562** (closed): repo-remote: pass --metadata-options HttpTokens=required,HttpPutResponseHopLimit=1 on run-instances (launches IMDSv1 / hop 2 today)
-### 2026-10-05
-- **PR #561**: feat: launch AWS root volume as gp3 and warn on gp2 roots at reuse
-- **PR #558**: followups: attribute filed issues with a requested-by marker (#556)
-- **Issue #559** (closed): repo-remote (AWS): root volume launches as gp2 (default) — burst credits drain under sustained builds/tests and the box crawls; launch gp3 and expose REPO_REMOTE_VOLUME_TYPE/IOPS/THROUGHPUT
-- **Issue #556** (closed): /repo:followups: write a <!-- loom:requested-by login=… via=… --> marker naming who asked

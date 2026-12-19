@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 CONTRACT="$REPO_ROOT/INSTALLER-CONTRACT.md"
 
@@ -42,7 +42,7 @@ if [[ ! -f "$CONTRACT" ]]; then
     exit 1
 fi
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 FAKE_HOME="$SCRATCH/home"
 mkdir -p "$FAKE_HOME"
@@ -553,7 +553,7 @@ for id in C1 C2 C3 C4 C5 C6 C7 C8 C9 C10; do
     assert_contains "the contract has a section for $id" "$CT" "### $id"
 done
 assert_contains "every requirement publishes a spot-check" "$CT" "Spot-check:"
-assert_contains "the table's freshness is stamped" "$CT" "observed 2026-08-06"
+assert_contains "the table's freshness is stamped" "$CT" "observed 2026-12-06"
 assert_contains "the contract explains how the repo column stays honest" \
     "$CT" "test-installer-contract.sh"
 

@@ -4,7 +4,17 @@
 
 Repo is a collection of skills for keeping any git repository healthy and productive — auditing hygiene, tidying clutter, and preparing releases. Skills install into a target repository (the consumer repo) and are invoked from Claude Code as `/repo:<command>`, or from Codex CLI as the `repo` skill (see [Codex packaging](#codex-packaging-agentsskillsrepo)).
 
-**Sibling projects:** [Loom](https://github.com/rjwalters/loom) orchestrates AI development workers around a forge. [Anvil](https://github.com/rjwalters/anvil) orchestrates long-form artifact creation. Repo is the toolbox both of them assume: generic repository hygiene and environment skills that work in any repo. All three can be installed side by side.
+### The 2AM Logic Rig
+
+Five composable tools for agent-driven software and hardware engineering — **[2amlogic.com/rig](https://2amlogic.com/rig)**. All five install side by side in the same repository.
+
+| Tool | Role |
+| :--- | :--- |
+| **[`loom`](https://github.com/2AMLogic/loom)** | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
+| **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
+| **[`squad`](https://github.com/2AMLogic/squad)** | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 58 rules) |
+| **[`repo`](https://github.com/2AMLogic/repo)** *(this repo)* | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
 
 ## Skills
 
@@ -44,13 +54,15 @@ Hygiene skills **apply their safe, reversible fixes by default** and report each
 
 ## Destructive-command protection
 
-Installing Repo Skills also wires a **PreToolUse safety hook** (`guard-destructive.sh`) into the target repo's `.claude/settings.json`. This is the **canonical generic destructive-command guard**. It runs before every agent `Bash` command and **blocks** catastrophic operations (`rm -rf /` or `$HOME` or outside-repo targets, force-push to `main`, fork bombs, piping a download into a shell, `gh repo delete`, cloud/stack/IAM destruction, `DROP TABLE`, `DELETE` without `WHERE`, …) and **asks** for confirmation on risky-but-legitimate ones (force ops, mutating cloud verbs, `kubectl delete`, credential reads). Read-only commands take a zero-fork fast path; scoped deletes like `rm -rf node_modules` are allowed; quote-aware parsing and literal-text redaction keep prose, commit messages, and issue bodies from tripping it.
+Installing Repo Skills also wires a **PreToolUse safety hook** (`guard-destructive.sh`) into the target repo's `.claude/settings.json`. This is the **canonical generic destructive-command guard**. It runs before every agent `Bash` command and **blocks** catastrophic operations (`rm -rf /` or `$HOME` or outside-repo targets, force-push to `main`, fork bombs, piping a download into a shell, `gh repo delete`, S3 bucket and CloudFormation stack deletion, `az … delete`, `gcloud … delete`, `DROP TABLE`, `DELETE` without `WHERE`, …) and **asks** for confirmation on risky-but-legitimate ones (force ops, mutating cloud verbs, AWS IAM deletes, `kubectl delete`, credential reads). An unattended fleet session rejects an unanswered IAM confirmation (#914). Read-only commands take a zero-fork fast path; scoped deletes like `rm -rf node_modules` are allowed; quote-aware parsing and literal-text redaction keep prose, commit messages, and issue bodies from tripping it.
+
+During a Loom agent step, the guard also protects the primary checkout from commits and switches away from the default branch. Use the issue worktree for implementation.
 
 Every category is configurable per repo (`REPO_GUARD_*`/`REPO_*` env vars or `guards.*` config keys, with legacy `LOOM_*` names honored). See [`skills/repo/SKILL.md`](skills/repo/SKILL.md#destructive-command-guard-pretooluse-hook) for the toggle table and resolution order. The owner review that classified the guard's confinement behavior against an external evidence set is recorded in [`docs/guard-confinement-review.md`](docs/guard-confinement-review.md). If the target already has a compatible guard wired (e.g. a pre-consolidation Loom install), the installer defers to it rather than adding a duplicate.
 
 **Deferral by other tooling is conditional, and it now holds.** Loom wires its own `.loom/hooks/guard-destructive.sh`, which is a dispatcher: it execs this canonical guard only when that copy passes **both** a version probe and a capability probe for **Bash-tool write confinement** (grepping for the `worktree-write-confinement` marker). This guard implements that category and emits the marker, so in a Loom-managed repo the dispatcher runs *this* guard rather than Loom's vendored `guard-destructive-generic.sh`.
 
-That was not true before 0.9.0, and the difference mattered: the capability probe is a single marker that switches which guard runs **entirely**, so satisfying it while behind on other categories would have silently downgraded protection. Emitting it was therefore gated on reaching behavioral parity with the vendored copy, verified by comparing both guards' deny/allow decisions over the full pattern surface rather than by counting features. The reconciliation closed a `git stash` gap (`pop`/`drop`/`clear` had **no** coverage here at all) and four checks that scanned the raw command instead of the literal-redacted working copy — which made this guard deny ordinary prose that merely mentioned a destructive statement. One deliberate difference remains: `aws iam delete-role` is a hard **deny** here and an ask in the vendored copy, so a Loom-managed repo gets stricter behavior on IAM deletion after the switch, not weaker.
+That was not true before 0.9.0, and the difference mattered: the capability probe is a single marker that switches which guard runs **entirely**, so satisfying it while behind on other categories would have silently downgraded protection. Emitting it was therefore gated on reaching behavioral parity with the vendored copy, verified by comparing both guards' deny/allow decisions over the full pattern surface rather than by counting features. The reconciliation closed a `git stash` gap (`pop`/`drop`/`clear` had **no** coverage here at all) and four checks that scanned the raw command instead of the literal-redacted working copy — which made this guard deny ordinary prose that merely mentioned a destructive statement. Bare AWS IAM deletes now ask in both copies (#914). This guard still denies `az … delete` and `gcloud … delete` by default. Setting `guards.cloudCli` to `false` opts out of those two denies.
 
 ## Handoff notes at session start
 
@@ -150,6 +162,9 @@ The installer copies the skill files into a target repository's `.claude/` (Clau
 # Skip the destructive-command guard (persisted — see "Opting out of the guard")
 ./install.sh --no-guard ~/projects/my-app
 
+# Also install the Rust guard engine binary (opt-in; see "Rust guard engine")
+./install.sh --guard-engine=rust ~/projects/my-app
+
 # Opt into the shell `claude` wrapper (see "Optional: surface the note to the
 # human too" above) — off by default, edits your shell rc
 ./install.sh --shell-wrapper ~/projects/my-app
@@ -177,6 +192,36 @@ that `PreToolUse` entry and `.claude/skills/repo/hooks/guard-destructive.sh` by
 hand if wanted. **To re-enable**, delete the `"guardHook": "disabled"` line from
 `.claude/skills/repo/install-metadata.json` and re-run `./install.sh <target>`
 without `--no-guard`; the default (coexistence-aware) behavior returns.
+
+### Rust guard engine (opt-in)
+
+The bash guard is being replaced by [`loom-guard`](https://github.com/2AMLogic/loom-guard),
+a Rust guard shared with Loom ([loom#17177](https://github.com/2AMLogic/loom/issues/17177)).
+Until it passes shadow mode, bash stays the default and the authority.
+
+`./install.sh --guard-engine=rust <target>` downloads the `loom-guard` release
+pinned in `lib/guard-engine.sh` for the host (Linux x86_64/arm64, macOS arm64),
+checks it against the sha256 pinned there for that target and against the
+release's `SHA256SUMS`, installs it at
+`.claude/skills/repo/bin/loom-guard` and gitignores it. Installing it changes
+nothing on its own; select it with `REPO_GUARD_ENGINE` or `guards.engine` in
+`.claude/skills/repo/config.json` (copy-mode installs). A linked install has no
+such file, and `guards.engine` in `.repo/config.json` is not yet honored by the
+engine switch's trigger scan (#1182), so `REPO_GUARD_ENGINE` is the selector
+that works there today:
+
+- `rust`: the binary answers each call.
+- `shadow`: the bash guard answers without waiting on the binary; a detached
+  job runs the binary and appends each disagreement to
+  `.claude/skills/repo/logs/guard-shadow.log` as the two verdicts and the
+  command's sha256 (never its text).
+
+The binary gets `REPO_GUARD_BIN_TIMEOUT` seconds (default 2), and must print
+nothing (allow) or decision JSON whose `permissionDecision` is `ask` or `deny`.
+If it is missing, exits non-zero, runs past the limit or prints anything else,
+the bash guard answers and the failure goes to `hook-errors.log`. The flag is
+not persisted: the binary is machine-local, so each clone that wants it runs the
+installer with the flag.
 
 ### Updating an existing install
 
@@ -237,7 +282,7 @@ before there was any way to say "this file is ours".
 The installer is designed to coexist with whatever already lives in the consumer repo (including Anvil and Loom installs):
 
 - `.claude/skills/repo/` — the domain skill file plus install metadata
-- `.claude/skills/repo/hooks/guard-destructive.sh` — the PreToolUse guard hook (colocated under the skill dir; removed with it on uninstall). **Conditional**: skipped entirely when another destructive-command guard is already wired in `.claude/settings.json` (e.g. an existing Loom install) — the same coexistence check the `.claude/settings.json` bullet below describes decides both whether to wire the hook *and* whether to even copy the script, so a deferred install never ships a copy of the ~12,600-line script nothing would run. The decision is recorded in `install-metadata.json`'s `guardHookInstalled` field so `resync-installed.sh` keeps respecting it on every later refresh. Also skipped (along with its `settings.json` entry) under an explicit `--no-guard` opt-out, persisted as `guardHook: "disabled"` — see "Opting out of the guard" above
+- `.claude/skills/repo/hooks/guard-destructive.sh` — the PreToolUse guard hook (colocated under the skill dir; removed with it on uninstall). **Conditional**: skipped entirely when another destructive-command guard is already wired in `.claude/settings.json` (e.g. an existing Loom install) — the same coexistence check the `.claude/settings.json` bullet below describes decides both whether to wire the hook *and* whether to even copy the script, so a deferred install never ships a copy of the script nothing would run. The decision is recorded in `install-metadata.json`'s `guardHookInstalled` field so `resync-installed.sh` keeps respecting it on every later refresh. Also skipped (along with its `settings.json` entry) under an explicit `--no-guard` opt-out, persisted as `guardHook: "disabled"` — see "Opting out of the guard" above
 - `.claude/skills/repo/hooks/session-start-handoff.sh` — the SessionStart handoff-note hook (same colocation, same uninstall behavior)
 - `.claude/skills/repo/scripts/resync-installed.sh` — the consumer-side resync (see "Updating an existing install" above). Same colocation, removed with the skill dir on uninstall
 - `.claude/skills/repo/scripts/repo-scrub-forks.sh` — the `/repo:scrub --forks` fork-network sweep. Same colocation, removed with the skill dir on uninstall
@@ -245,7 +290,7 @@ The installer is designed to coexist with whatever already lives in the consumer
 - `.claude/skills/repo/scripts/repo-org-policy.py` — the `/repo:org-policy` plan/apply engine (writes only through an explicitly applied plan, to the organization's `.github` repo — never to the consumer repo). Same colocation, removed with the skill dir on uninstall
 - `.claude/commands/repo/` — one file per command, namespaced under `repo/` so nothing else is touched
 - `.claude/settings.json` — a single `PreToolUse` → `Bash` hook entry is **merged in** (never wholesale-copied): existing hooks, permissions, and unrelated entries are preserved, re-installs don't duplicate, and if another guard is already wired the installer defers instead. `uninstall.sh` removes only the entry it owns and prunes empty containers
-- `.claude/settings.json` — two `SessionStart` entries (`startup` and `resume`) are merged the same way for the handoff-note hook. A pre-existing `SessionStart` hook from another tool is preserved rather than clobbered, and uninstall removes only the two entries it owns
+- `.claude/settings.json` — two `SessionStart` entries (`startup` and `resume`) are merged the same way for the handoff-note hook. A pre-existing `SessionStart` hook from another tool is preserved rather than clobbered, and uninstall removes only the two entries it owns. On reinstall, an entry of ours that spells the script with its absolute path is rewritten to the `"${CLAUDE_PROJECT_DIR}/…"` form, which survives a checkout name containing `$` or a space
 - `.agents/skills/repo/` — the Codex skill: `SKILL.md` (the `$repo` router) and its own `install-metadata.json`; the per-command skills are the sibling `.agents/skills/repo-<verb>/` directories. Written by default, skipped with `--no-codex`; only this directory and the per-command `repo-<verb>` skills below are touched, never a sibling skill under the shared `.agents/skills/` namespace, and never a same-named skill this installer did not write. See "Codex packaging" above
 - `.agents/skills/repo-<verb>/SKILL.md` — one Codex skill per selected command (`$repo-<verb>`), each carrying the ownership marker. Written with the umbrella skill, skipped with `--no-codex`, limited by `--skills=`; `uninstall.sh` removes only marked `repo-*` directories and `resync-installed.sh` repairs them
 - `CLAUDE.md` — one lightweight marker-bounded block (`<!-- BEGIN REPO-SKILLS --> … <!-- END REPO-SKILLS -->`) appended after your existing content; re-installs replace it in place. The block is deliberately just a pointer to `/repo:help` and `.claude/skills/repo/SKILL.md` — it does not inline the command list, so it never goes stale
@@ -272,6 +317,8 @@ policies/                    Canonical organization preferences (Dependabot-firs
                              /repo:org-policy reads from GitHub — consumer-visible, not installed
 hooks/repo/guard-destructive.sh  PreToolUse guard hook installed to .claude/skills/repo/hooks/
 hooks/repo/session-start-handoff.sh  SessionStart handoff-note hook installed to the same place
+hooks/repo/dispatch.sh     Version-independent, fail-closed hook entry point for the linked install
+                             mode (install.sh --host / --link, INSTALLER-CONTRACT.md L1-L8)
 hooks/repo/tests/run.sh      Test entry point (bash, no framework needed): inline smoke cases
                              plus every delegated suite below. `pnpm test` runs it
 hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLAUDE.md
@@ -281,6 +328,7 @@ hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLA
 commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
+                             linked install (contract L1-L8),
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence
                              (its case table lives in guard-equivalence-cases.txt),

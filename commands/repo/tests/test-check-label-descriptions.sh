@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 CHECK="$REPO_ROOT/.loom/scripts/check-label-descriptions.sh"
 
@@ -38,7 +38,7 @@ if [[ ! -f "$CHECK" ]]; then
     exit 1
 fi
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 build_repo() {   # <name> -> sets REPO to a fresh scratch git repo dir

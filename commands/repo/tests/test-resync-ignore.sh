@@ -40,11 +40,12 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 RESYNC_SRC="$REPO_ROOT/scripts/repo/resync-installed.sh"
 IGNORE_LIB="$REPO_ROOT/lib/resync-ignore.sh"
 IGNORE_REL=".claude/skills/repo/resync-ignore"
+REPO_IGNORE_REL=".repo/resync-ignore"
 
 # Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains/
 # assert_matches) plus the PASS/FAIL/SKIP/TOTAL counters and color vars are
@@ -64,7 +65,7 @@ for f in "$RESYNC_SRC" "$IGNORE_LIB" "$REPO_ROOT/install.sh"; do
     fi
 done
 
-SCRATCH="$(cd "$(mktemp -d)" && pwd -P)"
+SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 FAKE_HOME="$SCRATCH/home"
 mkdir -p "$FAKE_HOME"
@@ -81,6 +82,7 @@ new_source() {  # <dir> — build a Repo Skills source clone at <dir>
     cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$dir/"
     cp "$REPO_ROOT"/lib/*.sh "$dir/lib/"
     cp "$REPO_ROOT/skills/repo/SKILL.md" "$dir/skills/repo/"
+    cp -R "$REPO_ROOT/skills/repo/references" "$dir/skills/repo/"
     cp "$REPO_ROOT"/commands/repo/*.md "$dir/commands/repo/"
     cp "$REPO_ROOT"/hooks/repo/*.sh "$dir/hooks/repo/"
     cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$dir/scripts/repo/"
@@ -202,7 +204,8 @@ run_resync "$T2"
 assert_eq "resync over a pinned file exits 0" "0" "$RS_RC"
 assert_eq "the pinned file is byte-identical after a resync" "$PINNED_BYTES" "$(cksum <"$T2/$SCRUB_DST")"
 assert_contains "the resync report names the file as pinned" "$RS_OUT" "pinned"
-assert_contains "the pinned report line names the pin list" "$RS_OUT" "$IGNORE_REL"
+assert_contains "the pinned report line names the pin list" "$RS_OUT" "repo-owned via $IGNORE_REL"
+assert_not_contains "a legacy-only pin does not name the .repo list" "$RS_OUT" "$REPO_IGNORE_REL"
 assert_matches "the summary counts the pin" "$RS_OUT" '[0-9]+ pinned'
 
 do_install "$SRC" "$T2" --no-codex
@@ -217,6 +220,72 @@ run_resync "$T2"; do_install "$SRC" "$T2" --no-codex; run_resync "$T2"
 assert_eq "the pin holds across an install/resync/install/resync cycle" \
     "$PINNED_BYTES" "$(cksum <"$T2/$SCRUB_DST")"
 if has_local_mark "$T2/$SCRUB_DST"; then ok "the consumer's subsection is still present after four writer passes"; else no "the consumer's subsection is still present after four writer passes"; fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "2b. The pinned report names the pin list(s) that actually hold the pin (repo#1203)"
+# ---------------------------------------------------------------------------
+# Same class of bug as repo#1150 for the other two writers: the pin was honored
+# but the report named the legacy list even when only .repo/resync-ignore existed.
+T2B="$SCRATCH/t2b"; new_target "$T2B"
+do_install "$SRC" "$T2B" --no-codex
+customize "$T2B/$SCRUB_DST"
+mkdir -p "$T2B/.repo"
+printf '%s\n' "$SCRUB_DST" >"$T2B/$REPO_IGNORE_REL"
+T2B_BYTES="$(cksum <"$T2B/$SCRUB_DST")"
+run_resync "$T2B"
+assert_eq "a repo-only pin list: resync exits 0" "0" "$RS_RC"
+assert_eq "a repo-only pin list still pins the file" "$T2B_BYTES" "$(cksum <"$T2B/$SCRUB_DST")"
+assert_contains "a repo-only pin is reported as repo-owned via .repo/resync-ignore" "$RS_OUT" \
+    "repo-owned via $REPO_IGNORE_REL"
+assert_not_contains "a repo-only pin does not name the nonexistent legacy list" "$RS_OUT" "$IGNORE_REL"
+
+printf '%s\n' "$TIDY_DST" >"$T2B/$IGNORE_REL"
+customize "$T2B/$TIDY_DST"
+run_resync "$T2B"
+assert_contains "both lists present: the report names the legacy list" "$RS_OUT" "$IGNORE_REL"
+assert_contains "both lists present: the report names the .repo list" "$RS_OUT" "$REPO_IGNORE_REL"
+assert_contains "both lists present: they are joined with a comma" "$RS_OUT" "$IGNORE_REL, $REPO_IGNORE_REL"
+if has_local_mark "$T2B/$TIDY_DST" && has_local_mark "$T2B/$SCRUB_DST"; then
+    ok "both lists present: entries from both lists stay pinned"
+else
+    no "both lists present: entries from both lists stay pinned"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "2c. A source clone that predates the shared formatter still names the real list(s)"
+# ---------------------------------------------------------------------------
+# resync_ignore_pin_lists_txt() (repo#1289) is younger than
+# resync_ignore_pin_lists(): a consumer can run a current
+# scripts/repo/resync-installed.sh against a `--source` clone that ships the
+# list but not the formatter. Falling back to the legacy path there would
+# reopen the #1203 misreport for a `.repo`-only consumer, so the script joins
+# the old lib's list itself.
+SRC_OLDFMT="$SCRATCH/source-oldfmt"; new_source "$SRC_OLDFMT"
+sed '/^resync_ignore_pin_lists_txt()/,/^}/d' "$SRC_OLDFMT/lib/resync-ignore.sh" >"$SCRATCH/oldfmt-lib.sh"
+mv "$SCRATCH/oldfmt-lib.sh" "$SRC_OLDFMT/lib/resync-ignore.sh"
+assert_eq "fixture: the old clone's lib has no shared formatter" "0" \
+    "$(grep -c '^resync_ignore_pin_lists_txt()' "$SRC_OLDFMT/lib/resync-ignore.sh")"
+assert_contains "fixture: the old clone's lib still names the pin lists" \
+    "$(cat "$SRC_OLDFMT/lib/resync-ignore.sh")" 'resync_ignore_pin_lists()'
+T2C="$SCRATCH/t2c"; new_target "$T2C"
+do_install "$SRC" "$T2C" --no-codex
+customize "$T2C/$SCRUB_DST"
+mkdir -p "$T2C/.repo"
+printf '%s\n' "$SCRUB_DST" >"$T2C/$REPO_IGNORE_REL"
+T2C_BYTES="$(cksum <"$T2C/$SCRUB_DST")"
+run_resync "$T2C" --source "$SRC_OLDFMT"
+assert_eq "a formatter-less source clone: resync exits 0" "0" "$RS_RC"
+assert_eq "a formatter-less source clone: the pin still holds" "$T2C_BYTES" "$(cksum <"$T2C/$SCRUB_DST")"
+assert_contains "a formatter-less source clone: a .repo-only pin is still reported via .repo/resync-ignore" "$RS_OUT" \
+    "repo-owned via $REPO_IGNORE_REL"
+assert_not_contains "a formatter-less source clone: the legacy list is not named for a .repo-only pin" "$RS_OUT" \
+    "$IGNORE_REL"
+printf '%s\n' "$TIDY_DST" >"$T2C/$IGNORE_REL"
+run_resync "$T2C" --source "$SRC_OLDFMT"
+assert_contains "a formatter-less source clone: both lists are still joined with a comma" "$RS_OUT" \
+    "$IGNORE_REL, $REPO_IGNORE_REL"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -429,6 +498,24 @@ rm -f "$SRC11/lib/resync-ignore.sh"
 run_resync "$T11B"
 assert_eq "an old clone with no pin list resyncs normally" "0" "$RS_RC"
 
+# The same refusal when the ONLY pin list is the .repo/ one (repo#1203): the
+# guard used to look at the legacy location alone and silently overwrote.
+T11R="$SCRATCH/t11r"; new_target "$T11R"
+do_install "$SRC11" "$T11R" --no-codex 2>/dev/null
+cp "$REPO_ROOT/lib/resync-ignore.sh" "$SRC11/lib/" 2>/dev/null
+do_install "$SRC11" "$T11R" --no-codex
+rm -f "$SRC11/lib/resync-ignore.sh"
+customize "$T11R/$SCRUB_DST"
+mkdir -p "$T11R/.repo"
+printf '%s\n' "$SCRUB_DST" >"$T11R/$REPO_IGNORE_REL"
+T11R_BEFORE="$(tree_fingerprint "$T11R/.claude")"
+run_resync "$T11R"
+assert_eq "a .repo-only pin list with no lib to honor it exits 1" "1" "$RS_RC"
+assert_eq "nothing was written on the .repo-only refusal" "$T11R_BEFORE" "$(tree_fingerprint "$T11R/.claude")"
+assert_contains "the .repo-only refusal names the missing lib" "$RS_OUT" "lib/resync-ignore.sh"
+assert_contains "the .repo-only refusal names the offending pin list" "$RS_OUT" "$REPO_IGNORE_REL"
+if has_local_mark "$T11R/$SCRUB_DST"; then ok "the .repo-pinned file survived the refusal"; else no "the .repo-pinned file survived the refusal"; fi
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "11b. Uninstall removes pinned paths — but names them first"
@@ -479,6 +566,16 @@ for f in "$REPO_ROOT/install.sh" "$RESYNC_SRC"; do
 done
 assert_contains "the pin path is declared once, in the lib" "$(cat "$IGNORE_LIB")" \
     'RESYNC_IGNORE_REL=".claude/skills/repo/resync-ignore"'
+# The pin-list NAMES have one implementation too (repo#1289): every writer
+# renders them through the lib's shared formatter, and none joins the
+# newline-separated resync_ignore_pin_lists() output itself.
+for f in "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$RESYNC_SRC"; do
+    label="$(basename "$f")"
+    assert_contains "$label names the pin list(s) through the shared formatter" "$(cat "$f")" \
+        "resync_ignore_pin_lists_txt"
+    assert_eq "$label does not join the pin list itself" "0" \
+        "$(grep -c "resync_ignore_pin_lists.*tr '\\\\n'" "$f")"
+done
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -493,6 +590,104 @@ assert_contains "C10 has a conformance-table row" "$CONTRACT_TXT" "| C10 "
 SKILL_TXT="$(cat "$REPO_ROOT/skills/repo/SKILL.md")"
 assert_contains "SKILL.md documents the pin list for consumers" "$SKILL_TXT" \
     ".claude/skills/repo/resync-ignore"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "14. Two pin-list locations — every diagnostic names the real file(s),"
+echo "    and a path pinned in both lists is listed once"
+# ---------------------------------------------------------------------------
+# #884 added `.repo/resync-ignore`, read as ONE list with the legacy
+# `.claude/skills/repo/resync-ignore`. The copy-mode --dry-run heading, the
+# "pinned but absent" hint and uninstall's warning each spelled out the legacy
+# path regardless of where the pins came from, and the loader kept a path
+# pinned in both files twice (#1150).
+REPO_IGNORE_REL=".repo/resync-ignore"
+DEAD_DST=".claude/commands/repo/nowhere.md"
+
+pin_repo() {  # <target> <line>... — append entries to the target's .repo pin list
+    local tgt="$1"; shift
+    mkdir -p "$tgt/.repo"
+    printf '%s\n' "$@" >>"$tgt/$REPO_IGNORE_REL"
+}
+
+DRY_OUT=""; DRY_RC=0
+dry_run_install() {  # <target> — copy-mode --dry-run output in DRY_OUT, status in DRY_RC
+    DRY_OUT="$( cd "$1" && HOME="$FAKE_HOME" bash "$SRC/install.sh" --dry-run "$1" 2>&1 </dev/null )"
+    DRY_RC=$?
+}
+
+UN_OUT=""
+uninstall_declined() {  # <target> — uninstall.sh output, answering n at the prompt, in UN_OUT
+    UN_OUT="$( cd "$1" && HOME="$FAKE_HOME" bash "$SRC/uninstall.sh" "$1" 2>&1 <<<"n" )"
+}
+
+dry_run_pin_block() {  # <dry-run output> — the paths under the pin heading, in order
+    awk '/^Pinned as repo-owned in/{ f = 1; next } f && /^  \./ { print; next } f { exit }' <<<"$1"
+}
+
+for case_name in legacy repo both; do
+    legacy_pins=(); repo_pins=()
+    expected_lists="$IGNORE_REL"             # the file(s) every diagnostic must name, ", "-joined
+    expected_entries=("$SCRUB_DST" "$DEAD_DST")
+    live_pins=("$SCRUB_DST")
+    absent_rel=""                            # the other location, which must NOT be named
+    case "$case_name" in
+        legacy) legacy_pins=("$SCRUB_DST" "$DEAD_DST"); absent_rel="$REPO_IGNORE_REL" ;;
+        repo)   repo_pins=("$SCRUB_DST" "$DEAD_DST"); expected_lists="$REPO_IGNORE_REL"; absent_rel="$IGNORE_REL" ;;
+        both)   legacy_pins=("$SCRUB_DST" "$DEAD_DST")
+                repo_pins=("$SCRUB_DST" "$DEAD_DST" "$TIDY_DST")
+                expected_lists="$IGNORE_REL, $REPO_IGNORE_REL"
+                expected_entries=("$SCRUB_DST" "$DEAD_DST" "$TIDY_DST")
+                live_pins=("$SCRUB_DST" "$TIDY_DST") ;;
+    esac
+
+    # First install into a pinned consumer: the "pinned but absent" hint.
+    TA="$SCRATCH/t14-$case_name-first"; new_target "$TA"
+    [[ "${#legacy_pins[@]}" -gt 0 ]] && pin "$TA" "${legacy_pins[@]}"
+    [[ "${#repo_pins[@]}" -gt 0 ]] && pin_repo "$TA" "${repo_pins[@]}"
+    LOADED="$( source "$IGNORE_LIB"; resync_ignore_load "$TA"
+               printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"} )"
+    assert_eq "$case_name: the loader holds each parsed entry once, legacy file first" \
+        "$(printf '%s\n' "${expected_entries[@]}")" "$LOADED"
+    do_install "$SRC" "$TA" --no-codex
+    assert_eq "$case_name: a first install with pins exits 0" "0" "$IN_RC"
+    assert_contains "$case_name: the pinned-but-absent hint names the real list(s)" "$IN_OUT" \
+        "remove the entry from $expected_lists if you want the shipped copy back."
+    assert_eq "$case_name: a pin that matches nothing is reported once" "1" \
+        "$(grep -cF "pin had no effect: '$DEAD_DST'" <<<"$IN_OUT")"
+    if [[ -n "$absent_rel" ]]; then
+        assert_not_contains "$case_name: the hint does not name a list that does not exist" "$IN_OUT" "$absent_rel"
+    fi
+
+    # An installed consumer: the --dry-run heading and uninstall's warning.
+    TB="$SCRATCH/t14-$case_name-installed"; new_target "$TB"
+    do_install "$SRC" "$TB" --no-codex
+    for p in "${live_pins[@]}"; do customize "$TB/$p"; done
+    [[ "${#legacy_pins[@]}" -gt 0 ]] && pin "$TB" "${legacy_pins[@]}"
+    [[ "${#repo_pins[@]}" -gt 0 ]] && pin_repo "$TB" "${repo_pins[@]}"
+    dry_run_install "$TB"
+    assert_eq "$case_name: --dry-run exits 0" "0" "$DRY_RC"
+    assert_contains "$case_name: the --dry-run heading names the real list(s)" "$DRY_OUT" \
+        "Pinned as repo-owned in $expected_lists — NOT written (C10):"
+    assert_eq "$case_name: --dry-run lists each pin once, first-seen order" \
+        "$(printf '  %s\n' "${expected_entries[@]}")" "$(dry_run_pin_block "$DRY_OUT")"
+    uninstall_declined "$TB"
+    assert_contains "$case_name: uninstall names the real list(s) before removing" "$UN_OUT" \
+        "This repo declares paths repo-owned in $expected_lists. Uninstall removes"
+    assert_contains "$case_name: answering n cancels the uninstall" "$UN_OUT" "Uninstall cancelled"
+    for p in "${expected_entries[@]}"; do
+        assert_eq "$case_name: uninstall lists $p once" "1" "$(grep -cF "⚠   $p" <<<"$UN_OUT")"
+    done
+    if [[ -n "$absent_rel" ]]; then
+        assert_not_contains "$case_name: --dry-run does not name a list that does not exist" "$DRY_OUT" "$absent_rel"
+        assert_not_contains "$case_name: uninstall does not name a list that does not exist" "$UN_OUT" "$absent_rel"
+    fi
+    do_install "$SRC" "$TB" --no-codex
+    assert_eq "$case_name: a reinstall over the pins exits 0" "0" "$IN_RC"
+    for p in "${live_pins[@]}"; do
+        if has_local_mark "$TB/$p"; then ok "$case_name: the pin still protects $p"; else no "$case_name: the pin still protects $p"; fi
+    done
+done
 
 # ---------------------------------------------------------------------------
 echo ""

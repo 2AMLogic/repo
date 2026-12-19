@@ -40,7 +40,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 CMD_DIR="$REPO_ROOT/commands/repo"
 
@@ -54,6 +54,9 @@ README_MD="$REPO_ROOT/README.md"
 # assert_matches) plus the PASS/FAIL/SKIP/TOTAL counters and color vars are
 # shared across the repo test suites — see lib/assert.sh (repo#307).
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
+
+SCRATCH="$(alloc_scratch)" || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
 
 for f in "$SCRUB_MD" "$ALL_MD" "$TIDY_MD" "$SKILL_MD" "$README_MD"; do
     if [[ ! -f "$f" ]]; then
@@ -298,8 +301,20 @@ assert_contains "SKILL.md states deferral is conditional" "$SKILL_TXT" \
     "Deferral by other tooling is conditional"
 assert_contains "SKILL.md records the single-marker hazard" "$SKILL_TXT" \
     "switches which guard runs entirely"
-assert_contains "SKILL.md records the remaining deliberate divergence" "$SKILL_TXT" \
+# Both guards now ask for bare IAM deletes. The Azure and Google Cloud denies
+# remain deliberate differences.
+assert_not_contains "SKILL.md no longer records the IAM-deletion divergence" "$SKILL_TXT" \
     "stricter on IAM deletion"
+assert_not_contains "README no longer records the IAM-deletion divergence" "$README_TXT" \
+    "stricter behavior on IAM deletion"
+assert_contains "SKILL.md records the closed IAM-deletion divergence" "$SKILL_TXT" \
+    "both copies now ask"
+assert_contains "README records the closed IAM-deletion divergence" "$README_TXT" \
+    "now ask in both copies"
+assert_contains "SKILL.md records the Azure and Google Cloud deny default" "$SKILL_TXT" \
+    'az … delete` and `gcloud … delete` by default'
+assert_contains "README records the Azure and Google Cloud deny default" "$README_TXT" \
+    'az … delete` and `gcloud … delete` by default'
 
 # The docs now claim the deferral HOLDS, which is only true while the guard
 # actually emits the marker. If the marker is ever removed or renamed, the
@@ -334,7 +349,7 @@ assert_contains "SQL DDL scan input is seeded from the redacted working copy" "$
 assert_contains "SQL DDL heredoc masking derives from the redacted working copy" "$GUARD_TXT" \
     '_SQL_SCAN=$(_sql_scan_mask_heredocs "$COMMAND_ASK_SCAN")'
 assert_contains "SQL DDL scans the redacted working copy" "$GUARD_TXT" \
-    'echo "$_SQL_SCAN" | grep -qiE "$SQL_DDL_PATTERN"'
+    'echo "$_SQL_SCAN" | grep -qiE "$SQL_DDL_PATTERN"'  # loom:pipe-grep-ok
 # Exercise the cloud scan even for grep, which normally takes the read-only fast path.
 # The hook allows silently and emits a JSON decision when it asks or denies.
 assert_cloud_decision() {
@@ -356,6 +371,45 @@ assert_contains "force-op parse reads the redacted working copy" "$GUARD_TXT" \
 # The symlinked-ancestor half of the #4495 class.
 assert_contains "write confinement resolves a physical spelling" "$GUARD_TXT" \
     "_wt_physical_form"
+
+# The capability marker alone does not make Loom run this guard (repo#1384).
+# `.loom/hooks/guard-destructive.sh` execs an installed copy only when the
+# copy's source passes five probes, and one of them greps for the
+# `gh-comment-body-literal-at` decision tag as a single literal. From v0.27.6
+# through v0.29.22 gh_options() built that tag at runtime from the subcommand
+# (`"gh-" verb "-body-literal-at"`), so the --body @path rule still denied while
+# the probe failed and a Loom-managed repo silently ran the vendored guard.
+# Nothing compared the dispatcher's probes with this file; the runs below do.
+DISPATCHER_SH="$REPO_ROOT/.loom/hooks/guard-destructive.sh"
+VENDORED_SH="$REPO_ROOT/.loom/hooks/guard-destructive-generic.sh"
+if [[ -f "$DISPATCHER_SH" && -f "$VENDORED_SH" ]]; then
+    DISPATCH_PROJECT="$SCRATCH/project with spaces"
+    INSTALLED_GUARD="$DISPATCH_PROJECT/.claude/skills/repo/hooks/guard-destructive.sh"
+    mkdir -p "${INSTALLED_GUARD%/*}" "$SCRATCH/bin"
+    # Start the dispatcher with the real Bash. Its 'exec bash' finds this
+    # recorder on PATH and passes the selected guard as the first argument.
+    cat > "$SCRATCH/bin/bash" <<'SH'
+#!/bin/sh
+printf '%s\n' "$1"
+SH
+    chmod +x "$SCRATCH/bin/bash"
+    dispatched_guard() {
+        LOOM_PROJECT_ROOT="$1" PATH="$SCRATCH/bin:$PATH" \
+            "$BASH" "$DISPATCHER_SH" </dev/null
+    }
+    cp "$GUARD_SH" "$INSTALLED_GUARD"
+    assert_eq "Loom's dispatcher selects an installed copy of the real guard" \
+        "$INSTALLED_GUARD" "$(dispatched_guard "$DISPATCH_PROJECT")"
+    # Model the missing source literal in v0.27.6 through v0.29.22.
+    grep -vF -- 'gh-comment-body-literal-at' "$GUARD_SH" > "$INSTALLED_GUARD"
+    assert_eq "Loom's dispatcher falls back when the installed copy lacks the comment decision tag" \
+        "$VENDORED_SH" "$(dispatched_guard "$DISPATCH_PROJECT")"
+    assert_eq "Loom's dispatcher falls back when no copy is installed" "$VENDORED_SH" \
+        "$(dispatched_guard "$SCRATCH/uninstalled")"
+else
+    skip "Loom's dispatcher selects an installed copy of the real guard" \
+        "dispatcher or vendored guard not installed under $REPO_ROOT/.loom/hooks"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

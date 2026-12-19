@@ -85,10 +85,16 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 WORK_LOG="$REPO_ROOT/WORK_LOG.md"
-GUIDE_MD="$REPO_ROOT/.loom/roles/guide.md"
+# Loom v0.20.108 moved the Guide's document-maintenance block (the docs-PR
+# filter, update_work_log() and refresh_docs_pr_exclude_from_origin()) out of
+# guide.md into the sibling guide-documents.md. Prefer the sibling; fall back
+# to guide.md so the suite works on both sides of that resync.
+GUIDE_MD="$REPO_ROOT/.loom/roles/guide-documents.md"
+[[ -f "$GUIDE_MD" ]] || GUIDE_MD="$REPO_ROOT/.loom/roles/guide.md"
+GUIDE_BASENAME="$(basename "$GUIDE_MD")"
 
 # Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains/
 # assert_matches) plus the PASS/FAIL/SKIP/TOTAL counters and color vars are
@@ -146,6 +152,20 @@ in_baseline() {  # <number>
     return 1
 }
 
+in_found() {  # <number>
+    # repo#1167: the reverse of in_baseline, and deliberately NOT a pipeline.
+    # `printf '%s\n' "${FOUND_NUMBERS[@]}" | grep -qx "$n"` under `set -o
+    # pipefail` reports printf's SIGPIPE (141) as a FAIL for an entry that IS
+    # present whenever `grep -q` closes the pipe before printf finishes writing
+    # — the same race repo#466 fixed in assert_matches() (lib/assert.sh). A
+    # plain membership loop has no pipeline status to inherit.
+    local n
+    for n in ${FOUND_NUMBERS[@]+"${FOUND_NUMBERS[@]}"}; do
+        [[ "$n" == "$1" ]] && return 0
+    done
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 echo "1. WORK_LOG.md records no NEW Guide document-maintenance PR"
 # ---------------------------------------------------------------------------
@@ -187,7 +207,7 @@ echo "2. The historical entries are preserved, not retroactively scrubbed"
 # quietly emptied to make section 1 vacuous.
 
 for n in "${HISTORICAL_DOCS_PRS[@]}"; do
-    if printf '%s\n' ${FOUND_NUMBERS[@]+"${FOUND_NUMBERS[@]}"} | grep -qx "$n"; then
+    if in_found "$n"; then
         ok "historical entry for PR #$n is still recorded"
     else
         no "historical entry for PR #$n is still recorded" \
@@ -425,7 +445,7 @@ else
             mkdir -p "$SEED_DIR/.loom/roles"
             {
                 printf "GUIDE_DOCS_PR_EXCLUDE='%s'\n" "$1"
-            } > "$SEED_DIR/.loom/roles/guide.md"
+            } > "$SEED_DIR/.loom/roles/$GUIDE_BASENAME"
             git -C "$SEED_DIR" -c user.email=test@example.com -c user.name=test add -A
             git -C "$SEED_DIR" -c user.email=test@example.com -c user.name=test commit -q -m seed
             git -C "$SEED_DIR" branch -M main
@@ -441,7 +461,7 @@ else
             git_fixture_init "$LOCAL_DIR"
             git -C "$LOCAL_DIR" remote add origin "$2"
             mkdir -p "$LOCAL_DIR/.loom/roles"
-            : > "$LOCAL_DIR/.loom/roles/guide.md"
+            : > "$LOCAL_DIR/.loom/roles/$GUIDE_BASENAME"
             (cd "$LOCAL_DIR" \
                 && GUIDE_DOCS_PR_EXCLUDE="$1" \
                 && source "$FUNC_FILE" \

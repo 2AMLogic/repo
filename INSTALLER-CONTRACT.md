@@ -352,11 +352,14 @@ a pinned file stops receiving upstream fixes.
 > dead-pin warning without failing either run. Separately, run the uninstaller
 > and confirm the pinned path is named before the confirmation prompt.
 
-## Linked installs (optional mode, draft)
+## Linked installs (optional mode)
 
-**Status:** draft, not yet normative. No tool implements it; the per-tool
-tracking issues are listed at the end of this section. Requirements here are
-numbered `L1`–`L8` so the `C` table above keeps meaning "what every copy
+**Status:** the requirements below are implemented by the reference
+implementation — Repo Skills, [#880](https://github.com/2AMLogic/repo/issues/880),
+whose `repo` column in the conformance table at the end of this document is
+re-derived by test on every run. They remain draft for the other tools; the
+per-tool tracking issues are listed at the end of this section. Requirements
+here are numbered `L1`–`L8` so the `C` table above keeps meaning "what every copy
 installer provides". A tool that offers a linked mode **MUST** meet all of
 `L1`–`L8`; a tool **MAY** offer none.
 
@@ -602,31 +605,75 @@ Other tools' columns were re-observed 2026-11-14 (repo#804) from fresh clones
 at loom `96f5053`, anvil `1403d9c` and squad `7031ae6`; squad's C4 cell was
 re-confirmed 2026-11-19 (repo#804) at squad `4636e41`, which is where its
 `after pnpm install + build` prerequisite was observed. The anvil and squad
-columns re-derive every cell C1-C10. The loom column re-derives only C1, C2, C4
-and C8: loom's installer builds `loom-daemon` and provisions host-wide binaries,
-so a scratch install is not possible on a shared worker. Its C3 and C5-C7 cells
-stay as observed 2026-08-06 (repo#156) and C10 as observed 2026-09-29 (repo#511);
-its C9 cell was never observed — the requirement landed 2026-08-17 (repo#385,
-closed), after that pass, and re-observing it needs the same loom install — so
-it reads unobserved below. The `repo` column is verified on every test run.
+columns re-derive every cell C1-C10, and loom's C1, C2, C4 and C8 keep that
+2026-11-14 derivation. Loom's install-dependent cells — C3, C5-C7, C9 and
+C10 — were observed 2026-12-06 (repo#816) at loom `a819d3f` (v0.20.96) on a
+disposable Spot instance, the host a full loom install needs: `install.sh -y`
+exits 0, but it also builds `loom-daemon`, installs user-level binaries under
+`~/.local/bin` and re-wires `~/.claude/settings.json`, which is why C3 reads ❌
+rather than ✅. C10 reads ❌ because `install.sh --quick --confirm-reinstall`
+rewrites a pinned payload file with the upstream copy while the resync and the
+uninstaller honor the same pin. C6 reads ❌ because loom's
+sidecar holds only the absolute source path: C6 also requires the install
+timestamp there, and loom writes its `install_date` to tracked metadata
+instead. C7 reads ❌ because loom's non-dry resync exits 3 (a blocked local
+fix) and 75 (a check that could not run), neither of which a driver using C7's
+0/2/1 convention has a branch for; its dry runs returned only 0 and 2 and
+preserved the target. C9 reads ❌ on the missing sweep for ignored payload
+files: a `config.json`, a `*.md` and a `lib/` rule each hide installed files
+without a word. Its runtime-log half was observed in a later run: the
+installer's payload pass and the resync print nothing about an ignored
+`.loom/logs/` file they keep. `install.sh --quick --confirm-reinstall` cannot
+host that check, because the uninstall it chains removes `.loom/logs/` before
+the installer runs.
+Commands, exit statuses and decisive output for each cell are recorded on
+repo#816. The `repo` column is verified on every test run.
 
 | # | loom | anvil | repo | squad |
 |---|---|---|---|---|
 | C1 entry point | ✅ | ✅ `install.sh` → `scripts/install-anvil.sh` | ✅ | ✅ |
 | C2 target arg | ❌ prompts when no target given | ❌ target required, no `.` default | ✅ | ✅ |
-| C3 `-y` | ✅ | ✅ | ✅ | ✅ |
+| C3 `-y` | ❌ exits 0, but `-y` alone also writes `~/.claude/settings.json` and `~/.local/bin` | ✅ | ✅ | ✅ |
 | C4 `--dry-run` | ✅ | ✅ | ✅ | ✅ after pnpm install + build |
-| C5 tracked metadata | ✅ | ❌ `anvil_version`, not `version` | ✅ | ✅ |
-| C6 gitignored sidecar | ✅ | ✅ | ✅ | ✅ |
-| C7 consumer resync | ✅ | ✅ | ✅ | ❌ none shipped |
+| C5 tracked metadata | ❌ `loom_version`/`loom_commit`, not `version`/`commit`; no `layout_version` | ❌ `anvil_version`, not `version` | ✅ | ✅ |
+| C6 gitignored sidecar | ❌ `.loom/loom-source-path` holds the path only; no install timestamp (`install_date` goes to tracked metadata) | ✅ | ✅ | ✅ |
+| C7 consumer resync | ❌ dry runs exit 0/2, but a real resync also exits 3 (blocked local fix) and 75 (check could not run), outside the 0/2/1 convention | ✅ | ✅ | ❌ none shipped |
 | C8 honest `VERSION` | ✅ | ✅ | ✅ | ✅ |
-| C9 gitignore sweep | ❓ never observed; needs loom install | ❌ no warning | ✅ | ❌ no warning |
-| C10 repo-owned pins | ✅ `.loom/resync-ignore` | ❌ | ✅ | ❌ |
+| C9 gitignore sweep | ❌ no warning for ignored payload files; silent on an ignored runtime log | ❌ no warning | ✅ | ❌ no warning |
+| C10 repo-owned pins | ❌ reinstall rewrites a pinned file; resync and uninstall honor it | ❌ | ✅ | ❌ |
 
 Conformance work is tracked per tool: Loom
-[rjwalters/loom#5517](https://github.com/rjwalters/loom/issues/5517), Anvil
+[2AMLogic/loom#16917](https://github.com/2AMLogic/loom/issues/16917) holds
+reports for C3, C5, C9 and C10 (its triage limits the active decision to C10).
+Loom's C6 and C7 gaps (the missing sidecar install timestamp; resync exits 3 and
+75) are recorded observations with no loom tracker entry; their evidence is the
+[batch record on repo#816](https://github.com/2AMLogic/repo/issues/816#issuecomment-7453979028).
+Loom's C4 and C8 are tracked at
+[rjwalters/loom#5517](https://github.com/rjwalters/loom/issues/5517) for C4 and
+C8, Anvil
 [rjwalters/anvil#894](https://github.com/rjwalters/anvil/issues/894), squad
 [rjwalters/squad#4](https://github.com/rjwalters/squad/issues/4).
+
+### Linked-mode conformance (L1–L8)
+
+Same discipline as the table above, same column order (so `repo` is still the
+fifth field): `commands/repo/tests/test-linked-install.sh` re-derives every
+`repo` cell from the working tree on each `pnpm test` run — scratch link roots
+and consumers, the behaviour behind each requirement — **and asserts it matches
+the cell printed here**. The other columns stay empty until a tool claims the
+mode; a tool adds its column by running the same suite's steps against its own
+installer (the spot-checks under each requirement), never by editing a cell.
+
+| # | loom | anvil | repo | squad |
+|---|---|---|---|---|
+| L1 host install | — | — | ✅ `install.sh --host`, immutable version tree | — |
+| L2 channels | — | — | ✅ `--activate` (atomic), `--list`, `--prune` | — |
+| L3 consumer links | — | — | ✅ `install.sh --link`, 3 directory symlinks (2 with `--no-codex`) | — |
+| L4 consumer-independent payload | — | — | ✅ nothing rendered per consumer; runtime output goes to `.repo/logs/` | — |
+| L5 linked metadata | — | — | ✅ `.repo/install-metadata.json` | — |
+| L6 fail closed | — | — | ✅ `hooks/dispatch.sh`, exit 2 naming root and `--host` | — |
+| L7 resync / uninstall / mode switch | — | — | ✅ `linked: nothing to refresh`; links removed as links | — |
+| L8 what stays in the consumer | — | — | ✅ `settings.json`, `.gitignore`, version-less `CLAUDE.md` block, `.repo/` | — |
 
 ### Adding a tool to the table
 
@@ -651,6 +698,14 @@ Conformance work is tracked per tool: Loom
 | C8 | [`VERSION`](VERSION) |
 | C9 | [`lib/gitignore-check.sh`](lib/gitignore-check.sh)'s `warn_gitignored_payload`, called by both `install.sh` (generalizing the older single-path `dest_is_gitignored()` check) and `scripts/repo/resync-installed.sh` |
 | C10 | `.claude/skills/repo/resync-ignore` in the consumer repo, read by [`lib/resync-ignore.sh`](lib/resync-ignore.sh) — the single implementation both `install.sh` (in `install_file()`, plus the Codex `SKILL.md` write) and `scripts/repo/resync-installed.sh` (in `sync_one()`) consult before writing a payload destination. The resync **refuses** to run when the target has pins but the source clone predates the lib, rather than degrading to overwriting them. Extension points that make a pin unnecessary: `/repo:scrub`'s `.repo/scrub.toml` + `.repo/scrub-local-checks.md`, `/repo:release`'s `.repo/` policy file |
+| L1 | `install.sh --host [--root <dir>] [--channel <name>]` in [`install.sh`](install.sh) — stages `<root>/repo/versions/<VERSION>/` (`VERSION` + `layout_version` at the top, from `linked_payload_specs`) and renames it into place; an existing tree is compared byte-for-byte and reported unchanged or refused, never rewritten. The admin `mkdir`/`chown` command is printed, never run |
+| L2 | `install.sh --host --activate <version> --channel <name>` (new symlink beside the old one, `os.replace`d — `ln -sfn` is not atomic and `mv -T` is GNU-only), `--host --list`, `--host --prune [--dry-run]` |
+| L3 | `install.sh --link[=<channel>] [--root <dir>] [--no-codex] [--no-guard] [--dry-run] [-y] [consumer]` writes the directory symlinks in the layout below and refuses pins (from either pin-list file) and directories holding files this tool did not ship, naming them |
+| L4 | The version tree is rendered once with no consumer identity and a template placeholder in any source file is refused outright; the hooks find the consumer from `CLAUDE_PROJECT_DIR` or the payload's cwd and write their logs to `<consumer>/.repo/logs/` (`.repo/config.json` is read first at every guard config site) |
+| L5 | `.repo/install-metadata.json`, emitted by `metadata_linked_json` in [`lib/metadata.sh`](lib/metadata.sh): `mode`, `link_root`, `channel`, `layout_version` (`REPO_SKILLS_LINKED_LAYOUT_VERSION=1`), `min_version`, and `guardHook: "disabled"` only on an opt-out. No `version`, no `commit`, no sidecar |
+| L6 | [`hooks/repo/dispatch.sh`](hooks/repo/dispatch.sh) (shipped at `<version>/hooks/dispatch.sh`) and the fail-closed commands `install.sh --link` wires for `PreToolUse`/`Bash` and `SessionStart`/`startup`,`resume`: the dispatcher path is tested with `[ -x ]`, else a message naming the root and the `--host` command and `exit 2`. At `SessionStart` the dispatcher compares the channel's `VERSION` with the consumer's `min_version` and exits 2 when the channel is older |
+| L7 | [`scripts/repo/resync-installed.sh`](scripts/repo/resync-installed.sh) exits before its copy-mode gate on `"mode": "linked"` (`0` / `2` / `1`, never writing) and skips a destination reached through a symlinked parent; [`uninstall.sh`](uninstall.sh) removes the links as links (`rm -f`), the linked metadata and the dispatcher entries, never the link root; a plain `install.sh` over a linked consumer, and `--link` over a copy install, each remove the other mode's payload and wiring first |
+| L8 | `settings.json` (dispatcher entries), `.gitignore` (untouched — the links are meant to be committed; a hidden link is warned about, C9) and a `CLAUDE.md` REPO-SKILLS block that states no version. Consumer config and runtime output live in `.repo/`: `config.json`, `logs/`, `install-metadata.json`, `resync-ignore` |
 
 The C5/C6 split has exactly one emitter (`lib/metadata.sh`) and the rendering
 of copied surfaces exactly one implementation (`lib/render.sh`), shared by the
@@ -665,5 +720,66 @@ Behavioral coverage lives in
 (C10's, including a positive control that the same edit is clobbered *without*
 a pin) and
 [`commands/repo/tests/test-installer-contract.sh`](commands/repo/tests/test-installer-contract.sh)
-(the C1–C10 spot-checks and the conformance-table cross-check). All three run
+(the C1–C10 spot-checks and the conformance-table cross-check).
+[`commands/repo/tests/test-linked-install.sh`](commands/repo/tests/test-linked-install.sh)
+covers L1–L8 the same way and cross-checks the linked table. All four run
 under `pnpm test`.
+
+### Linked mode in Repo Skills
+
+Two invocations, one per machine and one per consumer repo. Copy mode stays the
+default and is unchanged by any of this.
+
+```sh
+install.sh --host --root /opt/2amlogic --channel stable   # once per machine
+install.sh --link ~/projects/app                           # once per repo
+```
+
+**Version tree** — `<link-root>/repo/versions/<VERSION>/`, immutable, written
+once per release and shared by every consumer on the machine:
+
+```
+VERSION  layout_version                 the release, and the link-set layout (L1)
+commands/repo/<verb>.md                 every command (never commands/repo/tests/)
+skills/repo/SKILL.md
+skills/repo/hooks/{guard-destructive,session-start-handoff}.sh
+skills/repo/scripts/{resync-installed,repo-scrub-forks}.sh, repo-org-policy.py, repo-optimize-ci.py
+hooks/dispatch.sh                       the version-independent hook entry point (L6)
+codex-skills/repo/SKILL.md              the Codex surface, pre-rendered once per version
+codex-skills/repo-<verb>/SKILL.md
+```
+
+`<link-root>/repo/<channel>` is a symlink to `versions/<VERSION>` (`stable` and
+`canary` are the two to provide); `--activate` moves it atomically, and that is
+the whole of a release or a rollback on a machine.
+
+**Consumer links** — the committed set for `layout_version` 1, three directory
+symlinks (two with `--no-codex`), all absolute through the channel:
+
+| Consumer path | Points at | Why this shape |
+|---|---|---|
+| `.claude/commands/repo` | `<link-root>/repo/<channel>/commands/repo` | one link carries every `/repo:<verb>` |
+| `.claude/skills/repo` | `<link-root>/repo/<channel>/skills/repo` | Claude Code finds a skill only directly under `.claude/skills/` |
+| `.agents/skills/repo` | `<link-root>/repo/<channel>/codex-skills` | Codex announces skills one level below a linked parent, so one link carries `repo/` and every `repo-<verb>/`; each per-verb `SKILL.md` cites the sibling `../repo/SKILL.md`, which still resolves |
+
+Adding, renaming or removing a shipped file never changes that set; only a
+release that needs a new link bumps `layout_version`, and that is the only kind
+of release a linked consumer has to take a PR for. `git ls-files -s` shows the
+payload as mode `120000` entries and nothing else.
+
+**What stays in the consumer** (L8): `.claude/settings.json` (the two
+fail-closed dispatcher entries, written at link time, naming no version),
+`.gitignore` (untouched), a `CLAUDE.md` REPO-SKILLS block that states no
+version, and the repo-owned `.repo/`:
+
+| `.repo/` path | Role |
+|---|---|
+| `install-metadata.json` | the L5 file (tracked; committed) |
+| `linked-uninstall-preserved` | A linked uninstall writes this record only when real directories occupy paths that a later copy uninstall could delete. Uninstall removes the links, metadata and hooks while preserving those directories on every retry. Moving the directories aside and rerunning uninstall clears the record. A new copy installation restores the usual copy uninstall behavior. |
+| `config.json` | the guard's toggles — read FIRST at every config site in both modes; a copy install's `.claude/skills/repo/config.json` moves here on `--link` |
+| `logs/` | the hooks' runtime output in linked mode (self-ignoring); a copy install's `logs/` moves here on `--link` |
+| `resync-ignore` | a second pin-list location, read alongside `.claude/skills/repo/resync-ignore` in both modes; `--link` refuses a consumer with a pin in either |
+
+The answer to a customization a pin used to protect is a runtime extension point
+(`.repo/config.json`, `.repo/scrub.toml`, `.repo/release-policy.md`), never an
+edit inside a linked directory.
