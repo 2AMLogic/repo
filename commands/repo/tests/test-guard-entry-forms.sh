@@ -151,16 +151,50 @@ else no "the bare form of the same command cannot start there" "exit $BARE_RC"; 
 jq --arg u "$UNRELATED" '
     (.hooks.PreToolUse[]?.hooks[]?.command, .hooks.SessionStart[]?.hooks[]?.command) |= gsub("^\"|\"$"; "") |
     .hooks.SessionStart += [{matcher: "startup", hooks: [{type: "command", command: $u}]}]
-  ' "$T/.claude/settings.json" >"$T/.claude/settings.json.new" && mv "$T/.claude/settings.json.new" "$T/.claude/settings.json"
-assert_eq "fixture: no command is quoted before the reinstall" "" "$(all_cmds "$T" | grep '^"' || true)"
-HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
-assert_eq "reinstall quotes our three bare commands" "3" "$(all_cmds "$T" | grep -c '^".*skills/repo/hooks/.*"$')"
-assert_contains "reinstall leaves someone else's bare command as it was" "$(all_cmds "$T")" "$UNRELATED"
-assert_not_contains "reinstall does not quote someone else's command" "$(all_cmds "$T")" "\"$UNRELATED\""
-assert_eq "reinstall adds no entry while healing" "4" "$(all_cmds "$T" | grep -c .)"
-HEALED="$(cksum <"$T/.claude/settings.json")"
-HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
-assert_eq "a second reinstall is a no-op on the healed settings.json" "$HEALED" "$(cksum <"$T/.claude/settings.json")"
+  ' "$T/.claude/settings.json" >"$SCRATCH/bare.json"
+SETTINGS="$T/.claude/settings.json"
+for layout in regular symlink; do
+    BACKING="$SETTINGS"
+    if [[ "$layout" == symlink ]]; then
+        BACKING="$T/project-settings.json"
+        mv "$SETTINGS" "$BACKING"
+        ln -s ../project-settings.json "$SETTINGS"
+    fi
+    cp "$SCRATCH/bare.json" "$BACKING" && chmod 0640 "$BACKING"
+    assert_eq "$layout fixture starts with bare commands" "" "$(all_cmds "$T" | grep '^"' || true)"
+
+    for pass in first second; do
+        HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null || no "$layout $pass reinstall" "exit $?"
+        if [[ "$layout" == symlink ]]; then
+            assert_eq "$pass reinstall preserves the relative settings link" "../project-settings.json" "$(readlink "$SETTINGS")"
+        fi
+        assert_eq "$layout $pass reinstall preserves mode 0640" "$BACKING" "$(find "$BACKING" -perm 0640)"
+        assert_eq "$layout $pass reinstall quotes our three bare commands" "3" "$(all_cmds "$T" | grep -c '^".*skills/repo/hooks/.*"$')"
+        assert_contains "$layout $pass reinstall keeps the foreign bare command" "$(all_cmds "$T")" "$UNRELATED"
+        assert_not_contains "$layout $pass reinstall does not quote the foreign command" "$(all_cmds "$T")" "\"$UNRELATED\""
+        assert_eq "$layout $pass reinstall adds no entry while healing" "4" "$(all_cmds "$T" | grep -c .)"
+        if [[ "$pass" == first ]]; then
+            HEALED="$(cksum <"$BACKING")"
+        else
+            assert_eq "$layout second reinstall leaves the backing file byte-identical" "$HEALED" "$(cksum <"$BACKING")"
+        fi
+    done
+done
+
+# An external or dangling settings link cannot be migrated within this checkout.
+for outside in "$SCRATCH/bare.json" "$SCRATCH/missing.json"; do
+    ln -sfn "$outside" "$SETTINGS"
+    BEFORE="$(cksum <"$SCRATCH/bare.json")"
+    INST_OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" 2>&1 </dev/null)" || no "reinstall with link to $outside" "exit $?"
+    assert_contains "reinstall reports the skipped settings migration" "$INST_OUT" "Skipping hook settings"
+    assert_eq "reinstall preserves the external link" "$outside" "$(readlink "$SETTINGS")"
+    assert_eq "reinstall leaves the external settings byte-identical" "$BEFORE" "$(cksum <"$SCRATCH/bare.json")"
+done
+if [[ -e "$SCRATCH/missing.json" ]]; then
+    no "reinstall leaves the dangling link target absent" "$SCRATCH/missing.json"
+else
+    ok "reinstall leaves the dangling link target absent"
+fi
 
 echo ""
 echo "  Total:  $TOTAL"

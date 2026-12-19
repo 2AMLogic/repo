@@ -1371,6 +1371,34 @@ saved_guard_policy() {
 # exactly the historical predicate.
 GUARD_IS_OURS_JQ="$LINKED_HOOK_JQ"
 
+# Copy-mode hooks share one consumer settings file. When it is a symlink,
+# update its backing file only if we can resolve it inside this checkout.
+copy_hook_settings_path() {
+  local path="$SETTINGS_JSON" root
+  if [[ -L "$path" ]]; then
+    if ! path="$(realpath "$SETTINGS_JSON" 2>/dev/null)" ||
+       ! root="$(cd "$TARGET" && pwd -P)" ||
+       [[ "$path" != "${root%/}/"* || ! -f "$path" || ! "$path" -ef "$SETTINGS_JSON" ]]; then
+      warning "Skipping hook settings migration: cannot resolve $SETTINGS_JSON to a regular file inside $TARGET. Update the hook commands by hand." >&2
+      return 1
+    fi
+  elif [[ -e "$path" && ! -f "$path" ]]; then
+    warning "Skipping hook settings migration: $path is not a regular file." >&2
+    return 1
+  fi
+  printf '%s\n' "$path"
+}
+
+# Stage jq output beside the resolved destination so publication is one rename.
+# cp -p carries the consumer's access mode to the replacement on BSD and GNU.
+write_hook_settings() (
+  local settings="$1" tmp
+  shift
+  tmp="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  cp -p "$settings" "$tmp" && jq "$@" "$settings" >"$tmp" && mv -f "$tmp" "$settings"
+)
+
 # quote_own_hook_entries <settings-file> <event> <our-cmd>
 # Rewrite each bare <our-cmd> under hooks.<event> to its double-quoted form.
 # The command is run by a shell, so a bare ${CLAUDE_PROJECT_DIR}/... is split
@@ -1380,18 +1408,15 @@ GUARD_IS_OURS_JQ="$LINKED_HOOK_JQ"
 # equals one of our own commands exactly is touched, and a file with nothing to
 # heal is not rewritten.
 quote_own_hook_entries() {
-  local settings="$1" event="$2" cmd="$3" tmp
+  local settings="$1" event="$2" cmd="$3"
   jq -e --arg e "$event" --arg c "$cmd" '
       any(.hooks[$e][]?.hooks[]?; .command == $c)
     ' "$settings" >/dev/null 2>&1 || return 0
-  tmp="$(mktemp)"
-  if jq --arg e "$event" --arg c "$cmd" '
+  if write_hook_settings "$settings" --arg e "$event" --arg c "$cmd" '
       (.hooks[$e][]?.hooks[]? | select(.command == $c) | .command) = ("\"" + $c + "\"")
-    ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings"
+    '; then
     success "Quoted our $event hook command in .claude/settings.json"
   else
-    rm -f "$tmp"
     warning "Failed to update $settings — left unchanged"
   fi
 }
@@ -1657,8 +1682,9 @@ success_installed() {  # <dest-rel>
 # JSON-merge with jq via a temp-file-and-mv write (never redirect jq straight
 # onto the file: a mid-read jq failure would truncate it).
 merge_settings_hook() {
-  local settings="$SETTINGS_JSON" cmd="$HOOK_CMD" tmp
-  [[ -f "$settings" ]] || echo '{}' >"$settings"
+  local settings cmd="$HOOK_CMD"
+  settings="$(copy_hook_settings_path)" || return 0
+  [[ -f "$settings" ]] || (umask 077; echo '{}' >"$settings")
 
   # Refuse to touch a malformed file rather than risk corrupting it.
   if ! jq -e . "$settings" >/dev/null 2>&1; then
@@ -1688,8 +1714,7 @@ merge_settings_hook() {
     return
   fi
 
-  tmp="$(mktemp)"
-  if jq --arg c "$cmd" '
+  if write_hook_settings "$settings" --arg c "$cmd" '
         .hooks //= {} |
         .hooks.PreToolUse //= [] |
         if (.hooks.PreToolUse | any(.[]?; .matcher == "Bash"))
@@ -1699,11 +1724,9 @@ merge_settings_hook() {
           else . end)
         else .hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: ("\"" + $c + "\"")}]}]
         end
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings"
+      '; then
     success "Wired PreToolUse guard into .claude/settings.json"
   else
-    rm -f "$tmp"
     warning "Failed to update $settings — left unchanged"
   fi
 }
@@ -1718,7 +1741,8 @@ merge_settings_hook() {
 # a second run changes nothing. (The --no-guard branch deliberately does NOT
 # call this: opt-out leftovers stay an explicit operator action, repo#557.)
 unwire_own_guard() {
-  local settings="$SETTINGS_JSON" cmd="$HOOK_CMD" script="$TARGET/$HOOK_INSTALL_REL" tmp
+  local settings cmd="$HOOK_CMD" script="$TARGET/$HOOK_INSTALL_REL"
+  settings="$(copy_hook_settings_path)" || return 0
   if [[ -f "$settings" ]]; then
     if ! jq -e . "$settings" >/dev/null 2>&1; then
       warning "Skipping guard unwiring: $settings is not valid JSON (remove the Repo Skills guard entry by hand)"
@@ -1726,19 +1750,17 @@ unwire_own_guard() {
           (.hooks.PreToolUse // []) | any(.[]?;
             (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c))))
         ' "$settings" >/dev/null 2>&1; then
-      tmp="$(mktemp)"
-      if jq --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
+      if write_hook_settings "$settings" --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
             .hooks.PreToolUse |= [.[]
               | if (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c)))
                 then (.hooks |= map(select(is_ours($c) | not)))
                      | if (.hooks | length) == 0 then empty else . end
                 else . end]
-          ' "$settings" >"$tmp"; then
-        mv "$tmp" "$settings"
+          '; then
         success "Removed duplicate Repo Skills guard entry from .claude/settings.json (another guard is wired)"
       else
-        rm -f "$tmp"
         warning "Failed to update $settings — left unchanged"
+        return
       fi
     fi
   fi
@@ -1756,7 +1778,8 @@ unwire_own_guard() {
 # truncate the consumer's settings. Existing SessionStart entries — hand-authored
 # or another tool's — are appended to, never replaced.
 merge_settings_sessionstart_hook() {
-  local settings="$SETTINGS_JSON" cmd="$SESSIONSTART_HOOK_CMD" tmp sources_json flags rewrote complete
+  local settings cmd="$SESSIONSTART_HOOK_CMD" sources_json flags rewrote complete
+  settings="$(copy_hook_settings_path)" || return 0
   # Absolute spelling of the same script (a harness or agent may have expanded
   # ${CLAUDE_PROJECT_DIR}): ours, so never "foreign" and never wired twice — but
   # not "already wired" either. It is rewritten to $canon below, because a hook
@@ -1767,7 +1790,7 @@ merge_settings_sessionstart_hook() {
   # survives both (repo#971).
   local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" canon="\"$cmd\""
   sources_json="$(jq -nc '$ARGS.positional' --args "${SESSIONSTART_SOURCES[@]}")"
-  [[ -f "$settings" ]] || echo '{}' >"$settings"
+  [[ -f "$settings" ]] || (umask 077; echo '{}' >"$settings")
 
   if ! jq -e . "$settings" >/dev/null 2>&1; then
     warning "Skipping SessionStart hook wiring: $settings is not valid JSON (wire it by hand)"
@@ -1815,8 +1838,7 @@ merge_settings_sessionstart_hook() {
       ' "$settings" 2>/dev/null || printf 'false\tfalse')"
   IFS=$'\t' read -r rewrote complete <<<"$flags"
 
-  tmp="$(mktemp)"
-  if jq --arg c "$cmd" --arg abs "$abs" --arg canon "$canon" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
+  if write_hook_settings "$settings" --arg c "$cmd" --arg abs "$abs" --arg canon "$canon" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
         def groups($m): .[] | select(.matcher == $m);
         {type: "command", command: $canon} as $hook |
         .hooks //= {} |
@@ -1828,8 +1850,7 @@ merge_settings_sessionstart_hook() {
             (first(groups($m)) | .hooks) |= ((. // []) + [$hook])
           else . + [{matcher: $m, hooks: [$hook]}]
           end)
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings"
+      '; then
     if [[ "$complete" != true ]]; then
       success "Wired SessionStart handoff hook into .claude/settings.json"
     fi
@@ -1837,7 +1858,6 @@ merge_settings_sessionstart_hook() {
       success "Replaced the absolute SessionStart handoff hook command with $canon in .claude/settings.json"
     fi
   else
-    rm -f "$tmp"
     warning "Failed to update $settings — left unchanged"
   fi
 }
