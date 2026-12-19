@@ -6372,17 +6372,17 @@ ALWAYS_BLOCK_PATTERNS=(
     # like its single-blank spelling instead of falling through to the force-op
     # ask (#1392). A newline separates commands, not words, and is deliberately
     # outside the class.
-    'git push[[:blank:]]+--force[[:blank:]]+origin[[:blank:]]+main'
-    'git push[[:blank:]]+--force[[:blank:]]+origin[[:blank:]]+master'
-    'git push[[:blank:]]+-f[[:blank:]]+origin[[:blank:]]+main'
-    'git push[[:blank:]]+-f[[:blank:]]+origin[[:blank:]]+master'
-    'git push[[:blank:]]+--force-with-lease[[:blank:]]+origin[[:blank:]]+main'
-    'git push[[:blank:]]+--force-with-lease[[:blank:]]+origin[[:blank:]]+master'
+    'git[[:blank:]]+push[[:blank:]]+--force[[:blank:]]+origin[[:blank:]]+main'
+    'git[[:blank:]]+push[[:blank:]]+--force[[:blank:]]+origin[[:blank:]]+master'
+    'git[[:blank:]]+push[[:blank:]]+-f[[:blank:]]+origin[[:blank:]]+main'
+    'git[[:blank:]]+push[[:blank:]]+-f[[:blank:]]+origin[[:blank:]]+master'
+    'git[[:blank:]]+push[[:blank:]]+--force-with-lease[[:blank:]]+origin[[:blank:]]+main'
+    'git[[:blank:]]+push[[:blank:]]+--force-with-lease[[:blank:]]+origin[[:blank:]]+master'
     # repo#634: qualified (refs/heads/<b>) and `+`-forced spellings of the same
     # push. Anchored on the end of the refspec so `+main:other` or
     # `refs/heads/main-x` do not match.
-    'git push[[:blank:]]+(--force|-f|--force-with-lease)(=[^[:space:]]*)?[[:blank:]]+origin[[:blank:]]+\+?([^[:space:]:]*:)?refs/heads/(main|master)([[:space:];&|]|$)'
-    'git push[[:blank:]]+((--force|-f|--force-with-lease)(=[^[:space:]]*)?[[:blank:]]+)?origin[[:blank:]]+\+([^[:space:]:]*:)?(refs/heads/)?(main|master)([[:space:];&|]|$)'
+    'git[[:blank:]]+push[[:blank:]]+(--force|-f|--force-with-lease)(=[^[:space:]]*)?[[:blank:]]+origin[[:blank:]]+\+?([^[:space:]:]*:)?refs/heads/(main|master)([[:space:];&|]|$)'
+    'git[[:blank:]]+push[[:blank:]]+((--force|-f|--force-with-lease)(=[^[:space:]]*)?[[:blank:]]+)?origin[[:blank:]]+\+([^[:space:]:]*:)?(refs/heads/)?(main|master)([[:space:];&|]|$)'
 
     # Filesystem destruction — anchored to a *real* root/home target so that a
     # scoped path like `rm -rf /tmp/x` no longer trips the catastrophic rule,

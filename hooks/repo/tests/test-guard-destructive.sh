@@ -3116,9 +3116,9 @@ assert_deny "#1392: docker system prune with a tab after every word" \
 assert_deny "#1392: force-push to main with two blanks before origin" \
     "git push --force  origin main"
 assert_deny "#1392: force-push to main with a tab after every word" \
-    $'git push\t--force\torigin\tmain'
+    $'git\tpush\t--force\torigin\tmain'
 assert_deny "#1392: force-push to master with three blanks between words" \
-    "git push   --force   origin   master"
+    "git   push   --force   origin   master"
 assert_deny "#1392: -f push to master with two blanks before origin" \
     "git push -f  origin master"
 assert_deny "#1392: force-with-lease push to main with two blanks after push" \
@@ -3129,6 +3129,15 @@ assert_deny "#1392: +-forced push to main with two blanks after push" \
     "git push  origin +main"
 assert_deny "#1392: --force=<branch> push to main with two blanks around the flag" \
     "git push  --force=main  origin +main"
+# Exercise the git/push separator independently in each protected-branch rule.
+for push_args in \
+    '--force origin main' '--force origin master' \
+    '-f origin main' '-f origin master' \
+    '--force-with-lease origin main' '--force-with-lease origin master' \
+    '--force origin refs/heads/main' 'origin +master'; do
+    assert_deny "#1392: two spaces after git in push $push_args" "git  push $push_args"
+    assert_deny "#1392: tab after git in push $push_args" $'git\tpush '"$push_args"
+done
 assert_deny "#1392: doubled-blank aws s3 rb after && still denied" \
     "cd /tmp && aws  s3 rb s3://acme-bucket"
 assert_deny "#1392: doubled-blank docker system prune behind sudo still denied" \
@@ -3145,6 +3154,8 @@ assert_allow "#1392: ordinary-spacing force-push to main as echo text stays data
     'echo "run git push --force origin main later"'
 assert_allow "#1392: doubled-blank force-push to main as echo text stays data" \
     'echo "run git push --force  origin main later"'
+assert_allow "#1392: tab between git and push in quoted echo text stays data" \
+    $'echo "run git\tpush --force origin main later"'
 # A newline separates commands, not words: `aws s3` and `rb …` are two
 # commands and neither removes a bucket, so the wider separator is blank/tab
 # only and must not join the two lines.
