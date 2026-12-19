@@ -12812,11 +12812,10 @@ extract_write_targets() {
     }
     function encode_directory(s) {
         s = encode_controls(s)
-        # A supplied directory is data: hide its quote bytes from the
-        # quote-removal step that only belongs to parsed shell operands.
-        gsub(/\047/, "\034047", s); gsub(/\042/, "\034042", s)
         gsub(/\n/, "\026", s)
-        return s
+        # A supplied directory is literal filesystem data. Preserve it
+        # through the shell-word quote removal shared with tracked cd paths.
+        return escape_literal_path(s)
     }
     function disk_path(s,   n, a, i, out) {
         # Split before restoring newlines. BSD awk also splits on newlines
@@ -13802,7 +13801,9 @@ extract_write_targets() {
         }
         return out
     }
-    # nlmask(s) -- #1209; rules and reasons: the block before this awk call.
+    # nlmask(s, prefix_segments) -- #1209; rules above this awk call.
+    # Count the removed line breaks inside the original IFS-preserving
+    # prefix so later calls cannot inherit a proof that ended before them.
     # q: open quote (A = ANSI-C); br: open braced expansions; d: subst_depth().
     function nlmask(s, prefix_segments,   C, o, n, i, c, e, p, d, x, q, br, start, multi, boundary, ws, by, hn, hd, ht, t, k, j, u, w, SQ, DQ, NL, ENQ, line) {
         NL_PREFIX_SEGMENTS = prefix_segments
@@ -14754,10 +14755,6 @@ extract_write_targets() {
             if (c ~ encoded_controls && c != "\034")
                 control_escape[c] = "\034" code
         }
-        # encode_directory() also hides the quote bytes; disk_path() must
-        # restore them or an existing directory with a quote in its name
-        # is looked up under a different name.
-        byte["047"] = sprintf("%c", 39); byte["042"] = sprintf("%c", 34)
         SEP = sprintf("%c", 31)
         MK = sprintf("%c", 5)
         f_count = 1   # flow_track() uses 1 for a definition it only knows by name.
@@ -14784,9 +14781,9 @@ extract_write_targets() {
         expansion_left = 16384  # awk characters per extract_write_targets() invocation
         emitted_targets = 0
         UNK = unknown_cwd()
-        startcwd = escape_literal_path(encode_directory(ENVIRON["WRITE_START_CWD"]))
+        startcwd = encode_directory(ENVIRON["WRITE_START_CWD"])
         home = ENVIRON["HOME"]
-        home_word = escape_literal_path(encode_directory(home))
+        home_word = encode_directory(home)
         curcwd = startcwd
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
         BRNL = sprintf("%c", 21)   # newline inside an unquoted expansion
@@ -15579,8 +15576,10 @@ decode_write_field() {
 resolve_write_target_path() {
     local cwd="$1" target="$2" fallback_cwd="${3:-}"
     strip_target_quoting "$target" && target="$_UNQUOTED_TARGET"
-    # cwd is still the encoded record field: quote bytes of a supplied
-    # directory are escaped, so only syntactic quotes (from `cd`) remain.
+    # cwd is still the encoded record field. Literal filesystem bytes are
+    # shell-escaped before appending any shell-spelled cd operands.
+    # The scratch scan supplies a literal fallback cwd and skips empty targets.
+    [[ -n "$target" || -z "$fallback_cwd" ]] || return 1
     if [[ "$target" == /* ]]; then
         _wraw="$target"
     else

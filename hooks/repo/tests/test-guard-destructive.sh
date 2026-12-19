@@ -6462,6 +6462,16 @@ done
 # The idioms that extract every operand show the whole list.
 _wtc1209_parser "a called function preserves a multiline filename" \
     "report() { tee \"/nd/pre${_NL1209}post\"; }; report" '"/nd/pre@post"'
+# In-word newlines cannot extend the region where a default IFS is proven
+# for positional arguments (#1331).
+_wtc1209_parser "a multiline argument before a function call preserves the default IFS proof" \
+    'report() { tee "$*"; }; echo "one'"${_NL1209}"'two"; report first second' "'first second'"
+_wtc1209_parser "a multiline argument does not extend the IFS proof past an assignment" \
+    'report() { tee "$*"; }; echo "one'"${_NL1209}"'two"; IFS=:; report first second' '"$*"'
+_wtc1209_parser "a multiline argument and rejoined redirect do not extend the IFS proof" \
+    'report() { tee "$*"; }; echo "one'"${_NL1209}"'two" 2>&1; IFS=:; report first second' '"$*"'
+_wtc1209_parser "a removed continuation does not extend the IFS proof" \
+    'report() { tee "$*"; }; echo "one\'"${_NL1209}"'two"; IFS=:; report first second' '"$*"'
 _wtc1209_parser "a backslash-newline inside double quotes joins the filename" \
     "cp /nd/src \"/nd/draft\\${_NL1209}one.txt\"" '"/nd/draftone.txt"'
 _wtc1209_parser "tee: both operands of a line holding a multi-line word" \
@@ -6610,9 +6620,9 @@ _wtc1209_record_paths() {
             extract_write_targets 'tee rel' "/nd/$name"
             printf '%s\0' "/nd/$name/child" "/nd/$name/rel" >> "$dir/expected"
         done
-        # A relative cd into an existing child of a quoted directory: the
-        # disk lookup must restore the quote bytes of the supplied cwd.
-        for name in "reader's notes" 'say "hi"'; do
+        # A relative cd into an existing child: the disk lookup must
+        # preserve quote, backslash and newline bytes of the supplied cwd.
+        for name in "reader's notes" 'say "hi"' $'folder\\notes\nsecond'; do
             mkdir -p "$dir/q/$name/child"
             extract_write_targets 'cd child; tee rel' "$dir/q/$name"
             printf '%s\0' "$dir/q/$name/child/rel" >> "$dir/expected"
