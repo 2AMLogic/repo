@@ -14201,8 +14201,8 @@ echo -e "${YELLOW}--- repo#1391: an escaped blank outside quotes is part of the 
 # `cp /tmp/x <main>/evil\ file.sh` was ALLOWED where the quoted spelling
 # denies. The force-op parser already splits this shape correctly (repo#608);
 # these rows give the write-target scan the same reading. The cd tracker
-# follows such an operand too and keeps it raw, so a tracked cwd carrying a
-# backslash is decoded before a later relative write is joined onto it.
+# follows such an operand too and keeps its shell spelling. The starting cwd
+# is a filesystem path and keeps its literal backslashes across that join.
 # Lexer rows pin mask_ws() itself (a masked blank is shown as `_`); policy
 # rows pin the denial of each idiom, both spellings side by side. Operands
 # are only parsed, never executed.
@@ -14242,6 +14242,15 @@ assert_deny_tag_target "repo#1391: touch with an escaped space before a hash den
     'touch Meeting\ #1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/Meeting #1.txt"
 assert_deny_tag_target "repo#1391: touch with an escaped tab denies naming the whole file" \
     $'touch draft\\\t1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft"$'\t'"1.txt"
+_CWD1391_LITERAL="$WTC1391_MAIN/notes\Q1\team"
+mkdir -p "$_CWD1391_LITERAL/first draft/revisions"
+assert_deny_tag_target "repo#1391: the starting cwd preserves literal backslashes" \
+    'touch report.txt' "$_CWD1391_LITERAL" "$_T1391" "$_CWD1391_LITERAL/report.txt"
+assert_deny_tag_target "repo#1391: a relative cd decodes its operand and preserves the starting cwd" \
+    'cd first\ draft && touch report.txt' "$_CWD1391_LITERAL" "$_T1391" "$_CWD1391_LITERAL/first draft/report.txt"
+assert_deny_tag_target "repo#1391: a second cd checks reachability from the decoded cwd" \
+    'cd first\ draft; cd revisions; touch report.txt' "$_CWD1391_LITERAL" "$_T1391" \
+    "$_CWD1391_LITERAL/first draft/revisions/report.txt"
 assert_deny_tag_target "repo#1391: mkdir with a backslash-escaped space denies naming the whole directory" \
     'mkdir my\ dir' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/my dir"
 assert_deny_tag_target "repo#1391: tee with a backslash-escaped space denies naming the whole file" \
