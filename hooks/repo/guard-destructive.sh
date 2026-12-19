@@ -11751,7 +11751,13 @@ gh_literal_body_rule() {
                 if (sub(/^body=/, "", value) && path_value(value)) return "gh-api-rawfield-body-literal-at"
                 continue
             }
-            if (value == "@-" || value ~ /^@[\/.~]/) return "gh-" verb "-body-literal-at"
+            if (value == "@-" || value ~ /^@[\/.~]/) {
+                # The comment tag is spelled out rather than built from `verb`:
+                # the Loom dispatcher runs an installed copy of this guard only
+                # when its source contains that tag as one literal (repo#1384).
+                if (verb == "comment") return "gh-comment-body-literal-at"
+                return "gh-" verb "-body-literal-at"
+            }
             # Only an active expansion can supply a variable. Quoting the
             # dollar in single quotes or escaping it supplies literal text.
             if (!separate) {
@@ -12607,16 +12613,6 @@ extract_write_targets() {
     # stay cut so the command after it is still seen as a command). Anything
     # else is left exactly as qsplit() made it.
     #
-    # An adjacent second redirection (`>&2>/dev/null`) must stay a
-    # distinct token, or the output scan (which only recognizes an
-    # operator at the START of a token) loses its destination.
-    # Move the operand word across and put a space before the
-    # next unquoted `>` / `<`.
-    #
-    # repo#1241: `>& word` / `2>& 1` (bare). The `>&` and its
-    # operand are a redirection, never operands of the idiom.
-    # repo#1241: `>&word`, `2>&1`, `>&-` (attached).
-    #
     # A NEWLINE INSIDE A WORD (#1209). qsplit() preserves raw newlines.
     # Splitting on every one separates the operands of a single command.
     #
@@ -12729,6 +12725,11 @@ extract_write_targets() {
                     }
                 }
                 head = head "&"
+                # An adjacent second redirection (`>&2>/dev/null`) must stay a
+                # distinct token, or the output scan (which only recognizes an
+                # operator at the START of a token) loses its destination.
+                # Move the operand word across and put a space before the
+                # next unquoted `>` / `<`.
                 w = ""
                 for (k = 1; k <= length(rest); k++) {
                     c = substr(rest, k, 1)
@@ -14897,9 +14898,12 @@ extract_write_targets() {
                 } else if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
                     stdout_redir[j] = 1
                 } else if (mt ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>&$/) {
+                    # repo#1241: `>& word` / `2>& 1` (bare). The `>&` and its
+                    # operand are a redirection, never operands of the idiom.
                     stdout_redir[j] = 1
                     if (j + 1 <= m && toks[j+1] != "") stdout_redir[j+1] = 1
                 } else if (mt ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>&[^ \t]/) {
+                    # repo#1241: `>&word`, `2>&1`, `>&-` (attached).
                     stdout_redir[j] = 1
                 }
             }
