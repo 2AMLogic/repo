@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.25 (2026-12-19)
+
+- The README and the installed guard reference now describe Loom's guard selection as the dispatcher performs it. Both said the Repo Skills guard is `exec`ed once it passes a version probe and the `worktree-write-confinement` probe, and the README concluded that it therefore runs in every Loom-managed repo. The dispatcher requires a readable copy that passes all four probes — the `repo#29` version marker, Bash-tool write confinement, masking of `gh --search` and `jq --arg`/`--argjson` values, and the `gh-comment-body-literal-at` `--body @path` deny — and otherwise runs its vendored `guard-destructive-generic.sh` when that copy is readable. Both passages say so and no longer claim the selection currently holds. `test-scrub-contract.sh` exercises the dispatcher with each named probe instead of checking for one marker (#1383).
+
 ## 0.29.24 (2026-12-18)
 
 - **A `layout_version` mismatch in `resync-installed.sh` no longer erases its own warning (#1306).** When the installed `layout_version` differed from the source's, a copy-mode resync warned once, refreshed file contents, and then restamped the tracked `install-metadata.json` (and the Codex copy) with the source's layout, so every later resync saw matching layouts and stayed silent even though the installer re-run was still owed. The resync now keeps the installed `layout_version` while the layouts differ (`version` and `commit` still update, exit codes unchanged), the warning says the stamp was intentionally left alone, and it repeats on each resync until `install.sh` is re-run and stamps the real layout. Matching layouts produce byte-identical metadata as before. New cases in `test-resync-installed.sh` cover two consecutive mismatched resyncs, the Codex copy, and the silent resync after an installer re-run.

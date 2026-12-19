@@ -48,6 +48,7 @@ SCRUB_MD="$CMD_DIR/scrub.md"
 ALL_MD="$CMD_DIR/all.md"
 TIDY_MD="$CMD_DIR/tidy.md"
 SKILL_MD="$REPO_ROOT/skills/repo/SKILL.md"
+GUARD_CONFIG_MD="$REPO_ROOT/skills/repo/references/guard-config.md"
 README_MD="$REPO_ROOT/README.md"
 
 # Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains/
@@ -58,7 +59,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf -- "$SCRATCH"' EXIT
 
-for f in "$SCRUB_MD" "$ALL_MD" "$TIDY_MD" "$SKILL_MD" "$README_MD"; do
+for f in "$SCRUB_MD" "$ALL_MD" "$TIDY_MD" "$SKILL_MD" "$GUARD_CONFIG_MD" "$README_MD"; do
     if [[ ! -f "$f" ]]; then
         echo "FATAL: required file not found at $f" >&2
         exit 1
@@ -289,12 +290,11 @@ echo "10. Guard deferral claim (repo#168) is no longer unconditional"
 
 README_TXT="$(cat "$README_MD")"
 SKILL_TXT="$(cat "$SKILL_MD")"
+GUARD_CONFIG_TXT="$(cat "$GUARD_CONFIG_MD")"
 assert_not_contains "README no longer claims Loom defers to this copy" "$README_TXT" \
     "Loom and other tooling defer to this copy rather than shipping their own"
 assert_not_contains "SKILL.md no longer claims unconditional deferral" "$SKILL_TXT" \
     "Loom and other tooling defer to this copy instead"
-assert_contains "README states the deferral now holds" "$README_TXT" \
-    "it now holds"
 assert_contains "README names the capability probe" "$README_TXT" \
     "worktree-write-confinement"
 assert_contains "SKILL.md states deferral is conditional" "$SKILL_TXT" \
@@ -316,21 +316,80 @@ assert_contains "SKILL.md records the Azure and Google Cloud deny default" "$SKI
 assert_contains "README records the Azure and Google Cloud deny default" "$README_TXT" \
     'az … delete` and `gcloud … delete` by default'
 
-# The docs now claim the deferral HOLDS, which is only true while the guard
-# actually emits the marker. If the marker is ever removed or renamed, the
-# claim silently becomes false — this fails and names the files to correct.
-# (Before repo#188 this assertion ran in the opposite direction, guarding the
-# "does not currently hold" wording; it flipped when parity was reached.)
+# Loom's dispatcher runs the canonical guard only when the installed copy is
+# readable and passes all four probes (repo#1383). README.md and the shipped
+# guard reference describe that rule: each must name every probe, make the
+# fallback conditional on a readable vendored copy, and stop short of claiming
+# the selection holds, because which guard runs depends on the Repo Skills and
+# Loom versions installed together. The search/jq masking probe is two markers
+# counted as one capability.
+DISPATCHER_PROBES=(
+    'repo#29'
+    'worktree-write-confinement'
+    '--comment|--search'
+    '--arg|--argjson'
+    'gh-comment-body-literal-at'
+)
+assert_selection_doc() {  # <label> <text>
+    local label="$1" txt="$2" probe
+    assert_contains "$label requires a readable copy that passes all four probes" "$txt" \
+        "only when the installed copy is readable and passes all four probes"
+    assert_contains "$label conditions the fallback on a readable vendored copy" "$txt" \
+        '`guard-destructive-generic.sh` when that copy is readable'
+    for claim in "it now holds" "it holds" "passes **both**" "passes both"; do
+        assert_not_contains "$label no longer claims: $claim" "$txt" "$claim"
+    done
+    for probe in "${DISPATCHER_PROBES[@]}"; do
+        assert_contains "$label names the dispatcher probe $probe" "$txt" "$probe"
+    done
+}
+assert_selection_doc "README.md" "$README_TXT"
+assert_selection_doc "guard-config.md" "$GUARD_CONFIG_TXT"
+
+# The probe list above describes the dispatcher's own selection condition, so
+# exercise that condition instead of trusting a single marker: a canonical copy
+# carrying every documented probe must be selected, and a copy missing any one
+# of them, absent, or unreadable must fall back to the vendored guard. A probe
+# added or dropped in .loom/hooks/guard-destructive.sh fails here until the
+# docs move with it.
 GUARD_SH="$REPO_ROOT/hooks/repo/guard-destructive.sh"
-if [[ -f "$GUARD_SH" ]]; then
-    if grep -q 'worktree-write-confinement' "$GUARD_SH"; then
-        ok "docs match reality: guard emits the capability marker"
-    else
-        no "docs match reality: guard emits the capability marker" \
-           "guard-destructive.sh no longer emits worktree-write-confinement, but README.md and skills/repo/SKILL.md still say Loom's dispatcher defers to it — restore the 'does not currently hold' qualifier in both"
-    fi
+DISPATCHER_SH="$REPO_ROOT/.loom/hooks/guard-destructive.sh"
+if [[ -f "$DISPATCHER_SH" ]]; then
+    mkdir -p "$SCRATCH/hooks" "$SCRATCH/bare" "$SCRATCH/present/.claude/skills/repo/hooks"
+    cp "$DISPATCHER_SH" "$SCRATCH/hooks/guard-destructive.sh"
+    cp "$DISPATCHER_SH" "$SCRATCH/bare/guard-destructive.sh"
+    printf '#!/usr/bin/env bash\necho VENDORED\n' > "$SCRATCH/hooks/guard-destructive-generic.sh"
+    CANONICAL="$SCRATCH/present/.claude/skills/repo/hooks/guard-destructive.sh"
+    PAYLOAD='{"tool_name":"Bash","tool_input":{"command":"ls"},"cwd":"/"}'
+    write_canonical() {  # <probe to omit>
+        local probe
+        { echo '#!/usr/bin/env bash'; echo 'echo CANONICAL'
+          for probe in "${DISPATCHER_PROBES[@]}"; do
+              [[ "$1" == "$probe" ]] || echo "# $probe"
+          done; } > "$CANONICAL"
+    }
+    dispatches_to() {  # <project root> <dispatcher>
+        LOOM_PROJECT_ROOT="$1" bash "$2" <<< "$PAYLOAD" 2>/dev/null
+    }
+    write_canonical ""
+    assert_eq "dispatcher selects a canonical copy carrying every documented probe" "CANONICAL" \
+        "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
+    for probe in "${DISPATCHER_PROBES[@]}"; do
+        write_canonical "$probe"
+        assert_eq "dispatcher falls back when the canonical copy lacks $probe" "VENDORED" \
+            "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
+    done
+    assert_eq "dispatcher falls back when no canonical copy is installed" "VENDORED" \
+        "$(dispatches_to "$SCRATCH/absent" "$SCRATCH/hooks/guard-destructive.sh")"
+    rm -f -- "$CANONICAL"
+    ln -s "$SCRATCH/nowhere" "$CANONICAL"
+    assert_eq "dispatcher falls back when the canonical copy is unreadable" "VENDORED" \
+        "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
+    neither="$(dispatches_to "$SCRATCH/absent" "$SCRATCH/bare/guard-destructive.sh")"; rc=$?
+    assert_eq "dispatcher allows the command when neither copy is readable" "" "$neither"
+    assert_eq "dispatcher exits 0 when neither copy is readable" "0" "$rc"
 else
-    skip "docs match reality: guard emits the capability marker" "guard not found at $GUARD_SH"
+    skip "dispatcher selection matches the documented probes" "Loom dispatcher not installed at $DISPATCHER_SH"
 fi
 
 # Parity is the precondition for emitting that marker, so pin the two gaps the
