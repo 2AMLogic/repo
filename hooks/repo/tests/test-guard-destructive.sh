@@ -12595,7 +12595,7 @@ assert_deny_tag '#1054: a brace group still leaves a directory change in the cal
 # A write-scan awk that cannot run must deny, not leave the hook silent.
 _SHIM1054=$(mktemp -d)
 REAL_AWK1054=$(command -v awk)
-printf '#!/bin/sh\nfor a in "$@"; do case "$a" in startcwd=*) exit 2;; esac; done\nexec "%s" "$@"\n' \
+printf '#!/bin/sh\nif [ "${WRITE_START_CWD+x}" ]; then exit 2; fi\nexec "%s" "$@"\n' \
     "$REAL_AWK1054" > "$_SHIM1054/awk"
 chmod +x "$_SHIM1054/awk"
 TOTAL=$((TOTAL + 1))
