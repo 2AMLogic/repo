@@ -2,6 +2,11 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-19
+- **PR #690**: fix(guard): inert git-search and jq string args no longer trip DELETE-without-WHERE (#688)
+- **PR #682**: docs: add remote-exec provenance requirement/owner/gap map
+- **Issue #688** (closed): Guard: DELETE-without-WHERE scan denies inert git-search and jq string arguments
+
 ### 2026-10-18
 - **PR #687**: chore(loom): resync vendored Loom to v0.19.1180
 
