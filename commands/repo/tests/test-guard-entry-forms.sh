@@ -196,6 +196,33 @@ else
     ok "reinstall leaves the dangling link target absent"
 fi
 
+echo ""; echo "-- hook settings with mode 0444 --"
+if [[ "$EUID" -eq 0 ]]; then
+    skip "read-only settings" "Run as an unprivileged user to exercise write permissions."
+else
+    for scenario in wiring migration; do
+        T="$SCRATCH/dir with space/readonly-$scenario"
+        mkdir -p "$T/.claude"; git_fixture_init "$T"
+        SETTINGS="$T/.claude/settings.json"
+        if [[ "$scenario" == migration ]]; then
+            jq '.custom = "keep"' "$SCRATCH/bare.json" >"$SETTINGS"
+        else
+            printf '%s\n' '{"custom":"keep"}' >"$SETTINGS"
+        fi
+        chmod 0444 "$SETTINGS"
+        INST_OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" 2>&1 </dev/null)" ||
+            no "read-only settings $scenario install" "$INST_OUT"
+        assert_eq "read-only settings $scenario writes our three quoted commands" "3" \
+            "$(all_cmds "$T" | grep -c '^".*skills/repo/hooks/.*"$')"
+        assert_eq "read-only settings $scenario keeps the unrelated key" "keep" "$(jq -r '.custom' "$SETTINGS")"
+        assert_eq "read-only settings $scenario preserves mode 0444" "$SETTINGS" "$(find "$SETTINGS" -perm 0444)"
+        HEALED="$(cksum <"$SETTINGS")"
+        HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null ||
+            no "read-only settings $scenario reinstall" "exit $?"
+        assert_eq "read-only settings $scenario is byte-identical after reinstall" "$HEALED" "$(cksum <"$SETTINGS")"
+    done
+fi
+
 echo ""
 echo "  Total:  $TOTAL"
 echo "  Passed: $PASS"

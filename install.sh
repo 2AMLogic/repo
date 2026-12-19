@@ -1390,13 +1390,18 @@ copy_hook_settings_path() {
 }
 
 # Stage jq output beside the resolved destination so publication is one rename.
-# cp -p carries the consumer's access mode to the replacement on BSD and GNU.
+# Keep the copy writable during staging, even if the original is read-only.
 write_hook_settings() (
-  local settings="$1" tmp
+  local settings="$1" tmp mode
   shift
   tmp="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
   trap 'rm -f -- "$tmp"' EXIT
-  cp -p "$settings" "$tmp" && jq "$@" "$settings" >"$tmp" && mv -f "$tmp" "$settings"
+  cp -p "$settings" "$tmp" || return 1
+  mode="$(stat -c '%a' "$tmp" 2>/dev/null || stat -f '%Lp' "$tmp")" || return 1
+  chmod u+w "$tmp" || return 1
+  jq "$@" "$settings" >"$tmp" || return 1
+  chmod "$mode" "$tmp" || return 1
+  mv -f "$tmp" "$settings"
 )
 
 # quote_own_hook_entries <settings-file> <event> <our-cmd>
