@@ -475,12 +475,22 @@ cp "$REPO_ROOT"/hooks/repo/*.sh "$SRC_COPY/hooks/repo/"
 cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$SRC_COPY/scripts/repo/"
 chmod +x "$SRC_COPY/install.sh" "$SRC_COPY/uninstall.sh" "$SRC_COPY"/scripts/repo/*.sh "$SRC_COPY"/scripts/repo/*.py
 echo "9.9.9" > "$SRC_COPY/VERSION"
+sed '/<!-- END REPO-SKILLS -->/i\
+Keep this local note, including its unrelated version v1.2.3.
+' "$T_AGENTS/AGENTS.md" >"$SCRATCH/agents-custom"
+sed '/<!-- BEGIN REPO-SKILLS -->/,/<!-- END REPO-SKILLS -->/s/) v[^ ]* installed/) v9.9.9 installed/' \
+    "$SCRATCH/agents-custom" >"$SCRATCH/agents-expected"
+printf '\nTrailing instruction without a newline.' >>"$SCRATCH/agents-custom"
+printf '\nTrailing instruction without a newline.' >>"$SCRATCH/agents-expected"
+cp "$SCRATCH/agents-custom" "$T_AGENTS/AGENTS.md"
 chmod 0644 "$T_AGENTS/AGENTS.md"
 RESYNC_OUT="$(cd "$T_AGENTS" && HOME="$FAKE_HOME" bash "$T_AGENTS/.claude/skills/repo/scripts/resync-installed.sh" --source "$SRC_COPY" 2>&1)"
 assert_eq "resync exits 0 with AGENTS.md" "0" "$?"
 assert_contains "resync reports syncing AGENTS.md" "$RESYNC_OUT" "synced    AGENTS.md"
 assert_contains "resync updates version in AGENTS.md" "$(cat "$T_AGENTS/AGENTS.md")" "v9.9.9"
 assert_eq "resync preserves AGENTS.md permissions" "644" "$(file_mode "$T_AGENTS/AGENTS.md")"
+cmp -s "$SCRATCH/agents-expected" "$T_AGENTS/AGENTS.md"
+assert_eq "resync changes only the AGENTS.md version token" "0" "$?"
 
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_AGENTS" >/dev/null 2>&1
 assert_not_contains "uninstall removes REPO-SKILLS block from AGENTS.md" "$(cat "$T_AGENTS/AGENTS.md")" "<!-- BEGIN REPO-SKILLS -->"
@@ -522,6 +532,47 @@ OUT_SYM="$(install_into "$T_SYM")"
 assert_contains "symlinked AGENTS.md: CLAUDE.md block updated" "$OUT_SYM" "CLAUDE.md"
 assert_not_contains "symlinked AGENTS.md: AGENTS.md not separately rewritten" "$OUT_SYM" "REPO-SKILLS block in AGENTS.md"
 assert_contains "symlinked AGENTS.md: target carries Claude block" "$(cat "$T_SYM/CLAUDE.md")" ".claude/skills/repo/SKILL.md"
+
+# An older updater could replace CLAUDE.md with a regular file, leaving the
+# original copy of the Claude pointer in AGENTS.md. Without a managed agents
+# skill, a subsequent refresh should leave that original file alone.
+for layout in shared split; do
+    target="$(new_target "agy-claude-pointer-$layout")"
+    printf '# Shared instructions\n' >"$target/AGENTS.md"
+    ln -s AGENTS.md "$target/CLAUDE.md"
+    install_into "$target" --no-codex >/dev/null
+    cp "$target/AGENTS.md" "$SCRATCH/agents-before"
+    sed 's/) v[^ ]* installed/) v9.9.9 installed/' "$SCRATCH/agents-before" >"$SCRATCH/claude-expected"
+    if [[ "$layout" == split ]]; then
+        cp "$target/AGENTS.md" "$target/CLAUDE.md.copy"
+        mv "$target/CLAUDE.md.copy" "$target/CLAUDE.md"
+    fi
+
+    resync="$target/.claude/skills/repo/scripts/resync-installed.sh"
+    preview="$(cd "$target" && HOME="$FAKE_HOME" bash "$resync" --source "$SRC_COPY" --dry-run 2>&1)"
+    assert_eq "$layout dry-run reports drift" "2" "$?"
+    assert_contains "$layout dry-run previews a Claude pointer restamp" "$preview" 'would sync CLAUDE.md'
+    assert_not_contains "$layout dry-run omits a separate agents pointer" "$preview" 'would sync AGENTS.md'
+    cmp -s "$SCRATCH/agents-before" "$target/AGENTS.md"
+    assert_eq "$layout dry-run preserves the original instructions" "0" "$?"
+
+    result="$(cd "$target" && HOME="$FAKE_HOME" bash "$resync" --source "$SRC_COPY" 2>&1)"
+    assert_eq "$layout apply succeeds" "0" "$?"
+    assert_contains "$layout apply reports the Claude pointer restamp" "$result" 'synced    CLAUDE.md'
+    assert_not_contains "$layout apply omits a separate agents pointer" "$result" 'synced    AGENTS.md'
+    assert_absent "$layout apply honors --no-codex" "$target/.agents/skills/repo/SKILL.md"
+    cmp -s "$SCRATCH/claude-expected" "$target/CLAUDE.md"
+    assert_eq "$layout Claude pointer changes only its version" "0" "$?"
+
+    if [[ "$layout" == shared ]]; then
+        assert_eq 'resync preserves CLAUDE.md -> AGENTS.md' 'AGENTS.md' "$(readlink "$target/CLAUDE.md")"
+        cmp -s "$SCRATCH/claude-expected" "$target/AGENTS.md"
+        assert_eq 'resync restamps the common file through the symlink' '0' "$?"
+    else
+        cmp -s "$SCRATCH/agents-before" "$target/AGENTS.md"
+        assert_eq 'resync preserves AGENTS.md after an older updater split the files' '0' "$?"
+    fi
+done
 
 # ---------------------------------------------------------------------------
 echo ""

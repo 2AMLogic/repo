@@ -51,8 +51,8 @@
 #   .agents/skills/repo/references/*.md                 <- skills/repo/references/*.md (Codex form, when
 #     present; source-backed files are kept, only unbacked pre-#676 copies are removed, marker-gated)
 #   .claude/skills/repo/hooks/guard-agy-bridge.sh       <- hooks/repo/guard-agy-bridge.sh (covered by hooks/*.sh)
-#   AGENTS.md (REPO-SKILLS block, regular file only)    <- marker-bounded block refresh; symlinks to CLAUDE.md skipped
-#   CLAUDE.md (REPO-SKILLS block, restamped to $VERSION) <- targeted field edit, not a copy
+#   AGENTS.md (REPO-SKILLS block, managed skills only)  <- version-token restamp in a separate regular file
+#   CLAUDE.md (REPO-SKILLS block)                       <- version-token restamp, through a symlink to AGENTS.md
 #
 # The Codex half is refreshed ONLY when it is already installed and carries this
 # package's ownership marker. A repo installed before Codex packaging existed, or
@@ -61,7 +61,7 @@
 # to adopt it (that is what the layout_version warning below is telling you).
 #
 # EXPLICITLY OUT OF SCOPE (owned by install.sh / uninstall.sh, not by resync),
-# WITH ONE NARROW EXCEPTION for CLAUDE.md's version token (repo#407):
+# WITH ONE NARROW EXCEPTION for the pointer blocks' version token (repo#407):
 #   .claude/settings.json  - hook wiring is a JSON merge into a file the consumer
 #                            also owns; re-run install.sh if the wiring is missing
 #   .agents/hooks.json     - the Antigravity (agy) hook wiring is a JSON merge into a
@@ -69,13 +69,13 @@
 #                            .claude/settings.json: resync ships guard-agy-bridge.sh
 #                            but does NOT wire it; re-run install.sh if the agy hooks
 #                            are missing (/repo:handoff's step-0 agy preflight reports it)
-#   CLAUDE.md              - the REPO-SKILLS marker block's BOILERPLATE PROSE
+#   CLAUDE.md / AGENTS.md  - the REPO-SKILLS marker blocks' BOILERPLATE PROSE
 #                            (wording, structure) is install.sh's alone — a full
 #                            block rewrite only ever happens there. Resync DOES
 #                            own the "v<version>" token inside that block, the
 #                            same way it already owns install-metadata.json's
-#                            version field: every run restamps the whole block
-#                            to the source's current $VERSION, so the two can
+#                            version field: every run restamps that token to
+#                            the source's current $VERSION, so the two can
 #                            never disagree (the bug this exception fixes: a
 #                            resync from N->M used to leave metadata at M while
 #                            this block kept reading vN). A block that was never
@@ -451,8 +451,8 @@ elif declare -F resync_ignore_pin_lists >/dev/null; then
 fi
 [[ -n "$RESYNC_PIN_LISTS_TXT" ]] || RESYNC_PIN_LISTS_TXT="$RESYNC_IGNORE_REL"
 
-# The CLAUDE.md marker-block surgery primitive (repo#38) — the only sanctioned
-# way to touch the REPO-SKILLS block, shared with install.sh/uninstall.sh.
+# The marker validation and byte-preserving read are shared with the
+# install.sh/uninstall.sh block writer (repo#38).
 # Soft-sourced like the two above: an older source clone that predates this
 # primitive can still resync every other surface; it just leaves the version
 # token in CLAUDE.md's block for install.sh to catch up on the next full run.
@@ -750,24 +750,13 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   fi
 }
 
-# sync_claude_md_block — the ONE targeted field edit this script makes (repo#407):
-# restamp the REPO-SKILLS block's "v<version>" token in CLAUDE.md to $VERSION.
-# Not a sync_one() candidate: the destination isn't a copy of a source file, it's
-# a marker span inside a consumer-owned file, so this reuses
-# claude_md_block_rewrite() (repo#38) directly instead.
-#
-# Silently does nothing when:
-#   - CLAUDE.md has no REPO-SKILLS block at all (never installed, or removed) —
-#     resync must not add one, same as the Codex surface's opt-in-only gate.
-#   - the commands destination is gitignored — mirrors install.sh's own skip.
-#   - the source clone predates lib/claude-md-block.sh (CLAUDE_MD_BLOCK_AVAILABLE).
-# A present-but-unresolvable marker layout (repo#38's failure mode: another
-# tool's block glued onto this one with no intervening newline) is reported as
-# a FAILURE, exactly like install.sh's own refusal-and-warn — never guessed at.
-# _sync_md_block <target-file> <rel> <dest-gitignored> <block-writer-fn>
-# Shared marker-block restamp helper for CLAUDE.md and AGENTS.md.
+# _sync_md_block <target-file> <display-path> <dest-gitignored>
+# Restamp the installed version in the validated marker span. Preserve the
+# rest of the file, including edits inside the block and its line endings.
 _sync_md_block() {
-  local dst="$1" rel="$2" dest_gitignored="$3" writer_fn="$4" block_file scratch dstdir mode
+  local dst="$1" rel="$2" dest_gitignored="$3" tmp dstdir mode
+  local content prefix body suffix match replacement
+  local version_line='(This repository has \[Repo Skills\]\(https://github[.]com/(2AMLogic|rjwalters)/repo\) v)([0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?|unknown) installed'
 
   if [[ "$dest_gitignored" == true ]]; then
     N_SKIPPED=$((N_SKIPPED + 1))
@@ -775,115 +764,87 @@ _sync_md_block() {
     return
   fi
 
-  if ! block_file="$(mktemp)"; then
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (staging failed)")
-    report "FAILED" "$RED" "$rel" "cannot stage block content"; return
+  if ! claude_md_block_validate "$dst" "$MARKER_BEGIN" "$MARKER_END"; then
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel ($CLAUDE_MD_BLOCK_ERROR)")
+    report "FAILED" "$RED" "$rel" "$CLAUDE_MD_BLOCK_ERROR"
+    return
   fi
-  "$writer_fn" >"$block_file"
-
+  content="$_CLAUDE_MD_SLURPED"
+  prefix="${content%%"$MARKER_BEGIN"*}"
+  suffix="${content#*"$MARKER_END"}"
+  body="${content#*"$MARKER_BEGIN"}"
+  body="${body%%"$MARKER_END"*}"
+  if ! [[ "$body" =~ $version_line ]]; then
+    N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
+    return
+  fi
+  match="${BASH_REMATCH[0]}"
+  replacement="${BASH_REMATCH[1]}$VERSION installed"
+  # Keep the existing legacy owner migration for the Claude pointer (#859).
+  if [[ "$rel" == CLAUDE.md && -n "${_CLAUDE_MD_LEGACY_LINK:-}" ]]; then
+    replacement="${replacement/"$_CLAUDE_MD_LEGACY_LINK"/$_CLAUDE_MD_CURRENT_LINK}"
+  fi
+  if [[ "$match" == "$replacement" ]]; then
+    N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
+    return
+  fi
   if [[ "$DRY_RUN" == true ]]; then
-    # Candidate lands in the shared off-to-the-side $SCRATCH dir, same as
-    # sync_one()'s dry-run candidates — never inside $TARGET, so "--dry-run
-    # writes nothing" holds for this surface too.
-    [[ -n "$SCRATCH" ]] || SCRATCH="$(mktemp -d)"
-    scratch="$SCRATCH/${rel}.candidate"
-    cp "$dst" "$scratch"
-    if ! claude_md_block_rewrite "$scratch" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
-      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved})")
-      report "FAILED" "$RED" "$rel" "${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved}"
-      rm -f "$block_file" "$CLAUDE_MD_BLOCK_BACKUP"; return
-    fi
-    rm -f "$CLAUDE_MD_BLOCK_BACKUP"
-    if cmp -s "$scratch" "$dst"; then
-      N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
-    else
-      N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$rel"
-    fi
-    rm -f "$block_file"
+    N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$rel"
     return
   fi
 
   dstdir="$(dirname "$dst")"
-  if ! scratch="$(mktemp "$dstdir/.resync-installed.XXXXXX" 2>/dev/null)"; then
-    rm -f "$block_file"
+  if ! tmp="$(mktemp "$dstdir/.resync-installed.XXXXXX" 2>/dev/null)"; then
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (staging failed)")
     report "FAILED" "$RED" "$rel" "cannot stage in $dstdir"; return
   fi
-  cp "$dst" "$scratch"
-
-  if ! claude_md_block_rewrite "$scratch" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved})")
-    report "FAILED" "$RED" "$rel" "${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved}"
-    rm -f "$block_file" "$scratch" "$CLAUDE_MD_BLOCK_BACKUP"; return
-  fi
-  rm -f "$CLAUDE_MD_BLOCK_BACKUP"
-
-  if cmp -s "$scratch" "$dst"; then
-    N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
-    rm -f "$block_file" "$scratch"; return
+  if ! printf '%s' "$prefix$MARKER_BEGIN${body/"$match"/$replacement}$MARKER_END$suffix" >"$tmp"; then
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (write failed)")
+    report "FAILED" "$RED" "$rel" "cannot stage version token"
+    rm -f "$tmp"; return
   fi
 
-  # The staging file stays writable for the rewrite, even for a read-only
-  # destination. Restore the consumer's access mode before publishing it.
+  # Restore the consumer's access mode before publishing the staged file.
   if ! mode="$(stat -Lc '%a' "$dst" 2>/dev/null || stat -Lf '%Lp' "$dst")" ||
-     ! chmod "$mode" "$scratch"; then
+     ! chmod "$mode" "$tmp"; then
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (permissions)")
     report "FAILED" "$RED" "$rel" "cannot preserve file permissions"
-    rm -f "$block_file" "$scratch"; return
+    rm -f "$tmp"; return
   fi
 
-  # $scratch already validated + rewritten, and lives next to $dst — the same
-  # same-filesystem atomic rename sync_one() uses, applied to a file this
-  # function staged rather than one sync_one() rendered.
-  if ! mv -f "$scratch" "$dst" 2>/dev/null; then
+  if ! mv -f "$tmp" "$dst" 2>/dev/null; then
+    rm -f "$tmp"
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (rename failed)")
     report "FAILED" "$RED" "$rel" "cannot replace"
-    rm -f "$block_file" "$scratch"; return
+    return
   fi
-  rm -f "$block_file"
   N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$rel"
 }
 
-_write_claude_md_block() {
-  echo "$MARKER_BEGIN"
-  echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
-  echo "general repository hygiene and environment commands invoked as \`/repo:<command>\`. Run"
-  echo "\`/repo:help\` for the command list, or see \`.claude/skills/repo/SKILL.md\` for the full"
-  echo "guide. Hygiene commands apply safe, reversible fixes by default and report each"
-  echo "change; run with \`--ask\` to review first, and \`--prune\` to allow irreversible"
-  echo "removals. Managed by \`install.sh\` — edit outside the markers only."
-  echo "$MARKER_END"
-}
-
-_write_agents_md_block() {
-  echo "$MARKER_BEGIN"
-  echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
-  echo "general repository hygiene and environment workflows invoked as \`/repo-<command>\` in"
-  echo "Antigravity CLI (\`agy\`) or \`\$repo-<command>\` in Codex CLI. Run \`/repo-help\` (\`\$repo-help\`"
-  echo "in Codex) for the command list, or see \`.agents/skills/repo/SKILL.md\` for the full guide."
-  echo "Hygiene commands apply safe, reversible fixes by default and report each change; run with"
-  echo "\`--ask\` to review first, and \`--prune\` to allow irreversible removals. Managed by"
-  echo "\`install.sh\` — edit outside the markers only."
-  echo "$MARKER_END"
-}
-
 sync_claude_md_block() {
-  local dst="$TARGET/CLAUDE.md"
+  local dst="$TARGET/CLAUDE.md" agents="$TARGET/AGENTS.md"
   [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true ]] || return
   [[ -f "$dst" ]] && grep -qF "$MARKER_BEGIN" "$dst" 2>/dev/null || return
-  _sync_md_block "$dst" "CLAUDE.md" "$CLAUDE_MD_DEST_GITIGNORED" _write_claude_md_block
+  if [[ -L "$dst" ]]; then
+    if [[ ! -L "$agents" && "$dst" -ef "$agents" ]]; then
+      dst="$agents"
+    else
+      N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "CLAUDE.md" "symlinked instructions"
+      return
+    fi
+  fi
+  _sync_md_block "$dst" "CLAUDE.md" "$CLAUDE_MD_DEST_GITIGNORED"
 }
 
 sync_agents_md_block() {
   local dst="$TARGET/AGENTS.md" dest_ignored=false
-  [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true ]] || return
+  [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true && -n "$CODEX_ROOT" ]] || return
   [[ -f "$dst" && ! -L "$dst" && ! "$TARGET/CLAUDE.md" -ef "$dst" ]] \
     && grep -qF "$MARKER_BEGIN" "$dst" 2>/dev/null || return
-  if [[ "$CODEX_EMITTER" == true ]] \
-    && git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+  if git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
     dest_ignored=true
   fi
-  _sync_md_block "$dst" "AGENTS.md" "$dest_ignored" _write_agents_md_block
+  _sync_md_block "$dst" "AGENTS.md" "$dest_ignored"
 }
 
 info "Repo Skills resync: $SOURCE_ROOT ($VERSION @ $COMMIT) → $TARGET"
