@@ -6467,11 +6467,11 @@ _wtc1209_parser "a called function preserves a multiline filename" \
 _wtc1209_parser "a multiline argument before a function call preserves the default IFS proof" \
     'report() { tee "$*"; }; echo "one'"${_NL1209}"'two"; report first second' "'first second'"
 _wtc1209_parser "a multiline argument does not extend the IFS proof past an assignment" \
-    'report() { tee "$*"; }; echo "one'"${_NL1209}"'two"; IFS=:; report first second' '"$*"'
+    'report() { tee "$*"; }; echo "one'"${_NL1209}"'two'"${_NL1209}"'three"; IFS=:; report first second' '"$*"'
 _wtc1209_parser "a multiline argument and rejoined redirect do not extend the IFS proof" \
-    'report() { tee "$*"; }; echo "one'"${_NL1209}"'two" 2>&1; IFS=:; report first second' '"$*"'
+    'report() { tee "$*"; }; echo "one'"${_NL1209}"'two'"${_NL1209}"'three" 2>&1; IFS=:; report first second' '"$*"'
 _wtc1209_parser "a removed continuation does not extend the IFS proof" \
-    'report() { tee "$*"; }; echo "one\'"${_NL1209}"'two"; IFS=:; report first second' '"$*"'
+    'report() { tee "$*"; }; echo "one\'"${_NL1209}"'two\'"${_NL1209}"'three"; IFS=:; report first second' '"$*"'
 _wtc1209_parser "a backslash-newline inside double quotes joins the filename" \
     "cp /nd/src \"/nd/draft\\${_NL1209}one.txt\"" '"/nd/draftone.txt"'
 _wtc1209_parser "tee: both operands of a line holding a multi-line word" \
