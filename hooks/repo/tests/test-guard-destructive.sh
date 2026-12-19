@@ -14186,6 +14186,122 @@ if [[ -n "$WTC1304_MAIN" && "$WTC1304_MAIN" != "/" && -d "$WTC1304_MAIN" ]]; the
 fi
 echo ""
 
+# =========================================================================
+echo -e "${YELLOW}--- repo#1391: an escaped blank outside quotes is part of the same shell word ---${NC}"
+# =========================================================================
+#
+# bash reads `draft\ 1.txt` as ONE word naming `draft 1.txt`, exactly like the
+# quoted spelling `"draft 1.txt"`. mask_ws() masked only the blanks INSIDE a
+# quoted span, so the plain-whitespace split behind extract_write_targets()
+# cut the first spelling at the escaped blank and every write idiom received
+# `draft\` and `1.txt` as two operands. A denial issued from the primary
+# checkout then named `target=<main>/draft`, not the file the shell creates,
+# and for the last-operand idioms (cp/mv/ln/install) the second fragment
+# displaced the real destination: from a managed worktree,
+# `cp /tmp/x <main>/evil\ file.sh` was ALLOWED where the quoted spelling
+# denies. The force-op parser already splits this shape correctly (repo#608);
+# these rows give the write-target scan the same reading. The cd tracker
+# follows such an operand too and keeps it raw, so a tracked cwd carrying a
+# backslash is decoded before a later relative write is joined onto it.
+# Lexer rows pin mask_ws() itself (a masked blank is shown as `_`); policy
+# rows pin the denial of each idiom, both spellings side by side. Operands
+# are only parsed, never executed.
+_src1391() { sed -n "/^$1='/,/^'\$/p" "$GUARD" | sed '1d;$d'; }
+_LIB1391="$(_src1391 _ESCAPE_AWK)
+$(_src1391 _MASKWS_AWK)"
+_lex1391() { # description, input, expected
+    local actual status=0
+    actual=$(printf '%s' "$2" | awk "$_LIB1391"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", mask_ws(buf) }' | tr '\002\003' '__') || status=$?
+    [[ "$actual" == "$3" ]] || status=1
+    gi_assert "repo#1391 lexer: $1" "$status" "Input [$2] expected [$3], got [$actual]"
+}
+_lex1391 "a backslash-escaped space stays inside the word" \
+    'touch draft\ 1.txt other.txt' 'touch draft\_1.txt other.txt'
+_lex1391 "a backslash-escaped tab stays inside the word" \
+    $'touch a\\\tb other.txt' $'touch a\\_b other.txt'
+_lex1391 "an escaped blank after a closing quote stays in the same word" \
+    'touch "draf""t"\ 1.txt' 'touch "draf""t"\_1.txt'
+_lex1391 "control: an escaped backslash leaves the next blank a separator" \
+    'touch draft\\ 1.txt' 'touch draft\\ 1.txt'
+_lex1391 "an escaped blank is masked while a trailing backslash is left alone" \
+    "touch draft\\ 1.txt x\\" "touch draft\\_1.txt x\\"
+_lex1391 "control: a quoted blank is masked as before" \
+    'touch "draft 1.txt"' 'touch "draft_1.txt"'
+_lex1391 "control: a blank escaped inside single quotes is quoted data, masked as before" \
+    "touch 'draft\\ 1.txt'" "touch 'draft\\_1.txt'"
+
+read -r WTC1391_MAIN WTC1391_WT <<< "$(make_wt_confinement_repo)"
+_T1391=worktree-write-confinement
+assert_deny_tag_target "repo#1391: touch with a backslash-escaped space denies naming the whole file" \
+    'touch draft\ 1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+assert_deny_tag_target "repo#1391 control: touch with a quoted space denies naming the whole file" \
+    'touch "draft 1.txt"' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+assert_deny_tag_target "repo#1391: touch with an escaped space before a hash denies naming the whole file" \
+    'touch Meeting\ #1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/Meeting #1.txt"
+assert_deny_tag_target "repo#1391: touch with an escaped tab denies naming the whole file" \
+    $'touch draft\\\t1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft"$'\t'"1.txt"
+assert_deny_tag_target "repo#1391: mkdir with a backslash-escaped space denies naming the whole directory" \
+    'mkdir my\ dir' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/my dir"
+assert_deny_tag_target "repo#1391: tee with a backslash-escaped space denies naming the whole file" \
+    'tee draft\ 1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+assert_deny_tag_target "repo#1391: sed -i with a backslash-escaped space denies naming the whole file" \
+    'sed -i s/a/b/ draft\ 1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+assert_deny_tag_target "repo#1391: a redirection to a backslash-escaped space denies naming the whole file" \
+    'echo hi > draft\ 1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+# Last-operand idioms: the second fragment used to displace the destination.
+for _op1391 in cp mv ln install; do
+    assert_deny_tag_target "repo#1391: destination of '${_op1391}' with a backslash-escaped space denies naming the whole file (cwd: worktree)" \
+        "$_op1391 /tmp/src.txt $WTC1391_MAIN/draft\\ 1.txt" "$WTC1391_WT" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+done
+unset _op1391
+assert_deny_tag_target "repo#1391 control: a cp destination with a quoted space denies naming the whole file (cwd: worktree)" \
+    "cp /tmp/src.txt \"$WTC1391_MAIN/draft 1.txt\"" "$WTC1391_WT" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+# The same word is still an ordinary worktree write: no new deny.
+assert_allow "repo#1391: touch with a backslash-escaped space inside the worktree allows" \
+    'touch draft\ 1.txt' "$WTC1391_WT"
+assert_allow "repo#1391: mkdir with a backslash-escaped space inside the worktree allows" \
+    'mkdir my\ dir' "$WTC1391_WT"
+assert_allow "repo#1391: a cp destination with a backslash-escaped space inside the worktree allows" \
+    'cp /tmp/src.txt draft\ 1.txt' "$WTC1391_WT"
+assert_allow "repo#1391: a redirection to a backslash-escaped space in an unprotected directory allows" \
+    'echo hi > /tmp/loom-1391-out\ file.txt' "$WTC1391_WT"
+# The cwd a tracked cd leaves is classified with its escapes removed: `.\.`
+# is the `..` bash reads, not a directory of that spelling.
+assert_deny_tag_target "repo#1391: an escaped dot in a cd operand is classified as the dot bash reads" \
+    'cd .\. && touch x.sh' "$WTC1391_WT" "$_T1391" "$WTC1391_MAIN/.loom/worktrees/x.sh"
+
+# The cd tracker now follows an operand with an escaped blank, and it keeps
+# the operand raw: unless that copy is decoded before a later relative write
+# is joined onto it, the path matches neither a worktree nor the main checkout
+# root and the write is allowed wherever it really lands.
+IFS=$'\t' read -r WTC1391S_MAIN WTC1391S_WT <<< "$(make_wt_confinement_repo_spaced)"
+_ESC1391S_MAIN="${WTC1391S_MAIN// /\\ }"
+_ESC1391S_WT="${WTC1391S_WT// /\\ }"
+assert_deny_tag_target "repo#1391: cd to the escaped spelling of a spaced main checkout keeps a later relative write denied" \
+    "cd $_ESC1391S_MAIN && touch evil.sh" "$WTC1391S_WT" "$_T1391" "$WTC1391S_MAIN/evil.sh"
+assert_deny_tag_target "repo#1391 control: cd to the quoted spelling of a spaced main checkout keeps a later relative write denied" \
+    "cd \"$WTC1391S_MAIN\" && touch evil.sh" "$WTC1391S_WT" "$_T1391" "$WTC1391S_MAIN/evil.sh"
+assert_deny_tag_target "repo#1391: cd to the escaped spelling of the spaced worktree keeps a traversal out of it denied" \
+    "cd $_ESC1391S_WT && touch ../../evil.sh" "$WTC1391S_WT" "$_T1391" "$WTC1391S_MAIN/.loom/evil.sh"
+# The unmodified guard denied this worktree write with an unknown cwd.
+assert_allow "repo#1391: cd to the escaped spelling of the spaced worktree allows a worktree write" \
+    "cd $_ESC1391S_WT && touch ok.sh" "$WTC1391S_WT"
+# The stash-scope parser splits with the same mask_ws(): a shredded -C operand
+# resolved to nothing and a pop in the main checkout was silently allowed.
+assert_ask "repo#1391: 'git -C <escaped spaced main>' stash pop asks" \
+    "git -C $_ESC1391S_MAIN stash pop" "$WTC1391S_WT"
+
+git -C "$WTC1391_MAIN" worktree remove --force "$WTC1391_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1391_MAIN" && "$WTC1391_MAIN" != "/" && -d "$WTC1391_MAIN" ]]; then
+    rm -rf "$WTC1391_MAIN"
+fi
+if [[ -n "$WTC1391S_MAIN" && "$WTC1391S_MAIN" != "/" ]]; then
+    rm -rf "$WTC1391S_MAIN" "$(dirname "$WTC1391S_MAIN")"
+fi
+echo ""
+
 }
 
 case "$GD_PART" in

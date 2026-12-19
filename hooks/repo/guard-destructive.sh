@@ -10273,16 +10273,25 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK, c
 # and never widens a deny into an allow (the SAME fallback direction qsplit()'s
 # own unterminated-quote handling already uses, #4926).
 #
+# A blank OUTSIDE quotes that an unescaped backslash precedes is masked the
+# same way (repo#1391): bash reads `draft\ 1.txt` as ONE word naming
+# `draft 1.txt`, no differently from the quoted spelling, where the plain split
+# cut it into `draft\` + `1.txt`. For the last-operand idioms (cp/mv/ln/install)
+# that second fragment displaced the real destination. The backslash byte
+# itself stays in the token, so the length-identical contract above still
+# holds; the shell layer removes it together with the quotes
+# (strip_target_quoting(), #4926).
+#
 # This is scoped ONLY to extract_write_targets() -- qsplit() itself (and its
 # verbatim-quote-preservation contract depended on by extract_rm_targets() /
 # parse_force_ops()) is untouched.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, ce) {
+function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, ce, nx) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
-    SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
-    TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
+    SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted or escaped space
+    TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted or escaped tab
     out = ""
     n = length(s)
     i = 1
@@ -10296,6 +10305,19 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, ce)
             if (backtick) {
                 out = out c
                 i++; continue
+            }
+            # A blank behind an unescaped backslash belongs to the same shell
+            # word (repo#1391): bash drops that backslash and keeps the blank,
+            # so mask it exactly like one inside quotes, or the split hands the
+            # write idioms two operands where bash passes one. A backslash
+            # that is itself escaped has no power over the blank after it.
+            if (c == "\\" && !bs_escaped(s, i) && i < n) {
+                nx = substr(s, i + 1, 1)
+                if (nx == " " || nx == "\t") {
+                    out = out c (nx == " " ? SPMASK : TABMASK)
+                    i += 2
+                    continue
+                }
             }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; ce = sq_end(s, i); out = out c; i++; continue }
@@ -15897,8 +15919,15 @@ if worktree_isolation_guard_enabled && \
         # quote-free cwd (every ordinary case) stays byte-identical; an
         # unterminated quote falls back to the raw value, i.e. today's
         # verdict, never widening a deny into an allow.
+        #
+        # A BACKSLASH is a quoting character here too (repo#1391). The cd
+        # tracker keeps an operand like `/base/My\ Repo` raw, and once
+        # mask_ws() stops cutting it at the escaped blank that operand is
+        # the cwd a later relative write is joined onto. Both roots compared
+        # below are real paths, so a cwd still carrying its backslashes
+        # matches neither and the containment test silently passes.
         _wcwdclassify="$_wcwd"
-        if [[ "$_wcwd" == *"'"* || "$_wcwd" == *'"'* ]]; then
+        if [[ "$_wcwd" == *"'"* || "$_wcwd" == *'"'* || "$_wcwd" == *'\'* ]]; then
             strip_target_quoting "$_wcwd" && _wcwdclassify="$_UNQUOTED_TARGET"
         fi
 
