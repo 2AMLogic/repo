@@ -3201,6 +3201,8 @@ if [[ -n "$utf8_locale" ]]; then
 else
     SKIPPED=$((SKIPPED + 1))
     echo "  SKIP: #1392 em-space filename (no UTF-8 locale installed)"
+    SKIPPED=$((SKIPPED + 1))
+    echo "  SKIP: #1393 em-space filename (no UTF-8 locale installed)"
 fi
 # A newline separates commands, not words: `aws s3` and `rb …` are two
 # commands and neither removes a bucket, so the wider separator is blank/tab
