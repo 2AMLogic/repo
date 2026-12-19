@@ -200,11 +200,12 @@ expect() {
 #     =========================================
 #
 # strip_ansi <text> -> same text with ANSI colour escapes removed.
-strip_ansi() { printf '%s\n' "$1" | sed $'s/\033\\[[0-9;]*m//g'; }
+# Child processes can emit invalid UTF-8. Match the ASCII escapes bytewise.
+strip_ansi() { printf '%s\n' "$1" | LC_ALL=C sed $'s/\033\\[[0-9;]*m//g'; }
 
 # suite_count <Total|Passed|Failed> <suite-output> -> the N from that summary
 # line, or empty string if the suite did not print one.
-suite_count() { strip_ansi "$2" | awk -v f="$1:" '$1 == f { print $2; exit }'; }
+suite_count() { strip_ansi "$2" | LC_ALL=C awk -v f="$1:" '$1 == f { print $2; exit }'; }
 
 # print_failures <suite-output> -> each failing case's lines, indented for the
 # per-suite breakdown.
@@ -220,7 +221,7 @@ suite_count() { strip_ansi "$2" | awk -v f="$1:" '$1 == f { print $2; exit }'; }
 # the output, exactly as the no-parseable-summary branch does.
 print_failures() {
     local failures
-    failures="$(strip_ansi "$1" | awk '
+    failures="$(strip_ansi "$1" | LC_ALL=C awk '
         /^[ \t]*FAIL/ { printing = 1; print; next }
         printing && (/^[ \t]+(PASS|SKIP)/ ||
                      /^[ \t]+(Total|Passed|Failed|Skipped):/ ||
@@ -228,9 +229,9 @@ print_failures() {
         printing { print }
     ')"
     if [[ -n "$failures" ]]; then
-        printf '%s\n' "$failures" | sed 's/^/  /'
+        printf '%s\n' "$failures" | LC_ALL=C sed 's/^/  /'
     else
-        strip_ansi "$1" | tail -30 | sed 's/^/    /'
+        strip_ansi "$1" | tail -30 | LC_ALL=C sed 's/^/    /'
     fi
 }
 
@@ -282,7 +283,7 @@ gd4_aggregate_suite() {
             p_fail=1
             printf '  FAIL %-52s -> part %s: no parseable summary (exit %s); output tail follows\n' \
                 "$name" "$part" "$rc"
-            strip_ansi "$out" | tail -30 | sed 's/^/    /'
+            strip_ansi "$out" | tail -30 | LC_ALL=C sed 's/^/    /'
         elif [[ "$rc" -ne 0 || "$p_fail" -ne 0 ]]; then
             [[ "$p_fail" -eq 0 ]] && p_fail=1
             printf '  FAIL %-52s -> part %s: %s pass, %s fail (exit %s); failures follow\n' \
@@ -1016,7 +1017,7 @@ while [[ "$s" -lt "$NSUITES" ]]; do
             s_fail=1
             printf '  FAIL %-52s -> no parseable summary (exit %s); output tail follows\n' \
                 "$name" "$rc"
-            strip_ansi "$out" | tail -30 | sed 's/^/    /'
+            strip_ansi "$out" | tail -30 | LC_ALL=C sed 's/^/    /'
         elif [[ "$rc" -ne 0 || "$s_fail" -ne 0 ]]; then
             [[ "$s_fail" -eq 0 ]] && s_fail=1  # non-zero exit with no counted failure
             printf '  FAIL %-52s -> %s pass, %s fail (exit %s); failures follow\n' \

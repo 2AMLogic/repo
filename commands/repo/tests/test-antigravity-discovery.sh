@@ -197,21 +197,26 @@ check_update_version "$agents_only" example/repo-fork
 # Execute the installed landing snippets without errexit, so an unguarded
 # failed commit would continue to the next operation and return success.
 landing="$scratch/copy/.agents/skills/repo/references/update-tools-reference.md"
-sed -n '/^MSG=/,/^```$/ { /^```$/!p; }' "$landing" >"$scratch/subject.sh"
+LC_ALL=C sed -n '/^MSG=/,/^```$/ { /^```$/!p; }' "$landing" >"$scratch/subject.sh"
 for path_number in 1 2 3; do
-    awk -v number="$path_number" '
+    # Match ASCII shell syntax while preserving UTF-8 commit subjects and prose.
+    LC_ALL=C awk -v number="$path_number" '
         /^### Three landing paths/ { paths=1 }
         paths && $0 ~ ("^" number "[.] ") { selected=1 }
         selected && /^   ```/ { if (code) exit; code=1; next }
-        code { print }
-    ' "$landing" | sed 's/<this-repo>/"$fixture"/g; s/<tool>/repo/g; s/<new>/1.2.0/g' >"$scratch/land-$path_number.sh"
+        code {
+            gsub(/<this-repo>/, "\"$fixture\"")
+            gsub(/<tool>/, "repo")
+            gsub(/<new>/, "1.2.0")
+            print
+            # Simulate the installer step before the protected-path commit.
+            if (number == 3 && /# Re-run step 4/) {
+                print "     printf \"update\\n\" >\"$WT/update.md\""
+                print "     git -C \"$WT\" add update.md"
+            }
+        }
+    ' "$landing" >"$scratch/land-$path_number.sh"
 done
-# In the protected path simulate the comment's installer step in the new
-# worktree, before the documented commit command runs.
-sed '/# Re-run step 4/a\
-     printf "update\\n" >"$WT/update.md"\
-     git -C "$WT" add update.md
-' "$scratch/land-3.sh" >"$scratch/land-protected.sh"
 
 check_subject() {
     local tool="$1" old="$2" new="$3" expected="$4"
@@ -237,7 +242,6 @@ check_landing() {
         3)
             mkdir -p "$fixture/.loom/worktrees"
             git -C "$fixture" remote add origin "$fixture"
-            script="$scratch/land-protected.sh"
             landing_repo="$fixture/.loom/worktrees/tooling-update-repo-1.2.0"
             ;;
     esac
