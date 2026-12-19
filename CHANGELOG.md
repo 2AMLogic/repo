@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.24 (2026-12-19)
-
 - **The worktree write-confinement guard preserves command boundaries across multiline arguments (#1209).** Quoted newlines stay in the argument, including in ANSI-C strings. The write-target parser keeps a multiline parameter expansion unresolved and recognizes a literal destination that follows it. Parsing resumes after a heredoc terminator, including when its delimiter combines quoted and unquoted text. A literal `#` attached to a word after a quoted newline no longer starts a comment. Both the worktree and scratch-path checks preserve newlines and literal control bytes in the working directory and destination. A supplied working directory keeps its literal quote characters, and a backslash-newline inside a double-quoted filename joins the name as the shell does.
+
+## 0.29.24 (2026-12-18)
+
+- **A `layout_version` mismatch in `resync-installed.sh` no longer erases its own warning (#1306).** When the installed `layout_version` differed from the source's, a copy-mode resync warned once, refreshed file contents, and then restamped the tracked `install-metadata.json` (and the Codex copy) with the source's layout, so every later resync saw matching layouts and stayed silent even though the installer re-run was still owed. The resync now keeps the installed `layout_version` while the layouts differ (`version` and `commit` still update, exit codes unchanged), the warning says the stamp was intentionally left alone, and it repeats on each resync until `install.sh` is re-run and stamps the real layout. Matching layouts produce byte-identical metadata as before. New cases in `test-resync-installed.sh` cover two consecutive mismatched resyncs, the Codex copy, and the silent resync after an installer re-run.
 
 ## 0.29.23 (2026-12-17)
 
