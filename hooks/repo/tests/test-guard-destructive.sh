@@ -178,6 +178,12 @@ write_function_scan_limit_shim() {
     cat > "$1" <<'AWK_LIMIT_SHIM'
 awk() {
     if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        # A trailing awk assignment takes effect after BEGIN and before the
+        # first record. This exercises the real accounting with short filenames.
+        if [[ "$WRITE_SCAN_FUNCTION_LIMIT" == expansion ]]; then
+            command awk "$@" expansion_left="$WRITE_SCAN_EXPANSION_LIMIT"
+            return
+        fi
         local scan_function level=1 calls=0
         case "$WRITE_SCAN_DISPATCH" in
             queued) scan_function=queue_function ;;
@@ -7390,6 +7396,35 @@ for _dispatch1034 in queued immediate; do
         "worktree-write-confinement" "1024-function-call limit" 1 \
         BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
 done
+# The allowance covers the original body plus its generated argument text.
+# Check both sides of the boundary with ordinary filenames and a tiny limit.
+check_arg_expansion_boundary() {
+    local operand="$1" args="$2" generated="$3"
+    local body=" touch $operand; " cmd limit
+    cmd="t() {${body}}; t $args"
+    limit=$((${#body} + generated))
+    REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion \
+        WRITE_SCAN_EXPANSION_LIMIT="$limit" assert_allow_silent "#1331: $operand fits the exact expansion limit ($args)" "$cmd" "$WTC_WT"
+    assert_wt1034_deny "#1331: $operand exceeds the expansion limit by one ($args)" "$cmd" "$WTC_WT" \
+        "worktree-write-confinement" "function argument expansion limit" 1 \
+        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT="$((limit - 1))"
+}
+check_arg_expansion_boundary '"$1"' 'note' 4
+check_arg_expansion_boundary '"x$1"' 'note' 4
+check_arg_expansion_boundary '"x$1"' "'\$name'" 9  # close and reopen the double quotes around a quoted literal
+check_arg_expansion_boundary '$1' 'note' 4
+check_arg_expansion_boundary '"$@"' 'a b' 3
+check_arg_expansion_boundary '$@' 'a b' 3
+check_arg_expansion_boundary '"x$@"' 'a b c' 7
+check_arg_expansion_boundary '"$*"' 'a b' 8  # raw join plus single-quoted result
+check_arg_expansion_boundary '"x$*"' 'a b' 6  # raw join plus embedded result
+check_arg_expansion_boundary '"$1"' "\"a'b\"" 9  # two delimiters and four extra quote characters
+for _calls1331 in 't word; t word' 'u() { t "$1"; }; u word'; do
+    assert_wt1034_deny "#1331: $_calls1331 shares one expansion limit across calls" \
+        't() { touch "$1"; }; '"$_calls1331" "$WTC_WT" \
+        "worktree-write-confinement" "function argument expansion limit" 1 \
+        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT=17
+done
 rm -rf "$(dirname "$_wt1034_limit_shim")"
 assert_allow "#1034: empty complete scan continues normally" \
     "cat $WTC_MAIN/README.md" "$WTC_WT"
@@ -9698,6 +9733,10 @@ for _dispatch1034 in queued immediate; do
         "tmpfs-scratch-dir:write-target-scan" "32-level function nesting limit" \
         BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
 done
+assert_tmpfs1034_deny "#1331 tmpfs: argument expansion exhaustion discards earlier write records" \
+    'echo "target-dir = /tmp/build" > .cargo/config.toml; t() { touch "$1"; }; t note' \
+    "tmpfs-scratch-dir:write-target-scan" "function argument expansion limit" \
+    BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT=16
 rm -rf "$(dirname "$_t1034_limit_shim")"
 
 _t1034_err_shim=$(scratch_dir)/tmpfs-awk-fail.bash
@@ -12732,6 +12771,307 @@ else
 fi
 rm -rf "$_SHIM1054"
 unset _SHIM1054 REAL_AWK1054 _OUT1054
+
+_V1331=worktree-write-confinement-unresolved-var
+assert_allow '#1331: literal safe arg via touch "$1"' \
+    't() { touch "$1"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via touch "${1}"' \
+    't() { touch "${1}"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via touch "$@"' \
+    't() { touch "$@"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via touch -- "$1"' \
+    't() { touch -- "$1"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe args via cp "$1" "$2"' \
+    'cpy() { cp "$1" "$2"; }; cpy a b' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via mkdir -p "$1"' \
+    'mk() { mkdir -p "$1"; }; mk d1' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via tee "$1"' \
+    'tee2() { tee "$1"; }; tee2 a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via sed -i s/a/b/ "$1"' \
+    'fx() { sed -i s/a/b/ "$1"; }; fx a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via touch "$*"' \
+    't() { touch "$*"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe multi-arg via touch "$*"' \
+    't() { touch "$*"; }; t a b' "$WTC1054_WT"
+assert_allow '#1331: literal safe multi-arg via touch "$@"' \
+    't() { touch "$@"; }; t a b' "$WTC1054_WT"
+assert_allow '#1331: literal safe unquoted arg via touch $1' \
+    't() { touch $1; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg via redirect > "$1"' \
+    't() { echo hi > "$1"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg embedded in double-quoted path' \
+    't() { touch "sub/$1.txt"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg as root directory component in "$1/sub.txt"' \
+    't() { touch "$1/sub.txt"; }; t dir' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg as mid directory component in "sub/$1/file.txt"' \
+    't() { touch "sub/$1/file.txt"; }; t dir' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg assigned to local variable in body' \
+    't() { local dst="$1"; touch "$dst"; }; t a' "$WTC1054_WT"
+assert_allow '#1331: single-quoted metacharacter arg stays literal inside quotes' \
+    "t() { touch \"\$1\"; }; t 'a; touch $WTC1054_MAIN/evil.sh'" "$WTC1054_WT"
+assert_allow '#1331: literal safe arg with space preserved inside quotes' \
+    't() { touch "$1"; }; t "a b"' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg with apostrophe preserved' \
+    "t() { touch \"\$1\"; }; t \"a'b\"" "$WTC1054_WT"
+assert_allow '#1331: single-quoted dollar arg stays literal inside double quotes' \
+    "t() { touch \"\$1\"; }; t '\$FOO'" "$WTC1054_WT"
+assert_allow '#1331: repeated safe calls keep worktree cwd' \
+    't() { touch "$1"; }; t a; t b' "$WTC1054_WT"
+assert_allow '#1331: delegated literal arg via wrapper "$1"' \
+    't() { touch "$1"; }; w() { t "$1"; }; w a' "$WTC1054_WT"
+assert_allow '#1331: delegated literal arg via wrapper "$@"' \
+    't() { touch "$1"; }; w() { t "$@"; }; w a' "$WTC1054_WT"
+assert_allow '#1331: two-digit braced positional ${10}' \
+    't() { touch "${10}"; }; t 1 2 3 4 5 6 7 8 9 a' "$WTC1054_WT"
+assert_allow '#1331: literal safe arg with fd-dup redirection on call' \
+    't() { touch "$1"; }; t a 2>&1' "$WTC1054_WT"
+
+# Compare the guard target with the operands Bash sends to a print-only touch.
+for _operand1331 in '"$prefix$1"' '"$prefix${1}"' '$prefix$1' '$prefix"$1"' \
+                    '"$prefix"$1' '"$prefix$@"' '"$prefix$*"'; do
+    _cmd1331="prefix='$WTC1054_MAIN/work_'; t() { touch $_operand1331; }; t file"
+    _target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+    assert_deny_tag_target "#1331: adjacent expansions in $_operand1331 name Bash's target" \
+        "$_cmd1331" "$WTC1054_WT" "$_T1054" "$_target1331"
+done
+_cmd1331="prefix='$WTC1054_MAIN/work_'; "'t() { touch "$prefix${1}suffix"; }; t ""'
+_target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+assert_deny_tag_target '#1331: an empty positional argument keeps the suffix separate from the variable name' \
+    "$_cmd1331" "$WTC1054_WT" "$_T1054" "$_target1331"
+_cmd1331='prefix=work_; t() { touch "$prefix$@"; }; '"t file '$WTC1054_MAIN/second'"
+_targets1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+assert_deny_tag_target '#1331: "$prefix$@" keeps the second operand separate' \
+    "$_cmd1331" "$WTC1054_WT" "$_T1054" "${_targets1331#*$'\n'}"
+_cmd1331="prefix='$WTC1054_MAIN/work_'; "'t() { touch "$prefix$*"; }; t file second'
+_target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+assert_deny_tag_target '#1331: "$prefix$*" joins multiple arguments into one operand' \
+    "$_cmd1331" "$WTC1054_WT" "$_T1054" "$_target1331"
+for _operand1331 in '"$$1"' '"$$@"' '"$$*"'; do
+    assert_deny_tag_target "#1331: $_operand1331 keeps the PID expansion unresolved" \
+        "t() { touch $_operand1331; }; t file" "$WTC1054_WT" "$_V1331" "$_operand1331"
+done
+
+# A digit from an expansion is a filename even immediately before '<'.
+for _operand1331 in '"$1"' '$1' '"$@"' '"$*"'; do
+    for _space1331 in '' ' '; do
+        _cmd1331='inner() { touch "$1"; }; outer() { inner '"$_operand1331${_space1331}"'</dev/null; }; outer 02'
+        _target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+        assert_allow "#1331: numeric $_operand1331 with '${_space1331}<' in the worktree" \
+            "$_cmd1331" "$WTC1054_WT"
+        assert_deny_tag_target "#1331: numeric $_operand1331 with '${_space1331}<' names Bash's target" \
+            "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+    done
+done
+for _operand1331 in 'IFS notes' '"IFS=:" notes' 'motIFS notes'; do
+    _cmd1331='t() { touch "$*"; }; t '"$_operand1331"
+    _target1331=$(bash -c 'touch() { printf "%s\n" "$@"; }; '"$_cmd1331")
+    assert_allow "#1331: literal $_operand1331 in the worktree" "$_cmd1331" "$WTC1054_WT"
+    assert_deny_tag_target "#1331: literal $_operand1331 names Bash's joined filename" \
+        "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+done
+for _list1331 in 't IFS notes && echo done' 't IFS notes || true' 't IFS notes | cat' \
+                 'true && t IFS notes' 'false || t IFS notes' 'echo input | t IFS notes'; do
+    _cmd1331='t() { touch "$*"; }; '"$_list1331"
+    # Capture only the touch operand. Other commands in the list can write to stdout.
+    _target1331=$(bash -c 'touch() { printf "%s\n" "$@" >&3; }; '"$_cmd1331" 3>&1 >/dev/null)
+    assert_allow "#1331: $_list1331 preserves the literal worktree filename" "$_cmd1331" "$WTC1054_WT"
+    assert_deny_tag_target "#1331: $_list1331 names Bash's joined filename" \
+        "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+done
+assert_allow '#1331: unrelated assignment and input redirect preserve IFS for literal filenames' \
+    'prefix=notes; t() { touch "$*"; }; t IFS index </dev/null' "$WTC1054_WT"
+assert_allow '#1331: rejoined redirects preserve the proven IFS prefix' \
+    't() { touch "$*"; }; true &>/dev/null 2>&1; t draft notes' "$WTC1054_WT"
+assert_deny_tag '#1331: rejoined redirects do not extend the IFS proof' \
+    't() { touch "$*"; }; true &>/dev/null 2>&1; IFS=:; t draft notes' "$WTC1054_WT" "$_V1331"
+
+# The guard sees only the caller. Bash also sees the separator in settings.sh.
+printf '%s\n' 'IFS=-' > "$WTC1054_MAIN/settings.sh"
+_probe1331='touch() { printf "%s\n" "$1"; }; '
+for _operand1331 in '"$*"' '"${*}.txt"' '$1' '$@' '$*'; do
+    _cmd1331="t() { touch $_operand1331; }; t draft-notes final"
+    _target1331=$(bash -c "$_probe1331$_cmd1331")
+    assert_deny_tag_target "#1331: default IFS gives Bash's first target for $_operand1331" \
+        "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+    for _source1331 in source .; do
+        _call1331="$_source1331 ./settings.sh; $_cmd1331"
+        _sourced1331=$(cd "$WTC1054_MAIN" && bash -c "$_probe1331$_call1331")
+        if [[ "$_sourced1331" == "$_target1331" ]]; then
+            echo "Fixture error: $_source1331 did not change Bash's first target for $_operand1331" >&2
+            exit 1
+        fi
+        assert_deny_tag_target "#1331: $_source1331 leaves $_operand1331 unresolved (Bash got $_sourced1331)" \
+            "$_call1331" "$WTC1054_MAIN" "$_V1331" "$_operand1331"
+    done
+    for _adjacent1331 in 'printf done >/dev/null' 'IFS=-'; do
+        _call1331="$_cmd1331; $_adjacent1331"
+        _target1331=$(bash -c "$_probe1331$_call1331")
+        assert_allow "#1331: later $_adjacent1331 preserves the worktree target for $_operand1331" \
+            "$_call1331" "$WTC1054_WT"
+        assert_deny_tag_target "#1331: later $_adjacent1331 names Bash's first target for $_operand1331" \
+            "$_call1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+        _call1331="$_adjacent1331; $_cmd1331"
+        assert_deny_tag_target "#1331: earlier $_adjacent1331 leaves $_operand1331 unresolved" \
+            "$_call1331" "$WTC1054_MAIN" "$_V1331" "$_operand1331"
+
+        _call1331="t() { touch $_operand1331; $_adjacent1331; }; t draft-notes final"
+        _target1331=$(bash -c "$_probe1331$_call1331")
+        assert_allow "#1331: later $_adjacent1331 in the body preserves $_operand1331 in the worktree" \
+            "$_call1331" "$WTC1054_WT"
+        assert_deny_tag_target "#1331: later $_adjacent1331 in the body names Bash's target for $_operand1331" \
+            "$_call1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+        _call1331="t() { $_adjacent1331; touch $_operand1331; }; t draft-notes final"
+        _earlier1331=$(bash -c "$_probe1331$_call1331")
+        if [[ "$_adjacent1331" == IFS=- && "$_earlier1331" == "$_target1331" ]]; then
+            echo "Fixture error: earlier IFS assignment did not change Bash's target for $_operand1331" >&2
+            exit 1
+        fi
+        assert_deny_tag_target "#1331: earlier $_adjacent1331 in the body leaves $_operand1331 unresolved (Bash got $_earlier1331)" \
+            "$_call1331" "$WTC1054_MAIN" "$_V1331" "$_operand1331"
+    done
+done
+_cmd1331='settings() { IFS=-; }; t() { touch "$*"; }; '
+_call1331="${_cmd1331}t draft notes"
+_target1331=$(bash -c "$_probe1331$_call1331")
+assert_allow '#1331: uncalled helper preserves the worktree filename' "$_call1331" "$WTC1054_WT"
+assert_deny_tag_target '#1331: uncalled helper preserves Bash’s joined filename' \
+    "$_call1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+assert_deny_tag_target '#1331: calling the settings helper first keeps the separator unresolved' \
+    "${_cmd1331}settings; t draft notes" "$WTC1054_MAIN" "$_V1331" '"$*"'
+
+_cmd1331='inner() { touch "$*"; }; outer() { inner "$@"; IFS=-; }; outer draft notes'
+_target1331=$(bash -c "$_probe1331$_cmd1331")
+assert_allow '#1331: a nested call inherits the separator before a later assignment' "$_cmd1331" "$WTC1054_WT"
+assert_deny_tag_target '#1331: a nested call preserves Bash’s joined filename' \
+    "$_cmd1331" "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/$_target1331"
+assert_deny_tag_target '#1331: a nested call after an assignment keeps the separator unresolved' \
+    'inner() { touch "$*"; }; outer() { IFS=-; inner "$@"; }; outer draft notes' \
+    "$WTC1054_MAIN" "$_V1331" '"$*"'
+unset _operand1331 _space1331 _cmd1331 _target1331 _targets1331 _list1331 \
+      _probe1331 _source1331 _call1331 _sourced1331 _adjacent1331 _earlier1331
+
+assert_deny_tag_target '#1331: literal main target via touch "$1" names resolved path' \
+    "t() { touch \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via touch "${1}" names resolved path' \
+    "t() { touch \"\${1}\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via touch "$@" names resolved path' \
+    "t() { touch \"\$@\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main second arg via touch "$@" names resolved path' \
+    "t() { touch \"\$@\"; }; t a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via touch -- "$1" names resolved path' \
+    "t() { touch -- \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via cp "$1" "$2" names resolved path' \
+    "cpy() { cp \"\$1\" \"\$2\"; }; cpy a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via mkdir -p "$1" names resolved path' \
+    "mk() { mkdir -p \"\$1\"; }; mk $WTC1054_MAIN/d1" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/d1"
+assert_deny_tag_target '#1331: literal main target via tee "$1" names resolved path' \
+    "tee2() { tee \"\$1\"; }; tee2 $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via sed -i s/a/b/ "$1" names resolved path' \
+    "fx() { sed -i s/a/b/ \"\$1\"; }; fx $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target via redirect > "$1" names resolved path' \
+    "t() { echo hi > \"\$1\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main prefix in "$1/evil.sh" names resolved path' \
+    "t() { touch \"\$1/evil.sh\"; }; t $WTC1054_MAIN" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main target assigned to local variable names resolved path' \
+    "t() { local dst=\"\$1\"; touch \"\$dst\"; }; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: second call with main target is not masked by first safe call' \
+    "t() { touch \"\$1\"; }; t a; t $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: delegated main target via wrapper names resolved path' \
+    "t() { touch \"\$1\"; }; w() { t \"\$1\"; }; w $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: relative literal arg from main checkout names main target' \
+    't() { touch "$1"; }; t a' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/a"
+assert_deny_tag_target '#1331: relative traversal out of worktree names main target' \
+    't() { touch "$1"; }; t ../../../evil.sh' "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: option-like literal -i to sed stays an option' \
+    "fx() { sed \"\$1\" s/a/b/ \"\$2\"; }; fx -i $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: option-like literal -t to ln stays target directory' \
+    "ln2() { ln \"\$1\" \"\$2\" \"\$3\"; }; ln2 -t $WTC1054_MAIN a" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN"
+assert_deny_tag_target '#1331: trailing option-like literal -r to cp does not displace destination' \
+    "cpy() { cp \"\$1\" \"\$2\" \"\$3\"; }; cpy a $WTC1054_MAIN/evil.sh -r" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: literal main arg after 2>&1 redirection is still collected' \
+    "cpy() { cp \"\$1\" \"\$2\"; }; cpy a 2>&1 $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+assert_deny_tag_target '#1331: unbraced $10 expands as ${1}0 not ${10}' \
+    "t() { touch \"\$10\"; }; t $WTC1054_MAIN/evil" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil0"
+assert_deny_tag_target '#1331: nested function definition keeps its own positional $1' \
+    "outer() { inner() { touch \"\$1\"; }; inner $WTC1054_MAIN/evil.sh; }; outer a" "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/evil.sh"
+
+assert_deny_tag '#1331: variable argument stays unresolved-var' \
+    't() { touch "$1"; }; t "$x"' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: command substitution argument stays unresolved-var' \
+    't() { touch "$1"; }; t "$(pwd)"' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: backtick argument stays unresolved-var' \
+    't() { touch "$1"; }; t `pwd`' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: loop variable argument stays unresolved-var' \
+    't() { touch "$1"; }; for f in a b; do t "$f"; done' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: forwarded top-level "$@" stays unresolved-var' \
+    't() { touch "$1"; }; t "$@"' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: forwarded "$@" from unresolved wrapper stays unresolved-var' \
+    't() { touch "$1"; }; w() { t "$@"; }; w "$x"' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: glob * argument stays unresolved-var' \
+    't() { touch "$1"; }; t *.txt' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: glob ? argument stays unresolved-var' \
+    't() { touch "$1"; }; t a?' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: glob bracket argument stays unresolved-var' \
+    't() { touch "$1"; }; t [ab]' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: brace expansion argument stays unresolved-var' \
+    't() { touch "$1"; }; t {a,b}' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: tilde argument stays unresolved-var' \
+    't() { touch "$1"; }; t ~/a' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: OLDPWD tilde argument stays unresolved-var' \
+    't() { touch "$1"; }; t ~-/evil.sh' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: mixed non-literal and literal arguments stay unresolved-var' \
+    'cpy() { cp "$1" "$2"; }; cpy $x b' "$WTC1054_WT" "$_V1331"
+
+assert_deny_tag '#1331: missing second argument ($2 unset) fails closed' \
+    'cpy() { cp "$1" "$2"; }; cpy a' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: missing first argument ($1 unset) fails closed' \
+    't() { touch "$1"; }; t' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: out-of-range positional $2 fails closed' \
+    't() { touch "$2"; }; t a' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: zero arguments to "$@" fails closed' \
+    't() { touch "$@"; }; t' "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: zero arguments to "$*" fails closed' \
+    't() { touch "$*"; }; t' "$WTC1054_WT" "$_V1331"
+
+assert_deny_tag '#1331: body calling shift refuses substitution and fails closed' \
+    "f() { shift; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: body calling set -- refuses substitution and fails closed' \
+    "f() { set -- $WTC1054_MAIN/evil.sh; touch \"\$1\"; }; f a" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: body calling builtin shift refuses substitution and fails closed' \
+    "f() { builtin shift; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: body calling quoted shift refuses substitution and fails closed' \
+    "f() { \"shift\"; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" "$WTC1054_WT" "$_V1331"
+# A bare eval queues every visible function, including f. The incomplete-scan
+# denial takes precedence over the unresolved operand when f is scanned again.
+assert_deny_reason_matches '#1331: bare eval in a helper fails closed on an incomplete scan' \
+    "f() { eval 'shift'; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" \
+    'write-target scan was incomplete' "$WTC1054_WT"
+assert_deny_tag_target '#1331: builtin eval leaves the positional write target unresolved' \
+    "f() { builtin eval 'shift'; touch \"\$1\"; }; f a $WTC1054_MAIN/evil.sh" \
+    "$WTC1054_WT" "$_V1331" '"$1"'
+assert_deny_tag '#1331: unquoted $1 with space refuses substitution and fails closed' \
+    "cpy() { cp a \$1; }; cpy \"b $WTC1054_MAIN/evil.sh\"" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: unquoted $1 with glob refuses substitution and fails closed' \
+    "t() { touch \$1; }; t \"$WTC1054_MAIN/*\"" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: unquoted empty $2 refuses substitution and fails closed' \
+    "cpy() { cp /tmp/src.txt \"\$1\" \$2; }; cpy $WTC1054_MAIN/evil.sh \"\"" "$WTC1054_WT" "$_V1331"
+assert_deny_tag '#1331: custom IFS keeps multi-arg "$*" fail-closed' \
+    "IFS=/; t() { touch \"\$*\"; }; t \"\" \"${WTC1054_MAIN#/}\" evil.sh" "$WTC1054_WT" "$_V1331"
+for _binding1331 in 'export IFS=:' 'IFS+=:' 'read -r IFS' 'printf -v "IFS" %s :' \
+                    'true && IFS=:' 'false || IFS=:' 'echo value | read -r IFS' \
+                    'false && read() { :; }; read -r IFS' 'read() { :; } | cat; read -r IFS' \
+                    'for IFS in x; do :; done'; do
+    assert_deny_tag "#1331: $_binding1331 keeps the separator unresolved" \
+        "$_binding1331; "'t() { touch "$*"; }; t a b' "$WTC1054_WT" "$_V1331"
+done
+unset _binding1331
+
+IFS=$'\t' read -r WTC1331_SPACED_MAIN WTC1331_SPACED_WT <<< "$(make_wt_confinement_repo_spaced)"
+assert_deny_tag_target '#1331: literal spaced main target names exact resolved path' \
+    "t() { touch \"\$1\"; }; t '$WTC1331_SPACED_MAIN/evil.sh'" "$WTC1331_SPACED_WT" "$_T1054" "$WTC1331_SPACED_MAIN/evil.sh"
+rm -rf "$(dirname "$WTC1331_SPACED_MAIN")"
+unset WTC1331_SPACED_MAIN WTC1331_SPACED_WT _V1331
+
 rm -rf "$WTC1054_MAIN"
 unset WTC1054_MAIN WTC1054_WT _T1054 _U1054 _S1054 _F1054
 
