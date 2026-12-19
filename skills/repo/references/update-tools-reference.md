@@ -221,16 +221,18 @@ default_branch_requires_pr() {
 Set `TOOL`, `OLD_VERSION`, and `NEW_VERSION` from the confirmed update.
 Set `OLD_COMMIT` and `NEW_COMMIT` to the installed and updated commits
 (empty if unavailable) for each tool. Initialize the shared subject before
-any of the three paths (Loom's resync guard requires its exact subject):
+any of the three paths (Loom's resync guard requires its exact subject).
+The `printf` formats emit the UTF-8 arrow from ASCII input for system Bash 3.2.
 
 ```bash
-MSG="chore(tooling): update $TOOL $OLD_VERSION→$NEW_VERSION"
+MSG="$(printf 'chore(tooling): update %s %s\342\206\222%s' "$TOOL" "$OLD_VERSION" "$NEW_VERSION")"
 if [ "$TOOL" = loom ]; then
   MSG="chore(loom): resync installed Loom to v$NEW_VERSION"
 elif [ "$OLD_VERSION" = "$NEW_VERSION" ] &&
      [ -n "${OLD_COMMIT:-}" ] && [ -n "${NEW_COMMIT:-}" ] &&
      [ "$OLD_COMMIT" != "$NEW_COMMIT" ]; then
-  MSG="chore(tooling): update $TOOL $OLD_VERSION (${OLD_COMMIT:0:7}→${NEW_COMMIT:0:7})"
+  MSG="$(printf 'chore(tooling): update %s %s (%s\342\206\222%s)' \
+    "$TOOL" "$OLD_VERSION" "${OLD_COMMIT:0:7}" "${NEW_COMMIT:0:7}")"
 fi
 ```
 
