@@ -404,9 +404,24 @@ fi
 # "refresh what we can", which is strictly better than refusing; this one would
 # degrade toward silently overwriting files the consumer declared theirs, which
 # is worse than doing nothing at all and is precisely the failure repo#511 fixed.
+#
+# The same refusal for the same reason when the lib predates the SECOND pin
+# list (repo#1377): a clone older than v0.29.0 ships a resync_ignore_load()
+# that reads the legacy location alone, so a non-empty .repo/resync-ignore loads
+# nothing and every file pinned there is overwritten — in apply, and reported
+# `would sync` in a preview. resync_ignore_pin_lists() arrived in the commit
+# that taught the loader that location, so its absence is the capability
+# boundary. The shared formatter a `pinned` line prefers is younger (#1289) and
+# stays optional below.
 if [[ -f "$SOURCE_ROOT/lib/resync-ignore.sh" ]]; then
   # shellcheck source=../../lib/resync-ignore.sh
   source "$SOURCE_ROOT/lib/resync-ignore.sh"
+  if [[ -s "$TARGET/.repo/resync-ignore" ]] && ! declare -F resync_ignore_pin_lists >/dev/null; then
+    die "$TARGET/.repo/resync-ignore declares repo-owned paths, but $SOURCE_ROOT/lib/resync-ignore.sh
+         cannot read that list — it predates the second pin-list location and would overwrite every
+         file pinned there. Update the source clone (or pass --source /path/to/a/current/repo-skills)
+         and retry. Nothing was written."
+  fi
   resync_ignore_load "$TARGET"
 elif [[ -s "$TARGET/.claude/skills/repo/resync-ignore" || -s "$TARGET/.repo/resync-ignore" ]]; then
   # The lib is absent here, so both pin-list locations are spelled literally.
