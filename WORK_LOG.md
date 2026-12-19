@@ -11,6 +11,18 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-19
+
+- **PR #1312**: fix: keep installed layout_version on resync layout mismatch (#1306)
+- **Issue #1306** (closed): A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again
+
+### 2026-12-18
+
+- **PR #1386**: fix(guard): keep the comment body tag literal for Loom's dispatcher
+- **Issue #1384** (closed): Restore Loom dispatcher selection of the Repo Skills guard
+- **PR #1369**: docs(guard): move redirect comments beside the code they describe
+- **Issue #1343** (closed): guard: four repo#1241 notes in extract_write_targets() describe code ~1500 lines away, and the merge that updated the branch dropped the line explaining their placement
+
 ### 2026-12-17
 
 - **PR #1382**: docs: explain guard installation and Loom dispatcher selection
@@ -522,9 +534,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #678** (closed): audit/gitignore: 'tracked files match an ignore rule' advice recommends dropping rules that only hide new untracked files
 - **PR #686**: docs(update-tools): use Loom's recognized resync commit subject for Loom updates
 - **Issue #683** (closed): update-tools: the Loom commit subject it prescribes isn't recognized by Loom's resync guard, so later resyncs block pristine files
-
-### 2026-10-19
-- **PR #690**: fix(guard): inert git-search and jq string args no longer trip DELETE-without-WHERE (#688)
-- **PR #682**: docs: add remote-exec provenance requirement/owner/gap map
-- **Issue #688** (closed): Guard: DELETE-without-WHERE scan denies inert git-search and jq string arguments
 
