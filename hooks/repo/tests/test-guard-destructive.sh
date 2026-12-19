@@ -3156,6 +3156,15 @@ assert_allow "#1392: doubled-blank force-push to main as echo text stays data" \
     'echo "run git push --force  origin main later"'
 assert_allow "#1392: tab between git and push in quoted echo text stays data" \
     $'echo "run git\tpush --force origin main later"'
+# U+2003 EM SPACE is part of this unquoted filename even in a UTF-8 locale.
+utf8_locale=$(locale -a | awk '!found && tolower($0) ~ /utf-?8$/ { print; found = 1 }')
+if [[ -n "$utf8_locale" ]]; then
+    assert_allow_env "#1392: stat on a filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- docs/docker\xe2\x80\x83system\xe2\x80\x83prune.md'
+else
+    SKIPPED=$((SKIPPED + 1))
+    echo "  SKIP: #1392 em-space filename (no UTF-8 locale installed)"
+fi
 # A newline separates commands, not words: `aws s3` and `rb …` are two
 # commands and neither removes a bucket, so the wider separator is blank/tab
 # only and must not join the two lines.
