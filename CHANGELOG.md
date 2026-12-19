@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.25 (2026-12-19)
+
 - **The bash guard's catastrophic tier denies `aws s3 rm … --recursive` when its words are separated by a run of blanks or by a tab (#1393).** The `ALWAYS_BLOCK_PATTERNS` entry joined `aws`, `s3` and `rm` with one literal blank, so `aws  s3 rm s3://bucket/data --recursive`, `aws s3  rm … --recursive` and `aws<TAB>s3<TAB>rm … --recursive` were allowed, although the shell runs each of them as the same command as its single-blank spelling: a recursive delete of every object under a bucket prefix. Only the separator after `rm` was covered, by `.*`. The two word separators are now `[[:blank:]]+`, the join the guard already uses elsewhere (`gh[[:blank:]]+release[[:blank:]]+delete`, `docker[[:blank:]]+rm`): the blanks and a tab, the separators the shell treats as one word break. A newline separates commands, not words, and stays outside the class, so a phrase split across a line break is still read as two commands. Nothing else changed: the entry keeps its anchor and the data-sink redaction still runs before the scan, so `echo "run aws  s3 rm s3://bucket --recursive later"` still allows. Part 1 of `hooks/repo/tests/test-guard-destructive.sh` adds 14 cases; the original hook denied none of the 10 that expect a denial.
 
 ## 0.29.24 (2026-12-18)
