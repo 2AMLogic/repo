@@ -9157,10 +9157,10 @@ _scan_token_quoting() {
 # expand_cd_arg() performs the SAME narrow, unambiguous slice of shell word
 # expansion the bash-side expand_leading_tilde() (#4382) already applies to
 # write TARGETS, but for the cd ARGUMENT and inside awk (which the write-target
-# helper runs too late to reach). `home` is the guard process's own $HOME,
-# passed in via `-v home=...` exactly like expand_leading_tilde() reads the
-# guard's process $HOME — a same-line `HOME=<x> cmd` prefix in the analyzed
-# command text can never redefine it. Handled here:
+# helper runs too late to reach). The caller supplies the guard process's
+# own $HOME, encoding its literal bytes if the result will undergo quote
+# removal. A `HOME=<x> cmd` prefix in the analyzed text cannot redefine
+# the process value. Handled here:
 #   ~            -> home
 #   ~/rest       -> home "/rest"
 #   $HOME        -> home
@@ -10283,16 +10283,25 @@ function mask_lt(s,   out, n, i, c, mode, backtick, inner_quote, SQ, DQ, MASK, c
 # and never widens a deny into an allow (the SAME fallback direction qsplit()'s
 # own unterminated-quote handling already uses, #4926).
 #
+# A blank OUTSIDE quotes that an unescaped backslash precedes is masked the
+# same way (repo#1391): bash reads `draft\ 1.txt` as ONE word naming
+# `draft 1.txt`, no differently from the quoted spelling, where the plain split
+# cut it into `draft\` + `1.txt`. For the last-operand idioms (cp/mv/ln/install)
+# that second fragment displaced the real destination. The backslash byte
+# itself stays in the token, so the length-identical contract above still
+# holds; the shell layer removes it together with the quotes
+# (strip_target_quoting(), #4926).
+#
 # This is scoped ONLY to extract_write_targets() -- qsplit() itself (and its
 # verbatim-quote-preservation contract depended on by extract_rm_targets() /
 # parse_force_ops()) is untouched.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, ce) {
+function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, ce, nx) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
-    SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
-    TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
+    SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted or escaped space
+    TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted or escaped tab
     out = ""
     n = length(s)
     i = 1
@@ -10306,6 +10315,19 @@ function mask_ws(s,   out, n, i, c, mode, backtick, SQ, DQ, SPMASK, TABMASK, ce)
             if (backtick) {
                 out = out c
                 i++; continue
+            }
+            # A blank behind an unescaped backslash belongs to the same shell
+            # word (repo#1391): bash drops that backslash and keeps the blank,
+            # so mask it exactly like one inside quotes, or the split hands the
+            # write idioms two operands where bash passes one. A backslash
+            # that is itself escaped has no power over the blank after it.
+            if (c == "\\" && i < n) {
+                nx = substr(s, i + 1, 1)
+                if ((nx == " " || nx == "\t") && !bs_escaped(s, i)) {
+                    out = out c (nx == " " ? SPMASK : TABMASK)
+                    i += 2
+                    continue
+                }
             }
             # An escaped quote is literal text, not an opener (#548).
             if (c == SQ && !bs_escaped(s, i)) { mode = 1; ce = sq_end(s, i); out = out c; i++; continue }
@@ -12409,8 +12431,8 @@ fi
 # =============================================================================
 # extract_write_targets() — Bash-tool write-idiom target extraction (#4178).
 #
-# Emits one "<cwd>\t<target>" line (TAB-separated, US separator 0x1f — mirrors
-# parse_force_ops' SEP convention) per recognized write idiom found in $1:
+# Emits one "<cwd><US><target>" line (separator 0x1f, as in parse_force_ops)
+# per recognized write idiom found in $1:
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
 #     recognized and EXCLUDED — it never writes a file.
@@ -12436,11 +12458,10 @@ fi
 # otherwise reached these loops as an operand -- both the false DENY and,
 # for every last-operand idiom (cp/mv, ln/install), the false ALLOW.
 #
-# $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
-# segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
-# relative target against the worktree, not the hook's cwd) — global awk
-# variable `curcwd`, threaded across the per-line pattern-action block exactly
-# like parse_force_ops threads `cpath` via `git -C`.
+# $2 is the literal starting cwd. Protect it as shell-word text before a
+# relative `cd` operand can be appended. The awk variable `curcwd` carries
+# the updated cwd to later segments, so `cd <worktree> && echo x > f`
+# resolves the write against the worktree.
 #
 # NOT a full shell parser: like parse_force_ops / extract_rm_targets, splitting
 # a segment into tokens starts from plain whitespace splitting. Unlike those
@@ -12998,6 +13019,16 @@ extract_write_targets() {
         emitted_targets++
         print curcwd SEP resolve_var(tok)
     }
+    # Embed filesystem bytes into a word that will undergo quote removal.
+    # Call this on a resolved prefix, before appending any shell-spelled suffix.
+    function escape_literal_path(path,    out, i, c) {
+        for (i = 1; i <= length(path); i++) {
+            c = substr(path, i, 1)
+            if (index(SQ DQ BQ "\\$*?[{", c)) out = out "\\"
+            out = out c
+        }
+        return out
+    }
     function check_brace_scan(nw) {
         if (nw == -1) exit 21
         if (nw == -2) exit 22
@@ -13462,7 +13493,7 @@ extract_write_targets() {
             }
         }
     }
-    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2, literal, encoded, i, c, first) {
+    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2, literal, first) {
         eqpos = index(word, "=")
         if (eqpos < 2) return
         vname = substr(word, 1, eqpos - 1)
@@ -13482,17 +13513,11 @@ extract_write_targets() {
             return
         }
         literal = cmdword_static(vval)
-        # Cargo removes shell quoting after substitution. Protect literal
-        # quotes and backslashes in the value it will consume.
-        if (write_value_format == "shell-word" && !CMDW_UNKNOWN) {
-            for (i = 1; i <= length(literal); i++) {
-                c = substr(literal, i, 1)
-                if (c == SQ || c == DQ || c == "\\") encoded = encoded "\\"
-                encoded = encoded c
-            }
-        }
-        if (encoded != "") {
-            vval = encoded
+        # An absolute value can become a tracked cd or write target. Both
+        # undergo quote removal after resolve_var_core appends the suffix.
+        # The Cargo scan also decodes relative assignment values.
+        if (!CMDW_UNKNOWN && (literal ~ /^\// || write_value_format == "shell-word")) {
+            vval = escape_literal_path(literal)
         } else {
             vlen = length(vval)
             if (vlen >= 2) {
@@ -14016,8 +14041,12 @@ extract_write_targets() {
         MAX_BRACE = 8
         MAX_BRACE_ARGS = 64
         emitted_targets = 0
-        curcwd = startcwd
         UNK = unknown_cwd()
+        startcwd = checked_path(ENVIRON["WRITE_START_CWD"])
+        if (startcwd != UNK) startcwd = escape_literal_path(startcwd)
+        home = ENVIRON["HOME"]
+        home_word = escape_literal_path(home)
+        curcwd = startcwd
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -14395,7 +14424,7 @@ extract_write_targets() {
             }
             if (cdk == "cd") {
                 if (cdtok != "" && cdtok != "-") {
-                    cdarg = expand_cd_arg(cdtok, home)   # #5315
+                    cdarg = expand_cd_arg(cdtok, home_word)   # #5315
                     # SAME-COMMAND LITERAL RESOLUTION OF THE cd ARGUMENT
                     # (#582, Loom #7294): `TMP=/tmp/x; cd "$TMP/repo"; echo
                     # hi > README.md` left curcwd carrying the unexpanded
@@ -14422,6 +14451,7 @@ extract_write_targets() {
                         cdres = resolve_var(cdtok)
                         if (cdres != cdtok && substr(cdres, 1, 1) == "/") cdarg = cdres
                     }
+                    if (checked_path(cdarg) == UNK) { curcwd = UNK; continue }
                     # Quote-aware absolute/relative CLASSIFICATION only
                     # (#4933, widened to a PARTIALLY quoted argument by
                     # #5363 -- see the strip_cd_quoting() header comment
@@ -14490,9 +14520,14 @@ extract_write_targets() {
                     } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
-                    # repo#625: a cd to a missing directory, or one bash
-                    # cannot enter (repo#1137), fails and stays put
-                    if (cd_unreached(cdarg, cdbase, flow_next_kind(SK, i, n), home)) curcwd = UNK
+                    # Without &&, a failed cd leaves the next command in
+                    # the old cwd (repo#625/#1137). Test a relative operand
+                    # against the decoded base when it is statically known.
+                    if (flow_next_kind(SK, i, n) != "A") {
+                        cdbaseliteral = static_path_word(cdbase, home)
+                        if (cdbaseliteral != UNK) cdbase = cdbaseliteral
+                        if (cd_path_missing(static_path_word(cdarg, home), cdbase)) curcwd = UNK
+                    }
                 }
                 continue
             }
@@ -14756,7 +14791,9 @@ extract_write_targets() {
         rm -f "$write_prog"
         return 1
     fi
-    printf '%s' "$write_scan" | awk -v startcwd="$2" -v home="$HOME" \
+    # Read both filesystem paths from ENVIRON. An awk -v assignment
+    # interprets backslash escapes before the program sees them.
+    printf '%s' "$write_scan" | WRITE_START_CWD="$2" awk \
         -v write_value_format="${3:-raw}" -f "$write_prog" || write_rc=$?
     rm -f "$write_prog"
     return "$write_rc"
@@ -15893,22 +15930,11 @@ if worktree_isolation_guard_enabled && \
         _wclassify="$_wtarget"
         strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
 
-        # Same split for the CWD half of the pair (#4933). A tracked
-        # `cd <dir>` argument reaches here with its quote characters intact
-        # too — extract_write_targets() deliberately builds curcwd from the
-        # RAW, quote-preserved token so the unresolved-`$` block ABOVE can
-        # still tell a literal single-quoted `$` from an expandable one
-        # (stripping the quotes in awk instead turned every `$` in the last
-        # `cd` segment into an "unresolvable" deny). By the time we get here
-        # that judgement is already made, so unquote a COPY for the join —
-        # otherwise a quoted absolute `cd` argument would be joined with its
-        # quote characters embedded and normalize to a path the write never
-        # has. Only touched when a quote character is actually present, so a
-        # quote-free cwd (every ordinary case) stays byte-identical; an
-        # unterminated quote falls back to the raw value, i.e. today's
-        # verdict, never widening a deny into an allow.
+        # Decode the tracked cwd after expansion checks (#4933/repo#1391).
+        # The extractor protects literal starting, home, and assigned paths
+        # and carries the shell spelling of any appended cd operands.
         _wcwdclassify="$_wcwd"
-        if [[ "$_wcwd" == *"'"* || "$_wcwd" == *'"'* ]]; then
+        if [[ "$_wcwd" == *"'"* || "$_wcwd" == *'"'* || "$_wcwd" == *'\'* ]]; then
             strip_target_quoting "$_wcwd" && _wcwdclassify="$_UNQUOTED_TARGET"
         fi
 
@@ -16762,7 +16788,13 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
                 _wabs="$_wtarget"
                 strip_target_quoting "$_wtarget" && _wabs="$_UNQUOTED_TARGET"
                 [[ -n "$_wabs" ]] || continue
-                [[ "$_wabs" != /* ]] && _wabs="${_wcwd:-$_TMPFS_BASE}/$_wabs"
+                if [[ "$_wabs" != /* ]]; then
+                    _wcwdclassify="${_wcwd:-$_TMPFS_BASE}"
+                    if [[ -n "$_wcwd" ]] && strip_target_quoting "$_wcwd"; then
+                        _wcwdclassify="$_UNQUOTED_TARGET"
+                    fi
+                    _wabs="$_wcwdclassify/$_wabs"
+                fi
                 [[ "$_wabs" == /* ]] || continue
                 _wabs="$(normalize_abs_path "$_wabs")"
                 case "$_wabs" in
