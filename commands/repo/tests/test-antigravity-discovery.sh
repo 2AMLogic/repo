@@ -240,12 +240,28 @@ assert_eq "preview preserves the edit for the operator's decision" 'Local link p
 mkdir -p "$scratch/copy/.loom/scripts"
 cat >"$scratch/copy/.loom/scripts/resync-installed.sh" <<'SH'
 #!/usr/bin/env bash
-[[ "$*" == --dry-run ]] || exit 1
+printf '%s\n' "$*" >"${LOOM_PREVIEW_ARGS:?}"
+if [[ -n "${LOOM_LINKED:-}" && " $* " != *" --output "* ]]; then
+    echo 'Refusing to run: invoked from a linked git worktree.' >&2; exit 1
+fi
+[[ " $* " == *" --dry-run "* ]] || exit 1
 printf '  would update roles/guide.md\n  would create roles/new.md\n'
 exit "$LOOM_PREVIEW_RC"
 SH
 chmod +x "$scratch/copy/.loom/scripts/resync-installed.sh"
+export LOOM_PREVIEW_ARGS="$scratch/loom-args"
 assert_eq "Loom drift preview extracts updates" roles/guide.md "$(LOOM_PREVIEW_RC=2 preview_paths loom)"
+# A linked worktree refuses an unstaged run. The staged preview must carry the
+# selected output directory and base, and must leave the consumer untouched.
+status=0
+LOOM_LINKED=1 LOOM_PREVIEW_RC=2 preview_paths loom >/dev/null || status=$?
+assert_eq "linked-worktree preview without --output is refused" 1 "$status"
+assert_eq "linked-worktree staged preview returns the candidate" roles/guide.md \
+    "$(LOOM_LINKED=1 LOOM_PREVIEW_RC=2 OUTPUT="$scratch/stage" BASE=HEAD preview_paths loom)"
+assert_eq "staged preview passes --output and --base" \
+    "--output $scratch/stage --base HEAD --dry-run" "$(cat "$LOOM_PREVIEW_ARGS")"
+assert_eq "staged preview leaves no staging directory behind" absent \
+    "$(if [[ -e "$scratch/stage" ]]; then echo present; else echo absent; fi)"
 status=0
 paths="$(LOOM_PREVIEW_RC=1 preview_paths loom)" || status=$?
 assert_eq "a failed preview stops the update" 1 "$status"

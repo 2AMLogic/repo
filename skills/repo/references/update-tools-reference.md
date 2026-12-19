@@ -132,7 +132,10 @@ After reading `<owner>/<repo>` from `<source>`'s `origin` remote, verify via
 
 For a Repo Skills or Loom copy install, run this preview from the consumer
 root, with `TOOL` set to the selected tool and `SOURCE` to its absolute
-source-clone path. It shows the full report on stderr and emits existing-file
+source-clone path. For Loom on a branch, in a linked worktree, or mid-sweep,
+also set `OUTPUT` to the staging directory (and `BASE` if you pass `--base`);
+the updater refuses a linked worktree without `--output`, and the apply
+command must carry the same `--output`/`--base`. It shows the full report on stderr and emits existing-file
 update candidates on stdout. Inspect the report before applying.
 
 ```bash
@@ -142,6 +145,11 @@ case "$TOOL" in
     verb=sync ;;
   loom)
     updater=(./.loom/scripts/resync-installed.sh)
+    # From a linked worktree or mid-sweep, stage with the same OUTPUT (and
+    # BASE, if given) the apply step will use. A dry run removes its staging
+    # worktree, so the apply run can reuse the path.
+    [[ -z "${OUTPUT:-}" ]] || updater+=(--output "$OUTPUT")
+    [[ -z "${BASE:-}" ]] || updater+=(--base "$BASE")
     verb=update ;;
   *) exit 1 ;;
 esac

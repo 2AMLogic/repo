@@ -217,7 +217,8 @@ falls back to resync unless `--confirm-reinstall` is explicitly confirmed):
 ```bash
 git -C <source> pull --ff-only
 # Loom:        <this-repo>/.loom/scripts/resync-installed.sh --dry-run
-#              <this-repo>/.loom/scripts/resync-installed.sh [--output <dir>]
+#              <this-repo>/.loom/scripts/resync-installed.sh [--output <dir> [--base <ref>]]
+#              (preview with the same --output/--base: add --dry-run to the apply command)
 # Repo Skills: <source>/scripts/repo/resync-installed.sh --source <source> --target <this-repo> --dry-run
 #              <source>/scripts/repo/resync-installed.sh --source <source> --target <this-repo>
 #              (the SOURCE's script, not the installed copy: an older installed
