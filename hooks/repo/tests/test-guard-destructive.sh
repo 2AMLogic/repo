@@ -6559,6 +6559,10 @@ _wtc1209_rule "a newline inside an unquoted braced expansion keeps the expressio
     "cp a pre\${X:-b${_NL1209}c} d" 'cp a pre${X:-b<PARAM>c} d<BR>'
 _wtc1209_rule "a braced expansion keeps its closing brace after a trailing newline" \
     "cp a pre\${X:-b c${_NL1209}} d" 'cp a pre${X:-b c<PARAM>} d<BR>'
+_wtc1209_rule "a process-ID dollar pair leaves the next brace free to open an expansion" \
+    "cp a \$\$\${X:-b${_NL1209}c} d" 'cp a $$${X:-b<PARAM>c} d<BR>'
+_wtc1209_rule "a process-ID dollar pair leaves the next quote free to open ANSI-C quoting" \
+    "cp a \$\$\$'it\\'s${_NL1209}x' d" $'cp a $$$\'it\\\'s<NL>x\' d<BR>'
 _wtc1209_rule "uppercase A inside ANSI-C quotes preserves the inner and outer boundaries" \
     "printf \$'A${_NL1209}b'${_NL1209}pwd" \
     "printf \$'A<NL>b'<BR>${_NL1209}pwd<BR>"

@@ -13864,8 +13864,11 @@ extract_write_targets() {
             if (d[i] > 0) { i++; p = c; ws = 0; continue }
             if (c == "\\" && e != "" && e != "\n") { i += 2; p = "\\"; ws = 0; continue }
             if (c == SQ || c == DQ) { q = c; i++; p = c; ws = 0; continue }
+            # `$$` is the process ID: it consumes both dollars, so a following
+            # quote or brace is not an opener of its own.
+            if (c == "$" && e == "$" && !bs_escaped(s, i)) { i += 2; p = "x"; ws = 0; continue }
             # A free dollar opens ANSI-C quoting or a braced expansion.
-            if (c == "$" && (e == SQ || e == "{") && p != "$" && !bs_escaped(s, i)) {
+            if (c == "$" && (e == SQ || e == "{") && !bs_escaped(s, i)) {
                 if (e == SQ) q = "A"
                 else if (++br == 1) { start = i; multi = 0; boundary = 0 }
                 i += 2; p = e; ws = 0
