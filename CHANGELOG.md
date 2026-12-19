@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.26 (2026-12-19)
+
 - **`resync-installed.sh` refuses a source whose pin helper cannot read `.repo/resync-ignore` (#1377).** The installed updater loads the pin helper from the source clone it refreshes from, and the #1203 refusal covers only a clone that has no `lib/resync-ignore.sh` at all. A clone that ships the lib but predates the second pin-list location (v0.27.8 and everything before v0.29.0) passed that guard: its `resync_ignore_load()` reads `.claude/skills/repo/resync-ignore` alone, so a path pinned solely in `.repo/resync-ignore` was reported `would sync` by `--dry-run` (exit 2) and overwritten in apply (exit 0), with the pin declaration left in place — for an explicit `--source` and for a sidecar-selected source alike. After sourcing the helper, the updater now looks for `resync_ignore_pin_lists()`, the function that arrived in the commit which taught the loader the second location, and exits 1 naming that list before the first consumer write when the target's `.repo/resync-ignore` is non-empty and the function is absent. A helper that predates only the shared diagnostic formatter (#1289) still reads both lists and still reports the pin in both modes; with no `.repo/resync-ignore`, or an empty one, an older helper still honors the legacy list and still refreshes unpinned files. New cases in `commands/repo/tests/test-resync-ignore.sh` run the installed updater in both modes against a legacy-only helper, through `--source` and through the sidecar, and against the real v0.27.8 tree when its tag is in the checkout; 30 failed against the unmodified script.
 
 ## 0.29.25 (2026-12-19)
