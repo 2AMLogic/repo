@@ -12,8 +12,8 @@ installs (`https://github.com/2AMLogic/repo` in `.claude/skills/repo/SKILL.md`,
 `.agents/skills/repo/SKILL.md`, and the `CLAUDE.md` / `AGENTS.md` install
 block). When the swept metadata path is `.claude/skills/repo/install-metadata.json`
 or `.agents/skills/repo/install-metadata.json`, resolve its target from that
-literal directly and skip the sidecar → legacy → unknown ladder — there is no
-source clone to look for, and this target is never surfaced as UNKNOWN.
+literal as an `owner/repo` slug (strip the GitHub host and optional `.git`).
+Skip the sidecar → legacy → unknown ladder — the target is always resolved.
 
 This is intentionally **not fork-aware** — a fork of Repo Skills that renames
 itself without also editing its own copy of `SKILL.md` still resolves to
@@ -40,14 +40,14 @@ no C6 `.install-local.json` sidecar, so never fire a false `repo#96`
   `source_ref` is the local clone path; when `"git"` (the default), there is no
   local clone at all — degrade to "source unknown" like a fresh clone (not an
   error) and read the slug straight off `source_ref` (`<git-url>@<tag-or-rev>`).
-- **squad** (`.claude/skills/squad/` or `.agents/skills/squad/`): conforms to
-  C5/C6, but its sidecar `source` points to `<SQUAD_HOME>/current` (a release
-  install with no `.git` / `origin`). When `git -C <source> config --get
-  remote.origin.url` yields nothing and `install-metadata.json` names
-  `package: @rjwalters/squad`, resolve the slug from a recorded repository URL
-  if present, else from the known-package map (`@rjwalters/squad` →
-  `2AMLogic/squad`), noting that it is inferred (never assume the npm scope
-  equals the GitHub owner). Full detail: `/repo:update-tools` step 1.
+- **squad** (`.claude/skills/squad/` or `.agents/skills/squad/`): when no
+  usable local remote exists, a selected receipt naming
+  `package: @rjwalters/squad` can resolve the slug from its recorded
+  `repository` GitHub URL even without a sidecar or local directory.
+  If the URL is absent and the source resolves to a release directory, use
+  the known-package map (`@rjwalters/squad` → `2AMLogic/squad`) and say it is
+  inferred (never assume the npm scope equals the GitHub owner).
+  See `followups-routing.md` for the recipe and UNKNOWN conditions.
 - **Loom** (`.loom/`): conforms to C6's ladder, but its sidecar is the
   plain-text `.loom/loom-source-path` (a single path, not JSON) — check that
   file instead of `.install-local.json`. When no usable source clone is found,

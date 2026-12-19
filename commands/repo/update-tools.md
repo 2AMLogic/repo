@@ -89,13 +89,19 @@ details in `update-tools-reference.md`):
   `/repo:followups` routing. If the field is absent, the URL is invalid or
   non-GitHub, or verification fails to return a valid slug, leave the target
   `UNKNOWN`. Commit drift stays unknown without a clone.
-- **squad** (`.claude/skills/squad/`): conforms to C5/C6, but its sidecar
-  `source` points to `<SQUAD_HOME>/current` (no git remote). Apply the
-  **release-path rule** when `source` has no git remote **and** metadata names
-  `package: @rjwalters/squad`: resolve slug from a recorded repository URL or
-  from a known-package map (`@rjwalters/squad` → `2AMLogic/squad`) and say it
-  is inferred — never assume the npm scope equals the GitHub owner. Commit drift
-  stays unknown; if `package` is absent or different, stay UNKNOWN.
+- **squad** (`.claude/skills/squad/` or `.agents/skills/squad/`): conforms
+  to C5/C6; its sidecar may point to `<SQUAD_HOME>/current` (no git remote),
+  or be absent on the Agents mirror. When no usable local remote exists,
+  apply the **release-path rule** to the selected receipt naming
+  `package: @rjwalters/squad`: resolve `owner/repo` from its recorded
+  `repository` GitHub URL even if no source is resolved. If the URL is
+  absent and the source resolves to a release directory, use the
+  known-package map (`@rjwalters/squad` → `2AMLogic/squad`) and say it
+  is inferred — never assume the npm scope equals the GitHub owner. Use
+  step 2's GitHub version check with the resolved slug; commit drift stays
+  unknown. An unrecognized package, invalid URL, or absent URL without a
+  release directory leaves the target UNKNOWN. See `followups-routing.md`
+  for the recorded-URL recipe.
 - **Anvil** (`.anvil/install-metadata.json`): read `skipped_overrides` and
   `skill_versions` directly from the tracked manifest (`anvil#1320` / `anvil#633`,
   using `<source>/scripts/check-install-staleness.sh` only if executable) so
@@ -155,6 +161,8 @@ Resolve non-dev status from all three dimensions in precedence order:
 
 - **squad release-path wording:**
   `current (commit drift unknown — source is a release install, not a source clone)`.
+  If routing used only the mirror receipt, report
+  `current (commit drift unknown — no source clone)` when the versions match.
 - **Commit-drift rows:** put installed short SHA in `Installed` (`1.2.0 (commit abc1234)`).
 - **`source repo missing` vs `sidecar missing`:** keep distinct. Report
   `sidecar missing` for Loom only when `.loom/loom-source-path` is also absent,

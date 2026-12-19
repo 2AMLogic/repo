@@ -41,8 +41,10 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   ```bash
   skill_md=.claude/skills/repo/SKILL.md
   [[ -r "$skill_md" ]] || skill_md=.agents/skills/repo/SKILL.md
-  slug=$(grep -oE 'github\.com/[^)/]+/[^)/]+' "$skill_md" 2>/dev/null | head -1)
-  echo "${slug:-github.com/2AMLogic/repo}"
+  repo_url=$(grep -oE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' "$skill_md" 2>/dev/null | head -n 1 || true)
+  slug=${repo_url#https://github.com/}
+  slug=${slug%.git}
+  echo "${slug:-2AMLogic/repo}"
   ```
 
   Resolve every **other** discovered tool root's `source` clone path with the
@@ -64,17 +66,35 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   the slug can be read straight off `source_ref` (a `<git-url>@<tag-or-rev>`
   string) without a `git -C <source> config` lookup.
 
-  **squad's sidecar `source` is a release install, not a git clone.** When
-  the sidecar `source` resolves to a directory with no git remote (so
-  `git -C <source> config --get remote.origin.url` yields nothing) **and**
-  either `.claude/skills/squad/install-metadata.json` or
-  `.agents/skills/squad/install-metadata.json` names `package: @rjwalters/squad`,
-  resolve the slug from a recorded repository URL if the metadata has one, else
-  from a known-package map (`@rjwalters/squad` → `2AMLogic/squad`), stating
-  that it is inferred — never assume the npm scope equals the GitHub owner (a
-  renamed package keeps its old scope). The target is then not UNKNOWN. If `package` is
-  absent or names another package, it stays UNKNOWN. Full detail:
-  `/repo:update-tools` step 1.
+  **squad release-path rule.** The sidecar may point to a release install
+  with no git remote, or be absent on an Agents C5 mirror. When no usable
+  local remote exists, use the selected receipt (Claude first) if it names
+  `package: @rjwalters/squad`. Parse its recorded `repository` GitHub URL into
+  `owner/repo` even when the source path is unknown. If the URL is absent
+  and the resolved source is a release directory with no git remote, infer
+  the slug from the known-package map (`@rjwalters/squad` → `2AMLogic/squad`)
+  and state that it is inferred. Never assume the npm scope equals the
+  GitHub owner. An unrecognized package, invalid URL, or missing URL
+  without a release directory leaves the target UNKNOWN. Commit drift
+  remains unknown without a clone. Full detail: `/repo:update-tools` step 1.
+
+  For the recorded-URL path, after local remote lookup fails:
+
+  ```bash
+  squad_metadata=.claude/skills/squad/install-metadata.json
+  [[ -f "$squad_metadata" ]] || squad_metadata=.agents/skills/squad/install-metadata.json
+  squad_slug=UNKNOWN
+  if [[ "$(jq -r '.package // empty' "$squad_metadata" 2>/dev/null)" == @rjwalters/squad ]]; then
+    squad_url=$(jq -r '.repository // empty | strings' "$squad_metadata")
+    if [[ "$squad_url" =~ ^(https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?$ ]]; then
+      squad_slug=${BASH_REMATCH[2]%.git}
+    fi
+  fi
+  echo "$squad_slug"
+  ```
+
+  If this returns UNKNOWN, apply the known-package map only under the
+  release-directory and absent-URL conditions above.
 
   **Loom.** Follow `/repo:update-tools` step 1. Check the plain-text
   `.loom/loom-source-path`, the legacy inline source, then the primary

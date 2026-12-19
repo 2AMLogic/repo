@@ -141,5 +141,52 @@ check_browser agents-only .agents
 check_browser both .claude .agents
 check_browser neither
 
+# Exercise the actual installed routing snippets with no local source clone.
+routing="$scratch/copy/.agents/skills/repo/references/followups-routing.md"
+sed -n '/^  skill_md=/,/^  ```$/ { /^  ```$/!p; }' "$routing" >"$scratch/self-route.sh"
+sed -n '/^  squad_metadata=/,/^  ```$/ { /^  ```$/!p; }' "$routing" >"$scratch/squad-route.sh"
+
+agents_only="$scratch/agents-only"
+mkdir -p "$agents_only/.agents/skills/repo"
+cp "$scratch/copy/.agents/skills/repo/SKILL.md" "$agents_only/.agents/skills/repo/"
+cp "$scratch/copy/.agents/skills/repo/install-metadata.json" "$agents_only/.agents/skills/repo/"
+for consumer in "$scratch/copy" "$agents_only"; do
+    assert_eq "${consumer##*/} self-target emits owner/repo" "2AMLogic/repo" \
+        "$(cd "$consumer" && bash -euo pipefail "$scratch/self-route.sh")"
+done
+mkdir -p "$scratch/no-skill"
+assert_eq "self-target fallback emits owner/repo" "2AMLogic/repo" \
+    "$(cd "$scratch/no-skill" && bash -euo pipefail "$scratch/self-route.sh")"
+
+for surface in .claude .agents; do
+    mkdir -p "$scratch/copy/$surface/skills/squad"
+done
+mkdir -p "$agents_only/.agents/skills/squad"
+# The fallback must use the actual recorded URL, including on a renamed repo.
+printf '%s\n' '{"package":"@rjwalters/squad","repository":"https://github.com/2AMLogic/squad"}' \
+    >"$agents_only/.agents/skills/squad/install-metadata.json"
+assert_eq "Agents-only Squad receipt routes without a sidecar" "2AMLogic/squad" \
+    "$(cd "$agents_only" && bash -euo pipefail "$scratch/squad-route.sh")"
+printf '%s\n' '{"package":"@rjwalters/squad","repository":"https://github.com/example/squad-fork.git"}' \
+    >"$agents_only/.agents/skills/squad/install-metadata.json"
+assert_eq "Squad uses the recorded URL and strips .git" "example/squad-fork" \
+    "$(cd "$agents_only" && bash -euo pipefail "$scratch/squad-route.sh")"
+cp "$agents_only/.agents/skills/squad/install-metadata.json" "$scratch/copy/.agents/skills/squad/"
+printf '%s\n' '{"package":"@rjwalters/squad","repository":"https://github.com/2AMLogic/squad"}' \
+    >"$scratch/copy/.claude/skills/squad/install-metadata.json"
+assert_eq "dual-runtime Squad uses the primary receipt" "2AMLogic/squad" \
+    "$(cd "$scratch/copy" && bash -euo pipefail "$scratch/squad-route.sh")"
+printf '%s\n' '{"package":"other","repository":"https://github.com/2AMLogic/squad"}' \
+    >"$agents_only/.agents/skills/squad/install-metadata.json"
+assert_eq "unrecognized Squad package stays unknown" UNKNOWN \
+    "$(cd "$agents_only" && bash -euo pipefail "$scratch/squad-route.sh")"
+printf '%s\n' '{"package":"@rjwalters/squad","repository":"https://not-github.example/2AMLogic/squad"}' \
+    >"$agents_only/.agents/skills/squad/install-metadata.json"
+assert_eq "non-GitHub Squad repository stays unknown" UNKNOWN \
+    "$(cd "$agents_only" && bash -euo pipefail "$scratch/squad-route.sh")"
+printf '%s\n' '{"package":"@rjwalters/squad"}' >"$agents_only/.agents/skills/squad/install-metadata.json"
+assert_eq "Squad with no repository or source stays unknown" UNKNOWN \
+    "$(cd "$agents_only" && bash -euo pipefail "$scratch/squad-route.sh")"
+
 printf '  Total:  %s\n  Passed: %s\n  Failed: %s\n' "$TOTAL" "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

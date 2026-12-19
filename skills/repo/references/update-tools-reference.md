@@ -37,6 +37,13 @@ installs write only `.agents/skills/<tool>/install-metadata.json`.
   clone, validate and verify the tracked `loom_source_remote` as described in
   Step 1. Report stale or missing sidecar diagnostics alongside the version
   comparison, with commit drift unknown.
+- **squad** (`.claude/skills/squad/` or `.agents/skills/squad/`): use the
+  selected receipt's `repository` GitHub URL when it names
+  `package: @rjwalters/squad` and no local remote is usable, including an
+  Agents-only mirror without a sidecar. Follow the release-path rule in
+  Step 1 and the recipe in `followups-routing.md`; only infer the mapped
+  slug without a URL when the source resolves to a release directory.
+  Compare versions through GitHub and report unknown commit drift.
 - **Anvil** (`.anvil/install-metadata.json`): `install-anvil.sh` skips
   overwriting consumer-modified skill bodies while stamping `anvil_version`
   (`anvil#1320`). Read `skipped_overrides`, `skill_versions` (`anvil#633` —

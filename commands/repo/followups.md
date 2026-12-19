@@ -58,10 +58,11 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   `.agents/skills/<tool>/install-metadata.json` by tool. Use the Claude copy
   first when both exist. The Agents C5 mirror intentionally omits the local
   sidecar. For `.claude/skills/repo/install-metadata.json` or
-  `.agents/skills/repo/install-metadata.json`, take the repository URL from
-  the installed Repo Skills `SKILL.md`. For `.claude/skills/squad/install-metadata.json`
+  `.agents/skills/repo/install-metadata.json`, derive the `owner/repo` slug
+  from the installed Repo Skills `SKILL.md`. For `.claude/skills/squad/install-metadata.json`
   or `.agents/skills/squad/install-metadata.json`, apply the squad release
-  rule in the routing guide when the install has no git remote.
+  rule in the routing guide when the install has no usable git remote,
+  including a recognized mirror receipt with a repository URL and no sidecar.
 
   [contract]: https://github.com/2AMLogic/repo/blob/main/INSTALLER-CONTRACT.md
 - **Unresolvable targets** are marked **UNKNOWN** and surfaced for the user to
