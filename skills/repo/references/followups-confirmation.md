@@ -1,6 +1,6 @@
 # `/repo:followups` Reference — Confirmation templates (step 4)
 
-Moved verbatim from `commands/repo/followups.md` (step 4). Read this before presenting the table. The approval gate itself, the `--dry-run` stop and the rule that a held row is never filed by a plain "yes" stay inline in the command.
+Read this before presenting the table. The approval gate itself, the `--dry-run` stop and the rule that a held row is never filed by a plain "yes" stay inline in the command.
 
 **If step 3c found `source-looks-confidential = true`, print a distinct,
 louder warning immediately above the table whenever at least one row's `Vis`
@@ -12,7 +12,7 @@ says nothing about whether the *source* considers itself off-limits:
 
 ```
 ⚠️  SOURCE REPO LOOKS CONFIDENTIAL — filing to a PUBLIC repo below. This
-    repo's CLAUDE.md carries a confidentiality/pre-disclosure signal (step
+    repo declares a confidentiality/pre-disclosure signal (step
     3c); the body of any row marked `public` will be publicly visible once
     filed. Advisory only — review before approving, filing is not blocked.
 
@@ -70,4 +70,4 @@ put the source/target mismatch in front of the user at the moment they decide,
 the same "confirm, never auto-apply" posture the rest of the command already
 holds. Block mode (`source_confidential = "block"`), described just above, is
 the one deliberate exception: it is opt-in, structured, and never triggered by
-the CLAUDE.md keyword scan on its own.
+the instruction-file keyword scan on its own.

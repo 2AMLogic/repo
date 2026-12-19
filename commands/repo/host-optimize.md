@@ -130,13 +130,18 @@ Backup and indexing agents love churning build dirs (Backblaze ran a
 ls /Library/Backblaze.bzpkg 2>/dev/null && echo 'backblaze present'
 pgrep -l bztransmit 2>/dev/null || true
 # Time Machine exclusions already covering build dirs?
-tmutil isexcluded ./target 2>/dev/null || true
+for dir in ./target .loom/worktrees/*/target "$HOME"/.gemini/antigravity-cli/worktrees/*/target; do
+  [ -d "$dir" ] || continue
+  tmutil isexcluded "$dir" || printf 'Time Machine status unknown for %s\n' "$dir" >&2
+done
 # Spotlight indexing status for this volume
 mdutil -s . 2>/dev/null || true
 ```
 
-- **warn**: a backup/indexing agent is present and the repo's `target/` /
-  `.loom/worktrees/` dirs are **not** excluded — they will be re-walked.
+- **warn** when Time Machine reports an existing build directory as
+  `[Included]`. List each such path for step 5. Report a failed probe as
+  unknown. Also warn if Spotlight or another backup agent scans the build
+  directories.
 - **info**: agents present but build dirs already excluded.
 
 #### 2.4 sudo posture — portable
@@ -167,10 +172,10 @@ to be scanned), independent of the build-tree-bloat question this check is
 answering:
 
 ```bash
-# target/ sizes across the current repo and every loom worktree
+# target/ sizes across the current repo, loom worktrees, and Antigravity CLI worktrees
 du -sh target 2>/dev/null || true
-for wt in .loom/worktrees/*/; do du -sh "$wt/target" 2>/dev/null || true; done
-# Dead worktrees whose branch/issue is gone but whose target/ lingers
+for wt in .loom/worktrees/*/ ~/.gemini/antigravity-cli/worktrees/*/; do du -sh "$wt/target" 2>/dev/null || true; done
+# Compare repo-local Loom worktrees with this repo's own registrations.
 git worktree list --porcelain
 
 # Sibling repos under a bounded roots list (default: the parent dir of this
@@ -189,10 +194,18 @@ done
 echo "cross-repo target/ total: $((TOTAL_BYTES / 1024 / 1024)) MiB"
 ```
 
-- **warn**: multi-GB of `target/` under `.loom/worktrees/` belonging to worktrees
-  git no longer lists (dead artifacts), a very large main `target/`, or a
-  cross-repo total in the tens-of-GB range even when no single repo's figure
-  looks alarming on its own.
+For candidates under `~/.gemini/antigravity-cli/worktrees/`, run the owner
+check in `.claude/skills/repo/references/host-optimize-worktrees.md` or
+`.agents/skills/repo/references/host-optimize-worktrees.md`. It resolves each
+relative `gitdir:` from the directory containing the candidate's `.git` file.
+If the check cannot run, keep these candidates report-only.
+
+- **warn**: multi-GB of `target/` under `.loom/worktrees/` or
+  `~/.gemini/antigravity-cli/worktrees/` belonging to worktrees proven dead.
+  For Loom, check this repo's worktree list. For Antigravity, use only the
+  entries marked `stale` by the owner check above. Also warn for a very large
+  main `target/` or a cross-repo total in the tens-of-GB range even when no
+  single repo's figure looks alarming on its own.
 - **info**: only live-worktree build trees present, and the cross-repo total is
   small.
 
@@ -271,8 +284,8 @@ then list what the apply phase *will* do per tier before doing it.
 | info     | remote access    | SSH on, Screen Sharing on, sleep disabled |
 
 ### Will apply now (safe / default-on)
-- Remove target/ of 4 dead loom worktrees (frees ~9.7 GB)
-- tmutil addexclusion ./target and .loom/worktrees/*/target
+- Remove target/ of 4 dead worktrees (proven stale: .loom/worktrees/ not in `git worktree list`, or Antigravity entries marked stale by the step 2.5 owner check) (frees ~9.7 GB)
+- tmutil addexclusion ./target, .loom/worktrees/*/target, and ~/.gemini/antigravity-cli/worktrees/*/target
 - Spotlight: drop .metadata_never_index into those dirs
 - Print Backblaze exclusion instructions (manual — GUI-gated)
 
@@ -329,19 +342,27 @@ Never run either command from this skill.
 Apply immediately (unless `--ask` or `--audit`), each reported as applied. All
 must be idempotent — re-running skips anything already done.
 
-- **Dead loom-worktree `target/` cleanup.** For each `target/` under
-  `.loom/worktrees/` whose worktree git no longer lists, `rm -rf` it (these are
-  regenerable build artifacts of a gone worktree; the [[tidy]] safety posture
-  applies — never touch a live worktree's tree). Re-report bytes freed.
-- **Time Machine exclusion** (macOS): `tmutil addexclusion` for `./target` and
-  each `.loom/worktrees/*/target`. `tmutil isexcluded` first so a second run is a
-  no-op.
+- **Dead worktree `target/` cleanup.** `rm -rf` the `target/` of a worktree
+  only when it is proven stale against its *owning* repository: a
+  `.loom/worktrees/` entry that this repo's `git worktree list --porcelain` no
+  longer lists, or an Antigravity entry marked `stale` by step 2.5. Repeat the
+  check immediately before cleanup. For Antigravity, the owner's readable
+  `worktrees/` directory must lack the pointed-to entry and its Git listing
+  must omit the candidate. Keep all other shared-root candidates report-only.
+  Re-report bytes freed.
+- **Time Machine exclusion** (macOS): `tmutil addexclusion` for `./target`,
+  each `.loom/worktrees/*/target`, and each
+  `~/.gemini/antigravity-cli/worktrees/*/target` reported as included in step
+  2.3. Recheck that each directory still exists and is included before applying.
 - **Spotlight exclusion** (macOS): drop a `.metadata_never_index` marker into
-  `target/` and the worktree build dirs (idempotent — skip if present); mention
-  `mdutil -i off <volume>` as the volume-wide alternative for a dedicated box.
+  `target/`, `.loom/worktrees/` build dirs, and
+  `~/.gemini/antigravity-cli/worktrees/` build dirs (idempotent — skip if
+  present); mention `mdutil -i off <volume>` as the volume-wide alternative for a
+  dedicated box.
 - **Backblaze exclusion instructions** (macOS): Backblaze's exclusions are
   GUI-gated, so **print** the steps (Backblaze Settings → Exclusions → add the
-  repo `target/` and `.loom/worktrees/` paths) rather than editing its config.
+  repo `target/`, `.loom/worktrees/`, and
+  `~/.gemini/antigravity-cli/worktrees/` paths) rather than editing its config.
 
 ### 6. Apply — confirm-first (explicit prompt before acting)
 

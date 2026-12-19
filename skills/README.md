@@ -20,6 +20,7 @@ family this repo belongs to is under active packaging work:
 
 ```bash
 git ls-files 'skills/*SKILL.md'  # confirm this is still the only SKILL.md under skills/
+ls skills/repo/references/        # appendices; install.sh + resync copy these to .claude/skills/repo/references/
 ls commands/repo/                 # confirm the command roster hasn't shifted
 ```
 

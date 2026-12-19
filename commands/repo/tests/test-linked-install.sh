@@ -377,6 +377,16 @@ assert_eq "the Codex umbrella resolves through the link" "0" "$([[ -f "$C_LINK/.
 assert_eq "a per-verb Codex skill sits one level below the linked parent" "0" "$([[ -f "$C_LINK/.agents/skills/repo/repo-help/SKILL.md" ]] && echo 0 || echo 1)"
 assert_eq "the commands directory resolves through the link" "0" "$([[ -f "$C_LINK/.claude/commands/repo/help.md" ]] && echo 0 || echo 1)"
 assert_eq "the guard resolves through the link" "0" "$([[ -f "$C_LINK/.claude/skills/repo/hooks/guard-destructive.sh" ]] && echo 0 || echo 1)"
+for guide in "$REPO_ROOT"/skills/repo/references/*.md; do
+    for surface in .claude .agents; do
+        rel="$surface/skills/repo/references/${guide##*/}"
+        if cmp -s "$guide" "$C_LINK/$rel"; then
+            ok "linked guide matches source at $rel"
+        else
+            no "linked guide matches source at $rel"
+        fi
+    done
+done
 assert_contains "the linked install reports the channel it linked" "$LINK_OUT" "channel: stable"
 
 MODES="$(committed_payload_modes "$C_LINK")"

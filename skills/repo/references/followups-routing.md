@@ -28,32 +28,24 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   instead. `-maxdepth 4` reaches every known tool root (`.loom/`, `.anvil/`,
   `.kct/` at depth 2, and the two-levels-deeper `.claude/skills/*/` at depth 4).
 
-  **Self-target short-circuit: Repo Skills never needs the ladder.** One of the
-  swept roots is `.claude/skills/repo/` — Repo Skills' own tool root (per the
-  tool-root table in the [installer contract][contract]), the tool that *is*
-  `/repo:followups` running right now. Unlike Loom / Anvil / kicad-tools, which
-  are genuinely-external dependencies with no guarantee a local source clone
-  exists anywhere on this machine, Repo Skills already writes its own repo slug
-  into every copy of itself it installs: the installed
-  `.claude/skills/repo/SKILL.md`'s own contract link and the `CLAUDE.md`
-  install block (written by `install.sh`) both carry the literal
-  `https://github.com/2AMLogic/repo`. When the swept metadata path is
-  `.claude/skills/repo/install-metadata.json`, resolve its target from that
-  literal directly and skip the sidecar → legacy → unknown ladder below
-  entirely — there is no source clone to look for, and this target is never
-  surfaced to the operator as UNKNOWN:
+  Group matching `.claude/skills/<tool>/install-metadata.json` and
+  `.agents/skills/<tool>/install-metadata.json` paths before looking for a
+  sidecar. Prefer the Claude copy. The Agents C5 mirror omits the C6
+  sidecar by design.
+
+  **Self-target short-circuit.** For `.claude/skills/repo/install-metadata.json`
+  or `.agents/skills/repo/install-metadata.json`, use the repo URL written
+  into the installed skill. This rule is independent of a local clone and
+  deliberately uses the installed URL even in a fork.
 
   ```bash
-  grep -oE 'github\.com/[^)/]+/[^)/]+' .claude/skills/repo/SKILL.md | head -1 \
-    || echo "github.com/2AMLogic/repo"   # fallback constant, mirrors the CLAUDE.md block install.sh writes
+  skill_md=.claude/skills/repo/SKILL.md
+  [[ -r "$skill_md" ]] || skill_md=.agents/skills/repo/SKILL.md
+  repo_url=$(grep -oE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' "$skill_md" 2>/dev/null | head -n 1 || true)
+  slug=${repo_url#https://github.com/}
+  slug=${slug%.git}
+  echo "${slug:-2AMLogic/repo}"
   ```
-
-  This is intentionally **not fork-aware** — a fork of Repo Skills that renames
-  itself without also editing its own copy of `SKILL.md` still resolves to
-  `2AMLogic/repo` — matching the same non-fork-aware literal `install.sh`
-  already writes into every consumer's `CLAUDE.md`. That is a pre-existing
-  limitation of how Repo Skills documents itself, not a new gap introduced by
-  this short-circuit.
 
   Resolve every **other** discovered tool root's `source` clone path with the
   **sidecar → legacy inline → unknown** order that is normative in the
@@ -74,16 +66,35 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   the slug can be read straight off `source_ref` (a `<git-url>@<tag-or-rev>`
   string) without a `git -C <source> config` lookup.
 
-  **squad's sidecar `source` is a release install, not a git clone.** When
-  the sidecar `source` resolves to a directory with no git remote (so
-  `git -C <source> config --get remote.origin.url` yields nothing) **and**
-  `.claude/skills/squad/install-metadata.json` names `package: @rjwalters/squad`,
-  resolve the slug from a recorded repository URL if the metadata has one, else
-  from a known-package map (`@rjwalters/squad` → `2AMLogic/squad`), stating
-  that it is inferred — never assume the npm scope equals the GitHub owner (a
-  renamed package keeps its old scope). The target is then not UNKNOWN. If `package` is
-  absent or names another package, it stays UNKNOWN. Full detail:
-  `/repo:update-tools` step 1.
+  **squad release-path rule.** The sidecar may point to a release install
+  with no git remote, or be absent on an Agents C5 mirror. When no usable
+  local remote exists, use the selected receipt (Claude first) if it names
+  `package: @rjwalters/squad`. Parse its recorded `repository` GitHub URL into
+  `owner/repo` even when the source path is unknown. If the URL is absent
+  and the resolved source is a release directory with no git remote, infer
+  the slug from the known-package map (`@rjwalters/squad` → `2AMLogic/squad`)
+  and state that it is inferred. Never assume the npm scope equals the
+  GitHub owner. An unrecognized package, invalid URL, or missing URL
+  without a release directory leaves the target UNKNOWN. Commit drift
+  remains unknown without a clone. Full detail: `/repo:update-tools` step 1.
+
+  For the recorded-URL path, after local remote lookup fails:
+
+  ```bash
+  squad_metadata=.claude/skills/squad/install-metadata.json
+  [[ -f "$squad_metadata" ]] || squad_metadata=.agents/skills/squad/install-metadata.json
+  squad_slug=UNKNOWN
+  if [[ "$(jq -r '.package // empty' "$squad_metadata" 2>/dev/null)" == @rjwalters/squad ]]; then
+    squad_url=$(jq -r '.repository // empty | strings' "$squad_metadata")
+    if [[ "$squad_url" =~ ^(https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?$ ]]; then
+      squad_slug=${BASH_REMATCH[2]%.git}
+    fi
+  fi
+  echo "$squad_slug"
+  ```
+
+  If this returns UNKNOWN, apply the known-package map only under the
+  release-directory and absent-URL conditions above.
 
   **Loom.** Follow `/repo:update-tools` step 1. Check the plain-text
   `.loom/loom-source-path`, the legacy inline source, then the primary
@@ -115,9 +126,9 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
 
   **Signature check** (contract **C6**, "the repo#96 signature"): when
   `install-metadata.json` exists but neither a sidecar nor legacy inline fields
-  do, that is also what a previously *tracked* sidecar leaves behind once it is
-  untracked upstream. Keep any target resolved above and append C6's distinct
-  suggestion (`"sidecar missing but
+  do (except on the Agents C5 mirror), that is also what a previously
+  *tracked* sidecar leaves behind once it is untracked upstream. Keep any
+  target resolved above and append C6's distinct suggestion (`"sidecar missing but
   install-metadata.json present — …"`) rather than treating it identically to a
   fresh clone, which gets no such suggestion. This is the same handling
   `/repo:update-tools` step 1 applies, and both follow C6 rather than each other.

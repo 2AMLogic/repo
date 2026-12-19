@@ -8,24 +8,16 @@ user-invocable: true
 
 # /repo:followups — File Session Follow-Ups
 
-Mine the current working session for follow-on work that was surfaced but not
-done — bugs found-but-not-fixed, deferred TODOs, documentation gaps, and
-limitations discovered in an upstream tool while using it — then file each as an
-issue in the right repo (this repo, or an upstream tool repo like Loom / Anvil /
-Repo Skills / kicad-tools).
+Mine the current working session for follow-on work surfaced but not done, then
+file each as an issue in the right repo (this repo, or an upstream tool repo).
+**Confirmation is the default and only mode; there is no `--ask` flag.**
 
-Unlike every other `/repo:*` command, which scans repo / git / filesystem
-state, this one mines the **conversation**: the deferred work and discovered
-bugs that only exist in the session's context. Filing is outward-facing — for
-upstream targets it writes into *other people's* repos, usually public ones —
-so this command is in the same "always confirm first" class as `release`
-and `update-tools`, never the auto-apply behavior of the hygiene
-commands. **Confirmation is the default and only mode; there is no `--ask` flag
-because there is nothing to opt into.**
-
-Mining a private session and publishing into a public repo is a visibility
-boundary crossing, so every cross-repo candidate is scrubbed at authoring time
-against [[scrub]]'s detection classes before it is ever proposed — see step 3b.
+Mining a private session and publishing into a public repo is a
+visibility boundary crossing, so every cross-repo candidate is scrubbed at
+authoring time against [[scrub]]'s detection classes before it is proposed — see step 3b.
+Extended routing and REST notes live in
+`.claude/skills/repo/references/followups-reference.md`
+or `.agents/skills/repo/references/followups-reference.md`.
 
 ## Usage
 
@@ -40,19 +32,10 @@ against [[scrub]]'s detection classes before it is ever proposed — see step 3b
 
 ### 1. Mine the session for candidates
 
-Review the working session and collect concrete follow-on work in four
-categories. Only include work that was actually surfaced — do not invent tasks.
-
-- **Bugs found but not fixed** — something broke or misbehaved and was noted
-  but left unaddressed (in this repo's code or in a tool being used).
-- **Deferred TODOs** — "we should do X later", "out of scope for now",
-  intentionally punted work.
-- **Documentation gaps** — missing/stale/wrong docs noticed while working.
-- **Upstream tool limitations** — a bug, missing feature, or rough edge in an
-  installed tool (Loom, Anvil, Repo Skills, squad, kicad-tools) hit while using it.
-
-For each candidate capture: a one-line title, the context / where it came up in
-the session (repro if it's a bug), and suggested acceptance criteria.
+Collect concrete follow-on work actually surfaced in the session (never invent
+tasks): **bugs found but not fixed**, **deferred TODOs**, **documentation
+gaps**, and **upstream tool limitations** (Loom, Anvil, Repo Skills, squad,
+kicad-tools). Capture title, session context/repro, and acceptance criteria.
 
 ### 2. Build the target-routing table
 
@@ -70,6 +53,16 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   When Loom's local lookup yields no clone, use the canonical GitHub slug
   verified from `loom_source_remote` in `/repo:update-tools` step 1.
   Repo Skills' own root resolves by a self-target short-circuit and is never UNKNOWN.
+
+  Match `.claude/skills/<tool>/install-metadata.json` and
+  `.agents/skills/<tool>/install-metadata.json` by tool. Use the Claude copy
+  first when both exist. The Agents C5 mirror intentionally omits the local
+  sidecar. For `.claude/skills/repo/install-metadata.json` or
+  `.agents/skills/repo/install-metadata.json`, derive the `owner/repo` slug
+  from the installed Repo Skills `SKILL.md`. For `.claude/skills/squad/install-metadata.json`
+  or `.agents/skills/squad/install-metadata.json`, apply the squad release
+  rule in the routing guide when the install has no usable git remote,
+  including a recognized mirror receipt with a repository URL and no sidecar.
 
   [contract]: https://github.com/2AMLogic/repo/blob/main/INSTALLER-CONTRACT.md
 - **Unresolvable targets** are marked **UNKNOWN** and surfaced for the user to
@@ -170,13 +163,22 @@ bar by visibility, the preferred cite-don't-quote style, and the rationale.
 
 ### 3c. Detect source-repo confidentiality
 
-3b resolves how public each *target* is; this step checks the *source* — whether
-this repo's own root `CLAUDE.md` or `.repo/scrub.toml` declares it confidential
-or pre-disclosure. It runs **once per session** and produces two repo-wide
-flags for step 4: `source-looks-confidential` (warn-only; set by a confidential
-phrase in `CLAUDE.md` or `source_confidential = true`) and `source-block-mode`
-(set **only** by `source_confidential = "block"` in `.repo/scrub.toml`, never by
-the keyword scan). When in doubt, warn; a missing `CLAUDE.md` sets nothing.
+Check whether the *source* repo declared itself off-limits for outward writes.
+**Runs once per session, not once per candidate.** Read this repo's root
+`CLAUDE.md`, `AGENTS.md`, and `GEMINI.md` (whichever exist) and scan
+case-insensitively for: `"confidential"`, `"do not disclose"`, `"private"`
+(disclosure sense), `"before a provisional is filed"`, `"pre-disclosure"`.
+
+Also honor a structured opt-in in `.repo/scrub.toml`: `source_confidential =
+true` skips the keyword scan and sets `source-looks-confidential = true`.
+`.repo/scrub.toml` also accepts the string `source_confidential = "block"`
+(distinct from the boolean `true`), setting `source-block-mode = true`. The
+keyword scan above never sets block mode on its own; only an explicit
+`.repo/scrub.toml` opt-in can select block mode.
+
+**When in doubt, warn** — any keyword match sets `source-looks-confidential =
+true`. Only a **missing** `CLAUDE.md` (along with missing `AGENTS.md` and
+`GEMINI.md`) produces no signal and does not warn.
 
 **Read before running this step:** `.claude/skills/repo/references/followups-source-confidentiality.md` (or `.agents/skills/repo/references/followups-source-confidentiality.md`) — the phrase list, the `.repo/scrub.toml`
 opt-ins and why the keyword scan never sets block mode.
@@ -233,36 +235,20 @@ one. See safety rule 9.
 
 For each approved, non-UNKNOWN candidate, write the body to a scratch file and
 POST it through REST. **Use a literal, spelled-out scratch path — never a
-shell variable — as the `>` redirect target and the `--input` argument.** In a
-Loom-managed repo the destructive-write guard denies a write whose target is
-an unexpanded shell variable outright, because it cannot statically resolve
-where the write lands and a variable-rooted path might resolve inside a repo
-with live worktrees (#4921/#4178); a literal path sidesteps that ambiguity
-entirely, so do not "clean this back up" into `$BODY` / `$PAYLOAD` variables
-for readability. Prefer the session's own scratchpad directory when the
-agent has one (it is both literal and guaranteed outside every repo);
-otherwise spell out a `/tmp/...` path directly:
+shell variable — as the `>` redirect target and the `--input` argument.**
 
 ```bash
-# 1. Write the issue body to a literal scratch path using your own
-#    file-write capability — NOT a shell heredoc (see below). Content is the
-#    usual shape:
+# 1. Write the issue body to a literal scratch path (not a heredoc):
 #      ## Context
 #      <where this came up in the session / repro>
-#
 #      ## Suggested acceptance criteria
 #      - [ ] …
-#
 #      <!-- loom:requested-by login=<login> via=<session|agent> -->
-#
-#    The last line is the requested-by marker (see "Attribute the requester"
-#    below) — the real one, on its own line, outside any code fence.
 
-# 2. Verify the body carries exactly one effective requested-by marker outside
-#    code fences; do not build the payload until this exits 0.
+# 2. Verify exactly one effective marker outside fences before building payload:
 awk '/^[[:space:]]*(```|~~~)/ { f = !f; next } !f && /^[[:space:]]*<!-- loom:requested-by login=[^ ]+ via=(session|agent) -->[[:space:]]*$/ { n++ } END { exit (n == 1 ? 0 : 1) }' /tmp/followup-body.md
 
-# 3. Build the create payload, then POST it (REST `core` pool, not GraphQL).
+# 3. Build payload and POST over REST:
 jq -n --arg t "<title>" --rawfile b /tmp/followup-body.md \
   '{title: $t, body: $b, labels: []}' > /tmp/followup-payload.json
 
@@ -275,58 +261,42 @@ built, for this-repo and upstream targets alike:
 
 `<!-- loom:requested-by login=<login> via=<session|agent> -->`
 
-An operator session uses `login=<operator GitHub login> via=session`; an
-agent-originated run uses `login=<initiating role> via=agent`. The token's
-authenticated login alone does not establish the requester — never infer a human
-from a shared agent token. If the requester cannot be established, leave the
-candidates unfiled and list them. Show the marker in step 4's body preview; only
-the real marker counts (step 2 of the recipe above fails on zero or more than
-one).
+Resolve once per run from invocation context (repo#556):
+
+- **Operator session** — a human operator ran `/repo:followups` in this
+  session: `login=<operator GitHub login> via=session`.
+- **Agent-originated** — an autonomous agent ran it (a Loom role such as
+  builder, doctor, or champion): `login=<initiating role> via=agent`, even when
+  the agent and the operator share the same token.
+
+**The token's authenticated login alone does not establish the requester.**
+You must never infer a human requester from a shared agent token, and never mark agent
+work `via=session`. If a human login is unknown, ask for it before filing (do
+not invent one); if an agent run cannot name its role, leave candidates
+unfiled. Attribution never bypasses step 4. The marker is appended after step
+3b's scrub; Show it in step 4's body preview. **Only the real marker counts:**
+a marker inside a fenced example does not attribute anything, and any existing
+marker outside a fence is stripped before appending. Comments carry no marker.
 
 **Read before running this step:** `.claude/skills/repo/references/followups-filing.md` (or `.agents/skills/repo/references/followups-filing.md`) — how to resolve `login` and `via`, the
 marker's exact placement rules, and why the body goes through `jq --rawfile`
 over REST rather than a heredoc.
 
-The payload's `labels` array is where labels would go if a variant ever needed
-them — applied atomically with creation, no create-then-label round trip. Leave
-it `[]` here, per the labeling note below.
-
-Print the resulting issue URLs. For near-matches the user chose to comment on
-instead of file, use the same REST shape (`gh issue comment` is GraphQL-backed
-too) and the same literal-scratch-path rule as above — never a `$BODY` /
-`$PAYLOAD` variable as the write target:
-
-```bash
-jq -n --rawfile b /tmp/followup-body.md '{body: $b}' > /tmp/followup-payload.json
-gh api --method POST "repos/<slug>/issues/<n>/comments" \
-  --input /tmp/followup-payload.json --jq '.html_url'
-```
-
-**Re-check the type immediately before posting**, even if step 3 already
-classified it — the comment endpoint accepts a PR number silently, and on a PR
-the comment lands in that PR's conversation:
+Print the resulting issue URLs. For user-approved comments on matches, use REST with
+literal paths and **Re-check the type immediately before posting**:
 
 ```bash
 gh api "repos/<slug>/issues/<n>" --jq '.pull_request != null'   # true => it is a PR
+jq -n --rawfile b /tmp/followup-body.md '{body: $b}' > /tmp/followup-payload.json
+gh api --method POST "repos/<slug>/issues/<n>/comments" --input /tmp/followup-payload.json --jq '.html_url'
 ```
 
-**Those two POSTs are the only writes this command makes.** Creating a new
-issue, and — when the user explicitly picks it for a match — posting one
-comment. `/repo:followups` **never closes, edits, relabels, reopens, assigns,
-or otherwise changes the state of an existing issue or pull request**, and
-there is no flag, mode, or approval phrasing that unlocks one: it files, or it
-reports. If a candidate duplicates an existing **issue**, the row says so and
-closing that issue is the user's call, made outside this command. If the match
-is a **pull request**, there is nothing to close at all — the work is in
-flight. `gh issue close` is not part of this command's vocabulary; a run that
-reaches for it has left the command's rules, which is exactly how an approved
-PR was closed as a "duplicate" in repo#515.
-
-Leave UNKNOWN / skipped candidates unfiled and list them so nothing is silently
-lost.
-
-Filed issues are triaged like any other afterward — this command does not apply
-`loom:*` or other pipeline labels.
+**Those two POSTs are the only writes this command makes.** It never closes,
+edits, relabels, reopens, or assigns an existing item, and there is no flag,
+mode, or approval phrasing that unlocks one — approving the table never
+authorizes one (`closing that issue is the user's call, made outside this
+command`, and `gh issue close` has no place in this command at any step). Leave
+UNKNOWN/skipped items listed; never apply `loom:*` labels.
 
 ## Safety Rules
 
@@ -335,60 +305,25 @@ Filed issues are triaged like any other afterward — this command does not appl
 2. **Dedup before filing** — check open issues **and pull requests** in each
    target repo; show matches, typed, and let the user decide file / skip /
    comment-on-existing.
-3. **Never guess a target repo** — unresolved or ambiguous targets are reported
-   as UNKNOWN for the user to name, never filed to a guessed slug.
+3. **Never guess a target repo** — unresolved targets are reported as UNKNOWN.
 4. **`--dry-run` files nothing** — pure proposal mode for review.
 5. **Reach the forge over REST** — dedup via `gh api search/issues`, file via
-   `gh api --method POST repos/<slug>/issues --input <payload>`, and pass issue
-   bodies as files (`--rawfile` / `--input`), never as inline heredocs. The
-   `gh issue list` / `gh issue create` forms are GraphQL-backed and fail on
-   exactly the busy multi-agent repos this command is most useful in.
-6. **Scrub before proposing, not before filing** — every candidate targeting
-   another repo is scrubbed at authoring time (step 3b) against [[scrub]]'s
-   detection classes plus the session-specific ones, and a target whose
-   visibility cannot be resolved is treated as public. An issue body is only
-   `removable-by-deletion` and a PR comment is `permanent`, so there is no
-   after-the-fact fix — the operator noticing in the confirmation table is a
-   backstop, never the mechanism.
+   `gh api --method POST repos/<slug>/issues --input <payload>` with `--rawfile`.
+6. **Scrub before proposing, not before filing** — cross-repo candidates are
+   scrubbed in step 3b (`removable-by-deletion` / `permanent`; unknown fails
+   closed to public); the operator is a backstop, never the mechanism.
 7. **Warn, never block, on a confidential source filing to a public target** —
-   step 3c checks this repo's own `CLAUDE.md` (and any `.repo/scrub.toml`
-   opt-in) for a confidentiality/pre-disclosure signal; when one is found and
-   any row's `Vis` is `public` or `unknown`, step 4 shows a distinct warning
-   above the table, additive to the `Vis` column. This is advisory only in the
-   default case (no `.repo/scrub.toml` `source_confidential` key) and in the
-   boolean `source_confidential = true` case, exactly like the rest of this
-   command's confirm-first posture — it never blocks filing and never
-   auto-redacts a body in those cases, and an unreadable or ambiguous
-   `CLAUDE.md` fails closed to warning rather than silently skipping it.
+   step 3c checks this repo's root `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` (and
+   `.repo/scrub.toml`); advisory only in the default/boolean cases.
 8. **Hold, don't warn, when the source repo opts into block mode** —
-   `.repo/scrub.toml` may set `source_confidential = "block"`, a separate
-   structured opt-in from rule 7's boolean/default case. When set, step 4
-   marks every `public`/`unknown` row `HOLD — source firewall` by default and
-   does not file it under the ordinary set-level confirmation; filing a held
-   row requires an explicit per-run operator override naming that row. The
-   CLAUDE.md keyword scan alone never selects block mode — only the
-   structured `.repo/scrub.toml` opt-in does.
-9. **Never act on an existing issue or pull request** — this command **files,
-   or it reports**. It never closes, edits, relabels, reopens, or assigns an
-   existing item, and its only writes are creating a new issue and posting one
-   comment on a match the user explicitly chose to comment on (step 5).
-   Approving the step 4 table authorizes filings only; it is never consent to
-   close or modify anything. A candidate that duplicates an existing **issue**
-   is reported as such and the close is the user's, made outside this command.
-   `gh issue close` has no place in this command at any step.
+   `.repo/scrub.toml` `source_confidential = "block"` holds `public`/`unknown`
+   rows as `HOLD — source firewall` and
+   requires an explicit per-run operator override naming that row.
+9. **Never act on an existing issue or pull request** — files or reports only;
+   never closes/edits/relabels; `gh issue close` has no place here.
 10. **Classify every match by type, and verify the type before using a
-    number** — step 3's dedup query must emit the type inline
-    (`[PR]`/`[issue]`), not just `html_url`, and every `Dedup` cell states it:
-    `near #N (issue)` or `in flight: #N (PR)`. A pull-request match is **in
-    flight**, never a "duplicate". Any number arriving from outside that query
-    is re-checked with
-    `gh api repos/<slug>/issues/<n> --jq '.pull_request != null'` before it is
-    reported or commented on — `gh issue view` / `close` / `comment` all accept
-    a PR number without saying so — and an item that lists the other in
-    `closingIssuesReferences` is an implementation, not a duplicate.
-11. **Attribute every filed issue to its requester** — each new issue body
-    (this repo or upstream) ends with exactly one
-    `<!-- loom:requested-by login=<login> via=<session|agent> -->` marker
-    outside any code fence, resolved from the invocation context per step 5:
-    the operator's GitHub login with `via=session`, or the initiating role with
-    `via=agent`. The token's login alone never establishes the requester.
+    number** — typed query `[PR]`/`[issue]`, `near #N (issue)` / `in flight: #N
+    (PR)`, verify via `--jq '.pull_request != null'`, `closingIssuesReferences`
+    is implementation, not duplicate.
+11. **Attribute every filed issue to its requester** —
+    `<!-- loom:requested-by login=<login> via=<session|agent> -->` outside fences.

@@ -248,6 +248,13 @@ linked_payload_specs() {
   printf 'scripts/repo/repo-org-policy.py\tskills/repo/scripts/repo-org-policy.py\t1\n'
   printf 'scripts/repo/repo-optimize-ci.py\tskills/repo/scripts/repo-optimize-ci.py\t1\n'
   printf 'scripts/repo/resync-installed.sh\tskills/repo/scripts/resync-installed.sh\t1\n'
+  # The progressive-disclosure appendices the command files point at (#1144):
+  # copy mode installs skills/repo/references/*.md, so a version tree must too.
+  local ref
+  for ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    [[ -f "$ref" ]] || continue
+    printf 'skills/repo/references/%s\tskills/repo/references/%s\t0\n' "${ref##*/}" "${ref##*/}"
+  done
 }
 
 # --- host side (--host) ------------------------------------------------------
@@ -277,6 +284,7 @@ host_render_into() {
 host_stage_tree() {
   local dest="$1" src_rel tree_rel is_exec cmd verb commands name
   mkdir -p "$dest/commands/repo" "$dest/skills/repo/hooks" "$dest/skills/repo/scripts" \
+           "$dest/skills/repo/references" \
            "$dest/hooks" "$dest/codex-skills/$CODEX_SKILL_SLUG"
   printf '%s\n' "$VERSION" >"$dest/VERSION"
   printf '%s\n' "$REPO_SKILLS_LINKED_LAYOUT_VERSION" >"$dest/layout_version"
@@ -284,6 +292,8 @@ host_stage_tree() {
     [[ -n "$src_rel" ]] || continue
     host_render_into "$SOURCE_ROOT/$src_rel" "$dest/$tree_rel" "$is_exec"
   done < <(linked_payload_specs)
+  # .agents/skills/repo links to codex-skills in linked consumers.
+  ln -s ../skills/repo/references "$dest/codex-skills/references"
   commands="$(list_commands | sort -u)"
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
@@ -1486,6 +1496,9 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "  $TARGET/.claude/skills/repo/scripts/repo-org-policy.py"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py"
   echo "  $TARGET/.claude/skills/repo/scripts/resync-installed.sh"
+  for _dry_ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    [[ -f "$_dry_ref" ]] && echo "  $TARGET/.claude/skills/repo/references/$(basename "$_dry_ref")"
+  done
   [[ "$GUARD_POLICY" == disabled ]] \
     || echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash guard hook; idempotent, coexistence-aware)"
   echo "  $TARGET/.claude/settings.json (merge SessionStart→${SESSIONSTART_SOURCES[*]} handoff-note hook; idempotent, coexistence-aware)"
@@ -1499,6 +1512,9 @@ if [[ "$DRY_RUN" == true ]]; then
   else
     echo "  $TARGET/$CODEX_SKILL_REL/SKILL.md (Codex skill: canonical body, Codex-native frontmatter)"
     echo "  $TARGET/$CODEX_SKILL_REL/install-metadata.json"
+    for _dry_ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+      [[ -f "$_dry_ref" ]] && echo "  $TARGET/$CODEX_REFERENCES_REL/${_dry_ref##*/}"
+    done
     echo "  $TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX<verb>/SKILL.md (one Codex skill per command)"
     codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
   fi

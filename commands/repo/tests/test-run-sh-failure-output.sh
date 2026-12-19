@@ -185,6 +185,14 @@ assert_eq "suite_count: missing summary yields empty string" \
 assert_eq "suite_count: empty input yields empty string" \
     "" "$(suite_count Passed "")"
 
+# A child command can emit uninterpreted bytes before the summary. BSD sed
+# can reject these in a UTF-8 locale unless the runner matches bytewise.
+BYTE_OUTPUT="$(printf '\033[0;31m  FAIL\033[0m: raw output\n        byte \377\n  Passed: 7\n  Failed: 1\n')"
+assert_eq "suite_count: summary is readable after an invalid UTF-8 byte" \
+    7 "$(suite_count Passed "$BYTE_OUTPUT")"
+assert_eq "print_failures: keeps diagnostics containing a raw byte" \
+    "$(printf '    FAIL: raw output\n          byte \377')" "$(print_failures "$BYTE_OUTPUT")"
+
 # ---------------------------------------------------------------------------
 echo "-- print_failures: real delegated-suite shapes --"
 
