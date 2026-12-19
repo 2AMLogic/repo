@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Exercise the published host audit, help and browser recipes in consumer
-# worktrees and installs (repo#1144).
+# Exercise the published host audit, help, browser and tool-update recipes
+# in consumer worktrees and installs (repo#1144).
 set -euo pipefail
 test_dir="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$test_dir/../../.." && pwd)"
@@ -157,6 +157,128 @@ done
 mkdir -p "$scratch/no-skill"
 assert_eq "self-target fallback emits owner/repo" "2AMLogic/repo" \
     "$(cd "$scratch/no-skill" && bash -euo pipefail "$scratch/self-route.sh")"
+
+# The update-tools entry point must resolve the same upstream before calling
+# the Contents API; the Agents mirror has no local source or repository URL.
+update_skill="$agents_only/.agents/skills/repo-update-tools/SKILL.md"
+mkdir -p "$(dirname "$update_skill")"
+cp "$scratch/copy/.agents/skills/repo-update-tools/SKILL.md" "$update_skill"
+if [[ $(wc -c <"$update_skill") -lt 20000 && $(wc -l <"$update_skill") -lt 500 ]]; then
+    ok "installed update-tools stays below 20,000 bytes and 500 lines"
+else
+    no "installed update-tools exceeds its preload budget"
+fi
+sed -n '/^  skill_md=/,/^  ```$/ { /^  ```$/!p; }' "$update_skill" >"$scratch/update-route.sh"
+sed -n '/^  gh api "repos\/\$slug\/contents\/VERSION"/p' "$update_skill" >"$scratch/update-version.sh"
+assert_eq "Agents-only update discovery finds just the mirror receipt" \
+    './.agents/skills/repo/install-metadata.json' \
+    "$(cd "$agents_only" && find . -maxdepth 4 -name install-metadata.json)"
+assert_eq "Agents-only update discovery has no local sidecar" absent \
+    "$(if [[ -e "$agents_only/.agents/skills/repo/.install-local.json" ]]; then echo present; else echo absent; fi)"
+check_update_version() {
+    local consumer="$1" expected_slug="$2"
+    assert_eq "${consumer##*/} update-tools reads upstream VERSION via $expected_slug" 0.99.0 \
+        "$(cd "$consumer" && bash -euo pipefail -c '
+            expected_slug=$1
+            gh() {
+                [[ "$*" == "api repos/$expected_slug/contents/VERSION --jq .content" ]] || return 1
+                printf "0.99.0\n" | base64
+            }
+            source "$2"
+            source "$3"
+        ' _ "$expected_slug" "$scratch/update-route.sh" "$scratch/update-version.sh")"
+}
+check_update_version "$agents_only" 2AMLogic/repo
+check_update_version "$scratch/copy" 2AMLogic/repo
+check_update_version "$scratch/no-skill" 2AMLogic/repo
+printf '%s\n' 'https://github.com/example/repo-fork.git' >"$agents_only/.agents/skills/repo/SKILL.md"
+check_update_version "$agents_only" example/repo-fork
+
+# Execute the installed landing snippets without errexit, so an unguarded
+# failed commit would continue to the next operation and return success.
+landing="$scratch/copy/.agents/skills/repo/references/update-tools-reference.md"
+sed -n '/^MSG=/,/^```$/ { /^```$/!p; }' "$landing" >"$scratch/subject.sh"
+for path_number in 1 2 3; do
+    awk -v number="$path_number" '
+        /^### Three landing paths/ { paths=1 }
+        paths && $0 ~ ("^" number "[.] ") { selected=1 }
+        selected && /^   ```/ { if (code) exit; code=1; next }
+        code { print }
+    ' "$landing" | sed 's/<this-repo>/"$fixture"/g; s/<tool>/repo/g; s/<new>/1.2.0/g' >"$scratch/land-$path_number.sh"
+done
+# In the protected path simulate the comment's installer step in the new
+# worktree, before the documented commit command runs.
+sed '/# Re-run step 4/a\
+     printf "update\\n" >"$WT/update.md"\
+     git -C "$WT" add update.md
+' "$scratch/land-3.sh" >"$scratch/land-protected.sh"
+
+check_subject() {
+    local tool="$1" old="$2" new="$3" expected="$4"
+    assert_eq "$tool $old to $new landing subject" "$expected" \
+        "$(TOOL="$tool" OLD_VERSION="$old" NEW_VERSION="$new" OLD_COMMIT=abc123456 NEW_COMMIT=def567890 \
+            bash -euo pipefail -c 'source "$1"; printf "%s\n" "$MSG"' _ "$scratch/subject.sh")"
+}
+check_subject repo 1.1.0 1.2.0 'chore(tooling): update repo 1.1.0→1.2.0'
+check_subject repo 1.2.0 1.2.0 'chore(tooling): update repo 1.2.0 (abc1234→def5678)'
+check_subject loom 1.2.0 1.2.0 'chore(loom): resync installed Loom to v1.2.0'
+
+check_landing() {
+    local path_number="$1" outcome="$2" fixture="$scratch/landing-$1-$2"
+    local cur=main script="$scratch/land-$1.sh" landing_repo output status=0 initial
+    git_fixture_init "$fixture" -b main
+    git -C "$fixture" config user.name fixture
+    git -C "$fixture" config user.email fixture@example.invalid
+    git -C "$fixture" commit -q --allow-empty -m initial
+    initial="$(git -C "$fixture" rev-parse HEAD)"
+    landing_repo="$fixture"
+    case "$path_number" in
+        2) cur=feature/update; git -C "$fixture" checkout -qb "$cur" ;;
+        3)
+            mkdir -p "$fixture/.loom/worktrees"
+            git -C "$fixture" remote add origin "$fixture"
+            script="$scratch/land-protected.sh"
+            landing_repo="$fixture/.loom/worktrees/tooling-update-repo-1.2.0"
+            ;;
+    esac
+    if [[ "$path_number" != 3 ]]; then
+        printf 'update\n' >"$fixture/update.md"
+        git -C "$fixture" add update.md
+    fi
+    if [[ "$outcome" == failure ]]; then
+        printf '#!/bin/sh\nexit 1\n' >"$fixture/.git/loom-test-no-hooks/pre-commit"
+        chmod +x "$fixture/.git/loom-test-no-hooks/pre-commit"
+    fi
+    output="$(bash -c '
+        fixture=$1; CUR=$2; DEFAULT=main; path_number=$3
+        ISSUE_NUMBER=; TOOL=repo; OLD_VERSION=1.1.0; NEW_VERSION=1.2.0
+        default_branch_requires_pr() { [[ "$path_number" == 3 ]]; }
+        source "$4"
+        source "$5"
+    ' _ "$fixture" "$cur" "$path_number" "$scratch/subject.sh" "$script" 2>&1)" || status=$?
+    if [[ "$outcome" == success ]]; then
+        assert_eq "landing path $path_number succeeds" 0 "$status"
+        assert_eq "landing path $path_number uses the initialized subject" \
+            'chore(tooling): update repo 1.1.0→1.2.0' \
+            "$(git -C "$landing_repo" log -1 --format=%s)"
+    else
+        assert_eq "landing path $path_number stops on a refused commit" 1 "$status"
+        assert_eq "landing path $path_number creates no commit on failure" "$initial" \
+            "$(git -C "$landing_repo" rev-parse HEAD)"
+        assert_eq "landing path $path_number preserves the staged change" update.md \
+            "$(git -C "$landing_repo" diff --cached --name-only)"
+        assert_not_contains "landing path $path_number never reports success on failure" "$output" "landed"
+        assert_not_contains "landing path $path_number never reports success on failure (capitalized)" "$output" "Landed"
+        if [[ "$path_number" == 1 ]]; then
+            assert_eq "unprotected landing never switches back on commit failure" tooling/update-repo-1.2.0 \
+                "$(git -C "$fixture" branch --show-current)"
+        fi
+    fi
+}
+for path_number in 1 2 3; do
+    check_landing "$path_number" success
+    check_landing "$path_number" failure
+done
 
 for surface in .claude .agents; do
     mkdir -p "$scratch/copy/$surface/skills/squad"

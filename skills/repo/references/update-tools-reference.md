@@ -24,6 +24,13 @@ installs write only `.agents/skills/<tool>/install-metadata.json`.
 
 ### Tool-specific resolution rules
 
+- **Repo Skills** (`.claude/skills/repo/` or `.agents/skills/repo/`): when
+  C6 lookup yields no usable local source, use Step 1's self-target recipe
+  to extract the installed umbrella skill's GitHub URL (Claude first, then
+  Agents), strip the host prefix and optional `.git` suffix, and fall back
+  to `2AMLogic/repo` if no URL is found. Use the resolved `owner/repo` for
+  Step 2's Contents API version lookup even when the selected Agents
+  receipt has no sidecar. Commit drift remains unknown.
 - **kicad-tools** (`.kct/install-metadata.json`): does not conform to C5/C6.
   Carries `kct_version` / `kct_commit` and records `source_mode` (`"path"` or
   `"git"`) and `source_ref` inline without a sidecar. `"path"` uses `source_ref`
@@ -211,16 +218,35 @@ default_branch_requires_pr() {
 
 ### Three landing paths
 
+Set `TOOL`, `OLD_VERSION`, and `NEW_VERSION` from the confirmed update.
+Set `OLD_COMMIT` and `NEW_COMMIT` to the installed and updated commits
+(empty if unavailable) for each tool. Initialize the shared subject before
+any of the three paths (Loom's resync guard requires its exact subject):
+
+```bash
+MSG="chore(tooling): update $TOOL $OLD_VERSION→$NEW_VERSION"
+if [ "$TOOL" = loom ]; then
+  MSG="chore(loom): resync installed Loom to v$NEW_VERSION"
+elif [ "$OLD_VERSION" = "$NEW_VERSION" ] &&
+     [ -n "${OLD_COMMIT:-}" ] && [ -n "${NEW_COMMIT:-}" ] &&
+     [ "$OLD_COMMIT" != "$NEW_COMMIT" ]; then
+  MSG="chore(tooling): update $TOOL $OLD_VERSION (${OLD_COMMIT:0:7}→${NEW_COMMIT:0:7})"
+fi
+```
+
+Run the selected landing block with this subject. On any failure, stop the
+landing flow, report the error, and keep the changes for diagnosis.
+
 1. **Unprotected default branch (`$CUR = $DEFAULT && ! default_branch_requires_pr`)**:
 
    ```bash
    if [ "$CUR" = "$DEFAULT" ] && ! default_branch_requires_pr; then
      tmp="tooling/update-<tool>-<new>"
-     git -C <this-repo> checkout -b "$tmp"
-     git -C <this-repo> commit -m "$MSG"
-     git -C <this-repo> checkout "$DEFAULT"
-     git -C <this-repo> merge --ff-only "$tmp"
-     git -C <this-repo> branch -d "$tmp"
+     git -C <this-repo> checkout -b "$tmp" || exit 1
+     git -C <this-repo> commit -m "$MSG" || exit 1
+     git -C <this-repo> checkout "$DEFAULT" || exit 1
+     git -C <this-repo> merge --ff-only "$tmp" || exit 1
+     git -C <this-repo> branch -d "$tmp" || exit 1
    fi
    ```
 
@@ -228,7 +254,7 @@ default_branch_requires_pr() {
 
    ```bash
    if [ "$CUR" != "$DEFAULT" ]; then
-     git -C <this-repo> commit -m "$MSG"
+     git -C <this-repo> commit -m "$MSG" || exit 1
      echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
    fi
    ```
@@ -238,27 +264,28 @@ default_branch_requires_pr() {
    ```bash
    if [ "$CUR" = "$DEFAULT" ] && default_branch_requires_pr; then
      WANT_BRANCH="tooling/update-<tool>-<new>"
-     git -C <this-repo> fetch origin "$DEFAULT" --quiet
+     git -C <this-repo> fetch origin "$DEFAULT" --quiet || exit 1
      if [ -x <this-repo>/.loom/scripts/worktree.sh ] && [ -n "${ISSUE_NUMBER:-}" ]; then
        # worktree.sh prefixes custom branch names to feature/<arg>
-       <this-repo>/.loom/scripts/worktree.sh "$ISSUE_NUMBER" "$WANT_BRANCH"
+       <this-repo>/.loom/scripts/worktree.sh "$ISSUE_NUMBER" "$WANT_BRANCH" || exit 1
        WT="<this-repo>/.loom/worktrees/issue-$ISSUE_NUMBER"
      else
        WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
        WT="$WT_ROOT/tooling-update-<tool>-<new>"
-       git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT"
+       git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" || exit 1
      fi
-     BRANCH="$(git -C "$WT" symbolic-ref --short HEAD)"
+     BRANCH="$(git -C "$WT" symbolic-ref --short HEAD)" || exit 1
      # Re-run step 4's installer/updater inside $WT (cwd-based), isolate footprint, cross-check, then:
-     git -C "$WT" commit -m "$MSG"
+     git -C "$WT" commit -m "$MSG" || exit 1
      echo "$DEFAULT is protected — landed on '$BRANCH' in $WT instead of local $DEFAULT."
    fi
    ```
 
-   Only on explicit operator confirmation, push `$BRANCH` (never `$DEFAULT`) and open the PR:
+   After the protected-branch commit succeeds, and only on explicit
+   operator confirmation, push `$BRANCH` (never `$DEFAULT`) and open the PR:
 
    ```bash
-   git -C "$WT" push -u origin "$BRANCH"
+   git -C "$WT" push -u origin "$BRANCH" || exit 1
    gh pr create --head "$BRANCH" --base "$DEFAULT" --title "$MSG" \
      --body "Automated tool bump via /repo:update-tools (Safety Rule 5 carve-out)."
    ```

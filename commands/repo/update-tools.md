@@ -71,6 +71,22 @@ details in `update-tools-reference.md`):
 - **kicad-tools** (`.kct/install-metadata.json`): non-C5/C6; `"path"` uses
   `source_ref` as `<source>`; `"git"` (default) skips straight to GitHub check
   (never report as missing source repo).
+- **Repo Skills** (`.claude/skills/repo/` or `.agents/skills/repo/`): if
+  no usable local source is resolved, use the installed umbrella skill's
+  GitHub URL, as in `followups-routing.md`. Prefer the readable Claude
+  skill, then the Agents skill, and normalize the URL to `owner/repo`:
+
+  ```bash
+  skill_md=.claude/skills/repo/SKILL.md
+  [[ -r "$skill_md" ]] || skill_md=.agents/skills/repo/SKILL.md
+  repo_url=$(grep -oE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' "$skill_md" 2>/dev/null | head -n 1 || true)
+  slug=${repo_url#https://github.com/}
+  slug=${slug%.git}
+  slug=${slug:-2AMLogic/repo}
+  ```
+
+  Use that slug for step 2's GitHub version check even with only the
+  sidecar-free Agents receipt. Commit drift stays unknown.
 - **Loom** (`.loom/`): sidecar is plain-text `.loom/loom-source-path` (treat
   its presence as a resolved sidecar for step 3's `sidecar missing` check).
   Look for a local clone in C6 order: read the single path in
@@ -128,8 +144,14 @@ details in `update-tools-reference.md`):
      per-component manifests).
 - **No local `<source>` (GitHub API fallback):** read `VERSION`,
   `package.json`, or `pyproject.toml` on `origin/HEAD` via
-  `gh api repos/<owner>/<repo>/contents/<file> --jq .content | base64 -d`
-  first; fall back to `/tags` or latest release only if none exist (if a
+  the Contents API first. For example, with `slug` set to the resolved
+  `owner/repo` from step 1:
+
+  ```bash
+  gh api "repos/$slug/contents/VERSION" --jq .content | base64 -d
+  ```
+
+  Fall back to `/tags` or latest release only if none exist (if a
   lagging tag is older than installed, report `UNKNOWN`, never `STALE`). Commit
   drift stays unknown; frozen-component drift is still computed from metadata.
 
@@ -260,6 +282,10 @@ own commit:
    local-divergence guard `RESYNC_COMMIT_SUBJECT_RE` recognizes it); **Repo
    Skills, Anvil, kicad-tools** use `chore(tooling): update <tool> <old>→<new>`
    (or `0.9.0 (abc1234→def5678)` on commit drift).
+   Initialize `MSG` once per tool using the recipe in
+   `update-tools-reference.md` before choosing a landing path. Stop on a
+   failed commit and leave its changes available for diagnosis before
+   reporting a landing or offering a PR.
 
    Check `default_branch_requires_pr()` (fail-closed on GitHub API errors,
    fail-open on Gitea / no `gh`, overridden by `--branch`; full detector in
