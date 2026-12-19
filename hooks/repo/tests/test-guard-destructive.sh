@@ -1456,6 +1456,8 @@ assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rb still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rm --recursive still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
+assert_deny_env "Cloud toggle off does NOT weaken: doubled-blank aws s3 rm --recursive still denied (#1393)" \
+    "LOOM_GUARD_CLOUD=0" "aws  s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
 assert_ask_env "Cloud toggle off: aws iam delete-user still asks" \
     "LOOM_GUARD_CLOUD=0" "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-stack still denied" \
@@ -3087,6 +3089,39 @@ assert_deny "Regression: aws s3 rb still denied" \
     "aws s3 rb s3://prod-bucket --force"
 assert_deny "Regression: aws s3 rm --recursive still denied" \
     "aws s3 rm s3://prod-bucket/data --recursive"
+
+# A run of blanks or a tab between two words is the same command to the shell,
+# so the catastrophic `aws s3 rm … --recursive` anchor must not need exactly
+# one blank between `aws`, `s3` and `rm` (#1393).
+assert_deny "#1393: aws s3 rm --recursive with two blanks after aws" \
+    "aws  s3 rm s3://acme-bucket/data --recursive"
+assert_deny "#1393: aws s3 rm --recursive with two blanks after s3" \
+    "aws s3  rm s3://acme-bucket/data --recursive"
+assert_deny "#1393: aws s3 rm --recursive with a tab after aws" \
+    $'aws\ts3 rm s3://acme-bucket/data --recursive'
+assert_deny "#1393: aws s3 rm --recursive with a tab after s3" \
+    $'aws s3\trm s3://acme-bucket/data --recursive'
+assert_deny "#1393: aws s3 rm --recursive with a tab after every word" \
+    $'aws\ts3\trm s3://acme-bucket/data --recursive'
+assert_deny "#1393: aws s3 rm --recursive with three blanks between words" \
+    "aws   s3   rm s3://acme-bucket/data --recursive"
+assert_deny "#1393: aws s3 rm --recursive with two blanks and --recursive before the path" \
+    "aws  s3  rm --recursive s3://acme-bucket/data"
+assert_deny "#1393: doubled-blank aws s3 rm --recursive after && still denied" \
+    "cd /tmp && aws  s3 rm s3://acme-bucket/data --recursive"
+assert_deny "#1393: doubled-blank aws s3 rm --recursive behind sudo still denied" \
+    "sudo aws  s3 rm s3://acme-bucket/data --recursive"
+assert_allow "#1393: ordinary-spacing aws s3 rm --recursive as echo text stays data" \
+    'echo "run aws s3 rm s3://acme-bucket/data --recursive later"'
+assert_allow "#1393: doubled-blank aws s3 rm --recursive as echo text stays data" \
+    'echo "run aws  s3 rm s3://acme-bucket/data --recursive later"'
+assert_allow "#1393: tab-separated aws s3 rm --recursive as echo text stays data" \
+    $'echo "run aws\ts3\trm s3://acme-bucket/data --recursive later"'
+# A newline separates commands, not words: `aws s3` and `rm …` are two
+# commands and neither removes a bucket's objects, so the wider separator is
+# blank/tab only and must not join the two lines.
+assert_allow "#1393: aws s3 rm split across a line break is two commands, not one" \
+    $'aws s3\nrm s3://acme-bucket/data --recursive'
 
 # Supply-chain pipe-to-shell + fork bomb.
 assert_deny "Regression: curl | sh still denied" \

@@ -6443,7 +6443,13 @@ ALWAYS_BLOCK_PATTERNS=(
     # false never silently allows IAM deletion, and an unattended session still
     # blocks (an ask nobody can answer is rejected — the fleet evidence is on
     # issue #914). Mass object/bucket deletion and stack teardown stay here.
-    'aws s3 rm.*--recursive'
+    #
+    # `aws`, `s3` and `rm` are joined by `[[:blank:]]+` — a run of blanks or a
+    # tab, which the shell treats as the same word break — so `aws  s3 rm
+    # s3://bucket --recursive` denies like its single-blank spelling (#1393). A
+    # newline separates commands, not words, and is deliberately outside the
+    # class.
+    'aws[[:blank:]]+s3[[:blank:]]+rm.*--recursive'
     'aws s3 rb'
     'aws cloudformation delete-stack'
 
