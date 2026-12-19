@@ -74,6 +74,32 @@ printf '%s\n' '---' 'name: repo-decide' 'description: Personal decision journal'
 install_fixture -y "$scratch/copy"
 assert_contains "copy install preserves the user-owned decide skill" "$(cat "$foreign")" 'Personal decision journal'
 
+# Run the installed Time Machine probe with a recording tmutil on either OS.
+host_skill="$scratch/copy/.agents/skills/repo-host-optimize/SKILL.md"
+sed -n '/^# Time Machine exclusions/,/^# Spotlight/ { /^#/!p; }' "$host_skill" >"$scratch/time-machine.sh"
+tm_repo="$scratch/tm-repo"
+tm_home="$scratch/tm-home"
+tm_trees="$tm_home/.gemini/antigravity-cli/worktrees"
+mkdir -p "$tm_repo/target" "$tm_repo/.loom/worktrees/issue one/target" \
+    "$tm_repo/.loom/worktrees/no-build" "$tm_trees/agent one/target" "$tm_trees/no-build"
+tm_audit() {
+    (cd "$tm_repo" && HOME="$tm_home" bash -eu -c '
+        tmutil() {
+            [[ "$1" == isexcluded ]] || return 1
+            shift
+            printf "%s\n" "$@"
+        }
+        source "$1"
+    ' _ "$scratch/time-machine.sh")
+}
+assert_eq "Time Machine audits each existing apply target, including paths with spaces" \
+    "$(printf '%s\n' ./target '.loom/worktrees/issue one/target' "$tm_trees/agent one/target" | LC_ALL=C sort)" \
+    "$(tm_audit | LC_ALL=C sort)"
+tm_repo="$scratch/tm-empty"
+mkdir -p "$tm_repo"
+tm_home="$tm_repo"
+assert_eq "Time Machine skips missing targets and unmatched globs" "" "$(tm_audit)"
+
 for mode in copy linked; do
     consumer="$scratch/$mode"
     if [[ "$mode" == linked ]]; then
@@ -194,10 +220,40 @@ check_update_version "$scratch/no-skill" 2AMLogic/repo
 printf '%s\n' 'https://github.com/example/repo-fork.git' >"$agents_only/.agents/skills/repo/SKILL.md"
 check_update_version "$agents_only" example/repo-fork
 
+# Preview a real copy-mode update before the operator decides about local edits.
+reference="$scratch/copy/.agents/skills/repo/references/update-tools-reference.md"
+awk '/^### Flagging repo-local modifications/ {step=1}
+     step && /^```/ {if (code) exit; code=1; next}
+     code {print}' "$reference" >"$scratch/preview.sh"
+preview_paths() {
+    (cd "$scratch/copy" && HOME="$fixture_home" TOOL="$1" SOURCE="$root" \
+        bash -euo pipefail "$scratch/preview.sh") 2>"$scratch/preview.log"
+}
+edited=.claude/commands/repo/links.md
+printf '\nLocal link policy\n' >>"$scratch/copy/$edited"
+assert_eq "Repo Skills preview flags the consumer edit before apply" "$edited" "$(preview_paths repo)"
+assert_eq "preview preserves the edit for the operator's decision" 'Local link policy' \
+    "$(tail -1 "$scratch/copy/$edited")"
+
+# A preview can fail after printing candidate paths. Only a drift exit may
+# provide the list that feeds the confirmation step.
+mkdir -p "$scratch/copy/.loom/scripts"
+cat >"$scratch/copy/.loom/scripts/resync-installed.sh" <<'SH'
+#!/usr/bin/env bash
+[[ "$*" == --dry-run ]] || exit 1
+printf '  would update roles/guide.md\n  would create roles/new.md\n'
+exit "$LOOM_PREVIEW_RC"
+SH
+chmod +x "$scratch/copy/.loom/scripts/resync-installed.sh"
+assert_eq "Loom drift preview extracts updates" roles/guide.md "$(LOOM_PREVIEW_RC=2 preview_paths loom)"
+status=0
+paths="$(LOOM_PREVIEW_RC=1 preview_paths loom)" || status=$?
+assert_eq "a failed preview stops the update" 1 "$status"
+assert_eq "a failed preview emits no partial candidate list" "" "$paths"
+
 # Execute the installed landing snippets without errexit, so an unguarded
 # failed commit would continue to the next operation and return success.
-landing="$scratch/copy/.agents/skills/repo/references/update-tools-reference.md"
-LC_ALL=C sed -n '/^MSG=/,/^```$/ { /^```$/!p; }' "$landing" >"$scratch/subject.sh"
+LC_ALL=C sed -n '/^MSG=/,/^```$/ { /^```$/!p; }' "$reference" >"$scratch/subject.sh"
 for path_number in 1 2 3; do
     # Match ASCII shell syntax while preserving UTF-8 commit subjects and prose.
     LC_ALL=C awk -v number="$path_number" '
@@ -215,7 +271,7 @@ for path_number in 1 2 3; do
                 print "     git -C \"$WT\" add update.md"
             }
         }
-    ' "$landing" >"$scratch/land-$path_number.sh"
+    ' "$reference" >"$scratch/land-$path_number.sh"
 done
 
 check_subject() {

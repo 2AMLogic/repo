@@ -130,14 +130,18 @@ Backup and indexing agents love churning build dirs (Backblaze ran a
 ls /Library/Backblaze.bzpkg 2>/dev/null && echo 'backblaze present'
 pgrep -l bztransmit 2>/dev/null || true
 # Time Machine exclusions already covering build dirs?
-tmutil isexcluded ./target ~/.gemini/antigravity-cli/worktrees 2>/dev/null || true
+for dir in ./target .loom/worktrees/*/target "$HOME"/.gemini/antigravity-cli/worktrees/*/target; do
+  [ -d "$dir" ] || continue
+  tmutil isexcluded "$dir" || printf 'Time Machine status unknown for %s\n' "$dir" >&2
+done
 # Spotlight indexing status for this volume
 mdutil -s . 2>/dev/null || true
 ```
 
-- **warn**: a backup/indexing agent is present and the repo's `target/`,
-  `.loom/worktrees/`, or `~/.gemini/antigravity-cli/worktrees/` dirs are **not**
-  excluded — they will be re-walked.
+- **warn** when Time Machine reports an existing build directory as
+  `[Included]`. List each such path for step 5. Report a failed probe as
+  unknown. Also warn if Spotlight or another backup agent scans the build
+  directories.
 - **info**: agents present but build dirs already excluded.
 
 #### 2.4 sudo posture — portable
@@ -348,8 +352,8 @@ must be idempotent — re-running skips anything already done.
   Re-report bytes freed.
 - **Time Machine exclusion** (macOS): `tmutil addexclusion` for `./target`,
   each `.loom/worktrees/*/target`, and each
-  `~/.gemini/antigravity-cli/worktrees/*/target`. `tmutil isexcluded` first so a
-  second run is a no-op.
+  `~/.gemini/antigravity-cli/worktrees/*/target` reported as included in step
+  2.3. Recheck that each directory still exists and is included before applying.
 - **Spotlight exclusion** (macOS): drop a `.metadata_never_index` marker into
   `target/`, `.loom/worktrees/` build dirs, and
   `~/.gemini/antigravity-cli/worktrees/` build dirs (idempotent — skip if

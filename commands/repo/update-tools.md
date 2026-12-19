@@ -239,12 +239,15 @@ git -C <source> pull --ff-only
   exits `1` with `differs from its installed copy`, report as a
   **legacy (pre-receipt) install needing manual adoption** (point at
   `2AMLogic/squad`) — do not force or retry.
-- **Flag repo-local modifications before applying:** diff dry-run `would update`
-  paths against `git -C <source> diff --name-only <installed-commit>..origin/HEAD -- <source-path>`.
-  Empty output means a local modification; show `git diff --no-index` and offer
-  **apply and re-patch**, **skip this tool**, or **abort** (see
-  `update-tools-reference.md` for full script and `resync-installed.sh` retry
-  caveat). Re-read metadata after updating and summarize `git status --short`.
+- **Flag repo-local modifications before applying:** run the selected updater's
+  preview as shown in `update-tools-reference.md`. For Repo Skills and Loom,
+  exit 0 means in sync and 2 means drift. On any other status, report the
+  error and stop. For each `would sync` (Repo Skills) or `would update` (Loom)
+  path, run `git -C <source> diff --name-only <installed-commit>..origin/HEAD -- <source-path>`.
+  If upstream left it unchanged, show its installed path and local diff before
+  offering **apply and re-patch**, **skip this tool**, or **abort**. For a
+  re-patch, save the edits before resync. After updating, re-read metadata and
+  summarize `git status --short`.
 
 ### 5. Land the update (default)
 

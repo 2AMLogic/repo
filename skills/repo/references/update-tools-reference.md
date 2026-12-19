@@ -130,21 +130,52 @@ After reading `<owner>/<repo>` from `<source>`'s `origin` remote, verify via
 
 ### Flagging repo-local modifications between dry-run and apply
 
-```bash
-# 1. Capture dry-run 'would update' paths
-<this-repo>/.loom/scripts/resync-installed.sh --dry-run \
-  | sed -n 's/^[[:space:]]*would update[[:space:]]*//p' \
-  > /tmp/update-tools-would-update.txt
+For a Repo Skills or Loom copy install, run this preview from the consumer
+root, with `TOOL` set to the selected tool and `SOURCE` to its absolute
+source-clone path. It shows the full report on stderr and emits existing-file
+update candidates on stdout. Inspect the report before applying.
 
-# 2. Map <rel> to source path (Loom: defaults/<rel>; Repo Skills: see scripts/repo/resync-installed.sh header)
-# 3. Check if upstream changed that file since <installed-commit>
+```bash
+case "$TOOL" in
+  repo|repo-skills)
+    updater=("$SOURCE/scripts/repo/resync-installed.sh" --source "$SOURCE" --target "$PWD")
+    verb=sync ;;
+  loom)
+    updater=(./.loom/scripts/resync-installed.sh)
+    verb=update ;;
+  *) exit 1 ;;
+esac
+
+status=0
+preview=$("${updater[@]}" --dry-run) || status=$?
+printf '%s\n' "$preview" >&2
+case "$status" in
+  0) ;;  # already in sync
+  2) sed -n "s/^[[:space:]]*would $verb[[:space:]][[:space:]]*//p" <<<"$preview" ;;
+  *) exit "$status" ;;  # preview failed, stop before apply
+esac
+```
+
+Read each candidate as a whole line. For Loom, separate any explanatory
+suffix from the path and use the updater's source mapping (e.g.
+`roles/guide.md` maps to `defaults/roles/guide.md`). For Repo Skills, use
+the map in `scripts/repo/resync-installed.sh` (e.g.
+`.claude/commands/repo/links.md` maps to `commands/repo/links.md`).
+Check each mapped source in the clone:
+
+```bash
 git -C <source> diff --name-only <installed-commit>..origin/HEAD -- <source-path>
 ```
 
-Empty output means **LOCAL MODIFICATION** (upstream untouched; installed copy
-diverged). Show `git diff --no-index -- <source>/<source-path> <this-repo>/<installed-path>`
-and offer three choices: **apply and re-patch**, **skip this tool**, or
-**abort**. Note: a large `blocked` count after a `chore(tooling): update loom …`
+A successful diff with empty output means **LOCAL MODIFICATION**. If the
+mapping or comparison fails, pause for a manual comparison before applying.
+List each flagged installed path and show
+`git diff --no-index -- <source>/<source-path> <this-repo>/<installed-path>`.
+Wait for the operator to choose **apply and re-patch**, **skip this tool**,
+or **abort**. For a re-patch, save the edits before resync and verify them
+before committing.
+
+Note: a large `blocked` count after a `chore(tooling): update loom …`
 commit is a subject mismatch with `RESYNC_COMMIT_SUBJECT_RE` (use Step 5's
 `chore(loom): resync installed Loom to v<new>`).
 
