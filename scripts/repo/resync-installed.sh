@@ -195,7 +195,7 @@ json_bool() {  # <file> <key> -> true|false, or empty
 }
 
 json_number() {  # <file> <key> -> numeric value, or empty
-  [[ -f "$1" ]] || return 0
+  [[ -f "$1" ]] || return 1
   if have_jq; then
     jq -r --arg k "$2" 'if (.[$k]? | type) == "number" then (.[$k] | tostring) else empty end' "$1" 2>/dev/null
   else
@@ -289,6 +289,21 @@ fi
 if [[ ! -f "$METADATA" ]]; then
   die "No Repo Skills install found in $TARGET (expected .claude/skills/repo/install-metadata.json).
        resync refreshes an existing install; run <source>/install.sh '$TARGET' to install it first."
+fi
+
+if [[ ! -r "$METADATA" ]] || ! cat "$METADATA" >/dev/null 2>&1; then
+  die "Cannot read $METADATA — refusing to resync with default install options.
+       Nothing was written. Fix permissions on .claude/skills/repo/install-metadata.json or re-run <source>/install.sh '$TARGET'."
+fi
+
+if have_jq; then
+  if ! jq -se 'length == 1 and (.[0] | type == "object")' "$METADATA" >/dev/null 2>&1; then
+    die "Cannot parse $METADATA as a JSON object — refusing to resync with default install options.
+       Nothing was written. Repair .claude/skills/repo/install-metadata.json or re-run <source>/install.sh '$TARGET'."
+  fi
+elif ! grep -q '[^[:space:]]' "$METADATA" 2>/dev/null; then
+  die "Cannot parse $METADATA (file is empty) — refusing to resync with default install options.
+       Nothing was written. Repair .claude/skills/repo/install-metadata.json or re-run <source>/install.sh '$TARGET'."
 fi
 
 # ---------------------------------------------------------------------------
@@ -412,10 +427,16 @@ else
 fi
 
 # The pin list(s) a `pinned` report line names — the file(s) that actually exist
-# in the target, joined with ", " (same wording source as install.sh's
-# diagnostics). Computed once; falls back to the legacy path when none exists.
+# in the target, joined with ", " by the lib's ONE shared formatter
+# (resync_ignore_pin_lists_txt), the same function install.sh's and
+# uninstall.sh's diagnostics call. Computed once. A `--source` clone older than
+# that formatter still ships resync_ignore_pin_lists(), so its list is joined
+# here the same way rather than misreported; with neither, fall back to the
+# legacy path.
 RESYNC_PIN_LISTS_TXT=""
-if declare -F resync_ignore_pin_lists >/dev/null; then
+if declare -F resync_ignore_pin_lists_txt >/dev/null; then
+  RESYNC_PIN_LISTS_TXT="$(resync_ignore_pin_lists_txt "$TARGET")"
+elif declare -F resync_ignore_pin_lists >/dev/null; then
   while IFS= read -r _pin_list_rel; do
     [[ -n "$_pin_list_rel" ]] && RESYNC_PIN_LISTS_TXT+="${RESYNC_PIN_LISTS_TXT:+, }$_pin_list_rel"
   done < <(resync_ignore_pin_lists "$TARGET")
@@ -476,16 +497,6 @@ if [[ "$GUARD_POLICY" == disabled ]]; then
   GUARD_HOOK_INSTALLED=false
 else
   GUARD_POLICY=""
-fi
-
-# A layout bump means destinations moved or a metadata field changed meaning —
-# things a pure file refresh cannot fix. Warn loudly and keep going (the refresh
-# is still an improvement over stale files) rather than refusing outright.
-INSTALLED_LAYOUT="$(json_number "$METADATA" layout_version)"
-if [[ -n "$INSTALLED_LAYOUT" && "$INSTALLED_LAYOUT" != "$REPO_SKILLS_LAYOUT_VERSION" ]]; then
-  warn "Layout version differs (installed $INSTALLED_LAYOUT, source $REPO_SKILLS_LAYOUT_VERSION):"
-  warn "a resync only refreshes file contents. Re-run '$SOURCE_ROOT/install.sh $TARGET' to pick up"
-  warn "moved destinations or changed wiring."
 fi
 
 # ---------------------------------------------------------------------------
@@ -578,6 +589,29 @@ if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKIL
       plan "commands/repo/$cmd.md" "$_cmd_dir/SKILL.md" 0 codex-command
     fi
   done <<<"$COMMANDS"
+fi
+
+# A partial reinstall can leave the managed copies at different layouts.
+# Use the legacy fallback only if the metadata was read and had no layout.
+layout_for_stamp() {
+  local metadata="$1" legacy_layout="$2" layout
+  if ! layout="$(json_number "$metadata" layout_version)" || [[ -z "${layout:-$legacy_layout}" ]]; then
+    warn "Could not determine layout_version for ${metadata#"$TARGET"/} — version stamp skipped"
+    return 1
+  fi
+  layout="${layout:-$legacy_layout}"
+  if [[ "$layout" != "$REPO_SKILLS_LAYOUT_VERSION" ]]; then
+    warn "Layout version differs (${metadata#"$TARGET"/} records $layout, source $REPO_SKILLS_LAYOUT_VERSION)."
+    warn "A resync only refreshes file contents. Re-run '$SOURCE_ROOT/install.sh $TARGET' to pick up"
+    warn "moved destinations or changed wiring. The recorded layout_version is intentionally left at $layout."
+  fi
+  printf '%s\n' "$layout"
+}
+
+CLAUDE_LAYOUT="$(layout_for_stamp "$METADATA" "$REPO_SKILLS_LAYOUT_VERSION")" || CLAUDE_LAYOUT=""
+CODEX_LAYOUT=""
+if [[ -n "$CODEX_ROOT" && -f "$CODEX_ROOT/install-metadata.json" ]]; then
+  CODEX_LAYOUT="$(layout_for_stamp "$CODEX_ROOT/install-metadata.json" "$CLAUDE_LAYOUT")" || CODEX_LAYOUT=""
 fi
 
 # Deferred self-update: this script is one of the files it refreshes, so it goes
@@ -1013,27 +1047,43 @@ policy_kept() {
   [[ "$GUARD_POLICY" != disabled ]] || grep -q '"guardHook"' "$1"
 }
 
-stamp_metadata() {
-  local tmp
-  tmp="$(mktemp "$SKILL_ROOT/.install-metadata.XXXXXX")" || { warn "Could not stage install-metadata.json — version stamp skipped"; return; }
-  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"
+# keep_layout <staged-file> <layout> — rewrite the staged file's layout_version
+# line to <layout> (repo#1306). Done here, on the staged copy, so the installer's
+# own emitter in lib/metadata.sh is untouched. Portable: no `sed -i`.
+keep_layout() {
+  local staged="$1" layout="$2" tmp staged_layout
+  tmp="$(mktemp "$staged.XXXXXX")" || return 1
+  if sed "s/^\\( *\"layout_version\": \\)[0-9][0-9]*/\\1$layout/" "$staged" >"$tmp" &&
+     staged_layout="$(json_number "$tmp" layout_version)" &&
+     [[ "$staged_layout" == "$layout" ]] &&
+     mv -f "$tmp" "$staged"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+stamp_metadata() {  # <installed metadata path> <known layout>
+  local dest="$1" layout="$2" tmp rel
+  rel="${dest#"$TARGET"/}"
+  tmp="$(mktemp "${dest%/*}/.install-metadata.XXXXXX")" || { warn "Could not stage $rel — version stamp skipped"; return; }
+  if ! metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"; then
+    rm -f "$tmp"
+    warn "Could not write staged $rel — version stamp skipped"
+    return
+  fi
+  if [[ "$layout" != "$REPO_SKILLS_LAYOUT_VERSION" ]] && ! keep_layout "$tmp" "$layout"; then
+    rm -f "$tmp"
+    warn "Could not preserve layout_version in $rel — version stamp skipped"
+    return
+  fi
   if ! policy_kept "$tmp"; then
     rm -f "$tmp"
     warn "$SOURCE_ROOT/lib/metadata.sh cannot record \"guardHook\": \"disabled\" — metadata left as is so the"
     warn "guard opt-out is not lost. Pull that source clone and resync again."
     return
   fi
-  mv -f "$tmp" "$METADATA" 2>/dev/null || { rm -f "$tmp"; warn "Could not update install-metadata.json — version stamp skipped"; }
-
-  # The Codex surface carries its own copy of the same tracked metadata (same
-  # emitter, same C5 guarantees), so it must be re-stamped alongside or it would
-  # keep claiming the version it was installed at.
-  [[ -n "$CODEX_ROOT" && -f "$CODEX_ROOT/install-metadata.json" ]] || return 0
-  tmp="$(mktemp "$CODEX_ROOT/.install-metadata.XXXXXX")" || { warn "Could not stage $CODEX_SKILL_REL/install-metadata.json — version stamp skipped"; return; }
-  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"
-  policy_kept "$tmp" || { rm -f "$tmp"; return 0; }
-  mv -f "$tmp" "$CODEX_ROOT/install-metadata.json" 2>/dev/null \
-    || { rm -f "$tmp"; warn "Could not update $CODEX_SKILL_REL/install-metadata.json — version stamp skipped"; }
+  mv -f "$tmp" "$dest" 2>/dev/null || { rm -f "$tmp"; warn "Could not update $rel — version stamp skipped"; }
 }
 
 stamp_sidecar() {
@@ -1049,7 +1099,10 @@ stamp_sidecar() {
 CHANGED=$((N_CREATED + N_UPDATED + N_RETIRED + N_REMOVED + N_RETIRED_COMMANDS))
 
 if [[ "$DRY_RUN" != true && "$N_FAILED" -eq 0 ]]; then
-  stamp_metadata
+  [[ -n "$CLAUDE_LAYOUT" ]] && stamp_metadata "$METADATA" "$CLAUDE_LAYOUT"
+  if [[ -n "$CODEX_LAYOUT" && -f "$CODEX_ROOT/install-metadata.json" ]]; then
+    stamp_metadata "$CODEX_ROOT/install-metadata.json" "$CODEX_LAYOUT"
+  fi
   stamp_sidecar
 fi
 

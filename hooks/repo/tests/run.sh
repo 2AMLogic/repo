@@ -475,6 +475,11 @@ add_suite "test-no-bare-cd-dirname.sh" \
     "bash" 1 "no CDPATH-sensitive dirname lookup in suite code" \
     "-- no CDPATH-sensitive dirname lookup in suite code (delegated suite) --"
 
+add_suite "test-scratch-alloc-failure.sh" \
+    "$TESTS_DIR/test-scratch-alloc-failure.sh" \
+    "bash" 1 "scratch allocation failure exits before cleanup" \
+    "-- scratch allocation failure regression (delegated suite) --"
+
 add_suite "test-session-start-handoff.sh" \
     "$TESTS_DIR/test-session-start-handoff.sh" \
     "bash" 20 "handoff hook" \
@@ -649,6 +654,11 @@ add_suite "test-release-notes-extraction.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-notes-extraction.sh" \
     "bash" 1 "release.md Phase 6 notes-extraction check" \
     "-- release.md notes-extraction check (delegated suite) --"
+
+add_suite "test-release-push-atomic.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-push-atomic.sh" \
+    "bash" 3 "release.md Phase 6 atomic branch+tag push" \
+    "-- release.md atomic branch+tag push (delegated suite) --"
 
 add_suite "test-work-log-docs-pr-self-loop.sh" \
     "$REPO_TOP/commands/repo/tests/test-work-log-docs-pr-self-loop.sh" \

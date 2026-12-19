@@ -33,7 +33,10 @@ installs write only `.agents/skills/<tool>/install-metadata.json`.
 - **Loom** (`.loom/`): conforms to C6's ladder, using the plain-text
   `.loom/loom-source-path` (a single path, not JSON) as its sidecar instead of
   `.install-local.json`. Treat `.loom/loom-source-path`'s presence as a resolved
-  sidecar for Step 3's `sidecar missing` check.
+  sidecar for Step 3's `sidecar missing` check. If C6 lookup finds no usable
+  clone, validate and verify the tracked `loom_source_remote` as described in
+  Step 1. Report stale or missing sidecar diagnostics alongside the version
+  comparison, with commit drift unknown.
 - **Anvil** (`.anvil/install-metadata.json`): `install-anvil.sh` skips
   overwriting consumer-modified skill bodies while stamping `anvil_version`
   (`anvil#1320`). Read `skipped_overrides`, `skill_versions` (`anvil#633` —

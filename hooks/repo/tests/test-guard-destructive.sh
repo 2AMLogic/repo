@@ -148,6 +148,55 @@ make_input() {
     }'
 }
 
+# Read the extractor's program file and drain its command input before
+# simulating an awk failure with a diagnostic on stderr.
+write_extractor_error_shim() {
+    cat > "$1" <<'AWK_ERR_SHIM'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        cat "${!#}" - >/dev/null || return 1
+        printf '%s\n' 'awk: simulated write-target extractor error' >&2
+        return 2
+    fi
+    command awk "$@"
+}
+AWK_ERR_SHIM
+}
+
+is_extractor_denial() {
+    jq -se --arg expected_reason "$2" '
+        length == 1 and (.[0].hookSpecificOutput |
+            .hookEventName == "PreToolUse" and
+            .permissionDecision == "deny" and
+            (.permissionDecisionReason | contains($expected_reason)))
+    ' <<< "$1" >/dev/null
+}
+
+# Exercise the real function-scan limits after the scanner emits the fixture
+# paths, without depending on the host awk's own recursion capacity.
+write_function_scan_limit_shim() {
+    cat > "$1" <<'AWK_LIMIT_SHIM'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        local scan_function level=1 calls=0
+        case "$WRITE_SCAN_DISPATCH" in
+            queued) scan_function=queue_function ;;
+            immediate) scan_function=scan_function_body ;;
+            *) return 2 ;;
+        esac
+        case "$WRITE_SCAN_FUNCTION_LIMIT" in
+            nesting) level=33 ;;
+            calls) calls=1024 ;;
+            *) return 2 ;;
+        esac
+        printf '\nEND { q_calls = %d; %s(2, startcwd, %d, 0) }\n' \
+            "$calls" "$scan_function" "$level" >> "${!#}" || return 2
+    fi
+    command awk "$@"
+}
+AWK_LIMIT_SHIM
+}
+
 # Run the guard and capture output + exit code
 run_guard() {
     local cmd="$1"
@@ -4808,6 +4857,119 @@ assert_deny "write-confinement: cp into main checkout denies" \
 assert_deny "write-confinement: mv into main checkout denies" \
     "mv /tmp/src.txt $WTC_MAIN/evil.sh" "$WTC_WT"
 
+# ---- repo#1241: qsplit() cuts the command at the `&` of `>&`, `<&` and `&>`,
+# ---- so a write idiom's operands after the redirection lost their command
+# ---- word and were never judged as destinations. The `>` spelling always
+# ---- denied. Every row below is run from the acting managed worktree. ----
+WTC_AMP_TAG="worktree-write-confinement"
+assert_deny_tag "repo#1241: tee a>&/tmp/z <main>/f denies (glued)" \
+    "tee a>&/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee a >& /tmp/z <main>/f denies (spaced)" \
+    "tee a >& /tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: cp src >&/tmp/z <main>/f denies" \
+    "cp /tmp/src.txt >&/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: sed -i script >&/tmp/z <main>/f denies" \
+    "sed -i s/a/b/ >&/tmp/z $WTC_MAIN/n.txt" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: mkdir >&/tmp/z <main>/d denies" \
+    "mkdir >&/tmp/z $WTC_MAIN/d" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: touch >&/tmp/z <main>/f denies" \
+    "touch >&/tmp/z $WTC_MAIN/t" "$WTC_WT" "$WTC_AMP_TAG"
+# The same cut by the other ampersand redirections and by a descriptor dup.
+assert_deny_tag "repo#1241: tee a &>/tmp/z <main>/f denies" \
+    "tee a &>/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee a 2>&1 <main>/f denies" \
+    "tee a 2>&1 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee a >&2 <main>/f denies" \
+    "tee a >&2 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee a<&0 <main>/f denies (input dup)" \
+    "tee a<&0 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: cp a <& 0 <main>/f denies (bare input dup)" \
+    "cp a <& 0 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee {fd}>&1 <main>/f denies (named fd)" \
+    "tee {v}>&1 $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: tee <main>/f>&/tmp/z denies (destination glued to >&)" \
+    "tee $WTC_MAIN/evil.sh>&/tmp/z" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: cp src <main>/f 2>&1 still denies (destination last)" \
+    "cp /tmp/src.txt $WTC_MAIN/evil.sh 2>&1" "$WTC_WT" "$WTC_AMP_TAG"
+# An escaped `>` is a literal, so the `&` after it is a real separator: the
+# command that follows must still be seen as a command (not swallowed as the
+# operand of a redirection).
+assert_deny_tag "repo#1241: escaped a\\>&tee <main>/f still sees the tee" \
+    "echo a\\>&tee $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+# `>` controls keep denying.
+assert_deny_tag "repo#1241 control: tee a>/tmp/z <main>/f denies" \
+    "tee a>/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241 control: cp src >/tmp/z <main>/f denies" \
+    "cp /tmp/src.txt >/tmp/z $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241 control: tee <main>/f (no redirect) denies" \
+    "tee $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+# Adjacent redirections: the second redirect destination must survive the rejoin.
+assert_deny_tag "repo#1241: echo >&2>main/f denies (adjacent dup + overwrite)" \
+    "echo x >&2>$WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: echo >&2>>main/f denies (adjacent dup + append)" \
+    "echo x >&2>>$WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: echo <&0>main/f denies (adjacent input dup + overwrite)" \
+    "echo x <&0>$WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241: echo <&0>>main/f denies (adjacent input dup + append)" \
+    "echo x <&0>>$WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_allow "repo#1241: echo >&2>worktree/f allows (adjacent)" \
+    "echo x >&2>$WTC_WT/ok.sh" "$WTC_WT"
+# The same shapes aimed inside the acting worktree keep allowing.
+assert_allow "repo#1241: tee a>&/tmp/z <worktree>/f allows" \
+    "tee a>&/tmp/z $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "repo#1241: tee a >& /tmp/z <worktree>/f allows" \
+    "tee a >& /tmp/z $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "repo#1241: cp src >&/tmp/z <worktree>/f allows" \
+    "cp /tmp/src.txt >&/tmp/z $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "repo#1241: sed -i script >&/tmp/z <worktree>/f allows" \
+    "sed -i s/a/b/ >&/tmp/z $WTC_WT/n.txt" "$WTC_WT"
+assert_allow "repo#1241: mkdir >&/tmp/z <worktree>/d allows" \
+    "mkdir >&/tmp/z $WTC_WT/d" "$WTC_WT"
+assert_allow "repo#1241: tee a &>/tmp/z <worktree>/f allows" \
+    "tee a &>/tmp/z $WTC_WT/ok.sh" "$WTC_WT"
+assert_allow "repo#1241: cp src <worktree>/f 2>&1 allows" \
+    "cp /tmp/src.txt $WTC_WT/ok.sh 2>&1" "$WTC_WT"
+# Redirections between a sed option and its argument belong to the shell.
+assert_allow "repo#1241: sed -i -f skips a redirect before the script file" \
+    "sed -i -f 2>&1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i --file skips a redirect before the script file" \
+    "sed -i --file 2>&1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i -nf skips a redirect before the script file" \
+    "sed -i -nf 2>&1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i -e skips a redirect before the expression" \
+    "sed -i -e 2>&1 p \"$WTC_WT/note.txt\"" "$WTC_MAIN"
+assert_allow "repo#1241: sed -i --expression skips a redirect before the expression" \
+    "sed -i --expression 2>&1 p \"$WTC_WT/note.txt\"" "$WTC_MAIN"
+assert_allow "repo#1241: sed -i -ne skips a redirect before the expression" \
+    "sed -i -ne 2>&1 p \"$WTC_WT/note.txt\"" "$WTC_MAIN"
+assert_allow "repo#1241: sed -i -f skips consecutive redirects and their operands" \
+    "sed -i -f <& 0 2>& 1 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i -f skips a named input dup before the script file" \
+    "sed -i -f {inputfd}<&0 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -i -f skips a named input dup with a separate operand" \
+    "sed -i -f {inputfd}<& 0 \"$WTC_MAIN/format.sed\" \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_allow "repo#1241: sed -ne skips a named input dup before the expression" \
+    "sed -ne {inputfd}<&0 p \"$WTC_WT/note.txt\"" "$WTC_WT"
+assert_deny_tag "repo#1241: tee {fd}<file <main>/f still denies (named fd glued to input file)" \
+    "tee a {fd}<in $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+assert_deny_tag "repo#1241 control: sed -i -f still denies editing a main-checkout file" \
+    "sed -i -f 2>&1 \"$WTC_WT/format.sed\" \"$WTC_MAIN/note.txt\"" "$WTC_WT" "$WTC_AMP_TAG"
+# Descriptor redirections on their own keep allowing, and so do the ones that
+# follow a write idiom whose operands are all inside the worktree or /tmp.
+assert_allow "repo#1241 control: ls 2>&1 allows" "ls 2>&1" "$WTC_WT"
+assert_allow "repo#1241 control: ls >&2 allows" "ls >&2" "$WTC_WT"
+assert_allow "repo#1241 control: ls 2>&- allows" "ls 2>&-" "$WTC_WT"
+assert_allow "repo#1241 control: exec 3>&1 allows" "exec 3>&1" "$WTC_WT"
+assert_allow "repo#1241 control: ls &> /dev/null allows" "ls &> /dev/null" "$WTC_WT"
+assert_allow "repo#1241 control: tee a 2>&1 allows" "tee $WTC_WT/a 2>&1" "$WTC_WT"
+assert_allow "repo#1241 control: tee a >&2 allows" "tee $WTC_WT/a >&2" "$WTC_WT"
+assert_allow "repo#1241 control: tee /tmp/a >& /tmp/z allows" "tee /tmp/a >& /tmp/z" "$WTC_WT"
+assert_allow "repo#1241 control: cd /tmp && tee a 2>&1 allows" \
+    "cd /tmp && tee a 2>&1" "$WTC_WT"
+# A real `&` separator is untouched: the command after it is still judged.
+assert_deny_tag "repo#1241 control: tee a >&2 & tee <main>/f still denies" \
+    "tee a >&2 & tee $WTC_MAIN/evil.sh" "$WTC_WT" "$WTC_AMP_TAG"
+
 # ---- repo#785: process substitution `>(cmd)` / `<(cmd)` is not a redirect
 # ---- to a file named `(cmd)`; the inner command is still judged. ----
 assert_allow "write-confinement (#785): 'ls >(true)' allows" \
@@ -6635,6 +6797,537 @@ if [[ -n "$WTC331_MAIN" && "$WTC331_MAIN" != "/" && -d "$WTC331_MAIN" ]]; then
     rm -rf "$WTC331_MAIN"
 fi
 
+# =========================================================================
+# repo#1034: assignment-adjacent redirections, array assignment prefixes,
+# bounded static brace expansion, and shared incomplete-scan contract
+# =========================================================================
+
+assert_wt1034_deny() {
+    local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_substr="$5" want_no_target="${6:-0}"
+    if [[ $# -ge 6 ]]; then shift 6; else shift 5; fi
+    TOTAL=$((TOTAL + 1))
+    local log_dir log_file output got_tag got_ctx ok=1
+    log_dir=$(scratch_dir)
+    log_file="$log_dir/decisions.log"
+    output=$(make_input "$cmd" "$cwd" \
+        | env REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log_file" \
+              "$@" "$GUARD" 2>"$log_dir/stderr" || true)
+    got_tag=$(tail -1 "$log_file" 2>/dev/null | jq -r '.pattern // empty' 2>/dev/null || true)
+    got_ctx=$(tail -1 "$log_file" 2>/dev/null | jq -r '.context // empty' 2>/dev/null || true)
+    if [[ "$got_tag" != "$want_tag" ]] || ! is_extractor_denial "$output" "$want_substr"; then
+        ok=0
+    fi
+    if [[ "$want_no_target" == "1" && "$got_ctx" == *"target="* ]]; then
+        ok=0
+    fi
+    if [[ "$ok" -eq 1 ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected: deny / tag '$want_tag' / reason contains '$want_substr' (no_target=$want_no_target)"
+        printf '       Got tag %s / context %s\n' "$got_tag" "$got_ctx"
+        printf '       Hook stdout: %s\n' "$output"
+        printf '       Hook stderr: %s\n' "$(cat "$log_dir/stderr")"
+    fi
+    rm -rf "$log_dir"
+}
+
+# Family 1: assignment-adjacent redirections
+assert_allow "#1034: leading descriptor duplication permits a scratch write from main" \
+    "A=1 2>&1 tee /tmp/out" "$WTC_MAIN"
+assert_wt1034_deny "#1034: glued redirect on assignment word denies with path diagnostic" \
+    "X=a>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued redirect on assignment word before cp denies" \
+    "X=a>$WTC_MAIN/g cp /tmp/a /tmp/b" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued append redirect on assignment word denies" \
+    "X=a>>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued redirect on quoted-space assignment word denies" \
+    "X='a b'>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued redirect on array assignment denies" \
+    "X=(a b)>$WTC_MAIN/g true" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: glued redirect on export assignment denies" \
+    "export X=a>$WTC_MAIN/g" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/g"
+assert_wt1034_deny "#1034: permitted glued redirect on assignment still checks following cp destination" \
+    "X=a>/tmp/g cp /tmp/a $WTC_MAIN/b" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/b"
+
+# Record the real extractor output without evaluating the fixture command.
+_wt1034_scan_dir=$(scratch_dir)
+cat > "$_wt1034_scan_dir/capture.bash" <<'AWK_CAPTURE'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" extract_write_targets "* ]]; then
+        command awk "$@" | tee "$WRITE_SCAN_OUTPUT"
+    else
+        command awk "$@"
+    fi
+}
+AWK_CAPTURE
+make_input 'A=1 2>& 1 B=2 {fd}<& 0 >&"2" >&1- >& /tmp/log C=3 tee /tmp/out' "$WTC_WT" |
+    env REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_scan_dir/capture.bash" \
+        WRITE_SCAN_OUTPUT="$_wt1034_scan_dir/actual" "$GUARD" >/dev/null
+printf '%s\037%s\n' "$WTC_WT" /tmp/out "$WTC_WT" /tmp/log > "$_wt1034_scan_dir/expected"
+if diff -u "$_wt1034_scan_dir/expected" "$_wt1034_scan_dir/actual"; then
+    dl_assert '#1034: descriptor prefixes preserve assignments and file redirections' 0
+else
+    dl_assert '#1034: descriptor prefixes preserve assignments and file redirections' 1 \
+        "Extractor output differed from the records above"
+fi
+make_input 'A=1>/tmp/one B=(two words) < /tmp/input C=3 2>> "/tmp/two words" D=4 cp /tmp/source /tmp/dest' "$WTC_WT" |
+    env REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_scan_dir/capture.bash" \
+        WRITE_SCAN_OUTPUT="$_wt1034_scan_dir/actual" "$GUARD" >/dev/null
+printf '%s\037%s\n' "$WTC_WT" /tmp/dest "$WTC_WT" /tmp/one "$WTC_WT" '"/tmp/two words"' \
+    > "$_wt1034_scan_dir/expected"
+if diff -u "$_wt1034_scan_dir/expected" "$_wt1034_scan_dir/actual"; then
+    dl_assert '#1034: assignments interleaved with redirections retain all write records' 0
+else
+    dl_assert '#1034: assignments interleaved with redirections retain all write records' 1 \
+        "Extractor output differed from the records above"
+fi
+make_input 'dir="/tmp/dest dir"; ln "--target-directory=$dir" /tmp/src; ln {"-t${dir}/links",/tmp/src}' "$WTC_WT" |
+    env REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_scan_dir/capture.bash" \
+        WRITE_SCAN_OUTPUT="$_wt1034_scan_dir/actual" "$GUARD" >/dev/null
+printf '%s\037%s\n' "$WTC_WT" '/tmp/dest dir' "$WTC_WT" '/tmp/dest dir/links' \
+    > "$_wt1034_scan_dir/expected"
+if diff -u "$_wt1034_scan_dir/expected" "$_wt1034_scan_dir/actual"; then
+    dl_assert '#1034: quoted directory options emit their expanded paths' 0
+else
+    dl_assert '#1034: quoted directory options emit their expanded paths' 1 \
+        "Extractor output differed from the records above"
+fi
+make_input 'ln {"--target-directory=${dir:-/tmp/fallback}",/tmp/src}' "$WTC_WT" |
+    env REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_scan_dir/capture.bash" \
+        WRITE_SCAN_OUTPUT="$_wt1034_scan_dir/actual" "$GUARD" >/dev/null
+printf '%s\037%s\n' "$WTC_WT" '"${dir:-/tmp/fallback}"' > "$_wt1034_scan_dir/expected"
+if diff -u "$_wt1034_scan_dir/expected" "$_wt1034_scan_dir/actual"; then
+    dl_assert '#1034: quoted directory defaults reach path policy in their original form' 0
+else
+    dl_assert '#1034: quoted directory defaults reach path policy in their original form' 1 \
+        "Extractor output differed from the record above"
+fi
+rm -rf "$_wt1034_scan_dir"
+
+assert_deny_tag "#1034: temporary assignment after a redirect cannot resolve a command operand" \
+    'A=1 >/tmp/log DEST=/tmp/path cp /tmp/source "$DEST"' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+assert_allow "#1034: standalone assignment after a redirect resolves a later command operand" \
+    '> /tmp/log DEST=/tmp; touch "$DEST/scratch"' "$WTC_WT"
+
+assert_allow "#1034: glued redirect on assignment to /tmp allows" \
+    "X=a>/tmp/g true" "$WTC_WT"
+assert_allow "#1034: glued redirect on assignment to /tmp before cp to /tmp allows" \
+    "X=a>/tmp/g cp /tmp/a /tmp/b" "$WTC_WT"
+assert_allow "#1034: glued redirect on assignment into acting worktree allows" \
+    "X=a>$WTC_WT/g true" "$WTC_WT"
+assert_allow "#1034: quoted > inside assignment value is data, not a redirection" \
+    "X=\"a>$WTC_MAIN/g\" true" "$WTC_WT"
+assert_allow "#1034: escaped > inside assignment value is literal, not a redirection" \
+    "X=a\\>$WTC_MAIN/g true" "$WTC_WT"
+
+# Family 2: array assignment prefixes
+assert_wt1034_deny "#1034: array assignment prefix before cp into main denies" \
+    "X=(a b) cp /tmp/src.txt $WTC_MAIN/arrdest" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/arrdest"
+assert_wt1034_deny "#1034: array assignment containing quoted paren before tee into main denies" \
+    "X=(a \"b ) c\") tee $WTC_MAIN/arrdest" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/arrdest"
+assert_wt1034_deny "#1034: array append assignment prefix before cp into main denies" \
+    "X+=(a b) cp /tmp/src.txt $WTC_MAIN/arrdest" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/arrdest"
+assert_wt1034_deny "#1034: multiple array assignment prefixes before mkdir into main denies" \
+    "X=(a b) Y=(c d) mkdir $WTC_MAIN/arrdir" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/arrdir"
+
+assert_allow "#1034: array assignment prefix before cp to /tmp allows" \
+    "X=(a b) cp /tmp/a /tmp/b" "$WTC_WT"
+assert_allow "#1034: array assignment prefix before cp into acting worktree allows" \
+    "X=(a b) cp /tmp/src.txt $WTC_WT/arrdest" "$WTC_WT"
+assert_deny_tag "#1034: array assignment poisons variable rather than resolving as literal" \
+    'X=(a b); echo x > $X/evil.sh' "$WTC_WT" "worktree-write-confinement-unresolved-var"
+
+# Family 3: supported brace-expanded destinations + controls
+assert_wt1034_deny "#1034: cp with brace destination hitting main denies" \
+    "cp /tmp/src.txt {a,$WTC_MAIN/b}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/b"
+assert_wt1034_deny "#1034: tee with brace destination hitting main denies" \
+    "tee {/tmp/x,$WTC_MAIN/y}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/y"
+assert_wt1034_deny "#1034: quoting a brace alternative preserves the same worktree destination" \
+    "tee {/tmp/x,\"$WTC_MAIN/y\"}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/y"
+assert_wt1034_deny "#1034: mkdir with brace destination hitting main denies" \
+    "mkdir {a,$WTC_MAIN/d}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/d"
+assert_wt1034_deny "#1034: touch with brace destination hitting main denies" \
+    "touch {/tmp/x,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_wt1034_deny "#1034: sed -i with brace destination hitting main denies" \
+    "sed -i s/a/b/ {/tmp/x,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_wt1034_deny "#1034: cp single brace operand expanding to two operands denies" \
+    "cp {/tmp/src.txt,$WTC_MAIN/single}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/single"
+assert_wt1034_deny "#1034: nested comma brace within 8 hitting main denies" \
+    "mkdir {/tmp/a,{/tmp/b,$WTC_MAIN/nested}}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/nested"
+assert_wt1034_deny "#1034: Cartesian comma brace within 8 hitting main denies" \
+    "touch {$WTC_WT,$WTC_MAIN}/{c,d}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/c"
+
+assert_allow "#1034: cp with brace destination into acting worktree and /tmp allows" \
+    "cp /tmp/src.txt {a,/tmp/b}" "$WTC_WT"
+assert_allow "#1034: tee with brace destinations in /tmp and acting worktree allows" \
+    "tee {/tmp/x,$WTC_WT/y}" "$WTC_WT"
+assert_allow "#1034: mkdir with brace destinations in acting worktree and /tmp allows" \
+    "mkdir {$WTC_WT/d1,/tmp/d2}" "$WTC_WT"
+assert_allow "#1034: brace in cp source operand only allows" \
+    "cp /tmp/{src1,src2} /tmp/dst" "$WTC_WT"
+_wt1034_copy_dest=$(scratch_dir)
+for _wt1034_cmd in cp install ln; do
+    assert_allow "#1034: $_wt1034_cmd ignores a source expanded from the final token" \
+        "$_wt1034_cmd /tmp/source {$WTC_MAIN/README.md,$_wt1034_copy_dest}" "$WTC_WT"
+done
+assert_wt1034_deny "#1034: copy uses the final nonempty expanded word as its destination" \
+    "cp /tmp/source {$WTC_MAIN/dest,}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/dest"
+assert_wt1034_deny "#1034: copy uses the prior operand when the final brace word disappears" \
+    "cp /tmp/source $WTC_MAIN/dest {,}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/dest"
+rm -rf "$_wt1034_copy_dest"
+
+# Quoted-literal and non-brace controls
+assert_allow "#1034: double-quoted brace stays literal inside acting worktree" \
+    "cp /tmp/src.txt \"{a,$WTC_MAIN/b}\"" "$WTC_WT"
+assert_allow "#1034: single-quoted brace stays literal inside acting worktree" \
+    "cp /tmp/src.txt '{a,/etc/b}'" "$WTC_WT"
+assert_allow "#1034: double-quoted range brace stays literal" \
+    'touch "/tmp/{1..100}"' "$WTC_WT"
+assert_allow "#1034: single-quoted range brace stays literal" \
+    "touch '/tmp/{1..100}'" "$WTC_WT"
+assert_allow "#1034: escaped range brace stays literal" \
+    'touch /tmp/\{1..100\}' "$WTC_WT"
+assert_allow "#1034: quoted signed range brace stays literal" \
+    'touch "/tmp/{+1..+3..+1}"' "$WTC_WT"
+assert_allow "#1034: single-element brace without comma or range stays literal" \
+    'touch /tmp/{single}' "$WTC_WT"
+assert_allow "#1034: parameter expansion braces are not misread as brace expansion" \
+    'V=/tmp/x; touch "${V}/ok"' "$WTC_WT"
+
+# Per-operand 8-destination bound and unhandled brace syntax
+assert_allow "#1034: brace operand at 8 permitted destinations allows" \
+    "touch /tmp/b{1,2,3,4,5,6,7,8}" "$WTC_WT"
+assert_wt1034_deny "#1034: brace operand at 8 destinations with 8th in main denies with path" \
+    "touch {/tmp/b1,/tmp/b2,/tmp/b3,/tmp/b4,/tmp/b5,/tmp/b6,/tmp/b7,$WTC_MAIN/b8}" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/b8"
+assert_wt1034_deny "#1034: brace operand exceeding 8 destinations denies as incomplete scan" \
+    "touch /tmp/b{1,2,3,4,5,6,7,8,9}" "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
+assert_wt1034_deny "#1034: Cartesian brace exceeding 8 destinations denies as incomplete scan" \
+    "touch /tmp/{a,b,c}/{1,2,3}" "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
+assert_wt1034_deny "#1034: numeric sequence brace expression denies as incomplete scan" \
+    "touch /tmp/{1..10}" "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: character sequence brace expression denies as incomplete scan" \
+    "mkdir $WTC_WT/{a..z}" "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+for _wt1034_range in '{+1..+3}' '{1..3..+2}' '{a..d..+2}'; do
+    assert_wt1034_deny "#1034: signed sequence $_wt1034_range denies as incomplete scan" \
+        "touch /tmp/$_wt1034_range" "$WTC_WT" \
+        "worktree-write-confinement" "bounded static expander" 1
+done
+assert_allow "#1034: filename cannot impersonate incomplete-scan status" \
+    "touch /tmp/__loom_incomplete_scan__" "$WTC_WT"
+
+# Aggregate 20-target boundary (worktree consumer)
+_wt1034_18=""
+for _i1034 in $(seq 1 18); do _wt1034_18+=" /tmp/t${_i1034}"; done
+_wt1034_19="${_wt1034_18} /tmp/t19"
+_wt1034_20="${_wt1034_19} /tmp/t20"
+
+assert_allow "#1034: complete scan of 19 permitted targets allows" \
+    "touch${_wt1034_19}" "$WTC_WT"
+assert_wt1034_deny "#1034: complete scan of 19 targets with 19th in main denies with path" \
+    "touch${_wt1034_18} $WTC_MAIN/t19" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/t19"
+assert_allow "#1034: complete scan of 20 permitted targets allows" \
+    "touch${_wt1034_20}" "$WTC_WT"
+assert_allow "#1034: move counts one destination after expanding its final token" \
+    "touch${_wt1034_19}; mv /tmp/source {/tmp/read-one,/tmp/read-two,/tmp/dest}" "$WTC_WT"
+for _c1034 in ln install; do
+    for _o1034 in "-t" "--target-directory"; do
+        assert_allow "#1034: $_c1034 $_o1034 consumes one brace word at exact 20-target budget" \
+            "touch${_wt1034_19}; $_c1034 $_o1034 /tmp/{dest,source}" "$WTC_WT"
+    done
+done
+assert_wt1034_deny "#1034: ln -t brace destination in main still denies" \
+    "ln -t $WTC_MAIN/{dest,source}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/dest"
+assert_allow "#1034: B+=suffix prefix does not change an earlier binding" \
+    'B=/tmp/one; B+=suffix true; touch "$B/file"' "$WTC_WT"
+assert_allow "#1034: B+=(one two) prefix does not change an earlier binding" \
+    'B=/tmp/one; B+=(one two) true; touch "$B/file"' "$WTC_WT"
+for _d1034 in export readonly declare typeset local; do
+    assert_allow "#1034: $_d1034 with a bare name keeps assignments for later scratch writes" \
+        "$_d1034 REVIEW_DIR=/tmp PATH; touch \"\$REVIEW_DIR/marker\"" "$WTC_WT"
+done
+assert_allow "#1034: export with a bare name before an assignment keeps the assignment" \
+    'export PATH REVIEW_DIR=/tmp; touch "$REVIEW_DIR/marker"' "$WTC_WT"
+assert_wt1034_deny "#1034: touch -r grouped brace words keep later destinations (explicit form)" \
+    "touch -r /tmp/ref $WTC_MAIN/f" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_wt1034_deny "#1034: touch -r grouped brace words keep later destinations (grouped form)" \
+    "touch -r {/tmp/ref,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_wt1034_deny "#1034: mkdir -m grouped brace words keep later destinations" \
+    "mkdir -m {755,$WTC_MAIN/d}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/d"
+assert_wt1034_deny "#1034: sed -i -e grouped brace words keep later files" \
+    "sed -i -e {s/a/b/,$WTC_MAIN/f}" "$WTC_WT" "worktree-write-confinement" "$WTC_MAIN/f"
+assert_allow "#1034: touch -r grouped words count only the destination at exact 20" \
+    "touch${_wt1034_19}; touch -r {/tmp/ref,/tmp/dest}" "$WTC_WT"
+for _args1034 in '/tmp/ref /tmp/dest' '{,/tmp/ref,/tmp/dest}' '{,} /tmp/ref /tmp/dest'; do
+    assert_allow "#1034: touch -r consumes the first actual word in $_args1034" \
+        "touch${_wt1034_19}; touch -r $_args1034" "$WTC_WT"
+done
+for _args1034 in 'p /tmp/s1 /tmp/s2' '{p,/tmp/s1,/tmp/s2}' '{,p,/tmp/s1,/tmp/s2}' '{,} p /tmp/s1 /tmp/s2'; do
+    assert_allow "#1034: sed positional script in $_args1034 leaves two files at exact 20" \
+        "touch${_wt1034_18}; sed -i.bak $_args1034" "$WTC_WT"
+    assert_wt1034_deny "#1034: sed positional script in $_args1034 leaves two files over budget" \
+        "touch${_wt1034_19}; sed -i.bak $_args1034" "$WTC_WT" \
+        "worktree-write-confinement" "20-target" 1
+done
+for _args1034 in '"" /tmp/s1 /tmp/s2' '{"",/tmp/s1,/tmp/s2}'; do
+    assert_wt1034_deny "#1034: sed script option in $_args1034 consumes the quoted empty word" \
+        "touch${_wt1034_19}; sed -i.bak -e $_args1034" "$WTC_WT" \
+        "worktree-write-confinement" "20-target" 1
+done
+_sed1034_eight='p,/tmp/s1,/tmp/s2,/tmp/s3,/tmp/s4,/tmp/s5,/tmp/s6,/tmp/s7,/tmp/s8'
+_sed1034_nine="$_sed1034_eight,/tmp/s9"
+assert_allow "#1034: read-only sed explicit inputs use no write budget" \
+    "touch${_wt1034_19}; sed -n -e ${_sed1034_nine//,/ }; touch /tmp/dest" "$WTC_WT"
+assert_allow "#1034: read-only sed grouped inputs use no write budget" \
+    "touch${_wt1034_19}; sed -n -e {$_sed1034_nine}; touch /tmp/dest" "$WTC_WT"
+while IFS='|' read -r _args1034 _setup1034; do
+    assert_allow "#1034: ${_setup1034}sed accepts $_args1034 as read-only filenames" \
+        "${_setup1034}sed -n p $_args1034" "$WTC_WT"
+    for _c1034 in cp mv ln install; do
+        assert_allow "#1034: ${_setup1034}$_c1034 accepts $_args1034 as sources for a scratch destination" \
+            "${_setup1034}$_c1034 $_args1034 /tmp/scratch-dest" "$WTC_WT"
+    done
+done <<'EOF'
+a-log b-log c-log
+{a..c}-log
+1-log 3-log
+{+1..+3..+2}-log
+2024-01.log 2024-02.log 2025-01.log 2025-02.log
+{2024..2025}-{01..02}.log
+{2024,2025}-{01..02}.log
+{2024..2025}-{01,02}.log
+2024-*.log 2025-*.log
+{2024..2025}-*.log
+2024-[01]?.log 2025-[01]?.log
+{2024..2025}-[01]?.log
+2024-"$month".log 2025-"$month".log|month=Apr;
+{2024..2025}-"$month".log|month=Apr;
+~/logs/access.log.1* ~/logs/access.log.2* ~/logs/access.log.3*
+~/logs/access.log.{1..3}*
+~/logs/2024-"$month".log ~/logs/2025-"$month".log|month=Apr;
+~/logs/{2024..2025}-"$month".log|month=Apr;
+@logs/access.log.1* @logs/access.log.2* @logs/access.log.3*
+@logs/access.log.{1..3}*
+'@'logs/2024-"$month".log '@'logs/2025-"$month".log|month=Apr;
+'@'logs/{2024..2025}-"$month".log|month=Apr;
+"$logdir"/access.log.1 "$logdir"/access.log.2 "$logdir"/access.log.3|logdir=/tmp/logs;
+"$logdir"/access.log.{1..3}|logdir=/tmp/logs;
+"${logdir}"/access.log.{1..3}|logdir=/tmp/logs;
+"$logdir/access.log."{1..3}|logdir=/tmp/logs;
+"${logdir}/access.log."{1..3}|logdir=/tmp/logs;
+"$logdir"/access.log.1 "$logdir"/access.log.2 "$logdir"/access.log.3|logdir=logs;
+"$logdir"/access.log.{1..3}|logdir=logs;
+"$logdir/access.log."{1..3}|logdir=logs;
+"${logdir}/access.log."{1..3}|logdir=logs;
+"${logdir}/access.log."{1..3}|logdir="log files";
+"${logdir}/access.log."{1..3}|logdir=""logs;
+~/logs/access.log.{1..3}
+"$logdir"/access.log.{1..3}|logdir=~/logs;
+"$HOME/logs/access.log."{1..3}
+"$logdir/access.log."{1..3}|logdir="$HOME/logs";
+"${logdir}/access.log."{1..3}|logdir=${HOME}/logs;
+"/tmp/$USER/logs/access.log."{1..3}
+"$logdir"/access.log.1 "$logdir"/access.log.2 "$logdir"/access.log.3|logdir="/tmp/$USER/logs";
+"$logdir"/access.log.{1..3}|logdir="/tmp/$USER/logs";
+"$logdir/access.log."{1..3}|logdir=/tmp/$USER/logs;
+EOF
+assert_wt1034_deny "#1034: a dash-leading scalar can still start an option" \
+    'logdir=-logs; sed -n p "$logdir/access.log."{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: an ambiguous scalar has no known filename prefix" \
+    'logdir=logs; logdir=other; sed -n p "$logdir/access.log."{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: an array reassignment discards the previous scalar prefix" \
+    'logdir=/tmp/logs; logdir=(logs); sed -n p "$logdir/access.log."{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a bound scalar prefix still checks the suffix for word splitting" \
+    'logdir=logs; sed -n p "$logdir/access.log."{1..3}$suffix' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a quoted list can add arguments in the same quote as a bound scalar" \
+    'logdir=logs; sed -n p "$logdir/$@."{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: sed still denies an unsupported in-place destination range" \
+    'sed -i.bak p {a..c}-log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: copy still denies a source range that could supply options" \
+    'cp {-2..-1}-log /tmp/scratch-dest' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: copy still checks a grouped date destination" \
+    'cp /tmp/src {2024..2025}-{01..02}.log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a dynamic scalar prefix does not resolve a copy destination" \
+    'logdir="/tmp/$USER/logs"; cp /tmp/src "$logdir"/access.log.{1..3}' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: grouped months do not conceal an option-capable year group" \
+    'sed -n p {-2024,2025}-{01..02}.log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: grouped dates with a word-splitting suffix need a complete scan" \
+    'sed -n p {2024..2025}-{01..02}$suffix' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a fixed filename prefix does not prevent unquoted splitting" \
+    'sed -n p year{2024..2025}$month.log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a quoted list can still add arguments after a range" \
+    'set -- Apr May; cp {2024..2025}-"$@".log /tmp/scratch-dest' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a glob suffix does not resolve an in-place destination" \
+    'sed -i.bak p {2024..2025}-*.log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a quoted scalar suffix does not resolve a copy destination" \
+    'month=Apr; cp /tmp/src {2024..2025}-"$month".log' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a home-relative glob suffix does not resolve an in-place destination" \
+    'sed -i.bak p ~/logs/access.log.{1..3}*' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_wt1034_deny "#1034: a punctuation prefix does not make a quoted list scalar" \
+    'set -- Apr May; cp @logs/{2024..2025}-"$@".log /tmp/scratch-dest' "$WTC_WT" \
+    "worktree-write-confinement" "bounded static expander" 1
+assert_allow "#1034: sed with eight files and one script fits the destination bound" \
+    "sed -i.bak {$_sed1034_eight}" "$WTC_WT"
+assert_allow "#1034: sed with a separate script option and eight grouped files fits the destination bound" \
+    "sed -i.bak -e {$_sed1034_eight}" "$WTC_WT"
+assert_wt1034_deny "#1034: sed with nine files and one positional script exceeds the destination bound" \
+    "sed -i.bak {$_sed1034_nine}" "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
+assert_wt1034_deny "#1034: late sed in-place option still requires the write-target bound" \
+    "sed -e {$_sed1034_nine} -i.bak" "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
+
+# Feed equivalent explicit and grouped argv to the guard. These commands are
+# test input strings, and every destination is scratch.
+while IFS='|' read -r _opt1034_cmd _opt1034_explicit _opt1034_grouped _opt1034_setup; do
+    for _opt1034_args in "$_opt1034_explicit" "$_opt1034_grouped"; do
+        assert_allow "#1034: $_opt1034_cmd $_opt1034_args counts one destination at 20" \
+            "${_opt1034_setup}touch${_wt1034_19}; $_opt1034_cmd $_opt1034_args" "$WTC_WT"
+        assert_wt1034_deny "#1034: $_opt1034_cmd $_opt1034_args still denies a 21st destination" \
+            "${_opt1034_setup}touch${_wt1034_20}; $_opt1034_cmd $_opt1034_args" "$WTC_WT" \
+            "worktree-write-confinement" "20-target" 1
+    done
+done <<'EOF'
+tee|-a /tmp/dest|{-a,/tmp/dest}
+tee|-a -- -dest|{-a,--,-dest}
+tee|"-a" "--" -dest|{"-a","--",-dest}
+touch -r|/tmp/ref -c /tmp/dest|{/tmp/ref,-c,/tmp/dest}
+touch --reference|/tmp/ref -c /tmp/dest|{/tmp/ref,-c,/tmp/dest}
+touch|--reference="/tmp/ref file" /tmp/dest|{"--reference=/tmp/ref file",/tmp/dest}
+touch|"--reference=/tmp/ref file" /tmp/dest|{'--reference=/tmp/ref file',/tmp/dest}
+touch|--date="2026-12-12 00:00" /tmp/dest|{"--date=2026-12-12 00:00",/tmp/dest}
+touch|-r"/tmp/ref file" /tmp/dest|{"-r/tmp/ref file",/tmp/dest}
+ln|--target-directory="/tmp/dest dir" /tmp/src|{"--target-directory=/tmp/dest dir",/tmp/src}
+ln|"-t""/tmp/dest dir" /tmp/src|{"-t/tmp/dest dir",/tmp/src}
+touch -r|/tmp/ref -d now /tmp/dest|{/tmp/ref,-d,now,/tmp/dest}
+mkdir -m|755 -p /tmp/dest|{755,-p,/tmp/dest}
+mkdir --mode|755 -- -dest|{755,--,-dest}
+install -d -m|755 -v /tmp/dest|{755,-v,/tmp/dest}
+ln|-f -- /tmp/src -dest|{-f,--,/tmp/src,-dest}
+cp|-f -- /tmp/src -dest|{-f,--,/tmp/src,-dest}
+mv|-f -- /tmp/src -dest|{-f,--,/tmp/src,-dest}
+sed -i.bak -e|p -n /tmp/dest|{p,-n,/tmp/dest}
+sed -i.bak --expression|p -- -dest|{p,--,-dest}
+sed -i.bak|p -n /tmp/dest|{p,-n,/tmp/dest}
+sed|p -i.bak /tmp/dest|{p,-i.bak,/tmp/dest}
+sed|p "-i.bak" /tmp/dest|{p,"-i.bak",/tmp/dest}
+touch|--reference="$ref" /tmp/dest|{"--reference=$ref",/tmp/dest}|ref="/tmp/ref file";
+touch|-r"${ref}" /tmp/dest|{"-r${ref}",/tmp/dest}|ref="/tmp/ref file";
+touch|"--date=$date" /tmp/dest|{"--date=$date",/tmp/dest}|date="2026-12-12 00:00";
+tee|--output-error="$mode" /tmp/dest|{"--output-error=$mode",/tmp/dest}|mode=warn;
+sed -i.bak -e p|--expression="$script" /tmp/dest|{"--expression=$script",/tmp/dest}|script="s/a/a/";
+sed -e p|-i"$suffix" /tmp/dest|{"-i$suffix",/tmp/dest}|suffix=.bak;
+mkdir|--mode="$perm" /tmp/dest|{"--mode=$perm",/tmp/dest}|perm=755;
+install -d|"--mode=$perm" /tmp/dest|{"--mode=$perm",/tmp/dest}|perm=755;
+touch|--reference="$1" /tmp/dest|{"--reference=$1",/tmp/dest}|set -- "/tmp/ref file";
+touch|--reference="${10}" /tmp/dest|{"--reference=${10}",/tmp/dest}|set -- a b c d e f g h i "/tmp/ref file";
+touch|--reference="$*" /tmp/dest|{"--reference=${*}",/tmp/dest}|set -- /tmp/ref file;
+touch|--reference="/tmp/price$" /tmp/dest|{"--reference=/tmp/price$",/tmp/dest}
+tee|--output-error="$1" /tmp/dest|{"--output-error=$1",/tmp/dest}|set -- warn;
+sed -i.bak -e p|--expression="$1" /tmp/dest|{"--expression=$1",/tmp/dest}|set -- "s/a/a/";
+mkdir|--mode="$1" /tmp/dest|{"--mode=$1",/tmp/dest}|set -- 755;
+install -d|--mode="$1" /tmp/dest|{"--mode=$1",/tmp/dest}|set -- 755;
+touch|--reference="${ref:-stamp}" /tmp/dest|{"--reference=${ref:-stamp}",/tmp/dest}
+touch|"--reference=${ref:-stamp}" /tmp/dest|{"--reference=${ref-stamp}",/tmp/dest}
+touch|--reference="${ref:-$scratchref}" /tmp/dest|{"--reference=${ref:-$scratchref}",/tmp/dest}|scratchref="/tmp/stamp file";
+touch|"--reference=${ref:-$scratchref}" /tmp/dest|{"--reference=${ref-${scratchref}}",/tmp/dest}|scratchref="/tmp/stamp file";
+touch|-r"${ref:-ref file}" /tmp/dest|{"-r${ref:-ref file}",/tmp/dest}
+tee|"--output-error=${mode:-warn}" /tmp/dest|{"--output-error=${mode:-warn}",/tmp/dest}
+sed -i.bak -e p|"--expression=${script:-s/a/a/}" /tmp/dest|{"--expression=${script:-s/a/a/}",/tmp/dest}
+mkdir|"--mode=${perm:-755}" /tmp/dest|{"--mode=${perm:-755}",/tmp/dest}
+install -d|"--mode=${perm:-755}" /tmp/dest|{"--mode=${perm:-755}",/tmp/dest}
+EOF
+assert_allow '#1034: touch "--reference=$1" /tmp/dest counts one destination at 20' \
+    "set -- \"/tmp/ref file\"; touch${_wt1034_19}; touch \"--reference=\$1\" /tmp/dest" "$WTC_WT"
+assert_wt1034_deny '#1034: touch "--reference=$1" /tmp/dest still denies a 21st destination' \
+    "set -- \"/tmp/ref file\"; touch${_wt1034_20}; touch \"--reference=\$1\" /tmp/dest" "$WTC_WT" \
+    "worktree-write-confinement" "20-target" 1
+assert_wt1034_deny '#1034: quoted positional parameter list stays unclassified' \
+    "touch${_wt1034_19}; touch \"--reference=\$@\" /tmp/dest" "$WTC_WT" \
+    "worktree-write-confinement" "20-target" 1
+for _opt1034_list in '$@' '${@}' '${refs[@]}' '${ref:-$@}' '${ref:-${refs[@]}}'; do
+    assert_wt1034_deny "#1034: quoted list $_opt1034_list stays unclassified" \
+        "touch${_wt1034_19}; touch {\"--reference=$_opt1034_list\",/tmp/dest}" "$WTC_WT" \
+        "worktree-write-confinement" "20-target" 1
+done
+assert_wt1034_deny "#1034: quoted --target-directory value with spaces reaches path policy" \
+    "ln {\"--target-directory=$WTC_MAIN/dest dir\",/tmp/src}" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/dest dir"
+assert_wt1034_deny "#1034: quoted -t value with spaces reaches path policy" \
+    "ln {\"-t$WTC_MAIN/dest dir\",/tmp/src}" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/dest dir"
+assert_allow "#1034: tee allows eight destinations grouped with options and an option terminator" \
+    'tee {-a,--,/tmp/s1,/tmp/s2,/tmp/s3,/tmp/s4,/tmp/s5,/tmp/s6,/tmp/s7,/tmp/s8}' "$WTC_WT"
+assert_wt1034_deny "#1034: tee still denies nine destinations grouped with an option" \
+    'tee {-a,/tmp/s1,/tmp/s2,/tmp/s3,/tmp/s4,/tmp/s5,/tmp/s6,/tmp/s7,/tmp/s8,/tmp/s9}' "$WTC_WT" \
+    "worktree-write-confinement" "8-destination" 1
+assert_wt1034_deny "#1034: complete scan of 20 targets with 20th in main denies with path" \
+    "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
+    "worktree-write-confinement" "$WTC_MAIN/t20"
+assert_wt1034_deny "#1034: 21 targets exceeds 20-target aggregate limit and denies as incomplete scan" \
+    "touch${_wt1034_20} /tmp/t21" "$WTC_WT" \
+    "worktree-write-confinement" "20-target" 1
+assert_wt1034_deny "#1034: full 20-target budget followed by incomplete brace expansion denies" \
+    "touch${_wt1034_20} /tmp/{1..10}" "$WTC_WT" \
+    "worktree-write-confinement" "incomplete" 1
+_wt1034_limit_shim=$(scratch_dir)/function-scan-limit.bash
+write_function_scan_limit_shim "$_wt1034_limit_shim"
+for _dispatch1034 in queued immediate; do
+    assert_wt1034_deny "#1034: $_dispatch1034 function nesting limit denies before path checks" \
+        "touch $WTC_MAIN/t20" "$WTC_WT" \
+        "worktree-write-confinement" "32-level function nesting limit" 1 \
+        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
+    assert_wt1034_deny "#1034: $_dispatch1034 function call limit denies at a full target budget" \
+        "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
+        "worktree-write-confinement" "1024-function-call limit" 1 \
+        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
+done
+rm -rf "$(dirname "$_wt1034_limit_shim")"
+assert_allow "#1034: empty complete scan continues normally" \
+    "cat $WTC_MAIN/README.md" "$WTC_WT"
+assert_allow "#1034: no-worktree repo keeps fail-open policy past 20 targets" \
+    "touch${_wt1034_20} /tmp/t21" "$WTC_NOWT"
+git -C "$WTC_NOWT" worktree add -q --detach "$WTC_NOWT/linked"
+assert_wt1034_deny "#1034: registered worktree pin denies incomplete scans without a managed worktree" \
+    "touch${_wt1034_20} /tmp/t21" "$WTC_NOWT/linked" \
+    "worktree-write-confinement" "20-target" 1 LOOM_WORKTREE_PATH="$WTC_NOWT/linked"
+assert_allow "#1034: unpinned registered worktree keeps fail-open policy without a managed worktree" \
+    "touch${_wt1034_20} /tmp/t21" "$WTC_NOWT/linked"
+
+# Unexpected extractor failure (worktree consumer)
+_wt1034_err_shim=$(scratch_dir)/awk-fail.bash
+write_extractor_error_shim "$_wt1034_err_shim"
+assert_wt1034_deny "#1034: unexpected extractor error denies as incomplete scan in worktree consumer" \
+    "echo hi > /tmp/ok" "$WTC_WT" \
+    "worktree-write-confinement" "failed unexpectedly (exit 2)" 1 \
+    BASH_ENV="$_wt1034_err_shim"
+rm -rf "$(dirname "$_wt1034_err_shim")"
+
 # Clean up this section's temp repos/worktrees.
 git -C "$WTC_MAIN" worktree remove --force "$WTC_WT" >/dev/null 2>&1 || true
 git -C "$WTC_TOGGLE_OFF_MAIN" worktree remove --force "$WTC_TOGGLE_OFF_WT" >/dev/null 2>&1 || true
@@ -8415,13 +9108,17 @@ TMPFS_EMPTY_CARGO_HOME="$(mktemp -d)"
 # assignments the case needs. run_guard_env() above takes only ONE env
 # assignment, and every case here needs at least the fixture path.
 run_guard_tmpfs() {
+    run_guard_tmpfs_stdout "$@" 2>&1
+}
+
+run_guard_tmpfs_stdout() {
     local cmd="$1"; local cwd="${2:-$TMPFS_CWD}"
     shift                                   # drop cmd
     [[ $# -gt 0 ]] && shift                 # drop cwd, when one was passed
     make_input "$cmd" "$cwd" \
         | env REPO_GUARD_MOUNTS_FILE="$TMPFS_FIXTURE_MOUNTS" \
               CARGO_HOME="$TMPFS_EMPTY_CARGO_HOME" \
-              "$@" "$GUARD" 2>&1 || true
+              "$@" "$GUARD" || true
 }
 
 # assert_tmpfs_deny <description> <command> [cwd] [extra env...]
@@ -8804,6 +9501,129 @@ assert_tmpfs_allow "#462: REPO_GUARD_TMPFS_SCRATCH=0 opts out of the ambient-con
 # into RAM that wasn't already there.
 assert_tmpfs_allow "#462: an ambient export under the cwd's own RAM mount is exempt" \
     "cargo build" "/dev/shm/scratch-repo" CARGO_TARGET_DIR=/dev/shm/scratch-repo/target
+
+# --- repo#1034: Cargo config write-target scan boundary and incomplete-scan contract ---
+
+assert_tmpfs1034_deny() {
+    local description="$1" cmd="$2" want_tag="$3" want_substr="$4"
+    shift 4
+    TOTAL=$((TOTAL + 1))
+    local log_dir log_file output got_tag
+    log_dir=$(scratch_dir)
+    log_file="$log_dir/decisions.log"
+    output=$(run_guard_tmpfs_stdout "$cmd" "$TMPFS_CWD" \
+        REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log_file" \
+        "$@" 2>"$log_dir/stderr")
+    got_tag=$(tail -1 "$log_file" 2>/dev/null | jq -r '.pattern // empty' 2>/dev/null || true)
+    if [[ "$got_tag" == "$want_tag" ]] && is_extractor_denial "$output" "$want_substr"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny / tag '$want_tag' / reason contains '$want_substr'"
+        printf '       Got tag %s\n' "$got_tag"
+        printf '       Hook stdout: %s\n' "$output"
+        printf '       Hook stderr: %s\n' "$(cat "$log_dir/stderr")"
+    fi
+    rm -rf "$log_dir"
+}
+
+_t1034_18=""
+for _ti1034 in $(seq 1 18); do _t1034_18+=" /home/u/repo/n${_ti1034}.txt"; done
+_t1034_19="${_t1034_18} /home/u/repo/n19.txt"
+_t1034_20="${_t1034_19} /home/u/repo/n20.txt"
+
+assert_tmpfs_allow "#1034 tmpfs: complete scan of 19 non-config targets keeps allow" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_19}"
+assert_tmpfs1034_deny "#1034 tmpfs: complete scan of 19 targets with 19th being .cargo/config.toml denies" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_18} .cargo/config.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: complete scan of 20 non-config targets keeps allow" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_20}"
+assert_tmpfs1034_deny "#1034 tmpfs: complete scan of 20 targets with 20th being .cargo/config.toml denies" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} .cargo/config.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs1034_deny "#1034 tmpfs: quoted option with a scalar default leaves the config as the 20th target" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} {\"--output-error=\${mode:-warn}\",.cargo/config.toml}" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs1034_deny "#1034 tmpfs: quoted option with a scalar fallback reference leaves the config as the 20th target" \
+    "fallback=warn; echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} {\"--output-error=\${mode:-\$fallback}\",.cargo/config.toml}" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: complete scan of 20 targets with 20th .cargo/config.toml on disk allows" \
+    "echo 'target-dir = \"/home/u/target\"' | tee${_t1034_19} .cargo/config.toml"
+assert_tmpfs1034_deny "#1034 tmpfs: brace destination expanding to .cargo/config.toml denies" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee {/home/u/repo/a.txt,.cargo/config.toml}" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs1034_deny "#1034 tmpfs: quoting a brace alternative preserves the same config destination" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee {/home/u/repo/a.txt,.cargo/\"config.toml\"}" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: apostrophes in a literal filename keep it distinct from config.toml" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee \".cargo/'config.toml'\""
+assert_tmpfs_allow "#1034 tmpfs: a double-quoted backslash before c is part of the filename" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee \".cargo/\\config.toml\""
+assert_tmpfs_allow "#1034 tmpfs: a brace alternative preserves a double-quoted backslash before c" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee {notes,\".cargo/\\config.toml\"}"
+assert_tmpfs1034_deny "#1034 tmpfs: an unquoted backslash before c still names the real config.toml" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee .cargo/\\config.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: apostrophes in a variable filename keep it distinct from config.toml" \
+    "cfg=\".cargo/'config.toml'\"; echo 'target-dir = \"/dev/shm/x\"' | tee \"\$cfg\""
+assert_tmpfs_allow "#1034 tmpfs: a brace alternative preserves apostrophes from a variable" \
+    "cfg=\".cargo/'config.toml'\"; echo 'target-dir = \"/dev/shm/x\"' | tee {notes,\"\$cfg\"}"
+assert_tmpfs1034_deny "#1034 tmpfs: shell quotes in an assignment still write to the real config.toml" \
+    "cfg=.cargo/\"config.toml\"; echo 'target-dir = \"/dev/shm/x\"' | tee \"\$cfg\"" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs1034_deny "#1034 tmpfs: brace expansion can assemble a config basename" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee .cargo/con{fig,fig.local}.toml" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: brace expansion producing only other basenames allows" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee .cargo/con{fig.sample,fig.local}.toml"
+assert_tmpfs_allow "#1034 tmpfs: quoted literal brace mentioning .cargo/config.toml allows" \
+    "echo 'target-dir = \"/dev/shm/x\"' | tee '{/home/u/repo/a.txt,.cargo/config.toml}'"
+assert_tmpfs1034_deny "#1034 tmpfs: assignment after a redirect still scans the config destination" \
+    "A=1 >/tmp/one B=2 tee .cargo/config.toml <<< 'target-dir = \"/dev/shm/x\"'" \
+    "tmpfs-scratch-dir:build.target-dir" "/dev/shm/x"
+assert_tmpfs_allow "#1034 tmpfs: config expanded as a copy source allows" \
+    "echo 'target-dir = \"/dev/shm/x\"'; cp /tmp/source {.cargo/config.toml,/tmp}"
+
+assert_tmpfs1034_deny "#1034 tmpfs: 21 targets exceeds 20-target limit and denies before target loop" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_20} /home/u/repo/n21.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "20-target"
+assert_tmpfs1034_deny "#1034 tmpfs: brace operand over 8 destinations denies before target loop" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee /home/u/repo/n{1,2,3,4,5,6,7,8,9}.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "8-destination"
+assert_tmpfs1034_deny "#1034 tmpfs: unhandled sequence brace denies before target loop" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee /home/u/repo/{1..10}.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "bounded static expander"
+assert_tmpfs1034_deny "#1034 tmpfs: signed sequence brace denies before target loop" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee /home/u/repo/{+1..+3}.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "bounded static expander"
+assert_tmpfs1034_deny "#1034 tmpfs: full 20-target budget followed by incomplete brace expansion denies" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' | tee${_t1034_20} /home/u/repo/{1..10}.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "incomplete"
+_t1034_limit_shim=$(scratch_dir)/function-scan-limit.bash
+write_function_scan_limit_shim "$_t1034_limit_shim"
+for _dispatch1034 in queued immediate; do
+    assert_tmpfs1034_deny "#1034 tmpfs: $_dispatch1034 function call limit denies before path checks" \
+        "echo 'target-dir = \"/dev/shm/x\"' > .cargo/config.toml" \
+        "tmpfs-scratch-dir:write-target-scan" "1024-function-call limit" \
+        BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
+    assert_tmpfs1034_deny "#1034 tmpfs: $_dispatch1034 function nesting limit denies at a full target budget" \
+        "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} .cargo/config.toml" \
+        "tmpfs-scratch-dir:write-target-scan" "32-level function nesting limit" \
+        BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
+done
+rm -rf "$(dirname "$_t1034_limit_shim")"
+
+_t1034_err_shim=$(scratch_dir)/tmpfs-awk-fail.bash
+write_extractor_error_shim "$_t1034_err_shim"
+assert_tmpfs1034_deny "#1034 tmpfs: unexpected extractor error denies with target-scan diagnostic" \
+    "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' > /home/u/repo/notes.txt" \
+    "tmpfs-scratch-dir:write-target-scan" "failed unexpectedly (exit 2)" \
+    BASH_ENV="$_t1034_err_shim"
+rm -rf "$(dirname "$_t1034_err_shim")"
 
 rm -rf "$TMPFS_CFG" "$TMPFS_EMPTY_CARGO_HOME"
 rm -f "$TMPFS_FIXTURE_MOUNTS"
@@ -12687,6 +13507,401 @@ if [[ -n "$WTC1023_MAIN" && "$WTC1023_MAIN" != "/" && -d "$WTC1023_MAIN" ]]; the
 fi
 echo ""
 
+# =========================================================================
+echo -e "${YELLOW}--- worktree-write-confinement: trailing comment parsing & ambiguity (#1189) ---${NC}"
+# =========================================================================
+eval "$(sed -n '/^strip_shell_comments() {/,/^}/p; /^prepare_comment_scan() {/,/^}/p' "$GUARD")"
+
+_wtc1189_parse_check() {
+    local desc="$1" input="$2" want_out="$3" want_ambiguous="$4"
+    local result rc=0 ok=0
+    result=$(strip_shell_comments "$input") || rc=$?
+    local LC_ALL=C
+    [[ "$rc" == 0 && "$result" == "${#want_out}"$'\n'"$want_out"*"$want_ambiguous" ]] || ok=1
+    gi_assert "#1189 parser: $desc" "$ok" \
+        "Expected command [$want_out] and ambiguity $want_ambiguous, got status $rc and [$result]"
+}
+
+# The hook must retain the full input on scanner failure, even if awk wrote
+# partial output ending in what looks like a valid completion bit.
+for _wtc1189_partial in '' $'0\npartial0'; do
+    _wtc1189_ok=0
+    (
+        awk() { printf '%s' "$_wtc1189_partial"; return 2; }
+        original=$'printf ready # note\n'
+        prepare_comment_scan "$original"
+        [[ "$COMMAND_NO_COMMENT" == "$original" && "$COMMAND_COMMENT_WRITE_SCAN" == "$original" &&
+            "$COMMAND_COMMENT_AMBIGUOUS" == 1 ]]
+    ) || _wtc1189_ok=1
+    gi_assert "#1189 caller: scanner error with output [$_wtc1189_partial] retains the command" "$_wtc1189_ok"
+done
+
+_wtc1189_parse_check 'ordinary outer trailing comment' \
+    'echo hi # trailing' 'echo hi ' 0
+_wtc1189_parse_check 'comment-only command has a completed empty result' \
+    '# trailing' '' 0
+_wtc1189_parse_check 'single-quoted hash preserved' \
+    "echo 'a # b' # trailing" "echo 'a # b' " 0
+_wtc1189_parse_check 'double-quoted hash preserved' \
+    'echo "a # b" # trailing' 'echo "a # b" ' 0
+_wtc1189_parse_check 'escaped hash preserved' \
+    'echo a \# b # trailing' 'echo a \# b ' 0
+_wtc1189_parse_check 'escaped separator does not start a comment' \
+    'printf %s ready\;#tag # note' 'printf %s ready\;#tag ' 0
+_wtc1189_parse_check 'continued word does not start a comment' \
+    $'printf %s ready\\\n#tag # note' $'printf %s ready\\\n#tag ' 0
+_wtc1189_parse_check 'regex alternation keeps its hash operand' \
+    '[[ ready =~ ready|#tag ]] # note' '[[ ready =~ ready|#tag ]] ' 0
+_wtc1189_parse_check 'pattern alternation keeps its hash operand' \
+    'printf %s @(ready|#tag) # note' 'printf %s @(ready|#tag) ' 0
+_wtc1189_parse_check 'quote following the PID expansion is an ordinary single quote' \
+    "printf %s \$\$'data\\' # note" "printf %s \$\$'data\\' " 0
+_wtc1189_parse_check 'paired dollars stay literal in the heredoc delimiter' \
+    $'cat <<$$"DOC"\nready\n$$DOC\nprintf done # note' $'cat <<$$"DOC"\nready\n$$DOC\nprintf done ' 0
+_wtc1189_parse_check 'balanced command substitution preserves body and strips outer comment' \
+    'echo $(printf "x#y") # "c"' 'echo $(printf "x#y") ' 0
+_wtc1189_parse_check 'balanced process substitution <( preserves body and strips outer comment' \
+    'cat <(echo "x#y") # "c"' 'cat <(echo "x#y") ' 0
+_wtc1189_parse_check 'balanced process substitution >( preserves body and strips outer comment' \
+    'echo hi >(cat) # "c"' 'echo hi >(cat) ' 0
+_wtc1189_parse_check 'double-quoted >( is search text' \
+    'grep -F ">(" README.md # note' 'grep -F ">(" README.md ' 0
+_wtc1189_parse_check 'double-quoted <( is search text' \
+    'grep -F "<(" README.md # note' 'grep -F "<(" README.md ' 0
+_wtc1189_parse_check 'command substitution is still active inside double quotes' \
+    'echo "$(printf hi" # note' 'echo "$(printf hi" # note' 1
+_wtc1189_parse_check 'here-string operator and data precede an outer comment' \
+    'cat <<< status # touch' 'cat <<< status ' 0
+_wtc1189_parse_check 'attached here-string data is preserved' \
+    'cat <<<"touch # data" # note' 'cat <<<"touch # data" ' 0
+_wtc1189_parse_check 'balanced parameter expansion ${ preserves body and strips outer comment' \
+    'echo ${x#prefix} # "c"' 'echo ${x#prefix} ' 0
+_wtc1189_parse_check 'balanced backticks preserve body and strip outer comment' \
+    'echo `printf hi` # "c"' 'echo `printf hi` ' 0
+_wtc1189_parse_check 'heredoc preserves body hash and strips outer comments' \
+    $'cat <<EOF # opener\n# body hash\nEOF\necho done # "c"' \
+    $'cat <<EOF \n# body hash\nEOF\necho done ' 0
+_wtc1189_parse_check 'tab-stripped heredoc preserves body and strips trailing comment' \
+    $'cat <<-EOF\n\t# body hash\n\tEOF\necho done # "c"' \
+    $'cat <<-EOF\n\t# body hash\n\tEOF\necho done ' 0
+_wtc1189_parse_check 'quoted empty heredoc delimiter matches a blank line' \
+    "cat <<''"$'\n# body\n\necho done # note' "cat <<''"$'\n# body\n\necho done ' 0
+_wtc1189_parse_check 'quoted empty delimiter on the final blank line' \
+    $'cat <<""\n\n' $'cat <<""\n\n' 0
+_wtc1189_parse_check 'missing heredoc delimiter stays ambiguous' \
+    $'cat << \n\necho done # note' $'cat << \n\necho done # note' 1
+_wtc1189_parse_check 'a comment cannot supply a missing delimiter' \
+    $'cat << # note\n#\necho done # note' $'cat << # note\n#\necho done # note' 1
+_wtc1189_parse_check 'double-quoted heredoc delimiter retains an ordinary backslash' \
+    $'cat <<"A\\B"\n# body\nA\\B\necho done # note' \
+    $'cat <<"A\\B"\n# body\nA\\B\necho done ' 0
+_wtc1189_parse_check 'double-quoted heredoc delimiter removes a special backslash' \
+    $'cat <<"A\\$B"\n# body\nA$B\necho done # note' \
+    $'cat <<"A\\$B"\n# body\nA$B\necho done ' 0
+_wtc1189_parse_check 'continued delimiter drops the backslash-newline pair' \
+    $'cat <<\\\n "A\\\nB"\n# body\nAB\necho done # note' \
+    $'cat <<\\\n "A\\\nB"\n# body\nAB\necho done ' 0
+_wtc1189_parse_check 'quoted heredoc does not join physical lines' \
+    $'cat <<"EOF"\nE\\\nOF\n# body\nEOF\nprintf done # note' \
+    $'cat <<"EOF"\nE\\\nOF\n# body\nEOF\nprintf done ' 0
+_wtc1189_parse_check 'heredoc line ending in an escaped backslash does not continue' \
+    $'cat <<EOF\nbody\\\\\nEOF\nprintf done # note' \
+    $'cat <<EOF\nbody\\\\\nEOF\nprintf done ' 0
+_wtc1189_parse_check 'nested substitutions consume their own pending heredocs' \
+    $'printf "%s" "$(cat <<OUTER "$(cat <<INNER\n) # inner body\nINNER\n)"\n) # outer body\nOUTER\n)" # note' \
+    $'printf "%s" "$(cat <<OUTER "$(cat <<INNER\n) # inner body\nINNER\n)"\n) # outer body\nOUTER\n)" ' 0
+_wtc1189_parse_check 'arithmetic expansion preserves shifts and strips the trailing comment' \
+    'printf "%s" "$(( (8 << 1) >> 1 ))" # note' \
+    'printf "%s" "$(( (8 << 1) >> 1 ))" ' 0
+_wtc1189_parse_check 'nested shell groups do not require an arithmetic closer' \
+    '((echo ready); echo done) # note' '((echo ready); echo done) ' 0
+_wtc1189_parse_check 'unterminated command substitution signals ambiguity' \
+    'echo $(printf hi # "c"' 'echo $(printf hi # "c"' 1
+_wtc1189_parse_check 'unterminated parameter expansion signals ambiguity' \
+    'echo ${x # "c"' 'echo ${x # "c"' 1
+_wtc1189_parse_check 'unterminated heredoc signals ambiguity' \
+    $'cat <<EOF\n# body' $'cat <<EOF\n# body' 1
+_wtc1189_parse_check 'unclosed quote signals ambiguity' \
+    'echo "unclosed # text' 'echo "unclosed # text' 1
+
+read -r WTC1189_MAIN WTC1189_WT <<< "$(make_wt_confinement_repo)"
+WTC1189_MAIN_PHYS="$(cd "$WTC1189_MAIN" && pwd -P)"
+
+_wtc1189_guard_check() {
+    local desc="$1" cmd="$2" want="$3" want_tag="${4:-}" want_substr="${5:-}"
+    TOTAL=$((TOTAL + 1))
+    local logdir log out decision reason tag guard_rc=0
+    logdir=$(mktemp -d 2>/dev/null)
+    log="$logdir/decisions.log"
+    out=$(make_input "$cmd" "$WTC1189_WT" | \
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || guard_rc=$?
+    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+    tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
+    rm -rf "$logdir"
+    if [[ "$want" == "allow" ]]; then
+        if [[ "$guard_rc" -eq 0 && -z "$decision" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $desc"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: $desc (expected allow, got exit $guard_rc / $decision / tag '$tag' / $reason)"
+        fi
+        return 0
+    fi
+    local substr_phys="${want_substr/#$WTC1189_MAIN/$WTC1189_MAIN_PHYS}"
+    if [[ "$decision" == "deny" && "$tag" == "$want_tag" ]] && \
+       { [[ -z "$want_substr" ]] || [[ "$reason" == *"$want_substr"* ]] || [[ "$reason" == *"$substr_phys"* ]]; }; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $desc (expected deny/$want_tag naming '$want_substr', got '$decision'/'$tag'/$reason)"
+    fi
+}
+
+_wtc1189_guard_check '#1189: heredoc followed by primary-checkout write and trailing comment denies' \
+    $'cat <<EOF\nbody\nEOF\ncp /tmp/src.txt '"$WTC1189_MAIN/z"$' # "c"' \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: process substitution <( followed by primary-checkout write and trailing comment denies' \
+    "cat <(echo hi) && cp /tmp/src.txt $WTC1189_MAIN/z # \"c\"" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: process substitution >( followed by primary-checkout write and trailing comment denies' \
+    "echo hi >(cat) && cp /tmp/src.txt $WTC1189_MAIN/z # \"c\"" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: parameter expansion ${ followed by primary-checkout write and trailing comment denies' \
+    "echo \${x:-a} && cp /tmp/src.txt $WTC1189_MAIN/z # \"c\"" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: command substitution $( followed by primary-checkout write and trailing comment denies' \
+    "echo \$(id) && cp /tmp/src.txt $WTC1189_MAIN/z # \"c\"" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+
+_wtc1189_guard_check '#1189: confirmed in-worktree write with balanced syntax and trailing comment allows' \
+    "echo \${x:-a} && cp /tmp/src.txt $WTC1189_WT/z # \"c\"" allow
+_wtc1189_guard_check '#1189: ambiguous possible write denies with ambiguity diagnostic' \
+    "echo \$(printf hi && echo x > /tmp/out # \"c\"" \
+    deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
+_wtc1189_guard_check '#1189: read-only control with ambiguous syntax allows' \
+    'echo "unclosed # text' allow
+# Inject a scanner failure with harmless input. The retained text matches the
+# possible-write classifier even though it has no ordinary write-target trigger.
+cat > "$WTC1189_MAIN/comment-scan-error.bash" <<'EOF'
+awk() {
+    if [[ " ${FUNCNAME[*]} " == *" strip_shell_comments "* ]]; then return 2; fi
+    command awk "$@"
+}
+EOF
+BASH_ENV="$WTC1189_MAIN/comment-scan-error.bash" _wtc1189_guard_check \
+    '#1189: ambiguity independently enters write confinement' \
+    ': # chmod' deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
+BASH_ENV="$WTC1189_MAIN/comment-scan-error.bash" _wtc1189_guard_check \
+    '#1189: a resolved target takes precedence over scanner ambiguity' \
+    "touch $WTC1189_MAIN/z # note" deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
+_wtc1189_guard_check '#1189: quoted >( search text allows' \
+    'grep -F ">(" README.md # note' allow
+_wtc1189_guard_check '#1189: quoted <( search text allows' \
+    'grep -F "<(" README.md # note' allow
+_wtc1189_guard_check '#1189: write verb in a comment after a here-string allows' \
+    'cat <<< status # touch' allow
+_wtc1189_guard_check '#1189: write verb in here-string data allows' \
+    'cat <<< touch # note' allow
+_wtc1189_guard_check '#1189: a confirmed comment before ambiguous syntax is inert' \
+    $'cat README.md # touch\necho "unclosed' allow
+
+_wtc1189_read_only() {
+    local desc="$1" command="$2" comment="${3:-note}" following="${4:-}"
+    _wtc1189_parse_check "$desc" "$command# $comment$following" "$command$following" 0
+    _wtc1189_guard_check "#1189: $desc allows" "$command# $comment$following" allow
+}
+
+_wtc1189_read_only 'heredoc body apostrophe inside a quoted command substitution' \
+    $'printf \'%s\' "$(cat <<\'DOC\'\nIt\'s ready.\nDOC\n)" ' 'format for sed'
+_wtc1189_read_only 'arithmetic command with left and right shifts' \
+    '(( (8 << 1) >> 1 )) ' arithmetic
+_wtc1189_read_only 'continued terminator in an unquoted heredoc' \
+    $'cat <<EOF\ndata\nE\\\nOF\nprintf done ' 'format for sed'
+_wtc1189_read_only 'ANSI-C quoted heredoc delimiter' \
+    $'cat <<$\'EOF\'\n> a quotation\nEOF\nprintf done '
+_wtc1189_read_only 'literal opening brace in a parameter default' \
+    'printf '\''%s'\'' "${v:-{}" ' 'format for sed'
+_wtc1189_read_only 'comment immediately after a semicolon' \
+    'printf ready;' "editor's note for sed"
+_wtc1189_read_only 'separator after a completed conditional pattern' \
+    '[[ ready =~ ready|#tag ]];' "editor's note for sed"
+_wtc1189_read_only 'closing bracket in a comment after a conditional' \
+    '[[ -n ready ]];' "editor's note for sed [optional]"
+_wtc1189_read_only 'a later conditional has its own closing brackets' \
+    '[[ -n ready ]];' "editor's note for sed" $'\n[[ -n done ]]'
+_wtc1189_read_only 'unmatched opening bracket is a plain argument' \
+    'printf %s ready[;' "editor's note for sed"
+_wtc1189_read_only 'double bracket search argument is literal' \
+    'grep -F [[ README.md;' "author's note for sed"
+_wtc1189_read_only 'double bracket after a quoted separator is still an argument' \
+    'printf "%s;" [[ value;' "author's note for sed"
+_wtc1189_read_only 'conditional after a logical operator and a reserved word' \
+    'pwd && if [[ ready =~ ready|#tag ]]; then :; fi;' "author's note for sed"
+_wtc1189_read_only 'conditional in a function body' \
+    'function check { [[ ready =~ ready|#tag ]]; };' "author's note for sed"
+_wtc1189_parse_check 'a redirection operand cannot open a conditional' \
+    "printf ready >| [[ ;# author's note" "printf ready >| [[ ;" 0
+_wtc1189_read_only 'closing parentheses in a comment after an extended glob' \
+    'printf %s @(ready|@(done|#tag));' "editor's note for sed (optional)"
+_wtc1189_read_only 'closing subshell parenthesis starts a comment boundary' \
+    '(printf ready)' "editor's note for sed"
+_wtc1189_read_only 'comment immediately after a logical operator' \
+    'printf ready &&' "editor's note for sed" $'\nprintf done'
+_wtc1189_read_only 'comment immediately after a pipe' \
+    'printf ready |' "editor's note for sed" $'\ncat'
+_wtc1189_read_only 'continued blank before a comment' \
+    $'printf ready \\\n' "editor's note for sed"
+LC_ALL=C _wtc1189_read_only 'locale-quoted heredoc delimiter' \
+    $'cat <<$"DOC"\nready\nDOC\nprintf done ' "editor's note for sed"
+_wtc1189_read_only 'escaped apostrophe in an ANSI-C quoted argument' \
+    "printf '%s' \$'it\\'s ready' " 'format for sed'
+_wtc1189_read_only 'ANSI-C quoted argument inside command substitution' \
+    "printf '%s' \"\$(printf '%s' \$'it\\'s ready')\" " 'format for sed'
+
+_wtc1189_case=$'case x in x) printf \'%s\' "it\'s ready";; esac'
+_wtc1189_read_only 'case arm in a quoted command substitution' \
+    "printf '%s' \"\$($_wtc1189_case)\" " 'touch base'
+_wtc1189_read_only 'case arm in a nested substitution' \
+    "cat <(printf '%s' \"\$($_wtc1189_case)\") " 'touch base'
+_wtc1189_read_only 'nested cases with a parenthesized pattern and fallthrough' \
+    $'echo "$(case x in (x|y) case y in y) printf "it\'s ready";;& z) :;; esac;& *) :;; esac)" ' 'touch base'
+_wtc1189_read_only 'case and esac as ordinary command arguments' \
+    'echo "$(printf %s case esac)" ' 'touch base'
+_wtc1189_read_only 'case with a keyword as a pattern alternative and body comment' \
+    $'echo "$(case "$x" in x|esac) # ) in prose\nprintf "it\'s ready"; esac)" ' 'touch base'
+_wtc1189_cond_regex='[[ ready =~ ready|#tag ]] && printf ready'
+_wtc1189_cond_glob='[[ b == @(a|#tag|b) ]] && printf ready'
+_wtc1189_parse_check 'nested conditional regex keeps its hash alternative' \
+    "printf '%s' \"\$( $_wtc1189_cond_regex )\" # format for sed" "printf '%s' \"\$( $_wtc1189_cond_regex )\" " 0
+_wtc1189_parse_check 'nested conditional glob keeps its hash alternative' \
+    "printf '%s' \"\$( $_wtc1189_cond_glob )\" # format for sed" "printf '%s' \"\$( $_wtc1189_cond_glob )\" " 0
+_wtc1189_parse_check 'process-substituted conditional keeps its hash alternative' \
+    "cat <( $_wtc1189_cond_regex ) # format for sed" "cat <( $_wtc1189_cond_regex ) " 0
+_wtc1189_read_only 'nested conditional regex with a hash alternative' \
+    "printf '%s' \"\$( $_wtc1189_cond_regex )\" " 'format for sed'
+_wtc1189_read_only 'nested conditional glob with a hash alternative' \
+    "printf '%s' \"\$( $_wtc1189_cond_glob )\" " 'format for sed'
+_wtc1189_read_only 'process-substituted conditional with a hash alternative' \
+    "cat <( $_wtc1189_cond_regex ) " 'format for sed'
+_wtc1189_read_only 'case starts a function body inside a command substitution' \
+    "printf '%s' \"\$(f() { $_wtc1189_case; }; f)\" " 'format for sed'
+_wtc1189_read_only 'conditional starts a function body inside a command substitution' \
+    "printf '%s' \"\$(f() { $_wtc1189_cond_regex; }; f)\" " 'format for sed'
+_wtc1189_read_only 'conditional starts a function body inside an input process substitution' \
+    "cat <(f ( ) { $_wtc1189_cond_regex; }; f) " 'format for sed'
+_wtc1189_read_only 'conditional starts a function body inside an output process substitution' \
+    "printf '%s' >(function f() { $_wtc1189_cond_glob; }; f) " 'format for sed'
+_wtc1189_parse_check 'empty extended glob does not introduce a case command' \
+    'echo "$(printf %s @() case esac)" # note' 'echo "$(printf %s @() case esac)" ' 0
+_wtc1189_parse_check 'comment after a nested conditional closes is still a comment' \
+    'echo "$( [[ a == a ]] # ) note
+printf x)" # outer' 'echo "$( [[ a == a ]] # ) note
+printf x)" ' 0
+_wtc1189_parse_check 'unterminated case stays ambiguous' \
+    'echo "$(case x in x) printf ready)" # note' 'echo "$(case x in x) printf ready)" # note' 1
+
+_wtc1189_hex_header="cat <<\$'E\\x4fF'"
+_wtc1189_read_only 'write verb in a header comment after a hex-escaped delimiter' \
+    "$_wtc1189_hex_header " 'touch base' $'\nready\nEOF'
+_wtc1189_quoted_body="$_wtc1189_hex_header"$'\n# Use sed for this example\nEOF'
+_wtc1189_parse_check 'hex-escaped delimiter preserves quoted body bytes' \
+    "$_wtc1189_quoted_body" "$_wtc1189_quoted_body" 0
+_wtc1189_guard_check '#1189: write verb in a quoted heredoc body allows' "$_wtc1189_quoted_body" allow
+_wtc1189_parse_check 'hex-escaped delimiter still requires its exact terminator' \
+    "$_wtc1189_hex_header"$' # note\nready\nEO' "$_wtc1189_hex_header"$' \nready\nEO' 1
+_wtc1189_read_only 'octal escape and escaped quote in a delimiter fragment' \
+    $'cat <<E$\'\\117\\\'\'F\nready\nEO\'F\nprintf done ' 'touch base'
+
+_wtc1189_escaped_heredoc() {
+    local kind="$1" header="$2" terminator="$3"
+    _wtc1189_read_only "$kind delimiter with a write verb in the header comment" \
+        "$header" 'format for sed' $'\nready\n'"$terminator"
+    _wtc1189_read_only "$kind delimiter with a write verb in the quoted body" \
+        "$header" note $'\nUse sed for formatting\n'"$terminator"
+    _wtc1189_guard_check "#1189: unresolved write after $kind delimiter denies" \
+        "$header"$'# note\nready\n'"$terminator"$'\ntouch "unclosed' \
+        deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
+}
+_wtc1189_escaped_heredoc NUL "cat <<\$'EOF\\0' " EOF
+# Bash 3.2 keeps the Unicode escape literally. Use the shell's own terminator.
+_wtc1189_escaped_heredoc Unicode "cat <<\$'E\\u004fF' " $'E\u004fF'
+# Compare the source spelling in the header with the actual terminator bytes.
+for _wtc1189_escape in '\q' '\x' '\u' '\U'; do
+    _wtc1189_escaped_heredoc "literal $_wtc1189_escape" \
+        "cat <<\$'END$_wtc1189_escape' " "END$_wtc1189_escape"
+done
+_wtc1189_escaped_heredoc 'control Z' "cat <<\$'END\\cZ' " $'END\032'
+_wtc1189_escaped_heredoc 'control NUL' "cat <<\$'END\\c@ignored' " END
+_wtc1189_escaped_heredoc 'control question mark' "cat <<\$'END\\c?' " $'END\c?'
+_wtc1189_escaped_heredoc 'trailing control prefix' "cat <<\$'END\\c' " $'END\c'
+_wtc1189_escaped_heredoc 'control backslash' "cat <<\$'END\\c\\\\t' " $'END\c\\t'
+_wtc1189_escaped_heredoc 'braced hex' "cat <<\$'END\\x{12345a}' " ENDZ
+_wtc1189_read_only 'a NUL truncates only its quoted delimiter fragment' \
+    "cat <<E\$'\\x00ignored'OF " 'format for sed' $'\nready\nEOF'
+_wtc1189_read_only 'a NUL can produce an empty quoted delimiter' \
+    "cat <<\$'\\000' " 'format for sed' $'\nready\n\nprintf done'
+_wtc1189_read_only 'long Unicode escape in a quoted delimiter' \
+    "cat <<\$'\\U0001f642' " 'format for sed' $'\nready\n\U0001f642'
+
+# A missing terminator keeps the heredoc and unfinished pipelines on the
+# ambiguity path even after valid escaped delimiters can be resolved.
+_wtc1189_ambiguous_heredoc=$'cat <<EOF\n# note\nready'
+_wtc1189_guard_check '#1189: a completed read-only search before an ambiguous heredoc allows' \
+    "grep -F sed README.md; $_wtc1189_ambiguous_heredoc" allow
+_wtc1189_guard_check '#1189: a completed worktree write before an ambiguous heredoc allows' \
+    "touch $WTC1189_WT/scratch.txt; $_wtc1189_ambiguous_heredoc" allow
+_wtc1189_guard_check '#1189: a completed primary-checkout write still names its destination' \
+    "touch $WTC1189_MAIN/scratch.txt; $_wtc1189_ambiguous_heredoc" \
+    deny 'worktree-write-confinement' "$WTC1189_MAIN/scratch.txt"
+_wtc1189_guard_check '#1189: a resolved worktree write cannot clear an ambiguous possible write' \
+    "touch $WTC1189_WT/scratch.txt; echo \$(printf hi && echo x > /tmp/out # note" \
+    deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
+
+for _wtc1189_text in ready '>' sed; do
+    _wtc1189_command="printf '%s' '$_wtc1189_text'; $_wtc1189_ambiguous_heredoc"
+    _wtc1189_parse_check "unresolved heredoc delimiter after literal [$_wtc1189_text]" \
+        "$_wtc1189_command" "$_wtc1189_command" 1
+    _wtc1189_guard_check "#1189: literal [$_wtc1189_text] before ambiguous heredoc allows" \
+        "$_wtc1189_command" allow
+    _wtc1189_guard_check "#1189: literal [$_wtc1189_text] in a later command allows" \
+        "pwd; $_wtc1189_command" allow
+done
+
+_wtc1189_guard_check '#1189: literal printer between logical operators allows' \
+    "pwd && printf '%s' 'sed' || $_wtc1189_ambiguous_heredoc" allow
+
+for _wtc1189_prefix in "printf '%s' 'révision >';" "pwd; printf %s 'sed'; cat README.md; echo '>';" \
+    'printf -v label "%s" ready;' 'printf "%n" label;' 'printf "%s" "$label";' \
+    'pwd; printf "%s" "sed" | cat;' '(grep -F sed README.md);'; do
+    _wtc1189_command="$_wtc1189_prefix $_wtc1189_ambiguous_heredoc"
+    _wtc1189_ok=0
+    prepare_comment_scan "$_wtc1189_command"
+    [[ "$COMMAND_NO_COMMENT" == "$_wtc1189_command" &&
+       "$COMMAND_COMMENT_WRITE_SCAN" == " $_wtc1189_ambiguous_heredoc" ]] || _wtc1189_ok=1
+    gi_assert "#1189 caller: destination checks keep the completed prefix $_wtc1189_prefix" "$_wtc1189_ok"
+done
+
+# These commands have no confirmed list boundary before the ambiguity.
+for _wtc1189_command in "printf '%s' sed | $_wtc1189_ambiguous_heredoc" \
+    $'printf %s sed |& # pipe comment\n'"$_wtc1189_ambiguous_heredoc" \
+    $'cat <<DOC |\nbody\nDOC\n'"$_wtc1189_ambiguous_heredoc" \
+    $'cat <<DOC\n# unterminated body' "(pwd; $_wtc1189_ambiguous_heredoc"; do
+    _wtc1189_ok=0
+    prepare_comment_scan "$_wtc1189_command"
+    [[ "$COMMAND_COMMENT_AMBIGUOUS" == 1 &&
+       "$COMMAND_COMMENT_WRITE_SCAN" == "$COMMAND_NO_COMMENT" ]] || _wtc1189_ok=1
+    gi_assert '#1189 caller: keeps the complete pipeline, group or pending heredoc when ambiguous' "$_wtc1189_ok"
+done
+
+git -C "$WTC1189_MAIN" worktree remove --force "$WTC1189_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1189_MAIN" && "$WTC1189_MAIN" != "/" && -d "$WTC1189_MAIN" ]]; then
+    rm -rf "$WTC1189_MAIN"
+fi
+echo ""
+
 # ---------------------------------------------------------------------------
 # repo#1175: standalone awk fragments in the guard stay apostrophe-free.
 #
@@ -12832,6 +14047,143 @@ gi_assert "#1175 scanner: an unclosed final fragment is reported at end of file"
     "$_ap_ok" "rc=$_ap_rc out=[$_ap_out]"
 
 rm -rf "$_AP_DIR"
+echo ""
+
+# =========================================================================
+echo -e "${YELLOW}--- #1304: an escaped quote inside \$'...' does not close the ANSI-C span ---${NC}"
+# =========================================================================
+#
+# In `$'...'` bash reads `\'` as a literal apostrophe: only an UNESCAPED quote
+# closes the span. A reader that closed at the escaped quote took the span's
+# real delimiter for the OPENER of a new one that never closed, so everything
+# after the word was inert quoted data and a `cp` into the main checkout from a
+# worktree was allowed. Three readers did it and each is pinned below:
+#   - mask_ws()/mask_gt()/mask_lt() (lexer rows),
+#   - qsplit() (lexer rows; it lost segments when a later quote existed),
+#   - strip_datasink_literals(), which redacts echo/printf data and turned the
+#     backslash of `\'` into an `X` (the printf/echo policy rows).
+# Operands are neutral placeholders that are only parsed, never executed.
+_q1304="'"
+_src1304() { sed -n "/^$1='/,/^'\$/p" "$GUARD" | sed '1d;$d'; }
+_LIB1304="$(_src1304 _ESCAPE_AWK)
+$(_src1304 _HASLIVESUBST_AWK)
+$(_src1304 _QSPLIT_AWK)
+$(_src1304 _MASKWS_AWK)
+$(_src1304 _MASKGT_AWK)
+$(_src1304 _MASKLT_AWK)"
+_lex1304() { # description, function, input, expected (masks shown as _ G L)
+    local actual status=0
+    actual=$(printf '%s' "$3" | awk "$_LIB1304"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", '"$2"'(buf) }' | tr '\002\001\004' '_GL') || status=$?
+    [[ "$actual" == "$4" ]] || status=1
+    gi_assert "#1304 lexer: $1" "$status" "Input [$3] expected [$4], got [$actual]"
+}
+
+# The word under test spells $'a\' b': the span holds an escaped quote and one
+# operator character. The tail after the real delimiter is OUTSIDE the span.
+_lex1304 "mask_ws: a space after the escaped quote is still inside the span, the tail space is not" \
+    mask_ws "\$${_q1304}a\\${_q1304} b${_q1304} c" "\$${_q1304}a\\${_q1304}_b${_q1304} c"
+_lex1304 "mask_gt: a '>' after the escaped quote is quoted data, the tail '>' is live" \
+    mask_gt "\$${_q1304}a\\${_q1304}>b${_q1304} > f" "\$${_q1304}a\\${_q1304}Gb${_q1304} > f"
+_lex1304 "mask_lt: a '<' after the escaped quote is quoted data, the tail '<' is live" \
+    mask_lt "\$${_q1304}a\\${_q1304}<b${_q1304} < f" "\$${_q1304}a\\${_q1304}Lb${_q1304} < f"
+# Controls: the three spellings the issue names keep their treatment.
+_lex1304 "control: no escape (\$'a>b') masks inside and not after" \
+    mask_gt "\$${_q1304}a>b${_q1304} > f" "\$${_q1304}aGb${_q1304} > f"
+_lex1304 "control: escaped backslash (\$'a\\\\') closes at its own quote" \
+    mask_gt "\$${_q1304}a\\\\${_q1304} > f" "\$${_q1304}a\\\\${_q1304} > f"
+_lex1304 "control: plain '...' keeps the next-quote rule" \
+    mask_gt "${_q1304}its>${_q1304} > f" "${_q1304}itsG${_q1304} > f"
+_lex1304 "control: plain 'a\\' still closes at the backslash-quote (no escapes in '...')" \
+    mask_gt "${_q1304}a\\${_q1304}>b${_q1304} > f" "${_q1304}a\\${_q1304}>b${_q1304} G f"
+# Only a FREE dollar opens the span (#1224): `$$` is the PID, `\$` is literal.
+_lex1304 "control: a PID dollar before the quote does not open an ANSI-C span" \
+    mask_gt "\$\$${_q1304}a\\${_q1304}>b${_q1304} > f" "\$\$${_q1304}a\\${_q1304}>b${_q1304} G f"
+_lex1304 "control: an escaped dollar before the quote does not open an ANSI-C span" \
+    mask_gt "\\\$${_q1304}a\\${_q1304}>b${_q1304} > f" "\\\$${_q1304}a\\${_q1304}>b${_q1304} G f"
+_lex1304 "control: an escaped dollar then a free one opens the span" \
+    mask_gt "\\\$\$${_q1304}a\\${_q1304}>b${_q1304} > f" "\\\$\$${_q1304}a\\${_q1304}Gb${_q1304} > f"
+
+# qsplit(): a LATER quote used to pair with the real delimiter and swallow the
+# separators between them as inert text.
+_lex1304 "qsplit: the separator after \$'it\\'s' stays live when a later quote exists" \
+    qsplit "printf \$${_q1304}it\\${_q1304}s${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}" \
+    "printf \$${_q1304}it\\${_q1304}s${_q1304} "$'\n'" cp a b "$'\n'" echo ${_q1304}z${_q1304}"
+_lex1304 "qsplit: control without an escape segments the same way" \
+    qsplit "printf \$${_q1304}its${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}" \
+    "printf \$${_q1304}its${_q1304} "$'\n'" cp a b "$'\n'" echo ${_q1304}z${_q1304}"
+_lex1304 "qsplit: control with a PID dollar keeps the plain-quote reading (cp stays quoted)" \
+    qsplit "printf \$\$${_q1304}a\\${_q1304}b${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}" \
+    "printf \$\$${_q1304}a\\${_q1304}b${_q1304} ; cp a b ; echo ${_q1304}z${_q1304}"
+
+_q1304_cont=$'\\\n'
+_q1304_pid_tail="${_q1304}a\\${_q1304}"
+_q1304_pid_next="printf ${_q1304}done${_q1304}"
+_q1304_pid_split="printf \$\$$_q1304_pid_tail "$'\n'" $_q1304_pid_next"
+_lex1304 "qsplit: adjacent PID dollars leave the following separator live" \
+    qsplit "printf \$\$$_q1304_pid_tail ; $_q1304_pid_next" "$_q1304_pid_split"
+_lex1304 "qsplit: continued PID dollars leave the following separator live" \
+    qsplit "printf \$${_q1304_cont}\$$_q1304_pid_tail ; $_q1304_pid_next" "$_q1304_pid_split"
+_lex1304 "qsplit: consecutive continuations still join the PID dollars" \
+    qsplit "printf \$${_q1304_cont}${_q1304_cont}\$$_q1304_pid_tail ; $_q1304_pid_next" "$_q1304_pid_split"
+_lex1304 "mask_ws: a continuation between a free dollar and quote still opens an ANSI-C span" \
+    mask_ws "\$${_q1304_cont}${_q1304}a\\${_q1304} b${_q1304} c" \
+    "\$${_q1304_cont}${_q1304}a\\${_q1304}_b${_q1304} c"
+_lex1304 "mask_ws: an escaped backslash does not join the two dollars" \
+    mask_ws "\$\\${_q1304_cont}\$${_q1304}a\\${_q1304} b${_q1304} c" \
+    "\$\\${_q1304_cont}\$${_q1304}a\\${_q1304}_b${_q1304} c"
+
+# Policy rows: from a managed worktree, a copy into the main checkout after such
+# a word is denied for each separator and for echo/printf (data-sink redaction)
+# and non-sink (ls) first commands alike; an unprotected destination allows.
+read -r WTC1304_MAIN WTC1304_WT <<< "$(make_wt_confinement_repo)"
+_w1304_word="\$${_q1304}it\\${_q1304}s${_q1304}"
+for _w1304_first in printf echo ls; do
+    for _w1304_sep in $'\n' ' ; ' ' && '; do
+        case "$_w1304_sep" in $'\n') _w1304_name='newline' ;; ' ; ') _w1304_name=';' ;; *) _w1304_name='&&' ;; esac
+        assert_deny_tag_target "#1304: '$_w1304_first' \$'it\\'s' then '$_w1304_name' then cp into main denies" \
+            "$_w1304_first $_w1304_word$_w1304_sep""cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+            "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+    done
+done
+assert_deny_tag_target "#1304: two escaped quotes (\$'a\\'b\\'c') before the cp still deny" \
+    "printf \$${_q1304}a\\${_q1304}b\\${_q1304}c${_q1304}"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_deny_tag_target "#1304: an intervening command does not restore the deny" \
+    "printf $_w1304_word"$'\n'"echo mid"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_deny_tag_target "#1304: a redirect after the word denies" \
+    "ls $_w1304_word"$'\n'"echo hi > $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_allow "#1304: an unprotected destination after the word allows" \
+    "printf $_w1304_word ; cp /tmp/src.txt /tmp/loom-1304-ok.txt" "$WTC1304_WT"
+assert_allow "#1304: an in-worktree destination after the word allows" \
+    "printf $_w1304_word ; cp /tmp/src.txt $WTC1304_WT/ok.sh" "$WTC1304_WT"
+# Controls keep their verdict (the three spellings from the issue).
+assert_deny_tag_target "#1304 control: \$'its' (no escape) then cp into main denies" \
+    "printf \$${_q1304}its${_q1304}"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_deny_tag_target "#1304 control: \$'a\\\\' (escaped backslash) then cp into main denies" \
+    "printf \$${_q1304}a\\\\${_q1304}"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_deny_tag_target "#1304 control: plain 'its' then cp into main denies" \
+    "printf ${_q1304}its${_q1304}"$'\n'"cp /tmp/src.txt $WTC1304_MAIN/evil.sh" "$WTC1304_WT" \
+    "worktree-write-confinement" "$WTC1304_MAIN/evil.sh"
+assert_allow "#1304 control: an escaped-quote word that is itself the data stays allowed" \
+    "printf $_w1304_word" "$WTC1304_WT"
+# A printed $'...' word holding a separator and a literal $(demo) is data:
+# qsplit() consumes the whole span when no marker is supplied.
+_w1304_doc="\$${_q1304}Example; sh prints it\\${_q1304}s \$(demo)${_q1304}"
+_lex1304 "qsplit: a separator and literal \$(demo) inside \$'..' stay inert without a marker" \
+    qsplit "printf $_w1304_doc" "printf $_w1304_doc"
+assert_allow "#1304: printf of an \$'..' word with a separator and \$(demo) is allowed" \
+    "printf '%s\\n' 'DROP TABLE' $_w1304_doc" "$WTC1304_WT"
+
+git -C "$WTC1304_MAIN" worktree remove --force "$WTC1304_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1304_MAIN" && "$WTC1304_MAIN" != "/" && -d "$WTC1304_MAIN" ]]; then
+    rm -rf "$WTC1304_MAIN"
+fi
 echo ""
 
 }

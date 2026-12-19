@@ -11,8 +11,68 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-19
+
+- **PR #1312**: fix: keep installed layout_version on resync layout mismatch (#1306)
+- **Issue #1306** (closed): A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again
+
+### 2026-12-18
+
+- **PR #1386**: fix(guard): keep the comment body tag literal for Loom's dispatcher
+- **Issue #1384** (closed): Restore Loom dispatcher selection of the Repo Skills guard
+- **PR #1369**: docs(guard): move redirect comments beside the code they describe
+- **Issue #1343** (closed): guard: four repo#1241 notes in extract_write_targets() describe code ~1500 lines away, and the merge that updated the branch dropped the line explaining their placement
+
+### 2026-12-17
+
+- **PR #1382**: docs: explain guard installation and Loom dispatcher selection
+- **Issue #1381** (closed): SKILL.md still claims the guard hook is wired after install.sh defers (and names two probes, not four)
+- **PR #1380**: fix(release): push release branch and tag atomically in Phase 6
+- **Issue #1379** (closed): release: Phase 6 masks a rejected branch push when the tag push succeeds
+
+### 2026-12-16
+
+- **PR #1374**: docs: restore canonical forge titles in six WORK_LOG records
+- **Issue #1373** (closed): Restore canonical titles in six WORK_LOG records
+- **PR #1364**: fix: spell the pin-list file names the same way in every diagnostic
+- **Issue #1289** (closed): Pin-list diagnostics join with a space in install.sh/uninstall.sh but ", " in resync-installed.sh, whose comment claims one shared wording source
+- **PR #1335**: fix(guard): close assignment, array, and brace write-scan gaps
+- **Issue #1034** (closed): guard: three allow shapes on the bash guard (glued redirect on an assignment word, array assignment prefix, brace in operand position) (worktree confinement)
+- **PR #1348**: fix: refuse resync when Claude metadata is unreadable or invalid
+- **Issue #1345** (closed): Resync widens a filtered install when the Claude metadata cannot be read
+- **PR #1310**: fix: escaped quote inside ANSI-C quoting no longer leaves the guard's quote state open
+- **Issue #1304** (closed): guard: an escaped quote inside $'…' leaves the quote state open, so every later write idiom is invisible (worktree confinement)
+- **PR #1290**: fix(guard): judge write-idiom operands after a >& / <& / &> redirect (#1241)
+- **Issue #1241** (closed): [title redacted]
+
+### 2026-12-14
+
+- **Issue #1125** (closed): Guard handling of spaces in braced parameter expansions (closed as not planned)
+- **PR #1202**: fix: name the real pin-list file in install and uninstall diagnostics
+- **Issue #1150** (closed): Pin-list diagnostics name .claude/skills/repo/resync-ignore even when the pin came from .repo/resync-ignore
+
+### 2026-12-13
+
+- **Issue #1352** (closed): Claude-runtime steps do nothing here: .claude/commands/loom is gitignored and missing on most hosts
+- **PR #1353**: fix: track .claude/commands/loom so Claude-runtime Loom steps can run here
+- **Issue #1359** (closed): Scratch allocation still unchecked in 30 further shell test suites
+- **PR #1360**: test: share checked scratch allocator across 33 shell test suites
+- **Issue #1355** (closed): Stop shell lint suites before cleanup when scratch allocation fails
+- **PR #1358**: test: check mktemp allocation before trap in shell test suites
+- **PR #1346**: fix(guard): strip outer trailing comments after nested syntax and fail closed on ambiguity
+- **Issue #1189** (closed): guard: enforce worktree confinement when trailing comment parsing is ambiguous
+- **Issue #911** (closed): Vendored guard copies still resolve the main-checkout root through a CDPATH-sensitive cd (re-vendor after #907)
+- **Issue #1325** (closed): Port checkout-root resolution fix into the pinned Loom guard
+- **PR #1344**: fix: clear CDPATH in pinned generic guard root lookups
+- **Issue #1349** (closed): followups & update-tools: fall back to Loom's tracked loom_source_remote URL when .loom/loom-source-path is stale
+- **PR #1351**: fix: resolve Loom's GitHub remote when its local clone is missing
+
 ### 2026-12-12
 
+- **Issue #1251** (closed): guard: Bash 3.2 heredoc masking at a command-substitution boundary
+- **Issue #985** (closed): guard: force-op scan does not see git inside compound commands (case arms, loops, subshells, function bodies, command substitutions)
+- **Issue #1324** (closed): Refresh generated .loom surfaces from Loom v0.20.108
+- **PR #1329**: chore: refresh generated .loom surfaces from Loom v0.20.108
 - **PR #1322**: fix(guard): track relative writes by shell execution directory
 - **PR #1338**: test: clear CDPATH in BASH_SOURCE lookups and widen dirname lint
 - **Issue #1302** (closed): Fix CDPATH-sensitive BASH_SOURCE lookups in the shell test runner and suites
@@ -474,75 +534,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #678** (closed): audit/gitignore: 'tracked files match an ignore rule' advice recommends dropping rules that only hide new untracked files
 - **PR #686**: docs(update-tools): use Loom's recognized resync commit subject for Loom updates
 - **Issue #683** (closed): update-tools: the Loom commit subject it prescribes isn't recognized by Loom's resync guard, so later resyncs block pristine files
-
-### 2026-10-19
-- **PR #690**: fix(guard): inert git-search and jq string args no longer trip DELETE-without-WHERE (#688)
-- **PR #682**: docs: add remote-exec provenance requirement/owner/gap map
-- **Issue #688** (closed): Guard: DELETE-without-WHERE scan denies inert git-search and jq string arguments
-
-### 2026-10-18
-- **PR #687**: chore(loom): resync vendored Loom to v0.19.1180
-
-### 2026-10-16
-- **PR #667**: fix(install): rewrite a symlinked CLAUDE.md through the link, not over it
-
-### 2026-10-15
-- **PR #671**: feat: tag and release each VERSION bump on main, record tag in install metadata
-- **Issue #669** (closed): VERSION has moved to 0.24.x but there are no tags or releases since v0.16.1
-- **PR #665**: repo-remote: REPO_REMOTE_NAME overrides the box name
-- **Issue #664** (closed): repo-remote: allow overriding the box NAME (REPO_REMOTE_NAME / --name) so one checkout can drive a second dedicated box (e.g. a fit box separate from the build/test box)
-
-### 2026-10-14
-- **PR #662**: chore: bump version to 0.24.0 for Dependabot default flip (#654)
-- **PR #661**: docs: Dependabot-first commands and docs flip (#656)
-- **PR #660**: feat(org-policy): Renovate only behind explicit opt-in (#655)
-- **Issue #656** (closed): Dependabot default 4/5: commands and docs flip to Dependabot-first (#638)
-- **Issue #655** (closed): Dependabot default 3/5: repo-org-policy.py stops publishing Renovate by default (#638)
-- **Issue #654** (closed): Dependabot default 5/5: VERSION bump for provider default flip (#638)
-- **Issue #636** (closed): /repo:deps: Renovate setup must end active — detect Mend Silent mode (no Dependency Dashboard) and request mode=full
-- **Issue #622** (closed): Finish Dependabot→Renovate migration: disable Dependabot PR generation
-- **PR #658**: Dependabot default 2/5: Dependabot validator + CI job (#638)
-- **PR #657**: Dependabot default 1/5: policy model (provider=dependabot, cooldown) (#638)
-- **Issue #653** (closed): Dependabot default 2/5: Dependabot validator + CI job (#638)
-- **Issue #652** (closed): Dependabot default 1/5: policy model (provider=dependabot, cooldown) (#638)
-
-### 2026-10-13
-- **Issue #140** (closed): README: embed the fleet burndown chart (one line)
-- **PR #651**: fix(guard): anchor scratch-clone exemption family on CLAUDE_PROJECT_DIR (#635)
-- **PR #650**: Dependabot: render dependabot.yml from the org policy
-- **PR #648**: Remove Renovate config: Dependabot takes over
-- **PR #647**: Dependabot: render dependabot.yml from the org policy
-- **PR #646**: policy: the rjwalters account moves to Dependabot
-- **PR #645**: fix(guard): qualified and +refspec force pushes to the protected branch (#634)
-- **PR #644**: fix(org-policy): no Renovate App line after a dependabot apply (2AMLogic/2am#4351)
-- **PR #643**: fix(guard): look through command/env/nohup wrappers for force ops (#633)
-- **PR #642**: feat(org-policy): provider dependabot (2AMLogic/2am#4351)
-- **PR #641**: feat(repo-remote): stable name, alias cleanup on terminate, prune (#628)
-- **PR #640**: fix(guard): judge force-op reset by the --work-tree it rewrites (#632)
-- **PR #639**: fix(guard): treat zsh directory-stack cd (+N/-N, ~+/~-) as unknown cwd (#626)
-- **PR #631**: fix(guard): cd to a missing directory leaves the cwd unknown (#625)
-- **PR #630**: repo-remote: require a per-user GitHub App token (device flow) for attach (#627)
-- **PR #615**: guard: decode quoted force-op words and model --git-dir/--work-tree (#612)
-- **Issue #635** (closed): guard: the scratch-clone exemption allows a force op aimed at the main checkout from an unrelated clone
-- **Issue #634** (closed): guard: qualified or +refspec force pushes to the protected branch (HEAD:refs/heads/<branch>) are not recognized
-- **Issue #633** (closed): guard: force ops behind command/env/nohup wrappers (command git reset --hard) are not parsed
-- **Issue #632** (closed): guard: git --work-tree <main> from a worktree rewrites the protected checkout and is allowed
-- **Issue #628** (closed): repo-remote: make it reliable & declarative — GC stale ssh-config aliases, consistent host naming, additive SG, sourced creds
-- **Issue #627** (closed): repo:remote: require a per-user GitHub App user access token (device flow) for VM sessions
-- **Issue #626** (closed): guard: zsh cd +N / -N (directory stack) and pushd/popd are misread as relative paths
-- **Issue #625** (closed): guard: a ;-chained write after a cd to a missing directory lands in the protected checkout
-- **Issue #612** (closed): guard: quoted git subcommand/flags and --git-dir/--work-tree hide force ops from parse_force_ops
-- **PR #611**: guard: cwd trackers see a cd behind a leading redirection and cd options (#604)
-- **Issue #604** (closed): guard: cwd trackers miss a cd behind a leading redirection (>/dev/null cd X) and cd options (cd -P/-- X)
-
-### 2026-10-12
-- **PR #621**: chore(deps): adopt Renovate via the rjwalters/.github preset
-- **PR #620**: fix(repo-remote): per-caller SSH ingress marker so one host can't revoke another's rule (loom#11616)
-- **PR #560**: feat(install): persisted --no-guard opt-out for destructive guard hook
-- **Issue #557** (closed): install.sh: per-repo opt-out so a reinstall does not re-wire the guard-destructive PreToolUse hook
-- **PR #624**: org-policy check-app: report Renovate on personal accounts from activity evidence
-- **Issue #623** (closed): org-policy check-app: report Renovate installation from behavioral evidence on personal accounts instead of a bare UNKNOWN
-- **Issue #579** (closed): Guard: upstream Loom's vendored-only guard functions so Loom can re-vendor in full and pick up the tmpfs refusal
-- **PR #618**: repo-remote: opt-in AWS Spot launch via REPO_REMOTE_MARKET (#616)
-- **Issue #616** (closed): repo-remote: optional Spot launch (one-time, terminate on interruption/shutdown)
 

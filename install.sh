@@ -1074,7 +1074,7 @@ link_mode() {
   # Refuse, naming every pin and the file it came from.
   if resync_ignore_active; then
     error "this consumer declares repo-owned pins, and a linked directory has no place to hold one: a pin is a fork of a shipped file, and under a link the file lives in the shared version tree. Move the customization to a runtime extension point (.repo/config.json for the guard, .repo/scrub.toml for /repo:scrub, .repo/release-policy.md for /repo:release), delete the pin entries, and re-run — or keep copy mode.
-  Pins, from $(resync_ignore_pin_lists "$TARGET" | tr '\n' ' '):
+  Pins, from $(resync_ignore_pin_lists_txt "$TARGET"):
 $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
   fi
 
@@ -1540,7 +1540,7 @@ if [[ "$DRY_RUN" == true ]]; then
     while IFS=$'\t' read -r _v _p; do echo "  $TARGET/$_p"; done <<<"$_dry_run_retired"
   fi
   if resync_ignore_active; then
-    echo "Pinned as repo-owned in $RESYNC_IGNORE_REL — NOT written (C10):"
+    echo "Pinned as repo-owned in $(resync_ignore_pin_lists_txt "$TARGET") — NOT written (C10):"
     while IFS= read -r _dry_run_pin; do
       [[ -n "$_dry_run_pin" ]] && echo "  $_dry_run_pin"
     done < <(printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})
@@ -1621,7 +1621,7 @@ install_file() {  # <source-abs> <dest-abs> <label>
       info "Pinned (repo-owned, left alone): $rel"
     else
       warning "Pinned (repo-owned) but absent: $rel — nothing provides this file now;"
-      warning "remove the entry from $RESYNC_IGNORE_REL if you want the shipped copy back."
+      warning "remove the entry from $(resync_ignore_pin_lists_txt "$TARGET") if you want the shipped copy back."
     fi
     return 0
   fi

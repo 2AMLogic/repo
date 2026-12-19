@@ -50,14 +50,17 @@ no C6 `.install-local.json` sidecar, so never fire a false `repo#96`
   equals the GitHub owner). Full detail: `/repo:update-tools` step 1.
 - **Loom** (`.loom/`): conforms to C6's ladder, but its sidecar is the
   plain-text `.loom/loom-source-path` (a single path, not JSON) — check that
-  file instead of `.install-local.json`.
+  file instead of `.install-local.json`. When no usable source clone is found,
+  use the verified `loom_source_remote` in `.loom/install-metadata.json` per
+  `/repo:update-tools` step 1.
 - **Key name variants**: `install-metadata.json` key names vary (`version` vs
   `loom_version` / `anvil_version` / `kct_version`). Neither tracked metadata
-  nor the sidecar stores an `owner/repo` slug directly for Loom/Anvil — it is
-  always derived from `<source>`'s `origin` remote.
+  nor the sidecar stores an `owner/repo` slug directly for Loom/Anvil. Derive it
+  from `<source>`'s `origin` remote, or Loom's verified metadata remote when
+  local lookup fails.
 - **repo#96 signature**: when `install-metadata.json` exists without a sidecar
   or legacy inline fields (and is not an `.agents/skills/<tool>/` C5 mirror),
-  still mark UNKNOWN and append C6's distinct `"sidecar missing but
+  keep any target resolved by the rules above and append C6's distinct `"sidecar missing but
   install-metadata.json present — …"` suggestion rather than treating it like a
   fresh clone.
 

@@ -73,6 +73,22 @@ details in `update-tools-reference.md`):
   (never report as missing source repo).
 - **Loom** (`.loom/`): sidecar is plain-text `.loom/loom-source-path` (treat
   its presence as a resolved sidecar for step 3's `sidecar missing` check).
+  Look for a local clone in C6 order: read the single path in
+  `.loom/loom-source-path`, then try the legacy inline source, then the primary
+  checkout's `.loom/loom-source-path` in a linked worktree. Skip missing paths
+  and use the first usable clone for step 2. Keep track of any sidecar whose
+  recorded directory is missing for the report in step 3.
+
+  If these lookups yield no clone, read `loom_source_remote` from the tracked
+  `.loom/install-metadata.json`. Parse the GitHub remote (for example,
+  `https://github.com/<owner>/<repo>.git` or `git@github.com:<owner>/<repo>`).
+  Require the host to be `github.com` and the path to be a valid `owner/repo`
+  after stripping an optional trailing `.git`. Verify the
+  candidate with `gh api repos/<owner>/<repo> --jq .full_name`. Use the
+  returned `owner/repo` for step 2's GitHub version-file lookup and for
+  `/repo:followups` routing. If the field is absent, the URL is invalid or
+  non-GitHub, or verification fails to return a valid slug, leave the target
+  `UNKNOWN`. Commit drift stays unknown without a clone.
 - **squad** (`.claude/skills/squad/`): conforms to C5/C6, but its sidecar
   `source` points to `<SQUAD_HOME>/current` (no git remote). Apply the
   **release-path rule** when `source` has no git remote **and** metadata names
@@ -143,7 +159,11 @@ Resolve non-dev status from all three dimensions in precedence order:
 - **`source repo missing` vs `sidecar missing`:** keep distinct. Report
   `sidecar missing` for Loom only when `.loom/loom-source-path` is also absent,
   and never on an `.agents/skills/<tool>/` C5 mirror alone when no `.claude/`
-  sidecar is expected.
+  sidecar is expected. For Loom, report `source repo missing` for a stale
+  `.loom/loom-source-path` and tell the user to refresh it with the current
+  clone path. Include the applicable diagnostic alongside the version result
+  even when the GitHub lookup succeeds. On the metadata fallback, include
+  `commit drift unknown — no source clone` for every result.
 - **Dev-mode rows:** always `dev (symlinked to <source>)` (or fold source-behind
   into `dev (symlinked; source clone N commits behind origin)`), never `current`
   or `STALE`. Summarize upstream changelog entries between installed and latest
