@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-19
 
+- **PR #1395**: fix(guard): keep a backslash-escaped blank inside its shell word
+- **Issue #1391** (closed): guard: direct touch denial truncates filenames at an escaped space
 - **PR #1312**: fix: keep installed layout_version on resync layout mismatch (#1306)
 - **Issue #1306** (closed): A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again
 
