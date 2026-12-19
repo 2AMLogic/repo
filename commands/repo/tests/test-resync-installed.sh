@@ -1850,6 +1850,156 @@ fi
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- repo#1306: a layout_version mismatch keeps warning until install.sh is re-run --"
+LAY_SRC="$SCRATCH/lay-src"; LAY_TGT="$SCRATCH/lay-tgt"
+new_source "$LAY_SRC"; new_target "$LAY_TGT"
+do_install "$LAY_SRC" "$LAY_TGT"
+SRC_LAYOUT="$(sed -n 's/^REPO_SKILLS_LAYOUT_VERSION=\([0-9][0-9]*\).*/\1/p' "$LAY_SRC/lib/metadata.sh")"
+OLD_LAYOUT=$((SRC_LAYOUT - 1))
+LAY_META="$LAY_TGT/.claude/skills/repo/install-metadata.json"
+LAY_CODEX_META="$LAY_TGT/.agents/skills/repo/install-metadata.json"
+layout_of() { sed -n 's/.*"layout_version": *\([0-9][0-9]*\).*/\1/p' "$1"; }
+for m in "$LAY_META" "$LAY_CODEX_META"; do
+    [[ -f "$m" ]] && sed "s/\"layout_version\": *[0-9][0-9]*/\"layout_version\": $OLD_LAYOUT/" "$m" >"$m.new" && mv "$m.new" "$m"
+done
+echo "9.9.9" >"$LAY_SRC/VERSION"
+git -C "$LAY_SRC" -c user.email=t@example.com -c user.name=Test commit -qam "bump" >/dev/null 2>&1
+
+# Fail the Claude rewrite's temp allocation and the Codex rewrite's sed.
+# Neither failure may publish even part of the new release metadata.
+LAY_BIN="$SCRATCH/lay-bin"
+mkdir -p "$LAY_BIN"
+LAY_MKTEMP="$(command -v mktemp)"
+LAY_SED="$(command -v sed)"
+export LAY_MKTEMP LAY_SED
+cat >"$LAY_BIN/mktemp" <<'EOF'
+#!/bin/sh
+case "$1" in */.claude/skills/repo/.install-metadata.*.XXXXXX) exit 1 ;; esac
+exec "$LAY_MKTEMP" "$@"
+EOF
+cat >"$LAY_BIN/sed" <<'EOF'
+#!/bin/sh
+case "${2:-}" in */.agents/skills/repo/.install-metadata.*) exit 1 ;; esac
+exec "$LAY_SED" "$@"
+EOF
+chmod +x "$LAY_BIN/mktemp" "$LAY_BIN/sed"
+LAY_FAIL_TGT="$SCRATCH/lay-fail-tgt"
+cp -R "$LAY_TGT" "$LAY_FAIL_TGT"
+PATH="$LAY_BIN:$PATH" run_resync "$LAY_FAIL_TGT" --source "$LAY_SRC"
+assert_eq "layout staging failure: content resync still exits 0" "0" "$RS_RC"
+for surface in .claude .agents; do
+    meta_rel="$surface/skills/repo/install-metadata.json"
+    assert_contains "layout staging failure: warns for $surface" "$RS_OUT" \
+        "Could not preserve layout_version in $meta_rel"
+    cmp -s "$LAY_TGT/$meta_rel" "$LAY_FAIL_TGT/$meta_rel"
+    assert_eq "layout staging failure: $surface metadata stays byte-identical" 0 "$?"
+done
+run_resync "$LAY_FAIL_TGT" --source "$LAY_SRC"
+assert_contains "layout staging failure: the next resync still warns" "$RS_OUT" "Layout version differs"
+
+printf '\nlocal drift\n' >>"$LAY_TGT/.claude/commands/repo/help.md"
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_eq "layout mismatch: first resync still exits 0" "0" "$RS_RC"
+assert_contains "layout mismatch: first resync warns" "$RS_OUT" "Layout version differs"
+assert_contains "layout mismatch: warning says the stamp was left unchanged" "$RS_OUT" "intentionally left"
+assert_contains "layout mismatch: contents still refreshed" "$RS_OUT" "synced    .claude/commands/repo/help.md"
+assert_eq "layout mismatch: installed layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_META")"
+assert_contains "layout mismatch: version is still restamped" "$(cat "$LAY_META")" '"version": "9.9.9"'
+assert_eq "layout mismatch: Codex layout_version is kept" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+assert_contains "layout mismatch: Codex version is still restamped" "$(cat "$LAY_CODEX_META")" '"version": "9.9.9"'
+
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_eq "layout mismatch: second resync exits 0" "0" "$RS_RC"
+assert_contains "layout mismatch: second resync warns again" "$RS_OUT" "Layout version differs"
+assert_eq "layout mismatch: layout_version still kept after two resyncs" "$OLD_LAYOUT" "$(layout_of "$LAY_META")"
+
+do_install "$LAY_SRC" "$LAY_TGT" --no-codex
+assert_eq "Claude-only reinstall updates Claude" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+assert_eq "Claude-only reinstall leaves Codex behind" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+for pass in 1 2; do
+    run_resync "$LAY_TGT" --source "$LAY_SRC"
+    assert_eq "Claude-only reinstall: resync $pass exits 0" "0" "$RS_RC"
+    assert_contains "Claude-only reinstall: resync $pass warns for Codex" "$RS_OUT" "Layout version differs (.agents/skills/repo/install-metadata.json"
+    assert_eq "Claude-only reinstall: resync $pass keeps Claude current" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+    assert_eq "Claude-only reinstall: resync $pass keeps the old Codex layout" "$OLD_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+done
+
+do_install "$LAY_SRC" "$LAY_TGT"
+assert_eq "re-running install.sh stamps the source layout" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+assert_eq "re-running install.sh stamps the Codex layout" "$SRC_LAYOUT" "$(layout_of "$LAY_CODEX_META")"
+run_resync "$LAY_TGT" --source "$LAY_SRC"
+assert_not_contains "after install.sh the next resync is silent about layout" "$RS_OUT" "Layout version differs"
+assert_eq "after install.sh the source layout stays stamped" "$SRC_LAYOUT" "$(layout_of "$LAY_META")"
+
+# Fail only the layout lookup so the whole-file preflight can validate the metadata.
+LAY_READ_BIN="$SCRATCH/lay-read-bin"
+mkdir -p "$LAY_READ_BIN"
+LAY_READER="$(command -v jq || command -v sed)"
+export LAY_READER
+cat >"$LAY_READ_BIN/${LAY_READER##*/}" <<'EOF'
+#!/bin/sh
+# jq takes the key as an argument. sed embeds the quoted key in its expression.
+layout_query=false
+for arg do
+    case "$arg" in
+        layout_version|s/*'"layout_version"'*) layout_query=true ;;
+    esac
+done
+[ "$layout_query" = true ] || exec "$LAY_READER" "$@"
+for arg do
+    [ "$arg" != "${UNREADABLE_META:-}" ] || exit 1
+    case "$arg" in
+        "${PARTIAL_READ_DIR:-}"/.install-metadata.*.*) "$LAY_READER" "$@"; exit 1 ;;
+    esac
+done
+exec "$LAY_READER" "$@"
+EOF
+chmod +x "$LAY_READ_BIN/${LAY_READER##*/}"
+echo "9.9.10" >"$LAY_SRC/VERSION"
+for surface in .claude .agents; do
+    lay_read_tgt="$SCRATCH/lay-read-${surface#.}"
+    cp -R "$LAY_TGT" "$lay_read_tgt"
+    rel="$surface/skills/repo/install-metadata.json"
+    sibling=.claude
+    [[ "$surface" == .claude ]] && sibling=.agents
+    # Only the unreadable copy is behind. Its sibling cannot supply its layout.
+    old_meta="$SCRATCH/old-${surface#.}.json"
+    sed "s/\"layout_version\": $SRC_LAYOUT/\"layout_version\": $OLD_LAYOUT/" "$LAY_TGT/$rel" >"$old_meta"
+    cp "$old_meta" "$lay_read_tgt/$rel"
+    UNREADABLE_META="$lay_read_tgt/$rel" PATH="$LAY_READ_BIN:$PATH" run_resync "$lay_read_tgt" --source "$LAY_SRC"
+    assert_eq "unreadable $surface layout: content resync exits 0" 0 "$RS_RC"
+    assert_contains "unreadable $surface layout: warns for the skipped file" "$RS_OUT" \
+        "Could not determine layout_version for $rel"
+    cmp -s "$old_meta" "$lay_read_tgt/$rel"
+    assert_eq "unreadable $surface layout: installed bytes preserved" 0 "$?"
+    assert_contains "unreadable $surface layout: readable sibling refreshed" \
+        "$(cat "$lay_read_tgt/$sibling/skills/repo/install-metadata.json")" '"version": "9.9.10"'
+    run_resync "$lay_read_tgt" --source "$LAY_SRC"
+    assert_contains "readable again: warns about the original $surface layout" "$RS_OUT" \
+        "Layout version differs ($rel records $OLD_LAYOUT,"
+    assert_eq "readable again: old $surface layout retained" "$OLD_LAYOUT" "$(layout_of "$lay_read_tgt/$rel")"
+done
+
+# A readable legacy Codex stamp can borrow the Claude layout only when it is known.
+legacy_tgt="$SCRATCH/lay-legacy"
+cp -R "$LAY_TGT" "$legacy_tgt"
+legacy_claude="$legacy_tgt/.claude/skills/repo/install-metadata.json"
+legacy_codex="$legacy_tgt/.agents/skills/repo/install-metadata.json"
+cp "$SCRATCH/old-claude.json" "$legacy_claude"
+sed '/"layout_version":/d' "$LAY_CODEX_META" >"$legacy_codex"
+cp "$legacy_codex" "$SCRATCH/legacy-codex.json"
+UNREADABLE_META="$legacy_claude" PATH="$LAY_READ_BIN:$PATH" run_resync "$legacy_tgt" --source "$LAY_SRC"
+cmp -s "$SCRATCH/legacy-codex.json" "$legacy_codex"
+assert_eq "legacy Codex stamp waits for a readable Claude layout" 0 "$?"
+# A parser can emit the expected number before reporting a failed staged read.
+PARTIAL_READ_DIR="${legacy_codex%/*}" PATH="$LAY_READ_BIN:$PATH" run_resync "$legacy_tgt" --source "$LAY_SRC"
+cmp -s "$SCRATCH/legacy-codex.json" "$legacy_codex"
+assert_eq "failed staged verification preserves the installed bytes" 0 "$?"
+run_resync "$legacy_tgt" --source "$LAY_SRC"
+assert_eq "legacy Codex stamp inherits the readable Claude layout" "$OLD_LAYOUT" "$(layout_of "$legacy_codex")"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
