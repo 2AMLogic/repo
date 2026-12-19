@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.25 (2026-12-19)
+
 - **The bash guard's catastrophic tier now denies `gh repo delete` and `gh repo archive` when the words are separated by more than one blank, or by a tab (#1303).** The two `ALWAYS_BLOCK_PATTERNS` entries joined `gh`, `repo` and the verb with one literal blank, so `gh  repo delete o/r --yes`, `gh repo  delete o/r`, `gh<TAB>repo delete o/r` and the same shapes of `gh repo archive` were allowed although the shell runs each of them as the same command. Each separator is now `[[:space:]]+`. Nothing else changed: the command-position anchor and the data-sink handling are untouched, so `echo "run gh  repo delete o/r later"` still allows. The ask-tier anchors (`kubectl delete`, `sky down`, `git clean -fd` and so on) have the same one-blank shape and are left for a separate issue. Part 1 of `test-guard-destructive.sh` adds 11 cases. The original hook allowed all nine cases that now expect a denial.
 
 ## 0.29.24 (2026-12-18)
