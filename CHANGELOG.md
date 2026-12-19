@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.25 (2026-12-19)
+
 - **Copy-mode `install.sh` quotes its hook commands in `.claude/settings.json` (#905).** A bare `${CLAUDE_PROJECT_DIR}/...` command split at spaces in the checkout path, so the PreToolUse guard and SessionStart handoff could fail to start. Fresh installs write quoted variable commands and reinstalls quote bare variable entries from earlier installs. Legacy absolute SessionStart entries still migrate to the quoted variable form (#971). Foreign commands are left alone, and a second reinstall leaves settings unchanged.
 
 ## 0.29.24 (2026-12-18)
