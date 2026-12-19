@@ -40,6 +40,7 @@ source "$SOURCE_ROOT/lib/shell-wrapper.sh"
 # that carries no Repo Skills marker is someone else's and is never deleted here.
 # shellcheck source=lib/codex-skill.sh
 source "$SOURCE_ROOT/lib/codex-skill.sh"
+source "$SOURCE_ROOT/lib/gitignore-check.sh"
 source "$SOURCE_ROOT/lib/linked-install.sh"
 
 # The C10 repo-owned pin list (repo#511). Uninstall DOES remove a pinned path —
@@ -222,7 +223,45 @@ codex_command_dirs() {  # <managed|foreign>
 CODEX_CMD_OURS="$(codex_command_dirs managed)"
 CODEX_CMD_FOREIGN="$(codex_command_dirs foreign)"
 
-[[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] \
+agents_hooks_has_ours() {
+  agents_json_read_object "$TARGET/.agents/hooks.json" | agents_hooks_has_owned_entries 2>/dev/null
+}
+
+remove_agents_hooks_json() {
+  local hooks_json="$TARGET/.agents/hooks.json" hooks tmp
+  [[ -e "$hooks_json" && ! -L "$hooks_json" ]] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  hooks="$(agents_json_read_object "$hooks_json")" || {
+    warning "Skipping .agents/hooks.json cleanup: $hooks_json must contain one JSON object"
+    return 0
+  }
+  agents_hooks_has_owned_entries <<<"$hooks" || return 0
+  if ! tmp="$(mktemp "$TARGET/.agents/.hooks.XXXXXX")"; then
+    warning "Could not stage cleanup of $hooks_json"
+    return 0
+  fi
+  if jq 'del(.["repo-skills-guard"], .["repo-skills-handoff"])' <<<"$hooks" >"$tmp"; then
+    if jq -e 'length == 0' "$tmp" >/dev/null 2>&1; then
+      rm -f "$tmp" "$hooks_json"
+      success "Removed .agents/hooks.json (no remaining hooks)"
+    elif agents_json_replace "$tmp" "$hooks_json"; then
+      success "Removed Repo Skills hooks from .agents/hooks.json"
+    else
+      rm -f "$tmp"
+      warning "Failed to replace $hooks_json — left unchanged"
+    fi
+  else
+    rm -f "$tmp"
+  fi
+}
+
+agents_md_has_separate_block() {
+  [[ -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] \
+    && grep -qF "$MARKER_BEGIN" "$TARGET/AGENTS.md" 2>/dev/null
+}
+
+agents_hooks_skip_symlink "$TARGET/.agents/hooks.json" || true
+[[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] || agents_hooks_has_ours || agents_md_has_separate_block \
   || [[ "$LINKED" == true ]] \
   || { info "No Repo Skills install found in $TARGET"; exit 0; }
 
@@ -233,12 +272,13 @@ if [[ "$LINKED" == true ]]; then
     [[ -n "$_ll" ]] || continue
     echo "  $_ll (symlink -> $(readlink "$TARGET/$_ll" 2>/dev/null || echo '?'))"
   done < <(linked_links_present)
+  linked_agents_manifest "$TARGET" false true || true
   [[ -f "$LINKED_METADATA" ]] && echo "  .repo/install-metadata.json (linked-mode metadata; other .repo/ files stay)"
   if [[ -n "$LINKED_ROOT" ]]; then
     echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
   fi
 fi
-[[ "$LINKED" != true && -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
+[[ "$LINKED" != true && -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, hooks/guard-agy-bridge.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
 [[ "$LINKED" != true && -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ]] && echo "  .claude/commands/repo/"
 if codex_dir_is_ours && [[ "$LINKED" == true ]]; then
   echo "Will NOT remove (a real directory in a linked install; reported for manual cleanup):"
@@ -261,7 +301,9 @@ if [[ -n "$CODEX_CMD_FOREIGN" ]]; then
   echo "Will NOT remove (not marked as installed by Repo Skills):"
   while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_FOREIGN"
 fi
+agents_hooks_has_ours && echo "  .agents/hooks.json (repo-skills-handoff / repo-skills-guard entries)"
 grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md" 2>/dev/null && echo "  CLAUDE.md REPO-SKILLS block"
+agents_md_has_separate_block && echo "  AGENTS.md REPO-SKILLS block"
 if [[ -f "$TARGET/.claude/settings.json" ]] && \
    jq -e --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.PreToolUse // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
      "$TARGET/.claude/settings.json" >/dev/null 2>&1; then
@@ -362,6 +404,7 @@ if [[ -n "$CODEX_CMD_OURS" ]]; then
   fi
 fi
 if linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null 2>&1; then
+  linked_agents_manifest "$TARGET" false || true
   rm -f -- "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL symlink"
   rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
@@ -370,11 +413,13 @@ elif codex_dir_is_ours && [[ "$LINKED" == true ]]; then
 elif codex_dir_is_ours; then
   rm -rf "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL/"
-  rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
 elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "Left $CODEX_SKILL_REL/ in place: its SKILL.md carries no Repo Skills marker,"
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
+remove_agents_hooks_json
+remove_agents_local_ignore "$TARGET"
+rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
 
 # Remove the settings.json hook entry BEFORE pruning empty .claude dirs, so the
 # rmdir below can clean up an empty .claude if settings.json was the only file.
@@ -420,16 +465,25 @@ for f in "${SW_CANDIDATES[@]}"; do
   fi
 done
 
-if [[ -f "$TARGET/CLAUDE.md" ]] && grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md"; then
-  if claude_md_block_rewrite "$TARGET/CLAUDE.md" "$MARKER_BEGIN" "$MARKER_END"; then
-    info "Backed up CLAUDE.md to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
-    success "Removed REPO-SKILLS block from CLAUDE.md"
+remove_md_block() {  # <md-file> <label>
+  local md_file="$1" label="$2"
+  if claude_md_block_rewrite "$md_file" "$MARKER_BEGIN" "$MARKER_END"; then
+    info "Backed up $label to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
+    success "Removed REPO-SKILLS block from $label"
   else
-    warning "Refusing to rewrite $TARGET/CLAUDE.md: $CLAUDE_MD_BLOCK_ERROR"
+    warning "Refusing to rewrite $md_file: $CLAUDE_MD_BLOCK_ERROR"
     warning "The marker layout cannot be resolved unambiguously, and guessing risks"
-    warning "deleting content this uninstaller does not own. CLAUDE.md is untouched —"
+    warning "deleting content this uninstaller does not own. $label is untouched —"
     warning "remove the REPO-SKILLS block by hand."
   fi
+}
+
+if [[ -f "$TARGET/CLAUDE.md" ]] && grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md"; then
+  remove_md_block "$TARGET/CLAUDE.md" "CLAUDE.md"
+fi
+
+if agents_md_has_separate_block; then
+  remove_md_block "$TARGET/AGENTS.md" "AGENTS.md"
 fi
 
 success "Repo Skills uninstalled"
