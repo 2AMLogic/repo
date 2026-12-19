@@ -6366,18 +6366,20 @@ ALWAYS_BLOCK_PATTERNS=(
     '(^|[;&|[:space:]])gh repo delete'
     '(^|[;&|[:space:]])gh repo archive'
 
-    # Force push to main/master (various flag forms)
-    'git push --force origin main'
-    'git push --force origin master'
-    'git push -f origin main'
-    'git push -f origin master'
-    'git push --force-with-lease origin main'
-    'git push --force-with-lease origin master'
+    # Force push to main/master (various flag forms). Between words, match
+    # runs of literal ASCII spaces and tabs (#1392). Unicode blanks can be
+    # part of a filename, and a newline starts another command.
+    'git[ 	]+push[ 	]+--force[ 	]+origin[ 	]+main'
+    'git[ 	]+push[ 	]+--force[ 	]+origin[ 	]+master'
+    'git[ 	]+push[ 	]+-f[ 	]+origin[ 	]+main'
+    'git[ 	]+push[ 	]+-f[ 	]+origin[ 	]+master'
+    'git[ 	]+push[ 	]+--force-with-lease[ 	]+origin[ 	]+main'
+    'git[ 	]+push[ 	]+--force-with-lease[ 	]+origin[ 	]+master'
     # repo#634: qualified (refs/heads/<b>) and `+`-forced spellings of the same
     # push. Anchored on the end of the refspec so `+main:other` or
     # `refs/heads/main-x` do not match.
-    'git push (--force|-f|--force-with-lease)(=[^[:space:]]*)? origin \+?([^[:space:]:]*:)?refs/heads/(main|master)([[:space:];&|]|$)'
-    'git push ((--force|-f|--force-with-lease)(=[^[:space:]]*)? )?origin \+([^[:space:]:]*:)?(refs/heads/)?(main|master)([[:space:];&|]|$)'
+    'git[ 	]+push[ 	]+(--force|-f|--force-with-lease)(=[^[:space:]]*)?[ 	]+origin[ 	]+\+?([^[:space:]:]*:)?refs/heads/(main|master)([[:space:];&|]|$)'
+    'git[ 	]+push[ 	]+((--force|-f|--force-with-lease)(=[^[:space:]]*)?[ 	]+)?origin[ 	]+\+([^[:space:]:]*:)?(refs/heads/)?(main|master)([[:space:];&|]|$)'
 
     # Filesystem destruction — anchored to a *real* root/home target so that a
     # scoped path like `rm -rf /tmp/x` no longer trips the catastrophic rule,
@@ -6444,11 +6446,12 @@ ALWAYS_BLOCK_PATTERNS=(
     # blocks (an ask nobody can answer is rejected — the fleet evidence is on
     # issue #914). Mass object/bucket deletion and stack teardown stay here.
     'aws s3 rm.*--recursive'
-    'aws s3 rb'
-    'aws cloudformation delete-stack'
+    # These AWS and Docker rules use the same ASCII word separators (#1392).
+    'aws[ 	]+s3[ 	]+rb'
+    'aws[ 	]+cloudformation[ 	]+delete-stack'
 
     # Docker mass destruction
-    'docker system prune'
+    'docker[ 	]+system[ 	]+prune'
 
     # NOTE: system-lifecycle commands (halt/reboot/poweroff/shutdown/init 0/
     # init 6) are deliberately NOT in this raw substring scan. Even the
