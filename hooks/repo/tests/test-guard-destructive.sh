@@ -1464,6 +1464,12 @@ assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-sta
     "LOOM_GUARD_CLOUD=0" "aws cloudformation delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: docker system prune still denied" \
     "LOOM_GUARD_CLOUD=0" "docker system prune -af" "$CLOUD_OFF_REPO"
+assert_deny_env "Cloud toggle off does NOT weaken: doubled-blank aws s3 rb still denied (#1392)" \
+    "LOOM_GUARD_CLOUD=0" "aws  s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
+assert_deny_env "Cloud toggle off does NOT weaken: doubled-blank aws cloudformation delete-stack still denied (#1392)" \
+    "LOOM_GUARD_CLOUD=0" "aws cloudformation  delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
+assert_deny_env "Cloud toggle off does NOT weaken: doubled-blank docker system prune still denied (#1392)" \
+    "LOOM_GUARD_CLOUD=0" "docker  system prune -af" "$CLOUD_OFF_REPO"
 
 # --- Cloud toggle off must NOT weaken non-cloud guards ---
 assert_deny_env "Cloud config-off: rm -rf / still blocked" \
@@ -2101,6 +2107,8 @@ assert_deny "forceScope off: explicit force-push to main STILL hard-denied (ALWA
     "git push --force origin main" "$FORCE_OFF_REPO"
 assert_deny "forceScope off: explicit force-push to master STILL hard-denied (ALWAYS_BLOCK)" \
     "git push -f origin master" "$FORCE_OFF_REPO"
+assert_deny "forceScope off: doubled-blank force-push to main STILL hard-denied (ALWAYS_BLOCK, #1392)" \
+    "git push --force  origin main" "$FORCE_OFF_REPO"
 
 # ---- Env overrides config for the toggle itself. ----
 # LOOM_FORCE_SCOPE=all overrides config "protected" → ask even on a working branch.
@@ -3122,6 +3130,83 @@ assert_allow "#1393: tab-separated aws s3 rm --recursive as echo text stays data
 # blank/tab only and must not join the two lines.
 assert_allow "#1393: aws s3 rm split across a line break is two commands, not one" \
     $'aws s3\nrm s3://acme-bucket/data --recursive'
+
+# A run of blanks or a tab between two words is the same command to the shell,
+# so the catastrophic aws / docker anchors and the main/master force-push
+# anchors must not need exactly one blank (#1392).
+assert_deny "#1392: aws s3 rb with two blanks after aws" \
+    "aws  s3 rb s3://acme-bucket"
+assert_deny "#1392: aws s3 rb with two blanks after s3" \
+    "aws s3  rb s3://acme-bucket"
+assert_deny "#1392: aws s3 rb with a tab after every word" \
+    $'aws\ts3\trb s3://acme-bucket'
+assert_deny "#1392: aws cloudformation delete-stack with two blanks after cloudformation" \
+    "aws cloudformation  delete-stack --stack-name acme"
+assert_deny "#1392: aws cloudformation delete-stack with a tab after every word" \
+    $'aws\tcloudformation\tdelete-stack --stack-name acme'
+assert_deny "#1392: docker system prune with two blanks after system" \
+    "docker system  prune -af"
+assert_deny "#1392: docker system prune with a tab after every word" \
+    $'docker\tsystem\tprune -af'
+assert_deny "#1392: force-push to main with two blanks before origin" \
+    "git push --force  origin main"
+assert_deny "#1392: force-push to main with a tab after every word" \
+    $'git\tpush\t--force\torigin\tmain'
+assert_deny "#1392: force-push to master with three blanks between words" \
+    "git   push   --force   origin   master"
+assert_deny "#1392: -f push to master with two blanks before origin" \
+    "git push -f  origin master"
+assert_deny "#1392: force-with-lease push to main with two blanks after push" \
+    "git push  --force-with-lease origin main"
+assert_deny "#1392: qualified refs/heads/main force-push with two blanks before origin" \
+    "git push --force  origin +refs/heads/main"
+assert_deny "#1392: +-forced push to main with two blanks after push" \
+    "git push  origin +main"
+assert_deny "#1392: --force=<branch> push to main with two blanks around the flag" \
+    "git push  --force=main  origin +main"
+# Exercise the git/push separator independently in each protected-branch rule.
+for push_args in \
+    '--force origin main' '--force origin master' \
+    '-f origin main' '-f origin master' \
+    '--force-with-lease origin main' '--force-with-lease origin master' \
+    '--force origin refs/heads/main' 'origin +master'; do
+    assert_deny "#1392: two spaces after git in push $push_args" "git  push $push_args"
+    assert_deny "#1392: tab after git in push $push_args" $'git\tpush '"$push_args"
+done
+assert_deny "#1392: doubled-blank aws s3 rb after && still denied" \
+    "cd /tmp && aws  s3 rb s3://acme-bucket"
+assert_deny "#1392: doubled-blank docker system prune behind sudo still denied" \
+    "sudo docker  system prune -af"
+assert_deny "#1392: doubled-blank force-push to main after && still denied" \
+    "cd /tmp && git push --force  origin main"
+assert_allow "#1392: ordinary-spacing aws s3 rb as echo text stays data" \
+    'echo "run aws s3 rb s3://acme-bucket later"'
+assert_allow "#1392: doubled-blank aws s3 rb as echo text stays data" \
+    'echo "run aws  s3 rb s3://acme-bucket later"'
+assert_allow "#1392: tab-separated docker system prune as echo text stays data" \
+    $'echo "run docker\tsystem\tprune -af later"'
+assert_allow "#1392: ordinary-spacing force-push to main as echo text stays data" \
+    'echo "run git push --force origin main later"'
+assert_allow "#1392: doubled-blank force-push to main as echo text stays data" \
+    'echo "run git push --force  origin main later"'
+assert_allow "#1392: tab between git and push in quoted echo text stays data" \
+    $'echo "run git\tpush --force origin main later"'
+# U+2003 EM SPACE is part of this unquoted filename even in a UTF-8 locale.
+utf8_locale=$(locale -a | awk '!found && tolower($0) ~ /utf-?8$/ { print; found = 1 }')
+if [[ -n "$utf8_locale" ]]; then
+    assert_allow_env "#1392: stat on a filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- docs/docker\xe2\x80\x83system\xe2\x80\x83prune.md'
+    assert_allow_env "#1393: stat on a recursive S3 deletion-like filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- docs/aws\xe2\x80\x83s3\xe2\x80\x83rm--recursive.md'
+else
+    SKIPPED=$((SKIPPED + 1))
+    echo "  SKIP: #1392 em-space filename (no UTF-8 locale installed)"
+fi
+# A newline separates commands, not words: `aws s3` and `rb …` are two
+# commands and neither removes a bucket, so the wider separator is blank/tab
+# only and must not join the two lines.
+assert_allow "#1392: aws s3 rb split across a line break is two commands, not one" \
+    $'aws s3\nrb s3://acme-bucket'
 
 # Supply-chain pipe-to-shell + fork bomb.
 assert_deny "Regression: curl | sh still denied" \
