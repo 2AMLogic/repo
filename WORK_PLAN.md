@@ -3,16 +3,12 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T21:59:28Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T15:14:29Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#1299**: fix(guard): keep a write command whole across a newline inside a word *(held: champion merge-risk hold)*
-- **#1319**: fix: primary-checkout guard reads the first command of a case arm *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
-- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore *(held: champion merge-risk hold)*
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: champion merge-risk hold)*
+_None._
 
 ## Very Important
 
@@ -36,7 +32,7 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again — open PR #1312 (approved)
+_None._
 
 ## In Progress
 
@@ -53,25 +49,29 @@ Issues currently being built (`loom:building`).
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope)
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
+- **#1391**: Guard handling of escaped spaces in filenames
+- **#1392**: Guard handling of whitespace in destructive-command matching
+- **#1393**: Guard handling of whitespace in recursive storage commands
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab
+- **#1299**: fix(guard): keep a write command whole across a newline inside a word
+- **#1319**: fix: primary-checkout guard reads the first command of a case arm
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
-- **#1350**: fix(guard): substitute literal call arguments in function body scans
+- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1299**: fix(guard): keep a write command whole across a newline inside a word — closes #1209 *(held: champion merge-risk hold)*
-- **#1312**: fix: keep installed layout_version on resync layout mismatch (#1306) — closes #1306
-- **#1319**: fix: primary-checkout guard reads the first command of a case arm — closes #1062 *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
-- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377 *(held: champion merge-risk hold)*
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: champion merge-risk hold)*
+- **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303
+- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339
+- **#1350**: fix(guard): substitute literal call arguments in function body scans — closes #1331
+- **#1394**: fix(guard): handle whitespace in destructive-command matching — closes #1392
+- **#1395**: fix(guard): preserve escaped spaces in shell words — closes #1391
+- **#1396**: fix(guard): handle whitespace in recursive storage command matching — closes #1393
 
 ## Proposed
 
@@ -127,11 +127,13 @@ Issues carrying `loom:curated`.
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)* *(held)*
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209) *(curated)* *(held)*
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed *(curated)*
-- **#1306**: A layout_version mismatch in resync-installed.sh warns once, then restamps the version so the warning cannot fire again *(curated)*
 - **#1331**: Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path *(curated)*
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope) *(curated)*
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper *(curated)*
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
+- **#1391**: Guard handling of escaped spaces in filenames *(curated)*
+- **#1392**: Guard handling of whitespace in destructive-command matching *(curated)*
+- **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -145,15 +147,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 5 |
+| Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
+| In Progress (`loom:building`) | 14 |
 | Held, no other bucket | 32 |
-| PRs awaiting review | 3 |
+| PRs awaiting review | 4 |
 | Approved PRs awaiting merge | 6 |
-| Curated | 55 |
+| Curated | 57 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
