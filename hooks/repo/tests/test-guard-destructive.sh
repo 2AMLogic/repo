@@ -1468,6 +1468,12 @@ assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-sta
     "LOOM_GUARD_CLOUD=0" "aws cloudformation delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: docker system prune still denied" \
     "LOOM_GUARD_CLOUD=0" "docker system prune -af" "$CLOUD_OFF_REPO"
+assert_deny_env "Cloud toggle off does NOT weaken: doubled-blank aws s3 rb still denied (#1392)" \
+    "LOOM_GUARD_CLOUD=0" "aws  s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
+assert_deny_env "Cloud toggle off does NOT weaken: doubled-blank aws cloudformation delete-stack still denied (#1392)" \
+    "LOOM_GUARD_CLOUD=0" "aws cloudformation  delete-stack --stack-name prod" "$CLOUD_OFF_REPO"
+assert_deny_env "Cloud toggle off does NOT weaken: doubled-blank docker system prune still denied (#1392)" \
+    "LOOM_GUARD_CLOUD=0" "docker  system prune -af" "$CLOUD_OFF_REPO"
 
 # --- Cloud toggle off must NOT weaken non-cloud guards ---
 assert_deny_env "Cloud config-off: rm -rf / still blocked" \
@@ -2105,6 +2111,8 @@ assert_deny "forceScope off: explicit force-push to main STILL hard-denied (ALWA
     "git push --force origin main" "$FORCE_OFF_REPO"
 assert_deny "forceScope off: explicit force-push to master STILL hard-denied (ALWAYS_BLOCK)" \
     "git push -f origin master" "$FORCE_OFF_REPO"
+assert_deny "forceScope off: doubled-blank force-push to main STILL hard-denied (ALWAYS_BLOCK, #1392)" \
+    "git push --force  origin main" "$FORCE_OFF_REPO"
 
 # ---- Env overrides config for the toggle itself. ----
 # LOOM_FORCE_SCOPE=all overrides config "protected" → ask even on a working branch.
@@ -3093,6 +3101,81 @@ assert_deny "Regression: aws s3 rb still denied" \
     "aws s3 rb s3://prod-bucket --force"
 assert_deny "Regression: aws s3 rm --recursive still denied" \
     "aws s3 rm s3://prod-bucket/data --recursive"
+
+# A run of blanks or a tab between two words is the same command to the shell,
+# so the catastrophic aws / docker anchors and the main/master force-push
+# anchors must not need exactly one blank (#1392).
+assert_deny "#1392: aws s3 rb with two blanks after aws" \
+    "aws  s3 rb s3://acme-bucket"
+assert_deny "#1392: aws s3 rb with two blanks after s3" \
+    "aws s3  rb s3://acme-bucket"
+assert_deny "#1392: aws s3 rb with a tab after every word" \
+    $'aws\ts3\trb s3://acme-bucket'
+assert_deny "#1392: aws cloudformation delete-stack with two blanks after cloudformation" \
+    "aws cloudformation  delete-stack --stack-name acme"
+assert_deny "#1392: aws cloudformation delete-stack with a tab after every word" \
+    $'aws\tcloudformation\tdelete-stack --stack-name acme'
+assert_deny "#1392: docker system prune with two blanks after system" \
+    "docker system  prune -af"
+assert_deny "#1392: docker system prune with a tab after every word" \
+    $'docker\tsystem\tprune -af'
+assert_deny "#1392: force-push to main with two blanks before origin" \
+    "git push --force  origin main"
+assert_deny "#1392: force-push to main with a tab after every word" \
+    $'git\tpush\t--force\torigin\tmain'
+assert_deny "#1392: force-push to master with three blanks between words" \
+    "git   push   --force   origin   master"
+assert_deny "#1392: -f push to master with two blanks before origin" \
+    "git push -f  origin master"
+assert_deny "#1392: force-with-lease push to main with two blanks after push" \
+    "git push  --force-with-lease origin main"
+assert_deny "#1392: qualified refs/heads/main force-push with two blanks before origin" \
+    "git push --force  origin +refs/heads/main"
+assert_deny "#1392: +-forced push to main with two blanks after push" \
+    "git push  origin +main"
+assert_deny "#1392: --force=<branch> push to main with two blanks around the flag" \
+    "git push  --force=main  origin +main"
+# Exercise the git/push separator independently in each protected-branch rule.
+for push_args in \
+    '--force origin main' '--force origin master' \
+    '-f origin main' '-f origin master' \
+    '--force-with-lease origin main' '--force-with-lease origin master' \
+    '--force origin refs/heads/main' 'origin +master'; do
+    assert_deny "#1392: two spaces after git in push $push_args" "git  push $push_args"
+    assert_deny "#1392: tab after git in push $push_args" $'git\tpush '"$push_args"
+done
+assert_deny "#1392: doubled-blank aws s3 rb after && still denied" \
+    "cd /tmp && aws  s3 rb s3://acme-bucket"
+assert_deny "#1392: doubled-blank docker system prune behind sudo still denied" \
+    "sudo docker  system prune -af"
+assert_deny "#1392: doubled-blank force-push to main after && still denied" \
+    "cd /tmp && git push --force  origin main"
+assert_allow "#1392: ordinary-spacing aws s3 rb as echo text stays data" \
+    'echo "run aws s3 rb s3://acme-bucket later"'
+assert_allow "#1392: doubled-blank aws s3 rb as echo text stays data" \
+    'echo "run aws  s3 rb s3://acme-bucket later"'
+assert_allow "#1392: tab-separated docker system prune as echo text stays data" \
+    $'echo "run docker\tsystem\tprune -af later"'
+assert_allow "#1392: ordinary-spacing force-push to main as echo text stays data" \
+    'echo "run git push --force origin main later"'
+assert_allow "#1392: doubled-blank force-push to main as echo text stays data" \
+    'echo "run git push --force  origin main later"'
+assert_allow "#1392: tab between git and push in quoted echo text stays data" \
+    $'echo "run git\tpush --force origin main later"'
+# U+2003 EM SPACE is part of this unquoted filename even in a UTF-8 locale.
+utf8_locale=$(locale -a | awk '!found && tolower($0) ~ /utf-?8$/ { print; found = 1 }')
+if [[ -n "$utf8_locale" ]]; then
+    assert_allow_env "#1392: stat on a filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- docs/docker\xe2\x80\x83system\xe2\x80\x83prune.md'
+else
+    SKIPPED=$((SKIPPED + 1))
+    echo "  SKIP: #1392 em-space filename (no UTF-8 locale installed)"
+fi
+# A newline separates commands, not words: `aws s3` and `rb …` are two
+# commands and neither removes a bucket, so the wider separator is blank/tab
+# only and must not join the two lines.
+assert_allow "#1392: aws s3 rb split across a line break is two commands, not one" \
+    $'aws s3\nrb s3://acme-bucket'
 
 # Supply-chain pipe-to-shell + fork bomb.
 assert_deny "Regression: curl | sh still denied" \
@@ -12488,12 +12571,13 @@ read -r WTC944_MAIN WTC944_WT <<< "$(make_wt_confinement_repo)"
 
 assert_deny_tag_target() {
     local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_target="$5"
+    shift 5  # Optional environment assignments apply only to the hook process.
     TOTAL=$((TOTAL + 1))
     local logdir log out decision got_tag got_ctx
     logdir=$(mktemp -d 2>/dev/null)
     log="$logdir/decisions.log"
     out=$(make_input "$cmd" "$cwd" | \
-        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$@" "$GUARD" 2>&1) || true
     decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
     got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || got_tag=""
     got_ctx=$(tail -1 "$log" 2>/dev/null | jq -r '.context // ""' 2>/dev/null) || got_ctx=""
@@ -12634,7 +12718,7 @@ assert_deny_tag '#1054: a brace group still leaves a directory change in the cal
 # A write-scan awk that cannot run must deny, not leave the hook silent.
 _SHIM1054=$(mktemp -d)
 REAL_AWK1054=$(command -v awk)
-printf '#!/bin/sh\nfor a in "$@"; do case "$a" in startcwd=*) exit 2;; esac; done\nexec "%s" "$@"\n' \
+printf '#!/bin/sh\nif [ "${WRITE_START_CWD+x}" ]; then exit 2; fi\nexec "%s" "$@"\n' \
     "$REAL_AWK1054" > "$_SHIM1054/awk"
 chmod +x "$_SHIM1054/awk"
 TOTAL=$((TOTAL + 1))
@@ -14523,6 +14607,146 @@ assert_allow "#1304: printf of an \$'..' word with a separator and \$(demo) is a
 git -C "$WTC1304_MAIN" worktree remove --force "$WTC1304_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC1304_MAIN" && "$WTC1304_MAIN" != "/" && -d "$WTC1304_MAIN" ]]; then
     rm -rf "$WTC1304_MAIN"
+fi
+echo ""
+
+# =========================================================================
+echo -e "${YELLOW}--- repo#1391: an escaped blank outside quotes is part of the same shell word ---${NC}"
+# =========================================================================
+#
+# bash reads `draft\ 1.txt` as ONE word naming `draft 1.txt`, exactly like the
+# quoted spelling `"draft 1.txt"`. mask_ws() masked only the blanks INSIDE a
+# quoted span, so the plain-whitespace split behind extract_write_targets()
+# cut the first spelling at the escaped blank and every write idiom received
+# `draft\` and `1.txt` as two operands. A denial issued from the primary
+# checkout then named `target=<main>/draft`, not the file the shell creates,
+# and for the last-operand idioms (cp/mv/ln/install) the second fragment
+# displaced the real destination: from a managed worktree,
+# `cp /tmp/x <main>/evil\ file.sh` was ALLOWED where the quoted spelling
+# denies. The force-op parser already splits this shape correctly (repo#608);
+# these rows give the write-target scan the same reading. The cd tracker
+# follows such an operand too and keeps its shell spelling. The starting cwd
+# is a filesystem path and keeps its literal backslashes across that join.
+# Lexer rows pin mask_ws() itself (a masked blank is shown as `_`); policy
+# rows pin the denial of each idiom, both spellings side by side. Operands
+# are only parsed, never executed.
+_src1391() { sed -n "/^$1='/,/^'\$/p" "$GUARD" | sed '1d;$d'; }
+_LIB1391="$(_src1391 _ESCAPE_AWK)
+$(_src1391 _MASKWS_AWK)"
+_lex1391() { # description, input, expected
+    local actual status=0
+    actual=$(printf '%s' "$2" | awk "$_LIB1391"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", mask_ws(buf) }' | tr '\002\003' '__') || status=$?
+    [[ "$actual" == "$3" ]] || status=1
+    gi_assert "repo#1391 lexer: $1" "$status" "Input [$2] expected [$3], got [$actual]"
+}
+_lex1391 "a backslash-escaped space stays inside the word" \
+    'touch draft\ 1.txt other.txt' 'touch draft\_1.txt other.txt'
+_lex1391 "a backslash-escaped tab stays inside the word" \
+    $'touch a\\\tb other.txt' $'touch a\\_b other.txt'
+_lex1391 "an escaped blank after a closing quote stays in the same word" \
+    'touch "draf""t"\ 1.txt' 'touch "draf""t"\_1.txt'
+_lex1391 "control: an escaped backslash leaves the next blank a separator" \
+    'touch draft\\ 1.txt' 'touch draft\\ 1.txt'
+_lex1391 "an escaped blank is masked while a trailing backslash is left alone" \
+    "touch draft\\ 1.txt x\\" "touch draft\\_1.txt x\\"
+_lex1391 "control: a quoted blank is masked as before" \
+    'touch "draft 1.txt"' 'touch "draft_1.txt"'
+_lex1391 "control: a blank escaped inside single quotes is quoted data, masked as before" \
+    "touch 'draft\\ 1.txt'" "touch 'draft\\_1.txt'"
+
+read -r WTC1391_MAIN WTC1391_WT <<< "$(make_wt_confinement_repo)"
+_T1391=worktree-write-confinement
+assert_deny_tag_target "repo#1391: touch with a backslash-escaped space denies naming the whole file" \
+    'touch draft\ 1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+assert_deny_tag_target "repo#1391 control: touch with a quoted space denies naming the whole file" \
+    'touch "draft 1.txt"' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+assert_deny_tag_target "repo#1391: touch with an escaped space before a hash denies naming the whole file" \
+    'touch Meeting\ #1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/Meeting #1.txt"
+assert_deny_tag_target "repo#1391: touch with an escaped tab denies naming the whole file" \
+    $'touch draft\\\t1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft"$'\t'"1.txt"
+_CWD1391_LITERAL="$WTC1391_MAIN/notes\Q1\team"
+mkdir -p "$_CWD1391_LITERAL/first draft/revisions"
+assert_deny_tag_target "repo#1391: the starting cwd preserves literal backslashes" \
+    'touch report.txt' "$_CWD1391_LITERAL" "$_T1391" "$_CWD1391_LITERAL/report.txt"
+assert_deny_tag_target "repo#1391: a relative cd decodes its operand and preserves the starting cwd" \
+    'cd first\ draft && touch report.txt' "$_CWD1391_LITERAL" "$_T1391" "$_CWD1391_LITERAL/first draft/report.txt"
+assert_deny_tag_target "repo#1391: a second cd checks reachability from the decoded cwd" \
+    'cd first\ draft; cd revisions; touch report.txt' "$_CWD1391_LITERAL" "$_T1391" \
+    "$_CWD1391_LITERAL/first draft/revisions/report.txt"
+_ASSIGN1391="REPORT_DIR='$_CWD1391_LITERAL'"
+assert_deny_tag_target "repo#1391: cd preserves a literal backslash from an assignment" \
+    "$_ASSIGN1391; cd \"\$REPORT_DIR\" && touch report.txt" "$WTC1391_MAIN" "$_T1391" \
+    "$_CWD1391_LITERAL/report.txt"
+assert_deny_tag_target "repo#1391: cd decodes an escaped suffix after an assigned directory" \
+    "$_ASSIGN1391; cd \$REPORT_DIR/first\\ draft; touch report.txt" "$WTC1391_MAIN" "$_T1391" \
+    "$_CWD1391_LITERAL/first draft/report.txt"
+assert_deny_tag_target "repo#1391: a direct target preserves the same assigned directory" \
+    "$_ASSIGN1391; touch \"\$REPORT_DIR/report.txt\"" "$WTC1391_MAIN" "$_T1391" \
+    "$_CWD1391_LITERAL/report.txt"
+for _home1391 in '~' "\$HOME"; do
+    assert_deny_tag_target "repo#1391: cd preserves the $_home1391 prefix and decodes its suffix" \
+        "cd $_home1391/first\\ draft; touch report.txt" "$WTC1391_MAIN" "$_T1391" \
+        "$_CWD1391_LITERAL/first draft/report.txt" "HOME=$_CWD1391_LITERAL"
+done
+assert_deny_tag_target "repo#1391: mkdir with a backslash-escaped space denies naming the whole directory" \
+    'mkdir my\ dir' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/my dir"
+assert_deny_tag_target "repo#1391: tee with a backslash-escaped space denies naming the whole file" \
+    'tee draft\ 1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+assert_deny_tag_target "repo#1391: sed -i with a backslash-escaped space denies naming the whole file" \
+    'sed -i s/a/b/ draft\ 1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+assert_deny_tag_target "repo#1391: a redirection to a backslash-escaped space denies naming the whole file" \
+    'echo hi > draft\ 1.txt' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+# Last-operand idioms: the second fragment used to displace the destination.
+for _op1391 in cp mv ln install; do
+    assert_deny_tag_target "repo#1391: destination of '${_op1391}' with a backslash-escaped space denies naming the whole file (cwd: worktree)" \
+        "$_op1391 /tmp/src.txt $WTC1391_MAIN/draft\\ 1.txt" "$WTC1391_WT" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+done
+unset _op1391
+assert_deny_tag_target "repo#1391 control: a cp destination with a quoted space denies naming the whole file (cwd: worktree)" \
+    "cp /tmp/src.txt \"$WTC1391_MAIN/draft 1.txt\"" "$WTC1391_WT" "$_T1391" "$WTC1391_MAIN/draft 1.txt"
+# The same word is still an ordinary worktree write: no new deny.
+assert_allow "repo#1391: touch with a backslash-escaped space inside the worktree allows" \
+    'touch draft\ 1.txt' "$WTC1391_WT"
+assert_allow "repo#1391: mkdir with a backslash-escaped space inside the worktree allows" \
+    'mkdir my\ dir' "$WTC1391_WT"
+assert_allow "repo#1391: a cp destination with a backslash-escaped space inside the worktree allows" \
+    'cp /tmp/src.txt draft\ 1.txt' "$WTC1391_WT"
+assert_allow "repo#1391: a redirection to a backslash-escaped space in an unprotected directory allows" \
+    'echo hi > /tmp/loom-1391-out\ file.txt' "$WTC1391_WT"
+# The cwd a tracked cd leaves is classified with its escapes removed: `.\.`
+# is the `..` bash reads, not a directory of that spelling.
+assert_deny_tag_target "repo#1391: an escaped dot in a cd operand is classified as the dot bash reads" \
+    'cd .\. && touch x.sh' "$WTC1391_WT" "$_T1391" "$WTC1391_MAIN/.loom/worktrees/x.sh"
+
+# The cd tracker now follows an operand with an escaped blank, and it keeps
+# the operand raw: unless that copy is decoded before a later relative write
+# is joined onto it, the path matches neither a worktree nor the main checkout
+# root and the write is allowed wherever it really lands.
+IFS=$'\t' read -r WTC1391S_MAIN WTC1391S_WT <<< "$(make_wt_confinement_repo_spaced)"
+_ESC1391S_MAIN="${WTC1391S_MAIN// /\\ }"
+_ESC1391S_WT="${WTC1391S_WT// /\\ }"
+assert_deny_tag_target "repo#1391: cd to the escaped spelling of a spaced main checkout keeps a later relative write denied" \
+    "cd $_ESC1391S_MAIN && touch evil.sh" "$WTC1391S_WT" "$_T1391" "$WTC1391S_MAIN/evil.sh"
+assert_deny_tag_target "repo#1391 control: cd to the quoted spelling of a spaced main checkout keeps a later relative write denied" \
+    "cd \"$WTC1391S_MAIN\" && touch evil.sh" "$WTC1391S_WT" "$_T1391" "$WTC1391S_MAIN/evil.sh"
+assert_deny_tag_target "repo#1391: cd to the escaped spelling of the spaced worktree keeps a traversal out of it denied" \
+    "cd $_ESC1391S_WT && touch ../../evil.sh" "$WTC1391S_WT" "$_T1391" "$WTC1391S_MAIN/.loom/evil.sh"
+# The unmodified guard denied this worktree write with an unknown cwd.
+assert_allow "repo#1391: cd to the escaped spelling of the spaced worktree allows a worktree write" \
+    "cd $_ESC1391S_WT && touch ok.sh" "$WTC1391S_WT"
+# The stash-scope parser splits with the same mask_ws(): a shredded -C operand
+# resolved to nothing and a pop in the main checkout was silently allowed.
+assert_ask "repo#1391: 'git -C <escaped spaced main>' stash pop asks" \
+    "git -C $_ESC1391S_MAIN stash pop" "$WTC1391S_WT"
+
+git -C "$WTC1391_MAIN" worktree remove --force "$WTC1391_WT" >/dev/null 2>&1 || true
+if [[ -n "$WTC1391_MAIN" && "$WTC1391_MAIN" != "/" && -d "$WTC1391_MAIN" ]]; then
+    rm -rf "$WTC1391_MAIN"
+fi
+if [[ -n "$WTC1391S_MAIN" && "$WTC1391S_MAIN" != "/" ]]; then
+    rm -rf "$WTC1391S_MAIN" "$(dirname "$WTC1391S_MAIN")"
 fi
 echo ""
 
