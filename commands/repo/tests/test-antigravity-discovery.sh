@@ -241,9 +241,6 @@ mkdir -p "$scratch/copy/.loom/scripts"
 cat >"$scratch/copy/.loom/scripts/resync-installed.sh" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >"${LOOM_PREVIEW_ARGS:?}"
-if [[ -n "${LOOM_LINKED:-}" && " $* " != *" --output "* ]]; then
-    echo 'Refusing to run: invoked from a linked git worktree.' >&2; exit 1
-fi
 [[ " $* " == *" --dry-run "* ]] || exit 1
 printf '  would update roles/guide.md\n  would create roles/new.md\n'
 exit "$LOOM_PREVIEW_RC"
@@ -251,17 +248,8 @@ SH
 chmod +x "$scratch/copy/.loom/scripts/resync-installed.sh"
 export LOOM_PREVIEW_ARGS="$scratch/loom-args"
 assert_eq "Loom drift preview extracts updates" roles/guide.md "$(LOOM_PREVIEW_RC=2 preview_paths loom)"
-# A linked worktree refuses an unstaged run. The staged preview must carry the
-# selected output directory and base, and must leave the consumer untouched.
-status=0
-LOOM_LINKED=1 LOOM_PREVIEW_RC=2 preview_paths loom >/dev/null || status=$?
-assert_eq "linked-worktree preview without --output is refused" 1 "$status"
-assert_eq "linked-worktree staged preview returns the candidate" roles/guide.md \
-    "$(LOOM_LINKED=1 LOOM_PREVIEW_RC=2 OUTPUT="$scratch/stage" BASE=HEAD preview_paths loom)"
-assert_eq "staged preview passes --output and --base" \
-    "--output $scratch/stage --base HEAD --dry-run" "$(cat "$LOOM_PREVIEW_ARGS")"
-assert_eq "staged preview leaves no staging directory behind" absent \
-    "$(if [[ -e "$scratch/stage" ]]; then echo present; else echo absent; fi)"
+assert_eq "Loom preview passes the selected source" \
+    "--source $root --dry-run" "$(cat "$LOOM_PREVIEW_ARGS")"
 status=0
 paths="$(LOOM_PREVIEW_RC=1 preview_paths loom)" || status=$?
 assert_eq "a failed preview stops the update" 1 "$status"
@@ -355,6 +343,110 @@ for path_number in 1 2 3; do
     check_landing "$path_number" success
     check_landing "$path_number" failure
 done
+
+# Run the installed preview, apply and landing blocks against Loom's real
+# updater. The primary sidecar and linked worktree sidecar intentionally
+# resolve to distinct sources; BASE=main also exercises cherry-pick landing.
+LC_ALL=C awk '/^### Apply the approved preview/ {step=1}
+     step && /^```/ {if (code) exit; code=1; next}
+     code {print}' "$reference" >"$scratch/apply.sh"
+LC_ALL=C awk '/^### Staged Loom landing/ {step=1}
+     step && /^```/ {if (code) exit; code=1; next}
+     code {print}' "$reference" >"$scratch/land-staged.sh"
+
+primary_source="$scratch/primary source"
+chosen_source="$scratch/chosen source"
+for source_repo in "$primary_source" "$chosen_source"; do
+    git_fixture_init "$source_repo" -b main
+    git -C "$source_repo" config user.name fixture
+    git -C "$source_repo" config user.email fixture@example.invalid
+    mkdir -p "$source_repo/defaults/hooks" "$source_repo/defaults/roles"
+    printf '%s\n' "${source_repo##*/}" >"$source_repo/defaults/roles/guide.md"
+    printf '{"version":"1.2.0"}\n' >"$source_repo/package.json"
+    git -C "$source_repo" add defaults package.json
+    git -C "$source_repo" commit -qm source
+done
+printf 'selected clone only\n' >"$chosen_source/defaults/roles/chosen-source.md"
+git -C "$chosen_source" add defaults/roles/chosen-source.md
+git -C "$chosen_source" commit -qm 'chosen source addition'
+
+# Disable host daemon integration in this disposable fixture, independent
+# of whether the test host has a real Loom binary installed.
+mkdir -p "$scratch/test-bin"
+printf '#!/bin/sh\nexit 1\n' >"$scratch/test-bin/loom-daemon"
+chmod +x "$scratch/test-bin/loom-daemon"
+check_staged_loom() {
+    local base="$1" fixture="$scratch/loom-$1" worktree="$scratch/loom-wt-$1"
+    local stage="$scratch/loom stage-$1" main_head feature_head status=0
+    git_fixture_init "$fixture" -b main
+    git -C "$fixture" config user.name fixture
+    git -C "$fixture" config user.email fixture@example.invalid
+    mkdir -p "$fixture/.loom/scripts" "$fixture/.loom/roles"
+    cp "$root/.loom/scripts/resync-installed.sh" "$fixture/.loom/scripts/"
+    printf 'old guide\n' >"$fixture/.loom/roles/guide.md"
+    printf '%s\n' "$primary_source" >"$fixture/.loom/loom-source-path"
+    printf '.loom/loom-source-path\n' >"$fixture/.gitignore"
+    printf '{"loom_version":"1.1.0","loom_commit":"old","installed_files":[]}\n' \
+        >"$fixture/.loom/install-metadata.json"
+    git -C "$fixture" add .loom/scripts/resync-installed.sh .loom/roles/guide.md \
+        .loom/install-metadata.json .gitignore
+    git -C "$fixture" commit -qm 'chore: install Loom v1.1.0'
+    main_head="$(git -C "$fixture" rev-parse HEAD)"
+    git -C "$fixture" worktree add -qb feature/update "$worktree"
+    printf '%s\n' "$chosen_source" >"$worktree/.loom/loom-source-path"
+    printf 'feature work\n' >"$worktree/feature.md"
+    git -C "$worktree" add feature.md
+    git -C "$worktree" commit -qm feature
+    feature_head="$(git -C "$worktree" rev-parse HEAD)"
+
+    (
+        cd "$worktree"
+        HOME="$fixture_home" PATH="$scratch/test-bin:$PATH" LC_ALL=C \
+            LOOM_DAEMON_BIN="$scratch/test-bin/loom-daemon" TOOL=loom \
+            SOURCE="$(cat .loom/loom-source-path)" OUTPUT="$stage" BASE="$base" \
+            LAND_REPO="$worktree" OLD_VERSION=1.1.0 NEW_VERSION=1.2.0 \
+            bash -euo pipefail -c '
+                refused=0
+                (OUTPUT= BASE=; source "$1/preview.sh") >"$1/refused-candidates" 2>"$1/refused-preview" || refused=$?
+                [[ "$refused" == 1 && ! -s "$1/refused-candidates" ]]
+                source "$1/preview.sh" >"$1/staged-candidates" 2>"$1/staged-preview"
+                [[ ! -e "$OUTPUT" ]]
+                expected_base=$(git -C "$LAND_REPO" rev-parse "$BASE")
+                source "$1/apply.sh" >"$1/staged-apply" 2>&1
+                [[ $(git -C "$OUTPUT" rev-parse HEAD) == "$expected_base" ]]
+                [[ -z $(git -C "$LAND_REPO" status --porcelain) ]]
+                # Execute only the real updater-generated git add allowlist
+                # in the output checkout, just as the guide directs.
+                report=$(sed -E "s/$(printf "\\033")\\[[0-9;]*m//g" "$1/staged-apply")
+                add=$(sed -n "s/^[[:space:]]*\(git add -- .*\)/\1/p" <<<"$report")
+                [[ -n "$add" ]]
+                (cd "$OUTPUT" && bash -ec "$add")
+                git -C "$OUTPUT" diff --cached --name-only >"$1/staged-paths"
+                source "$1/subject.sh"
+                source "$1/land-staged.sh"
+            ' _ "$scratch"
+    ) >"$scratch/staged-landing" 2>&1 || status=$?
+    if [[ "$status" != 0 ]]; then
+        no "staged Loom $base preview/apply/landing succeeds" "$(cat "$scratch/staged-landing" "$scratch/staged-preview" "$scratch/staged-apply" 2>/dev/null || true)"
+        return
+    fi
+    ok "staged Loom $base preview/apply/landing succeeds"
+    assert_eq "$base preview returns the updated guide" roles/guide.md "$(cat "$scratch/staged-candidates")"
+    assert_matches "$base preview uses chosen clone" "$(cat "$scratch/staged-preview")" 'would create[[:space:]]+roles/chosen-source[.]md'
+    assert_contains "$base apply stages chosen addition" "$(cat "$scratch/staged-paths")" .loom/roles/chosen-source.md
+    assert_eq "$base landing commits selected source content" 'chosen source' "$(git -C "$worktree" show HEAD:.loom/roles/guide.md)"
+    assert_eq "$base landing commits chosen addition" 'selected clone only' \
+        "$(git -C "$worktree" show HEAD:.loom/roles/chosen-source.md)"
+    assert_eq "$base landing retains feature commit" "$feature_head" "$(git -C "$worktree" rev-parse HEAD^)"
+    assert_eq "$base landing uses Loom commit subject" 'chore(loom): resync installed Loom to v1.2.0' \
+        "$(git -C "$worktree" log -1 --format=%s)"
+    assert_eq "$base landing removes output worktree" absent "$(if [[ -e "$stage" ]]; then echo present; else echo absent; fi)"
+    assert_eq "$base primary head unchanged" "$main_head" "$(git -C "$fixture" rev-parse HEAD)"
+    assert_eq "$base primary remains clean" '' "$(git -C "$fixture" status --porcelain)"
+    assert_eq "$base landing leaves feature checkout clean" '' "$(git -C "$worktree" status --porcelain)"
+}
+check_staged_loom HEAD
+check_staged_loom main
 
 for surface in .claude .agents; do
     mkdir -p "$scratch/copy/$surface/skills/squad"

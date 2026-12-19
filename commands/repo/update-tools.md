@@ -216,9 +216,8 @@ falls back to resync unless `--confirm-reinstall` is explicitly confirmed):
 
 ```bash
 git -C <source> pull --ff-only
-# Loom:        <this-repo>/.loom/scripts/resync-installed.sh --dry-run
-#              <this-repo>/.loom/scripts/resync-installed.sh [--output <dir> [--base <ref>]]
-#              (preview with the same --output/--base: add --dry-run to the apply command)
+# Loom:        <this-repo>/.loom/scripts/resync-installed.sh --source <source> [--output <dir> [--base <ref>]]
+#              (use the appendix's same command array for preview and apply)
 # Repo Skills: <source>/scripts/repo/resync-installed.sh --source <source> --target <this-repo> --dry-run
 #              <source>/scripts/repo/resync-installed.sh --source <source> --target <this-repo>
 #              (the SOURCE's script, not the installed copy: an older installed
@@ -233,8 +232,10 @@ git -C <source> pull --ff-only
 ```
 
 - **Resync cwd invariant:** `<this-repo>/.../resync-installed.sh` resolves target
-  from cwd, not a positional arg — never `cd` away from `<this-repo>` or append
-  `<this-repo>`. For Loom, prefer `--output <dir>` mid-sweep / on branches.
+  from cwd, not a positional arg — run from the selected landing checkout,
+  not the source clone. For Loom, prefer `--output <dir>` mid-sweep / on branches.
+  Choose the landing branch before previewing a staged update (step 5); use
+  the exact source selected in step 1 and the same output and base for apply.
 - **squad release-install:** run `scripts/release-install.sh` in the squad
   source clone first, then the installer from `<SQUAD_HOME>/current`. If it
   exits `1` with `differs from its installed copy`, report as a
@@ -248,12 +249,22 @@ git -C <source> pull --ff-only
   If upstream left it unchanged, show its installed path and local diff before
   offering **apply and re-patch**, **skip this tool**, or **abort**. For a
   re-patch, save the edits before resync. After updating, re-read metadata and
-  summarize `git status --short`.
+  summarize `git status --short` in the checkout the updater wrote (`OUTPUT`
+  for staged Loom updates).
 
 ### 5. Land the update (default)
 
 Unless `--no-commit` (`--stage-only`) was passed, land each tool's bump as its
-own commit:
+own commit.
+
+**Staged Loom (`--output`)**: choose the landing checkout before preview
+(path 3 for protected default or `--branch`). Follow the appendix's staged
+landing recipe in place of steps 1–3: review and stage the updater's listed
+paths in `OUTPUT`, re-patch there, then commit with the Loom subject. Land by
+fast-forward or cherry-pick before removing `OUTPUT`. With `--no-commit`,
+leave `OUTPUT` for review. The usual explicit push confirmation applies.
+
+For updates written directly to the selected checkout:
 
 1. **Isolate the installer's footprint** using literal scratch paths (never
    `$(mktemp)` variables — destructive-write guards deny variable redirect

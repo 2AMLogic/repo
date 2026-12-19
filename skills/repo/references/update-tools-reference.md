@@ -134,9 +134,13 @@ For a Repo Skills or Loom copy install, run this preview from the consumer
 root, with `TOOL` set to the selected tool and `SOURCE` to its absolute
 source-clone path. For Loom on a branch, in a linked worktree, or mid-sweep,
 also set `OUTPUT` to the staging directory (and `BASE` if you pass `--base`);
-the updater refuses a linked worktree without `--output`, and the apply
-command must carry the same `--output`/`--base`. It shows the full report on stderr and emits existing-file
-update candidates on stdout. Inspect the report before applying.
+the updater refuses a linked worktree without `--output`. Choose the landing
+checkout first (see staged Loom landing below); run from that checkout with
+an absolute, nonexistent `OUTPUT`. Leave `OUTPUT` and `BASE` unset for
+direct updates. Step 1's selected source clone must be
+usable and pulled before constructing the array. The preview shows the full
+report on stderr and emits existing-file update candidates on stdout. Inspect
+the report before applying.
 
 ```bash
 case "$TOOL" in
@@ -144,7 +148,7 @@ case "$TOOL" in
     updater=("$SOURCE/scripts/repo/resync-installed.sh" --source "$SOURCE" --target "$PWD")
     verb=sync ;;
   loom)
-    updater=(./.loom/scripts/resync-installed.sh)
+    updater=(./.loom/scripts/resync-installed.sh --source "$SOURCE")
     # From a linked worktree or mid-sweep, stage with the same OUTPUT (and
     # BASE, if given) the apply step will use. A dry run removes its staging
     # worktree, so the apply run can reuse the path.
@@ -179,9 +183,26 @@ A successful diff with empty output means **LOCAL MODIFICATION**. If the
 mapping or comparison fails, pause for a manual comparison before applying.
 List each flagged installed path and show
 `git diff --no-index -- <source>/<source-path> <this-repo>/<installed-path>`.
-Wait for the operator to choose **apply and re-patch**, **skip this tool**,
-or **abort**. For a re-patch, save the edits before resync and verify them
-before committing.
+For staged Loom updates the comparison is against the committed file in the
+staging base (`git show "${BASE:-HEAD}:<installed-path>"`), since the preview
+worktree is removed and uncommitted edits in the invoking checkout will not
+be copied there. Wait for the operator to choose **apply and re-patch**,
+**skip this tool**, or **abort**. For a re-patch, save the edits before resync
+and verify them before committing.
+
+### Apply the approved preview
+
+In the same consumer checkout and shell, after reviewing the report and
+receiving confirmation, reuse the exact preview array (including `--source`,
+`--output` and `--base` for Loom when selected). Omit only `--dry-run`:
+
+```bash
+"${updater[@]}" || exit 1
+```
+
+Read the complete apply report. For staged Loom, inspect the files in
+`OUTPUT`, including metadata and any patches the operator chose to re-apply.
+Do not derive the change list from the invoking checkout.
 
 Note: a large `blocked` count after a `chore(tooling): update loom …`
 commit is a subject mismatch with `RESYNC_COMMIT_SUBJECT_RE` (use Step 5's
@@ -195,8 +216,9 @@ Shape for re-applying a genuine local patch after resync:
 
 ```bash
 git log --oneline -- .loom/roles/guide.md          # find <last-restoring-commit>
-git show <last-restoring-commit> -- .loom/roles/guide.md | git apply
-bash commands/repo/tests/test-work-log-docs-pr-self-loop.sh   # must pass again
+# Apply and verify in the checkout that received resync output.
+git show <last-restoring-commit> -- .loom/roles/guide.md | git -C "${OUTPUT:-$PWD}" apply
+(cd "${OUTPUT:-$PWD}" && bash commands/repo/tests/test-work-log-docs-pr-self-loop.sh)
 ```
 
 For **Loom specifically**, `--confirm-reinstall` is the destructive
@@ -276,7 +298,9 @@ fi
 ```
 
 Run the selected landing block with this subject. On any failure, stop the
-landing flow, report the error, and keep the changes for diagnosis.
+landing flow, report the error, and keep the changes for diagnosis. For Loom
+with `OUTPUT` set use the staged landing recipe instead of the three direct
+checkout commit blocks.
 
 1. **Unprotected default branch (`$CUR = $DEFAULT && ! default_branch_requires_pr`)**:
 
@@ -330,3 +354,47 @@ landing flow, report the error, and keep the changes for diagnosis.
    gh pr create --head "$BRANCH" --base "$DEFAULT" --title "$MSG" \
      --body "Automated tool bump via /repo:update-tools (Safety Rule 5 carve-out)."
    ```
+
+### Staged Loom landing (`--output`)
+
+Before step 4, choose the checkout that should receive the commit. For a
+feature branch or unprotected default branch, this is the invoking checkout.
+For protected default or forced `--branch`, create the tooling worktree as
+in path 3 (run the creation commands through the `BRANCH` assignment),
+and run preview and apply from that worktree. Set `LAND_REPO` to its absolute path (or to the original
+checkout for the other two paths). Retain that choice throughout. Both runs
+use the same absolute `SOURCE`, `OUTPUT`, and optional `BASE`.
+
+The updater creates a fresh detached checkout at `OUTPUT`, based on the
+invoking HEAD or the explicit `BASE`. Review `git -C "$OUTPUT" status --short`
+and its diff. In that checkout, run **only the updater's printed `git add --`
+command** with its exact allowlist of resync paths (including new and removed
+files). Do not copy its suggested commit message or push command. Re-apply
+and stage approved local patches in `OUTPUT` too, and review the staged
+`git diff --stat --cached` and `git diff --numstat --cached` there for loss of
+local edits. The initial staging checkout was clean; unrelated dirty paths
+are excluded by the allowlist. If apply produced no paths and the staging
+checkout is clean, report already current and remove the empty worktree.
+With `--no-commit`, leave it available and report its path. Otherwise,
+after reviewing the staged changes with the initialized Loom subject, confirm
+the selected checkout is still on the intended branch with a clean index and
+preserve unrelated working-tree edits. If the base or destination differs,
+review the staged diff against the intended branch before cherry-picking it:
+
+```bash
+STAGED_BASE=$(git -C "$OUTPUT" rev-parse HEAD) || exit 1
+git -C "$OUTPUT" commit -m "$MSG" || exit 1
+STAGED_COMMIT=$(git -C "$OUTPUT" rev-parse HEAD) || exit 1
+LAND_HEAD=$(git -C "$LAND_REPO" rev-parse HEAD) || exit 1
+if [ "$STAGED_BASE" = "$LAND_HEAD" ]; then
+  git -C "$LAND_REPO" merge --ff-only "$STAGED_COMMIT" || exit 1
+else
+  git -C "$LAND_REPO" cherry-pick "$STAGED_COMMIT" || exit 1
+fi
+git -C "$LAND_REPO" worktree remove "$OUTPUT" || exit 1
+```
+
+A failed commit or landing leaves `OUTPUT` available for diagnosis; resolve any cherry-pick conflicts before removing it. Report
+the landed SHA from `LAND_REPO`. For a tooling branch, offer path 3's push
+and PR commands only after explicit operator confirmation. Never push the
+default branch or the detached staging checkout.
