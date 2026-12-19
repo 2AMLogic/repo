@@ -993,7 +993,10 @@ linked_warn_gitignored_links() {
 # Prepare settings before replacing any payload. Publish them once the links exist.
 linked_apply() {
   local previous_dispatch="$1" rel sub p d m guard_cmd handoff_cmd meta_tmp staged
-  local agy_guard=false agy_discovery=false
+  local agy_guard=false agy_discovery=false LINKED_MANIFEST_OWNED=false
+  if [[ "$CODEX" == true ]] && linked_agents_manifest_owned "$TARGET"; then
+    LINKED_MANIFEST_OWNED=true
+  fi
   mkdir -p "$TARGET/.claude"
   staged="$(mktemp "$TARGET/.claude/.settings.XXXXXX")"
   trap "rm -f -- $(printf '%q' "$staged")" EXIT
@@ -1048,9 +1051,15 @@ linked_apply() {
   if ! cmp -s "$staged" "$SETTINGS_JSON"; then mv -f -- "$staged" "$SETTINGS_JSON"; fi
   rm -f -- "$staged"
   trap - EXIT
+  if [[ "$CODEX" == true ]] && linked_agents_manifest "$TARGET" true; then
+    warn_gitignored_payload "$TARGET" "$TARGET/$LINKED_AGENTS_MANIFEST_REL"
+    if ! git -C "$TARGET" check-ignore -q "$LINKED_AGENTS_MANIFEST_REL" 2>/dev/null; then
+      agy_discovery=true
+    fi
+  fi
   mkdir -p "$TARGET/.repo"
   meta_tmp="$(mktemp "$TARGET/.repo/.install-metadata.XXXXXX")"
-  metadata_linked_json "$LINK_ROOT" "$LINK_CHANNEL" "$LINKED_MIN_VERSION" "$GUARD_POLICY" >"$meta_tmp"
+  metadata_linked_json "$LINK_ROOT" "$LINK_CHANNEL" "$LINKED_MIN_VERSION" "$GUARD_POLICY" "$LINKED_MANIFEST_OWNED" >"$meta_tmp"
   if [[ -f "$TARGET/.repo/install-metadata.json" ]] && cmp -s "$meta_tmp" "$TARGET/.repo/install-metadata.json"; then
     rm -f "$meta_tmp"
     info ".repo/install-metadata.json unchanged"
@@ -1073,12 +1082,6 @@ linked_apply() {
     merge_agents_hooks_json true "$agy_guard" shareable \
       "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
       "$(linked_cmd agy:SessionStart "the session-start handoff hook")"
-    if linked_agents_manifest "$TARGET" true; then
-      warn_gitignored_payload "$TARGET" "$TARGET/$LINKED_AGENTS_MANIFEST_REL"
-      if ! git -C "$TARGET" check-ignore -q "$LINKED_AGENTS_MANIFEST_REL" 2>/dev/null; then
-        agy_discovery=true
-      fi
-    fi
     linked_write_agents_md_block "$agy_discovery"
   else
     clear_agents_wiring

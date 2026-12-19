@@ -677,7 +677,7 @@ else
 fi
 assert_eq "the L5 file records neither version nor commit" "" "$(jq -r 'to_entries[] | select(.key == "version" or .key == "commit") | .key' "$META")"
 assert_eq "the L5 file records no machine-local field (source, installed_at)" "" "$(jq -r 'to_entries[] | select(.key == "source" or .key == "installed_at" or .key == "last_resync") | .key' "$META")"
-assert_eq "the only keys are the ones the contract lists" "channel layout_version link_root min_version mode" "$(jq -r 'keys[]' "$META" | sort | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "the only keys are the ones the contract lists" "channel layout_version link_root min_version mode ownsSkillRegistration" "$(jq -r 'keys[]' "$META" | sort | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "min_version is the channel's VERSION at link time" "$VER" "$(jq -r .min_version "$META")"
 assert_eq "a linked consumer needs no C6 sidecar" "" "$(find "$CA" -name .install-local.json)"
 if (cd "$CA" && git check-ignore -q .repo/install-metadata.json) 2>/dev/null; then

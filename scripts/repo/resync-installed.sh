@@ -767,7 +767,7 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
 # _sync_md_block <target-file> <rel> <dest-gitignored> <block-writer-fn>
 # Shared marker-block restamp helper for CLAUDE.md and AGENTS.md.
 _sync_md_block() {
-  local dst="$1" rel="$2" dest_gitignored="$3" writer_fn="$4" block_file scratch dstdir
+  local dst="$1" rel="$2" dest_gitignored="$3" writer_fn="$4" block_file scratch dstdir mode
 
   if [[ "$dest_gitignored" == true ]]; then
     N_SKIPPED=$((N_SKIPPED + 1))
@@ -820,6 +820,15 @@ _sync_md_block() {
 
   if cmp -s "$scratch" "$dst"; then
     N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
+    rm -f "$block_file" "$scratch"; return
+  fi
+
+  # The staging file stays writable for the rewrite, even for a read-only
+  # destination. Restore the consumer's access mode before publishing it.
+  if ! mode="$(stat -Lc '%a' "$dst" 2>/dev/null || stat -Lf '%Lp' "$dst")" ||
+     ! chmod "$mode" "$scratch"; then
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (permissions)")
+    report "FAILED" "$RED" "$rel" "cannot preserve file permissions"
     rm -f "$block_file" "$scratch"; return
   fi
 

@@ -404,6 +404,7 @@ if [[ -n "$CODEX_CMD_OURS" ]]; then
   fi
 fi
 if linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null 2>&1; then
+  linked_agents_manifest "$TARGET" false || true
   rm -f -- "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL symlink"
   rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
@@ -417,9 +418,6 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
 remove_agents_hooks_json
-if [[ "$LINKED" == true ]]; then
-  linked_agents_manifest "$TARGET" false || true
-fi
 remove_agents_local_ignore "$TARGET"
 rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
 

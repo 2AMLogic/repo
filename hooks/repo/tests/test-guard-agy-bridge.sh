@@ -475,10 +475,12 @@ cp "$REPO_ROOT"/hooks/repo/*.sh "$SRC_COPY/hooks/repo/"
 cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$SRC_COPY/scripts/repo/"
 chmod +x "$SRC_COPY/install.sh" "$SRC_COPY/uninstall.sh" "$SRC_COPY"/scripts/repo/*.sh "$SRC_COPY"/scripts/repo/*.py
 echo "9.9.9" > "$SRC_COPY/VERSION"
+chmod 0644 "$T_AGENTS/AGENTS.md"
 RESYNC_OUT="$(cd "$T_AGENTS" && HOME="$FAKE_HOME" bash "$T_AGENTS/.claude/skills/repo/scripts/resync-installed.sh" --source "$SRC_COPY" 2>&1)"
 assert_eq "resync exits 0 with AGENTS.md" "0" "$?"
 assert_contains "resync reports syncing AGENTS.md" "$RESYNC_OUT" "synced    AGENTS.md"
 assert_contains "resync updates version in AGENTS.md" "$(cat "$T_AGENTS/AGENTS.md")" "v9.9.9"
+assert_eq "resync preserves AGENTS.md permissions" "644" "$(file_mode "$T_AGENTS/AGENTS.md")"
 
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_AGENTS" >/dev/null 2>&1
 assert_not_contains "uninstall removes REPO-SKILLS block from AGENTS.md" "$(cat "$T_AGENTS/AGENTS.md")" "<!-- BEGIN REPO-SKILLS -->"
@@ -607,6 +609,62 @@ assert_eq "the incompatible link leaves the fresh consumer unchanged" "" "$(git 
 link_into "$T_OLD" --link=previous --no-codex
 assert_eq "the preceding release still supports a link without Antigravity wiring" "0" "$LINK6_RC"
 assert_absent "the compatible Claude-only link writes no Antigravity hooks" "$T_OLD/.agents/hooks.json"
+
+# A Claude-only link can coexist with a committed skill collection at the
+# exact path that a full linked install would register.
+for operation in uninstall copy; do
+    target="$(new_target "agy-consumer-registration-$operation")"
+    skill=.agents/skills/repo/team-support/SKILL.md
+    manifest=.agents/skills.json
+    mkdir -p "$target/$(dirname "$skill")"
+    printf '# Team support\n' >"$target/$skill"
+    printf '{ "entries": [{ "path": ".agents/skills/repo" }] }\n' >"$target/$manifest"
+    git -C "$target" add -- "$skill" "$manifest"
+    git -C "$target" -c user.email=test@example.com -c user.name='Repo Skills Test' \
+        -c commit.gpgsign=false commit -qm "Consumer skill registration"
+    link_into "$target" --no-codex
+    assert_eq "$operation fixture accepts the Claude-only link" "0" "$LINK6_RC"
+    if [[ "$operation" == uninstall ]]; then
+        preview="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$target" <<<n 2>&1)"
+    else
+        preview="$(install_into "$target" --dry-run --no-codex)"
+    fi
+    assert_eq "$operation preview succeeds" "0" "$?"
+    assert_not_contains "$operation preview leaves discovery alone" "$preview" "$manifest"
+    assert_eq "$operation preview keeps the committed files" "" \
+        "$(git -C "$target" status --porcelain -- "$manifest" "$skill")"
+    if [[ "$operation" == uninstall ]]; then
+        HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$target" >/dev/null
+    else
+        install_into "$target" --no-codex >/dev/null
+    fi
+    assert_eq "$operation succeeds over the Claude-only link" "0" "$?"
+    assert_eq "$operation keeps the consumer manifest and skill byte for byte" "" \
+        "$(git -C "$target" status --porcelain -- "$manifest" "$skill")"
+done
+
+# A matching entry can also predate a full link, including a subsequent re-link.
+T_REGISTERED="$(new_target agy-already-registered)"
+mkdir -p "$T_REGISTERED/.agents"
+printf '{ "entries": [{ "path": ".agents/skills/repo" }] }\n' >"$T_REGISTERED/.agents/skills.json"
+cp "$T_REGISTERED/.agents/skills.json" "$SCRATCH/original-registration"
+link_into "$T_REGISTERED"
+assert_eq "full link accepts an existing registration" "0" "$LINK6_RC"
+link_into "$T_REGISTERED"
+assert_eq "re-link accepts the existing registration" "0" "$LINK6_RC"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_REGISTERED" >/dev/null
+assert_eq "uninstall succeeds with a preexisting registration" "0" "$?"
+cmp -s "$SCRATCH/original-registration" "$T_REGISTERED/.agents/skills.json"
+assert_eq "uninstall preserves the preexisting registration after re-link" "0" "$?"
+
+# If the consumer later adds the same registration again, cleanup owns one.
+T_DUP="$(new_target agy-duplicate-registration)"
+link_into "$T_DUP"
+assert_eq "linked install creates a discovery registration" "0" "$LINK6_RC"
+printf '{"entries":[{"path":".agents/skills/repo"},{"path":".agents/skills/repo"}]}\n' >"$T_DUP/.agents/skills.json"
+link_into "$T_DUP" --no-codex
+assert_eq "opting out removes only the entry the installer added" '[{"path":".agents/skills/repo"}]' \
+    "$(jq -c '.entries' "$T_DUP/.agents/skills.json")"
 
 # 6a. fresh link: hooks wired, AGENTS.md pointer updated, bridge executable
 T_L1="$(new_target agy-link-fresh)"
