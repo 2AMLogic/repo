@@ -9147,10 +9147,10 @@ _scan_token_quoting() {
 # expand_cd_arg() performs the SAME narrow, unambiguous slice of shell word
 # expansion the bash-side expand_leading_tilde() (#4382) already applies to
 # write TARGETS, but for the cd ARGUMENT and inside awk (which the write-target
-# helper runs too late to reach). `home` is the guard process's own $HOME,
-# passed in via `-v home=...` exactly like expand_leading_tilde() reads the
-# guard's process $HOME — a same-line `HOME=<x> cmd` prefix in the analyzed
-# command text can never redefine it. Handled here:
+# helper runs too late to reach). The caller supplies the guard process's
+# own $HOME, encoding its literal bytes if the result will undergo quote
+# removal. A `HOME=<x> cmd` prefix in the analyzed text cannot redefine
+# the process value. Handled here:
 #   ~            -> home
 #   ~/rest       -> home "/rest"
 #   $HOME        -> home
@@ -13009,7 +13009,9 @@ extract_write_targets() {
         emitted_targets++
         print curcwd SEP resolve_var(tok)
     }
-    function escape_literal_cwd(path,    out, i, c) {
+    # Embed filesystem bytes into a word that will undergo quote removal.
+    # Call this on a resolved prefix, before appending any shell-spelled suffix.
+    function escape_literal_path(path,    out, i, c) {
         for (i = 1; i <= length(path); i++) {
             c = substr(path, i, 1)
             if (index(SQ DQ BQ "\\$*?[{", c)) out = out "\\"
@@ -13481,7 +13483,7 @@ extract_write_targets() {
             }
         }
     }
-    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2, literal, encoded, i, c, first) {
+    function record_assign(word,   eqpos, vname, vval, vlen, c1, c2, literal, first) {
         eqpos = index(word, "=")
         if (eqpos < 2) return
         vname = substr(word, 1, eqpos - 1)
@@ -13501,17 +13503,11 @@ extract_write_targets() {
             return
         }
         literal = cmdword_static(vval)
-        # Cargo removes shell quoting after substitution. Protect literal
-        # quotes and backslashes in the value it will consume.
-        if (write_value_format == "shell-word" && !CMDW_UNKNOWN) {
-            for (i = 1; i <= length(literal); i++) {
-                c = substr(literal, i, 1)
-                if (c == SQ || c == DQ || c == "\\") encoded = encoded "\\"
-                encoded = encoded c
-            }
-        }
-        if (encoded != "") {
-            vval = encoded
+        # An absolute value can become a tracked cd or write target. Both
+        # undergo quote removal after resolve_var_core appends the suffix.
+        # The Cargo scan also decodes relative assignment values.
+        if (!CMDW_UNKNOWN && (literal ~ /^\// || write_value_format == "shell-word")) {
+            vval = escape_literal_path(literal)
         } else {
             vlen = length(vval)
             if (vlen >= 2) {
@@ -14037,7 +14033,9 @@ extract_write_targets() {
         emitted_targets = 0
         UNK = unknown_cwd()
         startcwd = checked_path(ENVIRON["WRITE_START_CWD"])
-        if (startcwd != UNK) startcwd = escape_literal_cwd(startcwd)
+        if (startcwd != UNK) startcwd = escape_literal_path(startcwd)
+        home = ENVIRON["HOME"]
+        home_word = escape_literal_path(home)
         curcwd = startcwd
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
     }
@@ -14416,7 +14414,7 @@ extract_write_targets() {
             }
             if (cdk == "cd") {
                 if (cdtok != "" && cdtok != "-") {
-                    cdarg = expand_cd_arg(cdtok, home)   # #5315
+                    cdarg = expand_cd_arg(cdtok, home_word)   # #5315
                     # SAME-COMMAND LITERAL RESOLUTION OF THE cd ARGUMENT
                     # (#582, Loom #7294): `TMP=/tmp/x; cd "$TMP/repo"; echo
                     # hi > README.md` left curcwd carrying the unexpanded
@@ -14443,6 +14441,7 @@ extract_write_targets() {
                         cdres = resolve_var(cdtok)
                         if (cdres != cdtok && substr(cdres, 1, 1) == "/") cdarg = cdres
                     }
+                    if (checked_path(cdarg) == UNK) { curcwd = UNK; continue }
                     # Quote-aware absolute/relative CLASSIFICATION only
                     # (#4933, widened to a PARTIALLY quoted argument by
                     # #5363 -- see the strip_cd_quoting() header comment
@@ -14782,8 +14781,9 @@ extract_write_targets() {
         rm -f "$write_prog"
         return 1
     fi
-    # An awk -v assignment interprets backslash escapes in filesystem paths.
-    printf '%s' "$write_scan" | WRITE_START_CWD="$2" awk -v home="$HOME" \
+    # Read both filesystem paths from ENVIRON. An awk -v assignment
+    # interprets backslash escapes before the program sees them.
+    printf '%s' "$write_scan" | WRITE_START_CWD="$2" awk \
         -v write_value_format="${3:-raw}" -f "$write_prog" || write_rc=$?
     rm -f "$write_prog"
     return "$write_rc"
@@ -15921,8 +15921,8 @@ if worktree_isolation_guard_enabled && \
         strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
 
         # Decode the tracked cwd after expansion checks (#4933/repo#1391).
-        # The extractor protects literal bytes from the starting filesystem
-        # path and carries the shell spelling of any appended cd operands.
+        # The extractor protects literal starting, home, and assigned paths
+        # and carries the shell spelling of any appended cd operands.
         _wcwdclassify="$_wcwd"
         if [[ "$_wcwd" == *"'"* || "$_wcwd" == *'"'* || "$_wcwd" == *'\'* ]]; then
             strip_target_quoting "$_wcwd" && _wcwdclassify="$_UNQUOTED_TARGET"

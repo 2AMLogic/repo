@@ -12449,12 +12449,13 @@ read -r WTC944_MAIN WTC944_WT <<< "$(make_wt_confinement_repo)"
 
 assert_deny_tag_target() {
     local description="$1" cmd="$2" cwd="$3" want_tag="$4" want_target="$5"
+    shift 5  # Optional environment assignments apply only to the hook process.
     TOTAL=$((TOTAL + 1))
     local logdir log out decision got_tag got_ctx
     logdir=$(mktemp -d 2>/dev/null)
     log="$logdir/decisions.log"
     out=$(make_input "$cmd" "$cwd" | \
-        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$@" "$GUARD" 2>&1) || true
     decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
     got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || got_tag=""
     got_ctx=$(tail -1 "$log" 2>/dev/null | jq -r '.context // ""' 2>/dev/null) || got_ctx=""
@@ -14251,6 +14252,21 @@ assert_deny_tag_target "repo#1391: a relative cd decodes its operand and preserv
 assert_deny_tag_target "repo#1391: a second cd checks reachability from the decoded cwd" \
     'cd first\ draft; cd revisions; touch report.txt' "$_CWD1391_LITERAL" "$_T1391" \
     "$_CWD1391_LITERAL/first draft/revisions/report.txt"
+_ASSIGN1391="REPORT_DIR='$_CWD1391_LITERAL'"
+assert_deny_tag_target "repo#1391: cd preserves a literal backslash from an assignment" \
+    "$_ASSIGN1391; cd \"\$REPORT_DIR\" && touch report.txt" "$WTC1391_MAIN" "$_T1391" \
+    "$_CWD1391_LITERAL/report.txt"
+assert_deny_tag_target "repo#1391: cd decodes an escaped suffix after an assigned directory" \
+    "$_ASSIGN1391; cd \$REPORT_DIR/first\\ draft; touch report.txt" "$WTC1391_MAIN" "$_T1391" \
+    "$_CWD1391_LITERAL/first draft/report.txt"
+assert_deny_tag_target "repo#1391: a direct target preserves the same assigned directory" \
+    "$_ASSIGN1391; touch \"\$REPORT_DIR/report.txt\"" "$WTC1391_MAIN" "$_T1391" \
+    "$_CWD1391_LITERAL/report.txt"
+for _home1391 in '~' "\$HOME"; do
+    assert_deny_tag_target "repo#1391: cd preserves the $_home1391 prefix and decodes its suffix" \
+        "cd $_home1391/first\\ draft; touch report.txt" "$WTC1391_MAIN" "$_T1391" \
+        "$_CWD1391_LITERAL/first draft/report.txt" "HOME=$_CWD1391_LITERAL"
+done
 assert_deny_tag_target "repo#1391: mkdir with a backslash-escaped space denies naming the whole directory" \
     'mkdir my\ dir' "$WTC1391_MAIN" "$_T1391" "$WTC1391_MAIN/my dir"
 assert_deny_tag_target "repo#1391: tee with a backslash-escaped space denies naming the whole file" \
