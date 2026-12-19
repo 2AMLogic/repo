@@ -6445,7 +6445,10 @@ ALWAYS_BLOCK_PATTERNS=(
     # false never silently allows IAM deletion, and an unattended session still
     # blocks (an ask nobody can answer is rejected — the fleet evidence is on
     # issue #914). Mass object/bucket deletion and stack teardown stay here.
-    'aws s3 rm.*--recursive'
+    # Match ASCII spaces and tabs between aws, s3 and rm, as in the
+    # sibling rules (#1392, #1393). Unicode blanks can be part of a
+    # filename, and a newline starts another command.
+    'aws[ 	]+s3[ 	]+rm.*--recursive'
     # These AWS and Docker rules use the same ASCII word separators (#1392).
     'aws[ 	]+s3[ 	]+rb'
     'aws[ 	]+cloudformation[ 	]+delete-stack'
