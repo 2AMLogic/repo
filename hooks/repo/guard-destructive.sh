@@ -386,7 +386,9 @@ if ! command -v jq &>/dev/null; then
 fi
 
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null) || COMMAND=""
-CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null) || CWD=""
+# Keep trailing newlines in the supplied directory across command substitution.
+CWD=$(printf '%s' "$INPUT" | jq -r '(.cwd // "") + "."' 2>/dev/null) || CWD=.
+CWD=${CWD%.}
 
 # Linked, and the consumer is still unknown: the payload's cwd may name it now.
 if [[ "$REPO_SKILLS_LINKED" == true && -z "$REPO_LOGS_ROOT" ]]; then
@@ -7683,6 +7685,7 @@ mask_inert_search_args() {
 }
 
 normalize_abs_path() {
+    # An optional output variable preserves terminal newlines at the caller.
     # Lexically normalize an ABSOLUTE path without touching the filesystem:
     #   - collapse duplicate slashes    (//etc        -> /etc)
     #   - drop "." segments             (/usr/./      -> /usr)
@@ -7693,14 +7696,11 @@ normalize_abs_path() {
     # macOS, so this MUST NOT rely on it. Without this normalization any
     # `..`/`//`/`.` traversal (e.g. `rm -rf /tmp/..` -> `/`) would slip past the
     # protected-path check below and wrongly ALLOW root/system-dir deletion.
-    local path="$1"
-    local seg
-    local -a parts=() out=()
-    local oldIFS="$IFS"
-    IFS='/'
-    read -r -a parts <<< "$path"
-    IFS="$oldIFS"
-    for seg in "${parts[@]}"; do
+    local path="$1/" seg normalized
+    local -a out=()
+    while [[ -n "$path" ]]; do
+        seg=${path%%/*}
+        path=${path#*/}
         case "$seg" in
             ''|'.')
                 : ;;                                    # skip empties (// or leading /) and "."
@@ -7713,10 +7713,12 @@ normalize_abs_path() {
                 out+=("$seg") ;;
         esac
     done
-    if [[ ${#out[@]} -eq 0 ]]; then
-        printf '/'
+    local IFS=/
+    normalized="/${out[*]}"
+    if [[ -n "${2:-}" ]]; then
+        printf -v "$2" '%s' "$normalized"
     else
-        printf '/%s' "${out[@]}"
+        printf '%s' "$normalized"
     fi
 }
 
@@ -12440,8 +12442,8 @@ fi
 # =============================================================================
 # extract_write_targets() — Bash-tool write-idiom target extraction (#4178).
 #
-# Emits one "<cwd><US><target>" line (separator 0x1f, as in parse_force_ops)
-# per recognized write idiom found in $1:
+# Emits one US-separated (0x1f) cwd/target pair per line. Decode each field
+# after splitting the record with decode_write_field(). Recognized idioms:
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
 #     recognized and EXCLUDED — it never writes a file.
@@ -12654,8 +12656,47 @@ extract_write_targets() {
     # (`a\>&b` is a literal `>` followed by a background separator, and must
     # stay cut so the command after it is still seen as a command). Anything
     # else is left exactly as qsplit() made it.
-    write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK"'
-    # Unresolvable cases all return tok UNCHANGED, which is exactly the
+    #
+    # A NEWLINE INSIDE A WORD (#1209). qsplit() preserves raw newlines.
+    # Splitting on every one separates the operands of a single command.
+    #
+    # nlmask() below walks the segmented stream once and rewrites three kinds
+    # of raw newline before any view is split:
+    #   - inside `'…'`, `"…"` or `$'…'`, outside any `$( … )`: SYN. The word
+    #     stays one token; bash reads the newline as part of it.
+    #   - inside an unquoted `${ … }`: mark the newline and keep the expansion
+    #     together. Only the shell knows which value it will expand and how
+    #     many fields that value will yield. A following literal operand still
+    #     has its own token.
+    #   - everywhere else, and always when a separator (ENQ) follows: left
+    #     alone, so a raw newline outside a word still ends the segment.
+    #
+    # WHAT IS DELIBERATELY NOT MERGED. A newline inside `$( … )` or backticks
+    # is a command boundary of the INNER shell: it stays a boundary of this
+    # stream exactly as before (the first command of the substitution is judged
+    # through subst_heads(), each head newline-marked on its own, from an
+    # unquoted start). So is every newline of a heredoc BODY: after a
+    # `<<DELIM` opener (outside quotes; `<<<` is a here-string) the lines up
+    # to the delimiter line are copied unread, with the quote state frozen.
+    # A quote in body text (a live line of an unquoted heredoc, a script fed
+    # to bash) is then never mistaken for one bash opens, which would have
+    # joined later real commands onto the line before them. A delimiter this
+    # walk cannot read whole never matches, so the rest of the buffer simply
+    # keeps its line breaks.
+    # Comments get the same care: an unquoted `#` at a word start runs to the
+    # end of its line and its quotes are text, so
+    # `cp s /main/e.sh   # it's fine` keeps its line break.
+    #
+    # The masked stream feeds all four views (segs/wsegs/gsegs/lsegs), so they
+    # stay byte-aligned, and the process-substitution index is taken from it.
+    # SYN stands for a newline inside a word. NAK marks a newline that can
+    # undergo field splitting inside a parameter expansion. Escape literal
+    # control bytes before tokenization so they cannot collide with either
+    # marker or a record delimiter. The cwd tracker also decodes these
+    # bytes when it checks whether a literal cd directory exists.
+    #
+    # Apart from a multiline expansion whose field boundaries are unknown,
+    # unresolvable cases return tok UNCHANGED, which is exactly the
     # pre-#4881 treatment (literal, cwd-prefixed => still denied when it
     # lands in the main checkout). Fail-closed by construction: this function
     # can only ever REPLACE a token with a value it actually proved, never
@@ -12673,6 +12714,37 @@ extract_write_targets() {
     # unquoted spelling of the identical command has always resolved and
     # allowed). resolve_var() is now the quote-aware entry point and
     # resolve_var_core() is the unchanged resolution itself.
+    #
+    # dequote_expandable() -- conservative ELIGIBILITY TEST, deliberately NOT a
+    # quote parser (repo#293).
+    #
+    # The mark_expandable_dollars() header warns that a second, hand-copied copy
+    # of "what the shell would do to these quotes" is exactly how the two
+    # consumers drift apart, and that a drift in THAT grammar is a guard
+    # bypass. This function does not re-implement that grammar. It answers one
+    # much weaker, decidable question: "is this token so trivially quoted that
+    # deleting every double quote is PROVABLY identical to what bash produces?"
+    #
+    # It refuses (returns "") the moment anything subtle is present:
+    #   - a single quote  -> `$` inside it is literal data, never an expansion
+    #   - a backslash     -> `\$` is a literal `$`, `\"` shifts the quoting
+    #   - a backtick      -> legacy command substitution in a later component
+    #   - unbalanced `"`  -> bash would not even accept the word
+    # With NONE of those present, every `$` in the token is expanded by bash
+    # whether it sits inside or outside the double-quoted spans, and the
+    # quote characters contribute nothing to the resulting word -- so
+    # `"$V/x"`, `"$V"/x` and `$V"/x"` all denote the same path, and deleting
+    # the quotes is exact rather than approximate.
+    #
+    # Returns "" for "not eligible / nothing to strip", which callers must
+    # treat as "keep the verdict this guard already produces". A resolved
+    # value is NEVER trusted on
+    # its own: it is substituted into the token and then judged by the SAME
+    # confinement tests every literal target goes through, so proving a
+    # variable holds `<main-checkout>/evil.sh` still DENIES (with the ordinary
+    # `worktree-write-confinement` tag). This can only ever make an
+    # unresolvable target resolvable -- it never relaxes a containment test.
+    write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK"'
     function rejoin_redir_amp(s, views, prefix_segments,
                              sq, mk, nl, head, rest, p, n, last, k, c, w, chunk, segment) {
         sq = sprintf("%c", 39)
@@ -12731,7 +12803,39 @@ extract_write_targets() {
         }
         return head rest
     }
-    function resolve_var(tok,   cand, res) {
+    function encode_controls(s,   c) {
+        # ETB (octal 027) is ordinary data to the write parser. Leave it
+        # byte-for-byte intact in masked heredocs and in literal pathnames.
+        if (s !~ encoded_controls) return s
+        # Escape FS before introducing it in any other replacement. Each
+        # pass handles all occurrences without copying the tail per byte.
+        gsub(/\034/, "\034034", s)
+        for (c in control_escape) gsub(c, control_escape[c], s)
+        return s
+    }
+    function encode_directory(s) {
+        s = encode_controls(s)
+        gsub(/\n/, "\026", s)
+        # A supplied directory is literal filesystem data. Preserve it
+        # through the shell-word quote removal shared with tracked cd paths.
+        return escape_literal_path(s)
+    }
+    function disk_path(s,   n, a, i, out) {
+        # Split before restoring newlines. BSD awk also splits on newlines
+        # with a one-character separator, which would drop pathname bytes.
+        gsub(/\026/, "\034012", s)
+        if (!index(s, "\034")) return s
+        n = split(s, a, "\034"); out = a[1]
+        for (i = 2; i <= n; i++) out = out byte[substr(a[i], 1, 3)] substr(a[i], 4)
+        return out
+    }
+    function resolve_var(tok,   cand, res, pos) {
+        if (index(tok, BRNL)) {
+            # A literal prefix only belongs to the first runtime field.
+            pos = index(tok, "${")
+            gsub(BRNL, sprintf("%c", 22), tok)
+            return pos ? substr(tok, pos) : AMBIG
+        }
         if (substr(tok, 1, 1) == "$") return resolve_var_core(tok)
         cand = dequote_expandable(tok)
         if (cand == "" || substr(cand, 1, 1) != "$") return tok
@@ -12742,35 +12846,6 @@ extract_write_targets() {
         if (res == cand) return tok
         return res
     }
-    # dequote_expandable() -- conservative ELIGIBILITY TEST, deliberately NOT a
-    # quote parser (repo#293).
-    #
-    # The mark_expandable_dollars() header warns that a second, hand-copied copy
-    # of "what the shell would do to these quotes" is exactly how the two
-    # consumers drift apart, and that a drift in THAT grammar is a guard
-    # bypass. This function does not re-implement that grammar. It answers one
-    # much weaker, decidable question: "is this token so trivially quoted that
-    # deleting every double quote is PROVABLY identical to what bash produces?"
-    #
-    # It refuses (returns "") the moment anything subtle is present:
-    #   - a single quote  -> `$` inside it is literal data, never an expansion
-    #   - a backslash     -> `\$` is a literal `$`, `\"` shifts the quoting
-    #   - a backtick      -> legacy command substitution in a later component
-    #   - unbalanced `"`  -> bash would not even accept the word
-    # With NONE of those present, every `$` in the token is expanded by bash
-    # whether it sits inside or outside the double-quoted spans, and the
-    # quote characters contribute nothing to the resulting word -- so
-    # `"$V/x"`, `"$V"/x` and `$V"/x"` all denote the same path, and deleting
-    # the quotes is exact rather than approximate.
-    #
-    # Returns "" for "not eligible / nothing to strip", which callers must
-    # treat as "keep the verdict this guard already produces". A resolved
-    # value is NEVER trusted on
-    # its own: it is substituted into the token and then judged by the SAME
-    # confinement tests every literal target goes through, so proving a
-    # variable holds `<main-checkout>/evil.sh` still DENIES (with the ordinary
-    # `worktree-write-confinement` tag). This can only ever make an
-    # unresolvable target resolvable -- it never relaxes a containment test.
     function dequote_expandable(tok,   n, i, c, out, dq) {
         if (index(tok, SQ) > 0) return ""
         if (index(tok, "\\") > 0) return ""
@@ -13729,6 +13804,130 @@ extract_write_targets() {
         }
         return out
     }
+    # nlmask(s, prefix_segments) -- #1209; rules above this awk call.
+    # Count the removed line breaks inside the original IFS-preserving
+    # prefix so later calls cannot inherit a proof that ended before them.
+    # q: open quote (A = ANSI-C); br: open braced expansions; d: subst_depth().
+    function nlmask(s, prefix_segments,   C, o, n, i, c, e, p, d, x, q, br, start, multi, boundary, ws, by, hn, hd, ht, t, k, j, u, w, SQ, DQ, NL, ENQ, line) {
+        NL_PREFIX_SEGMENTS = prefix_segments
+        if (index(s, "\n") == 0) return s
+        SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); NL = sprintf("%c", 22)
+        ENQ = sprintf("%c", 5)
+        n = split(s, C, ""); subst_depth(s, d, x)
+        i = 1; p = ""; q = ""; br = 0; ws = 1; by = 0; hn = 0
+        while (i <= n) {
+            if (by) {        # heredoc body line: data, and the state stays frozen
+                k = index(substr(s, i), "\n"); if (k == 0) k = n - i + 2
+                w = substr(s, i, k - 1)
+                if (ht[1]) sub(/^\t+/, "", w)
+                if (w == hd[1]) {
+                    hn--; for (j = 1; j <= hn; j++) { hd[j] = hd[j + 1]; ht[j] = ht[j + 1] }
+                    if (!hn) by = 0
+                }
+                if (i + k - 1 <= n) line++
+                i += k
+                continue
+            }
+            c = C[i]; e = C[i + 1]
+            if (c == "\n") {        # a separator newline (ENQ follows) is a boundary
+                if (e != ENQ) {
+                    if (q == SQ || q == "A") c = NL
+                    else if (d[i] == 0) {
+                        if (q == DQ) c = NL
+                        else if (br > 0) c = BRNL
+                        else if (hn > 0) by = 1
+                    }
+                }
+                if (br) {
+                    if (c == "\n") boundary = 1
+                    else multi = 1
+                }
+                # Only a real line break starts a word; a marked one is word data.
+                line++
+                if (c != "\n" && line <= prefix_segments) NL_PREFIX_SEGMENTS--
+                C[i++] = c; p = c; ws = (c == "\n")
+                continue
+            }
+            if (c == ENQ) {         # ENQ H: a command from inside a substitution
+                if (e == "H") { q = ""; br = 0; hn = 0 }
+                i += 2; p = e; ws = 1
+                continue
+            }
+            if (q != "" && !(q == DQ && d[i] > 0)) {        # inside a quoted word
+                if (c == "\\" && e == "\n" && q == DQ) {        # a line continuation: gone
+                    if (++line <= prefix_segments) NL_PREFIX_SEGMENTS--
+                    C[i] = ""; C[i + 1] = ""; i += 2; p = "\\"
+                    continue
+                }
+                if (c == "\\" && e != "" && e != "\n" && q != SQ) { i += 2; p = "\\"; continue }
+                if (q == "A" ? c == SQ : c == q) q = ""
+                i++; p = c
+                continue
+            }
+            if (d[i] > 0) { i++; p = c; ws = 0; continue }
+            if (c == "\\" && e != "" && e != "\n") { i += 2; p = "\\"; ws = 0; continue }
+            if (c == SQ || c == DQ) { q = c; i++; p = c; ws = 0; continue }
+            # `$$` is the process ID: it consumes both dollars, so a following
+            # quote or brace is not an opener of its own.
+            if (c == "$" && e == "$" && !bs_escaped(s, i)) { i += 2; p = "x"; ws = 0; continue }
+            # A free dollar opens ANSI-C quoting or a braced expansion.
+            if (c == "$" && (e == SQ || e == "{") && !bs_escaped(s, i)) {
+                if (e == SQ) q = "A"
+                else if (++br == 1) { start = i; multi = 0; boundary = 0 }
+                i += 2; p = e; ws = 0
+                continue
+            }
+            if (c == "}" && br > 0) {
+                # Reuse mask_ws markers so all views split at the same offsets.
+                # Leave independently segmented inner commands readable.
+                if (--br == 0 && multi && !boundary) {
+                    for (j = start; j < i; j++) {
+                        if (C[j] == " ") C[j] = sprintf("%c", 2)
+                        else if (C[j] == "\t") C[j] = sprintf("%c", 3)
+                    }
+                }
+                i++; p = c; ws = 0
+                continue
+            }
+            if (c == "#" && ws && !br) {        # a comment: its quotes are text
+                k = index(substr(s, i), "\n")
+                if (k == 0) break
+                i += k - 1
+                continue
+            }
+            # `<<WORD`: the body follows the next real line break. A word this
+            # walk cannot read whole never matches: the rest stays as it was.
+            if (c == "<" && e == "<" && C[i + 2] != "<" && C[i - 1] != "<" && !br) {
+                j = i + 2; w = ""; t = 0
+                if (C[j] == "-") { t = 1; j++ }
+                while (C[j] == " " || C[j] == "\t") j++
+                k = j
+                while (C[j] ~ /^[^ \t\n;&|<>()]$/) {
+                    if (C[j] == "\\" && C[j + 1] != "" && C[j + 1] != "\n") { w = w C[j + 1]; j += 2; continue }
+                    if (C[j] == SQ || C[j] == DQ) {
+                        for (u = j + 1; C[u] != C[j] && C[u] != "\n" && C[u] != ""; u++) {
+                            if (C[j] == DQ && C[u] == "\\" && (C[u + 1] ~ /^[$`\\]$/ || C[u + 1] == DQ)) u++
+                            w = w C[u]
+                        }
+                        if (C[u] == C[j]) { j = u + 1; continue }
+                        j = u; w = ENQ ENQ; break
+                    }
+                    e = C[j + 1]
+                    if (C[j] == "`" || (C[j] == "$" && (e == SQ || e == DQ || e == "(" || e == "{" || e == "["))) {
+                        w = ENQ ENQ; break
+                    }
+                    w = w C[j++]
+                }
+                hn++; hd[hn] = (j == k ? ENQ ENQ : w); ht[hn] = t
+                i = j; p = "x"; ws = 0
+                continue
+            }
+            ws = (c == " " || c == "\t" || c ~ /^[;&|()<>]$/)
+            i++; p = c
+        }
+        for (i = 1; i <= n; i++) o = o C[i]
+        return o
+    }
     # Return the last index of the compound command that opens at kp (if,
     # while, until, for or select), or 0 when its closing keyword is missing.
     function compound_end(s, kp, syntax, n,   j, seg, depth, from, e, seen) {
@@ -14555,6 +14754,13 @@ extract_write_targets() {
         }
     }
     BEGIN {
+        encoded_controls = "[\001-\010\013-\026\030-\037]"
+        for (i = 1; i <= 31; i++) {
+            c = sprintf("%c", i); code = sprintf("%03o", i)
+            byte[code] = c
+            if (c ~ encoded_controls && c != "\034")
+                control_escape[c] = "\034" code
+        }
         SEP = sprintf("%c", 31)
         MK = sprintf("%c", 5)
         f_count = 1   # flow_track() uses 1 for a definition it only knows by name.
@@ -14581,12 +14787,12 @@ extract_write_targets() {
         expansion_left = 16384  # awk characters per extract_write_targets() invocation
         emitted_targets = 0
         UNK = unknown_cwd()
-        startcwd = checked_path(ENVIRON["WRITE_START_CWD"])
-        if (startcwd != UNK) startcwd = escape_literal_path(startcwd)
+        startcwd = encode_directory(ENVIRON["WRITE_START_CWD"])
         home = ENVIRON["HOME"]
-        home_word = escape_literal_path(home)
+        home_word = encode_directory(home)
         curcwd = startcwd
         QS_MARK = 1   # repo#601: qsplit() reports separator kinds
+        BRNL = sprintf("%c", 21)   # newline inside an unquoted expansion
         CTRL_CHARS = ""
         for (ci_b = 1; ci_b <= 31; ci_b++) if (ci_b != 9) CTRL_CHARS = CTRL_CHARS sprintf("%c", ci_b)
     }
@@ -14599,7 +14805,7 @@ extract_write_targets() {
     # before the #5000 fix below.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        scan_write_buffer(buf, startcwd, 0, 1)
+        scan_write_buffer(encode_controls(buf), startcwd, 0, 1)
         # Deferred process substitutions and unresolved calls use snapshots.
         for (q_head = 1; q_head <= q_tail; q_head++) {
             restore_bindings(q_state[q_head])
@@ -14674,7 +14880,10 @@ extract_write_targets() {
             ifs_end = ifs_preserving_prefix(out_buf, functions, checked, 0, 1)
         }
         qbuf = qsplit(out_buf, "", ifs_end)
-        qbuf = rejoin_redir_amp(qbuf, views, QS_PREFIX_SEGMENTS)   # repo#1241
+        # Mark in-word newlines and adjust the IFS proof before rejoining
+        # redirection ampersands (#1209, #1241).
+        qbuf = nlmask(qbuf, QS_PREFIX_SEGMENTS)
+        qbuf = rejoin_redir_amp(qbuf, views, NL_PREFIX_SEGMENTS)
         hbuf = subst_heads(out_buf, HSEP)
 
         if (has_ps) {
@@ -14741,6 +14950,8 @@ extract_write_targets() {
         first_head = 0
         if (nh > 1) first_head = split(qbuf, raw_segs, "\n") + 1
         for (k = 2; k <= nh; k++) {
+            # #1209: the same rule, read from an unquoted start (repo#439).
+            heads[k] = nlmask(heads[k])
             hw = mask_ws(heads[k])
             HM = sprintf("%c", 5) "H"   # substitution head: own subshell
             qbuf = qbuf "\n" HM heads[k]
@@ -15075,7 +15286,7 @@ extract_write_targets() {
                     if (flow_next_kind(SK, i, n) != "A") {
                         cdbaseliteral = static_path_word(cdbase, home)
                         if (cdbaseliteral != UNK) cdbase = cdbaseliteral
-                        if (cd_path_missing(static_path_word(cdarg, home), cdbase)) curcwd = UNK
+                        if (cd_path_missing(disk_path(static_path_word(cdarg, home)), disk_path(cdbase))) curcwd = UNK
                     }
                 }
                 continue
@@ -15350,6 +15561,48 @@ extract_write_targets() {
 }
 
 # =============================================================================
+# The write parser quotes reserved control bytes as FS + three octal digits
+# before introducing its own markers. SYN in a record is an in-word newline.
+# Decode after splitting. printf -v also preserves a trailing newline.
+decode_write_field() {
+    local field=${1//$'\026'/$'\n'} decoded="" byte
+    while [[ "$field" == *$'\034'* ]]; do
+        decoded+=${field%%$'\034'*}
+        field=${field#*$'\034'}
+        printf -v byte '%b' "\\0${field:0:3}"
+        decoded+=$byte
+        field=${field:3}
+    done
+    printf -v "$2" '%s' "$decoded$field"
+}
+
+# The parser retains shell quoting for the unresolved-expansion checks.
+# Remove it for classification (#4926, #4933). Keep the raw spelling for
+# the confinement checks that also examine physical traversal through "..".
+resolve_write_target_path() {
+    local cwd="$1" target="$2" fallback_cwd="${3:-}"
+    strip_target_quoting "$target" && target="$_UNQUOTED_TARGET"
+    # cwd is still the encoded record field. Literal filesystem bytes are
+    # shell-escaped before appending any shell-spelled cd operands.
+    # The scratch scan supplies a literal fallback cwd and skips empty targets.
+    [[ -n "$target" || -z "$fallback_cwd" ]] || return 1
+    if [[ "$target" == /* ]]; then
+        _wraw="$target"
+    else
+        if [[ -n "$cwd" ]]; then
+            if [[ "$cwd" == *"'"* || "$cwd" == *'"'* || "$cwd" == *'\'* ]]; then
+                strip_target_quoting "$cwd" && cwd="$_UNQUOTED_TARGET"
+            fi
+            decode_write_field "$cwd" cwd
+        else
+            [[ -n "$fallback_cwd" ]] || return 1
+            cwd="$fallback_cwd"
+        fi
+        _wraw="$cwd/$target"
+    fi
+    normalize_abs_path "$_wraw" _wabs
+}
+
 # expand_leading_tilde() — shell-accurate tilde expansion for write targets
 # (#4382, same fix family as the quote-aware `>` scanning of #4245/#4289).
 #
@@ -15882,8 +16135,10 @@ if worktree_isolation_guard_enabled && \
             [[ -z "$_dir" ]] && _dir="/"
         done
         [[ -d "$_dir" ]] || return 0
-        _resolved=$(cd "$_dir" 2>/dev/null && pwd -P) || return 0
+        _resolved=$(cd "$_dir" 2>/dev/null && pwd -P && printf .) || return 0
+        _resolved=${_resolved%$'\n.'}
         [[ -n "$_resolved" ]] || return 0
+        [[ -z "$_tail" ]] || _resolved=${_resolved%/}
         printf '%s%s' "$_resolved" "$_tail"
     }
 
@@ -15932,7 +16187,8 @@ if worktree_isolation_guard_enabled && \
         local _p="$1" _pp
         [[ -n "$_p" ]] || return 1
         _wt_in_protected_area_spelling "$_p" && return 0
-        _pp=$(_wt_physical_form "$_p")
+        _pp=$(_wt_physical_form "$_p" && printf .)
+        _pp=${_pp%.}
         [[ -n "$_pp" && "$_pp" != "$_p" ]] || return 1
         _wt_in_protected_area_spelling "$_pp"
     }
@@ -16253,6 +16509,9 @@ if worktree_isolation_guard_enabled && \
     fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
+        _wcwd_enc="$_wcwd"
+        decode_write_field "$_wcwd" _wcwd
+        decode_write_field "$_wtarget" _wtarget
 
         # mask_heredoc_bodies_selective() (#331) stands in for the target of a
         # write-marker interpreter heredoc with a sentinel word. Judge it as
@@ -16283,7 +16542,10 @@ if worktree_isolation_guard_enabled && \
         # Quoted ('~/x') / escaped (\~/x) tildes are left untouched (see
         # expand_leading_tilde()'s doc comment) — no change to their
         # existing repo-relative treatment.
-        _wtarget=$(expand_leading_tilde "$_wtarget")
+        if [[ "$_wtarget" == '~'* ]]; then
+            _wtarget=$(expand_leading_tilde "$_wtarget" && printf .)
+            _wtarget=${_wtarget%.}
+        fi
 
         # -------------------------------------------------------------
         # Unknown cwd (repo#600). extract_write_targets() emits the
@@ -16447,7 +16709,7 @@ if worktree_isolation_guard_enabled && \
                     # Normalize BEFORE judging: a `..` traversal in the known
                     # prefix (`> /tmp/../$A/evil`) otherwise hands the test a
                     # prefix that is not where the write actually starts.
-                    [[ "$_wknown" == /* ]] && _wknown=$(normalize_abs_path "$_wknown")
+                    [[ "$_wknown" == /* ]] && normalize_abs_path "$_wknown" _wknown
                     if [[ "$_wknown" != /* || "$_wknown" == "/" ]]; then
                         # No usable known prefix — either it is relative (no
                         # cwd to join against) or it collapses to `/`, i.e.
@@ -16468,40 +16730,7 @@ if worktree_isolation_guard_enabled && \
             fi
         fi
 
-        # Shell-accurate quote removal, for the classification only (#4926):
-        # `'/main/evil'` / `"/main/evil"` reach here with their quote
-        # characters intact (qsplit's contract), so they start with a quote
-        # rather than `/` and the test below would call an ABSOLUTE path
-        # relative and cwd-prefix it into a location the write never has.
-        # Unquote a COPY: extract_rm_targets()/parse_force_ops() keep their
-        # verbatim tokens, and the deny message below still quotes the raw
-        # `$_wtarget` the operator actually typed. An unterminated quote keeps
-        # the raw token (today's verdict) rather than risk widening a deny.
-        _wclassify="$_wtarget"
-        strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
-
-        # Decode the tracked cwd after expansion checks (#4933/repo#1391).
-        # The extractor protects literal starting, home, and assigned paths
-        # and carries the shell spelling of any appended cd operands.
-        _wcwdclassify="$_wcwd"
-        if [[ "$_wcwd" == *"'"* || "$_wcwd" == *'"'* || "$_wcwd" == *'\'* ]]; then
-            strip_target_quoting "$_wcwd" && _wcwdclassify="$_UNQUOTED_TARGET"
-        fi
-
-        # Resolve to absolute; a relative target with no resolvable cwd is
-        # ambiguous — skip it (allow on uncertainty, never deny on it).
-        _wabs=""
-        if [[ "$_wclassify" == /* ]]; then
-            _wabs="$_wclassify"
-        elif [[ -n "$_wcwdclassify" ]]; then
-            _wabs="$_wcwdclassify/$_wclassify"
-        else
-            continue
-        fi
-        # Raw (pre-normalization) spelling, kept for the narrow allowances'
-        # `..` refusal below (_wt_no_dotdot).
-        _wraw="$_wabs"
-        _wabs=$(normalize_abs_path "$_wabs")
+        resolve_write_target_path "$_wcwd_enc" "$_wtarget" || continue
 
         # Second spelling of the same target: physical, symlink-resolved.
         # normalize_abs_path() is lexical-only, so it keeps a symlinked
@@ -16514,7 +16743,8 @@ if worktree_isolation_guard_enabled && \
         # `/var -> /private/var` symlink, which is why this repo's own
         # write-confinement tests were red. Loom's vendored copy still has
         # this gap. Resolved once per target and only when it differs.
-        _wabsp=$(_wt_physical_form "$_wabs")
+        _wabsp=$(_wt_physical_form "$_wabs" && printf .)
+        _wabsp=${_wabsp%.}
         [[ "$_wabsp" == "$_wabs" ]] && _wabsp=""
 
         # (#694) Peer-worktree separation, ONLY under a valid inherited pin.
@@ -16533,7 +16763,8 @@ if worktree_isolation_guard_enabled && \
                 _wrp=""
                 _wrd="${_wraw%/*}"
                 [[ -n "$_wrd" ]] || _wrd="/"
-                _wrp=$(cd -P "$_wrd" 2>/dev/null && pwd -P) || _wrp=""
+                _wrp=$(cd -P "$_wrd" 2>/dev/null && pwd -P && printf .) || _wrp=""
+                _wrp=${_wrp%$'\n.'}
                 [[ -n "$_wrp" ]] && _wrp="${_wrp%/}/${_wraw##*/}"
                 for _wj in "$_wabs" "$_wabsp" "$_wrp"; do
                     [[ -n "$_wj" ]] || continue
@@ -17330,23 +17561,14 @@ if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
             fi
             while IFS=$'\037' read -r _wcwd _wtarget; do
                 [[ -n "$_wtarget" ]] || continue
+                _wcwd_enc="$_wcwd"
+                decode_write_field "$_wcwd" _wcwd
+                decode_write_field "$_wtarget" _wtarget
                 # repo#600: an unknown cwd still ends in the target's own
                 # path, which is all the cargo-config suffix test reads.
-                [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _wcwd="/__loom_unknown_cwd__"
-                # Remove source quoting while preserving filename bytes
-                # supplied by a variable.
-                _wabs="$_wtarget"
-                strip_target_quoting "$_wtarget" && _wabs="$_UNQUOTED_TARGET"
-                [[ -n "$_wabs" ]] || continue
-                if [[ "$_wabs" != /* ]]; then
-                    _wcwdclassify="${_wcwd:-$_TMPFS_BASE}"
-                    if [[ -n "$_wcwd" ]] && strip_target_quoting "$_wcwd"; then
-                        _wcwdclassify="$_UNQUOTED_TARGET"
-                    fi
-                    _wabs="$_wcwdclassify/$_wabs"
-                fi
-                [[ "$_wabs" == /* ]] || continue
-                _wabs="$(normalize_abs_path "$_wabs")"
+                [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _wcwd="/__loom_unknown_cwd__" _wcwd_enc="/__loom_unknown_cwd__"
+                resolve_write_target_path "$_wcwd_enc" "$_wtarget" "$_TMPFS_BASE" || continue
+                [[ "$_wraw" == /* ]] || continue
                 case "$_wabs" in
                     */.cargo/config.toml|*/.cargo/config) _TMPFS_CARGO_CONFIG_WRITE=1; break ;;
                 esac
