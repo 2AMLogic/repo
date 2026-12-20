@@ -35,7 +35,7 @@ has() {
 
 has "update-tools names squad as a family member" "$UPDATE_MD" 'squad (`.claude/skills/squad/`)'
 has "update-tools gives release-install step"     "$UPDATE_MD" 'scripts/release-install.sh'
-has "update-tools gives squad installer command"  "$UPDATE_MD" 'bash <SQUAD_HOME>/current/install.sh [--no-codex] [--no-link] <this-repo>'
+has "update-tools gives squad installer command"  "$UPDATE_MD" 'bash <SQUAD_HOME>/current/install.sh [--no-codex] [--no-link] "$LAND"'
 has "update-tools notes no C7 resync for squad"   "$UPDATE_MD" 'squad ships no C7 resync-installed.sh'
 has "update-tools states release-path rule"       "$UPDATE_MD" 'package: @rjwalters/squad'
 has "update-tools infers slug from a known-package map" "$UPDATE_MD" 'known-package map (`@rjwalters/squad` → `2AMLogic/squad`)'
