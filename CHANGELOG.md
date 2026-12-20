@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.28 (2026-12-19)
+
+- **The worktree write-confinement guard preserves command boundaries across multiline arguments (#1209).** Quoted newlines stay in the argument, including in ANSI-C strings. The write-target parser keeps a multiline parameter expansion unresolved and recognizes a literal destination that follows it. Parsing resumes after a heredoc terminator, including when its delimiter combines quoted and unquoted text. A literal `#` attached to a word after a quoted newline no longer starts a comment. Both the worktree and scratch-path checks preserve newlines and literal control bytes in the working directory and destination. A supplied working directory keeps its literal quote characters, and a backslash-newline inside a double-quoted filename joins the name as the shell does.
+
 ## 0.29.27 (2026-12-19)
 
 - **The write-confinement guard substitutes literal call arguments into function bodies before scanning them (#1331).** When every argument at a function call site is a plain shell literal (no `$`, backtick, glob, brace expansion, or leading unquoted `~`) and the function body does not mutate positional parameters (`shift`, `set`, `eval`, `source`, `.`, `trap`, nested function definitions, or dynamic command words), `extract_write_targets()` rewrites `$1`..`$9`, `${N}`, `"$@"`/`"${@}"` and `"$*"`/`"${*}"` (preserving shell quoting, argument boundaries, and option-like prefixes) before scanning the body in the caller's directory. A helper writing to `"$1"` or `"$@"` with a safe in-worktree literal now allows, while a literal main-checkout target denies as `worktree-write-confinement` naming the resolved path. Non-literal arguments, unset positional references, custom-`IFS` multi-arg `"$*"`, and unsafe unquoted expansions keep failing closed as `worktree-write-confinement-unresolved-var`.
