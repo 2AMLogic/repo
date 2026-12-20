@@ -11,8 +11,19 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-20
+
+- **Issue #1209** (closed): guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement)
+- **PR #1299**: fix(guard): keep a write command whole across a newline inside a word
+
 ### 2026-12-19
 
+- **Issue #1267** (closed): Builder recovery path re-opens a PR an operator closed, from the branch the close left behind (#1264 duplicated closed #1216 at the identical head)
+- **Issue #1070** (closed): lease fence reports EXPIRED (renewal loop died) while the renewer is alive and rate-limited
+- **Issue #1331** (closed): Guard: substitute literal call arguments so a helper writing to "$1" is judged on its real path
+- **PR #1350**: fix(guard): substitute literal call arguments in function body scans
+- **Issue #1392** (closed): guard: the catastrophic aws s3 rb, aws cloudformation delete-stack and docker system prune anchors still need exactly one blank between words
+- **PR #1394**: fix(guard): deny blank-run and tab spellings of catastrophic anchors
 - **PR #1395**: fix(guard): keep a backslash-escaped blank inside its shell word
 - **Issue #1391** (closed): guard: direct touch denial truncates filenames at an escaped space
 - **PR #1312**: fix: keep installed layout_version on resync layout mismatch (#1306)
@@ -521,19 +532,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 ### 2026-10-21
 - **PR #709**: feat: opt-in Rust toolchain in AWS box user-data
 - **Issue #708** (closed): repo-remote: bake Rust/cargo (or a prebuilt 2run) into the fit-box bootstrap so on-box 2run install works (retire onbox_2run:off)
-
-### 2026-10-20
-- **PR #701**: feat: deny Bash writes into peer worktrees under a valid LOOM_WORKTREE_PATH pin
-- **Issue #694** (closed): guard: Bash writes into another agent's linked worktree are allowed (gf180-opamp #214 cases F1/F2)
-- **PR #700**: feat: confine mkdir/touch/ln/install writes into the main checkout
-- **Issue #693** (closed): guard: mkdir into the main checkout is not a write-confinement idiom (gf180-opamp #214 case E5)
-- **PR #689**: chore(deps): bump actions/checkout from 4 to 7 in the github-actions group across 1 directory
-- **PR #698**: feat: record HEAD sha and dirty flag on the box in /repo:remote step 5
-- **PR #695**: docs: record owner review of guard-confinement evidence cases
-- **PR #679**: docs(gitignore): explain tracked files matching an ignore rule
-- **Issue #697** (closed): /repo:remote step 5: record SHA on the box, opt-in refuse dirty tracked tree
-- **Issue #692** (closed): Review dated guard-confinement evidence and owner-specific cases from gf180-opamp #214
-- **Issue #678** (closed): audit/gitignore: 'tracked files match an ignore rule' advice recommends dropping rules that only hide new untracked files
-- **PR #686**: docs(update-tools): use Loom's recognized resync commit subject for Loom updates
-- **Issue #683** (closed): update-tools: the Loom commit subject it prescribes isn't recognized by Loom's resync guard, so later resyncs block pristine files
 
