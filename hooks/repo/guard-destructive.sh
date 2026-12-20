@@ -13833,8 +13833,11 @@ extract_write_targets() {
         # Count the removed line breaks inside the original IFS-preserving
         # prefix so later calls cannot inherit a proof that ended before them.
         line = 0
-        for (i = 1; i <= n; i++)
-            if (substr(s, i, 1) == "\n" && NLC[i] != "\n" && ++line <= prefix_segments) NL_PREFIX_SEGMENTS--
+        for (i = 1; i <= n && line < prefix_segments; i++) {
+            if (substr(s, i, 1) != "\n") continue
+            line++
+            if (NLC[i] != "\n") NL_PREFIX_SEGMENTS--
+        }
         o = ""
         for (i = 1; i <= n; i++) o = o NLC[i]
         return o
@@ -13895,8 +13898,9 @@ extract_write_targets() {
                     if (c == "\n") boundary = 1
                     else multi = 1
                 }
-                # Only a real line break starts a word; a marked one is word data.
-                ws = (c == "\n")
+                # An unquoted command boundary starts a word in the inner shell
+                # even when it is marked as word data for the outer shell.
+                ws = (c == "\n" || (c == NL && q == ""))
                 cm = 0
                 NLC[i++] = c
                 continue

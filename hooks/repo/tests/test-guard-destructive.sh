@@ -6468,6 +6468,8 @@ _wtc1209_parser "a called function preserves a multiline filename" \
 # for positional arguments (#1331).
 _wtc1209_parser "a multiline argument before a function call preserves the default IFS proof" \
     'report() { tee "$*"; }; echo "one'"${_NL1209}"'two"; report first second' "'first second'"
+_wtc1209_parser "a multiline assignment after an IFS change preserves the earlier IFS proof" \
+    'report() { tee "$*"; }; report draft notes; IFS=:; msg="a'"${_NL1209}"'b"' "'draft notes'"
 _wtc1209_parser "a multiline argument does not extend the IFS proof past an assignment" \
     'report() { tee "$*"; }; echo "one'"${_NL1209}"'two'"${_NL1209}"'three"; IFS=:; report first second' '"$*"'
 _wtc1209_parser "a multiline argument and rejoined redirect do not extend the IFS proof" \
@@ -6820,6 +6822,8 @@ assert_deny_tag "#981 row kept: quoted delimiter, the write after the terminator
     "cat <<'EOF'${_NL1209}It's${_NL1209}EOF${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1297.sh" \
     "$WTC_WT" "worktree-write-confinement"
 # Legitimate shapes: the operand list is preserved and worktree writes allow.
+assert_allow "#1297: a later multiline assignment leaves an earlier function write allowed" \
+    'report() { tee "$*"; }; report draft notes; IFS=:; msg="a'"${_NL1209}"'b"' "$WTC_WT"
 assert_allow "#1297: worktree destination after a multi-line word in a substitution allows" \
     "cp /tmp/src.txt pre\$(echo${_NL1209}hi)post $WTC_WT/ok1297.sh" "$WTC_WT"
 assert_allow "#1297: relative redirect after a multi-line quoted substitution allows" \
@@ -6883,6 +6887,10 @@ _wtc1209_rule "#1297: the lines of a heredoc inside a substitution stay apart" \
     $'gh --body "$(cat <<\'EOF\'<BR>\ntext<BR>\nEOF<BR>\n)"<BR>\ncp c d<BR>'
 _wtc1209_rule "#1297: the end of a comment inside a substitution stays a boundary" \
     "cp a pre\$(echo x # note${_NL1209}b)post d" $'cp a pre$(echo x # note<BR>\nb)post d<BR>'
+_wtc1209_rule "#1297: a comment starting its own line inside a dollar-paren substitution ends at its newline" \
+    $'echo $(printf a\n# note\nprintf b)' $'echo $(printf a<NL># note<BR>\nprintf b)<BR>'
+_wtc1209_rule "#1297: a comment starting its own line inside backticks ends at its newline" \
+    $'echo `printf a\n# note\nprintf b`' $'echo `printf a<NL># note<BR>\nprintf b`<BR>'
 _wtc1209_rule "#1297: a bash heredoc body is read as shell: the lines a quote spans are one word" \
     "bash <<'EOF'${_NL1209}echo don't${_NL1209}cp c d${_NL1209}echo done'${_NL1209}EOF${_NL1209}cp e f" \
     $'bash <<\'EOF\'<BR>\necho don\'t<NL>cp c d<NL>echo done\'<BR>\nEOF<BR>\ncp e f<BR>'
