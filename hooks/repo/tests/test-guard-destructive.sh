@@ -3192,9 +3192,13 @@ utf8_locale=$(locale -a | awk '!found && tolower($0) ~ /utf-?8$/ { print; found 
 if [[ -n "$utf8_locale" ]]; then
     assert_allow_env "#1392: stat on a filename containing em spaces" \
         "LC_ALL=$utf8_locale" $'stat -- docs/docker\xe2\x80\x83system\xe2\x80\x83prune.md'
+    assert_allow_env "#1303: stat on a gh repo delete filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- gh\xe2\x80\x83repo\xe2\x80\x83delete.md'
+    assert_allow_env "#1303: stat on a gh repo archive filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- gh\xe2\x80\x83repo\xe2\x80\x83archive.md'
 else
-    SKIPPED=$((SKIPPED + 1))
-    echo "  SKIP: #1392 em-space filename (no UTF-8 locale installed)"
+    SKIPPED=$((SKIPPED + 3))
+    echo "  SKIP: #1392 and #1303 em-space filenames (no UTF-8 locale installed)"
 fi
 # A newline separates commands, not words: `aws s3` and `rb …` are two
 # commands and neither removes a bucket, so the wider separator is blank/tab
