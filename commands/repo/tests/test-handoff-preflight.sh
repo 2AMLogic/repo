@@ -601,8 +601,8 @@ if command -v jq >/dev/null 2>&1; then
         "$OUT" "A handoff SessionStart hook is already wired"
     assert_not_contains "mixed spellings: not reported as already wired" \
         "$OUT" "already wired in .claude/settings.json (no change)"
-    assert_eq "mixed spellings: the absolute matcher is rewritten, the variable one left as written" \
-        "$(jq -nc --arg q "$CANON" --arg v "$VAR_CMD" '[$q, $v]')" \
+    assert_eq "mixed spellings: both matchers use the quoted variable spelling" \
+        "$(jq -nc --arg c "$CANON" '[$c, $c]')" \
         "$(jq -c '[.hooks.SessionStart[] | select(.matcher == "startup" or .matcher == "resume") | .hooks[0].command]' "$S")"
 
     seed "$CANON" "$CANON"
