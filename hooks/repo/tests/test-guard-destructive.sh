@@ -6388,12 +6388,14 @@ echo -e "${YELLOW}--- worktree-write-confinement: a newline inside a word (#1209
 WTC1209_DIR="$(scratch_dir)"
 WTC1209_LIB="$WTC1209_DIR/extract-write-targets.sh"
 for _v1209 in _ESCAPE_AWK _HASLIVESUBST_AWK _QSPLIT_AWK _CDEXPAND_AWK _CDQUOTE_AWK \
-        _CDWORD_AWK _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK _SHELL_LEX_AWK; do
+        _CDWORD_AWK _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK _SHELL_LEX_AWK _MASKHEREDOC_AWK; do
     sed -n "/^${_v1209}='/,/^'\$/p" "$GUARD"
 done > "$WTC1209_LIB"
 sed -n '/^apply_scan_mask() {$/,/^}$/p' "$GUARD" >> "$WTC1209_LIB"
 sed -n '/^extract_write_targets() {$/,/^}$/p' "$GUARD" >> "$WTC1209_LIB"
-WTC1209_NLMASK="$(sed -n '/^    function nlmask(/,/^    }$/p' "$GUARD")"
+# nlmask() and the walk it starts, nlrange() with nlshellfed(), up to the
+# next function of the write parser.
+WTC1209_NLMASK="$(sed -n '/^    # nlmask(s, prefix_segments) -- /,/^    # Return the last index of the compound command/p' "$GUARD" | sed '$d')"
 _NL1209=$'\n'
 _SYN1209=$'\026'
 _US1209=$'\037'
@@ -6530,7 +6532,7 @@ _wtc1209_mask() {
     printf '%s\n' "$1" | (
         # shellcheck disable=SC1090
         source "$WTC1209_LIB"
-        awk "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_MASKWS_AWK""$WTC1209_NLMASK"'
+        awk "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$WTC1209_NLMASK"'
             { buf = buf (NR > 1 ? "\n" : "") $0 }
             END {
                 QS_MARK = 1
@@ -6730,8 +6732,179 @@ _wtc1209_policy "#1209 policy: a parsed destination inside the acting worktree a
 _wtc1209_policy "#1209 policy: a parsed destination outside the checkout allows" \
     "/tmp/wtc-1209-outside.txt" allow
 
+# ---- (e) Command boundaries at their own shell scope (#1297) --------------
+# A command boundary of the shell inside a CLOSED `$( … )`, and a line break
+# inside a word of a script a heredoc feeds to bash, are word data for the
+# command line that holds them (#1209 left both out on purpose). The operand
+# after the word reaches the scan; the inner commands are still judged, each
+# by the shell that runs it.
+_TB1297=$'\t'
+_wtc1297_row() {  # DESCRIPTION COMMAND DESTINATION -- deny, confinement rule, destination named
+    assert_deny_tag "$1" "$2" "$WTC_WT" "worktree-write-confinement"
+    assert_wc_reason "$1 (names the destination)" "$WTC_WT" "" "$2" "write to '$3'"
+}
+for _c1297 in cp mv; do
+    _wtc1297_row "#1297: $_c1297 destination after a word holding a quoted newline inside a substitution" \
+        "$_c1297 /tmp/src.txt pre\$(echo \"a${_NL1209}b\")post $WTC_MAIN/" "$WTC_MAIN"
+    _wtc1297_row "#1297: $_c1297 destination after a word holding a command boundary of the inner shell" \
+        "$_c1297 /tmp/src.txt pre\$(echo${_NL1209}hi)post $WTC_MAIN/e1297.sh" "$WTC_MAIN/e1297.sh"
+    _wtc1297_row "#1297: $_c1297 destination after a multi-line word in a script a heredoc feeds to bash" \
+        "$_c1297 /tmp/src.txt out.txt; bash <<'EOF'${_NL1209}$_c1297 /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh${_NL1209}EOF" \
+        "$WTC_MAIN/e1297.sh"
+done
+_wtc1297_row "#1297: cp destination after a word holding a newline inside backticks" \
+    "cp /tmp/src.txt pre\`echo${_NL1209}hi\`post $WTC_MAIN/e1297.sh" "$WTC_MAIN/e1297.sh"
+_wtc1297_row "#1297: cp destination after a quoted word holding a multi-line substitution" \
+    "cp /tmp/src.txt \"pre\$(echo${_NL1209}hi)post\" $WTC_MAIN/e1297.sh" "$WTC_MAIN/e1297.sh"
+_wtc1297_row "#1297: cp destination after a multi-line word in a heredoc with an unquoted delimiter" \
+    "bash <<EOF${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_MAIN/e1297.sh"
+_wtc1297_row "#1297: cp destination after a multi-line word in a tab-stripped heredoc" \
+    "bash <<-'EOF'${_NL1209}${_TB1297}cp /tmp/src.txt pre\"a${_NL1209}${_TB1297}b\" $WTC_MAIN/e1297.sh${_NL1209}${_TB1297}EOF" \
+    "$WTC_MAIN/e1297.sh"
+_wtc1297_row "#1297: cp destination after a multi-line word in a heredoc piped into bash" \
+    "cat <<'EOF' | bash${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_MAIN/e1297.sh"
+_wtc1297_row "#1297: cp destination after a multi-line word in a heredoc fed through sudo" \
+    "sudo bash <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_MAIN/e1297.sh"
+_wtc1297_row "#1297: cp destination after a multi-line word in a heredoc fed to an unresolvable interpreter" \
+    "\$SHELL <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_MAIN/e1297.sh"
+_wtc1297_row "#1297: cp destination after a multi-line word in an unterminated heredoc" \
+    "bash <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh" "$WTC_MAIN/e1297.sh"
+# The commands of the inner shell are judged on their own.
+_wtc1297_row "#1297: a cp after a command boundary inside a substitution denies" \
+    "cp /tmp/src.txt pre\$(echo${_NL1209}cp /tmp/s $WTC_MAIN/x1297.sh)post out.txt" "$WTC_MAIN/x1297.sh"
+_wtc1297_row "#1297: a tee after a command boundary inside a backtick substitution denies" \
+    "echo x \`echo hi${_NL1209}tee $WTC_MAIN/x1297.sh\`" "$WTC_MAIN/x1297.sh"
+# An unclosed `$( ` keeps the split: every later line is judged on its own.
+_wtc1297_row "#1297: an unclosed substitution keeps every later line its own segment" \
+    "cp /tmp/src.txt pre\$(echo${_NL1209}cp /tmp/s $WTC_MAIN/e1297.sh" "$WTC_MAIN/e1297.sh"
+assert_deny "#1297: an unclosed substitution with an unterminated quote still denies the later line" \
+    "cp /tmp/src.txt \"\$(echo \"a${_NL1209}cp /tmp/s $WTC_MAIN/e1297.sh" "$WTC_WT"
+assert_wc_reason "#1297: the unclosed substitution with an unterminated quote names the cut operand" \
+    "$WTC_WT" "" "cp /tmp/src.txt \"\$(echo \"a${_NL1209}cp /tmp/s $WTC_MAIN/e1297.sh" "write target '\"\$(echo \"a"
+_wtc1297_row "#1297: a write after an unterminated substitution inside a heredoc script still denies" \
+    "bash <<'EOF'${_NL1209}x=\$(echo${_NL1209}cp /tmp/s $WTC_MAIN/e1297.sh${_NL1209}EOF${_NL1209}cp /tmp/src.txt out.txt" \
+    "$WTC_MAIN/e1297.sh"
+# The #1097 rows keep their verdict: the lines of a heredoc body inside a
+# substitution stay apart, so its closing `)"` is still a line of its own.
+assert_deny_tag "#1097 verdict kept: --body \"\$(cat <<'EOF' … EOF\" then a relative write denies unknown-cwd" \
+    "gh issue comment 1 --body \"\$(cat <<'EOF'${_NL1209}text${_NL1209}EOF${_NL1209})\"${_NL1209}echo hi > out.log" \
+    "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+assert_deny_tag "#1097 verdict kept: echo \"\$(cat <<'EOF' … EOF\" then a relative write denies unknown-cwd" \
+    "echo \"\$(cat <<'EOF'${_NL1209}text${_NL1209}EOF${_NL1209})\"${_NL1209}echo hi > out.log" \
+    "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+_wtc1297_row "#1097 verdict kept: a write into the main checkout after --body \"\$(cat <<'EOF' … EOF\" denies" \
+    "gh issue comment 1 --body \"\$(cat <<'EOF'${_NL1209}text${_NL1209}EOF${_NL1209})\"${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1297.sh" \
+    "$WTC_MAIN/e1297.sh"
+assert_allow "#1097 verdict kept: a quoted word with a closed substitution over a line break allows" \
+    "echo \"\$(date)${_NL1209}rest\" ; echo hi > out.log" "$WTC_WT"
+_wtc1297_row "#1297: a write on the line after a heredoc inside a substitution is still judged" \
+    "x=\$(cat <<'EOF'${_NL1209}body${_NL1209}EOF${_NL1209}cp /tmp/s $WTC_MAIN/e1297.sh" "$WTC_MAIN/e1297.sh"
+# A body fed to a non-shell reader is still data: a quote in it joins nothing
+# after the terminator (#981's rows keep their shape).
+_wtc1297_row "#1297: a quote in a data heredoc body joins nothing after the terminator" \
+    "cat <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" out.txt${_NL1209}EOF${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1297.sh" \
+    "$WTC_MAIN/e1297.sh"
+_wtc1297_row "#1297: a quote in a python heredoc body joins nothing after the terminator" \
+    "python3 <<'EOF'${_NL1209}s = \"abc${_NL1209}EOF${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1297.sh" "$WTC_MAIN/e1297.sh"
+assert_deny_tag "#981 row kept: no apostrophe on the live line of an unquoted data heredoc" \
+    "cat <<EOF${_NL1209}It is \$(date)${_NL1209}EOF${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1297.sh" \
+    "$WTC_WT" "worktree-write-confinement"
+assert_deny_tag "#981 row kept: quoted delimiter, the write after the terminator denies" \
+    "cat <<'EOF'${_NL1209}It's${_NL1209}EOF${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1297.sh" \
+    "$WTC_WT" "worktree-write-confinement"
+# Legitimate shapes: the operand list is preserved and worktree writes allow.
+assert_allow "#1297: worktree destination after a multi-line word in a substitution allows" \
+    "cp /tmp/src.txt pre\$(echo${_NL1209}hi)post $WTC_WT/ok1297.sh" "$WTC_WT"
+assert_allow "#1297: relative redirect after a multi-line quoted substitution allows" \
+    "echo \"a\$(echo${_NL1209}b)c\" > out1297.log" "$WTC_WT"
+assert_allow "#1297: worktree destination after a multi-line word in a bash heredoc allows" \
+    "bash <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_WT/ok1297.sh${_NL1209}EOF" "$WTC_WT"
+assert_allow "#1297: a data heredoc body holding a write idiom stays masked" \
+    "cat <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_WT"
+
+# ---- Parser, operands preserved ------------------------------------------
+_wtc1209_parser "#1297 parser: cp destination after a command boundary of the inner shell" \
+    "cp /nd/src pre\$(echo${_NL1209}hi)post /nd/dst" "/nd/dst"
+_wtc1209_parser "#1297 parser: cp destination after a quoted newline inside a substitution" \
+    "cp /nd/src pre\$(echo \"a${_NL1209}b\")post /nd/dst" "/nd/dst"
+_wtc1209_parser "#1297 parser: cp destination after a newline inside backticks" \
+    "cp /nd/src pre\`echo${_NL1209}hi\`post /nd/dst" "/nd/dst"
+_wtc1209_parser "#1297 parser: mv destination after a command boundary of the inner shell" \
+    "mv /nd/src pre\$(echo${_NL1209}hi)post /nd/dst" "/nd/dst"
+_wtc1209_parser "#1297 parser: the command after the inner boundary is judged too" \
+    "cp /nd/src pre\$(echo${_NL1209}cp /nd/s /nd/inner)post /nd/dst" $'/nd/dst\n/nd/inner'
+_wtc1209_parser "#1297 parser: tee after a command boundary inside a substitution" \
+    "echo \$(echo${_NL1209}tee /nd/inner)" "/nd/inner"
+_wtc1209_parser "#1297 parser: an unclosed substitution keeps every later line its own segment" \
+    "cp /nd/src pre\$(echo${_NL1209}cp /nd/s /nd/inner" $'pre$(echo\n/nd/inner\n/nd/inner'
+_wtc1209_parser "#1297 parser: the destination word itself holds the inner boundary" \
+    "cp /nd/src pre\$(echo${_NL1209}hi)post" 'pre$(echo@hi)post'
+_wtc1209_parser "#1297 parser: the newline after a closed multi-line substitution is a real boundary" \
+    "cp /nd/src pre\$(echo${_NL1209}hi)post /nd/one${_NL1209}cp /nd/src /nd/two" $'/nd/one\n/nd/two'
+_wtc1209_parser "#1297 parser: a nested substitution over a line break keeps the whole word" \
+    "cp /nd/src pre\$(echo \"\$(printf 'a${_NL1209}b')\")post /nd/dst" "/nd/dst"
+_wtc1209_parser "#1297 parser: a braced expansion holding a multi-line substitution keeps the word" \
+    "cp /nd/src pre\${X:-\$(echo${_NL1209}hi)}post /nd/dst" "/nd/dst"
+_wtc1209_parser "#1297 parser: bash heredoc destination after a multi-line word, then the next line" \
+    "bash <<'EOF'${_NL1209}cp /nd/src pre\"a${_NL1209}b\" /nd/dst${_NL1209}EOF${_NL1209}cp /nd/src /nd/after" \
+    $'/nd/dst\n/nd/after'
+_wtc1209_parser "#1297 parser: heredoc piped into bash" \
+    "cat <<'EOF' | bash${_NL1209}cp /nd/src pre\"a${_NL1209}b\" /nd/dst${_NL1209}EOF" "/nd/dst"
+_wtc1209_parser "#1297 parser: unterminated bash heredoc" \
+    "bash <<'EOF'${_NL1209}cp /nd/src pre\"a${_NL1209}b\" /nd/dst" "/nd/dst"
+_wtc1209_parser "#1297 parser: heredoc fed to an unresolvable interpreter" \
+    "\$SHELL <<'EOF'${_NL1209}cp /nd/src pre\"a${_NL1209}b\" /nd/dst${_NL1209}EOF" "/nd/dst"
+_wtc1209_parser "#1297 parser: the lines of a data heredoc body are not read, the line after it is judged" \
+    "cat <<'EOF'${_NL1209}cp /nd/src pre\"a${_NL1209}b\" /nd/dst${_NL1209}EOF${_NL1209}cp /nd/src /nd/after" \
+    $'pre\"a\n/nd/after'
+
+# ---- The rules of nlrange(), the walk behind nlmask() ---------------------
+_wtc1209_rule "#1297: a command boundary of the inner shell is word data for the outer command" \
+    "cp a pre\$(echo${_NL1209}hi)post d" 'cp a pre$(echo<NL>hi)post d<BR>'
+_wtc1209_rule "#1297: a quoted newline inside a substitution is word data" \
+    "cp a pre\$(echo \"x${_NL1209}y\")post d" 'cp a pre$(echo "x<NL>y")post d<BR>'
+_wtc1209_rule "#1297: a newline inside backticks is word data" \
+    "cp a pre\`echo${_NL1209}hi\`post d" 'cp a pre`echo<NL>hi`post d<BR>'
+_wtc1209_rule "#1297: a substitution inside single quotes expands nothing and quotes its lines" \
+    "cp a pre'\$(echo${_NL1209}hi)post' d" "cp a pre'\$(echo<NL>hi)post' d<BR>"
+_wtc1209_rule "an unclosed substitution keeps its line breaks (#1297)" \
+    "cp a pre\$(echo${_NL1209}bpost d" $'cp a pre$(echo<BR>\nbpost d<BR>'
+_wtc1209_rule "#1297: the body is put back when a brace is still open where the substitution closes" \
+    "cp a pre\$(echo \${X:-a${_NL1209}b)post d" $'cp a pre$(echo ${X:-a<BR>\nb)post d<BR>'
+_wtc1209_rule "#1297: the lines of a heredoc inside a substitution stay apart" \
+    "gh --body \"\$(cat <<'EOF'${_NL1209}text${_NL1209}EOF${_NL1209})\"${_NL1209}cp c d" \
+    $'gh --body "$(cat <<\'EOF\'<BR>\ntext<BR>\nEOF<BR>\n)"<BR>\ncp c d<BR>'
+_wtc1209_rule "#1297: the end of a comment inside a substitution stays a boundary" \
+    "cp a pre\$(echo x # note${_NL1209}b)post d" $'cp a pre$(echo x # note<BR>\nb)post d<BR>'
+_wtc1209_rule "#1297: a bash heredoc body is read as shell: the lines a quote spans are one word" \
+    "bash <<'EOF'${_NL1209}echo don't${_NL1209}cp c d${_NL1209}echo 'done'${_NL1209}EOF${_NL1209}cp e f" \
+    $'bash <<\'EOF\'<BR>\necho don\'t<NL>cp c d<NL>echo \'done\'<BR>\nEOF<BR>\ncp e f<BR>'
+_wtc1209_rule "#1297: a quote left open in a bash heredoc body joins neither the delimiter line nor what follows" \
+    "bash <<'EOF'${_NL1209}echo don't${_NL1209}EOF${_NL1209}cp c d" \
+    $'bash <<\'EOF\'<BR>\necho don\'t<BR>\nEOF<BR>\ncp c d<BR>'
+_wtc1209_rule "#1297: a comment in a bash heredoc body ends at its line" \
+    "bash <<'EOF'${_NL1209}# it's${_NL1209}cp c d${_NL1209}EOF" \
+    $'bash <<\'EOF\'<BR>\n# it\'s<BR>\ncp c d<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: a heredoc inside a bash heredoc body is read by its own reader" \
+    "bash <<'EOF'${_NL1209}cat <<X${_NL1209}a \"b${_NL1209}c\"${_NL1209}X${_NL1209}cp c d${_NL1209}EOF" \
+    $'bash <<\'EOF\'<BR>\ncat <<X<BR>\na "b<BR>\nc"<BR>\nX<BR>\ncp c d<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: an unterminated heredoc fed to bash is read as shell to the end" \
+    "bash <<'EOF'${_NL1209}cp c pre\"d${_NL1209}e\" f" $'bash <<\'EOF\'<BR>\ncp c pre"d<NL>e" f<BR>'
+_wtc1209_rule "#1297: a heredoc piped into bash on the opener line is read as shell" \
+    "cat <<'EOF' | bash${_NL1209}cp c pre\"d${_NL1209}e\" f${_NL1209}EOF" \
+    $'cat <<\'EOF\' <BR>\n bash<BR>\ncp c pre"d<NL>e" f<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: the body of a data heredoc is not read" \
+    "cat <<'EOF'${_NL1209}cp c pre\"d${_NL1209}e\" f${_NL1209}EOF${_NL1209}cp g h" \
+    $'cat <<\'EOF\'<BR>\ncp c pre"d<BR>\ne" f<BR>\nEOF<BR>\ncp g h<BR>'
+_wtc1209_rule "#1297: the body of a python heredoc is not read" \
+    "python3 <<'EOF'${_NL1209}s = \"abc${_NL1209}EOF${_NL1209}cp c d" \
+    $'python3 <<\'EOF\'<BR>\ns = "abc<BR>\nEOF<BR>\ncp c d<BR>'
+_wtc1209_rule "#981 row kept: an apostrophe on a live line of an unquoted data heredoc joins nothing" \
+    "cat <<EOF${_NL1209}It's \$(date)${_NL1209}EOF${_NL1209}cp c d" \
+    $'cat <<EOF<BR>\nIt\'s $(date)<BR>\nEOF<BR>\ncp c d<BR>'
+
 rm -rf "$WTC1209_DIR"
-unset _v1209 _c1209 _delim1209 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
+unset _v1209 _c1209 _c1297 _delim1209 _TB1297 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
 
 echo ""
 

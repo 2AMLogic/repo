@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The worktree write-confinement guard keeps a command whole across a command boundary of an inner shell (#1297).** A newline inside a closed `$( … )` or backtick substitution is word data for the command that holds it, so `cp /tmp/src.txt pre$(echo` + newline + `hi)post <main>/e.sh` denies and names the destination. The body of a heredoc fed to a shell (`bash <<'EOF'`), or to a command word the guard cannot resolve, is read as shell: a word of that script which runs over several lines stays one token, up to the delimiter line. The commands of the inner shell are still judged on their own. An unclosed `$( ` keeps every later line a segment of its own; the lines of a data heredoc body, of a heredoc inside a substitution and the end of a comment still end a segment; a substitution the walk finds still open where it closes is put back unchanged.
+
 ## 0.29.28 (2026-12-19)
 
 - **The worktree write-confinement guard preserves command boundaries across multiline arguments (#1209).** Quoted newlines stay in the argument, including in ANSI-C strings. The write-target parser keeps a multiline parameter expansion unresolved and recognizes a literal destination that follows it. Parsing resumes after a heredoc terminator, including when its delimiter combines quoted and unquoted text. A literal `#` attached to a word after a quoted newline no longer starts a comment. Both the worktree and scratch-path checks preserve newlines and literal control bytes in the working directory and destination. A supplied working directory keeps its literal quote characters, and a backslash-newline inside a double-quoted filename joins the name as the shell does.
