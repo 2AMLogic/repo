@@ -2,6 +2,21 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-20
+- **PR #701**: feat: deny Bash writes into peer worktrees under a valid LOOM_WORKTREE_PATH pin
+- **Issue #694** (closed): guard: Bash writes into another agent's linked worktree are allowed (gf180-opamp #214 cases F1/F2)
+- **PR #700**: feat: confine mkdir/touch/ln/install writes into the main checkout
+- **Issue #693** (closed): guard: mkdir into the main checkout is not a write-confinement idiom (gf180-opamp #214 case E5)
+- **PR #689**: chore(deps): bump actions/checkout from 4 to 7 in the github-actions group across 1 directory
+- **PR #698**: feat: record HEAD sha and dirty flag on the box in /repo:remote step 5
+- **PR #695**: docs: record owner review of guard-confinement evidence cases
+- **PR #679**: docs(gitignore): explain tracked files matching an ignore rule
+- **Issue #697** (closed): /repo:remote step 5: record SHA on the box, opt-in refuse dirty tracked tree
+- **Issue #692** (closed): Review dated guard-confinement evidence and owner-specific cases from gf180-opamp #214
+- **Issue #678** (closed): audit/gitignore: 'tracked files match an ignore rule' advice recommends dropping rules that only hide new untracked files
+- **PR #686**: docs(update-tools): use Loom's recognized resync commit subject for Loom updates
+- **Issue #683** (closed): update-tools: the Loom commit subject it prescribes isn't recognized by Loom's resync guard, so later resyncs block pristine files
+
 ### 2026-10-19
 - **PR #690**: fix(guard): inert git-search and jq string args no longer trip DELETE-without-WHERE (#688)
 - **PR #682**: docs: add remote-exec provenance requirement/owner/gap map
