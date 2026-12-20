@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- The README and the installed guard reference now describe Loom's guard selection as the dispatcher performs it. Both said the Repo Skills guard is `exec`ed once it passes a version probe and the `worktree-write-confinement` probe, and the README concluded that it therefore runs in every Loom-managed repo. The dispatcher requires a readable copy that passes all four probes — the `repo#29` version marker, Bash-tool write confinement, masking of `gh --search` and `jq --arg`/`--argjson` values, and the `gh-comment-body-literal-at` `--body @path` deny — and otherwise runs its vendored `guard-destructive-generic.sh` when that copy is readable. Both passages say so and no longer claim the selection currently holds. `test-scrub-contract.sh` exercises the dispatcher with each named probe instead of checking for one marker (#1383).
+
 ## 0.29.28 (2026-12-19)
 
-- The README and the installed guard reference now describe Loom's guard selection as the dispatcher performs it. Both said the Repo Skills guard is `exec`ed once it passes a version probe and the `worktree-write-confinement` probe, and the README concluded that it therefore runs in every Loom-managed repo. The dispatcher requires a readable copy that passes all four probes — the `repo#29` version marker, Bash-tool write confinement, masking of `gh --search` and `jq --arg`/`--argjson` values, and the `gh-comment-body-literal-at` `--body @path` deny — and otherwise runs its vendored `guard-destructive-generic.sh` when that copy is readable. Both passages say so and no longer claim the selection currently holds. `test-scrub-contract.sh` exercises the dispatcher with each named probe instead of checking for one marker (#1383).
+- **The worktree write-confinement guard preserves command boundaries across multiline arguments (#1209).** Quoted newlines stay in the argument, including in ANSI-C strings. The write-target parser keeps a multiline parameter expansion unresolved and recognizes a literal destination that follows it. Parsing resumes after a heredoc terminator, including when its delimiter combines quoted and unquoted text. A literal `#` attached to a word after a quoted newline no longer starts a comment. Both the worktree and scratch-path checks preserve newlines and literal control bytes in the working directory and destination. A supplied working directory keeps its literal quote characters, and a backslash-newline inside a double-quoted filename joins the name as the shell does.
 
 ## 0.29.27 (2026-12-19)
 
