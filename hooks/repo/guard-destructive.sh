@@ -12686,6 +12686,7 @@ extract_write_targets() {
     # other is data, and a quote in body text (a live line of an unquoted
     # heredoc, a script fed to python) is never mistaken for one bash opens,
     # which would have joined later real commands onto the line before them.
+    # A script still open at its delimiter line is put back as it was.
     # Inside a substitution the lines of a heredoc stay apart, even for a
     # shell (only a word of the body that runs over several lines is
     # joined), and so does the end of a comment, so the closing `)"` of
@@ -13846,10 +13847,11 @@ extract_write_targets() {
     #           command boundary of the inner shell is still inside the word
     #           that holds the substitution, so it becomes SYN -- except the
     #           lines of a heredoc body and the end of a comment, which stay
-    #           boundaries. Returns 1 when the state of the inner shell is
-    #           closed again at hi; 0 asks for the body to be put back as it was.
+    #           boundaries.
     #   mode 2: the body of a heredoc that an interpreter reads as shell. It
     #           ends at the delimiter line whatever the state is there.
+    # Returns 1 when the state of the shell reading the range is closed again
+    # at hi; 0 asks for the range to be put back as it was.
     function nlrange(lo, hi, mode, base,   i, c, e, q, br, start, multi, boundary, ws, by, hn, cm,
                      k, j, u, w, t, cl, b, m, SQ, DQ, NL, ENQ, BT, hd, ht, hs) {
         SQ = NLSQ; DQ = NLDQ; NL = NLSYN; ENQ = NLENQ; BT = NLBT
@@ -13864,7 +13866,11 @@ extract_write_targets() {
                     if (w == hd[1]) { t = u; break }
                     if (k == 0) break
                 }
-                if (hs[1]) nlrange(i, t ? t : hi, 2, base)
+                # A script still open at its delimiter line is put back as it
+                # was: a quote left open there would run past the delimiter in
+                # the views built on this stream.
+                if (hs[1] && !nlrange(i, t ? t : hi, 2, base))
+                    for (j = i; j < (t ? t : hi); j++) NLC[j] = substr(NLS, j, 1)
                 if (!t) { i = hi; break }
                 hn--; for (j = 1; j <= hn; j++) { hd[j] = hd[j + 1]; ht[j] = ht[j + 1]; hs[j] = hs[j + 1] }
                 if (!hn) by = 0

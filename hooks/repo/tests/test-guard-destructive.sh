@@ -6769,6 +6769,13 @@ _wtc1297_row "#1297: cp destination after a multi-line word in a heredoc fed to 
     "\$SHELL <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_MAIN/e1297.sh"
 _wtc1297_row "#1297: cp destination after a multi-line word in an unterminated heredoc" \
     "bash <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh" "$WTC_MAIN/e1297.sh"
+# A script still open at its delimiter line is put back as it was.
+assert_deny_tag "#1297: a script still open at its delimiter line keeps its verdict" \
+    "bash <<-'EOF'${_NL1209}echo don't${_NL1209}echo \"a${_NL1209}# it's fine${_NL1209}INNER${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}${_TB1297}EOF${_NL1209}cp /tmp/src.txt out.txt" \
+    "$WTC_WT" "worktree-write-confinement-unknown-cwd"
+_wtc1297_row "#1297: a quote closed inside a bash heredoc body joins nothing after the delimiter" \
+    "bash <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" out.txt${_NL1209}EOF${_NL1209}cp /tmp/src.txt $WTC_MAIN/g1297.sh" \
+    "$WTC_MAIN/g1297.sh"
 # The commands of the inner shell are judged on their own.
 _wtc1297_row "#1297: a cp after a command boundary inside a substitution denies" \
     "cp /tmp/src.txt pre\$(echo${_NL1209}cp /tmp/s $WTC_MAIN/x1297.sh)post out.txt" "$WTC_MAIN/x1297.sh"
@@ -6877,8 +6884,8 @@ _wtc1209_rule "#1297: the lines of a heredoc inside a substitution stay apart" \
 _wtc1209_rule "#1297: the end of a comment inside a substitution stays a boundary" \
     "cp a pre\$(echo x # note${_NL1209}b)post d" $'cp a pre$(echo x # note<BR>\nb)post d<BR>'
 _wtc1209_rule "#1297: a bash heredoc body is read as shell: the lines a quote spans are one word" \
-    "bash <<'EOF'${_NL1209}echo don't${_NL1209}cp c d${_NL1209}echo 'done'${_NL1209}EOF${_NL1209}cp e f" \
-    $'bash <<\'EOF\'<BR>\necho don\'t<NL>cp c d<NL>echo \'done\'<BR>\nEOF<BR>\ncp e f<BR>'
+    "bash <<'EOF'${_NL1209}echo don't${_NL1209}cp c d${_NL1209}echo done'${_NL1209}EOF${_NL1209}cp e f" \
+    $'bash <<\'EOF\'<BR>\necho don\'t<NL>cp c d<NL>echo done\'<BR>\nEOF<BR>\ncp e f<BR>'
 _wtc1209_rule "#1297: a quote left open in a bash heredoc body joins neither the delimiter line nor what follows" \
     "bash <<'EOF'${_NL1209}echo don't${_NL1209}EOF${_NL1209}cp c d" \
     $'bash <<\'EOF\'<BR>\necho don\'t<BR>\nEOF<BR>\ncp c d<BR>'
@@ -6890,6 +6897,9 @@ _wtc1209_rule "#1297: a heredoc inside a bash heredoc body is read by its own re
     $'bash <<\'EOF\'<BR>\ncat <<X<BR>\na "b<BR>\nc"<BR>\nX<BR>\ncp c d<BR>\nEOF<BR>'
 _wtc1209_rule "#1297: an unterminated heredoc fed to bash is read as shell to the end" \
     "bash <<'EOF'${_NL1209}cp c pre\"d${_NL1209}e\" f" $'bash <<\'EOF\'<BR>\ncp c pre"d<NL>e" f<BR>'
+_wtc1209_rule "#1297: a script still open at its delimiter line is put back as it was" \
+    "bash <<'EOF'${_NL1209}cp c pre\"d${_NL1209}e\" f${_NL1209}cp c pre\"g${_NL1209}EOF${_NL1209}cp e h" \
+    $'bash <<\'EOF\'<BR>\ncp c pre"d<BR>\ne" f<BR>\ncp c pre"g<BR>\nEOF<BR>\ncp e h<BR>'
 _wtc1209_rule "#1297: a heredoc piped into bash on the opener line is read as shell" \
     "cat <<'EOF' | bash${_NL1209}cp c pre\"d${_NL1209}e\" f${_NL1209}EOF" \
     $'cat <<\'EOF\' <BR>\n bash<BR>\ncp c pre"d<NL>e" f<BR>\nEOF<BR>'
