@@ -3,19 +3,13 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T20:32:57Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T23:36:29Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: champion merge-risk hold)*
-- **#1319**: fix: primary-checkout guard reads the first command of a case arm *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
-- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore *(held: champion merge-risk hold)*
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: champion merge-risk hold; conflicts with main)*
-- **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
-- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold; conflicts with main)*
+- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -46,7 +40,6 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
-- **#1062**: guard: the primary-checkout scan does not see the first command of a case arm, so case $x in *) git commit -m x ;; esac is allowed in the primary checkout during an agent step
 - **#1143**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
 - **#1144**: fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
@@ -56,6 +49,7 @@ Issues currently being built (`loom:building`).
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
 - **#1393**: Guard handling of whitespace in recursive storage commands
+- **#1404**: update-tools landing recipe: honor --branch from a feature checkout and use the helper's worktreePath
 
 ## PRs Awaiting Review
 
@@ -67,14 +61,13 @@ PRs waiting on Judge (`loom:review-requested`).
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff — closes #1143 *(held: champion merge-risk hold)*
+- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff — closes #1143
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303 *(held: champion merge-risk hold)*
-- **#1319**: fix: primary-checkout guard reads the first command of a case arm — closes #1062 *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
-- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377 *(held: champion merge-risk hold)*
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: champion merge-risk hold; conflicts with main)*
-- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
-- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold; conflicts with main)*
+- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339
+- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377
+- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383
+- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393
+- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -108,7 +101,6 @@ Issues carrying `loom:curated`.
 - **#1037**: Count the closing subshell parenthesis after an ANSI-C quoted argument in pcm_parens *(curated)* *(held)*
 - **#1048**: guard: a separator inside a double-quoted string that carries a substitution becomes a command boundary, so a later relative write false-denies with unknown-cwd — echo "$(date) ; x" ; echo y > out.log *(curated)* *(held)*
 - **#1061**: guard: primary-checkout mutation allows `cd <worktree> </missing; git commit` (a failed redirection open skips the cd, the scan still adopts its directory) *(curated)* *(held)*
-- **#1062**: guard: the primary-checkout scan does not see the first command of a case arm, so case $x in *) git commit -m x ;; esac is allowed in the primary checkout during an agent step *(curated)*
 - **#1079**: guard: awk strip_cd_quoting() still walks quoting flat, so a cd argument holding a nested-quoted substitution is classed relative (false deny once #1028's masking fix lands) *(curated)* *(held)*
 - **#1098**: Keep worktree write scanning accurate across shell comments and heredocs *(curated)* *(held)*
 - **#1110**: guard: the data-sink redaction still hides a phrase when the shell is behind a brace group, time or a wrapper option, reads a written file on stdin, or reads a heredoc *(curated)* *(held)*
@@ -133,6 +125,7 @@ Issues carrying `loom:curated`.
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper *(curated)*
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
 - **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
+- **#1404**: update-tools landing recipe: honor --branch from a feature checkout and use the helper's worktreePath *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -146,14 +139,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 8 |
+| Operator merge-risk holds | 2 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 29 |
+| Held, no other bucket | 30 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 8 |
+| Approved PRs awaiting merge | 7 |
 | Curated | 53 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
