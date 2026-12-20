@@ -63,6 +63,24 @@ depth 2, and the two-levels-deeper `.claude/skills/*/` at depth 4) and any
 future tool that follows the same shallow layout, without needing a doc edit
 when one is added.
 
+**Deduplicate `.agents/skills/<tool>/` mirrors — one install, one row.** The
+sweep also returns `.agents/skills/<tool>/install-metadata.json` wherever a
+dual-surface install (Repo Skills, squad) mirrors its receipt into `.agents/`.
+Both files describe the *same* install: per the contract, `.agents/` carries a
+second C5 copy from the same emitter and deliberately **no** C6
+`.install-local.json` sidecar. So:
+
+- Both `.claude/skills/<tool>/install-metadata.json` and
+  `.agents/skills/<tool>/install-metadata.json` present → evaluate the
+  `.claude/` copy as primary and report the tool once; ignore the `.agents/`
+  mirror.
+- Only `.agents/skills/<tool>/install-metadata.json` present (an
+  Antigravity/Codex-only install) → treat it as the C5 mirror it is. Read
+  `version` and `commit` from it, and **never** emit the repo#96 `sidecar
+  missing — re-run installer?` row for it: its missing sidecar is by design,
+  not a pull that untracked it. Its source is simply unknown, so skip to the
+  GitHub check in step 2 exactly as for a fresh clone.
+
 Key names vary by tool (`version` vs `loom_version` / `anvil_version` /
 `kct_version`, `source` vs `loom_source` / `anvil_source`) — read whichever
 variant is present. Each file gives: installed version, installed commit,
@@ -123,7 +141,8 @@ non-GitHub, or verification fails to return a valid slug, leave the target
 Known family members: Loom (`.loom/`), Anvil (`.anvil/`), Repo Skills
 (`.claude/skills/repo/`), squad (`.claude/skills/squad/`), kicad-tools, and
 anything else that follows the same metadata pattern. Report any metadata file
-found even if the tool is unrecognized.
+found even if the tool is unrecognized. An `.agents/skills/<tool>/` mirror of
+a tool already reported is not a second tool (see the dedup rule above).
 
 **squad installs from a release, not a source clone — the sidecar `source` can
 be a non-git directory.** squad conforms to C5/C6 (tracked
@@ -432,7 +451,10 @@ The last two rows are **different** failure modes, so report them distinctly:
 `source repo missing` means the recorded source clone path no longer exists on
 disk, while `sidecar missing` is the signature check above (installed here once,
 but the machine-local pointer is gone — typically deleted by pulling an
-untracking commit, repo#96). For Loom, report `source repo missing` for a stale
+untracking commit, repo#96). It never applies to an `.agents/skills/<tool>/`
+receipt on its own: a mirror has no sidecar by design (step 1), and a tool
+seen only through its mirror reports `commit drift unknown — no source clone`.
+For Loom, report `source repo missing` for a stale
 `.loom/loom-source-path` and tell the user to refresh that sidecar with the
 current clone path. If the sidecar is absent and C6's signature applies, append
 C6's missing-sidecar suggestion. Include the applicable diagnostic alongside

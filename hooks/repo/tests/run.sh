@@ -580,6 +580,11 @@ add_suite "test-install-references.sh" \
     "bash" 4 "shared reference guides ship" \
     "-- shared reference guides ship to consumers (delegated suite) --"
 
+add_suite "test-antigravity-discovery.sh" \
+    "$REPO_TOP/commands/repo/tests/test-antigravity-discovery.sh" \
+    "bash" 4 ".agents metadata mirror and Antigravity recipes" \
+    "-- .agents metadata mirror and Antigravity recipes (delegated suite) --"
+
 add_suite "test-installer-contract.sh" \
     "$REPO_TOP/commands/repo/tests/test-installer-contract.sh" \
     "bash" 40 "contract conformance" \
