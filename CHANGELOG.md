@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.30 (2026-12-20)
+
 - **The primary-checkout guard now sees the first command of a `case` arm (#1062).** In an agent step, `case $x in *) git commit -m x ;; esac` (and the same arm inside `$( … )`, behind a pipe, with `git switch` / `git checkout <branch>`, after `;;&`, or spread over several lines) was allowed in the primary checkout: the segment scan took `case` for the command word, so nothing was recorded, and inside a `$( … )` the `)` that ends a pattern list was taken for the end of the substitution, so a later line was read as quoted text. `resolve_primary_mutations()` now follows the `case` constructs it passes through (one state letter per open `case`: after the word, in a pattern list, in an arm body), carries that state across lines at the top level and in each open `$( … )` frame, treats the pattern-list `)` as syntax rather than a closer, and blanks `case WORD in` and each pattern list so the arm's first command is a segment of its own and goes through the usual command and cwd checks. The later arms, nested `case`, `(a|b)` and extglob patterns follow the same rule. Quoted mutation text in an arm, read-only git in an arm and `git checkout main` stay allowed, and a linked worktree is unaffected. The tracker is off until a `case` word appears in the command. New cases in `test-guard-destructive-primary-checkout.sh` check only the guard's verdict (nothing runs the command under test); the seven reported inputs failed against the unmodified guard.
 
 ## 0.29.29 (2026-12-20)
