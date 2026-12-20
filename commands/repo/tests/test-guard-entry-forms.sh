@@ -104,7 +104,16 @@ for form in unquoted quoted; do
     assert_not_contains "reinstall does not treat the $form SessionStart entry as foreign" "$INST_OUT" "A handoff SessionStart hook is already wired"
     SS_AFTER_N="$(jq '[.hooks.SessionStart[]?.hooks[]?] | length' "$T/.claude/settings.json")"
     assert_eq "reinstall does not duplicate the $form SessionStart entry" "$SS_BEFORE_N" "$SS_AFTER_N"
-    assert_eq "reinstall leaves SessionStart $form settings.json untouched" "$SS_BEFORE" "$(cksum <"$T/.claude/settings.json")"
+    if [[ "$form" == quoted ]]; then
+        assert_eq "reinstall leaves SessionStart $form settings.json untouched" "$SS_BEFORE" "$(cksum <"$T/.claude/settings.json")"
+    else
+        # A bare entry is rewritten to the quoted form (see the section below),
+        # once: the next reinstall changes nothing.
+        assert_eq "reinstall quotes every bare SessionStart entry" "" "$(ss_cmds "$T" | grep -v '^"' || true)"
+        SS_HEALED="$(cksum <"$T/.claude/settings.json")"
+        HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
+        assert_eq "a second reinstall leaves the healed settings.json untouched" "$SS_HEALED" "$(cksum <"$T/.claude/settings.json")"
+    fi
 
     T="$SCRATCH/ss-uninst-$form"; mkdir -p "$T"; git_fixture_init "$T"
     HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
@@ -113,6 +122,106 @@ for form in unquoted quoted; do
     assert_contains "uninstall lists the $form SessionStart entry" "$OUT" "  .claude/settings.json SessionStart handoff entry"
     assert_not_contains "uninstall removes the $form SessionStart entry" "$(ss_cmds "$T")" "session-start-handoff.sh"
 done
+
+# -- our hook commands are written quoted --
+# A hook command is run by a shell. Written bare, ${CLAUDE_PROJECT_DIR}/... is
+# split at the first space of a checkout path that has one, the shell tries to
+# run the part before it, and the hook never starts: no handoff note, and for
+# the guard no guard. Fleet Judges reproduced this on the Repo Skills install
+# PRs of 2026-12-04 (e.g. 2AMLogic/gf180-rcosc#589).
+echo ""; echo "-- hook commands are quoted, and run in a path with a space --"
+all_cmds() { jq -r '[.hooks.PreToolUse[]?.hooks[]?.command, .hooks.SessionStart[]?.hooks[]?.command] | join("\n")' "$1/.claude/settings.json"; }
+
+T="$SCRATCH/dir with space/fresh"; mkdir -p "$T"; git_fixture_init "$T"
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
+assert_eq "a fresh install wires three hook commands" "3" "$(all_cmds "$T" | grep -c .)"
+assert_eq "a fresh install writes every hook command quoted" "" "$(all_cmds "$T" | grep -v '^".*"$' || true)"
+
+SS_CMD="$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$T/.claude/settings.json")"
+GUARD_CMD="$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$T/.claude/settings.json")"
+run_hook() { ( cd "$T" && CLAUDE_PROJECT_DIR="$T" HOME="$FAKE_HOME" bash -c "$1" <<<"$2" >/dev/null 2>&1 ); echo $?; }
+assert_eq "the quoted SessionStart command starts in a path with a space" "0" "$(run_hook "$SS_CMD" '{"source":"startup"}')"
+assert_eq "the quoted guard command starts in a path with a space" "0" \
+    "$(run_hook "$GUARD_CMD" '{"tool_name":"Bash","tool_input":{"command":"true"}}')"
+BARE_RC="$(run_hook "${SS_CMD//\"/}" '{"source":"startup"}')"
+if [[ "$BARE_RC" == 126 || "$BARE_RC" == 127 ]]; then ok "the bare form of the same command cannot start there"
+else no "the bare form of the same command cannot start there" "exit $BARE_RC"; fi
+
+# An install made by an earlier installer: bare entries, next to someone else's.
+jq --arg u "$UNRELATED" '
+    (.hooks.PreToolUse[]?.hooks[]?.command, .hooks.SessionStart[]?.hooks[]?.command) |= gsub("^\"|\"$"; "") |
+    .hooks.SessionStart += [{matcher: "startup", hooks: [{type: "command", command: $u}]}]
+  ' "$T/.claude/settings.json" >"$SCRATCH/bare.json"
+SETTINGS="$T/.claude/settings.json"
+for layout in regular symlink; do
+    BACKING="$SETTINGS"
+    if [[ "$layout" == symlink ]]; then
+        BACKING="$T/project-settings.json"
+        mv "$SETTINGS" "$BACKING"
+        ln -s ../project-settings.json "$SETTINGS"
+    fi
+    cp "$SCRATCH/bare.json" "$BACKING" && chmod 0640 "$BACKING"
+    assert_eq "$layout fixture starts with bare commands" "" "$(all_cmds "$T" | grep '^"' || true)"
+
+    for pass in first second; do
+        HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null || no "$layout $pass reinstall" "exit $?"
+        if [[ "$layout" == symlink ]]; then
+            assert_eq "$pass reinstall preserves the relative settings link" "../project-settings.json" "$(readlink "$SETTINGS")"
+        fi
+        assert_eq "$layout $pass reinstall preserves mode 0640" "$BACKING" "$(find "$BACKING" -perm 0640)"
+        assert_eq "$layout $pass reinstall quotes our three bare commands" "3" "$(all_cmds "$T" | grep -c '^".*skills/repo/hooks/.*"$')"
+        assert_contains "$layout $pass reinstall keeps the foreign bare command" "$(all_cmds "$T")" "$UNRELATED"
+        assert_not_contains "$layout $pass reinstall does not quote the foreign command" "$(all_cmds "$T")" "\"$UNRELATED\""
+        assert_eq "$layout $pass reinstall adds no entry while healing" "4" "$(all_cmds "$T" | grep -c .)"
+        if [[ "$pass" == first ]]; then
+            HEALED="$(cksum <"$BACKING")"
+        else
+            assert_eq "$layout second reinstall leaves the backing file byte-identical" "$HEALED" "$(cksum <"$BACKING")"
+        fi
+    done
+done
+
+# An external or dangling settings link cannot be migrated within this checkout.
+for outside in "$SCRATCH/bare.json" "$SCRATCH/missing.json"; do
+    ln -sfn "$outside" "$SETTINGS"
+    BEFORE="$(cksum <"$SCRATCH/bare.json")"
+    INST_OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" 2>&1 </dev/null)" || no "reinstall with link to $outside" "exit $?"
+    assert_contains "reinstall reports the skipped settings migration" "$INST_OUT" "Skipping hook settings"
+    assert_eq "reinstall preserves the external link" "$outside" "$(readlink "$SETTINGS")"
+    assert_eq "reinstall leaves the external settings byte-identical" "$BEFORE" "$(cksum <"$SCRATCH/bare.json")"
+done
+if [[ -e "$SCRATCH/missing.json" ]]; then
+    no "reinstall leaves the dangling link target absent" "$SCRATCH/missing.json"
+else
+    ok "reinstall leaves the dangling link target absent"
+fi
+
+echo ""; echo "-- hook settings with mode 0444 --"
+if [[ "$EUID" -eq 0 ]]; then
+    skip "read-only settings" "Run as an unprivileged user to exercise write permissions."
+else
+    for scenario in wiring migration; do
+        T="$SCRATCH/dir with space/readonly-$scenario"
+        mkdir -p "$T/.claude"; git_fixture_init "$T"
+        SETTINGS="$T/.claude/settings.json"
+        if [[ "$scenario" == migration ]]; then
+            jq '.custom = "keep"' "$SCRATCH/bare.json" >"$SETTINGS"
+        else
+            printf '%s\n' '{"custom":"keep"}' >"$SETTINGS"
+        fi
+        chmod 0444 "$SETTINGS"
+        INST_OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" 2>&1 </dev/null)" ||
+            no "read-only settings $scenario install" "$INST_OUT"
+        assert_eq "read-only settings $scenario writes our three quoted commands" "3" \
+            "$(all_cmds "$T" | grep -c '^".*skills/repo/hooks/.*"$')"
+        assert_eq "read-only settings $scenario keeps the unrelated key" "keep" "$(jq -r '.custom' "$SETTINGS")"
+        assert_eq "read-only settings $scenario preserves mode 0444" "$SETTINGS" "$(find "$SETTINGS" -perm 0444)"
+        HEALED="$(cksum <"$SETTINGS")"
+        HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null ||
+            no "read-only settings $scenario reinstall" "exit $?"
+        assert_eq "read-only settings $scenario is byte-identical after reinstall" "$HEALED" "$(cksum <"$SETTINGS")"
+    done
+fi
 
 echo ""
 echo "  Total:  $TOTAL"
