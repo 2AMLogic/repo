@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-20
 
+- **PR #905**: fix(install): write hook commands quoted and heal bare ones
+- **Issue #1402** (closed): guard: nlshellfed() rebuilds the opener's logical line per heredoc opener, so many openers on one line scale quadratically
 - **Issue #1209** (closed): guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement)
 - **PR #1299**: fix(guard): keep a write command whole across a newline inside a word
 
