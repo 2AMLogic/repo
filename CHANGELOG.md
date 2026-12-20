@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- The README and the installed guard reference now describe Loom's guard selection as the dispatcher performs it. Both said the Repo Skills guard is `exec`ed once it passes a version probe and the `worktree-write-confinement` probe, and the README concluded that it therefore runs in every Loom-managed repo. The dispatcher requires a readable copy that passes all four probes — the `repo#29` version marker, Bash-tool write confinement, masking of `gh --search` and `jq --arg`/`--argjson` values, and the `gh-comment-body-literal-at` `--body @path` deny — and otherwise runs its vendored `guard-destructive-generic.sh` when that copy is readable. Both passages say so and no longer claim the selection currently holds. `test-scrub-contract.sh` exercises the dispatcher with each named probe instead of checking for one marker (#1383).
+
 ## 0.29.29 (2026-12-20)
 
-- The README and the installed guard reference now describe Loom's guard selection as the dispatcher performs it. Both said the Repo Skills guard is `exec`ed once it passes a version probe and the `worktree-write-confinement` probe, and the README concluded that it therefore runs in every Loom-managed repo. The dispatcher requires a readable copy that passes all four probes — the `repo#29` version marker, Bash-tool write confinement, masking of `gh --search` and `jq --arg`/`--argjson` values, and the `gh-comment-body-literal-at` `--body @path` deny — and otherwise runs its vendored `guard-destructive-generic.sh` when that copy is readable. Both passages say so and no longer claim the selection currently holds. `test-scrub-contract.sh` exercises the dispatcher with each named probe instead of checking for one marker (#1383).
+- **Copy-mode `install.sh` quotes its hook commands in `.claude/settings.json` (#905).** A bare `${CLAUDE_PROJECT_DIR}/...` command split at spaces in the checkout path, so the PreToolUse guard and SessionStart handoff could fail to start. Fresh installs write quoted variable commands and reinstalls quote bare variable entries from earlier installs. Legacy absolute SessionStart entries still migrate to the quoted variable form (#971). Foreign commands are left alone, and a second reinstall leaves settings unchanged.
 
 ## 0.29.28 (2026-12-19)
 
