@@ -4461,13 +4461,25 @@ else
     dl_assert "fast-path silent-allow (git status) writes NO decision record" 1 "unexpected: $(cat "$DL_LOG")"
 fi
 
-# (e) The decision log is a SEPARATE file from hook-errors.log: a clean deny
-# writes to the decision log and does NOT append to the real hook-errors.log.
-_dl_hookerr="$REPO_ROOT/hooks/logs/hook-errors.log"
+# (e) A clean deny writes to the decision log without growing hook-errors.log.
+# The guard resolves hook-errors.log relative to its invocation path. Use a
+# private hook path so parallel suites cannot append to the log under test.
+mkdir "$DL_DIR/hooks"
+_dl_guard="$DL_DIR/hooks/guard-destructive.sh"
+ln -s "$GUARD" "$_dl_guard"
+_dl_hookerr="$DL_DIR/logs/hook-errors.log"
+# Positive control: exercise a real hook error to confirm the private log path.
+make_input "git commit -m x" "$DL_DIR/missing-cwd" | \
+    env -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=0 "$_dl_guard" >/dev/null 2>&1 || true
+if [[ -f "$_dl_hookerr" ]] && grep -Fq "cwd does not exist: $DL_DIR/missing-cwd" "$_dl_hookerr"; then
+    dl_assert "missing cwd writes to the private hook-errors.log" 0
+else
+    dl_assert "missing cwd writes to the private hook-errors.log" 1 "expected diagnostic in $_dl_hookerr"
+fi
 _dl_err_before="$( [[ -f "$_dl_hookerr" ]] && wc -l < "$_dl_hookerr" || echo 0 )"
 rm -f "$DL_LOG"
 make_input "rm -rf /" "$REPO_ROOT" | \
-    env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$GUARD" >/dev/null 2>&1 || true
+    env -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$_dl_guard" >/dev/null 2>&1 || true
 _dl_err_after="$( [[ -f "$_dl_hookerr" ]] && wc -l < "$_dl_hookerr" || echo 0 )"
 if [[ -f "$DL_LOG" ]] && [[ "$DL_LOG" != "$_dl_hookerr" ]] && [[ "$_dl_err_before" -eq "$_dl_err_after" ]]; then
     dl_assert "decision log is separate from hook-errors.log (clean deny does not grow the error log)" 0
