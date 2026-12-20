@@ -215,14 +215,13 @@ run_install "$T"
 assert_eq "preserve: entry order, sibling hooks, other events and other keys are intact" \
     "$EXPECTED" "$(jq -c . "$T/$SETTINGS")"
 
-# Mixed spellings across the matchers: the variable entry is left exactly as
-# written, the absolute one beside it is rewritten.
+# Mixed spellings across the matchers: both become the quoted variable form.
 T="$(new_target "mixed")"
 ABS="$T/$REL"
 seed "$T" "$OURS" "\"$ABS\""
 run_install "$T"
-assert_eq "mixed: the variable entry is left as written, the absolute one rewritten" \
-    "$OURS"$'\n'"$CANON" "$(managed_cmds "$T")"
+assert_eq "mixed: both entries use the quoted variable spelling" \
+    "$CANON"$'\n'"$CANON" "$(managed_cmds "$T")"
 cp "$T/$SETTINGS" "$SCRATCH/before-reinstall.json"
 run_install "$T"
 assert_contains "mixed: reinstall reports the hook as already wired" \
@@ -256,7 +255,7 @@ for layout in owned missing; do
     if [[ "$layout" == owned ]]; then
         EXPECTED="$(jq -c --arg c "$CANON" '.hooks.SessionStart | .[0].hooks[0].command = $c' "$T/$SETTINGS")"
     else
-        EXPECTED="$(jq -c --arg c "$OURS" '.hooks.SessionStart | .[0].hooks += [{type:"command",command:$c}]' "$T/$SETTINGS")"
+        EXPECTED="$(jq -c --arg c "$CANON" '.hooks.SessionStart | .[0].hooks += [{type:"command",command:$c}]' "$T/$SETTINGS")"
     fi
     run_install "$T"
     assert_eq "repeated groups ($layout): only the first startup group changes" "$EXPECTED" "$(jq -c .hooks.SessionStart "$T/$SETTINGS")"
@@ -292,8 +291,7 @@ assert_same_file "object-shaped hooks: reinstall leaves settings.json byte-ident
     "$SCRATCH/before-reinstall.json" "$T/$SETTINGS"
 
 # A partial wiring: one matcher carries the absolute command, the other entry
-# is absent. Both end up ours — the absent one in whichever spelling the
-# installer writes — and the rewritten one in the quoted variable spelling.
+# is absent. Both end up in the quoted variable spelling.
 T="$(new_target "partial")"
 ABS="$T/$REL"
 seed "$T" "$ABS" "/usr/local/bin/unrelated.sh"
@@ -303,11 +301,8 @@ assert_contains "partial: install reports wiring the missing matcher" "$OUT" "Wi
 assert_contains "partial: install reports replacing the absolute command" "$OUT" "Replaced the absolute SessionStart handoff hook command"
 assert_eq "partial: both matchers are present afterwards, the missing one appended" \
     "startup"$'\n'"resume" "$(jq -r '[.hooks.SessionStart[]?.matcher] | .[]' "$T/$SETTINGS")"
-assert_eq "partial: both matchers carry our command, in either spelling" "2" \
-    "$(jq --arg c "$OURS" --arg q "$CANON" '[.hooks.SessionStart[]? | select(.matcher == "startup" or .matcher == "resume")
-        | .hooks[]? | select(.command == $c or .command == $q)] | length' "$T/$SETTINGS")"
-assert_eq "partial: the matcher that carried the absolute command carries the quoted variable spelling" "$CANON" \
-    "$(jq -r '.hooks.SessionStart[] | select(.matcher == "startup") | .hooks[0].command' "$T/$SETTINGS")"
+assert_eq "partial: both matchers carry the quoted variable command" \
+    "$CANON"$'\n'"$CANON" "$(managed_cmds "$T")"
 cp "$T/$SETTINGS" "$SCRATCH/before-reinstall.json"
 run_install "$T"
 assert_contains "partial: reinstall reports the hook as already wired" \

@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T01:14:54Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T20:32:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -15,6 +15,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore *(held: champion merge-risk hold)*
 - **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: champion merge-risk hold; conflicts with main)*
 - **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
+- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold; conflicts with main)*
 
 ## Very Important
 
@@ -49,6 +50,7 @@ Issues currently being built (`loom:building`).
 - **#1143**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
 - **#1144**: fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
+- **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209)
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope)
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper
@@ -65,7 +67,6 @@ PRs waiting on Judge (`loom:review-requested`).
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1151**: fix(skills): deduplicate .agents metadata and split Batch A skills — closes #1144
 - **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff — closes #1143 *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303 *(held: champion merge-risk hold)*
 - **#1319**: fix: primary-checkout guard reads the first command of a case arm — closes #1062 *(held: champion merge-risk hold)*
@@ -73,6 +74,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377 *(held: champion merge-risk hold)*
 - **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: champion merge-risk hold; conflicts with main)*
 - **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
+- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold; conflicts with main)*
 
 ## Proposed
 
@@ -144,11 +146,11 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 7 |
+| Operator merge-risk holds | 8 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
+| In Progress (`loom:building`) | 11 |
 | Held, no other bucket | 29 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 8 |
