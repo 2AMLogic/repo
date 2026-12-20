@@ -6921,6 +6921,43 @@ _wtc1209_rule "#981 row kept: an apostrophe on a live line of an unquoted data h
     "cat <<EOF${_NL1209}It's \$(date)${_NL1209}EOF${_NL1209}cp c d" \
     $'cat <<EOF<BR>\nIt\'s $(date)<BR>\nEOF<BR>\ncp c d<BR>'
 
+# One True Awk can walk the entire input string to resolve a substr index.
+# Meter the length of each substr input (as in the primary-checkout cost
+# regression) in the production newline walk and its escape/depth helpers.
+# Isolate nlmask from qsplit and the rest of the write scanner so their work
+# cannot obscure a quadratic scan of even an ordinary two-line command.
+_wtc1297_scale() (
+    # shellcheck disable=SC1090
+    source "$WTC1209_LIB"
+    local metered
+    metered=$(printf '%s\n' "$_ESCAPE_AWK" "$WTC1209_NLMASK" | sed -E \
+        's/substr\(([[:alnum:]_]+),/substr(((walk += length(\1)) ? \1 : ""),/g')
+    awk "$metered""$_MASKHEREDOC_AWK"'
+        function measure(n,   pad, text) {
+            pad = "a"
+            while (length(pad) < n) pad = pad pad
+            text = "echo " pad "\necho b"
+            walk = 0
+            if (nlmask(text, 2) != text || NL_PREFIX_SEGMENTS != 2) {
+                print "the plain two-line command or its IFS prefix changed"
+                exit 1
+            }
+            return walk
+        }
+        BEGIN {
+            small = measure(2048); large = measure(8192)
+            printf "2 KiB=%d, 8 KiB=%d", small, large
+            if (large * 10 > small * 65) exit 1
+        }'
+)
+if _walk1297=$(_wtc1297_scale); then
+    gi_assert "#1297: plain two-line newline-mask substr work scales linearly ($_walk1297)" 0
+else
+    gi_assert "#1297: plain two-line newline-mask substr work scales linearly" 1 "$_walk1297"
+fi
+unset _walk1297
+unset -f _wtc1297_scale
+
 rm -rf "$WTC1209_DIR"
 unset _v1209 _c1209 _c1297 _delim1209 _TB1297 WTC1209_DIR WTC1209_LIB WTC1209_NLMASK _NL1209 _SYN1209 _US1209
 

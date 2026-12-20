@@ -13820,27 +13820,35 @@ extract_write_targets() {
         return out
     }
     # nlmask(s, prefix_segments) -- #1209, #1297; rules above this awk call.
-    # nlrange() walks the byte array NLC over the original text NLS and the
-    # substitution depths NLD; all three live here as globals.
+    # nlrange() walks the mutable byte array NLC, with the original bytes NLO
+    # and substitution depths NLD available by index. Keep these arrays
+    # across recursive calls: substr on the whole buffer per byte is quadratic
+    # on One True Awk.
     function nlmask(s, prefix_segments,   o, n, i, line) {
         NL_PREFIX_SEGMENTS = prefix_segments
         if (index(s, "\n") == 0) return s
-        NLS = s; NLN = length(s)
+        NLN = length(s)
         NLSQ = sprintf("%c", 39); NLDQ = sprintf("%c", 34); NLSYN = sprintf("%c", 22)
         NLENQ = sprintf("%c", 5); NLBT = sprintf("%c", 96)
-        n = split(s, NLC, ""); subst_depth(s, NLD, NLX)
+        n = split(s, NLC, ""); subst_depth(s, NLD, NLX, NLO)
         nlrange(1, n + 1, 0, 0)
         # Count the removed line breaks inside the original IFS-preserving
         # prefix so later calls cannot inherit a proof that ended before them.
         line = 0
         for (i = 1; i <= n && line < prefix_segments; i++) {
-            if (substr(s, i, 1) != "\n") continue
+            if (NLO[i] != "\n") continue
             line++
             if (NLC[i] != "\n") NL_PREFIX_SEGMENTS--
         }
         o = ""
         for (i = 1; i <= n; i++) o = o NLC[i]
         return o
+    }
+    # Same escape parity as bs_escaped(), using the original bytes even when
+    # the walk has removed a backslash-newline or marked whitespace in NLC.
+    function nl_escaped(i,   p, bs) {
+        for (p = i - 1; p >= 1 && NLO[p] == "\\"; p--) bs++
+        return bs % 2
     }
     # nlrange(lo, hi, mode, base) -- mark each newline in NLC[lo..hi-1] as the
     # shell reading those bytes separates its commands, from an unquoted
@@ -13856,29 +13864,30 @@ extract_write_targets() {
     # Returns 1 when the state of the shell reading the range is closed again
     # at hi; 0 asks for the range to be put back as it was.
     function nlrange(lo, hi, mode, base,   i, c, e, q, br, start, multi, boundary, ws, by, hn, cm,
-                     k, j, u, w, t, cl, b, m, SQ, DQ, NL, ENQ, BT, hd, ht, hs) {
+                     k, j, u, w, t, end, cl, b, m, SQ, DQ, NL, ENQ, BT, hd, ht, hs) {
         SQ = NLSQ; DQ = NLDQ; NL = NLSYN; ENQ = NLENQ; BT = NLBT
         i = lo; q = ""; br = 0; ws = 1; by = 0; hn = 0; cm = 0
         while (i < hi) {
             if (by) {        # heredoc body: data, and the state stays frozen
                 t = 0
-                for (u = i; u < hi; u += k) {
-                    k = index(substr(NLS, u), "\n")
-                    w = (k == 0) ? substr(NLS, u, hi - u) : (u + k > hi ? "" : substr(NLS, u, k - 1))
+                for (u = i; u < hi; u = j + 1) {
+                    w = ""
+                    for (j = u; j <= NLN && NLO[j] != "\n"; j++)
+                        if (j < hi) w = w NLO[j]
+                    # A line whose newline lies beyond this range is incomplete.
+                    if (j <= NLN && j >= hi) w = ""
                     if (ht[1]) sub(/^\t+/, "", w)
-                    if (w == hd[1]) { t = u; break }
-                    if (k == 0) break
+                    if (w == hd[1]) { t = u; end = (j <= NLN ? j + 1 : hi); break }
                 }
                 # A script still open at its delimiter line is put back as it
                 # was: a quote left open there would run past the delimiter in
                 # the views built on this stream.
                 if (hs[1] && !nlrange(i, t ? t : hi, 2, base))
-                    for (j = i; j < (t ? t : hi); j++) NLC[j] = substr(NLS, j, 1)
+                    for (j = i; j < (t ? t : hi); j++) NLC[j] = NLO[j]
                 if (!t) { i = hi; break }
                 hn--; for (j = 1; j <= hn; j++) { hd[j] = hd[j + 1]; ht[j] = ht[j + 1]; hs[j] = hs[j + 1] }
                 if (!hn) by = 0
-                k = index(substr(NLS, t), "\n")
-                i = k ? t + k : hi
+                i = end
                 continue
             }
             c = NLC[i]; e = NLC[i + 1]
@@ -13923,18 +13932,18 @@ extract_write_targets() {
             # `$( ` or a backtick opens a command substitution the shell
             # reading this range expands. Single quotes and ANSI-C quoting,
             # where bash expands nothing, were consumed by the branch above.
-            if (!bs_escaped(NLS, i) && ((c == "$" && e == "(" && NLD[i] == base + 1 && NLD[i + 1] == base + 1) ||
-                                        (c == BT && NLD[i] > base && NLD[i] > (i > 1 ? NLD[i - 1] : 0)))) {
+            if (((c == "$" && e == "(" && NLD[i] == base + 1 && NLD[i + 1] == base + 1) ||
+                 (c == BT && NLD[i] > base && NLD[i] > (i > 1 ? NLD[i - 1] : 0))) && !nl_escaped(i)) {
                 u = (c == "$") ? 2 : 1
                 cl = 0
                 for (j = i + u; j < hi; j++) if (NLD[j] <= base) { cl = j; break }
                 if (!cl) { i += u; ws = 0; continue }        # unclosed: every later line is judged on its own
                 if (!nlrange(i + u, cl, 1, base + 1))
-                    for (j = i + u; j < cl; j++) NLC[j] = substr(NLS, j, 1)
+                    for (j = i + u; j < cl; j++) NLC[j] = NLO[j]
                 if (br) {        # a braced word around it is still one word
                     b = 0; m = 0
                     for (j = i + u; j < cl; j++)
-                        if (substr(NLS, j, 1) == "\n") { if (NLC[j] == "\n") b = 1; else m = 1 }
+                        if (NLO[j] == "\n") { if (NLC[j] == "\n") b = 1; else m = 1 }
                     if (b) boundary = 1
                     else if (m) multi = 1
                 }
@@ -13946,9 +13955,9 @@ extract_write_targets() {
             if (c == SQ || c == DQ) { q = c; i++; ws = 0; continue }
             # `$$` is the process ID: it consumes both dollars, so a following
             # quote or brace is not an opener of its own.
-            if (c == "$" && e == "$" && !bs_escaped(NLS, i)) { i += 2; ws = 0; continue }
+            if (c == "$" && e == "$" && !nl_escaped(i)) { i += 2; ws = 0; continue }
             # A free dollar opens ANSI-C quoting or a braced expansion.
-            if (c == "$" && (e == SQ || e == "{") && !bs_escaped(NLS, i)) {
+            if (c == "$" && (e == SQ || e == "{") && !nl_escaped(i)) {
                 if (e == SQ) q = "A"
                 else if (++br == 1) { start = i; multi = 0; boundary = 0 }
                 i += 2; ws = 0
@@ -13967,10 +13976,8 @@ extract_write_targets() {
                 continue
             }
             if (c == "#" && ws && !br) {        # a comment: its quotes are text
-                k = index(substr(NLS, i), "\n")
                 cm = 1
-                if (k == 0) break
-                i += k - 1
+                while (i <= NLN && NLO[i] != "\n") i++
                 continue
             }
             # `<<WORD`: the body follows the next real line break. A word this
