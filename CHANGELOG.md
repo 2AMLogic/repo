@@ -5,6 +5,7 @@
 ## 0.29.39 (2026-12-21)
 
 - Linked installs now ship the shared reference guides for Claude and Codex (#1429). Advancing the host channel makes guides such as the release reference available in already-linked repositories.
+- `/repo:release` now includes the full commit history and cumulative file changes on a repository's first release. The changelog coverage check uses the same commits and reports missing PR references as advisories (#1428). If Git cannot read the release range, the check warns and the release can continue.
 
 ## 0.29.38 (2026-12-21)
 
