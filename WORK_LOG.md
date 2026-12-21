@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-21
 
+- **Issue #1417** (closed): handoff preflight rejects the linked SessionStart dispatcher, so /repo:handoff stops in a healthy linked install
+- **PR #1420**: fix(handoff): recognise the linked SessionStart dispatcher in step 0
 - **Issue #1030** (closed): guard: an interpreter-fed heredoc is still masked behind a process substitution, a redirection-first word, a mid-word ")" or coproc (found while fixing #996)
 - **Issue #1184** (closed): guard tests: the mawk regression row for the #1080 awk load site is vacuous (it passes without the fix); the allow-direction twin is the sensitive case
 - **Issue #1174** (closed): guard: widen or fail closed for assembled flags in quoted, backtick, wrapper, compound, git -C and reset shapes (split from #1170)

@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T05:30:17Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T07:12:38Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -28,7 +28,7 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#1417**: handoff preflight rejects the linked SessionStart dispatcher, so /repo:handoff stops in a healthy linked install
+_None._
 
 ## Ready
 
@@ -57,7 +57,6 @@ Issues currently being built (`loom:building`).
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
 - **#1393**: Guard handling of whitespace in recursive storage commands
 - **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step
-- **#1417**: handoff preflight rejects the linked SessionStart dispatcher, so /repo:handoff stops in a healthy linked install
 
 ## PRs Awaiting Review
 
@@ -136,7 +135,6 @@ Issues carrying `loom:curated`.
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
 - **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
 - **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step *(curated)*
-- **#1417**: handoff preflight rejects the linked SessionStart dispatcher, so /repo:handoff stops in a healthy linked install *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -152,13 +150,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 9 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 12 |
+| In Progress (`loom:building`) | 11 |
 | Held, no other bucket | 26 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 9 |
-| Curated | 54 |
+| Curated | 53 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
