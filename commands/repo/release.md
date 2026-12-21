@@ -60,8 +60,34 @@ If any `WARNING:` prints, stop and ask **[c]** continue or **[a]** abort before 
 > Seam `pre-flight` fires at the start of this phase (augment or replace).
 
 ```bash
+release_branch=$(git branch --show-current) || exit 1
+if [ -z "$release_branch" ]; then
+  echo "Detached HEAD. Switch to origin's default branch before releasing." >&2
+  exit 1
+fi
+
+# Phase 6 pushes to origin. Ask each push destination for its current HEAD.
+push_urls=$(git remote get-url --push --all origin) || { echo "Configure the origin remote before releasing." >&2; exit 1; }
+while IFS= read -r push_url; do
+  # ls-remote applies fetch-side URL rewrites even to an expanded push URL.
+  if ! lookup_url=$(git ls-remote --get-url -- "$push_url") || [ "$lookup_url" != "$push_url" ]; then
+    echo "Cannot verify origin's push destination. Check Git's url.*.insteadOf rules before releasing." >&2
+    exit 1
+  fi
+  remote_head=$(git ls-remote --symref -- "$push_url" HEAD </dev/null) || remote_head=""
+  default_branch=$(printf '%s\n' "$remote_head" | sed -n 's|^ref: refs/heads/\([^[:space:]]*\)[[:space:]]HEAD$|\1|p')
+  if [ -z "$default_branch" ]; then
+    echo "Cannot determine origin's default branch. Check access to the push destination and its HEAD setting." >&2
+    exit 1
+  fi
+  if [ "$release_branch" != "$default_branch" ]; then
+    echo "On '$release_branch'. Switch to origin's default branch '$default_branch' before releasing." >&2
+    exit 1
+  fi
+done <<< "$push_urls"
+
 if [ -d ".github/workflows" ] && [ -n "$(find .github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | head -1)" ]; then
-  gh run list --branch "$(git symbolic-ref --short HEAD)" --limit 5 --json name,conclusion --jq '.[] | "\(.name): \(.conclusion)"'
+  gh run list --branch "$release_branch" --limit 5 --json name,conclusion --jq '.[] | "\(.name): \(.conclusion)"'
 else
   echo "No CI workflows — using clean tree + zero blocking PRs as the gate"
 fi
@@ -69,7 +95,7 @@ gh api "repos/{owner}/{repo}/pulls?state=open" --paginate --jq '.[] | "#\(.numbe
 git status --porcelain
 ```
 
-- Non-zero `git status --porcelain` or failing CI → stop. Open PRs that should land first → ask.
+- Stop the release if the branch check fails. Non-zero `git status --porcelain` or failing CI → stop. Open PRs that should land first → ask.
 
 ## Phase 1.5 — CHANGELOG completeness gate
 
