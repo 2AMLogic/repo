@@ -770,6 +770,23 @@ if [[ -x "$ERESYNC" ]]; then ok "exec repair (self): apply restored the updater'
 cmp -s "$SCRATCH/exec-resync-content" "$ERESYNC"
 assert_eq "exec repair (self): apply preserved the updater's contents" "0" "$?"
 
+# The unmanaged backup shares the hook's inode before the repair. Apply must
+# preserve the existing read/write permissions and leave the backup alone.
+ELOCAL="${EHOOK%/*}/handoff-backup.sh"
+chmod 640 "$EHOOK"
+ln "$EHOOK" "$ELOCAL"
+RS_OUT="$( umask 0027 && cd "$ETGT" && HOME="$FAKE_HOME" bash "$RESYNC_SRC" 2>&1 )"
+RS_RC=$?
+assert_eq "exec repair (hard link): apply exits 0" "0" "$RS_RC"
+assert_contains "exec repair (hard link): apply reports the repair" "$RS_OUT" "execute bit restored"
+assert_eq "exec repair (hard link): hook gains execute permissions only" "750" "$(file_mode "$EHOOK")"
+assert_eq "exec repair (hard link): backup keeps its mode" "640" "$(file_mode "$ELOCAL")"
+cmp -s "$SCRATCH/exec-hook-content" "$EHOOK"
+assert_eq "exec repair (hard link): hook keeps its contents" "0" "$?"
+cmp -s "$SCRATCH/exec-hook-content" "$ELOCAL"
+assert_eq "exec repair (hard link): backup keeps its contents" "0" "$?"
+rm -f "$ELOCAL"
+
 # A pinned copy is the consumer's, mode included (C10): the pin check runs ahead
 # of the repair, so neither the preview nor the apply offers to touch it.
 printf '%s\n' ".claude/skills/repo/hooks/session-start-handoff.sh" >"$ETGT/.claude/skills/repo/resync-ignore"
@@ -793,13 +810,12 @@ assert_eq "exec repair (pinned): apply wrote nothing but the stamps" \
     "$EX_BEFORE_NOSTAMP" "$(exec_fingerprint "$ETGT")"
 rm -f "$ETGT/.claude/skills/repo/resync-ignore"
 
-# A repair that cannot be made is a failed sync, never a silent success. Only
-# the file's owner can chmod it, so the failure is produced by a chmod on PATH
-# that refuses this one path and delegates everything else to the real one.
+# Simulate a chmod error during the hook repair. The wrapper refuses chmod
+# for the hook (including its staged copy) and delegates other calls.
 EX_FAIL_BIN="$SCRATCH/exec-fail-bin"
 mkdir -p "$EX_FAIL_BIN"
 printf '%s\n' '#!/usr/bin/env bash' \
-    'case "$*" in *hooks/session-start-handoff.sh) exit 1 ;; esac' \
+    'case "$2" in */hooks/session-start-handoff.sh|*/hooks/.resync-installed.*) exit 1 ;; esac' \
     "exec '$(command -v chmod)' \"\$@\"" >"$EX_FAIL_BIN/chmod"
 chmod +x "$EX_FAIL_BIN/chmod"
 EX_BEFORE="$(tree_fingerprint "$ETGT")"
@@ -811,6 +827,27 @@ assert_contains "exec repair (failure): the hook is reported FAILED" \
 assert_contains "exec repair (failure): the summary counts the failure" "$RS_OUT" "1 FAILED"
 assert_contains "exec repair (failure): the run is reported as partial" "$RS_OUT" "PARTIAL resync"
 assert_eq "exec repair (failure): the tree is exactly as it was" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+
+# With no explicit classes, chmod +x can succeed under umask 0111 without
+# granting execute access. Exercise a mode repair, a replacement, and an add.
+EHELPER="${ERESYNC%/*}/repo-scrub-forks.sh"
+EMISSING="${ERESYNC%/*}/repo-optimize-ci.py"
+printf '\n# consumer edit\n' >>"$EHELPER"
+rm -f "$EMISSING"
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+RS_OUT="$( umask 0111 && cd "$ETGT" && HOME="$FAKE_HOME" bash "$RESYNC_SRC" 2>&1 )"
+RS_RC=$?
+assert_eq "exec repair (umask): apply exits 1 when the files remain unrunnable" "1" "$RS_RC"
+assert_contains "exec repair (umask): the hook is reported FAILED" \
+    "$RS_OUT" "FAILED    .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_contains "exec repair (umask): the replacement is reported FAILED" \
+    "$RS_OUT" "FAILED    .claude/skills/repo/scripts/repo-scrub-forks.sh"
+assert_contains "exec repair (umask): the addition is reported FAILED" \
+    "$RS_OUT" "FAILED    .claude/skills/repo/scripts/repo-optimize-ci.py"
+assert_contains "exec repair (umask): the summary counts all the failures" "$RS_OUT" "3 FAILED"
+assert_not_contains "exec repair (umask): apply claims no successful repair" "$RS_OUT" "execute bit restored"
+assert_eq "exec repair (umask): installed files and stamps are untouched" \
     "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
 
 # ---------------------------------------------------------------------------

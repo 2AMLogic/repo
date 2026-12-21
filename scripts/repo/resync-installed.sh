@@ -730,31 +730,37 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
     report "FAILED" "$RED" "$2" "unsubstituted ${RENDER_LEAKED[*]}"; return
   fi
 
-  local existed=false
+  local existed=false detail=""
   [[ -e "$dst" ]] && existed=true
   if [[ "$existed" == true ]] && cmp -s "$tmp" "$dst"; then
-    # Bytes already match: the only remaining drift is the mode, so the staged
-    # copy is discarded and the destination itself is repaired in place — a
-    # rename here would replace an inode whose content is already right.
-    rm -f "$tmp"
     if ! exec_bit_missing "$is_exec" "$dst"; then
+      rm -f "$tmp"
       N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
-    elif chmod +x "$dst" 2>/dev/null; then
-      N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$2" "execute bit restored"
-    else
-      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (chmod failed)")
-      report "FAILED" "$RED" "$2" "cannot restore execute bit"
+      return
     fi
-    return
+    # Preserve the copy's permissions on the staged inode. Changing the
+    # installed inode directly would also change any consumer-local hard links.
+    if ! cp -p "$dst" "$tmp" 2>/dev/null; then
+      rm -f "$tmp"
+      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (copy failed)")
+      report "FAILED" "$RED" "$2" "cannot stage permission repair"; return
+    fi
+    detail="execute bit restored"
   fi
 
-  [[ "$is_exec" == 1 ]] && chmod +x "$tmp" 2>/dev/null
+  # chmod can return success without making the file executable (for example
+  # under umask 0111 or on a noexec mount). Verify before publishing the copy.
+  if [[ "$is_exec" == 1 ]] && { ! chmod +x "$tmp" 2>/dev/null || exec_bit_missing "$is_exec" "$tmp"; }; then
+    rm -f "$tmp"
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (not executable)")
+    report "FAILED" "$RED" "$2" "cannot make executable"; return
+  fi
   if ! mv -f "$tmp" "$dst" 2>/dev/null; then
     rm -f "$tmp"
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (rename failed)"); report "FAILED" "$RED" "$2" "cannot replace"; return
   fi
   if [[ "$existed" == true ]]; then
-    N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$2"
+    N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$2" "$detail"
   else
     N_CREATED=$((N_CREATED + 1)); report "added" "$GREEN" "$2"
   fi
