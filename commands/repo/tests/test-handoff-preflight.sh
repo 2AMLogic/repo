@@ -55,6 +55,16 @@
 #     install.sh treats it as incomplete and completes it; so must this.
 #   - --force loses its obligation to tell the truth in the restart block,
 #     leaving an operator with a note they believe will be announced.
+#   - The preflight knows one wiring shape. `install.sh --link` wires
+#     SessionStart as the channel's fail-closed dispatcher (hooks/dispatch.sh,
+#     repo#880) — a command naming neither the installed script nor its path —
+#     so 2a and 2b were both false on a HEALTHY linked install, and step 0
+#     stopped before the note was written and sent the operator to a copy
+#     reinstall, which switches a linked consumer to copy mode rather than
+#     repairing it (repo#1417). The linked branch is 1b (which mode), 2L (the
+#     wiring) and 3L (the payload); section 11 runs them as published against
+#     linked settings and holds 2L's three defs equal to the installer's own
+#     predicates — the same enforced-parity rule case 5 applies to 2a and 2b.
 #
 # WHERE THE RATIONALE LIVES (repo#499): step 0 had grown to 163 of
 # handoff.md's 339 lines -- 48% of a command that install.sh copies into
@@ -106,6 +116,10 @@
 #      present, and the advisory does not block
 #  10  the artifacts handoff.md depends on still exist and still say what it
 #      relies on (the hook, its two matchers, install.sh's wiring function)
+#  11  a linked consumer is recognised from its receipt, 2L accepts only the
+#      recorded channel's SessionStart dispatcher (or a foreign handoff hook,
+#      per event, by the installer's matcher rule), the three defs equal the
+#      installer's, and 3L tests the payload without running it (repo#1417)
 
 set -uo pipefail
 
@@ -620,6 +634,269 @@ if command -v jq >/dev/null 2>&1; then
         "2" "$(jq '[.hooks.SessionStart[].hooks[]] | length' "$S")"
     assert_eq "the foreign entry survives untouched" \
         "/elsewhere/$REL" "$(jq -r '.hooks.SessionStart[1].hooks[0].command' "$S")"
+fi
+
+# ---------------------------------------------------------------------------
+# 11. Linked consumers — the reader is the channel dispatcher (repo#1417)
+#
+# `install.sh --link` wires SessionStart as the channel's fail-closed
+# dispatcher: d='<link-root>/repo/<channel>/hooks/dispatch.sh'; if [ -x "$d" ];
+# then exec "$d" SessionStart; else ...; exit 2; fi. That command names
+# neither the installed script nor its path, so 2a and 2b were both false on a
+# HEALTHY linked install. The linked branch is 1b (which mode), 2L (the wiring)
+# and 3L (the payload), run below as published, plus the three comparisons
+# that keep 2L's defs equal to the installer's predicates.
+#
+# The fixtures here build the dispatcher command in linked_cmd's own format
+# (install.sh: `@sh` of the path, then the fail-closed wrapper). The commands
+# the installer actually writes are run through the same lifted checks in
+# test-linked-install.sh.
+# ---------------------------------------------------------------------------
+echo
+echo "-- 11. linked-mode branch (repo#1417) --"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/handoff-preflight.sh"
+DOC_1B="$(handoff_lift_1b "$HANDOFF")"
+DOC_2L="$(handoff_lift_2l "$HANDOFF")"
+DOC_3L="$(handoff_lift_3l "$HANDOFF")"
+DOC_2A_L="$(handoff_lift_2a "$HANDOFF")"
+DOC_2B="$(handoff_lift_2b "$HANDOFF")"
+if [[ -n "$DOC_1B" ]]; then ok "the 1b mode block is extractable"; else no "the 1b mode block is extractable" "no LINKED=false ... fi block"; fi
+if [[ -n "$DOC_2L" ]]; then ok "the 2L program is extractable"; else no "the 2L program is extractable" "no jq -e -r --arg d \"\$D\" --arg re invocation"; fi
+if [[ -n "$DOC_3L" ]]; then ok "the 3L line is extractable"; else no "the 3L line is extractable" "no test -x \"\$D\" && line"; fi
+if [[ -n "$DOC_2B" ]]; then ok "the 2b program is extractable"; else no "the 2b program is extractable" "no jq -e --arg c \"\$HOOK\" --arg abs \"\$ABS\" invocation after # 2b."; fi
+
+assert_matches "step 0 asks the install receipt which mode this is" "$PRE_SECTION" '^LINKED=false'
+assert_contains "the receipt is .repo/install-metadata.json, keyed on mode linked" "$PRE_SECTION" ".repo/install-metadata.json"
+assert_contains "the linked wiring predicate is labelled 2L" "$PRE_SECTION" "2L."
+assert_matches "2L replaces 2a and 2b" "$PRE_FLAT" '2L\.?[^.]*replaces 2a and 2b'
+assert_contains "the linked reader check is labelled 3L" "$PRE_SECTION" "3L."
+assert_contains "2L takes the dispatcher path derived from the receipt" "$PRE_SECTION" '--arg d "$D"'
+assert_contains "2L requires the dispatcher's SessionStart event" "$DOC_2L" 'exec \"$d\" SessionStart; else '
+assert_contains "2L compares the shell-quoted dispatcher path the installer writes" "$DOC_2L" '($d | @sh)'
+assert_contains "2L also accepts the older double-quoted spelling" "$DOC_2L" 'startswith("d=\"" + $d + "\"" + $invoke)'
+assert_contains "1b builds the dispatcher path from link_root and channel" "$DOC_1B" '/repo/$LC/hooks/dispatch.sh'
+assert_contains "1b reads the root and channel from the receipt" "$DOC_1B" 'if (.link_root | type) == "string"'
+assert_contains "1b refuses a relative root or an empty channel" "$DOC_1B" 'test "${LR#/}" != "$LR" && test -n "$LC"'
+assert_contains "2L passes the foreign regex as the installer does" "$PRE_SECTION" "--arg re 'session-start-handoff\.sh'"
+
+assert_matches "a linked consumer runs 2L and 3L and skips 2a, 2b and the first line of 3" "$PRE_FLAT" \
+    'run 2L and 3L[^.]*skip[^.]*2a, 2b and the first line of 3'
+assert_matches "the reason is recorded: a healthy linked install fails the copy checks" "$PRE_FLAT" \
+    'healthy linked install 2a and that `test -x` fail'
+assert_matches "a receipt naming no usable root or channel is itself the failure" "$PRE_FLAT" \
+    'names no usable link root or channel'
+assert_matches "a plain copy install is named as a mode switch, not a linked repair" "$PRE_FLAT" \
+    'switches[^.]*to copy mode'
+assert_matches "a mere mention of dispatch.sh is not a reader" "$PRE_FLAT" 'merely mentions `dispatch\.sh`'
+assert_matches "a PreToolUse dispatcher is not a reader" "$PRE_FLAT" '`PreToolUse` dispatcher'
+assert_matches "a dispatcher for another channel is not a reader" "$PRE_FLAT" 'another channel'
+assert_matches "the foreign matcher is the installer's rule, not copy mode's exact match" "$PRE_FLAT" \
+    "installer's matcher rule"
+assert_matches "3L never runs a reader" "$PRE_FLAT" '3L never runs a reader'
+assert_matches "...because a healthy reader consumes the note" "$PRE_FLAT" 'consumes the note'
+assert_matches "the linked repair table offers the host payload command" "$PRE_FLAT" 'install\.sh --host --root'
+assert_matches "...and a re-link with the recorded root and channel" "$PRE_FLAT" 'install\.sh --link'
+assert_contains "the host repair row names the dispatcher and the handoff script it delegates to" "$PRE_SECTION" \
+    "or the handoff script it delegates to"
+
+# 11b. No drift from the linked installer (enforced, as in case 5)
+LINKED_LIB="$REPO_ROOT/lib/linked-install.sh"
+norm_l() { tr '\n' ' ' | tr -s ' ' | sed -e 's/^ *//' -e 's/ *$//'; }
+if [[ -f "$LINKED_LIB" ]]; then
+    ok "lib/linked-install.sh exists"
+    # managed ≡ the installer's linked_dispatch ($l → $d) plus the event.
+    INS_MANAGED="$(awk '/^LINKED_HOOK_JQ=/{sub(/^LINKED_HOOK_JQ=/, ""); f=1} f && /^  def is_ours/{exit} f{print}' \
+        "$LINKED_LIB" | norm_l)"
+    INS_MANAGED="${INS_MANAGED#\'}"
+    INS_MANAGED="${INS_MANAGED//linked_dispatch(\$l)/managed(\$d)}"
+    INS_MANAGED="${INS_MANAGED//\$l/\$d}"
+    DOC_MANAGED="$(handoff_lift_def "$HANDOFF" managed | norm_l)"
+    if [[ -n "$INS_MANAGED" && -n "$DOC_MANAGED" ]]; then
+        ok "managed predicate extractable from both files"
+        assert_eq "the doc's managed predicate is the installer's linked_dispatch plus the SessionStart event" \
+            "$INS_MANAGED" "${DOC_MANAGED//SessionStart; else /}"
+        assert_contains "...and the event is the only difference" "$DOC_MANAGED" 'SessionStart; else '
+    else
+        no "managed predicate extractable from both files" "installer=[${INS_MANAGED:0:80}] doc=[${DOC_MANAGED:0:80}]"
+    fi
+    # covers ≡ the matcher lines of linked_hook_other_wired ($matcher → $m).
+    INS_COVERS="$(awk '/^linked_hook_other_wired\(\)/{f=1}
+        f && /\(\.matcher \/\/ ""\) as \$pattern/{g=1} g{print} g && /catch false\)\)/{exit}' "$INSTALL" \
+        | norm_l | sed 's/\$matcher/$m/g')"
+    DOC_COVERS="$(handoff_lift_def "$HANDOFF" covers | sed -e 's/^ *def covers(\$m): *//' -e 's/; *$//' | norm_l)"
+    if [[ -n "$INS_COVERS" && -n "$DOC_COVERS" ]]; then
+        ok "matcher predicate extractable from both files"
+        assert_eq "the doc's per-event matcher is the installer's linked_hook_other_wired matcher" \
+            "$INS_COVERS" "$DOC_COVERS"
+    else
+        no "matcher predicate extractable from both files" "installer=[${INS_COVERS:0:80}] doc=[${DOC_COVERS:0:80}]"
+    fi
+    # foreign ≡ the command test of linked_hook_other_wired.
+    _ins_foreign="$(sed -n '/^linked_hook_other_wired()/,/^}/p' "$INSTALL" | grep 'and ((\.hooks // \[\])')"
+    INS_FOREIGN="${_ins_foreign#*and (}"; INS_FOREIGN="${INS_FOREIGN%))}"
+    DOC_FOREIGN="$(handoff_lift_def "$HANDOFF" foreign | sed -e 's/^ *def foreign(\$re): *//' -e 's/; *$//' | norm_l)"
+    if [[ -n "$INS_FOREIGN" && -n "$DOC_FOREIGN" ]]; then
+        ok "foreign predicate extractable from both files"
+        assert_eq "the doc's foreign predicate is the installer's" "$INS_FOREIGN" "$DOC_FOREIGN"
+    else
+        no "foreign predicate extractable from both files" "installer=[${INS_FOREIGN:0:80}] doc=[${DOC_FOREIGN:0:80}]"
+    fi
+else
+    no "lib/linked-install.sh exists" "not found at $LINKED_LIB"
+fi
+
+# 11c. Behaviour: the published 1b, 2a, 2b and 2L against linked and copy settings
+if command -v jq >/dev/null 2>&1 && [[ -n "$DOC_1B" && -n "$DOC_2L" && -n "$DOC_3L" ]]; then
+    TL="$(mktemp -d)"; trap 'rm -rf "$TL" "${T:-}"' EXIT
+    L="$TL/consumer"; mkdir -p "$L/.claude" "$L/.repo"
+    receipt() {  # <link_root> <channel>
+        jq -n --arg r "$1" --arg c "$2" \
+            '{mode:"linked", link_root:$r, channel:$c, layout_version:1, min_version:"0.0.0"}' \
+            >"$L/.repo/install-metadata.json"
+    }
+    group() {  # <matcher> <command>... — one SessionStart group
+        jq -nc --arg m "$1" --args '{matcher:$m, hooks:[$ARGS.positional[] | {type:"command", command:.}]}' "${@:2}"
+    }
+    settings() { jq -nc --args '{hooks:{SessionStart:[$ARGS.positional[] | fromjson]}}' "$@" >"$L/.claude/settings.json"; }
+    dispatcher() {  # <dispatch-path> <event> [double] — linked_cmd's format
+        local q
+        if [[ "${3:-}" == double ]]; then q="\"$1\""; else q="$(jq -nr --arg p "$1" '$p | @sh')"; fi
+        printf 'd=%s; if [ -x "$d" ]; then exec "$d" %s; else printf "%%s\\n" %s >&2; exit 2; fi' \
+            "$q" "$2" "$(jq -nr --arg m "fails closed" '$m | @sh')"
+    }
+    TAB=$'\t'
+    mode_of() { (cd "$L" && bash -c "$DOC_1B"$'\n''printf "%s\t%s\n" "$LINKED" "$D"'); }
+    two_l() { jq -e -r --arg d "$1" --arg re 'session-start-handoff\.sh' "$DOC_2L" "$L/.claude/settings.json"; }
+    COPY_HOOK='${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-start-handoff.sh'
+    two_a() { jq -e --arg c "$COPY_HOOK" --arg abs "$L/.claude/skills/repo/hooks/session-start-handoff.sh" "$DOC_2A_L" "$L/.claude/settings.json"; }
+    two_b() { jq -e --arg c "$COPY_HOOK" --arg abs "$L/.claude/skills/repo/hooks/session-start-handoff.sh" "$DOC_2B" "$L/.claude/settings.json"; }
+
+    R="$TL/root"; DS="$R/repo/stable/hooks/dispatch.sh"; DC="$R/repo/canary/hooks/dispatch.sh"
+    receipt "$R" stable
+    assert_eq "1b: a linked receipt sets LINKED and derives D from root and channel" "true${TAB}$DS" "$(mode_of)"
+    settings "$(group startup "$(dispatcher "$DS" SessionStart)")" "$(group resume "$(dispatcher "$DS" SessionStart)")"
+    out="$(two_l "$DS")"; rc=$?
+    assert_eq "2L: a healthy linked install has a reader on both matchers" "0" "$rc"
+    assert_eq "2L: lists the managed dispatcher once per matcher, then the verdict" \
+        "startup${TAB}managed${TAB}$DS
+resume${TAB}managed${TAB}$DS
+true" "$out"
+    two_a >/dev/null 2>&1
+    assert_eq "the reported defect: copy-mode 2a is false on a healthy linked install" "1" "$?"
+    two_b >/dev/null 2>&1
+    assert_eq "the reported defect: copy-mode 2b is false on a healthy linked install" "1" "$?"
+
+    # Custom root and channel, and a root that needs shell quoting.
+    RQ="$TL/Team \"A\" and O'Brien"; DQ="$RQ/repo/canary/hooks/dispatch.sh"
+    receipt "$RQ" canary
+    assert_eq "1b: a custom root and channel" "true${TAB}$DQ" "$(mode_of)"
+    settings "$(group startup "$(dispatcher "$DQ" SessionStart)")" "$(group resume "$(dispatcher "$DQ" SessionStart)")"
+    two_l "$DQ" >/dev/null 2>&1
+    assert_eq "2L: accepts a shell-quoted root on a custom channel" "0" "$?"
+    settings "$(group startup "$(dispatcher "$DQ" SessionStart double)")" "$(group resume "$(dispatcher "$DQ" SessionStart double)")"
+    two_l "$DQ" >/dev/null 2>&1
+    assert_eq "2L: accepts the older double-quoted spelling" "0" "$?"
+
+    # Negatives: each leaves a matcher without a reader.
+    receipt "$R" stable
+    settings "$(group startup "$(dispatcher "$DS" SessionStart)")"
+    out="$(two_l "$DS")"; rc=$?
+    assert_eq "2L: one matcher wired and the other not is rejected" "1" "$rc"
+    assert_eq "2L: ...naming the one reader it found" "startup${TAB}managed${TAB}$DS
+false" "$out"
+    settings "$(group startup "$(dispatcher "$DS" PreToolUse)")" "$(group resume "$(dispatcher "$DS" PreToolUse)")"
+    two_l "$DS" >/dev/null 2>&1
+    assert_eq "2L: a PreToolUse dispatcher under SessionStart is not a reader" "1" "$?"
+    settings "$(group startup "echo $DS")" "$(group resume "echo $DS")"
+    two_l "$DS" >/dev/null 2>&1
+    assert_eq "2L: a command that merely mentions dispatch.sh is not a reader" "1" "$?"
+    settings "$(group startup "$(dispatcher "$DC" SessionStart)")" "$(group resume "$(dispatcher "$DC" SessionStart)")"
+    two_l "$DS" >/dev/null 2>&1
+    assert_eq "2L: a dispatcher for another channel than the receipt's is not a reader" "1" "$?"
+    # The copy-mode command under a link resolves through the skills link, so
+    # the installer defers to it as to any other handoff hook: a foreign reader.
+    COPY_CMD="\"\${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-start-handoff.sh\""
+    settings "$(group startup "$COPY_CMD")" "$(group resume "$COPY_CMD")"
+    out="$(two_l "$DS")"; rc=$?
+    assert_eq "2L: copy-mode wiring in a linked consumer is a foreign reader, never the managed dispatcher" \
+        "startup${TAB}foreign${TAB}$COPY_CMD
+resume${TAB}foreign${TAB}$COPY_CMD
+true" "$out"
+    settings "$(group startup "$(dispatcher "" SessionStart)")" "$(group resume "$(dispatcher "" SessionStart)")"
+    two_l "" >/dev/null 2>&1
+    assert_eq "2L: an empty D never matches, even a d='' command" "1" "$?"
+    jq -n '{hooks:{SessionStart:"invalid"}}' >"$L/.claude/settings.json"
+    two_l "$DS" >/dev/null 2>&1
+    assert_eq "2L: a malformed SessionStart value fails rather than erroring open" "1" "$?"
+
+    # Coexistence, per event, by the installer's matcher rule.
+    FOREIGN='"${CLAUDE_PROJECT_DIR}/.claude/hooks/session-start-handoff.sh"'
+    settings "$(group startup "$(dispatcher "$DS" SessionStart)")" "$(group resume "$FOREIGN")"
+    out="$(two_l "$DS")"; rc=$?
+    assert_eq "2L: a dispatcher and a foreign hook split across the two matchers pass" "0" "$rc"
+    assert_eq "2L: ...each matcher naming the reader that covers it" \
+        "startup${TAB}managed${TAB}$DS
+resume${TAB}foreign${TAB}$FOREIGN
+true" "$out"
+    settings "$(group 'startup|resume' "$FOREIGN")"
+    out="$(two_l "$DS")"; rc=$?
+    assert_eq "2L: a foreign hook under a pattern covering both matchers passes, no dispatcher" "0" "$rc"
+    assert_eq "2L: ...and is listed for each matcher it covers" \
+        "startup${TAB}foreign${TAB}$FOREIGN
+resume${TAB}foreign${TAB}$FOREIGN
+true" "$out"
+    settings "$(group '' "$FOREIGN")"
+    two_l "$DS" >/dev/null 2>&1
+    assert_eq "2L: an empty matcher, like the installer's, covers every event" "0" "$?"
+    settings "$(group clear "$FOREIGN")" "$(group compact "$FOREIGN")"
+    two_l "$DS" >/dev/null 2>&1
+    assert_eq "2L: a foreign hook under other matchers only leaves both without a reader" "1" "$?"
+    settings "$(group startup "$FOREIGN")"
+    two_l "$DS" >/dev/null 2>&1
+    assert_eq "2L: a foreign hook on one matcher only is a partial wiring" "1" "$?"
+    settings "$(group startup "$(dispatcher "$DS" SessionStart)" "$FOREIGN")" "$(group resume "$(dispatcher "$DS" SessionStart)")"
+    two_l "$DS" >/dev/null 2>&1
+    assert_eq "2L: a foreign hook beside the dispatcher under one matcher still passes" "0" "$?"
+
+    # 1b on everything that is not a usable linked receipt: copy mode, D empty.
+    copy_mode() { jq -n --arg r "$1" --arg c "$2" --arg m "$3" '{mode:$m, link_root:$r, channel:$c}' >"$L/.repo/install-metadata.json"; mode_of; }
+    assert_eq "1b: a copy-mode receipt is copy mode" "false${TAB}" "$(copy_mode "$R" stable copy)"
+    assert_eq "1b: a linked receipt with no channel is linked with D empty" "true${TAB}" "$(copy_mode "$R" "" linked)"
+    assert_eq "1b: a linked receipt with a relative root is linked with D empty" "true${TAB}" "$(copy_mode "relative/root" stable linked)"
+    assert_eq "1b: a linked receipt whose root is not a string is linked with D empty" "true${TAB}" "$(jq -n '{mode:"linked", link_root:5, channel:"stable"}' >"$L/.repo/install-metadata.json"; mode_of)"
+    printf '{' >"$L/.repo/install-metadata.json"
+    assert_eq "1b: a malformed receipt is not read as linked" "false${TAB}" "$(mode_of)"
+    rm "$L/.repo/install-metadata.json"
+    assert_eq "1b: no receipt at all is copy mode" "false${TAB}" "$(mode_of)"
+
+    # 3L: the payload, tested with test -x and never run.
+    CH="$R/repo/stable"; mkdir -p "$CH/hooks" "$CH/skills/repo/hooks"
+    printf '#!/bin/sh\nexit 0\n' >"$CH/hooks/dispatch.sh"; printf '#!/bin/sh\nexit 0\n' >"$CH/skills/repo/hooks/session-start-handoff.sh"
+    chmod +x "$CH/hooks/dispatch.sh" "$CH/skills/repo/hooks/session-start-handoff.sh"
+    three_l() { D="$1" bash -c "$DOC_3L"; }
+    three_l "$DS"
+    assert_eq "3L: an executable dispatcher and handoff script pass" "0" "$?"
+    chmod -x "$CH/skills/repo/hooks/session-start-handoff.sh"
+    three_l "$DS"
+    assert_eq "3L: an unexecutable handoff script blocks" "1" "$?"
+    chmod +x "$CH/skills/repo/hooks/session-start-handoff.sh"; chmod -x "$CH/hooks/dispatch.sh"
+    three_l "$DS"
+    assert_eq "3L: an unexecutable dispatcher blocks" "1" "$?"
+    chmod +x "$CH/hooks/dispatch.sh"; mv "$CH/hooks/dispatch.sh" "$CH/hooks/dispatch.sh.off"
+    three_l "$DS"
+    assert_eq "3L: a missing dispatcher blocks" "1" "$?"
+    mv "$CH/hooks/dispatch.sh.off" "$CH/hooks/dispatch.sh"
+    # A foreign reader resolves by the check-3 rule: expand ${CLAUDE_PROJECT_DIR}
+    # to the repo root, THEN test -x — applied here to the command 2L listed.
+    foreign_ok() { local p="${2//\$\{CLAUDE_PROJECT_DIR\}/$1}"; p="${p//\"/}"; test -x "$p"; }
+    mkdir -p "$L/.claude/hooks"; printf '#!/bin/sh\nexit 0\n' >"$L/.claude/hooks/session-start-handoff.sh"; chmod +x "$L/.claude/hooks/session-start-handoff.sh"
+    foreign_ok "$L" "$FOREIGN"
+    assert_eq "3L: a foreign reader that is present and executable passes" "0" "$?"
+    chmod -x "$L/.claude/hooks/session-start-handoff.sh"
+    foreign_ok "$L" "$FOREIGN"
+    assert_eq "3L: a foreign reader that is not executable blocks, dispatcher or not" "1" "$?"
+else
+    skip "linked-mode behaviour (jq and the published 1b/2L/3L are required)" "jq or a lifted block missing"
 fi
 assert_contains "doc defines the absolute spelling" "$PRE_SECTION" 'ABS="$(git rev-parse --show-toplevel)'
 assert_contains "2a accepts only the variable spelling" "$PRE_SECTION" 'any(.[]; is_ours($c))'

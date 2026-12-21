@@ -592,7 +592,7 @@ add_suite "test-installer-contract.sh" \
 
 add_suite "test-linked-install.sh" \
     "$REPO_TOP/commands/repo/tests/test-linked-install.sh" \
-    "bash" 149 "linked install L1-L8 conformance" \
+    "bash" 168 "linked install L1-L8 conformance" \
     "-- linked install L1-L8 conformance (delegated suite) --"
 
 add_suite "test-installer-cdpath.sh" \
@@ -727,7 +727,7 @@ add_suite "test-deps-no-ci.sh" \
 
 add_suite "test-handoff-preflight.sh" \
     "$REPO_TOP/commands/repo/tests/test-handoff-preflight.sh" \
-    "bash" 8 "handoff step-0 reader preflight" \
+    "bash" 15 "handoff step-0 reader preflight" \
     "-- handoff step-0 reader preflight (delegated suite) --"
 
 add_suite "test-update-tools-squad.sh" \
