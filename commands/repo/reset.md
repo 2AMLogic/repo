@@ -135,6 +135,46 @@ it prints `No local changes to save`, **exits 0 and creates no stash**, so the
 command's exit code alone cannot tell a saved tree from an untouched one:
 
 ```bash
+# Stash restores paths from HEAD and the index. Before the push, inspect
+# paths removed from HEAD and on-disk paths that obstruct the current index.
+if ! (
+  root=$(git rev-parse --show-toplevel) || exit 1
+  cd -- "$root" || exit 1
+  set -o pipefail
+  path_match=literal
+  ignore_case=$(git config --bool --default false core.ignoreCase) || exit 1
+  if [[ $ignore_case == true ]]; then path_match=literal,icase; fi
+  { git diff --cached --no-renames --name-only --diff-filter=DT -z HEAD -- &&
+    git ls-files --killed --directory -z; } |
+  while IFS= read -r -d '' tracked_path; do
+    # A file or symlink can also be in the way of a tracked descendant.
+    obstruction=${tracked_path%/}
+    parent=$obstruction
+    while [[ $parent == */* ]]; do
+      parent=${parent%/*}
+      if [[ ! -d $parent || -L $parent ]]; then obstruction=$parent; fi
+    done
+    [[ -e $obstruction || -L $obstruction ]] || continue
+    ignored=$(git --no-literal-pathspecs ls-files --others --ignored --exclude-standard \
+      -- ":($path_match)$obstruction") || exit 1
+    if [[ -n $ignored ]]; then
+      printf 'ERROR: stash could overwrite ignored work:\n%s\n' "$ignored" >&2
+      exit 1
+    fi
+    # Git does not enumerate the contents of an embedded repository.
+    if [[ -d $obstruction && ! -L $obstruction ]]; then
+      nested=$(find "./$obstruction" -name .git -prune -print) || exit 1
+      if [[ -n $nested ]]; then
+        printf 'ERROR: stash could replace a directory containing a repository:\n%s\n' "$nested" >&2
+        exit 1
+      fi
+    fi
+  done
+); then
+  echo "ERROR: cannot safely stash this tree; stopping before the stash push." >&2
+  exit 1
+fi
+
 # --include-untracked adds the untracked files to the stash. Never -a / --all:
 # ignored files are not in the dirty inventory and stay where they are.
 if ! git stash push --include-untracked -m "<descriptive message>"; then
@@ -164,7 +204,8 @@ untracked nested repository, say), or abort. Never work around it with
 `git stash -a`, `git clean`, `git checkout --` or `git reset --hard`. No
 `ERROR:` line is the proof: every path in the inventory is now in the new
 `stash@{0}`, which step 2 reviews like any other, and the ignored files are
-still on disk because they were never part of the dirty set.
+still on disk. If a tracked path would overwrite ignored work, the preflight
+reports the collision before creating a stash.
 
 NEVER discard changes. `git checkout --`, `git reset --hard`, and `git clean`
 on tracked modifications are off the table unless the user explicitly asks.

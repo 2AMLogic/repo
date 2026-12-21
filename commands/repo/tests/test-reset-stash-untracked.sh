@@ -394,6 +394,116 @@ assert_matches "an unreadable untracked tree fails inspection" "$REVIEW_RC" '^[1
 assert_not_contains "partial inspection stops before the stash decision" "$REVIEW_OUT" "REVIEW_COMPLETE"
 assert_eq "the stash is retained on inspection failure" "2" "$(n_stashes)"
 
+# The stash restores tracked paths even when an ignored file now occupies
+# the same name, a parent directory, or a child of that path.
+echo ""
+echo "-- ignored work that a stash would overwrite --"
+assert_collision_refused() {
+    local label="$1" ignored_path="$2" reported_path="$3" before
+    before="$(git -C "$REPO" stash list --format='%H %gs')"
+    compose "wip: collision"
+    run_gate
+    assert_matches "$label: the stash gate refuses" "$RUN_RC" '^[1-9][0-9]*$'
+    assert_contains "$label: the diagnostic names the collision" "$RUN_OUT" "$reported_path"
+    if cmp -s "$CASE_DIR/original" "$REPO/$ignored_path"; then
+        ok "$label: original ignored bytes survive"
+    else
+        no "$label: original ignored bytes survive" "$ignored_path was removed or overwritten"
+    fi
+    assert_eq "$label: the stash list stays unchanged" "$before" "$(git -C "$REPO" stash list --format='%H %gs')"
+    assert_eq "$label: the branch switch is never reached" "no" "$(reached GATE_PASSED)"
+    assert_eq "$label: HEAD stays on the working branch" "feature/dirty" "$(on_branch)"
+}
+
+# A pathspec metacharacter and a space exercise literal Git path handling.
+collision='config [local]'
+for deletion in staged unstaged; do
+    build_repo "ignored-dir-$deletion"
+    printf 'template\n' > "$REPO/$collision"
+    git -C "$REPO" --literal-pathspecs add -- "$collision"
+    git -C "$REPO" commit -qm "track the template"
+    if [[ "$deletion" = staged ]]; then
+        git -C "$REPO" --literal-pathspecs rm -q -- "$collision"
+        printf '/config \\[local\\]/\n' >> "$REPO/.git/info/exclude"
+        draft_name=draft
+    else
+        rm "$REPO/$collision"
+        draft_name=draft.log
+    fi
+    mkdir "$REPO/$collision"
+    printf 'private draft\0with binary bytes\n' > "$CASE_DIR/original"
+    cp "$CASE_DIR/original" "$REPO/$collision/$draft_name"
+    assert_collision_refused "$deletion file replaced by directory" "$collision/$draft_name" "$collision/$draft_name"
+done
+
+build_repo ignored-parent
+mkdir "$REPO/config.log"
+printf 'template\n' > "$REPO/config.log/tracked"
+git -C "$REPO" add -f -- config.log/tracked
+git -C "$REPO" commit -qm "track the child"
+git -C "$REPO" rm -qr -- config.log
+printf 'private replacement for the directory\n' > "$CASE_DIR/original"
+cp "$CASE_DIR/original" "$REPO/config.log"
+assert_collision_refused "ignored file replacing directory" config.log config.log
+
+build_repo ignored-same-path
+git -C "$REPO" rm --cached -q -- tracked.txt
+printf '/tracked.txt\n' >> "$REPO/.git/info/exclude"
+printf 'private replacement for the template\n' > "$CASE_DIR/original"
+cp "$CASE_DIR/original" "$REPO/tracked.txt"
+GIT_LITERAL_PATHSPECS=1 assert_collision_refused "ignored copy after staged deletion" tracked.txt tracked.txt
+
+# The unsafe file can also exist only in the index, or the ignored directory
+# can be an embedded repository whose contents Git does not enumerate.
+build_repo index-file
+printf 'staged file\n' > "$REPO/new.txt"
+git -C "$REPO" add -- new.txt
+rm "$REPO/new.txt"
+mkdir "$REPO/new.txt"
+printf 'private draft\n' > "$CASE_DIR/original"
+cp "$CASE_DIR/original" "$REPO/new.txt/draft.log"
+assert_collision_refused "index-only file replaced by directory" new.txt/draft.log new.txt/draft.log
+
+build_repo assume-unchanged
+git -C "$REPO" update-index --assume-unchanged tracked.txt
+rm "$REPO/tracked.txt"
+mkdir "$REPO/tracked.txt"
+printf 'hidden by the index flag\n' > "$CASE_DIR/original"
+cp "$CASE_DIR/original" "$REPO/tracked.txt/draft.log"
+printf 'another change to stash\n' >> "$REPO/older.txt"
+assert_collision_refused "assume-unchanged file replaced by directory" tracked.txt/draft.log tracked.txt/draft.log
+
+build_repo ignored-embedded-repo
+rm "$REPO/tracked.txt"
+git_fixture_init "$REPO/tracked.txt"
+printf '/tracked.txt/\n' >> "$REPO/.git/info/exclude"
+printf 'embedded draft\n' > "$CASE_DIR/original"
+cp "$CASE_DIR/original" "$REPO/tracked.txt/draft"
+assert_collision_refused "ignored embedded repository" tracked.txt/draft tracked.txt
+
+# On a case-insensitive volume the ignored name can have a different spelling
+# from the tracked path the stash restores.
+build_repo ignored-case
+if [[ -f "$REPO/TRACKED.TXT" ]]; then
+    git -C "$REPO" rm -q -- tracked.txt
+    printf '/TRACKED.TXT\n' >> "$REPO/.git/info/exclude"
+    printf 'case variant\n' > "$CASE_DIR/original"
+    cp "$CASE_DIR/original" "$REPO/TRACKED.TXT"
+    assert_collision_refused "case-variant ignored copy" TRACKED.TXT TRACKED.TXT
+else
+    skip "case-variant ignored copy" "the fixture volume is case-sensitive"
+fi
+
+build_repo safe-replacement
+git -C "$REPO" rm --cached -q -- tracked.txt
+printf 'untracked replacement\n' > "$REPO/tracked.txt"
+compose "wip: save replacement"
+run_gate
+assert_eq "a non-ignored replacement can still be stashed" "0" "$RUN_RC"
+assert_eq "the safe replacement is saved in the untracked tree" "untracked replacement" \
+    "$(git -C "$REPO" show 'stash@{0}^3:tracked.txt')"
+assert_eq "the safe replacement reaches the branch switch" "yes" "$(reached SWITCHED_TO_MAIN)"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- a failed stash push stops the reset before the branch switch --"
