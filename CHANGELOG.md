@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
+
 ## 0.29.37 (2026-12-21)
 
-- The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
+- `/repo:release` now checks that the checkout is on the default branch advertised by each push destination of `origin`. Its built-in preflight stops before drafting the changelog or creating a tag if the branch differs, HEAD is detached, or the remote default cannot be resolved (#1453).
 
 ## 0.29.36 (2026-12-21)
 
