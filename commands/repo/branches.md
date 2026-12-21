@@ -311,12 +311,26 @@ landed.
 `GET repos/{owner}/{repo}/commits/{commit_sha}/pulls` answers this directly: it
 lists every PR containing a given commit, **regardless of what head it was
 opened from**. This block resolves the local branch tip from its full ref
-before making the REST call, so it can run in a fresh shell.
+before making the REST call, so it can run in a fresh shell, and prints one
+line — the count line, or nothing when the lookup could not answer:
 
 ```bash
-tip=$(git rev-parse --verify "refs/heads/<branch>") &&
-  gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
-    --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"'
+(
+  tip=$(git rev-parse --verify "refs/heads/<branch>") || exit 1
+  rc=0
+  answer=$(gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
+    --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"' \
+    2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if printf '%s\n' "$answer" | grep -qF "No commit found for SHA: ${tip} (HTTP 422)"; then
+      answer="0   "    # never pushed: the forge has no such commit, zero matches
+    else
+      printf '%s\n' "$answer" >&2
+      exit 1
+    fi
+  fi
+  printf '%s\n' "$answer"
+)
 ```
 
 A leading count `>= 1` means the branch's tip commit is contained in a merged
@@ -330,9 +344,22 @@ A branch arm 4 turned away for its head is settled here too. A tip *behind* the
 head its PR merged at is one of that PR's commits, so it clears, and
 `<head-ref>` is then the branch's own name. A tip carrying a commit added
 *after* the merge clears only if the forge finds that commit in a merged PR.
-When the commit was never pushed the forge has no such object and the call
-itself fails — `No commit found for SHA`, HTTP 422 — which is the failure
-direction below, not an empty answer: the branch is kept.
+
+**A tip the forge has never received is a count of 0, not a failed lookup.**
+When the commit was never pushed the forge has no such object, and the call
+exits non-zero with `gh: No commit found for SHA: <tip> (HTTP 422)`. That is a
+definite answer — no merged PR contains this commit — so the block turns it
+into the same zero line a commit in no merged PR produces. It is recognised by
+**both** halves of that line, the `422` status and the diagnostic naming the
+very `$tip` the call asked about, so nothing else slips in under it. The branch
+is kept, and ends at the `unique work: N commits found nowhere else` below
+like any other branch no arm could place: the work exists nowhere else, and
+here the forge has said so. `unverifiable` is for a lookup that could not
+answer; this one did.
+
+Every other non-zero exit is still a failure, and the block prints no line and
+leaves the reason on stderr: a 422 that names some other SHA or says something
+else, a 404, rate limiting, no network, `gh` missing or unauthenticated.
 
 Same failure direction as every other arm: a non-zero exit, an unresolvable
 tip SHA, or unparseable output is 5c (`unverifiable: ...`), never SAFE.
@@ -360,7 +387,9 @@ branch is classified **UNKNOWN / KEEP** and tagged `unverifiable: <reason>`.
 that is what arms 2 and 3 are for, and both run offline on any git. It becomes
 5c only when no arm can answer.) Ambiguity is never resolved in favour of deletion, and this holds
 under `--prune` exactly as it does without it. A branch wrongly kept costs one
-line of report noise; a branch wrongly deleted costs the work.
+line of report noise; a branch wrongly deleted costs the work. Arm 4b's
+missing-commit answer is the one non-zero exit that is expected: its block has
+already turned it into a zero count, which is not 5c.
 
 For each worktree about to be removed, refuse if it has uncommitted changes —
 that work exists nowhere else. A `git status` that **exits non-zero** (a broken
