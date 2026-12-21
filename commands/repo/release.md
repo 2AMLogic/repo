@@ -69,6 +69,11 @@ fi
 # Phase 6 pushes to origin. Ask each push destination for its current HEAD.
 push_urls=$(git remote get-url --push --all origin) || { echo "Configure the origin remote before releasing." >&2; exit 1; }
 while IFS= read -r push_url; do
+  # ls-remote applies fetch-side URL rewrites even to an expanded push URL.
+  if ! lookup_url=$(git ls-remote --get-url -- "$push_url") || [ "$lookup_url" != "$push_url" ]; then
+    echo "Cannot verify origin's push destination. Check Git's url.*.insteadOf rules before releasing." >&2
+    exit 1
+  fi
   remote_head=$(git ls-remote --symref -- "$push_url" HEAD </dev/null) || remote_head=""
   default_branch=$(printf '%s\n' "$remote_head" | sed -n 's|^ref: refs/heads/\([^[:space:]]*\)[[:space:]]HEAD$|\1|p')
   if [ -z "$default_branch" ]; then

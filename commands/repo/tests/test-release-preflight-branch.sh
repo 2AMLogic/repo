@@ -78,5 +78,18 @@ run_preflight
 assert_stopped "mismatched push destination"
 assert_contains "push destination reports its advertised default" "$output" "stable"
 
+# With pushInsteadOf alone, HEAD lookup still reaches the publisher.
+git config --unset-all remote.origin.pushurl
+git config "url.$publish.pushInsteadOf" "$origin"
+run_preflight
+assert_stopped "pushInsteadOf destination"
+assert_contains "pushInsteadOf destination reports the publisher's default" "$output" "stable"
+
+# A fetch-side rewrite would send the same lookup back to the trunk mirror.
+git config "url.$origin.insteadOf" "$publish"
+run_preflight
+assert_stopped "publisher redirected to the fetch mirror"
+assert_contains "redirected lookup identifies the URL rewrite to check" "$output" "insteadOf"
+
 printf '\n  Total:  %s\n  Passed: %s\n  Failed: %s\n' "$TOTAL" "$PASS" "$FAIL"
 (( FAIL == 0 ))
