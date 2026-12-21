@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- `/repo:update-tools` reports the active Repo Skills version, channel and consumer minimum for linked installs (#1424). If the channel is unavailable, the same row names the unreadable VERSION path. Updates and repairs belong on the channel host.
+
 ## 0.29.37 (2026-12-21)
 
-- `/repo:update-tools` reports the active Repo Skills version, channel and consumer minimum for linked installs (#1424). If the channel is unavailable, the same row names the unreadable VERSION path. Updates and repairs belong on the channel host.
+- `/repo:release` now checks that the checkout is on the default branch advertised by each push destination of `origin`. Its built-in preflight stops before drafting the changelog or creating a tag if the branch differs, HEAD is detached, or the remote default cannot be resolved (#1453).
 
 ## 0.29.36 (2026-12-21)
 
