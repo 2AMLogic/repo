@@ -288,17 +288,25 @@ fingerprint_search() {  # <exact-phrase> <field: description|readme> <root-owner
 # scoped — a path reachable only in the fork's history is out of scope for
 # this check and this is stated in the output, not silently mis-reported).
 path_present_at_head() {  # <owner/repo> <default_branch> <path> -> 0 match, 1 no match, 2 incomplete
-  local fn="$1" branch="$2" path="$3" json content errfile rc=0
-  errfile="$(mktemp)" || return 2
-  json="$(gh api "repos/${fn}/contents/${path}?ref=${branch}" 2>"$errfile")" || {
-    rc=2
-    grep -Eq '^gh: .*\(HTTP 404\)$' "$errfile" && rc=1
-  }
-  rm -f "$errfile"
-  [[ $rc -eq 0 ]] || return "$rc"
-  # A directory listing is an array and has no file content.
-  content="$(jq -r 'objects | .content // empty' <<<"$json")" || return 2
-  [[ -n "$content" ]] || return 1
+  local fn="$1" branch="$2" path="$3" response protocol code json content
+  if ! response="$(gh api "repos/${fn}/contents/${path}?ref=${branch}" --include 2>/dev/null)"; then
+    read -r protocol code _ <<<"$response"
+    [[ "$protocol" == HTTP/* && "$code" == 404 ]] && return 1
+    return 2
+  fi
+  json="$(sed '1,/^[[:space:]]*$/d' <<<"$response")" || return 2
+  content="$(jq -r 'objects | select(.encoding == "base64") | .content | strings' <<<"$json")" || return 2
+  if [[ -z "$content" ]]; then
+    if jq -e 'type == "array" or .type == "dir" or (.type == "file" and .size == 0)' <<<"$json" >/dev/null; then
+      return 1
+    fi
+    # GitHub may return only metadata for a large file. Its size can establish
+    # presence, but checking a pattern requires the actual bytes.
+    if [[ -z "$PATTERN" ]] && jq -e '.type == "file" and (.size | numbers | . > 0)' <<<"$json" >/dev/null; then
+      return 0
+    fi
+    return 2
+  fi
 
   if [[ -n "$PATTERN" ]]; then
     # Consume the whole stream so a match near the start cannot cause SIGPIPE.
