@@ -2,10 +2,13 @@
 
 ## Unreleased
 
+## 0.29.41 (2026-12-21)
+
+- `/repo:update-tools` reports the active Repo Skills version, channel and consumer minimum for linked installs (#1424). If the channel is unavailable, the same row names the unreadable VERSION path. Updates and repairs belong on the channel host.
+
 ## 0.29.40 (2026-12-21)
 
 - **`/repo:release` preserves dependency and metadata versions when bumping a Cargo workspace (#1443).** The built-in fallback verifies the new `workspace.package.version` before updating the lockfile. A missing or ambiguous version stops the release with the original manifest intact.
-- `/repo:update-tools` reports the active Repo Skills version, channel and consumer minimum for linked installs (#1424). If the channel is unavailable, the same row names the unreadable VERSION path. Updates and repairs belong on the channel host.
 
 ## 0.29.39 (2026-12-21)
 
