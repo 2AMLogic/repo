@@ -34,7 +34,9 @@ MIGRATED_SUITES=(
     commands/repo/tests/test-linked-install.sh
     commands/repo/tests/test-loom-quarantine-destination.sh
     commands/repo/tests/test-no-positional-params.sh
+    commands/repo/tests/test-release-cargo-workspace.sh
     commands/repo/tests/test-release-notes-extraction.sh
+    commands/repo/tests/test-release-preflight-branch.sh
     commands/repo/tests/test-release-push-atomic.sh
     commands/repo/tests/test-release-version-citation-check.sh
     commands/repo/tests/test-repo-scrub-forks.sh

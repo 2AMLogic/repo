@@ -17,6 +17,9 @@ Subcommands:
   report  Online: scan (a local checkout, or --remote to read the workflows via
           the contents API) plus required-check lookup and run-history
           evidence. Degrades to "not measured" / "unknown" rather than failing.
+          The exception is --remote's own read: a workflow directory, listed
+          workflow file or root listing that cannot be read exits non-zero
+          with "could not check OWNER/REPO: <endpoint>: <error>" on stderr.
 
 Python 3.9+ and nothing outside the standard library. Workflow YAML is read by
 a small built-in block-YAML reader (below) rather than PyYAML: PyYAML is not
@@ -33,6 +36,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from functools import cache, partial
 from pathlib import Path
+from urllib.parse import urlencode
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -986,12 +990,16 @@ def _wasted_run_findings(wf, default_branch):
 
 
 # ---------------------------------------------------------------------------
-# GitHub reads (all GET). Every failure degrades; none aborts the report.
+# GitHub reads (all GET). Every failure degrades; none aborts the report —
+# except the `--remote` read of the workflows themselves (load_remote): a
+# report built from a partial workflow list would not be a degraded report but
+# a wrong one.
 # ---------------------------------------------------------------------------
 
 class ApiError(Exception):
     def __init__(self, endpoint, message):
         super().__init__(f"{endpoint}: {message}")
+        self.message = message
         m = re.search(r"HTTP (\d{3})", message)
         self.status = int(m.group(1)) if m else None
 
@@ -1079,16 +1087,38 @@ def required_checks(gh, repo, branch):
 
 
 def load_remote(gh, repo, ref):
-    listing = gh.api(f"repos/{repo}/contents/.github/workflows?ref={ref}") or []
+    """Workflows and root file names of `repo` at `ref`, via the contents API.
+
+    An empty workflow list means the workflow directory is confirmed absent,
+    and a 404 from the directory lookup does not confirm that by itself: an
+    unknown repository, a private one the token cannot see and a ref that does
+    not exist answer the same 404. The root listing at the same ref tells them
+    apart, so its failure is never swallowed. A repository with no commits has
+    no ref to list; GitHub says so in the 404 itself, which is confirmation.
+
+    Every other failed read (the directory with another status, a listed
+    workflow file, the root listing) raises the ApiError naming its endpoint.
+    The caller reports that as "could not check", never as a shorter workflow
+    list (#1441).
+    """
+    query = urlencode({"ref": ref})
+    try:
+        listing = gh.api(f"repos/{repo}/contents/.github/workflows?{query}") or []
+    except ApiError as exc:
+        if exc.status != 404:
+            raise
+        if exc.message == "gh: This repository is empty. (HTTP 404)":
+            return [], set()
+        listing = []  # a missing directory only if the root listing below is readable
     workflows = []
     for entry in listing:
         name = entry.get("name", "")
         if entry.get("type") != "file" or not name.endswith((".yml", ".yaml")):
             continue
-        blob = gh.api(f"repos/{repo}/contents/.github/workflows/{name}?ref={ref}") or {}
+        blob = gh.api(f"repos/{repo}/contents/.github/workflows/{name}?{query}") or {}
         text = base64.b64decode(blob.get("content", "")).decode("utf-8", errors="replace")
         workflows.append(Workflow(f".github/workflows/{name}", text))
-    root = gh.api(f"repos/{repo}/contents?ref={ref}") or []
+    root = gh.api(f"repos/{repo}/contents?{query}") or []
     return workflows, {e.get("name") for e in root if e.get("type") == "file"}
 
 
@@ -1754,10 +1784,7 @@ def run_report(args, gh=None):
         try:
             workflows, root_files = load_remote(gh, repo, branch)
         except ApiError as exc:
-            if exc.status == 404:
-                workflows, root_files = [], set()
-            else:
-                raise SystemExit(f"repo-optimize-ci: could not check {repo}: {exc}")
+            raise SystemExit(f"repo-optimize-ci: could not check {repo}: {exc}")
     else:
         workflows, root_files = load_local(args.root), local_root_files(args.root)
     req = required_checks(gh, repo, branch)

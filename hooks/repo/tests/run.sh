@@ -640,6 +640,11 @@ add_suite "test-sudo-rm-guard-contract.sh" \
     "bash" 9 "sudo.md guard note vs guard" \
     "-- sudo.md guard note doc+behaviour contract (delegated suite) --"
 
+add_suite "test-release-preflight-branch.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-preflight-branch.sh" \
+    "bash" 1 "release.md Phase 1 default branch check" \
+    "-- release.md default branch preflight (delegated suite) --"
+
 add_suite "test-release-version-citation-check.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-version-citation-check.sh" \
     "bash" 2 "release.md Phase 3.5 citation check" \
@@ -649,6 +654,11 @@ add_suite "test-changelog-merged-work-check.sh" \
     "$REPO_TOP/commands/repo/tests/test-changelog-merged-work-check.sh" \
     "bash" 3 "release.md Phase 5 merged-work coverage check" \
     "-- release.md merged-work coverage check (delegated suite) --"
+
+add_suite "test-release-cargo-workspace.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-cargo-workspace.sh" \
+    "bash" 1 "release.md Phase 5 Cargo workspace bump" \
+    "-- release.md Cargo workspace bump (delegated suite) --"
 
 add_suite "test-release-notes-extraction.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-notes-extraction.sh" \

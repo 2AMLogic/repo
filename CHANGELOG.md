@@ -2,9 +2,25 @@
 
 ## Unreleased
 
+## 0.29.40 (2026-12-21)
+
+- **`/repo:release` preserves dependency and metadata versions when bumping a Cargo workspace (#1443).** The built-in fallback verifies the new `workspace.package.version` before updating the lockfile. A missing or ambiguous version stops the release with the original manifest intact.
+
+## 0.29.39 (2026-12-21)
+
+- `/repo:release` now includes the full commit history and cumulative file changes on a repository's first release. The changelog coverage check uses the same commits and reports missing PR references as advisories (#1428). If Git cannot read the release range, the check warns and the release can continue.
+
+## 0.29.38 (2026-12-21)
+
+- **`/repo:optimize-ci --all-repos` no longer reports a repository it could not read as having no CI (#1441).** `repo-optimize-ci.py report --remote` took a 404 from any of its contents reads for an empty workflow directory. A listed workflow file that answered 404 after an earlier one had loaded, a root listing that answered 404, an unknown repository, a private one the token cannot see and a `--default-branch` the repository does not have all printed `workflowsFound: 0` ("nothing to audit") and exited 0, which the survey shows as a `no CI` row. The helper now reports zero workflows only for a confirmed absence: the workflow directory answers 404 while the root listing at the same ref is readable, or GitHub answers `This repository is empty.` A workflow directory, listed workflow file or root listing it cannot read exits 1 with `repo-optimize-ci: could not check OWNER/NAME: <endpoint>: <error>` on stderr and nothing on stdout, the survey's `could not check` row. A complete listing, a readable repository without workflows and a non-404 failure report what they did before. The helper encodes the requested ref in every contents lookup and recognizes the complete empty-repository diagnostic, so a missing branch such as `repository+is+empty` reports the failed lookup.
+
+## 0.29.37 (2026-12-21)
+
+- `/repo:release` now checks that the checkout is on the default branch advertised by each push destination of `origin`. Its built-in preflight stops before drafting the changelog or creating a tag if the branch differs, HEAD is detached, or the remote default cannot be resolved (#1453).
+
 ## 0.29.36 (2026-12-21)
 
-- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
+- **`/repo:branches --prune` and `/repo:reset --prune` keep a branch that gained commits after its PR merged (#1442).** The permanent-loss check's forge arm (step 5b arm 4) cleared a branch whenever a PR opened from its name had merged, whatever commit the branch pointed to. A commit added locally after the merge and never pushed was therefore tagged `landed (squash), merged PR #N (<date>)` along with the rest of the branch, and the `git branch -D` that tag authorizes deleted its only copy. The lookup now counts a merged PR only when the head SHA the forge recorded for it is the branch's current tip — `select(.merged_at != null and .head.sha == <tip>)`, both conditions on the same PR — in the step 2 inventory and in the final verdict alike. A branch at any other commit goes on to the commit lookup (arm 4b), which is asked about that same tip: a tip behind the merged head is still one of the PR's commits and clears there, while a tip the forge has never seen fails the lookup (`No commit found for SHA`, HTTP 422) and the branch is kept as `unverifiable`. Both forge arms read the tip from `refs/heads/<branch>`, the ref a prune deletes, so a tag of the same name cannot stand in for it. An unchanged branch whose PR merged at its tip is pruned exactly as before.
 
 ## 0.29.35 (2026-12-21)
 
