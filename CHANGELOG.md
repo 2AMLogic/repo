@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.44 (2026-12-21)
+
 - **`/repo:release` finds a TOML-capable `python3` for a Cargo workspace bump in a zsh session (#1483).** The built-in `cargo-workspace` arm listed the interpreters on `PATH` with `type -aP`, a bash-only option. Under zsh the lookup failed with `type: bad option: -P` and the bump stopped with `Cargo workspace bump requires a python3 on PATH with tomllib or tomli`, although a suitable `python3` was on `PATH`; `Cargo.toml` was left unchanged. The enumeration now runs in a child `bash`, which searches the same `PATH`, so either shell takes the first `python3` that imports `tomllib` or `tomli`. `commands/repo/tests/test-release-cargo-workspace.sh` runs the published arm under bash and, when installed, zsh: a valid bump past an unsuitable first `python3`, and a stop before any file, lockfile, commit or tag change when no candidate has a TOML parser. 44 assertions; 5 fail against the original arm.
 
 ## 0.29.43 (2026-12-21)
