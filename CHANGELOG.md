@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.36 (2026-12-21)
+
 - **`/repo:branches --prune` and `/repo:reset --prune` keep a branch that gained commits after its PR merged (#1442).** The permanent-loss check's forge arm (step 5b arm 4) cleared a branch whenever a PR opened from its name had merged, whatever commit the branch pointed to. A commit added locally after the merge and never pushed was therefore tagged `landed (squash), merged PR #N (<date>)` along with the rest of the branch, and the `git branch -D` that tag authorizes deleted its only copy. The lookup now counts a merged PR only when the head SHA the forge recorded for it is the branch's current tip — `select(.merged_at != null and .head.sha == <tip>)`, both conditions on the same PR — in the step 2 inventory and in the final verdict alike. A branch at any other commit goes on to the commit lookup (arm 4b), which is asked about that same tip: a tip behind the merged head is still one of the PR's commits and clears there, while a tip the forge has never seen fails the lookup (`No commit found for SHA`, HTTP 422) and the branch is kept as `unverifiable`. Both forge arms read the tip from `refs/heads/<branch>`, the ref a prune deletes, so a tag of the same name cannot stand in for it. An unchanged branch whose PR merged at its tip is pruned exactly as before.
 
 ## 0.29.35 (2026-12-21)
