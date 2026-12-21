@@ -65,7 +65,7 @@ mkdir -p "$STUB_DIR" "$F"
 write_root()      { printf '%s' "$2" >"$F/root-$(keysafe "$1").json"; }          # <fullname> <json>
 write_forks()     { printf '%s' "$2" >"$F/forks-$(keysafe "$1").json"; }         # <fullname> <json array>
 write_readme()    { printf '%s' "$(b64 "$2")" >"$F/readme-$(keysafe "$1").txt"; } # <fullname> <plaintext first line>
-write_contents()  { printf '%s' "$(b64 "$3")" >"$F/contents-$(keysafe "$1")-$(keysafe "$2").txt"; } # <fullname> <path> <plaintext>
+write_contents()  { printf '%s' "$(b64 "$3")" >"$F/contents-$(keysafe "$1")-$(keysafe "$2?ref=${4:-main}").txt"; } # <fullname> <encoded path> <plaintext> [encoded ref]
 write_search()    { printf '%s' "$2" >"$F/search-$1.json"; }                      # <description|readme> <json array of fork objects>
 
 reset_fixtures() {
@@ -124,10 +124,10 @@ case "$1" in
         exit 0
         ;;
       *"/contents/"*"?ref="*)
+        printf '%s\n' "$path" >>"$F/contents-requests"
         rest="${path#*/contents/}"
-        filepath="${rest%%\?*}"
         fn="${path#repos/}"; fn="${fn%%/contents/*}"
-        canned="$F/contents-$(keysafe "$fn")-$(keysafe "$filepath").txt"
+        canned="$F/contents-$(keysafe "$fn")-$(keysafe "$rest").txt"
         if [[ ! -f "$canned" ]]; then
           echo "gh: Not Found (HTTP 404)" >&2
           exit 1
@@ -261,6 +261,29 @@ run_rsf sweep root/repo --path secrets.txt
 assert_contains "text mode: UNREMEDIABLE framing present" "$RUN_ERR" "UNREMEDIABLE"
 assert_contains "text mode: names the fork and its owner" "$RUN_ERR" "leaker/repo"
 assert_contains "text mode: recommends contacting the owner" "$RUN_ERR" "contact leaker"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- literal paths and default branch in Contents requests --"
+# ---------------------------------------------------------------------------
+reset_fixtures
+write_root "root/repo" "$(fork_obj "root/repo" "root")"
+write_forks "root/repo" "$(fork_obj "other/fork" "other" "release/a&b" | json_array)"
+write_contents "other/fork" "docs/item%231.txt" "data" "release%2Fa%26b"
+write_contents "other/fork" "docs/sub%20dir/100%25.txt" "more data" "release%2Fa%26b"
+run_rsf sweep root/repo --path 'docs/item#1.txt' --path 'docs/sub dir/100%.txt' --json
+assert_eq "encoded paths found on the default branch -> exit 1" "1" "$RUN_RC"
+assert_eq "JSON findings retain both literal paths" '["docs/item#1.txt","docs/sub dir/100%.txt"]' \
+    "$(jq -c '[.findings[].path]' <<<"$RUN_OUT")"
+assert_eq "Contents endpoints encode each component and the ref" \
+    $'repos/other/fork/contents/docs/item%231.txt?ref=release%2Fa%26b\nrepos/other/fork/contents/docs/sub%20dir/100%25.txt?ref=release%2Fa%26b' \
+    "$(cat "$F/contents-requests")"
+
+run_rsf sweep root/repo --path 'docs/missing#1.txt' --json
+assert_eq "correctly addressed missing path -> exit 0" "0" "$RUN_RC"
+assert_eq "absent path has no findings" '[]' "$(jq -c '.findings' <<<"$RUN_OUT")"
+assert_eq "Contents request for the absent path" 'repos/other/fork/contents/docs/missing%231.txt?ref=release%2Fa%26b' \
+    "$(tail -n 1 "$F/contents-requests")"
 
 # ---------------------------------------------------------------------------
 echo ""
