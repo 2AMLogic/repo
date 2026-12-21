@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-21
 
+- **PR #1433**: fix(optimize-ci): page the PR file list before counting doc-only savings
+- **Issue #1426** (closed): Verify the full PR file list before counting documentation-only CI savings
 - **Issue #1417** (closed): handoff preflight rejects the linked SessionStart dispatcher, so /repo:handoff stops in a healthy linked install
 - **PR #1420**: fix(handoff): recognise the linked SessionStart dispatcher in step 0
 - **Issue #1030** (closed): guard: an interpreter-fed heredoc is still masked behind a process substitution, a redirection-first word, a mid-word ")" or coproc (found while fixing #996)
