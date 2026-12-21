@@ -56,9 +56,9 @@ already in the branch's history does not count: the check compares the
 branch's `VERSION` with the base's (#1107).
 
 **In this repo the PR branch carries the bump, so the repair is a new bump on
-the PR branch.** Vendored Loom text that forbids that — `Never hand-bump
-VERSION` in `.loom/roles/doctor.md`, the `version.sh bump` prohibition and the
-`superseded (#7743)` conflict note in `.loom/roles/judge.md`, and the
+the PR branch.** Vendored Loom text that forbids that — “never hand-bump
+`VERSION`” in `.loom/roles/doctor.md`, the `version.sh bump` prohibition and the
+`superseded (#7743)` conflict note in `.loom/roles/judge-merge-conflicts.md`, and the
 `Fix: NEVER run './scripts/version.sh bump'` hint from
 `.loom/scripts/version-check-gate.sh` — was written for Loom's own `defaults/`
 release policy (loom#7743), where a post-merge workflow bumps on `main` and a
