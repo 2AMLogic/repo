@@ -11,6 +11,11 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-21
+
+- **PR #1406**: fix: select the update-tools landing checkout before the update
+- **Issue #1404** (closed): update-tools landing recipe: honor --branch from a feature checkout and use the helper's worktreePath
+
 ### 2026-12-20
 
 - **PR #1319**: fix: primary-checkout guard reads the first command of a case arm
