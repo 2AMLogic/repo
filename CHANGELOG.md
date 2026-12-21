@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.39 (2026-12-21)
+
 - **`/repo:release` preserves dependency and metadata versions when bumping a Cargo workspace (#1443).** The built-in fallback verifies the new `workspace.package.version` before updating the lockfile. A missing or ambiguous version stops the release with the original manifest intact.
 
 ## 0.29.38 (2026-12-21)
