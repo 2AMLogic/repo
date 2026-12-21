@@ -497,6 +497,33 @@ class ExpressionNamedRequiredCheckTests(unittest.TestCase):
                         self.assertEqual(scan({"ci.yml": workflow}, required=[context])["findings"],
                                          control["findings"])
 
+    def test_unreadable_job_mappings_are_possibly_required(self):
+        job = ("{name: '${{ matrix.os }} tests', runs-on: x, "
+               "strategy: {matrix: {os: [ubuntu-latest, macos-latest]}}}")
+
+        def workflow(jobs, filtered=False):
+            paths = "\n    paths-ignore: ['docs/**']" if filtered else ""
+            return f"on:\n  pull_request:{paths}\n{jobs}\n"
+
+        # The same job without an anchor is read and proven.
+        self.check_scan("ubuntu-latest tests", "required", build=workflow,
+                        jobs=f"jobs:\n  verify: {job}")
+        for jobs in (
+            f"jobs:\n  verify: &template {job}",
+            f"jobs:\n  verify: !!map {job}",
+            f"jobs:\n  verify:\n    &template {job}",
+            f"jobs:\n  other: &template {job}\n  verify: *template",
+        ):
+            with self.subTest(jobs=jobs):
+                self.check_scan("ubuntu-latest tests", "possible", build=workflow, jobs=jobs)
+        # The whole `jobs` mapping: no job id is read, the warning still shows.
+        jobs = f"jobs: &all {{verify: {job}}}"
+        f = only(scan({"ci.yml": workflow(jobs)}, required=self.REQUIRED), "unfiltered-pr-workflow")
+        self.assertIn("may contain a required check", f["recommendation"])
+        self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+        report = scan({"ci.yml": workflow(jobs, filtered=True)}, required=self.REQUIRED)
+        self.assertEqual(self.required_check_ids(report), ["unverified-required-check-paths"])
+
     def test_leg_an_include_does_not_extend_prints_the_added_key_empty(self):
         # `suffix` reaches only the Ubuntu leg; macOS reports `macos-latest tests`.
         fixture = dict(name="${{ matrix.os }}${{ matrix.suffix }} tests", os=textwrap.dedent("""\

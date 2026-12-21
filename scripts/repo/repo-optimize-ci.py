@@ -747,6 +747,21 @@ def _context_fits(ctx, name_pattern):
                         ctx, re.S) is not None
 
 
+class UnreadJob(dict):
+    """A job whose definition the reader cannot establish (an anchored, aliased
+    or tagged mapping). It has no properties to read, but its name is open."""
+
+
+# Stands for every job when the `jobs` mapping itself cannot be read.
+UNREAD_JOBS_ID = "(unread jobs)"
+
+
+def _job(value):
+    if isinstance(value, UnresolvedText):
+        return UnreadJob()
+    return value if isinstance(value, dict) else {}
+
+
 def required_match(job_id, job, required):
     """How this job's check-runs relate to the required contexts, as
     (state, contexts that matched):
@@ -756,7 +771,7 @@ def required_match(job_id, job, required):
     "possible"  a context fits the job's name, but the workflow file does not
                 settle that the job reports it — the name holds an expression
                 that cannot be resolved, uses a YAML scalar the reader cannot
-                establish, or renders to it only for a matrix combination that is
+                establish, belongs to a job it cannot read, or renders to it only for a matrix combination that is
                 not a known leg;
     None        no context can be this job — a proven nonmatch.
     """
@@ -764,6 +779,8 @@ def required_match(job_id, job, required):
     own = job.get("name") if isinstance(job, dict) else None
     if own or isinstance(own, UnresolvedText):
         names.setdefault(str(own), isinstance(own, UnresolvedText))
+    if isinstance(job, UnreadJob):
+        names.setdefault("*", True)  # any name: its `name:` was not read
     proven, possible = [], []
     for name, unread in sorted(names.items()):
         if unread:
@@ -807,8 +824,10 @@ class Workflow:
         self.name = _text(doc.get("name")) or Path(path).name
         self.on = normalize_on(doc.get("on", doc.get(True)))
         jobs = doc.get("jobs")
-        self.jobs = {str(k): (v if isinstance(v, dict) else {}) for k, v in (jobs or {}).items()} \
-            if isinstance(jobs, dict) else {}
+        if isinstance(jobs, UnresolvedText):
+            self.jobs = {UNREAD_JOBS_ID: UnreadJob()}
+        else:
+            self.jobs = {str(k): _job(v) for k, v in jobs.items()} if isinstance(jobs, dict) else {}
 
     def steps(self, job):
         return [s for s in _as_list(job.get("steps")) if isinstance(s, dict)]
