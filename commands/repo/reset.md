@@ -99,7 +99,8 @@ fi
 
 Show the changes **and** that upstream context, then ask:
 - **Commit** them (offer to draft the commit)
-- **Stash** them with a descriptive message (`git stash push -m "..."`)
+- **Stash** them with a descriptive message — the recipe below, which covers
+  the whole dirty set
 - **Abort** the reset and leave everything as is
 
 Report it like this, so the state that should drive the choice is on screen
@@ -124,6 +125,45 @@ Incoming commits touching your dirty paths:
   that there is nothing to compare against, and omit the ahead/behind and
   overlap lines entirely.
 
+**If the operator chose Stash**, the stash has to hold the whole dirty set the
+inventory reported — staged, unstaged **and** untracked — and the reset goes on
+only once that is proven. A plain `git stash push` does neither. It leaves
+untracked files where they are, and on a tree whose only changes are untracked
+it prints `No local changes to save`, **exits 0 and creates no stash**, so the
+command's exit code alone cannot tell a saved tree from an untouched one:
+
+```bash
+# --include-untracked adds the untracked files to the stash. Never -a / --all:
+# ignored files are not in the dirty inventory and stay where they are.
+if ! git stash push --include-untracked -m "<descriptive message>"; then
+  echo "ERROR: git stash push failed — the dirty set may not be saved; stopping before steps 2-4." >&2
+  exit 1
+fi
+
+# Prove the tree is clean before going on. Check the exit code, not just the
+# text: a failed status prints nothing, which is neither clean nor dirty.
+rc=0; wt_status=$(git status --porcelain 2>/dev/null) || rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "ERROR: git status exited $rc after the stash — tree state unknown; stopping before steps 2-4." >&2
+  exit 1
+fi
+if [ -n "$wt_status" ]; then
+  echo "ERROR: stash incomplete — still dirty, stopping before steps 2-4:" >&2
+  printf '%s\n' "$wt_status" >&2
+  exit 1
+fi
+```
+
+An `ERROR:` line from this block **stops the reset here**: no stash review, no
+branch or worktree pruning, no branch switch. Report the message along with the
+paths it names, leave the tree exactly as it is, and hand the choice back to
+the operator — commit the changes, resolve what git would not stash (an
+untracked nested repository, say), or abort. Never work around it with
+`git stash -a`, `git clean`, `git checkout --` or `git reset --hard`. No
+`ERROR:` line is the proof: every path in the inventory is now in the new
+`stash@{0}`, which step 2 reviews like any other, and the ignored files are
+still on disk because they were never part of the dirty set.
+
 NEVER discard changes. `git checkout --`, `git reset --hard`, and `git clean`
 on tracked modifications are off the table unless the user explicitly asks.
 
@@ -133,7 +173,14 @@ on tracked modifications are off the table unless the user explicitly asks.
 git stash list --format='%gd %cr %gs'
 ```
 
-For each stash, show what's in it (`git stash show --stat <ref>`) and its age.
+For each stash, show what's in it (`git stash show --stat --include-untracked <ref>`)
+and its age. Keep the flag: a stash made with `--include-untracked` keeps those
+files in a third parent (`<ref>^3`) that plain `git stash show` leaves out, so a
+stash holding nothing but an untracked draft shows as empty — and an "empty"
+stash is the one most likely to be dropped. (Needs git 2.32 or newer; on older
+git, `git show --stat '<ref>^3'` lists the untracked files and fails when the
+stash has none.)
+
 A stash is unique work and dropping it is irreversible, so **keep every stash
 by default** — just report them (flagging any older than 30 days as likely
 droppable). Only under `--ask` ask per stash whether to **apply**, **drop**,
