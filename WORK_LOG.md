@@ -13,6 +13,12 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-21
 
+- **PR #1435**: fix(optimize-ci): match required checks against rendered matrix job names
+- **Issue #1425** (closed): Keep required CI jobs with expression-led names eligible for job-level filtering only
+- **PR #1450**: fix(release): limit Cargo workspace bumps to the verified package version
+- **Issue #1443** (closed): Limit the Cargo workspace release bump to the workspace package version
+- **PR #1434**: fix(release): include all reachable commits in a first release
+- **Issue #1428** (closed): Gather the full commit history for a first release
 - **PR #1477**: docs: refresh ROADMAP to 0.29.36 and fix the Codex references note
 - **Issue #1452** (closed): Refresh docs/ROADMAP.md: its Now and Next items have closed and linked install has shipped
 - **PR #1448**: fix(optimize-ci): exit non-zero when a remote workflow or root lookup cannot be read
