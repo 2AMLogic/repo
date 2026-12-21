@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.35 (2026-12-21)
+
 - **`/repo:release` commits the approved changelog together with an npm version bump (#1440).** Phase 5 inserts the approved entry into the tracked `CHANGELOG.md` and then ran `npm version <level>` in its default, self-committing mode, which refuses a dirty tree: npm exited 1 with `Git working directory not clean.`, `package.json` kept the old version and no tag was created, so an npm release stopped on its own changelog edit. The `npm` arm now bumps with `--no-git-tag-version` and makes the release commit itself. `CHANGELOG.md`, `package.json` and any tracked `package-lock.json` or `npm-shrinkwrap.json` go into one `chore: release vX.Y.Z` commit, and the annotated tag is created only after `package.json` reads the version confirmed in Phase 3 and that commit has succeeded. A failed npm bump, or a bump that lands on another version, stops with nothing committed and no tag. Files that an npm `version` script stages still join the release commit. An npm `postversion` script now runs before the release commit and tag exist, where a self-committing `npm version` ran it after them; `release-reference.md` describes the branch. New suite `commands/repo/tests/test-release-npm-commit.sh` runs the published Phase 5 block against real npm in scratch projects.
 
 ## 0.29.34 (2026-12-21)
