@@ -2764,8 +2764,8 @@ unset _pc_case
 PC_CASE_GLUED=(
     'case $x in *)git commit -m x ;; esac'
     'case $x in a)git commit -m x ;; esac'
-    'case $x in (a\|b)git commit -m x ;; esac'
-    'case $x in @(a\|b))git commit -m x ;; esac'
+    'case $x in (a|b)git commit -m x ;; esac'
+    'case $x in @(a|b))git commit -m x ;; esac'
     'case $x in z) echo ;; b)git commit -m x ;; esac'
     'echo "$(case $x in *)git commit -m x;;esac)"'
     'case $x in *)git switch other ;; esac'
