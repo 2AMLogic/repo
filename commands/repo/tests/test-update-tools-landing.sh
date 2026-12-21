@@ -170,7 +170,7 @@ compose_landing() {
 #   gh-mode      open    the rules query answers "no rules" (unprotected)
 #                closed the query fails (the recipe fails closed: protected)
 build_fixture() {
-    local cur="$2" helper="$3" gh_mode="$4" body
+    local cur="$2" helper="$3" gh_mode="$4"
     CASE_DIR="$SCRATCH/$1"
     ORIGIN="$CASE_DIR/origin.git"
     REPO="$CASE_DIR/repo"
@@ -188,26 +188,27 @@ build_fixture() {
 
     # The tool's own updater. The real resync rows resolve their target from
     # cwd, so the checkout the stub runs in IS the checkout that got updated.
-    body="$(cat <<'UPDATER'
-#!/usr/bin/env bash
-printf '%s\t%s\n' "$PWD" "$*" >> "__LOG__"
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        printf 'UPDATER_LOG=%q\n' "$CASE_DIR/updater.log"
+        cat <<'UPDATER'
+printf '%s\t%s\n' "$PWD" "$*" >> "$UPDATER_LOG"
 case " $* " in
     *" --dry-run "*) echo "  would update .loom/VERSION"; exit 2 ;;
 esac
 echo "2.0.0" > .loom/VERSION
 UPDATER
-)"
-    printf '%s\n' "${body//__LOG__/$CASE_DIR/updater.log}" > "$REPO/.loom/scripts/resync-installed.sh"
+    } > "$REPO/.loom/scripts/resync-installed.sh"
     chmod +x "$REPO/.loom/scripts/resync-installed.sh"
 
     if [[ "$helper" != none ]]; then
         # Like the real helper on an external worktree root (worktree.root /
         # LOOM_WORKTREE_ROOT), the "ok" stub puts the checkout at a namespaced
         # path — never .loom/worktrees/issue-<N> — and only its JSON says where.
-        body="$(cat <<'HELPER'
-#!/usr/bin/env bash
-REPO="__REPO__"
-MODE="__MODE__"
+        {
+            printf '%s\n' '#!/usr/bin/env bash'
+            printf 'REPO=%q\nMODE=%q\n' "$REPO" "$helper"
+            cat <<'HELPER'
 [ "$1" = "--json" ] && shift
 issue="$1"
 want="$2"
@@ -231,8 +232,7 @@ case "$MODE" in
         ;;
 esac
 HELPER
-)"
-        printf '%s\n' "${body//__REPO__/$REPO}" | sed "s|__MODE__|$helper|" > "$REPO/.loom/scripts/worktree.sh"
+        } > "$REPO/.loom/scripts/worktree.sh"
         chmod +x "$REPO/.loom/scripts/worktree.sh"
     fi
 
