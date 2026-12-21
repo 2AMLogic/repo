@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.35 (2026-12-21)
+## 0.29.36 (2026-12-21)
 
 - The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
+
+## 0.29.35 (2026-12-21)
 
 - **`/repo:optimize-ci` reads a PR's whole changed-file list before counting its runs as documentation-only (#1426).** `repo-optimize-ci.py report` asked `pulls/N/files` for one page of 100 and classified what came back as the complete list, so a PR with 100 documentation files on page one and a source file on page two was reported as `1/1 classified PR runs touched only documentation files`, and its run's minutes were credited to `unfiltered-pr-workflow` as avoidable. The helper now follows the pages until a short page ends the list, and stops sooner at a page holding a non-documentation file, since no later page can change that answer. A PR whose list cannot be read to its end — a page is unreadable, or the list reaches the endpoint's 3000-file limit with only documentation files so far — is left unclassified: out of the `N/M classified PR runs` denominator and out of the header's `PR file lists for X/Y PRs` count. When a workflow has PR runs and none could be classified, the estimate is `not measured` (`estMinutesSaved: null`) with the reason on the evidence line, where it used to be `~0.0 min saved` over `0/0`, and it is not scaled to the window. A workflow with no PR runs in the sample keeps its `0.0`, and its evidence line now reads `no PR runs of this workflow in the sample`. The command text says that `not measured` is not the "~0 docs-only runs" that justifies dropping the finding. Nine new tests in `test_optimize_ci.py` page the six-minute fixture through a double that answers each page by number; seven fail against the unmodified helper.
 
