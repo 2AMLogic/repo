@@ -109,7 +109,7 @@ echo "${VERSION_TOOL:-<none>} — ${WHY:-no tool detected}"
 ```
 
 - Surface the tool (warn if `declared-policy` coexists with executable `scripts/version.sh`). If none detected, offer **[m]** manual (and offer to save `## version-source` in `.repo/release-policy.md`) or **[a]** abort.
-- The built-in `cargo-workspace` bump needs Python 3.11+ or Python 3 with `tomli` to verify the workspace package version before updating the lockfile.
+- The built-in `cargo-workspace` bump uses the first `python3` on `PATH` with `tomllib` (Python 3.11+) or `tomli` to verify the workspace package version before updating the lockfile.
 - **Cross-source reconciliation & drift gate:** If `VERSION_TOOL="npm"` and `VERSION` also exists, compare `package.json` vs `VERSION`; on mismatch, confirm using the latest git tag as tie-breaker. Run within-tool drift checks (`./scripts/version.sh check`, etc.).
 
 ## Phase 3 — Gather changes & decide the bump
@@ -187,7 +187,18 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      cargo-release)     cargo release <level> --execute --no-publish ;;
      cargo-set-version) cargo set-version --bump <level> --workspace && cargo update --workspace ;;
      cargo-workspace)
-       python3 - "$NEW" <<'PY' || exit 1
+       toml_python=
+       while IFS= read -r interpreter; do
+         if "$interpreter" -c 'import tomllib' 2>/dev/null || "$interpreter" -c 'import tomli' 2>/dev/null; then
+           toml_python=$interpreter
+           break
+         fi
+       done < <(type -aP python3)
+       if [ -z "$toml_python" ]; then
+         echo "Cargo workspace bump requires a python3 on PATH with tomllib or tomli" >&2
+         exit 1
+       fi
+       "$toml_python" - "$NEW" <<'PY' || exit 1
    import re
    import shutil
    import sys
@@ -197,10 +208,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    try:
        import tomllib
    except ImportError:
-       try:
-           import tomli as tomllib
-       except ImportError:
-           sys.exit("Cargo workspace bump requires Python 3.11+ or the tomli module")
+       import tomli as tomllib
 
    def workspace_version(text):
        return tomllib.loads(text)["workspace"]["package"]["version"]

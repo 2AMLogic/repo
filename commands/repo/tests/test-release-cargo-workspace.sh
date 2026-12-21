@@ -18,7 +18,7 @@ arm="$(awk '/^     cargo-workspace\)/ { active=1 }
 [[ -n "$arm" ]] || { echo "Cargo workspace case arm missing" >&2; exit 1; }
 {
     echo 'case cargo-workspace in'
-    echo "$arm"
+    printf '%s\n' "$arm"
     echo 'esac'
     cat <<'RELEASE'
 git add Cargo.toml Cargo.lock && git commit --allow-empty -qm release && git tag "v$NEW"
@@ -33,7 +33,13 @@ cat > "$scratch/bin/cargo" <<'CARGO'
 cp Cargo.toml seen-by-cargo
 printf 'refreshed\n' > Cargo.lock
 CARGO
-chmod +x "$scratch/bin/cargo"
+# A system-first PATH can hide a Python with TOML support behind one without it.
+cat > "$scratch/bin/python3" <<'PYTHON'
+#!/usr/bin/env bash
+echo "fixture python3 has no TOML parser" >&2
+exit 1
+PYTHON
+chmod +x "$scratch/bin/cargo" "$scratch/bin/python3"
 export PATH="$scratch/bin:$PATH"
 export NEW=1.2.4
 
@@ -80,10 +86,14 @@ for scenario in bump missing duplicate invalid; do
     git commit -qm baseline
     before="$(git rev-parse HEAD)"
     rc=0
-    bash "$scratch/apply.sh" || rc=$?
+    bash "$scratch/apply.sh" > "$scratch/release.log" 2>&1 || rc=$?
     if [[ "$scenario" == bump ]]; then
         manifest "$NEW" > expected
-        assert_eq "valid bump succeeds" 0 "$rc"
+        if [[ "$rc" == 0 ]]; then
+            ok "valid bump succeeds"
+        else
+            no "valid bump succeeds" "exit $rc: $(cat "$scratch/release.log")"
+        fi
         if cmp -s expected Cargo.toml && cmp -s expected seen-by-cargo; then
             ok "only workspace.package.version changed before cargo update"
         else
