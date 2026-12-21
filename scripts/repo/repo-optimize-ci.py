@@ -92,6 +92,10 @@ JOB_LEVEL_FILTER = (
 DEFAULT_HEAVY_MAIN_MINUTES_PER_DAY = 300.0
 # Default-branch runs whose jobs are fetched to measure the per-run cost.
 MAIN_JOBS_SAMPLE = 10
+# `pulls/N/files` serves at most 100 files a page and never more than 3000 in
+# all, however many the PR changed.
+PR_FILES_PER_PAGE = 100
+PR_FILES_API_LIMIT = 3000
 # Findings whose estimate includes avoided default-branch runs. They describe
 # overlapping populations, so aggregation takes the largest, never the sum.
 DEFAULT_BRANCH_MEASURES = ("default-branch-overlap", "heavy-default-branch")
@@ -1545,9 +1549,38 @@ def _span_days(rs, default):
     return float(default)
 
 
+def _pr_files(gh, repo, number):
+    """One PR's changed files, read far enough to say whether it is documentation-only.
+
+    Pages are followed until a short page ends the list or a page holds a
+    non-documentation file: no later page can make that PR documentation-only,
+    so the list returned then stops at that page. Returns None when the pages
+    read are all documentation but the list cannot be shown complete — a page
+    was unreadable, or the endpoint's file limit was reached — because a file
+    that was not read could be the one that needs CI.
+    """
+    files, page = [], 1
+    while True:
+        try:
+            batch = gh.api(f"repos/{repo}/pulls/{number}/files"
+                           f"?per_page={PR_FILES_PER_PAGE}&page={page}") or []
+        except ApiError:
+            return None
+        names = [f.get("filename", "") for f in batch]
+        files += names
+        if len(names) < PR_FILES_PER_PAGE or not all(is_doc_only(x) for x in names):
+            return files
+        if len(files) >= PR_FILES_API_LIMIT:
+            return None
+        page += 1
+
+
 def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30,
                    default_branch=None, main_sample=MAIN_JOBS_SAMPLE, workflows=None):
     """Recent runs, per-workflow runner-minutes, default-branch stats, per-PR changed files.
+
+    `prFiles` holds only the sampled PRs whose file list settles the
+    documentation-only question (see `_pr_files`); the rest stay unclassified.
 
     With `workflows`, up to `max_runs` completed runs are sampled PER WORKFLOW
     (so a cheap, bursty workflow cannot crowd out an expensive one) and each
@@ -1644,11 +1677,9 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
                 if number not in pr_numbers:
                     pr_numbers.append(number)
     for number in pr_numbers[:pr_sample]:
-        try:
-            files = gh.api(f"repos/{repo}/pulls/{number}/files?per_page=100") or []
-            pr_files[number] = [f.get("filename", "") for f in files]
-        except ApiError:
-            continue
+        files = _pr_files(gh, repo, number)
+        if files is not None:
+            pr_files[number] = files
     main = {}
     if default_branch:
         for path, wf_runs in by_path.items():
@@ -1689,8 +1720,16 @@ def estimate(findings, history):
                 known += 1
                 if files and all(is_doc_only(x) for x in files):
                     doc_only += 1
+            if pr_runs and not known:
+                # No evidence either way is not a measured zero. Nothing was
+                # measured, so there is nothing to scale below either.
+                f["estMinutesSaved"] = None
+                f["estNote"] = (f"not measured: none of the {len(pr_runs)} PR run(s) in the sample could "
+                                "be classified (changed-file list unreadable, incomplete or not sampled)")
+                continue
             f["estMinutesSaved"] = round(doc_only * per_run, 1)
-            f["estNote"] = f"{doc_only}/{known} classified PR runs touched only documentation files"
+            f["estNote"] = (f"{doc_only}/{known} classified PR runs touched only documentation files"
+                            if pr_runs else "no PR runs of this workflow in the sample")
         elif f["measure"] == "superseded-pr-runs":
             pr_runs = sorted([r for r in runs if r.get("event") in ("pull_request", "pull_request_target")],
                              key=lambda r: r.get("created_at", ""))
