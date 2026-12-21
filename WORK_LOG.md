@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-21
 
+- **Issue #1321** (closed): guard: the primary-checkout case-arm rule misses an arm whose first command is glued to the pattern-list ')' (case $x in *)git commit -m x ;; esac)
+- **PR #1410**: fix: primary-checkout guard reads a case arm with no blank after )
 - **Issue #1260** (closed): tests: run.sh's guard-suite aggregation drops the Skipped count, so skipped guard cases are invisible in CI
 - **Issue #1144** (closed): fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
 - **PR #1407**: fix(skills): deduplicate .agents metadata mirrors and cover Antigravity surfaces
