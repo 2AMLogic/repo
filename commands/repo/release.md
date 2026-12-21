@@ -114,15 +114,9 @@ echo "${VERSION_TOOL:-<none>} — ${WHY:-no tool detected}"
 ## Phase 3 — Gather changes & decide the bump
 
 ```bash
-last=$(git tag --sort=-v:refname | head -1)
-if [ -n "$last" ]; then
-  release_range="${last}..HEAD"
-  diff_base="$last"
-else
-  release_range=HEAD
-  diff_base=$(git hash-object -t tree /dev/null)
-fi
-git log --oneline "$release_range" --
+last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' refs/tags) || exit 1
+diff_base=${last:-$(git hash-object -t tree /dev/null)}
+git log --oneline "${last:+$last..}HEAD" --
 git diff --stat "$diff_base" HEAD --
 ```
 
@@ -167,22 +161,27 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 > Seam `pre-apply` fires before this phase (augment or replace).
 
 1. Insert the approved entry into `CHANGELOG.md`.
-2. **Merged-work coverage check (advisory).** Cross-reference merged PRs in Phase 3's `$release_range` against `CHANGELOG.md` (catches gaps like #182 and #171 while filtering out `docs: update WORK_LOG`). **Advisory only — report and continue, never block:**
+2. **Merged-work coverage check (advisory).** Select the release range again using Phase 3's tag rule and cross-reference its merged PRs against `CHANGELOG.md` (catches gaps like #182 and #171 while filtering out `docs: update WORK_LOG`). **Advisory only — report and continue, never block:**
 
    ```bash
    FILTER='^(feat|fix|security)(\(|:)'
-   FOUND=0
-   for sha in $(git log --format='%H' "$release_range" --); do
-     subject="$(git log -1 --format='%s' "$sha")"
-     echo "$subject" | grep -Eq "$FILTER" || continue
-     nums="$(git log -1 --format='%B' "$sha" | grep -oE '#[0-9]+' | tr -d '#' | sort -u)"
-     [ -n "$nums" ] || continue   # no #N anywhere
-     logged=0; for n in $nums; do grep -Eq "#${n}([^0-9]|\$)" CHANGELOG.md && { logged=1; break; }; done
-     [ "$logged" = 1 ] && continue
-     echo "  UNLOGGED: $subject"; FOUND=1
-   done
-   if [ "$FOUND" = 0 ]; then
-     echo "ok: every in-scope merged PR is referenced in this release's CHANGELOG entry"
+   if last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' refs/tags) &&
+      commits=$(git log --format='%H' "${last:+$last..}HEAD" --); then
+     FOUND=0
+     for sha in $commits; do
+       subject="$(git log -1 --format='%s' "$sha")"
+       echo "$subject" | grep -Eq "$FILTER" || continue
+       nums="$(git log -1 --format='%B' "$sha" | grep -oE '#[0-9]+' | tr -d '#' | sort -u)"
+       [ -n "$nums" ] || continue   # no #N anywhere
+       logged=0; for n in $nums; do grep -Eq "#${n}([^0-9]|\$)" CHANGELOG.md && { logged=1; break; }; done
+       [ "$logged" = 1 ] && continue
+       echo "  UNLOGGED: $subject"; FOUND=1
+     done
+     if [ "$FOUND" = 0 ]; then
+       echo "ok: every in-scope merged PR is referenced in this release's CHANGELOG entry"
+     fi
+   else
+     echo "warning: changelog coverage could not be checked because Git could not read the release range" >&2
    fi
    ```
 

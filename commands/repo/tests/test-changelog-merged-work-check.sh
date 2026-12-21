@@ -52,8 +52,7 @@ fi
 SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
-# Run the published Phase 3 and Phase 5 blocks in the same shell so both use
-# the release range selected from the fixture's actual tags.
+# The interactive confirmation between phases can start a fresh shell.
 extract_phase_block() {
     awk -v phase="$1" '
         /^## Phase / { selected = ($3 == phase) }
@@ -67,10 +66,8 @@ extract_phase_block 3 > "$SCRATCH/gather.sh"
 extract_phase_block 5 > "$SCRATCH/coverage.sh"
 check_merged_work_coverage() (
     cd "$1" || exit 1
-    # shellcheck disable=SC1091
-    source "$SCRATCH/gather.sh" > "$SCRATCH/gathered" || exit 1
-    # shellcheck disable=SC1091
-    source "$SCRATCH/coverage.sh"
+    bash "$SCRATCH/gather.sh" > "$SCRATCH/gathered" || exit 1
+    bash "$SCRATCH/coverage.sh"
 )
 COVERED="ok: every in-scope merged PR is referenced in this release's CHANGELOG entry"
 
@@ -298,6 +295,13 @@ EXPECTED="$(git -C "$REPO" log -1 --oneline
 assert_eq "only the new commit and its diff are gathered" "$EXPECTED" "$(cat "$SCRATCH/gathered")"
 assert_contains "coverage reports the new PR" "$OUT" "UNLOGGED: fix: finish example (#102)"
 assert_not_contains "coverage excludes the released PR" "$OUT" "#101"
+
+# An unborn HEAD makes Git's release range unreadable.
+build_repo "unreadable-range"
+OUT="$(cd "$REPO" && bash "$SCRATCH/coverage.sh" 2>&1)"
+assert_eq "an unreadable range remains advisory" "0" "$?"
+assert_contains "coverage reports that Git could not enumerate the range" "$OUT" "coverage could not be checked"
+assert_not_contains "an unreadable range does not report clean coverage" "$OUT" "$COVERED"
 
 # ---------------------------------------------------------------------------
 echo ""
