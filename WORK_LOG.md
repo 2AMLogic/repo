@@ -13,6 +13,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-21
 
+- **Issue #1030** (closed): guard: an interpreter-fed heredoc is still masked behind a process substitution, a redirection-first word, a mid-word ")" or coproc (found while fixing #996)
+- **Issue #1184** (closed): guard tests: the mawk regression row for the #1080 awk load site is vacuous (it passes without the fix); the allow-direction twin is the sensitive case
+- **Issue #1174** (closed): guard: widen or fail closed for assembled flags in quoted, backtick, wrapper, compound, git -C and reset shapes (split from #1170)
+- **Issue #1176** (closed): CHANGELOG 0.28.3 quotes stale test-case counts for the #1049 block (27/21, measured 33/27)
 - **PR #1410**: fix: primary-checkout guard reads a case arm with no blank after )
 - **Issue #1321** (closed): guard: the primary-checkout case-arm rule misses an arm whose first command is glued to the pattern-list ')' (case $x in *)git commit -m x ;; esac)
 - **Issue #1260** (closed): tests: run.sh's guard-suite aggregation drops the Skipped count, so skipped guard cases are invisible in CI
