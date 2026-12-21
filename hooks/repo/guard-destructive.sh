@@ -19772,9 +19772,10 @@ primary_checkout_document_only() {
 #      lines scanned as commands (#15487), so prose in it that begins with
 #      `git commit` denies; a command word that is neither a keyword nor a
 #      known launcher still hides what follows it in the same segment --
-#      `for f in a; do git commit` is seen because `do` is a keyword, the arm
-#      of a `case` and the body of a shell function are not; and the string
-#      operand of `env -S` is not split into the command it names.
+#      `for f in a; do git commit` is seen because `do` is a keyword, and so
+#      is the first command of a `case` arm (#1062); the body of a shell
+#      function is not; and the string operand of `env -S` is not split into
+#      the command it names.
 #   7. FAIL-CLOSED, behind a failed cd (repo#1072). A compound command other
 #      than `( ... )` that the && list of a failed cd opens -- `{ ...; }`,
 #      `if`, a loop -- is not told from the end of that list, so the commands
@@ -21264,10 +21265,17 @@ primary_checkout_is_protected() {
 # "$BR"`) is resolved — before the main/master, ref and path classification,
 # so a legitimate quoted restore or return-to-default is no longer misread as
 # the #14973 catch-all (a false deny).
+# The candidate grep is the only way in to the scanner, and it reads the text
+# as it is spelled: a command word is admitted when a list operator, "(",
+# "{", a backquote, a blank or the start of the text stands directly before
+# it. The ")" that ends a `case` pattern list stands there too (repo#1321):
+# `case $x in *)git commit -m x ;; esac` has no blank at that boundary, and
+# while the class stopped at "(" the arm that #1062 taught the scanner to
+# read never reached it.
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
 # =============================================================================
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
-   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
+   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|()`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
    && primary_checkout_mutation_guard_enabled \
    && ! primary_checkout_document_only "$COMMAND"; then
     _pcm_ws_common=""
