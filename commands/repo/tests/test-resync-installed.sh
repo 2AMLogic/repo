@@ -259,6 +259,8 @@ assert_contains "the stale removal only walks repo-<verb> dirs under the Codex s
     "$STALE_LOOP" '"$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/'
 assert_contains "the stale removal skips any dir without our managed marker" \
     "$STALE_LOOP" 'codex_skill_is_managed "$_d/SKILL.md" --include-pinned || continue'
+assert_contains "the stale removal keeps a dir that holds more than the managed SKILL.md" \
+    "$STALE_LOOP" 'stale_skill_dir_has_local_entries "$_d"'
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -298,6 +300,64 @@ fi
 assert_file "the filtered install keeps the commands it did install" "$FTGT/.claude/commands/repo/reset.md"
 assert_contains "an unfiltered install records filtered:false" \
     "$(cat "$TGT/.claude/skills/repo/install-metadata.json")" '"filtered": false'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- repo#1458: a stale Codex skill dir that holds local files is kept, not dropped --"
+SL_TGT="$SCRATCH/stale-local"
+new_target "$SL_TGT"
+do_install "$SRC" "$SL_TGT" "--skills=reset,tidy,scrub,audit"
+do_install "$SRC" "$SL_TGT" "--skills=reset"
+SL_POP="$SL_TGT/.agents/skills/repo-tidy"
+SL_DOT="$SL_TGT/.agents/skills/repo-audit"
+SL_POP_REL=".agents/skills/repo-tidy/"
+SL_DOT_REL=".agents/skills/repo-audit/"
+SL_PURE_REL=".agents/skills/repo-scrub/"
+SL_PURE_DIR="$SL_TGT/.agents/skills/repo-scrub"
+SL_KEPT_POP="kept      $SL_POP_REL"
+SL_KEPT_DOT="kept      $SL_DOT_REL"
+mkdir -p "$SL_POP/notes"
+printf 'nested note\n' >"$SL_POP/notes/note.md"
+printf 'dot\n' >"$SL_POP/.local-note"
+printf 'hidden only\n' >"$SL_DOT/.hidden-note"
+assert_contains "stale skill with local files: the stale skill carries the managed marker" \
+    "$(cat "$SL_POP/SKILL.md")" "<!-- repo-skills:codex-managed -->"
+SL_TREE_BEFORE="$(tree_fingerprint "$SL_TGT")"
+SL_POP_BEFORE="$(tree_fingerprint "$SL_POP")"
+SL_DOT_BEFORE="$(tree_fingerprint "$SL_DOT")"
+
+run_resync "$SL_TGT" --dry-run
+assert_eq "stale skill with local files: preview exits 2 (the bare stale dir still drifts)" "2" "$RS_RC"
+assert_contains "stale skill with local files: preview names the populated dir as kept" "$RS_OUT" "$SL_KEPT_POP"
+assert_contains "stale skill with local files: preview names the hidden-only dir as kept" "$RS_OUT" "$SL_KEPT_DOT"
+assert_not_contains "stale skill with local files: preview offers no drop of the populated dir" "$RS_OUT" "would drop $SL_POP_REL"
+assert_not_contains "stale skill with local files: preview offers no drop of the hidden-only dir" "$RS_OUT" "would drop $SL_DOT_REL"
+assert_contains "stale skill with local files: preview still offers to drop the bare stale dir" "$RS_OUT" "would drop $SL_PURE_REL"
+assert_eq "stale skill with local files: preview wrote nothing" "$SL_TREE_BEFORE" "$(tree_fingerprint "$SL_TGT")"
+
+run_resync "$SL_TGT"
+assert_eq "stale skill with local files: apply exits 0" "0" "$RS_RC"
+assert_contains "stale skill with local files: apply names the populated dir as kept" "$RS_OUT" "$SL_KEPT_POP"
+assert_contains "stale skill with local files: apply names the hidden-only dir as kept" "$RS_OUT" "$SL_KEPT_DOT"
+assert_contains "stale skill with local files: apply removed the bare stale dir" "$RS_OUT" "removed   $SL_PURE_REL"
+if [[ -e "$SL_PURE_DIR" ]]; then
+    no "stale skill with local files: the bare stale dir is gone after apply" "$SL_PURE_REL still exists"
+else
+    ok "stale skill with local files: the bare stale dir is gone after apply"
+fi
+assert_eq "stale skill with local files: the populated dir is byte-for-byte intact" "$SL_POP_BEFORE" "$(tree_fingerprint "$SL_POP")"
+assert_eq "stale skill with local files: the hidden-only dir is byte-for-byte intact" "$SL_DOT_BEFORE" "$(tree_fingerprint "$SL_DOT")"
+assert_file "stale skill with local files: the stale SKILL.md survives beside local files" "$SL_POP/SKILL.md"
+assert_file "stale skill with local files: the local dotfile survives" "$SL_POP/.local-note"
+assert_file "stale skill with local files: the nested note survives" "$SL_POP/notes/note.md"
+
+run_resync "$SL_TGT"
+assert_eq "stale skill with local files: second apply exits 0" "0" "$RS_RC"
+assert_contains "stale skill with local files: second run reports in sync" "$RS_OUT" "Already in sync"
+assert_not_contains "stale skill with local files: second run has no pending removal" "$RS_OUT" "would drop"
+assert_not_contains "stale skill with local files: second run removed nothing" "$RS_OUT" "removed   "
+assert_contains "stale skill with local files: second run still names the kept dir" "$RS_OUT" "$SL_KEPT_POP"
+assert_eq "stale skill with local files: second run leaves the populated dir intact" "$SL_POP_BEFORE" "$(tree_fingerprint "$SL_POP")"
 
 echo ""
 echo "-- repo#1345: unreadable or unparseable Claude metadata refuses resync --"

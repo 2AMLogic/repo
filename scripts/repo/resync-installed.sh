@@ -937,6 +937,16 @@ if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
   fi
 fi
 
+stale_skill_dir_has_local_entries() {
+  local entry
+  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    [[ "${entry##*/}" == SKILL.md ]] && continue
+    return 0
+  done
+  return 1
+}
+
 # Stale per-command Codex skills (repo#676): a marker-managed repo-<verb>/ whose
 # verb is no longer in this install's command set (a filtered install, or a verb
 # retired upstream) is removed. Unmarked directories are someone else's and stay.
@@ -954,6 +964,10 @@ if [[ -n "$CODEX_ROOT" ]]; then
     if resync_ignore_is_pinned "$_skill_rel"; then
       N_PINNED=$((N_PINNED + 1))
       report "pinned" "$YELLOW" "$_skill_rel" "repo-owned via $RESYNC_PIN_LISTS_TXT"
+      continue
+    fi
+    if stale_skill_dir_has_local_entries "$_d"; then
+      report "kept" "$YELLOW" "${_d#"$TARGET"/}/" "verb not in this install; holds local files — inspect before removing"
       continue
     fi
     if [[ "$DRY_RUN" != true ]] && ! rm -rf -- "$_d"; then
