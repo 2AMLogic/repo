@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- **Copy-mode resync reports and repairs a copied hook that lost its execute bit (#1460).** `resync-installed.sh` classified a planned file as `unchanged` on a byte match alone, so an installed SessionStart hook — or any other hook or helper the plan marks executable — whose execute bits had been cleared (mode `0644`) was reported in sync by both `--dry-run` and apply, apply returned before its `chmod +x`, and the hook stayed unrunnable while the run printed `Already in sync`. A planned-executable copy that is not executable is now drift: the preview reports `would sync <path>  (execute bit missing)` and exits 2 without touching the mode, and apply restores the bit with `chmod +x` on the destination itself, reporting `synced <path>  (execute bit restored)` and leaving the already-matching bytes in place rather than rewriting the file. A repair that fails (the file is not the current user's to chmod) is counted as a failed sync: the file is reported `FAILED`, the run exits 1 as a partial resync and no stamp is rewritten. The pin and symlink checks still run first, so a pinned copy keeps its local mode, and a file the plan does not mark executable is not checked. 37 new assertions in `test-resync-installed.sh` cover the hook, the updater's own installed copy, a pinned copy, a non-executable planned file and a failing `chmod`; 16 fail against the unmodified script.
+## 0.29.37 (2026-12-21)
+
+- **Copy-mode resync reports and repairs a copied hook that lost its execute bit (#1460).** A byte-identical hook or helper that the resync plan marks executable now counts as drift when it cannot run. Preview names the path and exits 2 without changing it. Apply stages the repair with the existing read/write permissions, leaves any other hard links to the old inode alone, and verifies that the staged file is executable before replacing the installed copy. The same check covers new and updated executable files. If the requirement cannot be met, resync reports a failed file, exits 1, and skips the success stamp. Pinned copies keep their local permissions.
 
 ## 0.29.36 (2026-12-21)
 
