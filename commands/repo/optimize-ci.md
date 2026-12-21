@@ -162,8 +162,38 @@ Check each finding against the repo before it goes in the report:
   recommending a per-leg key.
 - **Required-check matching.** A job's check context is its `name:` (or job id),
   with ` (matrix values)` appended for matrix legs and `caller / callee` for
-  reusable workflows. Confirm the helper's match by eye when names contain
-  `${{ }}` expressions.
+  reusable workflows. A `${{ matrix.<key> }}` in a name is rendered for each
+  leg of the job's matrix, read from its literal values the way GitHub expands
+  them: the product of the matrix's own keys, less the `exclude`d legs, with
+  each `include` entry extending the original legs it does not contradict (or
+  running as a leg of its own), and a key a leg lacks printing empty. So
+  `${{ matrix.os }} tests` matches the required check `ubuntu-latest tests`.
+  A job is *possibly* required — proven neither way — when a required check
+  fits its name but the file does not settle that the job reports it:
+  - the name holds an expression that cannot be resolved from the file (a
+    matrix built by `fromJSON`, an object value, `inputs.*`, a function call
+    such as `format(...)`), and the check fits around its literal text;
+  - a value the name needs uses a YAML spelling the helper cannot interpret
+    exactly (an anchor or alias, a YAML-only quoted escape, a block or
+    multiline scalar, or a numeric form it cannot render reliably);
+  - the name renders to the check only for a combination of matrix values that
+    is not a leg the helper read (an `exclude`d leg, or values that no single
+    leg pairs).
+
+  Its workflow gets the job-level recommendation, and an existing
+  workflow-level PR filter gets `unverified-required-check-paths` naming the
+  job and the check. Try to settle it before reporting, from the check names
+  real PRs show (`gh pr checks <PR>`). **Only a positive observation settles
+  it:** a job that reports a required check on any PR is a required check, and
+  its workflow-level filter is the critical case. A PR where the job did not
+  report that name settles nothing — a dynamic matrix can pick macOS on one PR
+  and Ubuntu on the next — so the job stays possibly required and keeps the
+  job-level advice. Call it a nonmatch only once every name it can report is
+  known (the full set of values its expression takes, from the workflow's
+  inputs, variables or the script that builds the matrix) and none of them is
+  a required check; say what you compared. A name with literal text before
+  its first expression still matches on that prefix alone — confirm those by
+  eye as well.
 
 ## 3. Choose the fix shape
 
@@ -175,7 +205,8 @@ of its jobs is a required status check, every PR that touches none of those
 paths is blocked forever waiting for a status that will never arrive.
 
 So: **never recommend workflow-level `paths:` on a workflow that contains a
-required check — or when required checks could not be (fully) read.** Recommend the
+required check — or when required checks could not be (fully) read, or a job
+there is possibly required (step 2) and you have not settled it.** Recommend the
 job-level pattern instead:
 
 ```yaml
@@ -212,7 +243,8 @@ A skipped *job* reports success, so the gate passes on docs-only PRs and fails
 on a real failure. When migrating, the required-check list must switch from
 the old job names to the gate in the same change window — say so in the PR.
 
-A workflow with **no** required check may take a plain workflow-level
+A workflow with **no** required check — every job a proven nonmatch, none
+possibly required — may take a plain workflow-level
 `paths-ignore:` instead; that is simpler and is the right recommendation there.
 This repo's own `.github/workflows/ci.yml` (the comment above its `test` job,
 issue #73) is prior art for choosing visible-but-not-required checks — note the
@@ -448,6 +480,9 @@ runner time.
 
 1. **Never recommend workflow-level `paths:` / `paths-ignore:` on a workflow
    containing a required status check, or when required checks are unknown.**
+   A possibly required job (step 2) counts as unknown until it is seen
+   reporting a required check, or every name it can report is known and none
+   is one. One PR on which it reported another name does not settle it.
    Job-level filter + always-running gate, every time.
 2. **Never recommend cancelling default-branch runs.** Cancellation is always
    `${{ github.event_name == 'pull_request' }}` (or `false` on push-only workflows).
