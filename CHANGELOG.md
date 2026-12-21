@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
+
 ## 0.29.42 (2026-12-21)
 
-- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
+- `/repo:update-tools` reports the active Repo Skills version, channel and consumer minimum for linked installs (#1424). If the channel is unavailable, the same row names the unreadable VERSION path. Updates and repairs belong on the channel host.
 
 ## 0.29.41 (2026-12-21)
 
