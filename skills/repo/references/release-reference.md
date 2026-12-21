@@ -83,7 +83,7 @@ For versions in arbitrary source constants (e.g., Swift `AppVersion.current`, `C
 
 Phase 5 step 1 edits the tracked `CHANGELOG.md` before the bump, and `npm version` in its default, self-committing mode refuses any dirty tree: it exits 1 with `Git working directory not clean.`, the manifest keeps the old version and no tag is created. The `npm` arm therefore calls `npm_release <level>`, which makes the release commit itself:
 
-1. `npm version <level> --no-git-tag-version` rewrites `package.json`, plus `package-lock.json` and `npm-shrinkwrap.json` when they exist. In this mode npm does not check the tree, commit or tag. If npm exits non-zero, the function stops with nothing staged, committed or tagged. That includes a failing `version` script, which runs after npm has already written the new version.
+1. `npm version <level> --no-git-tag-version` rewrites `package.json`, plus `package-lock.json` and `npm-shrinkwrap.json` when they exist. In this mode npm does not check the tree, commit or tag. If npm exits non-zero, the function stops before its own staging, commit and tag steps. npm may already have written the new version, and files staged by lifecycle scripts remain in the index. Check `git status` before retrying.
 2. The version is read back from `package.json` and must equal `$NEW`, the version the operator confirmed in Phase 3. On a mismatch the function stops with the bumped files uncommitted and no tag.
 3. `CHANGELOG.md`, `package.json` and each lockfile that git tracks are staged. A lockfile that `.gitignore` excludes is still rewritten on disk and stays out of the commit.
 4. One commit (`chore: release v$NEW`) is made from the index, and the annotated tag `v$NEW` is created only if that commit succeeded. Phase 6 pushes both.
