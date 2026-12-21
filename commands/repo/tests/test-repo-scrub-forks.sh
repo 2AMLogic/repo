@@ -128,7 +128,13 @@ case "$1" in
         filepath="${rest%%\?*}"
         fn="${path#repos/}"; fn="${fn%%/contents/*}"
         canned="$F/contents-$(keysafe "$fn")-$(keysafe "$filepath").txt"
+        if [[ -f "$canned.unavailable" ]]; then
+          echo '{"message":"Service Unavailable"}'
+          echo "gh: Service Unavailable (HTTP 503)" >&2
+          exit 1
+        fi
         if [[ ! -f "$canned" ]]; then
+          echo '{"message":"Not Found"}'
           echo "gh: Not Found (HTTP 404)" >&2
           exit 1
         fi
@@ -258,6 +264,7 @@ assert_contains "finding is marked unremediable" "$RUN_OUT" '"remediable":false'
 assert_contains "finding's recommended action is outreach" "$RUN_OUT" '"recommended_action":"outreach"'
 
 run_rsf sweep root/repo --path secrets.txt
+assert_eq "confirmed content in text mode -> exit 1" "1" "$RUN_RC"
 assert_contains "text mode: UNREMEDIABLE framing present" "$RUN_ERR" "UNREMEDIABLE"
 assert_contains "text mode: names the fork and its owner" "$RUN_ERR" "leaker/repo"
 assert_contains "text mode: recommends contacting the owner" "$RUN_ERR" "contact leaker"
@@ -275,9 +282,46 @@ run_rsf sweep root/repo --path secrets.txt --json
 assert_eq "fork without the content -> exit 0 (not a finding)" "0" "$RUN_RC"
 assert_contains "JSON: one candidate checked" "$RUN_OUT" '"candidates_checked":1'
 assert_contains "JSON: no findings" "$RUN_OUT" '"findings":[]'
+assert_eq "404 completes the lookup" "[]" "$(jq -c '.incomplete_lookups' <<<"$RUN_OUT")"
 
 run_rsf sweep root/repo --path secrets.txt
+assert_eq "missing content in text mode -> exit 0" "0" "$RUN_RC"
 assert_contains "text mode: explicitly says not a finding" "$RUN_ERR" "Not a finding"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- failed contents lookup, alone and alongside a confirmed match --"
+# ---------------------------------------------------------------------------
+reset_fixtures
+write_root "root/repo" '{"owner":{"login":"root"}}'
+write_forks "root/repo" "$(fork_obj "flaky/repo" "flaky" | json_array)"
+touch "$F/contents-$(keysafe "flaky/repo")-$(keysafe "failed.txt").txt.unavailable"
+run_rsf sweep root/repo --path failed.txt --json
+assert_eq "503 -> exit 2" "2" "$RUN_RC"
+assert_eq "failed path is never a finding" "[]" "$(jq -c '.findings' <<<"$RUN_OUT")"
+assert_eq "JSON identifies the failed fork and path" '[["flaky/repo","failed.txt"]]' \
+    "$(jq -c '[.incomplete_lookups[] | [.fork,.path]]' <<<"$RUN_OUT")"
+
+run_rsf sweep root/repo --path failed.txt
+assert_eq "503 in text mode -> exit 2" "2" "$RUN_RC"
+assert_contains "text report marks the sweep inconclusive" "$RUN_ERR" "INCONCLUSIVE"
+assert_contains "text report names the affected fork" "$RUN_ERR" "flaky/repo"
+assert_contains "text report names the failed path" "$RUN_ERR" "failed.txt"
+assert_not_contains "failed lookup suppresses the clean summary" "$RUN_ERR" "Not a finding"
+
+write_contents "flaky/repo" "found.txt" "confirmed content"
+run_rsf sweep root/repo --path failed.txt --path found.txt --json
+assert_eq "503 plus a match -> exit 2" "2" "$RUN_RC"
+assert_eq "JSON retains the subsequent match" '[["flaky/repo","found.txt"]]' \
+    "$(jq -c '[.findings[] | [.fork,.path]]' <<<"$RUN_OUT")"
+assert_eq "JSON retains the failed lookup" '[["flaky/repo","failed.txt"]]' \
+    "$(jq -c '[.incomplete_lookups[] | [.fork,.path]]' <<<"$RUN_OUT")"
+
+run_rsf sweep root/repo --path failed.txt --path found.txt
+assert_eq "mixed text report -> exit 2" "2" "$RUN_RC"
+assert_contains "mixed text report marks the sweep inconclusive" "$RUN_ERR" "INCONCLUSIVE"
+assert_contains "mixed text report names the failed path" "$RUN_ERR" "failed.txt"
+assert_contains "mixed text report retains the finding" "$RUN_ERR" "carries found.txt at HEAD"
 
 # ---------------------------------------------------------------------------
 echo ""
