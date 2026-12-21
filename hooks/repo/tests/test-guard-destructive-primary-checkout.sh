@@ -1534,6 +1534,20 @@ for reader in 'pwd' 'git status --short'; do
     assert_file_restore "$reader && git checkout source -- docs/*.md" first
     assert_file_restore "$reader && git checkout source --pathspec-from-file=docs/root-paths" first
 done
+assert_allow_env "quoted cd preserves a path-list restore from the new directory" "$AGENT" \
+    '"cd" docs && "git" checkout source --pathspec-from-file=paths' "$restore_repo"
+assert_allow_env "escaped cd preserves a path-list restore from the new directory" "$AGENT" \
+    '\cd -- docs && git checkout source --pathspec-from-file=paths' "$restore_repo"
+assert_allow_env "quoted git status preserves a glob restore" "$AGENT" \
+    '"git" status --short && "git" checkout source -- docs/*.md' "$restore_repo"
+assert_allow_env "escaped git and quoted status preserve a glob restore" "$AGENT" \
+    'gi\t "status" --short && git checkout source -- docs/*.md' "$restore_repo"
+assert_allow_env "quoted status with a bare executable preserves a glob restore" "$AGENT" \
+    'git "status" --short && "git" checkout source -- docs/*.md' "$restore_repo"
+assert_deny_env "redirected quoted cd cannot establish a path-list restore" "$AGENT" \
+    '"cd" docs 2>probe.log && "git" checkout source --pathspec-from-file=paths' "$restore_repo"
+assert_deny_env "redirected quoted status cannot establish a path-list restore" "$AGENT" \
+    '"git" status --short 2>probe.log && "git" checkout source --pathspec-from-file=docs/root-paths' "$restore_repo"
 assert_file_restore 'pwd; git status -s && cd docs && pwd -P && git checkout source --pathspec-from-file=paths' first
 assert_file_restore 'command -v git && printf "%s\n" progress && git status -sb -- docs && git checkout source -- docs/*.md' first
 assert_deny_env "a literal non-ASCII ref alone still switches branches" "$AGENT" 'git checkout révision' "$restore_repo"

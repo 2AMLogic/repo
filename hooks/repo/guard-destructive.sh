@@ -20612,12 +20612,17 @@ resolve_primary_mutations() {
 
     # Display commands leave the cwd and worktree paths intact, but the shell
     # can still redirect their output or evaluate their arguments first.
-    function pcm_probe_readonly(seg,    w, type, n, i) {
-        if (seg !~ /^(pwd|echo|true|false|:|command|printf|git[ \t]+status)([ \t]|$)/) return 0
+    function pcm_probe_readonly(seg,    w, type, n, i, exe) {
+        if (seg !~ /^(pwd|echo|true|false|:|command|printf|git)([ \t]|$)/ &&
+            seg !~ /^[^ \t]*[\047"\\]/) return 0
         n = shell_lex(seg, w, type, 1)
+        exe = pcm_decoded(w[1])
+        if (exe == "git") {
+            if (pcm_decoded(w[2]) != "status") return 0
+        } else if (exe !~ /^(pwd|echo|true|false|:|command|printf)$/) return 0
         for (i = 1; i <= n; i++)
             if (type[i] != "w") return 0
-        if (w[1] == "command" || w[1] == "printf") return pcm_readonly_builtin(w[1], w, n)
+        if (exe == "command" || exe == "printf") return pcm_readonly_builtin(exe, w, n)
         for (i = 2; i <= n; i++)
             if (pcm_word(w[i], "syntax", 1) == UNKNOWN) return 0
         return 1
@@ -20626,8 +20631,9 @@ resolve_primary_mutations() {
     # A literal cd step connected by && establishes the next probe directory.
     # Reject CDPATH searches and parent traversal (logical vs physical cd).
     function pcm_probe_cd(seg, cwd,    w, type, n, dir) {
-        if (seg !~ /^cd[ \t]/) return ""
+        if (seg !~ /^cd[ \t]/ && seg !~ /^[^ \t]*[\047"\\]/) return ""
         n = shell_lex(seg, w, type, 1)
+        if (type[1] != "w" || pcm_decoded(w[1]) != "cd") return ""
         if ((n != 2 && !(n == 3 && w[2] == "--")) ||
             type[n] != "w" || pcm_word(w[n], "syntax") == UNKNOWN) return ""
         dir = pcm_word(w[n], "literal")
