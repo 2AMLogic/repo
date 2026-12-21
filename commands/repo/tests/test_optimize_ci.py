@@ -1148,8 +1148,9 @@ class PullRequestIdentityTests(unittest.TestCase):
         """
         if runs is None:
             runs = (self.code_run, self.docs_run)
+        listing = prs if callable(prs) else list(prs)
         base = {"repos/o/r/rules": [], "repos/o/r/actions/runs?": {"workflow_runs": list(runs)},
-                "repos/o/r/actions/runs/": job_route(10), "repos/o/r/pulls?": prs}
+                "repos/o/r/actions/runs/": job_route(10), "repos/o/r/pulls?": listing}
         base.update(self.files if routes is None else routes)
         report, gh = self.report(base, {"ci.yml": wf}, **kw)
         return only(report, "unfiltered-pr-workflow"), only(report, "missing-concurrency"), report, gh
@@ -1214,6 +1215,70 @@ class PullRequestIdentityTests(unittest.TestCase):
             with self.subTest(label):
                 doc_only, cancel, report, gh = self.audit(prs, runs=(code, self.docs_run), routes=routes)
                 self.assert_untied(doc_only, cancel, report, gh)
+
+    def test_unreadable_candidate_cannot_make_another_match_unique(self):
+        docs = listed_pr(11, "patch-1", "d0c5", "alice/r")
+        earlier = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r")
+        # PR 11's commits prove a match, but PR 10 cannot be ruled out.
+        for code_commits in ([{"sha": "01de"}], 403, None):
+            for prs in ((docs, self.code_pr), (self.code_pr, docs)):
+                with self.subTest(code_commits=code_commits, first=prs[0]["number"]):
+                    routes = dict(self.files, **{
+                        "repos/o/r/pulls/10/commits": code_commits,
+                        "repos/o/r/pulls/11/commits": [{"sha": "01de"}],
+                    })
+                    self.assert_untied(*self.audit(prs, runs=(earlier, self.docs_run), routes=routes))
+
+    def test_candidate_search_must_read_past_a_full_page(self):
+        docs = listed_pr(11, "patch-1", "c0de", "alice/r")
+        others = [listed_pr(n, "patch-1", f"other-{n}", "alice/r") for n in range(20, 119)]
+        first_page = [docs] + others
+        routes = dict(self.files, **{"repos/o/r/pulls/": []})
+        for second_page in ([self.code_pr], 403, None):
+            with self.subTest(second_page=second_page):
+                def pages(endpoint, second_page=second_page):
+                    return second_page if re.search(r"[?&]page=2(?:&|$)", endpoint) else first_page
+                doc_only, cancel, report, gh = self.audit(pages, routes=routes)
+                self.assert_untied(doc_only, cancel, report, gh)
+                calls = [c for c in gh.calls if c.startswith("repos/o/r/pulls?")]
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(all("head=alice%3Apatch-1" in c for c in calls))
+
+        # A fully read second page can also rule out any competing match.
+        def pages(endpoint):
+            return [] if re.search(r"[?&]page=2(?:&|$)", endpoint) else first_page
+        doc_only, cancel, _, _ = self.audit(pages, routes=routes)
+        self.assertEqual(doc_only["estMinutesSaved"], 20.0)
+        self.assertEqual(cancel["estMinutesSaved"], 5.0)
+
+    def test_partial_commit_list_does_not_rule_out_a_candidate(self):
+        docs = listed_pr(11, "patch-1", "01de", "alice/r")
+        earlier = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r")
+        for last_page in (403, 50):
+            with self.subTest(last_page=last_page):
+                def commits(endpoint, last_page=last_page):
+                    page = int(re.search(r"[?&]page=(\d+)", endpoint).group(1))
+                    if page == 3:
+                        if last_page == 403:
+                            return 403
+                        return [{"sha": f"s{page}-{n}"} for n in range(last_page)]
+                    return [{"sha": f"s{page}-{n}"} for n in range(100)]
+                routes = dict(self.files, **{"repos/o/r/pulls/10/commits": commits})
+                self.assert_untied(*self.audit((docs, self.code_pr), runs=(earlier, self.docs_run), routes=routes))
+
+    def test_missing_candidate_repository_does_not_prove_uniqueness(self):
+        docs = listed_pr(11, "patch-1", "c0de", "alice/r")
+        unknown = dict(self.code_pr, head=dict(self.code_pr["head"], repo=None))
+        self.assert_untied(*self.audit((docs, unknown)))
+
+    def test_multiple_attached_pr_numbers_identify_no_single_pr(self):
+        for numbers in ([11, 10], [10, 11]):
+            with self.subTest(numbers=numbers):
+                code = dict(self.code_run, pull_requests=[{"number": n} for n in numbers])
+                doc_only, cancel, report, gh = self.audit((self.docs_pr, self.code_pr),
+                                                          runs=(code, self.docs_run))
+                self.assert_untied(doc_only, cancel, report, gh)
+                self.assertEqual([c for c in gh.calls if c.startswith("repos/o/r/pulls?")], [])
 
     def test_earlier_pushes_are_tied_through_the_prs_commits(self):
         # A merged PR loses its runs' attached numbers, and only its last run

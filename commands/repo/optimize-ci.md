@@ -109,17 +109,18 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   `not measured` (`estMinutesSaved: null`) with the reason on the evidence
   line, never `0`.
 
-  A PR run is tied to its PR by the number attached to the run. GitHub empties
-  that array once a PR merges and its branch is deleted, so the helper then
-  looks the run up among the 100 most recently updated PRs whose head branch
-  matches — and accepts a PR only when the run's head repository is the PR's
-  and the run's head commit is the PR's head or one of its commits (read from
-  `pulls/N/commits`), with exactly one PR fitting. A branch name alone is not
-  an identity: two forks can each own a `patch-1`. A run that fits no PR, or
-  more than one, is left out of both estimates rather than classified with a
-  neighbour's file list or superseded by a neighbour's push; the
-  `missing-concurrency` evidence line says how many runs were left out, and
-  when every PR run of a workflow is left out, both PR estimates are
+  A PR run is tied to its PR by a single attached PR number. Multiple
+  distinct attached numbers leave the run ambiguous. GitHub can empty the
+  array once a PR merges and its branch is deleted, so the helper then reads
+  every page of PRs for the run's head (filtering by head owner and branch
+  when available). It accepts a PR only when the run's head repository is the
+  PR's and the run's head commit is the PR's head or one of its commits (read
+  from `pulls/N/commits`), with exactly one PR fitting. An incomplete PR
+  listing or a candidate that cannot be ruled out from the available
+  repository and commit evidence leaves the run untied. A branch name can be
+  shared by several forks. Untied or ambiguous runs are left out of both
+  estimates, and the `missing-concurrency` evidence line says how many were
+  left out. When every PR run of a workflow is left out, both PR estimates are
   `not measured`.
 
 Default-branch evidence (`history.defaultBranchRuns`, per workflow) and the
