@@ -735,6 +735,11 @@ add_suite "test-update-tools-squad.sh" \
     "bash" 1 "update-tools squad guidance" \
     "-- update-tools squad guidance (delegated suite) --"
 
+add_suite "test-update-tools-landing.sh" \
+    "$REPO_TOP/commands/repo/tests/test-update-tools-landing.sh" \
+    "bash" 2 "update-tools landing recipe" \
+    "-- update-tools landing recipe (delegated suite) --"
+
 add_suite "test-git-fixture-hermeticity.sh" \
     "$REPO_TOP/commands/repo/tests/test-git-fixture-hermeticity.sh" \
     "bash" 2 "git-fixture hermeticity (repo#518)" \

@@ -24,7 +24,7 @@ clone to diff against, so it needs a different comparison model.
 /repo:update-tools --check       # Report only, never writes
 /repo:update-tools loom          # Only check/update one tool
 /repo:update-tools --no-commit   # Update the working tree but leave it uncommitted for review
-/repo:update-tools --branch      # Force step 5's branch + PR landing path unconditionally
+/repo:update-tools --branch      # Force the tooling-branch + PR landing path, from any branch
 ```
 
 An update runs the tool's own installer or updater (executing code from its
@@ -39,10 +39,13 @@ dirty working tree into the update commit. Pass `--no-commit` (alias
 for manual review. `<this-repo>`'s own default branch is sometimes PR-protected
 (a ruleset or legacy branch protection requiring a pull request), in which case
 landing on local `main` is a dead end — the commit cannot be pushed straight to
-`main` — so step 5 detects that case and lands on a `tooling/…` branch instead,
-offering to push it and open a PR. `--branch` forces that same path when
-detection itself cannot run (a non-GitHub remote, or Gitea). See step 5 and the
-Safety Rules for details.
+`main` — so step 4 selects a `tooling/…` branch in a worktree as the landing
+checkout *before* anything is applied, and step 5 lands there instead, offering
+to push it and open a PR. `--branch` forces that same path when detection
+itself cannot run (a non-GitHub remote, or Gitea) — and it does so from
+**any** branch: from a feature checkout too, the update lands on the
+`tooling/…` branch, never on the feature branch. See steps 4–5 and the Safety
+Rules for details.
 
 ## Steps
 
@@ -542,23 +545,211 @@ plus the lib override assets, with no undo. So for a tool reported
   confirmation prompt only as information unless the operator asks for
   `--force`.
 
+#### Select the landing checkout before anything is previewed, applied or staged
+
+The tool's updater, the footprint snapshot and the commit must all run in
+**one checkout**, and which checkout that is depends on the branch
+`<this-repo>` is on, on push protection and on `--branch`. Decide it here,
+once, **before the first `--dry-run`**, and run the rest of step 4 and all of
+step 5 against the result — `$LAND`. Deciding after the update had run is
+what let an explicit `--branch` from a feature checkout commit on the
+feature branch (the flag only fed the protection detector, and the detector
+was consulted only when the current branch *was* the default), and what
+stranded the updater's changes in `<this-repo>` while the commit went to a
+worktree (repo#1404).
+
+Detect whether `<this-repo>`'s own default branch is push-protected,
+mirroring `.loom/scripts/land-resync-commit.sh`'s
+`default_branch_requires_pr()` exactly — same fail-closed-on-error /
+fail-open-when-undetectable split, same `PROTECTION_SOURCE` side effect
+(lines 598–625 as of commit `082176e`). Reuse the *pattern* here; this
+command does not source that script:
+
+```bash
+DEFAULT=$(git -C <this-repo> symbolic-ref --quiet --short refs/remotes/origin/HEAD | sed 's#^origin/##')
+DEFAULT=${DEFAULT:-main}
+CUR=$(git -C <this-repo> symbolic-ref --short HEAD)
+
+# Try the rulesets API, fall back to legacy branch protection, and treat
+# ANY API failure or unparseable answer as protected — never assume
+# unprotected on ambiguity. {owner}/{repo} here is gh's own placeholder for
+# *this* repo's `origin` remote (the consumer being updated) — resolved
+# from cwd, exactly like step 1's tool discovery. Do NOT substitute the
+# tool-source-repo slug step 2's version check reads; that is a different
+# repo answering a different question.
+#
+# Records WHY in PROTECTION_SOURCE at each protected return, so step 5's
+# report can name the reason instead of just "protected" (same side effect,
+# same strings as the mirrored function).
+PROTECTION_SOURCE=""
+default_branch_requires_pr() {
+  if [ "$FORCE_BRANCH" = "1" ]; then
+    PROTECTION_SOURCE="--branch forced the branch + PR path (detection skipped)"
+    return 0
+  fi
+  # Fail OPEN in the two cases where detection cannot run *at all*, exactly
+  # as the mirrored function does — a Gitea forge, or no `gh` on PATH.
+  # This is deliberate, not an oversight: these are the scenarios `--branch`
+  # exists for, and failing closed here would both diverge silently from
+  # land-resync-commit.sh and make the flag redundant (every non-GitHub repo
+  # would take the branch + PR path whether or not it needed one).
+  case "$(printf '%s' "${LOOM_FORGE_TYPE:-}" | tr '[:upper:]' '[:lower:]')" in
+    gitea) return 1 ;;                         # fail open — pass --branch if it does need a PR
+  esac
+  command -v gh >/dev/null 2>&1 || return 1    # fail open — same reason
+  # From here on the forge *was* asked, so an unhelpful answer fails CLOSED.
+  local rule_types
+  if ! rule_types="$(cd <this-repo> && gh api "repos/{owner}/{repo}/rules/branches/$DEFAULT" --jq '.[].type' 2>/dev/null)"; then
+    PROTECTION_SOURCE="rules API call failed — assumed protected (fail closed)"
+    return 0
+  fi
+  if grep -qvE '^[A-Za-z0-9_]*$' <<< "$rule_types"; then
+    PROTECTION_SOURCE="rules API answer unparseable — assumed protected (fail closed)"
+    return 0
+  fi
+  if grep -qxE 'pull_request|required_status_checks' <<< "$rule_types"; then
+    PROTECTION_SOURCE="ruleset rule(s): $(grep -xE 'pull_request|required_status_checks' <<< "$rule_types" | tr '\n' ' ' | sed 's/ $//')"
+    return 0
+  fi
+  local legacy
+  legacy="$(cd <this-repo> && gh api "repos/{owner}/{repo}/branches/$DEFAULT/protection" \
+    --jq '[.required_pull_request_reviews, .required_status_checks] | map(select(. != null)) | length' 2>/dev/null || true)"
+  if [[ "$legacy" =~ ^[0-9]+$ && "$legacy" -gt 0 ]]; then
+    PROTECTION_SOURCE="legacy branch protection (PR reviews / status checks required)"
+    return 0
+  fi
+  return 1   # the forge definitively answered "no rules"
+}
+```
+
+`FORCE_BRANCH=1` is what `--branch` sets — the escape hatch for exactly the
+two fail-open cases above, where the detection cannot run at all (a
+non-GitHub remote with no `gh api` to answer it, or a Gitea forge). On
+those remotes the detector reports "unprotected" because it has no evidence
+either way, so `--branch` is how the operator supplies that evidence by
+hand and forces the branch + PR path.
+
+Now choose the checkout, in this priority order: `--branch` wins from
+**either** branch; a feature checkout keeps its ordinary path only when the
+flag is absent; an ordinary default-branch call still gets the protection
+check; and `--no-commit` / `--stage-only` (`NO_COMMIT=1`) lands nothing, so
+it selects nothing:
+
+```bash
+# The one checkout the preview, apply, staging and commit ALL run in.
+LAND="<this-repo>"
+if [ "${NO_COMMIT:-0}" = "1" ]; then
+  LAND_SHAPE="uncommitted"        # --no-commit / --stage-only: nothing is landed
+elif [ "${FORCE_BRANCH:-0}" = "1" ]; then
+  default_branch_requires_pr      # FORCE_BRANCH short-circuits it: "protected", with PROTECTION_SOURCE set
+  LAND_SHAPE="tooling"            # --branch wins from EITHER branch
+elif [ "$CUR" != "$DEFAULT" ]; then
+  LAND_SHAPE="feature"            # on a feature branch, no --branch: commit right here
+elif default_branch_requires_pr; then
+  LAND_SHAPE="tooling"            # on the default branch, and it is protected
+else
+  LAND_SHAPE="default"            # on the default branch, unprotected: land on it
+fi
+
+if [ "$LAND_SHAPE" = "tooling" ]; then
+  WANT_BRANCH="tooling/update-<tool>-<new>"   # requested name; may be rewritten below
+  git -C <this-repo> fetch origin "$DEFAULT" --quiet
+  if [ -x <this-repo>/.loom/scripts/worktree.sh ] && [ -n "${ISSUE_NUMBER:-}" ]; then
+    # A Loom-managed repo, and this run is already attached to a real issue
+    # number: use the repo's own worktree helper — never a bare
+    # `git worktree add` — it is what writes the `.loom-managed` sentinel
+    # that authorizes later cleanup. Do not invent an issue number to
+    # unlock this arm; the ordinary ad hoc invocation has none.
+    #
+    # Ask for JSON and take the path the helper REPORTS. Its directory is
+    # not always `.loom/worktrees/issue-$ISSUE_NUMBER`: under an external
+    # worktree root (`worktree.root`, LOOM_WORKTREE_ROOT) it is namespaced
+    # as `.loom/worktrees/<repo-basename>/issue-$ISSUE_NUMBER`, and a path
+    # reconstructed from the number does not exist (repo#1404).
+    #
+    # NOTE: worktree.sh ALWAYS rewrites a custom branch argument to
+    # `feature/<arg>` (BRANCH_NAME="feature/$CUSTOM_BRANCH", and it prints
+    # "Custom branch '…' resolved to '…' (feature/ prefix applied)"), so the
+    # branch this creates is `feature/tooling/update-<tool>-<new>`, NOT the
+    # name passed in — read the real one below, never $WANT_BRANCH.
+    if ! WT_JSON="$(<this-repo>/.loom/scripts/worktree.sh --json "$ISSUE_NUMBER" "$WANT_BRANCH")"; then
+      echo "ERROR: worktree.sh could not prepare the tooling worktree for issue $ISSUE_NUMBER — stopping before any update." >&2
+      exit 1
+    fi
+    WT="$(printf '%s\n' "$WT_JSON" | jq -r '.worktreePath // empty' 2>/dev/null)"
+  else
+    # No issue number in scope (the normal case for an ad hoc
+    # /repo:update-tools run): a plain worktree following the same
+    # conventions the helper would use — off origin/$DEFAULT, not off
+    # local $DEFAULT, under .loom/worktrees/ when this is a Loom-managed
+    # repo, otherwise a sibling scratch directory. `git worktree add -b`
+    # takes the name literally — no prefix is applied on this path.
+    WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
+    WT="$WT_ROOT/tooling-update-<tool>-<new>"
+    git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
+      || { echo "ERROR: could not create the tooling worktree $WT — stopping before any update." >&2; exit 1; }
+  fi
+  # Either arm: $WT must be an existing checkout that is its own repo root.
+  # `git -C` on any other existing directory under <this-repo> walks UP into
+  # <this-repo>, and the commit would land on whatever branch it is on — the
+  # very thing the tooling shape exists to avoid.
+  if [ ! -d "$WT" ] || [ "$(cd "$WT" && pwd -P)" != "$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null)" ]; then
+    echo "ERROR: no usable tooling worktree at '$WT' — stopping before any update." >&2
+    exit 1
+  fi
+  # The two paths above end up with differently-shaped branch names
+  # (`feature/tooling/update-…` vs. `tooling/update-…`). Never reuse
+  # $WANT_BRANCH for the push or the PR — ask the worktree what it is
+  # actually on, which also covers worktree.sh's "directory already exists"
+  # fast path (it reuses that worktree's current branch, typically
+  # `feature/issue-$ISSUE_NUMBER`, and creates nothing new):
+  BRANCH="$(git -C "$WT" symbolic-ref --short HEAD)"
+  LAND="$WT"
+fi
+```
+
+The four shapes, and what each means for the rest of the run:
+
+- **`uncommitted`** — `--no-commit` / `--stage-only`. Nothing is landed, so
+  there is nothing to select: the update is applied in `<this-repo>` and step 5
+  is skipped, exactly as before.
+- **`feature`** — on a feature branch, and no `--branch`. The update is applied
+  and committed right there, on the current branch.
+- **`tooling`** — the default branch is protected, or `--branch` was passed from
+  any checkout. The update is applied and committed on a `tooling/…` branch in
+  a fresh worktree off `origin/$DEFAULT`; `$CUR` and local `$DEFAULT` are never
+  touched. On the managed arm `$WT` is whatever `worktreePath` the helper
+  **reports**, and a failed or unusable answer stops the run *before* any
+  update is applied.
+- **`default`** — on the default branch, unprotected, and no `--branch`. The
+  update is applied and committed in `<this-repo>` and landed on `$DEFAULT` by
+  fast-forward.
+
+If the block stopped with an `ERROR:` line, report it and do not run the
+update: nothing has been applied or committed yet.
+
 For each non-dev tool the user approves — whether it was reported `STALE`
 (version drift) or `current, but N commits behind source HEAD` (commit drift) —
-update the source clone first, then run that tool's own update mechanism — its
-dedicated updater where it ships one, otherwise its installer. Never hand-copy
-files:
+update the source clone first, then run that tool's own update mechanism **in
+the landing checkout `$LAND`**. Never hand-copy files:
 
 ```bash
 git -C <source> pull --ff-only
-# Loom:        <this-repo>/.loom/scripts/resync-installed.sh --dry-run   # preview drift
-#              <this-repo>/.loom/scripts/resync-installed.sh             # apply once confirmed
-#              <this-repo>/.loom/scripts/resync-installed.sh --output <dir>  # stage into a disposable worktree (see below)
-# Repo Skills: <this-repo>/.claude/skills/repo/scripts/resync-installed.sh --dry-run
-#              <this-repo>/.claude/skills/repo/scripts/resync-installed.sh
-# Anvil:       <source>/scripts/install-anvil.sh <this-repo>
-# kicad-tools: <source>/scripts/install-kct.sh <this-repo>
+# Every row below targets $LAND — the landing checkout selected above. The
+# resync rows resolve their target from cwd (see below), so enter the landing
+# checkout first; the installer rows take it as their positional target.
+cd "$LAND"
+# C7 resync tools — Loom (<tool-root> = .loom) and Repo Skills (<tool-root> =
+# .claude/skills/repo); the same two commands drive either:
+"$LAND/<tool-root>/scripts/resync-installed.sh" --dry-run    # preview drift (exit 2 = drift found)
+"$LAND/<tool-root>/scripts/resync-installed.sh"              # apply once confirmed
+# Loom's alternative when run from a linked worktree or on a host with a Loom
+# daemon (see below): "$LAND/.loom/scripts/resync-installed.sh" --output <dir>
+# Installer-only tools — the landing checkout is the positional target:
+# Anvil:       <source>/scripts/install-anvil.sh "$LAND"
+# kicad-tools: <source>/scripts/install-kct.sh "$LAND"
 # squad:       <source>/scripts/release-install.sh                      # in the source clone, builds the release
-#              bash <SQUAD_HOME>/current/install.sh [--no-codex] [--no-link] <this-repo>
+#              bash <SQUAD_HOME>/current/install.sh [--no-codex] [--no-link] "$LAND"
 #              (squad ships no C7 resync-installed.sh)
 # Unknown tools: look for <tool-root>/scripts/resync-installed.sh first (contract
 #                C7); failing that, install.sh / scripts/install-*.sh in the source
@@ -595,11 +786,15 @@ appending a bare target path: Loom's script rejects a positional with exit `1`
 <path>` instead) — in both cases with an error that does not obviously point back
 to the cause.
 
-What guarantees cwd is the target repo at this point is that `/repo:update-tools`
-runs in the target repo's working directory and nothing earlier in step 4 changes
-it — the source clone is only ever reached through `git -C <source> …`, never a
-`cd`. Any future refactor that moves these lines must preserve that invariant, or
-they will silently resync whichever repo cwd happens to be.
+What guarantees cwd is the **landing checkout** at this point is the
+`cd "$LAND"` at the top of the update block: `/repo:update-tools` starts in
+`<this-repo>`'s working directory, the selection block may hand it a worktree
+instead, and nothing later in step 4 changes cwd again — the source clone is
+only ever reached through `git -C <source> …`, never a `cd`. Any future
+refactor that moves these lines must preserve that invariant, or they will
+silently resync whichever repo cwd happens to be — on the `tooling` shape,
+`<this-repo>` instead of the worktree, so the update never reaches the
+checkout that will be committed.
 
 - **Loom** resolves its target via `git rev-parse --git-common-dir`, which points
   at the **primary** checkout even from a linked worktree — so running it from a
@@ -615,10 +810,12 @@ they will silently resync whichever repo cwd happens to be.
   worktree at `<dir>` (which must not exist yet), resyncs into that, and never
   touches the primary checkout — safe mid-sweep, from the primary or any linked
   worktree. The staged commit is based on the **invoking checkout's HEAD**
-  (`--base <ref>` overrides), so to land it: run the `git add` / `git commit` /
-  `git push` sequence the script prints from `<dir>`, then `git worktree remove
-  <dir>`; the commit fast-forwards onto the branch you ran it from. With
-  `--base`, the script points at `git cherry-pick <sha>` instead.
+  (`--base <ref>` overrides) — on the `tooling` shape, invoke it from `$LAND`,
+  which makes that base `$BRANCH`. To land it: run the `git add` /
+  `git commit` / `git push` sequence the script prints from `<dir>`, then
+  `git worktree remove <dir>`; the commit fast-forwards onto the branch you
+  ran it from. With `--base`, the script points at
+  `git cherry-pick <sha>` instead.
   `--allow-worktree` is the **fallback** for when you deliberately mean to write
   the primary checkout from a linked worktree; it is unsafe while the fleet is
   live, and it writes `.loom/install-metadata.json` there too, not on your
@@ -682,7 +879,7 @@ costs one `git diff --name-only` per candidate file:
    content — a `would create` has nothing to overwrite yet.
 
    ```bash
-   <this-repo>/.loom/scripts/resync-installed.sh --dry-run \
+   ( cd "$LAND" && "$LAND/.loom/scripts/resync-installed.sh" --dry-run ) \
      | sed -n 's/^[[:space:]]*would update[[:space:]]*//p' \
      > /tmp/update-tools-would-update.txt
    ```
@@ -743,8 +940,8 @@ LOCAL MODIFICATIONS — will be overwritten by resync
 # Per flagged file, show exactly what the resync would destroy — the source
 # copy that would be written vs the installed copy that would go away. The
 # installed path is the resync's own destination for that <rel> (for Loom,
-# <this-repo>/.loom/<rel>; for Repo Skills, the header table's destination):
-git diff --no-index -- <source>/<source-path> <this-repo>/<installed-path>
+# $LAND/.loom/<rel>; for Repo Skills, the header table's destination):
+git diff --no-index -- <source>/<source-path> "$LAND/<installed-path>"
 ```
 
 **The confirmation prompt must list these files by name and offer three
@@ -847,18 +1044,24 @@ installer/updater is idempotent and re-runnable), so by default `update-tools`
 **commits it and lands it on the default branch** rather than stopping at an
 uncommitted diff. It **never** pushes the default branch — pushing is
 outward-facing and stays a separate, explicit action (Safety Rule 5). The one
-narrow exception is the `tooling/…` branch item 3 below uses when the default
-branch turns out to be PR-protected: pushing *that* branch (never the default
-branch itself) to open a PR is the only way to land anything there at all, and
-even then only on explicit operator confirmation. Pass `--no-commit` (alias
+narrow exception is the `tooling/…` branch the `tooling` landing shape uses
+when the default branch turns out to be PR-protected, or `--branch` was
+passed: pushing *that* branch (never the default branch itself) to open a PR
+is the only way to land anything there at all, and even then only on explicit
+operator confirmation. Pass `--no-commit` (alias
 `--stage-only`) to skip this step and leave the working-tree changes
 uncommitted for manual review instead (the old behavior).
 
-Land each tool's bump as its own commit:
+Land each tool's bump as its own commit, **in the landing checkout `$LAND`
+that step 4 selected**. On the `tooling` shape that is the worktree step 4
+created — the updater already ran there, so there is nothing to re-run and
+nothing to move, and `<this-repo>`'s own branch (`$DEFAULT`, or the feature
+branch the run started on) is never written to. On every other shape `$LAND`
+is `<this-repo>` itself:
 
-1. **Isolate the installer's footprint.** Snapshot the working tree *before*
-   running the installer so a pre-existing dirty tree is never folded into the
-   update commit. **Use a literal, spelled-out scratch path — never a
+1. **Isolate the installer's footprint.** Snapshot `$LAND`'s working tree
+   *before* running the installer so a pre-existing dirty tree is never folded
+   into the update commit. **Use a literal, spelled-out scratch path — never a
    `$(mktemp)`-assigned shell variable — as the `>` redirect target.** In a
    Loom-managed repo the destructive-write guard denies a write whose target
    is an unexpanded shell variable outright, because it cannot statically
@@ -869,17 +1072,19 @@ Land each tool's bump as its own commit:
    `/tmp/...` path directly:
 
    ```bash
-   git -C <this-repo> status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-pre.txt
+   git -C "$LAND" status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-pre.txt
    # ... run the tool's installer (step 4, above) ...
-   git -C <this-repo> status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-post.txt
+   git -C "$LAND" status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-post.txt
    # Paths the installer actually changed = post minus pre:
    comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt
+   # Stage ONLY those paths — never `git add -A`:
+   git -C "$LAND" add -- $(cat /tmp/update-tools-changed.txt)
    ```
 
-   Stage **only** those paths
-   (`git -C <this-repo> add -- $(cat /tmp/update-tools-changed.txt)`), never
+   Stage **only** those paths — the block's last line — never
    `git add -A`. If `/tmp/update-tools-changed.txt` is empty the installer was
-   a no-op — report "already current" and skip the commit for that tool.
+   a no-op (that `add` then stages nothing) — report "already current" and
+   skip the commit for that tool.
 
    **This recipe is unchanged whether step 4 ran a resync or a full installer
    re-run for a `layout_version` bump** — `post − pre` captures whatever the
@@ -893,10 +1098,10 @@ Land each tool's bump as its own commit:
    touched:
 
    ```bash
-   git -C <this-repo> diff --stat --cached -- $(cat /tmp/update-tools-changed.txt)
+   git -C "$LAND" diff --stat --cached -- $(cat /tmp/update-tools-changed.txt)
    # Net line delta per changed file (added - removed), most-negative first —
    # a resync that dropped a local patch shows up as a large negative number:
-   git -C <this-repo> diff --numstat --cached -- $(cat /tmp/update-tools-changed.txt) \
+   git -C "$LAND" diff --numstat --cached -- $(cat /tmp/update-tools-changed.txt) \
      | awk '{printf "%+d\t%s\n", $(1) - $(2), $(3)}' | sort -n
    ```
 
@@ -915,86 +1120,21 @@ Land each tool's bump as its own commit:
    flagged") so the absence is a reported result rather than an unasked
    question.
 
-3. **Detect whether `<this-repo>`'s own default branch is push-protected, then
-   commit + land accordingly — without ever committing straight to it.**
+3. **Commit + land on the checkout step 4 selected — without ever committing
+   straight to the default branch.**
 
    A confirmed bump is safe to fast-forward-merge into *local* `$DEFAULT` on an
-   unprotected repo (the existing behavior, unchanged below). But when
+   unprotected repo (the `default` shape, unchanged below). But when
    `<this-repo>`'s default branch carries a PR-required ruleset or legacy
    branch protection, that local merge is a dead end: the resulting commit
    cannot be pushed straight to `$DEFAULT`, and the only way out by hand is to
    cherry-pick it onto a fresh branch off `origin/$DEFAULT`, open a PR, and
-   reset local `$DEFAULT` afterwards (repo#530). Detect this **before**
-   deciding which of the two landing shapes below to use, mirroring
-   `.loom/scripts/land-resync-commit.sh`'s `default_branch_requires_pr()`
-   exactly — same fail-closed-on-error / fail-open-when-undetectable split,
-   same `PROTECTION_SOURCE` side effect (lines 598–625 as of commit
-   `082176e`). Reuse the *pattern* here; this command does not source that
-   script:
-
-   ```bash
-   DEFAULT=$(git -C <this-repo> symbolic-ref --quiet --short refs/remotes/origin/HEAD | sed 's#^origin/##')
-   DEFAULT=${DEFAULT:-main}
-   CUR=$(git -C <this-repo> symbolic-ref --short HEAD)
-
-   # Try the rulesets API, fall back to legacy branch protection, and treat
-   # ANY API failure or unparseable answer as protected — never assume
-   # unprotected on ambiguity. {owner}/{repo} here is gh's own placeholder for
-   # *this* repo's `origin` remote (the consumer being updated) — resolved
-   # from cwd, exactly like step 1's tool discovery. Do NOT substitute the
-   # tool-source-repo slug step 2's version check reads; that is a different
-   # repo answering a different question.
-   #
-   # Records WHY in PROTECTION_SOURCE at each protected return, so item 4's
-   # report can name the reason instead of just "protected" (same side effect,
-   # same strings as the mirrored function).
-   PROTECTION_SOURCE=""
-   default_branch_requires_pr() {
-     if [ "$FORCE_BRANCH" = "1" ]; then
-       PROTECTION_SOURCE="--branch forced the branch + PR path (detection skipped)"
-       return 0
-     fi
-     # Fail OPEN in the two cases where detection cannot run *at all*, exactly
-     # as the mirrored function does — a Gitea forge, or no `gh` on PATH.
-     # This is deliberate, not an oversight: these are the scenarios `--branch`
-     # exists for, and failing closed here would both diverge silently from
-     # land-resync-commit.sh and make the flag redundant (every non-GitHub repo
-     # would take the branch + PR path whether or not it needed one).
-     case "$(printf '%s' "${LOOM_FORGE_TYPE:-}" | tr '[:upper:]' '[:lower:]')" in
-       gitea) return 1 ;;                         # fail open — pass --branch if it does need a PR
-     esac
-     command -v gh >/dev/null 2>&1 || return 1    # fail open — same reason
-     # From here on the forge *was* asked, so an unhelpful answer fails CLOSED.
-     local rule_types
-     if ! rule_types="$(cd <this-repo> && gh api "repos/{owner}/{repo}/rules/branches/$DEFAULT" --jq '.[].type' 2>/dev/null)"; then
-       PROTECTION_SOURCE="rules API call failed — assumed protected (fail closed)"
-       return 0
-     fi
-     if grep -qvE '^[A-Za-z0-9_]*$' <<< "$rule_types"; then
-       PROTECTION_SOURCE="rules API answer unparseable — assumed protected (fail closed)"
-       return 0
-     fi
-     if grep -qxE 'pull_request|required_status_checks' <<< "$rule_types"; then
-       PROTECTION_SOURCE="ruleset rule(s): $(grep -xE 'pull_request|required_status_checks' <<< "$rule_types" | tr '\n' ' ' | sed 's/ $//')"
-       return 0
-     fi
-     local legacy
-     legacy="$(cd <this-repo> && gh api "repos/{owner}/{repo}/branches/$DEFAULT/protection" \
-       --jq '[.required_pull_request_reviews, .required_status_checks] | map(select(. != null)) | length' 2>/dev/null || true)"
-     if [[ "$legacy" =~ ^[0-9]+$ && "$legacy" -gt 0 ]]; then
-       PROTECTION_SOURCE="legacy branch protection (PR reviews / status checks required)"
-       return 0
-     fi
-     return 1   # the forge definitively answered "no rules"
-   }
-   ```
-
-   `FORCE_BRANCH=1` is what `--branch` sets — the escape hatch for exactly the
-   two fail-open cases above, where the detection cannot run at all (a
-   non-GitHub remote with no `gh api` to answer it, or a Gitea forge). On
-   those remotes the detector reports "unprotected" because it has no evidence
-   either way, so `--branch` is how the operator supplies that evidence by
-   hand and forces the branch + PR path.
+   reset local `$DEFAULT` afterwards (repo#530). That is why step 4 selected
+   the checkout *before* the update ran: on the `tooling` shape the updater,
+   the footprint snapshot and the commit all happen in the worktree, so
+   neither local `$DEFAULT` nor the feature branch the run started on is ever
+   written to. Exactly one of the three blocks below fires, keyed on
+   `$LAND_SHAPE`:
 
    ```bash
    MSG="chore(tooling): update <tool> <old>→<new>"
@@ -1023,83 +1163,44 @@ Land each tool's bump as its own commit:
    because the regex has no sha form. (Companion issue proposing a
    content-based guard: rjwalters/loom#12618.)
 
-   **Unprotected, and already on the default branch — the original flow,
-   unchanged:**
+   **Shape `default` — unprotected, and on the default branch — the original
+   flow, unchanged:**
 
    ```bash
-   if [ "$CUR" = "$DEFAULT" ] && ! default_branch_requires_pr; then
+   if [ "$LAND_SHAPE" = "default" ]; then
      # On the default branch, and it takes a plain push: commit on a
      # short-lived branch, then fast-forward merge it in — lands on the
      # default branch without a straight-to-main commit.
      tmp="tooling/update-<tool>-<new>"
-     git -C <this-repo> checkout -b "$tmp"
-     git -C <this-repo> commit -m "$MSG"
-     git -C <this-repo> checkout "$DEFAULT"
-     git -C <this-repo> merge --ff-only "$tmp"
-     git -C <this-repo> branch -d "$tmp"
+     git -C "$LAND" checkout -b "$tmp"
+     git -C "$LAND" commit -m "$MSG"
+     git -C "$LAND" checkout "$DEFAULT"
+     git -C "$LAND" merge --ff-only "$tmp"
+     git -C "$LAND" branch -d "$tmp"
    fi
    ```
 
-   **Already on a feature branch — unchanged regardless of protection status**
-   (protection only changes what happens to *local* `$DEFAULT`, and this arm
-   never touches it):
+   **Shape `feature` — on a feature branch, and no `--branch` was passed:**
 
    ```bash
-   if [ "$CUR" != "$DEFAULT" ]; then
+   if [ "$LAND_SHAPE" = "feature" ]; then
      # Commit here and report where it landed — do NOT switch branches
      # mid-session and disturb the user's working state.
-     git -C <this-repo> commit -m "$MSG"
+     git -C "$LAND" commit -m "$MSG"
      echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
    fi
    ```
 
-   **On the default branch, and it is protected (or `--branch` forced it) —
-   land on a `tooling/…` branch in a worktree off `origin/$DEFAULT` instead of
-   local `$DEFAULT`, and offer to push + open a PR:**
+   An explicit `--branch` never reaches this block: step 4 routed it to the
+   `tooling` shape whatever the current branch is (repo#1404).
+
+   **Shape `tooling` — the default branch is protected, or `--branch` forced
+   it from either branch:**
 
    ```bash
-   if [ "$CUR" = "$DEFAULT" ] && default_branch_requires_pr; then
-     WANT_BRANCH="tooling/update-<tool>-<new>"   # requested name; may be rewritten below
-     git -C <this-repo> fetch origin "$DEFAULT" --quiet
-     if [ -x <this-repo>/.loom/scripts/worktree.sh ] && [ -n "${ISSUE_NUMBER:-}" ]; then
-       # A Loom-managed repo, and this run is already attached to a real issue
-       # number: use the repo's own worktree helper — never a bare
-       # `git worktree add` — it is what writes the `.loom-managed` sentinel
-       # that authorizes later cleanup. Do not invent an issue number to
-       # unlock this arm; the ordinary ad hoc invocation has none.
-       #
-       # NOTE: worktree.sh ALWAYS rewrites a custom branch argument to
-       # `feature/<arg>` (BRANCH_NAME="feature/$CUSTOM_BRANCH", and it prints
-       # "Custom branch '…' resolved to '…' (feature/ prefix applied)"), so the
-       # branch this creates is `feature/tooling/update-<tool>-<new>`, NOT the
-       # name passed in. The worktree directory is always
-       # `issue-$ISSUE_NUMBER` regardless of the branch name.
-       <this-repo>/.loom/scripts/worktree.sh "$ISSUE_NUMBER" "$WANT_BRANCH"
-       WT="<this-repo>/.loom/worktrees/issue-$ISSUE_NUMBER"
-     else
-       # No issue number in scope (the normal case for an ad hoc
-       # /repo:update-tools run): a plain worktree following the same
-       # conventions the helper would use — off origin/$DEFAULT, not off
-       # local $DEFAULT, under .loom/worktrees/ when this is a Loom-managed
-       # repo, otherwise a sibling scratch directory. `git worktree add -b`
-       # takes the name literally — no prefix is applied on this path.
-       WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
-       WT="$WT_ROOT/tooling-update-<tool>-<new>"
-       git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT"
-     fi
-     # The two paths above therefore end up with differently-shaped branch
-     # names (`feature/tooling/update-…` vs. `tooling/update-…`). Never reuse
-     # $WANT_BRANCH for the push or the PR — ask the worktree what it is
-     # actually on, which also covers worktree.sh's "directory already exists"
-     # fast path (it reuses that worktree's current branch, typically
-     # `feature/issue-$ISSUE_NUMBER`, and creates nothing new):
-     BRANCH="$(git -C "$WT" symbolic-ref --short HEAD)"
-     # Re-run step 4's installer/updater inside $WT (its target resolution is
-     # cwd-based — see step 4's note — so cd into $WT first), then repeat
-     # item 1's isolate-the-footprint recipe and item 2's cross-check there
-     # before committing, exactly as above:
-     git -C "$WT" commit -m "$MSG"
-     echo "$DEFAULT is protected — landed on '$BRANCH' in $WT instead of local $DEFAULT."
+   if [ "$LAND_SHAPE" = "tooling" ]; then
+     git -C "$LAND" commit -m "$MSG"
+     echo "Landed on '$BRANCH' in $LAND instead of '$CUR' ($PROTECTION_SOURCE)."
    fi
    ```
 
@@ -1113,7 +1214,7 @@ Land each tool's bump as its own commit:
    explicit operator confirmation — never automatically:**
 
    ```bash
-   # $BRANCH here is the name re-derived from $WT above — the actual local
+   # $BRANCH here is the name re-derived from $WT in step 4 — the actual local
    # branch — so this pushes the right refspec on both worktree paths. Using
    # the requested `tooling/update-…` name on the worktree.sh path would fail
    # with `src refspec … does not match any`, since the branch there is
@@ -1128,16 +1229,16 @@ Land each tool's bump as its own commit:
    repeal of the rule. Rule 5's prohibition on pushing `$DEFAULT` itself is
    unchanged: nothing in this path ever pushes `$DEFAULT`, protected or not.
 
-4. **Report** the resulting commit (`git -C <this-repo> log --oneline -1` or,
-   on the protected path, `git -C "$WT" log --oneline -1`), the flagged-set
-   outcome from item 2, which of the three landing shapes above was taken and
-   why (unprotected default / feature branch / protected default — on the
-   protected path, quote `$PROTECTION_SOURCE` as the detector set it, e.g.
-   "ruleset rule(s): pull_request", and name the branch actually created,
-   which the `worktree.sh` path `feature/`-prefixes), and — for the two branches that stop at
-   a local commit — a reminder that it has **not** been pushed (run `git push`
-   explicitly to share it). The protected path's PR, once opened, is already
-   shared; report its URL instead of a push reminder.
+4. **Report** the resulting commit (`git -C "$LAND" log --oneline -1`), the
+   flagged-set outcome from item 2, which `$LAND_SHAPE` was taken and why
+   (`default` / `feature` / `tooling` — on `tooling`, quote
+   `$PROTECTION_SOURCE` as the detector set it, e.g. "ruleset rule(s):
+   pull_request", and name `$BRANCH`, the branch actually landed on, which
+   the `worktree.sh` path `feature/`-prefixes), and — for the two shapes that
+   stop at a local commit (`default`, `feature`) — a reminder that it has
+   **not** been pushed (run `git push` explicitly to share it). The `tooling`
+   shape's PR, once opened, is already shared; report its URL instead of a
+   push reminder.
 
 ## Safety Rules
 
@@ -1172,13 +1273,15 @@ Land each tool's bump as its own commit:
    leave-it-uncommitted-for-review behavior.
 5. **Never push** — landing on the local default branch is reversible; pushing is
    outward-facing and stays a separate, explicit action the user runs themselves.
-   **This has one narrow, explicit carve-out**, not a repeal: when step 5's
-   detection finds `<this-repo>`'s own default branch is PR-protected (or
-   `--branch` forces that path), landing on *local* `$DEFAULT` is not just
+   **This has one narrow, explicit carve-out**, not a repeal: when step 4's
+   landing-checkout selection finds `<this-repo>`'s own default branch is
+   PR-protected (or `--branch` forces that path, from any branch), landing on
+   *local* `$DEFAULT` is not just
    "also outward-facing" — it is actively unpushable, because the operator
    would still have to push it and the ruleset would reject that push exactly
    as it would reject this command doing so. In that case, and only that case,
-   step 5 commits on a `tooling/update-<tool>-<new>` branch instead
+   the update is applied there and step 5 commits on a
+   `tooling/update-<tool>-<new>` branch instead
    (`feature/tooling/update-<tool>-<new>` when `worktree.sh` created it — it
    prefixes custom branch names) and may
    push *that branch* (never `$DEFAULT`) to open a PR, still gated on explicit
