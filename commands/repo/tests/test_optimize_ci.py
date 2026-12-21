@@ -367,7 +367,7 @@ class ExpressionNamedRequiredCheckTests(unittest.TestCase):
         self.assertEqual(match("${{ matrix.os }} tests", os_matrix, "ubuntu-latest tests (20)"), "required")
         self.assertEqual(match("${{ matrix.os }} tests", os_matrix, "ci / ubuntu-latest tests"), "required")
 
-    def test_include_legs_are_rendered_and_exclude_never_narrows(self):
+    def test_include_legs_are_rendered_and_an_excluded_leg_is_not_a_proven_match(self):
         def match(name, matrix, ctx):
             return oc.required_match("verify", matrix_job(name, matrix), [ctx])[0]
         named = {"include": [{"label": "Linux", "os": "ubuntu-latest"},
@@ -377,7 +377,29 @@ class ExpressionNamedRequiredCheckTests(unittest.TestCase):
         added = {"os": ["ubuntu-latest"], "include": [{"os": "windows-latest"}],
                  "exclude": [{"os": "ubuntu-latest"}]}
         self.assertEqual(match("${{ matrix.os }} tests", added, "windows-latest tests"), "required")
-        self.assertEqual(match("${{ matrix.os }} tests", added, "ubuntu-latest tests"), "required")
+        # The excluded leg does not run: its name is never a proven match, and
+        # never a proven nonmatch either.
+        self.assertEqual(match("${{ matrix.os }} tests", added, "ubuntu-latest tests"), "possible")
+        grid = {"os": ["ubuntu", "macos"], "node": [18, 20],
+                "exclude": [{"os": "macos", "node": 18}]}
+        name = "${{ matrix.os }}-node${{ matrix.node }}"
+        self.assertEqual(match(name, grid, "macos-node20"), "required")
+        self.assertEqual(match(name, grid, "macos-node18"), "possible")
+        self.assertIsNone(match(name, grid, "macos-node22"))
+        # An `exclude` that cannot be read leaves every leg unconfirmed.
+        grid["exclude"] = UNRESOLVED_OS
+        self.assertEqual(match(name, grid, "macos-node20"), "possible")
+        # A key the name does not use may be unreadable without unsettling it,
+        # unless an `include`/`exclude` entry turns on that key.
+        dynamic = {"os": ["ubuntu", "macos"], "node": [18, 20], "py": UNRESOLVED_OS}
+        self.assertEqual(match(name, dynamic, "macos-node20"), "required")
+        self.assertIsNone(match(name, dynamic, "macos-node22"))
+        dynamic["exclude"] = [{"os": "macos", "py": "3.12"}]
+        self.assertEqual(match(name, dynamic, "macos-node20"), "possible")
+        # One unread value in a list leaves the legs made of the others proven.
+        partly = {"os": ["ubuntu", oc.AnchorText("*mac")], "node": [20]}
+        self.assertEqual(match(name, partly, "ubuntu-node20"), "required")
+        self.assertEqual(match(name, partly, "macos-node20"), "possible")
         # A leg `include` adds without the key prints that key empty.
         bare = {"os": ["ubuntu-latest"], "node": [20], "include": [{"node": 22}]}
         self.assertEqual(match("tests${{ matrix.os }}", bare, "tests"), "required")
@@ -414,10 +436,104 @@ class ExpressionNamedRequiredCheckTests(unittest.TestCase):
         both = oc.required_match("verify", matrix_job("${{ inputs.name }}", {}), ["verify", "deploy"])
         self.assertEqual(both, ("required", ["verify"]))
 
+    def check_scan(self, required, state, **fixture):
+        """Scan one fixture without and with a PR path filter, and check the
+        advice and the warning that `state` calls for."""
+        advice = {"required": "contains required check(s) `verify`",
+                  "possible": "may contain a required check",
+                  None: "a workflow-level filter is safe"}[state]
+        warning = {"required": ["required-check-workflow-paths"],
+                   "possible": ["unverified-required-check-paths"], None: []}[state]
+        build = fixture.pop("build", expr_workflow)
+        f = only(scan({"ci.yml": build(**fixture)}, required=[required]), "unfiltered-pr-workflow")
+        self.assertIn(advice, f["recommendation"], (required, fixture))
+        if state:
+            self.assertIn("do NOT add workflow-level `paths:`", f["recommendation"])
+            self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+        report = scan({"ci.yml": build(filtered=True, **fixture)}, required=[required])
+        self.assertEqual(self.required_check_ids(report), warning, (required, fixture))
+
+    def test_leg_an_include_does_not_extend_prints_the_added_key_empty(self):
+        # `suffix` reaches only the Ubuntu leg; macOS reports `macos-latest tests`.
+        fixture = dict(name="${{ matrix.os }}${{ matrix.suffix }} tests", os=textwrap.dedent("""\
+            [ubuntu-latest, macos-latest]
+                        include:
+                          - os: ubuntu-latest
+                            suffix: -debug"""))
+        self.check_scan("macos-latest tests", "required", **fixture)
+        self.check_scan("ubuntu-latest-debug tests", "required", **fixture)
+        # No leg is Ubuntu without the suffix, or macOS with it.
+        self.check_scan("ubuntu-latest tests", "possible", **fixture)
+        self.check_scan("macos-latest-debug tests", "possible", **fixture)
+        self.check_scan("windows-latest tests", None, **fixture)
+
+    def test_expression_holding_closing_braces_in_a_string_is_unresolved(self):
+        fixture = dict(name="${{ format('{{{0}}}', matrix.os) }} tests", os="[ubuntu-latest]")
+        self.check_scan("{ubuntu-latest} tests", "possible", **fixture)
+        self.check_scan("{ubuntu-latest} build", None, **fixture)
+        self.assertEqual(oc._split_expressions("a ${{ format('}}', matrix.os) }} b ${{ x }}"),
+                         ["a ", " format('}}', matrix.os) ", " b ", " x ", ""])
+        self.assertEqual(oc._split_expressions("${{ format('it''s }}', 1) }}!"),
+                         ["", " format('it''s }}', 1) ", "!"])
+        # An expression that never closes is not read as a reference.
+        job = matrix_job("${{ matrix.os tests", {"os": ["ubuntu-latest"]})
+        self.assertEqual(oc.required_match("verify", job, ["ubuntu-latest tests"])[0], "possible")
+
+    def test_anchored_or_aliased_matrix_value_is_unresolved(self):
+        for os in ("[&linux ubuntu-latest, macos-latest]", "[*linux, macos-latest]",
+                   "&oses [ubuntu-latest, macos-latest]", "*oses"):
+            self.check_scan("ubuntu-latest tests", "possible", os=os)
+        # A quoted string that starts with the same character is a literal value.
+        self.check_scan("*nix tests", "required", os="['*nix', \"&co\"]")
+        self.check_scan("&co tests", "required", os="['*nix', \"&co\"]")
+        self.check_scan("ubuntu-latest tests", None, os="['*nix', \"&co\"]")
+        # So is an anchor or alias in the name itself.
+        self.check_scan("ubuntu-latest tests", "possible", name="*shared_name")
+        self.check_scan("ubuntu-latest tests", "possible", name="&shared_name ubuntu-latest tests")
+        self.check_scan("ubuntu-latest tests", None, name="'*shared_name'")
+
+    def test_only_a_real_matrix_leg_is_a_proven_match(self):
+        def include_only(name, filtered=False):
+            return expr_workflow(name=name, os="@", filtered=filtered).replace("os: @", (
+                "include:\n"
+                "              - {os: ubuntu-latest, arch: x64}\n"
+                "              - {os: macos-latest, arch: arm64}"))
+        fixture = dict(build=include_only, name="${{ matrix.os }}-${{ matrix.arch }} tests")
+        self.check_scan("ubuntu-latest-x64 tests", "required", **fixture)
+        self.check_scan("macos-latest-arm64 tests", "required", **fixture)
+        # A combination of values that is no leg: not the critical finding.
+        self.check_scan("ubuntu-latest-arm64 tests", "possible", **fixture)
+        self.check_scan("windows-latest-x64 tests", None, **fixture)
+
+    def test_include_extends_only_the_original_legs_it_does_not_contradict(self):
+        def names(name, matrix):
+            parts = oc._split_expressions(name)
+            return sorted(oc._leg_names(parts, oc._matrix_refs(parts), matrix_job(name, matrix)))
+        # GitHub's documented example: `color` reaches every leg, `shape` the
+        # apple legs, and the banana entries are legs of their own.
+        doc = {"fruit": ["apple", "pear"], "animal": ["cat", "dog"],
+               "include": [{"color": "green"}, {"color": "pink", "animal": "cat"},
+                           {"fruit": "apple", "shape": "circle"}, {"fruit": "banana"},
+                           {"fruit": "banana", "animal": "cat"}]}
+        self.assertEqual(
+            names("${{ matrix.fruit }}/${{ matrix.animal }}/${{ matrix.color }}/${{ matrix.shape }}", doc),
+            ["apple/cat/pink/circle", "apple/dog/green/circle", "banana///", "banana/cat//",
+             "pear/cat/pink/", "pear/dog/green/"])
+
+    def test_one_pr_without_the_name_does_not_settle_a_possible_match(self):
+        report = scan({"ci.yml": expr_workflow(os=UNRESOLVED_OS, filtered=True)}, required=self.REQUIRED)
+        rec = only(report, "unverified-required-check-paths")["recommendation"]
+        self.assertIn("confirms the match", rec)
+        self.assertIn("absence from one PR rules nothing out", rec)
+        self.assertIn("required until every name they can report is known", rec)
+
     def test_a_literal_prefix_match_is_still_a_required_check(self):
         job = matrix_job("test (${{ matrix.os }})", UNRESOLVED_OS)
         self.assertEqual(oc.required_match("unit", job, ["test (ubuntu-latest)"])[0], "required")
         self.assertIsNone(oc.required_match("unit", job, ["lint"])[0])
+        # So is the name as written, with nothing before its expression.
+        bare = matrix_job("${{ matrix.os }} tests", {"os": ["ubuntu-latest"]})
+        self.assertEqual(oc.required_match("unit", bare, ["${{ matrix.os }} tests"])[0], "required")
 
 
 class UnderFilterTests(unittest.TestCase):

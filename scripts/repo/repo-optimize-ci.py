@@ -100,10 +100,17 @@ class YamlError(Exception):
     pass
 
 
+class AnchorText(str):
+    """A plain scalar spelled with a YAML anchor (`&a value`) or as an alias
+    (`*a`). The reader resolves neither, so this is the spelling and not the
+    value GitHub sees. A quoted `'&a'` or `'*'` is an ordinary string."""
+
+
 # ---------------------------------------------------------------------------
 # Minimal block-YAML reader: block mappings/sequences, single-line flow
 # collections, quoted and plain scalars (incl. multi-line plain), block
-# scalars (| and >), comments. Anchors/aliases/tags are kept as plain strings.
+# scalars (| and >), comments. Anchors/aliases/tags are kept as plain strings
+# (an anchored or aliased scalar as an `AnchorText`, so it is not read as a value).
 # That is the subset GitHub workflow files use in practice.
 # ---------------------------------------------------------------------------
 
@@ -162,6 +169,8 @@ def _scalar(text):
         return t[1:-1].replace("''", "'")
     if t[0] in "[{":
         return _flow(t)
+    if t[0] in "&*":
+        return AnchorText(t)
     # YAML 1.2 core schema only: `on`/`yes`/`no` stay strings.
     if t in ("true", "True", "TRUE"):
         return True
@@ -316,7 +325,7 @@ class _Reader:
             if nxt is None or nxt[0] <= indent or _split_key(nxt[1]) is not None \
                     or nxt[1].startswith("- "):
                 return value
-            value = f"{value} {nxt[1]}"
+            value = type(value)(f"{value} {nxt[1]}")
             self.i += 1
 
     def block_scalar(self, indent, header_idx, header):
@@ -462,12 +471,43 @@ def job_display_name(job_id, job):
     return str(name) if name else job_id
 
 
-_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 # The one expression a job name is rendered from here: a plain `matrix.<key>`.
 _MATRIX_REF = re.compile(r"\s*matrix\.([A-Za-z_][\w-]*)\s*", re.I)
 # Rendered names tried per job name (GitHub caps a matrix at 256 jobs); past
 # it the name is left unresolved.
 MAX_RENDERED_NAMES = 256
+# Matrix combinations enumerated per job before its legs are left unread.
+MAX_MATRIX_LEGS = 4096
+
+
+def _split_expressions(name):
+    """`name` as [literal, expression, literal, ...].
+
+    An expression ends at the first `}}` outside a quoted string (`'...'`,
+    with `''` for a quote), so `${{ format('{{{0}}}', matrix.os) }}` is one
+    expression. One that never ends runs to the end of the name, and is
+    returned as `?` so that it is never read as a reference.
+    """
+    parts, i = [], 0
+    while True:
+        start = name.find("${{", i)
+        if start == -1:
+            parts.append(name[i:])
+            return parts
+        j, quoted = start + 3, False
+        while j < len(name) and (quoted or not name.startswith("}}", j)):
+            if name[j] == "'":
+                quoted = not quoted
+            j += 1
+        parts += [name[i:start], name[start + 3:j] if j < len(name) else "?"]
+        i = min(j + 2, len(name))
+
+
+def _matrix_refs(parts):
+    """The `matrix.<key>` each expression in `parts` is (lower-cased, since
+    expression property names are case-insensitive), None for any other."""
+    return [ref.group(1).lower() if ref else None
+            for ref in map(_MATRIX_REF.fullmatch, parts[1::2])]
 
 
 def _render_matrix_value(value):
@@ -478,22 +518,31 @@ def _render_matrix_value(value):
         return str(value)
     if isinstance(value, float):
         return format(value, ".15g")  # `3.10` is the number 3.1, and prints as `3.1`
+    if isinstance(value, AnchorText):
+        return None  # `&a value` / `*a`: the reader does not know the value
     if isinstance(value, str) and "${{" not in value:
         return value
     return None
 
 
+def _job_matrix(job):
+    strategy = job.get("strategy") if isinstance(job, dict) else None
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    return matrix if isinstance(matrix, dict) else None
+
+
 def _matrix_values(job, key):
-    """Every string `${{ matrix.<key> }}` can print in this job, or None when
+    """Every string `${{ matrix.<key> }}` might print in this job, or None when
     that cannot be read from the file (the matrix, the key's list or `include`
     is an expression, a value is not a scalar, the key is defined nowhere).
 
-    A superset is safe and a subset is not, so `exclude` is ignored and a leg
-    that `include` adds without the key counts as printing it empty.
+    This is a deliberate superset, used only to say a name is *possible*:
+    `exclude` is ignored, and a key that some leg may lack counts as printing
+    empty — a leg `include` adds without it, or an original leg an `include`
+    entry that defines it does not extend. `_matrix_legs` gives the real legs.
     """
-    strategy = job.get("strategy") if isinstance(job, dict) else None
-    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
-    if not isinstance(matrix, dict):
+    matrix = _job_matrix(job)
+    if matrix is None:
         return None
     include = matrix.get("include")
     if include is None:
@@ -513,22 +562,94 @@ def _matrix_values(job, key):
         if not isinstance(own[0], list) or not own[0]:
             return None
         values += [_render_matrix_value(v) for v in own[0]]
+    else:
+        values.append("")  # an original leg that no `include` entry gives the key
     for hit in added:
         values.append(_render_matrix_value(hit[0]) if hit else "")
     return None if None in values else sorted(set(values))
 
 
-def _name_patterns(name, job):
-    """Regexes for every name `name` can render to, and whether they are exact.
+def _matrix_legs(job):
+    """The legs GitHub runs for this job's matrix, each as {lower-cased key:
+    printed value}, or None when they cannot be read from the file (`include`
+    or `exclude` is not all literal scalars, or the matrix is too large to
+    enumerate). A value that cannot be read is None in its legs.
+
+    The original legs are the product of the matrix's own keys, less every leg
+    an `exclude` entry matches. Each `include` entry then extends every
+    original leg it does not contradict on an original key, and becomes a leg
+    of its own when it extends none.
+    """
+    matrix = _job_matrix(job)
+    if matrix is None:
+        return None
+    base, extra = {}, {"include": [], "exclude": []}
+    for key, value in matrix.items():
+        if key in extra:
+            if value is None:
+                continue
+            if not isinstance(value, list) or not all(isinstance(e, dict) for e in value):
+                return None
+            for entry in value:
+                leg = {str(k).lower(): _render_matrix_value(v) for k, v in entry.items()}
+                if None in leg.values() or len(leg) != len(entry):
+                    return None
+                extra[key].append(leg)
+            continue
+        if str(key).lower() in base:
+            return None
+        # A key whose list cannot be read still multiplies the legs: one
+        # unread value stands for however many it has.
+        base[str(key).lower()] = ([_render_matrix_value(v) for v in value]
+                                  if isinstance(value, list) and value else [None])
+    unread = {k for k, values in base.items() if None in values}
+    if any(unread & set(entry) for entries in extra.values() for entry in entries):
+        return None  # whether the entry matches a leg depends on a value not read
+    if math.prod(len(v) for v in base.values()) > MAX_MATRIX_LEGS:
+        return None
+    legs = [dict(zip(base, combo)) for combo in itertools.product(*base.values())] if base else []
+    legs = [leg for leg in legs
+            if not any(e and all(leg.get(k) == v for k, v in e.items()) for e in extra["exclude"])]
+    originals = [dict(leg) for leg in legs]
+    alone = []
+    for entry in extra["include"]:
+        extended = False
+        for leg, original in zip(legs, originals):
+            if all(original[k] == v for k, v in entry.items() if k in original):
+                leg.update(entry)
+                extended = True
+        if not extended:
+            alone.append(dict(entry))
+    return legs + alone
+
+
+def _leg_names(parts, keys, job):
+    """Names the job's real matrix legs are known to report, or None when none
+    can be known: an expression is not a plain `matrix.<key>`, or the legs
+    cannot be read. A key a leg lacks prints empty there, and a leg with a
+    value that could not be read contributes no name."""
+    if None in keys:
+        return None
+    legs = _matrix_legs(job)
+    if legs is None:
+        return None
+    names = set()
+    for leg in legs:
+        text = list(parts)
+        text[1::2] = [leg.get(k, "") for k in keys]
+        if None not in text:
+            names.add("".join(text))
+    return names if len(names) <= MAX_RENDERED_NAMES else None
+
+
+def _name_patterns(parts, keys, job):
+    """Regexes for every name the split job name `parts` might render to.
 
     A `${{ matrix.<key> }}` whose values are literals in the job's matrix is
-    rendered once per value. Any other expression makes the result inexact —
-    the name is then unresolved, not known — and everything from the first
-    such expression to the last matches anything.
+    rendered once per value, in every combination — a superset of the real
+    legs (see `_matrix_values`). Any other expression is unresolved, and
+    everything from the first such expression to the last matches anything.
     """
-    parts = _EXPRESSION.split(name)  # literal, expression, literal, ...
-    keys = [ref.group(1).lower() if ref else None
-            for ref in map(_MATRIX_REF.fullmatch, parts[1::2])]
     values = {k: _matrix_values(job, k) for k in set(keys) if k}
     values = {k: v for k, v in values.items() if v is not None}
     if math.prod(len(v) for v in values.values()) > MAX_RENDERED_NAMES:
@@ -545,7 +666,7 @@ def _name_patterns(name, job):
                             + re.escape("".join(text[gaps[-1] + 1:])))
         else:
             patterns.append(re.escape("".join(text)))
-    return patterns, all(k in values for k in keys)
+    return patterns
 
 
 def _context_fits(ctx, name_pattern):
@@ -562,25 +683,41 @@ def required_match(job_id, job, required):
     """How this job's check-runs relate to the required contexts, as
     (state, contexts that matched):
 
-    "required"  a context is a name the job reports;
-    "possible"  the job's name holds an expression that cannot be resolved
-                from the workflow file, and a context fits around the rest;
+    "required"  a context is a name the job reports: a literal name, or one a
+                real leg of its matrix renders;
+    "possible"  a context fits the job's name, but the workflow file does not
+                settle that the job reports it — the name holds an expression
+                that cannot be resolved, is spelled with a YAML anchor or
+                alias, or renders to it only for a matrix combination that is
+                not a known leg;
     None        no context can be this job — a proven nonmatch.
     """
+    names = {job_id: False}
+    own = job.get("name") if isinstance(job, dict) else None
+    if own:
+        names[str(own)] = isinstance(own, AnchorText)
     proven, possible = [], []
-    for name in sorted({job_id, job_display_name(job_id, job)}):
-        if "${{" in name:
-            patterns, exact = _name_patterns(name, job)
+    for name, unread in sorted(names.items()):
+        if unread:
+            # `name: *shared` / `name: &shared ...`: not the text GitHub sees.
+            real, patterns, prefix = None, [".*"], ""
+        elif "${{" in name:
+            parts = _split_expressions(name)
+            keys = _matrix_refs(parts)
+            # The name as written stays a name the job reports, as it was
+            # before #1425: a leg skipped before its matrix expands reports it.
+            real = {name} | (_leg_names(parts, keys, job) or set())
+            patterns = _name_patterns(parts, keys, job)
             # The literal text before the first expression is enough for a
             # match (`test (${{ matrix.os }})` against `test (ubuntu)`).
             prefix = name.split("${{", 1)[0].rstrip(" (")
         else:
-            patterns, exact, prefix = [re.escape(name)], True, ""
+            real, patterns, prefix = {name}, [], ""
         for ctx in required:
-            fits = any(_context_fits(ctx, p) for p in patterns)
-            if (fits and exact) or (prefix and ctx.startswith(prefix)):
+            if any(_context_fits(ctx, re.escape(n)) for n in real or ()) \
+                    or (prefix and ctx.startswith(prefix)):
                 proven.append(ctx)
-            elif fits:
+            elif any(_context_fits(ctx, p) for p in patterns):
                 possible.append(ctx)
     for state, contexts in (("required", proven), ("possible", possible)):
         if contexts:
@@ -709,7 +846,7 @@ def _unresolved_names(wf, possible):
     shown = ", ".join(f"`{c}`" for c in contexts[:3])
     if len(contexts) > 3:
         shown += f" (+{len(contexts) - 3} more)"
-    return (f"job(s) {jobs} have a name that cannot be resolved from the workflow file and "
+    return (f"job(s) {jobs} have a name that the workflow file does not settle and "
             f"could report as required check(s) {shown}")
 
 
@@ -735,8 +872,10 @@ def _path_findings(wf, root_files, required, required_known):
         why, verify = [], []
         if maybe_jobs:
             why.append(_unresolved_names(wf, maybe_jobs))
-            verify.append("Check whether a name those job(s) report on a recent PR "
-                          "(`gh pr checks <PR>`) is a required check.")
+            verify.append("A required check among the names those job(s) report on a PR "
+                          "(`gh pr checks <PR>`) confirms the match. Its absence from one PR "
+                          "rules nothing out, since the name can differ from run to run: treat "
+                          "the job(s) as required until every name they can report is known.")
         if not required_known:
             why.append("required checks could not be (fully) read")
             verify.append("Verify in the branch protection / ruleset settings that no job in "
