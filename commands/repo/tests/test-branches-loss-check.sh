@@ -139,7 +139,8 @@ pr_merged_lookup() {  # <branch> <tip>
 # exit 1, the error body on stdout and the one-line diagnostic on stderr, as gh
 # prints them | other_422 -> a 422 that says something else | other_sha -> the
 # missing-commit diagnostic naming some other commit | blank / malformed -> exit
-# 0 with output that is not a count line | fail -> any other non-zero exit (gh
+# 0 with output that is not a count line | incomplete -> positive count with
+# missing PR metadata | fail -> any other non-zero exit (gh
 # missing / unauthenticated / rate-limited / offline).
 # merged_warning / none_warning -> the corresponding successful answer with
 # a diagnostic on stderr, as with GH_DEBUG=api.
@@ -158,6 +159,10 @@ commit_pulls_lookup() {  # <sha>
         other_sha) commit_pulls_missing "$COMMIT_LOOKUP_ABSENT_SHA" ;;
         blank)     return 0 ;;
         malformed) echo "not a count line" ;;
+        incomplete) echo "1   2026-12-21" ;;
+        missing_head) echo "1 6214  2026-08-19" ;;
+        invalid_number) echo "1 bad fix/w-improvement 2026-08-19" ;;
+        invalid_date) echo "1 6214 fix/w-improvement bad-date" ;;
         fail)      return 7 ;;
         *)         echo "0   " ;;
     esac
@@ -178,7 +183,7 @@ commit_pulls_missing() {  # <sha>
 # The tag is the branches.md step-4 report label naming the check that fired.
 classify() {
     local branch="$1" unique mt tree lookup n num date cherry
-    local n_commits tip hits hn hnum hhead hdate diagnostic
+    local n_commits tip hits hn hnum hhead hdate diagnostic positive_result
 
     # -- 5a: ancestry. ONE --not, both exclusions after it.
     if ! unique=$(git -C "$REPO" log --oneline "$branch" --not "$DEFAULT" --remotes 2>/dev/null); then
@@ -251,16 +256,17 @@ classify() {
         # 5c: commit-pulls lookup unavailable -> KEEP
         echo "KEEP|unverifiable: commit-pulls lookup failed"; return
     fi
-    read -r hn hnum hhead hdate <<<"$hits"
-    if [[ ! "$hn" =~ ^[0-9]+$ ]]; then
-        # 5c: exit 0 but not a count line — unparseable, which is not a zero
-        echo "KEEP|unverifiable: commit-pulls lookup unparseable"; return
+    # Validate the full line before splitting fields — read collapses spaces
+    # and would shift fields into the wrong positions when metadata is missing.
+    positive_result='^[1-9][0-9]* [1-9][0-9]* [^[:space:]]+ [0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    if [[ "$hits" =~ $positive_result ]]; then
+        read -r hn hnum hhead hdate <<<"$hits"
+        echo "SAFE|landed (squash), merged PR #${hnum} via ${hhead} (${hdate})"
+    elif [[ "$hits" == "0   " ]]; then
+        echo "UNSAFE|unique work: ${n_commits} commits found nowhere else"
+    else
+        echo "KEEP|unverifiable: commit-pulls lookup unparseable"  # 5c
     fi
-    if (( hn >= 1 )); then
-        echo "SAFE|landed (squash), merged PR #${hnum} via ${hhead} (${hdate})"; return
-    fi
-
-    echo "UNSAFE|unique work: ${n_commits} commits found nowhere else"
 }
 
 # loss_check <branch> -> SAFE | UNSAFE | KEEP   (verdict only)
@@ -793,6 +799,14 @@ assert_eq "malformed lookup output is tagged unverifiable" \
     "unverifiable: commit-pulls lookup unparseable" "$(loss_tag pr-6214-review)"
 assert_not_contains "unparseable answers keep the review branch out of SAFE" \
     "$(safe_to_delete_set | tr '\n' ' ')" "pr-6214-review"
+for COMMIT_LOOKUP_MODE in incomplete missing_head invalid_number invalid_date; do
+    assert_eq "$COMMIT_LOOKUP_MODE positive lookup -> KEEP" \
+        "KEEP" "$(loss_check pr-6214-review)"
+    assert_eq "$COMMIT_LOOKUP_MODE positive lookup is tagged unverifiable" \
+        "unverifiable: commit-pulls lookup unparseable" "$(loss_tag pr-6214-review)"
+    assert_not_contains "$COMMIT_LOOKUP_MODE positive lookup stays out of SAFE" \
+        "$(safe_to_delete_set | tr '\n' ' ')" "pr-6214-review"
+done
 COMMIT_LOOKUP_MODE="none"
 
 # ---------------------------------------------------------------------------
@@ -935,13 +949,14 @@ ARM_4B="$(awk '
     block { print }
 ' "$BRANCHES_MD")"
 # run_doc_arm_4b <gh-answer> <branch>: source the block in a fresh shell with
-# `gh` standing in for the real one. Every answer but `echo` is shaped like
-# what gh prints for it — stdout, stderr and exit status together, as observed
+# `gh` standing in for the real one. The answers model stdout, stderr and
+# exit status together, as observed
 # for repo#1467:
-#   echo        -> repeats its endpoint argument, and exits 0
+#   echo        -> records its endpoint on stderr and returns a zero count
 #   merged      -> one merged PR contains the commit
 #   none        -> the commit is in no merged PR
 #   merged_warning / none_warning -> successful count with a warning on stderr
+#   incomplete  -> actual published jq over a merged PR missing its number and head
 #   missing_tip -> the forge has no such commit
 #   other_422   -> a 422 that says something else
 #   other_sha   -> the missing-commit diagnostic, naming another commit
@@ -955,9 +970,11 @@ run_doc_arm_4b() (  # <gh-answer> <branch>
             local sha="${2#*/commits/}"
             sha="${sha%/pulls}"
             case "$GH_ANSWER" in
-                echo)        printf "%s %s\n" "$1" "$2" ;;
+                echo)        printf "%s %s\n" "$1" "$2" >&2
+                             printf "0   \n" ;;
                 merged)      printf "1 150 %s 2026-06-28\n" "$GH_STUB_HEAD" ;;
                 none)        printf "0   \n" ;;
+                incomplete)  printf "%s\n" "[{\"merged_at\":\"2026-12-21T00:00:00Z\"}]" | jq -r "$4" ;;
                 merged_warning) echo "gh: warning: HTTP trace" >&2
                                 printf "1 150 %s 2026-06-28\n" "$GH_STUB_HEAD" ;;
                 none_warning)   echo "gh: warning: HTTP trace" >&2
@@ -981,23 +998,24 @@ run_doc_arm_4b() (  # <gh-answer> <branch>
 )
 
 git -C "$BEHIND_REPO" tag "$PR_BRANCH" "$PR_HEAD_1442" || exit 1
-if ARM_4B_REQUEST="$(run_doc_arm_4b echo "$PR_BRANCH")"; then
+ARM_4B_STDERR="$SCRATCH/arm-4b-stderr.txt"
+if run_doc_arm_4b echo "$PR_BRANCH" >/dev/null 2>"$ARM_4B_STDERR"; then
     assert_eq "documented arm 4b requests the branch tip in a fresh shell" \
-        "api repos/{owner}/{repo}/commits/$BEHIND_TIP/pulls" "$ARM_4B_REQUEST"
+        "api repos/{owner}/{repo}/commits/$BEHIND_TIP/pulls" "$(cat "$ARM_4B_STDERR")"
 else
     no "documented arm 4b requests the branch tip in a fresh shell" "command failed"
 fi
-if ARM_4B_REQUEST="$(run_doc_arm_4b echo missing-branch 2>/dev/null)"; then
+if run_doc_arm_4b echo missing-branch >/dev/null 2>"$ARM_4B_STDERR"; then
     no "documented arm 4b stops before calling gh when the branch is missing" "command succeeded"
 else
-    assert_eq "documented arm 4b stops before calling gh when the branch is missing" "" "$ARM_4B_REQUEST"
+    assert_not_contains "documented arm 4b stops before calling gh when the branch is missing" \
+        "$(cat "$ARM_4B_STDERR")" "api repos/{owner}/{repo}/commits/"
 fi
 
 # The same block over the answers the forge gives (repo#1467). The two
 # successful ones pass through as the count line the report reads. The
 # missing-commit answer carries the SHA from the request, so it matches only
 # when the diagnostic names the tip the block itself resolved.
-ARM_4B_STDERR="$SCRATCH/arm-4b-stderr.txt"
 rc=0; ARM_4B_OUT="$(run_doc_arm_4b merged "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
 assert_eq "documented arm 4b: a merged PR prints its number, head and date" \
     "1 150 $PR_BRANCH 2026-06-28" "$ARM_4B_OUT"
@@ -1023,6 +1041,17 @@ assert_eq "documented arm 4b: a tip the forge never received prints the same zer
 assert_eq "documented arm 4b: the missing-commit answer exits 0, it is not a failure" "0" "$rc"
 assert_eq "documented arm 4b: the missing-commit answer leaves nothing on stderr" \
     "" "$(cat "$ARM_4B_STDERR")"
+if command -v jq >/dev/null 2>&1; then
+    rc=0; ARM_4B_OUT="$(run_doc_arm_4b incomplete "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+    assert_eq "documented arm 4b: incomplete merged PR prints no count line" "" "$ARM_4B_OUT"
+    if [[ "$rc" -ne 0 ]]; then
+        ok "documented arm 4b: incomplete merged PR exits non-zero"
+    else
+        no "documented arm 4b: incomplete merged PR exits non-zero" "exit 0"
+    fi
+else
+    skip "documented arm 4b: incomplete merged PR fixture" "jq not installed"
+fi
 for answer in other_422 other_sha not_found offline; do
     rc=0; ARM_4B_OUT="$(run_doc_arm_4b "$answer" "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
     assert_eq "documented arm 4b: $answer prints no count line" "" "$ARM_4B_OUT"

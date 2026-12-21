@@ -332,16 +332,26 @@ line — the count line, or nothing when the lookup could not answer:
     cat "$diagnostic" >&2
     exit 1
   fi
+  positive_result='^[1-9][0-9]* [1-9][0-9]* [^[:space:]]+ [0-9]{4}-[0-9]{2}-[0-9]{2}$'
+  if [[ "$answer" != "0   " && ! "$answer" =~ $positive_result ]]; then
+    printf '%s\n' 'Unparseable commit-pulls lookup result' >&2
+    exit 1
+  fi
   printf '%s\n' "$answer"
 )
 ```
 
-A leading count `>= 1` means the branch's tip commit is contained in a merged
-PR — safe to delete — and the same line carries the PR number, the head branch
-that PR was actually opened from (`.head.ref`, not the review branch's own
-name), and the merge date. The report tag is deliberately distinct from arm
-4's — it adds `via <head-ref>` — so the operator can see the branch name never
-matched: `landed (squash), merged PR #N via <head-ref> (<date>)`.
+The block accepts the zero-match line or a complete positive result with a
+positive count, a positive PR number, a nonempty head ref without whitespace,
+and a merge date in `YYYY-MM-DD` form. Validate the entire line before reading
+its fields: shell word splitting can shift the date into the PR-number field
+when metadata is missing. Incomplete or malformed output goes to 5c.
+
+A validated positive result means the branch's tip commit is contained in a
+merged PR and can be safely deleted. The report names the PR number, the head
+branch it was actually opened from (`.head.ref`), and the merge date. The
+`via <head-ref>` field identifies containment through the commit lookup:
+`landed (squash), merged PR #N via <head-ref> (<date>)`.
 
 A branch arm 4 turned away for its head is settled here too. A tip *behind* the
 head its PR merged at is one of that PR's commits, so it clears, and
