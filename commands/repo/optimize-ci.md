@@ -180,6 +180,18 @@ Check each finding against the repo before it goes in the report:
   a required check; say what you compared. A name with literal text before
   its first expression still matches on that prefix alone — confirm those by
   eye as well.
+- **Unreadable triggers.** The helper cannot resolve a YAML anchor, alias or
+  tag in `on:` — `pull_request: &p {paths-ignore: [...]}`, `on: &o
+  {pull_request: {...}}`, or an alias standing for either — so it cannot see
+  whether a workflow-level PR filter is there. Such a workflow gets
+  `unverified-required-check-paths` saying the trigger configuration could not
+  be read; the scan reports no `unfiltered-pr-workflow` for it and never calls
+  a workflow-level filter safe for it. Settle this one from the file, not from
+  `gh pr checks` (a PR cannot show a filter that did not run): read the `on:`
+  block yourself, and if a PR trigger carries a `paths:`/`paths-ignore:` filter
+  and a job is a required check, report the critical case. A workflow the
+  helper cannot parse at all (`unparseable-workflow`, as with an anchor on its
+  own line before the filter's block) asks for the same check by hand.
 
 ## 3. Choose the fix shape
 
