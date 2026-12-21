@@ -66,6 +66,28 @@ depth 2, and the two-levels-deeper `.claude/skills/*/` at depth 4) and any
 future tool that follows the same shallow layout, without needing a doc edit
 when one is added.
 
+**Linked Repo Skills.** From the consumer root, check its linked receipt before
+copy or dev discovery. Read the active version from the recorded channel on
+each run. The receipt's `min_version` is the consumer's compatibility floor.
+
+```bash
+receipt=.repo/install-metadata.json
+if jq -e '.mode == "linked"' "$receipt" >/dev/null 2>&1; then
+  channel=$(jq -r '.channel' "$receipt")
+  minimum=$(jq -r '.min_version // "unspecified"' "$receipt")
+  version_file=$(jq -er '.link_root + "/repo/" + .channel + "/VERSION"' "$receipt")
+  if ! active=$(cat "$version_file" 2>/dev/null) || [ -z "$active" ]; then
+    active="unavailable ($version_file)"
+  fi
+  printf '| repo-skills | %s | — | linked (channel %s, consumer minimum %s) — update on the channel host |\n' \
+    "$active" "$channel" "$minimum"
+fi
+```
+
+If the probe emits a row, include it once in step 3 and continue discovery
+with the other tools. This completes the Repo Skills check even when the
+channel is unavailable. A linked receipt has no source clone or sidecar.
+
 **Deduplicate `.agents/skills/<tool>/` mirrors — one install, one row.** The
 sweep also returns `.agents/skills/<tool>/install-metadata.json` wherever a
 dual-surface install (Repo Skills, squad) mirrors its receipt into `.agents/`.
@@ -251,7 +273,7 @@ A non-zero count is reported in step 3 as the *source clone* being behind
 (fixed with a plain `git -C <source> pull` on that clone) — never as the
 *install* being STALE, and never as grounds to offer step 4's update flow.
 
-For every non-dev tool, prefer the local source clone recorded in the
+For each remaining non-dev tool, prefer the local source clone recorded in the
 metadata:
 
 ```bash
@@ -394,7 +416,7 @@ TOOL PACKAGES
 | some-tool   | 1.2.0 (Jun 30)   | ?       | sidecar missing — re-run installer? |
 ```
 
-**A non-dev tool gets one of four statuses, not two.** Version equality by
+**For tools compared against a source in step 2**, version equality by
 itself is not "current" — resolve the status from *all three* numbers step 2
 recorded, in this precedence order:
 
@@ -491,6 +513,10 @@ Where a changelog exists in the source repo, summarize what changed between
 the installed and latest versions for non-dev tools.
 
 ### 4. Update (with confirmation)
+
+Linked Repo Skills rows are report-only in the consumer. Direct updates or
+repairs to the host that owns the channel. To select an already hosted release
+there, use `install.sh --host --root <link_root> --activate <version> --channel <channel>`.
 
 **Never offer a dev-mode tool (step 1/3) an update here — not even when its
 source clone reports behind in step 3.** There is nothing to update: the
