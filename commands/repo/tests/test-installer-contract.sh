@@ -74,6 +74,47 @@ tree_fingerprint() {
       done )
 }
 
+# target_files <dir> — every regular file and symlink under <dir> outside its
+# .git/, one relative path per line, sorted. The filesystem half of C4's
+# preview-parity check: what `install.sh -y` really created. The `./` find
+# prints for each starting-point-relative path is stripped so the lines
+# compare directly with the preview's target-relative paths.
+target_files() {
+    ( cd "$1" && find . -path ./.git -prune -o \( -type f -o -type l \) -print \
+        | sed 's|^\./||' | LC_ALL=C sort )
+}
+
+# set_diff <lines-a> <lines-b> — the lines of A that B lacks, blank lines
+# dropped, sorted. Lets a failed set comparison name the paths found on one
+# side only.
+set_diff() {
+    comm -23 <(printf '%s\n' "$1" | grep -v '^$' | LC_ALL=C sort -u) \
+             <(printf '%s\n' "$2" | grep -v '^$' | LC_ALL=C sort -u)
+}
+
+# preview_planned_paths <dry-run output> <target> — the target-relative paths
+# named in the `Would write:` section of an install.sh --dry-run listing. An
+# entry there is `<target>/<path>` optionally followed by a space and an
+# annotation, so the path is everything before the first blank. An indented
+# line that is pure annotation (`(…)`) names no path; the first line that is
+# not indented ends the section, so the `Would remove` and pin listings that
+# follow it are never read as writes. Sorted and de-duplicated, because
+# `.claude/settings.json` is listed once per hook merge.
+preview_planned_paths() {
+    local line rest in_list=false
+    while IFS= read -r line; do
+        if [[ "$in_list" != true ]]; then
+            [[ "$line" == "Would write:"* ]] && in_list=true
+            continue
+        fi
+        [[ "$line" == [[:space:]]* ]] || break
+        rest="${line#"${line%%[![:space:]]*}"}"
+        [[ "$rest" == "$2/"* ]] || continue
+        rest="${rest#"$2"/}"
+        printf '%s\n' "${rest%% *}"
+    done <<<"$1" | LC_ALL=C sort -u
+}
+
 new_target() { mkdir -p "$1"; git_fixture_init "$1"; }
 
 echo "INSTALLER-CONTRACT.md conformance suite"
@@ -114,12 +155,86 @@ echo ""
 echo "-- C4: --dry-run changes nothing and exits 0 --"
 # Checked before C3 because it must run against a still-uninstalled target.
 C4_BEFORE="$(tree_fingerprint "$C2_T")"
-HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --dry-run "$C2_T" >/dev/null 2>&1
+C4_PREVIEW="$( HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --dry-run "$C2_T" 2>&1 )"
 C4_RC=$?
 C4_AFTER="$(tree_fingerprint "$C2_T")"
 assert_eq "install.sh --dry-run exits 0" "0" "$C4_RC"
 assert_eq "install.sh --dry-run leaves the target byte-identical" "$C4_BEFORE" "$C4_AFTER"
-[[ "$C4_RC" -eq 0 && "$C4_BEFORE" == "$C4_AFTER" ]] && C4=yes
+
+# C4 also requires the preview to LIST the planned writes, and the contract's
+# table claims this repo enumerates them "from the same constants the real run
+# uses" (repo#1305). Check that against the filesystem rather than by trusting
+# the listing: apply the install to the very target that was previewed and
+# require the two path sets to be equal. A destination the real run writes but
+# the preview never names (the references/ guides were exactly that) is
+# reported as "written but not previewed"; a preview entry naming a path the
+# install does not create is reported as "previewed but not written". Only
+# files this run creates are compared: the fixture was uninstalled, so
+# everything it holds afterwards came from `install.sh -y`.
+C4_BASELINE="$(target_files "$C2_T")"
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y "$C2_T" >/dev/null 2>&1 </dev/null
+C4_APPLY_RC=$?
+assert_eq "install.sh -y exits 0 on the previewed target" "0" "$C4_APPLY_RC"
+C4_PLANNED="$(preview_planned_paths "$C4_PREVIEW" "$C2_T")"
+C4_WRITTEN="$(set_diff "$(target_files "$C2_T")" "$C4_BASELINE")"
+C4_MISSING="$(set_diff "$C4_WRITTEN" "$C4_PLANNED")"
+C4_EXTRA="$(set_diff "$C4_PLANNED" "$C4_WRITTEN")"
+assert_matches "the preview's Would write listing was found and parsed" "$C4_PLANNED" '\.claude/skills/repo/SKILL\.md$'
+if [[ -z "$C4_MISSING" ]]; then
+    ok "the --dry-run preview lists every file install.sh -y creates"
+else
+    no "the --dry-run preview lists every file install.sh -y creates" \
+        "written but not previewed (target-relative):"$'\n'"$C4_MISSING"
+fi
+if [[ -z "$C4_EXTRA" ]]; then
+    ok "every path the --dry-run preview lists is created by install.sh -y"
+else
+    no "every path the --dry-run preview lists is created by install.sh -y" \
+        "previewed but not written (target-relative):"$'\n'"$C4_EXTRA"
+fi
+
+# The shared reference guides are part of both sets — the omission this
+# comparison exists for — and a fresh copy install delivers exactly the
+# shipped set, byte for byte.
+REF_NAMES=()
+for _ref in "$REPO_ROOT"/skills/repo/references/*.md; do REF_NAMES+=("${_ref##*/}"); done
+if [[ ${#REF_NAMES[@]} -gt 0 ]]; then
+    ok "the source ships at least one reference guide (fixture precondition)"
+else
+    no "the source ships at least one reference guide (fixture precondition)"
+fi
+C4_REF_UNLISTED=""
+for _ref_name in "${REF_NAMES[@]}"; do
+    grep -qxF ".claude/skills/repo/references/$_ref_name" <<<"$C4_PLANNED" || C4_REF_UNLISTED+="$_ref_name"$'\n'
+done
+if [[ -z "$C4_REF_UNLISTED" ]]; then
+    ok "the --dry-run preview lists every shipped reference guide"
+else
+    no "the --dry-run preview lists every shipped reference guide" "${C4_REF_UNLISTED%$'\n'}"
+fi
+C4_REF_DIR="$C2_T/.claude/skills/repo/references"
+C4_REF_LISTING="$(ls -1A "$C4_REF_DIR" 2>/dev/null)"
+C4_REF_ABSENT="$(set_diff "$(printf '%s\n' "${REF_NAMES[@]}")" "$C4_REF_LISTING")"
+C4_REF_FOREIGN="$(set_diff "$C4_REF_LISTING" "$(printf '%s\n' "${REF_NAMES[@]}")")"
+if [[ -z "$C4_REF_ABSENT" && -z "$C4_REF_FOREIGN" ]]; then
+    ok "a fresh install creates exactly the shipped reference guides under .claude/skills/repo/references/"
+else
+    no "a fresh install creates exactly the shipped reference guides under .claude/skills/repo/references/" \
+        "shipped but not installed:"$'\n'"$C4_REF_ABSENT"$'\n'"installed but not shipped:"$'\n'"$C4_REF_FOREIGN"
+fi
+# Byte for byte against the SOURCE, so an installer that truncated a guide or
+# shipped a stale copy fails here. The shipped guides carry no template tokens,
+# so the rendered copy equals the source for any target identity.
+C4_REF_DIFFERS=""
+for _ref_name in "${REF_NAMES[@]}"; do
+    cmp -s "$REPO_ROOT/skills/repo/references/$_ref_name" "$C4_REF_DIR/$_ref_name" || C4_REF_DIFFERS+="$_ref_name"$'\n'
+done
+if [[ -z "$C4_REF_DIFFERS" ]]; then
+    ok "each installed reference guide is byte-identical to its shipped source"
+else
+    no "each installed reference guide is byte-identical to its shipped source" "${C4_REF_DIFFERS%$'\n'}"
+fi
+[[ "$C4_RC" -eq 0 && "$C4_BEFORE" == "$C4_AFTER" && -z "$C4_MISSING" && -z "$C4_EXTRA" ]] && C4=yes
 
 # ---------------------------------------------------------------------------
 echo ""

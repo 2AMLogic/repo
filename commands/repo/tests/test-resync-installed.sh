@@ -41,8 +41,15 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 # lib/git-fixture.sh.
 source "$(dirname "${BASH_SOURCE[0]}")/lib/git-fixture.sh"
 git_fixture_scrub_env
-# assert_file is specific to this suite (not part of the shared set).
+# assert_file and listing_diff are specific to this suite (not part of the
+# shared set).
 assert_file() { if [[ -f "$2" ]]; then ok "$1"; else no "$1" "no such file: $2"; fi; }
+# listing_diff <names-a> <names-b> — the names A holds that B lacks, blank
+# lines dropped, sorted: the one-sided remainder of a failed set comparison.
+listing_diff() {
+    comm -23 <(printf '%s\n' "$1" | grep -v '^$' | LC_ALL=C sort -u) \
+             <(printf '%s\n' "$2" | grep -v '^$' | LC_ALL=C sort -u)
+}
 
 if [[ ! -f "$RESYNC_SRC" ]]; then
     echo "FATAL: resync-installed.sh not found at $RESYNC_SRC" >&2
@@ -219,6 +226,70 @@ assert_not_contains "the second apply syncs nothing" "$RS_OUT" "synced    ."
 
 run_resync "$TGT" --dry-run
 assert_eq "dry-run after apply exits 0 (in sync)" "0" "$RS_RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- a deleted or edited reference guide is restored on both surfaces (repo#1305) --"
+# skills/repo/references/*.md ships to the Claude and the Codex surface, and
+# command bodies point at those paths, so a consumer that lost a guide or
+# edited one must get the shipped file back. Compared against the SOURCE, not
+# against a second install: a plan that omitted the directory would leave the
+# drifted files exactly as they are, and only a content comparison notices.
+RFTGT="$SCRATCH/tgt-references"
+new_target "$RFTGT"
+do_install "$SRC" "$RFTGT"
+REF_NAMES=()
+for _ref in "$REPO_ROOT"/skills/repo/references/*.md; do REF_NAMES+=("${_ref##*/}"); done
+if [[ ${#REF_NAMES[@]} -ge 2 ]]; then
+    ok "the source ships at least two reference guides (fixture precondition)"
+else
+    no "the source ships at least two reference guides (fixture precondition)"
+fi
+REF_MISSING="${REF_NAMES[0]:-}"
+REF_MODIFIED="${REF_NAMES[1]:-}"
+for _rf_rel in .claude/skills/repo/references .agents/skills/repo/references; do
+    printf '\nlocal drift\n' >>"$RFTGT/$_rf_rel/$REF_MODIFIED"
+    rm -f "$RFTGT/$_rf_rel/$REF_MISSING"
+done
+run_resync "$RFTGT" --dry-run
+assert_eq "dry-run with a deleted and an edited guide exits 2" "2" "$RS_RC"
+assert_contains "dry-run names the deleted guide as an addition" \
+    "$RS_OUT" "would add .claude/skills/repo/references/$REF_MISSING"
+assert_contains "dry-run names the edited guide as a sync" \
+    "$RS_OUT" "would sync .claude/skills/repo/references/$REF_MODIFIED"
+assert_contains "dry-run names the deleted Codex-side guide as an addition" \
+    "$RS_OUT" "would add .agents/skills/repo/references/$REF_MISSING"
+assert_contains "dry-run names the edited Codex-side guide as a sync" \
+    "$RS_OUT" "would sync .agents/skills/repo/references/$REF_MODIFIED"
+run_resync "$RFTGT"
+assert_eq "apply with a deleted and an edited guide exits 0" "0" "$RS_RC"
+# Both directories hold exactly the shipped set again, each file with the
+# shipped bytes; an assertion that fails names the guides still missing, not
+# shipped, or differing from the source.
+for _rf_rel in .claude/skills/repo/references .agents/skills/repo/references; do
+    _rf_listing="$(ls -1A "$RFTGT/$_rf_rel" 2>/dev/null)"
+    _rf_absent="$(listing_diff "$(printf '%s\n' "${REF_NAMES[@]}")" "$_rf_listing")"
+    _rf_extra="$(listing_diff "$_rf_listing" "$(printf '%s\n' "${REF_NAMES[@]}")")"
+    if [[ -z "$_rf_absent" && -z "$_rf_extra" ]]; then
+        ok "resync restores exactly the shipped guide set under $_rf_rel"
+    else
+        no "resync restores exactly the shipped guide set under $_rf_rel" \
+            "still missing:"$'\n'"$_rf_absent"$'\n'"not shipped:"$'\n'"$_rf_extra"
+    fi
+    _rf_differs=""
+    for _ref_name in "${REF_NAMES[@]}"; do
+        cmp -s "$REPO_ROOT/skills/repo/references/$_ref_name" "$RFTGT/$_rf_rel/$_ref_name" \
+            || _rf_differs+="$_ref_name"$'\n'
+    done
+    if [[ -z "$_rf_differs" ]]; then
+        ok "every guide under $_rf_rel is byte-identical to its shipped source after resync"
+    else
+        no "every guide under $_rf_rel is byte-identical to its shipped source after resync" \
+            "${_rf_differs%$'\n'}"
+    fi
+done
+run_resync "$RFTGT" --dry-run
+assert_eq "dry-run after the repair is in sync" "0" "$RS_RC"
 
 # ---------------------------------------------------------------------------
 echo ""

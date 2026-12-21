@@ -282,7 +282,7 @@ OUT4="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T4" 2>&1)"; RC4=$?
 assert_eq       "--dry-run exits 0" "0" "$RC4"
 assert_contains "--dry-run names the SKILL.md destination"  "$OUT4" "$T4/$CODEX_REL/SKILL.md"
 assert_contains "--dry-run names the metadata destination"  "$OUT4" "$T4/$CODEX_REL/install-metadata.json"
-assert_contains "--dry-run names a per-command destination"  "$OUT4" "$T4/.agents/skills/repo-<verb>/SKILL.md"
+assert_contains "--dry-run names a per-command destination"  "$OUT4" "$T4/.agents/skills/repo-tidy/SKILL.md"
 assert_eq       "--dry-run leaves the target byte-identical" "$FP4" "$(fingerprint "$T4")"
 assert_absent   "--dry-run creates no .agents directory"     "$T4/.agents"
 
@@ -495,6 +495,14 @@ T15="$(new_target percmd-foreign)"
 mkdir -p "$T15/.agents/skills/repo-decide" "$T15/.agents/skills/foo"
 printf '%s\n' 'mine' > "$T15/.agents/skills/repo-decide/SKILL.md"
 printf '%s\n' 'foo' > "$T15/.agents/skills/foo/SKILL.md"
+# The preview names that skip rather than promising the write (repo#1305).
+T15_DRY="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T15" 2>&1)"
+assert_contains "dry-run reports the unmarked repo-decide/ as skipped" "$T15_DRY" \
+    "(skipped — .agents/skills/repo-decide/SKILL.md exists and is not managed by Repo Skills)"
+assert_not_contains "dry-run does not promise to write the unmarked repo-decide/" \
+    "$T15_DRY" "$T15/.agents/skills/repo-decide/SKILL.md"
+assert_contains "dry-run still names a managed per-command destination" \
+    "$T15_DRY" "$T15/.agents/skills/repo-tidy/SKILL.md"
 install_into "$T15" >/dev/null
 assert_eq "install does not overwrite an unmarked repo-decide/" "mine" "$(cat "$T15/.agents/skills/repo-decide/SKILL.md")"
 bash "$T15/.claude/skills/repo/scripts/resync-installed.sh" --target "$T15" >/dev/null 2>&1
