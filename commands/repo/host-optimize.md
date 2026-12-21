@@ -79,6 +79,28 @@ Run each check and assign a severity consistent with [[audit]]'s scheme —
 not yet harmful), **info** (nice to fix). Report all findings in one table;
 never mutate anything in this phase.
 
+From the primary checkout root, define this Bash helper for the size audit and
+backup and indexing exclusions. It visits existing build directories in the
+flat Loom layout, this repo's namespace, and its configured root.
+
+```bash
+each_build_dir() {
+  local loom="$PWD/.loom/worktrees" configured dir
+  local dirs=("$PWD/target" "$loom"/*/target "$loom/${PWD##*/}"/*/target
+              "$HOME"/.gemini/antigravity-cli/worktrees/*/target)
+  if [[ -f .loom/scripts/lib/worktree-root.sh ]]; then
+    configured=$(source .loom/scripts/lib/worktree-root.sh && loom_worktree_root "$PWD") || return 1
+    if [[ -d "$configured" && ! "$configured" -ef "$loom" && ! "$configured" -ef "$loom/${PWD##*/}" ]]; then
+      dirs+=("$configured"/*/target)
+    fi
+  fi
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" && ! -L "$dir" ]] || continue
+    "$@" "$dir"
+  done
+}
+```
+
 #### 2.1 syspolicyd health — macOS only
 
 The feedback loop that caused the incident. Each freshly built, ad-hoc-signed
@@ -130,18 +152,14 @@ Backup and indexing agents love churning build dirs (Backblaze ran a
 ls /Library/Backblaze.bzpkg 2>/dev/null && echo 'backblaze present'
 pgrep -l bztransmit 2>/dev/null || true
 # Time Machine exclusions already covering build dirs?
-for dir in ./target .loom/worktrees/*/target "$HOME"/.gemini/antigravity-cli/worktrees/*/target; do
-  [ -d "$dir" ] || continue
-  tmutil isexcluded "$dir" || printf 'Time Machine status unknown for %s\n' "$dir" >&2
-done
+tm_status() { tmutil isexcluded "${1}" || printf 'Time Machine status unknown for %s\n' "${1}" >&2; }
+each_build_dir tm_status
 # Spotlight indexing status for this volume
 mdutil -s . 2>/dev/null || true
 ```
 
 - **warn**: a backup/indexing agent is present and the probe reported a build
-  dir as `[Included]` (the repo's `target/`, `.loom/worktrees/*/target`,
-  `~/.gemini/antigravity-cli/worktrees/*/target`) — it will be re-walked. A
-  failed probe is reported as unknown, never as excluded.
+  dir as `[Included]` — it will be re-walked. Report failed probes as unknown.
 - **info**: agents present but build dirs already excluded.
 
 #### 2.4 sudo posture — portable
@@ -173,8 +191,7 @@ answering:
 
 ```bash
 # target/ sizes across the current repo and every Loom / Antigravity CLI worktree
-du -sh target 2>/dev/null || true
-for wt in .loom/worktrees/*/ "$HOME"/.gemini/antigravity-cli/worktrees/*/; do du -sh "$wt/target" 2>/dev/null || true; done
+each_build_dir du -sh
 # Dead Loom worktrees whose branch/issue is gone but whose target/ lingers
 git worktree list --porcelain
 
@@ -194,7 +211,7 @@ done
 echo "cross-repo target/ total: $((TOTAL_BYTES / 1024 / 1024)) MiB"
 ```
 
-- **warn**: multi-GB of `target/` under `.loom/worktrees/` belonging to worktrees
+- **warn**: multi-GB of `target/` under the Loom roots belonging to worktrees
   git no longer lists (dead artifacts), multi-GB under
   `~/.gemini/antigravity-cli/worktrees/`, a very large main `target/`, or a
   cross-repo total in the tens-of-GB range even when no single repo's figure
@@ -282,7 +299,7 @@ then list what the apply phase *will* do per tier before doing it.
 
 ### Will apply now (safe / default-on)
 - Remove target/ of 4 dead loom worktrees (frees ~9.7 GB); list Antigravity CLI worktree build trees for the operator
-- tmutil addexclusion ./target, .loom/worktrees/*/target, and ~/.gemini/antigravity-cli/worktrees/*/target
+- tmutil addexclusion for each included build directory reported by the audit
 - Spotlight: drop .metadata_never_index into those dirs
 - Print Backblaze exclusion instructions (manual — GUI-gated)
 
@@ -345,24 +362,17 @@ must be idempotent — re-running skips anything already done.
   applies — never touch a live worktree's tree). Re-report bytes freed.
   Antigravity CLI worktree build trees are report-only (2.5): list them, never
   `rm -rf` under that shared root.
-- **Time Machine exclusion** (macOS): `tmutil addexclusion` for `./target` and
-  each `.loom/worktrees/*/target`, and each Antigravity CLI worktree build dir
-  (`~/.gemini/antigravity-cli/worktrees/*/target`). `tmutil isexcluded` first,
-  so a second run is a
-  no-op.
-- **Spotlight exclusion** (macOS): drop a `.metadata_never_index` marker into
-  `target/`, the `.loom/worktrees/` build dirs, and the Antigravity CLI worktree
-  build dirs (idempotent — skip if present); mention
+- **Time Machine exclusion** (macOS): run `tmutil addexclusion` only for
+  directories that `each_build_dir tm_status` reported as `[Included]`.
+- **Spotlight exclusion** (macOS): for each build directory reported by
+  `each_build_dir`, add a `.metadata_never_index` marker if absent; mention
   `mdutil -i off <volume>` as the volume-wide alternative for a dedicated box.
 - **Backblaze exclusion instructions** (macOS): Backblaze's exclusions are
   GUI-gated. From the repo root, **print** each existing build directory for
   the operator to add individually in Backblaze Settings → Exclusions.
 
   ```bash
-  for dir in "$PWD"/target "$PWD"/.loom/worktrees/*/target "$HOME"/.gemini/antigravity-cli/worktrees/*/target; do
-    [ -d "$dir" ] || continue
-    printf '%s\n' "$dir"
-  done
+  each_build_dir printf '%s\n'
   ```
 
 ### 6. Apply — confirm-first (explicit prompt before acting)

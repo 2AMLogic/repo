@@ -238,46 +238,68 @@ check_browser agents-only .agents
 check_browser both .claude .agents
 check_browser neither
 
-# --- 6. Time Machine probe --------------------------------------------------
+# --- 6. Host build-directory audit and backup recipes, as installed ----------
+host_skill="$consumer/.agents/skills/repo-host-optimize/SKILL.md"
+sed -n '/^each_build_dir() {$/,/^}$/p' "$host_skill" >"$scratch/build-dirs.sh"
 sed -n '/^# Time Machine exclusions already covering build dirs?$/,/^# Spotlight indexing status/ { /^#/!p; }' \
-    "$root/commands/repo/host-optimize.md" >"$scratch/time-machine.sh"
-assert_eq "the Time Machine probe is the four-line loop and nothing else" 0 \
-    "$([[ $(wc -l < "$scratch/time-machine.sh") -eq 4 ]] && echo 0 || echo 1)"
-[[ -s "$scratch/time-machine.sh" ]] || { echo "Time Machine probe not found" >&2; exit 1; }
-tm_repo="$scratch/tm-repo"
-tm_home="$scratch/tm-home"
-tm_trees="$tm_home/.gemini/antigravity-cli/worktrees"
-mkdir -p "$tm_repo/target" "$tm_repo/.loom/worktrees/issue one/target" \
-    "$tm_repo/.loom/worktrees/no-build" "$tm_trees/agent one/target" "$tm_trees/no-build"
-tm_audit() {
-    (cd "$tm_repo" && HOME="$tm_home" bash -eu -c '
-        tmutil() {
-            [[ "$1" == isexcluded ]] || return 1
-            shift
-            printf "%s\n" "$@"
-        }
-        source "$1"
-    ' _ "$scratch/time-machine.sh")
-}
-assert_eq "Time Machine probes each existing build tree, including Antigravity's and paths with spaces" \
-    "$(printf '%s\n' ./target '.loom/worktrees/issue one/target' "$tm_trees/agent one/target" | LC_ALL=C sort)" \
-    "$(tm_audit | LC_ALL=C sort)"
-
-# --- 7. Backblaze exclusion paths ------------------------------------------
+    "$host_skill" >"$scratch/time-machine.sh"
+sed -n '/^# target\/ sizes across/,/^# Dead Loom worktrees/ { /^#/!p; }' \
+    "$host_skill" >"$scratch/sizes.sh"
 awk '/^- \*\*Backblaze exclusion instructions/ {step=1}
      step && /^### / {exit}
      step && /^  ```/ {if (code) exit; code=1; next}
-     code {print}' "$root/commands/repo/host-optimize.md" >"$scratch/backblaze.sh"
-backblaze_paths() { (cd "$tm_repo" && HOME="$tm_home" bash -eu "$scratch/backblaze.sh"); }
-assert_eq "Backblaze lists only existing target directories as absolute paths" \
-    "$(printf '%s\n' "$tm_repo/target" "$tm_repo/.loom/worktrees/issue one/target" "$tm_trees/agent one/target" | LC_ALL=C sort)" \
-    "$(backblaze_paths | LC_ALL=C sort)"
+     code {print}' "$host_skill" >"$scratch/backblaze.sh"
+
+tm_repo="$scratch/tm-repo"
+tm_home="$scratch/tm-home"
+tm_trees="$tm_home/.gemini/antigravity-cli/worktrees"
+flat="$tm_repo/.loom/worktrees"
+namespace="$flat/${tm_repo##*/}"
+external="$scratch/external volume"
+external_pr="$external/${tm_repo##*/}/pr-1407"
+mkdir -p "$tm_repo/target" "$flat/issue one/target" "$namespace/pr-1407/target" \
+    "$external_pr/target" "$tm_trees/agent one/target" "$flat/no-build/src" \
+    "$external/other-repo/issue-two/target" "$tm_trees/no-build"
+ln -s "$flat/no-build/src" "$flat/no-build/target"
+touch "$namespace/pr-1407/uncommitted.txt"
+
+run_host_recipe() (
+    cd "$tm_repo"
+    export HOME="$tm_home" LOOM_CONFIG_DEFAULTS_FILE=''
+    source "$scratch/build-dirs.sh"
+    # Record the operand passed to each audit tool without changing the host.
+    tmutil() { [[ $# == 2 && $1 == isexcluded ]] && printf '%s\n' "$2"; }
+    du() { [[ $# == 2 && $1 == -sh ]] && printf '%s\n' "$2"; }
+    source "$scratch/$1.sh"
+)
+check_build_dirs() {
+    local layout="$1" recipe expected='' output
+    shift
+    if (( $# )); then expected="$(printf '%s\n' "$@" | LC_ALL=C sort)"; fi
+    for recipe in time-machine sizes backblaze; do
+        if output="$(run_host_recipe "$recipe" | LC_ALL=C sort)"; then
+            assert_eq "$layout: $recipe lists exactly the existing build directories" "$expected" "$output"
+        else
+            no "$layout: $recipe failed"
+        fi
+    done
+}
+
+unset LOOM_WORKTREE_ROOT
+targets=("$tm_repo/target" "$flat/issue one/target" "$namespace/pr-1407/target" "$tm_trees/agent one/target")
+check_build_dirs 'without Loom installed' "${targets[@]}"
+mkdir -p "$tm_repo/.loom/scripts"
+ln -s "$root/.loom/scripts/lib" "$tm_repo/.loom/scripts/lib"
+jq -n --arg root "$external" '{worktree:{root:$root}}' >"$tm_repo/.loom/config.json"
+check_build_dirs 'external configured root' "${targets[@]}" "$external_pr/target"
+LOOM_WORKTREE_ROOT="$flat" check_build_dirs 'override at default root, with both layouts' "${targets[@]}"
+assert_eq "the host recipes preserve the namespaced checkout's uncommitted file" 0 \
+    "$([[ -f "$namespace/pr-1407/uncommitted.txt" ]] && echo 0 || echo 1)"
 
 tm_repo="$scratch/tm-empty"
 mkdir -p "$tm_repo"
 tm_home="$tm_repo"
-assert_eq "Time Machine skips missing build trees and unmatched globs" "" "$(tm_audit)"
-assert_eq "Backblaze prints no paths when there are no build directories" "" "$(backblaze_paths)"
+check_build_dirs 'no build directories'
 
 printf '  Total:  %s\n  Passed: %s\n  Failed: %s\n' "$TOTAL" "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
