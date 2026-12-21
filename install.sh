@@ -25,7 +25,9 @@
 #                     REPO_GUARD_ENGINE) is "rust" or "shadow"; otherwise the
 #                     bash guard runs as before. Pin: lib/guard-engine.sh.
 #   --dev             Symlink source files instead of copying (for dogfooding);
-#                     allows installing into the source repo itself
+#                     allows installing into the source repo itself. A later
+#                     install without --dev replaces each link with a rendered
+#                     copy; the source clone is only read
 #   --list            List available commands and exit
 #   --dry-run         Show what would be written without writing
 #   -y, --yes         Non-interactive mode (skip confirmation prompts)
@@ -1642,6 +1644,7 @@ done <<<"$_retired_output"
 # different on install than it means on resync, and a pin whose meaning depends
 # on which writer ran is the bug this list exists to fix (repo#511).
 INSTALL_FILE_SKIPPED=false
+INSTALL_FILE_LINK_NOTED=false
 install_file() {  # <source-abs> <dest-abs> <label>
   local rel="${2#"$TARGET"/}" _d
   INSTALL_FILE_SKIPPED=false
@@ -1667,6 +1670,22 @@ install_file() {  # <source-abs> <dest-abs> <label>
   if [[ "$DEV" == true ]]; then
     ln -sf "$1" "$2"
   else
+    # Copy mode must not write through a destination that is ITSELF a link
+    # either (repo#1436). A --dev install leaves every payload file a symlink
+    # to its source, and `>"$2"` follows a link: it truncates the SOURCE file
+    # before render reads it, emptying the source clone and, through the same
+    # links, the guard of every other consumer dev-linked to it. Take the link
+    # out first — rm removes the link, never what it points at — so the
+    # redirect creates a regular file inside the target and the source is only
+    # read. This is the dev → copy switch, the mirror of `ln -sf` above
+    # replacing a copied file with a link.
+    if [[ -L "$2" ]]; then
+      if [[ "$INSTALL_FILE_LINK_NOTED" != true ]]; then
+        INSTALL_FILE_LINK_NOTED=true
+        info "Replacing symlinked payload files (a --dev install?) with rendered copies — what they point at is only read"
+      fi
+      rm -f -- "$2" || error "could not replace the symlink $rel with a rendered copy"
+    fi
     render <"$1" >"$2"
     assert_no_placeholders "$2" "$3"
   fi
