@@ -1365,34 +1365,38 @@ def _pr_candidates(gh, repo, run, cache):
 
 
 def _tied_pr(gh, repo, run, candidates, cache):
-    """Return a unique PR corroborated by branch, head repository and commit.
+    """Return the unique PR that existed at run creation and matches its head.
 
-    A candidate whose repository or commits cannot be verified may still fit;
-    its presence prevents establishing uniqueness (#1454).
+    A candidate with incomplete evidence may still fit and prevent a unique match.
     """
     sha = run.get("head_sha")
-    if not sha or candidates is None:
+    run_created = _ts(run.get("created_at"))
+    if not sha or run_created is None or candidates is None:
         return None
     matches = []
     for pr in candidates:
         head, number = pr.get("head") or {}, pr.get("number")
         if head.get("ref") != run.get("head_branch"):
             continue
+        pr_created = _ts(pr.get("created_at"))
+        if pr_created is not None and pr_created > run_created:
+            continue
         same_repo = _same_head_repo(run, head)
         if same_repo is False:
             continue
         if same_repo is None or not number:
             return None
-        if head.get("sha") == sha:
-            matches.append(number)
-            continue
-        if number not in cache:
-            cache[number] = _pr_commits(gh, repo, number)
-        commits, complete = cache[number]
-        if sha in commits:
-            matches.append(number)
-        elif not complete:
+        if head.get("sha") != sha:
+            if number not in cache:
+                cache[number] = _pr_commits(gh, repo, number)
+            commits, complete = cache[number]
+            if sha not in commits:
+                if complete:
+                    continue
+                return None
+        if pr_created is None:
             return None
+        matches.append(number)
     return matches[0] if len(matches) == 1 else None
 
 
@@ -1570,7 +1574,7 @@ def estimate(findings, history):
                             if pr_runs else "no PR runs of this workflow in the sample")
         elif f["measure"] == "superseded-pr-runs":
             pr_runs = sorted([r for r in runs if r.get("event") in ("pull_request", "pull_request_target")],
-                             key=lambda r: r.get("created_at", ""))
+                             key=lambda r: r.get("created_at") or "")
             saved, count, untied = 0.0, 0, 0
             for i, r in enumerate(pr_runs):
                 number = _pr_number(r)

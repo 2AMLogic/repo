@@ -454,10 +454,10 @@ def run(i, event, branch, created, updated, sha, conclusion="success", prs=(), h
             "pull_requests": [{"number": n} for n in prs]}
 
 
-def listed_pr(number, branch, sha, head_repo):
-    """A `pulls` listing item: the PR's head branch, head commit and head repository."""
-    return {"number": number, "head": {"ref": branch, "sha": sha,
-                                       "repo": {"id": REPOS[head_repo], "full_name": head_repo}}}
+def listed_pr(number, branch, sha, head_repo, created="2026-08-31T00:00:00Z"):
+    """A `pulls` listing item with its creation time and head."""
+    return {"number": number, "created_at": created,
+            "head": {"ref": branch, "sha": sha, "repo": {"id": REPOS[head_repo], "full_name": head_repo}}}
 
 
 class ReportTests(unittest.TestCase):
@@ -1215,6 +1215,33 @@ class PullRequestIdentityTests(unittest.TestCase):
             with self.subTest(label):
                 doc_only, cancel, report, gh = self.audit(prs, runs=(code, self.docs_run), routes=routes)
                 self.assert_untied(doc_only, cancel, report, gh)
+
+    def test_pr_opened_after_a_run_cannot_claim_it_through_its_commits(self):
+        code = dict(self.code_pr, closed_at="2026-09-01T00:03:00Z")
+        docs = listed_pr(11, "patch-1", "d0c5", "alice/r", created="2026-09-01T00:04:00Z")
+        earlier = dict(self.code_run, head_sha="01de")
+        later = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "d0c5", "alice/r", prs=[11])
+        # A force-push removed the earlier commit from the code PR. The docs PR
+        # reused both its branch and that commit after the code run began.
+        routes = dict(self.files, **{"repos/o/r/pulls/10/commits": [{"sha": "c0de"}],
+                                     "repos/o/r/pulls/11/commits": [{"sha": "01de"}, {"sha": "d0c5"}]})
+        doc_only, cancel, report, gh = self.audit((code, docs), runs=(earlier, later), routes=routes)
+        self.assert_untied(doc_only, cancel, report, gh)
+        self.assertFalse(any("/pulls/11/commits" in call for call in gh.calls))
+
+    def test_head_match_at_run_creation_counts_even_with_a_later_head_match(self):
+        code = dict(self.code_pr, created_at=self.code_run["created_at"])
+        future = listed_pr(12, "patch-1", "c0de", "alice/r", created="2026-09-01T00:00:01Z")
+        doc_only, cancel, _, gh = self.audit((future, code))
+        self.assertIn("1/2 classified PR runs", doc_only["estNote"])
+        self.assertEqual(cancel["estMinutesSaved"], 0.0)
+        self.assertEqual(len(self.file_calls(gh, 10)), 1)
+
+    def test_missing_creation_time_cannot_establish_a_fallback_match(self):
+        run = dict(self.code_run, created_at=None)
+        self.assert_untied(*self.audit((self.code_pr,), runs=(run, self.docs_run)))
+        pr = dict(self.code_pr, created_at=None)
+        self.assert_untied(*self.audit((pr,)))
 
     def test_unreadable_candidate_cannot_make_another_match_unique(self):
         docs = listed_pr(11, "patch-1", "d0c5", "alice/r")
