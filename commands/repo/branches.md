@@ -170,8 +170,9 @@ fired:
 | `unique work: N commits found nowhere else` | no arm could establish containment | 5b exhausted → KEEP |
 | `unverifiable: <reason>` | a check errored or could not run | 5c → KEEP |
 
-Only the first five are deletable. The last two classify UNKNOWN and are never
-auto-removed, `--prune` or not.
+The `no unique commits` and `landed` tags authorize pruning only at the
+candidate commit that earned the tag. The last two classify UNKNOWN and are
+never auto-removed, `--prune` or not.
 
 ### 5. If `--prune` flag is set
 
@@ -212,7 +213,9 @@ the name step 1 read from `origin/HEAD` resolved under `refs/heads/`.
 On success, stdout contains two full commit IDs on one line. In each subsequent
 call, replace `<branch-sha>` with the first printed ID and
 `<default-sha>` with the second. Use the same pair for this candidate even when
-the calls run in separate shells.
+the calls run in separate shells. For every SAFE result from 5a or 5b, retain
+the branch name, its original `<branch-sha>`, and its tag together through the
+report and confirmation. The tag clears only that commit.
 
 If either lookup fails, the block exits non-zero without printing IDs. Stop
 checking this candidate. That is **5c** — tag the branch
@@ -448,19 +451,25 @@ If the operator wants to retry past a submodule problem, `git status
 explicit, operator-chosen retry — named as a fallback that hides submodule
 state. Never apply it implicitly.
 
-Then delete the branches that passed the loss check. **Which flag to use follows
-from the branch's step-4 tag, never from what git happens to accept:**
+Then delete the branches that passed the loss check. For each SAFE record,
+substitute its original `<branch-sha>`, its branch name as one shell-quoted
+word, and the `<delete-flag>` for its tag (`-d` for `no unique commits`,
+`-D` for a `landed` tag). Run the entire block in one call after confirmation.
 
 ```bash
-# tag `no unique commits`  -> -d succeeds on its own
-git branch -d <branch_name>
-
-# tag `landed (...)`       -> -d WILL refuse: after a squash-merge the branch's
-#                             original SHAs are not ancestors of <default>. 5b
-#                             already proved the content is contained, so the
-#                             refusal carries no information here. Escalate:
-git branch -D <branch_name>
+branch=<branch>
+if ! current_tip=$(git show-ref --verify --hash "refs/heads/$branch") ||
+   [ "$current_tip" != "<branch-sha>" ]; then
+  echo "KEEP $branch: unverifiable: branch tip changed or could not be read" >&2
+  exit 1
+fi
+git branch <delete-flag> -- "$branch"
 ```
+
+A changed or missing ref invalidates the verdict. Report KEEP. Any later
+attempt starts at the resolver and runs the loss check again. The final read
+and `git branch` are separate Git operations. If another writer is active on
+the ref during deletion, KEEP it until that writer is finished.
 
 > **`git branch -d` is not the classifier — and `-D` is not the fix.**
 > On a squash-merging repo `-d` refuses *every* landed branch, because squashing

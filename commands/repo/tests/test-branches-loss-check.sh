@@ -148,9 +148,7 @@ commit_pulls_lookup() {  # <sha>
 #   KEEP   : ambiguous or errored (5c) — must be treated exactly like UNSAFE
 # The tag is the branches.md step-4 report label naming the check that fired.
 classify() {
-    local branch="$1" unique mt tree lookup n num date cherry
-    local n_commits tip hits hn hnum hhead hdate
-    local branch_sha default_sha
+    local branch="$1" branch_sha default_sha
 
     # -- Resolve both refs before any check (repo#1470). A short name resolves
     #    to a same-named TAG first, so 5a and arms 1-3 were reading the tag's
@@ -162,6 +160,12 @@ classify() {
     if ! default_sha=$(git -C "$REPO" show-ref --verify --hash "refs/heads/$DEFAULT" 2>/dev/null); then
         echo "KEEP|unverifiable: cannot resolve refs/heads/$DEFAULT"; return   # 5c
     fi
+    classify_at_tips "$branch" "$branch_sha" "$default_sha"
+}
+
+classify_at_tips() {
+    local branch="$1" branch_sha="$2" default_sha="$3" unique mt tree lookup n num date cherry
+    local n_commits tip hits hn hnum hhead hdate
 
     # -- 5a: ancestry. ONE --not, both exclusions after it.
     if ! unique=$(git -C "$REPO" log --oneline "$branch_sha" --not "$default_sha" --remotes 2>/dev/null); then
@@ -561,22 +565,47 @@ fi
 SH
 chmod +x "$SCRATCH/doc-bin/gh"
 
-# prune_run: what `--prune` does once the report is out — a transcription of the
-# deletion rule that closes branches.md step 5. The flag follows the tag: `-d`
-# for `no unique commits`, `-D` for a `landed (...)` tag, and nothing at all for
-# any other verdict. Echoes one "DELETED|KEPT <branch> — <tag>" line per branch.
+doc_prune() {  # <repo> <branch> <IDs used for the verdict> <-d|-D>
+    local block branch_word
+    block="$(doc_block_after 'Then delete the branches')" || return 1
+    [[ -n "$block" ]] || return 1
+    printf -v branch_word '%q' "$2"
+    doc_probe "$1" "$branch_word" "$3" "${block//<delete-flag>/$4}"
+}
+
+assert_stale_prune_keeps() {  # <repo> <branch> <IDs used for the verdict> <-d|-D> <label>
+    local result
+    if result="$(doc_prune "$1" "$2" "$3" "$4" 2>&1)"; then
+        no "$5" "prune reported success"
+    else
+        assert_contains "$5" "$result" "KEEP $2: unverifiable:"
+    fi
+}
+
+# Exercise the published deletion block using the IDs that earned the SAFE tag.
 prune_run() {
-    local b result verdict tag
+    local b ids branch_sha default_sha result verdict tag flag
     while read -r b; do
         [[ -z "$b" || "$b" == "$DEFAULT" ]] && continue
-        result="$(classify "$b")"
+        if ! ids=$(doc_resolve "$REPO" "$b" "$DEFAULT"); then
+            echo "KEPT $b — unverifiable: cannot resolve branch tips"
+            continue
+        fi
+        read -r branch_sha default_sha <<< "$ids"
+        result="$(classify_at_tips "$b" "$branch_sha" "$default_sha")"
         verdict="${result%%|*}"; tag="${result#*|}"
         if [[ "$verdict" == "SAFE" && "$tag" == "no unique commits" ]]; then
-            git -C "$REPO" branch -q -d "$b" >/dev/null 2>&1 && echo "DELETED $b — $tag"
+            flag=-d
         elif [[ "$verdict" == "SAFE" && "$tag" == landed* ]]; then
-            git -C "$REPO" branch -q -D "$b" >/dev/null 2>&1 && echo "DELETED $b — $tag"
+            flag=-D
         else
             echo "KEPT $b — $tag"
+            continue
+        fi
+        if doc_prune "$REPO" "$b" "$ids" "$flag" >/dev/null; then
+            echo "DELETED $b — $tag"
+        else
+            echo "KEPT $b — unverifiable: deletion refused"
         fi
     done < <(local_branches)
     return 0
@@ -975,6 +1004,42 @@ assert_eq "documented arm 4 finds no merged PR under the review branch name" "0"
 assert_eq "documented arm 4b finds the landed review tip in a fresh shell" \
     "1 6214 fix/w-improvement 2026-08-19" \
     "$(REVIEW_TIP="$LANDED_TIP" doc_probe "$MAIN_REPO" pr-6214-review "$REVIEW_IDS" "$ARM_4B")"
+
+# The ref moves between calls. The forge still clears the originally checked
+# tip; the prune block must discard that SAFE verdict and preserve the new file.
+MOVED_REPO="$SCRATCH/moved-review"
+cp -R "$MAIN_REPO" "$MOVED_REPO" || exit 1
+git -C "$MOVED_REPO" checkout -q pr-6214-review || exit 1
+echo 'written during the loss check' > "$MOVED_REPO/during-check.txt"
+git -C "$MOVED_REPO" add during-check.txt && git -C "$MOVED_REPO" commit -qm "advance review branch" || exit 1
+MOVED_TIP="$(git -C "$MOVED_REPO" rev-parse HEAD)"
+git -C "$MOVED_REPO" checkout -q main || exit 1
+git -C "$MOVED_REPO" tag pr-6214-review "$LANDED_TIP" || exit 1
+assert_eq "arm 4b can still clear the old tip after the branch moves" \
+    "1 6214 fix/w-improvement 2026-08-19" \
+    "$(REVIEW_TIP="$LANDED_TIP" doc_probe "$MOVED_REPO" pr-6214-review "$REVIEW_IDS" "$ARM_4B")"
+assert_stale_prune_keeps "$MOVED_REPO" pr-6214-review "$REVIEW_IDS" -D \
+    "the forge verdict for the old tip refuses forced deletion"
+assert_eq "pruning the old tip leaves the advanced branch at its new commit" \
+    "$MOVED_TIP" "$(git -C "$MOVED_REPO" show-ref --verify --hash refs/heads/pr-6214-review)"
+assert_eq "the file added during the loss check survives pruning" 'written during the loss check' \
+    "$(git -C "$MOVED_REPO" show refs/heads/pr-6214-review:during-check.txt)"
+git -C "$MOVED_REPO" branch -m pr-6214-review moved-away || exit 1
+assert_stale_prune_keeps "$MOVED_REPO" pr-6214-review "$REVIEW_IDS" -D \
+    "a disappeared branch invalidates its verdict despite the matching tag"
+
+# Both tips would pass git branch -d; only the shared guard can refuse the
+# old ancestry verdict. Reclassifying the actual tip still permits pruning.
+git -C "$MOVED_REPO" branch merged main || exit 1
+MERGED_IDS="$(doc_resolve "$MOVED_REPO" merged main)"
+assert_eq "ancestry clears the original merged tip" "SAFE|no unique commits" \
+    "$(REPO="$MOVED_REPO" classify merged)"
+git -C "$MOVED_REPO" branch -f merged main~1 || exit 1
+assert_stale_prune_keeps "$MOVED_REPO" merged "$MERGED_IDS" -d \
+    "the ancestry verdict for the old tip refuses ordinary deletion"
+assert_eq "prune deletes the merged branch after a fresh ancestry check" \
+    "DELETED merged — no unique commits" \
+    "$(REPO="$MOVED_REPO" prune_run | grep '^DELETED merged ')"
 
 # A failed same-name lookup is still 5c for every tip: nothing reaches arm 4b.
 PR_LOOKUP_MODE="fail"
