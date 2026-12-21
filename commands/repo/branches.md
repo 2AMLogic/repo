@@ -317,17 +317,20 @@ line — the count line, or nothing when the lookup could not answer:
 ```bash
 (
   tip=$(git rev-parse --verify "refs/heads/<branch>") || exit 1
-  rc=0
-  answer=$(gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
+  diagnostic=$(mktemp) || exit 1
+  trap 'rm -f "$diagnostic"' EXIT
+  if answer=$(gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
     --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"' \
-    2>&1) || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    if printf '%s\n' "$answer" | grep -qF "No commit found for SHA: ${tip} (HTTP 422)"; then
-      answer="0   "    # never pushed: the forge has no such commit, zero matches
-    else
+    2>"$diagnostic"); then
+    cat "$diagnostic" >&2
+  elif grep -qF "No commit found for SHA: ${tip} (HTTP 422)" "$diagnostic"; then
+    answer="0   "    # never pushed: the forge has no such commit, zero matches
+  else
+    if [ -n "$answer" ]; then
       printf '%s\n' "$answer" >&2
-      exit 1
     fi
+    cat "$diagnostic" >&2
+    exit 1
   fi
   printf '%s\n' "$answer"
 )
@@ -356,6 +359,11 @@ is kept, and ends at the `unique work: N commits found nowhere else` below
 like any other branch no arm could place: the work exists nowhere else, and
 here the forge has said so. `unverifiable` is for a lookup that could not
 answer; this one did.
+
+On a successful lookup stdout carries only the count line, even if `gh` writes
+diagnostics such as a `GH_DEBUG=api` trace to stderr. Those diagnostics stay on
+stderr. The missing-commit match inspects the captured diagnostic only after a
+non-zero exit.
 
 Every other non-zero exit is still a failure, and the block prints no line and
 leaves the reason on stderr: a 422 that names some other SHA or says something

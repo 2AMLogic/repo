@@ -141,11 +141,17 @@ pr_merged_lookup() {  # <branch> <tip>
 # missing-commit diagnostic naming some other commit | blank / malformed -> exit
 # 0 with output that is not a count line | fail -> any other non-zero exit (gh
 # missing / unauthenticated / rate-limited / offline).
+# merged_warning / none_warning -> the corresponding successful answer with
+# a diagnostic on stderr, as with GH_DEBUG=api.
 COMMIT_LOOKUP_MODE="none"
 COMMIT_LOOKUP_ABSENT_SHA="1111111111111111111111111111111111111111"
 commit_pulls_lookup() {  # <sha>
     case "$COMMIT_LOOKUP_MODE" in
         merged)    echo "1 6214 fix/w-improvement 2026-08-19" ;;
+        merged_warning) echo "gh: warning: HTTP trace" >&2
+                        echo "1 6214 fix/w-improvement 2026-08-19" ;;
+        none_warning)   echo "gh: warning: HTTP trace" >&2
+                        echo "0   " ;;
         missing)   commit_pulls_missing "$1" ;;
         other_422) printf '{"message":"Validation Failed","status":"422"}'
                    echo "gh: Validation Failed (HTTP 422)" >&2; return 1 ;;
@@ -172,7 +178,7 @@ commit_pulls_missing() {  # <sha>
 # The tag is the branches.md step-4 report label naming the check that fired.
 classify() {
     local branch="$1" unique mt tree lookup n num date cherry
-    local n_commits tip hits hn hnum hhead hdate rc
+    local n_commits tip hits hn hnum hhead hdate diagnostic
 
     # -- 5a: ancestry. ONE --not, both exclusions after it.
     if ! unique=$(git -C "$REPO" log --oneline "$branch" --not "$DEFAULT" --remotes 2>/dev/null); then
@@ -235,16 +241,15 @@ classify() {
     #    received fails with `No commit found for SHA: <tip> (HTTP 422)`, which
     #    says no merged PR contains the commit — the same 0 as a successful
     #    zero-match lookup. Both halves must match, the status and the queried
-    #    tip; stderr is read as well as stdout because that is where gh puts it.
-    rc=0
-    hits=$(commit_pulls_lookup "$tip" 2>&1) || rc=$?
-    if (( rc != 0 )); then
-        if [[ "$hits" == *"No commit found for SHA: $tip (HTTP 422)"* ]]; then
-            hits="0   "
-        else
-            # 5c: commit-pulls lookup unavailable -> KEEP
-            echo "KEEP|unverifiable: commit-pulls lookup failed"; return
-        fi
+    #    tip. Inspect stderr on failure and keep it out of the count on success.
+    diagnostic="$SCRATCH/commit-lookup-stderr.txt"
+    if hits=$(commit_pulls_lookup "$tip" 2>"$diagnostic"); then
+        cat "$diagnostic" >&2
+    elif grep -qF "No commit found for SHA: $tip (HTTP 422)" "$diagnostic"; then
+        hits="0   "
+    else
+        # 5c: commit-pulls lookup unavailable -> KEEP
+        echo "KEEP|unverifiable: commit-pulls lookup failed"; return
     fi
     read -r hn hnum hhead hdate <<<"$hits"
     if [[ ! "$hn" =~ ^[0-9]+$ ]]; then
@@ -713,6 +718,19 @@ assert_eq "arm 4b's tag names the PR and the differently-named head it merged fr
 assert_not_contains "arm 4b's tag is visibly distinct from arm 4's own tag format" \
     "$(loss_tag pr-6214-review)" "merged PR #6214 (2026-08-19)"
 
+# Successful lookups retain their classification when gh writes diagnostics.
+COMMIT_LOOKUP_MODE="merged_warning"
+assert_eq "merged reply with stderr warning -> SAFE (arm 4b)" \
+    "SAFE" "$(loss_check pr-6214-review)"
+assert_eq "merged reply with stderr warning retains the merged PR tag" \
+    "landed (squash), merged PR #6214 via fix/w-improvement (2026-08-19)" \
+    "$(loss_tag pr-6214-review)"
+COMMIT_LOOKUP_MODE="none_warning"
+assert_eq "zero reply with stderr warning -> UNSAFE (arm 4b)" \
+    "UNSAFE" "$(loss_check pr-6214-review)"
+assert_eq "zero reply with stderr warning retains the unique-work count" \
+    "unique work: 2 commits found nowhere else" "$(loss_tag pr-6214-review)"
+
 # Arm 4 succeeding must short-circuit before arm 4b ever runs — flip
 # COMMIT_LOOKUP_MODE to a value that would change the verdict if it ran, and
 # confirm arm 4's own tag (no "via <head-ref>") still wins.
@@ -923,6 +941,7 @@ ARM_4B="$(awk '
 #   echo        -> repeats its endpoint argument, and exits 0
 #   merged      -> one merged PR contains the commit
 #   none        -> the commit is in no merged PR
+#   merged_warning / none_warning -> successful count with a warning on stderr
 #   missing_tip -> the forge has no such commit
 #   other_422   -> a 422 that says something else
 #   other_sha   -> the missing-commit diagnostic, naming another commit
@@ -939,6 +958,10 @@ run_doc_arm_4b() (  # <gh-answer> <branch>
                 echo)        printf "%s %s\n" "$1" "$2" ;;
                 merged)      printf "1 150 %s 2026-06-28\n" "$GH_STUB_HEAD" ;;
                 none)        printf "0   \n" ;;
+                merged_warning) echo "gh: warning: HTTP trace" >&2
+                                printf "1 150 %s 2026-06-28\n" "$GH_STUB_HEAD" ;;
+                none_warning)   echo "gh: warning: HTTP trace" >&2
+                                printf "0   \n" ;;
                 missing_tip) gh_missing_commit "$sha" ;;
                 other_422)   printf "{\"message\":\"Validation Failed\",\"status\":\"422\"}"
                              echo "gh: Validation Failed (HTTP 422)" >&2; return 1 ;;
@@ -982,6 +1005,18 @@ assert_eq "documented arm 4b: a merged PR exits 0" "0" "$rc"
 rc=0; ARM_4B_OUT="$(run_doc_arm_4b none "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
 assert_eq "documented arm 4b: no merged PR prints a zero count" "0   " "$ARM_4B_OUT"
 assert_eq "documented arm 4b: no merged PR exits 0" "0" "$rc"
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b merged_warning "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+assert_eq "documented arm 4b: merged reply with stderr warning prints only its count" \
+    "1 150 $PR_BRANCH 2026-06-28" "$ARM_4B_OUT"
+assert_eq "documented arm 4b: merged reply with stderr warning exits 0" "0" "$rc"
+assert_eq "documented arm 4b: merged reply preserves its warning on stderr" \
+    "gh: warning: HTTP trace" "$(cat "$ARM_4B_STDERR")"
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b none_warning "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+assert_eq "documented arm 4b: zero reply with stderr warning prints only its count" \
+    "0   " "$ARM_4B_OUT"
+assert_eq "documented arm 4b: zero reply with stderr warning exits 0" "0" "$rc"
+assert_eq "documented arm 4b: zero reply preserves its warning on stderr" \
+    "gh: warning: HTTP trace" "$(cat "$ARM_4B_STDERR")"
 rc=0; ARM_4B_OUT="$(run_doc_arm_4b missing_tip "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
 assert_eq "documented arm 4b: a tip the forge never received prints the same zero count" \
     "0   " "$ARM_4B_OUT"
