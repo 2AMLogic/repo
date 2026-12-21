@@ -272,7 +272,7 @@ head_commit()  { git -C "$REL" rev-parse HEAD; }
 porcelain()    { git -C "$REL" status --porcelain; }
 all_tags()     { git -C "$REL" tag --list; }
 # The files the commits after BASE touch, space-joined in sorted order.
-commit_files() { git -C "$REL" diff --name-only "$BASE" HEAD | sort | tr '\n' ' ' | sed 's/ $//'; }
+commit_files() { git -C "$REL" diff --name-only "$BASE" HEAD | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'; }
 manifest_version() { git -C "$REL" show "$1:Cargo.toml" 2>/dev/null | sed -n 's/^version = "\(.*\)"/\1/p'; }
 
 # assert_no_release <label> -> the block stopped: nothing was committed or
