@@ -1754,8 +1754,8 @@ def _pr_candidates(gh, repo, run, cache):
     return cache[endpoint]
 
 
-def _tied_pr(gh, repo, run, candidates, cache):
-    """Match the run's head to a unique PR between its opening and merge.
+def _tied_pr(gh, repo, run, candidates, cache, allows_closed):
+    """Match the run's head to a unique PR that could have triggered it.
 
     A candidate with incomplete evidence may still fit and prevent a unique match.
     """
@@ -1771,8 +1771,12 @@ def _tied_pr(gh, repo, run, candidates, cache):
         pr_created = _ts(pr.get("created_at"))
         if pr_created is not None and pr_created > run_created:
             continue
-        pr_merged = _ts(pr.get("merged_at"))
-        if pr_merged is not None and pr_merged < run_created:
+        pr_ended = _ts(pr.get("merged_at"))
+        if pr_ended is None and pr.get("state") == "closed":
+            pr_ended = _ts(pr.get("closed_at"))
+        # Default PR activities require an open PR, but a workflow explicitly
+        # listening for closed can create a run after the PR has ended.
+        if not allows_closed and pr_ended is not None and pr_ended < run_created:
             continue
         same_repo = _same_head_repo(run, head)
         if same_repo is False:
@@ -1830,10 +1834,13 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     """
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
     runs, totals, caps = [], {}, {}
+    closed_triggers = set()
     for wf in workflows or []:
         path = getattr(wf, "path", "")
         if getattr(wf, "error", None) or not path:
             continue
+        closed_triggers.update((path, event) for event in wf.pr_events
+                               if "closed" in _as_list(wf.on[event].get("types")))
         try:
             wf_runs, total = _list_runs(
                 gh, repo, f"repos/{repo}/actions/workflows/{Path(path).name}/runs", max_runs, since)
@@ -1907,7 +1914,8 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
                 number = _single_pr_number(pr.get("number") for pr in attached)
             else:
                 candidates = _pr_candidates(gh, repo, run, listing_cache)
-                number = _tied_pr(gh, repo, run, candidates, commit_cache)
+                allows_closed = (_run_path(run), run["event"]) in closed_triggers
+                number = _tied_pr(gh, repo, run, candidates, commit_cache, allows_closed)
             run["_prs"] = [number] if number else []
             if number and number not in pr_numbers:
                 pr_numbers.append(number)

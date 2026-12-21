@@ -1755,22 +1755,48 @@ class PullRequestIdentityTests(unittest.TestCase):
         self.assert_untied(doc_only, cancel, report, gh)
         self.assertFalse(any("/pulls/11/commits" in call for call in gh.calls))
 
-    def test_pr_merged_before_branch_reuse_cannot_claim_a_later_run(self):
-        docs = listed_pr(11, "patch-1", "d0c5", "alice/r")
-        docs["merged_at"] = "2026-08-31T06:00:00Z"
+    def test_pr_ended_before_branch_reuse_cannot_claim_a_later_run(self):
+        ended = "2026-08-31T06:00:00Z"
         code = dict(self.code_pr, created_at="2026-08-31T18:00:00Z")
         earlier = dict(self.code_run, head_sha="d0c5")
         later = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "c0de", "alice/r", prs=[10])
         # Both runs came from the code PR. After a force-push, the first SHA
-        # can disappear from that PR and still appear as the merged docs PR's head.
-        for shas, classified, overlap in ((["d0c5", "c0de"], 2, 5.0), (["c0de"], 1, 0.0)):
-            with self.subTest(code_commits=shas):
-                routes = {**self.files, "repos/o/r/pulls/10/commits": [{"sha": sha} for sha in shas]}
-                doc_only, cancel, _, gh = self.audit((docs, code), runs=(earlier, later), routes=routes)
-                self.assertEqual(doc_only["estMinutesSaved"], 0.0)
-                self.assertEqual(cancel["estMinutesSaved"], overlap)
-                self.assertIn(f"0/{classified} classified PR runs", doc_only["estNote"])
-                self.assertEqual(self.file_calls(gh, 11), [])
+        # can disappear from that PR and still appear as the old docs PR's head.
+        for merged_at in (ended, None):
+            docs = dict(listed_pr(11, "patch-1", "d0c5", "alice/r"),
+                        state="closed", closed_at=ended, merged_at=merged_at)
+            for shas, classified, overlap in ((["d0c5", "c0de"], 2, 5.0), (["c0de"], 1, 0.0)):
+                with self.subTest(merged_at=merged_at, code_commits=shas):
+                    routes = {**self.files, "repos/o/r/pulls/10/commits": [{"sha": sha} for sha in shas]}
+                    doc_only, cancel, _, gh = self.audit((docs, code), runs=(earlier, later), routes=routes)
+                    self.assertEqual(doc_only["estMinutesSaved"], 0.0)
+                    self.assertEqual(cancel["estMinutesSaved"], overlap)
+                    self.assertIn(f"0/{classified} classified PR runs", doc_only["estNote"])
+                    self.assertEqual(self.file_calls(gh, 11), [])
+
+    def test_explicit_closed_activity_can_trigger_a_run_after_closure(self):
+        ended = "2026-09-01T00:00:00Z"
+        for event in ("pull_request", "pull_request_target"):
+            wf = WastedRunTests.PR_ONLY.replace("  pull_request:", f"  {event}:\n    types: [closed]")
+            for merged_at in (ended, None):
+                docs = dict(self.docs_pr, state="closed", closed_at=ended, merged_at=merged_at)
+                later = run(1, event, "patch-1", "2026-09-01T00:00:01Z", "2026-09-01T00:10:01Z",
+                            "d0c5", head_repo="bob/r")
+                with self.subTest(event=event, merged_at=merged_at):
+                    doc_only, cancel, _, gh = self.audit((docs,), runs=(later,), wf=wf)
+                    self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+                    self.assertEqual(cancel["estMinutesSaved"], 0.0)
+                    self.assertEqual(len(self.file_calls(gh, 11)), 1)
+
+    def test_closed_activity_on_one_event_does_not_enable_it_for_another(self):
+        wf = WastedRunTests.PR_ONLY.replace("  pull_request:",
+                                            "  pull_request:\n  pull_request_target:\n    types: [closed]")
+        docs = dict(self.docs_pr, state="closed", closed_at="2026-09-01T00:04:59Z")
+        later = dict(self.docs_run, pull_requests=[])
+        doc_only, cancel, _, gh = self.audit((docs,), runs=(later,), wf=wf)
+        self.assertIsNone(doc_only["estMinutesSaved"])
+        self.assertIsNone(cancel["estMinutesSaved"])
+        self.assertEqual(self.file_calls(gh, 11), [])
 
     def test_head_match_at_run_creation_counts_even_with_a_later_head_match(self):
         code = dict(self.code_pr, created_at=self.code_run["created_at"])
@@ -1851,24 +1877,27 @@ class PullRequestIdentityTests(unittest.TestCase):
                 self.assertEqual([c for c in gh.calls if c.startswith("repos/o/r/pulls?")], [])
 
     def test_earlier_pushes_are_tied_through_the_prs_commits(self):
-        # A merged PR loses its runs' attached numbers, and only its last run
-        # carries the PR's head commit: each earlier push is tied by its commit
+        # A PR can lose its runs' attached numbers after it ends, and only its
+        # last run carries the PR's head commit: each earlier push is tied by its commit
         # being one of the PR's commits, a list read once however many runs ask.
         runs = (self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r"),
                 self.pr_run(3, "2026-09-01T00:03:00Z", "2026-09-01T00:13:00Z", "02de", "alice/r"),
                 self.docs_run)
         commits = {"repos/o/r/pulls/10/commits": [{"sha": sha} for sha in ("c0de", "01de", "02de")]}
-        code = dict(self.code_pr, merged_at=runs[1]["created_at"])
-        doc_only, cancel, report, gh = self.audit((self.docs_pr, code), runs=runs,
-                                                  routes=dict(self.files, **commits))
-        self.assertEqual(doc_only["estMinutesSaved"], 10.0)
-        self.assertIn("1/3 classified PR runs", doc_only["estNote"])
-        self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (2, 2))
-        # Both are pushes to PR 10: the first kept running seven minutes past the second's start.
-        self.assertEqual(cancel["estMinutesSaved"], 7.0)
-        self.assertIn("1 PR run(s) kept running after a newer push to the same PR", cancel["estNote"])
-        commits_calls = [c for c in gh.calls if c.startswith("repos/o/r/pulls/10/commits")]
-        self.assertEqual(len(commits_calls), 1)
+        ended = runs[1]["created_at"]
+        for merged_at in (ended, None):
+            with self.subTest(merged_at=merged_at):
+                code = dict(self.code_pr, state="closed", closed_at=ended, merged_at=merged_at)
+                doc_only, cancel, report, gh = self.audit((self.docs_pr, code), runs=runs,
+                                                          routes=dict(self.files, **commits))
+                self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+                self.assertIn("1/3 classified PR runs", doc_only["estNote"])
+                self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (2, 2))
+                # Both pushes belong to PR 10 and overlap for seven minutes.
+                self.assertEqual(cancel["estMinutesSaved"], 7.0)
+                self.assertIn("1 PR run(s) kept running after a newer push to the same PR", cancel["estNote"])
+                commits_calls = [c for c in gh.calls if c.startswith("repos/o/r/pulls/10/commits")]
+                self.assertEqual(len(commits_calls), 1)
 
     def test_same_pr_overlapping_runs_still_credit_the_overlap(self):
         # Control: two pushes to one PR, the second five minutes into the first.

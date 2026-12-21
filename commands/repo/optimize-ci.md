@@ -113,11 +113,13 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   distinct attached numbers leave the run ambiguous. GitHub can empty the
   array once a PR merges and its branch is deleted, so the helper then reads
   every page of PRs for the run's head (filtering by head owner and branch
-  when available). The helper excludes PRs opened after the run was created
-  or merged before it. The head repositories must match, and the run's head
-  commit must be the PR's head or one of its commits (read from
-  `pulls/N/commits`). Exactly one PR must fit. An incomplete PR listing or
-  a candidate that cannot be ruled out leaves the run untied. Several forks
+  when available). The helper excludes PRs opened after the run was created.
+  PRs already closed or merged before the run are also excluded unless the
+  audited workflow explicitly enables the `closed` activity for the run's PR
+  event, since closure itself can trigger a run. The head repositories must
+  match, and the run's head commit must be the PR's head or one of its commits
+  (read from `pulls/N/commits`). Exactly one PR must fit. An incomplete PR listing
+  or a candidate that cannot be ruled out leaves the run untied. Several forks
   can share a branch name. Untied or ambiguous runs are left out of both
   estimates, and the `missing-concurrency` evidence line says how many were
   left out. When every PR run of a workflow is left out, both PR estimates are
