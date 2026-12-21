@@ -115,11 +115,18 @@ echo "${VERSION_TOOL:-<none>} — ${WHY:-no tool detected}"
 
 ```bash
 last=$(git tag --sort=-v:refname | head -1)
-git log "${last}..HEAD" --oneline
-git diff "${last}..HEAD" --stat
+if [ -n "$last" ]; then
+  release_range="${last}..HEAD"
+  diff_base="$last"
+else
+  release_range=HEAD
+  diff_base=$(git hash-object -t tree /dev/null)
+fi
+git log --oneline "$release_range" --
+git diff --stat "$diff_base" HEAD --
 ```
 
-Read current version (`sh -c "$VS_READ"` for `declared-policy`, or tool command). Stop if zero commits since `$last`. Present semver analysis (**MAJOR** / **MINOR** / **PATCH**) and **ask the user to confirm or override.**
+For a first release, the log includes all commits reachable from HEAD and the diff compares HEAD to the empty tree. Read the current version (`sh -c "$VS_READ"` for `declared-policy`, or tool command). Stop if the log has zero commits. Present semver analysis (**MAJOR** / **MINOR** / **PATCH**) and **ask the user to confirm or override.**
 
 ## Phase 3.5 — Version-citation check (advisory)
 
@@ -160,12 +167,12 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 > Seam `pre-apply` fires before this phase (augment or replace).
 
 1. Insert the approved entry into `CHANGELOG.md`.
-2. **Merged-work coverage check (advisory).** Cross-reference merged PRs since `$last` against `CHANGELOG.md` (catches gaps like #182 and #171 while filtering out `docs: update WORK_LOG`). **Advisory only — report and continue, never block:**
+2. **Merged-work coverage check (advisory).** Cross-reference merged PRs in Phase 3's `$release_range` against `CHANGELOG.md` (catches gaps like #182 and #171 while filtering out `docs: update WORK_LOG`). **Advisory only — report and continue, never block:**
 
    ```bash
    FILTER='^(feat|fix|security)(\(|:)'
    FOUND=0
-   for sha in $(git log "${last}..HEAD" --format='%H'); do
+   for sha in $(git log --format='%H' "$release_range" --); do
      subject="$(git log -1 --format='%s' "$sha")"
      echo "$subject" | grep -Eq "$FILTER" || continue
      nums="$(git log -1 --format='%B' "$sha" | grep -oE '#[0-9]+' | tr -d '#' | sort -u)"
@@ -174,7 +181,9 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      [ "$logged" = 1 ] && continue
      echo "  UNLOGGED: $subject"; FOUND=1
    done
-   [ "$FOUND" = 0 ] && echo "ok: every in-scope merged PR is referenced in this release's CHANGELOG entry"
+   if [ "$FOUND" = 0 ]; then
+     echo "ok: every in-scope merged PR is referenced in this release's CHANGELOG entry"
+   fi
    ```
 
    For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged.
