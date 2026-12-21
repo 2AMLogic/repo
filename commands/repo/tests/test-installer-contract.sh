@@ -153,11 +153,13 @@ fi
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- C4: --dry-run changes nothing and exits 0 --"
-# Checked before C3 because it must run against a still-uninstalled target.
-C4_BEFORE="$(tree_fingerprint "$C2_T")"
-C4_PREVIEW="$( HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --dry-run "$C2_T" 2>&1 )"
+# Capture both baselines before the first preview can write to this target.
+C4_T="$SCRATCH/c4"; new_target "$C4_T"
+C4_BEFORE="$(tree_fingerprint "$C4_T")"
+C4_BASELINE="$(target_files "$C4_T")"
+C4_PREVIEW="$( HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --dry-run "$C4_T" 2>&1 )"
 C4_RC=$?
-C4_AFTER="$(tree_fingerprint "$C2_T")"
+C4_AFTER="$(tree_fingerprint "$C4_T")"
 assert_eq "install.sh --dry-run exits 0" "0" "$C4_RC"
 assert_eq "install.sh --dry-run leaves the target byte-identical" "$C4_BEFORE" "$C4_AFTER"
 
@@ -168,15 +170,13 @@ assert_eq "install.sh --dry-run leaves the target byte-identical" "$C4_BEFORE" "
 # require the two path sets to be equal. A destination the real run writes but
 # the preview never names (the references/ guides were exactly that) is
 # reported as "written but not previewed"; a preview entry naming a path the
-# install does not create is reported as "previewed but not written". Only
-# files this run creates are compared: the fixture was uninstalled, so
-# everything it holds afterwards came from `install.sh -y`.
-C4_BASELINE="$(target_files "$C2_T")"
-HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y "$C2_T" >/dev/null 2>&1 </dev/null
+# install does not create is reported as "previewed but not written".
+# Subtract the pre-preview manifest to exclude pre-existing fixture files.
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y "$C4_T" >/dev/null 2>&1 </dev/null
 C4_APPLY_RC=$?
 assert_eq "install.sh -y exits 0 on the previewed target" "0" "$C4_APPLY_RC"
-C4_PLANNED="$(preview_planned_paths "$C4_PREVIEW" "$C2_T")"
-C4_WRITTEN="$(set_diff "$(target_files "$C2_T")" "$C4_BASELINE")"
+C4_PLANNED="$(preview_planned_paths "$C4_PREVIEW" "$C4_T")"
+C4_WRITTEN="$(set_diff "$(target_files "$C4_T")" "$C4_BASELINE")"
 C4_MISSING="$(set_diff "$C4_WRITTEN" "$C4_PLANNED")"
 C4_EXTRA="$(set_diff "$C4_PLANNED" "$C4_WRITTEN")"
 assert_matches "the preview's Would write listing was found and parsed" "$C4_PLANNED" '\.claude/skills/repo/SKILL\.md$'
@@ -212,7 +212,7 @@ if [[ -z "$C4_REF_UNLISTED" ]]; then
 else
     no "the --dry-run preview lists every shipped reference guide" "${C4_REF_UNLISTED%$'\n'}"
 fi
-C4_REF_DIR="$C2_T/.claude/skills/repo/references"
+C4_REF_DIR="$C4_T/.claude/skills/repo/references"
 C4_REF_LISTING="$(ls -1A "$C4_REF_DIR" 2>/dev/null)"
 C4_REF_ABSENT="$(set_diff "$(printf '%s\n' "${REF_NAMES[@]}")" "$C4_REF_LISTING")"
 C4_REF_FOREIGN="$(set_diff "$C4_REF_LISTING" "$(printf '%s\n' "${REF_NAMES[@]}")")"
