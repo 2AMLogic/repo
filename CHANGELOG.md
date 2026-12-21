@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
+
 ## 0.29.38 (2026-12-21)
 
-- The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
+- **`/repo:optimize-ci --all-repos` no longer reports a repository it could not read as having no CI (#1441).** `repo-optimize-ci.py report --remote` took a 404 from any of its contents reads for an empty workflow directory. A listed workflow file that answered 404 after an earlier one had loaded, a root listing that answered 404, an unknown repository, a private one the token cannot see and a `--default-branch` the repository does not have all printed `workflowsFound: 0` ("nothing to audit") and exited 0, which the survey shows as a `no CI` row. The helper now reports zero workflows only for a confirmed absence: the workflow directory answers 404 while the root listing at the same ref is readable, or GitHub answers `This repository is empty.` A workflow directory, listed workflow file or root listing it cannot read exits 1 with `repo-optimize-ci: could not check OWNER/NAME: <endpoint>: <error>` on stderr and nothing on stdout, the survey's `could not check` row. A complete listing, a readable repository without workflows and a non-404 failure report what they did before. The helper encodes the requested ref in every contents lookup and recognizes the complete empty-repository diagnostic, so a missing branch such as `repository+is+empty` reports the failed lookup.
 
 ## 0.29.37 (2026-12-21)
 
