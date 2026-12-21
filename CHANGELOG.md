@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+- **`/repo:reset` now stashes non-ignored untracked files alongside tracked work (#1459).** Both working-tree checks include untracked paths even when Git is configured to hide them. Before stashing, reset reports any ignored file that a restored tracked path could overwrite and leaves the original work in place. A failed or incomplete stash stops the reset before pruning or switching branches. Stash review shows staged changes, working-tree changes and saved untracked files separately, including paths present in more than one group. If inspection fails, reset keeps the stash and stops before offering Drop.
+
 ## 0.29.43 (2026-12-21)
 
-- **`/repo:reset` now stashes non-ignored untracked files alongside tracked work (#1459).** Both working-tree checks include untracked paths even when Git is configured to hide them. Before stashing, reset reports any ignored file that a restored tracked path could overwrite and leaves the original work in place. A failed or incomplete stash stops the reset before pruning or switching branches. Stash review shows staged changes, working-tree changes and saved untracked files separately, including paths present in more than one group. If inspection fails, reset keeps the stash and stops before offering Drop.
+- `/repo:scrub` fork sweeps now find files such as `docs/item#1.txt` on default branches such as `release/a&b`. Findings show the original filename (#1486).
+
 
 ## 0.29.42 (2026-12-21)
 
