@@ -11,8 +11,18 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-21
+
+- **Issue #1260** (closed): tests: run.sh's guard-suite aggregation drops the Skipped count, so skipped guard cases are invisible in CI
+- **Issue #1144** (closed): fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
+- **PR #1407**: fix(skills): deduplicate .agents metadata mirrors and cover Antigravity surfaces
+- **PR #1406**: fix: select the update-tools landing checkout before the update
+- **Issue #1404** (closed): update-tools landing recipe: honor --branch from a feature checkout and use the helper's worktreePath
+
 ### 2026-12-20
 
+- **PR #1319**: fix: primary-checkout guard reads the first command of a case arm
+- **Issue #1062** (closed): guard: the primary-checkout scan does not see the first command of a case arm, so case $x in *) git commit -m x ;; esac is allowed in the primary checkout during an agent step
 - **PR #905**: fix(install): write hook commands quoted and heal bare ones
 - **Issue #1402** (closed): guard: nlshellfed() rebuilds the opener's logical line per heredoc opener, so many openers on one line scale quadratically
 - **Issue #1209** (closed): guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement)
@@ -530,8 +540,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 ### 2026-10-22
 - **Issue #681** (closed): Adopt one canonical remote-exec with provenance-by-construction (2run?) — retire hand-managed box clones
 - **Issue #680** (closed): remote-run: refuse dirty tracked tree + record/stamp the synced HEAD SHA (remote-exec provenance)
-
-### 2026-10-21
-- **PR #709**: feat: opt-in Rust toolchain in AWS box user-data
-- **Issue #708** (closed): repo-remote: bake Rust/cargo (or a prebuilt 2run) into the fit-box bootstrap so on-box 2run install works (retire onbox_2run:off)
 

@@ -2707,6 +2707,117 @@ pc_verdict allow "role-runner step: LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 still
 pc_verdict allow "operator session git checkout <branch> (no agent env) is untouched" "git checkout other" "$PC_REPO"
 pc_verdict allow "operator session git switch <branch> (no agent env) is untouched" "git switch other" "$PC_REPO"
 
+# The first command of a `case` arm (#1062). `case WORD in PATTERN)` is syntax,
+# not the command word of its segment, and the ")" that ends a pattern list is
+# not the end of an enclosing `$( ... )`. Only the guard's verdict on each
+# input is checked: nothing here runs the command under test.
+PC_CASE_MISS=(
+    'case $x in *) git commit -m x ;; esac'
+    'echo "$(case $x in *) git commit -m x ;; esac)"'
+    'echo "$(case $x in *) git commit -m x ;;& b) y ;; esac)"'
+    'case $x in *) git commit -m x | cat ;; esac'
+    'echo "$(case $x in *) git switch other ;; esac)"'
+    'echo "$(case $x in *) git checkout other ;; esac)"'
+    $'x="$(case $x in\n  a) y ;;\n  *) git commit -m x ;;\nesac)"'
+)
+for _pc_case in "${PC_CASE_MISS[@]}"; do
+    pc_verdict deny "case arm: ${_pc_case//$'\n'/\\n} is denied in the primary checkout" "$_pc_case" "$PC_REPO" "$AGENT"
+    pc_verdict allow "case arm: ${_pc_case//$'\n'/\\n} is allowed in a linked worktree" "$_pc_case" "$PC_WT" "$AGENT"
+done
+# Controls: the verdicts the arm rule must not move.
+pc_verdict deny "case arm control: a command after ';' in the arm is still denied" \
+    'case $x in *) echo hi; git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm control: a commit after an empty case in a substitution is still denied" \
+    'echo "$(case x in esac)"; git commit -m x' "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm control: quoted mutation text in an arm is allowed" \
+    "case \$x in *) echo 'git commit -m x' ;; esac" "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm control: a read-only git command in an arm is allowed" \
+    'case $x in *) git rev-parse HEAD ;; esac' "$PC_REPO" "$AGENT"
+# Neighbouring shapes of the same rule.
+pc_verdict deny "case arm: the command of a later arm is denied" \
+    'case $x in a) echo; ;; b) git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: a multi-line case at the top level is denied" \
+    $'case $x in\n  a) echo hi ;;\n  *) git switch other ;;\nesac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: a parenthesised pattern list is denied" \
+    'case $x in (a|b) git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: an extglob pattern is denied" \
+    'case $x in @(a|b)) git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: a nested case is denied" \
+    'case $x in a) case $y in b) git commit -m x ;; esac ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm: a case in a nested substitution is denied" \
+    'echo "$(echo "$(case $x in *) git commit -m x ;; esac)")"' "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm: a read-only substitution followed by a read-only command is allowed" \
+    'echo "$(case $x in a) echo hi ;; esac)" && git status' "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm: a pattern-shaped quoted word in an arm is allowed" \
+    'case $x in a) echo "a) b" ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict allow "case arm: git checkout main in an arm is allowed" \
+    'case $x in a) git checkout main ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict allow "the word case as an argument opens no case: a read-only git log is allowed" \
+    'git log --grep case --oneline' "$PC_REPO" "$AGENT"
+unset _pc_case
+
+# The same arm with no blank between the pattern list and its first command
+# (repo#1321). The scanner above reads that arm as it reads the spaced one,
+# but the candidate grep that decides whether the scanner runs at all did not
+# know the ")" that ends a pattern list as a command boundary, so `*)git
+# commit` never reached it. Only the guard's verdict is checked.
+PC_CASE_GLUED=(
+    'case $x in *)git commit -m x ;; esac'
+    'case $x in a)git commit -m x ;; esac'
+    'case $x in (a|b)git commit -m x ;; esac'
+    'case $x in @(a|b))git commit -m x ;; esac'
+    'case $x in z) echo ;; b)git commit -m x ;; esac'
+    'echo "$(case $x in *)git commit -m x;;esac)"'
+    'case $x in *)git switch other ;; esac'
+    'case $x in *)gh pr checkout 5 ;; esac'
+    $'case $x in\n*)git commit -m x ;;\nesac'
+    'case $x in *)git commit -m x | cat ;; esac'
+    'echo "$(case $x in *)git commit -m x ;;& b) y ;; esac)"'
+    'case $x in a) case $y in b)git commit -m x ;; esac ;; esac'
+    'echo "$(echo "$(case $x in *)git commit -m x ;; esac)")"'
+    $'x="$(case $x in\n  a) y ;;\n  *)git commit -m x ;;\nesac)"'
+)
+for _pc_case in "${PC_CASE_GLUED[@]}"; do
+    pc_verdict deny "glued case arm: ${_pc_case//$'\n'/\\n} is denied in the primary checkout" "$_pc_case" "$PC_REPO" "$AGENT"
+    pc_verdict allow "glued case arm: ${_pc_case//$'\n'/\\n} is allowed in a linked worktree" "$_pc_case" "$PC_WT" "$AGENT"
+done
+# The glued arm gets the policy the spaced one has: harmless commands stay
+# allowed, a launcher or a `-C` still names the checkout it acts on, and text
+# that only mentions the glued shape is data.
+pc_verdict allow "glued case arm control: quoted mutation text in a glued arm is allowed" \
+    "case \$x in *)echo 'git commit -m x' ;; esac" "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: a read-only git command in a glued arm is allowed" \
+    'case $x in *)git rev-parse HEAD ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: git checkout main in a glued arm is allowed" \
+    'case $x in a)git checkout main ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: a file restore in a glued arm is allowed" \
+    'case $x in a)git checkout -- somefile ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "glued case arm control: a live substitution in a glued arm is denied" \
+    'case $x in *)echo "$(git commit -m x)" ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "glued case arm control: a later command in a glued arm is still denied" \
+    'case $x in *)echo hi; git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "glued case arm control: the command of a glued arm behind a launcher is denied" \
+    'case $x in *)timeout 5 git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "glued case arm control: git -C <primary> in a glued arm is denied from a worktree cwd" \
+    "case \$x in *)git -C $PC_REPO commit -m x ;; esac" "$PC_WT" "$AGENT"
+pc_verdict allow "glued case arm control: double-quoted text naming the glued shape is inert" \
+    'echo "a)git commit -m z"' "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: single-quoted text naming the glued gh shape is inert" \
+    "echo 'a)gh pr checkout 7'" "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: an argument of a plain command naming the glued shape is inert" \
+    "grep ')git commit' file" "$PC_REPO" "$AGENT"
+# The boundary the report isolates: the ")" before the command, not the ";;"
+# after it, a tab or a newline.
+pc_verdict deny "case arm control: glue at the ;; is still denied" \
+    'case $x in *) git commit -m x;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm control: glue at the ;; and the esac is still denied" \
+    'case $x in *) git commit -m x ;;esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm control: a tab after the pattern list is still denied" \
+    $'case $x in *)\tgit commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm control: a newline after the pattern list is still denied" \
+    $'case $x in *)\ngit commit -m x ;;\nesac' "$PC_REPO" "$AGENT"
+unset _pc_case
+
 PC_CFG=$(make_wt_repo_linked)
 mkdir -p "$PC_CFG/.loom"
 printf '%s' '{"guards":{"primaryCheckoutMutation":false}}' > "$PC_CFG/.loom/config.json"

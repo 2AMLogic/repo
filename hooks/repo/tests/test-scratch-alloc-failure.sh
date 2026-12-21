@@ -44,6 +44,7 @@ MIGRATED_SUITES=(
     commands/repo/tests/test-tidy-keep-tiers.sh
     commands/repo/tests/test-tidy-mcp-dist-demotion.sh
     commands/repo/tests/test-tidy-scan-batching.sh
+    commands/repo/tests/test-update-tools-landing.sh
     commands/repo/tests/test-verify-fix-persistence.sh
     commands/repo/tests/test-version-script.sh
     hooks/repo/tests/test-guard-engine.sh
