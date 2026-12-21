@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.43 (2026-12-21)
+## 0.29.44 (2026-12-21)
 
 - **`/repo:optimize-ci` asks to verify the PR path filters of a workflow whose triggers it cannot read (#1484).** The built-in YAML reader keeps an anchored, aliased or tagged mapping as unresolved text, and `normalize_on()` in `repo-optimize-ci.py` turned that text into an empty event configuration or into a single event named after the source text. For `pull_request: &p {paths-ignore: [...]}` the filter was therefore invisible: the workflow was reported as `unfiltered-pr-workflow`, and with no job matched to a required check its advice was that a workflow-level filter is safe while one was already there. For `on: &o {pull_request: {paths-ignore: [...]}}` no PR event was seen at all and no path finding was reported. Either way a workflow whose filter skips a required check got neither the critical `required-check-workflow-paths` warning nor any request to look. `normalize_on()` now returns what it could not read — whether the events are known at all, and which events have an unread configuration — and such a workflow gets `unverified-required-check-paths` naming the part that could not be read, the job when one is known to be required, and the two things to verify by hand: whether a workflow-level `paths:`/`paths-ignore:` filter is set, and whether any job in the workflow is a required check. The scan reports no `unfiltered-pr-workflow` for a PR trigger it could not read and never calls a workflow-level filter safe for one; a PR trigger it could read keeps its critical or unfiltered finding beside an unreadable `schedule` or `push` trigger, and `pull_request_target` follows the same rule. An anchor on its own line before the filter's block (`pull_request: &p`, then an indented `paths-ignore:`) still stops the reader, and that `unparseable-workflow` finding now asks for the same two checks by hand instead of only "audit it by hand". Ordinary null, scalar, list and mapping spellings are unchanged, and so are the findings of 446 real workflow files compared before and after, apart from that extended recommendation. Eight new tests in `test_optimize_ci.py` cover both inline spellings, the block anchor, alias and tag spellings, `pull_request_target` and the ordinary controls; six fail against the unmodified helper.
+
+## 0.29.43 (2026-12-21)
 
 - `/repo:scrub` fork sweeps now find files such as `docs/item#1.txt` on default branches such as `release/a&b`. Findings show the original filename (#1486).
 
