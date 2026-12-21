@@ -402,9 +402,16 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --repo OWNER/NAME
 ```
 
 A repo with no workflows reports `workflowsFound: 0` (a `no CI` row, not an
-error). A helper exit that is non-zero or a listed repo whose contents cannot
-be read is a **could not check** row naming the failure — never a silently
-dropped row or a guessed state.
+error). The helper reports that only for a confirmed absence: the workflow
+directory answers 404 while the root listing at the same ref is readable, or
+GitHub answers that the repository is empty. A workflow directory, a listed
+workflow file or a root listing it cannot read makes it exit non-zero with
+`repo-optimize-ci: could not check OWNER/NAME: <endpoint>: <error>` on stderr
+and nothing on stdout, so an unknown repo, a private repo the token cannot see,
+a ref that does not exist and one unreadable workflow file are never a `no CI`
+row or a report on fewer workflows. A helper exit that is non-zero or a listed
+repo whose contents cannot be read is a **could not check** row naming the
+failure — never a silently dropped row or a guessed state.
 
 ```
 CI OPTIMIZATION SURVEY — OWNER (14 repos, 1 archived excluded)
