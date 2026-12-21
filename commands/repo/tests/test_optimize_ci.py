@@ -216,6 +216,210 @@ class RequiredCheckSafetyTests(unittest.TestCase):
         self.assertNotIn("unfiltered-pr-workflow", ids(scan({"ci.yml": wf}, required=["unit tests"])))
 
 
+# A PR workflow whose only job takes its name from an expression (#1425).
+# `make test` infers no toolchain, so the filtered variant is not under-filtered.
+EXPR_NAMED = """\
+    name: CI
+    on:
+      pull_request:@PATHS@
+      push:
+        branches: [main]
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    jobs:
+      verify:
+        name: @NAME@
+        strategy:
+          matrix:
+            os: @OS@
+        runs-on: ${{ matrix.os }}
+        steps:
+          - uses: actions/checkout@v4
+          - run: make test
+"""
+UNRESOLVED_OS = "${{ fromJSON(vars.TEST_OS) }}"
+
+
+def expr_workflow(name="${{ matrix.os }} tests", os="[ubuntu-latest, macos-latest]", filtered=False):
+    paths = "\n        paths: ['src/**', '.github/workflows/ci.yml']" if filtered else ""
+    return EXPR_NAMED.replace("@PATHS@", paths).replace("@NAME@", name).replace("@OS@", os)
+
+
+def matrix_job(name, matrix):
+    return {"name": name, "strategy": {"matrix": matrix}}
+
+
+class ExpressionNamedRequiredCheckTests(unittest.TestCase):
+    """A required context that only a rendered job name can match (#1425)."""
+
+    REQUIRED = ["ubuntu-latest tests"]
+    REQUIRED_IDS = ("required-check-workflow-paths", "unverified-required-check-paths")
+
+    def required_check_ids(self, report):
+        return [i for i in ids(report) if i in self.REQUIRED_IDS]
+
+    def test_matching_matrix_leg_gets_the_literal_required_job_advice(self):
+        # The same job with its rendered name written out is the reference.
+        literal = scan({"ci.yml": expr_workflow(name="ubuntu-latest tests")}, required=self.REQUIRED)
+        report = scan({"ci.yml": expr_workflow()}, required=self.REQUIRED)
+        f = only(report, "unfiltered-pr-workflow")
+        self.assertIn("contains required check(s) `verify`", f["recommendation"])
+        self.assertIn("do NOT add workflow-level `paths:`", f["recommendation"])
+        self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+        self.assertEqual(f["recommendation"], only(literal, "unfiltered-pr-workflow")["recommendation"])
+        self.assertEqual(ids(report), ids(literal))
+
+    def test_matching_matrix_leg_behind_a_path_filter_gets_the_literal_warning(self):
+        literal = scan({"ci.yml": expr_workflow(name="ubuntu-latest tests", filtered=True)},
+                       required=self.REQUIRED)
+        report = scan({"ci.yml": expr_workflow(filtered=True)}, required=self.REQUIRED)
+        f, ref = (only(r, "required-check-workflow-paths") for r in (report, literal))
+        self.assertEqual(f["severity"], "critical")
+        self.assertIn("blocked forever", f["message"])
+        self.assertIn("`${{ matrix.os }} tests`", f["message"])
+        self.assertEqual(f["recommendation"], ref["recommendation"])
+        self.assertEqual(ids(report), ids(literal))
+        self.assertEqual(report["findings"][0]["id"], "required-check-workflow-paths")
+
+    def test_unresolved_expression_gets_the_job_level_recommendation(self):
+        for wf in (expr_workflow(os=UNRESOLVED_OS),
+                   expr_workflow(name="${{ inputs.platform }} tests")):
+            f = only(scan({"ci.yml": wf}, required=self.REQUIRED), "unfiltered-pr-workflow")
+            self.assertIn("do NOT add workflow-level `paths:`", f["recommendation"], wf)
+            self.assertIn("dorny/paths-filter", f["recommendation"])
+            self.assertIn("aggregator", f["recommendation"])
+            self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+            # It names the job and the context, and does not claim a proven match.
+            self.assertIn("`verify`", f["recommendation"])
+            self.assertIn("`ubuntu-latest tests`", f["recommendation"])
+            self.assertNotIn("contains required check(s)", f["recommendation"])
+
+    def test_unresolved_expression_behind_a_path_filter_is_flagged_for_verification(self):
+        for wf in (expr_workflow(os=UNRESOLVED_OS, filtered=True),
+                   expr_workflow(name="${{ inputs.platform }} tests", filtered=True)):
+            report = scan({"ci.yml": wf}, required=self.REQUIRED)
+            self.assertEqual(self.required_check_ids(report), ["unverified-required-check-paths"], wf)
+            f = only(report, "unverified-required-check-paths")
+            self.assertEqual(f["severity"], "medium")
+            self.assertIn("`verify`", f["message"])
+            self.assertIn("`ubuntu-latest tests`", f["message"])
+            self.assertIn("blocked forever", f["message"])
+            self.assertNotIn("could not be (fully) read", f["message"])
+            self.assertIn("gh pr checks", f["recommendation"])
+            self.assertIn("dorny/paths-filter", f["recommendation"])
+
+    def test_provably_unrelated_job_keeps_the_workflow_level_advice(self):
+        unrelated = {
+            "a literal name": expr_workflow(name="lint"),
+            "matrix legs that render to other names": expr_workflow(os="[windows-latest, macos-latest]"),
+            "an unresolved name the context cannot fit": expr_workflow(name="${{ inputs.platform }} build"),
+        }
+        for why, wf in unrelated.items():
+            f = only(scan({"ci.yml": wf}, required=self.REQUIRED), "unfiltered-pr-workflow")
+            self.assertIn("a workflow-level filter is safe", f["recommendation"], why)
+
+    def test_provably_unrelated_job_behind_a_path_filter_gets_no_warning(self):
+        for wf in (expr_workflow(name="lint", filtered=True),
+                   expr_workflow(os="[windows-latest, macos-latest]", filtered=True),
+                   expr_workflow(name="${{ inputs.platform }} build", filtered=True)):
+            self.assertEqual(self.required_check_ids(scan({"ci.yml": wf}, required=self.REQUIRED)), [], wf)
+
+    def test_only_the_unresolved_job_is_named_beside_an_unrelated_literal_one(self):
+        lint = textwrap.indent(textwrap.dedent("""\
+            lint:
+              name: lint
+              runs-on: ubuntu-latest
+              steps:
+                - run: make lint
+        """), " " * 6)
+        wf = expr_workflow(os=UNRESOLVED_OS, filtered=True) + lint
+        f = only(scan({"ci.yml": wf}, required=self.REQUIRED), "unverified-required-check-paths")
+        self.assertIn("`verify`", f["message"])
+        self.assertNotIn("lint", f["message"])
+        # With no required context that fits, neither job is in doubt.
+        self.assertEqual(self.required_check_ids(scan({"ci.yml": wf}, required=["deploy"])), [])
+
+    def test_unread_required_checks_and_an_unresolved_name_are_both_reported(self):
+        wf = oc.Workflow(".github/workflows/ci.yml",
+                         textwrap.dedent(expr_workflow(os=UNRESOLVED_OS, filtered=True)))
+        findings = oc.analyze([wf], set(), self.REQUIRED, partial=True)
+        f = [x for x in findings if x["id"] == "unverified-required-check-paths"][0]
+        self.assertIn("`verify`", f["message"])
+        self.assertIn("could not be (fully) read", f["message"])
+        self.assertIn("gh pr checks", f["recommendation"])
+        self.assertIn("branch protection / ruleset settings", f["recommendation"])
+
+    def test_matrix_values_render_into_the_name(self):
+        def match(name, matrix, ctx):
+            return oc.required_match("verify", matrix_job(name, matrix), [ctx])[0]
+        os_matrix = {"os": ["ubuntu-latest", "macos-latest"]}
+        self.assertEqual(match("${{ matrix.os }} tests", os_matrix, "ubuntu-latest tests"), "required")
+        self.assertEqual(match("${{matrix.OS}} tests", os_matrix, "macos-latest tests"), "required")
+        self.assertIsNone(match("${{ matrix.os }} tests", os_matrix, "windows-latest tests"))
+        self.assertIsNone(match("${{ matrix.os }} tests", os_matrix, "ubuntu-latest"))
+        # Numbers and booleans print the way GitHub prints them; every key is combined.
+        grid = {"os": ["ubuntu", "macos"], "node": [18, 20], "py": [3.10], "fast": [True]}
+        self.assertEqual(match("${{ matrix.os }}-node${{ matrix.node }}", grid, "macos-node20"), "required")
+        self.assertEqual(match("${{ matrix.py }} / ${{ matrix.fast }}", grid, "3.1 / true"), "required")
+        self.assertIsNone(match("${{ matrix.os }}-node${{ matrix.node }}", grid, "macos-node22"))
+        # The usual context forms still apply to a rendered name.
+        self.assertEqual(match("${{ matrix.os }} tests", os_matrix, "ubuntu-latest tests (20)"), "required")
+        self.assertEqual(match("${{ matrix.os }} tests", os_matrix, "ci / ubuntu-latest tests"), "required")
+
+    def test_include_legs_are_rendered_and_exclude_never_narrows(self):
+        def match(name, matrix, ctx):
+            return oc.required_match("verify", matrix_job(name, matrix), [ctx])[0]
+        named = {"include": [{"label": "Linux", "os": "ubuntu-latest"},
+                             {"label": "macOS", "os": "macos-latest"}]}
+        self.assertEqual(match("${{ matrix.label }}", named, "macOS"), "required")
+        self.assertIsNone(match("${{ matrix.label }}", named, "Windows"))
+        added = {"os": ["ubuntu-latest"], "include": [{"os": "windows-latest"}],
+                 "exclude": [{"os": "ubuntu-latest"}]}
+        self.assertEqual(match("${{ matrix.os }} tests", added, "windows-latest tests"), "required")
+        self.assertEqual(match("${{ matrix.os }} tests", added, "ubuntu-latest tests"), "required")
+        # A leg `include` adds without the key prints that key empty.
+        bare = {"os": ["ubuntu-latest"], "node": [20], "include": [{"node": 22}]}
+        self.assertEqual(match("tests${{ matrix.os }}", bare, "tests"), "required")
+
+    def test_what_cannot_be_rendered_is_possible_not_proven(self):
+        def match(name, matrix, ctx):
+            return oc.required_match("verify", matrix_job(name, matrix), [ctx])
+        os_matrix = {"os": ["ubuntu-latest", "macos-latest"]}
+        unresolved = [
+            ("${{ matrix.os }} tests", UNRESOLVED_OS),                       # the whole matrix
+            ("${{ matrix.os }} tests", {"os": UNRESOLVED_OS}),               # one key's values
+            ("${{ matrix.os }} tests", {"os": ["ubuntu-latest"], "include": UNRESOLVED_OS}),
+            ("${{ matrix.os }} tests", {"os": [{"image": "ubuntu-latest"}]}),  # not a scalar
+            ("${{ matrix.cfg.os }} tests", {"cfg": [{"os": "ubuntu-latest"}]}),
+            ("${{ matrix.arch }} tests", os_matrix),                         # no such key
+            ("${{ format('{0} tests', matrix.os) }}", os_matrix),            # not a plain reference
+            ("${{ github.event_name }} tests", os_matrix),
+        ]
+        for name, matrix in unresolved:
+            self.assertEqual(match(name, matrix, "ubuntu-latest tests"),
+                             ("possible", ["ubuntu-latest tests"]), (name, matrix))
+        # Resolved text still has to fit around the unresolved part.
+        mixed = "${{ matrix.os }} ${{ inputs.suite }}"
+        self.assertEqual(match(mixed, os_matrix, "ubuntu-latest e2e")[0], "possible")
+        self.assertIsNone(match(mixed, os_matrix, "windows-latest e2e")[0])
+        self.assertIsNone(match("${{ inputs.platform }} tests", {}, "lint")[0])
+        # More renderings than a matrix can have legs are not enumerated: unresolved.
+        big = {k: [f"{k}{i}" for i in range(7)] for k in "abc"}
+        self.assertEqual(match("${{ matrix.a }}-${{ matrix.b }}", big, "a1-b2")[0], "required")
+        self.assertIsNone(match("${{ matrix.a }}-${{ matrix.b }}", big, "a1-b9")[0])
+        wide = "${{ matrix.a }}-${{ matrix.b }}-${{ matrix.c }}"
+        self.assertEqual(match(wide, big, "a1-b2-c3")[0], "possible")
+        # A proven match on one context outranks a possible one on another.
+        both = oc.required_match("verify", matrix_job("${{ inputs.name }}", {}), ["verify", "deploy"])
+        self.assertEqual(both, ("required", ["verify"]))
+
+    def test_a_literal_prefix_match_is_still_a_required_check(self):
+        job = matrix_job("test (${{ matrix.os }})", UNRESOLVED_OS)
+        self.assertEqual(oc.required_match("unit", job, ["test (ubuntu-latest)"])[0], "required")
+        self.assertIsNone(oc.required_match("unit", job, ["lint"])[0])
+
+
 class UnderFilterTests(unittest.TestCase):
     def test_paths_omitting_lockfile_and_workflow_file_is_flagged(self):
         report = scan({"ci.yml": node_workflow(["src/**", "package.json"])})

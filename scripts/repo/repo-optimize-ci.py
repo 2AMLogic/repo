@@ -26,7 +26,9 @@ boolean True — the one key this audit cares most about.
 
 import argparse
 import base64
+import itertools
 import json
+import math
 import re
 import subprocess
 import sys
@@ -460,21 +462,130 @@ def job_display_name(job_id, job):
     return str(name) if name else job_id
 
 
-def is_required(job_id, job, required):
-    """Does this job produce a check-run whose context is a required check?"""
-    names = {job_id, job_display_name(job_id, job)}
-    for ctx in required:
-        for name in names:
-            if ctx == name or ctx.startswith(name + " (") or ctx.startswith(name + " / ") \
-                    or ctx.endswith(" / " + name):
-                return True
-            # Names with expressions (`test (${{ matrix.os }})`) — compare the
-            # literal prefix before the first expression.
-            if "${{" in name:
-                prefix = name.split("${{", 1)[0].rstrip(" (")
-                if prefix and ctx.startswith(prefix):
-                    return True
-    return False
+_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+# The one expression a job name is rendered from here: a plain `matrix.<key>`.
+_MATRIX_REF = re.compile(r"\s*matrix\.([A-Za-z_][\w-]*)\s*", re.I)
+# Rendered names tried per job name (GitHub caps a matrix at 256 jobs); past
+# it the name is left unresolved.
+MAX_RENDERED_NAMES = 256
+
+
+def _render_matrix_value(value):
+    """A matrix value as GitHub prints it in a job name; None if not a literal scalar."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return format(value, ".15g")  # `3.10` is the number 3.1, and prints as `3.1`
+    if isinstance(value, str) and "${{" not in value:
+        return value
+    return None
+
+
+def _matrix_values(job, key):
+    """Every string `${{ matrix.<key> }}` can print in this job, or None when
+    that cannot be read from the file (the matrix, the key's list or `include`
+    is an expression, a value is not a scalar, the key is defined nowhere).
+
+    A superset is safe and a subset is not, so `exclude` is ignored and a leg
+    that `include` adds without the key counts as printing it empty.
+    """
+    strategy = job.get("strategy") if isinstance(job, dict) else None
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    if not isinstance(matrix, dict):
+        return None
+    include = matrix.get("include")
+    if include is None:
+        include = []
+    if not isinstance(include, list) or not all(isinstance(leg, dict) for leg in include):
+        return None
+
+    def lookup(mapping, skip=()):  # expression property names are case-insensitive
+        return [v for k, v in mapping.items() if k not in skip and str(k).lower() == key.lower()]
+
+    own = lookup(matrix, skip=("include", "exclude"))
+    added = [lookup(leg) for leg in include]
+    if len(own) > 1 or any(len(hit) > 1 for hit in added) or not (own or any(added)):
+        return None
+    values = []
+    if own:
+        if not isinstance(own[0], list) or not own[0]:
+            return None
+        values += [_render_matrix_value(v) for v in own[0]]
+    for hit in added:
+        values.append(_render_matrix_value(hit[0]) if hit else "")
+    return None if None in values else sorted(set(values))
+
+
+def _name_patterns(name, job):
+    """Regexes for every name `name` can render to, and whether they are exact.
+
+    A `${{ matrix.<key> }}` whose values are literals in the job's matrix is
+    rendered once per value. Any other expression makes the result inexact —
+    the name is then unresolved, not known — and everything from the first
+    such expression to the last matches anything.
+    """
+    parts = _EXPRESSION.split(name)  # literal, expression, literal, ...
+    keys = [ref.group(1).lower() if ref else None
+            for ref in map(_MATRIX_REF.fullmatch, parts[1::2])]
+    values = {k: _matrix_values(job, k) for k in set(keys) if k}
+    values = {k: v for k, v in values.items() if v is not None}
+    if math.prod(len(v) for v in values.values()) > MAX_RENDERED_NAMES:
+        values = {}
+    order = sorted(values)
+    patterns = []
+    for combo in itertools.product(*(values[k] for k in order)):
+        chosen = dict(zip(order, combo))
+        text = list(parts)
+        text[1::2] = [chosen.get(k) for k in keys]  # None where unresolved
+        gaps = [i for i, t in enumerate(text) if t is None]
+        if gaps:
+            patterns.append(re.escape("".join(text[:gaps[0]])) + ".*"
+                            + re.escape("".join(text[gaps[-1] + 1:])))
+        else:
+            patterns.append(re.escape("".join(text)))
+    return patterns, all(k in values for k in keys)
+
+
+def _context_fits(ctx, name_pattern):
+    """Is `ctx` a check context of a job whose name matches `name_pattern`?
+
+    A context is the job's name, the name plus ` (matrix values)` or
+    ` / <called job>`, or `<caller job> / ` plus the name.
+    """
+    return re.fullmatch(rf"(?:{name_pattern})(?: \(.*| / .*)?|.* / (?:{name_pattern})",
+                        ctx, re.S) is not None
+
+
+def required_match(job_id, job, required):
+    """How this job's check-runs relate to the required contexts, as
+    (state, contexts that matched):
+
+    "required"  a context is a name the job reports;
+    "possible"  the job's name holds an expression that cannot be resolved
+                from the workflow file, and a context fits around the rest;
+    None        no context can be this job — a proven nonmatch.
+    """
+    proven, possible = [], []
+    for name in sorted({job_id, job_display_name(job_id, job)}):
+        if "${{" in name:
+            patterns, exact = _name_patterns(name, job)
+            # The literal text before the first expression is enough for a
+            # match (`test (${{ matrix.os }})` against `test (ubuntu)`).
+            prefix = name.split("${{", 1)[0].rstrip(" (")
+        else:
+            patterns, exact, prefix = [re.escape(name)], True, ""
+        for ctx in required:
+            fits = any(_context_fits(ctx, p) for p in patterns)
+            if (fits and exact) or (prefix and ctx.startswith(prefix)):
+                proven.append(ctx)
+            elif fits:
+                possible.append(ctx)
+    for state, contexts in (("required", proven), ("possible", possible)):
+        if contexts:
+            return state, sorted(set(contexts))
+    return None, []
 
 
 class Workflow:
@@ -579,14 +690,32 @@ def analyze(workflows, root_files, required, default_branch="main", partial=Fals
 
 
 def _required_jobs(wf, required):
-    if required is None:
-        return []
-    return [jid for jid, job in wf.jobs.items() if is_required(jid, job, required)]
+    """(job ids that are required checks, {job id: contexts it may be} for
+    jobs whose unresolved name leaves that open)."""
+    proven, possible = [], {}
+    for jid, job in wf.jobs.items():
+        state, contexts = required_match(jid, job, required or [])
+        if state == "required":
+            proven.append(jid)
+        elif state == "possible":
+            possible[jid] = contexts
+    return proven, possible
+
+
+def _unresolved_names(wf, possible):
+    """The clause both path findings use for jobs that only might be required."""
+    jobs = ", ".join(f"`{j}` (named `{job_display_name(j, wf.jobs[j])}`)" for j in possible)
+    contexts = sorted({c for found in possible.values() for c in found})
+    shown = ", ".join(f"`{c}`" for c in contexts[:3])
+    if len(contexts) > 3:
+        shown += f" (+{len(contexts) - 3} more)"
+    return (f"job(s) {jobs} have a name that cannot be resolved from the workflow file and "
+            f"could report as required check(s) {shown}")
 
 
 def _path_findings(wf, root_files, required, required_known):
     out = []
-    req_jobs = _required_jobs(wf, required)
+    req_jobs, maybe_jobs = _required_jobs(wf, required)
     wf_filtered = [e for e in wf.pr_events
                    if wf.on[e].get("paths") is not None or wf.on[e].get("paths-ignore") is not None]
 
@@ -600,21 +729,35 @@ def _path_findings(wf, root_files, required, required_known):
             "are REQUIRED status checks — a PR that touches none of the paths never gets that "
             "status and is blocked forever",
             "Remove the workflow-level `paths:`/`paths-ignore:`. " + JOB_LEVEL_FILTER))
-    elif wf_filtered and not required_known:
+    elif wf_filtered and (maybe_jobs or not required_known):
+        # Nothing proves a job here required, and nothing rules it out either:
+        # a job name that could not be resolved, an unread source, or both.
+        why, verify = [], []
+        if maybe_jobs:
+            why.append(_unresolved_names(wf, maybe_jobs))
+            verify.append("Check whether a name those job(s) report on a recent PR "
+                          "(`gh pr checks <PR>`) is a required check.")
+        if not required_known:
+            why.append("required checks could not be (fully) read")
+            verify.append("Verify in the branch protection / ruleset settings that no job in "
+                          "this workflow is a required check.")
         out.append(finding(
             "unverified-required-check-paths", "medium", "required-check", wf,
-            f"workflow-level `{wf_filtered[0]}` path filter, but required checks could not be "
-            "(fully) read — if any job here is a required check, a PR that touches none of the "
+            f"workflow-level `{wf_filtered[0]}` path filter, but {' and '.join(why)} — if any "
+            "job here is a required check, a PR that touches none of the "
             "paths never gets that status and is blocked forever",
-            "Verify in the branch protection / ruleset settings that no job in this workflow is a "
-            "required check. If one is, remove the workflow-level `paths:`/`paths-ignore:`. "
+            " ".join(verify) + " If one is, remove the workflow-level `paths:`/`paths-ignore:`. "
             + JOB_LEVEL_FILTER))
 
     # Change relevance: PR-triggered, no filter at any level.
     if wf.pr_events and not wf_filtered and not wf.uses_job_level_filter() and wf.jobs:
-        if req_jobs or not required_known:
-            why = ("contains required check(s) " + ", ".join(f"`{j}`" for j in req_jobs)
-                   if req_jobs else "required checks could not be (fully) read, so assume it may be required")
+        if req_jobs or maybe_jobs or not required_known:
+            if req_jobs:
+                why = "contains required check(s) " + ", ".join(f"`{j}`" for j in req_jobs)
+            elif maybe_jobs:
+                why = "may contain a required check — " + _unresolved_names(wf, maybe_jobs)
+            else:
+                why = "required checks could not be (fully) read, so assume it may be required"
             rec = f"Workflow {why}: do NOT add workflow-level `paths:`. " + JOB_LEVEL_FILTER
         else:
             rec = ("No job here is a required check, so a workflow-level filter is safe. Add "

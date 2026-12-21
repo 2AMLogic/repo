@@ -134,8 +134,21 @@ Check each finding against the repo before it goes in the report:
   recommending a per-leg key.
 - **Required-check matching.** A job's check context is its `name:` (or job id),
   with ` (matrix values)` appended for matrix legs and `caller / callee` for
-  reusable workflows. Confirm the helper's match by eye when names contain
-  `${{ }}` expressions.
+  reusable workflows. A `${{ matrix.<key> }}` in a name is rendered from the
+  literal values in the job's matrix (`include` legs too), so
+  `${{ matrix.os }} tests` matches the required check `ubuntu-latest tests`.
+  Any other expression cannot be resolved from the file — a matrix built by
+  `fromJSON`, an object value, `inputs.*`, a function call. When a required
+  check fits around such a name's literal text, the job is *possibly*
+  required: proven neither way. Its workflow gets the job-level
+  recommendation, and an existing workflow-level PR filter gets
+  `unverified-required-check-paths` naming the job and the check. Settle it
+  before reporting, from the check names a recent PR shows
+  (`gh pr checks <PR>`): a job that does report a required check is a required
+  check, and its workflow-level filter is the critical case; for one that does
+  not, say what you compared and the plain workflow-level advice applies. A
+  name with literal text before its first expression still matches on that
+  prefix alone — confirm those by eye as well.
 
 ## 3. Choose the fix shape
 
@@ -147,7 +160,8 @@ of its jobs is a required status check, every PR that touches none of those
 paths is blocked forever waiting for a status that will never arrive.
 
 So: **never recommend workflow-level `paths:` on a workflow that contains a
-required check — or when required checks could not be (fully) read.** Recommend the
+required check — or when required checks could not be (fully) read, or a job
+there is possibly required (step 2) and you have not settled it.** Recommend the
 job-level pattern instead:
 
 ```yaml
@@ -184,7 +198,8 @@ A skipped *job* reports success, so the gate passes on docs-only PRs and fails
 on a real failure. When migrating, the required-check list must switch from
 the old job names to the gate in the same change window — say so in the PR.
 
-A workflow with **no** required check may take a plain workflow-level
+A workflow with **no** required check — every job a proven nonmatch, none
+merely unresolved — may take a plain workflow-level
 `paths-ignore:` instead; that is simpler and is the right recommendation there.
 This repo's own `.github/workflows/ci.yml` (the comment above its `test` job,
 issue #73) is prior art for choosing visible-but-not-required checks — note the
@@ -413,6 +428,8 @@ runner time.
 
 1. **Never recommend workflow-level `paths:` / `paths-ignore:` on a workflow
    containing a required status check, or when required checks are unknown.**
+   A job whose name the helper could not resolve counts as unknown until its
+   real check name is compared with the required checks.
    Job-level filter + always-running gate, every time.
 2. **Never recommend cancelling default-branch runs.** Cancellation is always
    `${{ github.event_name == 'pull_request' }}` (or `false` on push-only workflows).
