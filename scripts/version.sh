@@ -19,10 +19,9 @@
 # (leaving a fresh empty `## Unreleased` above it) when CHANGELOG.md exists and
 # has no heading for <new> yet (#769).
 #
-# Committing: `bump` and `set` write VERSION (plus package.json), `git add` them
-# — along with CHANGELOG.md when present — and then commit them. They STAGE the
-# files WITHOUT committing, leaving them for the caller to fold into a commit of
-# their own, in either of these two cases (#536):
+# Committing: `bump` and `set` stage VERSION, package.json and (when present)
+# CHANGELOG.md, then commit only those paths. They leave the files staged for
+# the caller to fold into a commit of their own in either of these cases (#536):
 #
 #   * `--no-commit` was passed — for a caller assembling one commit out of
 #     several steps (a release script, a scripted edit sequence).
@@ -153,16 +152,19 @@ cut_changelog_heading() (
 # whose commit plumbing was otherwise identical.
 apply_version() {
   local new="$1" msg="$2"
+  local version_files=(VERSION package.json)
   printf '%s\n' "$new" > "$VERSION_FILE"
   sync_pkg "$new"
   cut_changelog_heading "$new"
-  git -C "$ROOT" add VERSION package.json
-  [ -f "$ROOT/CHANGELOG.md" ] && git -C "$ROOT" add CHANGELOG.md || true
+  git -C "$ROOT" add -- "${version_files[@]}"
+  if [ -f "$ROOT/CHANGELOG.md" ] && git -C "$ROOT" add -- CHANGELOG.md; then
+    version_files+=(CHANGELOG.md)
+  fi
   if [ -n "$COMMIT_SKIP_REASON" ]; then
     echo "version.sh: $COMMIT_SKIP_REASON — version files staged, not committed (fold them into your own commit)" >&2
     return 0
   fi
-  git -C "$ROOT" commit -q -m "$msg"
+  git -C "$ROOT" commit -q -m "$msg" --only -- "${version_files[@]}"
 }
 
 cmd="${1:-print}"

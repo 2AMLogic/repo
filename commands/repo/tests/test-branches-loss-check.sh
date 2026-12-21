@@ -37,6 +37,12 @@
 # `.merged_at != null` filter because REST's pulls endpoint has no `state=merged`.
 # The doc-drift block at the end asserts no GraphQL-backed `gh pr`/`gh issue`
 # `--json` form comes back.
+#
+# Since repo#1442 that same filter also requires `.head.sha` to be the branch's
+# current tip: a merged PR clears the commit it merged at, not whatever the
+# branch of that name holds today. The "one merged PR, three local tips" block
+# drives the classifier and a prune run over that case, and the block after it
+# runs the jq branches.md publishes over a REST-shaped answer.
 
 set -uo pipefail
 
@@ -84,14 +90,28 @@ REPO=""
 
 # Stands in for the forge lookup — the single REST call
 # `gh api .../pulls?state=all&head=...` filtered client-side on
-# `.merged_at != null`, which yields the count AND the number and merge date the
-# report tag needs. Echoes "<count> <number> <date>".
-# PR_LOOKUP_MODE: none -> no merged PR | merged -> one merged PR | fail ->
-# non-zero exit (gh missing / unauthenticated / rate-limited / offline).
+# `.merged_at != null and .head.sha == <tip>`, which yields the count AND the
+# number and merge date the report tag needs. Echoes "<count> <number> <date>".
+# PR_LOOKUP_MODE: none -> no merged PR | merged -> one merged PR, recorded at
+# PR_MERGED_HEAD | fail -> non-zero exit (gh missing / unauthenticated /
+# rate-limited / offline).
+#
+# PR_MERGED_HEAD is the forge's side of the answer (repo#1442): the commit the
+# PR's head pointed to when it merged. The forge fixes it at merge time and a
+# fixture sets it once, at that same point — it is never re-read from the local
+# branch, which is free to move afterwards. The count is 1 only for the tip the
+# classifier asks about being that commit; the published jq is checked against
+# this same behaviour in the same-name filter block below.
 PR_LOOKUP_MODE="none"
-pr_merged_lookup() {  # <branch>
+PR_MERGED_HEAD=""
+pr_merged_lookup() {  # <branch> <tip>
     case "$PR_LOOKUP_MODE" in
-        merged) echo "1 150 2026-06-28" ;;
+        merged)
+            if [[ -n "$PR_MERGED_HEAD" && "${2:-}" == "$PR_MERGED_HEAD" ]]; then
+                echo "1 150 2026-06-28"
+            else
+                echo "0  "
+            fi ;;
         fail)   return 7 ;;
         *)      echo "0  " ;;
     esac
@@ -155,8 +175,17 @@ classify() {
         fi
     fi
 
-    # -- 5b arm 4: forge merge state (the branch's own head name).
-    if lookup=$(pr_merged_lookup "$branch" 2>/dev/null); then
+    # -- The commit both forge arms are asked about (repo#1442): what
+    #    refs/heads/<branch> points to now, i.e. what a prune would delete.
+    #    Resolved from the full ref so a same-named tag cannot stand in for it.
+    if ! tip=$(git -C "$REPO" rev-parse --verify "refs/heads/$branch" 2>/dev/null); then
+        echo "KEEP|unverifiable: cannot resolve $branch tip"; return   # 5c
+    fi
+
+    # -- 5b arm 4: forge merge state — a PR from the branch's own head name
+    #    that merged AT $tip. A merged PR recorded at any other commit counts
+    #    for nothing here: the lookup answers 0 and the branch goes on to 4b.
+    if lookup=$(pr_merged_lookup "$branch" "$tip" 2>/dev/null); then
         read -r n num date <<<"$lookup"
         if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 )); then
             echo "SAFE|landed (squash), merged PR #${num} (${date})"; return
@@ -167,13 +196,11 @@ classify() {
     fi
 
     # -- 5b arm 4b: commit containment via forge (repo#411). Only reached when
-    #    arm 4's head-name lookup found nothing — proves containment for a
-    #    review/scratch branch whose tip landed under a DIFFERENT head name
-    #    than the branch's own (e.g. a local `pr-<N>-review` checkout of a PR
-    #    that was itself opened from `fix/...`).
-    if ! tip=$(git -C "$REPO" rev-parse "$branch" 2>/dev/null); then
-        echo "KEEP|unverifiable: cannot resolve $branch tip"; return   # 5c
-    fi
+    #    arm 4's head-name lookup found nothing at this tip — proves containment
+    #    for a review/scratch branch whose tip landed under a DIFFERENT head
+    #    name than the branch's own (e.g. a local `pr-<N>-review` checkout of a
+    #    PR that was itself opened from `fix/...`), and for a branch left behind
+    #    the head its own PR merged at. Asked about the same $tip as arm 4.
     if hits=$(commit_pulls_lookup "$tip" 2>/dev/null); then
         read -r hn hnum hhead hdate <<<"$hits"
         if [[ "$hn" =~ ^[0-9]+$ ]] && (( hn >= 1 )); then
@@ -261,6 +288,9 @@ build_fixtures() {
     echo v1b > "$REPO/c.txt"
     git -C "$REPO" add -A && git -C "$REPO" commit -qm "C2: c=v1b"
     git -C "$REPO" checkout -q main
+    # The PR merges here, so this is the head the forge records for it
+    # (repo#1442). Nothing is added to the branch afterwards.
+    PR_MERGED_HEAD=$(git -C "$REPO" rev-parse feature/pr-merged)
     git -C "$REPO" merge --squash -q feature/pr-merged >/dev/null
     git -C "$REPO" commit -qm "squash: add c (#2)"
     echo v2 > "$REPO/c.txt"
@@ -332,6 +362,71 @@ build_fixtures() {
     git -C "$REPO" checkout -q -b feature/identical
     git -C "$REPO" commit -q --amend --allow-empty -m "identical: main's tree, distinct SHA"
     git -C "$REPO" checkout -q main
+}
+
+# build_pr_head_fixture <name> (repo#1442): one repository in which
+# `fix/123-parser-crash` was squash-merged as PR #150 and main has since moved
+# past the file, so arms 1-3 cannot clear the branch and only the forge can. It
+# is multi-commit for the same reason fixture (4) is: the squash matches neither
+# patch-id.
+#
+# Called once per local state, into $SCRATCH/pr-head/<name>/repo. The commit
+# dates are pinned, so every call produces the same objects and the head the
+# forge recorded for PR #150 is ONE commit in all of them — the suite checks
+# that rather than assuming it. Each caller then moves its own copy of the
+# branch (or leaves it alone) and asks the classifier about the same merged PR.
+build_pr_head_fixture() {  # <name>
+    local root="$SCRATCH/pr-head/$1" r
+    r="$root/repo"
+    mkdir -p "$root"
+    git_fixture_init "$root/origin.git" --bare
+    git_fixture_init "$r" -b main
+    git -C "$r" config user.email "test@example.invalid"
+    git -C "$r" config user.name "Loss Check Test"
+    git -C "$r" remote add origin "$root/origin.git"
+    (
+        export GIT_AUTHOR_DATE="2026-06-27T12:00:00+00:00"
+        export GIT_COMMITTER_DATE="2026-06-27T12:00:00+00:00"
+        echo base > "$r/base.txt"
+        git -C "$r" add -A && git -C "$r" commit -qm "M0: base"
+        git -C "$r" push -q origin main
+
+        git -C "$r" checkout -q -b fix/123-parser-crash
+        echo v1 > "$r/parser.txt"
+        git -C "$r" add -A && git -C "$r" commit -qm "P1: guard the parser"
+        echo v1b > "$r/parser.txt"
+        git -C "$r" add -A && git -C "$r" commit -qm "P2: cover the empty input"
+
+        # PR #150 merges here, at P2. The remote head branch is deleted on
+        # merge, as on a repo with auto-delete, so no remote ref covers P1/P2.
+        git -C "$r" checkout -q main
+        git -C "$r" merge --squash -q fix/123-parser-crash >/dev/null
+        git -C "$r" commit -qm "squash: guard the parser (#150)"
+        echo v2 > "$r/parser.txt"
+        git -C "$r" add -A && git -C "$r" commit -qm "main: parser=v2"
+        git -C "$r" push -q origin main
+    )
+}
+
+# prune_run: what `--prune` does once the report is out — a transcription of the
+# deletion rule that closes branches.md step 5. The flag follows the tag: `-d`
+# for `no unique commits`, `-D` for a `landed (...)` tag, and nothing at all for
+# any other verdict. Echoes one "DELETED|KEPT <branch> — <tag>" line per branch.
+prune_run() {
+    local b result verdict tag
+    while read -r b; do
+        [[ -z "$b" || "$b" == "$DEFAULT" ]] && continue
+        result="$(classify "$b")"
+        verdict="${result%%|*}"; tag="${result#*|}"
+        if [[ "$verdict" == "SAFE" && "$tag" == "no unique commits" ]]; then
+            git -C "$REPO" branch -q -d "$b" >/dev/null 2>&1 && echo "DELETED $b — $tag"
+        elif [[ "$verdict" == "SAFE" && "$tag" == landed* ]]; then
+            git -C "$REPO" branch -q -D "$b" >/dev/null 2>&1 && echo "DELETED $b — $tag"
+        else
+            echo "KEPT $b — $tag"
+        fi
+    done < <(git -C "$REPO" for-each-ref --format='%(refname:short)' refs/heads/)
+    return 0
 }
 
 echo "branches.md permanent-loss check test suite"
@@ -584,6 +679,260 @@ COMMIT_LOOKUP_MODE="none"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- one merged PR, three local tips: arm 4 clears only its recorded head (repo#1442) --"
+# ---------------------------------------------------------------------------
+# A merged PR vouches for the commit it merged at, not for the branch's name.
+# The same PR #150 is looked at from three copies of one repository:
+#   unchanged — the branch still sits at the head the PR recorded
+#   extended  — one commit, with a new file, was added after the merge and
+#               never pushed: the only copy of that file is on the branch
+#   behind    — the branch stops one commit short of the recorded head
+# Before repo#1442 the forge arm matched on name and merge date alone, so all
+# three read `landed (squash), merged PR #150` and the extended branch was
+# deleted with `git branch -D`, taking the file with it.
+MAIN_REPO="$REPO"
+MAIN_PR_MERGED_HEAD="${PR_MERGED_HEAD:-}"
+PR_BRANCH="fix/123-parser-crash"
+for state in unchanged extended behind; do build_pr_head_fixture "$state"; done
+UNCHANGED_REPO="$SCRATCH/pr-head/unchanged/repo"
+EXTENDED_REPO="$SCRATCH/pr-head/extended/repo"
+BEHIND_REPO="$SCRATCH/pr-head/behind/repo"
+
+# The head the forge recorded for PR #150 — read BEFORE any copy is moved, and
+# never updated afterwards: a merged PR's head does not follow the branch.
+PR_HEAD_1442="$(git -C "$UNCHANGED_REPO" rev-parse "$PR_BRANCH")"
+assert_eq "fixture: the PR's recorded head is the same commit in every copy" \
+    "$PR_HEAD_1442 $PR_HEAD_1442" \
+    "$(git -C "$EXTENDED_REPO" rev-parse "$PR_BRANCH") $(git -C "$BEHIND_REPO" rev-parse "$PR_BRANCH")"
+
+LATE_CONTENT="written after PR #150 merged, never pushed"
+git -C "$EXTENDED_REPO" checkout -q "$PR_BRANCH"
+echo "$LATE_CONTENT" > "$EXTENDED_REPO/late.txt"
+git -C "$EXTENDED_REPO" add -A
+git -C "$EXTENDED_REPO" commit -qm "L1: follow-up written after PR #150 merged"
+git -C "$EXTENDED_REPO" checkout -q main
+EXTENDED_TIP="$(git -C "$EXTENDED_REPO" rev-parse "$PR_BRANCH")"
+
+git -C "$BEHIND_REPO" branch -q -f "$PR_BRANCH" "$PR_BRANCH~1"
+BEHIND_TIP="$(git -C "$BEHIND_REPO" rev-parse "$PR_BRANCH")"
+
+assert_eq "fixture: the extended tip is one commit past the recorded head" \
+    "$PR_HEAD_1442" "$(git -C "$EXTENDED_REPO" rev-parse "$PR_BRANCH~1")"
+assert_eq "fixture: the behind tip is the recorded head's parent" \
+    "$BEHIND_TIP" "$(git -C "$UNCHANGED_REPO" rev-parse "$PR_BRANCH~1")"
+# The late file exists on the branch and nowhere else — not on main, not on a
+# remote. Losing the branch loses the file.
+LATE_HOLDERS="$(git -C "$EXTENDED_REPO" for-each-ref --contains "$EXTENDED_TIP" --format='%(refname)' | tr '\n' ' ')"
+assert_eq "fixture: the late commit is reachable from the branch only" \
+    "refs/heads/$PR_BRANCH " "$LATE_HOLDERS"
+if git -C "$EXTENDED_REPO" cat-file -e "main:late.txt" 2>/dev/null; then
+    no "fixture: main does not hold the late file" "main:late.txt exists"
+else
+    ok "fixture: main does not hold the late file"
+fi
+
+# The forge's answer is the same for all three: PR #150, merged 2026-06-28,
+# recorded at PR_HEAD_1442.
+PR_LOOKUP_MODE="merged"
+PR_MERGED_HEAD="$PR_HEAD_1442"
+
+# (a) unchanged: the recorded head IS the tip, so the PR still clears it.
+REPO="$UNCHANGED_REPO"
+COMMIT_LOOKUP_MODE="fail"   # arm 4b must not be needed here
+assert_eq "unchanged head: the merged PR still clears the branch" "SAFE" "$(loss_check "$PR_BRANCH")"
+assert_eq "unchanged head: tagged by arm 4, with the PR number and date" \
+    "landed (squash), merged PR #150 (2026-06-28)" "$(loss_tag "$PR_BRANCH")"
+PRUNE_OUT="$(prune_run)"
+assert_contains "unchanged head: a prune run deletes the branch" \
+    "$PRUNE_OUT" "DELETED $PR_BRANCH — landed (squash), merged PR #150 (2026-06-28)"
+if git -C "$REPO" show-ref --verify --quiet "refs/heads/$PR_BRANCH"; then
+    no "unchanged head: the branch is gone after the prune run" "refs/heads/$PR_BRANCH still exists"
+else
+    ok "unchanged head: the branch is gone after the prune run"
+fi
+
+# (b) extended: the same PR must NOT clear a tip it never saw. The forge has no
+#     object for an unpushed commit, so the live commit lookup fails with
+#     `No commit found for SHA` (HTTP 422) — COMMIT_LOOKUP_MODE=fail is that
+#     answer, and it is 5c: KEEP.
+REPO="$EXTENDED_REPO"
+COMMIT_LOOKUP_MODE="fail"
+assert_not_safe "extended tip: the merged PR does not clear a later commit" \
+    "$(loss_check "$PR_BRANCH")"
+assert_eq "extended tip: the forge cannot vouch for an unpushed tip -> KEEP" \
+    "KEEP" "$(loss_check "$PR_BRANCH")"
+assert_eq "extended tip: tagged unverifiable by the commit lookup, not landed" \
+    "unverifiable: commit-pulls lookup failed" "$(loss_tag "$PR_BRANCH")"
+assert_not_contains "extended tip: the tag never cites PR #150" \
+    "$(loss_tag "$PR_BRANCH")" "merged PR #150"
+# A commit lookup that answers "in no merged PR" keeps it just the same, and
+# counts all three branch commits: the two that landed and the one that did not.
+COMMIT_LOOKUP_MODE="none"
+assert_eq "extended tip: no merged PR holds the tip -> UNSAFE" "UNSAFE" "$(loss_check "$PR_BRANCH")"
+assert_eq "extended tip: tagged unique work" \
+    "unique work: 3 commits found nowhere else" "$(loss_tag "$PR_BRANCH")"
+assert_not_contains "extended tip: never offered for deletion" \
+    "$(safe_to_delete_set | tr '\n' ' ')" "$PR_BRANCH"
+
+# The prune run itself: the branch, its tip and the file all survive.
+COMMIT_LOOKUP_MODE="fail"
+PRUNE_OUT="$(prune_run)"
+assert_contains "extended tip: a prune run reports the branch kept" "$PRUNE_OUT" "KEPT $PR_BRANCH"
+assert_not_contains "extended tip: a prune run deletes nothing here" "$PRUNE_OUT" "DELETED"
+assert_eq "extended tip: the branch still points at the late commit after the prune run" \
+    "$EXTENDED_TIP" "$(git -C "$REPO" rev-parse --verify --quiet "refs/heads/$PR_BRANCH")"
+assert_eq "extended tip: the late file is intact after the prune run" \
+    "$LATE_CONTENT" "$(git -C "$REPO" show "$PR_BRANCH:late.txt" 2>/dev/null)"
+
+# (c) behind: head equality is exact, not ancestry — arm 4 does not clear a tip
+#     short of the recorded head either. It is handed to arm 4b, which is asked
+#     about the tip itself: a tip inside the merged PR clears there, under arm
+#     4b's own tag, and one arm 4b cannot place is kept.
+REPO="$BEHIND_REPO"
+COMMIT_LOOKUP_MODE="none"
+assert_eq "behind tip: arm 4 does not clear it, and arm 4b invents nothing" \
+    "UNSAFE" "$(loss_check "$PR_BRANCH")"
+COMMIT_LOOKUP_MODE="merged"
+assert_eq "behind tip: a head mismatch goes on to arm 4b, which can clear it" \
+    "SAFE" "$(loss_check "$PR_BRANCH")"
+assert_contains "behind tip: cleared under arm 4b's tag" "$(loss_tag "$PR_BRANCH")" " via "
+assert_not_contains "behind tip: never under arm 4's tag" \
+    "$(loss_tag "$PR_BRANCH")" "merged PR #150 (2026-06-28)"
+
+# Run the published fallback on its own. A tag at the recorded head shares
+# the branch name, so the request must resolve the full local branch ref.
+ARM_4B="$(awk '
+    index($0, "**Arm 4b ") == 1 { arm = 1 }
+    arm && $0 == "```bash" { block = 1; next }
+    block && $0 == "```" { exit }
+    block { print }
+' "$BRANCHES_MD")"
+run_doc_arm_4b() (
+    cd "$BEHIND_REPO" || exit 1
+    unset tip
+    BASH_ENV=/dev/null bash -c '
+        gh() { printf "%s %s\n" "$1" "$2"; }
+        source /dev/stdin
+    ' <<< "${ARM_4B//<branch>/$1}"
+)
+
+git -C "$BEHIND_REPO" tag "$PR_BRANCH" "$PR_HEAD_1442" || exit 1
+if ARM_4B_REQUEST="$(run_doc_arm_4b "$PR_BRANCH")"; then
+    assert_eq "documented arm 4b requests the branch tip in a fresh shell" \
+        "api repos/{owner}/{repo}/commits/$BEHIND_TIP/pulls" "$ARM_4B_REQUEST"
+else
+    no "documented arm 4b requests the branch tip in a fresh shell" "command failed"
+fi
+if ARM_4B_REQUEST="$(run_doc_arm_4b missing-branch 2>/dev/null)"; then
+    no "documented arm 4b stops before calling gh when the branch is missing" "command succeeded"
+else
+    assert_eq "documented arm 4b stops before calling gh when the branch is missing" "" "$ARM_4B_REQUEST"
+fi
+
+# A failed same-name lookup is still 5c for every tip: nothing reaches arm 4b.
+PR_LOOKUP_MODE="fail"
+COMMIT_LOOKUP_MODE="merged"
+REPO="$EXTENDED_REPO"
+assert_eq "extended tip: forge lookup unavailable -> KEEP" "KEEP" "$(loss_check "$PR_BRANCH")"
+
+REPO="$MAIN_REPO"
+PR_MERGED_HEAD="$MAIN_PR_MERGED_HEAD"
+PR_LOOKUP_MODE="none"
+COMMIT_LOOKUP_MODE="none"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- the documented same-name filter, run over a REST-shaped answer (repo#1442) --"
+# ---------------------------------------------------------------------------
+# The stubs above stand in for the forge AND for the jq that filters its answer,
+# so they cannot show that the jq branches.md publishes does what they do. This
+# block takes the `--jq` programs straight out of branches.md — every one that
+# follows a same-name `pulls?state=all&head=` read: step 2's inventory count,
+# then arm 4's verdict line — and runs them over the list the REST endpoint
+# returns for the fixture above.
+SAME_NAME_JQS=()
+while IFS= read -r line; do
+    SAME_NAME_JQS+=("$line")
+done < <(awk -v q="'" '
+    # index(), not a regex: the read is matched as a fixed string, so no awk
+    # dialect has to agree on how ?, { and } are escaped.
+    index($0, "pulls?state=all&head={owner}:<branch>") && /\\$/ { want = 1; next }
+    want && /^[ \t]*--jq / {
+        sub("^[ \t]*--jq[ \t]*" q, ""); sub(q "[ \t]*$", "")
+        print; want = 0; next
+    }
+    { want = 0 }' "$BRANCHES_MD")
+assert_eq "branches.md makes two same-name PR reads (step 2 inventory, arm 4 verdict)" \
+    "2" "${#SAME_NAME_JQS[@]}"
+
+# What the shell hands jq: the doc closes the single-quoted program, splices the
+# tip in, and reopens it — '"$tip"' in the source. tip_spliced does the same,
+# and leaves a program that carries no splice exactly as written.
+TIP_SPLICE=\'\"\$tip\"\'
+tip_spliced() {  # <program-as-written> <tip>
+    local program=$1 before after
+    case "$program" in
+        *"$TIP_SPLICE"*)
+            before=${program%%"$TIP_SPLICE"*}
+            after=${program#*"$TIP_SPLICE"}
+            printf '%s%s%s' "$before" "$2" "$after" ;;
+        *)  printf '%s' "$program" ;;
+    esac
+}
+UNSPLICED=""
+for prog in ${SAME_NAME_JQS[@]+"${SAME_NAME_JQS[@]}"}; do
+    [[ "$prog" == *'.merged_at != null and .head.sha == "'"$TIP_SPLICE"'"'* ]] || UNSPLICED+="[$prog] "
+done
+if [[ -z "$UNSPLICED" && "${#SAME_NAME_JQS[@]}" -gt 0 ]]; then
+    ok "every same-name read requires merged AND recorded at the branch's tip, on one PR"
+else
+    no "every same-name read requires merged AND recorded at the branch's tip, on one PR" \
+        "no tip condition in: ${UNSPLICED:-<no program extracted>}"
+fi
+
+# The REST list for head=<owner>:fix/123-parser-crash, newest first. #151 is the
+# trap for a filter that tests the two conditions on different PRs: it is
+# recorded AT the late commit but was closed without merging.
+PULLS_JSON="$SCRATCH/pulls-1442.json"
+cat > "$PULLS_JSON" <<JSON
+[
+  {"number": 151, "state": "closed", "merged_at": null,
+   "head": {"ref": "$PR_BRANCH", "sha": "$EXTENDED_TIP"}},
+  {"number": 150, "state": "closed", "merged_at": "2026-06-28T09:14:03Z",
+   "head": {"ref": "$PR_BRANCH", "sha": "$PR_HEAD_1442"}}
+]
+JSON
+
+if ! command -v jq >/dev/null 2>&1; then
+    skip "fixture run of the documented same-name filters" "jq not installed"
+elif [[ "${#SAME_NAME_JQS[@]}" -ne 2 ]]; then
+    no "fixture run of the documented same-name filters" "expected 2 programs in $BRANCHES_MD"
+else
+    run_same_name_jq() {  # <index> <tip>
+        jq -r "$(tip_spliced "${SAME_NAME_JQS[$1]}" "$2")" "$PULLS_JSON" 2>&1
+    }
+    # Control: the payload really reproduces the report. The pre-#1442 filter
+    # (name and merge date only) says the PR landed whatever the tip is.
+    assert_eq "control: the name-only filter clears the branch at any tip" \
+        "1 150 2026-06-28" \
+        "$(jq -r '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \((.[0].merged_at // "")[0:10])"' "$PULLS_JSON" 2>&1)"
+
+    assert_eq "inventory count: 1 at the recorded head" "1" "$(run_same_name_jq 0 "$PR_HEAD_1442")"
+    assert_eq "inventory count: 0 at the later commit" "0" "$(run_same_name_jq 0 "$EXTENDED_TIP")"
+    assert_eq "inventory count: 0 behind the recorded head" "0" "$(run_same_name_jq 0 "$BEHIND_TIP")"
+    assert_eq "arm 4 verdict: the PR number and date at the recorded head" \
+        "1 150 2026-06-28" "$(run_same_name_jq 1 "$PR_HEAD_1442")"
+    # "0  " — a zero count and two empty fields, exactly as with no merged PR.
+    assert_eq "arm 4 verdict: nothing at the later commit, though PR #151 is recorded there" \
+        "0  " "$(run_same_name_jq 1 "$EXTENDED_TIP")"
+    assert_eq "arm 4 verdict: nothing behind the recorded head" \
+        "0  " "$(run_same_name_jq 1 "$BEHIND_TIP")"
+    # An unresolved tip splices in as the empty string and must match no PR.
+    assert_eq "arm 4 verdict: an empty tip matches nothing" "0  " "$(run_same_name_jq 1 "")"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- degraded path: git < 2.38 has no \`merge-tree --write-tree\` (repo#46) --"
 # ---------------------------------------------------------------------------
 # The documented fallback chain (branches.md:161) is `merge-tree` -> `git diff
@@ -788,6 +1137,26 @@ assert_contains "branches.md's arm 4b keeps the same never-SAFE failure directio
     "$MD" 'Same failure direction as every other arm: a non-zero exit, an unresolvable'
 assert_contains "branches.md's arm 4b failure classifies 5c, not SAFE" \
     "$MD" 'or unparseable output is 5c (`unverifiable: ...`), never SAFE.'
+
+# repo#1442: the same-name arm is tied to the commit a prune would delete. The
+# jq itself is pinned by RUNNING it (the same-name filter block above); these
+# pin what surrounds it, including where the tip comes from and why the head
+# condition is there.
+FLAT_MD="$(flatten "$BRANCHES_MD")"
+assert_contains "branches.md resolves the tip from the branch ref a prune deletes" \
+    "$MD" 'tip=$(git rev-parse --verify "refs/heads/<branch>")'
+assert_not_contains "branches.md no longer resolves the tip from a bare, ambiguous name" \
+    "$MD" 'tip=$(git rev-parse <branch>)'
+assert_contains "branches.md's inventory counts a merged PR only at the current tip" \
+    "$FLAT_MD" 'merged **at the commit the branch points to now**'
+assert_contains "branches.md says a merged PR proves only its recorded head" \
+    "$MD" '**A merged PR proves only the head it recorded.**'
+assert_contains "branches.md keeps both conditions on one PR" \
+    "$FLAT_MD" 'Both conditions sit on the same PR, in one `select`'
+assert_contains "branches.md sends a head mismatch on to arm 4b" \
+    "$FLAT_MD" 'none recorded at the branch'"'"'s tip'
+assert_contains "branches.md says an unpushed tip fails the commit lookup and is kept" \
+    "$FLAT_MD" '`No commit found for SHA`'
 
 # repo#103: every forge read in this file goes through REST. `gh pr list` and
 # `gh issue view --json` are GraphQL-backed, and a rate-limited lookup here costs
