@@ -15,8 +15,8 @@
 # that directory from `git status`.
 #
 # The contract asserted below:
-#   - an install followed by an uninstall leaves the consumer's .gitignore
-#     byte-identical to what it was, in copy mode and in --dev mode
+#   - copy and --dev round trips preserve the consumer's rules, including the
+#     newline install.sh supplies when appending to an unterminated last line
 #   - a rule is the installer's only when the installer's own `# Repo Skills …`
 #     comment sits directly above it; the same rule without that comment is the
 #     consumer's and survives
@@ -232,6 +232,21 @@ assert_eq    "CRLF file: the block is recognised" "1" "$RM_COUNT"
 assert_bytes "CRLF file: the other lines keep their CRLF endings" \
              "$FIX/crlf" "$FIX/crlf-expected"
 
+# Removing a copy-mode block on the first line can leave just the BOM.
+printf '\357\273\277%s\r\n%s\r\n' "$C_SIDECAR" "$R_SIDECAR" > "$FIX/bom-sidecar"
+printf '\357\273\277' > "$FIX/bom-only"
+remove_in "$FIX/bom-sidecar"
+assert_bytes "BOM on first copy-mode comment: only the BOM remains" "$FIX/bom-sidecar" "$FIX/bom-only"
+
+# Only offset zero denotes a BOM. An identical byte sequence on a later
+# comment belongs to the consumer, even if the rule below matches ours.
+printf '\357\273\277*.log\n\357\273\277%s\n%s\n' "$C_DEV" "$R_DEV" > "$FIX/bom-expected"
+cp "$FIX/bom-expected" "$FIX/bom"
+printf '\n%s\n%s\n' "$C_SIDECAR" "$R_SIDECAR" >> "$FIX/bom"
+remove_in "$FIX/bom"
+assert_bytes "BOM on consumer content and BOM bytes inside the file both survive" \
+             "$FIX/bom" "$FIX/bom-expected"
+
 # The rewrite goes through a temporary file; the result keeps the file's mode.
 { printf 'foo\n'; printf '\n%s\n%s\n' "$C_DEV" "$R_DEV"; } > "$FIX/mode"
 chmod 644 "$FIX/mode"
@@ -402,6 +417,44 @@ assert_eq           "dev, own .claude/ rule: the consumer's rule survives" \
                     "1" "$(grep -cxF '.claude/' "$T4/.gitignore")"
 assert_not_contains "dev, own .claude/ rule: the uninstaller does not claim to remove it" \
                     "$OUT4" "Removed $R_DEV from .gitignore"
+
+# An editor saves the installer-created file with a BOM and adds consumer
+# rules below it. Preview and removal must still recognise the first block.
+T_BOM="$(new_target dev-bom)"
+install_into "$T_BOM" --dev >/dev/null
+{
+    printf '\357\273\277'
+    cat "$T_BOM/.gitignore"
+    printf '*.log\r\nlocal.tmp'
+} > "$SCRATCH/dev-with-bom"
+cp "$SCRATCH/dev-with-bom" "$T_BOM/.gitignore"
+printf '\357\273\277*.log\r\nlocal.tmp' > "$SCRATCH/dev-bom-expected"
+printf '{}\n' > "$T_BOM/.claude/settings.local.json"
+PREVIEW_BOM="$(printf 'n\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T_BOM" 2>&1)"
+assert_contains "dev, BOM: preview lists the .claude/ rule" \
+                "$PREVIEW_BOM" "  .gitignore $R_DEV entry"
+uninstall_from "$T_BOM" >/dev/null
+assert_bytes "dev, BOM: the BOM and the consumer's rules survive" \
+             "$T_BOM/.gitignore" "$SCRATCH/dev-bom-expected"
+assert_contains "dev, BOM: git status lists the consumer's settings after uninstall" \
+                "$(git -C "$T_BOM" status --porcelain --untracked-files=all)" \
+                "?? .claude/settings.local.json"
+
+# On a last line without a newline, install.sh's separator supplies the
+# terminator. Both install modes leave that newline with the consumer's rule.
+printf '*.log\n' > "$SCRATCH/newline-expected"
+round_trip_without_newline() {
+    local mode="$1" target
+    shift
+    target="$(new_target "no-newline-$mode")"
+    printf '*.log' > "$target/.gitignore"
+    install_into "$target" "$@" >/dev/null && uninstall_from "$target" >/dev/null
+    assert_eq "$mode: install and uninstall succeed with an unterminated rule" "0" "$?"
+    assert_bytes "$mode: the originally unterminated rule keeps the installer's newline" \
+                 "$target/.gitignore" "$SCRATCH/newline-expected"
+}
+round_trip_without_newline copy
+round_trip_without_newline dev --dev
 
 # ---------------------------------------------------------------------------
 echo ""

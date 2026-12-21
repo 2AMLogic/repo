@@ -9,9 +9,10 @@
 # that directory from `git status` with nothing to say so.
 #
 # What marks a rule as the installer's: install.sh writes each one as a two-line
-# block, a `# Repo Skills …` comment and then the rule, after one blank
-# separator line when the file already had content. It writes nothing when the
-# consumer already carries the same rule. So a rule is removed here only when
+# block, a `# Repo Skills …` comment and then the rule. When the file already
+# has content, the installer appends a newline before the comment. This can
+# terminate the consumer's last line or form a blank separator. It skips rules
+# the consumer already has. A rule is removed here only when
 # the installer's own comment sits on the line directly above it. The same rule
 # with no comment, or under any other comment, is the consumer's and stays.
 #
@@ -41,6 +42,7 @@ GITIGNORE_RULES_ERROR=""
 _GITIGNORE_RULES_LINES=()
 _GITIGNORE_RULES_DROP=()
 _GITIGNORE_RULES_LINE_COUNT=0
+_GITIGNORE_RULES_BOM=""
 _GITIGNORE_RULES_FINAL_NEWLINE=$'\n'
 
 # _gitignore_rules_scan <file> — read <file> and mark the installer's blocks.
@@ -48,12 +50,14 @@ _GITIGNORE_RULES_FINAL_NEWLINE=$'\n'
 # checked out with CRLF endings is recognised and its other lines keep theirs.
 _gitignore_rules_scan() {
   local file="$1" line="" bare next entry matched i n=0
+  local bom=$'\357\273\277'
 
   GITIGNORE_RULES_FOUND=()
   GITIGNORE_RULES_FOUND_COUNT=0
   _GITIGNORE_RULES_LINES=()
   _GITIGNORE_RULES_DROP=()
   _GITIGNORE_RULES_LINE_COUNT=0
+  _GITIGNORE_RULES_BOM=""
   _GITIGNORE_RULES_FINAL_NEWLINE=$'\n'
 
   [[ -f "$file" && -r "$file" ]] || return 1
@@ -69,6 +73,12 @@ _gitignore_rules_scan() {
     _GITIGNORE_RULES_FINAL_NEWLINE=""
   fi
   _GITIGNORE_RULES_LINE_COUNT=$n
+
+  # The BOM belongs to the file even when the first comment is removed.
+  if [[ $n -gt 0 && "${_GITIGNORE_RULES_LINES[0]}" == "$bom"* ]]; then
+    _GITIGNORE_RULES_BOM="$bom"
+    _GITIGNORE_RULES_LINES[0]="${_GITIGNORE_RULES_LINES[0]#"$bom"}"
+  fi
 
   i=0
   while [[ $i -lt $((n - 1)) ]]; do
@@ -103,6 +113,7 @@ _gitignore_rules_scan() {
 # trailing newline.
 _gitignore_rules_emit() {
   local i=0 last=$((_GITIGNORE_RULES_LINE_COUNT - 1))
+  printf '%s' "$_GITIGNORE_RULES_BOM" || return 1
   while [[ $i -le $last ]]; do
     if [[ -z "${_GITIGNORE_RULES_DROP[i]:-}" ]]; then
       if [[ $i -eq $last ]]; then
