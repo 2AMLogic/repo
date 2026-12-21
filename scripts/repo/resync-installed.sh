@@ -642,6 +642,12 @@ emit() {
   esac
 }
 
+# exec_bit_missing <exec:0|1> <dest-abs> — true when the plan requires the
+# destination to be executable and it is not. The mode half of "in sync"
+# (repo#1460): install.sh marks every hook and helper executable, so a copy
+# whose bytes match but which nobody can run is drift, not `unchanged`.
+exec_bit_missing() { [[ "$1" == 1 && ! -x "$2" ]]; }
+
 sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   local src="$SOURCE_ROOT/$1" dst="$TARGET/$2" is_exec="$3" xform="$4" tmp dstdir
 
@@ -694,7 +700,11 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
     if [[ ! -e "$dst" ]]; then
       N_CREATED=$((N_CREATED + 1)); report "would add" "$GREEN" "$2"
     elif cmp -s "$tmp" "$dst"; then
-      N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
+      if exec_bit_missing "$is_exec" "$dst"; then
+        N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$2" "execute bit missing"
+      else
+        N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
+      fi
     else
       N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$2"
     fi
@@ -723,8 +733,18 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   local existed=false
   [[ -e "$dst" ]] && existed=true
   if [[ "$existed" == true ]] && cmp -s "$tmp" "$dst"; then
+    # Bytes already match: the only remaining drift is the mode, so the staged
+    # copy is discarded and the destination itself is repaired in place — a
+    # rename here would replace an inode whose content is already right.
     rm -f "$tmp"
-    N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
+    if ! exec_bit_missing "$is_exec" "$dst"; then
+      N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
+    elif chmod +x "$dst" 2>/dev/null; then
+      N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$2" "execute bit restored"
+    else
+      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (chmod failed)")
+      report "FAILED" "$RED" "$2" "cannot restore execute bit"
+    fi
     return
   fi
 

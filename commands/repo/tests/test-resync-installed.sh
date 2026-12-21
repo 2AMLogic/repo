@@ -695,6 +695,125 @@ fi
 assert_eq "resync left every dev-install surface byte-identical" "$DEV_BEFORE" "$DEV_AFTER"
 
 # ---------------------------------------------------------------------------
+# repo#1460: the plan marks every hook and helper executable (install.sh runs
+# chmod +x on each), so a copied file whose bytes match but whose execute bit
+# is gone is drift, not "unchanged" — a resync that reports success while
+# leaving a SessionStart hook nobody can run has not refreshed the install.
+echo ""
+echo "-- a copied hook that lost its execute bit is drift, and is repaired (#1460) --"
+ESRC="$SCRATCH/src-exec"; ETGT="$SCRATCH/tgt-exec"
+new_source "$ESRC"
+new_target "$ETGT"
+do_install "$ESRC" "$ETGT"
+EHOOK="$ETGT/.claude/skills/repo/hooks/session-start-handoff.sh"
+ERESYNC="$ETGT/.claude/skills/repo/scripts/resync-installed.sh"
+ESKILL="$ETGT/.claude/skills/repo/SKILL.md"
+
+file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+# tree_fingerprint minus the two stamps a clean apply always rewrites.
+exec_fingerprint() { tree_fingerprint "$1" | grep -v 'install-metadata\|install-local'; }
+
+assert_file "exec repair: the SessionStart hook is installed" "$EHOOK"
+if [[ -x "$EHOOK" ]]; then ok "exec repair: the installed hook starts executable"; else no "exec repair: the installed hook starts executable"; fi
+cp "$EHOOK" "$SCRATCH/exec-hook-content"
+chmod 644 "$EHOOK"
+assert_eq "exec repair: the hook under test starts at mode 644" "644" "$(file_mode "$EHOOK")"
+
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+run_resync "$ETGT" --dry-run
+assert_eq "exec repair: dry-run on a hook with no execute bit exits 2" "2" "$RS_RC"
+assert_contains "exec repair: dry-run names the hook as drift" \
+    "$RS_OUT" "would sync .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_contains "exec repair: dry-run says why it would sync" "$RS_OUT" "execute bit missing"
+assert_not_contains "exec repair: dry-run does not report the hook as unchanged" \
+    "$RS_OUT" "unchanged .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_eq "exec repair: dry-run left the whole tree (modes included) untouched" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+assert_eq "exec repair: dry-run left the hook's mode alone" "644" "$(file_mode "$EHOOK")"
+
+run_resync "$ETGT"
+assert_eq "exec repair: apply exits 0" "0" "$RS_RC"
+assert_contains "exec repair: apply reports the repaired hook" \
+    "$RS_OUT" "synced    .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_contains "exec repair: apply says what it restored" "$RS_OUT" "execute bit restored"
+if [[ -x "$EHOOK" ]]; then ok "exec repair: apply restored the hook's execute bit"; else no "exec repair: apply restored the hook's execute bit"; fi
+cmp -s "$SCRATCH/exec-hook-content" "$EHOOK"
+assert_eq "exec repair: apply preserved the hook's contents" "0" "$?"
+assert_contains "exec repair: apply counts the repair as the one synced file" "$RS_OUT" "1 synced, 0 added"
+
+run_resync "$ETGT" --dry-run
+assert_eq "exec repair: a second dry-run exits 0 (in sync)" "0" "$RS_RC"
+assert_contains "exec repair: a second dry-run reports the hook unchanged" \
+    "$RS_OUT" "unchanged .claude/skills/repo/hooks/session-start-handoff.sh"
+
+# Only the plan's own requirement is enforced: SKILL.md is planned non-executable,
+# so an execute bit it happens to carry is not drift.
+chmod 755 "$ESKILL"
+run_resync "$ETGT" --dry-run
+assert_eq "exec repair: an execute bit on a non-executable planned file is not drift" "0" "$RS_RC"
+chmod 644 "$ESKILL"
+
+# The updater's own installed copy carries the same requirement, and the repair
+# is safe while that copy is the script running.
+cp "$ERESYNC" "$SCRATCH/exec-resync-content"
+chmod 644 "$ERESYNC"
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+ur_run_installed "$ETGT" --dry-run
+assert_eq "exec repair (self): the installed updater's dry-run exits 2" "2" "$RS_RC"
+assert_contains "exec repair (self): dry-run names the installed updater" \
+    "$RS_OUT" "would sync .claude/skills/repo/scripts/resync-installed.sh"
+assert_eq "exec repair (self): dry-run left the whole tree untouched" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+ur_run_installed "$ETGT"
+assert_eq "exec repair (self): apply exits 0" "0" "$RS_RC"
+if [[ -x "$ERESYNC" ]]; then ok "exec repair (self): apply restored the updater's execute bit"; else no "exec repair (self): apply restored the updater's execute bit"; fi
+cmp -s "$SCRATCH/exec-resync-content" "$ERESYNC"
+assert_eq "exec repair (self): apply preserved the updater's contents" "0" "$?"
+
+# A pinned copy is the consumer's, mode included (C10): the pin check runs ahead
+# of the repair, so neither the preview nor the apply offers to touch it.
+printf '%s\n' ".claude/skills/repo/hooks/session-start-handoff.sh" >"$ETGT/.claude/skills/repo/resync-ignore"
+chmod 644 "$EHOOK"
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+EX_BEFORE_NOSTAMP="$(exec_fingerprint "$ETGT")"
+run_resync "$ETGT" --dry-run
+assert_eq "exec repair (pinned): dry-run exits 0 — the local mode is the consumer's" "0" "$RS_RC"
+assert_contains "exec repair (pinned): dry-run reports the hook pinned" \
+    "$RS_OUT" "pinned    .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_not_contains "exec repair (pinned): dry-run offers no sync for the hook" \
+    "$RS_OUT" "would sync .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_eq "exec repair (pinned): dry-run left the whole tree untouched" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+run_resync "$ETGT"
+assert_eq "exec repair (pinned): apply exits 0" "0" "$RS_RC"
+assert_eq "exec repair (pinned): apply left the hook's mode alone" "644" "$(file_mode "$EHOOK")"
+cmp -s "$SCRATCH/exec-hook-content" "$EHOOK"
+assert_eq "exec repair (pinned): apply preserved the hook's contents" "0" "$?"
+assert_eq "exec repair (pinned): apply wrote nothing but the stamps" \
+    "$EX_BEFORE_NOSTAMP" "$(exec_fingerprint "$ETGT")"
+rm -f "$ETGT/.claude/skills/repo/resync-ignore"
+
+# A repair that cannot be made is a failed sync, never a silent success. Only
+# the file's owner can chmod it, so the failure is produced by a chmod on PATH
+# that refuses this one path and delegates everything else to the real one.
+EX_FAIL_BIN="$SCRATCH/exec-fail-bin"
+mkdir -p "$EX_FAIL_BIN"
+printf '%s\n' '#!/usr/bin/env bash' \
+    'case "$*" in *hooks/session-start-handoff.sh) exit 1 ;; esac' \
+    "exec '$(command -v chmod)' \"\$@\"" >"$EX_FAIL_BIN/chmod"
+chmod +x "$EX_FAIL_BIN/chmod"
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+RS_OUT="$( cd "$ETGT" && HOME="$FAKE_HOME" PATH="$EX_FAIL_BIN:$PATH" bash "$RESYNC_SRC" 2>&1 )"
+RS_RC=$?
+assert_eq "exec repair (failure): apply exits 1 when the chmod fails" "1" "$RS_RC"
+assert_contains "exec repair (failure): the hook is reported FAILED" \
+    "$RS_OUT" "FAILED    .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_contains "exec repair (failure): the summary counts the failure" "$RS_OUT" "1 FAILED"
+assert_contains "exec repair (failure): the run is reported as partial" "$RS_OUT" "PARTIAL resync"
+assert_eq "exec repair (failure): the tree is exactly as it was" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+
+# ---------------------------------------------------------------------------
 echo ""
 echo "-- it refreshes itself (deferred self-update) --"
 printf '\n# upstream tweak\n' >>"$SRC/scripts/repo/resync-installed.sh"
