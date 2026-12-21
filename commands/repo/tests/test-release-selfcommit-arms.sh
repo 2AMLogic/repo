@@ -1,0 +1,536 @@
+#!/usr/bin/env bash
+# Test suite for the Phase 5 step 3 arms of the self-committing release tools
+# documented in commands/repo/release.md — cargo-release, bumpversion and
+# bump2version (repo#1449).
+#
+# Usage: ./commands/repo/tests/test-release-selfcommit-arms.sh
+# Exit code 0 = all tests pass, 1 = failures detected.
+#
+# Structured like commands/repo/tests/test-release-push-atomic.sh: pure bash,
+# no test framework, PASS/FAIL/SKIP/TOTAL counters, git fixtures built through
+# lib/git-fixture.sh, and a doc-drift block pinning release.md and
+# release-reference.md to what this suite implements. `pnpm test` delegates to
+# this file via hooks/repo/tests/run.sh.
+#
+# WHY THIS FILE EXISTS (repo#1449): Phase 5 step 1 inserts the approved entry
+# into the tracked CHANGELOG.md, and step 3 then ran each tool in its default,
+# self-committing mode —
+#
+#     cargo-release)  cargo release <level> --execute --no-publish ;;
+#     bumpversion)    bumpversion <level> --tag --commit ;;
+#     bump2version)   bump2version <level> --tag --commit ;;
+#
+# — and every one of them refuses a tree with uncommitted changes before it
+# commits. On the tree step 1 had just edited, cargo-release exited 101 with
+# "uncommitted changes detected, please resolve before release", and the two
+# bump tools exited 1 with "Git working directory is not clean": the version
+# files kept the old version and no tag existed, so the release stopped on its
+# own approved changelog edit. `--allow-dirty` alone is not a fix: allowed to
+# commit on that tree, a bump tool commits its version files and its config
+# file only and tags that commit, so the entry is left out of the tagged tree.
+#
+# Each arm now bumps the version files in the working tree only and then calls
+# release_commit, which reads the version back, makes the release commit and
+# tags it. release.md is prose an agent reads, not code a harness executes, so
+# the apply block is lifted VERBATIM out of the published Markdown (the ```bash
+# block of Phase 5 step 3) and run here — the same way test-release-push-atomic.sh
+# runs the published Phase 6 push (repo#858). A hand transcription would keep
+# passing while the published block drifted back.
+#
+# Two kinds of tool stand behind the published arms:
+#
+#   stub    A stand-in script named like the tool, with the tool's files-only
+#           behaviour as this suite defines it (rewrite the version files, or
+#           fail / write another version / do nothing, per STUB_MODE). It pins
+#           the block's own logic — which arguments reach the tool, the
+#           read-back, the staging, the commit and the tag, and every stop —
+#           on hosts without the tools, including CI. It says nothing about
+#           the real tool.
+#   real    The tool itself, when installed. These cases are the contract
+#           check and are SKIPPED, with the reason named, when a tool is
+#           absent: never a silent pass.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(CDPATH='' cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+RELEASE_MD="$REPO_ROOT/commands/repo/release.md"
+RELEASE_REFERENCE_MD="$REPO_ROOT/skills/repo/references/release-reference.md"
+
+# Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains/
+# assert_matches) plus the PASS/FAIL/SKIP/TOTAL counters and color vars are
+# shared across the repo test suites — see lib/assert.sh (repo#307).
+source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
+
+# Fixture hermeticity (repo#518): a Loom-dispatched session overrides
+# core.hooksPath through GIT_CONFIG_* env pairs (loom-daemon's provenance
+# hooks), which fixture repos inherit unless the override is scrubbed — see
+# lib/git-fixture.sh.
+source "$(dirname "${BASH_SOURCE[0]}")/lib/git-fixture.sh"
+git_fixture_scrub_env
+
+for f in "$RELEASE_MD" "$RELEASE_REFERENCE_MD"; do
+    if [[ ! -f "$f" ]]; then
+        echo "FATAL: $(basename "$f") not found at $f" >&2
+        exit 1
+    fi
+done
+
+SCRATCH="$(alloc_scratch)" || exit 1
+trap 'rm -rf "$SCRATCH"' EXIT
+
+# ---------------------------------------------------------------------------
+# The apply block under test — Phase 5 step 3's ```bash block exactly as
+# release.md ships it. The first sed runs from the step-3 list item through the
+# closing fence of its block, the second keeps only the fenced block, and the
+# third strips the two fence lines and the three-space list indent. The suite
+# asserts on (and runs) the published bytes, never a re-typed copy of them.
+# ---------------------------------------------------------------------------
+PUBLISHED_APPLY_BLOCK="$SCRATCH/published-phase5-apply.sh"
+sed -n '/^3\. \*\*Show version-bearing files\*\*/,/^   ```$/p' "$RELEASE_MD" \
+    | sed -n '/^   ```bash$/,/^   ```$/p' \
+    | sed -e '1d' -e '$d' -e 's/^   //' > "$PUBLISHED_APPLY_BLOCK"
+
+APPROVED_ENTRY="Approved entry: the release commit must carry this line."
+
+# The HOME the published block runs under (see run_published_apply): an empty
+# directory, so neither git nor a release tool reads the host user's
+# configuration. cargo keeps its own homes: a rustup-managed `cargo` resolves
+# its toolchain through RUSTUP_HOME, which defaults to under $HOME.
+REAL_HOME="$HOME"
+mkdir -p "$SCRATCH/home"
+
+identify() {
+    git -C "$1" config user.email "test@example.invalid"
+    git -C "$1" config user.name "Release Self-Commit Test"
+    git -C "$1" config commit.gpgSign false
+    git -C "$1" config tag.gpgSign false
+}
+
+# Phase 5 step 1 — insert the approved entry into the tracked CHANGELOG.md.
+insert_entry() {
+    printf '# Changelog\n\n## 1.0.1 (2026-12-21)\n\n- %s\n\n## 1.0.0 (2026-01-01)\n\n- First release.\n' \
+        "$APPROVED_ENTRY" > "$1/CHANGELOG.md"
+}
+
+# start_fixture <case-name> -> REL: a repo on main with an untracked changelog.
+start_fixture() {
+    REL="$SCRATCH/$1/project"
+    mkdir -p "$REL"
+    git_fixture_init "$REL" -b main
+    identify "$REL"
+    printf '# Changelog\n\n## 1.0.0 (2026-01-01)\n\n- First release.\n' > "$REL/CHANGELOG.md"
+}
+
+# finish_fixture -> commit the base, then apply Phase 5 step 1 on top.
+finish_fixture() {
+    git -C "$REL" add -A
+    git -C "$REL" commit -qm "base"
+    BASE="$(git -C "$REL" rev-parse HEAD)"
+    insert_entry "$REL"
+}
+
+# build_cargo_fixture <case-name>
+#
+#   A Cargo package on main at 1.0.0 with a tracked CHANGELOG.md and
+#   Cargo.lock, committed as BASE, and then Phase 5 step 1 applied on top.
+#   /target is ignored the way a real project ignores it, because cargo
+#   creates target/ on its first run.
+build_cargo_fixture() {
+    start_fixture "$1"
+    printf '[package]\nname = "release-fixture"\nversion = "1.0.0"\nedition = "2021"\n' > "$REL/Cargo.toml"
+    mkdir -p "$REL/src"
+    printf 'pub fn f() {}\n' > "$REL/src/lib.rs"
+    printf '# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 3\n\n[[package]]\nname = "release-fixture"\nversion = "1.0.0"\n' > "$REL/Cargo.lock"
+    printf '/target\n' > "$REL/.gitignore"
+    finish_fixture
+}
+
+# build_bump_fixture <case-name> <setup.cfg|.bumpversion.cfg>
+#
+#   A bumpversion project on main at 1.0.0: the named config file holds
+#   [bumpversion] current_version and bumps VERSION. Tracked CHANGELOG.md,
+#   committed as BASE, then Phase 5 step 1 applied on top.
+build_bump_fixture() {
+    start_fixture "$1"
+    printf '[bumpversion]\ncurrent_version = 1.0.0\n\n[bumpversion:file:VERSION]\n' > "$REL/$2"
+    printf '1.0.0\n' > "$REL/VERSION"
+    finish_fixture
+}
+
+# ---------------------------------------------------------------------------
+# Stubs: scripts named like the tools, with the files-only behaviour this
+# suite defines for them. STUB_MODE selects what the stub does:
+#   ok   (default) rewrite the version files to the requested version
+#   fail           exit 1 before writing anything
+#   other          exit 0 after writing 9.9.9 instead of the requested version
+#   noop           exit 0 without writing anything
+# Every invocation records its arguments, one per line, in $STUB_LOG.
+# ---------------------------------------------------------------------------
+STUB="$SCRATCH/stub-bin"
+mkdir -p "$STUB"
+
+cat > "$STUB/cargo-release" <<'EOF'
+#!/bin/sh
+# Stand-in for `cargo release version <VERSION> --execute --no-confirm`.
+printf '%s\n' "$@" >> "$STUB_LOG"
+ver=""; prev=""
+for arg in "$@"; do
+    [ "$prev" = version ] && ver="$arg"
+    prev="$arg"
+done
+case "${STUB_MODE:-ok}" in
+    fail)  echo "stub cargo-release: failing as asked" >&2; exit 1 ;;
+    noop)  exit 0 ;;
+    other) ver="9.9.9" ;;
+esac
+[ -n "$ver" ] || { echo "stub cargo-release: no version argument" >&2; exit 2; }
+sed -i.bak "s/^version = \".*\"/version = \"$ver\"/" Cargo.toml && rm -f Cargo.toml.bak || exit 2
+sed -i.bak "s/^version = \".*\"/version = \"$ver\"/" Cargo.lock && rm -f Cargo.lock.bak || exit 2
+exit 0
+EOF
+
+for stub_tool in bumpversion bump2version; do
+    cat > "$STUB/$stub_tool" <<'EOF'
+#!/bin/sh
+# Stand-in for `<tool> <level> --new-version <VERSION> --allow-dirty --no-commit --no-tag`.
+tool="$(basename "$0")"
+printf '%s\n' "$@" >> "$STUB_LOG"
+new=""; prev=""
+for arg in "$@"; do
+    [ "$prev" = --new-version ] && new="$arg"
+    prev="$arg"
+done
+case "${STUB_MODE:-ok}" in
+    fail)  echo "stub $tool: failing as asked" >&2; exit 1 ;;
+    noop)  exit 0 ;;
+    other) new="9.9.9" ;;
+esac
+cfg=.bumpversion.cfg; [ -f "$cfg" ] || cfg=setup.cfg
+old="$(sed -n '/^\[bumpversion\]/,/^\[/s/^current_version[[:space:]]*=[[:space:]]*//p' "$cfg" | head -1)"
+[ -n "$old" ] || { echo "stub $tool: no current_version in $cfg" >&2; exit 2; }
+[ -n "$new" ] || { echo "stub $tool: no --new-version argument" >&2; exit 2; }
+sed -i.bak "s/^current_version[[:space:]]*=.*/current_version = $new/" "$cfg" && rm -f "$cfg.bak" || exit 2
+[ -f VERSION ] && sed -i.bak "s/$old/$new/" VERSION && rm -f VERSION.bak
+exit 0
+EOF
+done
+chmod +x "$STUB/cargo-release" "$STUB/bumpversion" "$STUB/bump2version"
+
+# run_published_apply <tool> <tool-bin-dir> <new-version> -> sets APPLY_RC,
+# APPLY_OUT, NEXT_STEP_REACHED and STUB_ARGS for the current fixture.
+#
+# Fills the block's `<level>` placeholder the way the operator's Phase 3 choice
+# does, then sources it inside a subshell whose NEXT step stands in for Phase 5
+# step 4 and Phase 6: if the block fails without ending the shell, that step is
+# reached. <tool-bin-dir> is prepended to PATH, so it holds either the stubs or
+# the directory a real tool was found in.
+run_published_apply() {
+    local tool="$1" bin="$2" new="$3" block log
+    block="$(dirname "$REL")/apply.sh"
+    log="$(dirname "$REL")/stub-args.log"
+    sed "s/<level>/patch/g" "$PUBLISHED_APPLY_BLOCK" > "$block"
+    : > "$log"
+    NEXT_STEP_REACHED=0
+    STUB_ARGS=""
+    APPLY_OUT="$(
+        {
+            cd "$REL" || exit 99
+            export PATH="$bin:$PATH"
+            export HOME="$SCRATCH/home"
+            export RUSTUP_HOME="${RUSTUP_HOME:-$REAL_HOME/.rustup}"
+            export CARGO_HOME="${CARGO_HOME:-$REAL_HOME/.cargo}"
+            export STUB_MODE="${STUB_MODE:-ok}"
+            export STUB_LOG="$log"
+            # shellcheck disable=SC2034  # both are read by the block sourced below
+            VERSION_TOOL="$tool" NEW="$new"
+            # shellcheck disable=SC1090  # lifted from release.md at run time (repo#858)
+            . "$block"
+            echo "NEXT_STEP_REACHED"
+        } </dev/null 2>&1
+    )"
+    APPLY_RC=$?
+    [[ "$APPLY_OUT" == *"NEXT_STEP_REACHED"* ]] && NEXT_STEP_REACHED=1
+    STUB_ARGS="$(cat "$log")"
+    return 0
+}
+
+apply_rc_class() {
+    if [[ "$APPLY_RC" -ne 0 ]]; then echo "non-zero"; else echo "zero"; fi
+}
+
+# invoked_with <argument> -> "yes" when the tool was last invoked with exactly
+# that argument (--no-commit is not --commit). Empty for a real tool.
+invoked_with() {
+    local a
+    for a in $STUB_ARGS; do [[ "$a" == "$1" ]] && { echo yes; return 0; }; done
+    echo no
+}
+
+tag_commit()   { git -C "$REL" rev-parse -q --verify "refs/tags/$1^{commit}" 2>/dev/null; }
+head_commit()  { git -C "$REL" rev-parse HEAD; }
+porcelain()    { git -C "$REL" status --porcelain; }
+all_tags()     { git -C "$REL" tag --list; }
+# The files the commits after BASE touch, space-joined in sorted order.
+commit_files() { git -C "$REL" diff --name-only "$BASE" HEAD | sort | tr '\n' ' ' | sed 's/ $//'; }
+manifest_version() { git -C "$REL" show "$1:Cargo.toml" 2>/dev/null | sed -n 's/^version = "\(.*\)"/\1/p'; }
+
+# assert_no_release <label> -> the block stopped: nothing was committed or
+# tagged and the step after it never ran.
+assert_no_release() {
+    assert_eq "$1: the apply block exits non-zero" "non-zero" "$(apply_rc_class)"
+    assert_eq "$1: the step after the block is never reached" "0" "$NEXT_STEP_REACHED"
+    assert_eq "$1: no release tag was created" "" "$(all_tags)"
+    assert_eq "$1: no commit was made" "$BASE" "$(head_commit)"
+}
+
+# assert_release <label> <expected commit files> -> one release commit holding
+# exactly those files, its annotated tag, the approved entry in the tagged
+# tree, and a clean working tree.
+assert_release() {
+    assert_eq "$1: the apply block exits zero" "zero" "$(apply_rc_class)"
+    assert_eq "$1: the step after the block is reached" "1" "$NEXT_STEP_REACHED"
+    assert_eq "$1: v1.0.1 is the only tag" "v1.0.1" "$(all_tags)"
+    assert_eq "$1: v1.0.1 is an annotated tag" "tag" "$(git -C "$REL" cat-file -t v1.0.1 2>/dev/null)"
+    assert_eq "$1: v1.0.1 points at HEAD" "$(head_commit)" "$(tag_commit v1.0.1)"
+    assert_eq "$1: exactly one commit was added" "1" "$(git -C "$REL" rev-list --count "$BASE..HEAD")"
+    assert_eq "$1: that commit holds exactly the approved changelog edit and the bumped files" \
+        "$2" "$(commit_files)"
+    assert_contains "$1: the tagged CHANGELOG.md carries the approved entry" \
+        "$(git -C "$REL" show v1.0.1:CHANGELOG.md 2>/dev/null)" "$APPROVED_ENTRY"
+    assert_eq "$1: the working tree is clean" "" "$(porcelain)"
+}
+
+# assert_refused_commit <label> -> a pre-commit hook rejects the release
+# commit: never tag an uncommitted bump.
+assert_refused_commit() {
+    assert_eq "$1: the apply block exits non-zero" "non-zero" "$(apply_rc_class)"
+    assert_eq "$1: the step after the block is never reached" "0" "$NEXT_STEP_REACHED"
+    assert_eq "$1: no commit was made" "$BASE" "$(head_commit)"
+    assert_eq "$1: no release tag was created" "" "$(all_tags)"
+}
+
+# install_rejecting_hook -> the fixture's next `git commit` is refused.
+install_rejecting_hook() {
+    local hooks_dir
+    hooks_dir="$(git -C "$REL" config core.hooksPath)"
+    printf '#!/bin/sh\necho "pre-commit: rejected" >&2\nexit 1\n' > "$hooks_dir/pre-commit"
+    chmod +x "$hooks_dir/pre-commit"
+}
+
+echo "release.md Phase 5 self-committing tools release-commit test suite"
+echo "====================================================================="
+echo ""
+
+# ---------------------------------------------------------------------------
+echo "-- case 0: the published apply block was lifted intact --"
+# ---------------------------------------------------------------------------
+# If release.md is ever restructured so the lift above captures nothing (or a
+# different block), every later case would run the wrong code; fail here,
+# loudly, instead.
+LIFTED="$(cat "$PUBLISHED_APPLY_BLOCK")"
+assert_matches "lifted block is not empty" "$LIFTED" '.'
+assert_contains "lifted block is Phase 5's tool dispatch" "$LIFTED" 'case "$VERSION_TOOL" in'
+assert_contains "lifted block defines release_commit" "$LIFTED" 'release_commit() {'
+FILLED="$SCRATCH/published-phase5-apply-filled.sh"
+sed "s/<level>/patch/g" "$PUBLISHED_APPLY_BLOCK" > "$FILLED"
+if bash -n "$FILLED" 2>"$SCRATCH/syntax.err"; then
+    ok "lifted block parses once <level> is filled in"
+else
+    no "lifted block parses once <level> is filled in" "$(cat "$SCRATCH/syntax.err")"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- stub cases: the published arms' own logic, with stand-in tools --"
+# ---------------------------------------------------------------------------
+
+for tool in bumpversion bump2version; do
+    # Phase 2 picks the bumpversion arm for a setup.cfg, the bump2version arm
+    # only for a .bumpversion.cfg.
+    if [[ "$tool" == bumpversion ]]; then cfg=setup.cfg; files="CHANGELOG.md VERSION setup.cfg"
+    else cfg=.bumpversion.cfg; files=".bumpversion.cfg CHANGELOG.md VERSION"; fi
+
+    echo ""
+    echo "-- $tool: tracked changelog + config -> one release commit, tagged --"
+    build_bump_fixture "stub-$tool" "$cfg"
+    assert_eq "fixture: step 1 left exactly the approved CHANGELOG edit uncommitted" \
+        " M CHANGELOG.md" "$(porcelain)"
+    assert_eq "fixture: no tag exists yet" "" "$(all_tags)"
+    run_published_apply "$tool" "$STUB" 1.0.1
+    assert_release "$tool" "$files"
+    assert_eq "$tool: the tagged VERSION file is at 1.0.1" "1.0.1" "$(git -C "$REL" show v1.0.1:VERSION 2>/dev/null)"
+    assert_eq "$tool: the tool was told the confirmed version" "yes" "$(invoked_with 1.0.1)"
+    assert_eq "$tool: the tool was told --new-version" "yes" "$(invoked_with --new-version)"
+    assert_eq "$tool: the tool was told the level" "yes" "$(invoked_with patch)"
+    assert_eq "$tool: the tool was allowed onto the edited tree" "yes" "$(invoked_with --allow-dirty)"
+    assert_eq "$tool: the tool was told not to commit" "yes" "$(invoked_with --no-commit)"
+    assert_eq "$tool: the tool was told not to tag" "yes" "$(invoked_with --no-tag)"
+    assert_eq "$tool: the tool was not told to commit" "no" "$(invoked_with --commit)"
+    assert_eq "$tool: the tool was not told to tag" "no" "$(invoked_with --tag)"
+
+    echo ""
+    echo "-- $tool: the tool fails -> no commit, no release tag --"
+    build_bump_fixture "stub-$tool-fail" "$cfg"
+    STUB_MODE=fail run_published_apply "$tool" "$STUB" 1.0.1
+    assert_no_release "failed bump"
+    assert_eq "failed bump: VERSION still reads 1.0.0" "1.0.0" "$(cat "$REL/VERSION")"
+    assert_eq "failed bump: the approved CHANGELOG edit is still in the working tree" \
+        " M CHANGELOG.md" "$(porcelain)"
+
+    echo ""
+    echo "-- $tool: the tool writes another version -> read-back stops before the commit --"
+    build_bump_fixture "stub-$tool-other" "$cfg"
+    STUB_MODE=other run_published_apply "$tool" "$STUB" 1.0.1
+    assert_no_release "version mismatch"
+    assert_contains "version mismatch: the error names the version found" "$APPLY_OUT" "9.9.9"
+    assert_contains "version mismatch: the error names the version expected" "$APPLY_OUT" "1.0.1"
+    assert_eq "version mismatch: nothing is left staged" "" "$(git -C "$REL" diff --cached --name-only)"
+
+    echo ""
+    echo "-- $tool: the tool exits 0 without bumping -> read-back stops before the commit --"
+    build_bump_fixture "stub-$tool-noop" "$cfg"
+    STUB_MODE=noop run_published_apply "$tool" "$STUB" 1.0.1
+    assert_no_release "silent no-op"
+    assert_contains "silent no-op: the error names the version still on disk" "$APPLY_OUT" "1.0.0"
+
+    echo ""
+    echo "-- $tool: the release commit is refused -> no release tag --"
+    build_bump_fixture "stub-$tool-hook" "$cfg"
+    install_rejecting_hook
+    run_published_apply "$tool" "$STUB" 1.0.1
+    assert_refused_commit "refused commit"
+done
+
+if ! command -v cargo >/dev/null 2>&1; then
+    skip "cargo-release stub cases (the published arm's read-back runs cargo)" "cargo not installed"
+else
+    echo ""
+    echo "-- cargo-release: tracked changelog + manifest + lockfile -> one release commit, tagged --"
+    build_cargo_fixture stub-cargo
+    assert_eq "fixture: step 1 left exactly the approved CHANGELOG edit uncommitted" \
+        " M CHANGELOG.md" "$(porcelain)"
+    run_published_apply cargo-release "$STUB" 1.0.1
+    assert_release "cargo-release" "CHANGELOG.md Cargo.lock Cargo.toml"
+    assert_eq "cargo-release: the tagged Cargo.toml is at 1.0.1" "1.0.1" "$(manifest_version v1.0.1)"
+    assert_eq "cargo-release: only the version step was requested" "yes" "$(invoked_with version)"
+    assert_eq "cargo-release: the tool was told the confirmed version" "yes" "$(invoked_with 1.0.1)"
+    assert_eq "cargo-release: the tool was told --execute" "yes" "$(invoked_with --execute)"
+    assert_eq "cargo-release: the tool was told --no-confirm, so it cannot stop on a terminal prompt" \
+        "yes" "$(invoked_with --no-confirm)"
+    assert_eq "cargo-release: the tool was not asked to derive a version from the level" "no" "$(invoked_with patch)"
+    assert_eq "cargo-release: the tool was not told to publish" "no" "$(invoked_with --publish)"
+
+    echo ""
+    echo "-- cargo-release: the tool fails -> no commit, no release tag --"
+    build_cargo_fixture stub-cargo-fail
+    STUB_MODE=fail run_published_apply cargo-release "$STUB" 1.0.1
+    assert_no_release "failed bump"
+    assert_eq "failed bump: Cargo.toml still reads 1.0.0" "1.0.0" "$(sed -n 's/^version = "\(.*\)"/\1/p' "$REL/Cargo.toml")"
+
+    echo ""
+    echo "-- cargo-release: the tool writes another version -> read-back stops before the commit --"
+    build_cargo_fixture stub-cargo-other
+    STUB_MODE=other run_published_apply cargo-release "$STUB" 1.0.1
+    assert_no_release "version mismatch"
+    assert_contains "version mismatch: the error names the version found" "$APPLY_OUT" "9.9.9"
+    assert_eq "version mismatch: nothing is left staged" "" "$(git -C "$REL" diff --cached --name-only)"
+
+    echo ""
+    echo "-- cargo-release: the tool exits 0 without bumping -> read-back stops before the commit --"
+    build_cargo_fixture stub-cargo-noop
+    STUB_MODE=noop run_published_apply cargo-release "$STUB" 1.0.1
+    assert_no_release "silent no-op"
+    assert_contains "silent no-op: the error names the version still on disk" "$APPLY_OUT" "1.0.0"
+
+    echo ""
+    echo "-- cargo-release: the release commit is refused -> no release tag --"
+    build_cargo_fixture stub-cargo-hook
+    install_rejecting_hook
+    run_published_apply cargo-release "$STUB" 1.0.1
+    assert_refused_commit "refused commit"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- real tools: the published arms against cargo-release, bumpversion and bump2version --"
+# ---------------------------------------------------------------------------
+# The contract check. A tool that is not installed is a SKIP with the tool
+# named, never a pass: the stub cases above say nothing about the real tool.
+for tool in cargo-release bumpversion bump2version; do
+    real_bin=""
+    if command -v "$tool" >/dev/null 2>&1 && { [[ "$tool" != cargo-release ]] || command -v cargo >/dev/null 2>&1; }; then
+        real_bin="$(CDPATH='' cd -- "$(dirname "$(command -v "$tool")")" && pwd)"
+    fi
+    if [[ -z "$real_bin" ]]; then
+        skip "real $tool: tracked changelog -> one release commit, tagged" "$tool is not installed"
+        continue
+    fi
+    if [[ "$tool" == cargo-release ]]; then
+        build_cargo_fixture "real-$tool"
+        files="CHANGELOG.md Cargo.lock Cargo.toml"
+    elif [[ "$tool" == bumpversion ]]; then
+        build_bump_fixture "real-$tool" setup.cfg
+        files="CHANGELOG.md VERSION setup.cfg"
+    else
+        build_bump_fixture "real-$tool" .bumpversion.cfg
+        files=".bumpversion.cfg CHANGELOG.md VERSION"
+    fi
+    assert_eq "real $tool: fixture: step 1 left exactly the approved CHANGELOG edit uncommitted" \
+        " M CHANGELOG.md" "$(porcelain)"
+    run_published_apply "$tool" "$real_bin" 1.0.1
+    assert_release "real $tool" "$files"
+done
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- doc drift: release.md and release-reference.md still specify what this suite implements --"
+# ---------------------------------------------------------------------------
+MD="$(cat "$RELEASE_MD")"
+REF="$(cat "$RELEASE_REFERENCE_MD")"
+
+assert_contains "release.md: cargo-release runs only the version step, told the confirmed version" \
+    "$MD" 'cargo release version "$NEW" --execute --no-confirm && release_commit cargo_version'
+assert_contains "release.md: bumpversion bumps the files only, told the confirmed version" \
+    "$MD" 'bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version'
+assert_contains "release.md: bump2version bumps the files only, told the confirmed version" \
+    "$MD" 'bump2version <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version'
+assert_not_contains "release.md no longer runs cargo-release's self-committing, self-pushing release" \
+    "$MD" 'cargo release <level> --execute --no-publish'
+assert_not_contains "release.md no longer lets bumpversion commit and tag by itself" \
+    "$MD" 'bumpversion <level> --tag --commit'
+assert_not_contains "release.md no longer lets bump2version commit and tag by itself" \
+    "$MD" 'bump2version <level> --tag --commit'
+assert_contains "release.md stages the tracked changes before the release commit" \
+    "$MD" 'git add -u && git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"'
+assert_contains "release.md says not to commit or tag again after these arms" \
+    "$MD" 'do not commit or tag again after them'
+
+assert_contains "release-reference.md documents the three apply branches" \
+    "$REF" '### `cargo-release`, `bumpversion` and `bump2version` apply branches'
+assert_contains "release-reference.md names cargo-release's refusal of the edited tree" \
+    "$REF" 'uncommitted changes detected, please resolve before release'
+assert_contains "release-reference.md names the bump tools' refusal of the edited tree" \
+    "$REF" 'Git working directory is not clean'
+assert_contains "release-reference.md names the files-only cargo invocation" \
+    "$REF" 'cargo release version "$NEW" --execute --no-confirm'
+assert_contains "release-reference.md names why --allow-dirty is not the fix by itself" \
+    "$REF" '--allow-dirty'
+assert_contains "release-reference.md points at this suite" \
+    "$REF" 'commands/repo/tests/test-release-selfcommit-arms.sh'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "========================================="
+echo "  Total:  $TOTAL"
+printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
+printf "  ${RED}Failed${NC}: %s\n" "$FAIL"
+printf "  ${YELLOW}Skipped${NC}: %s\n" "$SKIP"
+echo "========================================="
+
+if [[ $FAIL -gt 0 ]]; then
+    printf "\n${RED}TESTS FAILED${NC}\n"
+    exit 1
+fi
+printf "\n${GREEN}ALL TESTS PASSED${NC}\n"
+exit 0

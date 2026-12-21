@@ -36,6 +36,7 @@ MIGRATED_SUITES=(
     commands/repo/tests/test-no-positional-params.sh
     commands/repo/tests/test-release-notes-extraction.sh
     commands/repo/tests/test-release-push-atomic.sh
+    commands/repo/tests/test-release-selfcommit-arms.sh
     commands/repo/tests/test-release-version-citation-check.sh
     commands/repo/tests/test-repo-scrub-forks.sh
     commands/repo/tests/test-resync-ignore.sh

@@ -181,13 +181,23 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `pyproject`/`declared-policy` details):
 
    ```bash
+   # cargo-release, bumpversion and bump2version refuse a tree with uncommitted
+   # changes (each commits by itself), so their arms only bump the files here;
+   # release_commit then makes the release commit and the tag, as above.
+   release_commit() {   # <version read-back command> -> must print only $NEW, or nothing is committed and no tag is made
+     local got; got="$("$@" 2>/dev/null | sort -u | tr '\n' ' ')"; got="${got% }"
+     [ -n "$got" ] && [ "$got" = "$NEW" ] || { echo "ERROR: release bump: version reads '${got:-nothing}', expected '$NEW' — nothing committed, no tag" >&2; return 1; }
+     git add -u && git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"
+   }
+   cargo_version()      { local v; v="$(cargo pkgid 2>/dev/null | sed 's/.*[#@]//')"; if [ -n "$v" ]; then printf '%s\n' "$v"; else cargo metadata --no-deps --format-version 1 2>/dev/null | tr ',' '\n' | sed -n 's/^"version":"\([^"]*\)".*/\1/p'; fi; }   # the current package; every member of a virtual workspace
+   bumpversion_version() { local cfg=.bumpversion.cfg; [ -f "$cfg" ] || cfg=setup.cfg; sed -n '/^[[:space:]]*\[[[:space:]]*bumpversion[[:space:]]*\]/,/^\[/s/^[[:space:]]*current_version[[:space:]]*=[[:space:]]*//p' "$cfg" | head -1; }   # the tool rewrites current_version in the config file it read
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
-     cargo-release)     cargo release <level> --execute --no-publish ;;
+     cargo-release)     cargo release version "$NEW" --execute --no-confirm && release_commit cargo_version || exit 1 ;;
      cargo-set-version) cargo set-version --bump <level> --workspace && cargo update --workspace ;;
      cargo-workspace)   sed -i.bak -E 's/^version = "[0-9.]+"/version = "'"$NEW"'"/' Cargo.toml && rm -f Cargo.toml.bak && cargo update --workspace ;;
-     bumpversion)       bumpversion <level> --tag --commit ;;
-     bump2version)      bump2version <level> --tag --commit ;;
+     bumpversion)       bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
+     bump2version)      bump2version <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
      poetry)            poetry version <level> ;;
      pyproject)         python3 -c 'import re,sys;p="pyproject.toml";t=open(p).read();n=re.subn(r"(?ms)(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?version[ \t]*=[ \t]*)([\"\x27])[^\"\x27\n]*\2",lambda m:m.group(1)+m.group(2)+sys.argv[1]+m.group(2),t,count=1);sys.exit("ERROR: no [project].version found in pyproject.toml") if n[1]==0 else open(p,"w").write(n[0])' "$NEW" && if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi ;;
      npm)               npm version <level> -m "chore: bump version to %s" ;;
@@ -195,6 +205,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      declared-policy)   sh -c "$VS_BUMP" _ "$NEW"; GOT="$(sh -c "$VS_READ")"; [ "$GOT" = "$NEW" ] || { echo "ERROR: declared bump: read '$GOT', expected '$NEW'" >&2; exit 1; } ;;
    esac
    ```
+
+   The `cargo-release`, `bumpversion` and `bump2version` arms commit and tag themselves through `release_commit` (each tool refuses the tree step 1 edited, so its arm only bumps the files): do not commit or tag again after them. `cargo release version` makes no commit, tag or push, and `--no-confirm` lets it run without a terminal prompt.
 
 4. **Verify:** confirm version, tag (`git tag --sort=-v:refname | head -1`), cargo workspace if applicable, and that no `## Unreleased` heading survived (`grep -Eq '^##[[:space:]]+Unreleased([[:space:]]|$)' CHANGELOG.md && exit 1`). Get final confirmation.
 
