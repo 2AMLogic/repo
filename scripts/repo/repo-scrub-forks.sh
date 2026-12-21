@@ -288,8 +288,10 @@ fingerprint_search() {  # <exact-phrase> <field: description|readme> <root-owner
 # scoped — a path reachable only in the fork's history is out of scope for
 # this check and this is stated in the output, not silently mis-reported).
 path_present_at_head() {  # <owner/repo> <default_branch> <path> -> 0 match, 1 no match, 2 incomplete
-  local fn="$1" branch="$2" path="$3" response protocol code json content
-  if ! response="$(gh api "repos/${fn}/contents/${path}?ref=${branch}" --include 2>/dev/null)"; then
+  local fn="$1" branch="$2" path="$3" encoded_path encoded_ref response protocol code json content
+  encoded_path="$(jq -nr --arg path "$path" '$path | split("/") | map(@uri) | join("/")')" || return 2
+  encoded_ref="$(jq -nr --arg ref "$branch" '$ref | @uri')" || return 2
+  if ! response="$(gh api "repos/${fn}/contents/${encoded_path}?ref=${encoded_ref}" --include 2>/dev/null)"; then
     read -r protocol code _ <<<"$response"
     [[ "$protocol" == HTTP/* && "$code" == 404 ]] && return 1
     return 2
