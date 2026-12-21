@@ -16,11 +16,19 @@ Pinned contracts (the acceptance criteria of #505):
     measured" without failing, and findings rank by estimated minutes saved;
   - a PR run is tied to its PR by its attached number, or by a corroborated
     head branch, repository and commit — never by the branch name alone (#1454).
+
+Pinned by #1441: `report --remote` says "0 workflows" only when the workflow
+directory is confirmed absent (the root listing at the same ref was read, or
+GitHub says the repository is empty). A listed workflow file or a root listing
+that cannot be read exits non-zero naming the failed lookup.
 """
 
+import base64
 import importlib.util
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -413,10 +421,17 @@ class WastedRunTests(unittest.TestCase):
         self.assertEqual(ids(scan({"w.yml": wf})), [])
 
 
-class FakeGitHub:
-    """In-memory GET-only double. Routes map endpoint prefixes to data or an HTTP status.
+class GhError:
+    """Route value: fail with this exact `gh` stderr line instead of returning data."""
 
-    A callable route is called with the endpoint and returns either of those.
+    def __init__(self, message):
+        self.message = message
+
+
+class FakeGitHub:
+    """In-memory GET-only double. Routes map endpoint prefixes to data, an HTTP status or a GhError.
+
+    A callable route receives the endpoint and returns one of those values.
     """
 
     def __init__(self, routes):
@@ -432,6 +447,8 @@ class FakeGitHub:
                     value = value(endpoint)
                 if isinstance(value, int):
                     raise oc.ApiError(endpoint, f"gh: Error (HTTP {value})")
+                if isinstance(value, GhError):
+                    raise oc.ApiError(endpoint, value.message)
                 return value
         raise oc.ApiError(endpoint, "gh: Not Found (HTTP 404)")
 
@@ -460,6 +477,17 @@ def listed_pr(number, branch, sha, head_repo, created="2026-08-31T00:00:00Z"):
             "head": {"ref": branch, "sha": sha, "repo": {"id": REPOS[head_repo], "full_name": head_repo}}}
 
 
+# Contents-API endpoints `report --remote` reads, as FakeGitHub route prefixes.
+WF_DIR = "repos/o/r/contents/.github/workflows"
+ROOT_DIR = "repos/o/r/contents?"
+TWO_FILES = [{"name": "a.yml", "type": "file"}, {"name": "b.yml", "type": "file"}]
+ROOT_FILES = [{"name": "Makefile", "type": "file"}, {"name": ".github", "type": "dir"}]
+
+
+def blob(text):
+    return {"content": base64.b64encode(text.encode()).decode()}
+
+
 class ReportTests(unittest.TestCase):
     def report(self, routes, workflows, **kw):
         tmp, root = make_repo(workflows)
@@ -470,6 +498,16 @@ class ReportTests(unittest.TestCase):
                 setattr(ns, k, v)
             gh = FakeGitHub(routes)
             return oc.run_report(ns, gh=gh), gh
+
+    def remote(self, routes):
+        return self.report({"repos/o/r/rules": [], "repos/o/r/actions": 403, **routes}, {}, remote=True)
+
+    def could_not_check(self, routes):
+        with self.assertRaises(SystemExit) as caught:
+            self.remote(routes)
+        message = str(caught.exception.code)
+        self.assertIn("could not check o/r", message)
+        return message
 
     def test_required_checks_union_of_classic_and_rulesets(self):
         gh = FakeGitHub({
@@ -761,20 +799,79 @@ class ReportTests(unittest.TestCase):
         self.assertIn("scaled x4", f["estNote"])
 
     def test_remote_mode_reads_workflows_via_contents_api(self):
-        import base64
-        body = base64.b64encode(WastedRunTests.PR_ONLY.encode()).decode()
-        routes = {"repos/o/r/contents/.github/workflows?": [{"name": "ci.yml", "type": "file"}],
-                  "repos/o/r/contents/.github/workflows/ci.yml": {"content": body},
-                  "repos/o/r/contents?": [{"name": "Makefile", "type": "file"}],
-                  "repos/o/r/rules": [], "repos/o/r/actions": 403}
-        report, _ = self.report(routes, {}, remote=True)
+        routes = {WF_DIR + "?": [{"name": "ci.yml", "type": "file"}],
+                  WF_DIR + "/ci.yml": blob(WastedRunTests.PR_ONLY),
+                  ROOT_DIR: [{"name": "Makefile", "type": "file"}]}
+        report, _ = self.remote(routes)
         self.assertEqual(report["workflowsFound"], 1)
         self.assertIn("missing-concurrency", ids(report))
 
-    def test_remote_repo_without_workflows_is_empty_not_an_error(self):
-        report, _ = self.report({"repos/o/r/rules": []}, {}, remote=True)
+    # --- #1441: a failed contents lookup is "could not check", never "0 workflows" ---
+
+    def test_remote_complete_two_file_listing_reports_two(self):
+        report, _ = self.remote({WF_DIR + "?": TWO_FILES, WF_DIR + "/a.yml": blob(PUSH_ONLY),
+                                 WF_DIR + "/b.yml": blob(WastedRunTests.PR_ONLY), ROOT_DIR: ROOT_FILES})
+        self.assertEqual(report["workflowsFound"], 2)
+        self.assertEqual(sorted(w["file"] for w in report["workflows"]),
+                         [".github/workflows/a.yml", ".github/workflows/b.yml"])
+
+    def test_remote_readable_repo_without_workflows_is_empty_not_an_error(self):
+        # The directory lookup answers 404, and the root listing at the same ref is readable:
+        # that pair is a confirmed missing directory, the `no CI` row.
+        report, _ = self.remote({ROOT_DIR: ROOT_FILES})
         self.assertEqual(report["workflowsFound"], 0)
         self.assertIn("nothing to audit", oc.render_text(report))
+
+    def test_remote_unreadable_listed_workflow_is_could_not_check(self):
+        # The reported case: two files listed, the first loads, the second answers 404.
+        message = self.could_not_check({WF_DIR + "?": TWO_FILES, WF_DIR + "/a.yml": blob(PUSH_ONLY),
+                                        ROOT_DIR: ROOT_FILES})
+        self.assertIn(WF_DIR + "/b.yml?ref=main", message)
+        self.assertIn("HTTP 404", message)
+        self.assertNotIn("a.yml", message)
+
+    def test_remote_unreadable_root_listing_is_could_not_check(self):
+        # A successful file read followed by a root-listing 404.
+        message = self.could_not_check({WF_DIR + "?": [{"name": "a.yml", "type": "file"}],
+                                        WF_DIR + "/a.yml": blob(PUSH_ONLY)})
+        self.assertIn(ROOT_DIR + "ref=main: ", message)
+        self.assertIn("HTTP 404", message)
+
+    def test_remote_unreadable_repo_or_ref_is_could_not_check(self):
+        # An unknown repo, a private repo the token cannot see and a ref that does not exist
+        # all answer 404 to the directory lookup too. None of them is a repo without CI.
+        self.assertIn(ROOT_DIR + "ref=main: gh: Not Found (HTTP 404)", self.could_not_check({}))
+        missing_ref = GhError("gh: No commit found for the ref main (HTTP 404)")
+        self.assertIn("No commit found for the ref main",
+                      self.could_not_check({"repos/o/r/contents": missing_ref}))
+
+    def test_remote_non_404_failure_is_could_not_check(self):
+        self.assertIn(WF_DIR + "?ref=main: gh: Error (HTTP 403)",
+                      self.could_not_check({"repos/o/r/contents": 403}))
+        self.assertIn(WF_DIR + "/b.yml?ref=main: gh: Error (HTTP 500)",
+                      self.could_not_check({WF_DIR + "?": TWO_FILES, WF_DIR + "/a.yml": blob(PUSH_ONLY),
+                                            WF_DIR + "/b.yml": 500, ROOT_DIR: ROOT_FILES}))
+
+    def test_remote_empty_repository_is_no_ci_not_an_error(self):
+        # A repository with no commits has no ref to read, so the root listing cannot confirm
+        # anything; GitHub's own answer does. Both lookups return this line (captured from the
+        # live contents API, 2026-12-21).
+        report, _ = self.remote({"repos/o/r/contents": GhError("gh: This repository is empty. (HTTP 404)")})
+        self.assertEqual(report["workflowsFound"], 0)
+        self.assertIn("nothing to audit", oc.render_text(report))
+
+    def test_remote_reads_the_requested_branch(self):
+        branch = "release/v1+docs&ci"
+        query = "ref=release%2Fv1%2Bdocs%26ci"
+        routes = {WF_DIR + "?" + query: [{"name": "a.yml", "type": "file"}],
+                  WF_DIR + "/a.yml?" + query: blob(PUSH_ONLY), ROOT_DIR + query: ROOT_FILES,
+                  "repos/o/r/rules": []}
+        report, _ = self.report(routes, {}, remote=True, default_branch=branch, no_history=True)
+        self.assertEqual(report["workflowsFound"], 1)
+        # The same repository read at a branch it does not have is not a repository without CI.
+        with self.assertRaises(SystemExit) as caught:
+            self.report(routes, {}, remote=True, default_branch="main", no_history=True)
+        self.assertIn(ROOT_DIR + "ref=main: ", str(caught.exception.code))
 
 
 PUSH_ONLY = "on:\n  push:\n    branches: [main]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"
@@ -1487,6 +1584,58 @@ class ReadOnlyAndCliTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("CI OPTIMIZATION REPORT", result.stdout)
+
+    def remote_cli(self, routes, *args, missing_error="gh: Not Found (HTTP 404)"):
+        """Run `report --remote --json` as the survey does, against a stub `gh` on PATH.
+
+        The stub answers `gh api --method GET <endpoint>` for the exact endpoints in
+        `routes` and fails every other one the way `gh` reports a 404, so this covers
+        the real `GitHub.api` error parsing and the process exit status.
+        """
+        arms = "".join(f"  '{endpoint}') cat <<'JSON'\n{json.dumps(data)}\nJSON\n  ;;\n"
+                       for endpoint, data in routes.items())
+        stub = ("#!/bin/sh\n[ \"$1 $2 $3\" = 'api --method GET' ] || exit 64\ncase \"$4\" in\n"
+                f"{arms}  *) echo {shlex.quote(missing_error)} >&2; exit 1 ;;\nesac\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = Path(tmp) / "gh"
+            gh.write_text(stub)
+            gh.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ.get("PATH", ""))
+            return subprocess.run([sys.executable, str(HELPER), "report", "--repo", "o/r", "--remote",
+                                   "--no-history", "--json", *args], capture_output=True, text=True, env=env)
+
+    def test_cli_missing_ref_echo_is_not_an_empty_repository(self):
+        error = "gh: No commit found for the ref repository is empty (HTTP 404)"
+        result = self.remote_cli({}, "--default-branch", "repository is empty", missing_error=error)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr,
+                         f"repo-optimize-ci: could not check o/r: {ROOT_DIR}ref=repository+is+empty: {error}\n")
+
+    def test_cli_remote_exit_status_separates_could_not_check_from_no_ci(self):
+        listing, root = WF_DIR + "?ref=main", ROOT_DIR + "ref=main"
+        a, b = WF_DIR + "/a.yml?ref=main", WF_DIR + "/b.yml?ref=main"
+        complete = {listing: TWO_FILES, a: blob(PUSH_ONLY), b: blob(WastedRunTests.PR_ONLY), root: ROOT_FILES}
+
+        def without(endpoint):
+            return {k: v for k, v in complete.items() if k != endpoint}
+
+        for name, routes, found in (("two readable workflows", complete, 2),
+                                    ("readable repository without workflows", {root: ROOT_FILES}, 0)):
+            with self.subTest(name):
+                result = self.remote_cli(routes)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["workflowsFound"], found)
+        for name, routes, failed in (("second listed file answers 404", without(b), b),
+                                     ("root listing answers 404", without(root), root),
+                                     ("nothing is readable", {}, root)):
+            with self.subTest(name):
+                result = self.remote_cli(routes)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"repo-optimize-ci: could not check o/r: {failed}: gh: Not Found (HTTP 404)\n",
+                              result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":
