@@ -3,12 +3,17 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T23:36:29Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T01:29:05Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
+- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: champion merge-risk hold)*
+- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
+- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore *(held: champion merge-risk hold)*
+- **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: Operator ruling requires PR #1386 to merge first)*
+- **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
 
 ## Very Important
@@ -41,32 +46,34 @@ Issues currently being built (`loom:building`).
 
 - **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
 - **#1143**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
-- **#1144**: fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209)
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed
+- **#1305**: Test that install + resync deliver skills/repo/references/ and that --dry-run previews what install writes
+- **#1321**: guard: the primary-checkout case-arm rule misses an arm whose first command is glued to the pattern-list ')' (case $x in *)git commit -m x ;; esac)
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope)
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
 - **#1393**: Guard handling of whitespace in recursive storage commands
-- **#1404**: update-tools landing recipe: honor --branch from a feature checkout and use the helper's worktreePath
+- **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
+- **#1410**: fix: primary-checkout guard reads a case arm with no blank after )
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff — closes #1143
+- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff — closes #1143 *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303 *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339
-- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383
-- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393
+- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
+- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377 *(held: champion merge-risk hold)*
+- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: Operator ruling requires PR #1386 to merge first)*
+- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
 
 ## Proposed
@@ -116,16 +123,18 @@ Issues carrying `loom:curated`.
 - **#1191**: guard: a cp/mv/dd destination holding a substitution with a spaced nested double-quoted string is allowed from a worktree cwd even when its root is the main checkout *(curated)* *(held)*
 - **#1212**: guard: the catastrophic anchor misses a verb split by a backslash (\gh repo delete o/r) and a quoted verb one layer deeper behind a wrapper (bash -c '"gh" repo delete o/r') *(curated)* *(held)*
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions *(curated)*
-- **#1248**: skills: split update-tools under Antigravity's 24,000-byte cap and add per-verb size check *(curated)* *(held)*
+- **#1248**: skills: split update-tools under Antigravity's 24,000-byte cap and add per-verb size check *(curated)*
 - **#1260**: tests: run.sh's guard-suite aggregation drops the Skipped count, so skipped guard cases are invisible in CI *(curated)* *(held)*
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)* *(held)*
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209) *(curated)*
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed *(curated)*
+- **#1305**: Test that install + resync deliver skills/repo/references/ and that --dry-run previews what install writes *(curated)*
+- **#1321**: guard: the primary-checkout case-arm rule misses an arm whose first command is glued to the pattern-list ')' (case $x in *)git commit -m x ;; esac) *(curated)*
 - **#1339**: CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope) *(curated)*
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper *(curated)*
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
 - **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
-- **#1404**: update-tools landing recipe: honor --branch from a feature checkout and use the helper's worktreePath *(curated)*
+- **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -139,15 +148,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 7 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 30 |
-| PRs awaiting review | 1 |
+| In Progress (`loom:building`) | 12 |
+| Held, no other bucket | 28 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 7 |
-| Curated | 53 |
+| Curated | 55 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
