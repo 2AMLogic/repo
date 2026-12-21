@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
+
 ## 0.29.43 (2026-12-21)
 
-- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
+- `/repo:scrub` fork sweeps now find files such as `docs/item#1.txt` on default branches such as `release/a&b`. Findings show the original filename (#1486).
 
 ## 0.29.42 (2026-12-21)
 
