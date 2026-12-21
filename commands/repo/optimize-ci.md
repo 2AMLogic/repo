@@ -97,6 +97,18 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   unreadable or empty, `history.state` is `not measured` and every finding
   still appears, just unranked by minutes — this never fails the command.
 
+  A PR run counts as documentation-only on the PR's whole changed-file list,
+  not its first page. The helper follows the list's pages (100 files each)
+  until a short page ends it, and stops sooner at a page holding a
+  non-documentation file, which settles the answer. A PR whose list cannot be
+  read to its end — a page is unreadable, or the list reaches the API's
+  3000-file limit with only documentation files so far — is left
+  unclassified: out of the `N/M classified PR runs` evidence line and out of
+  the header's `PR file lists for X/Y PRs`. When a workflow has PR runs and
+  none could be classified, its `unfiltered-pr-workflow` estimate is
+  `not measured` (`estMinutesSaved: null`) with the reason on the evidence
+  line, never `0`.
+
 Default-branch evidence (`history.defaultBranchRuns`, per workflow) and the
 `heavy-default-branch-suite` threshold are defined in "Default-branch
 measurement" below. `--heavy-main-minutes-per-day N` overrides the threshold
@@ -118,7 +130,9 @@ Check each finding against the repo before it goes in the report:
   candidate files: a README-layout test, a doc linter, a link checker, or a
   generated-docs check means that file is an input and must not be ignored.
   Drop the finding (and say why) if the evidence line shows ~0 docs-only runs —
-  a filter that never fires is complexity with no payoff.
+  a filter that never fires is complexity with no payoff. An estimate of
+  `not measured` is not that zero: no PR run could be classified, so keep the
+  finding and report it as unmeasured.
 - **Inferred inputs** (for under-filtering). The helper counts the workflow file
   itself, root-level manifests/lockfiles for each toolchain it detects in the
   steps (node, python, rust, go, docker), and any `./` local action or reusable

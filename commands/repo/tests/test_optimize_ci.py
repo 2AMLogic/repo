@@ -25,6 +25,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -425,7 +426,10 @@ class GhError:
 
 
 class FakeGitHub:
-    """In-memory GET-only double. Routes map endpoint prefixes to data, an HTTP status or a GhError."""
+    """In-memory GET-only double. Routes map endpoint prefixes to data, an HTTP status or a GhError.
+
+    A callable route receives the endpoint and returns one of those values.
+    """
 
     def __init__(self, routes):
         self.routes = routes
@@ -436,6 +440,8 @@ class FakeGitHub:
         for prefix in sorted(self.routes, key=len, reverse=True):
             if endpoint.startswith(prefix):
                 value = self.routes[prefix]
+                if callable(value):
+                    value = value(endpoint)
                 if isinstance(value, int):
                     raise oc.ApiError(endpoint, f"gh: Error (HTTP {value})")
                 if isinstance(value, GhError):
@@ -620,19 +626,156 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(other["missing-concurrency"]["estMinutesSaved"], 0.0)
         self.assertIsNone(other["no-cache-rust"]["estMinutesSaved"])
 
-    def test_doc_only_estimate(self):
-        runs = [run(1, "pull_request", "a", "2026-09-01T00:00:00Z", "2026-09-01T00:06:00Z", "s1", prs=[1]),
-                run(2, "pull_request", "b", "2026-09-02T00:00:00Z", "2026-09-02T00:06:00Z", "s2", prs=[2])]
+    def doc_only(self, file_routes, prs=(1, 2), events=None):
+        """One six-minute run per PR number (a PR run unless `events` says otherwise)."""
+        events = events or {}
+        runs = [run(n, events.get(n, "pull_request"), f"b{n}", f"2026-09-0{n}T00:00:00Z",
+                    f"2026-09-0{n}T00:06:00Z", f"s{n}", prs=[n]) for n in prs]
         routes = {"repos/o/r/rules": [],
                   "repos/o/r/actions/runs?": {"workflow_runs": runs},
                   "repos/o/r/actions/runs/": {"jobs": [{"name": "t", "started_at": "2026-09-01T00:00:00Z",
-                                                         "completed_at": "2026-09-01T00:06:00Z"}]},
-                  "repos/o/r/pulls/1/files": [{"filename": "README.md"}],
-                  "repos/o/r/pulls/2/files": [{"filename": "src/a.c"}]}
-        report, _ = self.report(routes, {"ci.yml": WastedRunTests.PR_ONLY})
-        f = only(report, "unfiltered-pr-workflow")
+                                                         "completed_at": "2026-09-01T00:06:00Z"}]}}
+        routes.update(file_routes)
+        report, gh = self.report(routes, {"ci.yml": WastedRunTests.PR_ONLY})
+        return only(report, "unfiltered-pr-workflow"), report, gh
+
+    @staticmethod
+    def file_pages(number, *pages):
+        """A route serving `pages` as the successive 100-per-page file-list pages of one PR.
+
+        A page is a list of filenames or an HTTP status. A request naming no
+        page gets the first one, as GitHub answers it; a page past the ones
+        given is a 404, so a request the list did not call for is not answered.
+        """
+        def serve(endpoint):
+            assert "per_page=100" in endpoint, endpoint
+            asked = re.search(r"[?&]page=(\d+)", endpoint)
+            index = int(asked.group(1)) if asked else 1
+            if index > len(pages):
+                return 404
+            page = pages[index - 1]
+            return page if isinstance(page, int) else [{"filename": name} for name in page]
+        return {f"repos/o/r/pulls/{number}/files": serve}
+
+    @staticmethod
+    def file_calls(gh, number):
+        return [c for c in gh.calls if c.startswith(f"repos/o/r/pulls/{number}/files")]
+
+    DOCS_PAGE = [f"docs/page-{i:03}.md" for i in range(100)]
+
+    def test_doc_only_estimate(self):
+        f, _, _ = self.doc_only({"repos/o/r/pulls/1/files": [{"filename": "README.md"}],
+                                 "repos/o/r/pulls/2/files": [{"filename": "src/a.c"}]})
         self.assertAlmostEqual(f["estMinutesSaved"], 6.0)
         self.assertIn("1/2", f["estNote"])
+
+    def test_doc_only_source_file_on_second_page_is_not_documentation_only(self):
+        # The report of #1426: 100 documentation files fill page one, the source
+        # file is on page two.
+        f, report, gh = self.doc_only(self.file_pages(1, self.DOCS_PAGE, ["src/tool.py"]), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+        self.assertEqual(report["history"]["prSampled"], 1)
+        self.assertEqual(len(self.file_calls(gh, 1)), 2)
+
+    def test_doc_only_all_documentation_across_a_complete_second_page(self):
+        f, report, _ = self.doc_only(
+            self.file_pages(1, self.DOCS_PAGE, ["docs/last.md", "README.md"]), prs=(1,))
+        self.assertAlmostEqual(f["estMinutesSaved"], 6.0)
+        self.assertIn("1/1 classified PR runs", f["estNote"])
+        self.assertEqual(report["history"]["prSampled"], 1)
+
+    def test_doc_only_full_last_page_needs_the_empty_page_after_it(self):
+        # Exactly 100 files: only the empty page two shows the list is complete.
+        f, _, gh = self.doc_only(self.file_pages(1, self.DOCS_PAGE, []), prs=(1,))
+        self.assertAlmostEqual(f["estMinutesSaved"], 6.0)
+        self.assertIn("1/1 classified PR runs", f["estNote"])
+        self.assertEqual(len(self.file_calls(gh, 1)), 2)
+
+    def test_doc_only_unreadable_second_page_leaves_the_run_unclassified(self):
+        # PR 1: 100 documentation files, then an unreadable page. PR 2: source.
+        routes = self.file_pages(1, self.DOCS_PAGE, 502)
+        routes.update(self.file_pages(2, ["src/a.c"]))
+        f, report, _ = self.doc_only(routes)
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+        # The unreadable list is not counted as a file list that was read.
+        self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (1, 2))
+        # A documentation-only PR beside it is still counted, over the same denominator.
+        routes.update(self.file_pages(2, ["README.md"]))
+        f, _, _ = self.doc_only(routes)
+        self.assertAlmostEqual(f["estMinutesSaved"], 6.0)
+        self.assertIn("1/1 classified PR runs", f["estNote"])
+
+    def test_doc_only_with_no_classifiable_pr_run_is_not_measured_not_zero(self):
+        for label, routes in (("unreadable second page", self.file_pages(1, self.DOCS_PAGE, 502)),
+                              ("unreadable first page", self.file_pages(1, 502))):
+            with self.subTest(label):
+                f, report, _ = self.doc_only(routes, prs=(1,))
+                self.assertIsNone(f["estMinutesSaved"])
+                self.assertIn("not measured", f["estNote"])
+                self.assertIn("none of the 1 PR run(s)", f["estNote"])
+                self.assertNotIn("0/0", f["estNote"])
+                self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (0, 1))
+                self.assertEqual(report["summary"]["estMinutesSavedTotal"], 0.0)
+                text = oc.render_text(report)
+                self.assertIn("unfiltered-pr-workflow (not measured)", text)
+                self.assertNotIn("unfiltered-pr-workflow (~0.0 min saved)", text)
+                self.assertIn("evidence: not measured", text)
+
+    def test_doc_only_measured_zero_stays_a_number(self):
+        # Classified, and none documentation-only: a measured zero.
+        f, report, _ = self.doc_only(self.file_pages(1, ["src/a.c"]), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+        self.assertIn("unfiltered-pr-workflow (~0.0 min saved)", oc.render_text(report))
+        # No PR run at all: nothing to classify, so zero is exact, not missing evidence.
+        f, _, gh = self.doc_only({}, prs=(1,), events={1: "push"})
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("no PR runs", f["estNote"])
+        self.assertNotIn("not measured", f["estNote"])
+        self.assertEqual(self.file_calls(gh, 1), [])
+
+    def test_doc_only_stops_paging_once_a_non_documentation_file_settles_it(self):
+        page = self.DOCS_PAGE[:99] + ["src/a.c"]
+        f, _, gh = self.doc_only(self.file_pages(1, page, 502), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+        self.assertEqual(len(self.file_calls(gh, 1)), 1)
+
+    def test_doc_only_list_cut_off_at_the_api_limit_is_unclassified(self):
+        # The files endpoint returns at most 3000 files: 30 full pages of
+        # documentation cannot show that nothing else changed.
+        f, report, gh = self.doc_only(
+            {"repos/o/r/pulls/1/files": [{"filename": name} for name in self.DOCS_PAGE]}, prs=(1,))
+        self.assertIsNone(f["estMinutesSaved"])
+        self.assertIn("not measured", f["estNote"])
+        self.assertEqual(report["history"]["prSampled"], 0)
+        self.assertEqual(len(self.file_calls(gh, 1)), 30)
+        # A non-documentation file on the last readable page still settles it.
+        pages = [self.DOCS_PAGE] * 29 + [self.DOCS_PAGE[:99] + ["Makefile"]]
+        f, _, _ = self.doc_only(self.file_pages(1, *pages), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+
+    def test_doc_only_not_measured_is_not_scaled(self):
+        # A capped sample scales measured figures; a missing one stays missing.
+        runs = [run(1, "pull_request", "a", "2026-09-01T00:00:00Z", "2026-09-01T00:06:00Z", "s1", prs=[1])]
+        routes = {"repos/o/r/rules": [],
+                  "repos/o/r/actions/workflows/ci.yml/runs": {"workflow_runs": runs, "total_count": 4},
+                  "repos/o/r/actions/runs/": {"jobs": [{"name": "t", "started_at": "2026-09-01T00:00:00Z",
+                                                         "completed_at": "2026-09-01T00:06:00Z"}]}}
+        routes.update(self.file_pages(1, self.DOCS_PAGE, 502))
+        report, _ = self.report(routes, {"ci.yml": WastedRunTests.PR_ONLY}, runs=1)
+        f = only(report, "unfiltered-pr-workflow")
+        self.assertIsNone(f["estMinutesSaved"])
+        self.assertNotIn("scaled", f["estNote"])
+        # The same capped sample with a readable list is scaled as before.
+        routes.update(self.file_pages(1, self.DOCS_PAGE, ["docs/last.md"]))
+        report, _ = self.report(routes, {"ci.yml": WastedRunTests.PR_ONLY}, runs=1)
+        f = only(report, "unfiltered-pr-workflow")
+        self.assertAlmostEqual(f["estMinutesSaved"], 24.0)
+        self.assertIn("scaled x4", f["estNote"])
 
     def test_remote_mode_reads_workflows_via_contents_api(self):
         routes = {WF_DIR + "?": [{"name": "ci.yml", "type": "file"}],
