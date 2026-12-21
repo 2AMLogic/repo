@@ -51,7 +51,7 @@ than a picture up to three steps stale:
 
 ```bash
 git fetch --all --prune
-git status --porcelain
+git status --porcelain --untracked-files=all
 ```
 
 The fetch is read-only: it updates remote-tracking refs and drops the ones that
@@ -62,9 +62,11 @@ here, instead of at step 4 — which also means the branch & worktree review in
 step 3 sees already-pruned remote-tracking refs rather than pruning them
 afterwards.
 
-If `git status --porcelain` **exits non-zero**, stop and report the error. A
-failed status prints nothing, which is neither clean nor dirty — do not go on to
-step 2 on the strength of empty output. Check the exit code, not just the text.
+Use the explicit untracked mode even when local Git settings hide new files.
+If `git status --porcelain --untracked-files=all` **exits non-zero**, stop and
+report the error. A failed status prints nothing, which is neither clean nor
+dirty — do not go on to step 2 on the strength of empty output. Check the exit
+code, not just the text.
 
 If the tree is clean (exit 0, empty output), this step is a no-op — go on to
 step 2.
@@ -142,7 +144,7 @@ fi
 
 # Prove the tree is clean before going on. Check the exit code, not just the
 # text: a failed status prints nothing, which is neither clean nor dirty.
-rc=0; wt_status=$(git status --porcelain 2>/dev/null) || rc=$?
+rc=0; wt_status=$(git status --porcelain --untracked-files=all 2>/dev/null) || rc=$?
 if [ "$rc" -ne 0 ]; then
   echo "ERROR: git status exited $rc after the stash — tree state unknown; stopping before steps 2-4." >&2
   exit 1
@@ -170,16 +172,31 @@ on tracked modifications are off the table unless the user explicitly asks.
 ### 2. Stash review
 
 ```bash
-git stash list --format='%gd %cr %gs'
+git stash list --format='%gd %cr %gs' || exit 1
 ```
 
-For each stash, show what's in it (`git stash show --stat --include-untracked <ref>`)
-and its age. Keep the flag: a stash made with `--include-untracked` keeps those
-files in a third parent (`<ref>^3`) that plain `git stash show` leaves out, so a
-stash holding nothing but an untracked draft shows as empty — and an "empty"
-stash is the one most likely to be dropped. (Needs git 2.32 or newer; on older
-git, `git show --stat '<ref>^3'` lists the untracked files and fails when the
-stash has none.)
+For each stash, report its age and run the preview below with its listed
+reference in place of `<ref>`. The first two parents hold the original HEAD and
+the saved index. The stash commit records the working tree. A third parent,
+when present, holds the untracked files. Show each part separately so a path
+can appear in more than one part.
+
+```bash
+parents=$(git rev-list --parents --no-walk '<ref>' --) || exit 1
+read -r stash base index untracked <<< "$parents" || exit 1
+
+printf '%s\n' 'Saved index:'
+git diff --stat --no-relative "$base" "$index" -- || exit 1
+printf '%s\n' 'Working-tree changes since staging:'
+git diff --stat --no-relative "$index" "$stash" -- || exit 1
+if [ -n "$untracked" ]; then
+  printf '%s\n' 'Untracked files:'
+  git ls-tree -r --full-tree --name-only "$untracked" || exit 1
+fi
+```
+
+If listing or inspecting a stash fails, keep the stash, report the error,
+and stop the reset before offering Drop or proceeding to pruning.
 
 A stash is unique work and dropping it is irreversible, so **keep every stash
 by default** — just report them (flagging any older than 30 days as likely

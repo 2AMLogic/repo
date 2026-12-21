@@ -34,7 +34,7 @@
 #   2  a tree with staged, unstaged, untracked and ignored work: every path the
 #      inventory reports is captured, the ignored files stay in place, and
 #      applying the stash gives the tree back exactly
-#   3  the stash review names the untracked file
+#   3  the stash review shows staged, unstaged and untracked work separately
 #   4  a stash push that exits non-zero stops the reset before the switch
 #   5  a stash push that exits 0 but leaves work behind stops it just the same
 #   6  the published text still says all of the above
@@ -92,22 +92,13 @@ lift_block() {
     ' "$RESET_MD"
 }
 
-# Step 1's inventory: the dirty set the Stash action has to cover in full.
+# Step 1's initial dirty check and the inventory the Stash action covers.
+LIFT_INITIAL="$(lift_block 'git fetch --all --prune')"
 LIFT_DIRTY="$(lift_block 'git ls-files --others --exclude-standard')"
 # Step 1's Stash action: stash with the untracked files, then prove it.
 LIFT_GATE="$(lift_block 'git stash push --include-untracked -m')"
-# Step 2's review command, lifted from the prose that names it. flatten()
-# (lib/assert.sh) joins wrapped lines first, so a re-wrap cannot split it.
-LIFT_REVIEW="$(flatten "$RESET_MD" \
-    | sed -n 's/.*`\(git stash show --stat [^`]*<ref>\)`.*/\1/p')"
-
-# git_at_least <major> <minor> -> exit 0 when the installed git is at least
-# that version. `git stash show --include-untracked` needs 2.32.
-git_at_least() {
-    local v
-    v="$(git --version | sed -E 's/^git version ([0-9]+)\.([0-9]+).*$/\1 \2/')"
-    [ "${v%% *}" -gt "$1" ] || { [ "${v%% *}" -eq "$1" ] && [ "${v##* }" -ge "$2" ]; }
-}
+# Step 2's per-stash preview.
+LIFT_REVIEW="$(lift_block 'git rev-list --parents --no-walk')"
 
 # ---------------------------------------------------------------------------
 # Fixture
@@ -189,7 +180,7 @@ inventory() {
 
 n_stashes() { git -C "$REPO" stash list | wc -l | tr -d ' '; }
 on_branch() { git -C "$REPO" symbolic-ref --short HEAD; }
-porcelain() { git -C "$REPO" status --porcelain | LC_ALL=C sort; }
+porcelain() { git -C "$REPO" status --porcelain --untracked-files=all | LC_ALL=C sort; }
 
 # stash_paths [<ref>] -> every path the stash holds: working-tree changes
 # (against ^1), index changes (against ^1) and the untracked files (^3).
@@ -216,10 +207,17 @@ snapshot() {
     done
 }
 
-# review <quoted-ref> -> output of the published step-2 review command
-review() {
+# The marker stands in for the keep/apply/drop choice after a complete preview.
+review() (
     local cmd="${LIFT_REVIEW//<ref>/$1}"
-    (cd "$REPO" && eval "$cmd" 2>/dev/null)
+    cd "$REPO" || exit 99
+    [ -n "$cmd" ] || exit 99
+    eval "$cmd"
+    echo REVIEW_COMPLETE
+)
+
+review_section() {
+    printf '%s\n' "$REVIEW_OUT" | awk -v title="$1" '/:$/ { show = ($0 == title); next } show'
 }
 
 echo "/repo:reset stash recipe test suite"
@@ -250,13 +248,6 @@ if [[ -n "$LIFT_DIRTY" ]]; then
 else
     no "reset.md publishes the step-1 inventory this suite compares against" "the lift came back empty"
 fi
-if [[ -n "$LIFT_REVIEW" ]]; then
-    ok "reset.md names a stash review command"
-else
-    no "reset.md names a stash review command" "no backticked \`git stash show --stat … <ref>\` in reset.md"
-fi
-assert_contains "the review command includes untracked files" "$LIFT_REVIEW" \
-    'git stash show --stat --include-untracked <ref>'
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -297,8 +288,11 @@ echo ""
 echo "-- untracked-only tree: the stash takes the draft and the reset goes on --"
 # ---------------------------------------------------------------------------
 build_repo untracked-only
+git -C "$REPO" config status.showUntrackedFiles no
 printf 'draft\n' > "$REPO/draft.md"
 compose "wip: draft"
+assert_eq "the published initial check finds the draft even when status hides untracked files" \
+    "?? draft.md" "$(cd "$REPO" && bash -c "$LIFT_INITIAL")"
 assert_eq "fixture: dirty before the gate" "draft.md" "$(inventory)"
 run_gate
 assert_eq "the gate exits 0" "0" "$RUN_RC"
@@ -313,13 +307,11 @@ assert_contains "it carries the descriptive message" \
 assert_eq "the stash holds the draft" "draft.md" "$(stash_paths)"
 assert_eq "the older stash moved down, untouched" "tracked.txt" "$(stash_paths 'stash@{1}')"
 assert_eq "the ignored file stays on disk" "ignored" "$(cat "$REPO/junk.log")"
-if git_at_least 2 32; then
-    REVIEW_OUT="$(review "'stash@{0}'")"
-    assert_contains "the stash review names the untracked file" "$REVIEW_OUT" "draft.md"
-else
-    skip "the stash review names the untracked file" \
-        "$(git --version) lacks 'stash show --include-untracked' (needs 2.32)"
-fi
+REVIEW_OUT="$(review 'stash@{0}')"
+assert_contains "the stash review names the untracked file" "$REVIEW_OUT" "draft.md"
+REVIEW_OUT="$(review 'stash@{1}')"
+assert_contains "a tracked-only stash shows its edit" "$REVIEW_OUT" "tracked.txt"
+assert_contains "a stash without a third parent completes review" "$REVIEW_OUT" "REVIEW_COMPLETE"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -352,16 +344,11 @@ assert_eq "the stash holds exactly the inventory's paths" "$DIRTY_BEFORE" "$(sta
 assert_contains "…the untracked file in the new directory included" "$(stash_paths)" "notes/new.txt"
 assert_not_contains "…and never the ignored file next to it" "$(stash_paths)" "debug.log"
 assert_eq "the ignored files stay on disk" "ignored noisy" "$(cat "$REPO/junk.log" "$REPO/notes/debug.log" | tr '\n' ' ' | sed 's/ $//')"
-if git_at_least 2 32; then
-    REVIEW_OUT="$(review "'stash@{0}'")"
-    for p in draft.md notes/new.txt staged.txt tracked.txt older.txt; do
-        assert_contains "the stash review names $p" "$REVIEW_OUT" "$p"
-    done
-    assert_not_contains "the stash review does not list the ignored file" "$REVIEW_OUT" "debug.log"
-else
-    skip "the stash review names every reported path" \
-        "$(git --version) lacks 'stash show --include-untracked' (needs 2.32)"
-fi
+REVIEW_OUT="$(review 'stash@{0}')"
+for p in draft.md notes/new.txt staged.txt tracked.txt older.txt; do
+    assert_contains "the stash review names $p" "$REVIEW_OUT" "$p"
+done
+assert_not_contains "the stash review does not list the ignored file" "$REVIEW_OUT" "debug.log"
 # Applying the stash gives the operator their tree back exactly: the same
 # porcelain status (staged, unstaged, deleted and untracked) and the same
 # content for every path that existed. --index restores the staged/unstaged
@@ -371,6 +358,41 @@ git -C "$REPO" stash pop --index -q >/dev/null 2>&1
 POP_RC=$?
 assert_eq "the stash applies cleanly onto the switched-to branch" "0" "$POP_RC"
 assert_eq "applying the stash restores the exact working-tree state" "$SNAPSHOT_BEFORE" "$(snapshot)"
+
+build_repo index-only-edit
+printf 'only in index\n' >> "$REPO/tracked.txt"
+git -C "$REPO" add tracked.txt
+git -C "$REPO" show HEAD:tracked.txt > "$REPO/tracked.txt"
+printf 'draft\n' > "$REPO/draft.md"
+git -C "$REPO" stash push -qu -m "index and draft"
+REVIEW_OUT="$(review 'stash@{0}')"
+assert_contains "the staged edit is visible when the working copy matches HEAD" \
+    "$(review_section 'Saved index:')" "tracked.txt"
+assert_contains "the unstaged reversal is visible" \
+    "$(review_section 'Working-tree changes since staging:')" "tracked.txt"
+assert_contains "the same preview shows the untracked draft" "$(review_section 'Untracked files:')" "draft.md"
+
+build_repo overlapping-path
+git -C "$REPO" rm -q --cached tracked.txt
+git -C "$REPO" stash push -qu -m "index deletion and untracked copy"
+REVIEW_OUT="$(review 'stash@{0}')"
+assert_contains "the overlapping path is shown as an index change" "$(review_section 'Saved index:')" "tracked.txt"
+assert_contains "its untracked copy is also shown" "$(review_section 'Untracked files:')" "tracked.txt"
+assert_contains "overlapping paths allow a complete review" "$REVIEW_OUT" "REVIEW_COMPLETE"
+
+# Fail the final inspection after Git has printed the tracked changes.
+REVIEW_RC=0
+REVIEW_OUT="$(
+    git() {
+        if [ "$1" = ls-tree ]; then return 1; fi
+        "$REAL_GIT" "$@"
+    }
+    review 'stash@{0}'
+)" || REVIEW_RC=$?
+assert_contains "some preview output is available before the read failure" "$REVIEW_OUT" "tracked.txt"
+assert_matches "an unreadable untracked tree fails inspection" "$REVIEW_RC" '^[1-9][0-9]*$'
+assert_not_contains "partial inspection stops before the stash decision" "$REVIEW_OUT" "REVIEW_COMPLETE"
+assert_eq "the stash is retained on inspection failure" "2" "$(n_stashes)"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -452,6 +474,8 @@ assert_eq "the draft is still in the working tree" "?? draft.md" "$(porcelain)"
 # skips the case instead of failing it.
 nested_fixture() {
     build_repo "$1"
+    git -C "$REPO" config status.showUntrackedFiles no
+    printf 'tracked edit\n' >> "$REPO/tracked.txt"
     git_fixture_init "$REPO/nested"
     printf 'tool\n' > "$REPO/nested/README.md"
 }
@@ -464,7 +488,8 @@ if [ -n "$(porcelain)" ]; then
     run_gate
     assert_matches "the gate exits non-zero" "$RUN_RC" '^[1-9][0-9]*$'
     assert_eq "the branch switch is never reached" "no" "$(reached SWITCHED_TO_MAIN)"
-    assert_contains "the block reports why it stopped" "$RUN_OUT" "ERROR:"
+    assert_contains "the block reports the incomplete stash" "$RUN_OUT" "ERROR: stash incomplete"
+    assert_contains "the check reports the nested repository despite the local status setting" "$RUN_OUT" "?? nested/"
     assert_eq "HEAD stays on the working branch" "feature/dirty" "$(on_branch)"
     assert_eq "the nested repository is still in the working tree" "?? nested/" "$(porcelain)"
 else
@@ -507,16 +532,8 @@ assert_contains "reset.md hands the choice back to the operator instead of disca
     "$RESET" 'Never work around it with `git stash -a`, `git clean`, `git checkout --` or `git reset --hard`'
 assert_not_contains "reset.md no longer offers the plain stash recipe" \
     "$RESET" '`git stash push -m "..."`'
-assert_contains "reset.md reviews a stash with its untracked files" \
-    "$RESET" '`git stash show --stat --include-untracked <ref>`'
-assert_not_contains "reset.md no longer reviews a stash without its untracked files" \
-    "$RESET" '`git stash show --stat <ref>`'
-assert_contains "reset.md names the third parent as where a stash keeps untracked files" \
-    "$RESET" '<ref>^3'
-assert_contains "reset.md explains why an untracked-only stash looks empty without the flag" \
-    "$RESET" 'shows as empty'
-assert_contains "reset.md documents the pre-2.32 fallback for the review" \
-    "$RESET" "git show --stat '<ref>^3'"
+assert_contains "failed inspection keeps the stash and stops before a drop decision" \
+    "$RESET" 'keep the stash, report the error, and stop the reset before offering Drop'
 assert_contains "reset.md still keeps every stash by default" \
     "$RESET" '**keep every stash by default**'
 
