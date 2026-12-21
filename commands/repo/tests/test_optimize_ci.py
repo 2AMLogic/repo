@@ -26,6 +26,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -840,10 +841,12 @@ class ReportTests(unittest.TestCase):
         self.assertIn("nothing to audit", oc.render_text(report))
 
     def test_remote_reads_the_requested_branch(self):
-        routes = {WF_DIR + "?ref=trunk": [{"name": "a.yml", "type": "file"}],
-                  WF_DIR + "/a.yml?ref=trunk": blob(PUSH_ONLY), ROOT_DIR + "ref=trunk": ROOT_FILES,
+        branch = "release/v1+docs&ci"
+        query = "ref=release%2Fv1%2Bdocs%26ci"
+        routes = {WF_DIR + "?" + query: [{"name": "a.yml", "type": "file"}],
+                  WF_DIR + "/a.yml?" + query: blob(PUSH_ONLY), ROOT_DIR + query: ROOT_FILES,
                   "repos/o/r/rules": []}
-        report, _ = self.report(routes, {}, remote=True, default_branch="trunk", no_history=True)
+        report, _ = self.report(routes, {}, remote=True, default_branch=branch, no_history=True)
         self.assertEqual(report["workflowsFound"], 1)
         # The same repository read at a branch it does not have is not a repository without CI.
         with self.assertRaises(SystemExit) as caught:
@@ -1286,7 +1289,7 @@ class ReadOnlyAndCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("CI OPTIMIZATION REPORT", result.stdout)
 
-    def remote_cli(self, routes):
+    def remote_cli(self, routes, *args, missing_error="gh: Not Found (HTTP 404)"):
         """Run `report --remote --json` as the survey does, against a stub `gh` on PATH.
 
         The stub answers `gh api --method GET <endpoint>` for the exact endpoints in
@@ -1296,14 +1299,22 @@ class ReadOnlyAndCliTests(unittest.TestCase):
         arms = "".join(f"  '{endpoint}') cat <<'JSON'\n{json.dumps(data)}\nJSON\n  ;;\n"
                        for endpoint, data in routes.items())
         stub = ("#!/bin/sh\n[ \"$1 $2 $3\" = 'api --method GET' ] || exit 64\ncase \"$4\" in\n"
-                f"{arms}  *) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\nesac\n")
+                f"{arms}  *) echo {shlex.quote(missing_error)} >&2; exit 1 ;;\nesac\n")
         with tempfile.TemporaryDirectory() as tmp:
             gh = Path(tmp) / "gh"
             gh.write_text(stub)
             gh.chmod(0o755)
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ.get("PATH", ""))
             return subprocess.run([sys.executable, str(HELPER), "report", "--repo", "o/r", "--remote",
-                                   "--no-history", "--json"], capture_output=True, text=True, env=env)
+                                   "--no-history", "--json", *args], capture_output=True, text=True, env=env)
+
+    def test_cli_missing_ref_echo_is_not_an_empty_repository(self):
+        error = "gh: No commit found for the ref repository is empty (HTTP 404)"
+        result = self.remote_cli({}, "--default-branch", "repository is empty", missing_error=error)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr,
+                         f"repo-optimize-ci: could not check o/r: {ROOT_DIR}ref=repository+is+empty: {error}\n")
 
     def test_cli_remote_exit_status_separates_could_not_check_from_no_ci(self):
         listing, root = WF_DIR + "?ref=main", ROOT_DIR + "ref=main"

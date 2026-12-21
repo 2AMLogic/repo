@@ -35,6 +35,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -1099,12 +1100,13 @@ def load_remote(gh, repo, ref):
     The caller reports that as "could not check", never as a shorter workflow
     list (#1441).
     """
+    query = urlencode({"ref": ref})
     try:
-        listing = gh.api(f"repos/{repo}/contents/.github/workflows?ref={ref}") or []
+        listing = gh.api(f"repos/{repo}/contents/.github/workflows?{query}") or []
     except ApiError as exc:
         if exc.status != 404:
             raise
-        if "repository is empty" in exc.message.lower():
+        if exc.message == "gh: This repository is empty. (HTTP 404)":
             return [], set()
         listing = []  # a missing directory only if the root listing below is readable
     workflows = []
@@ -1112,10 +1114,10 @@ def load_remote(gh, repo, ref):
         name = entry.get("name", "")
         if entry.get("type") != "file" or not name.endswith((".yml", ".yaml")):
             continue
-        blob = gh.api(f"repos/{repo}/contents/.github/workflows/{name}?ref={ref}") or {}
+        blob = gh.api(f"repos/{repo}/contents/.github/workflows/{name}?{query}") or {}
         text = base64.b64decode(blob.get("content", "")).decode("utf-8", errors="replace")
         workflows.append(Workflow(f".github/workflows/{name}", text))
-    root = gh.api(f"repos/{repo}/contents?ref={ref}") or []
+    root = gh.api(f"repos/{repo}/contents?{query}") or []
     return workflows, {e.get("name") for e in root if e.get("type") == "file"}
 
 
