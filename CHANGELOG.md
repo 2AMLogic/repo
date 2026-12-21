@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.38 (2026-12-21)
+
 - `/repo:update-tools` reports the active Repo Skills version, channel and consumer minimum for linked installs (#1424). If the channel is unavailable, the same row names the unreadable VERSION path. Updates and repairs belong on the channel host.
 
 ## 0.29.37 (2026-12-21)
