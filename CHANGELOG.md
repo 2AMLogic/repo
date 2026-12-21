@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.39 (2026-12-21)
+
 - The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
 
 ## 0.29.38 (2026-12-21)
