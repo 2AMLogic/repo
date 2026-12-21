@@ -237,30 +237,28 @@ assert_contains "the report names what it left alone" "$RS_OUT" "left alone"
 assert_contains "the left-alone list names the consumer command" "$RS_OUT" "local-only.md"
 assert_not_contains "config.json is not reported as an orphan" "$RS_OUT" "config.json"
 
-# The strongest form of the guarantee: the script contains no removal of any
-# path in the target. Every `rm` in it must be a temp file it created itself.
+# Every removal in this script targets a temp file it created itself or
+# the staged marker from an otherwise empty stale managed skill directory.
 # $block_file/$scratch/$CLAUDE_MD_BLOCK_BACKUP (repo#407) are sync_claude_md_block()'s
-# own mktemp-created staging files for the CLAUDE.md version-token restamp —
-# same category as $tmp/$SCRATCH, just named differently since that function
-# juggles more than one temp file at once.
+# own mktemp-created staging files for the CLAUDE.md version-token restamp.
 RESYNC_BODY="$(grep -nE '(^|[^[:alnum:]_])(rm|unlink)[[:space:]]' "$RESYNC_SRC" \
     | grep -v '^[0-9]*:#' | grep -v 'rm -f "\$tmp"' | grep -v 'rm -rf "\$SCRATCH"' \
     | grep -v 'rm -f "\$block_file"' | grep -v 'rm -f "\$CLAUDE_MD_BLOCK_BACKUP"' \
-    | grep -v 'rm -rf -- "\$_d"')"
-assert_eq "no rm/unlink targets anything but this script's own temp files" "" "$RESYNC_BODY"
+    | grep -v 'rm -f -- "\$backup/SKILL.md"')"
+assert_eq "no rm/unlink targets anything but staging files" "" "$RESYNC_BODY"
 
-# The one deliberate exception (repo#676): the stale per-command Codex skill
-# removal. It must stay narrow — a single `rm -rf -- "$_d"`, reached only for a
-# repo-<verb>/ dir under the Codex skills root that carries our managed marker.
-assert_eq "exactly one rm -rf -- \"\$_d\" (the stale Codex skill removal)" "1" \
-    "$(grep -cF 'rm -rf -- "$_d"' "$RESYNC_SRC")"
-STALE_LOOP="$(sed -n '/^  for _d in /,/rm -rf -- "\$_d"/p' "$RESYNC_SRC")"
+# Stale skill cleanup (repo#676, repo#1458) must use a nonrecursive rmdir
+# after staging the managed marker, so an entry that arrives late survives.
+assert_eq "exactly one rmdir of the stale skill directory" "1" \
+    "$(grep -cF 'rmdir -- "$dir"' "$RESYNC_SRC")"
+STALE_LOOP="$(sed -n '/^  for _d in /,/remove_stale_skill_dir "\$_d"/p' "$RESYNC_SRC")"
 assert_contains "the stale removal only walks repo-<verb> dirs under the Codex skills root" \
     "$STALE_LOOP" '"$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/'
 assert_contains "the stale removal skips any dir without our managed marker" \
     "$STALE_LOOP" 'codex_skill_is_managed "$_d/SKILL.md" --include-pinned || continue'
-assert_contains "the stale removal keeps a dir that holds more than the managed SKILL.md" \
-    "$STALE_LOOP" 'stale_skill_dir_has_local_entries "$_d"'
+# shellcheck disable=SC2016
+assert_contains "the stale removal inspects all entries before removing a skill" \
+    "$STALE_LOOP" 'stale_skill_dir_local_entries "$_d"'
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -358,6 +356,87 @@ assert_not_contains "stale skill with local files: second run has no pending rem
 assert_not_contains "stale skill with local files: second run removed nothing" "$RS_OUT" "removed   "
 assert_contains "stale skill with local files: second run still names the kept dir" "$RS_OUT" "$SL_KEPT_POP"
 assert_eq "stale skill with local files: second run leaves the populated dir intact" "$SL_POP_BEFORE" "$(tree_fingerprint "$SL_POP")"
+
+# Reinstall and narrow again for the review regressions. The late-entry shim
+# writes a consumer file after the marker has been moved out of the directory.
+echo ""
+echo "-- repo#1458: case variants, unreadable directories and late consumer files --"
+do_install "$SRC" "$SL_TGT" "--skills=reset,branches,deps,scrub"
+do_install "$SRC" "$SL_TGT" "--skills=reset"
+SL_CASE="$SL_TGT/.agents/skills/repo-branches"
+SL_DENIED="$SL_TGT/.agents/skills/repo-deps"
+SL_LATE="$SL_TGT/.agents/skills/repo-scrub"
+SL_CASE_REL=".agents/skills/repo-branches/"
+SL_DENIED_REL=".agents/skills/repo-deps/"
+SL_LATE_REL=".agents/skills/repo-scrub/"
+SL_CASE_DISTINCT=false
+if [[ ! -e "$SL_CASE/skill.md" ]]; then
+    SL_CASE_DISTINCT=true
+    printf 'consumer lowercase skill\n' >"$SL_CASE/skill.md"
+    SL_CASE_BEFORE="$(tree_fingerprint "$SL_CASE")"
+else
+    skip "case-variant skill beside SKILL.md" "case-insensitive filesystem"
+fi
+printf 'unlistable local note\n' >"$SL_DENIED/note.md"
+SL_DENIED_BEFORE="$(tree_fingerprint "$SL_DENIED")"
+SL_DENIED_UNREADABLE=false
+chmod 300 "$SL_DENIED"
+if [[ ! -r "$SL_DENIED" ]]; then
+    SL_DENIED_UNREADABLE=true
+else
+    skip "unreadable stale skill directory" "process can list the directory despite chmod"
+fi
+SL_LATE_MARKER="$(cksum <"$SL_LATE/SKILL.md")"
+
+RS_OUT="$(cd "$SL_TGT" && HOME="$FAKE_HOME" bash -O nocasematch "$RESYNC_SRC" --dry-run 2>&1)"
+RS_RC=$?
+assert_eq "stale skill edge cases: preview exits 2 for the bare stale directory" "2" "$RS_RC"
+if [[ "$SL_CASE_DISTINCT" == true ]]; then
+    assert_contains "nocasematch preview keeps a separate lowercase skill" "$RS_OUT" "kept      $SL_CASE_REL"
+    assert_not_contains "nocasematch preview does not offer to drop the lowercase skill" "$RS_OUT" "would drop $SL_CASE_REL"
+    assert_eq "nocasematch preview preserves both case variants" "$SL_CASE_BEFORE" "$(tree_fingerprint "$SL_CASE")"
+fi
+if [[ "$SL_DENIED_UNREADABLE" == true ]]; then
+    assert_contains "preview explains why the unlistable directory is kept" "$RS_OUT" "$SL_DENIED_REL  (verb not in this install; could not inspect directory contents)"
+    assert_not_contains "preview does not offer to drop the unlistable dir" "$RS_OUT" "would drop $SL_DENIED_REL"
+fi
+assert_contains "preview still offers to drop the bare stale directory" "$RS_OUT" "would drop $SL_LATE_REL"
+
+SL_BIN="$SCRATCH/stale-rmdir-bin"
+mkdir -p "$SL_BIN"
+SL_REAL_RMDIR="$(command -v rmdir)"
+cat >"$SL_BIN/rmdir" <<'SHIM'
+#!/usr/bin/env bash
+if [[ "${!#}" == "$SL_LATE" ]]; then
+    printf 'late local note\n' >"$SL_LATE/.late"
+fi
+exec "$SL_REAL_RMDIR" "$@"
+SHIM
+chmod +x "$SL_BIN/rmdir"
+RS_OUT="$(cd "$SL_TGT" && HOME="$FAKE_HOME" PATH="$SL_BIN:$PATH" SL_LATE="$SL_LATE" SL_REAL_RMDIR="$SL_REAL_RMDIR" bash -O nocasematch "$RESYNC_SRC" 2>&1)"
+RS_RC=$?
+assert_eq "late consumer entry prevents stale removal and reports failure" "1" "$RS_RC"
+if [[ "$SL_CASE_DISTINCT" == true ]]; then
+    assert_contains "nocasematch apply keeps the lowercase skill's directory" "$RS_OUT" "kept      $SL_CASE_REL"
+    assert_eq "nocasematch apply preserves both case variants" "$SL_CASE_BEFORE" "$(tree_fingerprint "$SL_CASE")"
+fi
+if [[ "$SL_DENIED_UNREADABLE" == true ]]; then
+    assert_contains "apply explains why the unlistable directory is kept" "$RS_OUT" "$SL_DENIED_REL  (verb not in this install; could not inspect directory contents)"
+fi
+chmod 700 "$SL_DENIED" 2>/dev/null || true
+assert_eq "apply preserves the unlistable directory's files" "$SL_DENIED_BEFORE" "$(tree_fingerprint "$SL_DENIED")"
+assert_contains "apply reports the failed stale removal" "$RS_OUT" "$SL_LATE_REL (stale skill removal failed)"
+assert_not_contains "apply does not report the late-entry directory removed" "$RS_OUT" "removed   $SL_LATE_REL"
+assert_eq "the late consumer file survives the removal attempt" "late local note" "$(cat "$SL_LATE/.late" 2>/dev/null)"
+if [[ -f "$SL_LATE/SKILL.md" ]]; then
+    assert_eq "failed rmdir restores the exact managed marker" "$SL_LATE_MARKER" "$(cksum <"$SL_LATE/SKILL.md")"
+else
+    no "failed rmdir restores the exact managed marker" "missing SKILL.md"
+fi
+run_resync "$SL_TGT"
+assert_eq "retry with the late consumer file exits 0" "0" "$RS_RC"
+assert_contains "retry reports the late-entry directory as kept" "$RS_OUT" "kept      $SL_LATE_REL"
+assert_not_contains "retry has no remaining removals" "$RS_OUT" "removed   "
 
 echo ""
 echo "-- repo#1345: unreadable or unparseable Claude metadata refuses resync --"

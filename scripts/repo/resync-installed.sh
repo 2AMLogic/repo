@@ -93,12 +93,9 @@
 # what the list deliberately does NOT cover (metadata, settings.json,
 # .gitignore, CLAUDE.md's marker block).
 #
-# IT NEVER UNINSTALLS. There is no code path in this file that removes a file in
-# the target: the only `rm` calls target temp files this script itself created.
-# A file under the installed surfaces with no counterpart in the source (a
-# consumer-local command, a command dropped upstream, a stale copy) is reported
-# and LEFT ALONE. Removing installed surfaces is uninstall.sh's job, and it must
-# stay a separate, explicit action — a refresh that can delete is not a refresh.
+# Consumer-local files with no source counterpart are reported and left alone.
+# Stale per-command Codex skills are an ownership-gated exception: only the
+# generated SKILL.md and its otherwise empty directory may be removed.
 #
 # RESOLVING THE SOURCE (contract C6 order, implemented rather than restated):
 #   1. --source <path>, when given.
@@ -937,15 +934,40 @@ if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
   fi
 fi
 
-stale_skill_dir_has_local_entries() {
-  local entry
-  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-    [[ -e "$entry" || -L "$entry" ]] || continue
-    [[ "${entry##*/}" == SKILL.md ]] && continue
-    return 0
-  done
-  return 1
+# List only immediate entries other than the exact generated filename. find
+# includes dotfiles and distinguishes an unreadable directory from an empty one.
+# Its -name comparison is case-sensitive even under Bash's nocasematch option.
+stale_skill_dir_local_entries() {
+  [[ -r "$1" && -x "$1" && ! -L "$1" ]] || return 1
+  find "$1" -mindepth 1 -maxdepth 1 ! -name SKILL.md -print
 }
+
+# Stage the marker in a private sibling directory, then remove only an empty
+# directory. If a consumer adds an entry before rmdir, restore the original
+# marker without overwriting a replacement. Leave staging intact on a failed
+# restore so the operator can recover it.
+remove_stale_skill_dir() (
+  local dir="$1" backup="$2"
+  cd -P -- "$dir" || return 1
+  [[ . -ef "$dir" && ! -L "$dir" ]] && codex_skill_is_managed ./SKILL.md --include-pinned || return 1
+  mkdir -m 700 -- "$backup" || return 1
+  if ! mv -- ./SKILL.md "$backup/"; then
+    rmdir -- "$backup"
+    return 1
+  fi
+  if [[ . -ef "$dir" && ! -L "$dir" ]] &&
+     codex_skill_is_managed "$backup/SKILL.md" --include-pinned && rmdir -- "$dir"; then
+    rm -f -- "$backup/SKILL.md" && rmdir -- "$backup"
+    return
+  fi
+  if [[ . -ef "$dir" && ! -L "$dir" ]] &&
+     mv -n -- "$backup/SKILL.md" ./ && [[ ! -e "$backup/SKILL.md" && ! -L "$backup/SKILL.md" ]]; then
+    rmdir -- "$backup"
+  else
+    warn "Could not restore the stale skill marker for $dir. Inspect $backup."
+  fi
+  return 1
+)
 
 # Stale per-command Codex skills (repo#676): a marker-managed repo-<verb>/ whose
 # verb is no longer in this install's command set (a filtered install, or a verb
@@ -955,22 +977,32 @@ if [[ -n "$CODEX_ROOT" ]]; then
     _d="${_d%/}"
     [[ -d "$_d" ]] || continue
     [[ "$_d" == "$CODEX_ROOT" ]] && continue
-    codex_skill_is_managed "$_d/SKILL.md" --include-pinned || continue
     # The retirement list owns this path, including its repo-owned pin.
     [[ "${_d#"$TARGET"/}" == "${RETIRED_CODEX_SKILL_DIR:-}" ]] && continue
     _verb="${_d##*/}"; _verb="${_verb#"$CODEX_COMMAND_SLUG_PREFIX"}"
     grep -qxF "$_verb" <<<"$COMMANDS" && continue
+    _backup="${_d%/*}/.repo-skills-stale.${_d##*/}"
+    if [[ -e "$_backup" || -L "$_backup" ]]; then
+      N_FAILED=$((N_FAILED + 1))
+      FAILED_PATHS+=("${_d#"$TARGET"/}/ (pending stale skill removal; inspect $_backup)")
+      continue
+    fi
+    codex_skill_is_managed "$_d/SKILL.md" --include-pinned || continue
     _skill_rel="${_d#"$TARGET"/}/SKILL.md"
     if resync_ignore_is_pinned "$_skill_rel"; then
       N_PINNED=$((N_PINNED + 1))
       report "pinned" "$YELLOW" "$_skill_rel" "repo-owned via $RESYNC_PIN_LISTS_TXT"
       continue
     fi
-    if stale_skill_dir_has_local_entries "$_d"; then
+    if ! _entries="$(stale_skill_dir_local_entries "$_d" 2>/dev/null)"; then
+      report "kept" "$YELLOW" "${_d#"$TARGET"/}/" "verb not in this install; could not inspect directory contents"
+      continue
+    fi
+    if [[ -n "$_entries" ]]; then
       report "kept" "$YELLOW" "${_d#"$TARGET"/}/" "verb not in this install; holds local files — inspect before removing"
       continue
     fi
-    if [[ "$DRY_RUN" != true ]] && ! rm -rf -- "$_d"; then
+    if [[ "$DRY_RUN" != true ]] && ! remove_stale_skill_dir "$_d" "$_backup"; then
       N_FAILED=$((N_FAILED + 1))
       FAILED_PATHS+=("${_d#"$TARGET"/}/ (stale skill removal failed)")
       continue
