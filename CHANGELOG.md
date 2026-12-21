@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.41 (2026-12-21)
+
 - Linked installs now ship the shared reference guides for Claude and Codex (#1429). Advancing the host channel makes guides such as the release reference available in already-linked repositories.
 
 ## 0.29.40 (2026-12-21)
