@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T15:45:57Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T21:32:37Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -12,11 +12,13 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: champion merge-risk hold)*
 - **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
 - **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore *(held: champion merge-risk hold)*
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: champion merge-risk hold)*
+- **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: Operator ruling requires PR #1386 to merge first)*
 - **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
 - **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview *(held: champion merge-risk hold)*
 - **#1414**: fix: primary-checkout guard reads quoted or backslashed command words *(held: champion merge-risk hold)*
+- **#1472**: chore: resync installed Loom surfaces to v0.20.161 *(held: champion merge-risk hold)*
+- **#1474**: fix(resync): report and repair a copied hook that lost its execute bit *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -28,13 +30,16 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#1458**: Preserve local files beside a stale Codex skill during resync
+- **#1459**: Include untracked files when reset stashes and reviews local work
+- **#1460**: Detect and repair missing execute permissions during copy-mode resync
+- **#1464**: Refresh the tracked Loom surfaces to the current Loom release
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#1444**: Count every job page when measuring CI runner minutes
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -57,12 +62,42 @@ Issues currently being built (`loom:building`).
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
 - **#1393**: Guard handling of whitespace in recursive storage commands
 - **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step
+- **#1424**: Report the active Repo Skills channel in /repo:update-tools
+- **#1425**: Keep required CI jobs with expression-led names eligible for job-level filtering only
+- **#1428**: Gather the full commit history for a first release
+- **#1429**: Ship the shared reference guides in linked installs
+- **#1430**: Report failed fork-content lookups as an inconclusive scrub
+- **#1436**: Keep a copy install from writing through dev-mode symlinks into the source clone
+- **#1438**: Remove the installer's .gitignore rules on uninstall
+- **#1440**: Include the approved changelog in npm release commits
+- **#1443**: Limit the Cargo workspace release bump to the workspace package version
+- **#1449**: Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit
+- **#1454**: Use pull request identity when estimating CI savings across forks
+- **#1458**: Preserve local files beside a stale Codex skill during resync
+- **#1459**: Include untracked files when reset stashes and reviews local work
+- **#1460**: Detect and repair missing execute permissions during copy-mode resync
+- **#1463**: Count both paths of a rename when estimating documentation-only CI savings
+- **#1464**: Refresh the tracked Loom surfaces to the current Loom release
+- **#1467**: /repo:branches reports never-pushed work as unverifiable instead of unique work
+- **#1470**: Use the branch ref when local prune checks encounter a same-named tag
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
+- **#1434**: fix(release): include all reachable commits in a first release
+- **#1435**: fix(optimize-ci): match required checks against rendered matrix job names
+- **#1437**: fix: report incomplete fork content lookups during scrub
+- **#1446**: fix(install): replace a symlinked destination instead of writing through it
+- **#1450**: fix(release): limit Cargo workspace bumps to the verified package version
+- **#1451**: fix(release): commit the approved changelog with the npm version bump
+- **#1456**: fix(uninstall): remove the installer's .gitignore rules and name them in the preview
+- **#1469**: fix(reset): stash untracked files with the rest of the dirty set
+- **#1475**: fix(optimize-ci): count both paths of a rename when classifying doc-only PRs
+- **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files
+- **#1478**: fix(release): commit the approved changelog with the cargo-release and bumpversion bumps
+- **#1479**: fix: report a never-pushed tip as unique work in /repo:branches
 
 ## Approved (Awaiting Merge)
 
@@ -72,11 +107,13 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303 *(held: champion merge-risk hold)*
 - **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
 - **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377 *(held: champion merge-risk hold)*
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: champion merge-risk hold)*
+- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: Operator ruling requires PR #1386 to merge first)*
 - **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
 - **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview — closes #1305 *(held: champion merge-risk hold)*
 - **#1414**: fix: primary-checkout guard reads quoted or backslashed command words — closes #1409 *(held: champion merge-risk hold)*
+- **#1472**: chore: resync installed Loom surfaces to v0.20.161 — closes #1464 *(held: champion merge-risk hold)*
+- **#1474**: fix(resync): report and repair a copied hook that lost its execute bit — closes #1460 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -134,10 +171,19 @@ Issues carrying `loom:curated`.
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
 - **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
 - **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step *(curated)*
+- **#1449**: Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit *(curated)*
+- **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not *(curated)*
+- **#1467**: /repo:branches reports never-pushed work as unverifiable instead of unique work *(curated)*
+- **#1470**: Use the branch ref when local prune checks encounter a same-named tag *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#1462**: Use a reachable release tag for the changelog and diff *(architect)* *(held)*
+- **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not *(architect)*
+- **#1423**: Remove the docker entry from .github/dependabot.yml: no Dockerfile since #766, the weekly job fails every Monday *(hermit)* *(held)*
+- **#1427**: Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first *(hermit)* *(held)*
+- **#1432**: Remove the pnpm and Node setup from the Linux CI job: pnpm is never called and the hand-pinned Node is two security releases behind *(hermit)* *(held)*
+- **#1471**: Remove the 19 uncalled helpers from the guard test harness: the scope suites they were ported for were closed as superseded *(hermit)* *(held)*
 
 ## Epics
 
@@ -147,15 +193,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 9 |
+| Operator merge-risk holds | 11 |
 | Very important | 0 |
-| Important | 0 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 26 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 9 |
-| Curated | 52 |
-| Architect / Hermit proposals | 0 |
+| Important | 4 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 29 |
+| Held, no other bucket | 28 |
+| PRs awaiting review | 13 |
+| Approved PRs awaiting merge | 11 |
+| Curated | 56 |
+| Architect / Hermit proposals | 6 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
