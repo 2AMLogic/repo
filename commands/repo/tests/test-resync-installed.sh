@@ -814,6 +814,8 @@ rm -f "$ETGT/.claude/skills/repo/resync-ignore"
 # for the hook (including its staged copy) and delegates other calls.
 EX_FAIL_BIN="$SCRATCH/exec-fail-bin"
 mkdir -p "$EX_FAIL_BIN"
+# The generated wrapper expands its own positional arguments.
+# shellcheck disable=SC2016
 printf '%s\n' '#!/usr/bin/env bash' \
     'case "$2" in */hooks/session-start-handoff.sh|*/hooks/.resync-installed.*) exit 1 ;; esac' \
     "exec '$(command -v chmod)' \"\$@\"" >"$EX_FAIL_BIN/chmod"
