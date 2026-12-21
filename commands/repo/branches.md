@@ -310,13 +310,13 @@ landed.
 
 `GET repos/{owner}/{repo}/commits/{commit_sha}/pulls` answers this directly: it
 lists every PR containing a given commit, **regardless of what head it was
-opened from**. It is asked about the same `$tip` arm 4 resolved, in one REST
-call:
+opened from**. This block resolves the local branch tip from its full ref
+before making the REST call, so it can run in a fresh shell.
 
 ```bash
-# $tip is still arm 4's: tip=$(git rev-parse --verify "refs/heads/<branch>")
-gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
-  --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"'
+tip=$(git rev-parse --verify "refs/heads/<branch>") &&
+  gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
+    --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"'
 ```
 
 A leading count `>= 1` means the branch's tip commit is contained in a merged

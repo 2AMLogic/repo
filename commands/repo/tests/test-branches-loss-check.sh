@@ -799,6 +799,36 @@ assert_contains "behind tip: cleared under arm 4b's tag" "$(loss_tag "$PR_BRANCH
 assert_not_contains "behind tip: never under arm 4's tag" \
     "$(loss_tag "$PR_BRANCH")" "merged PR #150 (2026-06-28)"
 
+# Run the published fallback on its own. A tag at the recorded head shares
+# the branch name, so the request must resolve the full local branch ref.
+ARM_4B="$(awk '
+    index($0, "**Arm 4b ") == 1 { arm = 1 }
+    arm && $0 == "```bash" { block = 1; next }
+    block && $0 == "```" { exit }
+    block { print }
+' "$BRANCHES_MD")"
+run_doc_arm_4b() (
+    cd "$BEHIND_REPO" || exit 1
+    unset tip
+    BASH_ENV=/dev/null bash -c '
+        gh() { printf "%s %s\n" "$1" "$2"; }
+        source /dev/stdin
+    ' <<< "${ARM_4B//<branch>/$1}"
+)
+
+git -C "$BEHIND_REPO" tag "$PR_BRANCH" "$PR_HEAD_1442" || exit 1
+if ARM_4B_REQUEST="$(run_doc_arm_4b "$PR_BRANCH")"; then
+    assert_eq "documented arm 4b requests the branch tip in a fresh shell" \
+        "api repos/{owner}/{repo}/commits/$BEHIND_TIP/pulls" "$ARM_4B_REQUEST"
+else
+    no "documented arm 4b requests the branch tip in a fresh shell" "command failed"
+fi
+if ARM_4B_REQUEST="$(run_doc_arm_4b missing-branch 2>/dev/null)"; then
+    no "documented arm 4b stops before calling gh when the branch is missing" "command succeeded"
+else
+    assert_eq "documented arm 4b stops before calling gh when the branch is missing" "" "$ARM_4B_REQUEST"
+fi
+
 # A failed same-name lookup is still 5c for every tip: nothing reaches arm 4b.
 PR_LOOKUP_MODE="fail"
 COMMIT_LOOKUP_MODE="merged"
@@ -1110,9 +1140,8 @@ assert_contains "branches.md's arm 4b failure classifies 5c, not SAFE" \
 
 # repo#1442: the same-name arm is tied to the commit a prune would delete. The
 # jq itself is pinned by RUNNING it (the same-name filter block above); these
-# pin what surrounds it — where the tip comes from, that both forge arms ask
-# about that one tip, and the prose that says why the head condition is there,
-# so it is not "simplified" back to a name-and-date match.
+# pin what surrounds it, including where the tip comes from and why the head
+# condition is there.
 FLAT_MD="$(flatten "$BRANCHES_MD")"
 assert_contains "branches.md resolves the tip from the branch ref a prune deletes" \
     "$MD" 'tip=$(git rev-parse --verify "refs/heads/<branch>")'
@@ -1126,8 +1155,6 @@ assert_contains "branches.md keeps both conditions on one PR" \
     "$FLAT_MD" 'Both conditions sit on the same PR, in one `select`'
 assert_contains "branches.md sends a head mismatch on to arm 4b" \
     "$FLAT_MD" 'none recorded at the branch'"'"'s tip'
-assert_contains "branches.md's arm 4b asks about the tip arm 4 resolved" \
-    "$FLAT_MD" 'the same `$tip` arm 4 resolved'
 assert_contains "branches.md says an unpushed tip fails the commit lookup and is kept" \
     "$FLAT_MD" '`No commit found for SHA`'
 
