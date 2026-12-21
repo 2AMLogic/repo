@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.41 (2026-12-21)
+
+- `/repo:scrub` fork sweeps now find files such as `docs/item#1.txt` on default branches such as `release/a&b`. Findings show the original filename (#1486).
+
 ## 0.29.40 (2026-12-21)
 
 - **`/repo:release` preserves dependency and metadata versions when bumping a Cargo workspace (#1443).** The built-in fallback verifies the new `workspace.package.version` before updating the lockfile. A missing or ambiguous version stops the release with the original manifest intact.
