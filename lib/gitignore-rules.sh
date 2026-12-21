@@ -50,8 +50,9 @@ _GITIGNORE_RULES_FINAL_NEWLINE=$'\n'
 # checked out with CRLF endings is recognised and its other lines keep theirs.
 _gitignore_rules_scan() {
   local file="$1" line="" bare next entry matched i n=0
-  local bom=$'\357\273\277'
+  local LC_ALL=C contents="" bom=$'\357\273\277'
 
+  GITIGNORE_RULES_ERROR=""
   GITIGNORE_RULES_FOUND=()
   GITIGNORE_RULES_FOUND_COUNT=0
   _GITIGNORE_RULES_LINES=()
@@ -60,12 +61,24 @@ _gitignore_rules_scan() {
   _GITIGNORE_RULES_BOM=""
   _GITIGNORE_RULES_FINAL_NEWLINE=$'\n'
 
-  [[ -f "$file" && -r "$file" ]] || return 1
+  if [[ ! -f "$file" || ! -r "$file" ]]; then
+    GITIGNORE_RULES_ERROR="could not read $file"
+    return 1
+  fi
+  # Bash variables cannot hold a NUL. With NUL as the delimiter, read succeeds
+  # on the first one. Only parse the snapshot when read reached EOF instead.
+  if IFS= read -r -d '' contents <"$file"; then
+    GITIGNORE_RULES_ERROR=".gitignore contains NUL bytes"
+    return 1
+  elif [[ $? -ne 1 ]]; then
+    GITIGNORE_RULES_ERROR="could not read $file"
+    return 1
+  fi
 
   while IFS= read -r line; do
     _GITIGNORE_RULES_LINES[n]="$line"
     n=$((n + 1))
-  done <"$file"
+  done < <(printf '%s' "$contents")
   # `read` fails on a last line with no trailing newline but still fills $line.
   if [[ -n "$line" ]]; then
     _GITIGNORE_RULES_LINES[n]="$line"
@@ -129,10 +142,15 @@ _gitignore_rules_emit() {
 
 # gitignore_rules_installed <gitignore> — print each rule in <gitignore> that
 # install.sh wrote, one per line in file order. Prints nothing when there is
-# none or the file is absent. Reads only; always returns 0.
+# none or the file is absent. Warns on stderr if the file cannot be scanned.
+# Reads only; always returns 0.
 gitignore_rules_installed() {
   local i=0
-  _gitignore_rules_scan "$1" || return 0
+  [[ -f "$1" ]] || return 0
+  if ! _gitignore_rules_scan "$1"; then
+    printf 'Warning: leaving %s untouched (%s).\n' "$1" "$GITIGNORE_RULES_ERROR" >&2
+    return 0
+  fi
   while [[ $i -lt $GITIGNORE_RULES_FOUND_COUNT ]]; do
     printf '%s\n' "${GITIGNORE_RULES_FOUND[i]}"
     i=$((i + 1))
@@ -175,10 +193,7 @@ gitignore_rules_remove() {
   done
 
   [[ -f "$file" ]] || return 0
-  if ! _gitignore_rules_scan "$file"; then
-    GITIGNORE_RULES_ERROR="could not read $file"
-    return 1
-  fi
+  _gitignore_rules_scan "$file" || return 1
   [[ $GITIGNORE_RULES_FOUND_COUNT -gt 0 ]] || return 0
 
   # A temporary file next to the target makes the `mv` a same-directory (atomic)

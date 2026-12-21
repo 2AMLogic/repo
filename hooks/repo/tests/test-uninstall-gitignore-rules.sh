@@ -247,6 +247,14 @@ remove_in "$FIX/bom"
 assert_bytes "BOM on consumer content and BOM bytes inside the file both survive" \
              "$FIX/bom" "$FIX/bom-expected"
 
+# A NUL after a complete installer block also prevents a partial rewrite,
+# even when there is no encoding marker at the start of the file.
+{ all_six_blocks; printf 'consumer\0tail'; } > "$FIX/nul-at-end"
+cp "$FIX/nul-at-end" "$FIX/nul-at-end-expected"
+remove_in "$FIX/nul-at-end"
+assert_eq "embedded NUL: no rules reported removed" "0" "$RM_COUNT"
+assert_bytes "embedded NUL: the whole file stays intact" "$FIX/nul-at-end" "$FIX/nul-at-end-expected"
+
 # The rewrite goes through a temporary file; the result keeps the file's mode.
 { printf 'foo\n'; printf '\n%s\n%s\n' "$C_DEV" "$R_DEV"; } > "$FIX/mode"
 chmod 644 "$FIX/mode"
@@ -455,6 +463,32 @@ round_trip_without_newline() {
 }
 round_trip_without_newline copy
 round_trip_without_newline dev --dev
+
+# install.sh appends plain-text blocks even to a UTF-16LE file. Keep the
+# entire post-install file available for manual cleanup in that case.
+round_trip_utf16le() {
+    local mode="$1" rule="$2" target preview output
+    shift 2
+    target="$(new_target "utf16le-$mode")"
+    printf '\377\376*\0.\0l\0o\0g\0\r\0\n\0' > "$target/.gitignore"
+    install_into "$target" "$@" >/dev/null
+    assert_eq "$mode, UTF-16LE: install succeeds" "0" "$?"
+    LC_ALL=C grep -axF "$rule" "$target/.gitignore" >/dev/null
+    assert_eq "$mode, UTF-16LE: the installer appended its rule" "0" "$?"
+    cp "$target/.gitignore" "$SCRATCH/utf16le-$mode-installed"
+
+    preview="$(printf 'n\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$target" 2>&1)"
+    assert_contains "$mode, UTF-16LE: preview explains why the file stays" "$preview" "contains NUL bytes"
+    assert_not_contains "$mode, UTF-16LE: preview lists no rule for removal" "$preview" "  .gitignore "
+    output="$(uninstall_from "$target")"
+    assert_eq "$mode, UTF-16LE: uninstall succeeds" "0" "$?"
+    assert_contains "$mode, UTF-16LE: uninstall reports manual cleanup" "$output" \
+                    'remove each rule under a "# Repo Skills" comment by hand'
+    assert_bytes "$mode, UTF-16LE: uninstall preserves every byte, including the appended blocks" \
+                 "$target/.gitignore" "$SCRATCH/utf16le-$mode-installed"
+}
+round_trip_utf16le copy "$R_SIDECAR"
+round_trip_utf16le dev "$R_DEV" --dev
 
 # ---------------------------------------------------------------------------
 echo ""
