@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-20
 
+- **PR #1319**: fix: primary-checkout guard reads the first command of a case arm
+- **Issue #1062** (closed): guard: the primary-checkout scan does not see the first command of a case arm, so case $x in *) git commit -m x ;; esac is allowed in the primary checkout during an agent step
 - **PR #905**: fix(install): write hook commands quoted and heal bare ones
 - **Issue #1402** (closed): guard: nlshellfed() rebuilds the opener's logical line per heredoc opener, so many openers on one line scale quadratically
 - **Issue #1209** (closed): guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement)
