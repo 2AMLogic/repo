@@ -92,7 +92,7 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
 - **Run history** over the last 30 days (`--days`, `--runs` to widen): runner
   minutes per workflow and per job (sampled from the jobs API), which PR runs
   changed only documentation files (from each PR's file list), which PR runs
-  kept running after a newer push to the same branch, and which `push` runs
+  kept running after a newer push to the same PR, and which `push` runs
   duplicated a `pull_request` run of the same commit. If Actions history is
   unreadable or empty, `history.state` is `not measured` and every finding
   still appears, just unranked by minutes — this never fails the command.
@@ -108,6 +108,19 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   none could be classified, its `unfiltered-pr-workflow` estimate is
   `not measured` (`estMinutesSaved: null`) with the reason on the evidence
   line, never `0`.
+
+  A PR run is tied to its PR by the number attached to the run. GitHub empties
+  that array once a PR merges and its branch is deleted, so the helper then
+  looks the run up among the 100 most recently updated PRs whose head branch
+  matches — and accepts a PR only when the run's head repository is the PR's
+  and the run's head commit is the PR's head or one of its commits (read from
+  `pulls/N/commits`), with exactly one PR fitting. A branch name alone is not
+  an identity: two forks can each own a `patch-1`. A run that fits no PR, or
+  more than one, is left out of both estimates rather than classified with a
+  neighbour's file list or superseded by a neighbour's push; the
+  `missing-concurrency` evidence line says how many runs were left out, and
+  when every PR run of a workflow is left out, both PR estimates are
+  `not measured`.
 
 Default-branch evidence (`history.defaultBranchRuns`, per workflow) and the
 `heavy-default-branch-suite` threshold are defined in "Default-branch
@@ -343,7 +356,7 @@ Run history: 100 completed runs since 2026-08-30; PR file lists for 25/25 PRs
  2. [medium] e2e.yml — unfiltered-pr-workflow (~412 min saved)
     evidence: 14/40 classified PR runs touched only documentation files
  3. [medium] e2e.yml — missing-concurrency (~96 min saved)
-    evidence: 9 PR run(s) kept running after a newer push to the same branch
+    evidence: 9 PR run(s) kept running after a newer push to the same PR
  4. [high] build.yml / test — cache-key-never-hits (not measured)
 Verified and dropped: ci.yml unfiltered-pr-workflow — tests/readme.sh reads README.md
 ```
