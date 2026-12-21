@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.32 (2026-12-21)
+
 - **The primary-checkout guard reads a `case` arm whose first command is glued to the pattern list (#1321).** In an agent step, `case $x in *)git commit -m x ;; esac` — no blank between the `)` that ends the pattern list and the command — was allowed in the primary checkout, and so were the same arm as `a)git commit -m x`, `(a\|b)git commit -m x`, `@(a\|b))git commit -m x`, in a later arm (`z) echo ;; b)git commit -m x`), inside `$( … )`, as `*)git switch other` and `*)gh pr checkout 5`, and split over lines, although bash runs each of them and the spaced forms have been denied since #1062 (0.29.30). The scanner #1062 added already reads that arm. What stopped it was the candidate grep in front of the scanner, which decides whether the scanner runs at all and whose class of characters that may stand directly before `git` / `gh` — a list operator, `(`, `{`, a backquote, a blank or the start of the text — had no `)`. It has now, so the glued arm goes through the same command and cwd checks as the spaced one and stays allowed in a linked worktree. Quoted mutation text, a read-only git command, `git checkout main` and a file restore in the arm stay allowed, and so does text that merely contains the glued shape (`echo "a)git commit -m z"`, `grep ')git commit' file`), because the scanner reads quotes. The bounds #1319 declared are unchanged: a `case` inside a function body and a multi-line backtick substitution. 43 new verdicts in `test-guard-destructive-primary-checkout.sh` check only the guard's verdict (nothing runs the command under test); 15 failed against the unmodified guard.
 
 ## 0.29.31 (2026-12-20)
