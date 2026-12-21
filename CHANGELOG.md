@@ -5,6 +5,7 @@
 ## 0.29.39 (2026-12-21)
 
 - **`/repo:release` preserves dependency and metadata versions when bumping a Cargo workspace (#1443).** The built-in fallback verifies the new `workspace.package.version` before updating the lockfile. A missing or ambiguous version stops the release with the original manifest intact.
+- `/repo:release` now includes the full commit history and cumulative file changes on a repository's first release. The changelog coverage check uses the same commits and reports missing PR references as advisories (#1428). If Git cannot read the release range, the check warns and the release can continue.
 
 ## 0.29.38 (2026-12-21)
 
