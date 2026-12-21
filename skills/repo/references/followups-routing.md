@@ -97,28 +97,29 @@ Every candidate has to land in *some* repo. Build the routing table by reusing
   squad was discovered through its `.agents/` mirror alone — **and** the
   selected receipt (`.claude/skills/squad/install-metadata.json`, else
   `.agents/skills/squad/install-metadata.json`) names `package: @rjwalters/squad`,
-  resolve the slug from a recorded repository URL if the metadata has one:
+  use the recorded GitHub repository URL or, when the `repository` key is
+  absent, use the known-package map (`@rjwalters/squad` → `2AMLogic/squad`).
 
   ```bash
   squad_metadata=.claude/skills/squad/install-metadata.json
   [[ -f "$squad_metadata" ]] || squad_metadata=.agents/skills/squad/install-metadata.json
   squad_slug=UNKNOWN
   if [[ "$(jq -r '.package // empty' "$squad_metadata" 2>/dev/null)" == @rjwalters/squad ]]; then
-    squad_url=$(jq -r '.repository // empty | strings' "$squad_metadata")
+    squad_url=$(jq -r '.repository | strings' "$squad_metadata")
     if [[ "$squad_url" =~ ^(https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?$ ]]; then
       squad_slug=${BASH_REMATCH[2]%.git}
+    elif jq -e 'has("repository") | not' "$squad_metadata" >/dev/null; then
+      squad_slug=2AMLogic/squad
+      printf 'Squad target inferred from package metadata: %s\n' "$squad_slug" >&2
     fi
   fi
   echo "$squad_slug"
   ```
 
-  If that returns `UNKNOWN` only because the URL was absent, infer the slug
-  from a known-package map (`@rjwalters/squad` → `2AMLogic/squad`) — but only
-  when the resolved source is a release directory with no git remote — stating
-  that it is inferred; never assume the npm scope equals the GitHub owner (a
-  renamed package keeps its old scope). The target is then not UNKNOWN. If
-  `package` is absent or names another package, it stays UNKNOWN. Full detail:
-  `/repo:update-tools` step 1.
+  Label the mapped slug as inferred in the routing table. The package keeps
+  its original npm scope, so use the explicit mapping. A present but invalid
+  or non-GitHub repository URL, a missing package name, or an unrecognized
+  package leaves the target `UNKNOWN`. See `/repo:update-tools` step 1.
 
   **Loom.** Follow `/repo:update-tools` step 1. Check the plain-text
   `.loom/loom-source-path`, the legacy inline source, then the primary

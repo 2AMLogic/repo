@@ -77,9 +77,9 @@ second C5 copy from the same emitter and deliberately **no** C6
 - Only `.agents/skills/<tool>/install-metadata.json` present (an
   Antigravity/Codex-only install) → treat it as the C5 mirror it is. Read
   `version` and `commit` from it, and **never** emit the repo#96 `sidecar
-  missing — re-run installer?` row for it: its missing sidecar is by design,
-  not a pull that untracked it. Its source is simply unknown, so skip to the
-  GitHub check in step 2 exactly as for a fresh clone.
+  missing — re-run installer?` row for it. The sidecar is absent by design.
+  Apply any tool-specific target rule below, including the squad rule, then
+  use the GitHub check in step 2 when a target is known.
 
 Key names vary by tool (`version` vs `loom_version` / `anvil_version` /
 `kct_version`, `source` vs `loom_source` / `anvil_source`) — read whichever
@@ -150,19 +150,19 @@ be a non-git directory.** squad conforms to C5/C6 (tracked
 gitignored `.install-local.json` sidecar), but its sidecar `source` points at
 the release install (`<SQUAD_HOME>/current`), which has no `.git` and no
 `origin` remote. Apply the **release-path rule** when the sidecar `source`
-resolves to a directory with no git remote **and** `install-metadata.json`
-names `package: @rjwalters/squad`:
+resolves to a directory with no git remote or the only receipt is the
+`.agents/skills/squad/` mirror, provided the selected `install-metadata.json`
+names `package: @rjwalters/squad`.
 
-- Resolve the GitHub slug from a repository URL recorded in the metadata if one
-  is present; otherwise resolve it from a known-package map (`@rjwalters/squad`
-  → `2AMLogic/squad`) and say it is inferred — never assume the npm scope
-  equals the GitHub owner (a renamed package keeps its old scope). The tool is then
-  **not** UNKNOWN: take step 2's GitHub version-file fallback with that slug.
-- Commit drift is not computable on this path (squad also records
-  `"commit": "unknown"`); step 3 reports it as such.
-- If the `package` key is absent or names another package, nothing changes: the
-  tool stays UNKNOWN. If the sidecar itself is missing, the existing `sidecar
-  missing` row applies.
+- Use a valid recorded GitHub repository URL. If the `repository` key is
+  absent, use the known-package map (`@rjwalters/squad` → `2AMLogic/squad`)
+  and label that target as inferred. Keep the explicit mapping because a
+  renamed package keeps its original npm scope.
+- Take step 2's GitHub version-file fallback with the resolved slug. Report
+  commit drift as unknown because there is no source clone.
+- A present but invalid or non-GitHub URL, a missing package name, or an
+  unrecognized package leaves the target `UNKNOWN`. Apply the `sidecar missing`
+  row only to the Claude receipt when C6's signature applies.
 
 **A tool's top-level `version` can be a partial claim — read the per-component
 fields too where the tool records them.** `install-anvil.sh` deliberately
@@ -417,11 +417,12 @@ scale without re-reading the manifest; a component whose version is unrecorded
 (pre-anvil#633 manifest, step 1) is named with `unknown` rather than the
 top-level number.
 
-**Release-path installs (squad).** A tool resolved by step 1's release-path
-rule fills the unknown row's `<why>` slot with `source is a release install, not
-a source clone`, i.e. `current (commit drift unknown — source is a release
-install, not a source clone)`. Version drift still comes from the GitHub
-version-file fallback using the resolved slug.
+**Release-path installs (squad).** For a local release directory, use
+`current (commit drift unknown — source is a release install, not a source clone)`
+when versions match. For a mirror-only receipt, use `no source clone` as the
+reason commit drift is unknown. Use the resolved slug for the GitHub
+version-file fallback and label the target as inferred when it came from
+the known-package map.
 
 A frozen count of zero is a real `0`, not an `unknown` — the manifest's
 `skipped_overrides` is authoritative and requires no remote lookup — so this row

@@ -355,9 +355,15 @@ must be idempotent — re-running skips anything already done.
   build dirs (idempotent — skip if present); mention
   `mdutil -i off <volume>` as the volume-wide alternative for a dedicated box.
 - **Backblaze exclusion instructions** (macOS): Backblaze's exclusions are
-  GUI-gated, so **print** the steps (Backblaze Settings → Exclusions → add the
-  repo `target/`, `.loom/worktrees/`, and `~/.gemini/antigravity-cli/worktrees/`
-  paths) rather than editing its config.
+  GUI-gated. From the repo root, **print** each existing build directory for
+  the operator to add individually in Backblaze Settings → Exclusions.
+
+  ```bash
+  for dir in "$PWD"/target "$PWD"/.loom/worktrees/*/target "$HOME"/.gemini/antigravity-cli/worktrees/*/target; do
+    [ -d "$dir" ] || continue
+    printf '%s\n' "$dir"
+  done
+  ```
 
 ### 6. Apply — confirm-first (explicit prompt before acting)
 

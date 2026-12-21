@@ -159,8 +159,16 @@ write_squad "$agents_only" .agents '{"package":"other","repository":"https://git
 assert_eq "an unrecognized squad package stays unknown" UNKNOWN "$(squad_route "$agents_only")"
 write_squad "$agents_only" .agents '{"package":"@rjwalters/squad","repository":"https://not-github.example/2AMLogic/squad"}'
 assert_eq "a non-GitHub squad repository stays unknown" UNKNOWN "$(squad_route "$agents_only")"
-write_squad "$agents_only" .agents '{"package":"@rjwalters/squad"}'
-assert_eq "squad with no repository URL stays unknown" UNKNOWN "$(squad_route "$agents_only")"
+write_squad "$agents_only" .agents '{"package":"@rjwalters/squad","repository":null}'
+assert_eq "an explicitly invalid squad repository stays unknown" UNKNOWN "$(squad_route "$agents_only")"
+write_squad "$agents_only" .agents '{"package":"other"}'
+assert_eq "a mirror for an unknown package gets no inferred target" UNKNOWN "$(squad_route "$agents_only")"
+# Squad's copy-mode emitter includes these fields and omits the repository key.
+write_squad "$agents_only" .agents '{"package":"@rjwalters/squad","version":"1.2.3","commit":"unknown","layout_version":2,"artifacts":{}}'
+assert_eq "a standard Agents-only squad receipt resolves through the known-package map" 2AMLogic/squad \
+    "$(squad_route "$agents_only" 2>"$scratch/squad-route-note")"
+assert_contains "the mapped squad target is labeled as inferred" \
+    "$(cat "$scratch/squad-route-note")" 'inferred from package metadata: 2AMLogic/squad'
 
 # --- 4. Help discovery on each layout ---------------------------------------
 link_root="$scratch/link root"
@@ -254,10 +262,22 @@ tm_audit() {
 assert_eq "Time Machine probes each existing build tree, including Antigravity's and paths with spaces" \
     "$(printf '%s\n' ./target '.loom/worktrees/issue one/target' "$tm_trees/agent one/target" | LC_ALL=C sort)" \
     "$(tm_audit | LC_ALL=C sort)"
+
+# --- 7. Backblaze exclusion paths ------------------------------------------
+awk '/^- \*\*Backblaze exclusion instructions/ {step=1}
+     step && /^### / {exit}
+     step && /^  ```/ {if (code) exit; code=1; next}
+     code {print}' "$root/commands/repo/host-optimize.md" >"$scratch/backblaze.sh"
+backblaze_paths() { (cd "$tm_repo" && HOME="$tm_home" bash -eu "$scratch/backblaze.sh"); }
+assert_eq "Backblaze lists only existing target directories as absolute paths" \
+    "$(printf '%s\n' "$tm_repo/target" "$tm_repo/.loom/worktrees/issue one/target" "$tm_trees/agent one/target" | LC_ALL=C sort)" \
+    "$(backblaze_paths | LC_ALL=C sort)"
+
 tm_repo="$scratch/tm-empty"
 mkdir -p "$tm_repo"
 tm_home="$tm_repo"
 assert_eq "Time Machine skips missing build trees and unmatched globs" "" "$(tm_audit)"
+assert_eq "Backblaze prints no paths when there are no build directories" "" "$(backblaze_paths)"
 
 printf '  Total:  %s\n  Passed: %s\n  Failed: %s\n' "$TOTAL" "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
