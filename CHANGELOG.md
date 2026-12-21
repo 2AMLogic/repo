@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.35 (2026-12-21)
+
 - **`/repo:optimize-ci` no longer calls a workflow-level path filter safe when a required check is a job named by an expression (#1425).** A job named `${{ matrix.os }} tests` reports as `ubuntu-latest tests`, but the required-check matcher in `repo-optimize-ci.py` compared only the literal text before a name's first expression. With nothing before it the job matched no required check, so the scan recommended a workflow-level `paths-ignore:` for its workflow and stayed silent about an existing workflow-level PR filter, either of which leaves a PR waiting on a status that never arrives. The matcher now has three answers. A `${{ matrix.<key> }}` is rendered from the literal values in the job's matrix, `include` legs included, and a required check that is one of those names gets the same job-level-only advice and the same critical `required-check-workflow-paths` warning as a job with a literal name. A name with any other expression (a matrix built by `fromJSON`, an object value, `inputs.*`, a function call) is unresolved: when a required check fits around its literal text, the workflow gets the job-level recommendation and an existing workflow-level PR filter gets `unverified-required-check-paths`, naming the job and the check to compare against a real PR's check names. A job whose names are all known and match no required check is still a proven nonmatch and keeps the workflow-level advice. A match on a literal prefix is unchanged.
 
 ## 0.29.34 (2026-12-21)
