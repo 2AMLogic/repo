@@ -207,19 +207,56 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `pyproject`/`declared-policy` details):
 
    ```bash
-   # cargo-release, bumpversion and bump2version refuse a tree with uncommitted
-   # changes (each commits by itself), so their arms only bump the files here;
-   # release_commit then makes the release commit and the tag, as above.
-   release_commit() {   # <version read-back command> -> must print only $NEW, or nothing is committed and no tag is made
-     local got; got="$("$@" 2>/dev/null | sort -u | tr '\n' ' ')"; got="${got% }"
-     [ -n "$got" ] && [ "$got" = "$NEW" ] || { echo "ERROR: release bump: version reads '${got:-nothing}', expected '$NEW' — nothing committed, no tag" >&2; return 1; }
-     git add -u && git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"
+   # Stage the approved changelog even when Phase 4 created it for the first release.
+   release_commit() {
+     local got
+     got=$("$@") || return 1
+     [ "$got" = "$NEW" ] || { echo "ERROR: release bump: version reads '${got:-nothing}', expected '$NEW'" >&2; return 1; }
+     git add -- CHANGELOG.md && git add -u && git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"
    }
-   cargo_version()      { local v; v="$(cargo pkgid 2>/dev/null | sed 's/.*[#@]//')"; if [ -n "$v" ]; then printf '%s\n' "$v"; else cargo metadata --no-deps --format-version 1 2>/dev/null | tr ',' '\n' | sed -n 's/^"version":"\([^"]*\)".*/\1/p'; fi; }   # the current package; every member of a virtual workspace
+   cargo_bump_versions() {
+     # Some systems put an older python3 ahead of one with the standard TOML parser.
+     local python
+     while IFS= read -r python; do
+       "$python" -c 'import tomllib' 2>/dev/null && break
+       python=
+     done < <(type -ap python3)
+     [ -n "$python" ] || { echo "ERROR: cargo-release configuration requires Python 3.11+ on PATH as python3" >&2; return 1; }
+     "$python" - "$NEW" <<'CARGO_PY'
+   import json
+   import subprocess
+   import sys
+   import tomllib
+
+   def metadata():
+       return json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+
+   before = metadata()
+   defaults = set(before["workspace_default_members"])
+   selected = []
+   for package in before["packages"]:
+       if package["id"] not in defaults:
+           continue
+       path = package["manifest_path"]
+       config = subprocess.check_output(["cargo", "release", "config", "--manifest-path", path])
+       config = tomllib.loads(config.decode())
+       if not config["release"]:
+           continue
+       if "pre-release-hook" in config or config["pre-release-replacements"]:
+           sys.exit(f"ERROR: {path} configures a pre-release hook or replacements. Use the project's release procedure.")
+       selected.append(path)
+
+   if not selected:
+       sys.exit("ERROR: cargo-release selected no packages")
+   subprocess.run(["cargo", "release", "version", sys.argv[1], "--execute", "--no-confirm"], check=True, stdout=sys.stderr)
+   versions = {p["manifest_path"]: p["version"] for p in metadata()["packages"]}
+   print(" ".join(sorted({versions[path] for path in selected})))
+   CARGO_PY
+   }
    bumpversion_version() { local cfg=.bumpversion.cfg; [ -f "$cfg" ] || cfg=setup.cfg; sed -n '/^[[:space:]]*\[[[:space:]]*bumpversion[[:space:]]*\]/,/^\[/s/^[[:space:]]*current_version[[:space:]]*=[[:space:]]*//p' "$cfg" | head -1; }   # the tool rewrites current_version in the config file it read
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
-     cargo-release)     cargo release version "$NEW" --execute --no-confirm && release_commit cargo_version || exit 1 ;;
+     cargo-release)     release_commit cargo_bump_versions || exit 1 ;;
      cargo-set-version) cargo set-version --bump <level> --workspace && cargo update --workspace ;;
      cargo-workspace)   sed -i.bak -E 's/^version = "[0-9.]+"/version = "'"$NEW"'"/' Cargo.toml && rm -f Cargo.toml.bak && cargo update --workspace ;;
      bumpversion)       bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
@@ -232,7 +269,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    esac
    ```
 
-   The `cargo-release`, `bumpversion` and `bump2version` arms commit and tag themselves through `release_commit` (each tool refuses the tree step 1 edited, so its arm only bumps the files): do not commit or tag again after them. `cargo release version` makes no commit, tag or push, and `--no-confirm` lets it run without a terminal prompt.
+   The `cargo-release`, `bumpversion` and `bump2version` arms commit and tag themselves through `release_commit` so do not commit or tag again after them. `cargo release version` makes no commit, tag or push, and `--no-confirm` lets it run without a terminal prompt.
 
 4. **Verify:** confirm version, tag (`git tag --sort=-v:refname | head -1`), cargo workspace if applicable, and that no `## Unreleased` heading survived (`grep -Eq '^##[[:space:]]+Unreleased([[:space:]]|$)' CHANGELOG.md && exit 1`). Get final confirmation.
 
