@@ -193,14 +193,13 @@ all_tags()     { git -C "$REL" tag --list; }
 # The files the commits after BASE touch, space-joined in sorted order.
 commit_files() { git -C "$REL" diff --name-only "$BASE" HEAD | sort | tr '\n' ' ' | sed 's/ $//'; }
 
-# assert_no_release <label> -> nothing was committed or tagged and nothing is
-# staged: the release is exactly where step 1 left it.
+# assert_no_release <label> [expected staged paths] -> the release stopped before commit and tag.
 assert_no_release() {
     assert_eq "$1: the apply block exits non-zero" "non-zero" "$(apply_rc_class)"
     assert_eq "$1: the step after the block is never reached" "0" "$NEXT_STEP_REACHED"
     assert_eq "$1: no release tag was created" "" "$(all_tags)"
     assert_eq "$1: no commit was made" "$BASE" "$(head_commit)"
-    assert_eq "$1: nothing is left staged" "" "$(git -C "$REL" diff --cached --name-only)"
+    assert_eq "$1: expected paths left staged" "${2:-}" "$(git -C "$REL" diff --cached --name-only)"
 }
 
 echo "release.md Phase 5 npm release-commit test suite"
@@ -222,7 +221,7 @@ assert_not_contains "lifted block no longer runs npm's self-committing bump" \
     "$LIFTED" 'npm version <level> -m'
 
 if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
-    skip "behaviour cases 1-8 (the published npm arm against real npm)" "npm or node not installed"
+    skip "behaviour cases 1-9 (the published npm arm against real npm)" "npm or node not installed"
 else
 
 # ---------------------------------------------------------------------------
@@ -369,6 +368,20 @@ assert_eq "version script: exactly one commit was added" "1" "$(git -C "$REL" re
 assert_eq "version script: the staged build output is in the release commit" \
     "CHANGELOG.md dist.txt package-lock.json package.json" "$(commit_files)"
 assert_eq "version script: the working tree is clean" "" "$(porcelain)"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 9: lifecycle scripts replace or remove the approved changelog --"
+# ---------------------------------------------------------------------------
+build_fixture c9a lock '"version": "echo regenerated > CHANGELOG.md && git add CHANGELOG.md"'
+run_published_apply patch 1.0.1
+assert_no_release "regenerated changelog" "CHANGELOG.md"
+assert_contains "regenerated changelog: operator is told what to review" "$APPLY_OUT" "review CHANGELOG.md"
+
+build_fixture c9b none '"postversion": "rm CHANGELOG.md"'
+run_published_apply patch 1.0.1
+assert_no_release "removed changelog" "CHANGELOG.md"
+assert_contains "removed changelog: operator is told what to review" "$APPLY_OUT" "review CHANGELOG.md"
 
 fi
 

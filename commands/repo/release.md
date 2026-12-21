@@ -217,10 +217,16 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 
    ```bash
    npm_release() {   # <level> -> one commit (CHANGELOG.md + package.json + tracked lockfile), then the tag
+     local approved_changelog
+     approved_changelog=$(git hash-object -- CHANGELOG.md) || return 1
      npm version "${1}" --no-git-tag-version || { echo "ERROR: npm version failed — nothing committed, no tag" >&2; return 1; }
      GOT="$(node -p 'require("./package.json").version')"
      [ "$GOT" = "$NEW" ] || { echo "ERROR: npm bump: package.json reads '$GOT', expected '$NEW' — nothing committed, no tag" >&2; return 1; }
-     git add -- CHANGELOG.md package.json || return 1
+     if ! git add -- CHANGELOG.md || [ "$(git rev-parse --verify --quiet :CHANGELOG.md)" != "$approved_changelog" ]; then
+       echo "ERROR: review CHANGELOG.md against the approved notes before retrying the release" >&2
+       return 1
+     fi
+     git add -- package.json || return 1
      for f in package-lock.json npm-shrinkwrap.json; do   # npm rewrites whichever exist; one git ignores stays out
        if git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then git add -- "$f" || return 1; fi
      done
