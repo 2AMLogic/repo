@@ -398,7 +398,7 @@ class ExpressionNamedRequiredCheckTests(unittest.TestCase):
         dynamic["exclude"] = [{"os": "macos", "py": "3.12"}]
         self.assertEqual(match(name, dynamic, "macos-node20"), "possible")
         # One unread value in a list leaves the legs made of the others proven.
-        partly = {"os": ["ubuntu", oc.AnchorText("*mac")], "node": [20]}
+        partly = {"os": ["ubuntu", oc.UnresolvedText("*mac")], "node": [20]}
         self.assertEqual(match(name, partly, "ubuntu-node20"), "required")
         self.assertEqual(match(name, partly, "macos-node20"), "possible")
         # A leg `include` adds without the key prints that key empty.
@@ -492,6 +492,53 @@ class ExpressionNamedRequiredCheckTests(unittest.TestCase):
         self.check_scan("ubuntu-latest tests", "possible", name="*shared_name")
         self.check_scan("ubuntu-latest tests", "possible", name="&shared_name ubuntu-latest tests")
         self.check_scan("ubuntu-latest tests", None, name="'*shared_name'")
+
+    def test_block_and_multiline_matrix_scalars_are_unresolved(self):
+        for os, context in (
+            ("\n              - >-\n                integration\n                linux", "integration linux"),
+            ("\n              - |-\n                integration\n                linux", "integration\nlinux"),
+            ("\n              - integration\n\n                linux", "integration\nlinux"),
+            ('["integration\n\n              linux"]', "integration\nlinux"),
+        ):
+            with self.subTest(os=os):
+                self.check_scan(context + " tests", "possible", os=os)
+                self.check_scan(context + " build", None, os=os)
+
+    def test_unsupported_yaml_escapes_are_unresolved(self):
+        for os, context in (
+            (r'["\x75buntu-latest"]', "ubuntu-latest"),
+            (r'["\U00000075buntu-latest"]', "ubuntu-latest"),
+            (r'["a\x20b"]', "a b"),
+            (r'["\x75buntu-latest", macos-latest]', "ubuntu-latest"),
+        ):
+            with self.subTest(os=os):
+                self.check_scan(context + " tests", "possible", os=os)
+                self.check_scan(context + " build", None, os=os)
+        self.check_scan("macos-latest tests", "required", os=r'["\x75buntu-latest", macos-latest]')
+        # An escaped name or a value supplied by include uses the same reader.
+        self.check_scan("ubuntu-latest tests", "possible", name=r'"\x75buntu-latest tests"')
+        self.check_scan("ubuntu-latest tests", "possible",
+                        os='[macos-latest]\n            include:\n              - {os: "\\x75buntu-latest"}')
+        self.check_scan("ubuntu-latest tests", "required", os=r'["\u0075buntu-latest"]')
+        self.check_scan('a" # b, c tests', "required", os=r'["a\" # b, c", "other"]')
+        self.check_scan(r"\x75buntu-latest tests", "required", os=r"['\x75buntu-latest']")
+        self.check_scan("ubuntu-latest tests", None, os=r"['\x75buntu-latest']")
+
+    def test_unsupported_numeric_spellings_are_unresolved(self):
+        for source, context in (("1e3", "1000"), ("0x10", "16"), ("0o10", "8"),
+                                ("+20", "20"), (".5", "0.5"), ("20.", "20")):
+            with self.subTest(source=source):
+                self.check_scan(context + " tests", "possible", os=f"[{source}]")
+                # Quoting the spelling makes it a literal string.
+                self.check_scan(source + " tests", "required", os=f"['{source}']")
+                self.check_scan(context + " tests", None, os=f'["{source}"]')
+        self.check_scan("1000 tests", "required", os="[1000, 3.10]")
+        self.check_scan("3.1 tests", "required", os="[1000, 3.10]")
+        self.check_scan("3.10 tests", "required", os="['3.10']")
+        self.check_scan("3.1 tests", None, os="['3.10']")
+        self.check_scan("9007199254740992 tests", "possible", os="[9007199254740993]")
+        self.check_scan("1.2345678901234567 tests", "possible", os="[1.2345678901234567]")
+        self.check_scan("1e-7 tests", "possible", os="[0.0000001]")
 
     def test_only_a_real_matrix_leg_is_a_proven_match(self):
         def include_only(name, filtered=False):

@@ -159,8 +159,9 @@ Check each finding against the repo before it goes in the report:
   - the name holds an expression that cannot be resolved from the file (a
     matrix built by `fromJSON`, an object value, `inputs.*`, a function call
     such as `format(...)`), and the check fits around its literal text;
-  - a value the name needs is spelled with a YAML anchor or alias
-    (`&linux ubuntu-latest`, `*linux`), which the helper does not resolve;
+  - a value the name needs uses a YAML spelling the helper cannot interpret
+    exactly (an anchor or alias, a YAML-only quoted escape, a block or
+    multiline scalar, or a numeric form it cannot render reliably);
   - the name renders to the check only for a combination of matrix values that
     is not a leg the helper read (an `exclude`d leg, or values that no single
     leg pairs).

@@ -104,47 +104,58 @@ class YamlError(Exception):
     pass
 
 
-class AnchorText(str):
-    """A plain scalar spelled with a YAML anchor (`&a value`) or as an alias
-    (`*a`). The reader resolves neither, so this is the spelling and not the
-    value GitHub sees. A quoted `'&a'` or `'*'` is an ordinary string."""
+class UnresolvedText(str):
+    """Scalar text whose exact YAML value the reader cannot establish.
+
+    Retain the approximate text for the rest of the audit, but do not use it
+    to prove that a job name matches or cannot match a required check.
+    """
 
 
 # ---------------------------------------------------------------------------
 # Minimal block-YAML reader: block mappings/sequences, single-line flow
 # collections, quoted and plain scalars (incl. multi-line plain), block
-# scalars (| and >), comments. Anchors/aliases/tags are kept as plain strings
-# (an anchored or aliased scalar as an `AnchorText`, so it is not read as a value).
+# scalars (| and >), comments. Unsupported scalar spellings and approximate
+# multiline values retain their text as `UnresolvedText`.
 # That is the subset GitHub workflow files use in practice.
 # ---------------------------------------------------------------------------
 
+_QUOTED_SCALAR = re.compile(r""" "(?:[^"\\]|\\.)*" | '(?:[^']|'')*' """, re.X)
+_BLOCK_HEADER = re.compile(r"[|>](?:[-+][1-9]?|[1-9][-+]?)?")
+# Numeric spellings outside the reader's simple integer/decimal subset.
+# Keep their source text, but leave their rendered value open.
+_OTHER_NUMBER = re.compile(
+    r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?(?:e[+-]?[0-9_]+)?"
+    r"|\.[0-9_]+(?:e[+-]?[0-9_]+)?|0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|\.inf|\.nan)",
+    re.I)
+
+
 def _strip_comment(text):
-    out, quote = [], None
-    for i, ch in enumerate(text):
-        if quote:
-            if ch == quote:
-                quote = None
-        elif ch in ("'", '"') and (i == 0 or text[i - 1] in " \t:[{,-"):
-            quote = ch
-        elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
-            break
-        out.append(ch)
-    return "".join(out).rstrip()
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch in ("'", '"') and (i == 0 or text[i - 1] in " \t:[{,-"):
+            quoted = _QUOTED_SCALAR.match(text, i)
+            if quoted is None:
+                break  # The rest of this line may be inside a multiline quote.
+            i = quoted.end()
+            continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t"):
+            return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
 
 
 def _split_key(text):
     """Return (key, rest) if text is `key: rest` / `key:`, else None."""
     if text[:1] in ("'", '"'):
-        q = text[0]
-        end = text.find(q, 1)
-        while end != -1 and q == "'" and text[end + 1:end + 2] == "'":
-            end = text.find(q, end + 2)
-        if end == -1:
+        quoted = _QUOTED_SCALAR.match(text)
+        if quoted is None:
             return None
-        after = text[end + 1:].lstrip()
+        after = text[quoted.end():].lstrip()
         if not after.startswith(":"):
             return None
-        return _scalar(text[:end + 1]), after[1:].strip()
+        return _scalar(quoted.group()), after[1:].strip()
     if text[:1] in ("[", "{"):
         return None
     depth = 0
@@ -153,7 +164,7 @@ def _split_key(text):
             depth += 1
         elif ch in "]}":
             depth -= 1
-        elif ch == ":" and depth == 0 and (i + 1 == len(text) or text[i + 1] in " \t"):
+        elif ch == ":" and depth == 0 and (i + 1 == len(text) or text[i + 1] in " \t\n"):
             if text.startswith("${{") and "}}" not in text[:i]:
                 continue
             return text[:i].strip(), text[i + 1:].strip()
@@ -164,17 +175,19 @@ def _scalar(text):
     t = text.strip()
     if not t:
         return None
+    if "\n" in t and t[0] not in "[{":
+        return UnresolvedText(t.replace("\n", " "))
     if t[0] == '"' and t.endswith('"') and len(t) >= 2:
         try:
             return json.loads(t)
         except ValueError:
-            return t[1:-1]
+            return UnresolvedText(t[1:-1])
     if t[0] == "'" and t.endswith("'") and len(t) >= 2:
         return t[1:-1].replace("''", "'")
     if t[0] in "[{":
         return _flow(t)
-    if t[0] in "&*":
-        return AnchorText(t)
+    if t[0] in "&*!'\"" or _BLOCK_HEADER.fullmatch(t):
+        return UnresolvedText(t)
     # YAML 1.2 core schema only: `on`/`yes`/`no` stay strings.
     if t in ("true", "True", "TRUE"):
         return True
@@ -182,32 +195,39 @@ def _scalar(text):
         return False
     if t.lower() in ("null", "~"):
         return None
-    if re.fullmatch(r"-?\d+", t):
+    if re.fullmatch(r"-?[0-9]+", t):
         return int(t)
-    if re.fullmatch(r"-?\d+\.\d+", t):
+    if re.fullmatch(r"-?[0-9]+\.[0-9]+", t):
         return float(t)
+    if _OTHER_NUMBER.fullmatch(t):
+        return UnresolvedText(t)
     return t
 
 
 def _flow_split(inner):
-    items, depth, quote, cur = [], 0, None, []
-    for ch in inner:
-        if quote:
-            cur.append(ch)
-            if ch == quote:
-                quote = None
+    items, depth, cur = [], 0, []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch in "'\"" and (i == 0 or inner[i - 1] in " \t\n:[{,"):
+            quoted = _QUOTED_SCALAR.match(inner, i)
+            if quoted is None:
+                cur.append(inner[i:])
+                break
+            cur.append(quoted.group())
+            i = quoted.end()
             continue
-        if ch in "'\"":
-            quote = ch
-        elif ch in "[{":
+        if ch in "[{":
             depth += 1
         elif ch in "]}":
             depth -= 1
         elif ch == "," and depth == 0:
             items.append("".join(cur).strip())
             cur = []
+            i += 1
             continue
         cur.append(ch)
+        i += 1
     if "".join(cur).strip():
         items.append("".join(cur).strip())
     return items
@@ -259,6 +279,10 @@ class _Reader:
             return self.sequence(indent)
         if _split_key(first[1]) is None:
             self.i += 1
+            if _BLOCK_HEADER.fullmatch(first[1]):
+                # A standalone header (including `- >-`) may have body
+                # lines at the header's column.
+                return self.block_scalar(indent - 1, first[2], first[1])
             value = _scalar(first[1])
             if isinstance(value, str) and first[1][:1] not in "'\"":
                 value = self.continuation(value, indent - 1)
@@ -294,7 +318,7 @@ class _Reader:
                 raise YamlError(f"expected 'key:' at line {line[2] + 1}: {line[1]}")
             key, rest = kv
             self.i += 1
-            if rest[:1] in ("|", ">") and re.fullmatch(r"[|>][-+]?\d*", rest):
+            if _BLOCK_HEADER.fullmatch(rest):
                 out[key] = self.block_scalar(indent, line[2], rest)
             elif rest:
                 if rest[:1] in "[{" and not self._balanced(rest):
@@ -318,7 +342,9 @@ class _Reader:
 
     def join_flow(self, text):
         while not self._balanced(text) and self.peek() is not None:
-            text += " " + self.peek()[1]
+            # Retain line boundaries until scalar parsing. A multiline scalar
+            # may fold differently from the reader's space-joined text.
+            text += "\n" + self.peek()[1]
             self.i += 1
         return text
 
@@ -329,7 +355,7 @@ class _Reader:
             if nxt is None or nxt[0] <= indent or _split_key(nxt[1]) is not None \
                     or nxt[1].startswith("- "):
                 return value
-            value = type(value)(f"{value} {nxt[1]}")
+            value = UnresolvedText(f"{value} {nxt[1]}")
             self.i += 1
 
     def block_scalar(self, indent, header_idx, header):
@@ -367,7 +393,9 @@ class _Reader:
                     parts.append(t)
             value = "".join(parts).rstrip("\n")
         # Chomping: `-` strips the final break, default (clip) keeps one.
-        return value if "-" in header or not value else value + "\n"
+        # This lightweight fold does not implement all YAML indentation and
+        # chomping rules. Preserve the text, but leave its exact value open.
+        return UnresolvedText(value if "-" in header or not value else value + "\n")
 
 
 def parse_yaml(text):
@@ -519,11 +547,16 @@ def _render_matrix_value(value):
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
-        return str(value)
+        # Large integers and lossy or exponential float formatting are not
+        # established by this reader's number-to-string conversion.
+        return str(value) if abs(value) < 2**53 else None
     if isinstance(value, float):
-        return format(value, ".15g")  # `3.10` is the number 3.1, and prints as `3.1`
-    if isinstance(value, AnchorText):
-        return None  # `&a value` / `*a`: the reader does not know the value
+        rendered = format(value, ".15g")  # `3.10` prints as `3.1`
+        if not math.isfinite(value) or "e" in rendered or float(rendered) != value or rendered == "-0":
+            return None
+        return rendered
+    if isinstance(value, UnresolvedText):
+        return None
     if isinstance(value, str) and "${{" not in value:
         return value
     return None
@@ -691,19 +724,19 @@ def required_match(job_id, job, required):
                 real leg of its matrix renders;
     "possible"  a context fits the job's name, but the workflow file does not
                 settle that the job reports it — the name holds an expression
-                that cannot be resolved, is spelled with a YAML anchor or
-                alias, or renders to it only for a matrix combination that is
+                that cannot be resolved, uses a YAML scalar the reader cannot
+                establish, or renders to it only for a matrix combination that is
                 not a known leg;
     None        no context can be this job — a proven nonmatch.
     """
     names = {job_id: False}
     own = job.get("name") if isinstance(job, dict) else None
-    if own:
-        names[str(own)] = isinstance(own, AnchorText)
+    if own or isinstance(own, UnresolvedText):
+        names.setdefault(str(own), isinstance(own, UnresolvedText))
     proven, possible = [], []
     for name, unread in sorted(names.items()):
         if unread:
-            # `name: *shared` / `name: &shared ...`: not the text GitHub sees.
+            # The reader could not establish the name's exact text.
             real, patterns, prefix = None, [".*"], ""
         elif "${{" in name:
             parts = _split_expressions(name)
