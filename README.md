@@ -293,6 +293,7 @@ The installer is designed to coexist with whatever already lives in the consumer
 - `.claude/settings.json` — two `SessionStart` entries (`startup` and `resume`) are merged the same way for the handoff-note hook. A pre-existing `SessionStart` hook from another tool is preserved rather than clobbered, and uninstall removes only the two entries it owns. On reinstall, an entry of ours that spells the script with its absolute path is rewritten to the `"${CLAUDE_PROJECT_DIR}/…"` form, which survives a checkout name containing `$` or a space
 - `.agents/skills/repo/` — the Codex skill: `SKILL.md` (the `$repo` router) and its own `install-metadata.json`; the per-command skills are the sibling `.agents/skills/repo-<verb>/` directories. Written by default, skipped with `--no-codex`; only this directory and the per-command `repo-<verb>` skills below are touched, never a sibling skill under the shared `.agents/skills/` namespace, and never a same-named skill this installer did not write. See "Codex packaging" above
 - `.agents/skills/repo-<verb>/SKILL.md` — one Codex skill per selected command (`$repo-<verb>`), each carrying the ownership marker. Written with the umbrella skill, skipped with `--no-codex`, limited by `--skills=`; `uninstall.sh` removes only marked `repo-*` directories and `resync-installed.sh` repairs them
+- `.gitignore` — one rule per machine-local path the install creates, each under its own `# Repo Skills …` comment line: `.claude/skills/repo/.install-local.json` (plus the Codex-side `.agents/skills/repo/.install-local.json`, and `.claude/skills/repo/bin/` with `--guard-engine=rust`) for a copy install; `.claude/`, `.agents/skills/repo/` and `.agents/skills/repo-*/` for `--dev`. A rule your `.gitignore` already has is not added again. `uninstall.sh` removes each rule together with its comment line and lists them in its preview; the same rule without that comment directly above it is yours and stays
 - `CLAUDE.md` — one lightweight marker-bounded block (`<!-- BEGIN REPO-SKILLS --> … <!-- END REPO-SKILLS -->`) appended after your existing content; re-installs replace it in place. The block is deliberately just a pointer to `/repo:help` and `.claude/skills/repo/SKILL.md` — it does not inline the command list, so it never goes stale
 
 Nothing else in the target repository is read or modified.
@@ -322,7 +323,8 @@ hooks/repo/dispatch.sh     Version-independent, fail-closed hook entry point for
 hooks/repo/tests/run.sh      Test entry point (bash, no framework needed): inline smoke cases
                              plus every delegated suite below. `pnpm test` runs it
 hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLAUDE.md
-                             markers, sidecar untracking, Codex skill surface,
+                             markers, sidecar untracking, uninstall .gitignore rules,
+                             Codex skill surface,
                              claude + codex shell wrappers, Claude/Codex skill parity,
                              install guard coexistence
 commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
@@ -358,6 +360,8 @@ lib/codex-skill.sh           The Codex skill surface (.agents/skills/repo/): pat
                              records how the target format was confirmed against Codex's own docs
 lib/shell-wrapper.sh         Opt-in claude + codex shell wrappers (--shell-wrapper): detection, alias parsing, runtime posture-flag dedup, marker-bounded rc surgery
 lib/gitignore-check.sh       C9 post-install sweep: warns (never fails) when a written payload file is gitignored in the consumer repo
+lib/gitignore-rules.sh       The .gitignore rules install.sh adds, and their removal by uninstall.sh: only a rule under
+                             the installer's own `# Repo Skills …` comment is removed
 lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skills/repo/resync-ignore, shared by
                              install.sh and resync-installed.sh so a pin cannot be honored by one writer and undone
                              by the other; also read by uninstall.sh, which still removes pinned paths but names
