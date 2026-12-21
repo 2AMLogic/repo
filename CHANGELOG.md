@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- Linked installs now ship the shared reference guides for Claude and Codex (#1429). Advancing the host channel makes guides such as the release reference available in already-linked repositories.
+
 ## 0.29.40 (2026-12-21)
 
-- Linked installs now ship the shared reference guides for Claude and Codex (#1429). Advancing the host channel makes guides such as the release reference available in already-linked repositories.
+- **`/repo:release` preserves dependency and metadata versions when bumping a Cargo workspace (#1443).** The built-in fallback verifies the new `workspace.package.version` before updating the lockfile. A missing or ambiguous version stops the release with the original manifest intact.
 
 ## 0.29.39 (2026-12-21)
 
