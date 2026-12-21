@@ -1394,7 +1394,7 @@ def _pr_candidates(gh, repo, run, cache):
 
 
 def _tied_pr(gh, repo, run, candidates, cache):
-    """Return the unique PR that existed at run creation and matches its head.
+    """Match the run's head to a unique PR between its opening and merge.
 
     A candidate with incomplete evidence may still fit and prevent a unique match.
     """
@@ -1409,6 +1409,9 @@ def _tied_pr(gh, repo, run, candidates, cache):
             continue
         pr_created = _ts(pr.get("created_at"))
         if pr_created is not None and pr_created > run_created:
+            continue
+        pr_merged = _ts(pr.get("merged_at"))
+        if pr_merged is not None and pr_merged < run_created:
             continue
         same_repo = _same_head_repo(run, head)
         if same_repo is False:

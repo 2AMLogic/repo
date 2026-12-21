@@ -113,8 +113,8 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   distinct attached numbers leave the run ambiguous. GitHub can empty the
   array once a PR merges and its branch is deleted, so the helper then reads
   every page of PRs for the run's head (filtering by head owner and branch
-  when available). The PR must have been opened by the time the run was
-  created, its head repository must match the run's, and the run's head
+  when available). The helper excludes PRs opened after the run was created
+  or merged before it. The head repositories must match, and the run's head
   commit must be the PR's head or one of its commits (read from
   `pulls/N/commits`). Exactly one PR must fit. An incomplete PR listing or
   a candidate that cannot be ruled out leaves the run untied. Several forks

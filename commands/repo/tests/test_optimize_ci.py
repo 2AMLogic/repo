@@ -1326,6 +1326,23 @@ class PullRequestIdentityTests(unittest.TestCase):
         self.assert_untied(doc_only, cancel, report, gh)
         self.assertFalse(any("/pulls/11/commits" in call for call in gh.calls))
 
+    def test_pr_merged_before_branch_reuse_cannot_claim_a_later_run(self):
+        docs = listed_pr(11, "patch-1", "d0c5", "alice/r")
+        docs["merged_at"] = "2026-08-31T06:00:00Z"
+        code = dict(self.code_pr, created_at="2026-08-31T18:00:00Z")
+        earlier = dict(self.code_run, head_sha="d0c5")
+        later = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "c0de", "alice/r", prs=[10])
+        # Both runs came from the code PR. After a force-push, the first SHA
+        # can disappear from that PR and still appear as the merged docs PR's head.
+        for shas, classified, overlap in ((["d0c5", "c0de"], 2, 5.0), (["c0de"], 1, 0.0)):
+            with self.subTest(code_commits=shas):
+                routes = {**self.files, "repos/o/r/pulls/10/commits": [{"sha": sha} for sha in shas]}
+                doc_only, cancel, _, gh = self.audit((docs, code), runs=(earlier, later), routes=routes)
+                self.assertEqual(doc_only["estMinutesSaved"], 0.0)
+                self.assertEqual(cancel["estMinutesSaved"], overlap)
+                self.assertIn(f"0/{classified} classified PR runs", doc_only["estNote"])
+                self.assertEqual(self.file_calls(gh, 11), [])
+
     def test_head_match_at_run_creation_counts_even_with_a_later_head_match(self):
         code = dict(self.code_pr, created_at=self.code_run["created_at"])
         future = listed_pr(12, "patch-1", "c0de", "alice/r", created="2026-09-01T00:00:01Z")
@@ -1412,7 +1429,8 @@ class PullRequestIdentityTests(unittest.TestCase):
                 self.pr_run(3, "2026-09-01T00:03:00Z", "2026-09-01T00:13:00Z", "02de", "alice/r"),
                 self.docs_run)
         commits = {"repos/o/r/pulls/10/commits": [{"sha": sha} for sha in ("c0de", "01de", "02de")]}
-        doc_only, cancel, report, gh = self.audit((self.docs_pr, self.code_pr), runs=runs,
+        code = dict(self.code_pr, merged_at=runs[1]["created_at"])
+        doc_only, cancel, report, gh = self.audit((self.docs_pr, code), runs=runs,
                                                   routes=dict(self.files, **commits))
         self.assertEqual(doc_only["estMinutesSaved"], 10.0)
         self.assertIn("1/3 classified PR runs", doc_only["estNote"])
