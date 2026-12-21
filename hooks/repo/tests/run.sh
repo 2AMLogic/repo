@@ -645,6 +645,11 @@ add_suite "test-sudo-rm-guard-contract.sh" \
     "bash" 9 "sudo.md guard note vs guard" \
     "-- sudo.md guard note doc+behaviour contract (delegated suite) --"
 
+add_suite "test-release-preflight-branch.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-preflight-branch.sh" \
+    "bash" 1 "release.md Phase 1 default branch check" \
+    "-- release.md default branch preflight (delegated suite) --"
+
 add_suite "test-release-version-citation-check.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-version-citation-check.sh" \
     "bash" 2 "release.md Phase 3.5 citation check" \
