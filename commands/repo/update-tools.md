@@ -66,6 +66,24 @@ depth 2, and the two-levels-deeper `.claude/skills/*/` at depth 4) and any
 future tool that follows the same shallow layout, without needing a doc edit
 when one is added.
 
+**Deduplicate `.agents/skills/<tool>/` mirrors — one install, one row.** The
+sweep also returns `.agents/skills/<tool>/install-metadata.json` wherever a
+dual-surface install (Repo Skills, squad) mirrors its receipt into `.agents/`.
+Both files describe the *same* install: per the contract, `.agents/` carries a
+second C5 copy from the same emitter and deliberately **no** C6
+`.install-local.json` sidecar. So:
+
+- Both `.claude/skills/<tool>/install-metadata.json` and
+  `.agents/skills/<tool>/install-metadata.json` present → evaluate the
+  `.claude/` copy as primary and report the tool once; ignore the `.agents/`
+  mirror.
+- Only `.agents/skills/<tool>/install-metadata.json` present (an
+  Antigravity/Codex-only install) → treat it as the C5 mirror it is. Read
+  `version` and `commit` from it, and **never** emit the repo#96 `sidecar
+  missing — re-run installer?` row for it. The sidecar is absent by design.
+  Apply any tool-specific target rule below, including the squad rule, then
+  use the GitHub check in step 2 when a target is known.
+
 Key names vary by tool (`version` vs `loom_version` / `anvil_version` /
 `kct_version`, `source` vs `loom_source` / `anvil_source`) — read whichever
 variant is present. Each file gives: installed version, installed commit,
@@ -126,7 +144,8 @@ non-GitHub, or verification fails to return a valid slug, leave the target
 Known family members: Loom (`.loom/`), Anvil (`.anvil/`), Repo Skills
 (`.claude/skills/repo/`), squad (`.claude/skills/squad/`), kicad-tools, and
 anything else that follows the same metadata pattern. Report any metadata file
-found even if the tool is unrecognized.
+found even if the tool is unrecognized. An `.agents/skills/<tool>/` mirror of
+a tool already reported is not a second tool (see the dedup rule above).
 
 **squad installs from a release, not a source clone — the sidecar `source` can
 be a non-git directory.** squad conforms to C5/C6 (tracked
@@ -134,19 +153,19 @@ be a non-git directory.** squad conforms to C5/C6 (tracked
 gitignored `.install-local.json` sidecar), but its sidecar `source` points at
 the release install (`<SQUAD_HOME>/current`), which has no `.git` and no
 `origin` remote. Apply the **release-path rule** when the sidecar `source`
-resolves to a directory with no git remote **and** `install-metadata.json`
-names `package: @rjwalters/squad`:
+resolves to a directory with no git remote or the only receipt is the
+`.agents/skills/squad/` mirror, provided the selected `install-metadata.json`
+names `package: @rjwalters/squad`.
 
-- Resolve the GitHub slug from a repository URL recorded in the metadata if one
-  is present; otherwise resolve it from a known-package map (`@rjwalters/squad`
-  → `2AMLogic/squad`) and say it is inferred — never assume the npm scope
-  equals the GitHub owner (a renamed package keeps its old scope). The tool is then
-  **not** UNKNOWN: take step 2's GitHub version-file fallback with that slug.
-- Commit drift is not computable on this path (squad also records
-  `"commit": "unknown"`); step 3 reports it as such.
-- If the `package` key is absent or names another package, nothing changes: the
-  tool stays UNKNOWN. If the sidecar itself is missing, the existing `sidecar
-  missing` row applies.
+- Use a valid recorded GitHub repository URL. If the `repository` key is
+  absent, use the known-package map (`@rjwalters/squad` → `2AMLogic/squad`)
+  and label that target as inferred. Keep the explicit mapping because a
+  renamed package keeps its original npm scope.
+- Take step 2's GitHub version-file fallback with the resolved slug. Report
+  commit drift as unknown because there is no source clone.
+- A present but invalid or non-GitHub URL, a missing package name, or an
+  unrecognized package leaves the target `UNKNOWN`. Apply the `sidecar missing`
+  row only to the Claude receipt when C6's signature applies.
 
 **A tool's top-level `version` can be a partial claim — read the per-component
 fields too where the tool records them.** `install-anvil.sh` deliberately
@@ -401,11 +420,12 @@ scale without re-reading the manifest; a component whose version is unrecorded
 (pre-anvil#633 manifest, step 1) is named with `unknown` rather than the
 top-level number.
 
-**Release-path installs (squad).** A tool resolved by step 1's release-path
-rule fills the unknown row's `<why>` slot with `source is a release install, not
-a source clone`, i.e. `current (commit drift unknown — source is a release
-install, not a source clone)`. Version drift still comes from the GitHub
-version-file fallback using the resolved slug.
+**Release-path installs (squad).** For a local release directory, use
+`current (commit drift unknown — source is a release install, not a source clone)`
+when versions match. For a mirror-only receipt, use `no source clone` as the
+reason commit drift is unknown. Use the resolved slug for the GitHub
+version-file fallback and label the target as inferred when it came from
+the known-package map.
 
 A frozen count of zero is a real `0`, not an `unknown` — the manifest's
 `skipped_overrides` is authoritative and requires no remote lookup — so this row
@@ -435,7 +455,10 @@ The last two rows are **different** failure modes, so report them distinctly:
 `source repo missing` means the recorded source clone path no longer exists on
 disk, while `sidecar missing` is the signature check above (installed here once,
 but the machine-local pointer is gone — typically deleted by pulling an
-untracking commit, repo#96). For Loom, report `source repo missing` for a stale
+untracking commit, repo#96). It never applies to an `.agents/skills/<tool>/`
+receipt on its own: a mirror has no sidecar by design (step 1), and a tool
+seen only through its mirror reports `commit drift unknown — no source clone`.
+For Loom, report `source repo missing` for a stale
 `.loom/loom-source-path` and tell the user to refresh that sidecar with the
 current clone path. If the sidecar is absent and C6's signature applies, append
 C6's missing-sidecar suggestion. Include the applicable diagnostic alongside
