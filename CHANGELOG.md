@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-## 0.29.37 (2026-12-21)
+## 0.29.38 (2026-12-21)
 
 - **`uninstall.sh` removes the `.gitignore` rules `install.sh` added (#1438).** The uninstaller took the tool's entries out of `.claude/settings.json` and `CLAUDE.md` and had no `.gitignore` handling, so every rule the installer wrote stayed behind: the `.install-local.json` rules after a copy install, which then match nothing, and after a `--dev` install the `.claude/` rule, which went on hiding the consumer's own files under that directory from `git status`. It now removes each of the six rules the installer writes, together with the `# Repo Skills …` comment line directly above it and the one blank separator line the installer put before that, names each rule in the "Will remove" preview and reports each removal. An install followed by an uninstall leaves `.gitignore` byte-identical to what the consumer had, in copy and in `--dev` mode. The comment is what marks a rule as the installer's: the same rule with no comment, under any other comment, or with a blank line between it and the comment is the consumer's and stays, so a `.claude/` rule that predates a `--dev` install survives the uninstall. Lines outside a removed block keep their bytes (CRLF endings, a missing final newline), the file keeps its mode, a symlinked `.gitignore` is rewritten through the link, and a file the removal leaves empty stays in place. Not changed: `uninstall.sh` still exits with "No Repo Skills install found" when only the rules remain, so a repository uninstalled by an earlier version keeps them until it is installed and uninstalled once more, or the commented rules are deleted by hand. The rule list lives in the new `lib/gitignore-rules.sh`. `test-uninstall-gitignore-rules.sh` adds 58 assertions (10 fail against the unmodified uninstaller): copy and `--dev` round trips, the pre-existing `.claude/` rule, the preview, and a check that fails when `install.sh` writes a `.gitignore` comment the list lacks.
+
+## 0.29.37 (2026-12-21)
+
 - `/repo:release` now checks that the checkout is on the default branch advertised by each push destination of `origin`. Its built-in preflight stops before drafting the changelog or creating a tag if the branch differs, HEAD is detached, or the remote default cannot be resolved (#1453).
 
 ## 0.29.36 (2026-12-21)
