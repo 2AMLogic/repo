@@ -221,7 +221,7 @@ assert_not_contains "lifted block no longer runs npm's self-committing bump" \
     "$LIFTED" 'npm version <level> -m'
 
 if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
-    skip "behaviour cases 1-9 (the published npm arm against real npm)" "npm or node not installed"
+    skip "behaviour cases 1-10 (the published npm arm against real npm)" "npm or node not installed"
 else
 
 # ---------------------------------------------------------------------------
@@ -382,6 +382,30 @@ build_fixture c9b none '"postversion": "rm CHANGELOG.md"'
 run_published_apply patch 1.0.1
 assert_no_release "removed changelog" "CHANGELOG.md"
 assert_contains "removed changelog: operator is told what to review" "$APPLY_OUT" "review CHANGELOG.md"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 10: a successful commit hook restages an old release file --"
+# ---------------------------------------------------------------------------
+for release_file in CHANGELOG.md package.json package-lock.json npm-shrinkwrap.json; do
+    lock_kind=lock
+    [[ "$release_file" == npm-shrinkwrap.json ]] && lock_kind=shrinkwrap
+    build_fixture "c10-$release_file" "$lock_kind"
+    hook="$(git -C "$REL" config core.hooksPath)/pre-commit"
+    # Restore only the index entry. The working copy still has the approved data.
+    printf '#!/bin/sh\ngit restore --staged -- "%s"\n' "$release_file" > "$hook"
+    chmod +x "$hook"
+    run_published_apply patch 1.0.1
+    assert_eq "$release_file: the hook succeeded and left the commit for inspection" \
+        "$BASE" "$(git -C "$REL" rev-parse --verify 'HEAD^' 2>/dev/null)"
+    assert_eq "$release_file: the commit contains the file the hook staged" \
+        "$(git -C "$REL" rev-parse "$BASE:$release_file")" "$(git -C "$REL" rev-parse "HEAD:$release_file")"
+    assert_eq "$release_file: the apply block exits non-zero" "non-zero" "$(apply_rc_class)"
+    assert_eq "$release_file: the push phase is never reached" "0" "$NEXT_STEP_REACHED"
+    assert_eq "$release_file: no release tag was created" "" "$(all_tags)"
+    assert_contains "$release_file: the error identifies the commit to inspect" \
+        "$APPLY_OUT" "Inspect local commit $(head_commit)"
+done
 
 fi
 

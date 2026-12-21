@@ -217,7 +217,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 
    ```bash
    npm_release() {   # <level> -> one commit (CHANGELOG.md + package.json + tracked lockfile), then the tag
-     local approved_changelog
+     local approved_changelog staged_tree release_commit
      approved_changelog=$(git hash-object -- CHANGELOG.md) || return 1
      npm version "${1}" --no-git-tag-version || { echo "ERROR: npm version failed — nothing committed, no tag" >&2; return 1; }
      GOT="$(node -p 'require("./package.json").version')"
@@ -230,7 +230,14 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      for f in package-lock.json npm-shrinkwrap.json; do   # npm rewrites whichever exist; one git ignores stays out
        if git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then git add -- "$f" || return 1; fi
      done
-     git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"
+     staged_tree=$(git write-tree) || return 1
+     git commit -m "chore: release v$NEW" || return 1
+     release_commit=$(git rev-parse --verify 'HEAD^{commit}') || return 1
+     if ! git diff --exit-code --name-only "$staged_tree" "$release_commit" -- CHANGELOG.md package.json package-lock.json npm-shrinkwrap.json; then
+       echo "ERROR: release file verification failed. Inspect local commit $release_commit before tagging or pushing." >&2
+       return 1
+     fi
+     git tag -a "v$NEW" -m "v$NEW" "$release_commit"
    }
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
