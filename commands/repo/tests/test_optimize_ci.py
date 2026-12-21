@@ -152,6 +152,15 @@ class YamlReaderTests(unittest.TestCase):
         doc = oc.parse_yaml("steps:\n  - uses: a@v1\n    with:\n      k: v\n  - run: echo hi\n")
         self.assertEqual(doc["steps"], [{"uses": "a@v1", "with": {"k": "v"}}, {"run": "echo hi"}])
 
+    def test_quoted_mapping_keys_decode_escapes_once(self):
+        doc = oc.parse_yaml(r'''{"\x61\U00000062\u0063": 1, "a\_b": 2, "\\x61": 3, '\x62': 4}''')
+        self.assertEqual(doc, {"abc": 1, "a\u00a0b": 2, r"\x61": 3, r"\x62": 4})
+
+    def test_invalid_mapping_key_escapes_are_reported(self):
+        for key in (r'"\x6"', r'"\q"', r'"\UFFFFFFFF"'):
+            with self.subTest(key=key):
+                self.assertIn("unparseable-workflow", ids(scan({"bad.yml": f"{key}: []"})))
+
     def test_invalid_workflow_is_reported_not_raised(self):
         report = scan({"bad.yml": "on: push\njobs:\n  x:\n    steps: |\n  junk\nnot a key\n"})
         self.assertIn("unparseable-workflow", ids(report))
@@ -461,6 +470,32 @@ class ExpressionNamedRequiredCheckTests(unittest.TestCase):
             self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
         report = scan({"ci.yml": build(filtered=True, **fixture)}, required=[required])
         self.assertEqual(self.required_check_ids(report), warning, (required, fixture))
+
+    def test_escaped_keys_preserve_required_and_excluded_matrix_legs(self):
+        axes = ("[ubuntu-latest, windows-latest]\n"
+                "            include: [{os: macos-latest}]\n"
+                "            exclude: [{os: windows-latest}]")
+        for filtered in (False, True):
+            ordinary = expr_workflow(os=axes)
+            if filtered:
+                ordinary = ordinary.replace("pull_request:", "pull_request:\n        paths-ignore: ['docs/**']")
+            for context in ("ubuntu-latest tests", "macos-latest tests", "windows-latest tests", "other tests"):
+                control = scan({"ci.yml": ordinary}, required=[context])
+                for plain, escaped in (
+                    ("name: $", r'"\x6eame": $'),
+                    ("strategy:", r'"\U00000073trategy":'),
+                    ("matrix:", r'"\x6datri\x78":'),
+                    ("os: [", r'"\x6fs": ['),
+                    ("include:", r'"\x69nclude":'),
+                    ("{os: macos", r'{"\x6fs": macos'),
+                    ("exclude:", r'"\x65xclude":'),
+                    ("{os: windows", r'{"\x6fs": windows'),
+                ):
+                    with self.subTest(filtered=filtered, context=context, key=plain):
+                        workflow = ordinary.replace(plain, escaped)
+                        self.assertNotEqual(workflow, ordinary)
+                        self.assertEqual(scan({"ci.yml": workflow}, required=[context])["findings"],
+                                         control["findings"])
 
     def test_leg_an_include_does_not_extend_prints_the_added_key_empty(self):
         # `suffix` reaches only the Ubuntu leg; macOS reports `macos-latest tests`.

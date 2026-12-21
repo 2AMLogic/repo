@@ -125,6 +125,11 @@ class UnresolvedText(str):
 # ---------------------------------------------------------------------------
 
 _QUOTED_SCALAR = re.compile(r""" "(?:[^"\\]|\\.)*" | '(?:[^']|'')*' """, re.X)
+# YAML double quotes support these escapes in addition to JSON's. Match every
+# backslash pair so that a literal backslash never starts a second escape.
+_KEY_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|U[0-9a-fA-F]{8}|.)")
+_YAML_ONLY_ESCAPES = {"0": "\0", "a": "\a", "v": "\v", "e": "\x1b", " ": " ",
+                      "\t": "\t", "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
 _BLOCK_HEADER = re.compile(r"[|>](?:[-+][1-9]?|[1-9][-+]?)?")
 # Numeric spellings outside the reader's simple integer/decimal subset.
 # Keep their source text, but leave their rendered value open.
@@ -150,6 +155,21 @@ def _strip_comment(text):
     return text.rstrip()
 
 
+def _json_key_escape(match):
+    """Translate a YAML-only escape for json.loads, preserving JSON escapes."""
+    code = match[1]
+    if len(code) > 1:
+        point = int(code[1:], 16)
+        if point > 0x10ffff or 0xd800 <= point <= 0xdfff:
+            raise YamlError(f"invalid Unicode escape in mapping key: {match[0]}")
+        char = chr(point)
+    elif code in _YAML_ONLY_ESCAPES:
+        char = _YAML_ONLY_ESCAPES[code]
+    else:
+        return match[0]
+    return json.dumps(char)[1:-1]
+
+
 def _split_key(text):
     """Return (key, rest) if text is `key: rest` / `key:`, else None."""
     if text[:1] in ("'", '"'):
@@ -159,7 +179,14 @@ def _split_key(text):
         after = text[quoted.end():].lstrip()
         if not after.startswith(":"):
             return None
-        return _scalar(quoted.group()), after[1:].strip()
+        key = quoted.group()
+        # An approximate key would make an existing property look absent.
+        # Decode it exactly or let the reader report a parse error.
+        if key.startswith('"'):
+            key = json.loads(_KEY_ESCAPE.sub(_json_key_escape, key))
+        else:
+            key = _scalar(key)
+        return key, after[1:].strip()
     if text[:1] in ("[", "{"):
         return None
     depth = 0
