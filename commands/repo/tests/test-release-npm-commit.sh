@@ -72,6 +72,10 @@ sed -n '/^3\. \*\*Show version-bearing files\*\*/,/^   ```$/p' "$RELEASE_MD" \
 
 APPROVED_ENTRY="Approved entry: the release commit must carry this line."
 
+# The HOME the published block runs under (see run_published_apply): an empty
+# directory, so neither npm nor git reads the host user's configuration.
+mkdir -p "$SCRATCH/home"
+
 identify() {
     git -C "$1" config user.email "test@example.invalid"
     git -C "$1" config user.name "Release npm Test"
