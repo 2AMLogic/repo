@@ -690,6 +690,37 @@ fi
 assert_eq "no copy-mode install-metadata.json is reachable in the consumer" "" "$(find "$CA/.claude" "$CA/.agents" -maxdepth 4 -name install-metadata.json 2>/dev/null)"
 [[ "$FAIL" -eq "$L5_FAIL" ]] && L5=yes
 
+# Exercise the installed /repo:update-tools recipe with the same receipt across
+# a host activation and an outage. Save the recipe while the channel is readable.
+echo ""
+echo "-- /repo:update-tools reports the active linked channel (repo#1424) --"
+host_install "$ROOT" --activate "$VER" --channel canary
+UPDATE_CONSUMER="$SCRATCH/consumer-update-tools"; new_target "$UPDATE_CONSUMER"
+link_install "$UPDATE_CONSUMER" --link=canary --root "$ROOT" -y
+UPDATE_RECEIPT="$UPDATE_CONSUMER/.repo/install-metadata.json"
+cp "$UPDATE_RECEIPT" "$SCRATCH/original-receipt.json"
+UPDATE_PROBE="$SCRATCH/linked-report.sh"
+# shellcheck disable=SC2016 # The backticks match literal Markdown fences.
+awk '/^\*\*Linked Repo Skills\./ {linked=1}
+     linked && /^```bash$/ {code=1; next}
+     code && /^```$/ {exit}
+     code {print}' \
+    "$UPDATE_CONSUMER/.claude/commands/repo/update-tools.md" >"$UPDATE_PROBE"
+linked_report() { (cd "$1" && bash -euo pipefail "$UPDATE_PROBE") || echo 'report failed'; }
+status_cell="linked (channel canary, consumer minimum $VER) — update on the channel host"
+assert_eq "the linked row reports the channel, its active version and the consumer minimum" \
+    "| repo-skills | $VER | — | $status_cell |" "$(linked_report "$UPDATE_CONSUMER")"
+host_install "$ROOT" --activate 9.9.9 --channel canary
+assert_eq "the active version follows a host activation with the original minimum" \
+    "| repo-skills | 9.9.9 | — | $status_cell |" "$(linked_report "$UPDATE_CONSUMER")"
+mv "$ROOT/repo/canary" "$ROOT/repo/canary.off"
+assert_eq "an unavailable channel still produces one linked row naming the unreadable path" \
+    "| repo-skills | unavailable ($ROOT/repo/canary/VERSION) | — | $status_cell |" "$(linked_report "$UPDATE_CONSUMER")"
+mv "$ROOT/repo/canary.off" "$ROOT/repo/canary"
+assert_eq "the linked receipt stays byte-identical across the checks" "0" \
+    "$(cmp -s "$UPDATE_RECEIPT" "$SCRATCH/original-receipt.json"; echo $?)"
+assert_eq "a copy install falls through to ordinary receipt discovery" "" "$(linked_report "$CP_LOG")"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- L6: fail closed on a missing link root and on an old channel --"
