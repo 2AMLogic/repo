@@ -29,6 +29,11 @@ Gather current state:
 # Default branch
 git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|origin/||'
 
+# Local branch names — read from the full ref and stripped as text. NOT
+# `%(refname:short)`: for a branch that a tag shares its name with that prints
+# `heads/<name>`, which resolves to nothing under refs/heads/.
+git for-each-ref --format='%(refname)' refs/heads/ | sed 's|^refs/heads/||'
+
 # Count local branches
 git branch --list | wc -l
 
@@ -174,7 +179,40 @@ auto-removed, `--prune` or not.
 worktree is removed until it passes — irreversible removal of work that exists
 nowhere else is never acceptable, `--prune` or not.
 
-The check runs in two stages, plus one fixed rule about which way it fails.
+The check resolves its two branches once, up front, then runs in two stages,
+plus one fixed rule about which way it fails.
+
+**Resolve both refs before 5a.** From here to the end of 5b the candidate
+branch and the local default branch are named by the commit IDs their full
+`refs/heads/…` refs point to, never by a short name. Git resolves a short name
+against `refs/tags/<name>` **before** `refs/heads/<name>`, so once a tag shares
+the branch's name, `<branch>` *is the tag*: `git log <branch>`, `git merge-tree
+… <branch>`, `git diff … <branch>` and `git cherry … <branch>` all read the
+tag's commit, while `git branch -D <branch>` at the end of this step deletes the
+branch. A tag is routinely left at the commit a squash-merge landed from, and
+that commit's content is exactly what `<default>` already holds — so 5a and
+arms 1–3 would prove the *tag* carries nothing unique and clear a branch that
+has since gained a commit nothing else holds. Resolve both refs once, per
+candidate:
+
+```bash
+branch_sha=$(git show-ref --verify --hash "refs/heads/<branch>")
+default_sha=$(git show-ref --verify --hash "refs/heads/<default>")
+```
+
+`<branch>` is the branch's own name — the part after `refs/heads/` in its full
+ref, as step 1 lists the names — and `<default>` the **local** default branch,
+the name step 1 read from `origin/HEAD` resolved under `refs/heads/`. Either
+line exiting non-zero means no such local branch exists: the candidate was
+deleted underneath you, or `<default>` is the remote's default and this
+checkout has no local branch of that name. That is **5c** — tag the branch
+`unverifiable: cannot resolve refs/heads/<name>` and KEEP it; 5a and every arm
+stay unrun. An identically named tag is not a stand-in: `--verify` accepts
+exactly that one ref — a tag, a remote-tracking ref or a longer path never
+satisfies it — and `--hash` prints a full object ID, which every command below
+takes as a commit with no name lookup left to go wrong. The short name survives
+only where a string is wanted and no ref is resolved: the PR head-name filter
+in arm 4, the report, and the deletion command.
 
 #### 5a. Ancestry — does the branch carry commits that exist nowhere else?
 
@@ -182,22 +220,25 @@ For every branch about to be deleted, list commits that live *only* on that
 branch — not reachable from the default branch and not present on any remote:
 
 ```bash
-git log --oneline <branch> --not <default> --remotes
+git log --oneline "$branch_sha" --not "$default_sha" --remotes
 ```
 
 - **Empty** → the branch carries no commits of its own; safe to delete, tagged
   `no unique commits`.
 - **Non-empty** → this proves nothing yet. Go to 5b before concluding.
 
-`--not` is a **toggle**, not a per-argument negation: it flips the sense of every
-ref that follows it, up to the next `--not`. Both exclusions must therefore sit
-after a **single** `--not`. Writing it as
-`<branch> --not --remotes --not <default>` flips the sense back to positive and
-folds all of `<default>`'s own commits into the output, so the exclusion silently
-stops working — the check then reports commits the branch never had, and returns
-empty only when unrelated refs happen to cover the tip. **Never add a second
-`--not`.** If `--remotes` is too broad for the repo, spell the exclusions out
-instead: `git log --oneline <branch> --not <default> origin/<default>`.
+`"$branch_sha"` and `"$default_sha"` are the IDs resolved above, handed to Git
+as commits: nothing in this command looks a name up, so a same-named tag
+cannot redirect it. `--not` is a **toggle**, not a per-argument negation: it
+flips the sense of every ref that follows it, up to the next `--not`. Both
+exclusions must therefore sit after a **single** `--not`. Writing it as
+`"$branch_sha" --not --remotes --not "$default_sha"` flips the sense back to
+positive and folds all of `<default>`'s own commits into the output, so the
+exclusion silently stops working — the check then reports commits the branch
+never had, and returns empty only when unrelated refs happen to cover the tip.
+**Never add a second `--not`.** If `--remotes` is too broad for the repo, spell
+the exclusions out instead: `git log --oneline "$branch_sha" --not
+"$default_sha" origin/<default>`.
 
 #### 5b. Content and merge state — does `<default>` already have this work?
 
@@ -219,7 +260,7 @@ is not a failure of the check — it is the check working.
 ```bash
 # Would merging the branch into <default> change anything at all?
 # `--write-tree` requires git >= 2.38; on older git this errors and you take arm 2.
-[ "$(git merge-tree --write-tree <default> <branch>)" = "$(git rev-parse '<default>^{tree}')" ]
+[ "$(git merge-tree --write-tree "$default_sha" "$branch_sha")" = "$(git rev-parse "$default_sha^{tree}")" ]
 ```
 
 Equal trees → `<default>` already holds the branch's content → safe to delete.
@@ -227,9 +268,9 @@ Equal trees → `<default>` already holds the branch's content → safe to delet
 **Arm 2 — exact tree match** → `landed, identical tree`
 
 If `git merge-tree` is unsupported (git < 2.38) or reports a conflict, fall back
-to the exact-match form `git diff --quiet <default> <branch>`: exit 0 (identical
-trees) is also proof of containment, while a non-zero exit proves nothing either
-way.
+to the exact-match form `git diff --quiet "$default_sha" "$branch_sha"`: exit 0
+(identical trees) is also proof of containment, while a non-zero exit proves
+nothing either way.
 
 **Arm 3 — patch-id equivalence** → `landed (squash), patch-id equivalent (git cherry)`
 
@@ -238,7 +279,7 @@ arms 1 and 2 cannot: a branch that landed *and* whose files `<default>` has sinc
 edited, so the trees no longer agree at all.
 
 ```bash
-git cherry <default> <branch>     # '-' = this patch is already in <default>, '+' = it is not
+git cherry "$default_sha" "$branch_sha"     # '-' = this patch is already in <default>, '+' = it is not
 ```
 
 Containment is proven only when the output is non-empty and **every** line starts
@@ -258,19 +299,21 @@ containment question and supplies the number and merge date the report tag
 needs — do not put a separate count query in front of it:
 
 ```bash
-tip=$(git rev-parse --verify "refs/heads/<branch>")
 gh api "repos/{owner}/{repo}/pulls?state=all&head={owner}:<branch>" \
-  --jq '[.[] | select(.merged_at != null and .head.sha == "'"$tip"'")] | "\(length) \(.[0].number // "") \((.[0].merged_at // "")[0:10])"'
+  --jq '[.[] | select(.merged_at != null and .head.sha == "'"$branch_sha"'")] | "\(length) \(.[0].number // "") \((.[0].merged_at // "")[0:10])"'
 ```
 
 `gh` substitutes `{owner}` and `{repo}` from the current repository; `<branch>`
-is the branch name. `$tip` is the commit `refs/heads/<branch>` points to — the
-one a prune would delete, read from the full ref so a tag of the same name
-cannot stand in for it — and `"'"$tip"'"` closes the single-quoted jq program,
-splices that SHA in, and reopens it (`gh api` has no `--arg`). A leading count
-`>= 1` means the work landed through that PR — safe to delete — and the same
-line carries the number and date the tag needs. Empty output or a non-zero exit
-is 5c, not "no merged PR", and so is a `$tip` that did not resolve.
+is the branch name, a string the forge matches PR head refs against — no ref
+is resolved here, so this is one of the places the short name is kept.
+`$branch_sha` is the commit `refs/heads/<branch>` was resolved to at the start
+of this step — the one a prune would delete, read from the full ref so a tag of
+the same name cannot stand in for it — and `"'"$branch_sha"'"` closes the
+single-quoted jq program, splices that SHA in, and reopens it (`gh api` has no
+`--arg`). A leading count `>= 1` means the work landed through that PR — safe
+to delete — and the same line carries the number and date the tag needs. Empty
+output or a non-zero exit is 5c, not "no merged PR"; a `$branch_sha` that did
+not resolve never got this far.
 
 **A merged PR proves only the head it recorded.** `.head.sha` is the commit the
 PR's branch pointed to when it merged, and the forge does not move it
@@ -278,12 +321,12 @@ afterwards. The local branch can move: a commit added after the merge and never
 pushed sits on a branch whose *name* still has a merged PR, and a
 name-and-date match would clear that branch and let the `git branch -D` below
 delete the only copy of the commit. Both conditions sit on the same PR, in one
-`select` — merged, and recorded at `$tip`. A merged PR at any other commit
+`select` — merged, and recorded at `$branch_sha`. A merged PR at any other commit
 counts for nothing in this arm, whether the branch is ahead of that head or
-behind it, and neither does a PR recorded at `$tip` that was closed without
+behind it, and neither does a PR recorded at `$branch_sha` that was closed without
 merging. Do not loosen the filter to "find" a PR the report seems to be
 missing: a count of `0` here is not a verdict, it sends the branch on to arm
-4b, which is asked about `$tip` itself.
+4b, which is asked about `$branch_sha` itself.
 
 Use `gh api` for this and for any **new** forge call added here. Every `gh
 pr`/`gh issue` subcommand invoked with `--json` is GraphQL-backed and spends the
@@ -310,12 +353,11 @@ landed.
 
 `GET repos/{owner}/{repo}/commits/{commit_sha}/pulls` answers this directly: it
 lists every PR containing a given commit, **regardless of what head it was
-opened from**. This block resolves the local branch tip from its full ref
-before making the REST call, so it can run in a fresh shell.
+opened from**. The call is asked about `$branch_sha`, the tip resolved at the
+start of this step, so a tag sharing the branch's name is never what it sees.
 
 ```bash
-tip=$(git rev-parse --verify "refs/heads/<branch>") &&
-  gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
+gh api "repos/{owner}/{repo}/commits/${branch_sha}/pulls" \
     --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"'
 ```
 
@@ -334,8 +376,9 @@ When the commit was never pushed the forge has no such object and the call
 itself fails — `No commit found for SHA`, HTTP 422 — which is the failure
 direction below, not an empty answer: the branch is kept.
 
-Same failure direction as every other arm: a non-zero exit, an unresolvable
-tip SHA, or unparseable output is 5c (`unverifiable: ...`), never SAFE.
+Same failure direction as every other arm: a non-zero exit or unparseable
+output is 5c (`unverifiable: ...`), never SAFE. A tip that did not resolve is
+5c as well — at the start of this step, before any arm ran.
 
 If no arm establishes containment, the 5a commits would be **permanently
 lost**. Do NOT auto-delete even under `--prune`. Reclassify the branch as
@@ -354,8 +397,10 @@ pruning needs "does `<default>` already have this work". Different questions.
 
 If any command in 5a or 5b exits non-zero unexpectedly, emits output that cannot
 be parsed, or cannot run at all — `gh` missing, unauthenticated, or rate-limited;
-no network; an unknown or ambiguous ref; no containment arm able to run — the
-branch is classified **UNKNOWN / KEEP** and tagged `unverifiable: <reason>`.
+no network; a `refs/heads/<branch>` or `refs/heads/<default>` that does not
+resolve at the start of this step; any other unknown or ambiguous ref; no
+containment arm able to run — the branch is classified **UNKNOWN / KEEP** and
+tagged `unverifiable: <reason>`.
 **Never SAFE.** (`git merge-tree` being unsupported is not by itself an error:
 that is what arms 2 and 3 are for, and both run offline on any git. It becomes
 5c only when no arm can answer.) Ambiguity is never resolved in favour of deletion, and this holds
