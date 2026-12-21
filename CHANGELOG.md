@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.37 (2026-12-21)
+## 0.29.38 (2026-12-21)
 
 - **`/repo:release` preserves dependency and metadata versions when bumping a Cargo workspace (#1443).** The built-in fallback verifies the new `workspace.package.version` before updating the lockfile. A missing or ambiguous version stops the release with the original manifest intact.
+
+## 0.29.37 (2026-12-21)
 
 - `/repo:release` now checks that the checkout is on the default branch advertised by each push destination of `origin`. Its built-in preflight stops before drafting the changelog or creating a tag if the branch differs, HEAD is detached, or the remote default cannot be resolved (#1453).
 
