@@ -655,6 +655,11 @@ add_suite "test-changelog-merged-work-check.sh" \
     "bash" 3 "release.md Phase 5 merged-work coverage check" \
     "-- release.md merged-work coverage check (delegated suite) --"
 
+add_suite "test-release-reachable-tag.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-reachable-tag.sh" \
+    "bash" 3 "release.md reachable release tag" \
+    "-- release.md reachable release tag (delegated suite) --"
+
 add_suite "test-release-cargo-workspace.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-cargo-workspace.sh" \
     "bash" 1 "release.md Phase 5 Cargo workspace bump" \

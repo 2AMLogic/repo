@@ -99,15 +99,19 @@ git status --porcelain
 
 ## Phase 1.5 — CHANGELOG completeness gate
 
-No-op if `CHANGELOG.md` is absent. Verify recent tags each have a header (format-agnostic: optional `v` and brackets, escaped dots):
+No-op if `CHANGELOG.md` is absent. Verify that each of the five most recent tags merged into HEAD has a header (format-agnostic: optional `v` and brackets, escaped dots). Only tags reachable from the release checkout count: a higher tag on an unmerged branch is not a release this checkout has shipped, so it needs no heading here. With no reachable tag there is nothing to check:
 
 ```bash
 if [ ! -f CHANGELOG.md ]; then echo "(no CHANGELOG.md — skipping gate)"
 else
-  for tag in $(git tag --sort=-v:refname | head -5); do
-    ver="${tag#v}"; ver_re="$(printf '%s' "$ver" | sed 's/\./\\./g')"
-    grep -Eq "^##[[:space:]]+v?\[?${ver_re}\]?([[:space:]]|\$)" CHANGELOG.md && echo "ok: $ver" || echo "MISSING: $ver"
-  done
+  recent=$(git for-each-ref --sort=-v:refname --count=5 --format='%(refname:short)' --merged HEAD refs/tags) || exit 1
+  if [ -z "$recent" ]; then echo "(no tags reachable from HEAD — skipping gate)"
+  else
+    for tag in $recent; do
+      ver="${tag#v}"; ver_re="$(printf '%s' "$ver" | sed 's/\./\\./g')"
+      grep -Eq "^##[[:space:]]+v?\[?${ver_re}\]?([[:space:]]|\$)" CHANGELOG.md && echo "ok: $ver" || echo "MISSING: $ver"
+    done
+  fi
 fi
 ```
 
@@ -141,13 +145,13 @@ echo "${VERSION_TOOL:-<none>} — ${WHY:-no tool detected}"
 ## Phase 3 — Gather changes & decide the bump
 
 ```bash
-last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' refs/tags) || exit 1
+last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' --merged HEAD refs/tags) || exit 1
 diff_base=${last:-$(git hash-object -t tree /dev/null)}
 git log --oneline "${last:+$last..}HEAD" --
 git diff --stat "$diff_base" HEAD --
 ```
 
-For a first release, the log includes all commits reachable from HEAD and the diff compares HEAD to the empty tree. Read the current version (`sh -c "$VS_READ"` for `declared-policy`, or tool command). Stop if the log has zero commits. Present semver analysis (**MAJOR** / **MINOR** / **PATCH**) and **ask the user to confirm or override.**
+`$last` is the highest-version tag merged into HEAD. A higher tag on an unmerged branch never sets the baseline, so the log and diff describe only what this checkout has shipped since its own last release. For a first release — no tag reachable from HEAD, which also covers a repository whose tags all sit on unmerged branches — the log includes all commits reachable from HEAD and the diff compares HEAD to the empty tree. Read the current version (`sh -c "$VS_READ"` for `declared-policy`, or tool command). Stop if the log has zero commits. Present semver analysis (**MAJOR** / **MINOR** / **PATCH**) and **ask the user to confirm or override.**
 
 ## Phase 3.5 — Version-citation check (advisory)
 
@@ -188,11 +192,11 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 > Seam `pre-apply` fires before this phase (augment or replace).
 
 1. Insert the approved entry into `CHANGELOG.md`.
-2. **Merged-work coverage check (advisory).** Select the release range again using Phase 3's tag rule and cross-reference its merged PRs against `CHANGELOG.md` (catches gaps like #182 and #171 while filtering out `docs: update WORK_LOG`). **Advisory only — report and continue, never block:**
+2. **Merged-work coverage check (advisory).** Select the release range again using Phase 3's tag rule — the highest tag merged into HEAD, else the whole history — and cross-reference its merged PRs against `CHANGELOG.md` (catches gaps like #182 and #171 while filtering out `docs: update WORK_LOG`). **Advisory only — report and continue, never block:**
 
    ```bash
    FILTER='^(feat|fix|security)(\(|:)'
-   if last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' refs/tags) &&
+   if last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' --merged HEAD refs/tags) &&
       commits=$(git log --format='%H' "${last:+$last..}HEAD" --); then
      FOUND=0
      for sha in $commits; do
@@ -291,7 +295,19 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    esac
    ```
 
-4. **Verify:** confirm version, tag (`git tag --sort=-v:refname | head -1`), cargo workspace if applicable, and that no `## Unreleased` heading survived (`grep -Eq '^##[[:space:]]+Unreleased([[:space:]]|$)' CHANGELOG.md && exit 1`). Get final confirmation.
+4. **Verify:** confirm version (and the workspace version for Cargo). Then verify the release tag by looking `v$NEW` up directly and requiring it to point at HEAD — the same check covers a bump tool that tags its own commit and the manual `git tag -a` above, and no other tag stands in for it. Also confirm that no `## Unreleased` heading survived. Get final confirmation.
+
+    ```bash
+    head_commit=$(git rev-parse HEAD) || exit 1
+    tag_commit=$(git rev-parse -q --verify "refs/tags/v$NEW^{commit}") || { echo "ERROR: release tag v$NEW does not exist" >&2; exit 1; }
+    [ "$tag_commit" = "$head_commit" ] || { echo "ERROR: release tag v$NEW points at $(git rev-parse --short "$tag_commit"), not HEAD $(git rev-parse --short "$head_commit")" >&2; exit 1; }
+    if [ -f CHANGELOG.md ] && grep -Eq '^##[[:space:]]+Unreleased([[:space:]]|$)' CHANGELOG.md; then
+      echo "ERROR: a ## Unreleased heading survived in CHANGELOG.md" >&2; exit 1
+    fi
+    echo "ok: v$NEW tags HEAD"
+    ```
+
+    A failed lookup or a mismatch stops the release before Phase 6 pushes: the tag was never created, or a bump tool left it on an earlier commit. Resolve that and re-run the block.
 
 ## Phase 6 — Push & release
 
