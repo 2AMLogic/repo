@@ -13,6 +13,16 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-21
 
+- **PR #1477**: docs: refresh ROADMAP to 0.29.36 and fix the Codex references note
+- **Issue #1452** (closed): Refresh docs/ROADMAP.md: its Now and Next items have closed and linked install has shipped
+- **PR #1448**: fix(optimize-ci): exit non-zero when a remote workflow or root lookup cannot be read
+- **Issue #1441** (closed): Distinguish unreadable workflow files from repositories without CI
+- **PR #1468**: fix: require the release remote's default branch in preflight
+- **Issue #1453** (closed): Check the default branch before starting a release
+- **PR #1466**: fix(branches): clear a merged-PR branch only at the head the PR recorded
+- **Issue #1442** (closed): Keep local branch work added after a PR merged
+- **PR #1461**: fix(release): scope automatic version commits to staged version files
+- **Issue #1455** (closed): Keep unrelated staged work out of version commits
 - **PR #1433**: fix(optimize-ci): page the PR file list before counting doc-only savings
 - **Issue #1426** (closed): Verify the full PR file list before counting documentation-only CI savings
 - **Issue #1417** (closed): handoff preflight rejects the linked SessionStart dispatcher, so /repo:handoff stops in a healthy linked install
