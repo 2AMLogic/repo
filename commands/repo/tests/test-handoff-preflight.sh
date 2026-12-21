@@ -696,8 +696,12 @@ assert_matches "3L never runs a reader" "$PRE_FLAT" '3L never runs a reader'
 assert_matches "...because a healthy reader consumes the note" "$PRE_FLAT" 'consumes the note'
 assert_matches "the linked repair table offers the host payload command" "$PRE_FLAT" 'install\.sh --host --root'
 assert_matches "...and a re-link with the recorded root and channel" "$PRE_FLAT" 'install\.sh --link'
-assert_contains "the host repair row names the dispatcher and the handoff script it delegates to" "$PRE_SECTION" \
-    "or the handoff script it delegates to"
+assert_matches "the host repair row scopes the host command to the dispatcher or the handoff script it delegates to" "$PRE_FLAT" \
+    'dispatcher, or the handoff script it delegates to, is missing or not executable \| Host payload: `install\.sh --host --root'
+assert_matches "the wiring repair row sends a 2L failure to a re-link with the recorded root and channel" "$PRE_FLAT" \
+    '2L fails[^|]*\| Re-link with the recorded root and channel: `install\.sh --link --root'
+assert_contains "the operator is told to report the link root and channel with either repair" "$PRE_FLAT" \
+    "Report the link root and channel by name with either repair"
 
 # 11b. No drift from the linked installer (enforced, as in case 5)
 LINKED_LIB="$REPO_ROOT/lib/linked-install.sh"
