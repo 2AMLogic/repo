@@ -79,6 +79,17 @@ For versions in arbitrary source constants (e.g., Swift `AppVersion.current`, `C
 3. Quote character (`"` or `'`) is captured and preserved.
 4. `uv.lock` is regenerated via `if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi` (propagating real `uv lock` errors rather than masking with `|| :`) and staged alongside `pyproject.toml` and `CHANGELOG.md`.
 
+### `npm` apply branch
+
+Phase 5 step 1 edits the tracked `CHANGELOG.md` before the bump, and `npm version` in its default, self-committing mode refuses any dirty tree: it exits 1 with `Git working directory not clean.`, the manifest keeps the old version and no tag is created. The `npm` arm therefore calls `npm_release <level>`, which makes the release commit itself:
+
+1. `npm version <level> --no-git-tag-version` rewrites `package.json`, plus `package-lock.json` and `npm-shrinkwrap.json` when they exist. In this mode npm does not check the tree, commit or tag. If npm exits non-zero, the function stops with nothing staged, committed or tagged. That includes a failing `version` script, which runs after npm has already written the new version.
+2. The version is read back from `package.json` and must equal `$NEW`, the version the operator confirmed in Phase 3. On a mismatch the function stops with the bumped files uncommitted and no tag.
+3. `CHANGELOG.md`, `package.json` and each lockfile that git tracks are staged. A lockfile that `.gitignore` excludes is still rewritten on disk and stays out of the commit.
+4. One commit (`chore: release v$NEW`) is made from the index, and the annotated tag `v$NEW` is created only if that commit succeeded. Phase 6 pushes both.
+
+npm's lifecycle scripts still run during step 1. Files that a `version` script stages (`npm run build && git add -A dist`) are in the index, so they join the release commit. `postversion` runs when `npm version` returns, which is before the release commit and tag exist; with a self-committing `npm version` it ran after them. A project that pushed or published from `postversion` should do that from a `post-push` seam instead, after Phase 6 has pushed with the operator's confirmation. `commands/repo/tests/test-release-npm-commit.sh` runs the published arm against real npm in scratch projects.
+
 ### Phase 4 `## Unreleased` coherence check
 
 Before producing the final draft, read captured `## Unreleased` bullets and git-log-derived items together as one release document and flag any **contradictory/superseded** or **near-duplicate** pairs by quoting both verbatim side by side. Report-and-confirm only; stay silent when clean.

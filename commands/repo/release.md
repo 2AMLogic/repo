@@ -178,9 +178,19 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    ```
 
    For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged.
-3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `pyproject`/`declared-policy` details):
+3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `npm`/`pyproject`/`declared-policy` details). The `npm` arm runs that procedure itself, so do not commit or tag again after it. Self-committing `npm version` refuses the tree step 1 edited (`Git working directory not clean`); `npm_release` bumps the files only, then commits and tags:
 
    ```bash
+   npm_release() {   # <level> -> one commit (CHANGELOG.md + package.json + tracked lockfile), then the tag
+     npm version "${1}" --no-git-tag-version || { echo "ERROR: npm version failed — nothing committed, no tag" >&2; return 1; }
+     GOT="$(node -p 'require("./package.json").version')"
+     [ "$GOT" = "$NEW" ] || { echo "ERROR: npm bump: package.json reads '$GOT', expected '$NEW' — nothing committed, no tag" >&2; return 1; }
+     git add -- CHANGELOG.md package.json || return 1
+     for f in package-lock.json npm-shrinkwrap.json; do   # npm rewrites whichever exist; one git ignores stays out
+       if git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then git add -- "$f" || return 1; fi
+     done
+     git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"
+   }
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
      cargo-release)     cargo release <level> --execute --no-publish ;;
@@ -190,7 +200,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      bump2version)      bump2version <level> --tag --commit ;;
      poetry)            poetry version <level> ;;
      pyproject)         python3 -c 'import re,sys;p="pyproject.toml";t=open(p).read();n=re.subn(r"(?ms)(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?version[ \t]*=[ \t]*)([\"\x27])[^\"\x27\n]*\2",lambda m:m.group(1)+m.group(2)+sys.argv[1]+m.group(2),t,count=1);sys.exit("ERROR: no [project].version found in pyproject.toml") if n[1]==0 else open(p,"w").write(n[0])' "$NEW" && if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi ;;
-     npm)               npm version <level> -m "chore: bump version to %s" ;;
+     npm)               npm_release <level> || exit 1 ;;
      version-file)      printf '%s\n' "$NEW" > VERSION ;;
      declared-policy)   sh -c "$VS_BUMP" _ "$NEW"; GOT="$(sh -c "$VS_READ")"; [ "$GOT" = "$NEW" ] || { echo "ERROR: declared bump: read '$GOT', expected '$NEW'" >&2; exit 1; } ;;
    esac

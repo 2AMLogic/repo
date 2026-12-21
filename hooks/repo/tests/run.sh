@@ -655,6 +655,11 @@ add_suite "test-release-notes-extraction.sh" \
     "bash" 1 "release.md Phase 6 notes-extraction check" \
     "-- release.md notes-extraction check (delegated suite) --"
 
+add_suite "test-release-npm-commit.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-npm-commit.sh" \
+    "bash" 5 "release.md Phase 5 npm release commit" \
+    "-- release.md npm release commit (delegated suite) --"
+
 add_suite "test-release-push-atomic.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-push-atomic.sh" \
     "bash" 3 "release.md Phase 6 atomic branch+tag push" \
