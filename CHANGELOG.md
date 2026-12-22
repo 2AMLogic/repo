@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.44 (2026-12-22)
+
+- `/repo:update-tools` escapes pipes in the unavailable linked `VERSION` path (#1445). A link root named with a pipe no longer splits the report row into five cells: the Status cell keeps the channel, the consumer minimum and the host-update guidance, and the lookup still uses the literal path.
+
 ## 0.29.43 (2026-12-21)
 
 - `/repo:scrub` fork sweeps now find files such as `docs/item#1.txt` on default branches such as `release/a&b`. Findings show the original filename (#1486).
