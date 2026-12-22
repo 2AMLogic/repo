@@ -1023,6 +1023,39 @@ class CacheTests(unittest.TestCase):
 
 class WastedRunTests(unittest.TestCase):
     PR_ONLY = "on:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"
+    UNREADABLE_PUSH = (
+        ("an anchored inline push mapping", " &p {branches: [main]}"),
+        ("a tagged push mapping", " !!map {branches: [main]}"),
+        ("a push key the reader cannot resolve", "\n    &f branches: [main]"),
+    )
+    READABLE_UNFILTERED_PUSH = (
+        ("a null push mapping", ""),
+        ("an empty push mapping", " {}"),
+    )
+    READABLE_FILTERED_PUSH = (
+        ("a branches filter", "\n    branches: [main]"),
+        ("a branches-ignore filter", "\n    branches-ignore: ['*']"),
+        ("a tag-only filter", "\n    tags: ['v*']"),
+    )
+    MESSAGE = "triggers on `push` to every branch AND `pull_request`"
+    RECOMMENDATION = "Restrict `on.push.branches` to `[main]`"
+
+    def with_push(self, event, push):
+        return self.PR_ONLY.replace("on:\n  pull_request:", f"on:\n  {event}:\n  push:{push}")
+
+    def assert_no_duplicate_run_finding(self, wf):
+        report = scan({"w.yml": wf})
+        self.assertNotIn("duplicate-push-pr", ids(report))
+        return report
+
+    def assert_duplicate_run_finding(self, wf):
+        report = scan({"w.yml": wf})
+        f = only(report, "duplicate-push-pr")
+        self.assertIn(self.MESSAGE, f["message"])
+        self.assertIn(self.RECOMMENDATION, f["recommendation"])
+        self.assertEqual(f["measure"], "duplicate-push-runs")
+        self.assertEqual(f["severity"], "medium")
+        self.assertEqual(f["category"], "wasted-runs")
 
     def test_missing_concurrency_recommends_pr_only_cancel(self):
         f = only(scan({"w.yml": self.PR_ONLY}), "missing-concurrency")
@@ -1057,6 +1090,48 @@ class WastedRunTests(unittest.TestCase):
         wf = self.PR_ONLY.replace("on:\n  pull_request:", "on: [push, pull_request]")
         self.assertIn("duplicate-push-pr", ids(scan({"w.yml": wf})))
         self.assertNotIn("duplicate-push-pr", ids(scan({"w.yml": node_workflow()})))
+
+    def test_unreadable_push_trigger_is_not_reported_as_running_on_every_branch(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.UNREADABLE_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_no_duplicate_run_finding(self.with_push(event, push))
+
+    def test_aliased_push_trigger_is_not_reported_as_running_on_every_branch(self):
+        for on in ("  pull_request: &p {branches: [main]}\n  push: *p",
+                   "  pull_request: &p {branches: [main]}\n  pull_request_target:\n  push: *p",
+                   "  pull_request_target: &p {branches: [main]}\n  pull_request:\n  push: *p"):
+            with self.subTest(on=on):
+                wf = self.PR_ONLY.replace("on:\n  pull_request:", f"on:\n{on}")
+                self.assert_no_duplicate_run_finding(wf)
+
+    def test_push_mapping_anchored_on_its_own_line_is_unparseable_not_duplicate(self):
+        for event in ("pull_request", "pull_request_target"):
+            with self.subTest(event=event):
+                wf = self.with_push(event, " &p\n    branches: [main]")
+                self.assertEqual(ids(self.assert_no_duplicate_run_finding(wf)), ["unparseable-workflow"])
+
+    def test_readable_unfiltered_push_plus_pr_still_runs_twice(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.READABLE_UNFILTERED_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_duplicate_run_finding(self.with_push(event, push))
+        with self.subTest(event="event list"):
+            wf = self.PR_ONLY.replace("on:\n  pull_request:", "on: [push, pull_request]")
+            self.assert_duplicate_run_finding(wf)
+
+    def test_readable_filtered_push_plus_pr_does_not_run_twice(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.READABLE_FILTERED_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_no_duplicate_run_finding(self.with_push(event, push))
+
+    def test_pr_only_and_push_only_workflows_do_not_run_twice(self):
+        self.assert_no_duplicate_run_finding(self.PR_ONLY)
+        self.assert_no_duplicate_run_finding(
+            self.PR_ONLY.replace("  pull_request:", "  pull_request_target:"))
+        self.assert_no_duplicate_run_finding(PUSH_ONLY)
+        self.assert_no_duplicate_run_finding(PUSH_ONLY.replace("branches: [main]", "tags: ['v*']"))
 
     def test_non_pr_workflows_are_not_asked_for_concurrency(self):
         wf = "on:\n  schedule:\n    - cron: '0 0 * * *'\njobs:\n  t:\n    runs-on: x\n    steps:\n      - run: make\n"
@@ -1111,6 +1186,11 @@ def run(i, event, branch, created, updated, sha, conclusion="success", prs=(), h
             "head_repository_id": REPOS[head_repo],
             "head_repository": {"id": REPOS[head_repo], "full_name": head_repo},
             "pull_requests": [{"number": n} for n in prs]}
+
+
+def renamed(previous, current):
+    """One changed-file record as the files endpoint describes a rename (#1463)."""
+    return {"filename": current, "previous_filename": previous, "status": "renamed"}
 
 
 def listed_pr(number, branch, sha, head_repo, created="2026-08-31T00:00:00Z"):
@@ -1306,9 +1386,10 @@ class ReportTests(unittest.TestCase):
     def file_pages(number, *pages):
         """A route serving `pages` as the successive 100-per-page file-list pages of one PR.
 
-        A page is a list of filenames or an HTTP status. A request naming no
-        page gets the first one, as GitHub answers it; a page past the ones
-        given is a 404, so a request the list did not call for is not answered.
+        A page is a list of filenames, file records (dicts, passed through as
+        the API sends them) or an HTTP status. A request naming no page gets
+        the first one, as GitHub answers it; a page past the ones given is a
+        404, so a request the list did not call for is not answered.
         """
         def serve(endpoint):
             assert "per_page=100" in endpoint, endpoint
@@ -1317,7 +1398,9 @@ class ReportTests(unittest.TestCase):
             if index > len(pages):
                 return 404
             page = pages[index - 1]
-            return page if isinstance(page, int) else [{"filename": name} for name in page]
+            if isinstance(page, int):
+                return page
+            return [x if isinstance(x, dict) else {"filename": x} for x in page]
         return {f"repos/o/r/pulls/{number}/files": serve}
 
     @staticmethod
@@ -1325,6 +1408,7 @@ class ReportTests(unittest.TestCase):
         return [c for c in gh.calls if c.startswith(f"repos/o/r/pulls/{number}/files")]
 
     DOCS_PAGE = [f"docs/page-{i:03}.md" for i in range(100)]
+    RENAMES_PAGE = [renamed(f"docs/old-{i:03}.md", f"docs/new-{i:03}.md") for i in range(100)]
 
     def test_doc_only_estimate(self):
         f, _, _ = self.doc_only({"repos/o/r/pulls/1/files": [{"filename": "README.md"}],
@@ -1405,6 +1489,58 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(f["estMinutesSaved"], 0.0)
         self.assertIn("0/1 classified PR runs", f["estNote"])
         self.assertEqual(len(self.file_calls(gh, 1)), 1)
+
+    def test_doc_only_rename_counts_both_paths(self):
+        # The report of #1463: the reader kept only the destination filename,
+        # so moving a root-level Python file into docs/ scored six minutes.
+        for label, record, minutes, note in (
+                ("code to docs", renamed("tool.py", "docs/tool.py"), 0.0, "0/1"),
+                ("docs to code", renamed("docs/tool.py", "tool.py"), 0.0, "0/1"),
+                ("docs to docs", renamed("docs/old.md", "docs/new.md"), 6.0, "1/1")):
+            with self.subTest(label):
+                f, report, _ = self.doc_only(self.file_pages(1, [record]), prs=(1,))
+                self.assertEqual(f["estMinutesSaved"], minutes)
+                self.assertIn(f"{note} classified PR runs", f["estNote"])
+                self.assertEqual(report["history"]["prSampled"], 1)
+        # A rename beside plain files: one source path anywhere settles the PR.
+        f, _, _ = self.doc_only(self.file_pages(1, ["README.md", renamed("tool.py", "docs/tool.py"),
+                                                     "docs/x.md"]), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+
+    def test_doc_only_page_of_renames_is_followed_to_the_code_change(self):
+        f, report, gh = self.doc_only(self.file_pages(1, self.RENAMES_PAGE, ["src/a.c"]), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+        self.assertEqual(report["history"]["prSampled"], 1)
+        self.assertEqual(len(self.file_calls(gh, 1)), 2)
+        # All documentation on both sides of every rename, to the end of the list.
+        last = [renamed("docs/a.md", "docs/b.md")]
+        f, _, gh = self.doc_only(self.file_pages(1, self.RENAMES_PAGE, last), prs=(1,))
+        self.assertAlmostEqual(f["estMinutesSaved"], 6.0)
+        self.assertIn("1/1 classified PR runs", f["estNote"])
+        self.assertEqual(len(self.file_calls(gh, 1)), 2)
+
+    def test_doc_only_rename_settles_the_page_it_is_on(self):
+        # A code-to-docs rename at the end of page one: page two is not read,
+        # even though every destination filename on page one is documentation.
+        page = self.RENAMES_PAGE[:99] + [renamed("tool.py", "docs/tool.py")]
+        f, _, gh = self.doc_only(self.file_pages(1, page, 502), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+        self.assertEqual(len(self.file_calls(gh, 1)), 1)
+
+    def test_doc_only_api_limit_counts_file_records_not_rename_paths(self):
+        # 3000 rename records name 6000 paths: the limit is the endpoint's
+        # record count, so page 30 is still read and the list is cut off there.
+        f, report, gh = self.doc_only(self.file_pages(1, *[self.RENAMES_PAGE] * 30), prs=(1,))
+        self.assertIsNone(f["estMinutesSaved"])
+        self.assertIn("not measured", f["estNote"])
+        self.assertEqual(report["history"]["prSampled"], 0)
+        self.assertEqual(len(self.file_calls(gh, 1)), 30)
+        # 2900 records: a complete list of documentation renames, under the limit.
+        f, _, gh = self.doc_only(self.file_pages(1, *[self.RENAMES_PAGE] * 29, []), prs=(1,))
+        self.assertAlmostEqual(f["estMinutesSaved"], 6.0)
+        self.assertEqual(len(self.file_calls(gh, 1)), 30)
 
     def test_doc_only_list_cut_off_at_the_api_limit_is_unclassified(self):
         # The files endpoint returns at most 3000 files: 30 full pages of
