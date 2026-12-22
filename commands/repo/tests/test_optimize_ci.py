@@ -277,6 +277,7 @@ class RequiredCheckSafetyTests(unittest.TestCase):
         self.assertTrue(f["workflow"].endswith(".github/workflows/ci.yml"), f["workflow"])
         self.assertIn("could not be read", f["message"])
         self.assertIn("workflow-level `paths:`/`paths-ignore:` filter", f["message"])
+        self.assertIn("stays pending", f["message"])
         self.assertIn("blocked forever", f["message"])
         self.assertIn("Read the `on:` block by hand", f["recommendation"])
         self.assertIn("branch protection / ruleset settings", f["recommendation"])
@@ -299,6 +300,22 @@ class RequiredCheckSafetyTests(unittest.TestCase):
                 report = scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED)
                 self.assert_flagged_for_verification(report)
                 self.assertEqual(ids(report), ["unverified-required-check-paths"])
+
+    def test_unreadable_mapping_keys_cannot_hide_pr_filters(self):
+        for event in ("pull_request", "pull_request_target"):
+            for key in ("paths", "paths-ignore"):
+                config = f"{{{key}: ['docs/**']}}"
+                for on in (f" {{&ev {event}: {config}}}",
+                           f"\n  {event}:\n    &f {key}: ['docs/**']",
+                           f" {{{event}: {{&f {key}: ['docs/**']}}}}"):
+                    with self.subTest(on=on):
+                        self.assert_flagged_for_verification(
+                            scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED))
+                        self.assert_flagged_for_verification(scan({"ci.yml": triggered_workflow(on)}))
+
+        workflow = triggered_workflow(" {pull_request: {paths-ignore: ['docs/**']}}")
+        with self.subTest(key="on"):
+            self.assert_flagged_for_verification(scan({"ci.yml": workflow.replace("on:", "&t on:", 1)}))
 
     def test_the_unreadable_part_of_the_triggers_is_named(self):
         for event in ("pull_request", "pull_request_target"):
@@ -332,6 +349,7 @@ class RequiredCheckSafetyTests(unittest.TestCase):
         self.assertIn("could not parse", f["message"])
         self.assertIn("`paths:`/`paths-ignore:`", f["recommendation"])
         self.assertIn("required check", f["recommendation"])
+        self.assertIn("stays pending", f["recommendation"])
         self.assertIn("blocked forever", f["recommendation"])
         self.assertIn("by hand", f["recommendation"])
 
@@ -342,6 +360,7 @@ class RequiredCheckSafetyTests(unittest.TestCase):
             with self.subTest(event=event, filtered=True):
                 f = only(report, "required-check-workflow-paths")
                 self.assertEqual(f["severity"], "critical")
+                self.assertIn("stays pending", f["message"])
                 self.assertIn(f"workflow-level `{event}` path filter", f["message"])
                 self.assertEqual(ids(report), ["required-check-workflow-paths"])
             report = scan({"ci.yml": triggered_workflow(f"\n  {event}:")}, required=self.REQUIRED)
@@ -372,6 +391,9 @@ class RequiredCheckSafetyTests(unittest.TestCase):
             ("a readable PR event keeps its advice beside an unreadable non-PR trigger",
              "\n  pull_request:\n  push: &p {branches: [main]}",
              ["unfiltered-pr-workflow"]),
+            ("a known filter stays critical beside an unreadable configuration key",
+             " {pull_request: {paths-ignore: ['docs/**'], &t types: [opened]}}",
+             ["required-check-workflow-paths"]),
             ("a readable PR event keeps its advice beside an unreadable event name",
              " [pull_request, *pr]",
              ["unfiltered-pr-workflow", "unverified-required-check-paths"]),
@@ -383,6 +405,13 @@ class RequiredCheckSafetyTests(unittest.TestCase):
                     self.assertIn("do NOT add workflow-level `paths:`",
                                   only(report, "unfiltered-pr-workflow")["recommendation"])
 
+        workflow = triggered_workflow(" [pull_request, *event]").replace("name: CI", "name: &event push")
+        report = scan({"ci.yml": workflow})
+        self.assertEqual(sorted(path_ids(report)), ["unfiltered-pr-workflow", "unverified-required-check-paths"])
+        rec = only(report, "unfiltered-pr-workflow")["recommendation"]
+        self.assertIn("do NOT add workflow-level `paths:`", rec)
+        self.assertNotIn("a workflow-level filter is safe", rec)
+
     def test_ordinary_trigger_spellings_are_not_unreadable(self):
         for why, on, expected in (
             ("a scalar event", " push", []),
@@ -393,6 +422,8 @@ class RequiredCheckSafetyTests(unittest.TestCase):
              ["unfiltered-pr-workflow"]),
             ("an ampersand inside an ordinary value",
              "\n  pull_request:\n  push:\n    branches: [feat&dev]", ["unfiltered-pr-workflow"]),
+            ("a quoted key beginning with an ampersand is literal",
+             " {pull_request: {}, '&ev push': {}}", ["unfiltered-pr-workflow"]),
         ):
             with self.subTest(why):
                 report = scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED)

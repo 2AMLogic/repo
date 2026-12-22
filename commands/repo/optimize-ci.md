@@ -198,11 +198,13 @@ Check each finding against the repo before it goes in the report:
   eye as well.
 - **Unreadable triggers.** The helper cannot resolve a YAML anchor, alias or
   tag in `on:` — `pull_request: &p {paths-ignore: [...]}`, `on: &o
-  {pull_request: {...}}`, or an alias standing for either — so it cannot see
+  {pull_request: {...}}`, an alias standing for either, or an anchored event
+  or filter key such as `&f paths-ignore:` — so it cannot see
   whether a workflow-level PR filter is there. Such a workflow gets
   `unverified-required-check-paths` saying the trigger configuration could not
-  be read; the scan reports no `unfiltered-pr-workflow` for it and never calls
-  a workflow-level filter safe for it. Settle this one from the file, not from
+  be read. A readable PR event in a mixed list can still be reported as
+  unfiltered. Its recommendation stays at job level until the unread event
+  names are verified. Settle this one from the file, not from
   `gh pr checks` (a PR cannot show a filter that did not run): read the `on:`
   block yourself, and if a PR trigger carries a `paths:`/`paths-ignore:` filter
   and a job is a required check, report the critical case. A workflow the
@@ -213,10 +215,9 @@ Check each finding against the repo before it goes in the report:
 
 ### Path filtering — the required-check rule is absolute
 
-A workflow-level `on.pull_request.paths` / `paths-ignore` filter skips the
-**whole workflow**, and a skipped workflow reports **no status at all**. If any
-of its jobs is a required status check, every PR that touches none of those
-paths is blocked forever waiting for a status that will never arrive.
+When a workflow-level `on.pull_request.paths` / `paths-ignore` filter skips the
+**whole workflow**, it reports **no status**. Any required check that workflow
+provides stays pending and blocks the PR.
 
 So: **never recommend workflow-level `paths:` on a workflow that contains a
 required check — or when required checks could not be (fully) read, or a job

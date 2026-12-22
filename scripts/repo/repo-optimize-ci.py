@@ -89,6 +89,11 @@ JOB_LEVEL_FILTER = (
     "check. A skipped job reports as success; a skipped workflow reports nothing."
 )
 
+SKIPPED_REQUIRED_CHECK = (
+    "A required check stays pending when its workflow is skipped by the filter, "
+    "leaving the PR blocked forever."
+)
+
 
 # `heavy-default-branch-suite` fires when a workflow that runs on PRs AND on
 # default-branch pushes costs at least this many runner-minutes per day on the
@@ -202,7 +207,10 @@ def _split_key(text):
         elif ch == ":" and depth == 0 and (i + 1 == len(text) or text[i + 1] in " \t\n"):
             if text.startswith("${{") and "}}" not in text[:i]:
                 continue
-            return text[:i].strip(), text[i + 1:].strip()
+            key = text[:i].strip()
+            if key.startswith(("&", "*", "!")):
+                key = UnresolvedText(key)
+            return key, text[i + 1:].strip()
     return None
 
 
@@ -497,14 +505,18 @@ def _as_list(value):
     return value if isinstance(value, list) else [value]
 
 
+def _has_unread_name(names):
+    return any(isinstance(name, UnresolvedText) for name in names)
+
+
 def normalize_on(on):
     """Return ({event: config-dict}, (events unread, configs unread)) for the
     workflow's triggers.
 
     The second item is what the reader could not establish: whether the events
     are known at all — the value as a whole, or an event's name, is text it
-    cannot resolve — and the events whose configuration is. No path filter can
-    be concluded for an unread event, nor for one with an unread config.
+    cannot resolve — and which configurations are unresolved or have a key
+    that could hide a path filter.
     """
     if isinstance(on, UnresolvedText):
         return {}, (True, frozenset())
@@ -512,11 +524,12 @@ def normalize_on(on):
         return {on: {}}, (False, frozenset())
     if isinstance(on, list):
         return ({str(e): {} for e in on},
-                (any(isinstance(e, UnresolvedText) for e in on), frozenset()))
+                (_has_unread_name(on), frozenset()))
     if isinstance(on, dict):
-        return ({str(k): (v if isinstance(v, dict) else {}) for k, v in on.items()},
-                (any(isinstance(k, UnresolvedText) for k in on),
-                 frozenset(str(k) for k, v in on.items() if isinstance(v, UnresolvedText))))
+        configs = {str(k): (v if isinstance(v, dict) else {}) for k, v in on.items()}
+        unread = frozenset(str(k) for k, v in on.items() if isinstance(v, UnresolvedText)
+                           or (isinstance(v, dict) and _has_unread_name(v)))
+        return configs, (_has_unread_name(on), unread)
     return {}, (False, frozenset())
 
 
@@ -840,6 +853,8 @@ class Workflow:
         self.name = _text(doc.get("name")) or Path(path).name
         self.on, (self.on_events_unread, self.on_configs_unread) = normalize_on(
             doc.get("on", doc.get(True)))
+        if "on" not in doc and True not in doc and _has_unread_name(doc):
+            self.on_events_unread = True  # An unreadable top-level key could be `on`.
         jobs = doc.get("jobs")
         if isinstance(jobs, UnresolvedText):
             self.jobs = {UNREAD_JOBS_ID: UnreadJob()}
@@ -912,13 +927,11 @@ def analyze(workflows, root_files, required, default_branch="main", partial=Fals
                                     f"could not parse ({wf.error}); not audited",
                                     "The built-in reader could not parse it (YAML anchors/aliases "
                                     "are unsupported). Check that GitHub accepts the file (an "
-                                    "invalid workflow never runs), then audit it by hand. Read the "
-                                    "`on:` block yourself: if a `pull_request` or `pull_request_target` "
-                                    "trigger carries a workflow-level `paths:`/`paths-ignore:` filter "
-                                    "and any job here is a required check, a PR that touches none of "
-                                    "the paths never gets that status and is blocked forever. Verify "
-                                    "both by hand, in the file and in the branch protection / ruleset "
-                                    "settings; this scan can rule out neither."))
+                                    "invalid workflow never runs), then audit it by hand. Check the "
+                                    "`on:` block for a workflow-level `paths:`/`paths-ignore:` filter "
+                                    "on `pull_request` or `pull_request_target`. Check the branch "
+                                    "protection / ruleset settings for required checks from this workflow. "
+                                    + SKIPPED_REQUIRED_CHECK))
             continue
         findings += _path_findings(wf, root_files, required, required_known)
         findings += _cache_findings(wf)
@@ -965,7 +978,7 @@ def _path_findings(wf, root_files, required, required_known):
     req_jobs, maybe_jobs = _required_jobs(wf, required)
     wf_filtered = [e for e in wf.pr_events
                    if wf.on[e].get("paths") is not None or wf.on[e].get("paths-ignore") is not None]
-    pr_unread = [e for e in wf.pr_events if e in wf.on_configs_unread]
+    pr_unread = [e for e in wf.pr_events if e in wf.on_configs_unread and e not in wf_filtered]
 
     # Required-check safety (critical): a workflow-level PR path filter skips
     # the whole workflow, which then never reports its required status.
@@ -974,8 +987,7 @@ def _path_findings(wf, root_files, required, required_known):
         out.append(finding(
             "required-check-workflow-paths", "critical", "required-check", wf,
             f"workflow-level `{wf_filtered[0]}` path filter on a workflow whose job(s) {names} "
-            "are REQUIRED status checks — a PR that touches none of the paths never gets that "
-            "status and is blocked forever",
+            "are REQUIRED status checks. " + SKIPPED_REQUIRED_CHECK,
             "Remove the workflow-level `paths:`/`paths-ignore:`. " + JOB_LEVEL_FILTER))
     elif wf_filtered and (maybe_jobs or not required_known):
         # Nothing proves a job here required, and nothing rules it out either:
@@ -993,9 +1005,8 @@ def _path_findings(wf, root_files, required, required_known):
                           "this workflow is a required check.")
         out.append(finding(
             "unverified-required-check-paths", "medium", "required-check", wf,
-            f"workflow-level `{wf_filtered[0]}` path filter, but {' and '.join(why)} — if any "
-            "job here is a required check, a PR that touches none of the "
-            "paths never gets that status and is blocked forever",
+            f"workflow-level `{wf_filtered[0]}` path filter, but {' and '.join(why)}. "
+            + SKIPPED_REQUIRED_CHECK,
             " ".join(verify) + " If one is, remove the workflow-level `paths:`/`paths-ignore:`. "
             + JOB_LEVEL_FILTER))
 
@@ -1005,16 +1016,14 @@ def _path_findings(wf, root_files, required, required_known):
             unknown.append("the configuration of " + " and ".join(f"`{e}`" for e in pr_unread))
         if req_jobs:
             names = ", ".join(f"`{job_display_name(j, wf.jobs[j])}`" for j in req_jobs)
-            stakes = (f"job(s) {names} here are REQUIRED status checks: if a filter is set, a PR "
-                      "that touches none of the paths never gets that status and is blocked forever")
+            stakes = f"job(s) {names} here are REQUIRED status checks."
         else:
-            stakes = ("if any job here is a required check behind such a filter, a PR that touches "
-                      "none of the paths never gets that status and is blocked forever")
+            stakes = "check if any job here is a required check."
         out.append(finding(
             "unverified-required-check-paths", "medium", "required-check", wf,
             f"{' and '.join(unknown)} could not be read (a YAML spelling the built-in reader "
             "cannot resolve, such as an anchor, alias or tag) — whether a workflow-level "
-            f"`paths:`/`paths-ignore:` filter is set here is unknown; {stakes}",
+            f"`paths:`/`paths-ignore:` filter is set here is unknown; {stakes} " + SKIPPED_REQUIRED_CHECK,
             "Read the `on:` block by hand: the built-in reader does not resolve YAML anchors, "
             "aliases or tags. Verify whether a workflow-level `paths:`/`paths-ignore:` filter is "
             "set, and in the branch protection / ruleset settings whether any job in this workflow "
@@ -1025,13 +1034,15 @@ def _path_findings(wf, root_files, required, required_known):
     # Change relevance: PR-triggered, no filter at any level.
     if wf.pr_events and not wf_filtered and not pr_unread \
             and not wf.uses_job_level_filter() and wf.jobs:
-        if req_jobs or maybe_jobs or not required_known:
+        if req_jobs or maybe_jobs or not required_known or wf.on_events_unread:
             if req_jobs:
                 why = "contains required check(s) " + ", ".join(f"`{j}`" for j in req_jobs)
             elif maybe_jobs:
                 why = "may contain a required check — " + _unresolved_names(wf, maybe_jobs)
-            else:
+            elif not required_known:
                 why = "required checks could not be (fully) read, so assume it may be required"
+            else:
+                why = "has unreadable event names, so verify its PR triggers first"
             rec = f"Workflow {why}: do NOT add workflow-level `paths:`. " + JOB_LEVEL_FILTER
         else:
             rec = ("No job here is a required check, so a workflow-level filter is safe. Add "
