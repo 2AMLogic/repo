@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements. Phase 6 retains control of the push.
+
 ## 0.29.49 (2026-12-22)
 
-- **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements. Phase 6 retains control of the push.
+- **`/repo:optimize-ci` counts a renamed file at both its previous and its current path before counting its runs as documentation-only (#1463).** `repo-optimize-ci.py report` kept only each changed-file record's `filename`, and the files endpoint gives a renamed file its origin only as `previous_filename`, so a PR that moved a root-level Python file into `docs/` was reported as `1/1 classified PR runs touched only documentation files` and its run's minutes were credited to `unfiltered-pr-workflow` as avoidable, the same as a rename wholly inside `docs/`. A changed-file record now contributes its `previous_filename` beside its `filename` when it carries one, a non-documentation path at either end settles the PR on the page where it is read (no later page is requested), and paging and the endpoint's 3000-file limit still count records, since one rename names two paths: 2900 documentation renames are still a complete list. A move from `docs/tool.py` to `tool.py` earns zero minutes. A rename between two documentation paths earns full credit. Four new tests in `test_optimize_ci.py` send rename records through the six-minute fixture; two fail against the unmodified helper, and two hold the record-counted limit and the followed page, which a destination-only reader already passed.
 
 ## 0.29.48 (2026-12-22)
 
