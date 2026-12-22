@@ -23,17 +23,28 @@ findings and waits for confirmation before deleting anything.
 
 ### 1. Inventory
 
-Gather current state:
+Run the name inventory in Bash. It prints a shell-quoted assignment for the
+default branch and one for each local branch. If the default cannot be read,
+stop before classifying branches.
 
 ```bash
-# Default branch. If this prints no name, stop before classifying branches.
-git symbolic-ref refs/remotes/origin/HEAD | sed -n 's|^refs/remotes/origin/||p'
+default_ref=$(git symbolic-ref refs/remotes/origin/HEAD) || exit 1
+case "$default_ref" in
+  refs/remotes/origin/?*) printf 'default=%q\n' "${default_ref#refs/remotes/origin/}" ;;
+  *) exit 1 ;;
+esac
 
-# Local branch names — read from the full ref and stripped as text. NOT
-# `%(refname:short)`: for a branch that a tag shares its name with that prints
-# `heads/<name>`, which resolves to nothing under refs/heads/.
-git for-each-ref --format='%(refname)' refs/heads/ | sed 's|^refs/heads/||'
+# Strip refs/heads/ by component count. %(refname:short) can yield
+# `heads/<name>` when a tag shares the branch's name.
+git for-each-ref --shell --format='branch=%(refname:lstrip=2)' refs/heads/
+```
 
+Start **each fresh Bash call** that uses a name with the corresponding
+assignment lines copied verbatim from this output. For example,
+`branch='release/$VERSION'` preserves the literal dollar sign. Use
+`"$branch"` and `"$default"` in the commands below.
+
+```bash
 # Count local branches
 git branch --list | wc -l
 
@@ -46,13 +57,19 @@ git worktree list --porcelain | grep '^branch ' | sed 's|branch refs/heads/||'
 
 ### 2. Categorize branches
 
+For PR lookups, read the repository owner once with
+`gh api 'repos/{owner}/{repo}' --jq .owner.login` and supply that login as
+`owner` in each shell making a head-name query. If the owner cannot be read,
+treat the forge as unavailable. Passing the head filter as a raw GET field
+lets `gh` URL-encode the literal branch name.
+
 For every local branch, classify it into one of these buckets:
 
 #### PROTECTED (never delete)
 - The default branch (`main`/`master`) and the currently checked-out branch
 - Any branch currently checked out by a worktree
 - Any branch with an **open** PR:
-  `gh api "repos/{owner}/{repo}/pulls?state=open&head={owner}:<branch>" --jq length`
+  `gh api "repos/{owner}/{repo}/pulls" -X GET -f state=open -f "head=${owner:?}:${branch:?}" --jq length`
 - Long-lived branches the repo's own docs (CLAUDE.md, CONTRIBUTING.md) name as
   release/project branches — if such a list exists, honor it
 
@@ -64,13 +81,13 @@ For every local branch, classify it into one of these buckets:
   count: the branch is not at the commit that PR landed, so the PR says nothing
   about what the branch holds today
 - Also safe: any branch fully merged into the default branch
-  (`git branch --merged "refs/heads/<default>"`). Reachability is **sufficient but not
+  (`git branch --merged "refs/heads/$default"`). Reachability is **sufficient but not
   necessary** — a squash-merged branch is never `--merged`, so its absence from
   that list means nothing. Step 5 decides.
 
 ```bash
-tip=$(git rev-parse --verify "refs/heads/<branch>")
-gh api "repos/{owner}/{repo}/pulls?state=all&head={owner}:<branch>" \
+tip=$(git rev-parse --verify "refs/heads/$branch") || exit 1
+gh api "repos/{owner}/{repo}/pulls" -X GET -f state=all -f "head=${owner:?}:${branch:?}" \
   --jq '[.[] | select(.merged_at != null and .head.sha == "'"$tip"'")] | length'
 ```
 
@@ -196,19 +213,19 @@ arms 1–3 would prove the *tag* carries nothing unique and clear a branch that
 has since gained a commit nothing else holds. Run this block once per candidate.
 
 ```bash
-branch_sha=$(git show-ref --verify --hash "refs/heads/<branch>") || {
-  echo "unverifiable: cannot resolve refs/heads/<branch>" >&2
+branch_sha=$(git show-ref --verify --hash "refs/heads/$branch") || {
+  echo "unverifiable: cannot resolve refs/heads/$branch" >&2
   exit 1
 }
-default_sha=$(git show-ref --verify --hash "refs/heads/<default>") || {
-  echo "unverifiable: cannot resolve refs/heads/<default>" >&2
+default_sha=$(git show-ref --verify --hash "refs/heads/$default") || {
+  echo "unverifiable: cannot resolve refs/heads/$default" >&2
   exit 1
 }
 printf '%s %s\n' "$branch_sha" "$default_sha"
 ```
 
-`<branch>` is the branch's own name — the part after `refs/heads/` in its full
-ref, as step 1 lists the names — and `<default>` the **local** default branch,
+`$branch` is the branch's own name — the part after `refs/heads/` in its full
+ref, as step 1 lists the names — and `$default` the **local** default branch,
 the name step 1 read from `origin/HEAD` resolved under `refs/heads/`.
 On success, stdout contains two full commit IDs on one line. In each subsequent
 call, replace `<branch-sha>` with the first printed ID and
@@ -258,7 +275,7 @@ named `origin/<default>` can otherwise conceal unique commits. A failed lookup
 is 5c.
 
 ```bash
-remote_sha=$(git show-ref --verify --hash "refs/remotes/origin/<default>") || exit 1
+remote_sha=$(git show-ref --verify --hash "refs/remotes/origin/$default") || exit 1
 git log --oneline "<branch-sha>" --not "<default-sha>" "$remote_sha"
 ```
 
@@ -325,11 +342,11 @@ containment question and supplies the number and merge date the report tag
 needs — do not put a separate count query in front of it:
 
 ```bash
-gh api "repos/{owner}/{repo}/pulls?state=all&head={owner}:<branch>" \
+gh api "repos/{owner}/{repo}/pulls" -X GET -f state=all -f "head=${owner:?}:${branch:?}" \
   --jq '[.[] | select(.merged_at != null and .head.sha == "<branch-sha>")] | "\(length) \(.[0].number // "") \((.[0].merged_at // "")[0:10])"'
 ```
 
-`gh` substitutes `{owner}` and `{repo}` from the current repository; `<branch>`
+`gh` substitutes `{owner}` and `{repo}` from the current repository; `$branch`
 is the branch name, a string the forge matches PR head refs against — no ref
 is resolved here, so this is one of the places the short name is kept.
 `<branch-sha>` is the full candidate ID printed before 5a. Substitute it
@@ -452,12 +469,11 @@ explicit, operator-chosen retry — named as a fallback that hides submodule
 state. Never apply it implicitly.
 
 Then delete the branches that passed the loss check. For each SAFE record,
-substitute its original `<branch-sha>`, its branch name as one shell-quoted
-word, and the `<delete-flag>` for its tag (`-d` for `no unique commits`,
+copy its step 1 branch assignment, then substitute its original
+`<branch-sha>` and the `<delete-flag>` for its tag (`-d` for `no unique commits`,
 `-D` for a `landed` tag). Run the entire block in one call after confirmation.
 
 ```bash
-branch=<branch>
 if ! current_tip=$(git show-ref --verify --hash "refs/heads/$branch") ||
    [ "$current_tip" != "<branch-sha>" ]; then
   echo "KEEP $branch: unverifiable: branch tip changed or could not be read" >&2
@@ -490,7 +506,7 @@ potential data loss, and what remains.
 End with:
 ```
 To delete safe branches, run: /repo:branches --prune
-To investigate unknown branches: git log --oneline -5 <branch>
+To investigate an unknown branch, use its inventory assignment and run: git log --oneline -5 "refs/heads/$branch"
 ```
 
 ## Safety Rules

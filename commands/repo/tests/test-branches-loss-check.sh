@@ -516,18 +516,8 @@ doc_block_after() {  # <anchor>
     ' "$BRANCHES_MD"
 }
 
-# doc_command <literal line> -> that line out of branches.md, empty when absent.
-doc_command() { grep -F -x -- "$1" "$BRANCHES_MD" | head -n 1; }
-
-# place_refs <text> <branch> <default> -> the text with the doc's placeholders
-# for the two branch names filled in.
-place_refs() {  # <text> <branch> <default>
-    local t="${1//<branch>/$2}"
-    printf '%s\n' "${t//<default>/$3}"
-}
-
 # run_published <repo> <text>: the text in a fresh bash, as an agent pasting
-# the block would run it — no variable or function from this suite reaches it.
+# the block would run it, with names supplied as data by the caller.
 run_published() (  # <repo> <text>
     cd "$1" || exit 1
     BASH_ENV=/dev/null bash -c 'source /dev/stdin' <<< "$2"
@@ -536,16 +526,16 @@ run_published() (  # <repo> <text>
 # The resolver and each probe run in separate shells. Only the resolver's
 # stdout (candidate ID, default ID) is available to fill the next command.
 doc_resolve() {  # <repo> <branch> <default>
-    run_published "$1" "$(place_refs "$(doc_block_after '**Resolve both refs')" "$2" "$3")"
+    branch="$2" default="$3" run_published "$1" "$(doc_block_after '**Resolve both refs')"
 }
 
 doc_probe() {  # <repo> <branch> <IDs from resolver> <published block>
     local candidate_id default_id block
     read -r candidate_id default_id <<< "$3"
-    block="$(place_refs "$4" "$2" "$DEFAULT")"
-    block=${block//<branch-sha>/$candidate_id}
+    block=${4//<branch-sha>/$candidate_id}
     block=${block//<default-sha>/$default_id}
-    PATH="$SCRATCH/doc-bin:$PATH" run_published "$1" "$block"
+    branch="$2" default="$DEFAULT" owner=fixture PATH="$SCRATCH/doc-bin:$PATH" \
+        run_published "$1" "$block"
 }
 
 # Record which endpoint the published command reaches. For the landed review
@@ -553,10 +543,17 @@ doc_probe() {  # <repo> <branch> <IDs from resolver> <published block>
 mkdir -p "$SCRATCH/doc-bin"
 cat > "$SCRATCH/doc-bin/gh" <<'SH'
 #!/usr/bin/env bash
-if [[ -z "${REVIEW_TIP:-}" ]]; then
+if [[ "$2" == 'repos/{owner}/{repo}/pulls' ]]; then
+    [[ $# == 10 && "$3" == -X && "$4" == GET && "$5" == -f && "$7" == -f && "$9" == --jq ]] || exit 1
+    if [[ -z "${REVIEW_TIP:-}" ]]; then
+        printf '%s %s\n' "$6" "$8"
+    elif [[ "$6" == state=all && "$8" == head=fixture:pr-6214-review ]]; then
+        echo 0
+    else
+        exit 1
+    fi
+elif [[ -z "${REVIEW_TIP:-}" ]]; then
     printf '%s %s\n' "$1" "$2"
-elif [[ "$2" == 'repos/{owner}/{repo}/pulls?state=all&head={owner}:pr-6214-review' ]]; then
-    echo 0
 elif [[ "$2" == "repos/{owner}/{repo}/commits/$REVIEW_TIP/pulls" ]]; then
     echo '1 6214 fix/w-improvement 2026-08-19'
 else
@@ -566,11 +563,10 @@ SH
 chmod +x "$SCRATCH/doc-bin/gh"
 
 doc_prune() {  # <repo> <branch> <IDs used for the verdict> <-d|-D>
-    local block branch_word
+    local block
     block="$(doc_block_after 'Then delete the branches')" || return 1
     [[ -n "$block" ]] || return 1
-    printf -v branch_word '%q' "$2"
-    doc_probe "$1" "$branch_word" "$3" "${block//<delete-flag>/$4}"
+    doc_probe "$1" "$2" "$3" "${block//<delete-flag>/$4}"
 }
 
 assert_stale_prune_keeps() {  # <repo> <branch> <IDs used for the verdict> <-d|-D> <label>
@@ -1059,7 +1055,7 @@ echo "-- the documented same-name filter, run over a REST-shaped answer (repo#14
 # The stubs above stand in for the forge AND for the jq that filters its answer,
 # so they cannot show that the jq branches.md publishes does what they do. This
 # block takes the `--jq` programs straight out of branches.md — every one that
-# follows a same-name `pulls?state=all&head=` read: step 2's inventory count,
+# follows a same-name `state=all` pulls query: step 2's inventory count,
 # then arm 4's verdict line — and runs them over the list the REST endpoint
 # returns for the fixture above.
 SAME_NAME_JQS=()
@@ -1067,8 +1063,8 @@ while IFS= read -r line; do
     SAME_NAME_JQS+=("$line")
 done < <(awk -v q="'" '
     # index(), not a regex: the read is matched as a fixed string, so no awk
-    # dialect has to agree on how ?, { and } are escaped.
-    index($0, "pulls?state=all&head={owner}:<branch>") && /\\$/ { want = 1; next }
+    # dialect has to agree on how the endpoint placeholders are escaped.
+    index($0, "repos/{owner}/{repo}/pulls") && index($0, "-f state=all") && /\\$/ { want = 1; next }
     want && /^[ \t]*--jq / {
         sub("^[ \t]*--jq[ \t]*" q, ""); sub(q "[ \t]*$", "")
         print; want = 0; next
@@ -1371,35 +1367,30 @@ CONTROL_IDS="$(doc_resolve "$REPO" control main)"
 assert_matches "documented arm 3 still clears the landed control" \
     "$(doc_probe "$REPO" control "$CONTROL_IDS" "$ARM_3")" '^-[[:space:]][[:xdigit:]]+$'
 assert_eq "documented arm 4 filters on the branch's own name" \
-    "api repos/{owner}/{repo}/pulls?state=all&head={owner}:topic" \
+    "state=all head=fixture:topic" \
     "$(doc_probe "$REPO" topic "$TOPIC_IDS" "$ARM_4")"
 assert_eq "documented arm 4b asks about the resolved branch tip, not the same-named tag" \
     "api repos/{owner}/{repo}/commits/$TOPIC_TIP/pulls" \
     "$(doc_probe "$REPO" topic "$TOPIC_IDS" "$ARM_4B")"
 
-# The inventory names: from the full ref, with the prefix stripped as text.
-NAME_LINE="$(doc_command "git for-each-ref --format='%(refname)' refs/heads/ | sed 's|^refs/heads/||'")"
-if [[ -n "$NAME_LINE" ]]; then
-    assert_eq "documented: the inventory names a branch a tag shadows by its own name" \
-        "control main main-holds-it topic" "$(run_published "$REPO" "$NAME_LINE" | paste -sd ' ' -)"
-else
-    no "documented: the inventory names a branch a tag shadows by its own name" \
-       "branches.md no longer lists local branch names from the full ref"
-fi
+# Run the published name inventory, including its shell quoting.
+INVENTORY="$(doc_block_after '### 1. Inventory')"
+git -C "$REPO" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main || exit 1
+assert_eq "inventory gives exact assignments even for branches that share a tag name" \
+    "$(printf '%s\n' default=main "branch='control'" "branch='main'" "branch='main-holds-it'" "branch='topic'")" \
+    "$(run_published "$REPO" "$INVENTORY")"
 assert_contains "the shortened inventory would name the shadowed branch heads/<name>" \
     "$(run_published "$REPO" "git for-each-ref --format='%(refname:short)' refs/heads/" | paste -sd ' ' -)" \
     "heads/topic"
 
 # In both collisions, the short name origin/main points at topic's unique
 # commit. Only the real remote-tracking ref belongs in the explicit exclusion.
-DEFAULT_LINE="$(doc_block_after '### 1. Inventory' | awk '/^git symbolic-ref / { print; exit }')"
 EXPLICIT_5A="$(doc_block_after 'If only the origin default')"
-git -C "$REPO" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main || exit 1
 for namespace in heads tags; do
     shadow="refs/$namespace/origin/main"
     git -C "$REPO" update-ref "$shadow" "$TOPIC_TIP" || exit 1
     assert_eq "inventory identifies main with a shadow in $namespace" \
-        main "$(run_published "$REPO" "$DEFAULT_LINE")"
+        default=main "$(run_published "$REPO" "$INVENTORY" | sed -n '1p')"
     assert_contains "explicit 5a finds the unique commit with a shadow in $namespace" \
         "$(doc_probe "$REPO" topic "$TOPIC_IDS" "$EXPLICIT_5A")" "T2: unique work"
     git -C "$REPO" update-ref -d "$shadow" "$TOPIC_TIP" || exit 1
@@ -1418,7 +1409,46 @@ fi
 # Step 2 also uses the inventory default to report branches already merged.
 MERGED_CMD="$(sed -n 's/.*(`\(git branch --merged [^`]*\)`).*/\1/p' "$BRANCHES_MD")"
 assert_contains "the merged-branch inventory uses local main with a same-named tag" \
-    "$(run_published "$REPO" "$(place_refs "$MERGED_CMD" topic main)")" "main-holds-it"
+    "$(default=main run_published "$REPO" "$MERGED_CMD")" "main-holds-it"
+
+# Literal names and their expanded spellings point at opposite commits.
+# Copy the actual inventory assignments into a fresh shell as the command directs.
+literal_branch='feature/$VERSION&more'
+literal_default='release/$VERSION'
+git -C "$REPO" branch "$literal_branch" "$TOPIC_TIP" || exit 1
+git -C "$REPO" branch 'feature/v1&more' "$MAIN_TIP" || exit 1
+git -C "$REPO" branch "$literal_default" "$MAIN_TIP" || exit 1
+git -C "$REPO" branch release/v1 "$TOPIC_TIP" || exit 1
+git -C "$REPO" update-ref "refs/remotes/origin/$literal_default" "$MAIN_TIP" || exit 1
+git -C "$REPO" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$literal_default" || exit 1
+inventory=$(run_published "$REPO" "$INVENTORY")
+assignments=$(printf '%s\n' "$inventory" | grep -Fx -e "$(printf 'default=%q' "$literal_default")" \
+    -e "branch='$literal_branch'")
+literal_ids=$(VERSION=v1 run_published "$REPO" "$assignments
+$(doc_block_after '**Resolve both refs')")
+assert_eq "the inventoried literal candidate and default resolve to their own commit IDs" \
+    "$TOPIC_TIP $MAIN_TIP" "$literal_ids"
+assert_contains "5a lists the literal candidate's unique commit" \
+    "$(doc_probe "$REPO" "$literal_branch" "$literal_ids" "$FIVE_A")" "T2: unique work"
+
+# The short spelling of the remote default would now hide the unique commit.
+git -C "$REPO" update-ref refs/remotes/origin/release/v1 "$TOPIC_TIP" || exit 1
+assert_contains "explicit 5a excludes the literal remote default" \
+    "$(DEFAULT="$literal_default" VERSION=v1 doc_probe "$REPO" "$literal_branch" "$literal_ids" "$EXPLICIT_5A")" \
+    "T2: unique work"
+assert_contains "the merged inventory reads the literal local default" \
+    "$(VERSION=v1 run_published "$REPO" "$assignments
+$MERGED_CMD")" "main-holds-it"
+
+OPEN_QUERY=$(sed -n 's/^  `\(gh api .* -f state=open .*\)`$/\1/p' "$BRANCHES_MD")
+assert_eq "the open PR check sends the literal name as one query field" \
+    "state=open head=fixture:$literal_branch" \
+    "$(VERSION=v1 doc_probe "$REPO" "$literal_branch" "$literal_ids" "$OPEN_QUERY")"
+for query in "$(doc_block_after '#### MERGED PR BRANCHES')" "$ARM_4"; do
+    assert_eq "the merged PR check sends the literal name as one query field" \
+        "state=all head=fixture:$literal_branch" \
+        "$(VERSION=v1 doc_probe "$REPO" "$literal_branch" "$literal_ids" "$query")"
+done
 
 REPO="$MAIN_REPO"
 PR_MERGED_HEAD="$MAIN_PR_MERGED_HEAD"
@@ -1581,7 +1611,7 @@ assert_contains "branches.md documents a content-containment check" \
 # `state=merged`, so dropping the client-side filter would silently count
 # closed-but-unmerged PRs as landed and clear a branch that never merged.
 assert_contains "branches.md documents the merged-PR fallback over REST" \
-    "$MD" 'state=all&head={owner}:<branch>'
+    "$MD" '-f state=all -f "head=${owner:?}:${branch:?}"'
 assert_contains "branches.md filters merged-ness client-side" \
     "$MD" 'select(.merged_at != null)'
 assert_contains "branches.md explains why state=merged is unavailable" \
@@ -1605,7 +1635,7 @@ assert_contains "branches.md documents the patch-id (git cherry) arm" \
 assert_contains "branches.md documents the patch-id limit for multi-commit squashes" \
     "$MD" 'matches none of them individually'
 assert_contains "branches.md gives the REST form for new forge calls" \
-    "$MD" 'gh api "repos/{owner}/{repo}/pulls?state=all&head={owner}:<branch>"'
+    "$MD" 'gh api "repos/{owner}/{repo}/pulls" -X GET -f state=all -f "head=${owner:?}:${branch:?}"'
 assert_contains "branches.md warns that -d is not the classifier" \
     "$MD" '`git branch -d` is not the classifier'
 assert_contains "branches.md warns that -D is not the fix for a -d refusal" \
@@ -1638,7 +1668,7 @@ assert_contains "branches.md's arm 4b failure classifies 5c, not SAFE" \
 # condition is there.
 FLAT_MD="$(flatten "$BRANCHES_MD")"
 assert_contains "branches.md's inventory resolves the tip from the branch ref a prune deletes" \
-    "$MD" 'tip=$(git rev-parse --verify "refs/heads/<branch>")'
+    "$MD" 'tip=$(git rev-parse --verify "refs/heads/$branch")'
 assert_not_contains "branches.md no longer resolves the tip from a bare, ambiguous name" \
     "$MD" 'tip=$(git rev-parse <branch>)'
 assert_contains "branches.md's inventory counts a merged PR only at the current tip" \
@@ -1659,9 +1689,9 @@ assert_contains "branches.md says an unpushed tip fails the commit lookup and is
 # resolution and the commands are RUN against a fixture that carries the tags
 # (the same-named tag block above); these pin the text around them.
 assert_contains "branches.md resolves the candidate from its full ref before 5a" \
-    "$MD" 'branch_sha=$(git show-ref --verify --hash "refs/heads/<branch>")'
+    "$MD" 'branch_sha=$(git show-ref --verify --hash "refs/heads/$branch")'
 assert_contains "branches.md resolves the local default from its full ref before 5a" \
-    "$MD" 'default_sha=$(git show-ref --verify --hash "refs/heads/<default>")'
+    "$MD" 'default_sha=$(git show-ref --verify --hash "refs/heads/$default")'
 assert_contains "branches.md compares merge-tree's result with the resolved default's tree" \
     "$MD" 'git rev-parse "<default-sha>^{tree}"'
 assert_contains "branches.md runs the exact-tree diff on the resolved IDs" \
@@ -1679,7 +1709,7 @@ assert_contains "branches.md sends an unresolved ref to 5c with its own reason" 
 assert_contains "branches.md says a tag is no stand-in for a missing branch" \
     "$MD" 'An identically named tag is not a stand-in'
 assert_contains "branches.md lists branch names from the full ref, not the shortened form" \
-    "$MD" "git for-each-ref --format='%(refname)' refs/heads/ | sed 's|^refs/heads/||'"
+    "$MD" "git for-each-ref --shell --format='branch=%(refname:lstrip=2)' refs/heads/"
 assert_contains "branches.md says why the shortened name is not used" \
     "$MD" '`heads/<name>`'
 
@@ -1698,7 +1728,7 @@ assert_contains "branches.md reaches issues over REST" \
 assert_contains "branches.md flags REST's lowercase issue state" \
     "$MD" 'lowercase'
 assert_contains "branches.md reaches open PRs over REST" \
-    "$MD" 'gh api "repos/{owner}/{repo}/pulls?state=open&head={owner}:<branch>"'
+    "$MD" 'gh api "repos/{owner}/{repo}/pulls" -X GET -f state=open -f "head=${owner:?}:${branch:?}"'
 
 # The tag vocabulary this suite emits must be published in branches.md, or the
 # report and the check have drifted apart.
