@@ -20,38 +20,9 @@ Guide a careful, interactive release. Every phase requires confirmation — **do
 
 ## Phase 0 — Load project release policy
 
-Load `.repo/release-policy.md` if present and validate all `## seam: <name>` headers and `## version-source` data (`read:` + `bump:`). Full seam table and migration notes: `release-reference.md`.
+Load `.repo/release-policy.md` if present and validate all `## seam: <name>` headers and `## version-source` data (`read:` + `bump:`).
 
-```bash
-POLICY_FILE=".repo/release-policy.md"
-KNOWN_SEAMS="pre-flight pre-changelog-style pre-apply pre-push post-push pre-github-release post-summary"
-AUGMENT_ONLY="post-push post-summary"
-if [ ! -f "$POLICY_FILE" ]; then
-  echo "(no $POLICY_FILE — running with built-in phases only)"
-else
-  echo "Project release policy: $POLICY_FILE"
-  grep -E '^##[[:space:]]+seam:[[:space:]]*' "$POLICY_FILE" | while IFS= read -r header; do
-    name="$(printf '%s' "$header" | sed -E 's/^##[[:space:]]+seam:[[:space:]]*//; s/[[:space:]]*\(replace\)[[:space:]]*$//; s/[[:space:]]+$//')"
-    mode="augment"; printf '%s' "$header" | grep -Eq '\(replace\)[[:space:]]*$' && mode="replace"
-    case " $KNOWN_SEAMS " in
-      *" $name "*) case " $AUGMENT_ONLY " in
-        *" $name "*) [ "$mode" = replace ] && echo "  WARNING: seam '$name' is augment-only — '(replace)' ignored" || echo "  bound: $name (augment)" ;;
-        *) echo "  bound: $name ($mode)" ;;
-      esac ;;
-      *) echo "  WARNING: unknown seam '$name' — will NOT run" ;;
-    esac
-  done
-fi
-
-VS_READ="" ; VS_BUMP=""
-if [ -f "$POLICY_FILE" ] && grep -Eq '^##[[:space:]]+version-source[[:space:]]*$' "$POLICY_FILE"; then
-  VS_BODY="$(awk '/^##[[:space:]]+version-source[[:space:]]*$/{f=1;next} /^##[[:space:]]/{f=0} f' "$POLICY_FILE")"
-  VS_READ="$(printf '%s\n' "$VS_BODY" | sed -nE 's/^-[[:space:]]*read:[[:space:]]*`(.*)`[[:space:]]*$/\1/p' | head -1)"
-  VS_BUMP="$(printf '%s\n' "$VS_BODY" | sed -nE 's/^-[[:space:]]*bump:[[:space:]]*`(.*)`[[:space:]]*$/\1/p' | head -1)"
-  if [ -n "$VS_READ" ] && [ -n "$VS_BUMP" ]; then echo "version-source declared (VERSION_TOOL='declared-policy')"
-  else echo "  WARNING: '## version-source' incomplete/unparsed — expected '- read: \`…\`' and '- bump: \`…\`'"; fi
-fi
-```
+**Read before running this step:** “Phase 0 policy validation” in `.claude/skills/repo/references/release-reference.md` (or `.agents/skills/repo/references/release-reference.md`). Run the policy validation block to list the bound seams and set `VS_READ` and `VS_BUMP` for later phases.
 
 If any `WARNING:` prints, stop and ask **[c]** continue or **[a]** abort before Phase 1.
 
@@ -119,24 +90,9 @@ On any `MISSING:`, offer **[b]** backfill separately, **[c]** continue, or **[a]
 
 ## Phase 2 — Detect the version tool
 
-First match wins (`declared-policy` outranks all heuristics; `poetry` stays ahead of `pyproject`; `pyproject` is scoped to `[project]`):
+First match wins (`declared-policy` outranks all heuristics; `poetry` stays ahead of `pyproject`; `pyproject` is scoped to `[project]`).
 
-```bash
-VERSION_TOOL="" ; WHY=""
-if [ -n "$VS_READ" ] && [ -n "$VS_BUMP" ]; then VERSION_TOOL="declared-policy"; WHY=".repo/release-policy.md"
-elif [ -x ./scripts/version.sh ]; then VERSION_TOOL="version.sh"; WHY="./scripts/version.sh"
-elif command -v cargo-release >/dev/null 2>&1 && [ -f Cargo.toml ]; then VERSION_TOOL="cargo-release"; WHY="cargo-release"
-elif command -v cargo-set-version >/dev/null 2>&1 && [ -f Cargo.toml ]; then VERSION_TOOL="cargo-set-version"; WHY="cargo-edit"
-elif [ -f Cargo.toml ] && grep -q '^\[workspace\.package\]' Cargo.toml; then VERSION_TOOL="cargo-workspace"; WHY="Cargo workspace"
-elif command -v bumpversion >/dev/null 2>&1 && { [ -f .bumpversion.cfg ] || [ -f setup.cfg ]; }; then VERSION_TOOL="bumpversion"; WHY="bumpversion"
-elif command -v bump2version >/dev/null 2>&1 && [ -f .bumpversion.cfg ]; then VERSION_TOOL="bump2version"; WHY="bump2version"
-elif command -v poetry >/dev/null 2>&1 && [ -f pyproject.toml ] && grep -q '\[tool.poetry\]' pyproject.toml; then VERSION_TOOL="poetry"; WHY="poetry"
-elif [ -f pyproject.toml ] && grep -qE '^\[project\]' pyproject.toml && \
-     awk '/^\[project\]/{f=1;next} /^\[/{f=0} f' pyproject.toml | grep -qE '^version[[:space:]]*='; then VERSION_TOOL="pyproject"; WHY="PEP 621"
-elif command -v npm >/dev/null 2>&1 && [ -f package.json ] && grep -q '"version"' package.json; then VERSION_TOOL="npm"; WHY="npm"
-elif [ -f VERSION ]; then VERSION_TOOL="version-file"; WHY="VERSION file"; fi
-echo "${VERSION_TOOL:-<none>} — ${WHY:-no tool detected}"
-```
+**Read before running this step:** “Phase 2 version-tool detection” in `.claude/skills/repo/references/release-reference.md` (or `.agents/skills/repo/references/release-reference.md`). Run the detection block with Phase 0's `VS_READ` and `VS_BUMP` to set `VERSION_TOOL` and `WHY`.
 
 - Surface the tool (warn if `declared-policy` coexists with executable `scripts/version.sh`). If none detected, offer **[m]** manual (and offer to save `## version-source` in `.repo/release-policy.md`) or **[a]** abort.
 - The built-in `cargo-workspace` bump uses the first `python3` on `PATH` with `tomllib` (Python 3.11+) or `tomli` to verify the workspace package version before updating the lockfile.
