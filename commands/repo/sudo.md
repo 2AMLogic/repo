@@ -286,6 +286,7 @@ printf 'canonical: %s (%s)\nlegacy:    %s (%s)\n' "$DROPIN" "$CANON" "$LEGACY_DR
 case "$CANON:$LEGACY" in
     *unknown*|*unreadable*) echo "refusing to plan changes without a readable inspection" >&2; exit 1 ;;
 esac
+repo_sudo_recovery_preview
 
 if [ "$MODE" = install ]; then
     case "$CANON" in
@@ -339,8 +340,9 @@ printf 'Confirmation token: %s:%s:%s:%s:%s\n' "$MODE" "$LOGIN_HEX" "$SCOPE" "$CA
 ### 5. Confirm the preview
 
 Show the exact contents and paths from the preview and get an explicit **yes**
-for the writes and deletions. The token binds the login, scope and both file
-states to that preview. Keep it from the confirmed preview. If a file changes
+for the writes and deletions. A recovery preview applies only to the reported
+stage. The normal token binds the login, scope and both file states to that
+preview. Keep it from the confirmed preview. If a file changes
 or becomes unreadable before application, get a fresh preview and confirmation.
 A same-scope grant at either path is a no-op when it is included and effective
 and there is no legacy cleanup to confirm.
@@ -389,21 +391,24 @@ reports the policy that remains.
 > `/repo:sudo` changes nothing more while that directory exists.
 > The operator should restore the reported backup or remove the newly
 > created file by its literal path, validate with `sudo visudo -c` in
-> the host session, then remove the reported directory of saved copies by
-> its literal path. The next transaction can start after that.
+> the host session, then remove the reported directory. Recovery uses the original
+> login and confirmed file states even when a different user runs the command.
+> An unverifiable record requires manual inspection. Keep its backups.
 >
 > A stop that runs no cleanup — a killed process, a power loss — leaves the
 > lock as well. The lock records the process that took it. The next
 > transaction changes nothing and says which case it met: a holder that is
 > still running is named and left alone; any other lock is reported as
-> abandoned, with each saved copy to restore and the lock directory to remove
-> last, by its literal path. Remove a lock only on that report.
+> abandoned. Follow the recovery report and remove the lock last. A verified
+> change with unfinished staging cleanup stays in effect. Confirm the cleanup
+> preview to finish deleting staging files, then preview any new change.
 >
 > Keep the staging path unpredictable. A predictable file in a writable
 > directory could be swapped between validation and installation.
 
 ### 7. Verify and report
 
+If the confirmed action was staging cleanup, report its result and stop.
 For an install, report
 the path written, the scope (ALL vs. the scoped list, with the exact command
 list for the scoped case), that `visudo -c` lists the file and that the

@@ -224,7 +224,11 @@ repo_sudo_identity() {
 }
 
 repo_sudo_resolve() {   # sets USER_NAME, LOGIN_HEX, DROPIN (canonical), LEGACY_DROPIN
-    USER_NAME="$(id -un)"
+    USER_NAME="$(id -un)" && repo_sudo_paths
+}
+
+repo_sudo_paths() {     # derive both managed paths from the original login
+    case "$USER_NAME" in ''|*/*|*[[:cntrl:]]*) return 1 ;; esac
     LOGIN_HEX="$(printf %s "$USER_NAME" | od -An -v -tx1 | tr -d '[:space:]')"
     DROPIN="${REPO_SUDO_DIR}/repo-sudo-${LOGIN_HEX}"
     LEGACY_DROPIN="${REPO_SUDO_DIR}/${USER_NAME}-nopasswd"
@@ -273,9 +277,32 @@ repo_sudo_path() {   # <canonical|legacy>: print that path
 repo_sudo_definitions() {
     declare -p REPO_SUDO_HEADER REPO_SUDO_LEGACY_HEADERS REPO_SUDO_DIR REPO_SUDO_NOTHING \
         REPO_SUDO_SCOPED REPO_SUDO_AWK USER_NAME LOGIN_HEX DROPIN LEGACY_DROPIN
-    declare -f repo_sudo_path repo_sudo_grant repo_sudo_body repo_sudo_classify_path \
+    declare -f repo_sudo_paths repo_sudo_pending repo_sudo_path repo_sudo_grant repo_sudo_body repo_sudo_classify_path \
         repo_sudo_classify repo_sudo_same_file repo_sudo_chain repo_sudo_identity \
         repo_sudo_effect repo_sudo_effect_report
+}
+
+# Print the first host-wide stage, or the lock if it is the only entry.
+repo_sudo_pending() {
+    local entry
+    [ -r "$REPO_SUDO_DIR" ] && [ -x "$REPO_SUDO_DIR" ] || return 1
+    for entry in "$REPO_SUDO_DIR"/.repo-sudo.txn.???????? "$REPO_SUDO_DIR"/.repo-sudo.cleanup.???????? "$REPO_SUDO_DIR/.repo-sudo.lock"; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then echo "$entry"; break; fi
+    done
+    return 0
+}
+
+repo_sudo_recovery_preview() {
+    local pending
+    pending="$("${SUDO[@]}" -- /bin/bash -p -c "$(repo_sudo_definitions)
+repo_sudo_pending")" || { echo "cannot inspect transaction stages" >&2; exit 1; }
+    [ -n "$pending" ] || return 0
+    echo "Unfinished transaction at $pending. Check its recovery state. Leave policy in place."
+    case "$pending" in
+        "$REPO_SUDO_DIR"/.repo-sudo.cleanup.*) echo "Finish deleting disposable staging files in $pending." ;;
+    esac
+    echo "Confirmation token: recover:$LOGIN_HEX:$pending"
+    exit 0
 }
 
 repo_sudo_classify_path() {
@@ -448,57 +475,131 @@ backup_file() {
     return 1
 }
 
-restore_file() {
-    local path="${1}" backup="${2}"
-    if [ -f "$backup" ]; then mv -f "$backup" "$path"
-    else delete_file "$path"
-    fi
+# The record is data. Bind the exact login to the hex in its confirmed preview,
+# and derive both destinations inside the configured directory. Function locals
+# also bind the file classifiers to that login for the duration of the report.
+recovery_steps() {
+    local saved="${1}" USER_NAME LOGIN_HEX DROPIN LEGACY_DROPIN mode hex scope canon legacy
+    local kind before after current path backup
+    [ -d "$saved" ] && [ ! -L "$saved" ] &&
+        [ -f "$saved/record" ] && [ ! -L "$saved/record" ] || return 1
+    { IFS= read -r USER_NAME && IFS=: read -r mode hex scope canon legacy; } < "$saved/record" || return 1
+    repo_sudo_paths && [ "$hex" = "$LOGIN_HEX" ] &&
+        cmp -s "$saved/record" <(printf '%s\n' "$USER_NAME" "$mode:$hex:$scope:$canon:$legacy") || return 1
+    case "$mode:$scope" in install:all|install:scoped|remove:all|remove:scoped) ;; *) return 1 ;; esac
+    for kind in canonical legacy; do
+        if [ "$kind" = canonical ]; then before="$canon"; else before="$legacy"; fi
+        case "$before" in
+            absent|owned-all|owned-scoped|foreign|symlink|not-regular) ;;
+            owned-all-h[123]|owned-scoped-h[123]) [ "$kind" = legacy ] || return 1 ;;
+            *) return 1 ;;
+        esac
+        backup="$saved/$kind"
+        if [ -e "$backup" ] || [ -L "$backup" ]; then
+            [[ "$before" == owned-* ]] && [ -f "$backup" ] && [ ! -L "$backup" ] &&
+                cmp -s "$backup" <(repo_sudo_body "$kind" "${before#owned-}") || return 1
+        fi
+        if [ "$kind:$mode" = canonical:install ]; then
+            case "$before" in absent|owned-*) ;; *) return 1 ;; esac
+            after="owned-$scope"
+        elif [ "${before#owned-}" != "$before" ]; then after=absent
+        else continue
+        fi
+        current="$(repo_sudo_classify_path "$kind")"
+        [ "$current" != "$before" ] || continue   # untouched or already restored
+        [ "$current" = "$after" ] || return 1
+        path="$(repo_sudo_path "$kind")"
+        if [ "$before" = absent ]; then
+            printf '  remove %s (this run created it)\n' "$path"
+        else
+            [ -f "$backup" ] || return 1
+            printf '  restore %s to %s (cp -p keeps its mode and owner)\n' "$backup" "$path"
+        fi
+    done
+    return 0
 }
 
-# unrestored <path> <backup>: note a path the rollback could not put back,
-# and the step that does it by hand
-unrestored() {
-    bad="$bad ${1}"
-    if [ -f "${2}" ]; then steps="$steps
-  restore ${2} to ${1} (cp -p keeps its mode and owner)"
-    else steps="$steps
-  remove ${1} (this run created it)"
+report_recovery() {
+    local saved="${1}" steps
+    echo "an earlier transaction did not finish and its saved files are still in $saved. As root:" >&2
+    if ! steps="$(recovery_steps "$saved")"; then
+        echo "  Cannot verify the recovery record, backups or destinations. Preserve $saved and inspect the original policy manually." >&2
+        return 1
+    fi
+    [ -z "$steps" ] || printf '%s\n' "$steps" >&2
+    echo "  run visudo -c and fix what it reports" >&2
+    echo "  remove $saved — /repo:sudo changes nothing more while it exists" >&2
+}
+
+restore_file() {
+    local kind="${1}" before="${2}" path
+    path="$(repo_sudo_path "$kind")"
+    if [ "$before" = absent ]; then delete_file "$path"
+    else
+        [ -f "$STAGE/$kind" ] && [ ! -L "$STAGE/$kind" ] &&
+            mv -f "$STAGE/$kind" "$path"
     fi
 }
 
 rollback() {
-    local bad="" steps=""
+    local bad=""
+    trap '' HUP INT TERM
     if [ "$CHANGED_LEGACY" = yes ]; then
-        restore_file "$LEGACY_DROPIN" "$STAGE/legacy" || unrestored "$LEGACY_DROPIN" "$STAGE/legacy"
+        restore_file legacy "$LEGACY" || bad="$bad $LEGACY_DROPIN"
     fi
     if [ "$CHANGED_CANON" = yes ]; then
-        restore_file "$DROPIN" "$STAGE/canonical" || unrestored "$DROPIN" "$STAGE/canonical"
+        restore_file canonical "$CANON" || bad="$bad $DROPIN"
     fi
-    CHANGED_LEGACY=no
-    CHANGED_CANON=no
+    CHANGED_LEGACY=no CHANGED_CANON=no
     if ! LC_ALL=C visudo -c; then bad="$bad (sudoers chain)"; fi
     if [ -n "$bad" ]; then
         PRESERVE_STAGE=yes
         printf 'ROLLBACK FAILED (%s):%s; saved files are in %s\n' "${1}" "$bad" "$STAGE" >&2
-        printf 'To recover, as root:%s\n  run visudo -c and fix what it reports\n  remove %s — /repo:sudo changes nothing more while it exists\n' "$steps" "$STAGE" >&2
+        report_recovery "$STAGE"
     else
         printf 'verification failed (%s) — previous policy restored\n' "${1}" >&2
     fi
     return 1
 }
 
-# The saved files of a failed rollback stay; the lock does not. The stage is
-# a sibling of the lock, so every exit this shell handles releases the lock
-# it took. Only a stop that runs no trap — a kill, a power loss — leaves one.
+# Renaming the directory commits the verified policy. Even if every file but
+# one is deleted, the surviving directory name still means cleanup only.
+retire_stage() {
+    local retired="$REPO_SUDO_DIR/.repo-sudo.cleanup.${STAGE##*.}"
+    # Finish the commit and EXIT cleanup together. A hard stop still leaves
+    # the directory under exactly one of its two names.
+    trap '' HUP INT TERM
+    [ ! -e "$retired" ] && [ ! -L "$retired" ] && mv -f "$STAGE" "$retired" || return 1
+    STAGE="$retired"
+}
+
+discard_stage() {
+    local stage="${1}" file
+    [ -d "$stage" ] && [ ! -L "$stage" ] || return 1
+    for file in candidate canonical legacy record; do
+        delete_file "$stage/$file" || return 1
+    done
+    rmdir "$stage"
+}
+
 cleanup() {
+    local rc="${1}"
+    trap '' HUP INT TERM
     if [ -n "$STAGE" ] && [ "$PRESERVE_STAGE" != yes ]; then
-        delete_file "$STAGE/candidate"
-        delete_file "$STAGE/canonical"
-        delete_file "$STAGE/legacy"
-        rmdir "$STAGE"
+        # A pre-write failure or completed rollback also has disposable backups.
+        if [[ "$STAGE" == "$REPO_SUDO_DIR"/.repo-sudo.txn.* ]] && ! retire_stage; then
+            echo "could not retire staging directory $STAGE; inspect it before retrying" >&2
+            rc=1
+        elif ! discard_stage "$STAGE"; then
+            echo "staging cleanup failed at $STAGE; retry to finish cleanup. Leave policy in place." >&2
+            rc=1
+        fi
     fi
-    delete_file "$LOCK/owner"
-    rmdir "$LOCK"
+    if ! delete_file "$LOCK/owner" || ! rmdir "$LOCK"; then
+        echo "could not release transaction lock $LOCK" >&2
+        rc=1
+    fi
+    exit "$rc"
 }
 
 # lock_stamp <pid>: the owner record of a lock — the process and when it
@@ -519,26 +620,8 @@ lock_running() {
     kill -0 "$HOLDER" 2>/dev/null && [ "$(lock_stamp "$HOLDER")" = "$record" ]
 }
 
-# saved_steps: for each directory of saved files an unfinished transaction
-# left, the steps that put the earlier policy back. Returns 1 when none is left.
-saved_steps() {
-    local saved kind none=1
-    for saved in "$REPO_SUDO_DIR"/.repo-sudo.txn.*; do
-        [ -e "$saved" ] || [ -L "$saved" ] || continue
-        none=0
-        echo "an earlier transaction did not finish and its saved files are still in $saved. As root:" >&2
-        for kind in canonical legacy; do
-            [ ! -f "$saved/$kind" ] ||
-                echo "  restore $saved/$kind to $(repo_sudo_path "$kind") (cp -p keeps its mode and owner)" >&2
-        done
-        echo "  run visudo -c and fix what it reports" >&2
-        echo "  remove $saved — /repo:sudo changes nothing more while it exists" >&2
-    done
-    return "$none"
-}
-
 transaction() {
-    local CANON LEGACY RETIRED MESSAGE
+    local CANON LEGACY RETIRED MESSAGE pending
     # Bash 3.2 unwinds function locals before the EXIT trap. Keep the
     # trap state in the dedicated transaction shell.
     LOCK="$REPO_SUDO_DIR/.repo-sudo.lock"
@@ -559,16 +642,27 @@ transaction() {
                 echo "the lock $LOCK has no owner record: a transaction stopped as it started, or is starting now; nothing changed" >&2
                 echo "run this again, and recover only when no other sudoers transaction is running" >&2
             fi
-            saved_steps
+            pending="$(repo_sudo_pending)" || return 1
+            case "$pending" in
+                "$REPO_SUDO_DIR"/.repo-sudo.txn.*) report_recovery "$pending" || return 1 ;;
+                "$REPO_SUDO_DIR"/.repo-sudo.cleanup.*) echo "Only staging cleanup remains at $pending. Leave policy in place." >&2 ;;
+            esac
             echo "Last, as root: remove $LOCK, then run this again" >&2
-            echo "a drop-in the stopped transaction wrote has no saved copy and stays: --status shows whether sudo reads it" >&2
         fi
         return 1
     fi
-    trap 'cleanup' EXIT
+    trap 'cleanup $?' EXIT
     trap 'if [ "$CHANGED_CANON:$CHANGED_LEGACY" != no:no ]; then rollback "interrupted"; fi; exit 1' HUP INT TERM
     lock_stamp "$$" > "$LOCK/owner" || exit 1
-    if saved_steps; then exit 1; fi
+    pending="$(repo_sudo_pending)" || exit 1
+    case "$pending" in
+        "$REPO_SUDO_DIR"/.repo-sudo.txn.*) report_recovery "$pending"; exit 1 ;;
+        "$REPO_SUDO_DIR"/.repo-sudo.cleanup.*)
+            [ "$CONFIRMED" = "recover:$LOGIN_HEX:$pending" ] || { echo "inspect and confirm cleanup of $pending" >&2; exit 1; }
+            discard_stage "$pending" || { echo "staging cleanup failed at $pending" >&2; exit 1; }
+            echo "Finished staging cleanup at $pending. Policy unchanged. Preview any new change separately."
+            exit 0 ;;
+    esac
     CANON="$(repo_sudo_classify canonical)"
     LEGACY="$(repo_sudo_classify legacy)"
     if [ "$CONFIRMED" != "$MODE:$LOGIN_HEX:$SCOPE:$CANON:$LEGACY" ]; then
@@ -589,7 +683,15 @@ transaction() {
     fi
 
     STAGE="$(mktemp -d "$REPO_SUDO_DIR/.repo-sudo.txn.XXXXXXXX")" || exit 1
+    printf '%s\n' "$USER_NAME" "$CONFIRMED" > "$STAGE/record" || exit 1
     backup_file canonical "$CANON" && backup_file legacy "$LEGACY" || exit 1
+    # Read the saved plan back before the first change. At this point neither
+    # destination should require an undo step.
+    local steps
+    if ! steps="$(recovery_steps "$STAGE")" || [ -n "$steps" ]; then
+        echo "could not verify the recovery record against the original policy; nothing changed" >&2
+        exit 1
+    fi
 
     if [ "$MODE" = install ]; then
         if [ "$CANON" != "owned-$SCOPE" ]; then
@@ -620,6 +722,7 @@ transaction() {
 
     if [ "$MODE" = remove ]; then
         LC_ALL=C visudo -c || { rollback "the sudoers chain failed after removal"; exit 1; }
+        retire_stage || { rollback "could not record the verified removal"; exit 1; }
         CHANGED_CANON=no CHANGED_LEGACY=no
         [ ! -f "$STAGE/canonical" ] || printf 'removed: %s\n' "$DROPIN"
         [ ! -f "$STAGE/legacy" ] || printf 'removed: %s\n' "$LEGACY_DROPIN"
@@ -646,6 +749,7 @@ transaction() {
         MESSAGE='already installed and verified'
     fi
     RETIRED="$CHANGED_LEGACY"
+    retire_stage || { rollback "could not record the verified install"; exit 1; }
     CHANGED_CANON=no CHANGED_LEGACY=no
     printf '%s: %s (%s)\n' "$MESSAGE" "$DROPIN" "$SCOPE"
     [ "$RETIRED" = no ] || printf 'retired the legacy file %s\n' "$LEGACY_DROPIN"
@@ -661,15 +765,15 @@ repo_sudo_apply() {
     repo_sudo_resolve || exit 1
     # The length limit is on creating the canonical file. A removal works on
     # whichever managed path exists, and a legacy name can fit where it cannot.
-    if [ "$MODE" = install ] && ! repo_sudo_name_fits "${DROPIN##*/}"; then
+    if [ "$MODE" = install ] && [[ "$CONFIRMED" != recover:* ]] && ! repo_sudo_name_fits "${DROPIN##*/}"; then
         echo "refusing to write: the canonical name is too long for a file in $REPO_SUDO_DIR" >&2
         exit 1
     fi
 
     sudo -- /bin/bash -p -c "$(repo_sudo_definitions)
 $(declare -p MODE SCOPE CONFIRMED)
-$(declare -f delete_file backup_file restore_file unrestored rollback cleanup lock_stamp \
-    lock_running saved_steps transaction)
+$(declare -f delete_file backup_file recovery_steps report_recovery restore_file rollback retire_stage discard_stage cleanup lock_stamp \
+    lock_running transaction)
 REPO_SUDO_TRANSACTION=yes
 transaction"
 }

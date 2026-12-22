@@ -190,7 +190,7 @@ assert_contains "the note gives the host session remedy" "$NOTE" \
 assert_contains "the note gives the rollback remedy" "$NOTE" \
     'restore the reported backup or remove the newly created file by its literal path'
 assert_contains "the note covers a lock left by a stop that ran no cleanup" "$NOTE" \
-    'any other lock is reported as abandoned, with each saved copy to restore and the lock directory to remove last, by its literal path'
+    'any other lock is reported as abandoned. Follow the recovery report and remove the lock last'
 assert_contains "the note keeps the lock of a running holder out of the recovery" "$NOTE" \
     'a holder that is still running is named and left alone'
 assert_guard_defines "the guard implements unresolved rm" 'rm-scope-unresolved-var'

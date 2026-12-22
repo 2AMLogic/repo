@@ -177,10 +177,13 @@ if [ -n "${SHIM_PRIVILEGED:-}" ]; then
             if [[ "${2:-}" == */candidate ]]; then
                 [ "${SHIM_MOVE_FAIL:-0}" = 0 ] || exit 1
                 if [ "${SHIM_ONLY_MANAGED_AUTH:-0}" = 1 ]; then touch "${SHIM_STATE}.narrowed"; fi
-            elif [ "${SHIM_RESTORE_FAIL:-0}" = 1 ]; then
+            elif [[ "${2:-}" == */canonical || "${2:-}" == */legacy ]] && [ "${SHIM_RESTORE_FAIL:-0}" = 1 ]; then
                 exit 1   # a saved file cannot be moved back over its path
             fi ;;
         rm)
+            if [[ "${2:-}" == "$SHIM_SUDOERS_DIR"/.repo-sudo.cleanup.*/canonical ]]; then
+                [ "${SHIM_CLEANUP_FAIL:-0}" = 0 ] || exit 1
+            fi
             if [[ "${2%/*}" == "$SHIM_SUDOERS_DIR" ]]; then
                 [ "${SHIM_RM_FAIL:-0}" = 0 ] || exit 1
                 [ "${SHIM_RM_FAIL_PATH:-}" != "${2:-}" ] || exit 1
@@ -873,7 +876,7 @@ reset_tree; put "alice-nopasswd" "$(legacy_all alice)"; put "repo-sudo-$ALICE_HE
 reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped"); listing listing-scoped
 install
 assert_eq "retiring a legacy file beside a verified canonical one exits 0" "0" "$RC"
-if log_matches '^(mv|visudo -cf) '; then
+if log_matches "^mv .* $SD/repo-sudo-$ALICE_HEX$|^visudo -cf "; then
     no "no rewrite when the canonical file already carries the scope" "$(cat "$LOG")"
 else
     ok "no rewrite when the canonical file already carries the scope"
@@ -940,7 +943,7 @@ reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_CANDIDATE_RC=1"); list
 install
 assert_eq "a candidate that fails visudo -cf exits non-zero" "1" "$RC"
 assert_contains "…and says nothing was installed" "$OUT" "nothing installed"
-if log_matches '^mv '; then no "a failed candidate is never copied" "$(cat "$LOG")"; else ok "a failed candidate is never copied"; fi
+if log_matches '^mv -f [^ ]*/candidate '; then no "a failed candidate is never copied" "$(cat "$LOG")"; else ok "a failed candidate is never copied"; fi
 assert_eq "the scratch file is cleaned up" "" "$(tmp_files_left)"
 
 reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=bogus"); listing listing-all
@@ -960,13 +963,32 @@ assert_eq "a failed candidate move exits non-zero" "1" "$RC"
 assert_contains "…through the rollback path" "$OUT" "could not write"
 assert_eq "the scratch file is still cleaned up" "" "$(tmp_files_left)"
 
-reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_RM_FAIL=1"); listing listing-passwd-only-warm
+reset_tree
+BOB_HEX=626f62
+put "repo-sudo-$BOB_HEX" "$(canonical_all bob "$BOB_HEX")"
+put bob-nopasswd "$(legacy_all bob)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_RM_FAIL=1"); listing listing-passwd-only-warm
 install
 assert_eq "a failed effect check whose rollback also fails exits non-zero" "1" "$RC"
 assert_contains "…and reports the rollback failure" "$OUT" "ROLLBACK FAILED"
 assert_eq "…truthfully: the file is still there" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 assert_contains "…with the step that undoes it by hand" "$OUT" "remove $SD/repo-sudo-$ALICE_HEX (this run created it)"
 assert_eq "…and the transaction lock released" "0" "$(count_files '.repo-sudo.lock')"
+
+SAVED="$(printf '%s\n' "$SD"/.repo-sudo.txn.*)"
+# Bob encounters Alice's journal through the normal preview, even though his
+# own grant already verifies. Completing its instructions restores the tree.
+reset_env; ENV_SET+=("SHIM_ID_UN=bob"); listing listing-all
+install
+assert_eq "the next login is stopped for the unfinished install" "1" "$RC"
+assert_contains "the journal remembers the newly created grant" "$OUT" "remove $SD/repo-sudo-$ALICE_HEX (this run created it)"
+assert_not_contains "no recovery step touches Bob's files" "$OUT" "remove $SD/repo-sudo-$BOB_HEX"
+assert_contains "validate before retiring the stage" "$OUT" "run visudo -c"
+rm -f "$SD/repo-sudo-$ALICE_HEX"
+rm -rf "$SAVED"
+assert_eq "the original absence is restored" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+assert_eq "Bob's canonical policy survives" "$(canonical_all bob "$BOB_HEX")" "$(content_of "$SD/repo-sudo-$BOB_HEX")"
+assert_eq "Bob's legacy policy survives" "$(legacy_all bob)" "$(content_of "$SD/bob-nopasswd")"
 
 # A rollback that cannot put the previous grant back: the saved copy is kept,
 # the lock is not, and the documented recovery ends with a transaction that
@@ -1015,6 +1037,43 @@ assert_eq "a new transaction starts after the recovery" "0" "$RC"
 assert_contains "…and completes" "$OUT" "installed: $SD/repo-sudo-$ALICE_HEX (all)"
 assert_eq "…leaving no lock" "0" "$(count_files '.repo-sudo.lock')"
 assert_eq "…and no saved files" "0" "$(count_files '.repo-sudo.txn.*')"
+
+# A verified removal can outlive its cleanup. Retrying the very same removal
+# would normally find no grant and return at preview time.
+reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_CLEANUP_FAIL=1"); listing listing-passwd-only-warm
+remove
+assert_eq "a cleanup error after verified removal exits nonzero" "1" "$RC"
+assert_contains "the caller learns which phase failed" "$OUT" "staging cleanup failed at"
+assert_eq "the removal remains in force" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+assert_eq "the remaining backup is marked disposable" "1" "$(count_files '.repo-sudo.cleanup.*/canonical')"
+assert_eq "recovery will never classify it as pending rollback" "0" "$(count_files '.repo-sudo.txn.*')"
+assert_eq "the cleanup failure released the lock" "0" "$(count_files '.repo-sudo.lock')"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+remove
+assert_eq "confirmed retry completes cleanup" "0" "$RC"
+assert_contains "the retry reports that policy was preserved" "$OUT" "Finished staging cleanup"
+assert_not_contains "the retry offers no restore step" "$OUT" "restore "
+assert_eq "no disposable stage remains" "0" "$(count_files '.repo-sudo.cleanup.*')"
+assert_eq "the verified removal still holds" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+
+# A different request during a cleanup retry must preserve the verified scope.
+reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped" "SHIM_CLEANUP_FAIL=1"); listing listing-scoped
+install
+assert_eq "cleanup after a verified scope change also reports failure" "1" "$RC"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-scoped
+run_bash "$F_TRANSACTION
+$F_HELPERS
+MODE=remove CONFIRMED='remove:$ALICE_HEX:all:owned-scoped:absent' repo_sudo_apply"
+assert_eq "a normal change token cannot authorize staging cleanup" "1" "$RC"
+assert_eq "the unconfirmed cleanup preserves its stage" "1" "$(count_files '.repo-sudo.cleanup.*')"
+remove
+assert_eq "only the cleanup preview was applied" "0" "$RC"
+assert_contains "the operator must preview removal separately" "$OUT" "Preview any new change separately"
+assert_eq "verified scoped policy survives cleanup byte for byte" "0" \
+    "$(cmp -s "$SD/repo-sudo-$ALICE_HEX" <(canonical_scoped alice "$ALICE_HEX"); echo "$?")"
+assert_eq "the cleanup retry leaves no staging or lock directories" "0" "$(count_files '.repo-sudo.*')"
 
 reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped" "SHIM_ONLY_MANAGED_AUTH=1"); listing listing-passwd-only-warm
@@ -1495,12 +1554,19 @@ kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; HOLD=""
 SAVED="$SD/.repo-sudo.txn.stopped1"
 mkdir "$SAVED"
 canonical_scoped alice "$ALICE_HEX" > "$SAVED/canonical"; chmod 440 "$SAVED/canonical"
-reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+printf '%s\n' alice "install:$ALICE_HEX:all:owned-scoped:owned-all" > "$SAVED/record"
+legacy_all alice > "$SAVED/legacy"; chmod 440 "$SAVED/legacy"
+put "repo-sudo-$BOB_HEX" "$(canonical_scoped bob "$BOB_HEX")"
+put bob-nopasswd "$(legacy_all bob)"
+reset_env; ENV_SET+=("SHIM_ID_UN=bob"); listing listing-passwd-only-warm
 remove
 assert_eq "a transaction that finds an abandoned lock exits non-zero" "1" "$RC"
 assert_contains "…saying whose it was and that the owner is gone" "$OUT" "the lock $LOCKD was left by process $STOPPED, which is no longer running; nothing changed"
 assert_contains "…naming the saved files" "$OUT" "an earlier transaction did not finish and its saved files are still in $SAVED"
 assert_contains "…which saved file goes back to which path" "$OUT" "restore $SAVED/canonical to $SD/repo-sudo-$ALICE_HEX"
+assert_contains "recover Alice's retired legacy file when Bob encounters the lock" "$OUT" "restore $SAVED/legacy to $SD/alice-nopasswd"
+assert_not_contains "the abandoned lock never directs a restore to Bob" "$OUT" "to $SD/repo-sudo-$BOB_HEX"
+assert_not_contains "the legacy destination also belongs to Alice" "$OUT" "to $SD/bob-nopasswd"
 assert_contains "…the validation" "$OUT" "run visudo -c and fix what it reports"
 assert_contains "…the saved directory to remove" "$OUT" "remove $SAVED"
 assert_contains "…and the lock to remove last" "$OUT" "Last, as root: remove $LOCKD, then run this again"
@@ -1521,6 +1587,10 @@ fi
 # test user clears the 0440 path first; root's cp -p needs no such step)
 rm -f "$SD/repo-sudo-$ALICE_HEX"
 cp -p "$SAVED/canonical" "$SD/repo-sudo-$ALICE_HEX"
+cp -p "$SAVED/legacy" "$SD/alice-nopasswd"
+assert_eq "Alice's legacy grant is restored" "$(legacy_all alice)" "$(content_of "$SD/alice-nopasswd")"
+assert_eq "Bob retains his scoped grant" "$(canonical_scoped bob "$BOB_HEX")" "$(content_of "$SD/repo-sudo-$BOB_HEX")"
+assert_eq "Bob retains his legacy grant" "$(legacy_all bob)" "$(content_of "$SD/bob-nopasswd")"
 rm -rf "$SAVED"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-scoped
 install
@@ -1565,15 +1635,34 @@ assert_eq "…and it is left in place" "1" "$(count_files '.repo-sudo.lock')"
 assert_eq "…with the policy unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 rm -rf "$LOCKD"
 
-# saved files without a lock — a failed rollback's leftovers — name their steps too
+# The same recovery instructions without the lock. Do not infer an owner or
+# issue a deletion instruction for an older stage without a complete record.
 mkdir "$SAVED"
-canonical_all alice "$ALICE_HEX" > "$SAVED/canonical"
+canonical_scoped alice "$ALICE_HEX" > "$SAVED/canonical"
 legacy_all alice > "$SAVED/legacy"
-reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+reset_env; ENV_SET+=("SHIM_ID_UN=bob"); listing listing-passwd-only-warm
+for record in missing truncated mismatched; do
+    case "$record" in
+        truncated) printf 'alice\n' > "$SAVED/record" ;;
+        mismatched) printf '%s\n' bob "install:$ALICE_HEX:all:owned-scoped:owned-all" > "$SAVED/record" ;;
+    esac
+    remove
+    assert_eq "$record record blocks changes" "1" "$RC"
+    assert_contains "$record record preserves the stage for inspection" "$OUT" "Preserve $SAVED"
+    assert_not_contains "$record record cannot produce a restore destination" "$OUT" "restore $SAVED/"
+    assert_not_contains "$record record cannot discard backups" "$OUT" "remove $SAVED"
+done
+printf '%s\n' alice "install:$ALICE_HEX:all:owned-scoped:owned-all" > "$SAVED/record"
+legacy_all bob > "$SAVED/legacy"
+remove
+assert_eq "a backup for the wrong login blocks recovery" "1" "$RC"
+assert_contains "preserve the mismatched backup for inspection" "$OUT" "Preserve $SAVED"
+assert_not_contains "an invalid backup suppresses even a partial restore plan" "$OUT" "restore $SAVED/"
+legacy_all alice > "$SAVED/legacy"
 remove
 assert_eq "saved files alone still refuse a new transaction" "1" "$RC"
 assert_contains "…with the canonical step" "$OUT" "restore $SAVED/canonical to $SD/repo-sudo-$ALICE_HEX"
-assert_contains "…and the legacy step" "$OUT" "restore $SAVED/legacy to $SD/alice-nopasswd"
+assert_contains "…with the legacy step" "$OUT" "restore $SAVED/legacy to $SD/alice-nopasswd"
 assert_not_contains "…and no lock to remove, because this transaction released its own" "$OUT" "remove $LOCKD"
 assert_eq "…which is gone" "0" "$(count_files '.repo-sudo.lock')"
 rm -rf "$SAVED"
