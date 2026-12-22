@@ -506,6 +506,11 @@ assert_eq "the cap check flags a skill at exactly ${SKILL_CAP} bytes and names i
 # Rules`, every confirmation gate and optimize-ci's required-check rule stay in
 # the generated skill an agent reads first, and each step names the guide that
 # holds the rest of it on both installs. Flattened so a re-wrap cannot break it.
+BR_SKILL="$(flatten "$T12/.agents/skills/repo-branches/SKILL.md")"
+assert_contains "branches: the permanent-loss check stays inline" "$BR_SKILL" \
+                '**Before deleting anything, run the permanent-loss check.**'
+assert_eq "branches: the commit lookup names its guide on both installs" "" \
+          "$(missing_guide_pointers "$BR_SKILL" branches commit-lookup)"
 UT_SKILL="$(flatten "$T12/.agents/skills/repo-update-tools/SKILL.md")"
 assert_contains "update-tools: Safety Rules stay inline" "$UT_SKILL" '## Safety Rules'
 assert_contains "update-tools: a dev-mode tool is never offered an update" "$UT_SKILL" \
