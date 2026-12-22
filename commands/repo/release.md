@@ -259,22 +259,22 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        config = subprocess.check_output(["cargo", "release", "config", "--manifest-path", manifest])
        return tomllib.loads(config.decode())
 
-   def branch_policy(meta):
+   def workspace_setting(meta, key):
        members = [p for p in meta["packages"] if p["id"] in meta["workspace_members"]]
        if len(members) == 1:
-           return release_config(members[0]["manifest_path"])["allow-branch"]
+           return release_config(members[0]["manifest_path"])[key]
        workspace = (meta["metadata"] or {}).get("release", {})
-       if "allow-branch" in workspace:
-           return workspace["allow-branch"]
+       if key in workspace:
+           return workspace[key]
        # A config dump at a nonvirtual root includes package-level overrides.
        root = str(Path(meta["workspace_root"]) / "Cargo.toml")
        for pkg in members:
-           if pkg["manifest_path"] == root and "allow-branch" in (pkg["metadata"] or {}).get("release", {}):
-               sys.exit("ERROR: the root package shadows the workspace allow-branch policy. Use the project's release procedure.")
-       return release_config(root)["allow-branch"]
+           if pkg["manifest_path"] == root and key in (pkg["metadata"] or {}).get("release", {}):
+               sys.exit(f"ERROR: the root package shadows the workspace {key} policy. Use the project's release procedure.")
+       return release_config(root)[key]
 
    before = metadata()
-   rules = branch_policy(before)
+   rules = workspace_setting(before, "allow-branch")
    branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).rstrip("\n")
    # The version step only warns on a forbidden branch. Require a positive match
    # we can prove, and defer complex gitignore patterns to the project's procedure.
@@ -285,6 +285,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        allowed = not any(rule.startswith("!") for rule in rules) and ("*" in rules or literal_match)
    if not branch or not allowed:
        sys.exit(f"ERROR: cannot confirm {branch!r} against cargo-release allow-branch {rules!r}. Use the project's release procedure.")
+   if workspace_setting(before, "sign-commit"):
+       sys.exit("ERROR: cargo-release requires a signed release commit (sign-commit). Use the project's release procedure.")
    defaults = set(before["workspace_default_members"])
    selected = []
    for package in before["packages"]:
@@ -296,6 +298,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
            continue
        if "pre-release-hook" in config or config["pre-release-replacements"]:
            sys.exit(f"ERROR: {path} configures a pre-release hook or replacements. Use the project's release procedure.")
+       if config["sign-commit"] or config["sign-tag"]:
+           sys.exit(f"ERROR: {path} requires release signing (sign-commit or sign-tag). Use the project's release procedure.")
        selected.append(path)
 
    if not selected:
@@ -304,6 +308,31 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    versions = {p["manifest_path"]: p["version"] for p in metadata()["packages"]}
    print(" ".join(sorted({versions[path] for path in selected})))
    CARGO_PY
+   }
+   bumpversion_check_signing() {
+     python3 - <<'BUMP_PY' || { echo "ERROR: cannot apply the configured bumpversion signing policy. Use the project's release procedure." >&2; return 1; }
+   import configparser
+   from pathlib import Path
+   import sys
+
+   path = Path(".bumpversion.cfg")
+   if not path.exists():
+       path = Path("setup.cfg")
+   # Match bump2version 1.0.1 (also used by bumpversion 0.6.0): setup.cfg
+   # supports interpolation, .bumpversion.cfg is raw, and keys are case-sensitive.
+   config = configparser.ConfigParser() if path.name == "setup.cfg" else configparser.RawConfigParser()
+   config.optionxform = str
+   config.add_section("bumpversion")
+   with path.open(encoding="utf-8") as stream:
+       config.read_file(stream)
+   # The tool treats a nonempty sign_tags value as truthy, even "false".
+   if config.get("bumpversion", "sign_tags", fallback=""):
+       sys.exit(f"ERROR: {path} configures tag signing (sign_tags).")
+   for arg in config.get("bumpversion", "commit_args", fallback="").splitlines():
+       arg = arg.strip()
+       if arg.startswith("--gpg-sign") or (arg.startswith("-") and not arg.startswith("--") and "S" in arg):
+           sys.exit(f"ERROR: {path} configures commit signing (commit_args).")
+   BUMP_PY
    }
    bumpversion_version() {
      local cfg=.bumpversion.cfg
@@ -375,8 +404,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    PY
        cargo update --workspace || exit 1
        ;;
-     bumpversion)       bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
-     bump2version)      bump2version <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
+     bumpversion)       bumpversion_check_signing && bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
+     bump2version)      bumpversion_check_signing && bump2version <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
      poetry)            poetry version <level> ;;
      pyproject)         python3 -c 'import re,sys;p="pyproject.toml";t=open(p).read();n=re.subn(r"(?ms)(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?version[ \t]*=[ \t]*)([\"\x27])[^\"\x27\n]*\2",lambda m:m.group(1)+m.group(2)+sys.argv[1]+m.group(2),t,count=1);sys.exit("ERROR: no [project].version found in pyproject.toml") if n[1]==0 else open(p,"w").write(n[0])' "$NEW" && if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi ;;
      npm)               npm version <level> -m "chore: bump version to %s" ;;

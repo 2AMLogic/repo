@@ -160,6 +160,11 @@ build_workspace_fixture() {
         for member in one two; do
             printf '[package.metadata.release]\nallow-branch = ["main"]\n' >> "$REL/$member/Cargo.toml"
         done
+    elif [[ "$2" == signed-workspace ]]; then
+        printf '[workspace.metadata.release]\nsign-commit = true\n' >> "$REL/Cargo.toml"
+        for member in one two; do
+            printf '[package.metadata.release]\nsign-commit = false\n' >> "$REL/$member/Cargo.toml"
+        done
     fi
     printf '/target\n' > "$REL/.gitignore"
     case "${3:-tracked}" in
@@ -182,7 +187,9 @@ build_bump_fixture() {
         printf '*.cfg text eol=crlf\n' > "$REL/.gitattributes"
         eol='\r\n'
     fi
-    printf "%s${eol}" '[bumpversion]' 'current_version = 1.0.0' '' '[bumpversion:file:VERSION]' > "$REL/$2"
+    printf "%s${eol}" '[bumpversion]' 'current_version = 1.0.0' > "$REL/$2"
+    if [[ -n "${4:-}" ]]; then printf "%s${eol}" "$4" >> "$REL/$2"; fi
+    printf "%s${eol}" '' '[bumpversion:file:VERSION]' >> "$REL/$2"
     printf '1.0.0\n' > "$REL/VERSION"
     finish_fixture
 }
@@ -215,6 +222,10 @@ if [ "$2" = config ]; then
         excluded:*/two/Cargo.toml) echo 'release = false' ;;
         *) echo 'release = true' ;;
     esac
+    for setting in sign-commit sign-tag; do
+        if [ "${STUB_MODE:-}" = "$setting" ]; then echo "$setting = true"
+        else echo "$setting = false"; fi
+    done
     if [ "${STUB_MODE:-}" = hook ]; then echo 'pre-release-hook = ["false"]'; fi
     if [ "${STUB_MODE:-}" = replacements ]; then
         echo '[[pre-release-replacements]]'
@@ -370,6 +381,24 @@ check_first_release() {
     assert_release "$label first release" "$files"
 }
 
+# The generic commit/tag step must never bypass a tool's signing policy.
+check_bump_signing() {
+    local tool="$1" bin="$2" label="$3" cfg="$4" mode setting
+    for mode in sign-tags sign-tags-false commit-signing; do
+        case "$mode" in
+            sign-tags) setting='sign_tags = true' ;;
+            sign-tags-false) setting='sign_tags = false' ;;
+            commit-signing) setting='commit_args = -S' ;;
+        esac
+        build_bump_fixture "$label-$mode" "$cfg" crlf "$setting"
+        run_published_apply "$tool" "$bin" 1.0.1
+        assert_no_release "$label $mode"
+        assert_contains "$label $mode: directs user to project release procedure" "$APPLY_OUT" "Use the project's release procedure"
+        assert_eq "$label $mode: only the approved edit remains" " M CHANGELOG.md" "$(porcelain)"
+        assert_eq "$label $mode: VERSION is unchanged" "1.0.0" "$(cat "$REL/VERSION")"
+    done
+}
+
 check_cargo_config() {
     local bin="$1" label="$2" mode config files
     for mode in forbidden negated workspace; do
@@ -398,6 +427,19 @@ check_cargo_config() {
         assert_no_release "$label $mode"
         assert_contains "$label $mode: explains why the project release procedure is needed" "$APPLY_OUT" "pre-release hook or replacements"
         assert_eq "$label $mode: stopped before changing versions" " M CHANGELOG.md" "$(porcelain)"
+    done
+
+    for mode in sign-commit sign-tag signed-workspace; do
+        if [[ "$mode" == signed-workspace ]]; then
+            build_workspace_fixture "$label-$mode" "$mode"
+        else
+            build_cargo_fixture "$label-$mode" tracked "$mode = true"
+        fi
+        STUB_MODE="$mode" run_published_apply cargo-release "$bin" 1.0.1
+        assert_no_release "$label $mode"
+        assert_contains "$label $mode: directs user to project release procedure" "$APPLY_OUT" "Use the project's release procedure"
+        assert_eq "$label $mode: stopped before changing versions" " M CHANGELOG.md" "$(porcelain)"
+        assert_eq "$label $mode: did not invoke the version step" "no" "$(invoked_with version)"
     done
 
     for mode in excluded all; do
@@ -503,6 +545,7 @@ for tool in bumpversion bump2version; do
     assert_eq "$tool: the tool was not told to tag" "no" "$(invoked_with --tag)"
 
     check_first_release "$tool" "$STUB" "stub-$tool" "$files"
+    check_bump_signing "$tool" "$STUB" "stub-$tool" "$cfg"
 
     echo ""
     echo "-- $tool: the tool fails -> no commit, no release tag --"
@@ -631,6 +674,8 @@ for tool in cargo-release bumpversion bump2version; do
     if [[ "$tool" == cargo-release ]]; then
         check_cargo_config "$real_bin" real-cargo
         check_new_cargo_lock "$real_bin" real-cargo
+    else
+        check_bump_signing "$tool" "$real_bin" "real-$tool" "$cfg"
     fi
 done
 
