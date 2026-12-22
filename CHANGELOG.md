@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.46 (2026-12-22)
+
+- **`/repo:update-tools` and `/repo:optimize-ci` split under Antigravity's 24 KB preload cap (#1248).** The generated per-verb Codex skills `repo-update-tools` (74,605 bytes) and `repo-optimize-ci` (28,628 bytes) exceeded the 24,000-byte `/skill` preload cap. `commands/repo/update-tools.md` (now ~21.6 KB) keeps the metadata sweep, the linked-receipt probe, every confirmation gate and `## Safety Rules` inline and moves the per-step detail into `skills/repo/references/update-tools-{discovery,versions,report,update,landing}.md`; `commands/repo/optimize-ci.md` (now ~19.4 KB) keeps the required-check rule for path filtering inline and moves the other fix shapes and the fan-out survey into `skills/repo/references/optimize-ci-{fixes,survey}.md`. Each step points at its guide ("Read before running this step") on both `.claude/` and `.agents/` installs. Moved text is verbatim; behavior is unchanged. The new guides are registered in `SHIPPED_REFERENCE_NAMES` so the Codex legacy-references migration keeps them, the update-tools tests assert against the command with its guides spliced back in, and `hooks/repo/tests/test-install-codex-skill.sh` now fails when any generated per-command skill is 24,000 bytes or more, naming the skill and its size.
+
 ## 0.29.45 (2026-12-22)
 
 - The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
