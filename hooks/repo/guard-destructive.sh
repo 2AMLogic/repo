@@ -7538,206 +7538,56 @@ fi
 # =============================================================================
 
 extract_rm_targets() {
-    # Emit one rm-target token per line for every local `rm -r/-f` invocation.
-    # Portable awk only (no GNU/BSD-specific escapes).
-    #
-    # MULTI-LINE QUOTE AWARENESS (#60): slurp the whole (possibly multi-line)
-    # command into ONE buffer, then segment ONCE with a quote-aware walk — instead
-    # of the old per-awk-record `$0 = qsplit($0)`, whose quote-tracking reset at
-    # every input newline because awk's default RS split the command into separate
-    # records. That per-record form false-blocked a multi-line quoted DATA literal
-    # (echo/printf/--body) whose interior line merely BEGINS with `rm -rf /`: the
-    # interior line was scanned as its own top-level segment with no memory that it
-    # is still inside an open quote from a prior line, so its command word resolved
-    # to a real `rm` and its lone `/` token hit the protected-root deny. Mirrors
-    # the buffer-slurp the catastrophic/ask redactors (strip_datasink_literals /
-    # strip_literal_text) and command_has_shell_segment() already use.
-    #
-    # Segmentation is delegated to the shared ml_segment() lexer (#71,
-    # _ML_QSPLIT_AWK) rather than reusing qsplit()+split("\n"), because qsplit()
-    # emits a `\n` for each real separator while ALSO leaving a literal newline
-    # that lived inside an inert quoted span untouched — the two are then
-    # indistinguishable to a downstream `split(s, segs, "\n")`, which is exactly
-    # why the naive slurp-then-qsplit would still re-split the quoted `rm -rf /`
-    # line into its own segment. ml_segment() walks the buffer once so an inert
-    # quoted span's embedded newlines never become segment boundaries. PR #69
-    # introduced this lexer inline here; #71 extracted it into the shared helper
-    # so parse_force_ops()/lifecycle_or_cloud_reason() reuse the SAME algorithm
-    # instead of duplicating it (see the _ML_QSPLIT_AWK header for the full
-    # segmentation contract).
-    #
-    # COMMAND WORD (repo#1507): an rm's verdict must not depend on the
-    # compound-command shape written around it. Each segment's command word is
-    # resolved past everything that can stand before one — VAR=val assignments,
-    # the `!` `{` `(` openers and the if/then/elif/else/while/until/do
-    # keywords, then the launcher wrappers (sudo with its options, env,
-    # command, nohup, time, ...) — by the shared cw_resolve() (_CMDWORD_AWK),
-    # the same walk the Git index / systemctl / SSH checks use, so there is
-    # one list and not a second one here. rm_rest_words() first drops what a
-    # segment boundary can leave in front of the command word and
-    # cw_resolve() does not know: a function header (`f()`, `f ()`,
-    # `function f`), the `case WORD in` header and the pattern after it (`a)`,
-    # `"$s")`, `a|b)`), and a `(` glued to the next word (`(rm`).
-    #
-    # FAIL CLOSED, EXCEPT BEHIND A PAYLOAD LAUNCHER. cw_resolve() answers -1
-    # when it cannot decode a wrapper (`sudo -h rm …`, `env -S "…"`) or when a
-    # quoted value holding a blank (`sudo -p "x y" rm …`) proves the blank
-    # split cannot be trusted. Neither may become an allow, so every token is
-    # then a candidate rm command word. One exception keeps the remote-payload
-    # contract in the section header: when a launcher that runs a command out
-    # of its own argument text precedes the candidate (ssh, sh -c, eval,
-    # find -exec, docker exec, … — cw_ambiguous_launcher), that rm is the
-    # launcher's payload, not a local rm simple command, and nothing is
-    # emitted, as before.
-    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CMDWORD_AWK"'
-    # A case pattern closes the `case WORD in` clause: `a)`, `"$s")`, `a|b)`.
-    # A `NAME()` function header has the same shape and is skipped the same
-    # way. A command-word substitution (`$(cmd)`, a backtick pair) can also
-    # end in `)` and is NOT a pattern.
-    function rm_case_pattern(t) {
-        return substr(t, length(t), 1) == ")" && substr(t, 1, 2) != "$(" && substr(t, 1, 1) != "`"
-    }
-    # toks[1..m] minus the segment prefix cw_resolve() does not know, copied
-    # into rt[1..]. Returns the number of tokens left.
-    function rm_rest_words(toks, m, rt,    j, n, t) {
+    # Emit NUL-delimited raw operands for local rm -r/-f invocations.
+    # ml_segment() reads the whole buffer so quotes and heredocs can span lines.
+    # shell_words() keeps each quoted word or substitution intact and exposes
+    # unquoted group delimiters, even when they touch a word.
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
+    # Skip function headers and case patterns before resolving the command word.
+    function rm_rest_words(toks, m, rt,    j, n, pattern) {
         j = 1
         n = 0
-        t = (j <= m) ? cw_unq(toks[j]) : ""
-        if (t == "function") {                         # function NAME [()]
-            j++
-            if (j <= m) j = (toks[j] == "()") ? j + 2 : j + 1
-        } else if (j + 1 <= m && toks[j + 1] == "()") {
-            j += 2                                      # NAME ()
-        }                                              # NAME() is a pattern below
-        if (j <= m && cw_unq(toks[j]) == "case") {     # case WORD in
-            j++
-            while (j <= m && cw_unq(toks[j]) != "in") j++
-            j++
+        if (toks[j] == "function") {
+            j += 2                                      # function NAME [()]
+            if (toks[j] == "(" && toks[j + 1] == ")") j += 2
+        } else if (toks[j + 1] == "(" && toks[j + 2] == ")") {
+            j += 3                                      # NAME()
         }
-        while (j <= m && rm_case_pattern(toks[j])) j++
-        if (j <= m && substr(toks[j], 1, 1) == "(" && length(toks[j]) > 1) {
-            rt[++n] = "("
-            rt[++n] = substr(toks[j], 2)
-            j++
-        }
+        if (toks[j] == "case" && toks[j + 2] == "in") j += 3
+        # ml_segment() splits case alternatives. The pattern word, including
+        # any quoted blanks, ends at a separate, unquoted closing parenthesis.
+        pattern = (toks[j] == "(") ? j + 1 : j
+        if (toks[pattern + 1] == ")") j = pattern + 2
         for (; j <= m; j++) rt[++n] = toks[j]
         return n
     }
-    # Does t end in the `)` that closes the group the rm sits in, so that the
-    # `)` is not part of the word? An unquoted `)` is a metacharacter unless
-    # it closes a `(` opened in the same word (`<(ls)`, `$(id)`), so a
-    # trailing `)` counts only while the word holds more `)` than `(`.
-    function rm_glued_close(t,    nopen, nclose) {
-        if (t == "" || substr(t, length(t), 1) != ")") return 0
-        nopen = t
-        nclose = t
-        return gsub(/\)/, "", nclose) > gsub(/\(/, "", nopen)
-    }
-    # cw_resolve() returned -1: every token is a candidate rm command word,
-    # except behind a payload launcher (see the fail-closed note above).
-    function rm_ambiguous_word(rt, n,    p, q) {
-        for (p = 1; p <= n; p++) {
-            if (cw_base(cw_unq(rt[p])) != "rm") continue
-            for (q = 1; q < p; q++)
-                if (cw_ambiguous_launcher(cw_base(cw_unq(rt[q])))) return 0
-            return p
-        }
+    # Without a resolved command position, any word can be the rm command.
+    function rm_ambiguous_word(rt, n,    p) {
+        for (p = 1; p <= n; p++)
+            if (cw_base(cw_unq(rt[p])) == "rm") return p
         return 0
     }
-    BEGIN { buf = "" }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         segc = ml_segment(buf, segs)
         for (si = 1; si <= segc; si++) {
-            seg = segs[si]
-            sub(/^[ \t]+/, "", seg)
-            # c is the index in rt[1..n] of the command word of the segment: a
-            # literal `rm` OR a command-word substitution. Before repo#1507
-            # this loop stripped only VAR=val, a bare `sudo` and a bare `env`,
-            # so `then sudo rm -f "$X"` and `do rm -f "$X"` resolved to `then`
-            # / `do` and no target was ever emitted. `env` is transparent
-            # alongside `sudo` (#72): `env $(which rm) -rf /` and `env rm -rf
-            # /` must be seen as an rm command word, not shielded behind the
-            # wrapper. A comment resolves to `#` and is never an rm.
-            m = split(seg, stoks, /[ \t]+/)
+            m = shell_words(segs[si], stoks, 0, kinds, 1)
             n = rm_rest_words(stoks, m, rt)
-            c = cw_resolve(rt, n)
+            c = cw_resolve(rt, n, 1)
             if (c < 0) c = rm_ambiguous_word(rt, n)
             if (c <= 0) continue
-            # The segment from its command word on; the substitution shapes
-            # below skip over that word as text.
-            rest = rt[c]
-            for (k = c + 1; k <= n; k++) rest = rest " " rt[k]
-            # Determine the argument tail and the token index to start scanning
-            # from. Two command-word shapes emit targets:
-            #   (a) a literal `rm` command word — scan from toks[2] (skip "rm").
-            #   (b) a command-word *substitution* — `$(...)` or a backtick pair —
-            #       in executable position (#72). The substitution result becomes
-            #       the command word at run time, so `$(which rm) -rf /` never
-            #       presents a literal `rm` token yet is exactly as dangerous. We
-            #       deliberately do NOT try to resolve what the substitution names
-            #       (`which rm`, `command -v rm`, an alias, a PATH-relative rm, … —
-            #       unbounded and trivially bypassable); we key on the SHAPE
-            #       (substitution in command-word position + a recursive/force
-            #       flag + a protected-path target) and let the downstream
-            #       protected-path check decide. A benign `$(which ls) -la /tmp`
-            #       carries no recursive/force flag, so it emits no target and
-            #       stays allowed — no blanket deny on command-word substitutions.
-            tail = ""
-            start = 0
-            if (cw_base(cw_unq(rt[c])) == "rm") {
-                tail = rest
-                start = 2
-            } else if (substr(rest, 1, 2) == "$(") {
-                # Balanced-paren skip past the substitution so an internal space
-                # (e.g. `$(command -v rm)`) is NOT mis-split into a bogus
-                # flag/target token. Start depth at 1 for the opening `(`.
-                depth = 1
-                p = 3
-                L = length(rest)
-                while (p <= L && depth > 0) {
-                    ch = substr(rest, p, 1)
-                    if (ch == "(") depth++
-                    else if (ch == ")") depth--
-                    p++
-                }
-                if (depth != 0) continue   # unterminated: emit nothing (conservative)
-                tail = substr(rest, p)
-                sub(/^[ \t]+/, "", tail)
-                start = 1
-            } else if (substr(rest, 1, 1) == "`") {
-                # Backtick command word: skip to the closing backtick.
-                p = 2
-                L = length(rest)
-                while (p <= L && substr(rest, p, 1) != "`") p++
-                if (p > L) continue        # unterminated: emit nothing
-                p++                         # step past the closing backtick
-                tail = substr(rest, p)
-                sub(/^[ \t]+/, "", tail)
-                start = 1
-            } else {
-                continue
-            }
-            m = split(tail, toks, /[ \t]+/)
-            # The operands of the rm end at the `)` that closes the group it
-            # sits in: `( rm -f x )` and `(rm -f x)` run the rm inside a
-            # subshell, and what stands after the `)` belongs to the group,
-            # not to the rm. (`;;` cannot reach here: ml_segment() already
-            # splits at every `;`.)
-            last = m
-            for (j = start; j <= m; j++)
-                if (toks[j] == ")") { last = j - 1; break }
-            while (last >= start && rm_glued_close(toks[last]))
-                toks[last] = substr(toks[last], 1, length(toks[last]) - 1)
+            # A substitution in executable position is treated like rm when
+            # it carries a force or recursive flag (#72).
+            if (cw_base(cw_unq(rt[c])) != "rm" && rt[c] !~ /^(\$\(|\140)/) continue
+
             has_rf = 0
-            for (j = start; j <= last; j++)
-                if (toks[j] ~ /^-/ && toks[j] ~ /[rRfF]/) has_rf = 1
+            # A group close ends the operand list before any group redirection.
+            # Quoted parentheses and substitution delimiters stay in their word.
+            for (last = c + 1; last <= n && rt[last] != ")"; last++)
+                if (rt[last] ~ /^-/ && rt[last] ~ /[rRfF]/) has_rf = 1
             if (!has_rf) continue
-            for (j = start; j <= last; j++) {
-                if (toks[j] == "") continue
-                if (toks[j] ~ /^-/) continue
-                print toks[j]
-            }
+            for (j = c + 1; j < last; j++)
+                if (rt[j] !~ /^-/) printf "%s%c", rt[j], 0
         }
     }'
 }
@@ -9889,7 +9739,8 @@ function cd_seg_class(mseg,   off, cm, j) {
 # With first_seg and the segment kinds, read from that offset in the original buffer
 # through its first outer separator. SW_LAST includes all the inner fragments.
 # Expose unquoted grouping tokens and collect live arithmetic for path proofs.
-function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
+# group_tokens also exposes group delimiters in an isolated segment.
+function shell_words(s, W, first_seg, kinds, group_tokens,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -9929,11 +9780,11 @@ function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q,
                 while (ml_segsep[SW_LAST] <= n && substr(s, ml_segsep[SW_LAST], 1) != "\n") SW_LAST++
                 break
             }
-            if (c == "(" || c == ")") {
-                if (inw) { W[++cnt] = w; w = ""; inw = 0 }
-                W[++cnt] = c
-                continue
-            }
+        }
+        if ((first_seg || group_tokens) && lvl == 0 && q == "" && (c == "(" || c == ")")) {
+            if (inw) { W[++cnt] = w; w = ""; inw = 0 }
+            W[++cnt] = c
+            continue
         }
         if (lvl == 0 && q == "" && (c == " " || c == "\t")) {
             if (inw) { W[++cnt] = w; w = ""; inw = 0 }
@@ -9960,7 +9811,8 @@ function shell_words(s, W, first_seg, kinds,   n, i, c, nx, w, cnt, inw, lvl, q,
                 }
             }
         }
-        if (c == "$" && (nx == "(" || nx == "{" || (first_seg && nx == "["))) {
+        if ((c == "$" && (nx == "(" || nx == "{" || (first_seg && nx == "["))) ||
+            (group_tokens && q == "" && (c == "<" || c == ">") && nx == "(")) {
             lvl++
             qs[lvl] = ""
             par[lvl] = 0
@@ -11515,6 +11367,8 @@ mask_scan_heredocs() {
 # Callers FAIL CLOSED on -1 by checking EVERY token position of the segment
 # as a candidate command word, so an unmodelled wrapper form can only ever
 # add asks, never hide one.
+# The rm scan passes rm_scan with quote-aware words. When the command position
+# is established, it stops at a payload launcher or a read-only lookup.
 # =============================================================================
 _CMDWORD_AWK='
 function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
@@ -11583,14 +11437,19 @@ function cw_ambiguous_launcher(b) {
 # resolved command word that carries a quote, backslash or `$` therefore makes
 # the segment ambiguous (-1) instead of trusting the split.
 function cw_tok_unsafe(t) { return (t ~ /[\047\042\\$]/) }
-function cw_resolve(toks, m,   j, k) {
-    j = cw_resolve_raw(toks, m)
+# Keep expansion-bearing prefixes ambiguous when deciding whether the rm scan
+# can stop at an opaque launcher or a lookup.
+function cw_rm_unstable(t) {
+    return cw_tok_unsafe(t) || t ~ /[\140*?]/ || index(t, "[") || (t != "{" && t ~ /[{}]/)
+}
+function cw_resolve(toks, m, rm_scan,   j, k) {
+    j = cw_resolve_raw(toks, m, rm_scan)
     if (j <= 0) return j
     for (k = 1; k < j; k++)
-        if (cw_tok_unsafe(toks[k])) return -1
+        if (rm_scan ? cw_rm_unstable(toks[k]) : cw_tok_unsafe(toks[k])) return -1
     return j
 }
-function cw_resolve_raw(toks, m,   j, t, b, nj, words) {
+function cw_resolve_raw(toks, m, rm_scan,   j, t, b, nj, k, words, opts) {
     for (j = 1; j <= m; j++) words[j] = cw_unq(toks[j])
     j = 1
     while (j <= m) {
@@ -11602,10 +11461,17 @@ function cw_resolve_raw(toks, m,   j, t, b, nj, words) {
             b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
             j++; continue
         }
-        if (cw_ambiguous_launcher(b)) return -1
-        nj = cw_after_launcher(words, m, j, b)
-        if (nj == j) return j
-        if (nj < 0) return -1
+        if (cw_ambiguous_launcher(b))
+            return (rm_scan && !cw_rm_unstable(t)) ? j : -1
+        if (rm_scan) split("", opts)
+        nj = cw_after_launcher(words, m, j, b, opts)
+        if (nj <= j) return nj
+        if (rm_scan && ((b == "sudo" && (("-l" in opts) || ("--list" in opts))) ||
+            (b == "command" && (("-v" in opts) || ("-V" in opts))))) {
+            for (k = j; k < nj; k++)
+                if (cw_rm_unstable(toks[k])) return -1
+            return j
+        }
         j = nj
     }
     return 0
@@ -11616,7 +11482,7 @@ function cw_after_launcher(toks, m, j, b, opts, index_scan,   nj) {
     if (b == "sudo") {
         nj = cw_skip_opts(toks, m, j + 1, "ABbEeHiKklNnPSsVv", "aCcDgpRrTtUu",
             " --askpass --background --bell --edit --set-home --login --remove-timestamp --reset-timestamp --list --no-update --non-interactive --preserve-groups --stdin --shell --version --validate --preserve-env --help ",
-            " --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ")
+            " --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ", opts)
     } else if (b == "doas") {
         nj = cw_skip_opts(toks, m, j + 1, "nsL", "uC", "", "")
     } else if (b == "env") {
@@ -11624,7 +11490,7 @@ function cw_after_launcher(toks, m, j, b, opts, index_scan,   nj) {
             " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
             " --unset --chdir ", opts)
     } else if (b == "command") {
-        nj = cw_skip_opts(toks, m, j + 1, "pvV", "", "", "")
+        nj = cw_skip_opts(toks, m, j + 1, "pvV", "", "", "", opts)
     } else if (b == "exec") {
         nj = cw_skip_opts(toks, m, j + 1, "cl", "a", "", "", opts)
     } else if (b == "nohup") {
@@ -15815,9 +15681,8 @@ expand_leading_tilde() {
 # here is harmless because extract_rm_targets() emits a target only for a real
 # rm-flavored (substitution/rm command word + recursive-force flag) segment.
 if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-zA-Z]*[rf]'; then
-    RM_TARGETS=$(extract_rm_targets "$COMMAND" | head -20)
-
-    for target in $RM_TARGETS; do
+    # Keep whitespace and glob characters within the operand the lexer found.
+    while IFS= read -r -d '' target; do
         # Skip empty targets
         [[ -z "$target" ]] && continue
 
@@ -16044,7 +15909,7 @@ if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-
                 fi
             fi
         fi
-    done
+    done < <(extract_rm_targets "$COMMAND")
 fi
 
 # =============================================================================

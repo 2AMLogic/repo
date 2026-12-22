@@ -1888,6 +1888,12 @@ assert_deny_tag "rm-scope #1507: comment apostrophe no longer hides the next lit
 # ---- An in-repo rm stays allowed inside the same shapes. ----
 assert_allow "rm-scope #1507: in-repo rm allowed inside a subshell group" \
     '( rm -f build/x )' "$REPO_ROOT"
+assert_allow "rm-scope #1507: group redirection after a spaced close is allowed" \
+    '(rm -f build/stale ) > /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: group redirection after an attached close is allowed" \
+    '(rm -f build/stale) > /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: quoted parentheses in a subshell filename are allowed" \
+    '(rm -f "build/a ) b" build/stale) > /dev/null' "$REPO_ROOT"
 assert_allow "rm-scope #1507: in-repo rm allowed inside a brace group" \
     '{ rm -f build/y; }' "$REPO_ROOT"
 assert_allow "rm-scope #1507: in-repo rm allowed inside an if/then body" \
@@ -1898,6 +1904,10 @@ assert_allow "rm-scope #1507: in-repo rm allowed behind sudo with an option" \
     'sudo -n rm -f build/v' "$REPO_ROOT"
 assert_allow "rm-scope #1507: in-repo rm allowed behind time" \
     'time rm -f build/u' "$REPO_ROOT"
+assert_allow "rm-scope #1507: sudo permission listing is allowed" \
+    'sudo -l rm -f /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: command name lookup is allowed" \
+    'command -v rm -f /dev/null' "$REPO_ROOT"
 
 # ---- The same text as quoted data is not a command. ----
 assert_allow "rm-scope #1507: compound rm shape as single-quoted echo data allowed" \
@@ -1907,16 +1917,14 @@ assert_allow "rm-scope #1507: compound rm shape as double-quoted printf data all
 assert_allow "rm-scope #1507: compound rm shape inside a quoted heredoc body allowed" \
     $'cat <<\'EOF\'\nif true; then sudo rm -f "$X"; fi\nEOF' "$REPO_ROOT"
 
-# ---- The remote-payload contract holds behind the fail-closed fallback: an
-# ---- rm inside the argument text of a launcher that runs a command out of
-# ---- that text is not a local rm. ----
+# ---- Payloads of resolved remote launchers and quoted argument data. ----
 assert_allow "rm-scope #1507: ssh payload rm still not a local rm" \
     "ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
 assert_allow "rm-scope #1507: sudo ssh payload rm still not a local rm" \
     "sudo ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
 assert_allow "rm-scope #1507: docker exec payload rm still not a local rm" \
     "docker exec c rm -rf /opt/x" "$REPO_ROOT"
-assert_allow "rm-scope #1507: unmodelled sudo option before a payload launcher stays allowed" \
+assert_allow "rm-scope #1507: quoted payload stays data behind an unmodelled option" \
     "sudo -h ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
 
 # ---- What the extractor itself emits. The closing `)` of the group must not
@@ -1927,7 +1935,7 @@ assert_allow "rm-scope #1507: unmodelled sudo option before a payload launcher s
 # ---- block below lifts extract_write_targets(). ----
 RM1507_DIR="$(scratch_dir)"
 RM1507_LIB="$RM1507_DIR/extract-rm-targets.sh"
-for _v1507 in _ESCAPE_AWK _HASLIVESUBST_AWK _ML_QSPLIT_AWK _CMDWORD_AWK; do
+for _v1507 in _ESCAPE_AWK _HASLIVESUBST_AWK _ML_QSPLIT_AWK _CDWORD_AWK _CMDWORD_AWK; do
     sed -n "/^${_v1507}='/,/^'\$/p" "$GUARD"
 done > "$RM1507_LIB"
 sed -n '/^extract_rm_targets() {$/,/^}$/p' "$GUARD" >> "$RM1507_LIB"
@@ -1940,7 +1948,7 @@ _rm1507_parser() {
     got="$( (
         # shellcheck disable=SC1090
         source "$RM1507_LIB"
-        extract_rm_targets "$2" ) 2>&1 )" || got="<extract_rm_targets failed>"
+        extract_rm_targets "$2" ) 2>&1 | tr '\000' '\n' )" || got="<extract_rm_targets failed>"
     if [[ "$got" == "$3" ]]; then
         gi_assert "#1507 parser: $1" 0
     else
@@ -1953,6 +1961,10 @@ _rm1507_parser "subshell group, opener glued: the closing paren is not a target"
     '(rm -rf "$D")' '"$D"'
 _rm1507_parser "subshell group: a redirection after the closing paren is not a target" \
     '( rm -rf "$D" ) 2>/dev/null' '"$D"'
+_rm1507_parser "subshell group: an attached close ends the operand list" \
+    '(rm -f build/stale) > /dev/null' 'build/stale'
+_rm1507_parser "subshell group: a quoted paren and the following operand are preserved" \
+    '(rm -f "build/a ) b" build/stale) > /dev/null' $'"build/a ) b"\nbuild/stale'
 _rm1507_parser "process substitution: its closing paren stays on the word" \
     'rm -rf "$D" <(ls)' $'"$D"\n<(ls)'
 _rm1507_parser "unquoted command substitution: its closing paren stays on the word" \
@@ -1961,6 +1973,8 @@ _rm1507_parser "case branch: the pattern and the terminator are not targets" \
     'case "$s" in a) rm -rf "$D" ;; esac' '"$D"'
 _rm1507_parser "case branch across lines: the pattern is not a target" \
     $'case "$s" in\n    a) rm -rf "$D" ;;\nesac' '"$D"'
+_rm1507_parser "quoted multiword case label is consumed as one pattern" \
+    'case demo in ("draft notes") rm -f build/draft ;; esac' 'build/draft'
 _rm1507_parser "then-body behind sudo: only the rm operands are targets" \
     'if true; then sudo rm -rf "$D" "$E"; fi' $'"$D"\n"$E"'
 _rm1507_parser "function header, brace body on the same line" \
@@ -1971,6 +1985,16 @@ _rm1507_parser "ssh payload: no local target" \
     "ssh host 'rm -rf /opt/x'" ""
 _rm1507_parser "sudo ssh payload: no local target" \
     "sudo ssh host 'rm -rf /opt/x'" ""
+_rm1507_parser "launcher name in a sudo prompt remains argument data" \
+    'sudo -p "ssh" rm -f build/stale' 'build/stale'
+_rm1507_parser "resolved remote launcher consumes its unquoted payload" \
+    'sudo -n ssh host rm -f build/stale' ""
+_rm1507_parser "clustered sudo lookup flags leave no local target" \
+    'sudo -nl rm -f build/stale' ""
+_rm1507_parser "long sudo lookup option leaves no local target" \
+    'sudo --list rm -f build/stale' ""
+_rm1507_parser "clustered command lookup flags leave no local target" \
+    'command -pV rm -f build/stale' ""
 _rm1507_parser "rm as an argument of another command: no target" \
     'echo rm -f "$D"' ""
 _rm1507_parser "comment apostrophe: the rm on the next line is its own segment" \
