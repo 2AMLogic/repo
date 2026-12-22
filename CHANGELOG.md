@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.46 (2026-12-22)
+
 - **`/repo:release` takes the previous release from the tags reachable from the checkout (#1462).** The changelog gate in Phase 1.5, the release log and diff in Phase 3 and the changelog coverage check in Phase 5 sorted every tag in the repository, so a higher tag on an unmerged branch set the baseline: the log listed commits an earlier tag had already released, the diff showed the branch's files as deleted, and the gate demanded a changelog heading for a version the default branch never shipped. All three now sort only the tags merged into HEAD, and a checkout with no reachable tag takes the first-release path. Phase 5 verifies the release tag by looking `v$NEW` up directly and requiring it to point at HEAD, whichever bump tool created it, instead of printing the highest tag of all. New suite `commands/repo/tests/test-release-reachable-tag.sh` runs the published blocks against a two-branch fixture.
 
 ## 0.29.45 (2026-12-22)
