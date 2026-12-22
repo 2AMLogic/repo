@@ -269,8 +269,12 @@ expect "a clean chain without the managed file does not list it" "$OUT/chain-wit
 
 # macOS layout: /etc is a symlink to /private/etc, and its sudoers names the
 # real path in @includedir, so visudo reports /private/etc/sudoers.d/<file>.
-# The tree is created here and taken down file by file: an image that already
-# has a /private keeps it untouched, and the recapture fails instead.
+# The tree created here is a SEPARATE directory, not an alias of /etc: the
+# capture shows how visudo names a file under such an include and says nothing
+# about which file that is. The suite settles identity on a scratch tree
+# (test-sudo-policy-verification.sh, section 4). The tree is taken down file by
+# file: an image that already has a /private keeps it untouched, and the
+# recapture fails instead.
 if [ -e /private ] || [ -L /private ]; then
     note "FAIL  /private exists in this image: the /private/etc layout is not captured over it"
     FAILS=$((FAILS + 1))

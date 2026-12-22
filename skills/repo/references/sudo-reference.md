@@ -4,6 +4,25 @@ These fences support `/repo:sudo` and the read-only posture check in
 `/repo:host-optimize`. Follow the calling command for confirmation and
 guard requirements.
 
+## Managed file contents
+
+A canonical file is exactly these three lines. A legacy file is the first and
+the last. The header is this text on every install surface, whatever name the
+command goes by there.
+
+```
+# Installed by /repo:sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md
+# repo-sudo-owner: <hex-login>
+<user> ALL=(ALL) NOPASSWD: ALL
+```
+
+Earlier releases wrote the legacy file under three other headers, listed in
+`REPO_SUDO_LEGACY_HEADERS` below. A legacy file with one of them and the exact
+grant is still this command's own. Its state carries the header's number:
+`owned-all-h2` is an ALL grant under the second one. The number is part of the
+confirmation token, so the preview shows and the transaction removes exactly
+those bytes. Any other first line leaves the file `foreign`.
+
 ## Read-only helpers
 
 ```bash
@@ -11,7 +30,16 @@ guard requirements.
 SUDO=(sudo -k -n)
 REPO_SUDO_TRANSACTION=no
 REPO_SUDO_HEADER='# Installed by /repo:sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md'
+# What earlier releases wrote on the legacy path, one header per line. h1 is
+# the header up to v0.26.9, before the repository moved. h2 and h3 are what
+# the Codex form wrote from v0.25.0 on: there the command name in the header
+# line was rewritten to "$repo-sudo" inside double quotes, and the shell
+# expanded an unset $repo, leaving "-sudo".
+REPO_SUDO_LEGACY_HEADERS='# Installed by /repo:sudo (rjwalters/repo) — see .claude/commands/repo/sudo.md
+# Installed by -sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md
+# Installed by -sudo (rjwalters/repo) — see .claude/commands/repo/sudo.md'
 REPO_SUDO_DIR=/etc/sudoers.d
+REPO_SUDO_NOTHING='nothing managed by /repo:sudo to remove'
 REPO_SUDO_SCOPED='/bin/launchctl, /usr/bin/pkill, /usr/sbin/spctl, /usr/bin/renice'
 # Reads `sudo -l` output and prints "<verdict> <detail>" for -v scope.
 # Listing order is policy order and the LAST matching entry decides, exactly
@@ -216,10 +244,20 @@ repo_sudo_grant() {   # <all|scoped>: the grant line for the exact login
     esac
 }
 
-repo_sudo_body() {   # <canonical|legacy> <all|scoped>: the exact content of a managed file
-    printf '%s\n' "$REPO_SUDO_HEADER"
+# repo_sudo_body <canonical|legacy> <all|scoped>[-h<N>]: the exact content of
+# a managed file. -h<N> selects the Nth earlier header, on the legacy path only.
+repo_sudo_body() {
+    local header="$REPO_SUDO_HEADER" spec="${2}"
+    case "$spec" in
+        *-h[1-9])
+            [ "${1}" = legacy ] || return 1
+            header="$(printf '%s\n' "$REPO_SUDO_LEGACY_HEADERS" | sed -n "${spec##*-h}p")"
+            [ -n "$header" ] || return 1
+            spec="${spec%-h*}" ;;
+    esac
+    printf '%s\n' "$header"
     if [ "${1}" = canonical ]; then printf '# repo-sudo-owner: %s\n' "$LOGIN_HEX"; fi
-    repo_sudo_grant "${2}"
+    repo_sudo_grant "$spec"
 }
 
 repo_sudo_path() {   # <canonical|legacy>: print that path
@@ -229,33 +267,40 @@ repo_sudo_path() {   # <canonical|legacy>: print that path
 # repo_sudo_classify <canonical|legacy> prints one of:
 #   absent | owned-all | owned-scoped | foreign | symlink | not-regular |
 #   unreadable | unknown
+# and, for a legacy file under an earlier header, owned-all-h<N> or
+# owned-scoped-h<N>.
 repo_sudo_definitions() {
-    declare -p REPO_SUDO_HEADER REPO_SUDO_DIR REPO_SUDO_SCOPED REPO_SUDO_AWK \
-        USER_NAME LOGIN_HEX DROPIN LEGACY_DROPIN
+    declare -p REPO_SUDO_HEADER REPO_SUDO_LEGACY_HEADERS REPO_SUDO_DIR REPO_SUDO_NOTHING \
+        REPO_SUDO_SCOPED REPO_SUDO_AWK USER_NAME LOGIN_HEX DROPIN LEGACY_DROPIN
     declare -f repo_sudo_path repo_sudo_grant repo_sudo_body repo_sudo_classify_path \
-        repo_sudo_classify repo_sudo_chain repo_sudo_identity repo_sudo_effect \
-        repo_sudo_effect_report
+        repo_sudo_classify repo_sudo_same_file repo_sudo_chain repo_sudo_identity \
+        repo_sudo_effect repo_sudo_effect_report
 }
 
 repo_sudo_classify_path() {
-    local path rc
+    local path rc spec n=0
     path="$(repo_sudo_path "${1}")"
     if [ ! -x "$REPO_SUDO_DIR" ]; then echo unknown; return; fi
     if [ -L "$path" ]; then echo symlink; return; fi
     if [ ! -e "$path" ]; then echo absent; return; fi
     if [ ! -f "$path" ]; then echo not-regular; return; fi
-    cmp -s "$path" <(repo_sudo_body "${1}" all); rc=$?
-    case "$rc" in
-        0) echo owned-all; return ;;
-        1) ;;
-        *) echo unreadable; return ;;
-    esac
-    cmp -s "$path" <(repo_sudo_body "${1}" scoped); rc=$?
-    case "$rc" in
-        0) echo owned-scoped ;;
-        1) echo foreign ;;
-        *) echo unreadable ;;
-    esac
+    for spec in all scoped; do
+        cmp -s "$path" <(repo_sudo_body "${1}" "$spec"); rc=$?
+        case "$rc" in
+            0) echo "owned-$spec"; return ;;
+            1) ;;
+            *) echo unreadable; return ;;
+        esac
+    done
+    if [ "${1}" = legacy ]; then
+        while repo_sudo_body legacy "all-h$((n + 1))" >/dev/null 2>&1; do
+            n=$((n + 1))
+            for spec in "all-h$n" "scoped-h$n"; do
+                if cmp -s "$path" <(repo_sudo_body legacy "$spec"); then echo "owned-$spec"; return; fi
+            done
+        done
+    fi
+    echo foreign
 }
 
 repo_sudo_classify() {
@@ -267,12 +312,25 @@ repo_sudo_classify_path "\${1}"" repo-sudo "${1}" 2>/dev/null || echo unknown
     fi
 }
 
+# repo_sudo_same_file <a> <b>: 0 when both paths name one file, 1 when they
+# do not, 2 when that cannot be read. It reads with the same access as the
+# files themselves.
+repo_sudo_same_file() {
+    local rc
+    if [ "${REPO_SUDO_TRANSACTION:-}" = yes ]; then
+        [ "${1}" -ef "${2}" ]
+        return
+    fi
+    "${SUDO[@]}" -- /bin/bash -p -c '[ "${1}" -ef "${2}" ] || exit 3' repo-sudo "${1}" "${2}" 2>/dev/null; rc=$?
+    case "$rc" in 0) return 0 ;; 3) return 1 ;; *) return 2 ;; esac
+}
+
 # repo_sudo_chain <path> sets REPO_CHAIN to included | ignored | invalid |
 # unknown and REPO_CHAIN_DETAIL to visudo's own words for that file. Exit
 # status alone is not consulted: an ignored file leaves `visudo -c` exiting 0.
 REPO_CHAIN=""; REPO_CHAIN_DETAIL=""
 repo_sudo_chain() {
-    local out rc mine
+    local out rc mine line listed same unsettled=""
     REPO_CHAIN_DETAIL=""
     if [ "${REPO_SUDO_TRANSACTION:-}" = yes ]; then
         out="$(LC_ALL=C visudo -c 2>&1)"; rc=$?
@@ -282,9 +340,25 @@ repo_sudo_chain() {
     if [ "$rc" -ne 0 ] && grep -q '^sudo:' <<< "$out"; then
         REPO_CHAIN=unknown; REPO_CHAIN_DETAIL="$out"; return 0
     fi
-    # macOS names the real directory, /private/etc/sudoers.d, in its @includedir
-    mine="$(printf '%s\n' "$out" | awk -v p="${1}: " -v q="/private${1}: " \
-        'index($(0), p) == 1 || index($(0), q) == 1')"
+    mine="$(printf '%s\n' "$out" | awk -v p="${1}: " 'index($(0), p) == 1')"
+    if [ -z "$mine" ]; then
+        # visudo names a file the way its @includedir spells the directory:
+        # macOS lists /private/etc/sudoers.d/<file> for /etc/sudoers.d/<file>.
+        # A same-named line counts only when it is this very file — the same
+        # name in another directory is another file.
+        while IFS= read -r line; do
+            listed="${line%%: *}"
+            case "$listed" in /*"/${1##*/}") ;; *) continue ;; esac
+            repo_sudo_same_file "$listed" "${1}"; same=$?
+            if [ "$same" -eq 0 ]; then mine="$line"; break; fi
+            [ "$same" -eq 1 ] || unsettled="$listed"
+        done <<< "$out"
+        if [ -z "$mine" ] && [ -n "$unsettled" ] && [ "$rc" -eq 0 ]; then
+            REPO_CHAIN=unknown
+            REPO_CHAIN_DETAIL="cannot read whether $unsettled, which visudo lists, is ${1}"
+            return 0
+        fi
+    fi
     if [ -n "$mine" ]; then REPO_CHAIN_DETAIL="$mine"; else REPO_CHAIN_DETAIL="$out"; fi
     if [ "$rc" -eq 0 ] && [ -n "$mine" ]; then REPO_CHAIN=included
     elif [ "$rc" -eq 0 ]; then REPO_CHAIN=ignored
@@ -340,7 +414,7 @@ repo_sudo_state_report() {
         included) printf '           sudo:  reads it (visudo -c lists it as parsed)\n' ;;
         ignored)  printf '           sudo:  DOES NOT READ IT (visudo -c passes without listing it)\n' ;;
         invalid)  printf '           sudo:  the chain it is in fails validation:\n%s\n' "$REPO_CHAIN_DETAIL" ;;
-        unknown)  printf '           sudo:  unknown (visudo -c could not run):\n%s\n' "$REPO_CHAIN_DETAIL" ;;
+        unknown)  printf '           sudo:  unknown (the chain could not be read):\n%s\n' "$REPO_CHAIN_DETAIL" ;;
     esac
     if [ "${2:-}" = show ]; then
         printf '           contents:\n'
@@ -412,9 +486,9 @@ rollback() {
     return 1
 }
 
-# The saved files of a failed rollback stay; the lock never does. The stage
-# is a sibling of the lock, so this transaction always releases the lock it
-# took and nobody has to remove one by hand.
+# The saved files of a failed rollback stay; the lock does not. The stage is
+# a sibling of the lock, so every exit this shell handles releases the lock
+# it took. Only a stop that runs no trap — a kill, a power loss — leaves one.
 cleanup() {
     if [ -n "$STAGE" ] && [ "$PRESERVE_STAGE" != yes ]; then
         delete_file "$STAGE/candidate"
@@ -422,29 +496,78 @@ cleanup() {
         delete_file "$STAGE/legacy"
         rmdir "$STAGE"
     fi
+    delete_file "$LOCK/owner"
     rmdir "$LOCK"
 }
 
+# lock_stamp <pid>: the owner record of a lock — the process and when it
+# started, so a reused process number is not taken for the owner. Where ps
+# reports no start time, the record is the process number alone.
+lock_stamp() {
+    printf '%s %s\n' "${1}" \
+        "$(LC_ALL=C ps -o lstart= -p "${1}" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')"
+}
+
+# lock_running: true while the process recorded in $LOCK still runs. Sets
+# HOLDER to that process, or to "" when the lock carries no owner record.
+lock_running() {
+    local record
+    record="$(cat "$LOCK/owner" 2>/dev/null)"
+    HOLDER="${record%% *}"
+    case "$HOLDER" in ''|*[!0-9]*) HOLDER=""; return 1 ;; esac
+    kill -0 "$HOLDER" 2>/dev/null && [ "$(lock_stamp "$HOLDER")" = "$record" ]
+}
+
+# saved_steps: for each directory of saved files an unfinished transaction
+# left, the steps that put the earlier policy back. Returns 1 when none is left.
+saved_steps() {
+    local saved kind none=1
+    for saved in "$REPO_SUDO_DIR"/.repo-sudo.txn.*; do
+        [ -e "$saved" ] || [ -L "$saved" ] || continue
+        none=0
+        echo "an earlier transaction did not finish and its saved files are still in $saved. As root:" >&2
+        for kind in canonical legacy; do
+            [ ! -f "$saved/$kind" ] ||
+                echo "  restore $saved/$kind to $(repo_sudo_path "$kind") (cp -p keeps its mode and owner)" >&2
+        done
+        echo "  run visudo -c and fix what it reports" >&2
+        echo "  remove $saved — /repo:sudo changes nothing more while it exists" >&2
+    done
+    return "$none"
+}
+
 transaction() {
-    local CANON LEGACY RETIRED MESSAGE SAVED
+    local CANON LEGACY RETIRED MESSAGE
     # Bash 3.2 unwinds function locals before the EXIT trap. Keep the
     # trap state in the dedicated transaction shell.
     LOCK="$REPO_SUDO_DIR/.repo-sudo.lock"
-    STAGE="" PRESERVE_STAGE=no
+    STAGE="" PRESERVE_STAGE=no HOLDER=""
     CHANGED_CANON=no CHANGED_LEGACY=no
     umask 077
-    if ! mkdir "$LOCK"; then
-        echo "cannot acquire sudoers transaction lock: $LOCK" >&2
+    if ! mkdir "$LOCK" 2>/dev/null; then
+        # Never remove a lock this shell did not take: say who holds it, and
+        # when nobody does, what the operator restores and removes.
+        if lock_running; then
+            echo "another sudoers transaction is running (process $HOLDER) and holds $LOCK; nothing changed" >&2
+        elif [ ! -d "$LOCK" ]; then
+            echo "cannot create the sudoers transaction lock $LOCK; nothing changed" >&2
+        else
+            if [ -n "$HOLDER" ]; then
+                echo "the lock $LOCK was left by process $HOLDER, which is no longer running; nothing changed" >&2
+            else
+                echo "the lock $LOCK has no owner record: a transaction stopped as it started, or is starting now; nothing changed" >&2
+                echo "run this again, and recover only when no other sudoers transaction is running" >&2
+            fi
+            saved_steps
+            echo "Last, as root: remove $LOCK, then run this again" >&2
+            echo "a drop-in the stopped transaction wrote has no saved copy and stays: --status shows whether sudo reads it" >&2
+        fi
         return 1
     fi
     trap 'cleanup' EXIT
     trap 'if [ "$CHANGED_CANON:$CHANGED_LEGACY" != no:no ]; then rollback "interrupted"; fi; exit 1' HUP INT TERM
-    for SAVED in "$REPO_SUDO_DIR"/.repo-sudo.txn.*; do
-        if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then
-            echo "an earlier transaction did not finish and its saved files are still in $SAVED; restore the policy from them, run visudo -c, then remove that directory before changing policy again" >&2
-            exit 1
-        fi
-    done
+    lock_stamp "$$" > "$LOCK/owner" || exit 1
+    if saved_steps; then exit 1; fi
     CANON="$(repo_sudo_classify canonical)"
     LEGACY="$(repo_sudo_classify legacy)"
     if [ "$CONFIRMED" != "$MODE:$LOGIN_HEX:$SCOPE:$CANON:$LEGACY" ]; then
@@ -460,7 +583,7 @@ transaction() {
             *) echo "refusing to write: $DROPIN is $CANON" >&2; exit 1 ;;
         esac
     elif [ "${CANON#owned-}" = "$CANON" ] && [ "${LEGACY#owned-}" = "$LEGACY" ]; then
-        echo "nothing managed by /repo:sudo to remove"
+        echo "$REPO_SUDO_NOTHING"
         exit 0
     fi
 
@@ -534,11 +657,18 @@ repo_sudo_apply() {
     case "$MODE" in install|remove) ;; *) echo "MODE must be install or remove" >&2; exit 1 ;; esac
     case "$SCOPE" in all|scoped) ;; *) echo "SCOPE must be all or scoped" >&2; exit 1 ;; esac
     [ -n "${CONFIRMED:-}" ] || { echo "a confirmed preview token is required" >&2; exit 1; }
-    repo_sudo_resolve && repo_sudo_name_fits "${DROPIN##*/}" || exit 1
+    repo_sudo_resolve || exit 1
+    # The length limit is on creating the canonical file. A removal works on
+    # whichever managed path exists, and a legacy name can fit where it cannot.
+    if [ "$MODE" = install ] && ! repo_sudo_name_fits "${DROPIN##*/}"; then
+        echo "refusing to write: the canonical name is too long for a file in $REPO_SUDO_DIR" >&2
+        exit 1
+    fi
 
     sudo -- /bin/bash -p -c "$(repo_sudo_definitions)
 $(declare -p MODE SCOPE CONFIRMED)
-$(declare -f delete_file backup_file restore_file unrestored rollback cleanup transaction)
+$(declare -f delete_file backup_file restore_file unrestored rollback cleanup lock_stamp \
+    lock_running saved_steps transaction)
 REPO_SUDO_TRANSACTION=yes
 transaction"
 }

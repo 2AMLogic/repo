@@ -67,7 +67,8 @@ done
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 
 SCRATCH="$(mktemp -d)"
-trap 'rm -rf "$SCRATCH"' EXIT
+HOLD=""   # a stand-in lock holder (section 15); never left running behind the suite
+trap '[ -z "$HOLD" ] || kill "$HOLD" 2>/dev/null; rm -rf "$SCRATCH"' EXIT
 SD="$SCRATCH/sudoers.d"
 SHIM_BIN="$SCRATCH/shims"
 LOG="$SCRATCH/sudo.log"
@@ -140,6 +141,9 @@ cat > "$SHIM_BIN/visudo" <<'SHIM'
 if [ "${SHIM_VIA_SUDO:-}" != yes ]; then
     [ "${SHIM_PRIVILEGED:-}" = transaction ] || exit 99
     printf 'visudo %s\n' "$*" >> "$SHIM_LOG"
+fi
+if [ -n "${SHIM_LOCK_COPY:-}" ] && [ -f "${SHIM_SUDOERS_DIR:?}/.repo-sudo.lock/owner" ]; then
+    cat "$SHIM_SUDOERS_DIR/.repo-sudo.lock/owner" > "$SHIM_LOCK_COPY"
 fi
 if [ "${1:-}" = -cf ]; then exit "${SHIM_CANDIDATE_RC:-0}"; fi
 [ ! -f "$SHIM_STATE" ] || . "$SHIM_STATE"
@@ -266,7 +270,7 @@ content_of() { [ -f "$1" ] && cat "$1"; }
 # count_files <glob>: how many entries in the scratch sudoers.d match
 count_files() {
     local n=0 f
-    for f in "$SD"/$1; do [ -e "$f" ] && n=$((n + 1)); done
+    for f in "$SD"/$1; do { [ -e "$f" ] || [ -L "$f" ]; } && n=$((n + 1)); done
     echo "$n"
 }
 state_of() {   # <login> <canonical|legacy>: the state of that path, via the helpers
@@ -303,10 +307,16 @@ for name in F_HELPERS F_STATE F_STATUS F_PREVIEW F_TRANSACTION F_POSTURE; do
         ok "$name has no live /etc/sudoers.d after re-rooting"
     fi
 done
-assert_eq "the helpers fence defines no write or delete command" "0" \
-    "$(printf '%s\n' "$F_HELPERS" | grep -cE '(^|[^[:alnum:]_]])(rm|cp|mv|chmod|tee|install) ')"
-assert_eq "the status fence names no write or delete command" "0" \
-    "$(printf '%s\n' "$F_STATUS" | grep -cE '(^|[^[:alnum:]_]])(rm|cp|mv|chmod|tee|install) ')"
+# write_commands <text>: how many lines call a command that writes or deletes
+write_commands() { grep -cE '(^|[^[:alnum:]_])(rm|cp|mv|chmod|tee|install) ' <<< "${1}"; }
+assert_eq "the write-command pattern counts an indented cp" "1" "$(write_commands '    cp source destination')"
+assert_eq "…and an rm behind sudo, and one starting its line" "2" "$(write_commands 'sudo rm -f "$path"
+rm -f "$path"')"
+assert_eq "…and not a word that merely ends like one" "0" "$(write_commands 'confirm the removal; skip "$path"')"
+assert_eq "the helpers fence defines no write or delete command" "0" "$(write_commands "$F_HELPERS")"
+assert_eq "the status fence names no write or delete command" "0" "$(write_commands "$F_STATUS")"
+assert_eq "the state fence names no write or delete command" "0" "$(write_commands "$F_STATE")"
+assert_eq "the posture fence names no write or delete command" "0" "$(write_commands "$F_POSTURE")"
 assert_contains "sudo.md documents the same header its fence writes" "$F_HELPERS" "REPO_SUDO_HEADER='$HDR'"
 assert_contains "sudo.md documents the same scoped allowlist its fence verifies" "$F_HELPERS" "REPO_SUDO_SCOPED='$SCOPED'"
 
@@ -395,6 +405,46 @@ assert_eq "without non-interactive root access the state is unknown — never ab
 reset_tree; put "first.last-nopasswd" "$(legacy_all first.last)"
 assert_eq "the inert dotted legacy file is still recognized as ours" "owned-all" "$(state_of first.last legacy)"
 
+# Files earlier releases wrote on the legacy path. Each header is the output of
+# a released writer line — section 13 derives them from that line and from the
+# Codex renderer. Under one of them, with the exact grant, the file is ours and
+# its state says which header it carries; nothing looser is.
+HDR_H1='# Installed by /repo:sudo (rjwalters/repo) — see .claude/commands/repo/sudo.md'
+HDR_H2='# Installed by -sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md'
+HDR_H3='# Installed by -sudo (rjwalters/repo) — see .claude/commands/repo/sudo.md'
+earlier_all() { printf '%s\n%s ALL=(ALL) NOPASSWD: ALL\n' "$1" "$2"; }   # <header> <login>
+earlier_scoped() { printf '%s\n%s ALL=(ALL) NOPASSWD: %s\n' "$1" "$2" "$SCOPED"; }
+H=0
+for header in "$HDR_H1" "$HDR_H2" "$HDR_H3"; do
+    H=$((H + 1))
+    reset_tree; put alice-nopasswd "$(earlier_all "$header" alice)"
+    assert_eq "a legacy ALL file under earlier header $H: owned-all-h$H" "owned-all-h$H" "$(state_of alice legacy)"
+    put alice-nopasswd "$(earlier_scoped "$header" alice)"
+    assert_eq "a legacy scoped file under earlier header $H: owned-scoped-h$H" "owned-scoped-h$H" "$(state_of alice legacy)"
+    put alice-nopasswd "$(earlier_all "$header" bob)"
+    assert_eq "earlier header $H over another login's grant is not ours" "foreign" "$(state_of alice legacy)"
+    put alice-nopasswd "$(printf '%s\nalice ALL=(ALL) NOPASSWD: /bin/launchctl, /bin/kill\n' "$header")"
+    assert_eq "earlier header $H over an edited grant is not ours" "foreign" "$(state_of alice legacy)"
+    reset_tree; put "repo-sudo-$ALICE_HEX" "$(earlier_all "$header" alice)"
+    assert_eq "earlier header $H at the canonical path is not ours" "foreign" "$(state_of alice canonical)"
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice")
+    hf "repo_sudo_resolve && repo_sudo_body legacy scoped-h$H"
+    assert_eq "the content rendered for state scoped-h$H is that file, byte for byte" "$(earlier_scoped "$header" alice)" "$OUT"
+done
+reset_env; ENV_SET+=("SHIM_ID_UN=alice")
+hf 'repo_sudo_resolve && repo_sudo_body legacy all-h4'
+assert_eq "there is no fourth earlier header to render" "1" "$RC"
+hf 'repo_sudo_resolve && repo_sudo_body canonical all-h1'
+assert_eq "an earlier header never renders a canonical file" "1" "$RC"
+# variants nobody can vouch for stay out of automatic removal
+reset_tree; put alice-nopasswd "$(earlier_all '# Installed by $repo-sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md' alice)"
+assert_eq "the rewritten name left unexpanded is a spelling no release wrote: foreign" "foreign" "$(state_of alice legacy)"
+put alice-nopasswd "$(earlier_all '# Installed by myrepo-sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md' alice)"
+assert_eq "the rewritten name expanded from some shell variable is not vouched for: foreign" "foreign" "$(state_of alice legacy)"
+put alice-nopasswd "$(earlier_all "$HDR_H2" alice)
+"
+assert_eq "an earlier header with a trailing blank line is not ours" "foreign" "$(state_of alice legacy)"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "4. Inclusion: only visudo -c listing the file counts, never its exit status"
@@ -429,10 +479,46 @@ chain first.last chain-insecure-dir canonical
 assert_eq "an insecure include directory: visudo -c exits 0 and the file is simply not read" "ignored" "$OUT"
 chain alice chain-without-file canonical
 assert_eq "a clean chain that does not mention the file: ignored" "ignored" "$OUT"
-chain alice chain-private-etc canonical
-assert_eq "macOS /private/etc aliasing: the file is recognized as listed" "included" "$OUT"
 chain alice chain-sudo-denied canonical
 assert_eq "sudo itself refused to run visudo: unknown, not invalid" "unknown" "$OUT"
+
+# Another spelling of the directory. visudo names a file the way its
+# @includedir spells the directory: macOS lists /private/etc/sudoers.d/<file>
+# for /etc/sudoers.d/<file>, and the captured report shows that naming. Such a
+# line is proof about the path asked about only where the two are one file.
+# The capture made /private/etc a SEPARATE tree in its container, so its
+# report is replayed here against both layouts: the directory under a second
+# name, and a different directory holding a file of the same name.
+reset_tree
+chain alice chain-private-etc canonical
+assert_eq "the captured report as it stands names a file that is not the one asked about: ignored" "ignored" "$OUT"
+put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+ln -s "$SD" "$SCRATCH/alias.d"
+mkdir -p "$SCRATCH/elsewhere.d"
+canonical_all alice "$ALICE_HEX" > "$SCRATCH/elsewhere.d/repo-sudo-$ALICE_HEX"
+listed_under() {   # <directory>: the captured report with its include directory spelled that way
+    sed "s#/private/etc/sudoers\\.d#$1#" "$FIX/chain-private-etc.txt" > "$SCRATCH/chain-listed.txt"
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_CHAIN=$SCRATCH/chain-listed.txt" "SHIM_CHAIN_RC=$(fx_rc chain-private-etc)")
+}
+listed_under "$SCRATCH/alias.d"
+hf 'repo_sudo_resolve && repo_sudo_chain "$DROPIN" && printf "%s|%s\n" "$REPO_CHAIN" "$REPO_CHAIN_DETAIL"'
+assert_eq "a real alias of the directory: the listed file is this file — included" \
+    "included|$SCRATCH/alias.d/repo-sudo-$ALICE_HEX: parsed OK" "$OUT"
+if log_has_write || log_has PROMPT || grep -qv '^-k -n ' "$LOG"; then
+    no "settling which file is listed is read-only and non-interactive" "$(cat "$LOG")"
+else
+    ok "settling which file is listed is read-only and non-interactive"
+fi
+listed_under "$SCRATCH/elsewhere.d"
+hf 'repo_sudo_resolve && repo_sudo_chain "$DROPIN" && printf "%s\n" "$REPO_CHAIN"'
+assert_eq "two distinct files with one name: the listing is not about this file — ignored" "ignored" "$OUT"
+listed_under "$SCRATCH/missing.d"
+hf 'repo_sudo_resolve && repo_sudo_chain "$DROPIN" && printf "%s\n" "$REPO_CHAIN"'
+assert_eq "a listed path that does not exist is not this file — ignored" "ignored" "$OUT"
+listed_under "$SCRATCH/alias.d"; ENV_SET+=("SHIM_ACCESS_RC=1")
+hf 'repo_sudo_resolve && repo_sudo_chain "$DROPIN" && printf "%s|%s\n" "$REPO_CHAIN" "$REPO_CHAIN_DETAIL"'
+assert_eq "an alias whose identity cannot be read is unknown — neither listed nor ignored" \
+    "unknown|cannot read whether $SCRATCH/alias.d/repo-sudo-$ALICE_HEX, which visudo lists, is $SD/repo-sudo-$ALICE_HEX" "$OUT"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -985,6 +1071,20 @@ assert_contains "the stale preview is reported" "$OUT" "preview no longer matche
 assert_eq "no canonical file was written" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
 assert_eq "the previously unknown legacy file is preserved" "1" "$(count_files alice-nopasswd)"
 
+# the root transaction reads inclusion by the same rule: a same-named file
+# listed under another directory is not the file it just wrote
+reset_tree
+listed_under "$SCRATCH/elsewhere.d"; listing listing-all
+install
+assert_eq "an install listed only as another directory's same-named file fails" "1" "$RC"
+assert_contains "…as a file sudo does not read" "$OUT" "sudo does not read $SD/repo-sudo-$ALICE_HEX: ignored"
+assert_eq "…and is rolled back" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+reset_tree
+listed_under "$SCRATCH/alias.d"; listing listing-all
+install
+assert_eq "an install listed under a real alias of the directory verifies" "0" "$RC"
+assert_contains "…and is reported installed" "$OUT" "installed: $SD/repo-sudo-$ALICE_HEX (all)"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "10. Removal: only verified managed files, and it says what remains"
@@ -1133,6 +1233,349 @@ if [[ -n "$GATE_LINE" && -n "$FIRST_CHANGE" && "$GATE_LINE" -lt "$FIRST_CHANGE" 
 else
     no "the container check precedes the first account or sudoers change in the script" "gate at line ${GATE_LINE:-?}, first change at line ${FIRST_CHANGE:-?}"
 fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "13. Files an earlier release wrote: derived headers, status, removal, repair"
+# ---------------------------------------------------------------------------
+# Provenance of the three earlier headers. Before repo#1465 the command wrote
+# its header with `echo "# Installed by /repo:sudo (<slug>) — …"`, and the slug
+# was rjwalters/repo up to v0.26.9. The Codex form of a command is its body
+# with /repo:<verb> rewritten to $repo-<verb> (lib/codex-skill.sh): inside
+# those double quotes, with no shell variable `repo`, the line wrote "-sudo".
+# The released writer line is run here as each surface ran it, through the
+# real renderer, so the list the classifier accepts is derived, not restated.
+codex_form() {   # <command.md>: the Codex skill the installer renders from it
+    ( . "$REPO_ROOT/lib/render.sh" && . "$REPO_ROOT/lib/codex-skill.sh" && codex_command_skill_render "$1" )
+}
+mkdir -p "$SCRATCH/released"
+DERIVED=""
+for slug in 2AMLogic/repo rjwalters/repo; do
+    printf '%s\n' '---' 'name: "sudo"' 'description: "the header line earlier releases shipped"' '---' '' \
+        '```bash' "echo \"# Installed by /repo:sudo ($slug) — see .claude/commands/repo/sudo.md\"" '```' \
+        > "$SCRATCH/released/sudo.md"
+    AS_CLAUDE="$(env -u repo bash -c "$(grep '^echo ' "$SCRATCH/released/sudo.md")")"
+    AS_CODEX="$(env -u repo bash -c "$(codex_form "$SCRATCH/released/sudo.md" | grep '^echo ')")"
+    DERIVED="$DERIVED$AS_CLAUDE
+$AS_CODEX
+"
+done
+assert_eq "the released writer line, as Claude Code and as Codex ran it, for both repository slugs" \
+    "$HDR
+$HDR_H2
+$HDR_H1
+$HDR_H3" "${DERIVED%
+}"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice")
+hf 'printf "%s\n" "$REPO_SUDO_LEGACY_HEADERS"'
+assert_eq "the reference lists exactly the three earlier outputs, and no other" "$HDR_H1
+$HDR_H2
+$HDR_H3" "$OUT"
+
+# The header the command shows is the header it writes, on both surfaces. The
+# Codex renderer rewrites the command name wherever the command's own body
+# spells it, so the body shows no header line and no shell line that names the
+# command; the reference, which is installed unrewritten, shows the one header.
+CODEX_SUDO="$(codex_form "$SUDO_MD")"
+assert_contains "the Codex form does rewrite the command name in prose" "$CODEX_SUDO" '$repo-sudo --status'
+assert_eq "the Codex form of the command shows no header line of its own" "0" "$(grep -c 'Installed by' <<< "$CODEX_SUDO")"
+CODEX_FENCES="$(awk '
+    /^[[:space:]]*```bash[[:space:]]*$/ { f = 1; next }
+    /^[[:space:]]*```[[:space:]]*$/     { f = 0; next }
+    f { print }
+' <<< "$CODEX_SUDO")"
+assert_contains "the Codex form still carries the command's shell fences" "$CODEX_FENCES" "# repo-sudo preview"
+assert_not_contains "no shell line of the Codex form holds a rewritten command name for the shell to expand" "$CODEX_FENCES" '$repo-'
+assert_eq "…nor does any shell line of the Codex form of host-optimize" "0" "$(codex_form "$HOST_MD" | awk '
+    /^[[:space:]]*```bash[[:space:]]*$/ { f = 1; next }
+    /^[[:space:]]*```[[:space:]]*$/     { f = 0; next }
+    f && /\$repo-/ { n++ }
+    END { print n + 0 }')"
+assert_eq "the reference shows the header exactly as the writer emits it" "1" "$(grep -cxF -- "$HDR" "$SUDO_REF")"
+assert_eq "…and installs to the Codex surface with that line unchanged" "1" \
+    "$( ( . "$REPO_ROOT/lib/render.sh" && render < "$SUDO_REF" ) | grep -cxF -- "$HDR")"
+assert_contains "sudo.md points at that display instead of repeating the header" "$(cat "$SUDO_MD")" '"Managed file contents"'
+
+# The reviewer's case: the previous Codex command's file, on the per-user
+# legacy path, with the original grant.
+reset_tree; put alice-nopasswd "$(earlier_all "$HDR_H2" alice)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_STRICT_PROMPT=1"); listing listing-all
+status
+assert_contains "status reports the earlier Codex file as managed, naming its header" "$OUT" "alice-nopasswd
+           file:  owned-all-h2
+           sudo:  reads it"
+preview remove
+assert_eq "the removal preview of that file exits 0" "0" "$RC"
+assert_contains "…and shows it as owned" "$OUT" "legacy:    $SD/alice-nopasswd (owned-all-h2)"
+assert_contains "…with the bytes that are on disk, not today's header" "$OUT" "remove $SD/alice-nopasswd with these contents:
+$(earlier_all "$HDR_H2" alice)"
+assert_not_contains "…and does not say there is nothing to remove" "$OUT" "nothing managed"
+assert_contains "…binding the header to the confirmation" "$OUT" "Confirmation token: remove:$ALICE_HEX:all:absent:owned-all-h2"
+if log_has PROMPT || log_has_write || grep -qv '^-k -n ' "$LOG"; then
+    no "that preview is read-only and non-interactive" "$(cat "$LOG")"
+else
+    ok "that preview is read-only and non-interactive"
+fi
+TOKEN_H2="$(sed -n 's/^Confirmation token: //p' <<< "$OUT")"
+# the same grant under another earlier header is a different confirmed state
+put alice-nopasswd "$(earlier_all "$HDR_H1" alice)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+run_bash "$F_TRANSACTION
+$F_HELPERS
+MODE=remove CONFIRMED='$TOKEN_H2' repo_sudo_apply"
+assert_eq "a file that changed header after the preview needs a fresh confirmation" "1" "$RC"
+assert_contains "…and the stale preview is reported" "$OUT" "preview no longer matches"
+assert_eq "…leaving the file as it is" "$(earlier_all "$HDR_H1" alice)" "$(content_of "$SD/alice-nopasswd")"
+put alice-nopasswd "$(earlier_all "$HDR_H2" alice)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+remove
+assert_eq "the confirmed removal of the earlier Codex file exits 0" "0" "$RC"
+assert_contains "…reports the path removed" "$OUT" "removed: $SD/alice-nopasswd"
+assert_eq "…and the file is gone" "0" "$(count_files '*')"
+
+for H in 1 2 3; do
+    eval "header=\$HDR_H$H"
+    reset_tree; put alice-nopasswd "$(earlier_scoped "$header" alice)"
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_BREAK_AFTER_RM=1"); listing listing-scoped
+    remove
+    assert_eq "earlier header $H: a removal that breaks the chain exits non-zero" "1" "$RC"
+    assert_eq "…and the saved copy puts that file back byte for byte" "0" \
+        "$(cmp -s "$SD/alice-nopasswd" <(earlier_scoped "$header" alice); echo "$?")"
+    reset_tree; put alice-nopasswd "$(earlier_scoped "$header" alice)"
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-scoped
+    remove
+    assert_eq "earlier header $H: the scoped legacy file is removed" "0:0" "$RC:$(count_files '*')"
+done
+
+# install beside an earlier-release legacy file
+reset_tree; put alice-nopasswd "$(earlier_all "$HDR_H1" alice)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+install
+assert_eq "a working same-scope grant under an earlier header is already configured" "0" "$RC"
+assert_contains "…at the legacy path" "$OUT" "already configured (all) at $SD/alice-nopasswd"
+if log_matches '^(mv|visudo -cf|rm -f) '; then
+    no "…and nothing is written or removed" "$(cat "$LOG")"
+else
+    ok "…and nothing is written or removed"
+fi
+reset_tree; put first.last-nopasswd "$(earlier_all "$HDR_H3" first.last)"
+reset_env; ENV_SET+=("SHIM_ID_UN=first.last"); listing listing-all
+install
+assert_eq "repairing an inert dotted legacy file under an earlier header exits 0" "0" "$RC"
+assert_eq "…the canonical file carries today's header" "$(canonical_all first.last "$DOT_HEX")" "$(content_of "$SD/repo-sudo-$DOT_HEX")"
+assert_eq "…and the earlier file is retired" "0" "$(count_files 'first.last-nopasswd')"
+reset_tree; put alice-nopasswd "$(earlier_all "$HDR_H2" alice)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped"); listing listing-scoped
+install
+assert_eq "a scope change from an earlier-release ALL grant exits 0" "0" "$RC"
+assert_eq "…the scoped canonical file is in place" "$(canonical_scoped alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+assert_eq "…and the broader legacy grant is retired" "0" "$(count_files alice-nopasswd)"
+
+# a spelling no release wrote is reported and never removed
+UNVOUCHED="$(earlier_all '# Installed by $repo-sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md' alice)"
+reset_tree; put alice-nopasswd "$UNVOUCHED"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+remove
+assert_eq "removal beside an unvouched legacy file exits 0" "0" "$RC"
+assert_contains "…reports it as foreign" "$OUT" "legacy:    $SD/alice-nopasswd (foreign)"
+assert_eq "…and leaves it byte for byte" "$UNVOUCHED" "$(content_of "$SD/alice-nopasswd")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "14. A login whose canonical name does not fit: the legacy file stays reachable"
+# ---------------------------------------------------------------------------
+# repo-sudo-<hex> is 10 bytes plus two per login byte; <login>-nopasswd is the
+# login plus 9. The shortest login whose canonical name exceeds NAME_MAX still
+# has a legacy name that fits. The limit belongs to creating the canonical
+# file: status and a confirmed removal work on the path that can exist.
+NAME_MAX_HERE="$(getconf NAME_MAX "$SD" 2>/dev/null || echo 255)"
+LONG_LEN=$(( (NAME_MAX_HERE - 10) / 2 + 1 ))
+if [[ "$NAME_MAX_HERE" =~ ^[0-9]+$ ]] && [ "$((LONG_LEN + 9))" -le "$NAME_MAX_HERE" ] && [ "$LONG_LEN" -ge 1 ]; then
+    LONG="$(printf 'a%.0s' $(seq 1 "$LONG_LEN"))"
+    reset_env; ENV_SET+=("SHIM_ID_UN=$LONG")
+    hf 'repo_sudo_resolve; repo_sudo_name_fits "${DROPIN##*/}"; a=$?; repo_sudo_name_fits "${LEGACY_DROPIN##*/}"; echo "$a:$?"'
+    assert_eq "a $LONG_LEN-byte login: the canonical name does not fit, the legacy name does" "1:0" "$OUT"
+
+    reset_tree; put "$LONG-nopasswd" "$(legacy_all "$LONG")"
+    reset_env; ENV_SET+=("SHIM_ID_UN=$LONG" "SHIM_STRICT_PROMPT=1")
+    run_bash "$F_HELPERS
+$F_STATE"
+    assert_eq "the state step exits 0 for that login" "0" "$RC"
+    assert_contains "…says why nothing can be installed" "$OUT" "the canonical name is too long"
+    assert_contains "…and still reports the legacy file" "$OUT" "legacy     $SD/$LONG-nopasswd
+           file:  owned-all"
+    reset_env; ENV_SET+=("SHIM_ID_UN=$LONG" "SHIM_STRICT_PROMPT=1"); listing listing-all
+    status
+    assert_eq "status exits 0 for that login" "0" "$RC"
+    assert_contains "…and reports the legacy grant as read by sudo" "$OUT" "file:  owned-all
+           sudo:  reads it"
+    assert_contains "…with its effect" "$OUT" "all:    verified"
+
+    preview remove
+    assert_eq "the removal preview exits 0 for that login" "0" "$RC"
+    assert_contains "…and shows the legacy file to remove" "$OUT" "remove $SD/$LONG-nopasswd with these contents:"
+    reset_env; ENV_SET+=("SHIM_ID_UN=$LONG"); listing listing-passwd-only-warm
+    remove
+    assert_eq "the confirmed removal exits 0" "0" "$RC"
+    assert_contains "…reports the path removed" "$OUT" "removed: $SD/$LONG-nopasswd"
+    assert_eq "…and the legacy file is gone" "0" "$(count_files '*')"
+
+    reset_tree; put "$LONG-nopasswd" "$(legacy_all "$LONG")"
+    reset_env; ENV_SET+=("SHIM_ID_UN=$LONG"); listing listing-all
+    install
+    assert_eq "a same-scope install beside the working legacy grant is already configured" "0" "$RC"
+    assert_contains "…at the legacy path" "$OUT" "already configured (all) at $SD/$LONG-nopasswd"
+    reset_env; ENV_SET+=("SHIM_ID_UN=$LONG" "SCOPE=scoped"); listing listing-all
+    preview install
+    assert_eq "an install that would create the canonical file is refused in the preview" "1" "$RC"
+    assert_contains "…by name" "$OUT" "refusing to write: the canonical name is too long"
+    assert_not_contains "…with no confirmation token" "$OUT" "Confirmation token:"
+    run_bash "$F_TRANSACTION
+$F_HELPERS
+MODE=install CONFIRMED='install:forged:scoped:absent:owned-all' repo_sudo_apply"
+    assert_eq "…and in the transaction entry point, whatever token it is handed" "1" "$RC"
+    assert_contains "…by name there too" "$OUT" "refusing to write: the canonical name is too long"
+    if log_has 'sudo transaction'; then
+        no "…before any root transaction starts" "$(cat "$LOG")"
+    else
+        ok "…before any root transaction starts"
+    fi
+    assert_eq "the legacy grant is untouched by the refusals" "$(legacy_all "$LONG")" "$(content_of "$SD/$LONG-nopasswd")"
+else
+    skip "the legacy-only login" "NAME_MAX here ($NAME_MAX_HERE) leaves no login whose legacy name alone fits"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "15. An unclean stop: the lock names its owner and the report ends in a recovery"
+# ---------------------------------------------------------------------------
+# A transaction that is killed runs no cleanup: its lock stays, and so may its
+# saved files. The lock holds the owner's record (lock_stamp: the process and
+# when it started). A later transaction never removes a lock it did not take;
+# it says whether the owner still runs, and for an abandoned lock prints the
+# whole recovery, saved files first and the lock last.
+LOCKD="$SD/.repo-sudo.lock"
+stamp_of() {   # <pid>: that process's owner record, from the published function
+    run_bash "$F_TRANSACTION
+lock_stamp $1"
+    printf '%s\n' "$OUT"
+}
+# a handled transaction writes its own record and removes it again
+reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_LOCK_COPY=$SCRATCH/owner.seen"); listing listing-all
+rm -f "$SCRATCH/owner.seen"
+install
+assert_eq "an install exits 0" "0" "$RC"
+OWNER_SEEN="$(cat "$SCRATCH/owner.seen" 2>/dev/null)"
+if [[ "${OWNER_SEEN%% *}" =~ ^[0-9]+$ ]]; then
+    ok "while it runs, the lock holds the transaction's own process record"
+else
+    no "while it runs, the lock holds the transaction's own process record" "saw [$OWNER_SEEN]"
+fi
+assert_eq "…and a handled exit leaves no lock" "0" "$(count_files '.repo-sudo.lock')"
+
+# a transaction that is still running
+sleep 60 &
+HOLD=$!
+mkdir "$LOCKD"; stamp_of "$HOLD" > "$LOCKD/owner"
+HELD="$(cat "$LOCKD/owner")"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+remove
+assert_eq "a transaction that finds a running holder exits non-zero" "1" "$RC"
+assert_contains "…naming the process that holds the lock" "$OUT" "another sudoers transaction is running (process $HOLD) and holds $LOCKD"
+assert_not_contains "…and offering no recovery for a live lock" "$OUT" "remove $LOCKD"
+assert_eq "…leaving that lock and its record alone" "$HELD" "$(cat "$LOCKD/owner" 2>/dev/null)"
+assert_eq "…and the policy unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+
+# the same lock once its owner has been killed, with the saved files and the
+# half-applied change a transaction leaves when it is stopped mid-way: the
+# scoped grant was saved, the ALL grant already written over it
+STOPPED="$HOLD"
+kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; HOLD=""
+SAVED="$SD/.repo-sudo.txn.stopped1"
+mkdir "$SAVED"
+canonical_scoped alice "$ALICE_HEX" > "$SAVED/canonical"; chmod 440 "$SAVED/canonical"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+remove
+assert_eq "a transaction that finds an abandoned lock exits non-zero" "1" "$RC"
+assert_contains "…saying whose it was and that the owner is gone" "$OUT" "the lock $LOCKD was left by process $STOPPED, which is no longer running; nothing changed"
+assert_contains "…naming the saved files" "$OUT" "an earlier transaction did not finish and its saved files are still in $SAVED"
+assert_contains "…which saved file goes back to which path" "$OUT" "restore $SAVED/canonical to $SD/repo-sudo-$ALICE_HEX"
+assert_contains "…the validation" "$OUT" "run visudo -c and fix what it reports"
+assert_contains "…the saved directory to remove" "$OUT" "remove $SAVED"
+assert_contains "…and the lock to remove last" "$OUT" "Last, as root: remove $LOCKD, then run this again"
+if [ "$(grep -n "remove $SAVED" <<< "$OUT" | head -1 | cut -d: -f1)" -lt "$(grep -n "remove $LOCKD" <<< "$OUT" | head -1 | cut -d: -f1)" ]; then
+    ok "the saved files come before the lock in the recovery"
+else
+    no "the saved files come before the lock in the recovery" "$OUT"
+fi
+assert_eq "the abandoned lock is not removed by the transaction that found it" "$HELD" "$(cat "$LOCKD/owner" 2>/dev/null)"
+assert_eq "…the saved copy is intact" "0" "$(cmp -s "$SAVED/canonical" <(canonical_scoped alice "$ALICE_HEX"); echo "$?")"
+assert_eq "…and the policy is unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+if log_matches '^(mv|rm -f [^ ]*repo-sudo-) '; then
+    no "…with no policy write or removal attempted" "$(cat "$LOG")"
+else
+    ok "…with no policy write or removal attempted"
+fi
+# the recovery as printed, run the way the operator runs it (an unprivileged
+# test user clears the 0440 path first; root's cp -p needs no such step)
+rm -f "$SD/repo-sudo-$ALICE_HEX"
+cp -p "$SAVED/canonical" "$SD/repo-sudo-$ALICE_HEX"
+rm -rf "$SAVED"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-scoped
+install
+assert_eq "with the saved files handled and the lock still there, nothing changes yet" "1" "$RC"
+assert_contains "…and the report is down to the lock" "$OUT" "Last, as root: remove $LOCKD, then run this again"
+assert_not_contains "…with no saved files left to restore" "$OUT" "saved files are still in"
+assert_eq "…and the restored grant is still the one in place" "$(canonical_scoped alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+rm -rf "$LOCKD"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+install
+assert_eq "a new transaction starts after the recovery" "0" "$RC"
+assert_contains "…and completes" "$OUT" "installed: $SD/repo-sudo-$ALICE_HEX (all)"
+assert_eq "…in one root transaction" "1" "$(grep -c '^sudo transaction$' "$LOG")"
+assert_eq "…leaving no lock" "0" "$(count_files '.repo-sudo.lock')"
+assert_eq "…and no saved files" "0" "$(count_files '.repo-sudo.txn.*')"
+
+# a process number that is running again as some other process is not the owner
+sleep 60 &
+HOLD=$!
+mkdir "$LOCKD"; printf '%s Thu Jan 1 00:00:00 1970\n' "$HOLD" > "$LOCKD/owner"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+remove
+REPORT="$OUT"; REUSED="$HOLD"
+kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; HOLD=""
+if [ -n "$(stamp_of "$$" | cut -d' ' -f2-)" ]; then
+    assert_contains "a reused process number with another start time is reported as abandoned" "$REPORT" \
+        "the lock $LOCKD was left by process $REUSED, which is no longer running"
+else
+    skip "a reused process number with another start time" "ps here reports no start time to compare"
+fi
+assert_eq "…and that lock is left in place too" "1" "$(count_files '.repo-sudo.lock')"
+rm -rf "$LOCKD"
+
+# a lock with no owner record: stopped in the instant it was taken, or starting
+mkdir "$LOCKD"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+remove
+assert_eq "a lock with no owner record stops the transaction" "1" "$RC"
+assert_contains "…saying so" "$OUT" "the lock $LOCKD has no owner record"
+assert_contains "…and asking for a second look before any recovery" "$OUT" "recover only when no other sudoers transaction is running"
+assert_eq "…and it is left in place" "1" "$(count_files '.repo-sudo.lock')"
+assert_eq "…with the policy unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+rm -rf "$LOCKD"
+
+# saved files without a lock — a failed rollback's leftovers — name their steps too
+mkdir "$SAVED"
+canonical_all alice "$ALICE_HEX" > "$SAVED/canonical"
+legacy_all alice > "$SAVED/legacy"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+remove
+assert_eq "saved files alone still refuse a new transaction" "1" "$RC"
+assert_contains "…with the canonical step" "$OUT" "restore $SAVED/canonical to $SD/repo-sudo-$ALICE_HEX"
+assert_contains "…and the legacy step" "$OUT" "restore $SAVED/legacy to $SD/alice-nopasswd"
+assert_not_contains "…and no lock to remove, because this transaction released its own" "$OUT" "remove $LOCKD"
+assert_eq "…which is gone" "0" "$(count_files '.repo-sudo.lock')"
+rm -rf "$SAVED"
 
 # ---------------------------------------------------------------------------
 echo ""

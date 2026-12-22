@@ -102,16 +102,21 @@ A managed file is exactly three lines (two for a legacy file): the
 file belongs to, and the single grant.
 
 ```
-# Installed by /repo:sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md
+<header>
 # repo-sudo-owner: <hex-login>
 <user> ALL=(ALL) NOPASSWD: ALL
 ```
+
+`<header>` is one fixed line, shown under "Managed file contents" in the
+reference step 1 names; step 4's preview prints it as it is written.
 
 A path counts as *owned* only when its content matches one of the two grant
 shapes below byte for byte. Anything else — a hand-edited allowlist, a
 different header, a symlink, a directory — is **not ours**: it is reported and
 left alone, never overwritten and never removed. A file that exists but cannot
-be read is reported as *unreadable*, not guessed at.
+be read is reported as *unreadable*, not guessed at. At the legacy path only,
+the headers earlier releases wrote are recognized too and reported as
+`owned-<scope>-h<N>`.
 
 Two scopes are supported:
 
@@ -209,11 +214,9 @@ here, and with step 3 it is the whole of `--status`.
 ```bash
 # repo-sudo state — needs the helpers in this call. Read-only.
 repo_sudo_resolve || { echo "cannot resolve the login name" >&2; exit 1; }
-if ! repo_sudo_name_fits "${DROPIN##*/}"; then
-    echo "the login name is too long for a file in $REPO_SUDO_DIR" >&2
-    exit 1
-fi
-echo "/repo:sudo for $USER_NAME (repo-sudo-${LOGIN_HEX})"
+echo "login $USER_NAME (repo-sudo-${LOGIN_HEX})"
+repo_sudo_name_fits "${DROPIN##*/}" ||
+    echo "the canonical name is too long for $REPO_SUDO_DIR: no install; a legacy file can still be inspected and removed"
 repo_sudo_state_report canonical
 repo_sudo_state_report legacy
 ```
@@ -276,7 +279,7 @@ SCOPE="${SCOPE:-all}"
 case "$MODE" in install|remove) ;; *) echo "MODE must be install or remove" >&2; exit 1 ;; esac
 case "$SCOPE" in all|scoped) ;; *) echo "SCOPE must be all or scoped" >&2; exit 1 ;; esac
 if [ "${INSPECT:-}" = authenticated ]; then SUDO=(sudo); fi
-repo_sudo_resolve && repo_sudo_name_fits "${DROPIN##*/}" || exit 1
+repo_sudo_resolve || exit 1
 CANON="$(repo_sudo_classify canonical)"
 LEGACY="$(repo_sudo_classify legacy)"
 printf 'canonical: %s (%s)\nlegacy:    %s (%s)\n' "$DROPIN" "$CANON" "$LEGACY_DROPIN" "$LEGACY"
@@ -293,7 +296,7 @@ if [ "$MODE" = install ]; then
     case "$CANON:$LEGACY" in
         "owned-$SCOPE:owned-"*) ;;
         "owned-$SCOPE:"*) KEEP="$DROPIN" ;;
-        "absent:owned-$SCOPE") KEEP="$LEGACY_DROPIN" ;;
+        "absent:owned-$SCOPE"|"absent:owned-$SCOPE-h"?) KEEP="$LEGACY_DROPIN" ;;
     esac
     if [ -n "$KEEP" ]; then
         repo_sudo_chain "$KEEP"
@@ -305,12 +308,15 @@ if [ "$MODE" = install ]; then
     fi
     if [ "$CANON" = "owned-$SCOPE" ]; then
         printf 'keep and verify %s\n' "$DROPIN"
+    elif ! repo_sudo_name_fits "${DROPIN##*/}"; then
+        echo "refusing to write: the canonical name is too long for a file in $REPO_SUDO_DIR" >&2
+        exit 1
     else
         printf 'write %s with these contents:\n' "$DROPIN"
         repo_sudo_body canonical "$SCOPE"
     fi
 elif [ "${CANON#owned-}" = "$CANON" ] && [ "${LEGACY#owned-}" = "$LEGACY" ]; then
-    echo "nothing managed by /repo:sudo to remove"
+    echo "$REPO_SUDO_NOTHING"
     exit 0
 fi
 
@@ -384,10 +390,17 @@ reports the policy that remains.
 > The operator should restore the reported backup or remove the newly
 > created file by its literal path, validate with `sudo visudo -c` in
 > the host session, then remove the reported directory of saved copies by
-> its literal path. The next transaction can start after that. The lock
-> directory is not part of this recovery. Keep the staging path
-> unpredictable. A predictable file in a writable directory could be
-> swapped between validation and installation.
+> its literal path. The next transaction can start after that.
+>
+> A stop that runs no cleanup — a killed process, a power loss — leaves the
+> lock as well. The lock records the process that took it. The next
+> transaction changes nothing and says which case it met: a holder that is
+> still running is named and left alone; any other lock is reported as
+> abandoned, with each saved copy to restore and the lock directory to remove
+> last, by its literal path. Remove a lock only on that report.
+>
+> Keep the staging path unpredictable. A predictable file in a writable
+> directory could be swapped between validation and installation.
 
 ### 7. Verify and report
 
