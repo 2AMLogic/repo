@@ -240,6 +240,9 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      [ -n "$python" ] || { echo "ERROR: cargo-release configuration requires Python 3.11+ on PATH as python3" >&2; return 1; }
      "$python" - "$NEW" <<'CARGO_PY'
    import json
+   import re
+   from functools import cache
+   from pathlib import Path
    import subprocess
    import sys
    import tomllib
@@ -247,15 +250,44 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    def metadata():
        return json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
 
+   @cache
+   def release_config(manifest):
+       config = subprocess.check_output(["cargo", "release", "config", "--manifest-path", manifest])
+       return tomllib.loads(config.decode())
+
+   def branch_policy(meta):
+       members = [p for p in meta["packages"] if p["id"] in meta["workspace_members"]]
+       if len(members) == 1:
+           return release_config(members[0]["manifest_path"])["allow-branch"]
+       workspace = (meta["metadata"] or {}).get("release", {})
+       if "allow-branch" in workspace:
+           return workspace["allow-branch"]
+       # A config dump at a nonvirtual root includes package-level overrides.
+       root = str(Path(meta["workspace_root"]) / "Cargo.toml")
+       for pkg in members:
+           if pkg["manifest_path"] == root and "allow-branch" in (pkg["metadata"] or {}).get("release", {}):
+               sys.exit("ERROR: the root package shadows the workspace allow-branch policy. Use the project's release procedure.")
+       return release_config(root)["allow-branch"]
+
    before = metadata()
+   rules = branch_policy(before)
+   branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).rstrip("\n")
+   # The version step only warns on a forbidden branch. Require a positive match
+   # we can prove, and defer complex gitignore patterns to the project's procedure.
+   if rules == ["*", "!HEAD"]:
+       allowed = "HEAD" not in branch.split("/")
+   else:
+       literal_match = re.fullmatch(r"[\w./-]+", branch) and branch in rules
+       allowed = not any(rule.startswith("!") for rule in rules) and ("*" in rules or literal_match)
+   if not branch or not allowed:
+       sys.exit(f"ERROR: cannot confirm {branch!r} against cargo-release allow-branch {rules!r}. Use the project's release procedure.")
    defaults = set(before["workspace_default_members"])
    selected = []
    for package in before["packages"]:
        if package["id"] not in defaults:
            continue
        path = package["manifest_path"]
-       config = subprocess.check_output(["cargo", "release", "config", "--manifest-path", path])
-       config = tomllib.loads(config.decode())
+       config = release_config(path)
        if not config["release"]:
            continue
        if "pre-release-hook" in config or config["pre-release-replacements"]:
@@ -269,7 +301,11 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    print(" ".join(sorted({versions[path] for path in selected})))
    CARGO_PY
    }
-   bumpversion_version() { local cfg=.bumpversion.cfg; [ -f "$cfg" ] || cfg=setup.cfg; sed -n '/^[[:space:]]*\[[[:space:]]*bumpversion[[:space:]]*\]/,/^\[/s/^[[:space:]]*current_version[[:space:]]*=[[:space:]]*//p' "$cfg" | head -1; }   # the tool rewrites current_version in the config file it read
+   bumpversion_version() {
+     local cfg=.bumpversion.cfg
+     [ -f "$cfg" ] || cfg=setup.cfg
+     sed -n -e $'s/\r$//' -e '/^[[:space:]]*\[[[:space:]]*bumpversion[[:space:]]*\]/,/^\[/s/^[[:space:]]*current_version[[:space:]]*=[[:space:]]*//p' "$cfg" | head -1
+   }
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
      cargo-release)     release_commit cargo_bump_versions || exit 1 ;;

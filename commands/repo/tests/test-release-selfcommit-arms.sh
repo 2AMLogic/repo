@@ -155,6 +155,11 @@ build_workspace_fixture() {
     done
     if [[ "$2" == excluded ]]; then
         printf '[package.metadata.release]\nrelease = false\n' >> "$REL/two/Cargo.toml"
+    elif [[ "$2" == forbidden ]]; then
+        printf '[workspace.metadata.release]\nallow-branch = ["release"]\n' >> "$REL/Cargo.toml"
+        for member in one two; do
+            printf '[package.metadata.release]\nallow-branch = ["main"]\n' >> "$REL/$member/Cargo.toml"
+        done
     fi
     printf '/target\n' > "$REL/.gitignore"
     case "${3:-tracked}" in
@@ -172,7 +177,12 @@ build_workspace_fixture() {
 #   committed as BASE, then Phase 5 step 1 applied on top.
 build_bump_fixture() {
     start_fixture "$1" "${3:-tracked}"
-    printf '[bumpversion]\ncurrent_version = 1.0.0\n\n[bumpversion:file:VERSION]\n' > "$REL/$2"
+    local eol='\n'
+    if [[ "${3:-}" == crlf ]]; then
+        printf '*.cfg text eol=crlf\n' > "$REL/.gitattributes"
+        eol='\r\n'
+    fi
+    printf "%s${eol}" '[bumpversion]' 'current_version = 1.0.0' '' '[bumpversion:file:VERSION]' > "$REL/$2"
     printf '1.0.0\n' > "$REL/VERSION"
     finish_fixture
 }
@@ -195,6 +205,12 @@ cat > "$STUB/cargo-release" <<'EOF'
 printf '%s\n' "$@" >> "$STUB_LOG"
 # Cargo passes the subcommand name ("release") as the first argument.
 if [ "$2" = config ]; then
+    case "${STUB_MODE:-}" in
+        forbidden) echo 'allow-branch = ["release"]' ;;
+        permitted) echo 'allow-branch = ["main", "release"]' ;;
+        negated) echo 'allow-branch = ["*", "!main"]' ;;
+        *) echo 'allow-branch = ["*", "!HEAD"]' ;;
+    esac
     case "${STUB_MODE:-ok}:$4" in
         excluded:*/two/Cargo.toml) echo 'release = false' ;;
         *) echo 'release = true' ;;
@@ -250,11 +266,9 @@ case "${STUB_MODE:-ok}" in
     other) new="9.9.9" ;;
 esac
 cfg=.bumpversion.cfg; [ -f "$cfg" ] || cfg=setup.cfg
-old="$(sed -n '/^\[bumpversion\]/,/^\[/s/^current_version[[:space:]]*=[[:space:]]*//p' "$cfg" | head -1)"
-[ -n "$old" ] || { echo "stub $tool: no current_version in $cfg" >&2; exit 2; }
 [ -n "$new" ] || { echo "stub $tool: no --new-version argument" >&2; exit 2; }
-sed -i.bak "s/^current_version[[:space:]]*=.*/current_version = $new/" "$cfg" && rm -f "$cfg.bak" || exit 2
-[ -f VERSION ] && sed -i.bak "s/$old/$new/" VERSION && rm -f VERSION.bak
+sed -i.bak "s/^current_version[[:blank:]]*=[[:blank:]]*[^[:space:]]*/current_version = $new/" "$cfg" && rm -f "$cfg.bak" || exit 2
+printf '%s\n' "$new" > VERSION || exit 2
 exit 0
 EOF
 done
@@ -358,6 +372,22 @@ check_first_release() {
 
 check_cargo_config() {
     local bin="$1" label="$2" mode config files
+    for mode in forbidden negated workspace; do
+        case "$mode" in
+            forbidden) build_cargo_fixture "$label-$mode" tracked 'allow-branch = ["release"]' ;;
+            negated) build_cargo_fixture "$label-$mode" tracked 'allow-branch = ["*", "!main"]' ;;
+            workspace) build_workspace_fixture "$label-$mode" forbidden ;;
+        esac
+        STUB_MODE="$mode" run_published_apply cargo-release "$bin" 1.0.1
+        assert_no_release "$label $mode branch policy"
+        assert_contains "$label $mode: explains the stop" "$APPLY_OUT" "allow-branch"
+        assert_eq "$label $mode: only the approved edit remains" " M CHANGELOG.md" "$(porcelain)"
+    done
+
+    build_cargo_fixture "$label-permitted" tracked 'allow-branch = ["main", "release"]'
+    STUB_MODE=permitted run_published_apply cargo-release "$bin" 1.0.1
+    assert_release "$label permitted branch" "CHANGELOG.md Cargo.lock Cargo.toml"
+
     for mode in hook replacements; do
         case "$mode" in
             hook) config='pre-release-hook = ["false"]' ;;
@@ -455,11 +485,12 @@ for tool in bumpversion bump2version; do
 
     echo ""
     echo "-- $tool: tracked changelog + config -> one release commit, tagged --"
-    build_bump_fixture "stub-$tool" "$cfg"
+    build_bump_fixture "stub-$tool" "$cfg" crlf
     assert_eq "fixture: step 1 left exactly the approved CHANGELOG edit uncommitted" \
         " M CHANGELOG.md" "$(porcelain)"
     assert_eq "fixture: no tag exists yet" "" "$(all_tags)"
     run_published_apply "$tool" "$STUB" 1.0.1
+    assert_contains "$tool: read back a bumped CRLF config" "$(cat "$REL/$cfg")" $'current_version = 1.0.1\r'
     assert_release "$tool" "$files"
     assert_eq "$tool: the tagged VERSION file is at 1.0.1" "1.0.1" "$(git -C "$REL" show v1.0.1:VERSION 2>/dev/null)"
     assert_eq "$tool: the tool was told the confirmed version" "yes" "$(invoked_with 1.0.1)"
@@ -581,15 +612,20 @@ for tool in cargo-release bumpversion bump2version; do
         build_cargo_fixture "real-$tool"
         files="CHANGELOG.md Cargo.lock Cargo.toml"
     elif [[ "$tool" == bumpversion ]]; then
-        build_bump_fixture "real-$tool" setup.cfg
+        cfg=setup.cfg
+        build_bump_fixture "real-$tool" "$cfg" crlf
         files="CHANGELOG.md VERSION setup.cfg"
     else
-        build_bump_fixture "real-$tool" .bumpversion.cfg
+        cfg=.bumpversion.cfg
+        build_bump_fixture "real-$tool" "$cfg" crlf
         files=".bumpversion.cfg CHANGELOG.md VERSION"
     fi
     assert_eq "real $tool: fixture: step 1 left exactly the approved CHANGELOG edit uncommitted" \
         " M CHANGELOG.md" "$(porcelain)"
     run_published_apply "$tool" "$real_bin" 1.0.1
+    if [[ "$tool" != cargo-release ]]; then
+        assert_contains "real $tool: read back a bumped CRLF config" "$(cat "$REL/$cfg")" $'current_version = 1.0.1\r'
+    fi
     assert_release "real $tool" "$files"
     check_first_release "$tool" "$real_bin" "real-$tool" "$files"
     if [[ "$tool" == cargo-release ]]; then
