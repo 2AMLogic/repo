@@ -2057,6 +2057,48 @@ _rm1507_parser "rm as an argument of another command: no target" \
     'echo rm -f "$D"' ""
 _rm1507_parser "comment apostrophe: the rm on the next line is its own segment" \
     $'# file\'s note\necho "run \'sudo x\' now"\nrm -f "$D"' '"$D"'
+# Assert the resolved command in the segment containing the inert sample argument.
+# Probe the production lexer and resolver without executing the supplied source.
+_rm1507_command() {
+    local got
+    got="$(
+        # shellcheck disable=SC1090
+        source "$RM1507_LIB"
+        awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
+        {
+            count = ml_segment($0, segments)
+            for (i = 1; i <= count; i++) {
+                m = shell_words(segments[i], words, 0, kinds, 1)
+                for (k = 1; k <= m; k++) {
+                    if (words[k] != "sample") continue
+                    n = cw_rm_body_words(words, m, body)
+                    c = cw_resolve(body, n, 1)
+                    print (c < 0 ? "ambiguous" : body[c])
+                    break
+                }
+            }
+        }' <<< "$2" )" || got="<resolver failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1507 command: $1" 0
+    else
+        gi_assert "#1507 command: $1" 1 "expected [$3], got [$got] for: $2"
+    fi
+}
+_rm1507_command "standalone case" 'case a in a) printf sample ;; esac' printf
+_rm1507_command "case inside if" 'if true; then case a in a) printf sample ;; esac; fi' printf
+_rm1507_command "case inside loop" 'while false; do case a in a) printf sample ;; esac; done' printf
+_rm1507_command "case inside group" '{ case a in a) printf sample ;; esac; }' printf
+_rm1507_command "case inside case" 'case a in a) case b in b) printf sample ;; esac ;; esac' printf
+_rm1507_command "case behind time" 'time -p case a in a) printf sample ;; esac' printf
+_rm1507_command "time launcher with a quoted option" "time '-f' format printf sample" printf
+_rm1507_command "function inside if" 'if true; then f() { printf sample; }; fi' printf
+_rm1507_command "function keyword inside if" 'if true; then function f { printf sample; }; fi' printf
+_rm1507_command "xargs command from braces" 'xargs -I{} env {} sample' ambiguous
+_rm1507_command "xargs command from quoted braces" "xargs -I '{}' env '{}' sample" ambiguous
+_rm1507_command "xargs command from named placeholder" 'xargs -I NAME env NAME sample' ambiguous
+_rm1507_command "xargs replacement in a launcher option value" 'xargs -I NAME sudo -u NAME -l sample' ambiguous
+_rm1507_command "xargs preview with replacement in arguments" 'xargs -I NAME env printf sample NAME' printf
+_rm1507_command "xargs lookup with replacement in arguments" 'xargs -I NAME command -v NAME sample' command
 rm -rf "$RM1507_DIR"
 
 echo ""

@@ -7544,24 +7544,6 @@ extract_rm_targets() {
     # unquoted group delimiters, even when they touch a word. Redirections are
     # taken out of the words before the command word is resolved.
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
-    # Skip function headers and case patterns before resolving the command word.
-    function rm_rest_words(toks, m, rt,    j, n, pattern) {
-        j = 1
-        n = 0
-        if (toks[j] == "function") {
-            j += 2                                      # function NAME [()]
-            if (toks[j] == "(" && toks[j + 1] == ")") j += 2
-        } else if (toks[j + 1] == "(" && toks[j + 2] == ")") {
-            j += 3                                      # NAME()
-        }
-        if (toks[j] == "case" && toks[j + 2] == "in") j += 3
-        # ml_segment() splits case alternatives. The pattern word, including
-        # any quoted blanks, ends at a separate, unquoted closing parenthesis.
-        pattern = (toks[j] == "(") ? j + 1 : j
-        if (toks[pattern + 1] == ")") j = pattern + 2
-        for (; j <= m; j++) rt[++n] = toks[j]
-        return n
-    }
     # Without a resolved command position, any word can be the rm command.
     function rm_ambiguous_word(rt, n,    p) {
         for (p = 1; p <= n; p++)
@@ -7586,7 +7568,7 @@ extract_rm_targets() {
         for (si = 1; si <= segc; si++) {
             m = shell_words(segs[si], stoks, 0, kinds, 1)
             m = rm_drop_redirs(stoks, m)
-            n = rm_rest_words(stoks, m, rt)
+            n = cw_rm_body_words(stoks, m, rt)
             c = cw_resolve(rt, n, 1)
             if (c < 0) c = rm_ambiguous_word(rt, n)
             if (c <= 0) continue
@@ -11497,13 +11479,56 @@ function cw_rm_unstable(t,   n, i, c, q, SQ, DQ, BQ) {
     }
     return (q != "")
 }
+function cw_shell_opener(t) {
+    return t ~ /^(!|if|then|elif|else|while|until|do)$/ || t == "{" || t == "("
+}
+# shell_words() keeps raw quotes and emits group parentheses as separate words.
+# Peel consecutive shell constructs before passing the body to the launcher walk.
+function cw_rm_body_words(toks, m, body,    j, n, pattern, expect_pattern, after_time) {
+    j = 1
+    while (j <= m) {
+        # ml_segment() can start at an arm, including after a pattern alternative.
+        if (expect_pattern || j == 1) {
+            pattern = (toks[j] == "(") ? j + 1 : j
+            if (toks[pattern + 1] == ")" && (expect_pattern || pattern + 1 < m)) {
+                j = pattern + 2
+                expect_pattern = 0
+                continue
+            }
+            expect_pattern = 0
+        }
+        if (toks[j] == "case" && toks[j + 2] == "in") {
+            j += 3
+            expect_pattern = 1
+        } else if (toks[j] == "function") {
+            j += 2
+            if (toks[j] == "(" && toks[j + 1] == ")") j += 2
+        } else if (toks[j + 1] == "(" && toks[j + 2] == ")") {
+            j += 3
+        } else if (cw_shell_opener(toks[j])) {
+            j++
+        } else if (toks[j] == "time") {
+            # Bash time [-p [--]] may prefix a compound command. Leave other
+            # options, including quoted ones, to the external launcher grammar.
+            after_time = j + 1
+            if (toks[after_time] == "-p") {
+                after_time++
+                if (toks[after_time] == "--") after_time++
+            }
+            if (cw_unq(toks[after_time]) ~ /^-/) break
+            j = after_time
+        } else break
+    }
+    for (n = 0; j <= m; j++) body[++n] = toks[j]
+    return n
+}
 function cw_resolve(toks, m, rm_scan,   j, k, t, literal_placeholder) {
     j = cw_resolve_raw(toks, m, rm_scan, literal_placeholder)
     if (j <= 0) return j
     for (k = 1; k < j; k++) {
         t = toks[k]
         # The empty braces in xargs -I{} or -I {} are literal shell text.
-        if ((k in literal_placeholder) && !("dynamic_prefix" in literal_placeholder))
+        if (k in literal_placeholder)
             sub(/\{\}$/, "", t)
         if (rm_scan ? cw_rm_unstable(t) : cw_tok_unsafe(t)) return -1
     }
@@ -11513,13 +11538,13 @@ function cw_resolve_raw(toks, m, rm_scan, literal_placeholder,   j, t, b, nj, k,
     for (j = 1; j <= m; j++) words[j] = cw_unq(toks[j])
     j = 1
     while (j <= m) {
-        if (first_replacement && j >= first_replacement) literal_placeholder["dynamic_prefix"] = 1
+        # A substituted command or launcher prefix cannot be resolved statically.
+        if (first_replacement && j >= first_replacement) return -1
         t = toks[j]
         if (t == "") { j++; continue }
         if (cw_assignment(t)) { j++; continue }
         b = cw_base(words[j])
-        if (b == "!" || b == "{" || b == "(" || b == "if" || b == "then" ||
-            b == "else" || b == "elif" || b == "while" || b == "until" || b == "do") {
+        if (cw_shell_opener(b)) {
             j++; continue
         }
         if (cw_ambiguous_launcher(b))
@@ -11527,7 +11552,7 @@ function cw_resolve_raw(toks, m, rm_scan, literal_placeholder,   j, t, b, nj, k,
         if (rm_scan) split("", opts)
         nj = cw_after_launcher(words, m, j, b, opts)
         if (nj <= j) return nj
-        if (first_replacement && nj > first_replacement) literal_placeholder["dynamic_prefix"] = 1
+        if (first_replacement && nj > first_replacement) return -1
         if (rm_scan && b == "xargs") {
             # A replacement in a later launcher option or command word can
             # change the command position. Keep the usual ambiguity check then.
