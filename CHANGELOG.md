@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.57 (2026-12-22)
+
 - **The primary-checkout guard reads a command word spelled with quotes or backslashes the way bash does (#1409).** In an agent step, `\git commit -m x`, `""git commit -m x`, `'git' commit -m x`, `"git" commit -m x`, `g""it commit -m x`, `g''it commit -m x`, `gi\t commit -m x`, `git"" commit -m x`, `git "commit" -m x`, `git comm\it -m x`, `\gh pr checkout 5`, `""gh pr checkout 5`, `\git checkout <branch>` and `\git switch <branch>` were allowed in the primary checkout: bash removes a backslash, an empty quote pair and a quote pair inside a word before it looks the command up, so each ran the bare command, while the candidate grep matched the bare letters only and the resolver compared the executable and the subcommand as they were spelled. Both now read the executable word (`git`, `gh`, `cd`), the Git subcommand and the gh `pr` / `checkout` words with those bytes removed, and give them the verdict of the bare spelling: denied in the primary checkout, allowed in a linked worktree, with the same policy for help, a file restore and the default branch, and with a `-C` selector or a `cd` before the command still resolving the cwd. Quoted text that only mentions them (`echo '\git commit -m x'`, `echo "a ""git commit"`) stays allowed. Not read that way, by scope, and recorded in the resolver's header: a command word that still needs a runtime expansion (`g$Xit`), ANSI-C quoting (`$'git'`), and a prefix word in a quoted spelling (`"time"`, `\nohup`). New cases in `test-guard-destructive-primary-checkout.sh` check only the guard's verdict (nothing runs the command under test); the reported spellings failed against the unmodified guard.
 
 ## 0.29.56 (2026-12-22)
