@@ -220,6 +220,17 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `pyproject`/`declared-policy` details):
 
    ```bash
+   release_check_tag() {
+     local ref="refs/tags/v$NEW" rc
+     git check-ref-format "$ref" || { echo "ERROR: invalid release tag v$NEW" >&2; return 1; }
+     if git show-ref --verify --quiet "$ref"; then
+       echo "ERROR: release tag v$NEW already exists. Resolve the tag before bumping." >&2
+       return 1
+     else
+       rc=$?
+       [ "$rc" = 1 ] || { echo "ERROR: cannot check release tag v$NEW" >&2; return 1; }
+     fi
+   }
    # Stage the approved changelog even when Phase 4 created it for the first release.
    release_commit() {
      local got
@@ -300,6 +311,12 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
            sys.exit(f"ERROR: {path} configures a pre-release hook or replacements. Use the project's release procedure.")
        if config["sign-commit"] or config["sign-tag"]:
            sys.exit(f"ERROR: {path} requires release signing (sign-commit or sign-tag). Use the project's release procedure.")
+       # Phase 6 pushes one repository tag. An omitted tag-prefix is Cargo's
+       # implicit per-crate default, which this repository-wide release replaces.
+       tag_name = config["tag-name"].replace("{{prefix}}", config.get("tag-prefix", ""))
+       tag_name = tag_name.replace("{{version}}", sys.argv[1])
+       if not config["tag"] or tag_name != "v" + sys.argv[1]:
+           sys.exit(f"ERROR: {path} configures incompatible tagging (tag, tag-name or tag-prefix). Use the project's release procedure.")
        selected.append(path)
 
    if not selected:
@@ -309,8 +326,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    print(" ".join(sorted({versions[path] for path in selected})))
    CARGO_PY
    }
-   bumpversion_check_signing() {
-     python3 - <<'BUMP_PY' || { echo "ERROR: cannot apply the configured bumpversion signing policy. Use the project's release procedure." >&2; return 1; }
+   bumpversion_check_policy() {
+     python3 - "$NEW" <<'BUMP_PY' || { echo "ERROR: cannot apply the configured bumpversion signing or tag policy. Use the project's release procedure." >&2; return 1; }
    import configparser
    from pathlib import Path
    import sys
@@ -332,6 +349,9 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        arg = arg.strip()
        if arg.startswith("--gpg-sign") or (arg.startswith("-") and not arg.startswith("--") and "S" in arg):
            sys.exit(f"ERROR: {path} configures commit signing (commit_args).")
+   tag_name = config.get("bumpversion", "tag_name", fallback="v{new_version}")
+   if tag_name.replace("{new_version}", sys.argv[1]) != "v" + sys.argv[1]:
+       sys.exit(f"ERROR: {path} configures an incompatible tag_name.")
    BUMP_PY
    }
    bumpversion_version() {
@@ -341,7 +361,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    }
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
-     cargo-release)     release_commit cargo_bump_versions || exit 1 ;;
+     cargo-release)     release_check_tag && release_commit cargo_bump_versions || exit 1 ;;
      cargo-set-version) cargo set-version --bump <level> --workspace && cargo update --workspace ;;
      cargo-workspace)
        toml_python=
@@ -404,8 +424,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    PY
        cargo update --workspace || exit 1
        ;;
-     bumpversion)       bumpversion_check_signing && bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
-     bump2version)      bumpversion_check_signing && bump2version <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
+     bumpversion)       release_check_tag && bumpversion_check_policy && bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
+     bump2version)      release_check_tag && bumpversion_check_policy && bump2version <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
      poetry)            poetry version <level> ;;
      pyproject)         python3 -c 'import re,sys;p="pyproject.toml";t=open(p).read();n=re.subn(r"(?ms)(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?version[ \t]*=[ \t]*)([\"\x27])[^\"\x27\n]*\2",lambda m:m.group(1)+m.group(2)+sys.argv[1]+m.group(2),t,count=1);sys.exit("ERROR: no [project].version found in pyproject.toml") if n[1]==0 else open(p,"w").write(n[0])' "$NEW" && if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi ;;
      npm)               npm version <level> -m "chore: bump version to %s" ;;

@@ -154,7 +154,7 @@ build_workspace_fixture() {
         printf '[package]\nname = "%s"\nversion = "1.0.0"\nedition = "2021"\n[package.metadata.product]\nversion = "3.2.1"\n' "$member" > "$REL/$member/Cargo.toml"
     done
     if [[ "$2" == excluded ]]; then
-        printf '[package.metadata.release]\nrelease = false\n' >> "$REL/two/Cargo.toml"
+        printf '[package.metadata.release]\nrelease = false\ntag = false\n' >> "$REL/two/Cargo.toml"
     elif [[ "$2" == forbidden ]]; then
         printf '[workspace.metadata.release]\nallow-branch = ["release"]\n' >> "$REL/Cargo.toml"
         for member in one two; do
@@ -165,6 +165,10 @@ build_workspace_fixture() {
         for member in one two; do
             printf '[package.metadata.release]\nsign-commit = false\n' >> "$REL/$member/Cargo.toml"
         done
+    elif [[ "$2" == workspace-custom-tag ]]; then
+        printf '[workspace.metadata.release]\ntag-name = "build-{{version}}"\n' >> "$REL/Cargo.toml"
+    elif [[ "$2" == member-no-tag ]]; then
+        printf '[package.metadata.release]\ntag = false\n' >> "$REL/two/Cargo.toml"
     fi
     printf '/target\n' > "$REL/.gitignore"
     case "${3:-tracked}" in
@@ -226,6 +230,16 @@ if [ "$2" = config ]; then
         if [ "${STUB_MODE:-}" = "$setting" ]; then echo "$setting = true"
         else echo "$setting = false"; fi
     done
+    case "${STUB_MODE:-}" in
+        custom-tag|workspace-custom-tag) echo 'tag-name = "build-{{version}}"' ;;
+        standard-tag) echo 'tag-name = "v{{version}}"' ;;
+        *) echo 'tag-name = "{{prefix}}v{{version}}"' ;;
+    esac
+    case "${STUB_MODE:-}:$4" in
+        no-tag:*|member-no-tag:*/two/Cargo.toml|excluded:*/two/Cargo.toml) echo 'tag = false' ;;
+        *) echo 'tag = true' ;;
+    esac
+    if [ "${STUB_MODE:-}" = custom-prefix ]; then echo 'tag-prefix = "build-"'; fi
     if [ "${STUB_MODE:-}" = hook ]; then echo 'pre-release-hook = ["false"]'; fi
     if [ "${STUB_MODE:-}" = replacements ]; then
         echo '[[pre-release-replacements]]'
@@ -399,6 +413,51 @@ check_bump_signing() {
     done
 }
 
+check_bump_tag_policy() {
+    local tool="$1" bin="$2" label="$3" cfg="$4" files="$5"
+    build_bump_fixture "$label-custom-tag" "$cfg" crlf 'tag_name = build-{new_version}'
+    run_published_apply "$tool" "$bin" 1.0.1
+    assert_no_release "$label custom tag"
+    assert_contains "$label custom tag: explains the tag policy" "$APPLY_OUT" "tag_name"
+    assert_contains "$label custom tag: directs user to project release procedure" "$APPLY_OUT" "Use the project's release procedure"
+    assert_eq "$label custom tag: only the approved edit remains" " M CHANGELOG.md" "$(porcelain)"
+    assert_eq "$label custom tag: did not invoke the bump" "no" "$(invoked_with patch)"
+
+    build_bump_fixture "$label-standard-tag" "$cfg" tracked 'tag_name = v{new_version}'
+    run_published_apply "$tool" "$bin" 1.0.1
+    assert_release "$label compatible tag" "$files"
+}
+
+# An unreachable tag is excluded from the release baseline, but it still
+# occupies the exact ref that Phase 5 will create.
+check_existing_tag() {
+    local tool="$1" bin="$2" label="$3" sibling tag_oid
+    case "$tool" in
+        cargo-release) build_cargo_fixture "$label-existing-tag" ;;
+        bumpversion)   build_bump_fixture "$label-existing-tag" setup.cfg ;;
+        bump2version)  build_bump_fixture "$label-existing-tag" .bumpversion.cfg ;;
+    esac
+    sibling="$(git -C "$REL" commit-tree "$BASE^{tree}" -p "$BASE" -m sibling)" || exit 1
+    git -C "$REL" branch sibling "$sibling" || exit 1
+    git -C "$REL" tag -a v1.0.1 "$sibling" -m existing || exit 1
+    tag_oid="$(git -C "$REL" rev-parse refs/tags/v1.0.1)"
+    # Create a different main commit, keeping the approved edit uncommitted.
+    git -C "$REL" commit --allow-empty -qm main || exit 1
+    BASE="$(head_commit)"
+    assert_eq "$label existing tag: no tag is reachable from HEAD" "" "$(git -C "$REL" tag --merged HEAD)"
+    run_published_apply "$tool" "$bin" 1.0.1
+    assert_eq "$label existing tag: the apply block exits non-zero" "non-zero" "$(apply_rc_class)"
+    assert_eq "$label existing tag: the step after the block is never reached" "0" "$NEXT_STEP_REACHED"
+    assert_eq "$label existing tag: no commit was made" "$BASE" "$(head_commit)"
+    assert_eq "$label existing tag: the original tag ref is unchanged" "$tag_oid" "$(git -C "$REL" rev-parse refs/tags/v1.0.1)"
+    assert_eq "$label existing tag: the original tag is the only tag" "v1.0.1" "$(all_tags)"
+    assert_eq "$label existing tag: only the approved edit remains" " M CHANGELOG.md" "$(porcelain)"
+    assert_contains "$label existing tag: the approved entry remains available" "$(cat "$REL/CHANGELOG.md")" "$APPROVED_ENTRY"
+    assert_contains "$label existing tag: explains the stop" "$APPLY_OUT" "v1.0.1 already exists"
+    assert_eq "$label existing tag: did not invoke the version step" "no" "$(invoked_with version)"
+    assert_eq "$label existing tag: did not invoke the Python bump" "no" "$(invoked_with patch)"
+}
+
 check_cargo_config() {
     local bin="$1" label="$2" mode config files
     for mode in forbidden negated workspace; do
@@ -441,6 +500,32 @@ check_cargo_config() {
         assert_eq "$label $mode: stopped before changing versions" " M CHANGELOG.md" "$(porcelain)"
         assert_eq "$label $mode: did not invoke the version step" "no" "$(invoked_with version)"
     done
+
+    for mode in custom-tag custom-prefix no-tag; do
+        case "$mode" in
+            custom-tag) config='tag-name = "build-{{version}}"' ;;
+            custom-prefix) config='tag-prefix = "build-"' ;;
+            no-tag) config='tag = false' ;;
+        esac
+        build_cargo_fixture "$label-$mode" tracked "$config"
+        STUB_MODE="$mode" run_published_apply cargo-release "$bin" 1.0.1
+        assert_no_release "$label $mode"
+        assert_contains "$label $mode: directs user to project release procedure" "$APPLY_OUT" "Use the project's release procedure"
+        assert_eq "$label $mode: only the approved edit remains" " M CHANGELOG.md" "$(porcelain)"
+        assert_eq "$label $mode: did not invoke the version step" "no" "$(invoked_with version)"
+    done
+    for mode in workspace-custom-tag member-no-tag; do
+        build_workspace_fixture "$label-$mode" "$mode"
+        STUB_MODE="$mode" run_published_apply cargo-release "$bin" 1.0.1
+        assert_no_release "$label $mode"
+        assert_contains "$label $mode: directs user to project release procedure" "$APPLY_OUT" "Use the project's release procedure"
+        assert_eq "$label $mode: only the approved edit remains" " M CHANGELOG.md" "$(porcelain)"
+        assert_eq "$label $mode: did not invoke the version step" "no" "$(invoked_with version)"
+    done
+
+    build_cargo_fixture "$label-standard-tag" tracked 'tag-name = "v{{version}}"'
+    STUB_MODE=standard-tag run_published_apply cargo-release "$bin" 1.0.1
+    assert_release "$label compatible tag" "CHANGELOG.md Cargo.lock Cargo.toml"
 
     for mode in excluded all; do
         build_workspace_fixture "$label-$mode" "$mode"
@@ -546,6 +631,8 @@ for tool in bumpversion bump2version; do
 
     check_first_release "$tool" "$STUB" "stub-$tool" "$files"
     check_bump_signing "$tool" "$STUB" "stub-$tool" "$cfg"
+    check_bump_tag_policy "$tool" "$STUB" "stub-$tool" "$cfg" "$files"
+    check_existing_tag "$tool" "$STUB" "stub-$tool"
 
     echo ""
     echo "-- $tool: the tool fails -> no commit, no release tag --"
@@ -601,6 +688,7 @@ else
 
     check_first_release cargo-release "$STUB" stub-cargo "CHANGELOG.md Cargo.lock Cargo.toml"
     check_cargo_config "$STUB" stub-cargo
+    check_existing_tag cargo-release "$STUB" stub-cargo
     check_new_cargo_lock "$STUB" stub-cargo
     build_workspace_fixture stub-partial all
     STUB_MODE=partial run_published_apply cargo-release "$STUB" 1.0.1
@@ -671,11 +759,13 @@ for tool in cargo-release bumpversion bump2version; do
     fi
     assert_release "real $tool" "$files"
     check_first_release "$tool" "$real_bin" "real-$tool" "$files"
+    check_existing_tag "$tool" "$real_bin" "real-$tool"
     if [[ "$tool" == cargo-release ]]; then
         check_cargo_config "$real_bin" real-cargo
         check_new_cargo_lock "$real_bin" real-cargo
     else
         check_bump_signing "$tool" "$real_bin" "real-$tool" "$cfg"
+        check_bump_tag_policy "$tool" "$real_bin" "real-$tool" "$cfg" "$files"
     fi
 done
 
