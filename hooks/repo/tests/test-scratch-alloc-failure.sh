@@ -40,6 +40,7 @@ MIGRATED_SUITES=(
     commands/repo/tests/test-release-push-atomic.sh
     commands/repo/tests/test-release-version-citation-check.sh
     commands/repo/tests/test-repo-scrub-forks.sh
+    commands/repo/tests/test-reset-stash-untracked.sh
     commands/repo/tests/test-resync-ignore.sh
     commands/repo/tests/test-resync-installed.sh
     commands/repo/tests/test-scrub-contract.sh
