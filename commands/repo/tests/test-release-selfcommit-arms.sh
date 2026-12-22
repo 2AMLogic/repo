@@ -146,15 +146,19 @@ build_cargo_fixture() {
 
 # In the virtual workspace, nested product metadata is independent of the crate version.
 build_workspace_fixture() {
-    local member
+    local member defaults='"one", "two"'
+    if [[ "$2" == dependent ]]; then defaults='"one"'; fi
     start_fixture "$1"
-    printf '[workspace]\nresolver = "2"\nmembers = ["one", "two", "other"]\ndefault-members = ["one", "two"]\n' > "$REL/Cargo.toml"
+    printf '[workspace]\nresolver = "2"\nmembers = ["one", "two", "other"]\ndefault-members = [%s]\n' "$defaults" > "$REL/Cargo.toml"
     for member in one two other; do
         mkdir -p "$REL/$member/src"
         touch "$REL/$member/src/lib.rs"
         printf '[package]\nname = "%s"\nversion = "1.0.0"\nedition = "2021"\n[package.metadata.product]\nversion = "3.2.1"\n' "$member" > "$REL/$member/Cargo.toml"
     done
-    if [[ "$2" == excluded ]]; then
+    if [[ "$2" == dependent ]]; then
+        # Only one is released. two needs a new exact dependency, other is independent.
+        printf '[dependencies]\nrenamed = { package = "one", path = "../one", version = "=1.0.0" }\n' >> "$REL/two/Cargo.toml"
+    elif [[ "$2" == excluded ]]; then
         printf '[package.metadata.release]\nrelease = false\ntag = false\n' >> "$REL/two/Cargo.toml"
     elif [[ "$2" == forbidden ]]; then
         printf '[workspace.metadata.release]\nallow-branch = ["release"]\n' >> "$REL/Cargo.toml"
@@ -267,6 +271,9 @@ bump_manifest() {
 if [ -f one/Cargo.toml ]; then
     bump_manifest one/Cargo.toml || exit 2
     if [ "${STUB_MODE:-}" = all ]; then bump_manifest two/Cargo.toml || exit 2; fi
+    if [ "${STUB_MODE:-}" = dependent ]; then
+        sed -i.bak "s/=1\.0\.0/=$ver/" two/Cargo.toml && rm -f two/Cargo.toml.bak || exit 2
+    fi
     cargo generate-lockfile --offline || exit 2
 else
     bump_manifest Cargo.toml || exit 2
@@ -604,6 +611,54 @@ check_cargo_config() {
     done
 }
 
+# The version tool updates a dependent's requirement before a separate writer
+# stages one draft of the independent manifest and leaves another on disk.
+check_workspace_manifest_edits() {
+    local bin="$1" label="$2" wrapper="$SCRATCH/$2-manifest-wrapper" original mode
+    build_workspace_fixture "$label-manifest-edits" dependent
+    original="$(cat "$REL/other/Cargo.toml")"
+    mkdir -p "$wrapper"
+    cat > "$wrapper/cargo-release" <<'WRAPPER'
+#!/bin/sh
+"$VERSION_BINARY" "$@" || exit $?
+if [ "$2" = version ]; then
+    case "${DURING_BUMP:-independent}" in
+        independent)
+            printf 'draft = "staged"\n' >> other/Cargo.toml && git add -- other/Cargo.toml || exit 1
+            printf '# Working draft.\n' >> other/Cargo.toml || exit 1 ;;
+        mixed) printf '[package.metadata.editor]\ndraft = true\n' >> two/Cargo.toml || exit 1 ;;
+        staged) git add -- two/Cargo.toml && printf '# Unstaged draft.\n' >> two/Cargo.toml || exit 1 ;;
+    esac
+fi
+WRAPPER
+    chmod +x "$wrapper/cargo-release"
+    STUB_MODE=dependent VERSION_BINARY="$bin/cargo-release" run_published_apply cargo-release "$wrapper" 1.0.1
+    assert_eq "$label: workspace release succeeded" zero "$(apply_rc_class)"
+    assert_eq "$label: release tag points to HEAD" "$(head_commit)" "$(tag_commit v1.0.1)"
+    assert_eq "$label: release includes the selected crate and its dependent" \
+        "CHANGELOG.md Cargo.lock one/Cargo.toml two/Cargo.toml" "$(commit_files)"
+    assert_contains "$label: tagged dependent requires the bumped crate" \
+        "$(git -C "$REL" show v1.0.1:two/Cargo.toml)" 'version = "=1.0.1"'
+    assert_eq "$label: independent tagged manifest" "$original" "$(git -C "$REL" show v1.0.1:other/Cargo.toml)"
+    assert_eq "$label: independent staged manifest" "$original"$'\ndraft = "staged"' "$(git -C "$REL" show :other/Cargo.toml)"
+    assert_eq "$label: independent working manifest" "$original"$'\ndraft = "staged"\n# Working draft.' "$(cat "$REL/other/Cargo.toml")"
+
+    for mode in mixed staged; do
+        build_workspace_fixture "$label-overlap-$mode" dependent
+        DURING_BUMP="$mode" STUB_MODE=dependent VERSION_BINARY="$bin/cargo-release" run_published_apply cargo-release "$wrapper" 1.0.1
+        assert_no_release "$label $mode edits in the dependent manifest"
+        if [[ "$mode" == mixed ]]; then
+            assert_contains "$label: identifies mixed changes" "$APPLY_OUT" 'two/Cargo.toml has other edits'
+            assert_eq "$label: mixed manifest remains unstaged" "" "$(git -C "$REL" diff --cached --name-only)"
+        else
+            assert_contains "$label: identifies index overlap" "$APPLY_OUT" 'staged changes'
+            assert_contains "$label: index retains the staged dependency" "$(git -C "$REL" show :two/Cargo.toml)" 'version = "=1.0.1"'
+            assert_not_contains "$label: staged manifest preserved" "$(git -C "$REL" show :two/Cargo.toml)" '# Unstaged draft.'
+            assert_contains "$label: working manifest preserved" "$(cat "$REL/two/Cargo.toml")" '# Unstaged draft.'
+        fi
+    done
+}
+
 # cargo-release can create the workspace lockfile for the first time.
 check_new_cargo_lock() {
     local bin="$1" label="$2" shell files
@@ -760,6 +815,7 @@ else
     check_edit_during_bump cargo-release "CHANGELOG.md Cargo.lock Cargo.toml"
     check_unrelated_edits cargo-release "$STUB" stub-cargo
     check_existing_tag cargo-release "$STUB" stub-cargo
+    check_workspace_manifest_edits "$STUB" stub-cargo
     check_new_cargo_lock "$STUB" stub-cargo
     build_workspace_fixture stub-partial all
     STUB_MODE=partial run_published_apply cargo-release "$STUB" 1.0.1
@@ -834,6 +890,7 @@ for tool in cargo-release bumpversion bump2version; do
     check_existing_tag "$tool" "$real_bin" "real-$tool"
     if [[ "$tool" == cargo-release ]]; then
         check_cargo_config "$real_bin" real-cargo
+        check_workspace_manifest_edits "$real_bin" real-cargo
         check_new_cargo_lock "$real_bin" real-cargo
     else
         if [[ "$cfg" == setup.cfg ]]; then extra_files="CHANGELOG.md VERSION legacy setup.cfg ver [a] versions/sub/pkg.ver"

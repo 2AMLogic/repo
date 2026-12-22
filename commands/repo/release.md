@@ -281,6 +281,10 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    def metadata():
        return json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
 
+   def read_manifest(path):
+       with path.open("rb") as stream:
+           return tomllib.load(stream)
+
    @cache
    def release_config(manifest):
        config = subprocess.check_output(["cargo", "release", "config", "--manifest-path", manifest])
@@ -315,7 +319,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    if workspace_setting(before, "sign-commit"):
        sys.exit("ERROR: cargo-release requires a signed release commit (sign-commit). Use the project's release procedure.")
    defaults = set(before["workspace_default_members"])
-   selected = []
+   selected = set()
    for package in before["packages"]:
        if package["id"] not in defaults:
            continue
@@ -333,18 +337,60 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        tag_name = tag_name.replace("{{version}}", sys.argv[1])
        if not config["tag"] or tag_name != "v" + sys.argv[1]:
            sys.exit(f"ERROR: {path} configures incompatible tagging (tag, tag-name or tag-prefix). Use the project's release procedure.")
-       selected.append(path)
+       selected.add(Path(path))
 
    if not selected:
        sys.exit("ERROR: cargo-release selected no packages")
-   subprocess.run(["cargo", "release", "version", sys.argv[1], "--execute", "--no-confirm"], check=True, stdout=sys.stderr)
-   versions = {p["manifest_path"]: p["version"] for p in metadata()["packages"]}
-   # The bump can also update the workspace version and dependent members' manifests.
    root = Path(before["workspace_root"])
+   workspace_manifest = root / "Cargo.toml"
+   old_versions = {Path(p["manifest_path"]): p["version"] for p in before["packages"]}
+   originals = {path: read_manifest(path) for path in old_versions.keys() | {workspace_manifest}}
+   inherited = {p for p, doc in originals.items() if doc.get("package", {}).get("version") == {"workspace": True}}
+   bump_workspace = bool(selected & inherited)
+
+   subprocess.run(["cargo", "release", "version", sys.argv[1], "--execute", "--no-confirm"], check=True, stdout=sys.stderr)
+   versions = {Path(p["manifest_path"]): p["version"] for p in metadata()["packages"]}
+   eligible = selected | inherited if bump_workspace else selected
+   bumped_dirs = {path.parent for path in eligible if versions[path] != old_versions[path]}
+
+   def release_fields(doc, path):
+       # Remove only version fields cargo-release can rewrite. Keep the rest of
+       # the document to detect a draft sharing a manifest with a required bump.
+       fields = {}
+       def take_version(table, key):
+           if isinstance(table.get("version"), str):
+               fields[key] = table.pop("version")
+
+       if path.parent in bumped_dirs:
+           take_version(doc.get("package", {}), ("package",))
+       if path == workspace_manifest and bump_workspace:
+           take_version(doc.get("workspace", {}).get("package", {}), ("workspace", "package"))
+       scopes = [((), doc), (("workspace",), doc.get("workspace", {}))]
+       scopes.extend((("target", target), table) for target, table in doc.get("target", {}).items())
+       for prefix, table in scopes:
+           for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+               for name, dep in table.get(kind, {}).items():
+                   if isinstance(dep, dict) and "path" in dep and (path.parent / dep["path"]).resolve() in bumped_dirs:
+                       take_version(dep, (*prefix, kind, name))
+       return fields
+
+   cargo_files = [root / "Cargo.lock"]
+   for path, original in originals.items():
+       updated = read_manifest(path)
+       old_fields = release_fields(original, path)
+       new_fields = release_fields(updated, path)
+       if old_fields == new_fields:
+           continue
+       if old_fields.keys() != new_fields.keys() or original != updated:
+           sys.exit(f"ERROR: {path} has other edits alongside its release changes. Review the manifest before committing.")
+       cargo_files.append(path)
+
+   index_diff = ["git", "--literal-pathspecs", "diff", "--cached", "--quiet", "HEAD", "--", *cargo_files]
+   if subprocess.run(index_diff).returncode:
+       sys.exit("ERROR: a Cargo release file has staged changes. Review the index before committing.")
    with open(sys.argv[2], "ab") as paths:
        subprocess.run(["git", "--literal-pathspecs", "ls-files", "-z", "--cached", "--others",
-                       "--exclude-standard", "--", root / "Cargo.lock", root / "Cargo.toml", *versions],
-                      stdout=paths, check=True)
+                       "--exclude-standard", "--", *cargo_files], stdout=paths, check=True)
    print(" ".join(sorted({versions[path] for path in selected})))
    CARGO_PY
    }
