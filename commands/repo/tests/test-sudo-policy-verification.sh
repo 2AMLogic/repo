@@ -278,7 +278,7 @@ for name in F_HELPERS F_STATE F_STATUS F_REMOVE_SHOW F_REMOVE F_INSTALL F_POSTUR
     else
         no "$name is valid bash" "$(printf '%s\n' "$text" | bash -n 2>&1 | head -2)"
     fi
-    if printf '%s' "$text" | grep -q '/etc/sudoers\.d'; then
+    if grep -Fq -- '/etc/sudoers.d' <<< "$text"; then
         no "$name has no live /etc/sudoers.d after re-rooting" "a real path survived the rewrite"
     else
         ok "$name has no live /etc/sudoers.d after re-rooting"
