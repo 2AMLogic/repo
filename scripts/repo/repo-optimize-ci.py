@@ -36,8 +36,9 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from functools import cache, partial
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -89,6 +90,11 @@ JOB_LEVEL_FILTER = (
     "check. A skipped job reports as success; a skipped workflow reports nothing."
 )
 
+SKIPPED_REQUIRED_CHECK = (
+    "A required check stays pending when its workflow is skipped by the filter, "
+    "leaving the PR blocked forever."
+)
+
 
 # `heavy-default-branch-suite` fires when a workflow that runs on PRs AND on
 # default-branch pushes costs at least this many runner-minutes per day on the
@@ -100,6 +106,10 @@ MAIN_JOBS_SAMPLE = 10
 # all, however many the PR changed.
 PR_FILES_PER_PAGE = 100
 PR_FILES_API_LIMIT = 3000
+# `pulls/N/commits` serves at most 100 commits a page and 250 in all.
+PR_COMMITS_PER_PAGE = 100
+PR_COMMITS_API_LIMIT = 250
+PR_LIST_PER_PAGE = 100
 # Findings whose estimate includes avoided default-branch runs. They describe
 # overlapping populations, so aggregation takes the largest, never the sum.
 DEFAULT_BRANCH_MEASURES = ("default-branch-overlap", "heavy-default-branch")
@@ -198,7 +208,10 @@ def _split_key(text):
         elif ch == ":" and depth == 0 and (i + 1 == len(text) or text[i + 1] in " \t\n"):
             if text.startswith("${{") and "}}" not in text[:i]:
                 continue
-            return text[:i].strip(), text[i + 1:].strip()
+            key = text[:i].strip()
+            if key.startswith(("&", "*", "!")):
+                key = UnresolvedText(key)
+            return key, text[i + 1:].strip()
     return None
 
 
@@ -493,15 +506,32 @@ def _as_list(value):
     return value if isinstance(value, list) else [value]
 
 
+def _has_unread_name(names):
+    return any(isinstance(name, UnresolvedText) for name in names)
+
+
 def normalize_on(on):
-    """Return {event: config-dict} for the workflow's triggers."""
+    """Return ({event: config-dict}, (events unread, configs unread)) for the
+    workflow's triggers.
+
+    The second item is what the reader could not establish: whether the events
+    are known at all — the value as a whole, or an event's name, is text it
+    cannot resolve — and which configurations are unresolved or have a key
+    that could hide a path filter.
+    """
+    if isinstance(on, UnresolvedText):
+        return {}, (True, frozenset())
     if isinstance(on, str):
-        return {on: {}}
+        return {on: {}}, (False, frozenset())
     if isinstance(on, list):
-        return {str(e): {} for e in on}
+        return ({str(e): {} for e in on},
+                (_has_unread_name(on), frozenset()))
     if isinstance(on, dict):
-        return {str(k): (v if isinstance(v, dict) else {}) for k, v in on.items()}
-    return {}
+        configs = {str(k): (v if isinstance(v, dict) else {}) for k, v in on.items()}
+        unread = frozenset(str(k) for k, v in on.items() if isinstance(v, UnresolvedText)
+                           or (isinstance(v, dict) and _has_unread_name(v)))
+        return configs, (_has_unread_name(on), unread)
+    return {}, (False, frozenset())
 
 
 def _text(value):
@@ -822,7 +852,10 @@ class Workflow:
             doc, self.error = {}, self.error or "workflow is not a mapping"
         self.doc = doc
         self.name = _text(doc.get("name")) or Path(path).name
-        self.on = normalize_on(doc.get("on", doc.get(True)))
+        self.on, (self.on_events_unread, self.on_configs_unread) = normalize_on(
+            doc.get("on", doc.get(True)))
+        if "on" not in doc and True not in doc and _has_unread_name(doc):
+            self.on_events_unread = True  # An unreadable top-level key could be `on`.
         jobs = doc.get("jobs")
         if isinstance(jobs, UnresolvedText):
             self.jobs = {UNREAD_JOBS_ID: UnreadJob()}
@@ -895,7 +928,11 @@ def analyze(workflows, root_files, required, default_branch="main", partial=Fals
                                     f"could not parse ({wf.error}); not audited",
                                     "The built-in reader could not parse it (YAML anchors/aliases "
                                     "are unsupported). Check that GitHub accepts the file (an "
-                                    "invalid workflow never runs), then audit it by hand."))
+                                    "invalid workflow never runs), then audit it by hand. Check the "
+                                    "`on:` block for a workflow-level `paths:`/`paths-ignore:` filter "
+                                    "on `pull_request` or `pull_request_target`. Check the branch "
+                                    "protection / ruleset settings for required checks from this workflow. "
+                                    + SKIPPED_REQUIRED_CHECK))
             continue
         findings += _path_findings(wf, root_files, required, required_known)
         findings += _cache_findings(wf)
@@ -942,6 +979,7 @@ def _path_findings(wf, root_files, required, required_known):
     req_jobs, maybe_jobs = _required_jobs(wf, required)
     wf_filtered = [e for e in wf.pr_events
                    if wf.on[e].get("paths") is not None or wf.on[e].get("paths-ignore") is not None]
+    pr_unread = [e for e in wf.pr_events if e in wf.on_configs_unread and e not in wf_filtered]
 
     # Required-check safety (critical): a workflow-level PR path filter skips
     # the whole workflow, which then never reports its required status.
@@ -950,8 +988,7 @@ def _path_findings(wf, root_files, required, required_known):
         out.append(finding(
             "required-check-workflow-paths", "critical", "required-check", wf,
             f"workflow-level `{wf_filtered[0]}` path filter on a workflow whose job(s) {names} "
-            "are REQUIRED status checks — a PR that touches none of the paths never gets that "
-            "status and is blocked forever",
+            "are REQUIRED status checks. " + SKIPPED_REQUIRED_CHECK,
             "Remove the workflow-level `paths:`/`paths-ignore:`. " + JOB_LEVEL_FILTER))
     elif wf_filtered and (maybe_jobs or not required_known):
         # Nothing proves a job here required, and nothing rules it out either:
@@ -969,21 +1006,44 @@ def _path_findings(wf, root_files, required, required_known):
                           "this workflow is a required check.")
         out.append(finding(
             "unverified-required-check-paths", "medium", "required-check", wf,
-            f"workflow-level `{wf_filtered[0]}` path filter, but {' and '.join(why)} — if any "
-            "job here is a required check, a PR that touches none of the "
-            "paths never gets that status and is blocked forever",
+            f"workflow-level `{wf_filtered[0]}` path filter, but {' and '.join(why)}. "
+            + SKIPPED_REQUIRED_CHECK,
             " ".join(verify) + " If one is, remove the workflow-level `paths:`/`paths-ignore:`. "
             + JOB_LEVEL_FILTER))
 
+    if wf.on_events_unread or pr_unread:
+        unknown = ["the events that trigger this workflow"] if wf.on_events_unread else []
+        if pr_unread:
+            unknown.append("the configuration of " + " and ".join(f"`{e}`" for e in pr_unread))
+        if req_jobs:
+            names = ", ".join(f"`{job_display_name(j, wf.jobs[j])}`" for j in req_jobs)
+            stakes = f"job(s) {names} here are REQUIRED status checks."
+        else:
+            stakes = "check if any job here is a required check."
+        out.append(finding(
+            "unverified-required-check-paths", "medium", "required-check", wf,
+            f"{' and '.join(unknown)} could not be read (a YAML spelling the built-in reader "
+            "cannot resolve, such as an anchor, alias or tag) — whether a workflow-level "
+            f"`paths:`/`paths-ignore:` filter is set here is unknown; {stakes} " + SKIPPED_REQUIRED_CHECK,
+            "Read the `on:` block by hand: the built-in reader does not resolve YAML anchors, "
+            "aliases or tags. Verify whether a workflow-level `paths:`/`paths-ignore:` filter is "
+            "set, and in the branch protection / ruleset settings whether any job in this workflow "
+            "is a required check. If both, remove the workflow-level filter. " + JOB_LEVEL_FILTER
+            + " Until the `on:` block is read, do not add a workflow-level filter on the strength "
+              "of this report."))
+
     # Change relevance: PR-triggered, no filter at any level.
-    if wf.pr_events and not wf_filtered and not wf.uses_job_level_filter() and wf.jobs:
-        if req_jobs or maybe_jobs or not required_known:
+    if wf.pr_events and not wf_filtered and not pr_unread \
+            and not wf.uses_job_level_filter() and wf.jobs:
+        if req_jobs or maybe_jobs or not required_known or wf.on_events_unread:
             if req_jobs:
                 why = "contains required check(s) " + ", ".join(f"`{j}`" for j in req_jobs)
             elif maybe_jobs:
                 why = "may contain a required check — " + _unresolved_names(wf, maybe_jobs)
-            else:
+            elif not required_known:
                 why = "required checks could not be (fully) read, so assume it may be required"
+            else:
+                why = "has unreadable event names, so verify its PR triggers first"
             rec = f"Workflow {why}: do NOT add workflow-level `paths:`. " + JOB_LEVEL_FILTER
         else:
             rec = ("No job here is a required check, so a workflow-level filter is safe. Add "
@@ -1338,7 +1398,8 @@ def _wasted_run_findings(wf, default_branch):
     if _pushes_default_branch(wf, default_branch):
         out += _default_branch_findings(wf, default_branch, bool(wf.pr_events))
     push = wf.on.get("push")
-    if wf.pr_events and push is not None and \
+    push_readable = "push" not in wf.on_configs_unread
+    if wf.pr_events and push is not None and push_readable and \
             all(push.get(k) is None for k in ("branches", "branches-ignore", "tags")):
         out.append(finding(
             "duplicate-push-pr", "medium", "wasted-runs", wf,
@@ -1571,7 +1632,39 @@ def bucket_estimate(rows, per_run, hours):
             "kind": "counterfactual estimate, not observed savings"}
 
 
-def main_stats(gh, repo, wf_runs, branch, main_sample=MAIN_JOBS_SAMPLE):
+def _run_job_minutes(gh, repo, run_id):
+    """Return (job name, minutes) for a complete run, or None if a page is missing."""
+    minutes, page, total = [], 1, None
+    per_page = 100
+    while True:
+        try:
+            data = gh.api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page={per_page}&page={page}")
+        except (ApiError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+            return None
+        if "total_count" in data:
+            count = data["total_count"]
+            if type(count) is not int or count < 0 or (total is not None and count != total):
+                return None
+            total = count
+        jobs = data["jobs"]
+        for job in jobs:
+            if not isinstance(job, dict):
+                return None
+            duration = _minutes(job.get("started_at"), job.get("completed_at"))
+            minutes.append((job.get("name", "?"), duration))
+        if total is not None:
+            if len(minutes) == total:
+                return minutes
+            if len(minutes) > total or len(jobs) < per_page:
+                return None
+        elif len(jobs) < per_page:
+            return minutes
+        page += 1
+
+
+def main_stats(gh, repo, wf_runs, branch, main_sample=MAIN_JOBS_SAMPLE, read_job_minutes=None):
     """Default-branch evidence for one workflow.
 
     Population: `event == push`, `head_branch == branch`, original attempt only
@@ -1592,15 +1685,14 @@ def main_stats(gh, repo, wf_runs, branch, main_sample=MAIN_JOBS_SAMPLE):
              "cancelledRuns": sum(1 for row in rows if row["conclusion"] == "cancelled"),
              "eligibleRuns": len(eligible)}
     sampled, job_total = 0, 0.0
+    if read_job_minutes is None:
+        read_job_minutes = partial(_run_job_minutes, gh, repo)
     for r, _ in sorted(eligible, key=lambda t: t[1]["created"], reverse=True)[:main_sample]:
-        try:
-            jobs = (gh.api(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100") or {}).get("jobs") or []
-        except ApiError:
-            continue
+        jobs = read_job_minutes(r["id"])
         if not jobs:
             continue
         sampled += 1
-        job_total += sum(_minutes(j.get("started_at"), j.get("completed_at")) for j in jobs)
+        job_total += sum(minutes for _, minutes in jobs)
     if sampled:
         per_run, basis = job_total / sampled, "job-minutes"
     elif eligible:
@@ -1658,30 +1750,173 @@ def _span_days(rs, default):
     return float(default)
 
 
+def _record_paths(record):
+    """The paths one changed-file record names: a rename's previous and current path.
+
+    The files endpoint gives a renamed file its destination as `filename` and
+    its origin only as `previous_filename`. Either path can fall outside
+    the documentation patterns, so both are classified (#1463).
+    """
+    current = record.get("filename", "")
+    previous = record.get("previous_filename")
+    return [previous, current] if previous else [current]
+
+
 def _pr_files(gh, repo, number):
     """One PR's changed files, read far enough to say whether it is documentation-only.
 
     Pages are followed until a short page ends the list or a page holds a
-    non-documentation file: no later page can make that PR documentation-only,
-    so the list returned then stops at that page. Returns None when the pages
-    read are all documentation but the list cannot be shown complete — a page
-    was unreadable, or the endpoint's file limit was reached — because a file
+    non-documentation path: no later page can make that PR documentation-only,
+    so the list returned then stops at that page. A renamed file counts at
+    both its previous and its current path. Returns None when the pages read
+    are all documentation but the list cannot be shown complete — a page was
+    unreadable, or the endpoint's file limit was reached — because a file
     that was not read could be the one that needs CI.
+
+    The list holds one entry per path, so a rename contributes two; paging
+    and the file limit count the endpoint's records, not entries.
     """
-    files, page = [], 1
+    files, records, page = [], 0, 1
     while True:
         try:
             batch = gh.api(f"repos/{repo}/pulls/{number}/files"
                            f"?per_page={PR_FILES_PER_PAGE}&page={page}") or []
         except ApiError:
             return None
-        names = [f.get("filename", "") for f in batch]
-        files += names
-        if len(names) < PR_FILES_PER_PAGE or not all(is_doc_only(x) for x in names):
+        paths = [path for record in batch for path in _record_paths(record)]
+        files += paths
+        records += len(batch)
+        if len(batch) < PR_FILES_PER_PAGE or not all(is_doc_only(x) for x in paths):
             return files
-        if len(files) >= PR_FILES_API_LIMIT:
+        if records >= PR_FILES_API_LIMIT:
             return None
         page += 1
+
+
+def _same_head_repo(run, pr_head):
+    """Compare repository ids when both report one, else full names.
+
+    Return None if there is insufficient evidence to compare the repositories.
+    """
+    run_repo, pr_repo = run.get("head_repository") or {}, pr_head.get("repo") or {}
+    run_id, pr_id = run.get("head_repository_id") or run_repo.get("id"), pr_repo.get("id")
+    if run_id and pr_id:
+        return run_id == pr_id
+    if run_repo.get("full_name") and pr_repo.get("full_name"):
+        return run_repo["full_name"] == pr_repo["full_name"]
+    return None
+
+
+def _pr_commits(gh, repo, number):
+    """One PR's commit SHAs and whether the list establishes absence of other SHAs."""
+    shas, page = set(), 1
+    while True:
+        try:
+            batch = gh.api(f"repos/{repo}/pulls/{number}/commits"
+                           f"?per_page={PR_COMMITS_PER_PAGE}&page={page}")
+        except ApiError:
+            return shas, False
+        if not isinstance(batch, list):
+            return shas, False
+        shas.update(c.get("sha") for c in batch)
+        if (page - 1) * PR_COMMITS_PER_PAGE + len(batch) >= PR_COMMITS_API_LIMIT:
+            return shas, False
+        if len(batch) < PR_COMMITS_PER_PAGE:
+            return shas, True
+        page += 1
+
+
+def _pr_candidates(gh, repo, run, cache):
+    """All PRs for the run's head (when filterable), or None on an incomplete read.
+
+    Cache each listing across runs. With only a repository id, the unfiltered
+    listing is needed to find matching heads; the id is checked by _tied_pr.
+    """
+    branch = run.get("head_branch")
+    run_repo = run.get("head_repository") or {}
+    name = run_repo.get("full_name")
+    if not run.get("head_sha") or not branch or not (name or run.get("head_repository_id") or run_repo.get("id")):
+        return None
+    endpoint = f"repos/{repo}/pulls?state=all&sort=created&direction=asc&per_page={PR_LIST_PER_PAGE}"
+    if name:
+        head = name.split("/", 1)[0] + ":" + branch
+        endpoint += "&head=" + quote(head, safe="")
+    if endpoint not in cache:
+        candidates, page = [], 1
+        while True:
+            try:
+                batch = gh.api(f"{endpoint}&page={page}")
+            except ApiError:
+                batch = None
+            if not isinstance(batch, list):
+                cache[endpoint] = None
+                break
+            candidates.extend(batch)
+            if len(batch) < PR_LIST_PER_PAGE:
+                cache[endpoint] = candidates
+                break
+            page += 1
+    return cache[endpoint]
+
+
+def _tied_pr(gh, repo, run, candidates, cache, allows_closed):
+    """Match the run's head to a unique PR that could have triggered it.
+
+    A candidate with incomplete evidence may still fit and prevent a unique match.
+    """
+    sha = run.get("head_sha")
+    run_created = _ts(run.get("created_at"))
+    if not sha or run_created is None or candidates is None:
+        return None
+    matches = []
+    for pr in candidates:
+        head, number = pr.get("head") or {}, pr.get("number")
+        if head.get("ref") != run.get("head_branch"):
+            continue
+        pr_created = _ts(pr.get("created_at"))
+        if pr_created is not None and pr_created > run_created:
+            continue
+        pr_ended = _ts(pr.get("merged_at"))
+        if pr_ended is None and pr.get("state") == "closed":
+            pr_ended = _ts(pr.get("closed_at"))
+        # Default PR activities require an open PR, but a workflow explicitly
+        # listening for closed can create a run after the PR has ended.
+        if not allows_closed and pr_ended is not None and pr_ended < run_created:
+            continue
+        same_repo = _same_head_repo(run, head)
+        if same_repo is False:
+            continue
+        if same_repo is None or not number:
+            return None
+        if head.get("sha") != sha:
+            if number not in cache:
+                cache[number] = _pr_commits(gh, repo, number)
+            commits, complete = cache[number]
+            if sha not in commits:
+                if complete:
+                    continue
+                return None
+        if pr_created is None:
+            return None
+        matches.append(number)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _single_pr_number(numbers):
+    """Accept a single distinct, valid PR number."""
+    numbers = set(numbers)
+    if len(numbers) == 1:
+        number = numbers.pop()
+        if isinstance(number, int) and number > 0:
+            return number
+    return None
+
+
+def _pr_number(run):
+    """The one PR verified by gather_history, else the one attached to the run."""
+    if "_prs" in run:
+        return _single_pr_number(run["_prs"])
+    return _single_pr_number(p.get("number") for p in run.get("pull_requests") or [])
 
 
 def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30,
@@ -1691,6 +1926,11 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     `prFiles` holds only the sampled PRs whose file list settles the
     documentation-only question (see `_pr_files`); the rest stay unclassified.
 
+    Each PR-event run leaves with `_prs`, containing its one verified PR
+    number: the single number attached to it, or the one PR that corroborates
+    it (see `_tied_pr`). An ambiguous or untied run keeps an empty list and
+    is left out of both PR estimates.
+
     With `workflows`, up to `max_runs` completed runs are sampled PER WORKFLOW
     (so a cheap, bursty workflow cannot crowd out an expensive one) and each
     workflow's true run count for the window (`total_count`) is recorded so
@@ -1699,10 +1939,13 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     """
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
     runs, totals, caps = [], {}, {}
+    closed_triggers = set()
     for wf in workflows or []:
         path = getattr(wf, "path", "")
         if getattr(wf, "error", None) or not path:
             continue
+        closed_triggers.update((path, event) for event in wf.pr_events
+                               if "closed" in _as_list(wf.on[event].get("types")))
         try:
             wf_runs, total = _list_runs(
                 gh, repo, f"repos/{repo}/actions/workflows/{Path(path).name}/runs", max_runs, since)
@@ -1730,20 +1973,20 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     for run in runs:
         by_path.setdefault(_run_path(run), []).append(run)
     per_workflow = {}
+    # The two samples can include the same run. Share its result, including a failed read.
+    read_job_minutes = cache(partial(_run_job_minutes, gh, repo))
     for path, wf_runs in by_path.items():
         sampled, job_minutes = 0, {}
         total_sample = 0.0
         total_runs = totals.get(path, len(wf_runs)) if per_wf_mode else len(wf_runs)
         wf_capped = caps.get(path, False) if per_wf_mode else False
         for run in wf_runs[:jobs_sample]:
-            try:
-                jobs = (gh.api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100") or {}).get("jobs") or []
-            except ApiError:
+            jobs = read_job_minutes(run["id"])
+            if jobs is None:
                 continue
             sampled += 1
-            for job in jobs:
-                mins = _minutes(job.get("started_at"), job.get("completed_at"))
-                job_minutes.setdefault(job.get("name", "?"), []).append(mins)
+            for name, mins in jobs:
+                job_minutes.setdefault(name, []).append(mins)
                 total_sample += mins
         if sampled:
             per_run = total_sample / sampled
@@ -1764,27 +2007,23 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
                           for k, v in sorted(job_minutes.items())},
             "sampledRuns": sampled,
         }
-    # A run's `pull_requests` array is emptied once its PR merges and the
-    # branch is deleted, so fall back to one listing of recent PRs and map the
-    # run's head branch to a PR number.
-    by_branch = {}
-    if any(r.get("event") in ("pull_request", "pull_request_target") and not r.get("pull_requests")
-           for r in runs):
-        try:
-            for pr in gh.api(f"repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100") or []:
-                by_branch.setdefault((pr.get("head") or {}).get("ref"), pr.get("number"))
-        except ApiError:
-            pass
+    # A merged PR may lose its attached numbers once its branch is deleted.
+    # Search the complete candidate listing in that case; multiple attached
+    # PR numbers are themselves ambiguous and cannot identify a triggering PR.
+    listing_cache, commit_cache = {}, {}
     pr_files, pr_numbers = {}, []
     for run in runs:
         if run.get("event") in ("pull_request", "pull_request_target"):
-            nums = [pr.get("number") for pr in run.get("pull_requests") or []]
-            if not nums and by_branch.get(run.get("head_branch")):
-                nums = [by_branch[run["head_branch"]]]
-            run["_prs"] = nums
-            for number in nums:
-                if number not in pr_numbers:
-                    pr_numbers.append(number)
+            attached = run.get("pull_requests") or []
+            if attached:
+                number = _single_pr_number(pr.get("number") for pr in attached)
+            else:
+                candidates = _pr_candidates(gh, repo, run, listing_cache)
+                allows_closed = (_run_path(run), run["event"]) in closed_triggers
+                number = _tied_pr(gh, repo, run, candidates, commit_cache, allows_closed)
+            run["_prs"] = [number] if number else []
+            if number and number not in pr_numbers:
+                pr_numbers.append(number)
     for number in pr_numbers[:pr_sample]:
         files = _pr_files(gh, repo, number)
         if files is not None:
@@ -1792,7 +2031,7 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     main = {}
     if default_branch:
         for path, wf_runs in by_path.items():
-            stats = main_stats(gh, repo, wf_runs, default_branch, main_sample)
+            stats = main_stats(gh, repo, wf_runs, default_branch, main_sample, read_job_minutes)
             if stats["pushRuns"]:
                 main[path] = stats
     return {"since": since, "runs": runs, "perWorkflow": per_workflow, "prFiles": pr_files,
@@ -1822,8 +2061,7 @@ def estimate(findings, history):
             doc_only = 0
             known = 0
             for r in pr_runs:
-                nums = r.get("_prs") or [p.get("number") for p in r.get("pull_requests") or []]
-                files = next((history["prFiles"][n] for n in nums if n in history["prFiles"]), None)
+                files = history["prFiles"].get(_pr_number(r))
                 if files is None:
                     continue
                 known += 1
@@ -1834,17 +2072,24 @@ def estimate(findings, history):
                 # measured, so there is nothing to scale below either.
                 f["estMinutesSaved"] = None
                 f["estNote"] = (f"not measured: none of the {len(pr_runs)} PR run(s) in the sample could "
-                                "be classified (changed-file list unreadable, incomplete or not sampled)")
+                                "be classified (changed-file list unreadable, incomplete or not sampled, "
+                                "or no PR verified for the run)")
                 continue
             f["estMinutesSaved"] = round(doc_only * per_run, 1)
             f["estNote"] = (f"{doc_only}/{known} classified PR runs touched only documentation files"
                             if pr_runs else "no PR runs of this workflow in the sample")
         elif f["measure"] == "superseded-pr-runs":
             pr_runs = sorted([r for r in runs if r.get("event") in ("pull_request", "pull_request_target")],
-                             key=lambda r: r.get("created_at", ""))
-            saved, count = 0.0, 0
+                             key=lambda r: r.get("created_at") or "")
+            saved, count, untied = 0.0, 0, 0
             for i, r in enumerate(pr_runs):
-                later = [x for x in pr_runs[i + 1:] if x.get("head_branch") == r.get("head_branch")]
+                number = _pr_number(r)
+                if number is None:
+                    untied += 1
+                    continue
+                # The recommended group is keyed by PR number, so only a newer
+                # run of the same PR would have cancelled this one.
+                later = [x for x in pr_runs[i + 1:] if _pr_number(x) == number]
                 if not later or r.get("conclusion") == "cancelled":
                     continue
                 nxt_created, end = _ts(later[0].get("created_at")), _ts(r.get("updated_at"))
@@ -1854,8 +2099,17 @@ def estimate(findings, history):
                     frac = min((end - nxt_created).total_seconds() / wall, 1.0)
                     saved += frac * per_run
                     count += 1
-            f["estMinutesSaved"] = round(saved, 1)
-            f["estNote"] = f"{count} PR run(s) kept running after a newer push to the same branch"
+            if pr_runs and untied == len(pr_runs):
+                # Every PR run was left out: no evidence either way is not a
+                # measured zero, any more than it is for the doc-only estimate.
+                f["estMinutesSaved"] = None
+                f["estNote"] = (f"not measured: none of the {len(pr_runs)} PR run(s) in the sample "
+                                "could be tied to one PR")
+            else:
+                f["estMinutesSaved"] = round(saved, 1)
+                f["estNote"] = f"{count} PR run(s) kept running after a newer push to the same PR"
+                if untied:
+                    f["estNote"] += f"; {untied} PR run(s) not tied to one PR left out"
             if f["id"] == "missing-concurrency" and main and main["replay"]["estMinutesSaved"] is not None:
                 # Disjoint population (default-branch push runs): safe to add.
                 f["estDefaultBranchMinutes"] = main["replay"]["estMinutesSaved"]

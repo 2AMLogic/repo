@@ -555,6 +555,11 @@ add_suite "test-early-sync-switch.sh" \
     "bash" 15 "early sync-and-switch gate" \
     "-- early sync-and-switch eligibility (delegated suite) --"
 
+add_suite "test-reset-stash-untracked.sh" \
+    "$REPO_TOP/commands/repo/tests/test-reset-stash-untracked.sh" \
+    "bash" 4 "reset.md stash recipe incl. untracked" \
+    "-- reset.md stash covers untracked work (delegated suite) --"
+
 add_suite "test-tidy-keep-tiers.sh" \
     "$REPO_TOP/commands/repo/tests/test-tidy-keep-tiers.sh" \
     "bash" 3 "tidy KEEP sub-cases" \
@@ -660,6 +665,11 @@ add_suite "test-changelog-merged-work-check.sh" \
     "bash" 3 "release.md Phase 5 merged-work coverage check" \
     "-- release.md merged-work coverage check (delegated suite) --"
 
+add_suite "test-release-reachable-tag.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-reachable-tag.sh" \
+    "bash" 3 "release.md reachable release tag" \
+    "-- release.md reachable release tag (delegated suite) --"
+
 add_suite "test-release-cargo-workspace.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-cargo-workspace.sh" \
     "bash" 1 "release.md Phase 5 Cargo workspace bump" \
@@ -669,6 +679,11 @@ add_suite "test-release-notes-extraction.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-notes-extraction.sh" \
     "bash" 1 "release.md Phase 6 notes-extraction check" \
     "-- release.md notes-extraction check (delegated suite) --"
+
+add_suite "test-release-npm-commit.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-npm-commit.sh" \
+    "bash" 5 "release.md Phase 5 npm release commit" \
+    "-- release.md npm release commit (delegated suite) --"
 
 add_suite "test-release-push-atomic.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-push-atomic.sh" \
