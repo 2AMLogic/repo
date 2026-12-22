@@ -13,6 +13,10 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-22
 
+- **PR #1503**: fix(release): merged-work coverage flags unlogged PRs under zsh
+- **PR #1485**: fix(optimize-ci): count complete job lists in runner-minute estimates
+- **Issue #1502** (closed): Release coverage can report missing changelog entries as covered in zsh
+- **Issue #1444** (closed): Count every job page when measuring CI runner minutes
 - **PR #1504**: test: keep branches on unparseable same-name PR lookups
 - **PR #1489**: fix(release): select the release baseline from tags merged into HEAD
 - **PR #1479**: fix: report a never-pushed tip as unique work in /repo:branches
