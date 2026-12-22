@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.51 (2026-12-22)
+## 0.29.52 (2026-12-22)
 
-- **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements. Phase 6 retains control of the push.
+- **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the release branch and the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements. Phase 6 retains control of the push.
+
+## 0.29.51 (2026-12-22)
 
 - `/repo:update-tools` escapes pipes in the unavailable linked `VERSION` path (#1445). A link root named with a pipe no longer splits the report row into five cells: the Status cell keeps the channel, the consumer minimum and the host-update guidance, and the lookup still uses the literal path.
 
