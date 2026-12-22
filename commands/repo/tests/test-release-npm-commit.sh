@@ -221,7 +221,7 @@ assert_not_contains "lifted block no longer runs npm's self-committing bump" \
     "$LIFTED" 'npm version <level> -m'
 
 if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
-    skip "behaviour cases 1-11 (the published npm arm against real npm)" "npm or node not installed"
+    skip "behaviour cases 1-12 (the published npm arm against real npm)" "npm or node not installed"
 else
 
 # ---------------------------------------------------------------------------
@@ -424,6 +424,20 @@ stale root version|lock|package-lock.json|{"version":"1.0.0","packages":{"":{"ve
 stale root package version|shrinkwrap|npm-shrinkwrap.json|{"version":"1.0.1","packages":{"":{"version":"1.0.0"}}}
 unreadable lockfile|lock|package-lock.json|not JSON
 EOF
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 12: the working manifest was bumped but the staged manifest is stale --"
+# ---------------------------------------------------------------------------
+build_fixture c12 lock
+git -C "$REL" update-index --assume-unchanged -- package.json || exit 1
+run_published_apply patch 1.0.1
+assert_eq "stale manifest: npm updated the working copy" "1.0.1" \
+    "$(node -p 'require(process.argv[1]).version' "$REL/package.json")"
+assert_eq "stale manifest: the index still contains the old version" "1.0.0" \
+    "$(json_at '' package.json 'j.version')"
+assert_no_release "stale manifest" "$(printf 'CHANGELOG.md\npackage-lock.json')"
+assert_contains "stale manifest: the error names the staged manifest" "$APPLY_OUT" "staged package.json"
 
 fi
 

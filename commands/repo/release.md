@@ -234,6 +234,16 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        fi
      done
      staged_tree=$(git write-tree) || return 1
+     if ! (
+       set -o pipefail
+       git cat-file blob "$staged_tree:package.json" | node -e '
+         const manifest = JSON.parse(require("fs").readFileSync(0, "utf8"));
+         if (manifest.version !== process.argv[1]) process.exitCode = 1;
+       ' "$NEW"
+     ); then
+       echo "ERROR: staged package.json must contain version $NEW. Check the index before retrying." >&2
+       return 1
+     fi
      for lockfile in "${lockfiles[@]}"; do
        if ! git cat-file -e "$staged_tree:$lockfile" 2>/dev/null &&
           ! git cat-file -e "HEAD:$lockfile" 2>/dev/null; then
