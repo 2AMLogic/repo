@@ -36,6 +36,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from functools import cache, partial
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -1633,7 +1634,39 @@ def bucket_estimate(rows, per_run, hours):
             "kind": "counterfactual estimate, not observed savings"}
 
 
-def main_stats(gh, repo, wf_runs, branch, main_sample=MAIN_JOBS_SAMPLE):
+def _run_job_minutes(gh, repo, run_id):
+    """Return (job name, minutes) for a complete run, or None if a page is missing."""
+    minutes, page, total = [], 1, None
+    per_page = 100
+    while True:
+        try:
+            data = gh.api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page={per_page}&page={page}")
+        except (ApiError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+            return None
+        if "total_count" in data:
+            count = data["total_count"]
+            if type(count) is not int or count < 0 or (total is not None and count != total):
+                return None
+            total = count
+        jobs = data["jobs"]
+        for job in jobs:
+            if not isinstance(job, dict):
+                return None
+            duration = _minutes(job.get("started_at"), job.get("completed_at"))
+            minutes.append((job.get("name", "?"), duration))
+        if total is not None:
+            if len(minutes) == total:
+                return minutes
+            if len(minutes) > total or len(jobs) < per_page:
+                return None
+        elif len(jobs) < per_page:
+            return minutes
+        page += 1
+
+
+def main_stats(gh, repo, wf_runs, branch, main_sample=MAIN_JOBS_SAMPLE, read_job_minutes=None):
     """Default-branch evidence for one workflow.
 
     Population: `event == push`, `head_branch == branch`, original attempt only
@@ -1654,15 +1687,14 @@ def main_stats(gh, repo, wf_runs, branch, main_sample=MAIN_JOBS_SAMPLE):
              "cancelledRuns": sum(1 for row in rows if row["conclusion"] == "cancelled"),
              "eligibleRuns": len(eligible)}
     sampled, job_total = 0, 0.0
+    if read_job_minutes is None:
+        read_job_minutes = partial(_run_job_minutes, gh, repo)
     for r, _ in sorted(eligible, key=lambda t: t[1]["created"], reverse=True)[:main_sample]:
-        try:
-            jobs = (gh.api(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100") or {}).get("jobs") or []
-        except ApiError:
-            continue
+        jobs = read_job_minutes(r["id"])
         if not jobs:
             continue
         sampled += 1
-        job_total += sum(_minutes(j.get("started_at"), j.get("completed_at")) for j in jobs)
+        job_total += sum(minutes for _, minutes in jobs)
     if sampled:
         per_run, basis = job_total / sampled, "job-minutes"
     elif eligible:
@@ -1943,20 +1975,20 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     for run in runs:
         by_path.setdefault(_run_path(run), []).append(run)
     per_workflow = {}
+    # The two samples can include the same run. Share its result, including a failed read.
+    read_job_minutes = cache(partial(_run_job_minutes, gh, repo))
     for path, wf_runs in by_path.items():
         sampled, job_minutes = 0, {}
         total_sample = 0.0
         total_runs = totals.get(path, len(wf_runs)) if per_wf_mode else len(wf_runs)
         wf_capped = caps.get(path, False) if per_wf_mode else False
         for run in wf_runs[:jobs_sample]:
-            try:
-                jobs = (gh.api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100") or {}).get("jobs") or []
-            except ApiError:
+            jobs = read_job_minutes(run["id"])
+            if jobs is None:
                 continue
             sampled += 1
-            for job in jobs:
-                mins = _minutes(job.get("started_at"), job.get("completed_at"))
-                job_minutes.setdefault(job.get("name", "?"), []).append(mins)
+            for name, mins in jobs:
+                job_minutes.setdefault(name, []).append(mins)
                 total_sample += mins
         if sampled:
             per_run = total_sample / sampled
@@ -2001,7 +2033,7 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     main = {}
     if default_branch:
         for path, wf_runs in by_path.items():
-            stats = main_stats(gh, repo, wf_runs, default_branch, main_sample)
+            stats = main_stats(gh, repo, wf_runs, default_branch, main_sample, read_job_minutes)
             if stats["pushRuns"]:
                 main[path] = stats
     return {"since": since, "runs": runs, "perWorkflow": per_workflow, "prFiles": pr_files,
