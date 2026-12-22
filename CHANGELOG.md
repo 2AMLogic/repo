@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-## 0.29.47 (2026-12-22)
+## 0.29.48 (2026-12-22)
 
 - **`/repo:release` commits the approved changelog together with an npm version bump (#1440).** Phase 5 inserts the approved entry into the tracked `CHANGELOG.md` and then ran `npm version <level>` in its default, self-committing mode, which refuses a dirty tree: npm exited 1 with `Git working directory not clean.`, `package.json` kept the old version and no tag was created, so an npm release stopped on its own changelog edit. The `npm` arm now bumps with `--no-git-tag-version` and makes the release commit itself. `CHANGELOG.md`, `package.json` and any tracked `package-lock.json` or `npm-shrinkwrap.json` go into one `chore: release vX.Y.Z` commit, and the annotated tag is created only after `package.json` reads the version confirmed in Phase 3 and the committed release files match the staged versions. A tracked npm lockfile must carry the confirmed version at the root and in its root package entry when present. If a Git hook changes one of those files during the commit, Phase 5 leaves the local commit for inspection and stops before tagging or pushing. A failed npm bump, or a bump that lands on another version, stops with nothing committed and no tag. If a lifecycle script changes or removes the approved changelog, the release stops for operator review before committing or tagging. Other files that an npm `version` script stages still join the release commit. An npm `postversion` script now runs before the release commit and tag exist, where a self-committing `npm version` ran it after them; `release-reference.md` describes the branch. New suite `commands/repo/tests/test-release-npm-commit.sh` runs the published Phase 5 block against real npm in scratch projects.
+
+## 0.29.47 (2026-12-22)
+
 - **`/repo:release` finds a TOML-capable `python3` for a Cargo workspace bump in a zsh session (#1483).** The built-in `cargo-workspace` arm listed the interpreters on `PATH` with `type -aP`, a bash-only option. Under zsh the lookup failed with `type: bad option: -P` and the bump stopped with `Cargo workspace bump requires a python3 on PATH with tomllib or tomli`, although a suitable `python3` was on `PATH`; `Cargo.toml` was left unchanged. The enumeration now runs in a child `bash`, which searches the same `PATH`, so either shell takes the first `python3` that imports `tomllib` or `tomli`. `commands/repo/tests/test-release-cargo-workspace.sh` runs the published arm under bash and, when installed, zsh: a valid bump past an unsuitable first `python3`, and a stop before any file, lockfile, commit or tag change when no candidate has a TOML parser. 44 assertions; 5 fail against the original arm.
 
 ## 0.29.46 (2026-12-22)
