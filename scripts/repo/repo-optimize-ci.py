@@ -1398,7 +1398,8 @@ def _wasted_run_findings(wf, default_branch):
     if _pushes_default_branch(wf, default_branch):
         out += _default_branch_findings(wf, default_branch, bool(wf.pr_events))
     push = wf.on.get("push")
-    if wf.pr_events and push is not None and \
+    push_readable = "push" not in wf.on_configs_unread
+    if wf.pr_events and push is not None and push_readable and \
             all(push.get(k) is None for k in ("branches", "branches-ignore", "tags")):
         out.append(finding(
             "duplicate-push-pr", "medium", "wasted-runs", wf,
@@ -1749,28 +1750,45 @@ def _span_days(rs, default):
     return float(default)
 
 
+def _record_paths(record):
+    """The paths one changed-file record names: a rename's previous and current path.
+
+    The files endpoint gives a renamed file its destination as `filename` and
+    its origin only as `previous_filename`. Either path can fall outside
+    the documentation patterns, so both are classified (#1463).
+    """
+    current = record.get("filename", "")
+    previous = record.get("previous_filename")
+    return [previous, current] if previous else [current]
+
+
 def _pr_files(gh, repo, number):
     """One PR's changed files, read far enough to say whether it is documentation-only.
 
     Pages are followed until a short page ends the list or a page holds a
-    non-documentation file: no later page can make that PR documentation-only,
-    so the list returned then stops at that page. Returns None when the pages
-    read are all documentation but the list cannot be shown complete — a page
-    was unreadable, or the endpoint's file limit was reached — because a file
+    non-documentation path: no later page can make that PR documentation-only,
+    so the list returned then stops at that page. A renamed file counts at
+    both its previous and its current path. Returns None when the pages read
+    are all documentation but the list cannot be shown complete — a page was
+    unreadable, or the endpoint's file limit was reached — because a file
     that was not read could be the one that needs CI.
+
+    The list holds one entry per path, so a rename contributes two; paging
+    and the file limit count the endpoint's records, not entries.
     """
-    files, page = [], 1
+    files, records, page = [], 0, 1
     while True:
         try:
             batch = gh.api(f"repos/{repo}/pulls/{number}/files"
                            f"?per_page={PR_FILES_PER_PAGE}&page={page}") or []
         except ApiError:
             return None
-        names = [f.get("filename", "") for f in batch]
-        files += names
-        if len(names) < PR_FILES_PER_PAGE or not all(is_doc_only(x) for x in names):
+        paths = [path for record in batch for path in _record_paths(record)]
+        files += paths
+        records += len(batch)
+        if len(batch) < PR_FILES_PER_PAGE or not all(is_doc_only(x) for x in paths):
             return files
-        if len(files) >= PR_FILES_API_LIMIT:
+        if records >= PR_FILES_API_LIMIT:
             return None
         page += 1
 
