@@ -221,7 +221,7 @@ and the preview command, and let the operator decide which local edits they are
 willing to lose. A frozen component the operator intends to keep edited is a
 legitimate steady state, not a defect.
 
-For each non-dev tool the user approves — whether it was reported `STALE`
+For each non-dev tool selected for update — whether it was reported `STALE`
 (version drift) or `current, but N commits behind source HEAD` (commit drift) —
 in this order:
 
@@ -230,27 +230,39 @@ in this order:
    run in **one checkout**, `$LAND`, decided once **before the first
    `--dry-run`**. If the block stopped with an `ERROR:` line, report it and do
    not run the update: nothing has been applied or committed yet.
-2. **Update the source clone first, then run that tool's own update mechanism
-   in the landing checkout `$LAND`.** Never hand-copy files. Prefer a tool's
-   C7 resync over its installer — `--dry-run` first, report it, then apply —
-   and **the resync rows resolve their target from cwd, not from an argument**.
+2. **Update the source clone first, then preview the update in `$LAND`.**
    If the source clone has local modifications or `--ff-only` fails, report it
-   and skip that tool rather than resolving on your own.
-3. **A `layout_version` bump needs the installer re-run, not resync.**
-4. **Between the dry-run and the apply: flag repo-local modifications.** Report
+   and skip that tool rather than resolving on your own. Prefer a tool's C7
+   resync over its installer. A `layout_version` bump needs the installer
+   re-run, not resync. Run the `--dry-run` where supported, report its output
+   and stop at the preview. **The resync rows resolve their target from cwd,
+   not from an argument**.
+3. **Between the dry-run and the apply: flag repo-local modifications.** Report
    the flagged set as its own block **before** the confirmation prompt, naming
    what would be lost. **The confirmation prompt must list these files by name
    and offer three choices for the affected tool**, not a bare yes/no:
    **apply and re-patch**, **skip this tool** or **abort**. Never fold a flagged
    tool into a blanket "update all?" confirmation: the operator cannot consent
    to losing a patch they were never shown.
-5. For **Loom specifically**, `--confirm-reinstall` is the **destructive
+   Wait for the operator's choice. Skip this tool or abort the run as chosen.
+   When no files are flagged, still obtain confirmation before applying.
+   For **Loom specifically**, `--confirm-reinstall` is the **destructive
    fallback**, used only when resync cannot resolve the drift. Confirm that
    separately with the user; do not escalate to it just because a resync pass
    exited non-zero — see the re-run caveat first.
+4. **Take the pre-update footprint snapshot before applying.** For the
+   default commit flow, read item 1 of
+   `.claude/skills/repo/references/update-tools-landing.md` (or
+   `.agents/skills/repo/references/update-tools-landing.md`) now and run its
+   pre-update snapshot command in `$LAND`.
+5. **Apply the confirmed update.** Only now run the tool's own updater or
+   installer in `$LAND`. Never hand-copy files. If the operator chose
+   **apply and re-patch**, re-apply the local modification immediately.
 
 After updating, re-read each metadata file to confirm the new version and show
-a summary of what changed (`git status --short`).
+a summary of what changed (`git status --short`). Unless `--no-commit` was
+passed, complete step 5 for this tool before starting the next one so its
+pre-update snapshot is still available.
 
 **Read before running this step:** `.claude/skills/repo/references/update-tools-update.md` (or `.agents/skills/repo/references/update-tools-update.md`) — the landing-checkout selection blocks, the per-tool update commands, the `layout_version` rule, the repo-local modification check and Loom's destructive fallback.
 
@@ -272,10 +284,10 @@ uncommitted for manual review instead (the old behavior).
 Land each tool's bump as its own commit, **in the landing checkout `$LAND`
 that step 4 selected**:
 
-1. **Isolate the installer's footprint.** Snapshot `$LAND`'s working tree
-   *before* running the installer so a pre-existing dirty tree is never folded
-   into the update commit. Stage **only** the paths the installer actually
-   changed — never `git add -A`.
+1. **Isolate the installer's footprint.** Use the pre-update snapshot taken
+   in step 4, then take the post-update snapshot and compare the two so a
+   pre-existing dirty tree is never folded into the update commit. Stage
+   **only** the paths the installer actually changed — never `git add -A`.
 2. **Cross-check the flagged set before committing.** **Any file from step 4's
    `LOCAL MODIFICATIONS` set whose net delta is negative must be called out by
    name in the landing summary** — never let it land silently. If the operator

@@ -523,6 +523,14 @@ assert_contains "update-tools: flagged local modifications get a named three-way
                 '**The confirmation prompt must list these files by name and offer three choices for the affected tool**'
 assert_contains "update-tools: Loom's destructive fallback is confirmed separately" "$UT_SKILL" \
                 'Confirm that separately with the user'
+# The numbered procedure must order the gates, not merely mention them.
+# Scope to the installed step 4 so a later Safety Rule cannot satisfy this.
+UT_STEP4="$(sed -n '/^### 4\. Update (with confirmation)/,/^### 5\. Land the update/p' \
+    "$T12/.agents/skills/repo-update-tools/SKILL.md" | tr '\n' ' ' | tr -s ' ')"
+assert_matches "update-tools: preview stops, operator chooses, snapshot precedes apply" "$UT_STEP4" \
+    '2\. \*\*Update the source clone first, then preview.*stop at the preview\..*3\. \*\*Between the dry-run and the apply: flag repo-local modifications.*Wait for the operator.s choice\..*Confirm that separately with the user.*4\. \*\*Take the pre-update footprint snapshot before applying.*pre-update snapshot command in `\$LAND`\..*5\. \*\*Apply the confirmed update\.\*\* Only now run'
+assert_matches "update-tools: step 4 reads both landing guide paths before taking the snapshot" "$UT_STEP4" \
+    '4\. \*\*Take the pre-update footprint snapshot.*\.claude/skills/repo/references/update-tools-landing\.md.*\.agents/skills/repo/references/update-tools-landing\.md.*pre-update snapshot command.*5\. \*\*Apply the confirmed update'
 assert_contains "update-tools: a patch that will not re-apply stops the commit" "$UT_SKILL" \
                 'stop and report rather than committing the loss'
 assert_contains "update-tools: the tooling-branch push needs explicit operator confirmation" "$UT_SKILL" \

@@ -1,6 +1,6 @@
 # `/repo:update-tools` Reference — Landing (step 5)
 
-Moved verbatim from `commands/repo/update-tools.md` (step 5). Read this before running step 5 of the command. That the update is committed and landed by default, and that pushing the `tooling/…` branch needs explicit operator confirmation, stay inline in the command.
+Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 4, before applying the update, then finish the remaining landing procedure in step 5. The default landing behavior and explicit confirmation for pushing the `tooling/…` branch stay inline in the command.
 
 1. **Isolate the installer's footprint.** Snapshot `$LAND`'s working tree
    *before* running the installer so a pre-existing dirty tree is never folded
@@ -14,9 +14,15 @@ Moved verbatim from `commands/repo/update-tools.md` (step 5). Read this before r
    own scratchpad directory when the agent has one; otherwise spell out a
    `/tmp/...` path directly:
 
+   In step 4, after confirmation and before applying each tool's update, run:
+
    ```bash
    git -C "$LAND" status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-pre.txt
-   # ... run the tool's installer (step 4, above) ...
+   ```
+
+   After the updater runs, continue in step 5 with the saved pre-update list:
+
+   ```bash
    git -C "$LAND" status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-post.txt
    # Paths the installer actually changed = post minus pre:
    comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt

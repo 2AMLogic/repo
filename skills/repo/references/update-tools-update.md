@@ -1,6 +1,6 @@
 # `/repo:update-tools` Reference — Update (step 4)
 
-Moved verbatim from `commands/repo/update-tools.md` (step 4). Read this before running step 4 of the command, before the first `--dry-run`. The confirmation gates stay inline in the command: never a dev-mode tool, never `--force` on your own initiative, the three-way prompt for flagged local modifications, and a separate confirmation for Loom's `--confirm-reinstall`.
+Companion to `commands/repo/update-tools.md` (step 4). Read this before running step 4 of the command, before the first `--dry-run`. Follow the inline order, including the confirmation gates and pre-update footprint snapshot, before applying.
 
 **Never offer a dev-mode tool (step 1/3) an update here — not even when its
 source clone reports behind in step 3.** There is nothing to update: the
@@ -238,21 +238,29 @@ The four shapes, and what each means for the rest of the run:
 If the block stopped with an `ERROR:` line, report it and do not run the
 update: nothing has been applied or committed yet.
 
-For each non-dev tool the user approves — whether it was reported `STALE`
+For each non-dev tool selected for update — whether it was reported `STALE`
 (version drift) or `current, but N commits behind source HEAD` (commit drift) —
-update the source clone first, then run that tool's own update mechanism **in
-the landing checkout `$LAND`**. Never hand-copy files:
+update the source clone first and preview the drift **in the landing checkout
+`$LAND`**. Check the `layout_version` rule below to choose the update
+mechanism. Stop at the preview for C7 resync tools:
 
 ```bash
 git -C <source> pull --ff-only
-# Every row below targets $LAND — the landing checkout selected above. The
-# resync rows resolve their target from cwd (see below), so enter the landing
-# checkout first; the installer rows take it as their positional target.
+# The resync rows resolve their target from cwd (see below), so enter the
+# landing checkout first.
 cd "$LAND"
 # C7 resync tools — Loom (<tool-root> = .loom) and Repo Skills (<tool-root> =
 # .claude/skills/repo); the same two commands drive either:
 "$LAND/<tool-root>/scripts/resync-installed.sh" --dry-run    # preview drift (exit 2 = drift found)
-"$LAND/<tool-root>/scripts/resync-installed.sh"              # apply once confirmed
+```
+
+Report the preview (where supported), check for repo-local modifications
+using the procedure below, and obtain the operator's choice. For the default
+commit flow, read the landing guide and take its pre-update snapshot in
+`$LAND` before running any of the apply commands. Never hand-copy files.
+
+```bash
+"$LAND/<tool-root>/scripts/resync-installed.sh"              # apply after the confirmation and snapshot gates
 # Loom's alternative when run from a linked worktree or on a host with a Loom
 # daemon (see below): "$LAND/.loom/scripts/resync-installed.sh" --output <dir>
 # Installer-only tools — the landing checkout is the positional target:
@@ -279,8 +287,10 @@ and do not retry or force it.
 every conforming tool the same consumer-side entry point —
 `<tool-root>/scripts/resync-installed.sh`, with `--dry-run` / `--quiet` and the
 same exit codes (`0` in sync, `2` drift found, `1` error) — so the same two
-commands drive any tool that ships one. Run `--dry-run` first, report it, then
-apply. Loom and Repo Skills ship one today; Anvil and kicad-tools do not, so
+commands drive any tool that ships one. Run `--dry-run` first, report it, check
+local modifications, obtain confirmation and take the pre-update footprint
+snapshot for the default commit flow before applying. Loom and Repo Skills
+ship one today; Anvil and kicad-tools do not, so
 their rows re-run the installer (see the verified note below).
 
 **The resync rows resolve their target from cwd, not from an argument.** Note
