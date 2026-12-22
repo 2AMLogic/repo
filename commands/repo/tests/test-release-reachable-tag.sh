@@ -172,6 +172,18 @@ HEADERS="$(run_headers "$REPO")"
 assert_contains "Phase 1.5 still checks the reachable tag at HEAD" "$HEADERS" "MISSING: 1.2.0"
 assert_not_contains "Phase 1.5 still ignores the preview tag" "$HEADERS" "2.0.0"
 
+# A missing older heading must be reported separately from the latest heading,
+# including in zsh, which does not split an unquoted variable by default.
+printf '# Changelog\n\n## 1.2.0 (2026-08-02)\n' > "$REPO/CHANGELOG.md"
+EXPECTED="$(printf 'ok: 1.2.0\nMISSING: 1.1.0\n')"
+assert_eq "bash: Phase 1.5 checks each reachable tag separately" "$EXPECTED" "$(run_headers "$REPO")"
+if command -v zsh >/dev/null 2>&1; then
+    HEADERS="$(cd "$REPO" && zsh -f "$SCRATCH/headers.sh")"
+    assert_eq "zsh: Phase 1.5 checks each reachable tag separately" "$EXPECTED" "$HEADERS"
+else
+    skip "zsh: Phase 1.5 checks each reachable tag separately" "zsh is not installed"
+fi
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- case 3: a checkout whose only tags sit on an unrelated branch takes the first-release path --"

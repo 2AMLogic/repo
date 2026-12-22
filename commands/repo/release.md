@@ -107,10 +107,10 @@ else
   recent=$(git for-each-ref --sort=-v:refname --count=5 --format='%(refname:strip=2)' --merged HEAD refs/tags) || exit 1
   if [ -z "$recent" ]; then echo "(no tags reachable from HEAD — skipping gate)"
   else
-    for tag in $recent; do
+    while IFS= read -r tag; do
       ver="${tag#v}"; ver_re="$(printf '%s' "$ver" | sed 's/\./\\./g')"
       grep -Eq "^##[[:space:]]+v?\[?${ver_re}\]?([[:space:]]|\$)" CHANGELOG.md && echo "ok: $ver" || echo "MISSING: $ver"
-    done
+    done <<< "$recent"
   fi
 fi
 ```
