@@ -2115,13 +2115,7 @@ class ReadOnlyAndCliTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    loader = unittest.defaultTestLoader
-    suite = unittest.TestSuite()
-    for case in (YamlReaderTests, GlobTests, RequiredCheckSafetyTests, UnderFilterTests, CacheTests,
-                 WastedRunTests, DefaultBranchStaticTests, ReplayTests, MainStatsTests,
-                 ReportTests, DefaultBranchReportTests, PullRequestIdentityTests,
-                 PerWorkflowSamplingTests, ReadOnlyAndCliTests):
-        suite.addTests(loader.loadTestsFromTestCase(case))
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     failed = len(result.failures) + len(result.errors)
     print(f"Passed: {result.testsRun - failed}")
