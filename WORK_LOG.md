@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-22
 
+- **PR #1501**: refactor(skills): split update-tools and optimize-ci under the 24KB skill cap
+- **Issue #1248** (closed): skills: split update-tools and optimize-ci under Antigravity's 24,000-byte cap and add per-verb size check
 - **PR #1451**: fix(release): commit the approved changelog with the npm version bump
 - **Issue #1440** (closed): Include the approved changelog in npm release commits
 - **PR #1503**: fix(release): merged-work coverage flags unlogged PRs under zsh
