@@ -13,6 +13,12 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-22
 
+- **PR #1488**: fix(release): find a TOML-capable python3 under zsh for Cargo bumps
+- **PR #1492**: fix(optimize-ci): verify path filters of unreadable PR triggers
+- **PR #1495**: test: load every TestCase in test_optimize_ci.py from the module
+- **Issue #1483** (closed): release: cargo-workspace bump aborts under zsh (`type -aP` is bash-only)
+- **Issue #1484** (closed): optimize-ci: an anchored on:/pull_request: mapping hides an existing PR path filter
+- **Issue #1491** (closed): test_optimize_ci.py: CI never runs ExpressionNamedRequiredCheckTests (23 tests); the class is missing from the file's __main__ suite
 - **PR #1437**: fix: report incomplete fork content lookups during scrub
 - **PR #1473**: fix(optimize-ci): tie PR runs to their PR by repository and commit, not branch name
 - **Issue #1430** (closed): Report failed fork-content lookups as an inconclusive scrub

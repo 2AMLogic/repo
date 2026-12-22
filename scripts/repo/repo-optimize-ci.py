@@ -1398,7 +1398,8 @@ def _wasted_run_findings(wf, default_branch):
     if _pushes_default_branch(wf, default_branch):
         out += _default_branch_findings(wf, default_branch, bool(wf.pr_events))
     push = wf.on.get("push")
-    if wf.pr_events and push is not None and \
+    push_readable = "push" not in wf.on_configs_unread
+    if wf.pr_events and push is not None and push_readable and \
             all(push.get(k) is None for k in ("branches", "branches-ignore", "tags")):
         out.append(finding(
             "duplicate-push-pr", "medium", "wasted-runs", wf,
