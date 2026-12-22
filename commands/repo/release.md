@@ -228,9 +228,70 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    ```
 
    For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged. The block reads the commit list and each commit's numbers line by line, so it needs no shell option and behaves the same in Bash and zsh. A `warning:` line means the range or a commit could not be read: that part of the release is unchecked, not covered — resolve the Git error and run the block again.
-3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `pyproject`/`declared-policy` details):
+3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `npm`/`pyproject`/`declared-policy` details). The `npm` arm runs that procedure itself, so do not commit or tag again after it. Self-committing `npm version` refuses the tree step 1 edited (`Git working directory not clean`); `npm_release` bumps the files only, then commits and tags:
 
    ```bash
+   npm_release() {   # <level> -> one commit (CHANGELOG.md + package.json + tracked lockfile), then the tag
+     local approved_changelog staged_tree release_commit lockfile
+     local lockfiles=(package-lock.json npm-shrinkwrap.json)
+     approved_changelog=$(git hash-object -- CHANGELOG.md) || return 1
+     npm version "${1}" --no-git-tag-version || { echo "ERROR: npm version failed — nothing committed, no tag" >&2; return 1; }
+     GOT="$(node -p 'require("./package.json").version')"
+     [ "$GOT" = "$NEW" ] || { echo "ERROR: npm bump: package.json reads '$GOT', expected '$NEW' — nothing committed, no tag" >&2; return 1; }
+     if ! git add -- CHANGELOG.md || [ "$(git rev-parse --verify --quiet :CHANGELOG.md)" != "$approved_changelog" ]; then
+       echo "ERROR: review CHANGELOG.md against the approved notes before retrying the release" >&2
+       return 1
+     fi
+     git add -- package.json || return 1
+     for lockfile in "${lockfiles[@]}"; do
+       if git ls-files --error-unmatch -- "$lockfile" >/dev/null 2>&1; then
+         git add -- "$lockfile" || return 1
+       fi
+     done
+     staged_tree=$(git write-tree) || return 1
+     if ! (
+       set -o pipefail
+       git cat-file blob "$staged_tree:package.json" | node -e '
+         const manifest = JSON.parse(require("fs").readFileSync(0, "utf8"));
+         if (manifest.version !== process.argv[1]) process.exitCode = 1;
+       ' "$NEW"
+     ); then
+       echo "ERROR: staged package.json must contain version $NEW. Check the index before retrying." >&2
+       return 1
+     fi
+     for lockfile in "${lockfiles[@]}"; do
+       if ! git cat-file -e "$staged_tree:$lockfile" 2>/dev/null &&
+          ! git cat-file -e "HEAD:$lockfile" 2>/dev/null; then
+         continue
+       fi
+       if ! (
+         set -o pipefail
+         git cat-file blob "$staged_tree:$lockfile" | node -e '
+           const fs = require("fs");
+           const expected = process.argv[1];
+           try {
+             const { version, packages = {} } = JSON.parse(fs.readFileSync(0, "utf8"));
+             const root = packages[""];
+             if (version !== expected || (root !== undefined && (!root || root.version !== expected))) {
+               process.exitCode = 1;
+             }
+           } catch {
+             process.exitCode = 1;
+           }
+         ' "$NEW"
+       ); then
+         echo "ERROR: staged $lockfile must be readable and contain version $NEW at the root and in the root package entry when present. Check the lockfile before retrying." >&2
+         return 1
+       fi
+     done
+     git commit -m "chore: release v$NEW" || return 1
+     release_commit=$(git rev-parse --verify 'HEAD^{commit}') || return 1
+     if ! git diff --exit-code --name-only "$staged_tree" "$release_commit" -- CHANGELOG.md package.json "${lockfiles[@]}"; then
+       echo "ERROR: release file verification failed. Inspect local commit $release_commit before tagging or pushing." >&2
+       return 1
+     fi
+     git tag -a "v$NEW" -m "v$NEW" "$release_commit"
+   }
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
      cargo-release)     cargo release <level> --execute --no-publish ;;
@@ -300,7 +361,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      bump2version)      bump2version <level> --tag --commit ;;
      poetry)            poetry version <level> ;;
      pyproject)         python3 -c 'import re,sys;p="pyproject.toml";t=open(p).read();n=re.subn(r"(?ms)(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?version[ \t]*=[ \t]*)([\"\x27])[^\"\x27\n]*\2",lambda m:m.group(1)+m.group(2)+sys.argv[1]+m.group(2),t,count=1);sys.exit("ERROR: no [project].version found in pyproject.toml") if n[1]==0 else open(p,"w").write(n[0])' "$NEW" && if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi ;;
-     npm)               npm version <level> -m "chore: bump version to %s" ;;
+     npm)               npm_release <level> || exit 1 ;;
      version-file)      printf '%s\n' "$NEW" > VERSION ;;
      declared-policy)   sh -c "$VS_BUMP" _ "$NEW"; GOT="$(sh -c "$VS_READ")"; [ "$GOT" = "$NEW" ] || { echo "ERROR: declared bump: read '$GOT', expected '$NEW'" >&2; exit 1; } ;;
    esac
