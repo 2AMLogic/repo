@@ -599,11 +599,24 @@ cleanup() {
             rc=1
         fi
     fi
-    if ! delete_file "$LOCK/owner" || ! rmdir "$LOCK"; then
+    # One unlink releases the lock, and only while it still carries this
+    # process's record.
+    if [ "$(readlink "$LOCK" 2>/dev/null)" != "$LOCK_RECORD" ] || ! delete_file "$LOCK"; then
         echo "could not release transaction lock $LOCK" >&2
         rc=1
     fi
     exit "$rc"
+}
+
+# The lock is a symbolic link whose target text is the owner record. One
+# symlink call publishes the name together with the record, and one unlink
+# releases it. A stop at any instant leaves no lock, or a lock that names its
+# process: there is no lock without an owner for a later run to wait on.
+take_lock() {
+    LOCK_RECORD="$(lock_stamp "$$")"
+    [ -n "$LOCK_RECORD" ] && [ ! -e "$LOCK" ] && [ ! -L "$LOCK" ] &&
+        ln -s -n "$LOCK_RECORD" "$LOCK" 2>/dev/null &&
+        [ "$(readlink "$LOCK" 2>/dev/null)" = "$LOCK_RECORD" ]
 }
 
 # Mark comparable stamps explicitly. Older owner records used local time.
@@ -619,14 +632,23 @@ lock_stamp() {
 report_lock() {
     local record holder current pending
     local stamp='^[1-9][0-9]* UTC [A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$'
-    if [ ! -d "$LOCK" ]; then
+    if [ ! -e "$LOCK" ] && [ ! -L "$LOCK" ]; then
         echo "cannot create the sudoers transaction lock $LOCK; nothing changed" >&2
         return
     fi
-    record="$(cat "$LOCK/owner" 2>/dev/null)" || record=""
+    record="$(readlink "$LOCK" 2>/dev/null)" || record=""
+    if [ -L "$LOCK" ] && [ -z "$record" ]; then
+        # A link that cannot be read may be a live lock. Never offer removal.
+        echo "cannot read the owner record of the lock $LOCK. Ownership is uncertain. Leave the lock and saved files in place and retry." >&2
+        return
+    fi
     holder="${record%% *}"
     if [[ ! "$holder" =~ ^[1-9][0-9]*$ ]]; then
-        echo "the lock $LOCK has no readable owner PID. Ownership is uncertain. Leave the lock and saved files in place and retry." >&2
+        # take_lock publishes the record with the name, so this is not a lock
+        # that a transaction is still taking or releasing. Waiting cannot
+        # clear it: say what to do instead.
+        echo "$LOCK carries no owner record, so no transaction holds it; nothing changed" >&2
+        echo "As root: inspect $LOCK and remove it, then run this again" >&2
         return
     fi
     if kill -0 "$holder" 2>/dev/null; then
@@ -658,13 +680,12 @@ transaction() {
     STAGE="" PRESERVE_STAGE=no
     CHANGED_CANON=no CHANGED_LEGACY=no
     umask 077
-    if ! mkdir "$LOCK" 2>/dev/null; then
+    if ! take_lock; then
         report_lock
         return 1
     fi
     trap 'cleanup $?' EXIT
     trap 'if [ "$CHANGED_CANON:$CHANGED_LEGACY" != no:no ]; then rollback "interrupted"; fi; exit 1' HUP INT TERM
-    lock_stamp "$$" > "$LOCK/owner" || exit 1
     pending="$(repo_sudo_pending)" || exit 1
     case "$pending" in
         "$REPO_SUDO_DIR"/.repo-sudo.txn.*) report_recovery "$pending"; exit 1 ;;
@@ -750,7 +771,7 @@ transaction() {
     fi
     repo_sudo_effect "$SCOPE"
     if [ "$REPO_EFFECT" != verified ]; then
-        rollback "passwordless $SCOPE is not in effect: $REPO_EFFECT ($REPO_EFFECT_DETAIL)"
+        rollback "the policy listing reads $REPO_EFFECT for passwordless $SCOPE, not verified ($REPO_EFFECT_DETAIL)"
         exit 1
     fi
 
@@ -783,12 +804,40 @@ repo_sudo_apply() {
 
     sudo -- /bin/bash -p -c "$(repo_sudo_definitions)
 $(declare -p MODE SCOPE CONFIRMED)
-$(declare -f delete_file backup_file recovery_steps report_recovery restore_file rollback retire_stage discard_stage cleanup lock_stamp \
-    report_lock transaction)
+$(declare -f delete_file backup_file recovery_steps report_recovery restore_file rollback retire_stage discard_stage cleanup take_lock \
+    lock_stamp report_lock transaction)
 REPO_SUDO_TRANSACTION=yes
 transaction"
 }
 ```
+
+## Policy verdicts
+
+`repo_sudo_effect_report` prints one verdict for `all:` and one for `scoped:`.
+Each is read from the whole policy listing, whichever file or rule grants it.
+`/repo:sudo --status` and the host posture check both report them in these
+terms.
+
+- `all: verified` — unrestricted passwordless sudo. No other verdict on
+  either line supports that claim.
+- `scoped: verified` — launchctl, pkill, spctl and renice are passwordless.
+  Other rules can make more commands passwordless.
+- `scoped: broader` — those four commands are passwordless, and the
+  `NOPASSWD: ALL` rule printed with the verdict grants more than the four.
+  How much more is the `all:` line's answer. Beside `all: verified` it is
+  everything. Beside `all: overridden` or `all: ambiguous` it is a broad
+  grant with an exception: the `all:` line prints the entry that takes a
+  command back, or may. That grant is in effect, and it is not unrestricted.
+- `all: overridden` — a `NOPASSWD: ALL` rule is in effect except where a
+  later entry takes a command back. The verdict prints the first such entry.
+- `scoped: partial` — only some of the four are passwordless. The others are
+  listed, each with its own verdict.
+- `passwd`, `denied`, `none` — that scope is not passwordless: the deciding
+  rule asks for a password or denies the command, or no rule applies.
+- `ambiguous` — a rule may apply and the listing cannot settle it: a glob,
+  arguments, an unsettled path, or a run-as it cannot resolve.
+- `unknown` — the listing could not be read. It is never a pass and never a
+  failure.
 
 ## Host posture check
 
@@ -807,17 +856,27 @@ else
 fi
 ```
 
-- **info**: `all: verified` — passwordless sudo for everything — or
+Read the `all:` and `scoped:` lines as "Policy verdicts" above defines them,
+then grade the finding:
+
+- **info**: `all: verified` — unrestricted passwordless sudo — or
   `scoped: verified` — passwordless for launchctl, pkill, spctl and renice.
   Say which scope, and at which of the two paths the managed file lives.
+- **warn**: `all: overridden`, or `scoped: broader` without `all: verified` —
+  a broad grant with an exception. A `NOPASSWD: ALL` rule is in effect, and
+  the `all:` line prints the entry that takes a command back, or may. Quote
+  it. `scoped: broader` beside it means the four scoped commands are still
+  passwordless. Report neither unrestricted access nor a grant that is not
+  in effect.
 - **warn**: `scoped: partial` — report the scoped commands that still require
   a password, are denied or could not be verified. If both scopes are
   `passwd` or `none`, report that the listing verifies neither blanket
   access nor the four scoped commands.
 - **warn**: a managed file is `owned-all` or `owned-scoped` but marked
-  `DOES NOT READ IT`, or its scope is not `verified` — the grant is on disk
-  and not in effect (a dotted legacy name, an invalid chain, or a later rule
-  taking it back).
+  `DOES NOT READ IT` or in a chain that fails validation, or sudo reads it
+  and the listing reads `passwd`, `denied` or `none` for its scope — the
+  grant is on disk and not in effect (a dotted legacy name, an invalid chain,
+  or a later rule taking it back).
 - **unknown**: report it as unknown, never as a clean or a missing posture. A
   cold session on a machine with no passwordless rule can read neither
   `/etc/sudoers.d` nor the listing, and that is not evidence of absence.

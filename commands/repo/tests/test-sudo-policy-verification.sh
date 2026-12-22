@@ -54,7 +54,7 @@ for f in "$SUDO_MD" "$HOST_MD" "$SUDO_REF" "$FIX/capture.sh" "$FIX/chain-dotted-
         exit 1
     fi
 done
-for tool in awk sed od getconf mktemp; do
+for tool in awk sed od getconf mktemp readlink; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "FATAL: $tool is required to run these tests" >&2
         exit 1
@@ -142,8 +142,8 @@ if [ "${SHIM_VIA_SUDO:-}" != yes ]; then
     [ "${SHIM_PRIVILEGED:-}" = transaction ] || exit 99
     printf 'visudo %s\n' "$*" >> "$SHIM_LOG"
 fi
-if [ -n "${SHIM_LOCK_COPY:-}" ] && [ -f "${SHIM_SUDOERS_DIR:?}/.repo-sudo.lock/owner" ]; then
-    cat "$SHIM_SUDOERS_DIR/.repo-sudo.lock/owner" > "$SHIM_LOCK_COPY"
+if [ -n "${SHIM_LOCK_COPY:-}" ] && [ -L "${SHIM_SUDOERS_DIR:?}/.repo-sudo.lock" ]; then
+    readlink "$SHIM_SUDOERS_DIR/.repo-sudo.lock" > "$SHIM_LOCK_COPY"
 fi
 if [ "${1:-}" = -cf ]; then exit "${SHIM_CANDIDATE_RC:-0}"; fi
 [ ! -f "$SHIM_STATE" ] || . "$SHIM_STATE"
@@ -184,7 +184,14 @@ if [ -n "${SHIM_PRIVILEGED:-}" ]; then
             if [[ "${2:-}" == "$SHIM_SUDOERS_DIR"/.repo-sudo.cleanup.*/canonical ]]; then
                 [ "${SHIM_CLEANUP_FAIL:-0}" = 0 ] || exit 1
             fi
-            if [[ "${2%/*}" == "$SHIM_SUDOERS_DIR" ]]; then
+            if [[ "${2:-}" == "$SHIM_SUDOERS_DIR/.repo-sudo.lock" ]]; then
+                # SHIM_STOP kills the transaction (this shim's parent) the way
+                # a SIGKILL or a power loss would: no trap, no cleanup.
+                case "${SHIM_STOP:-}" in
+                    before-release) kill -9 "$PPID"; exit 1 ;;
+                    after-release) PATH="$SHIM_SYSTEM_PATH" rm "$@"; kill -9 "$PPID"; exit 0 ;;
+                esac
+            elif [[ "${2%/*}" == "$SHIM_SUDOERS_DIR" ]]; then
                 [ "${SHIM_RM_FAIL:-0}" = 0 ] || exit 1
                 [ "${SHIM_RM_FAIL_PATH:-}" != "${2:-}" ] || exit 1
                 if [ "${SHIM_BREAK_AFTER_RM:-0}" = 1 ]; then echo 'BROKEN_CHAIN=1' > "$SHIM_STATE"; fi
@@ -194,12 +201,27 @@ fi
 PATH="$SHIM_SYSTEM_PATH" exec "$cmd" "$@"
 SHIM
 for op in cmp cp mv rm; do ln -s file-operation "$SHIM_BIN/$op"; done
+# The transaction publishes its lock with ln. SHIM_STOP kills that process
+# (this shim's parent) just before or just after the lock appears.
+cat > "$SHIM_BIN/ln" <<'SHIM'
+#!/usr/bin/env bash
+if [ "${SHIM_STOP:-}" = before-lock ]; then kill -9 "$PPID"; exit 1; fi
+PATH="$SHIM_SYSTEM_PATH" ln "$@"; rc=$?
+if [ "${SHIM_STOP:-}" = after-lock ] && [ "$rc" -eq 0 ]; then kill -9 "$PPID"; fi
+exit "$rc"
+SHIM
 cat > "$SHIM_BIN/id" <<'SHIM'
 #!/usr/bin/env bash
 if [ "$*" = "-un" ] && [ -n "${SHIM_ID_UN:-}" ]; then echo "$SHIM_ID_UN"; exit 0; fi
 exec /usr/bin/id "$@"
 SHIM
-chmod +x "$SHIM_BIN/sudo" "$SHIM_BIN/id" "$SHIM_BIN/visudo" "$SHIM_BIN/file-operation"
+# The lock's record is read with readlink. SHIM_READLINK_FAIL makes that read fail.
+cat > "$SHIM_BIN/readlink" <<'SHIM'
+#!/usr/bin/env bash
+[ "${SHIM_READLINK_FAIL:-0}" = 0 ] || exit 1
+PATH="$SHIM_SYSTEM_PATH" exec readlink "$@"
+SHIM
+chmod +x "$SHIM_BIN/sudo" "$SHIM_BIN/id" "$SHIM_BIN/visudo" "$SHIM_BIN/file-operation" "$SHIM_BIN/ln" "$SHIM_BIN/readlink"
 
 # ---------------------------------------------------------------------------
 # Harness
@@ -650,7 +672,7 @@ REPO_SUDO_SCOPED='$ROOT_SCOPED'
 MODE=install CONFIRMED='$TOKEN' repo_sudo_apply"
     assert_eq "an install whose scope a later alternate spelling narrows exits non-zero" "1" "$RC"
     assert_contains "…naming the command, settled inside the root transaction" "$OUT" \
-        "passwordless scoped is not in effect: partial ($ROOT/usr/bin/pkill (passwd))"
+        "the policy listing reads partial for passwordless scoped, not verified ($ROOT/usr/bin/pkill (passwd))"
     assert_eq "…and the unverified drop-in is removed again" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
 else
     skip "path identity over a scratch tree" "the scratch path $ROOT cannot be written as a sudoers command"
@@ -755,6 +777,39 @@ assert_contains "a working legacy grant is reported as owned" "$OUT" "owned-all"
 assert_contains "…at the legacy path, and read by sudo" "$OUT" "alice-nopasswd
            file:  owned-all
            sudo:  reads it"
+
+# A NOPASSWD: ALL rule with an exception. The four scoped commands are
+# passwordless and the rule grants more than those four, but not everything:
+# only "all: verified" is unrestricted access. Status and the posture check
+# (section 11) print the same policy lines for it and read them from one
+# definition, so the two commands cannot describe that grant differently.
+reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_STRICT_PROMPT=1"); listing listing-negated
+status
+EXCEPTED='all:    overridden
+        (ALL) NOPASSWD: ALL, !/bin/sh
+scoped: broader
+        (ALL) NOPASSWD: ALL, !/bin/sh'
+assert_contains "status reports a broad grant with its exception: ALL overridden, scoped broader" "$OUT" "$EXCEPTED"
+assert_not_contains "…and never verified blanket access" "$OUT" "all:    verified"
+STATUS_POLICY="$(sed -n '/^all: /,$p' <<< "$OUT")"
+# prose <file>: the document folded onto one line, so a reflowed paragraph still matches
+prose() { tr '\n' ' ' < "$1" | tr -s '[:space:]' ' '; }
+REF_PROSE="$(prose "$SUDO_REF")"
+SUDO_PROSE="$(prose "$SUDO_MD")"
+assert_contains "the reference reserves unrestricted access for all: verified" "$REF_PROSE" \
+    '`all: verified` — unrestricted passwordless sudo. No other verdict on either line supports that claim.'
+assert_contains "…and defines broader beside an exception as a grant in effect that is not unrestricted" "$REF_PROSE" \
+    'Beside `all: overridden` or `all: ambiguous` it is a broad grant with an exception'
+assert_contains "status reads the policy lines from that definition" "$SUDO_PROSE" \
+    'read both lines as "Policy verdicts" in step 1'"'"'s reference defines them. Only `all: verified` is unrestricted passwordless sudo.'
+assert_contains "the posture check reads them from the same definition" "$REF_PROSE" \
+    'Read the `all:` and `scoped:` lines as "Policy verdicts" above defines them'
+assert_contains "…and grades that listing as a broad grant with an exception" "$REF_PROSE" \
+    '**warn**: `all: overridden`, or `scoped: broader` without `all: verified` — a broad grant with an exception.'
+assert_not_contains "status does not call a broader grant all-powerful" "$SUDO_PROSE" "all-powerful"
+assert_not_contains "the posture check does not call every scope short of verified a grant that is not in effect" \
+    "$REF_PROSE" 'or its scope is not `verified`'
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -931,6 +986,17 @@ assert_eq "a scope change to ALL that is not in effect exits non-zero" "1" "$RC"
 assert_eq "the previous scoped grant is restored exactly" "$(canonical_scoped alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 assert_eq "…at mode 0440" "440" "$(file_mode "$SD/repo-sudo-$ALICE_HEX")"
 assert_contains "…and the message says so" "$OUT" "previous policy restored"
+
+# A scoped install on a host where another rule grants NOPASSWD: ALL. The four
+# commands are passwordless, so the failure is not that the scope is "not in
+# effect": the listing reads broader than what was confirmed.
+reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped"); listing listing-all
+install
+assert_eq "a scoped install the listing reads as broader exits non-zero" "1" "$RC"
+assert_contains "…saying what the listing reads, with the rule behind it" "$OUT" \
+    "the policy listing reads broader for passwordless scoped, not verified ((ALL) NOPASSWD: ALL)"
+assert_not_contains "…never that passwordless scoped access is not in effect" "$OUT" "not in effect"
+assert_eq "…and the unverified drop-in is removed again" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
 
 reset_tree; put "alice-nopasswd" "$(legacy_all alice)"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_BREAK_AFTER_RM=1"); listing listing-scoped
@@ -1234,6 +1300,11 @@ posture
 assert_contains "posture reports partial scoped access" "$OUT" "scoped: partial"
 assert_contains "posture identifies the incomplete command" "$OUT" "/usr/bin/pkill (passwd)"
 assert_contains "host-optimize still delegates remediation to /repo:sudo" "$(cat "$HOST_MD")" 'delegated to `/repo:sudo`'
+reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_STRICT_PROMPT=1"); listing listing-negated
+posture
+assert_contains "posture reports a broad grant with its exception: ALL overridden, scoped broader" "$OUT" "$EXCEPTED"
+assert_eq "…in the same policy lines as status prints for that listing" "$STATUS_POLICY" "$(sed -n '/^all: /,$p' <<< "$OUT")"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1510,11 +1581,15 @@ echo ""
 echo "15. An unclean stop: the lock names its owner and the report ends in a recovery"
 # ---------------------------------------------------------------------------
 # A transaction that is killed runs no cleanup: its lock stays, and so may its
-# saved files. The lock holds the owner's record (lock_stamp: the process and
-# when it started). A later transaction never removes a lock it did not take;
-# it says whether the owner still runs, and for an abandoned lock prints the
-# whole recovery, saved files first and the lock last.
+# saved files. The lock is a symbolic link whose target is the owner's record
+# (lock_stamp: the process and when it started), so it is published and
+# released in one step each and never exists without that record. A later
+# transaction never removes a lock it did not take; it says whether the owner
+# still runs, and for an abandoned lock prints the whole recovery, saved files
+# first and the lock last.
 LOCKD="$SD/.repo-sudo.lock"
+set_lock() { rm -rf "$LOCKD"; ln -s "$1" "$LOCKD"; }   # <record>: a lock as take_lock publishes it
+lock_record() { readlink "$LOCKD" 2>/dev/null; }
 stamp_of() {   # <pid>: that process's owner record, from the published function
     run_bash "$F_TRANSACTION
 lock_stamp $1"
@@ -1536,9 +1611,8 @@ assert_eq "…and a handled exit leaves no lock" "0" "$(count_files '.repo-sudo.
 # a transaction that is still running
 sleep 60 &
 HOLD=$!
-mkdir "$LOCKD"
-TZ=JST-9 stamp_of "$HOLD" > "$LOCKD/owner"
-HELD="$(cat "$LOCKD/owner")"
+set_lock "$(TZ=JST-9 stamp_of "$HOLD")"
+HELD="$(lock_record)"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice" "TZ=PST8"); listing listing-passwd-only-warm
 remove
 assert_eq "a transaction that finds a running holder exits non-zero" "1" "$RC"
@@ -1550,7 +1624,7 @@ else
     assert_contains "without ps start times, ownership of the live lock is uncertain" "$OUT" "Ownership of $LOCKD is uncertain"
 fi
 assert_not_contains "…and offering no recovery for a live lock" "$OUT" "remove $LOCKD"
-assert_eq "…leaving that lock and its record alone" "$HELD" "$(cat "$LOCKD/owner" 2>/dev/null)"
+assert_eq "…leaving that lock and its record alone" "$HELD" "$(lock_record)"
 assert_eq "…and the policy unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 
 # Even with a disposable stage present, neither preview nor apply should
@@ -1562,13 +1636,13 @@ assert_contains "the lock takes precedence over pending cleanup in the preview" 
 assert_not_contains "the preview withholds staging cleanup instructions" "$OUT" "Finish deleting"
 assert_uncertain_lock() {
     local why="$1" record
-    record="$(cat "$LOCKD/owner")"
+    record="$(lock_record)"
     remove
     assert_eq "$why blocks removal" "1" "$RC"
     assert_contains "$why reports uncertain ownership of a live PID" "$OUT" "process $HOLD is running. Ownership of $LOCKD is uncertain"
     assert_not_contains "$why offers no staging recovery" "$OUT" "$CLEANUP"
     assert_not_contains "$why offers no lock removal" "$OUT" "remove $LOCKD"
-    assert_eq "$why preserves the owner record" "$record" "$(cat "$LOCKD/owner" 2>/dev/null)"
+    assert_eq "$why preserves the owner record" "$record" "$(lock_record)"
 }
 # Hide ps start times first from the reader, then from the writer too.
 cat > "$SHIM_BIN/ps" <<'SHIM'
@@ -1577,16 +1651,24 @@ exit 1
 SHIM
 chmod +x "$SHIM_BIN/ps"
 assert_uncertain_lock "an unavailable current start time"
-stamp_of "$HOLD" > "$LOCKD/owner"
-assert_eq "a writer without ps start times still records its PID" "$HOLD" "$(cat "$LOCKD/owner")"
+set_lock "$(stamp_of "$HOLD")"
+assert_eq "a writer without ps start times still records its PID" "$HOLD" "$(lock_record)"
 assert_uncertain_lock "two unavailable start times"
 rm -f "$SHIM_BIN/ps"
 assert_uncertain_lock "an unavailable recorded start time"
-printf '%s Thu Jan 1 00:00:00 1970\n' "$HOLD" > "$LOCKD/owner"
+set_lock "$HOLD Thu Jan 1 00:00:00 1970"
 assert_uncertain_lock "an older lock with an unmarked local start time"
-printf '%s UTC ?\n' "$HOLD" > "$LOCKD/owner"
+set_lock "$HOLD UTC ?"
 assert_uncertain_lock "a malformed start time"
-printf '%s\n' "$HELD" > "$LOCKD/owner"
+set_lock "$HELD"
+# A lock whose record cannot be read may be a live one: removal is never offered.
+ENV_SET+=("SHIM_READLINK_FAIL=1")
+remove
+assert_eq "a lock whose record cannot be read blocks removal" "1" "$RC"
+assert_contains "…as uncertain ownership" "$OUT" "cannot read the owner record of the lock $LOCKD. Ownership is uncertain"
+assert_not_contains "…with no instruction to remove that lock" "$OUT" "remove $LOCKD"
+assert_not_contains "…in either wording" "$OUT" "and remove it"
+assert_eq "…and the lock is left alone" "$HELD" "$(lock_record)"
 assert_eq "the policy survived all inconclusive inspections" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 rmdir "$CLEANUP"
 
@@ -1619,7 +1701,7 @@ if [ "$(grep -n "remove $SAVED" <<< "$OUT" | head -1 | cut -d: -f1)" -lt "$(grep
 else
     no "the saved files come before the lock in the recovery" "$OUT"
 fi
-assert_eq "the abandoned lock is not removed by the transaction that found it" "$HELD" "$(cat "$LOCKD/owner" 2>/dev/null)"
+assert_eq "the abandoned lock is not removed by the transaction that found it" "$HELD" "$(lock_record)"
 assert_eq "…the saved copy is intact" "0" "$(cmp -s "$SAVED/canonical" <(canonical_scoped alice "$ALICE_HEX"); echo "$?")"
 assert_eq "…and the policy is unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 if log_matches '^(mv|rm -f [^ ]*repo-sudo-) '; then
@@ -1654,7 +1736,7 @@ assert_eq "…and no saved files" "0" "$(count_files '.repo-sudo.txn.*')"
 # a process number that is running again as some other process is not the owner
 sleep 60 &
 HOLD=$!
-mkdir "$LOCKD"; printf '%s UTC Thu Jan 1 00:00:00 1970\n' "$HOLD" > "$LOCKD/owner"
+set_lock "$HOLD UTC Thu Jan 1 00:00:00 1970"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
 remove
 REPORT="$OUT"; REUSED="$HOLD"
@@ -1668,20 +1750,137 @@ fi
 assert_eq "…and that lock is left in place too" "1" "$(count_files '.repo-sudo.lock')"
 rm -rf "$LOCKD"
 
-# a lock with no owner record: stopped in the instant it was taken, or starting
-mkdir "$LOCKD"
+# Publication and release are one step each. SHIM_STOP kills the transaction
+# the way SIGKILL or a power loss would — no trap, no cleanup — on either side
+# of each step. What is left is no lock, or a lock that already names its dead
+# process: never a lock without an owner, which a later run could not tell
+# from a transaction that is still starting. Every case ends in a transaction
+# that completes.
+stop_at() {   # <SHIM_STOP point> <install|remove> <listing fixture>
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_STOP=$1"); listing "$3"
+    "$2"
+}
+dead_owner() {   # the process a leftover lock names, once it is certain that it has exited
+    local record holder
+    record="$(lock_record)"; holder="${record%% *}"
+    [[ "$holder" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$holder" 2>/dev/null && printf '%s\n' "$holder"
+}
+reset_tree
+stop_at before-lock install listing-all
+assert_eq "a transaction killed before it publishes its lock dies of that signal" "137" "$RC"
+assert_eq "…leaving no lock" "0" "$(count_files '.repo-sudo.lock')"
+assert_eq "…and no policy" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+
+stop_at after-lock install listing-all
+assert_eq "a transaction killed in the instant its lock appears dies of that signal" "137" "$RC"
+STOPPED="$(dead_owner)"
+if [ -n "$STOPPED" ]; then
+    ok "…and the lock it leaves already names that process"
+else
+    no "…and the lock it leaves already names that process" "lock record [$(lock_record)]"
+fi
+assert_eq "…with no policy written yet" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+for attempt in first second; do
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+    install
+    assert_eq "the $attempt transaction after that stop exits non-zero" "1" "$RC"
+    assert_contains "…naming the dead owner ($attempt)" "$OUT" \
+        "the lock $LOCKD was left by process $STOPPED, which is no longer running; nothing changed"
+    assert_contains "…and ending in the one recovery step ($attempt)" "$OUT" "Last, as root: remove $LOCKD, then run this again"
+    assert_not_contains "…not in a wait for an owner that will never appear ($attempt)" "$OUT" "retry"
+done
+rm -f "$LOCKD"   # the recovery as printed
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+install
+assert_eq "the transaction after that recovery completes" "0" "$RC"
+assert_contains "…with the install" "$OUT" "installed: $SD/repo-sudo-$ALICE_HEX (all)"
+assert_eq "…and releases its own lock" "0" "$(count_files '.repo-sudo.lock')"
+
+stop_at before-release remove listing-passwd-only-warm
+assert_eq "a transaction killed before it releases its lock dies of that signal" "137" "$RC"
+assert_eq "…after its verified removal" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+assert_eq "…and after its staging cleanup" "0:0" "$(count_files '.repo-sudo.txn.*'):$(count_files '.repo-sudo.cleanup.*')"
+STOPPED="$(dead_owner)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+install
+assert_eq "the transaction that finds that lock exits non-zero" "1" "$RC"
+assert_contains "…naming its dead owner" "$OUT" \
+    "the lock $LOCKD was left by process ${STOPPED:-<no owner recorded>}, which is no longer running; nothing changed"
+assert_contains "…with the lock as the only thing left to remove" "$OUT" "Last, as root: remove $LOCKD, then run this again"
+assert_not_contains "…and no saved files to restore" "$OUT" "saved files are still in"
+rm -f "$LOCKD"   # the recovery as printed
+
+stop_at after-release install listing-all
+assert_eq "a transaction killed in the instant its lock is released dies of that signal" "137" "$RC"
+assert_eq "…leaving no lock" "0" "$(count_files '.repo-sudo.lock')"
+assert_eq "…and its verified install in place" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
 remove
-assert_eq "a lock with no owner record stops the transaction" "1" "$RC"
-assert_contains "…saying so" "$OUT" "the lock $LOCKD has no readable owner PID"
-assert_contains "…and asking for a second look" "$OUT" "Leave the lock and saved files in place and retry."
-assert_not_contains "a transaction may still be publishing its PID" "$OUT" "remove $LOCKD"
-assert_eq "…and it is left in place" "1" "$(count_files '.repo-sudo.lock')"
-assert_eq "…with the policy unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
-rm -rf "$LOCKD"
+assert_eq "the next transaction needs no recovery" "0" "$RC"
+assert_contains "…and completes" "$OUT" "removed: $SD/repo-sudo-$ALICE_HEX"
+assert_eq "…leaving no lock either" "0" "$(count_files '.repo-sudo.lock')"
+
+# A transaction that cannot read back the lock it published does not start.
+# What it leaves names its own, now exited, process, so the usual recovery
+# applies as soon as the record can be read again.
+reset_tree
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_READLINK_FAIL=1"); listing listing-all
+install
+assert_eq "a transaction that cannot read back its lock changes nothing" "1:0" "$RC:$(count_files "repo-sudo-$ALICE_HEX")"
+assert_contains "…and reports uncertain ownership, not a removal" "$OUT" "cannot read the owner record of the lock $LOCKD. Ownership is uncertain"
+STOPPED="$(dead_owner)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+install
+assert_contains "once the record can be read, that lock names its exited owner" "$OUT" \
+    "the lock $LOCKD was left by process ${STOPPED:-<no owner recorded>}, which is no longer running; nothing changed"
+rm -f "$LOCKD"   # the recovery as printed
+install
+assert_eq "…and the transaction after the recovery completes" "0" "$RC"
+assert_eq "…leaving no lock" "0" "$(count_files '.repo-sudo.lock')"
+
+# An entry at the lock path that carries no owner record — the empty directory
+# an earlier revision of this transaction could leave, a stray file — is not a
+# lock that any transaction takes or leaves, so waiting cannot clear it. The
+# report is a recovery step, the same one however often it is read, and the
+# transaction after that step completes.
+for entry in "an empty directory" "a directory holding an owner file" "a regular file" "a link without a process number"; do
+    reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+    case "$entry" in
+        "an empty directory") mkdir "$LOCKD" ;;
+        "a directory holding an owner file") mkdir "$LOCKD"; printf '%s\n' "$$" > "$LOCKD/owner" ;;
+        "a regular file") : > "$LOCKD" ;;
+        *) ln -s "not a record" "$LOCKD" ;;
+    esac
+    BEFORE="$(ls -A "$LOCKD" 2>/dev/null)"
+    for attempt in first second; do
+        reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+        remove
+        assert_eq "$entry at the lock path stops the $attempt transaction" "1" "$RC"
+        assert_contains "…as an entry no transaction holds ($entry, $attempt)" "$OUT" \
+            "$LOCKD carries no owner record, so no transaction holds it"
+        assert_contains "…with the step that clears it ($entry, $attempt)" "$OUT" \
+            "As root: inspect $LOCKD and remove it, then run this again"
+        assert_not_contains "…and no open-ended retry ($entry, $attempt)" "$OUT" "retry"
+    done
+    assert_eq "$entry is left as it was found, with nothing written into it" "1:$BEFORE" \
+        "$(count_files '.repo-sudo.lock'):$(ls -A "$LOCKD" 2>/dev/null)"
+    assert_eq "…and the policy is unchanged ($entry)" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+    rm -rf "$LOCKD"   # the step as printed
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+    remove
+    assert_eq "the transaction after that step completes ($entry)" "0" "$RC"
+    assert_contains "…with the confirmed removal ($entry)" "$OUT" "removed: $SD/repo-sudo-$ALICE_HEX"
+    assert_eq "…and leaves no lock ($entry)" "0" "$(count_files '.repo-sudo.lock')"
+done
 
 # The same recovery instructions without the lock. Do not infer an owner or
 # issue a deletion instruction for an older stage without a complete record.
+# The tree is the half-applied change again: Alice's ALL grant written over
+# the scoped one that was saved, her legacy file retired, Bob's files beside.
+reset_tree
+put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+put "repo-sudo-$BOB_HEX" "$(canonical_scoped bob "$BOB_HEX")"
+put bob-nopasswd "$(legacy_all bob)"
 mkdir "$SAVED"
 canonical_scoped alice "$ALICE_HEX" > "$SAVED/canonical"
 legacy_all alice > "$SAVED/legacy"

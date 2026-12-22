@@ -174,8 +174,9 @@ word. The interpreter in step 1 reads the listing exactly that way:
   either spelling counts. A same-named path whose identity cannot be settled
   makes the result **ambiguous**;
 - a later entry that requires a password, or denies a command, **overrides**
-  the grant (`overridden`); under `--scoped`, an effective `NOPASSWD: ALL`
-  from anywhere is reported as **broader** than what was asked for;
+  the grant (`overridden`); under `--scoped`, a `NOPASSWD: ALL` rule from
+  anywhere is reported as **broader** than what was asked for, even when it
+  has an exception;
 - a listing that is refused (`sudo: a password is required` — normal with
   cold credentials when no `NOPASSWD` rule exists at all, or under
   `Defaults listpw=always`) is **unknown**, never a pass and never a failure.
@@ -253,10 +254,12 @@ Report what the lines mean, in these terms:
   needs a password to look: say so. `unknown` is the honest answer for a
   cold session on a machine with no passwordless rule yet; never present it
   as "nothing installed".
-- **policy** — `verified` for a scope means that scope is passwordless in
-  effect *now*; `broader` means the scoped commands work but an all-powerful
-  `NOPASSWD: ALL` is also in effect; `passwd`, `denied`, `none`,
-  `overridden` and `ambiguous` each print the rule responsible.
+- **policy** — read both lines as "Policy verdicts" in step 1's reference
+  defines them. Only `all: verified` is unrestricted passwordless sudo.
+  `scoped: broader` means the four scoped commands are passwordless and a
+  `NOPASSWD: ALL` rule grants more; beside `all: overridden` or
+  `all: ambiguous` that is a broad grant with an exception, not blanket
+  access.
 
 A `file:` line of `owned-*` with `DOES NOT READ IT` is the defect this
 command exists to fix: a grant that looks installed and is not. Point the
@@ -395,10 +398,13 @@ reports the policy that remains.
 > An unverifiable record requires manual inspection. Keep its backups.
 >
 > A stop that runs no cleanup — a killed process, a power loss — leaves the
-> lock as well. The next transaction checks the recorded PID and UTC start
-> time. If the holder is still running or its identity is uncertain, leave
-> the lock and saved files in place and retry. When the holder has exited,
-> follow the recovery report and remove the lock last. A verified
+> lock as well. One step publishes the lock with its owner record, so a lock
+> always names its process. The next transaction checks the recorded PID and
+> UTC start time. If the holder is still running or its identity is
+> uncertain, leave the lock and saved files in place and retry. When the
+> holder has exited, follow the recovery report and remove the lock last. An
+> entry there with no owner record is not a lock: remove it as the report
+> says. A verified
 > change with unfinished staging cleanup stays in effect. Confirm the cleanup
 > preview to finish deleting staging files, then preview any new change.
 >
