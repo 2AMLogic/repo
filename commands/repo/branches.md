@@ -320,7 +320,28 @@ line — the count line, or nothing when the lookup could not answer:
   diagnostic=$(mktemp) || exit 1
   trap 'rm -f "$diagnostic"' EXIT
   if answer=$(gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
-    --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"' \
+    --jq '
+      def valid_timestamp:
+        if type != "string" then false
+        else . as $ts | (try (fromdateiso8601 | todateiso8601) catch null) == $ts
+        end;
+      def valid_pr:
+        if type != "object" then false
+        elif (has("merged_at") | not) then false
+        elif .merged_at == null then true
+        else
+          (.merged_at | valid_timestamp) and
+          (.number | type == "number" and . > 0 and floor == .) and
+          (.head | type == "object" and
+            (.ref | type == "string" and length > 0 and
+              (test("[[:space:][:cntrl:]]") | not)))
+        end;
+      if type != "array" then error("Expected a commit-pulls array")
+      elif all(.[]; valid_pr) then
+        map(select(.merged_at != null)) |
+        "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"
+      else error("Invalid PR in commit-pulls response")
+      end' \
     2>"$diagnostic"); then
     cat "$diagnostic" >&2
   elif grep -qF "No commit found for SHA: ${tip} (HTTP 422)" "$diagnostic"; then
@@ -341,11 +362,18 @@ line — the count line, or nothing when the lookup could not answer:
 )
 ```
 
-The block accepts the zero-match line or a complete positive result with a
-positive count, a positive PR number, a nonempty head ref without whitespace,
-and a merge date in `YYYY-MM-DD` form. Validate the entire line before reading
-its fields: shell word splitting can shift the date into the PR-number field
-when metadata is missing. Incomplete or malformed output goes to 5c.
+The jq program validates the raw array before filtering or formatting it.
+Each entry must be an object with an explicit `merged_at` field. A null merge
+time is an unmerged PR. For every merged PR, require a UTC timestamp in
+`YYYY-MM-DDTHH:MM:SSZ` form that round-trips through the date parser, a positive
+integer PR number, and a nonempty string head ref without whitespace or control
+characters. A missing field or invalid value anywhere in the array fails the
+lookup. Only then filter the merged PRs and shorten the date for the report.
+
+The block also validates the entire count line before reading its fields:
+accept the zero-match line or a complete positive result with the count, PR
+number, head ref and date. Shell word splitting can shift fields when metadata
+is missing. Incomplete or malformed output goes to 5c.
 
 A validated positive result means the branch's tip commit is contained in a
 merged PR and can be safely deleted. The report names the PR number, the head

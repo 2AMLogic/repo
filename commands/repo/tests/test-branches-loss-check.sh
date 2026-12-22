@@ -144,9 +144,10 @@ pr_merged_lookup() {  # <branch> <tip>
 # missing / unauthenticated / rate-limited / offline).
 # merged_warning / none_warning -> the corresponding successful answer with
 # a diagnostic on stderr, as with GH_DEBUG=api.
+# raw -> run the published arm 4b block against RAW_RESPONSE through its gh stub.
 COMMIT_LOOKUP_MODE="none"
 COMMIT_LOOKUP_ABSENT_SHA="1111111111111111111111111111111111111111"
-commit_pulls_lookup() {  # <sha>
+commit_pulls_lookup() {  # <sha> <branch>
     case "$COMMIT_LOOKUP_MODE" in
         merged)    echo "1 6214 fix/w-improvement 2026-08-19" ;;
         merged_warning) echo "gh: warning: HTTP trace" >&2
@@ -163,6 +164,7 @@ commit_pulls_lookup() {  # <sha>
         missing_head) echo "1 6214  2026-08-19" ;;
         invalid_number) echo "1 bad fix/w-improvement 2026-08-19" ;;
         invalid_date) echo "1 6214 fix/w-improvement bad-date" ;;
+        raw)       run_doc_arm_4b raw "$2" "$REPO" ;;
         fail)      return 7 ;;
         *)         echo "0   " ;;
     esac
@@ -248,7 +250,7 @@ classify() {
     #    zero-match lookup. Both halves must match, the status and the queried
     #    tip. Inspect stderr on failure and keep it out of the count on success.
     diagnostic="$SCRATCH/commit-lookup-stderr.txt"
-    if hits=$(commit_pulls_lookup "$tip" 2>"$diagnostic"); then
+    if hits=$(commit_pulls_lookup "$tip" "$branch" 2>"$diagnostic"); then
         cat "$diagnostic" >&2
     elif grep -qF "No commit found for SHA: $tip (HTTP 422)" "$diagnostic"; then
         hits="0   "
@@ -962,10 +964,12 @@ ARM_4B="$(awk '
 #   other_sha   -> the missing-commit diagnostic, naming another commit
 #   not_found   -> 404
 #   offline     -> no network
-run_doc_arm_4b() (  # <gh-answer> <branch>
-    cd "$BEHIND_REPO" || exit 1
+#   raw         -> run the published jq on RAW_RESPONSE
+run_doc_arm_4b() (  # <gh-answer> <branch> [repo]
+    cd "${3:-$BEHIND_REPO}" || exit 1
     unset tip
-    GH_ANSWER="$1" GH_STUB_HEAD="$PR_BRANCH" BASH_ENV=/dev/null bash -c '
+    GH_ANSWER="$1" GH_STUB_HEAD="$PR_BRANCH" GH_RAW_RESPONSE="${RAW_RESPONSE:-}" \
+        BASH_ENV=/dev/null bash -c '
         gh() {
             local sha="${2#*/commits/}"
             sha="${sha%/pulls}"
@@ -986,6 +990,7 @@ run_doc_arm_4b() (  # <gh-answer> <branch>
                 not_found)   printf "{\"message\":\"Not Found\",\"status\":\"404\"}"
                              echo "gh: Not Found (HTTP 404)" >&2; return 1 ;;
                 offline)     echo "gh: error connecting to api.github.com" >&2; return 1 ;;
+                raw)         printf "%s\n" "$GH_RAW_RESPONSE" | jq -r "$4" ;;
             esac
         }
         gh_missing_commit() {
@@ -1066,6 +1071,67 @@ for answer in other_422 other_sha not_found offline; do
         no "documented arm 4b: $answer leaves the failure on stderr" "stderr is empty"
     fi
 done
+
+# Malformed raw responses must be rejected before filtering or formatting.
+# Run the actual published block through classify() and the deletion set, using
+# the genuinely unpushed branch whose work none of the earlier arms can clear.
+if command -v jq >/dev/null 2>&1; then
+    REPO="$MAIN_REPO"
+    PR_LOOKUP_MODE="none"
+    COMMIT_LOOKUP_MODE="raw"
+    while IFS='|' read -r label RAW_RESPONSE; do
+        rc=0; ARM_4B_OUT="$(run_doc_arm_4b raw feature/unpushed "$REPO" 2>"$ARM_4B_STDERR")" || rc=$?
+        assert_eq "$label: raw lookup prints no count" "" "$ARM_4B_OUT"
+        if [[ "$rc" -ne 0 ]]; then
+            ok "$label: raw lookup exits non-zero"
+        else
+            no "$label: raw lookup exits non-zero" "exit 0"
+        fi
+        assert_eq "$label: unpushed branch is KEEP with an unverifiable tag" \
+            "KEEP|unverifiable: commit-pulls lookup failed" "$(classify feature/unpushed)"
+        assert_not_contains "$label: unpushed branch stays out of SAFE" \
+            "$(safe_to_delete_set | tr '\n' ' ')" "feature/unpushed"
+    done <<'RAW_FIXTURES'
+invalid timestamp suffix|[{"number":27,"head":{"ref":"topic"},"merged_at":"2026-12-21 invalid"}]
+invalid calendar date|[{"number":27,"head":{"ref":"topic"},"merged_at":"2026-02-30T01:02:03Z"}]
+invalid time|[{"number":27,"head":{"ref":"topic"},"merged_at":"2026-12-21T25:02:03Z"}]
+timestamp wrong type|[{"number":27,"head":{"ref":"topic"},"merged_at":true}]
+object head ref|[{"number":27,"head":{"ref":{}},"merged_at":"2026-12-21T01:02:03Z"}]
+number head ref|[{"number":27,"head":{"ref":42},"merged_at":"2026-12-21T01:02:03Z"}]
+blank head ref|[{"number":27,"head":{"ref":""},"merged_at":"2026-12-21T01:02:03Z"}]
+whitespace head ref|[{"number":27,"head":{"ref":"two words"},"merged_at":"2026-12-21T01:02:03Z"}]
+newline head ref|[{"number":27,"head":{"ref":"topic\n"},"merged_at":"2026-12-21T01:02:03Z"}]
+missing head|[{"number":27,"merged_at":"2026-12-21T01:02:03Z"}]
+missing number|[{"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+string number|[{"number":"27","head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+zero number|[{"number":0,"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+negative number|[{"number":-27,"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+fractional number|[{"number":27.5,"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+missing merged_at|[{"number":27,"head":{"ref":"topic"}}]
+object response|{}
+scalar response|false
+blank raw response|
+malformed JSON|[
+null array entry|[null]
+valid match with malformed later entry|[{"number":27,"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"},{}]
+RAW_FIXTURES
+
+    # Controls use the same raw-response path. An empty array and an explicit
+    # null merge time are both definite zero matches; a real match still clears.
+    for RAW_RESPONSE in '[]' '[{"number":27,"head":{"ref":"topic"},"merged_at":null}]'; do
+        assert_eq "raw zero match $RAW_RESPONSE: tag counts unique work" \
+            "UNSAFE|unique work: 1 commits found nowhere else" "$(classify feature/unpushed)"
+        assert_not_contains "raw zero match $RAW_RESPONSE: unpushed branch stays out of SAFE" \
+            "$(safe_to_delete_set | tr '\n' ' ')" "feature/unpushed"
+    done
+    RAW_RESPONSE='[{"merged_at":null},{"number":6214,"head":{"ref":"fix/w-improvement"},"merged_at":"2026-08-19T01:02:03Z"}]'
+    assert_eq "raw merged match: preserves the report tag" \
+        "SAFE|landed (squash), merged PR #6214 via fix/w-improvement (2026-08-19)" "$(classify pr-6214-review)"
+    assert_contains "raw merged match: review branch is in SAFE" \
+        "$(safe_to_delete_set | tr '\n' ' ')" "pr-6214-review"
+else
+    skip "raw arm 4b validation fixtures" "jq not installed"
+fi
 
 # A failed same-name lookup is still 5c for every tip: nothing reaches arm 4b.
 PR_LOOKUP_MODE="fail"
