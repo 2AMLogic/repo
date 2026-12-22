@@ -99,15 +99,19 @@ git status --porcelain
 
 ## Phase 1.5 — CHANGELOG completeness gate
 
-No-op if `CHANGELOG.md` is absent. Verify recent tags each have a header (format-agnostic: optional `v` and brackets, escaped dots):
+No-op if `CHANGELOG.md` is absent. Verify that each of the five most recent tags merged into HEAD has a header (format-agnostic: optional `v` and brackets, escaped dots). Only tags reachable from the release checkout count: a higher tag on an unmerged branch is not a release this checkout has shipped, so it needs no heading here. With no reachable tag there is nothing to check:
 
 ```bash
 if [ ! -f CHANGELOG.md ]; then echo "(no CHANGELOG.md — skipping gate)"
 else
-  for tag in $(git tag --sort=-v:refname | head -5); do
-    ver="${tag#v}"; ver_re="$(printf '%s' "$ver" | sed 's/\./\\./g')"
-    grep -Eq "^##[[:space:]]+v?\[?${ver_re}\]?([[:space:]]|\$)" CHANGELOG.md && echo "ok: $ver" || echo "MISSING: $ver"
-  done
+  recent=$(git for-each-ref --sort=-v:refname --count=5 --format='%(refname:strip=2)' --merged HEAD refs/tags) || exit 1
+  if [ -z "$recent" ]; then echo "(no tags reachable from HEAD — skipping gate)"
+  else
+    while IFS= read -r tag; do
+      ver="${tag#v}"; ver_re="$(printf '%s' "$ver" | sed 's/\./\\./g')"
+      grep -Eq "^##[[:space:]]+v?\[?${ver_re}\]?([[:space:]]|\$)" CHANGELOG.md && echo "ok: $ver" || echo "MISSING: $ver"
+    done <<< "$recent"
+  fi
 fi
 ```
 
@@ -141,13 +145,13 @@ echo "${VERSION_TOOL:-<none>} — ${WHY:-no tool detected}"
 ## Phase 3 — Gather changes & decide the bump
 
 ```bash
-last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' refs/tags) || exit 1
+last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' --merged HEAD refs/tags) || exit 1
 diff_base=${last:-$(git hash-object -t tree /dev/null)}
 git log --oneline "${last:+$last..}HEAD" --
 git diff --stat "$diff_base" HEAD --
 ```
 
-For a first release, the log includes all commits reachable from HEAD and the diff compares HEAD to the empty tree. Read the current version (`sh -c "$VS_READ"` for `declared-policy`, or tool command). Stop if the log has zero commits. Present semver analysis (**MAJOR** / **MINOR** / **PATCH**) and **ask the user to confirm or override.**
+`$last` is the highest-version tag merged into HEAD. A higher tag on an unmerged branch never sets the baseline, so the log and diff describe only what this checkout has shipped since its own last release. For a first release — no tag reachable from HEAD, which also covers a repository whose tags all sit on unmerged branches — the log includes all commits reachable from HEAD and the diff compares HEAD to the empty tree. Read the current version (`sh -c "$VS_READ"` for `declared-policy`, or tool command). Stop if the log has zero commits. Present semver analysis (**MAJOR** / **MINOR** / **PATCH**) and **ask the user to confirm or override.**
 
 ## Phase 3.5 — Version-citation check (advisory)
 
@@ -188,23 +192,34 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 > Seam `pre-apply` fires before this phase (augment or replace).
 
 1. Insert the approved entry into `CHANGELOG.md`.
-2. **Merged-work coverage check (advisory).** Select the release range again using Phase 3's tag rule and cross-reference its merged PRs against `CHANGELOG.md` (catches gaps like #182 and #171 while filtering out `docs: update WORK_LOG`). **Advisory only — report and continue, never block:**
+2. **Merged-work coverage check (advisory).** Select the release range again using Phase 3's tag rule — the highest tag merged into HEAD, else the whole history — and cross-reference its merged PRs against `CHANGELOG.md` (catches gaps like #182 and #171 while filtering out `docs: update WORK_LOG`). **Advisory only — report and continue, never block:**
 
    ```bash
    FILTER='^(feat|fix|security)(\(|:)'
-   if last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' refs/tags) &&
+   if last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' --merged HEAD refs/tags) &&
       commits=$(git log --format='%H' "${last:+$last..}HEAD" --); then
-     FOUND=0
-     for sha in $commits; do
-       subject="$(git log -1 --format='%s' "$sha")"
-       echo "$subject" | grep -Eq "$FILTER" || continue
-       nums="$(git log -1 --format='%B' "$sha" | grep -oE '#[0-9]+' | tr -d '#' | sort -u)"
+     FOUND=0; READ_FAILED=0
+     while IFS= read -r sha; do
+       [ -n "$sha" ] || continue   # an empty range reads as one blank line
+       if ! subject="$(git log -1 --format='%s' "$sha")" ||
+          ! message="$(git log -1 --format='%B' "$sha")"; then
+         echo "warning: changelog coverage could not read commit $sha" >&2
+         READ_FAILED=1
+         continue
+       fi
+       printf '%s\n' "$subject" | grep -Eq "$FILTER" || continue
+       nums="$(printf '%s\n' "$message" | grep -oE '#[0-9]+' | tr -d '#' | sort -u)"
        [ -n "$nums" ] || continue   # no #N anywhere
-       logged=0; for n in $nums; do grep -Eq "#${n}([^0-9]|\$)" CHANGELOG.md && { logged=1; break; }; done
+       logged=0
+       while IFS= read -r n; do
+         grep -Eq "#${n}([^0-9]|\$)" CHANGELOG.md && { logged=1; break; }
+       done <<< "$nums"
        [ "$logged" = 1 ] && continue
-       echo "  UNLOGGED: $subject"; FOUND=1
-     done
-     if [ "$FOUND" = 0 ]; then
+       printf '  UNLOGGED: %s\n' "$subject"; FOUND=1
+     done <<< "$commits"
+     if [ "$READ_FAILED" = 1 ]; then
+       echo "warning: changelog coverage could not be completed because Git could not read every commit in the release range" >&2
+     elif [ "$FOUND" = 0 ]; then
        echo "ok: every in-scope merged PR is referenced in this release's CHANGELOG entry"
      fi
    else
@@ -212,10 +227,71 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    fi
    ```
 
-   For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged.
-3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `pyproject`/`declared-policy` details):
+   For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged. The block reads the commit list and each commit's numbers line by line, so it needs no shell option and behaves the same in Bash and zsh. A `warning:` line means the range or a commit could not be read: that part of the release is unchecked, not covered — resolve the Git error and run the block again.
+3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `npm`/`pyproject`/`declared-policy` details). The `npm` arm runs that procedure itself, so do not commit or tag again after it. Self-committing `npm version` refuses the tree step 1 edited (`Git working directory not clean`); `npm_release` bumps the files only, then commits and tags:
 
    ```bash
+   npm_release() {   # <level> -> one commit (CHANGELOG.md + package.json + tracked lockfile), then the tag
+     local approved_changelog staged_tree release_commit lockfile
+     local lockfiles=(package-lock.json npm-shrinkwrap.json)
+     approved_changelog=$(git hash-object -- CHANGELOG.md) || return 1
+     npm version "${1}" --no-git-tag-version || { echo "ERROR: npm version failed — nothing committed, no tag" >&2; return 1; }
+     GOT="$(node -p 'require("./package.json").version')"
+     [ "$GOT" = "$NEW" ] || { echo "ERROR: npm bump: package.json reads '$GOT', expected '$NEW' — nothing committed, no tag" >&2; return 1; }
+     if ! git add -- CHANGELOG.md || [ "$(git rev-parse --verify --quiet :CHANGELOG.md)" != "$approved_changelog" ]; then
+       echo "ERROR: review CHANGELOG.md against the approved notes before retrying the release" >&2
+       return 1
+     fi
+     git add -- package.json || return 1
+     for lockfile in "${lockfiles[@]}"; do
+       if git ls-files --error-unmatch -- "$lockfile" >/dev/null 2>&1; then
+         git add -- "$lockfile" || return 1
+       fi
+     done
+     staged_tree=$(git write-tree) || return 1
+     if ! (
+       set -o pipefail
+       git cat-file blob "$staged_tree:package.json" | node -e '
+         const manifest = JSON.parse(require("fs").readFileSync(0, "utf8"));
+         if (manifest.version !== process.argv[1]) process.exitCode = 1;
+       ' "$NEW"
+     ); then
+       echo "ERROR: staged package.json must contain version $NEW. Check the index before retrying." >&2
+       return 1
+     fi
+     for lockfile in "${lockfiles[@]}"; do
+       if ! git cat-file -e "$staged_tree:$lockfile" 2>/dev/null &&
+          ! git cat-file -e "HEAD:$lockfile" 2>/dev/null; then
+         continue
+       fi
+       if ! (
+         set -o pipefail
+         git cat-file blob "$staged_tree:$lockfile" | node -e '
+           const fs = require("fs");
+           const expected = process.argv[1];
+           try {
+             const { version, packages = {} } = JSON.parse(fs.readFileSync(0, "utf8"));
+             const root = packages[""];
+             if (version !== expected || (root !== undefined && (!root || root.version !== expected))) {
+               process.exitCode = 1;
+             }
+           } catch {
+             process.exitCode = 1;
+           }
+         ' "$NEW"
+       ); then
+         echo "ERROR: staged $lockfile must be readable and contain version $NEW at the root and in the root package entry when present. Check the lockfile before retrying." >&2
+         return 1
+       fi
+     done
+     git commit -m "chore: release v$NEW" || return 1
+     release_commit=$(git rev-parse --verify 'HEAD^{commit}') || return 1
+     if ! git diff --exit-code --name-only "$staged_tree" "$release_commit" -- CHANGELOG.md package.json "${lockfiles[@]}"; then
+       echo "ERROR: release file verification failed. Inspect local commit $release_commit before tagging or pushing." >&2
+       return 1
+     fi
+     git tag -a "v$NEW" -m "v$NEW" "$release_commit"
+   }
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
      cargo-release)     cargo release <level> --execute --no-publish ;;
@@ -285,13 +361,26 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      bump2version)      bump2version <level> --tag --commit ;;
      poetry)            poetry version <level> ;;
      pyproject)         python3 -c 'import re,sys;p="pyproject.toml";t=open(p).read();n=re.subn(r"(?ms)(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?version[ \t]*=[ \t]*)([\"\x27])[^\"\x27\n]*\2",lambda m:m.group(1)+m.group(2)+sys.argv[1]+m.group(2),t,count=1);sys.exit("ERROR: no [project].version found in pyproject.toml") if n[1]==0 else open(p,"w").write(n[0])' "$NEW" && if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi ;;
-     npm)               npm version <level> -m "chore: bump version to %s" ;;
+     npm)               npm_release <level> || exit 1 ;;
      version-file)      printf '%s\n' "$NEW" > VERSION ;;
      declared-policy)   sh -c "$VS_BUMP" _ "$NEW"; GOT="$(sh -c "$VS_READ")"; [ "$GOT" = "$NEW" ] || { echo "ERROR: declared bump: read '$GOT', expected '$NEW'" >&2; exit 1; } ;;
    esac
    ```
 
-4. **Verify:** confirm version, tag (`git tag --sort=-v:refname | head -1`), cargo workspace if applicable, and that no `## Unreleased` heading survived (`grep -Eq '^##[[:space:]]+Unreleased([[:space:]]|$)' CHANGELOG.md && exit 1`). Get final confirmation.
+4. **Verify:** confirm version (and the workspace version for Cargo). Then verify the release tag by looking `v$NEW` up directly and requiring it to point at HEAD — the same check covers a bump tool that tags its own commit and the manual `git tag -a` above, and no other tag stands in for it. Also confirm that no `## Unreleased` heading survived. Get final confirmation.
+
+    ```bash
+    head_commit=$(git rev-parse HEAD) || exit 1
+    tag_oid=$(git show-ref --verify --hash "refs/tags/v$NEW" 2>/dev/null) || { echo "ERROR: release tag v$NEW does not exist" >&2; exit 1; }
+    tag_commit=$(git rev-parse -q --verify "$tag_oid^{commit}") || { echo "ERROR: release tag v$NEW does not point to a commit" >&2; exit 1; }
+    [ "$tag_commit" = "$head_commit" ] || { echo "ERROR: release tag v$NEW points at $(git rev-parse --short "$tag_commit"), not HEAD $(git rev-parse --short "$head_commit")" >&2; exit 1; }
+    if [ -f CHANGELOG.md ] && grep -Eq '^##[[:space:]]+Unreleased([[:space:]]|$)' CHANGELOG.md; then
+      echo "ERROR: a ## Unreleased heading survived in CHANGELOG.md" >&2; exit 1
+    fi
+    echo "ok: v$NEW tags HEAD"
+    ```
+
+    If the exact tag is missing or its target does not resolve to the commit at HEAD, correct the tag and re-run the block before pushing in Phase 6.
 
 ## Phase 6 — Push & release
 
