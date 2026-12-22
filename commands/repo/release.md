@@ -186,6 +186,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged. The block reads the commit list and each commit's numbers line by line, so it needs no shell option and behaves the same in Bash and zsh. A `warning:` line means the range or a commit could not be read: that part of the release is unchecked, not covered — resolve the Git error and run the block again.
 3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `npm`/`pyproject`/`declared-policy` details). The `npm` arm runs that procedure itself, so do not commit or tag again after it. Self-committing `npm version` refuses the tree step 1 edited (`Git working directory not clean`); `npm_release` bumps the files only, then commits and tags:
 
+   For `cargo-release`, `bumpversion` or `bump2version`, prepend the **Phase 5 release functions** block from `.claude/skills/repo/references/release-reference.md` (or `.agents/skills/repo/references/release-reference.md`) to the block below. Run them together in the same shell.
+
    ```bash
    npm_release() {   # <level> -> one commit (CHANGELOG.md + package.json + tracked lockfile), then the tag
      local approved_changelog staged_tree release_commit lockfile
@@ -250,7 +252,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    }
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
-     cargo-release)     cargo release <level> --execute --no-publish ;;
+     cargo-release)     release_commit cargo_bump_versions || exit 1 ;;
      cargo-set-version) cargo set-version --bump <level> --workspace && cargo update --workspace ;;
      cargo-workspace)
        toml_python=
@@ -313,8 +315,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    PY
        cargo update --workspace || exit 1
        ;;
-     bumpversion)       bumpversion <level> --tag --commit ;;
-     bump2version)      bump2version <level> --tag --commit ;;
+     bumpversion|bump2version) release_commit bumpversion_bump <level> || exit 1 ;;
      poetry)            poetry version <level> ;;
      pyproject)         python3 -c 'import re,sys;p="pyproject.toml";t=open(p).read();n=re.subn(r"(?ms)(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?version[ \t]*=[ \t]*)([\"\x27])[^\"\x27\n]*\2",lambda m:m.group(1)+m.group(2)+sys.argv[1]+m.group(2),t,count=1);sys.exit("ERROR: no [project].version found in pyproject.toml") if n[1]==0 else open(p,"w").write(n[0])' "$NEW" && if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi ;;
      npm)               npm_release <level> || exit 1 ;;
@@ -322,6 +323,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      declared-policy)   sh -c "$VS_BUMP" _ "$NEW"; GOT="$(sh -c "$VS_READ")"; [ "$GOT" = "$NEW" ] || { echo "ERROR: declared bump: read '$GOT', expected '$NEW'" >&2; exit 1; } ;;
    esac
    ```
+
+   The `cargo-release`, `bumpversion` and `bump2version` arms commit and tag themselves through `release_commit` so do not commit or tag again after them. `cargo release version` makes no commit, tag or push, and `--no-confirm` lets it run without a terminal prompt.
 
 4. **Verify:** confirm version (and the workspace version for Cargo). Then verify the release tag by looking `v$NEW` up directly and requiring it to point at HEAD — the same check covers a bump tool that tags its own commit and the manual `git tag -a` above, and no other tag stands in for it. Also confirm that no `## Unreleased` heading survived. Get final confirmation.
 
