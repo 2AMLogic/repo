@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.47 (2026-12-22)
+
 - **`/repo:optimize-ci` no longer reports a `push` trigger it could not read as running on every branch (#1497).** The built-in YAML reader in `repo-optimize-ci.py` keeps an anchored, aliased or tagged mapping as unresolved text, and `normalize_on()` replaced the text with an empty event configuration. For `on: {pull_request: null, push: &p {branches: [main]}}` the `duplicate-push-pr` rule therefore saw no `branches`, `branches-ignore` or `tags` filter, reported that every same-repository PR commit runs twice, and recommended the branch restriction the file already contained. The rule now requires a readable `push` configuration before it reads absent filter keys as an unfiltered push: an anchored, aliased or tagged `push` mapping, or one with a key the reader cannot resolve, emits no `duplicate-push-pr` finding for `pull_request` or `pull_request_target`. A `push` mapping anchored on its own line before its filter still stops the reader, and that `unparseable-workflow` finding is the only one. A readable unfiltered `push` — null, an empty mapping, or an event in a list — beside a PR trigger keeps `duplicate-push-pr` with its recommendation and `duplicate-push-runs` measure, and a readable `branches`, `branches-ignore` or tag-only filter still suppresses it.
 
 ## 0.29.46 (2026-12-22)
