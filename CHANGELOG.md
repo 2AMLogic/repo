@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.53 (2026-12-22)
+
 - **`/repo:release` no longer reports an unlogged merged PR as covered when its merged-work check runs under zsh (#1502).** The published Phase 5 block iterated the release's commit list and each commit's issue numbers with unquoted scalar expansions, which Bash word-splits and zsh does not. Under `zsh -f`, two commits in the range travelled to Git as one ambiguous argument, the unchecked read looked like a filtered-out commit, and the check printed `ok: every in-scope merged PR is referenced in this release's CHANGELOG entry`; a commit citing `#12` and `#13` with only `#120` in the changelog read as covered as well. The block now reads each SHA and each number line by line from a quoted here-string, checks the subject and body reads, and prints the all-covered line only when the range and every commit were read and nothing was flagged. A refused tag, range, subject or body read emits a `warning:` line and stays advisory (exit 0). `commands/repo/tests/test-changelog-merged-work-check.sh` runs the lifted block under bash and, when installed, `zsh -f` for both reported fixtures, the positive controls and injected Git read failures: 101 assertions; 15 fail against the original block with zsh installed.
 
 ## 0.29.52 (2026-12-22)
