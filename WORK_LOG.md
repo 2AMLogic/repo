@@ -13,6 +13,20 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-22
 
+- **PR #1504**: test: keep branches on unparseable same-name PR lookups
+- **PR #1489**: fix(release): select the release baseline from tags merged into HEAD
+- **PR #1479**: fix: report a never-pushed tip as unique work in /repo:branches
+- **PR #1494**: fix(update-tools): escape pipes in the unavailable linked VERSION path
+- **PR #1469**: fix(reset): stash untracked files with the rest of the dirty set
+- **PR #1475**: fix(optimize-ci): count both paths of a rename when classifying doc-only PRs
+- **PR #1498**: fix(optimize-ci): withhold duplicate-push-pr for an unreadable push trigger
+- **Issue #1482** (closed): Loss-check suite: arm 4 lets an unparseable zero-exit lookup fall through to arm 4b
+- **Issue #1462** (closed): Use a reachable release tag for the changelog and diff
+- **Issue #1467** (closed): /repo:branches reports never-pushed work as unverifiable instead of unique work
+- **Issue #1445** (closed): update-tools: escape pipes in unreadable linked VERSION paths in the report
+- **Issue #1459** (closed): Include untracked files when reset stashes and reviews local work
+- **Issue #1463** (closed): Count both paths of a rename when estimating documentation-only CI savings
+- **Issue #1497** (closed): optimize-ci reports duplicate push runs for an anchored main-only push trigger
 - **PR #1488**: fix(release): find a TOML-capable python3 under zsh for Cargo bumps
 - **PR #1492**: fix(optimize-ci): verify path filters of unreadable PR triggers
 - **PR #1495**: test: load every TestCase in test_optimize_ci.py from the module
