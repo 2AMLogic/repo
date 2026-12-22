@@ -99,6 +99,17 @@ new_target() {  # <name> -> prints the target path
     printf '%s' "$t"
 }
 
+assert_pointer_preview() {  # <target> <expected CLAUDE.md plan>
+    local target="$1" output rc
+    cp "$target/CLAUDE.md" "$SCRATCH/before-preview-claude-md"
+    cp "$target/.gitignore" "$SCRATCH/before-preview-gitignore"
+    output="$(bash "$INSTALL_SH" -y --dry-run "$target" 2>&1)"; rc=$?
+    assert_eq "${target##*/}: preview exits 0" "0" "$rc"
+    assert_contains "${target##*/}: preview reports pointer plan" "$output" "$target/CLAUDE.md ($2)"
+    assert_bytes "${target##*/}: preview preserves CLAUDE.md" "$target/CLAUDE.md" "$SCRATCH/before-preview-claude-md"
+    assert_bytes "${target##*/}: preview preserves .gitignore" "$target/.gitignore" "$SCRATCH/before-preview-gitignore"
+}
+
 # uninstall.sh bails early unless an install is present; these tests care only
 # about the CLAUDE.md surgery, so fake the directory it looks for.
 fake_installed() {  # <target>
@@ -328,6 +339,7 @@ This repository uses Loom for AI-powered development orchestration.
 Trailing prose that must survive.
 EOF
 
+assert_pointer_preview "$T7" "pointer skipped — destination gitignored; existing REPO-SKILLS block is orphaned/stale — would offer removal"
 OUT7="$(bash "$INSTALL_SH" -y "$T7" 2>&1)"; RC7=$?
 assert_eq    "reconcile adjacent: install exits 0" "0" "$RC7"
 assert_contains "reconcile adjacent: reports orphan removal" "$OUT7" "Removed orphaned REPO-SKILLS block from CLAUDE.md"
@@ -377,6 +389,7 @@ assert_eq       "gitignore mixed: commands/ is NOT ignored (negation resolved)" 
 assert_eq       "gitignore mixed: skills/ IS ignored" \
                 "0" "$(git -C "$T12" check-ignore -q .claude/skills/repo; echo $?)"
 
+assert_pointer_preview "$T12" "marker-bounded REPO-SKILLS block"
 OUT12="$(bash "$INSTALL_SH" -y "$T12" 2>&1)"; RC12=$?
 BODY12="$(slurp "$T12/CLAUDE.md")"
 assert_eq       "gitignore mixed: install exits 0" "0" "$RC12"
@@ -407,6 +420,16 @@ assert_contains "gitignore fully: skips the pointer block" \
 assert_not_contains "gitignore fully: no REPO-SKILLS block written" \
                 "$BODY13" "<!-- BEGIN REPO-SKILLS -->"
 assert_eq       "gitignore fully: CLAUDE.md untouched" "$BEFORE13" "$BODY13"
+
+# A file-only rule leaves both parent directories visible.
+file_only_target="$(new_target gitignore-command-file)"
+printf '%s\n' '.claude/commands/repo/help.md' > "$file_only_target/.gitignore"
+printf '%s\n' 'Project notes.' > "$file_only_target/CLAUDE.md"
+assert_pointer_preview "$file_only_target" "skipped — install destination is gitignored"
+file_only_output="$(bash "$INSTALL_SH" -y "$file_only_target" 2>&1)"; file_only_rc=$?
+assert_eq "gitignore command file: install exits 0" "0" "$file_only_rc"
+assert_contains "gitignore command file: install skips the pointer" "$file_only_output" "skipping the CLAUDE.md pointer block"
+assert_eq "gitignore command file: install leaves the project notes alone" "Project notes." "$(slurp "$file_only_target/CLAUDE.md")"
 
 # ---------------------------------------------------------------------------
 echo ""
