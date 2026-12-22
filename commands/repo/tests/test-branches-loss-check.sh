@@ -23,7 +23,8 @@
 #   5a  git log --oneline <branch> --not <default> --remotes   (ONE --not)
 #   5b  content containment + forge merge state, NOT SHA ancestry. Four arms,
 #       tried in order: merge-tree / diff --quiet / git cherry / merged-PR
-#   5c  any error or ambiguity classifies KEEP, never SAFE
+#   5c  any error or ambiguity classifies KEEP, never SAFE — save arm 4b's
+#       missing-commit answer, which is a count of 0 (repo#1467)
 #
 # Every verdict also carries the TAG naming the arm that produced it (repo#97),
 # because a report that says only "SAFE TO DELETE" cannot distinguish "landed as
@@ -43,6 +44,15 @@
 # branch of that name holds today. The "one merged PR, three local tips" block
 # drives the classifier and a prune run over that case, and the block after it
 # runs the jq branches.md publishes over a REST-shaped answer.
+#
+# Since repo#1467 one non-zero exit of arm 4b's commit lookup is an answer. A
+# tip that was never pushed is an object the forge does not have, and gh fails
+# that request with `No commit found for SHA: <tip> (HTTP 422)`: a definite "no
+# merged PR contains this commit", i.e. a count of 0, so the branch is
+# reported `unique work` like any other no arm could place — not
+# `unverifiable`, which is reserved for a lookup that could not answer.
+# COMMIT_LOOKUP_MODE has that shape (the error body on stdout, the diagnostic on
+# stderr, exit 1), and the arm 4b block is sourced and run over it below.
 
 set -uo pipefail
 
@@ -94,7 +104,7 @@ REPO=""
 # number and merge date the report tag needs. Echoes "<count> <number> <date>".
 # PR_LOOKUP_MODE: none -> no merged PR | merged -> one merged PR, recorded at
 # PR_MERGED_HEAD | fail -> non-zero exit (gh missing / unauthenticated /
-# rate-limited / offline).
+# rate-limited / offline) | blank / malformed -> exit 0 without a count.
 #
 # PR_MERGED_HEAD is the forge's side of the answer (repo#1442): the commit the
 # PR's head pointed to when it merged. The forge fixes it at merge time and a
@@ -112,8 +122,10 @@ pr_merged_lookup() {  # <branch> <tip>
             else
                 echo "0  "
             fi ;;
-        fail)   return 7 ;;
-        *)      echo "0  " ;;
+        blank)     return 0 ;;
+        malformed) echo "not a count line" ;;
+        fail)      return 7 ;;
+        *)         echo "0  " ;;
     esac
 }
 
@@ -124,15 +136,48 @@ pr_merged_lookup() {  # <branch> <tip>
 # <date>". Only reached when pr_merged_lookup (arm 4, branch's own head name)
 # found nothing (repo#411).
 # COMMIT_LOOKUP_MODE: none -> no merged PR contains this commit | merged -> one
-# merged PR contains it, opened from a different head | fail -> non-zero exit
-# (gh missing / unauthenticated / rate-limited / offline).
+# merged PR contains it, opened from a different head | missing -> the forge
+# has no such commit, gh's answer for a tip that was never pushed (repo#1467):
+# exit 1, the error body on stdout and the one-line diagnostic on stderr, as gh
+# prints them | other_422 -> a 422 that says something else | other_sha -> the
+# missing-commit diagnostic naming some other commit | blank / malformed -> exit
+# 0 with output that is not a count line | incomplete -> positive count with
+# missing PR metadata | fail -> any other non-zero exit (gh
+# missing / unauthenticated / rate-limited / offline).
+# merged_warning / none_warning -> the corresponding successful answer with
+# a diagnostic on stderr, as with GH_DEBUG=api.
+# raw -> run the published arm 4b block against RAW_RESPONSE through its gh stub.
 COMMIT_LOOKUP_MODE="none"
-commit_pulls_lookup() {  # <sha>
+COMMIT_LOOKUP_ABSENT_SHA="1111111111111111111111111111111111111111"
+commit_pulls_lookup() {  # <sha> <branch>
     case "$COMMIT_LOOKUP_MODE" in
-        merged) echo "1 6214 fix/w-improvement 2026-08-19" ;;
-        fail)   return 7 ;;
-        *)      echo "0   " ;;
+        merged)    echo "1 6214 fix/w-improvement 2026-08-19" ;;
+        merged_warning) echo "gh: warning: HTTP trace" >&2
+                        echo "1 6214 fix/w-improvement 2026-08-19" ;;
+        none_warning)   echo "gh: warning: HTTP trace" >&2
+                        echo "0   " ;;
+        missing)   commit_pulls_missing "$1" ;;
+        other_422) printf '{"message":"Validation Failed","status":"422"}'
+                   echo "gh: Validation Failed (HTTP 422)" >&2; return 1 ;;
+        other_sha) commit_pulls_missing "$COMMIT_LOOKUP_ABSENT_SHA" ;;
+        blank)     return 0 ;;
+        malformed) echo "not a count line" ;;
+        incomplete) echo "1   2026-12-21" ;;
+        missing_head) echo "1 6214  2026-08-19" ;;
+        invalid_number) echo "1 bad fix/w-improvement 2026-08-19" ;;
+        invalid_date) echo "1 6214 fix/w-improvement bad-date" ;;
+        raw)       run_doc_arm_4b raw "$2" "$REPO" ;;
+        fail)      return 7 ;;
+        *)         echo "0   " ;;
     esac
+}
+
+# gh's failure for a commit the forge has never received: the error body on
+# stdout with no trailing newline, the one-line summary on stderr, exit 1.
+commit_pulls_missing() {  # <sha>
+    printf '{"message":"No commit found for SHA: %s","status":"422"}' "$1"
+    printf 'gh: No commit found for SHA: %s (HTTP 422)\n' "$1" >&2
+    return 1
 }
 
 # classify <branch> -> "<verdict>|<tag>"
@@ -142,7 +187,7 @@ commit_pulls_lookup() {  # <sha>
 # The tag is the branches.md step-4 report label naming the check that fired.
 classify() {
     local branch="$1" unique mt tree lookup n num date cherry
-    local n_commits tip hits hn hnum hhead hdate
+    local n_commits tip hits hn hnum hhead hdate diagnostic positive_result
 
     # -- 5a: ancestry. ONE --not, both exclusions after it.
     if ! unique=$(git -C "$REPO" log --oneline "$branch" --not "$DEFAULT" --remotes 2>/dev/null); then
@@ -187,7 +232,10 @@ classify() {
     #    for nothing here: the lookup answers 0 and the branch goes on to 4b.
     if lookup=$(pr_merged_lookup "$branch" "$tip" 2>/dev/null); then
         read -r n num date <<<"$lookup"
-        if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 )); then
+        if [[ ! "$n" =~ ^[0-9]+$ ]]; then
+            echo "KEEP|unverifiable: forge lookup unparseable"; return
+        fi
+        if (( n >= 1 )); then
             echo "SAFE|landed (squash), merged PR #${num} (${date})"; return
         fi
     else
@@ -201,17 +249,31 @@ classify() {
     #    name than the branch's own (e.g. a local `pr-<N>-review` checkout of a
     #    PR that was itself opened from `fix/...`), and for a branch left behind
     #    the head its own PR merged at. Asked about the same $tip as arm 4.
-    if hits=$(commit_pulls_lookup "$tip" 2>/dev/null); then
-        read -r hn hnum hhead hdate <<<"$hits"
-        if [[ "$hn" =~ ^[0-9]+$ ]] && (( hn >= 1 )); then
-            echo "SAFE|landed (squash), merged PR #${hnum} via ${hhead} (${hdate})"; return
-        fi
+    #    One non-zero exit is an answer (repo#1467): a tip the forge has never
+    #    received fails with `No commit found for SHA: <tip> (HTTP 422)`, which
+    #    says no merged PR contains the commit — the same 0 as a successful
+    #    zero-match lookup. Both halves must match, the status and the queried
+    #    tip. Inspect stderr on failure and keep it out of the count on success.
+    diagnostic="$SCRATCH/commit-lookup-stderr.txt"
+    if hits=$(commit_pulls_lookup "$tip" "$branch" 2>"$diagnostic"); then
+        cat "$diagnostic" >&2
+    elif grep -qF "No commit found for SHA: $tip (HTTP 422)" "$diagnostic"; then
+        hits="0   "
     else
         # 5c: commit-pulls lookup unavailable -> KEEP
         echo "KEEP|unverifiable: commit-pulls lookup failed"; return
     fi
-
-    echo "UNSAFE|unique work: ${n_commits} commits found nowhere else"
+    # Validate the full line before splitting fields — read collapses spaces
+    # and would shift fields into the wrong positions when metadata is missing.
+    positive_result='^[1-9][0-9]* [1-9][0-9]* [^[:space:]]+ [0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    if [[ "$hits" =~ $positive_result ]]; then
+        read -r hn hnum hhead hdate <<<"$hits"
+        echo "SAFE|landed (squash), merged PR #${hnum} via ${hhead} (${hdate})"
+    elif [[ "$hits" == "0   " ]]; then
+        echo "UNSAFE|unique work: ${n_commits} commits found nowhere else"
+    else
+        echo "KEEP|unverifiable: commit-pulls lookup unparseable"  # 5c
+    fi
 }
 
 # loss_check <branch> -> SAFE | UNSAFE | KEEP   (verdict only)
@@ -547,6 +609,22 @@ else
         "needs merge-tree to prove containment after main advanced (git < 2.38)"
 fi
 
+# What the forge really answers for this tip (repo#1467). The commit was never
+# pushed, so the live commit lookup exits non-zero with `No commit found for
+# SHA` (HTTP 422) — a definite "no merged PR contains it", which is a count of
+# 0. The branch therefore reads `unique work` exactly as it does under the
+# successful zero-match answer above, counted by 5a; it is not `unverifiable`,
+# the tag for a lookup that could not answer. Before repo#1467 every
+# never-pushed tip reaching arm 4b was reported that way.
+COMMIT_LOOKUP_MODE="missing"
+assert_eq "unpushed tip the forge has never received -> UNSAFE, not KEEP" \
+    "UNSAFE" "$(loss_check feature/unpushed)"
+assert_eq "its tag is unique work with the 5a count, not unverifiable" \
+    "unique work: 1 commits found nowhere else" "$(loss_tag feature/unpushed)"
+assert_not_contains "never received by the forge: still not offered for deletion" \
+    "$(safe_to_delete_set | tr '\n' ' ')" "feature/unpushed"
+COMMIT_LOOKUP_MODE="none"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- fixture 3: pushed-but-unmerged branch is covered by --remotes --"
@@ -599,6 +677,13 @@ PR_LOOKUP_MODE="fail"
 assert_eq "forge lookup unavailable -> KEEP (not SAFE)" "KEEP" "$(loss_check feature/pr-merged)"
 assert_eq "its tag says unverifiable, not landed" \
     "unverifiable: forge lookup failed" "$(loss_tag feature/pr-merged)"
+# A merged commit-pulls answer would mark this branch SAFE if arm 4 fell through.
+COMMIT_LOOKUP_MODE="merged"
+for PR_LOOKUP_MODE in blank malformed; do
+    assert_eq "$PR_LOOKUP_MODE same-name lookup stops before commit-pulls" \
+        "KEEP|unverifiable: forge lookup unparseable" "$(classify feature/unpushed)"
+done
+COMMIT_LOOKUP_MODE="none"
 PR_LOOKUP_MODE="none"
 assert_eq "no merged PR found -> UNSAFE" "UNSAFE" "$(loss_check feature/pr-merged)"
 assert_contains "its tag says unique work, distinct from any landed tag" \
@@ -653,6 +738,19 @@ assert_eq "arm 4b's tag names the PR and the differently-named head it merged fr
 assert_not_contains "arm 4b's tag is visibly distinct from arm 4's own tag format" \
     "$(loss_tag pr-6214-review)" "merged PR #6214 (2026-08-19)"
 
+# Successful lookups retain their classification when gh writes diagnostics.
+COMMIT_LOOKUP_MODE="merged_warning"
+assert_eq "merged reply with stderr warning -> SAFE (arm 4b)" \
+    "SAFE" "$(loss_check pr-6214-review)"
+assert_eq "merged reply with stderr warning retains the merged PR tag" \
+    "landed (squash), merged PR #6214 via fix/w-improvement (2026-08-19)" \
+    "$(loss_tag pr-6214-review)"
+COMMIT_LOOKUP_MODE="none_warning"
+assert_eq "zero reply with stderr warning -> UNSAFE (arm 4b)" \
+    "UNSAFE" "$(loss_check pr-6214-review)"
+assert_eq "zero reply with stderr warning retains the unique-work count" \
+    "unique work: 2 commits found nowhere else" "$(loss_tag pr-6214-review)"
+
 # Arm 4 succeeding must short-circuit before arm 4b ever runs — flip
 # COMMIT_LOOKUP_MODE to a value that would change the verdict if it ran, and
 # confirm arm 4's own tag (no "via <head-ref>") still wins.
@@ -675,6 +773,54 @@ SAFE_SET="$(safe_to_delete_set | tr '\n' ' ')"
 assert_not_contains "commit-pulls failure keeps the review branch out of SAFE" \
     "$SAFE_SET" "pr-6214-review"
 PR_LOOKUP_MODE="none"
+COMMIT_LOOKUP_MODE="none"
+
+# The one non-zero exit of that lookup which is an answer (repo#1467): a tip
+# the forge has never received. Same outcome as the zero-match answer above —
+# nothing established containment, so `unique work` with the 5a count — and
+# kept apart from the failure direction on either side of it.
+COMMIT_LOOKUP_MODE="missing"
+assert_eq "commit the forge has never received -> UNSAFE, not KEEP" \
+    "UNSAFE" "$(loss_check pr-6214-review)"
+assert_eq "its tag is unique work, the same as under a zero-match answer" \
+    "unique work: 2 commits found nowhere else" "$(loss_tag pr-6214-review)"
+assert_not_contains "never received by the forge: the review branch stays out of SAFE" \
+    "$(safe_to_delete_set | tr '\n' ' ')" "pr-6214-review"
+
+# The match is on both halves of the diagnostic — the 422 status and the SHA
+# it names, which must be the tip that was asked about — so a 422 that says
+# something else, or the missing-commit text naming another commit, is still a
+# failed lookup.
+COMMIT_LOOKUP_MODE="other_422"
+assert_eq "an unrelated 422 -> KEEP" "KEEP" "$(loss_check pr-6214-review)"
+assert_eq "an unrelated 422 is tagged unverifiable" \
+    "unverifiable: commit-pulls lookup failed" "$(loss_tag pr-6214-review)"
+COMMIT_LOOKUP_MODE="other_sha"
+assert_eq "the missing-commit diagnostic naming another SHA -> KEEP" \
+    "KEEP" "$(loss_check pr-6214-review)"
+assert_eq "a diagnostic for another SHA is tagged unverifiable" \
+    "unverifiable: commit-pulls lookup failed" "$(loss_tag pr-6214-review)"
+
+# An answer that exits 0 without being a count line is unparseable output, 5c
+# as well: it is not a zero count, and must not fall through to `unique work`.
+COMMIT_LOOKUP_MODE="blank"
+assert_eq "blank lookup output -> KEEP, not unique work" "KEEP" "$(loss_check pr-6214-review)"
+assert_eq "blank lookup output is tagged unverifiable" \
+    "unverifiable: commit-pulls lookup unparseable" "$(loss_tag pr-6214-review)"
+COMMIT_LOOKUP_MODE="malformed"
+assert_eq "malformed lookup output -> KEEP, not unique work" "KEEP" "$(loss_check pr-6214-review)"
+assert_eq "malformed lookup output is tagged unverifiable" \
+    "unverifiable: commit-pulls lookup unparseable" "$(loss_tag pr-6214-review)"
+assert_not_contains "unparseable answers keep the review branch out of SAFE" \
+    "$(safe_to_delete_set | tr '\n' ' ')" "pr-6214-review"
+for COMMIT_LOOKUP_MODE in incomplete missing_head invalid_number invalid_date; do
+    assert_eq "$COMMIT_LOOKUP_MODE positive lookup -> KEEP" \
+        "KEEP" "$(loss_check pr-6214-review)"
+    assert_eq "$COMMIT_LOOKUP_MODE positive lookup is tagged unverifiable" \
+        "unverifiable: commit-pulls lookup unparseable" "$(loss_tag pr-6214-review)"
+    assert_not_contains "$COMMIT_LOOKUP_MODE positive lookup stays out of SAFE" \
+        "$(safe_to_delete_set | tr '\n' ' ')" "pr-6214-review"
+done
 COMMIT_LOOKUP_MODE="none"
 
 # ---------------------------------------------------------------------------
@@ -753,31 +899,40 @@ fi
 
 # (b) extended: the same PR must NOT clear a tip it never saw. The forge has no
 #     object for an unpushed commit, so the live commit lookup fails with
-#     `No commit found for SHA` (HTTP 422) — COMMIT_LOOKUP_MODE=fail is that
-#     answer, and it is 5c: KEEP.
+#     `No commit found for SHA` (HTTP 422) — COMMIT_LOOKUP_MODE=missing is that
+#     answer. It is a count of 0 (repo#1467), so the branch is kept as unique
+#     work, counting all three of its commits: the two that landed and the one
+#     that did not.
 REPO="$EXTENDED_REPO"
-COMMIT_LOOKUP_MODE="fail"
+COMMIT_LOOKUP_MODE="missing"
 assert_not_safe "extended tip: the merged PR does not clear a later commit" \
     "$(loss_check "$PR_BRANCH")"
-assert_eq "extended tip: the forge cannot vouch for an unpushed tip -> KEEP" \
-    "KEEP" "$(loss_check "$PR_BRANCH")"
-assert_eq "extended tip: tagged unverifiable by the commit lookup, not landed" \
-    "unverifiable: commit-pulls lookup failed" "$(loss_tag "$PR_BRANCH")"
+assert_eq "extended tip: the forge has never received the tip -> UNSAFE, not KEEP" \
+    "UNSAFE" "$(loss_check "$PR_BRANCH")"
+assert_eq "extended tip: tagged unique work, neither unverifiable nor landed" \
+    "unique work: 3 commits found nowhere else" "$(loss_tag "$PR_BRANCH")"
 assert_not_contains "extended tip: the tag never cites PR #150" \
     "$(loss_tag "$PR_BRANCH")" "merged PR #150"
-# A commit lookup that answers "in no merged PR" keeps it just the same, and
-# counts all three branch commits: the two that landed and the one that did not.
-COMMIT_LOOKUP_MODE="none"
-assert_eq "extended tip: no merged PR holds the tip -> UNSAFE" "UNSAFE" "$(loss_check "$PR_BRANCH")"
-assert_eq "extended tip: tagged unique work" \
-    "unique work: 3 commits found nowhere else" "$(loss_tag "$PR_BRANCH")"
 assert_not_contains "extended tip: never offered for deletion" \
     "$(safe_to_delete_set | tr '\n' ' ')" "$PR_BRANCH"
-
-# The prune run itself: the branch, its tip and the file all survive.
+# A commit lookup that answers "in no merged PR" reports exactly the same.
+COMMIT_LOOKUP_MODE="none"
+assert_eq "extended tip: no merged PR holds the tip -> UNSAFE" "UNSAFE" "$(loss_check "$PR_BRANCH")"
+assert_eq "extended tip: tagged unique work under a zero-match answer too" \
+    "unique work: 3 commits found nowhere else" "$(loss_tag "$PR_BRANCH")"
+# A lookup that really failed is still 5c: the forge has said nothing.
 COMMIT_LOOKUP_MODE="fail"
+assert_eq "extended tip: a failed commit lookup -> KEEP" "KEEP" "$(loss_check "$PR_BRANCH")"
+assert_eq "extended tip: tagged unverifiable by the commit lookup, not landed" \
+    "unverifiable: commit-pulls lookup failed" "$(loss_tag "$PR_BRANCH")"
+
+# The prune run itself, under the answer the forge gives for this tip: the
+# branch, its tip and the file all survive, reported as unique work.
+COMMIT_LOOKUP_MODE="missing"
 PRUNE_OUT="$(prune_run)"
 assert_contains "extended tip: a prune run reports the branch kept" "$PRUNE_OUT" "KEPT $PR_BRANCH"
+assert_contains "extended tip: the prune report names the unique work" \
+    "$PRUNE_OUT" "KEPT $PR_BRANCH — unique work: 3 commits found nowhere else"
 assert_not_contains "extended tip: a prune run deletes nothing here" "$PRUNE_OUT" "DELETED"
 assert_eq "extended tip: the branch still points at the late commit after the prune run" \
     "$EXTENDED_TIP" "$(git -C "$REPO" rev-parse --verify --quiet "refs/heads/$PR_BRANCH")"
@@ -807,26 +962,187 @@ ARM_4B="$(awk '
     block && $0 == "```" { exit }
     block { print }
 ' "$BRANCHES_MD")"
-run_doc_arm_4b() (
-    cd "$BEHIND_REPO" || exit 1
+# run_doc_arm_4b <gh-answer> <branch>: source the block in a fresh shell with
+# `gh` standing in for the real one. The answers model stdout, stderr and
+# exit status together, as observed
+# for repo#1467:
+#   echo        -> records its endpoint on stderr and returns a zero count
+#   merged      -> one merged PR contains the commit
+#   none        -> the commit is in no merged PR
+#   merged_warning / none_warning -> successful count with a warning on stderr
+#   incomplete  -> actual published jq over a merged PR missing its number and head
+#   missing_tip -> the forge has no such commit
+#   other_422   -> a 422 that says something else
+#   other_sha   -> the missing-commit diagnostic, naming another commit
+#   not_found   -> 404
+#   offline     -> no network
+#   raw         -> run the published jq on RAW_RESPONSE
+run_doc_arm_4b() (  # <gh-answer> <branch> [repo]
+    cd "${3:-$BEHIND_REPO}" || exit 1
     unset tip
-    BASH_ENV=/dev/null bash -c '
-        gh() { printf "%s %s\n" "$1" "$2"; }
+    GH_ANSWER="$1" GH_STUB_HEAD="$PR_BRANCH" GH_RAW_RESPONSE="${RAW_RESPONSE:-}" \
+        BASH_ENV=/dev/null bash -c '
+        gh() {
+            local sha="${2#*/commits/}"
+            sha="${sha%/pulls}"
+            case "$GH_ANSWER" in
+                echo)        printf "%s %s\n" "$1" "$2" >&2
+                             printf "0   \n" ;;
+                merged)      printf "1 150 %s 2026-06-28\n" "$GH_STUB_HEAD" ;;
+                none)        printf "0   \n" ;;
+                incomplete)  printf "%s\n" "[{\"merged_at\":\"2026-12-21T00:00:00Z\"}]" | jq -r "$4" ;;
+                merged_warning) echo "gh: warning: HTTP trace" >&2
+                                printf "1 150 %s 2026-06-28\n" "$GH_STUB_HEAD" ;;
+                none_warning)   echo "gh: warning: HTTP trace" >&2
+                                printf "0   \n" ;;
+                missing_tip) gh_missing_commit "$sha" ;;
+                other_422)   printf "{\"message\":\"Validation Failed\",\"status\":\"422\"}"
+                             echo "gh: Validation Failed (HTTP 422)" >&2; return 1 ;;
+                other_sha)   gh_missing_commit 1111111111111111111111111111111111111111 ;;
+                not_found)   printf "{\"message\":\"Not Found\",\"status\":\"404\"}"
+                             echo "gh: Not Found (HTTP 404)" >&2; return 1 ;;
+                offline)     echo "gh: error connecting to api.github.com" >&2; return 1 ;;
+                raw)         printf "%s\n" "$GH_RAW_RESPONSE" | jq -r "$4" ;;
+            esac
+        }
+        gh_missing_commit() {
+            printf "{\"message\":\"No commit found for SHA: %s\",\"status\":\"422\"}" "$1"
+            printf "gh: No commit found for SHA: %s (HTTP 422)\n" "$1" >&2
+            return 1
+        }
         source /dev/stdin
-    ' <<< "${ARM_4B//<branch>/$1}"
+    ' <<< "${ARM_4B//<branch>/$2}"
 )
 
 git -C "$BEHIND_REPO" tag "$PR_BRANCH" "$PR_HEAD_1442" || exit 1
-if ARM_4B_REQUEST="$(run_doc_arm_4b "$PR_BRANCH")"; then
+ARM_4B_STDERR="$SCRATCH/arm-4b-stderr.txt"
+if run_doc_arm_4b echo "$PR_BRANCH" >/dev/null 2>"$ARM_4B_STDERR"; then
     assert_eq "documented arm 4b requests the branch tip in a fresh shell" \
-        "api repos/{owner}/{repo}/commits/$BEHIND_TIP/pulls" "$ARM_4B_REQUEST"
+        "api repos/{owner}/{repo}/commits/$BEHIND_TIP/pulls" "$(cat "$ARM_4B_STDERR")"
 else
     no "documented arm 4b requests the branch tip in a fresh shell" "command failed"
 fi
-if ARM_4B_REQUEST="$(run_doc_arm_4b missing-branch 2>/dev/null)"; then
+if run_doc_arm_4b echo missing-branch >/dev/null 2>"$ARM_4B_STDERR"; then
     no "documented arm 4b stops before calling gh when the branch is missing" "command succeeded"
 else
-    assert_eq "documented arm 4b stops before calling gh when the branch is missing" "" "$ARM_4B_REQUEST"
+    assert_not_contains "documented arm 4b stops before calling gh when the branch is missing" \
+        "$(cat "$ARM_4B_STDERR")" "api repos/{owner}/{repo}/commits/"
+fi
+
+# The same block over the answers the forge gives (repo#1467). The two
+# successful ones pass through as the count line the report reads. The
+# missing-commit answer carries the SHA from the request, so it matches only
+# when the diagnostic names the tip the block itself resolved.
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b merged "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+assert_eq "documented arm 4b: a merged PR prints its number, head and date" \
+    "1 150 $PR_BRANCH 2026-06-28" "$ARM_4B_OUT"
+assert_eq "documented arm 4b: a merged PR exits 0" "0" "$rc"
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b none "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+assert_eq "documented arm 4b: no merged PR prints a zero count" "0   " "$ARM_4B_OUT"
+assert_eq "documented arm 4b: no merged PR exits 0" "0" "$rc"
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b merged_warning "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+assert_eq "documented arm 4b: merged reply with stderr warning prints only its count" \
+    "1 150 $PR_BRANCH 2026-06-28" "$ARM_4B_OUT"
+assert_eq "documented arm 4b: merged reply with stderr warning exits 0" "0" "$rc"
+assert_eq "documented arm 4b: merged reply preserves its warning on stderr" \
+    "gh: warning: HTTP trace" "$(cat "$ARM_4B_STDERR")"
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b none_warning "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+assert_eq "documented arm 4b: zero reply with stderr warning prints only its count" \
+    "0   " "$ARM_4B_OUT"
+assert_eq "documented arm 4b: zero reply with stderr warning exits 0" "0" "$rc"
+assert_eq "documented arm 4b: zero reply preserves its warning on stderr" \
+    "gh: warning: HTTP trace" "$(cat "$ARM_4B_STDERR")"
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b missing_tip "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+assert_eq "documented arm 4b: a tip the forge never received prints the same zero count" \
+    "0   " "$ARM_4B_OUT"
+assert_eq "documented arm 4b: the missing-commit answer exits 0, it is not a failure" "0" "$rc"
+assert_eq "documented arm 4b: the missing-commit answer leaves nothing on stderr" \
+    "" "$(cat "$ARM_4B_STDERR")"
+if command -v jq >/dev/null 2>&1; then
+    rc=0; ARM_4B_OUT="$(run_doc_arm_4b incomplete "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+    assert_eq "documented arm 4b: incomplete merged PR prints no count line" "" "$ARM_4B_OUT"
+    if [[ "$rc" -ne 0 ]]; then
+        ok "documented arm 4b: incomplete merged PR exits non-zero"
+    else
+        no "documented arm 4b: incomplete merged PR exits non-zero" "exit 0"
+    fi
+else
+    skip "documented arm 4b: incomplete merged PR fixture" "jq not installed"
+fi
+for answer in other_422 other_sha not_found offline; do
+    rc=0; ARM_4B_OUT="$(run_doc_arm_4b "$answer" "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+    assert_eq "documented arm 4b: $answer prints no count line" "" "$ARM_4B_OUT"
+    if [[ "$rc" -ne 0 ]]; then
+        ok "documented arm 4b: $answer exits non-zero"
+    else
+        no "documented arm 4b: $answer exits non-zero" "exit 0"
+    fi
+    if [[ -s "$ARM_4B_STDERR" ]]; then
+        ok "documented arm 4b: $answer leaves the failure on stderr"
+    else
+        no "documented arm 4b: $answer leaves the failure on stderr" "stderr is empty"
+    fi
+done
+
+# Malformed raw responses must be rejected before filtering or formatting.
+# Run the actual published block through classify() and the deletion set, using
+# the genuinely unpushed branch whose work none of the earlier arms can clear.
+if command -v jq >/dev/null 2>&1; then
+    REPO="$MAIN_REPO"
+    PR_LOOKUP_MODE="none"
+    COMMIT_LOOKUP_MODE="raw"
+    while IFS='|' read -r label RAW_RESPONSE; do
+        rc=0; ARM_4B_OUT="$(run_doc_arm_4b raw feature/unpushed "$REPO" 2>"$ARM_4B_STDERR")" || rc=$?
+        assert_eq "$label: raw lookup prints no count" "" "$ARM_4B_OUT"
+        if [[ "$rc" -ne 0 ]]; then
+            ok "$label: raw lookup exits non-zero"
+        else
+            no "$label: raw lookup exits non-zero" "exit 0"
+        fi
+        assert_eq "$label: unpushed branch is KEEP with an unverifiable tag" \
+            "KEEP|unverifiable: commit-pulls lookup failed" "$(classify feature/unpushed)"
+        assert_not_contains "$label: unpushed branch stays out of SAFE" \
+            "$(safe_to_delete_set | tr '\n' ' ')" "feature/unpushed"
+    done <<'RAW_FIXTURES'
+invalid timestamp suffix|[{"number":27,"head":{"ref":"topic"},"merged_at":"2026-12-21 invalid"}]
+invalid calendar date|[{"number":27,"head":{"ref":"topic"},"merged_at":"2026-02-30T01:02:03Z"}]
+invalid time|[{"number":27,"head":{"ref":"topic"},"merged_at":"2026-12-21T25:02:03Z"}]
+timestamp wrong type|[{"number":27,"head":{"ref":"topic"},"merged_at":true}]
+object head ref|[{"number":27,"head":{"ref":{}},"merged_at":"2026-12-21T01:02:03Z"}]
+number head ref|[{"number":27,"head":{"ref":42},"merged_at":"2026-12-21T01:02:03Z"}]
+blank head ref|[{"number":27,"head":{"ref":""},"merged_at":"2026-12-21T01:02:03Z"}]
+whitespace head ref|[{"number":27,"head":{"ref":"two words"},"merged_at":"2026-12-21T01:02:03Z"}]
+newline head ref|[{"number":27,"head":{"ref":"topic\n"},"merged_at":"2026-12-21T01:02:03Z"}]
+missing head|[{"number":27,"merged_at":"2026-12-21T01:02:03Z"}]
+missing number|[{"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+string number|[{"number":"27","head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+zero number|[{"number":0,"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+negative number|[{"number":-27,"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+fractional number|[{"number":27.5,"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"}]
+missing merged_at|[{"number":27,"head":{"ref":"topic"}}]
+object response|{}
+scalar response|false
+blank raw response|
+malformed JSON|[
+null array entry|[null]
+valid match with malformed later entry|[{"number":27,"head":{"ref":"topic"},"merged_at":"2026-12-21T01:02:03Z"},{}]
+RAW_FIXTURES
+
+    # Controls use the same raw-response path. An empty array and an explicit
+    # null merge time are both definite zero matches; a real match still clears.
+    for RAW_RESPONSE in '[]' '[{"number":27,"head":{"ref":"topic"},"merged_at":null}]'; do
+        assert_eq "raw zero match $RAW_RESPONSE: tag counts unique work" \
+            "UNSAFE|unique work: 1 commits found nowhere else" "$(classify feature/unpushed)"
+        assert_not_contains "raw zero match $RAW_RESPONSE: unpushed branch stays out of SAFE" \
+            "$(safe_to_delete_set | tr '\n' ' ')" "feature/unpushed"
+    done
+    RAW_RESPONSE='[{"merged_at":null},{"number":6214,"head":{"ref":"fix/w-improvement"},"merged_at":"2026-08-19T01:02:03Z"}]'
+    assert_eq "raw merged match: preserves the report tag" \
+        "SAFE|landed (squash), merged PR #6214 via fix/w-improvement (2026-08-19)" "$(classify pr-6214-review)"
+    assert_contains "raw merged match: review branch is in SAFE" \
+        "$(safe_to_delete_set | tr '\n' ' ')" "pr-6214-review"
+else
+    skip "raw arm 4b validation fixtures" "jq not installed"
 fi
 
 # A failed same-name lookup is still 5c for every tip: nothing reaches arm 4b.
@@ -1155,8 +1471,24 @@ assert_contains "branches.md keeps both conditions on one PR" \
     "$FLAT_MD" 'Both conditions sit on the same PR, in one `select`'
 assert_contains "branches.md sends a head mismatch on to arm 4b" \
     "$FLAT_MD" 'none recorded at the branch'"'"'s tip'
-assert_contains "branches.md says an unpushed tip fails the commit lookup and is kept" \
-    "$FLAT_MD" '`No commit found for SHA`'
+assert_contains "branches.md says a commit added after the merge clears only if the forge holds it" \
+    "$FLAT_MD" '*after* the merge clears only if the forge finds that commit in a merged PR'
+
+# repo#1467: one non-zero exit of the commit lookup is an answer — the
+# missing-commit 422 for the very tip that was asked about — and the branch is
+# reported `unique work`. The block itself is RUN over that answer above; these
+# pin the diagnostic it matches on, the match on both of its halves, and where
+# the branch ends.
+assert_contains "branches.md documents the missing-commit diagnostic with its status" \
+    "$MD" '`gh: No commit found for SHA: <tip> (HTTP 422)`'
+assert_contains "branches.md matches the diagnostic by status and by the queried tip" \
+    "$MD" 'grep -qF "No commit found for SHA: ${tip} (HTTP 422)"'
+assert_contains "branches.md counts the missing-commit answer as zero" \
+    "$FLAT_MD" 'is a count of 0'
+assert_contains "branches.md ends a never-received tip at unique work" \
+    "$FLAT_MD" 'ends at the `unique work: N commits found nowhere else`'
+assert_not_contains "branches.md no longer calls the missing-commit answer the failure direction" \
+    "$MD" 'which is the failure'
 
 # repo#103: every forge read in this file goes through REST. `gh pr list` and
 # `gh issue view --json` are GraphQL-backed, and a rate-limited lookup here costs
