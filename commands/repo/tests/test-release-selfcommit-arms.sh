@@ -32,8 +32,8 @@
 # Each arm now bumps the version files in the working tree only and then calls
 # release_commit, which reads the version back, makes the release commit and
 # tags it. release.md is prose an agent reads, not code a harness executes, so
-# the apply block is lifted VERBATIM out of the published Markdown (the ```bash
-# block of Phase 5 step 3) and run here — the same way test-release-push-atomic.sh
+# the apply block is lifted VERBATIM from the published Phase 5 reference
+# functions and step 3 dispatch, then run here — the same way test-release-push-atomic.sh
 # runs the published Phase 6 push (repo#858). A hand transcription would keep
 # passing while the published block drifted back.
 #
@@ -81,7 +81,9 @@ trap 'rm -rf "$SCRATCH"' EXIT
 
 source "$SCRIPT_DIR/lib/release-apply.sh"
 PUBLISHED_APPLY_BLOCK="$SCRATCH/published-phase5-apply.sh"
-release_lift_apply "$RELEASE_MD" > "$PUBLISHED_APPLY_BLOCK" || exit 1
+sed -n '/^#### Phase 5 release functions$/,/^```$/p' "$RELEASE_REFERENCE_MD" \
+    | sed '1,/^```bash$/d; $d' > "$PUBLISHED_APPLY_BLOCK" || exit 1
+release_lift_apply "$RELEASE_MD" >> "$PUBLISHED_APPLY_BLOCK" || exit 1
 
 APPROVED_ENTRY="Approved entry: the release commit must carry this line."
 
@@ -301,6 +303,9 @@ esac
 cfg=.bumpversion.cfg; [ -f "$cfg" ] || cfg=setup.cfg
 [ -n "$new" ] || { echo "stub $tool: no --new-version argument" >&2; exit 2; }
 sed -i.bak "s/^current_version[[:blank:]]*=[[:blank:]]*[^[:space:]]*/current_version = $new/" "$cfg" && rm -f "$cfg.bak" || exit 2
+if grep -Fxq '[bumpversion:file:CHANGELOG.md]' "$cfg"; then
+    sed -i.bak "s/1\.0\.0/$new/g" CHANGELOG.md && rm -f CHANGELOG.md.bak || exit 2
+fi
 printf '%s\n' "$new" > VERSION || exit 2
 exit 0
 EOF
@@ -450,6 +455,38 @@ WRAPPER
     assert_eq "$label: tag contains original README" "Project overview." "$(git -C "$REL" show v1.0.1:README.md)"
     assert_eq "$label: staged draft preserved" "Staged draft." "$(git -C "$REL" show :README.md)"
     assert_eq "$label: unstaged draft preserved" "Working draft." "$(cat "$REL/README.md")"
+}
+
+check_configured_changelog() {
+    local tool="$1" bin="$2" label="$3" cfg="$4"
+    build_bump_fixture "$label-configured-changelog" "$cfg" tracked $'\n[bumpversion:file:CHANGELOG.md]'
+    printf '\n- Fix upgrades from 1.0.0.\n' >> "$REL/CHANGELOG.md"
+    run_published_apply "$tool" "$bin" 1.0.1
+    assert_contains "$label: tool rewrote the approved bullet" "$(cat "$REL/CHANGELOG.md")" 'Fix upgrades from 1.0.1.'
+    assert_no_release "$label configured changelog"
+    assert_contains "$label: diagnostic identifies the changed notes" "$APPLY_OUT" "approved CHANGELOG.md"
+}
+
+check_commit_hook_changelog() {
+    local tool="$1" bin="$2" label="$3" hook
+    build_tool_fixture "$tool" "$label-hook-changelog"
+    hook="$(git -C "$REL" config core.hooksPath)/pre-commit"
+    cat > "$hook" <<'HOOK'
+#!/bin/sh
+# Leave the approved working copy in place while substituting the committed blob.
+cp CHANGELOG.md "$0.approved" &&
+    printf 'Hook-generated notes.\n' > CHANGELOG.md &&
+    git add -- CHANGELOG.md &&
+    mv "$0.approved" CHANGELOG.md
+HOOK
+    chmod +x "$hook"
+    run_published_apply "$tool" "$bin" 1.0.1
+    assert_eq "$label: hook changed the committed changelog" 'Hook-generated notes.' "$(git -C "$REL" show HEAD:CHANGELOG.md)"
+    assert_contains "$label: working copy still has approved notes" "$(cat "$REL/CHANGELOG.md")" "$APPROVED_ENTRY"
+    assert_eq "$label: hook mismatch stops the release" non-zero "$(apply_rc_class)"
+    assert_eq "$label: the step after the block is never reached" 0 "$NEXT_STEP_REACHED"
+    assert_eq "$label: the hook-modified commit has no tag" "" "$(all_tags)"
+    assert_contains "$label: diagnostic identifies the commit to inspect" "$APPLY_OUT" "$(head_commit)"
 }
 
 # Exercise the tool's legacy list, recursive glob and labelled file sections.
@@ -752,6 +789,8 @@ for tool in bumpversion bump2version; do
     assert_eq "$tool: the tool was not told to tag" "no" "$(invoked_with --tag)"
 
     check_first_release "$tool" "$STUB" "stub-$tool" "$files"
+    check_configured_changelog "$tool" "$STUB" "stub-$tool" "$cfg"
+    check_commit_hook_changelog "$tool" "$STUB" "stub-$tool"
     check_bump_signing "$tool" "$STUB" "stub-$tool" "$cfg"
     check_bump_tag_policy "$tool" "$STUB" "stub-$tool" "$cfg" "$files"
     check_edit_during_bump "$tool" "$files"
@@ -811,6 +850,7 @@ else
     assert_eq "cargo-release: the tool was not told to publish" "no" "$(invoked_with --publish)"
 
     check_first_release cargo-release "$STUB" stub-cargo "CHANGELOG.md Cargo.lock Cargo.toml"
+    check_commit_hook_changelog cargo-release "$STUB" stub-cargo
     check_cargo_config "$STUB" stub-cargo
     check_edit_during_bump cargo-release "CHANGELOG.md Cargo.lock Cargo.toml"
     check_unrelated_edits cargo-release "$STUB" stub-cargo
@@ -887,6 +927,7 @@ for tool in cargo-release bumpversion bump2version; do
     assert_release "real $tool" "$files"
     check_first_release "$tool" "$real_bin" "real-$tool" "$files"
     check_unrelated_edits "$tool" "$real_bin" "real-$tool"
+    check_commit_hook_changelog "$tool" "$real_bin" "real-$tool"
     check_existing_tag "$tool" "$real_bin" "real-$tool"
     if [[ "$tool" == cargo-release ]]; then
         check_cargo_config "$real_bin" real-cargo
@@ -895,6 +936,7 @@ for tool in cargo-release bumpversion bump2version; do
     else
         if [[ "$cfg" == setup.cfg ]]; then extra_files="CHANGELOG.md VERSION legacy setup.cfg ver [a] versions/sub/pkg.ver"
         else extra_files=".bumpversion.cfg CHANGELOG.md VERSION legacy ver [a] versions/sub/pkg.ver"; fi
+        check_configured_changelog "$tool" "$real_bin" "real-$tool" "$cfg"
         check_configured_version_files "$tool" "$real_bin" "$cfg" "$extra_files"
         check_bump_signing "$tool" "$real_bin" "real-$tool" "$cfg"
         check_bump_tag_policy "$tool" "$real_bin" "real-$tool" "$cfg" "$files"
@@ -908,12 +950,13 @@ echo "-- doc drift: release.md and release-reference.md still specify what this 
 MD="$(cat "$RELEASE_MD")"
 REF="$(cat "$RELEASE_REFERENCE_MD")"
 
-assert_contains "release.md: cargo-release runs only the version step, told the confirmed version" \
-    "$MD" '["cargo", "release", "version", sys.argv[1], "--execute", "--no-confirm"]'
+assert_contains "release.md directs these arms to the reference functions" "$MD" 'prepend the **Phase 5 release functions** block'
+assert_contains "release-reference.md: cargo-release runs only the version step, told the confirmed version" \
+    "$REF" '["cargo", "release", "version", sys.argv[1], "--execute", "--no-confirm"]'
 assert_contains "release.md: both Python tools use the shared bump" \
     "$MD" 'bumpversion|bump2version) release_commit bumpversion_bump'
-assert_contains "release.md: the chosen tool bumps files only, told the confirmed version" \
-    "$MD" '"$VERSION_TOOL" <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag'
+assert_contains "release-reference.md: the chosen tool bumps files only, told the confirmed version" \
+    "$REF" '"$VERSION_TOOL" "${1}" --new-version "$NEW" --allow-dirty --no-commit --no-tag'
 assert_not_contains "release.md no longer runs cargo-release's self-committing, self-pushing release" \
     "$MD" 'cargo release <level> --execute --no-publish'
 assert_not_contains "release.md no longer lets bumpversion commit and tag by itself" \
