@@ -1023,6 +1023,39 @@ class CacheTests(unittest.TestCase):
 
 class WastedRunTests(unittest.TestCase):
     PR_ONLY = "on:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"
+    UNREADABLE_PUSH = (
+        ("an anchored inline push mapping", " &p {branches: [main]}"),
+        ("a tagged push mapping", " !!map {branches: [main]}"),
+        ("a push key the reader cannot resolve", "\n    &f branches: [main]"),
+    )
+    READABLE_UNFILTERED_PUSH = (
+        ("a null push mapping", ""),
+        ("an empty push mapping", " {}"),
+    )
+    READABLE_FILTERED_PUSH = (
+        ("a branches filter", "\n    branches: [main]"),
+        ("a branches-ignore filter", "\n    branches-ignore: ['*']"),
+        ("a tag-only filter", "\n    tags: ['v*']"),
+    )
+    MESSAGE = "triggers on `push` to every branch AND `pull_request`"
+    RECOMMENDATION = "Restrict `on.push.branches` to `[main]`"
+
+    def with_push(self, event, push):
+        return self.PR_ONLY.replace("on:\n  pull_request:", f"on:\n  {event}:\n  push:{push}")
+
+    def assert_no_duplicate_run_finding(self, wf):
+        report = scan({"w.yml": wf})
+        self.assertNotIn("duplicate-push-pr", ids(report))
+        return report
+
+    def assert_duplicate_run_finding(self, wf):
+        report = scan({"w.yml": wf})
+        f = only(report, "duplicate-push-pr")
+        self.assertIn(self.MESSAGE, f["message"])
+        self.assertIn(self.RECOMMENDATION, f["recommendation"])
+        self.assertEqual(f["measure"], "duplicate-push-runs")
+        self.assertEqual(f["severity"], "medium")
+        self.assertEqual(f["category"], "wasted-runs")
 
     def test_missing_concurrency_recommends_pr_only_cancel(self):
         f = only(scan({"w.yml": self.PR_ONLY}), "missing-concurrency")
@@ -1057,6 +1090,48 @@ class WastedRunTests(unittest.TestCase):
         wf = self.PR_ONLY.replace("on:\n  pull_request:", "on: [push, pull_request]")
         self.assertIn("duplicate-push-pr", ids(scan({"w.yml": wf})))
         self.assertNotIn("duplicate-push-pr", ids(scan({"w.yml": node_workflow()})))
+
+    def test_unreadable_push_trigger_is_not_reported_as_running_on_every_branch(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.UNREADABLE_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_no_duplicate_run_finding(self.with_push(event, push))
+
+    def test_aliased_push_trigger_is_not_reported_as_running_on_every_branch(self):
+        for on in ("  pull_request: &p {branches: [main]}\n  push: *p",
+                   "  pull_request: &p {branches: [main]}\n  pull_request_target:\n  push: *p",
+                   "  pull_request_target: &p {branches: [main]}\n  pull_request:\n  push: *p"):
+            with self.subTest(on=on):
+                wf = self.PR_ONLY.replace("on:\n  pull_request:", f"on:\n{on}")
+                self.assert_no_duplicate_run_finding(wf)
+
+    def test_push_mapping_anchored_on_its_own_line_is_unparseable_not_duplicate(self):
+        for event in ("pull_request", "pull_request_target"):
+            with self.subTest(event=event):
+                wf = self.with_push(event, " &p\n    branches: [main]")
+                self.assertEqual(ids(self.assert_no_duplicate_run_finding(wf)), ["unparseable-workflow"])
+
+    def test_readable_unfiltered_push_plus_pr_still_runs_twice(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.READABLE_UNFILTERED_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_duplicate_run_finding(self.with_push(event, push))
+        with self.subTest(event="event list"):
+            wf = self.PR_ONLY.replace("on:\n  pull_request:", "on: [push, pull_request]")
+            self.assert_duplicate_run_finding(wf)
+
+    def test_readable_filtered_push_plus_pr_does_not_run_twice(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.READABLE_FILTERED_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_no_duplicate_run_finding(self.with_push(event, push))
+
+    def test_pr_only_and_push_only_workflows_do_not_run_twice(self):
+        self.assert_no_duplicate_run_finding(self.PR_ONLY)
+        self.assert_no_duplicate_run_finding(
+            self.PR_ONLY.replace("  pull_request:", "  pull_request_target:"))
+        self.assert_no_duplicate_run_finding(PUSH_ONLY)
+        self.assert_no_duplicate_run_finding(PUSH_ONLY.replace("branches: [main]", "tags: ['v*']"))
 
     def test_non_pr_workflows_are_not_asked_for_concurrency(self):
         wf = "on:\n  schedule:\n    - cron: '0 0 * * *'\njobs:\n  t:\n    runs-on: x\n    steps:\n      - run: make\n"

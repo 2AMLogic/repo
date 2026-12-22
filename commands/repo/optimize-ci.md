@@ -211,7 +211,12 @@ Check each finding against the repo before it goes in the report:
   block yourself, and if a PR trigger carries a `paths:`/`paths-ignore:` filter
   and a job is a required check, report the critical case. A workflow the
   helper cannot parse at all (`unparseable-workflow`, as with an anchor on its
-  own line before the filter's block) asks for the same check by hand.
+  own line before the filter's block) asks for the same check by hand. The
+  `duplicate-push-pr` finding is withheld the same way: a `push` trigger whose
+  configuration the helper could not read (`push: &p {branches: [...]}`, an
+  alias to one) is never reported as running on every branch, so read its
+  filter by hand before recommending `on.push.branches`; a readable `push:`
+  with no filter beside a PR trigger is still reported.
 
 ## 3. Choose the fix shape
 
