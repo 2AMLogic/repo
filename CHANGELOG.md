@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-## 0.29.47 (2026-12-22)
+## 0.29.48 (2026-12-22)
 
 - **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements. Phase 6 retains control of the push.
+
+## 0.29.47 (2026-12-22)
+
 - **`/repo:release` finds a TOML-capable `python3` for a Cargo workspace bump in a zsh session (#1483).** The built-in `cargo-workspace` arm listed the interpreters on `PATH` with `type -aP`, a bash-only option. Under zsh the lookup failed with `type: bad option: -P` and the bump stopped with `Cargo workspace bump requires a python3 on PATH with tomllib or tomli`, although a suitable `python3` was on `PATH`; `Cargo.toml` was left unchanged. The enumeration now runs in a child `bash`, which searches the same `PATH`, so either shell takes the first `python3` that imports `tomllib` or `tomli`. `commands/repo/tests/test-release-cargo-workspace.sh` runs the published arm under bash and, when installed, zsh: a valid bump past an unsuitable first `python3`, and a stop before any file, lockfile, commit or tag change when no candidate has a TOML parser. 44 assertions; 5 fail against the original arm.
 
 ## 0.29.46 (2026-12-22)
