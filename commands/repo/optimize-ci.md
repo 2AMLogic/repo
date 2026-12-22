@@ -100,8 +100,10 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   A PR run counts as documentation-only on the PR's whole changed-file list,
   not its first page. The helper follows the list's pages (100 files each)
   until a short page ends it, and stops sooner at a page holding a
-  non-documentation file, which settles the answer. A PR whose list cannot be
-  read to its end — a page is unreadable, or the list reaches the API's
+  non-documentation file, which settles the answer. A renamed file counts at
+  both its previous and its current path. Both must match the documentation
+  patterns for the rename to count as documentation-only. A PR whose list cannot
+  be read to its end — a page is unreadable, or the list reaches the API's
   3000-file limit with only documentation files so far — is left
   unclassified: out of the `N/M classified PR runs` evidence line and out of
   the header's `PR file lists for X/Y PRs`. When a workflow has PR runs and
