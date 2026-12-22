@@ -1733,9 +1733,7 @@ assert_deny "rm-scope #239: rm -rf \"\$p\" at repo cwd denied (root-unresolved)"
     'rm -rf "$p"' "$REPO_ROOT"
 # The literal for-loop shape from the issue report (real newlines, as a
 # multi-line script/heredoc would present it -- a single-line "; do rm ...;
-# done" form is a separate, pre-existing extract_rm_targets segmentation gap
-# unrelated to #239: it never emits an rm target at all, so it is out of
-# scope here).
+# done" form is pinned in the #1507 block below, which closed that gap).
 assert_deny "rm-scope #239: for-loop rm -rf \"\$p\" denied (root-unresolved)" \
     $'for p in ~/GitHub/*/target; do\n    rm -rf "$p"\ndone' "$REPO_ROOT"
 # Unquoted form of the same shape.
@@ -1784,6 +1782,190 @@ rm -rf "$RMSCOPE_UNRESOLVED_OFF_REPO"
 for _rmscope_dir in "$RMSCOPE_OFF_REPO" "$RMSCOPE_WT_REPO" "$RMSCOPE_ENVWT_REPO" "$RMSCOPE_ON_REPO" "$RMSCOPE_BAD_REPO"; do
     [[ -n "$_rmscope_dir" && "$_rmscope_dir" != "/" && -d "$_rmscope_dir/.loom" ]] && rm -rf "$_rmscope_dir"
 done
+
+# =========================================================================
+echo -e "${YELLOW}--- rm-scope: the rm command word behind compound keywords and launchers (#1507) ---${NC}"
+# =========================================================================
+#
+# extract_rm_targets() keys a local rm on the COMMAND WORD of a segment, and
+# ml_segment() ends a segment only at ; & | or a newline. `then`, `do`, `else`,
+# the `!` negation, a `case` pattern, a `{` / `(` group opener and a launcher
+# with options all stand INSIDE the segment, in front of the command word. Up
+# to #1507 the scan stripped only VAR=val, a bare `sudo` and a bare `env`, so
+# the same `sudo rm -f "$X"` was denied on its own line and allowed behind any
+# of them. A second, independent leak: a quote inside a `#` comment opened a
+# quoted span, paired with a quote on a LATER line and swallowed the newline
+# between them, so the rm on the next line never became a segment. (The other
+# segment parsers read the comment-stripped copy; this scan reads the raw
+# command, which is why the leak showed here.) Every deny below carries the
+# bare form's verdict and tag.
+
+# ---- The compound shapes from the issue. ----
+assert_deny_tag "rm-scope #1507: if/then body sudo rm -f \"\$X\" denied" \
+    'if true; then sudo rm -f "$X"; fi' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: if head with negation sudo rm -f \"\$X\" denied" \
+    'if ! sudo rm -f "$X"; then echo a; fi' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: case branch sudo rm -f \"\$X\" denied" \
+    'case "$s" in a) sudo rm -f "$X" ;; esac' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: multi-line case branch sudo rm -f \"\$X\" denied" \
+    $'case "$s" in\n    a) sudo rm -f "$X" ;;\nesac' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: case branch on its own line sudo rm -f \"\$X\" denied" \
+    $'case "$s" in\n    a)\n        sudo rm -f "$X"\n        ;;\nesac' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: while head sudo rm -f \"\$X\" denied" \
+    'while ! sudo rm -f "$X"; do :; done' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: until head sudo rm -f \"\$X\" denied" \
+    'until sudo rm -f "$X"; do :; done' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: brace group sudo rm -f \"\$X\" denied" \
+    '{ sudo rm -f "$X"; }' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: subshell group sudo rm -f \"\$X\" denied" \
+    '( sudo rm -f "$X" )' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: subshell group, opener glued to sudo, denied" \
+    '(sudo rm -f "$X")' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: select body sudo rm -f \"\$X\" denied" \
+    'select x in a; do sudo rm -f "$X"; done' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: function body sudo rm -f \"\$X\" denied" \
+    $'f() { if ! sudo rm -f "$X"; then echo a; fi; }\nf' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: function keyword, body on the next lines, denied" \
+    $'function cleanup {\n    rm -rf "$X"\n}' "$REPO_ROOT" rm-scope-unresolved-var
+
+# ---- The keywords and launchers on their own. ----
+assert_deny_tag "rm-scope #1507: negation ! rm -f \"\$X\" denied" \
+    '! rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: for-loop body on one line rm -f \"\$X\" denied" \
+    'for i in a; do rm -f "$X"; done' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: else branch rm -f \"\$X\" denied" \
+    'if a; then :; else rm -f "$X"; fi' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: time rm -f \"\$X\" denied" \
+    'time rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: command rm -f \"\$X\" denied" \
+    'command rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: nohup rm -f \"\$X\" denied" \
+    'nohup rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: sudo with an option rm -f \"\$X\" denied" \
+    'sudo -n rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: sudo with an option and its value rm -f \"\$X\" denied" \
+    'sudo -u ubuntu rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+
+# ---- A wrapper form the shared resolver cannot decode fails closed: the
+# ---- blank split cannot be trusted, so every token is a candidate. ----
+assert_deny_tag "rm-scope #1507: unmodelled sudo option still reaches the rm" \
+    'sudo -h rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: quoted wrapper value holding a blank still reaches the rm" \
+    'sudo -p "x y" rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: quoted assignment value holding a blank still reaches the rm" \
+    'VAR="a b" rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+
+# ---- A literal out-of-repo target behind the same shapes. ----
+assert_deny_tag "rm-scope #1507: if/then body rm -f /etc/hosts.bak denied outside-repo" \
+    'if true; then rm -f /etc/hosts.bak; fi' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: brace group rm -rf /opt/x denied outside-repo" \
+    '{ rm -rf /opt/x; }' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: negated rm -rf /opt/x denied outside-repo" \
+    '! rm -rf /opt/x' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny "rm-scope #1507: brace group rm -rf /usr denied" \
+    '{ rm -rf /usr; }' "$REPO_ROOT"
+
+# ---- A quote inside a comment is text, not an opener. Before #1507 the
+# ---- apostrophe paired with the quote two lines down and the inert copy
+# ---- swallowed the newline in front of the rm. ----
+assert_deny_tag "rm-scope #1507: whole-line comment apostrophe no longer hides the next rm" \
+    $'# file\'s note\necho "run \'sudo x\' now"\nrm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: trailing-comment apostrophe no longer hides the next rm" \
+    $'true # file\'s\necho "run \'sudo x\' now"\nrm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: comment apostrophe no longer hides the next literal outside-repo rm" \
+    $'true # don\'t\nrm -rf /opt/x\necho \'done\'' "$REPO_ROOT" rm-scope-outside-repo
+
+# ---- An in-repo rm stays allowed inside the same shapes. ----
+assert_allow "rm-scope #1507: in-repo rm allowed inside a subshell group" \
+    '( rm -f build/x )' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed inside a brace group" \
+    '{ rm -f build/y; }' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed inside an if/then body" \
+    'if true; then rm -f build/z; fi' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed inside a case branch" \
+    'case "$s" in a) rm -f build/w ;; esac' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed behind sudo with an option" \
+    'sudo -n rm -f build/v' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed behind time" \
+    'time rm -f build/u' "$REPO_ROOT"
+
+# ---- The same text as quoted data is not a command. ----
+assert_allow "rm-scope #1507: compound rm shape as single-quoted echo data allowed" \
+    "echo 'if x; then rm -f \"\$X\"; fi'" "$REPO_ROOT"
+assert_allow "rm-scope #1507: compound rm shape as double-quoted printf data allowed" \
+    'printf "%s\n" "case \$s in a) sudo rm -f \"\$X\" ;; esac"' "$REPO_ROOT"
+assert_allow "rm-scope #1507: compound rm shape inside a quoted heredoc body allowed" \
+    $'cat <<\'EOF\'\nif true; then sudo rm -f "$X"; fi\nEOF' "$REPO_ROOT"
+
+# ---- The remote-payload contract holds behind the fail-closed fallback: an
+# ---- rm inside the argument text of a launcher that runs a command out of
+# ---- that text is not a local rm. ----
+assert_allow "rm-scope #1507: ssh payload rm still not a local rm" \
+    "ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
+assert_allow "rm-scope #1507: sudo ssh payload rm still not a local rm" \
+    "sudo ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
+assert_allow "rm-scope #1507: docker exec payload rm still not a local rm" \
+    "docker exec c rm -rf /opt/x" "$REPO_ROOT"
+assert_allow "rm-scope #1507: unmodelled sudo option before a payload launcher stays allowed" \
+    "sudo -h ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
+
+# ---- What the extractor itself emits. The closing `)` of the group must not
+# ---- be scored as a target (it would resolve to a relative path), while a
+# ---- `)` that belongs to a word must stay on it; only the extractor's own
+# ---- output can show that, so the production awk sources and
+# ---- extract_rm_targets() are lifted out of the guard, the way the #1209
+# ---- block below lifts extract_write_targets(). ----
+RM1507_DIR="$(scratch_dir)"
+RM1507_LIB="$RM1507_DIR/extract-rm-targets.sh"
+for _v1507 in _ESCAPE_AWK _HASLIVESUBST_AWK _ML_QSPLIT_AWK _CMDWORD_AWK; do
+    sed -n "/^${_v1507}='/,/^'\$/p" "$GUARD"
+done > "$RM1507_LIB"
+sed -n '/^extract_rm_targets() {$/,/^}$/p' "$GUARD" >> "$RM1507_LIB"
+
+# _rm1507_parser DESCRIPTION COMMAND EXPECTED -- EXPECTED is the target list,
+# one target per line.
+_NL1507=$'\n'
+_rm1507_parser() {
+    local got
+    got="$( (
+        # shellcheck disable=SC1090
+        source "$RM1507_LIB"
+        extract_rm_targets "$2" ) 2>&1 )" || got="<extract_rm_targets failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1507 parser: $1" 0
+    else
+        gi_assert "#1507 parser: $1" 1 "expected [${3//$_NL1507/ | }], got [${got//$_NL1507/ | }], for: ${2//$_NL1507/<newline>}"
+    fi
+}
+_rm1507_parser "subshell group: the closing paren is not a target" \
+    '( rm -rf "$D" )' '"$D"'
+_rm1507_parser "subshell group, opener glued: the closing paren is not a target" \
+    '(rm -rf "$D")' '"$D"'
+_rm1507_parser "subshell group: a redirection after the closing paren is not a target" \
+    '( rm -rf "$D" ) 2>/dev/null' '"$D"'
+_rm1507_parser "process substitution: its closing paren stays on the word" \
+    'rm -rf "$D" <(ls)' $'"$D"\n<(ls)'
+_rm1507_parser "unquoted command substitution: its closing paren stays on the word" \
+    'rm -rf "$D" $(id)' $'"$D"\n$(id)'
+_rm1507_parser "case branch: the pattern and the terminator are not targets" \
+    'case "$s" in a) rm -rf "$D" ;; esac' '"$D"'
+_rm1507_parser "case branch across lines: the pattern is not a target" \
+    $'case "$s" in\n    a) rm -rf "$D" ;;\nesac' '"$D"'
+_rm1507_parser "then-body behind sudo: only the rm operands are targets" \
+    'if true; then sudo rm -rf "$D" "$E"; fi' $'"$D"\n"$E"'
+_rm1507_parser "function header, brace body on the same line" \
+    'f() { rm -rf "$D"; }' '"$D"'
+_rm1507_parser "function header, body on the next lines" \
+    $'f() {\n    rm -rf "$D"\n}' '"$D"'
+_rm1507_parser "ssh payload: no local target" \
+    "ssh host 'rm -rf /opt/x'" ""
+_rm1507_parser "sudo ssh payload: no local target" \
+    "sudo ssh host 'rm -rf /opt/x'" ""
+_rm1507_parser "rm as an argument of another command: no target" \
+    'echo rm -f "$D"' ""
+_rm1507_parser "comment apostrophe: the rm on the next line is its own segment" \
+    $'# file\'s note\necho "run \'sudo x\' now"\nrm -f "$D"' '"$D"'
+rm -rf "$RM1507_DIR"
 
 echo ""
 
