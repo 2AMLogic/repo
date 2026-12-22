@@ -11,8 +11,61 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #1503**: fix(release): merged-work coverage flags unlogged PRs under zsh
+- **PR #1485**: fix(optimize-ci): count complete job lists in runner-minute estimates
+- **Issue #1502** (closed): Release coverage can report missing changelog entries as covered in zsh
+- **Issue #1444** (closed): Count every job page when measuring CI runner minutes
+- **PR #1504**: test: keep branches on unparseable same-name PR lookups
+- **PR #1489**: fix(release): select the release baseline from tags merged into HEAD
+- **PR #1479**: fix: report a never-pushed tip as unique work in /repo:branches
+- **PR #1494**: fix(update-tools): escape pipes in the unavailable linked VERSION path
+- **PR #1469**: fix(reset): stash untracked files with the rest of the dirty set
+- **PR #1475**: fix(optimize-ci): count both paths of a rename when classifying doc-only PRs
+- **PR #1498**: fix(optimize-ci): withhold duplicate-push-pr for an unreadable push trigger
+- **Issue #1482** (closed): Loss-check suite: arm 4 lets an unparseable zero-exit lookup fall through to arm 4b
+- **Issue #1462** (closed): Use a reachable release tag for the changelog and diff
+- **Issue #1467** (closed): /repo:branches reports never-pushed work as unverifiable instead of unique work
+- **Issue #1445** (closed): update-tools: escape pipes in unreadable linked VERSION paths in the report
+- **Issue #1459** (closed): Include untracked files when reset stashes and reviews local work
+- **Issue #1463** (closed): Count both paths of a rename when estimating documentation-only CI savings
+- **Issue #1497** (closed): optimize-ci reports duplicate push runs for an anchored main-only push trigger
+- **PR #1488**: fix(release): find a TOML-capable python3 under zsh for Cargo bumps
+- **PR #1492**: fix(optimize-ci): verify path filters of unreadable PR triggers
+- **PR #1495**: test: load every TestCase in test_optimize_ci.py from the module
+- **Issue #1483** (closed): release: cargo-workspace bump aborts under zsh (`type -aP` is bash-only)
+- **Issue #1484** (closed): optimize-ci: an anchored on:/pull_request: mapping hides an existing PR path filter
+- **Issue #1491** (closed): test_optimize_ci.py: CI never runs ExpressionNamedRequiredCheckTests (23 tests); the class is missing from the file's __main__ suite
+- **PR #1437**: fix: report incomplete fork content lookups during scrub
+- **PR #1473**: fix(optimize-ci): tie PR runs to their PR by repository and commit, not branch name
+- **Issue #1430** (closed): Report failed fork-content lookups as an inconclusive scrub
+- **Issue #1454** (closed): Use pull request identity when estimating CI savings across forks
+
 ### 2026-12-21
 
+- **PR #1487**: fix: encode Contents paths and refs in fork sweeps
+- **PR #1431**: fix(update-tools): report the active Repo Skills channel in linked consumers
+- **Issue #1486** (closed): Fork scrub misses files with a literal # in the path
+- **Issue #1424** (closed): Report the active Repo Skills channel in /repo:update-tools
+- **PR #1435**: fix(optimize-ci): match required checks against rendered matrix job names
+- **Issue #1425** (closed): Keep required CI jobs with expression-led names eligible for job-level filtering only
+- **PR #1450**: fix(release): limit Cargo workspace bumps to the verified package version
+- **Issue #1443** (closed): Limit the Cargo workspace release bump to the workspace package version
+- **PR #1434**: fix(release): include all reachable commits in a first release
+- **Issue #1428** (closed): Gather the full commit history for a first release
+- **PR #1477**: docs: refresh ROADMAP to 0.29.36 and fix the Codex references note
+- **Issue #1452** (closed): Refresh docs/ROADMAP.md: its Now and Next items have closed and linked install has shipped
+- **PR #1448**: fix(optimize-ci): exit non-zero when a remote workflow or root lookup cannot be read
+- **Issue #1441** (closed): Distinguish unreadable workflow files from repositories without CI
+- **PR #1468**: fix: require the release remote's default branch in preflight
+- **Issue #1453** (closed): Check the default branch before starting a release
+- **PR #1466**: fix(branches): clear a merged-PR branch only at the head the PR recorded
+- **Issue #1442** (closed): Keep local branch work added after a PR merged
+- **PR #1461**: fix(release): scope automatic version commits to staged version files
+- **Issue #1455** (closed): Keep unrelated staged work out of version commits
+- **PR #1433**: fix(optimize-ci): page the PR file list before counting doc-only savings
+- **Issue #1426** (closed): Verify the full PR file list before counting documentation-only CI savings
 - **Issue #1417** (closed): handoff preflight rejects the linked SessionStart dispatcher, so /repo:handoff stops in a healthy linked install
 - **PR #1420**: fix(handoff): recognise the linked SessionStart dispatcher in step 0
 - **Issue #1030** (closed): guard: an interpreter-fed heredoc is still masked behind a process substitution, a redirection-first word, a mid-word ")" or coproc (found while fixing #996)
@@ -544,8 +597,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #670** (closed): Installing over a legacy .agents mirror layout gives a non-canonical tree and leaves .install-local.json un-ignored
 - **PR #714**: fix(security): pin patched Node workflow runtimes
 - **Issue #713** (closed): Pin workflow Node runtime to October security releases
-
-### 2026-10-22
-- **Issue #681** (closed): Adopt one canonical remote-exec with provenance-by-construction (2run?) — retire hand-managed box clones
-- **Issue #680** (closed): remote-run: refuse dirty tracked tree + record/stamp the synced HEAD SHA (remote-exec provenance)
 
