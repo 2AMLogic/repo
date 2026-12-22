@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T06:13:56Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T18:20:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -16,14 +16,17 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
 - **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview *(held: champion merge-risk hold)*
-- **#1414**: fix: primary-checkout guard reads quoted or backslashed command words *(held: champion merge-risk hold)*
 - **#1439**: fix: ship reference guides on both linked install paths *(held: champion merge-risk hold)*
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it *(held: champion merge-risk hold)*
-- **#1456**: fix(uninstall): remove the installer's .gitignore rules and name them in the preview *(held: champion merge-risk hold)*
 - **#1472**: chore: resync installed Loom surfaces to v0.20.161 *(held: champion merge-risk hold)*
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit *(held: champion merge-risk hold)*
 - **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files *(held: champion merge-risk hold)*
 - **#1480**: fix: read the branch, not a same-named tag, in the prune loss check *(held: champion merge-risk hold)*
+- **#1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant *(held: champion merge-risk hold)*
+- **#1510**: fix(guard): resolve the rm command word behind compound keywords *(held: champion merge-risk hold)*
+- **#1514**: fix: match the copy installer pointer preview to apply *(held: champion merge-risk hold)*
+- **#1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver *(held: champion merge-risk hold)*
+- **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -58,7 +61,6 @@ Issues currently being built (`loom:building`).
 - **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
 - **#1143**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
-- **#1248**: skills: split update-tools and optimize-ci under Antigravity's 24,000-byte cap and add per-verb size check
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209)
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed
 - **#1305**: Test that install + resync deliver skills/repo/references/ and that --dry-run previews what install writes
@@ -66,26 +68,27 @@ Issues currently being built (`loom:building`).
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
 - **#1393**: Guard handling of whitespace in recursive storage commands
-- **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step
+- **#1415**: guard: document and test static command spelling limitations in the primary-checkout resolver
 - **#1429**: Ship the shared reference guides in linked installs
+- **#1432**: Remove the pnpm and Node setup from the Linux CI job: pnpm is never called and the hand-pinned Node is two security releases behind
 - **#1436**: Keep a copy install from writing through dev-mode symlinks into the source clone
-- **#1438**: Remove the installer's .gitignore rules on uninstall
-- **#1440**: Include the approved changelog in npm release commits
-- **#1449**: Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit
 - **#1458**: Preserve local files beside a stale Codex skill during resync
 - **#1460**: Detect and repair missing execute permissions during copy-mode resync
 - **#1464**: Refresh the tracked Loom surfaces to the current Loom release
 - **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not
 - **#1470**: Use the branch ref when local prune checks encounter a same-named tag
+- **#1471**: Remove the 19 uncalled helpers from the guard test harness: the scope suites they were ported for were closed as superseded
+- **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword
+- **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored
+- **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
-- **#1451**: fix(release): commit the approved changelog with the npm version bump
-- **#1478**: fix(release): commit the approved changelog with the cargo-release and bumpversion bumps
-- **#1501**: refactor(skills): split update-tools and optimize-ci under the 24KB skill cap
+- **#1525**: ci: run the Linux test suite directly
+- **#1526**: test: trim the guard test harness to the helpers its one suite calls
 
 ## Approved (Awaiting Merge)
 
@@ -99,14 +102,17 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
 - **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview — closes #1305 *(held: champion merge-risk hold)*
-- **#1414**: fix: primary-checkout guard reads quoted or backslashed command words — closes #1409 *(held: champion merge-risk hold)*
 - **#1439**: fix: ship reference guides on both linked install paths — closes #1429 *(held: champion merge-risk hold)*
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it — closes #1436 *(held: champion merge-risk hold)*
-- **#1456**: fix(uninstall): remove the installer's .gitignore rules and name them in the preview — closes #1438 *(held: champion merge-risk hold)*
 - **#1472**: chore: resync installed Loom surfaces to v0.20.161 — closes #1464 *(held: champion merge-risk hold)*
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit — closes #1460 *(held: champion merge-risk hold)*
 - **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files — closes #1458 *(held: champion merge-risk hold)*
 - **#1480**: fix: read the branch, not a same-named tag, in the prune loss check — closes #1470 *(held: champion merge-risk hold)*
+- **#1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant — closes #1465 *(held: champion merge-risk hold)*
+- **#1510**: fix(guard): resolve the rm command word behind compound keywords — closes #1507 *(held: champion merge-risk hold)*
+- **#1514**: fix: match the copy installer pointer preview to apply — closes #1512 *(held: champion merge-risk hold)*
+- **#1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver — closes #1415 *(held: champion merge-risk hold)*
+- **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md — closes #1521 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -154,7 +160,6 @@ Issues carrying `loom:curated`.
 - **#1191**: guard: a cp/mv/dd destination holding a substitution with a spaced nested double-quoted string is allowed from a worktree cwd even when its root is the main checkout *(curated)* *(held)*
 - **#1212**: guard: the catastrophic anchor misses a verb split by a backslash (\gh repo delete o/r) and a quoted verb one layer deeper behind a wrapper (bash -c '"gh" repo delete o/r') *(curated)* *(held)*
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions *(curated)*
-- **#1248**: skills: split update-tools and optimize-ci under Antigravity's 24,000-byte cap and add per-verb size check *(curated)*
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)* *(held)*
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209) *(curated)*
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed *(curated)*
@@ -163,17 +168,16 @@ Issues carrying `loom:curated`.
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper *(curated)*
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
 - **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
-- **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step *(curated)*
-- **#1449**: Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit *(curated)*
+- **#1415**: guard: document and test static command spelling limitations in the primary-checkout resolver *(curated)*
 - **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not *(curated)*
 - **#1470**: Use the branch ref when local prune checks encounter a same-named tag *(curated)*
+- **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword *(curated)*
+- **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored *(curated)*
+- **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#1423**: Remove the docker entry from .github/dependabot.yml: no Dockerfile since #766, the weekly job fails every Monday *(hermit)* *(held)*
 - **#1427**: Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first *(hermit)* *(held)*
-- **#1432**: Remove the pnpm and Node setup from the Linux CI job: pnpm is never called and the hand-pinned Node is two security releases behind *(hermit)* *(held)*
-- **#1471**: Remove the 19 uncalled helpers from the guard test harness: the scope suites they were ported for were closed as superseded *(hermit)* *(held)*
 
 ## Epics
 
@@ -183,15 +187,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 16 |
+| Operator merge-risk holds | 19 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 22 |
-| Held, no other bucket | 27 |
-| PRs awaiting review | 4 |
-| Approved PRs awaiting merge | 16 |
-| Curated | 55 |
-| Architect / Hermit proposals | 4 |
+| In Progress (`loom:building`) | 23 |
+| Held, no other bucket | 28 |
+| PRs awaiting review | 3 |
+| Approved PRs awaiting merge | 19 |
+| Curated | 56 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

@@ -13,6 +13,17 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-22
 
+- **PR #1520**: fix: remove the obsolete root Docker Dependabot scan
+- **PR #1478**: fix(release): commit the approved changelog with the cargo-release and bumpversion bumps
+- **Issue #1449** (closed): Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit
+- **PR #1414**: fix: primary-checkout guard reads quoted or backslashed command words
+- **Issue #1409** (closed): Recognize quoted and backslashed command words in the primary-checkout guard
+- **PR #1456**: fix(uninstall): remove the installer's .gitignore rules and name them in the preview
+- **Issue #1438** (closed): Remove the installer's .gitignore rules on uninstall
+- **PR #1501**: refactor(skills): split update-tools and optimize-ci under the 24KB skill cap
+- **Issue #1248** (closed): skills: split update-tools and optimize-ci under Antigravity's 24,000-byte cap and add per-verb size check
+- **PR #1451**: fix(release): commit the approved changelog with the npm version bump
+- **Issue #1440** (closed): Include the approved changelog in npm release commits
 - **PR #1503**: fix(release): merged-work coverage flags unlogged PRs under zsh
 - **PR #1485**: fix(optimize-ci): count complete job lists in runner-minute estimates
 - **Issue #1502** (closed): Release coverage can report missing changelog entries as covered in zsh
