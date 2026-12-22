@@ -221,7 +221,7 @@ assert_not_contains "lifted block no longer runs npm's self-committing bump" \
     "$LIFTED" 'npm version <level> -m'
 
 if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
-    skip "behaviour cases 1-10 (the published npm arm against real npm)" "npm or node not installed"
+    skip "behaviour cases 1-11 (the published npm arm against real npm)" "npm or node not installed"
 else
 
 # ---------------------------------------------------------------------------
@@ -406,6 +406,24 @@ for release_file in CHANGELOG.md package.json package-lock.json npm-shrinkwrap.j
     assert_contains "$release_file: the error identifies the commit to inspect" \
         "$APPLY_OUT" "Inspect local commit $(head_commit)"
 done
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 11: npm succeeds but leaves an invalid release lockfile --"
+# ---------------------------------------------------------------------------
+# Replace npm's output in a successful postversion script so the stale file
+# also reproduces when the suite runs with permission to write read-only files.
+while IFS='|' read -r scenario lock_kind lockfile replacement; do
+    build_fixture "c11-$scenario" "$lock_kind" "\"postversion\": \"cp ../replacement.json $lockfile\""
+    printf '%s\n' "$replacement" > "$(dirname "$REL")/replacement.json"
+    run_published_apply patch 1.0.1
+    assert_no_release "$scenario" "$(printf 'CHANGELOG.md\n%s\npackage.json' "$lockfile")"
+    assert_contains "$scenario: the error names the staged lockfile" "$APPLY_OUT" "staged $lockfile"
+done <<'EOF'
+stale root version|lock|package-lock.json|{"version":"1.0.0","packages":{"":{"version":"1.0.1"}}}
+stale root package version|shrinkwrap|npm-shrinkwrap.json|{"version":"1.0.1","packages":{"":{"version":"1.0.0"}}}
+unreadable lockfile|lock|package-lock.json|not JSON
+EOF
 
 fi
 

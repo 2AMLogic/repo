@@ -217,7 +217,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 
    ```bash
    npm_release() {   # <level> -> one commit (CHANGELOG.md + package.json + tracked lockfile), then the tag
-     local approved_changelog staged_tree release_commit
+     local approved_changelog staged_tree release_commit lockfile
+     local lockfiles=(package-lock.json npm-shrinkwrap.json)
      approved_changelog=$(git hash-object -- CHANGELOG.md) || return 1
      npm version "${1}" --no-git-tag-version || { echo "ERROR: npm version failed — nothing committed, no tag" >&2; return 1; }
      GOT="$(node -p 'require("./package.json").version')"
@@ -227,13 +228,40 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        return 1
      fi
      git add -- package.json || return 1
-     for f in package-lock.json npm-shrinkwrap.json; do   # npm rewrites whichever exist; one git ignores stays out
-       if git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then git add -- "$f" || return 1; fi
+     for lockfile in "${lockfiles[@]}"; do
+       if git ls-files --error-unmatch -- "$lockfile" >/dev/null 2>&1; then
+         git add -- "$lockfile" || return 1
+       fi
      done
      staged_tree=$(git write-tree) || return 1
+     for lockfile in "${lockfiles[@]}"; do
+       if ! git cat-file -e "$staged_tree:$lockfile" 2>/dev/null &&
+          ! git cat-file -e "HEAD:$lockfile" 2>/dev/null; then
+         continue
+       fi
+       if ! (
+         set -o pipefail
+         git cat-file blob "$staged_tree:$lockfile" | node -e '
+           const fs = require("fs");
+           const expected = process.argv[1];
+           try {
+             const { version, packages = {} } = JSON.parse(fs.readFileSync(0, "utf8"));
+             const root = packages[""];
+             if (version !== expected || (root !== undefined && (!root || root.version !== expected))) {
+               process.exitCode = 1;
+             }
+           } catch {
+             process.exitCode = 1;
+           }
+         ' "$NEW"
+       ); then
+         echo "ERROR: staged $lockfile must be readable and contain version $NEW at the root and in the root package entry when present. Check the lockfile before retrying." >&2
+         return 1
+       fi
+     done
      git commit -m "chore: release v$NEW" || return 1
      release_commit=$(git rev-parse --verify 'HEAD^{commit}') || return 1
-     if ! git diff --exit-code --name-only "$staged_tree" "$release_commit" -- CHANGELOG.md package.json package-lock.json npm-shrinkwrap.json; then
+     if ! git diff --exit-code --name-only "$staged_tree" "$release_commit" -- CHANGELOG.md package.json "${lockfiles[@]}"; then
        echo "ERROR: release file verification failed. Inspect local commit $release_commit before tagging or pushing." >&2
        return 1
      fi
