@@ -13,6 +13,7 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-22
 
+- **PR #1520**: fix: remove the obsolete root Docker Dependabot scan
 - **PR #1478**: fix(release): commit the approved changelog with the cargo-release and bumpversion bumps
 - **Issue #1449** (closed): Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit
 - **PR #1414**: fix: primary-checkout guard reads quoted or backslashed command words
