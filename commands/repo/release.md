@@ -104,7 +104,7 @@ No-op if `CHANGELOG.md` is absent. Verify that each of the five most recent tags
 ```bash
 if [ ! -f CHANGELOG.md ]; then echo "(no CHANGELOG.md — skipping gate)"
 else
-  recent=$(git for-each-ref --sort=-v:refname --count=5 --format='%(refname:short)' --merged HEAD refs/tags) || exit 1
+  recent=$(git for-each-ref --sort=-v:refname --count=5 --format='%(refname:strip=2)' --merged HEAD refs/tags) || exit 1
   if [ -z "$recent" ]; then echo "(no tags reachable from HEAD — skipping gate)"
   else
     for tag in $recent; do

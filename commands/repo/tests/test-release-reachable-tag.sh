@@ -242,6 +242,9 @@ OUT="$(run_verify "$REPO" 1.2.0)"; RC=$?
 assert_eq "a lightweight v1.2.0 on the release commit passes too" "0" "$RC"
 assert_contains "a lightweight tag is reported as verified" "$OUT" "ok: v1.2.0 tags HEAD"
 
+git -C "$REPO" branch v1.2.0 "${CANDIDATE}^"
+assert_eq "Phase 1.5 finds the heading when a branch shares the tag's name" "ok: 1.2.0" "$(run_headers "$REPO")"
+
 git -C "$REPO" tag -d v1.2.0 >/dev/null
 git -C "$REPO" tag v1.2.0 "${CANDIDATE}^"
 OUT="$( { run_verify "$REPO" 1.2.0; } 2>&1 )"; RC=$?
