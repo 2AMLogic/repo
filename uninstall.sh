@@ -52,6 +52,12 @@ source "$SOURCE_ROOT/lib/linked-install.sh"
 # shellcheck source=lib/resync-ignore.sh
 source "$SOURCE_ROOT/lib/resync-ignore.sh"
 
+# The .gitignore rules install.sh adds, each under its own `# Repo Skills …`
+# comment (repo#1438). That comment is what marks a rule as the installer's: the
+# same rule without it is the consumer's own and is left in place.
+# shellcheck source=lib/gitignore-rules.sh
+source "$SOURCE_ROOT/lib/gitignore-rules.sh"
+
 # Candidate shell rc files that might carry our claude wrapper block, checked
 # regardless of the CURRENT $SHELL: the shell active at uninstall time may
 # differ from whichever was active when --shell-wrapper was installed, and
@@ -234,33 +240,9 @@ if [[ "$LINKED" == true ]]; then
     echo "  $_ll (symlink -> $(readlink "$TARGET/$_ll" 2>/dev/null || echo '?'))"
   done < <(linked_links_present)
   [[ -f "$LINKED_METADATA" ]] && echo "  .repo/install-metadata.json (linked-mode metadata; other .repo/ files stay)"
-  if [[ -n "$LINKED_ROOT" ]]; then
-    echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
-  fi
 fi
 [[ "$LINKED" != true && -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
 [[ "$LINKED" != true && -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ]] && echo "  .claude/commands/repo/"
-if codex_dir_is_ours && [[ "$LINKED" == true ]]; then
-  echo "Will NOT remove (a real directory in a linked install; reported for manual cleanup):"
-  echo "  $CODEX_SKILL_REL/"
-elif codex_dir_is_ours; then
-  echo "  $CODEX_SKILL_REL/ (the Codex skill: SKILL.md, install-metadata.json)"
-elif [[ -L "$CODEX_SKILL_DIR" ]]; then
-  : # a linked Codex surface — already listed among the symlinks above
-elif [[ -d "$CODEX_SKILL_DIR" ]]; then
-  echo "Will NOT remove (present but not marked as installed by Repo Skills):"
-  echo "  $CODEX_SKILL_REL/"
-fi
-if [[ -n "$CODEX_CMD_OURS" && "$LINKED" == true ]]; then
-  echo "Will NOT remove (real directories in a linked install; reported for manual cleanup):"
-  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_OURS"
-elif [[ -n "$CODEX_CMD_OURS" ]]; then
-  echo "  $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ ($(printf '%s\n' "$CODEX_CMD_OURS" | wc -l | tr -d ' ') per-command Codex skills)"
-fi
-if [[ -n "$CODEX_CMD_FOREIGN" ]]; then
-  echo "Will NOT remove (not marked as installed by Repo Skills):"
-  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_FOREIGN"
-fi
 grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md" 2>/dev/null && echo "  CLAUDE.md REPO-SKILLS block"
 if [[ -f "$TARGET/.claude/settings.json" ]] && \
    jq -e --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.PreToolUse // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
@@ -275,6 +257,35 @@ if [[ -f "$TARGET/.claude/settings.json" ]] && \
    jq -e --arg c "$SESSIONSTART_HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.SessionStart // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
      "$TARGET/.claude/settings.json" >/dev/null 2>&1; then
   echo "  .claude/settings.json SessionStart handoff entry"
+fi
+while IFS= read -r _rule; do
+  [[ -n "$_rule" ]] || continue
+  echo "  .gitignore $_rule entry (and its \"# Repo Skills\" comment line)"
+done < <(gitignore_rules_installed "$TARGET/.gitignore")
+if [[ "$LINKED" != true && -n "$CODEX_CMD_OURS" ]]; then
+  echo "  $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ ($(printf '%s\n' "$CODEX_CMD_OURS" | wc -l | tr -d ' ') per-command Codex skills)"
+fi
+if codex_dir_is_ours && [[ "$LINKED" == true ]]; then
+  echo "Will NOT remove (a real directory in a linked install; reported for manual cleanup):"
+  echo "  $CODEX_SKILL_REL/"
+elif codex_dir_is_ours; then
+  echo "  $CODEX_SKILL_REL/ (the Codex skill: SKILL.md, install-metadata.json)"
+elif [[ -L "$CODEX_SKILL_DIR" ]]; then
+  : # a linked Codex surface — already listed among the symlinks above
+elif [[ -d "$CODEX_SKILL_DIR" ]]; then
+  echo "Will NOT remove (present but not marked as installed by Repo Skills):"
+  echo "  $CODEX_SKILL_REL/"
+fi
+if [[ -n "$CODEX_CMD_OURS" && "$LINKED" == true ]]; then
+  echo "Will NOT remove (real directories in a linked install; reported for manual cleanup):"
+  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_OURS"
+fi
+if [[ -n "$CODEX_CMD_FOREIGN" ]]; then
+  echo "Will NOT remove (not marked as installed by Repo Skills):"
+  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_FOREIGN"
+fi
+if [[ "$LINKED" == true && -n "$LINKED_ROOT" ]]; then
+  echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
 fi
 if sw_any_present; then
   echo "Will also remove (outside $TARGET — your shell rc, from an earlier --shell-wrapper opt-in):"
@@ -399,6 +410,22 @@ if [[ "$preserving_dirs" == false ]] && linked_uninstall_receipt_present "$TARGE
 fi
 
 rmdir "$TARGET/.claude/skills" "$TARGET/.claude/commands" "$TARGET/.claude" 2>/dev/null || true
+
+# The .gitignore rules install.sh added (repo#1438). Left behind, a --dev
+# install's `.claude/` rule goes on hiding the consumer's own files under that
+# directory from `git status`. Only a rule under the installer's own comment is
+# removed, so a rule the consumer wrote survives even when it is identical. A
+# file this leaves empty stays in place.
+if gitignore_rules_remove "$TARGET/.gitignore"; then
+  _gi=0
+  while [[ $_gi -lt $GITIGNORE_RULES_FOUND_COUNT ]]; do
+    success "Removed ${GITIGNORE_RULES_FOUND[_gi]} from .gitignore"
+    _gi=$((_gi + 1))
+  done
+else
+  warning "Could not remove the Repo Skills rules from $TARGET/.gitignore: $GITIGNORE_RULES_ERROR"
+  warning ".gitignore is untouched — remove each rule under a \"# Repo Skills\" comment by hand."
+fi
 
 # claude + codex shell wrapper blocks, if a previous install opted in via
 # --shell-wrapper. Backed up before every edit, same as the CLAUDE.md surgery
