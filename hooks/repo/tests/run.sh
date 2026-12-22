@@ -550,6 +550,11 @@ add_suite "test-early-sync-switch.sh" \
     "bash" 15 "early sync-and-switch gate" \
     "-- early sync-and-switch eligibility (delegated suite) --"
 
+add_suite "test-reset-stash-untracked.sh" \
+    "$REPO_TOP/commands/repo/tests/test-reset-stash-untracked.sh" \
+    "bash" 4 "reset.md stash recipe incl. untracked" \
+    "-- reset.md stash covers untracked work (delegated suite) --"
+
 add_suite "test-tidy-keep-tiers.sh" \
     "$REPO_TOP/commands/repo/tests/test-tidy-keep-tiers.sh" \
     "bash" 3 "tidy KEEP sub-cases" \
@@ -592,7 +597,7 @@ add_suite "test-installer-contract.sh" \
 
 add_suite "test-linked-install.sh" \
     "$REPO_TOP/commands/repo/tests/test-linked-install.sh" \
-    "bash" 149 "linked install L1-L8 conformance" \
+    "bash" 168 "linked install L1-L8 conformance" \
     "-- linked install L1-L8 conformance (delegated suite) --"
 
 add_suite "test-installer-cdpath.sh" \
@@ -640,6 +645,11 @@ add_suite "test-sudo-rm-guard-contract.sh" \
     "bash" 9 "sudo.md guard note vs guard" \
     "-- sudo.md guard note doc+behaviour contract (delegated suite) --"
 
+add_suite "test-release-preflight-branch.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-preflight-branch.sh" \
+    "bash" 1 "release.md Phase 1 default branch check" \
+    "-- release.md default branch preflight (delegated suite) --"
+
 add_suite "test-release-version-citation-check.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-version-citation-check.sh" \
     "bash" 2 "release.md Phase 3.5 citation check" \
@@ -650,10 +660,25 @@ add_suite "test-changelog-merged-work-check.sh" \
     "bash" 3 "release.md Phase 5 merged-work coverage check" \
     "-- release.md merged-work coverage check (delegated suite) --"
 
+add_suite "test-release-reachable-tag.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-reachable-tag.sh" \
+    "bash" 3 "release.md reachable release tag" \
+    "-- release.md reachable release tag (delegated suite) --"
+
+add_suite "test-release-cargo-workspace.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-cargo-workspace.sh" \
+    "bash" 1 "release.md Phase 5 Cargo workspace bump" \
+    "-- release.md Cargo workspace bump (delegated suite) --"
+
 add_suite "test-release-notes-extraction.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-notes-extraction.sh" \
     "bash" 1 "release.md Phase 6 notes-extraction check" \
     "-- release.md notes-extraction check (delegated suite) --"
+
+add_suite "test-release-npm-commit.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-npm-commit.sh" \
+    "bash" 5 "release.md Phase 5 npm release commit" \
+    "-- release.md npm release commit (delegated suite) --"
 
 add_suite "test-release-push-atomic.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-push-atomic.sh" \
@@ -727,7 +752,7 @@ add_suite "test-deps-no-ci.sh" \
 
 add_suite "test-handoff-preflight.sh" \
     "$REPO_TOP/commands/repo/tests/test-handoff-preflight.sh" \
-    "bash" 8 "handoff step-0 reader preflight" \
+    "bash" 15 "handoff step-0 reader preflight" \
     "-- handoff step-0 reader preflight (delegated suite) --"
 
 add_suite "test-update-tools-squad.sh" \
