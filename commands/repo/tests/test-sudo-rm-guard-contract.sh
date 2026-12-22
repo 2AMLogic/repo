@@ -31,19 +31,29 @@
 #   4  a fully-resolved literal $DROPIN does not escape either (it just changes
 #      which rule fires)
 #   5  the per-call-site consequences and the operator remedy (a LITERAL path)
-#   6  behaviour: the four rm shapes read out of sudo.md's own fences, the
-#      literal out-of-repo target, both multi-line if-blocks as they really
-#      appear, the write/rm asymmetry at zero managed worktrees, and the
-#      rmScope=off opt-out
+#   6  behaviour: the five rm shapes read out of sudo.md's own fences, the
+#      literal out-of-repo target, the multi-line blocks as they really appear,
+#      the write/rm asymmetry at zero managed worktrees, and the rmScope=off
+#      opt-out (repo#1465 grew the count from four to five: a legacy file is
+#      retired after its replacement is verified)
 #   7  behaviour (repo#252): the note's "stays installed" claim about a denied
-#      post-install rollback, exercised instead of reasoned — sudo.md's real
-#      rollback block is driven through the real hook AND through a gate that
-#      models Claude Code's handling of the verdict, against a stand-in
-#      drop-in: denied it survives, and (the control that makes that
-#      non-vacuous) the identical block with rmScope=off deletes it. Plus the
-#      two consequences that only show up once it is run — the deny blocks the
-#      whole call, so the block's own `exit 1` never fires, and stranding
-#      requires the `cp` to have landed in an earlier, separate call.
+#      rollback, exercised instead of reasoned — sudo.md's real `rollback`
+#      function is driven through the real hook AND through a gate that models
+#      Claude Code's handling of the verdict, against a stand-in drop-in:
+#      denied, the unverified grant survives; (the control that makes that
+#      non-vacuous) the identical function with rmScope=off removes it, and
+#      restores replaced content when there is any. Plus the two consequences
+#      that only show up once it is run — the deny blocks the whole call, so
+#      the function's own messages never appear, and stranding requires the
+#      copy to have landed in an earlier, separate call.
+#   8  the whole write flow AS THE DOC SAYS TO SEND IT (helpers fence + step 6
+#      fence in ONE call) is denied before anything is written, with zero
+#      managed worktrees and with one present alike; so is --remove's
+#      deletion call.
+#   9  every rm call sits where the rm-scope guard looks — at the start of its
+#      own line, outside a `case` body. The guard does not scan case branches
+#      or the head of an `if`/`while`, so an rm written there would slip past
+#      the very guard this note promises (observed on the guard, section 9).
 #
 # REFLOW-PROOFING: every prose assertion runs against a FLATTENED copy of the
 # note — blockquote markers stripped, lines folded to one, whitespace squeezed.
@@ -69,26 +79,28 @@
 #
 # Verified by fault injection in BOTH directions before landing (repo#246's
 # rule: a check must be proven to fail, not trusted because it passes). Each row
-# was applied to a scratch copy of commands/ + hooks/, run, then reverted:
+# was applied to a scratch copy of commands/ + hooks/, run, then reverted —
+# most recently for repo#1465, which rewrote the fences the behaviour sections
+# drive and grew the rm count from four to five:
 #
 #   doc side   flip the WRAPPED "defaults to `repo`" claim to `off`      1 fail
-#   doc side   delete the whole step 5 guard note blockquote            33 fails
-#   doc side   rewrite the uninstall remedy to the `"$DROPIN"` form      1 fail
-#   doc side   add a fifth `rm` to a fence ("all four" claim)            2 fails
+#   doc side   delete the whole step 6 guard note blockquote          37 fails
+#   doc side   rewrite the uninstall remedy to the `"$DROPIN"` form     1 fail
+#   doc side   add a sixth `rm` to a fence ("all five" claim)           2 fails
+#   doc side   move one rm into a `case` body (section 9)               1 fail
+#   doc side   move one rm behind an `if` keyword (section 9)           3 fails
 #   doc side   drop the `rm-scope-outside-repo` tag name from the note   1 fail
-#   doc side   soften the rollback bullet back to "the deny blocks only
-#              the `rm` itself" (repo#252)                               1 fail
-#   doc side   upgrade the unreproduced trigger to "a known hazard",
-#              i.e. drop the reasoned-vs-observed marker (repo#252)      1 fail
-#   guard side rm_scope_repo_enabled() forced false (guard narrowed)    16 fails
-#   guard side rename the rm-scope-unresolved-var tag in the guard       9 fails
+#   doc side   move `rollback()` into a fence of its own                5 fails
+#   doc side   soften "Send the whole fence as ONE Bash call"           1 fail
+#   guard side rm_scope_repo_enabled() forced false (guard narrowed)    25 fails
+#   guard side rename the rm-scope-unresolved-var tag in the guard      13 fails
 #   control    re-wrap the WHOLE note to 95 cols (pure reflow)           0 fails
 #
-# (The counts for the first five rows predate section 8 and were re-derived for
-# the three rows section 8 moved; the control was re-run too. Wrapping for that
-# control must break on WORD boundaries only — a wrapper that also breaks on
-# hyphens splits `guard-destructive.sh` mid-token and legitimately goes red,
-# which is the documented tolerance boundary, not a flattener bug.)
+# (The counts are for the repo#1465 shape of the fences and the note; the
+# control was re-run too. Wrapping for that control must break on WORD
+# boundaries only — a wrapper that also breaks on hyphens splits
+# `guard-destructive.sh` mid-token and legitimately goes red, which is the
+# documented tolerance boundary, not a flattener bug.)
 #
 # The "pure reflow" row is the point of the flattening: it must NOT go red.
 # The "uninstall remedy" row is why both remedy sites are asserted separately —
@@ -184,6 +196,20 @@ flatten() {
         | tr -s '[:space:]' ' '
 }
 
+# fence <regex on the fence's first line> -> that bash fence of sudo.md, as
+# written (indented fences included). The behaviour sections drive the doc's
+# real text, never a copy.
+fence() {
+    awk -v first="$1" '
+        /^[[:space:]]*```bash[[:space:]]*$/ { inf = 1; buf = ""; next }
+        /^[[:space:]]*```[[:space:]]*$/ { if (inf) { if (buf ~ first) { print buf; exit }; inf = 0 }; next }
+        inf { buf = buf $0 "\n" }
+    ' "$SUDO_MD"
+}
+F_HELPERS="$(fence '^ *# repo-sudo helpers ')"
+F_INSTALL="$(fence '^ *# repo-sudo install ')"
+F_REMOVE="$(fence '^ *# repo-sudo remove [(]2/2[)] ')"
+
 # guard_run <cwd> <command> [ENV=VAL ...]
 # Drives the REAL hook with a Claude Code PreToolUse payload and sets:
 #   GUARD_DECISION  deny|ask|allow   (no output at all == allow)
@@ -244,33 +270,41 @@ echo "1. The guard note blocks exist and flatten correctly"
 # assertions must go RED — never vacuously pass against an empty haystack, which
 # is exactly the "deleted note, green suite" failure this file exists for.
 
-# Step 5's consolidated guard note: the blockquote opening with "Guard note —
+# Step 6's consolidated guard note: the blockquote opening with "Guard note —
 # these two writes", up to the first line that leaves the blockquote.
 NOTE_RAW="$(awk '
     /^>[[:space:]]*\*\*Guard note — these two writes/ { f = 1 }
     f { if ($0 !~ /^>/) exit; print }
 ' "$SUDO_MD")"
-# Step 3's short pointer note.
-STEP3_RAW="$(awk '
+# Step 4's short pointer note.
+STEP4_RAW="$(awk '
     /^>[[:space:]]*\*\*Guard note\*\*:/ { f = 1 }
     f { if ($0 !~ /^>/) exit; print }
 ' "$SUDO_MD")"
 
 NOTE="$(flatten "$NOTE_RAW")"
-STEP3="$(flatten "$STEP3_RAW")"
+STEP4="$(flatten "$STEP4_RAW")"
 
 if [[ -n "$NOTE_RAW" ]]; then
-    ok "step 5 carries a consolidated guard note blockquote"
+    ok "step 6 carries a consolidated guard note blockquote"
 else
-    no "step 5 carries a consolidated guard note blockquote" \
+    no "step 6 carries a consolidated guard note blockquote" \
         "no '> **Guard note — these two writes' blockquote in $SUDO_MD"
 fi
-if [[ -n "$STEP3_RAW" ]]; then
-    ok "step 3 (--remove) carries its own guard note blockquote"
+if [[ -n "$STEP4_RAW" ]]; then
+    ok "step 4 (--remove) carries its own guard note blockquote"
 else
-    no "step 3 (--remove) carries its own guard note blockquote" \
+    no "step 4 (--remove) carries its own guard note blockquote" \
         "no '> **Guard note**:' blockquote in $SUDO_MD"
 fi
+for name in F_HELPERS F_INSTALL F_REMOVE; do
+    eval "text=\${$name}"
+    if [[ -n "$text" ]]; then
+        ok "$name is extracted from sudo.md"
+    else
+        no "$name is extracted from sudo.md" "no bash fence with its tag comment"
+    fi
+done
 
 # Self-check on the flattener itself: this needle spans a hard line break in the
 # source AND crosses a blockquote marker, so it can only match after flattening.
@@ -347,7 +381,7 @@ echo "4. A resolved literal \$DROPIN does not escape — it changes which rule f
 # next reader re-derives the wrong conclusion.
 
 assert_contains "note gives the resolved literal path" \
-    "$NOTE" '`/etc/sudoers.d/<user>-nopasswd`'
+    "$NOTE" '`/etc/sudoers.d/repo-sudo-<hex-login>`'
 assert_contains "note states the resolved path is outside the repo under any resolution" \
     "$NOTE" 'outside the repo under *any* resolution and would still be denied'
 assert_contains "note states resolution only changes which rule fires" \
@@ -373,32 +407,34 @@ assert_contains "note flags the rollback as the serious case" \
 assert_contains "note characterises the \$TMP cleanup denials as low-stakes" \
     "$NOTE" 'low-stakes'
 # BOTH remedy sites are asserted separately, on purpose: a single "does the
-# literal path appear anywhere" check stays green when one of the two remedies
+# literal path appear anywhere" check stayed green when one of the two remedies
 # is rewritten to `sudo rm -f "$DROPIN"` (verified by fault injection — that is
 # exactly what happened on the first attempt).
 assert_contains "uninstall remedy uses a literal path, not \$DROPIN" \
-    "$NOTE" 'run `sudo rm -f /etc/sudoers.d/<user>-nopasswd`, then `sudo visudo -c` to confirm the removal'
+    "$NOTE" 'run `sudo rm -f /etc/sudoers.d/repo-sudo-<hex-login>`, then `sudo visudo -c` to confirm the removal'
 assert_contains "rollback remedy uses a literal path, not \$DROPIN" \
-    "$NOTE" 'then `sudo rm -f /etc/sudoers.d/<user>-nopasswd` by hand to remove the stranded file'
+    "$NOTE" 'then `sudo rm -f /etc/sudoers.d/repo-sudo-<hex-login>` by hand to remove the stranded file'
 assert_contains "note forbids disabling the guards to push the delete through" \
     "$NOTE" 'disabling `guards.worktreeIsolation` / `guards.rmScope`'
 assert_contains "note forbids hardcoding a predictable temp path" \
     "$NOTE" 'Do not "fix" the write side by hardcoding a predictable temp path'
+assert_contains "note says the read-only fences are denied in a managed checkout too" \
+    "$NOTE" 'even the read-only fences are denied'
 
-# Step 3's note must both state the denial and point at step 5 — a bare "see
+# Step 4's note must both state the denial and point at step 6 — a bare "see
 # below" (or a broken anchor) is how the consolidated note gets orphaned.
-assert_contains "step 3 note states the denial under default guards.rmScope=repo" \
-    "$STEP3" 'default `guards.rmScope=repo`'
-assert_contains "step 3 note cross-references step 5's consolidated note" \
-    "$STEP3" '(#5-confirm-then-write--validate--roll-back)'
+assert_contains "step 4 note states the denial under default guards.rmScope=repo" \
+    "$STEP4" 'default `guards.rmScope=repo`'
+assert_contains "step 4 note cross-references step 6's consolidated note" \
+    "$STEP4" '(#6-confirm-then-write--validate--verify--roll-back)'
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "6. Behaviour: the four rm calls read out of sudo.md's own fences"
+echo "6. Behaviour: the five rm calls read out of sudo.md's own fences"
 # ---------------------------------------------------------------------------
 # Read the rm invocations from the document rather than restating them, so
-# adding a fifth rm (or rewording one) is caught instead of silently uncovered.
-# The count is itself the check on the note's "all four `rm` calls" claim.
+# adding a sixth rm (or rewording one) is caught instead of silently uncovered.
+# The count is itself the check on the note's "all five `rm` calls" claim.
 
 FENCES="$(awk '
     /^[[:space:]]*```bash[[:space:]]*$/ { f = 1; next }
@@ -411,8 +447,8 @@ while IFS= read -r _line; do
     [[ -n "$_line" ]] && RM_LINES+=("$_line")
 done < <(printf '%s\n' "$FENCES" | sed -e 's/^[[:space:]]*//' | grep -E '^(sudo[[:space:]]+)?rm[[:space:]]')
 
-assert_eq "sudo.md's bash fences contain exactly 4 rm calls (the note's claim)" \
-    "4" "${#RM_LINES[@]}"
+assert_eq "sudo.md's bash fences contain exactly 5 rm calls (the note's claim)" \
+    "5" "${#RM_LINES[@]}"
 
 if [[ ${#RM_LINES[@]} -eq 0 ]]; then
     no "each documented rm call is denied by the real guard" \
@@ -424,6 +460,22 @@ else
     done
 fi
 
+# The note does not just count the rm calls, it names each target. The five it
+# names must be the five the fences hold — a target renamed in a fence without
+# the note following is the drift this suite exists for.
+rm_shape() {   # <rm line> -> "<sudo >\"$VAR\"": the part the note spells out
+    printf '%s\n' "$1" | sed -E 's/^(sudo[[:space:]]+)?rm[[:space:]]+-f[[:space:]]+("\$[A-Za-z_]+").*/\1\2/'
+}
+FENCE_TARGETS="$(for _rm in "${RM_LINES[@]}"; do rm_shape "$_rm"; done | sort)"
+NOTE_PARA="${NOTE#*All five \`rm\` calls in this file}"
+NOTE_PARA="${NOTE_PARA%%A separate guard*}"
+NOTE_TARGETS="$(printf '%s\n' "$NOTE_PARA" \
+    | grep -oE '`(sudo rm -f|rm -f) "\$[A-Za-z_]+"`' \
+    | sed -E 's/^`(sudo )?rm -f ("\$[A-Za-z_]+")`$/\1\2/' | sort)"
+assert_eq "the five rm targets the note names are the five the fences hold" \
+    "$FENCE_TARGETS" "$NOTE_TARGETS"
+assert_contains "note claims all five rm calls are denied" "$NOTE" 'all five `rm` calls in this file'
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "7. Behaviour: literal target, multi-line forms, asymmetry, opt-out"
@@ -432,30 +484,32 @@ echo "7. Behaviour: literal target, multi-line forms, asymmetry, opt-out"
 # 7a. The fully-resolved literal target the note says would "still be denied,
 # just by the ordinary out-of-repo rule". Asserting the TAG is what proves the
 # note's claim about WHICH rule fires, not merely that something denied.
-assert_deny_tag "literal /etc/sudoers.d/<user>-nopasswd denies (rm-scope-outside-repo)" \
+assert_deny_tag "literal /etc/sudoers.d/repo-sudo-<hex> denies (rm-scope-outside-repo)" \
+    "rm-scope-outside-repo" "$REPO_ROOT" 'sudo rm -f /etc/sudoers.d/repo-sudo-616c696365'
+assert_deny_tag "literal legacy /etc/sudoers.d/<user>-nopasswd denies (rm-scope-outside-repo)" \
     "rm-scope-outside-repo" "$REPO_ROOT" 'sudo rm -f /etc/sudoers.d/alice-nopasswd'
 
-# 7b. The rollback as it REALLY appears — a multi-line if-block, not the bare
-# one-liner. Same-command resolution does not rescue it: the surrounding
-# `sudo visudo -c` does not make $DROPIN resolvable. test-guard-destructive.sh's
-# repo#248 pair covers the one-line shapes only, so this is the form that would
-# be missed if the guard's multi-line segmentation regressed.
-ROLLBACK_BLOCK="$(awk '
-    /^if ! sudo visudo -c; then$/ { f = 1 }
-    f { print; if ($0 ~ /^fi$/) exit }
-' "$SUDO_MD")"
-if [[ -n "$ROLLBACK_BLOCK" ]]; then
-    assert_deny_tag "multi-line post-install rollback block denies (rm-scope-unresolved-var)" \
-        "rm-scope-unresolved-var" "$REPO_ROOT" "$ROLLBACK_BLOCK"
+# 7b. The blocks as they REALLY appear — multi-line, not bare one-liners.
+# Same-command resolution does not rescue them: the surrounding commands do
+# not make $DROPIN or $TMP resolvable. test-guard-destructive.sh's repo#248
+# pair covers the one-line shapes only, so these are the forms that would be
+# missed if the guard's multi-line segmentation regressed.
+ROLLBACK_FN="$(printf '%s\n' "$F_INSTALL" | awk '
+    /^rollback\(\) \{/ { f = 1 }
+    f { print; if ($0 ~ /^\}/) exit }
+')"
+if [[ -n "$ROLLBACK_FN" ]]; then
+    assert_deny_tag "the rollback function's definition denies (rm-scope-unresolved-var)" \
+        "rm-scope-unresolved-var" "$REPO_ROOT" "$ROLLBACK_FN"
 else
-    no "multi-line post-install rollback block denies (rm-scope-unresolved-var)" \
-        "could not extract the 'if ! sudo visudo -c; then ... fi' block from $SUDO_MD"
+    no "the rollback function's definition denies (rm-scope-unresolved-var)" \
+        "could not extract the 'rollback() { ... }' definition from the step 6 fence"
 fi
 
-VALIDATE_BLOCK="$(awk '
-    /^if ! sudo visudo -cf "\$TMP"; then$/ { f = 1 }
-    f { print; if ($0 ~ /^fi$/) exit }
-' "$SUDO_MD")"
+VALIDATE_BLOCK="$(printf '%s\n' "$F_INSTALL" | awk '
+    /^[[:space:]]*if ! sudo visudo -cf "\$TMP"; then$/ { f = 1 }
+    f { print; if ($0 ~ /^[[:space:]]*fi$/) exit }
+')"
 if [[ -n "$VALIDATE_BLOCK" ]]; then
     assert_deny_tag "multi-line validation-failure cleanup block denies (rm-scope-unresolved-var)" \
         "rm-scope-unresolved-var" "$REPO_ROOT" "$VALIDATE_BLOCK"
@@ -475,8 +529,12 @@ assert_decision "zero managed worktrees: sudo cp \"\$TMP\" \"\$DROPIN\" runs (wr
     "allow" "$NOWT_REPO" 'sudo cp "$TMP" "$DROPIN"'
 assert_decision "zero managed worktrees: { ... } > \"\$TMP\" runs (write fails open)" \
     "allow" "$NOWT_REPO" '{ echo "# header"; } > "$TMP"'
+assert_decision "zero managed worktrees: sudo tee \"\$DROPIN\" > /dev/null runs (write fails open)" \
+    "allow" "$NOWT_REPO" 'printf "%s\n" "$PREV" | sudo tee "$DROPIN" >/dev/null'
 assert_decision "zero managed worktrees: sudo rm -f \"\$DROPIN\" STILL denied (config-only trigger)" \
     "deny" "$NOWT_REPO" 'sudo rm -f "$DROPIN"'
+assert_decision "zero managed worktrees: sudo rm -f \"\$LEGACY_DROPIN\" STILL denied (config-only trigger)" \
+    "deny" "$NOWT_REPO" 'sudo rm -f "$LEGACY_DROPIN"'
 assert_decision "zero managed worktrees: rm -f \"\$TMP\" STILL denied (config-only trigger)" \
     "deny" "$NOWT_REPO" 'rm -f "$TMP"'
 
@@ -492,6 +550,10 @@ assert_decision "managed worktree present: sudo cp \"\$TMP\" \"\$DROPIN\" denied
     "deny" "$WT_REPO" 'sudo cp "$TMP" "$DROPIN"'
 assert_decision "managed worktree present: { ... } > \"\$TMP\" denied (write fails closed)" \
     "deny" "$WT_REPO" '{ echo "# header"; } > "$TMP"'
+assert_decision "managed worktree present: the doc's own candidate write > \"\$TMP\" denied (write fails closed)" \
+    "deny" "$WT_REPO" 'repo_sudo_body canonical "$SCOPE" > "$TMP"'
+assert_decision "managed worktree present: rollback's sudo tee \"\$DROPIN\" denied (write fails closed)" \
+    "deny" "$WT_REPO" 'printf "%s\n" "$PREV" | sudo tee "$DROPIN" >/dev/null'
 
 # 7d. The documented opt-out, via BOTH surfaces the note names. rmScope=off must
 # restore permissive behaviour byte-for-byte — the note tells operators this
@@ -504,7 +566,7 @@ printf '{"guards":{"rmScope":"off"}}\n' > "$OFF_REPO/.claude/skills/repo/config.
 assert_decision "guards.rmScope=off (config): sudo rm -f \"\$DROPIN\" allowed" \
     "allow" "$OFF_REPO" 'sudo rm -f "$DROPIN"'
 assert_decision "guards.rmScope=off (config): literal /etc/sudoers.d target allowed" \
-    "allow" "$OFF_REPO" 'sudo rm -f /etc/sudoers.d/alice-nopasswd'
+    "allow" "$OFF_REPO" 'sudo rm -f /etc/sudoers.d/repo-sudo-616c696365'
 assert_decision "REPO_RM_SCOPE=off (env): sudo rm -f \"\$DROPIN\" allowed" \
     "allow" "$NOWT_REPO" 'sudo rm -f "$DROPIN"' REPO_RM_SCOPE=off
 assert_decision "LOOM_RM_SCOPE=off (legacy env): rm -f \"\$TMP\" allowed" \
@@ -515,36 +577,50 @@ echo ""
 echo "8. Behaviour: a denied rollback really does strand the drop-in (repo#252)"
 # ---------------------------------------------------------------------------
 # The note's most consequential claim — "the drop-in stays installed" when the
-# post-install rollback `sudo rm -f "$DROPIN"` is denied — was reasoned from how
-# sudoers.d and the guard work and never exercised (repo#252). It is the one
-# claim an operator ACTS on, since it tells them a live root grant is sitting in
-# /etc/sudoers.d/ and must be removed by hand, so "nobody has run this" is the
-# wrong state for it to be in.
+# rollback is denied — was reasoned from how sudoers.d and the guard work and
+# never exercised (repo#252). It is the one claim an operator ACTS on, since it
+# tells them a live root grant is sitting in /etc/sudoers.d/ and must be removed
+# by hand, so "nobody has run this" is the wrong state for it to be in.
 #
 # WHAT IS REPRODUCED HERE, AND WHAT IS NOT. The note's claim is conditional:
-# *given* that the post-install `sudo visudo -c` fails, a denied rollback leaves
-# the drop-in installed. This section reproduces the consequent end to end and
-# takes the antecedent as given (a shimmed `visudo` that exits non-zero). It
-# deliberately does NOT try to produce a real `visudo -cf`-passes /
-# `visudo -c`-fails divergence: that means installing a real drop-in and
-# breaking a real sudoers chain, i.e. risking `sudo` on the host — the exact
-# hazard repo#252 says not to trigger. Nothing here reads, writes, or removes
-# anything under /etc; the `sudo` shim below refuses outright if it is ever
-# handed a real system path, so that constraint is enforced, not just intended.
+# *given* that a post-write check fails, a denied rollback leaves the new
+# drop-in installed. This section reproduces the consequent end to end and
+# takes the antecedent as given (a shimmed `visudo -c` that exits non-zero,
+# which is what `repo_sudo_chain` is looking at when it reports anything but
+# `included`). It deliberately does NOT try to produce the real divergence on
+# a host: that means installing a real drop-in, i.e. risking `sudo` on the
+# machine — the exact hazard repo#252 says not to trigger. (That the
+# antecedent is real is shown elsewhere, against captured visudo output:
+# commands/repo/tests/test-sudo-policy-verification.sh drives this same
+# rollback through a chain that does not list the file, and through a policy
+# listing in which a later rule takes the grant back.) Nothing here reads,
+# writes, or removes anything under /etc; the `sudo` shim below refuses
+# outright if it is handed a real system path, so that constraint is
+# enforced, not just intended.
 #
 # HOW IT IS EXERCISED. `gate_run` models what Claude Code actually does with the
 # hook's verdict: on `deny` the tool call is blocked and the command NEVER runs;
-# otherwise it runs. Both cases drive the SAME command string — sudo.md's real
-# rollback block, extracted above byte-for-byte, with `DROPIN` bound to a
-# stand-in file — against the SAME freshly-installed stand-in. The only variable
-# is the guard's verdict:
+# otherwise it runs. Every case drives the SAME text — sudo.md's real
+# `rollback` function, extracted above byte-for-byte, followed by its caller's
+# `exit 1` — against the SAME freshly-installed stand-in, with the state the
+# fence would hold at that point supplied through the execution environment.
+# The only variable is the guard's verdict:
 #
-#   default `guards.rmScope=repo`  -> deny  -> block never runs -> file SURVIVES
-#   `REPO_RM_SCOPE=off` (opt-out)  -> allow -> block runs       -> file DELETED
+#   default `guards.rmScope=repo`  -> deny  -> nothing runs -> file SURVIVES
+#   `REPO_RM_SCOPE=off` (opt-out)  -> allow -> it runs      -> fresh: DELETED
+#                                                             replaced: OLD CONTENT BACK
 #
-# The second case is what makes the first non-vacuous: the identical block does
-# remove the file when it is allowed to run, so "the file is still there" in the
-# first case is caused by the denial and by nothing else.
+# The second case is what makes the first non-vacuous: the identical text does
+# remove the file when it is allowed to run, so "the file is still there" in
+# the first case is caused by the denial and by nothing else.
+#
+# WHY BOTH CASES RUN IN THE ZERO-WORKTREE REPO. The rollback also *writes* — a
+# scope change that failed is put back with `sudo tee` — so at a cwd with a
+# managed worktree the write guard would deny the control call too, and the
+# control would prove nothing. With zero managed worktrees the write guard
+# fails open (section 7c) and `REPO_RM_SCOPE=off` switches the rm rule off:
+# the guard's verdict is then the only difference between the two runs, and in
+# the default posture the denial is unambiguously the rm rule's.
 SHIM_BIN="$SCRATCH/shims"
 mkdir -p "$SHIM_BIN"
 cat > "$SHIM_BIN/sudo" <<'SHIM'
@@ -560,27 +636,36 @@ for _a in "$@"; do
             ;;
     esac
 done
+# root can overwrite a 0440 file; this shim cannot, so lend the stand-in's
+# owner write permission first
+if [ "${1:-}" = tee ] && [ -e "${2:-}" ] && [ ! -w "${2:-}" ]; then
+    chmod u+w "$2"
+fi
 exec "$@"
 SHIM
 cat > "$SHIM_BIN/visudo" <<'SHIM'
 #!/usr/bin/env bash
-# Test shim: stands in for the post-install full-chain check FAILING, which is
+# Test shim: stands in for the post-write full-chain check FAILING, which is
 # the precondition of the rollback under test. Reads and writes nothing.
 echo "visudo: simulated full-chain failure (test shim)" >&2
 exit 1
 SHIM
 chmod +x "$SHIM_BIN/sudo" "$SHIM_BIN/visudo"
 
-DROPIN_STANDIN="$SCRATCH/fake-sudoers.d/alice-nopasswd"
+DROPIN_STANDIN="$SCRATCH/fake-sudoers.d/repo-sudo-616c696365"
 mkdir -p "$(dirname "$DROPIN_STANDIN")"
-STANDIN_CONTENT='# Installed by /repo:sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md
+NEW_CONTENT='# Installed by /repo:sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md
+# repo-sudo-owner: 616c696365
 alice ALL=(ALL) NOPASSWD: ALL'
+OLD_CONTENT='# Installed by /repo:sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md
+# repo-sudo-owner: 616c696365
+alice ALL=(ALL) NOPASSWD: /usr/bin/pkill'
 install_standin() {
     # rm first: the stand-in is left at 0440 like a real drop-in, so a second
     # `>` redirect onto a surviving file would fail with "Permission denied"
     # and quietly reuse the previous run's file.
     rm -f "$DROPIN_STANDIN"
-    printf '%s\n' "$STANDIN_CONTENT" > "$DROPIN_STANDIN"
+    printf '%s\n' "$NEW_CONTENT" > "$DROPIN_STANDIN"
     chmod 440 "$DROPIN_STANDIN"
 }
 
@@ -613,7 +698,7 @@ gate_run() {
     GATE_STATUS=$?
 }
 
-# The real rollback block, byte-for-byte, with DROPIN supplied by the
+# The real rollback, byte-for-byte, with the fence's state supplied by the
 # EXECUTION environment (GATE_EXEC_ENV), not bound in the command text.
 #
 # Why not bind it in the same command string (the earlier form of this case):
@@ -625,24 +710,28 @@ gate_run() {
 # allowed; the binding would test the stand-in's location, not the rollback.
 # The note's real situation is the rollback running in a call that does NOT
 # bind DROPIN in its own text (sudo.md's binding is
-# `DROPIN="/etc/sudoers.d/${USER_NAME}-nopasswd"`, which is not a literal and
-# is never resolved; and the real /etc path is outside the repo under any
-# resolution — both pinned below in 8e). Supplying DROPIN through the
+# `DROPIN="${REPO_SUDO_DIR}/repo-sudo-${LOGIN_HEX}"`, which is not a literal
+# and is never resolved; and the real /etc path is outside the repo under any
+# resolution — both pinned below in 8e). Supplying the state through the
 # execution environment reproduces exactly that: the guard classifies the
-# unchanged block, and the executed `rm` can only ever name this stand-in.
-ROLLBACK_VS_STANDIN="$ROLLBACK_BLOCK"
-GATE_EXEC_ENV=("DROPIN=$DROPIN_STANDIN")
-
-if [[ -z "$ROLLBACK_BLOCK" ]]; then
+# unchanged text, and the executed `rm` can only ever name this stand-in.
+if [[ -z "$ROLLBACK_FN" ]]; then
     no "denied rollback strands the stand-in drop-in" \
-        "ROLLBACK_BLOCK is empty — could not extract the rollback block from $SUDO_MD to drive this case"
+        "could not extract the rollback function from $SUDO_MD to drive this case"
     no "allowed rollback (rmScope=off control) removes the stand-in drop-in" \
-        "ROLLBACK_BLOCK is empty — control case cannot run either"
+        "the control case cannot run either"
+    no "allowed rollback restores replaced content" "the control case cannot run either"
 else
-    # 8a. Default posture: the guard denies, so the block never runs and the
-    # drop-in is still installed afterwards. This IS the note's claim.
+    ROLLBACK_CALL="${ROLLBACK_FN}
+rollback \"verification failed\"
+exit 1"
+    GATE_EXEC_ENV=("DROPIN=$DROPIN_STANDIN" "LEGACY_DROPIN=$SCRATCH/fake-sudoers.d/none"
+        "WROTE=yes" "PREV=" "LEG_PREV=")
+
+    # 8a. Default posture, fresh install: the guard denies, so nothing runs and
+    # the drop-in is still installed afterwards. This IS the note's claim.
     install_standin
-    gate_run "$REPO_ROOT" "$ROLLBACK_VS_STANDIN"
+    gate_run "$NOWT_REPO" "$ROLLBACK_CALL"
     assert_eq "denied rollback: guard verdict is deny" "deny" "$GUARD_DECISION"
     case "$GUARD_TAG" in
         rm-scope-unresolved-var | rm-scope-outside-repo)
@@ -651,118 +740,171 @@ else
             no "denied rollback: denial comes from an rm-scope rule" \
                 "got tag [${GUARD_TAG:-<none>}], want rm-scope-unresolved-var or rm-scope-outside-repo" ;;
     esac
-    assert_eq "denied rollback: the block never executes" "0" "$GATE_EXECUTED"
+    assert_eq "denied rollback: nothing of the call executes" "0" "$GATE_EXECUTED"
     if [[ -f "$DROPIN_STANDIN" ]]; then
         ok "denied rollback: the drop-in stays installed (file still present)"
         assert_eq "denied rollback: the stranded drop-in is byte-for-byte unchanged" \
-            "$STANDIN_CONTENT" "$(cat "$DROPIN_STANDIN")"
+            "$NEW_CONTENT" "$(cat "$DROPIN_STANDIN")"
     else
         no "denied rollback: the drop-in stays installed (file still present)" \
             "stand-in is GONE after a denied call — the note's 'stays installed' claim would be wrong"
         no "denied rollback: the stranded drop-in is byte-for-byte unchanged" \
             "stand-in is GONE, nothing to compare"
     fi
-    # The note used to add "even though the command reports failure and exits
-    # non-zero". Exercising it shows that is not what the operator sees: the
-    # deny blocks the WHOLE call, so the re-check, the rm, the echo and the
-    # `exit 1` all never happen. The step's own failure message is absent.
-    if [[ "$GATE_OUTPUT" == *"post-install validation failed"* ]]; then
-        no "denied rollback: the block's own failure message never appears" \
-            "got output [$GATE_OUTPUT] — a blocked call should produce none of the block's output"
+    # The deny blocks the WHOLE call, so the re-check, the rm, the function's
+    # messages and the caller's `exit 1` all never happen.
+    if [[ "$GATE_OUTPUT" == *"verification failed"* || "$GATE_OUTPUT" == *"ROLLBACK"* ]]; then
+        no "denied rollback: the function's own messages never appear" \
+            "got output [$GATE_OUTPUT] — a blocked call should produce none of its output"
     else
-        ok "denied rollback: the block's own failure message never appears"
+        ok "denied rollback: the function's own messages never appear"
     fi
 
-    # 8b. Control — same block, same file, guard opted out. If this does not go
-    # green, 8a proves nothing: it would mean the block cannot delete the file
-    # under any verdict.
+    # 8b. Control — same text, same file, guard opted out. If this does not go
+    # green, 8a proves nothing: it would mean the rollback cannot delete the
+    # file under any verdict.
     install_standin
-    gate_run "$REPO_ROOT" "$ROLLBACK_VS_STANDIN" REPO_RM_SCOPE=off
+    gate_run "$NOWT_REPO" "$ROLLBACK_CALL" REPO_RM_SCOPE=off
     assert_eq "rmScope=off control: guard verdict is allow" "allow" "$GUARD_DECISION"
-    assert_eq "rmScope=off control: the block executes" "1" "$GATE_EXECUTED"
+    assert_eq "rmScope=off control: the rollback executes" "1" "$GATE_EXECUTED"
     if [[ -f "$DROPIN_STANDIN" ]]; then
-        no "rmScope=off control: the same block DOES delete the drop-in" \
+        no "rmScope=off control: the same rollback DOES delete the drop-in" \
             "stand-in survived an ALLOWED run — the deny in 8a is not what saved it, and 8a is vacuous"
     else
-        ok "rmScope=off control: the same block DOES delete the drop-in"
+        ok "rmScope=off control: the same rollback DOES delete the drop-in"
     fi
-    assert_eq "rmScope=off control: the block exits non-zero as documented" "1" "$GATE_STATUS"
-    assert_contains "rmScope=off control: the block emits its own failure message" \
-        "$GATE_OUTPUT" "post-install validation failed"
+    assert_eq "rmScope=off control: the call exits non-zero as documented" "1" "$GATE_STATUS"
+    assert_contains "rmScope=off control: the rollback emits its failure message" \
+        "$GATE_OUTPUT" "verification failed"
+
+    # 8b'. A scope change that failed verification: denied, the NEW (unverified)
+    # grant stays in place of the old one; allowed, the previous content is put
+    # back exactly.
+    install_standin
+    GATE_EXEC_ENV=("DROPIN=$DROPIN_STANDIN" "LEGACY_DROPIN=$SCRATCH/fake-sudoers.d/none"
+        "WROTE=yes" "PREV=$OLD_CONTENT" "LEG_PREV=")
+    gate_run "$NOWT_REPO" "$ROLLBACK_CALL"
+    assert_eq "denied restore: the unverified replacement stays" "deny" "$GUARD_DECISION"
+    assert_eq "…byte-for-byte as written by the failed change" "$NEW_CONTENT" "$(cat "$DROPIN_STANDIN")"
+    gate_run "$NOWT_REPO" "$ROLLBACK_CALL" REPO_RM_SCOPE=off
+    assert_eq "rmScope=off control: the previous grant is restored exactly" "$OLD_CONTENT" "$(cat "$DROPIN_STANDIN")"
+    assert_eq "…at mode 0440" "440" "$(stat -c %a "$DROPIN_STANDIN" 2>/dev/null || stat -f %Lp "$DROPIN_STANDIN")"
 fi
 
-# 8c. The stranded state needs the install to have happened in an EARLIER,
-# SEPARATE call. Run the whole step 5 fence as one Bash call and the same rm
-# rule denies that call — before the `sudo cp`, which 8a showed means it does
-# not run — so nothing is installed and there is nothing to strand. Classified
-# only, never executed: this fence's own $DROPIN resolves to a real
-# /etc/sudoers.d path, so running it is off the table.
-INSTALL_FENCE="$(awk '
-    /^```bash[[:space:]]*$/ { inf = 1; buf = ""; next }
-    /^```[[:space:]]*$/ {
-        if (inf && buf ~ /sudo cp "\$TMP" "\$DROPIN"/) { printf "%s", buf; exit }
-        inf = 0; buf = ""; next
-    }
-    inf { buf = buf $0 "\n" }
-' "$SUDO_MD")"
-if [[ -n "$INSTALL_FENCE" ]]; then
-    # cwd is the zero-managed-worktree repo on purpose: there the write guard
-    # fails open (section 7c), so the deny that lands is unambiguously the rm
-    # rule rather than write confinement — and the assertion does not change
-    # meaning depending on whether the checkout running it has worktrees.
-    assert_deny_tag "whole step 5 fence as ONE call denies before the cp (rm-scope-unresolved-var)" \
-        "rm-scope-unresolved-var" "$NOWT_REPO" "$INSTALL_FENCE"
-else
-    no "whole step 5 fence as ONE call denies before the cp (rm-scope-unresolved-var)" \
-        "could not extract the install fence (the one containing sudo cp \"\$TMP\" \"\$DROPIN\") from $SUDO_MD"
-fi
+# 8c. The stranding state needs the copy to have happened in an EARLIER,
+# SEPARATE call. That is exactly what the doc forbids: step 6 says to send the
+# helper fence and the install fence together as ONE Bash call, and the same rm
+# rule then denies that call — before the `sudo cp`, which 8a showed means it
+# does not run — so nothing is installed and there is nothing to strand. Both
+# surfaces of the asymmetry are covered: zero managed worktrees (the write
+# guard fails open, so the deny is unambiguously the rm rule) and a worktree
+# present. Classified only, never executed: the fence's own $DROPIN resolves
+# to a real /etc/sudoers.d path, so running it is off the table.
+INSTALL_CALL="$F_HELPERS
+$F_INSTALL"
+REMOVE_CALL="$F_HELPERS
+$F_REMOVE"
+assert_deny_tag "step 6 as the doc says to send it (helpers + fence, ONE call) denies before the cp at zero worktrees (rm-scope-unresolved-var)" \
+    "rm-scope-unresolved-var" "$NOWT_REPO" "$INSTALL_CALL"
+assert_deny_tag "…and with a managed worktree present" \
+    "rm-scope-unresolved-var" "$WT_REPO" "$INSTALL_CALL"
+assert_deny_tag "step 4's deletion call (helpers + fence, ONE call) denies before the rm at zero worktrees (rm-scope-unresolved-var)" \
+    "rm-scope-unresolved-var" "$NOWT_REPO" "$REMOVE_CALL"
 
 # 8e. Same-command binding boundary (repo#581). Classified only, never
 # executed. The literal resolver must not rescue the REAL rollback: sudo.md's
-# own `${USER_NAME}` binding is not a literal (stays rm-scope-unresolved-var),
+# own `${LOGIN_HEX}` binding is not a literal (stays rm-scope-unresolved-var),
 # and a literal /etc/sudoers.d binding resolves to a path that is outside the
 # repo, so the ordinary out-of-repo rule fires — section 4's "only changes
 # which rule fires, not the outcome". The in-scope stand-in binding is the one
 # shape the resolver admits, and it is pinned as such so a future change to
 # that allowance is a visible decision here rather than a silent drift in 8a.
-if [[ -n "$ROLLBACK_BLOCK" ]]; then
+if [[ -n "$ROLLBACK_FN" ]]; then
     assert_deny_tag "rollback with sudo.md's own DROPIN binding still denies (rm-scope-unresolved-var)" \
         "rm-scope-unresolved-var" "$REPO_ROOT" \
-        "DROPIN=\"/etc/sudoers.d/\${USER_NAME}-nopasswd\"
-$ROLLBACK_BLOCK"
+        "REPO_SUDO_DIR=/etc/sudoers.d
+DROPIN=\"\${REPO_SUDO_DIR}/repo-sudo-\${LOGIN_HEX}\"
+$ROLLBACK_CALL"
     assert_deny_tag "rollback with a literal /etc/sudoers.d DROPIN binding denies (rm-scope-outside-repo)" \
         "rm-scope-outside-repo" "$REPO_ROOT" \
-        "DROPIN=\"/etc/sudoers.d/alice-nopasswd\"
-$ROLLBACK_BLOCK"
+        "DROPIN=\"/etc/sudoers.d/repo-sudo-616c696365\"
+$ROLLBACK_CALL"
     assert_decision "rollback with an in-scope /tmp stand-in binding is judged like the literal (allow, #581)" \
-        "allow" "$REPO_ROOT" \
+        "allow" "$NOWT_REPO" \
         "DROPIN=\"$DROPIN_STANDIN\"
-$ROLLBACK_BLOCK"
+$ROLLBACK_CALL"
 else
-    no "same-command binding boundary for the rollback block" \
-        "ROLLBACK_BLOCK is empty — could not extract the rollback block from $SUDO_MD"
+    no "same-command binding boundary for the rollback" \
+        "could not extract the rollback function from $SUDO_MD"
 fi
 
 # 8d. The prose side of what 8a/8c just established. The note must say the deny
 # blocks the whole call (not merely the rm), must cite the suite that exercises
-# it, and must keep the "earlier, separate call" precondition — otherwise a
-# reader re-derives the old, wrong "the command reports failure and exits
-# non-zero" reading. It must ALSO keep the honesty marker on the half that is
-# still only reasoned: what makes the post-install `visudo -c` fail when the
-# candidate already passed `visudo -cf` has never been observed here, and
-# reproducing it means breaking sudo on a real machine (repo#252's constraint).
-# Losing that marker would upgrade a plausible trigger to a stated fact — the
-# exact reading-vs-exercising slip repo#245 exists to stop.
-assert_contains "note keeps the trigger marked as unreproduced" \
-    "$NOTE" '**That trigger is the unreproduced part**'
+# it, and must keep the "earlier, separate call" precondition and the ONE-call
+# instruction — otherwise a reader re-derives the old, wrong "the command
+# reports failure and exits non-zero" reading, or splits the fence and strands
+# a file. It must also stay honest about the triggers: repo#1465 reproduces
+# them against captured sudo output, so the note no longer marks them
+# "unreproduced" — it names where they are reproduced instead.
 assert_contains "note states the deny blocks the whole Bash call" \
     "$NOTE" 'the deny blocks the whole Bash call'
-assert_contains "note states the block's own exit 1 does not run either" \
-    "$NOTE" "not the block's own \`exit 1\`"
+assert_contains "note states the fence's own exit 1 does not run either" \
+    "$NOTE" "not the fence's own \`exit 1\`"
 assert_contains "note cites the suite that exercises the stranding claim" \
     "$NOTE" '`commands/repo/tests/test-sudo-rm-guard-contract.sh`'
 assert_contains "note states stranding needs an earlier, separate call" \
     "$NOTE" 'earlier, separate** call'
+assert_contains "note instructs sending the whole fence as ONE Bash call" \
+    "$NOTE" 'Send the whole fence as ONE Bash call'
+assert_contains "note names the suite that reproduces the rollback triggers" \
+    "$NOTE" '`commands/repo/tests/test-sudo-policy-verification.sh`'
+assert_not_contains "note no longer marks the trigger unreproduced" \
+    "$NOTE" 'That trigger is the unreproduced part'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "9. Every rm call sits where the rm-scope guard looks"
+# ---------------------------------------------------------------------------
+# The rm-scope guard finds an rm that STARTS ITS OWN LINE, outside a `case`
+# body — and nothing else. Driven on its own (observed while writing
+# repo#1465; filed separately against the guard):
+#
+#   sudo rm -f "$v"                      deny    line-initial
+#   true && sudo rm -f "$v"              deny    after a list separator
+#   if true; then sudo rm -f "$v"; fi    ALLOW   behind a compound keyword
+#   if ! sudo rm -f "$v"; then …         ALLOW   in an if/while/until head
+#   { sudo rm -f "$v"; }  ( … )          ALLOW   in a group or subshell
+#   case "$x" in a) sudo rm -f "$v";; esac   ALLOW   in a case branch
+#
+# An rm written in any of the ALLOW shapes would pass straight through the
+# guard this note promises — and section 6 would stay green, because it drives
+# each rm line on its own. So the shapes themselves are pinned.
+HIDDEN_RM=""
+CASE_DEPTH=0
+while IFS= read -r line; do
+    if grep -qE '^[[:space:]]*#' <<< "$line"; then
+        continue   # a comment line: `# rm -f …` in prose is not an rm call
+    fi
+    if grep -qE '(^|[^[:alnum:]_-])(sudo[[:space:]]+)?rm[[:space:]]+-f[[:space:]]' <<< "$line"; then
+        if ! grep -qE '^[[:space:]]*(sudo[[:space:]]+)?rm[[:space:]]+-f[[:space:]]' <<< "$line"; then
+            HIDDEN_RM="$HIDDEN_RM"$'\n'"does not start its line: $line"
+        elif [[ "$CASE_DEPTH" -gt 0 ]]; then
+            HIDDEN_RM="$HIDDEN_RM"$'\n'"inside a case body: $line"
+        fi
+    fi
+    # a `case` opened and closed on one line changes nothing
+    if grep -qE '^[[:space:]]*case[[:space:]]' <<< "$line" && ! grep -q 'esac' <<< "$line"; then
+        CASE_DEPTH=$((CASE_DEPTH + 1))
+    fi
+    if grep -qE '^[[:space:]]*esac' <<< "$line"; then
+        CASE_DEPTH=$((CASE_DEPTH - 1))
+    fi
+done <<< "$FENCES"
+if [[ -z "$HIDDEN_RM" ]]; then
+    ok "every rm call starts its own line, outside any case body (where the rm-scope guard sees it)"
+else
+    no "every rm call starts its own line, outside any case body (where the rm-scope guard sees it)" "$HIDDEN_RM"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

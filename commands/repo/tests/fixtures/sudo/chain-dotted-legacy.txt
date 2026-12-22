@@ -1,0 +1,4 @@
+/etc/sudoers: parsed OK
+/etc/sudoers.d/README: parsed OK
+/etc/sudoers.d/alice-nopasswd: parsed OK
+/etc/sudoers.d/repo-sudo-66697273742e6c617374: parsed OK

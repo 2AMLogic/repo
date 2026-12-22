@@ -1,0 +1,54 @@
+Captured by commands/repo/tests/fixtures/sudo/capture.sh
+date: 2026-12-22T05:10:43Z
+os: Debian GNU/Linux 13 (trixie)
+sudo: Sudo version 1.9.16p2
+kernel: Linux 7.0.0-1018-aws x86_64
+layout: /etc/sudoers ends with '@includedir /etc/sudoers.d'
+== 1/2. the reporter's checks: dotted legacy vs canonical name ==
+PASS  visudo -c exits 0 with a dotted drop-in present
+PASS  visudo -c lists the dot-free legacy file
+PASS  visudo -c does NOT list the dotted file
+PASS  visudo -c lists the canonical repo-sudo-<hex> file
+PASS  visudo -cf on the ignored dotted file alone says parsed OK
+PASS  cvtsudoers (dotted only) carries alice's rule
+PASS  cvtsudoers (dotted only) drops first.last's ignored rule
+PASS  cvtsudoers carries first.last's rule once the canonical file exists
+PASS  visudo -c still exits 0 when the ignored dotted file is garbage
+PASS  visudo -c exits 1 on a syntax error in a file it reads
+PASS  visudo -c fails a 0644 managed file (bad permissions)
+PASS  0644 managed file: visudo names the problem
+PASS  visudo -c fails a user-owned managed file (wrong owner)
+PASS  user-owned managed file: visudo names the problem
+PASS  non-root-owned include dir: visudo -c exits 0
+PASS  non-root-owned include dir: no drop-in is listed
+PASS  a clean chain without the managed file exits 0
+PASS  a clean chain without the managed file does not list it
+PASS  an include named /private/etc/... is reported under that path
+== 2/2. policy listings with cold credentials ==
+PASS  ALL grant lists as (ALL) NOPASSWD: ALL
+PASS  listing carries the 'User ... may run the following commands' header
+PASS  listing carries a Matching Defaults block when Defaults apply
+PASS  ALL grant: the unwrapped pipe form carries the same entry
+PASS  scoped grant lists its four commands (file form: wrapped at 80 columns)
+PASS  scoped grant lists its four commands on one line when stdout is a pipe
+PASS  include-first layout: the listing shows the ALL entry before the PASSWD one
+PASS  include-first layout: the later PASSWD rule wins for pkill
+PASS  include-first layout: every other command stays passwordless
+PASS  a Cmnd_Alias is expanded in the short listing
+PASS  tags are sticky inside one entry and printed when they change
+PASS  PASSWD-only policy: cold listing is refused
+PASS  PASSWD-only policy: cold listing says a password is required
+PASS  PASSWD-only policy: warm listing shows the rule without NOPASSWD
+PASS  PASSWD-only policy with a cached credential: sudo -n true succeeds
+PASS  no privileges: listing says so
+PASS  no privileges: listing exit status
+PASS  a later PASSWD rule takes pkill back out of an earlier NOPASSWD: ALL
+PASS  ...while every other command stays passwordless under the same ALL
+PASS  scoped policy leaves other commands behind a password
+PASS  listpw=always: cold listing refused
+PASS  listpw=always: sudo -k -n true succeeds although the listing is refused
+PASS  ignored legacy + PASSWD-only: cold listing is refused
+PASS  ignored legacy: sudo needs a password right after a login
+PASS  unprivileged cold 'sudo -n visudo -c' is refused
+PASS  unprivileged cold 'sudo -n visudo -c' says a password is required
+assertions failed: 0

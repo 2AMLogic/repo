@@ -1,0 +1,2 @@
+visudo: /etc/sudoers.d is owned by uid 1002, should be 0
+/etc/sudoers: parsed OK
