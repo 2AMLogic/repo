@@ -553,6 +553,37 @@ check_bump_signing() {
     done
 }
 
+# The tool hands every commit_args line to its own git commit. Phase 5 makes
+# the release commit instead, so a configured option (a sign-off, a hook
+# bypass) must stop the release before the bump rather than be dropped.
+check_bump_commit_args() {
+    local tool="$1" bin="$2" label="$3" cfg="$4" files="$5" mode setting option
+    for mode in signoff signoff-short no-verify multiline; do
+        case "$mode" in
+            signoff)       setting='commit_args = --signoff'; option='--signoff' ;;
+            signoff-short) setting='commit_args = -s'; option='-s' ;;
+            no-verify)     setting='commit_args = --no-verify'; option='--no-verify' ;;
+            multiline)     setting=$'commit_args =\n    --quiet\n    --signoff'; option='--quiet --signoff' ;;
+        esac
+        build_bump_fixture "$label-commit-args-$mode" "$cfg" tracked "$setting"
+        run_published_apply "$tool" "$bin" 1.0.1
+        assert_no_release "$label commit_args $mode"
+        assert_contains "$label commit_args $mode: names the configured options" "$APPLY_OUT" "(commit_args: $option)"
+        assert_contains "$label commit_args $mode: directs user to project release procedure" "$APPLY_OUT" "Use the project's release procedure"
+        assert_eq "$label commit_args $mode: only the approved edit remains" " M CHANGELOG.md" "$(porcelain)"
+        assert_eq "$label commit_args $mode: VERSION is unchanged" "1.0.0" "$(cat "$REL/VERSION")"
+        assert_eq "$label commit_args $mode: did not invoke the bump" "no" "$(invoked_with patch)"
+    done
+
+    # No configured option: the release proceeds, and Phase 5 adds no sign-off
+    # that the project did not ask for.
+    build_bump_fixture "$label-commit-args-empty" "$cfg" tracked 'commit_args ='
+    run_published_apply "$tool" "$bin" 1.0.1
+    assert_release "$label empty commit_args" "$files"
+    assert_eq "$label empty commit_args: the tagged commit carries no sign-off" "" \
+        "$(git -C "$REL" show -s --format='%(trailers:key=Signed-off-by)' 'v1.0.1^{commit}' 2>/dev/null)"
+}
+
 check_bump_tag_policy() {
     local tool="$1" bin="$2" label="$3" cfg="$4" files="$5"
     build_bump_fixture "$label-custom-tag" "$cfg" crlf 'tag_name = build-{new_version}'
@@ -817,6 +848,7 @@ for tool in bumpversion bump2version; do
     check_configured_changelog "$tool" "$STUB" "stub-$tool" "$cfg"
     check_commit_hook_release_files "$tool" "$STUB" "stub-$tool"
     check_bump_signing "$tool" "$STUB" "stub-$tool" "$cfg"
+    check_bump_commit_args "$tool" "$STUB" "stub-$tool" "$cfg" "$files"
     check_bump_tag_policy "$tool" "$STUB" "stub-$tool" "$cfg" "$files"
     check_edit_during_bump "$tool" "$files"
     check_unrelated_edits "$tool" "$STUB" "stub-$tool"
@@ -964,6 +996,7 @@ for tool in cargo-release bumpversion bump2version; do
         check_configured_changelog "$tool" "$real_bin" "real-$tool" "$cfg"
         check_configured_version_files "$tool" "$real_bin" "$cfg" "$extra_files"
         check_bump_signing "$tool" "$real_bin" "real-$tool" "$cfg"
+        check_bump_commit_args "$tool" "$real_bin" "real-$tool" "$cfg" "$files"
         check_bump_tag_policy "$tool" "$real_bin" "real-$tool" "$cfg" "$files"
     fi
 done
