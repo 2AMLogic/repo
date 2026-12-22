@@ -282,11 +282,15 @@ repo_sudo_definitions() {
         repo_sudo_effect repo_sudo_effect_report
 }
 
-# Print the first host-wide stage, or the lock if it is the only entry.
+# Preview checks the lock first. Its holder checks only for unfinished stages.
 repo_sudo_pending() {
     local entry
     [ -r "$REPO_SUDO_DIR" ] && [ -x "$REPO_SUDO_DIR" ] || return 1
-    for entry in "$REPO_SUDO_DIR"/.repo-sudo.txn.???????? "$REPO_SUDO_DIR"/.repo-sudo.cleanup.???????? "$REPO_SUDO_DIR/.repo-sudo.lock"; do
+    if [ "${1:-}" = preview ]; then
+        entry="$REPO_SUDO_DIR/.repo-sudo.lock"
+        if [ -e "$entry" ] || [ -L "$entry" ]; then echo "$entry"; return 0; fi
+    fi
+    for entry in "$REPO_SUDO_DIR"/.repo-sudo.txn.???????? "$REPO_SUDO_DIR"/.repo-sudo.cleanup.????????; do
         if [ -e "$entry" ] || [ -L "$entry" ]; then echo "$entry"; break; fi
     done
     return 0
@@ -295,7 +299,7 @@ repo_sudo_pending() {
 repo_sudo_recovery_preview() {
     local pending
     pending="$("${SUDO[@]}" -- /bin/bash -p -c "$(repo_sudo_definitions)
-repo_sudo_pending")" || { echo "cannot inspect transaction stages" >&2; exit 1; }
+repo_sudo_pending preview")" || { echo "cannot inspect transaction stages" >&2; exit 1; }
     [ -n "$pending" ] || return 0
     echo "Unfinished transaction at $pending. Check its recovery state. Leave policy in place."
     case "$pending" in
@@ -602,22 +606,48 @@ cleanup() {
     exit "$rc"
 }
 
-# lock_stamp <pid>: the owner record of a lock — the process and when it
-# started, so a reused process number is not taken for the owner. Where ps
-# reports no start time, the record is the process number alone.
+# Mark comparable stamps explicitly. Older owner records used local time.
 lock_stamp() {
-    printf '%s %s\n' "${1}" \
-        "$(LC_ALL=C ps -o lstart= -p "${1}" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')"
+    local start
+    if start="$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "${1}" 2>/dev/null)" && [ -n "$start" ]; then
+        printf '%s UTC %s\n' "${1}" "$(sed 's/^ *//; s/ *$//; s/  */ /g' <<< "$start")"
+    else
+        printf '%s\n' "${1}"
+    fi
 }
 
-# lock_running: true while the process recorded in $LOCK still runs. Sets
-# HOLDER to that process, or to "" when the lock carries no owner record.
-lock_running() {
-    local record
-    record="$(cat "$LOCK/owner" 2>/dev/null)"
-    HOLDER="${record%% *}"
-    case "$HOLDER" in ''|*[!0-9]*) HOLDER=""; return 1 ;; esac
-    kill -0 "$HOLDER" 2>/dev/null && [ "$(lock_stamp "$HOLDER")" = "$record" ]
+report_lock() {
+    local record holder current pending
+    local stamp='^[1-9][0-9]* UTC [A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$'
+    if [ ! -d "$LOCK" ]; then
+        echo "cannot create the sudoers transaction lock $LOCK; nothing changed" >&2
+        return
+    fi
+    record="$(cat "$LOCK/owner" 2>/dev/null)" || record=""
+    holder="${record%% *}"
+    if [[ ! "$holder" =~ ^[1-9][0-9]*$ ]]; then
+        echo "the lock $LOCK has no readable owner PID. Ownership is uncertain. Leave the lock and saved files in place and retry." >&2
+        return
+    fi
+    if kill -0 "$holder" 2>/dev/null; then
+        current="$(lock_stamp "$holder")"
+        if [[ ! "$record" =~ $stamp || ! "$current" =~ $stamp ]]; then
+            echo "process $holder is running. Ownership of $LOCK is uncertain. Leave the lock and saved files in place and retry." >&2
+            return
+        fi
+        if [ "$current" = "$record" ]; then
+            echo "another sudoers transaction is running (process $holder) and holds $LOCK; nothing changed" >&2
+            return
+        fi
+        # Two comparable UTC stamps differ, so this PID has been reused.
+    fi
+    echo "the lock $LOCK was left by process $holder, which is no longer running; nothing changed" >&2
+    pending="$(repo_sudo_pending)" || return 1
+    case "$pending" in
+        "$REPO_SUDO_DIR"/.repo-sudo.txn.*) report_recovery "$pending" || return 1 ;;
+        "$REPO_SUDO_DIR"/.repo-sudo.cleanup.*) echo "Only staging cleanup remains at $pending. Leave policy in place." >&2 ;;
+    esac
+    echo "Last, as root: remove $LOCK, then run this again" >&2
 }
 
 transaction() {
@@ -625,30 +655,11 @@ transaction() {
     # Bash 3.2 unwinds function locals before the EXIT trap. Keep the
     # trap state in the dedicated transaction shell.
     LOCK="$REPO_SUDO_DIR/.repo-sudo.lock"
-    STAGE="" PRESERVE_STAGE=no HOLDER=""
+    STAGE="" PRESERVE_STAGE=no
     CHANGED_CANON=no CHANGED_LEGACY=no
     umask 077
     if ! mkdir "$LOCK" 2>/dev/null; then
-        # Never remove a lock this shell did not take: say who holds it, and
-        # when nobody does, what the operator restores and removes.
-        if lock_running; then
-            echo "another sudoers transaction is running (process $HOLDER) and holds $LOCK; nothing changed" >&2
-        elif [ ! -d "$LOCK" ]; then
-            echo "cannot create the sudoers transaction lock $LOCK; nothing changed" >&2
-        else
-            if [ -n "$HOLDER" ]; then
-                echo "the lock $LOCK was left by process $HOLDER, which is no longer running; nothing changed" >&2
-            else
-                echo "the lock $LOCK has no owner record: a transaction stopped as it started, or is starting now; nothing changed" >&2
-                echo "run this again, and recover only when no other sudoers transaction is running" >&2
-            fi
-            pending="$(repo_sudo_pending)" || return 1
-            case "$pending" in
-                "$REPO_SUDO_DIR"/.repo-sudo.txn.*) report_recovery "$pending" || return 1 ;;
-                "$REPO_SUDO_DIR"/.repo-sudo.cleanup.*) echo "Only staging cleanup remains at $pending. Leave policy in place." >&2 ;;
-            esac
-            echo "Last, as root: remove $LOCK, then run this again" >&2
-        fi
+        report_lock
         return 1
     fi
     trap 'cleanup $?' EXIT
@@ -773,7 +784,7 @@ repo_sudo_apply() {
     sudo -- /bin/bash -p -c "$(repo_sudo_definitions)
 $(declare -p MODE SCOPE CONFIRMED)
 $(declare -f delete_file backup_file recovery_steps report_recovery restore_file rollback retire_stage discard_stage cleanup lock_stamp \
-    lock_running transaction)
+    report_lock transaction)
 REPO_SUDO_TRANSACTION=yes
 transaction"
 }

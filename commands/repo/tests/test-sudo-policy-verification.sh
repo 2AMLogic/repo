@@ -1536,15 +1536,59 @@ assert_eq "…and a handled exit leaves no lock" "0" "$(count_files '.repo-sudo.
 # a transaction that is still running
 sleep 60 &
 HOLD=$!
-mkdir "$LOCKD"; stamp_of "$HOLD" > "$LOCKD/owner"
+mkdir "$LOCKD"
+TZ=JST-9 stamp_of "$HOLD" > "$LOCKD/owner"
 HELD="$(cat "$LOCKD/owner")"
-reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "TZ=PST8"); listing listing-passwd-only-warm
 remove
 assert_eq "a transaction that finds a running holder exits non-zero" "1" "$RC"
-assert_contains "…naming the process that holds the lock" "$OUT" "another sudoers transaction is running (process $HOLD) and holds $LOCKD"
+UTC_START="$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$HOLD" 2>/dev/null | sed 's/^ *//; s/ *$//; s/  */ /g')"
+if [ -n "$UTC_START" ]; then
+    assert_eq "a holder in Japan records its start in UTC" "$HOLD UTC $UTC_START" "$HELD"
+    assert_contains "a Pacific-time reader identifies the same live process" "$OUT" "another sudoers transaction is running (process $HOLD) and holds $LOCKD"
+else
+    assert_contains "without ps start times, ownership of the live lock is uncertain" "$OUT" "Ownership of $LOCKD is uncertain"
+fi
 assert_not_contains "…and offering no recovery for a live lock" "$OUT" "remove $LOCKD"
 assert_eq "…leaving that lock and its record alone" "$HELD" "$(cat "$LOCKD/owner" 2>/dev/null)"
 assert_eq "…and the policy unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+
+# Even with a disposable stage present, neither preview nor apply should
+# direct the operator to clean up while the PID is live and ownership unclear.
+CLEANUP="$SD/.repo-sudo.cleanup.waiting1"
+mkdir "$CLEANUP"
+preview remove
+assert_contains "the lock takes precedence over pending cleanup in the preview" "$OUT" "Unfinished transaction at $LOCKD"
+assert_not_contains "the preview withholds staging cleanup instructions" "$OUT" "Finish deleting"
+assert_uncertain_lock() {
+    local why="$1" record
+    record="$(cat "$LOCKD/owner")"
+    remove
+    assert_eq "$why blocks removal" "1" "$RC"
+    assert_contains "$why reports uncertain ownership of a live PID" "$OUT" "process $HOLD is running. Ownership of $LOCKD is uncertain"
+    assert_not_contains "$why offers no staging recovery" "$OUT" "$CLEANUP"
+    assert_not_contains "$why offers no lock removal" "$OUT" "remove $LOCKD"
+    assert_eq "$why preserves the owner record" "$record" "$(cat "$LOCKD/owner" 2>/dev/null)"
+}
+# Hide ps start times first from the reader, then from the writer too.
+cat > "$SHIM_BIN/ps" <<'SHIM'
+#!/bin/sh
+exit 1
+SHIM
+chmod +x "$SHIM_BIN/ps"
+assert_uncertain_lock "an unavailable current start time"
+stamp_of "$HOLD" > "$LOCKD/owner"
+assert_eq "a writer without ps start times still records its PID" "$HOLD" "$(cat "$LOCKD/owner")"
+assert_uncertain_lock "two unavailable start times"
+rm -f "$SHIM_BIN/ps"
+assert_uncertain_lock "an unavailable recorded start time"
+printf '%s Thu Jan 1 00:00:00 1970\n' "$HOLD" > "$LOCKD/owner"
+assert_uncertain_lock "an older lock with an unmarked local start time"
+printf '%s UTC ?\n' "$HOLD" > "$LOCKD/owner"
+assert_uncertain_lock "a malformed start time"
+printf '%s\n' "$HELD" > "$LOCKD/owner"
+assert_eq "the policy survived all inconclusive inspections" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+rmdir "$CLEANUP"
 
 # the same lock once its owner has been killed, with the saved files and the
 # half-applied change a transaction leaves when it is stopped mid-way: the
@@ -1610,12 +1654,12 @@ assert_eq "…and no saved files" "0" "$(count_files '.repo-sudo.txn.*')"
 # a process number that is running again as some other process is not the owner
 sleep 60 &
 HOLD=$!
-mkdir "$LOCKD"; printf '%s Thu Jan 1 00:00:00 1970\n' "$HOLD" > "$LOCKD/owner"
+mkdir "$LOCKD"; printf '%s UTC Thu Jan 1 00:00:00 1970\n' "$HOLD" > "$LOCKD/owner"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
 remove
 REPORT="$OUT"; REUSED="$HOLD"
 kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; HOLD=""
-if [ -n "$(stamp_of "$$" | cut -d' ' -f2-)" ]; then
+if [ -n "$UTC_START" ]; then
     assert_contains "a reused process number with another start time is reported as abandoned" "$REPORT" \
         "the lock $LOCKD was left by process $REUSED, which is no longer running"
 else
@@ -1629,8 +1673,9 @@ mkdir "$LOCKD"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
 remove
 assert_eq "a lock with no owner record stops the transaction" "1" "$RC"
-assert_contains "…saying so" "$OUT" "the lock $LOCKD has no owner record"
-assert_contains "…and asking for a second look before any recovery" "$OUT" "recover only when no other sudoers transaction is running"
+assert_contains "…saying so" "$OUT" "the lock $LOCKD has no readable owner PID"
+assert_contains "…and asking for a second look" "$OUT" "Leave the lock and saved files in place and retry."
+assert_not_contains "a transaction may still be publishing its PID" "$OUT" "remove $LOCKD"
 assert_eq "…and it is left in place" "1" "$(count_files '.repo-sudo.lock')"
 assert_eq "…with the policy unchanged" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 rm -rf "$LOCKD"

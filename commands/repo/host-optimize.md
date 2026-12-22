@@ -286,7 +286,7 @@ then list what the apply phase *will* do per tier before doing it.
 | critical | concurrency      | .loom concurrency 6 vs 20 cores of a large Rust WS — load 118 risk |
 | warn     | gatekeeper       | Developer Tools exemption list empty |
 | warn     | backup agents    | Backblaze present; target/ not excluded |
-| warn     | sudo posture     | no passwordless sudo: neither /etc/sudoers.d/repo-sudo-<hex-login> nor a legacy <user>-nopasswd drop-in is in effect |
+| warn     | sudo posture     | neither /etc/sudoers.d/repo-sudo-<hex-login> nor the legacy <user>-nopasswd drop-in grants the requested scope |
 | warn     | build-tree bloat | 9.7 GB target/ across 4 dead worktrees; 77 GB main target/; 104 GiB across 6 sibling repos under ~/GitHub |
 | info     | cache infra      | sccache working; 41% disk free |
 | info     | remote access    | SSH on, Screen Sharing on, sleep disabled |

@@ -190,9 +190,9 @@ assert_contains "the note gives the host session remedy" "$NOTE" \
 assert_contains "the note gives the rollback remedy" "$NOTE" \
     'restore the reported backup or remove the newly created file by its literal path'
 assert_contains "the note covers a lock left by a stop that ran no cleanup" "$NOTE" \
-    'any other lock is reported as abandoned. Follow the recovery report and remove the lock last'
-assert_contains "the note keeps the lock of a running holder out of the recovery" "$NOTE" \
-    'a holder that is still running is named and left alone'
+    'When the holder has exited, follow the recovery report and remove the lock last'
+assert_contains "the note preserves the lock and backups for a live or uncertain holder" "$NOTE" \
+    'If the holder is still running or its identity is uncertain, leave the lock and saved files in place and retry'
 assert_guard_defines "the guard implements unresolved rm" 'rm-scope-unresolved-var'
 assert_guard_defines "the guard implements out-of-repo rm" 'rm-scope-outside-repo'
 assert_guard_defines "the guard implements unresolved writes" 'worktree-write-confinement-unresolved-var'

@@ -126,18 +126,17 @@ Two scopes are supported:
   <user> ALL=(ALL) NOPASSWD: ALL
   ```
 
-- **Scoped** (`--scoped`) — passwordless only for a small allowlist of
-  service-management commands, so agents are unblocked on the operations that
-  actually stall over SSH without granting blanket root:
+- **Scoped** (`--scoped`) — the drop-in grants passwordless sudo for four
+  service-management commands.
 
   ```
   <user> ALL=(ALL) NOPASSWD: /bin/launchctl, /usr/bin/pkill, /usr/sbin/spctl, /usr/bin/renice
   ```
 
-  Anything outside that list still prompts for a password. The allowlist is
-  fixed: a file with an edited list no longer matches what this command
-  generates, so it stops being recognized and reported as managed. If a
-  machine needs more, that is a sudoers edit outside `/repo:sudo`.
+  A verified scoped grant means these four commands are passwordless. Other
+  sudoers rules can grant passwordless access to additional commands. If
+  you edit the allowlist, the file no longer matches the managed drop-in.
+  Configure any additional commands in a separate sudoers rule.
 
 ### Verification: three checks, each one catching what the others cannot
 
@@ -396,10 +395,10 @@ reports the policy that remains.
 > An unverifiable record requires manual inspection. Keep its backups.
 >
 > A stop that runs no cleanup — a killed process, a power loss — leaves the
-> lock as well. The lock records the process that took it. The next
-> transaction changes nothing and says which case it met: a holder that is
-> still running is named and left alone; any other lock is reported as
-> abandoned. Follow the recovery report and remove the lock last. A verified
+> lock as well. The next transaction checks the recorded PID and UTC start
+> time. If the holder is still running or its identity is uncertain, leave
+> the lock and saved files in place and retry. When the holder has exited,
+> follow the recovery report and remove the lock last. A verified
 > change with unfinished staging cleanup stays in effect. Confirm the cleanup
 > preview to finish deleting staging files, then preview any new change.
 >
