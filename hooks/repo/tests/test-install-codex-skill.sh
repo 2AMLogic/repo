@@ -511,6 +511,17 @@ assert_contains "branches: the permanent-loss check stays inline" "$BR_SKILL" \
                 '**Before deleting anything, run the permanent-loss check.**'
 assert_eq "branches: the commit lookup names its guide on both installs" "" \
           "$(missing_guide_pointers "$BR_SKILL" branches commit-lookup)"
+RELEASE_SKILL="$T12/.agents/skills/repo-release/SKILL.md"
+RELEASE_POLICY="$(sed -n '/^## Phase 0 /,/^## Phase 1 /p' "$RELEASE_SKILL")"
+RELEASE_TOOL="$(sed -n '/^## Phase 2 /,/^## Phase 3 /p' "$RELEASE_SKILL")"
+assert_eq "release: phase 0 names the policy guide on both installs" "" \
+          "$(missing_guide_pointers "$RELEASE_POLICY" release reference)"
+assert_contains "release: policy warnings still require a choice before pre-flight" \
+                "$RELEASE_POLICY" 'stop and ask **[c]** continue or **[a]** abort before Phase 1'
+assert_eq "release: phase 2 names the detection guide on both installs" "" \
+          "$(missing_guide_pointers "$RELEASE_TOOL" release reference)"
+assert_contains "release: a version mismatch still requires confirmation" \
+                "$RELEASE_TOOL" 'on mismatch, confirm using the latest git tag as tie-breaker'
 UT_SKILL="$(flatten "$T12/.agents/skills/repo-update-tools/SKILL.md")"
 assert_contains "update-tools: Safety Rules stay inline" "$UT_SKILL" '## Safety Rules'
 assert_contains "update-tools: a dev-mode tool is never offered an update" "$UT_SKILL" \
